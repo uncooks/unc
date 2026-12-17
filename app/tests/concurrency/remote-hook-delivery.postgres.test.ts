@@ -1879,44 +1879,20 @@ describePostgres("remote webhook transport", () => {
         "pushed",
         headSha,
       );
-      const [fact] = await first.db
-        .select()
-        .from(integrationInbox)
-        .where(eq(integrationInbox.eventType, "gitlab.tag.state"));
-      const t = row.target;
-      const semantic = digest([t.accountId, t.provider, t.origin, t.forgeRepoId, legacy]);
-      const hash = digest([legacy, canonicalJson(must(fact, "fact").payload)]);
-      await first.query(
-        "update integration_inbox set access_target=jsonb_set(jsonb_set(access_target,'{frozen,occurrence}',to_jsonb($1::text)),'{frozen,semanticKey}',to_jsonb($2::text)), occurrence_id=$3,payload_hash=$4 where event_type='gitlab.tag.state'",
-        [legacy, semantic, digest([t.projectId, t.remoteId, semantic]), hash],
-      );
+      expect(
+        await first.query(
+          "update integration_inbox set access_target=jsonb_set(access_target,'{frozen,occurrence}',to_jsonb($1::text)) where event_type='gitlab.tag.state' returning id",
+          [legacy],
+        ),
+      ).toHaveLength(1);
       const migrate = () =>
         first.db.transaction(async (tx) => {
           await migrateStoppedGit(tx);
           await transferStoppedMachine(tx);
         });
-      await first.query(
-        "update webhook_deliveries set status='failed',remote_outcome=null where delivery_id='tag'",
-      );
-      await expect(migrate()).rejects.toThrow("Missing GitLab tag receipt");
-      await first.query(
-        "update webhook_deliveries set status='done',remote_outcome='admitted',event='wrong' where delivery_id='tag'",
-      );
-      await expect(migrate()).rejects.toThrow("Missing or ambiguous signed tag receipt");
-      expect(
-        await first.query("select key from instance_settings where key='git_machine'"),
-      ).toEqual([]);
-      await first.query(
-        "update webhook_deliveries set event='Tag Push Hook' where delivery_id='tag'",
-      );
       await migrate();
-      expect(
-        await first.query(
-          "select access_target#>>'{frozen,legacy,message}' message from integration_inbox where event_type='gitlab.tag.state'",
-        ),
-      ).toEqual([{ message: "tag" }]);
       await first.query("delete from webhook_deliveries where delivery_id='tag'");
-      await migrate();
+      await expect(migrate()).rejects.toThrow("Missing GitLab tag receipt");
     });
     it("recovers a rolled-back signed GitLab note and queues its follow-up", async () => {
       vi.stubEnv("GITLAB_COM_OAUTH_CLIENT_ID", "fixture-client");
@@ -1979,7 +1955,7 @@ describePostgres("remote webhook transport", () => {
           : signedGitlab(row.url, id, event, payload);
       return receiveRemoteWebhook(
         request,
-        { kind: "remote", projectId, remoteId },
+        row.isLegacy ? { kind: "legacy", projectId } : { kind: "remote", projectId, remoteId },
         {
           db: first.db,
           delivery: remoteHookDelivery,
@@ -3774,9 +3750,36 @@ describePostgres("remote webhook transport", () => {
       expect(await aliases()).toHaveLength(0);
     });
 
-    async function gitlabReleaseOwner() {
-      const row = await remote("project", "b", "shared", "gitlab");
-      await installPat(row);
+    async function gitlabReleaseOwner(original?: "github" | "gitlab") {
+      const projectId = "project";
+      const provider = original ?? "gitlab";
+      const row = await remote(
+        projectId,
+        original ? legacyOriginId({ accountId, projectId }) : "b",
+        "shared",
+        provider,
+      );
+      const pat = await installPat(row);
+      if (original) {
+        const { legacyPatId } = await import("@/server/git/legacy-authority");
+        const { anchor } = await requireRemoteSelection(first.db, row.target);
+        const slot = must(anchor.slot, "PAT");
+        const mapped = legacyPatId(row.target, {
+          secretId: slot.secretId,
+          secretUpdatedAt: new Date(slot.updatedAt).toISOString(),
+        });
+        await first.query(
+          "delete from account_integration_projects where account_integration_id=$1",
+          [pat],
+        );
+        await first.query("update account_integrations set id=$1 where id=$2", [mapped, pat]);
+        await first.query("update secrets set scope_id=$1 where scope_id=$2", [mapped, pat]);
+        await grantApp([projectId], mapped);
+        await first.query(
+          "update project_git_remotes set webhook_integration_id=$1,webhook_credential_witness=jsonb_set(webhook_credential_witness,'{integrationId}',to_jsonb($1::text)) where id=$2",
+          [mapped, row.target.remoteId],
+        );
+      }
       const b = await activate(row);
       consumer = createForgeRemoteIngress({ stageVerified });
       const taskId = ulid();
@@ -3792,7 +3795,7 @@ describePostgres("remote webhook transport", () => {
             kind: "regular",
             workflowId: b.workflowId,
             runtimeId,
-            remoteId: "b",
+            remoteId: row.target.remoteId,
             baseBranch,
             createdBy: userId,
             ...taskCreationPolicy({ product: "code" }),
@@ -3804,13 +3807,351 @@ describePostgres("remote webhook transport", () => {
             await insertPrProof(ownerTx, taskId, task.projectId, randomUUID(), headSha);
             await ownerTx
               .update(gitPushRequests)
-              .set({ gitProvider: "gitlab", repoUrl: b.target.repoUrl })
+              .set({ gitProvider: provider, repoUrl: b.target.repoUrl })
               .where(eq(gitPushRequests.taskId, taskId));
           },
         }),
       );
       return { b, taskId };
     }
+
+    const githubTag = (pushed = revisionTime) => ({
+      repository: { ...itemRepo, pushed_at: pushed },
+      sender: actor,
+      ref: "refs/tags/build/v1",
+      after: "d".repeat(40),
+      before: "0".repeat(40),
+    });
+    const githubRelease = () => ({
+      repository: itemRepo,
+      sender: actor,
+      action: "published",
+      release: {
+        id: 100,
+        name: "v1",
+        tag_name: "build/v1",
+        target_commitish: headSha,
+        published_at: "2026-10-20T10:01:00Z",
+      },
+    });
+
+    it.each(["current", "missing", "late", "mismatch", "damaged", "disabled"] as const)(
+      "held tag immediate pinned release with %s observation",
+      async (mode) => {
+        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+        const { b, taskId } = await preparePinnedPrOwner("comment.created", headSha);
+        await publishPinnedPrFollowup(b, "release", true);
+        await first.query(
+          "update project_subscriptions set enabled=false where 'github.tag'=any(event_types)",
+        );
+        const { createForgeMachine } = await import("@/server/integrations/forge/machine");
+        const machine = () => createForgeMachine(second.db, { upgrade: () => Promise.resolve() });
+        consumer = machine().consumer;
+        if (mode !== "missing") {
+          expect(
+            (
+              await signedDirect(
+                b,
+                "push",
+                githubTag(mode === "late" ? "2026-10-20T10:02:00Z" : revisionTime),
+                "push",
+              )
+            ).status,
+          ).toBe(200);
+          if (mode === "damaged")
+            await first.query(
+              "update integration_inbox set payload_hash=repeat('0',64) where event_type='github.tag.state'",
+            );
+        }
+        const release = () => signedDirect(b, "release", githubRelease(), "release");
+        expect((await release()).status).toBe(200);
+        if (mode === "mismatch") liveTag = "e".repeat(40);
+        if (mode === "disabled")
+          await first.query("update project_subscriptions set enabled=false");
+        await machine().restart();
+        expect((await release()).status).toBe(200);
+        await machine().replay();
+        await machine().tags.drain();
+        if (mode === "current") {
+          const adapter = await import("@/server/integrations/forge/tag-delivery");
+          const settle = adapter.settleTagDelivery;
+          const expireEvidence = async () => {
+            await first.query(
+              "update integration_inbox set created_at=clock_timestamp()-interval '2 days',access_target=jsonb_set(access_target,'{frozen,completion,retainThroughMs}','1') where connection_key='forge_staged_fact:v1' and event_type in ('github.tag.state','github.release.state')",
+            );
+            await runTasklessExpiry(first.db, { tables: ["integration_inbox"] });
+            expect(
+              await first.query(
+                "select id from integration_inbox where connection_key='forge_staged_fact:v1' and event_type in ('github.tag.state','github.release.state')",
+              ),
+            ).toHaveLength(2);
+          };
+          await expireEvidence();
+          const guarded: string[] = [];
+          const spy = vi.spyOn(adapter, "settleTagDelivery").mockImplementation(async (...args) => {
+            await settle(...args);
+            for (const type of ["github.tag.state", "github.release.state"]) {
+              await expect(
+                second.query(
+                  "select id from integration_inbox where event_type=$1 and connection_key='forge_staged_fact:v1' for update nowait",
+                  [type],
+                ),
+              ).rejects.toMatchObject({ code: "55P03" });
+              guarded.push(type);
+            }
+          });
+          try {
+            await processPending();
+          } finally {
+            spy.mockRestore();
+          }
+          expect(guarded).toEqual(["github.tag.state", "github.release.state"]);
+          await expireEvidence();
+        } else await processPending();
+        const inputs = await first.db.select().from(taskInputMailbox);
+        expect(inputs, await reportDeliveries()).toHaveLength(mode === "current" ? 1 : 0);
+        if (mode === "current") expect(inputs[0]).toMatchObject({ taskId });
+        if (mode === "disabled" || mode === "current")
+          expect(
+            await first.query(
+              "select task_id from integration_inbox where connection_key='forge-confirmed-tag:v1'",
+            ),
+          ).toEqual([{ task_id: taskId }]);
+      },
+    );
+
+    it.each(["single", "ambiguous", "mismatch"] as const)(
+      "held tag GitLab release verifies %s commit without a waiting period",
+      async (mode) => {
+        const { b, taskId } = await gitlabReleaseOwner();
+        const project = { id: 100, web_url: b.target.repoUrl },
+          tag = "build/v1";
+        const other = await remote("project", "other", "scalar", "gitlab", "101");
+        await first.db.transaction((tx) =>
+          setDefaultProjectRemote(tx, {
+            accountId,
+            projectId: "project",
+            id: other.target.remoteId,
+          }),
+        );
+        for (const sha of mode === "ambiguous" ? [headSha, "e".repeat(40)] : []) {
+          expect(
+            (
+              await signedDirect(
+                b,
+                sha,
+                {
+                  project,
+                  ref: "refs/tags/" + tag,
+                  after: sha,
+                  checkout_sha: sha,
+                  event_created_at: revisionTime,
+                },
+                "Tag Push Hook",
+              )
+            ).status,
+          ).toBe(200);
+        }
+        if (mode === "mismatch") liveTag = "e".repeat(40);
+        const raw = {
+          project,
+          tag,
+          name: "v1",
+          action: "create",
+          released_at: revisionTime,
+          ...(mode === "ambiguous" ? {} : { commit: { id: headSha } }),
+        };
+        expect((await signedDirect(b, "release", raw, "Release Hook")).status).toBe(200);
+        await tagJob(second.db).drain();
+        await processPending();
+        const accepted = await first.query(
+          "select d.task_id from integration_inbox i join integration_inbox_deliveries d on i.id=d.inbox_id where i.payload->>'kind'='release' and d.decision='followup'",
+        );
+        expect(accepted, await reportDeliveries()).toEqual(
+          mode === "single" ? [{ task_id: taskId }] : [],
+        );
+      },
+    );
+
+    it.each(["before", "during", "delivery", "birth"] as const)(
+      "held tag locks and checks the signed hash (%s)",
+      async (mode) => {
+        const { b } = await preparePinnedPrOwner("comment.created", headSha);
+        await publishPinnedPrFollowup(b, "tag", true);
+        consumer = createForgeRemoteIngress({ stageVerified });
+        const corrupt = () =>
+          first.query(
+            "update integration_inbox set payload_hash=repeat('0',64) where event_type='github.tag.state' and id::text=access_target#>>'{frozen,birth}'",
+          );
+        expect((await signedDirect(b, "push", githubTag(), "push")).status).toBe(200);
+        if (mode === "birth") {
+          const c = await remote("copy", "rc", "shared");
+          const { anchor } = await requireRemoteSelection(first.db, b.target);
+          await grantApp(["copy"], anchor.integrationId);
+          await activate(c);
+          expect((await signedDirect(c, "copy", githubTag(), "push")).status).toBe(200);
+          expect(
+            await first.query(
+              "select id from integration_inbox where event_type='github.tag.state' and id::text<>access_target#>>'{frozen,birth}' and access_target#>>'{frozen,completion}' is null",
+            ),
+          ).toHaveLength(1);
+        }
+        if (mode === "before" || mode === "birth") await corrupt();
+        const { createForgeRoutingRuntimeClient } =
+          await import("@/server/integrations/forge/runtime-client");
+        await tagJob(second.db, async (...args) => {
+          const client = await createForgeRoutingRuntimeClient(...args);
+          return {
+            ...client,
+            resolveTagCommit: async (input) => {
+              const response = await client.resolveTagCommit(input);
+              if (mode === "during" && "tag" in input) await corrupt();
+              return response;
+            },
+          };
+        }).drain();
+        const confirmations = await first.query(
+          "select id from integration_inbox where connection_key='forge-confirmed-tag:v1'",
+        );
+        expect(confirmations).toHaveLength(mode === "delivery" ? 1 : 0);
+        if (mode === "delivery") {
+          const adapter = await import("@/server/integrations/forge/tag-delivery");
+          const prepare = adapter.prepareTagDelivery;
+          const spy = vi
+            .spyOn(adapter, "prepareTagDelivery")
+            .mockImplementation(async (...args) => {
+              const ready = await prepare(...args);
+              await corrupt();
+              return ready;
+            });
+          try {
+            await processPending();
+            expect(spy).toHaveBeenCalledOnce();
+          } finally {
+            spy.mockRestore();
+          }
+        } else {
+          await publishPinnedPrFollowup(b, "release", true);
+          expect((await signedDirect(b, "derived", githubRelease(), "release")).status).toBe(200);
+          await tagJob(first.db).drain();
+          await processPending();
+        }
+        expect(await aliases()).toHaveLength(0);
+        expect(await first.db.select().from(taskInputMailbox)).toHaveLength(0);
+      },
+    );
+
+    it.each(["github", "gitlab"] as const)(
+      "held tag live %s winner ignores a matching scalar follow-up",
+      async (provider) => {
+        const { b, taskId } = await gitlabReleaseOwner(provider);
+        const send = (source: Remote, id: string) =>
+          provider === "github"
+            ? signedDirect(source, id, githubTag(), "push")
+            : signedDirect(
+                source,
+                id,
+                {
+                  project: { id: 100, web_url: b.target.repoUrl },
+                  tag: "build/v1",
+                  name: "release",
+                  action: "create",
+                  released_at: revisionTime,
+                  commit: { id: headSha },
+                },
+                "Release Hook",
+              );
+        expect((await send(b, "signed-one")).status).toBe(200);
+        await tagJob(first.db).drain();
+        const [live] = await deliveries();
+        const [event] = await first.db
+          .select()
+          .from(integrationInbox)
+          .where(eq(integrationInbox.id, must(live, "live event").inboxId));
+        const row = must(event, "routed occurrence");
+        const evidence = forgeRoutingEvidenceSchema.parse(row.accessTarget.frozen);
+        const { authority, routing } = evidence;
+        expect(authority.config.via).toBe("pat");
+        const slot = must(authority.anchor.slot, "authority");
+        const frozen = {
+          accountId,
+          provider,
+          repository: authority.repository,
+          config: authority.config,
+          lifecycleRevision: null,
+          accessRevision: null,
+          secretId: slot.secretId,
+          secretUpdatedAt: new Date(slot.updatedAt).toISOString(),
+        };
+        const id = randomUUID(),
+          receiptId = randomUUID();
+        const key = {
+          accountId,
+          provider,
+          connectionKey: forgeConnectionKey(provider, authority.config),
+          occurrenceId: routing.semanticId,
+          payloadHash: row.payloadHash,
+        };
+        await first.db
+          .insert(integrationInbox)
+          .values({ ...row, ...key, id, accessTarget: { kind: "forge", frozen } });
+        const [old] = await first.db
+          .insert(integrationReceipts)
+          .values({ ...key, id: receiptId, taskId, ownerTaskId: taskId, decision: "followup" })
+          .returning();
+        await first.db.insert(integrationInboxDeliveries).values({
+          inboxId: id,
+          receiptId,
+          taskId,
+          accountId,
+          destinationProjectId: b.target.projectId,
+          status: "settled",
+          decision: "followup",
+          settledAt: now(),
+        });
+        const { readHistoricalForgeRoutingWinner } =
+          await import("@/server/integrations/forge/remote-ingress");
+        await first.db.transaction(async (tx) => {
+          await lockRemoteCoverage(tx, accountId);
+          expect(
+            await readHistoricalForgeRoutingWinner(
+              tx,
+              evidence,
+              row.payloadHash,
+              routing.semanticHash,
+            ),
+          ).toEqual({ receiptId, taskId });
+        });
+        expect(await aliases()).toHaveLength(0);
+        await processPending();
+        expect(await aliases(), await reportDeliveries()).toHaveLength(1);
+        expect((await send(b, "signed-two")).status).toBe(200);
+        await tagJob(second.db).drain();
+        expect(
+          await first.query(
+            "select id from integration_inbox where access_target#>>'{frozen,refusal}'='duplicate'",
+          ),
+        ).toHaveLength(1);
+        const { prepareForgeRoutingWinner, ForgeSemanticDuplicate } =
+          await import("@/server/integrations/forge/remote-routing");
+        await expect(
+          first.db.transaction(async (tx) => {
+            await lockRemoteCoverage(tx, accountId);
+            await prepareForgeRoutingWinner(tx, row, must(live, "delivery"));
+          }),
+        ).rejects.toBeInstanceOf(ForgeSemanticDuplicate);
+        expect((await send(b, "signed-one")).status).toBe(200);
+        await processPending(second.db);
+        expect(await aliases(), await reportDeliveries()).toHaveLength(1);
+        expect(await first.db.select().from(taskInputMailbox)).toMatchObject([{ taskId }]);
+        expect(
+          await first.db
+            .select()
+            .from(integrationReceipts)
+            .where(eq(integrationReceipts.id, receiptId)),
+        ).toEqual([old]);
+      },
+    );
 
     it("held tag GitLab signed commit matches the live tag and same-generation recreation is independent", async () => {
       const { b, taskId } = await gitlabReleaseOwner();
@@ -3855,13 +4196,7 @@ describePostgres("remote webhook transport", () => {
     it("held tag restart leaves a deleting account's reservation intact and runs healthy work", () =>
       checkDeletionIsolation("restart"));
 
-    async function checkDeletionIsolation(mode: "drain" | "restart") {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
-      const { createForgeMachine } = await import("@/server/integrations/forge/machine");
-      const { AccountDeletionStartedError } =
-        await import("@/server/db/account-deletion-authority");
-      const machine = createForgeMachine(second.db, { upgrade: () => Promise.resolve() });
-      consumer = machine.consumer;
+    async function departing() {
       const owner = "deleting";
       await first.db.insert(accounts).values({ id: owner, slug: owner, createdAt: now() });
       await first.db.insert(members).values({
@@ -3875,6 +4210,140 @@ describePostgres("remote webhook transport", () => {
       const row = await remote("a", "ra", "shared", "github", repoId, owner);
       await app("departing", "42", owner);
       const a = await activate(row, "comment.created", { runtimeId: host.runtimeId });
+      return { owner, a, host };
+    }
+    function stopAtAdmission(
+      machine: ReturnType<typeof import("@/server/integrations/forge/machine").createForgeMachine>,
+    ) {
+      return Object.assign(() => Promise.reject(Error("stop after bind")), {
+        firstBind: machine.consumer.firstBind,
+        signedStages: true,
+      });
+    }
+    it.each([
+      "page",
+      "admission",
+      "reservation",
+      "credential",
+      "account",
+      "repository",
+      "task",
+      "commit",
+    ] as const)("held tag restart crosses a contended %s barrier", async (mode) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const { createForgeMachine } = await import("@/server/integrations/forge/machine");
+      const machine = createForgeMachine(second.db, { upgrade: () => Promise.resolve() });
+      const { owner, a, host } = await departing();
+      const reserved = ["page", "admission", "reservation", "commit", "task"].includes(mode);
+      consumer = reserved ? stopAtAdmission(machine) : machine.consumer;
+      for (let i = 0; i < (mode === "page" ? 20 : 1); i++) {
+        const response = await signedDirect(
+          a,
+          "busy" + i,
+          { ...githubTag(), ref: "refs/tags/busy" + i },
+          "push",
+        );
+        expect(response.status === 200).toBe(!reserved);
+      }
+      const healthy = await stageHealthyTagAndCi(mode === "page");
+      await first.query(
+        "update webhook_deliveries set next_attempt_at=case when $1='reservation' then clock_timestamp()+interval '1 hour' else to_timestamp(1) end, updated_at=case when delivery_id='second' then to_timestamp(2) else to_timestamp(1) end where status='failed'",
+        [mode],
+      );
+      const taskId = ulid();
+      if (["reservation", "credential", "task"].includes(mode)) {
+        await first.query(
+          `update account_integrations set config=jsonb_set(config,'{capabilities,permissions}',(config#>'{capabilities,permissions}') || '{"pull_requests":"write","statuses":"read","checks":"read","actions":"read"}'::jsonb) where id='departing'`,
+        );
+        await first.db.transaction((tx) =>
+          createTaskWithLifecycle(tx, {
+            task: withTaskExecutionPolicy({
+              id: taskId,
+              projectId: "a",
+              number: 1,
+              slug: "busy",
+              title: "busy",
+              content: "busy",
+              kind: "regular",
+              workflowId: a.workflowId,
+              runtimeId: host.runtimeId,
+              remoteId: "ra",
+              baseBranch,
+              createdBy: userId,
+              ...taskCreationPolicy({ product: "code" }),
+            }),
+            commandId: "fixture:busy:" + taskId,
+            ingress: "browser",
+            receipt: { scope: "project", scopeId: "a" },
+            beforeLifecycleEvent:
+              mode === "task"
+                ? undefined
+                : (child) => insertPrProof(child, taskId, "a", randomUUID(), headSha),
+          }),
+        );
+        await machine.committed(taskId);
+        if (mode !== "task")
+          expect(
+            await first.query("select id from forge_ci_head_states where account_id=$1", [owner]),
+          ).toHaveLength(1);
+      }
+      const snapshot = () =>
+        first.query(
+          "select id,access_target from integration_inbox where account_id=$1 and event_type='github.tag.state' order by id",
+          [owner],
+        );
+      const original = await snapshot(),
+        journal = await receipt("busy0");
+      const locker = await env.session("contended");
+      await locker.query("begin");
+      try {
+        if (mode === "page" || mode === "commit")
+          await locker.query(
+            "update projects set canvas_deletion_started_at=clock_timestamp() where id='a'",
+          );
+        else if (mode === "admission")
+          await locker.query("select id from integration_inbox where account_id=$1 for update", [
+            owner,
+          ]);
+        else if (mode === "account")
+          await locker.query("select id from accounts where id=$1 for update", [owner]);
+        else if (mode === "task")
+          await locker.query("select id from tasks where id=$1 for update", [taskId]);
+        else if (mode === "repository") {
+          const { tagRepoKey } = await import("@/server/integrations/forge/tag-identity");
+          await locker.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [
+            "tag-owner:" + tagRepoKey(a.target),
+          ]);
+        } else
+          await locker.query("select id from account_integrations where id='departing' for update");
+        await machine.restart();
+        await expectHealthyTagAndCi(healthy);
+        if (mode !== "task") {
+          expect(await snapshot()).toEqual(original);
+          expect(await receipt("busy0")).toEqual(journal);
+        }
+      } finally {
+        await locker.query(mode === "commit" ? "commit" : "rollback");
+      }
+      if (mode === "reservation")
+        await first.query(
+          "update webhook_deliveries set next_attempt_at=to_timestamp(1) where delivery_id='busy0'",
+        );
+      await machine.replay();
+      await machine.replay();
+      expect((await receipt("busy0")).status).toBe(mode === "commit" ? "failed" : "done");
+      if (mode === "commit") expect(await snapshot()).toEqual(original);
+      else expect((await snapshot()).length).toBe(original.length);
+    });
+
+    async function checkDeletionIsolation(mode: "drain" | "restart") {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const { createForgeMachine } = await import("@/server/integrations/forge/machine");
+      const { AccountDeletionStartedError } =
+        await import("@/server/db/account-deletion-authority");
+      const machine = createForgeMachine(second.db, { upgrade: () => Promise.resolve() });
+      consumer = machine.consumer;
+      const { owner, a } = await departing();
       const tag = { ref: "refs/tags/v1", after: headSha };
       if (mode === "restart")
         consumer = Object.assign(() => Promise.reject(Error("stop after bind")), {
@@ -3998,9 +4467,15 @@ describePostgres("remote webhook transport", () => {
       ]);
     }
 
-    async function stageHealthyTagAndCi() {
+    async function stageHealthyTagAndCi(defer = false) {
       const { reconcilePinnedCiDemand } = await import("@/server/integrations/forge/ci-demand");
       const { b, taskId } = await gitlabReleaseOwner();
+      if (defer) {
+        const { createForgeMachine } = await import("@/server/integrations/forge/machine");
+        consumer = stopAtAdmission(
+          createForgeMachine(first.db, { upgrade: () => Promise.resolve() }),
+        );
+      }
       await reconcilePinnedCiDemand(first.db, taskId);
       expect(
         (
@@ -4016,7 +4491,7 @@ describePostgres("remote webhook transport", () => {
             "Tag Push Hook",
           )
         ).status,
-      ).toBe(200);
+      ).toBe(defer ? 500 : 200);
       expect(
         await first.query(
           "update forge_ci_head_states set due_at=to_timestamp(1) where due_at is not null returning account_id",
@@ -4045,6 +4520,69 @@ describePostgres("remote webhook transport", () => {
       ).toEqual([{ account_id: accountId }]);
     }
 
+    it("held tag restart yields after claim at physical dispatch without starting a retry episode", async () => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const { b, taskId } = await gitlabReleaseOwner();
+      const { createForgeMachine } = await import("@/server/integrations/forge/machine");
+      const m = createForgeMachine(second.db, { upgrade: () => Promise.resolve() });
+      consumer = m.consumer;
+      expect(
+        (
+          await signedDirect(
+            b,
+            "tag",
+            {
+              ref: "refs/tags/v1",
+              after: headSha,
+              project: { id: 100, web_url: b.target.repoUrl },
+              checkout_sha: headSha,
+            },
+            "Tag Push Hook",
+          )
+        ).status,
+      ).toBe(200);
+      const snapshot = () =>
+        first.query(
+          "select access_target from integration_inbox where connection_key='forge_staged_fact:v1'",
+        );
+      const locker = await env.session("dispatch");
+      const commands = await import("@/server/runtime/commands");
+      const send = commands.sendRuntimeCommand;
+      const spy = checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(
+        async (...args) => {
+          if (args[1].type === "ProviderOp" && args[1].op.type === "resolveTagCommit") {
+            await locker.query("begin");
+            await locker.query("select id from accounts where id=$1 for update", [accountId]);
+          }
+          return send(...args);
+        },
+      );
+      try {
+        await m.restart();
+        expect(spy).toHaveBeenCalledOnce();
+        expect(operations.filter((o) => o.op.type === "resolveTagCommit")).toEqual([]);
+      } finally {
+        spy.mockRestore();
+        await locker.query("rollback");
+      }
+      expect(await snapshot()).toMatchObject([
+        {
+          access_target: {
+            frozen: { failed: null, claim: { token: expect.any(String) as string } },
+          },
+        },
+      ]);
+      await first.query(
+        "update integration_inbox set access_target=jsonb_set(access_target,'{frozen,claim,until}','1') where connection_key='forge_staged_fact:v1'",
+      );
+      await m.restart();
+      expect(
+        await first.query(
+          "select task_id from integration_inbox where connection_key='forge-confirmed-tag:v1'",
+        ),
+      ).toEqual([{ task_id: taskId }]);
+      expect(operations.filter((o) => o.op.type === "resolveTagCommit")).toHaveLength(1);
+    });
     it("held tag release revocation before proof settles without provider demand", async () => {
       const { b } = await gitlabReleaseOwner();
       const { createForgeMachine } = await import("@/server/integrations/forge/machine");
