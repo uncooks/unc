@@ -17,7 +17,7 @@ import {
 } from "@/server/external-failure";
 import { ingestProjectWebhook } from "./webhook-ingest";
 import { isJsonObject } from "@/lib/json-value";
-import { projects, webhookDeliveries } from "@/server/db/schema";
+import { accounts, accountIntegrations, projects, webhookDeliveries } from "@/server/db/schema";
 import { randomUUID } from "node:crypto";
 import { dbNow } from "@/server/db/sql-clock";
 import { type SQL, getColumns, sql, and, asc, eq, inArray, isNull, lt, lte, or } from "drizzle-orm";
@@ -119,6 +119,7 @@ function expiredWebhookLeaseCandidatesQuery(
   const query = db
     .select({
       id: webhookDeliveries.id,
+      scope: webhookDeliveries.scope,
       deliveryId: webhookDeliveries.deliveryId,
       retryAttempts: webhookDeliveries.retryAttempts,
       retryFirstFailedAt: webhookDeliveries.retryFirstFailedAt,
@@ -194,6 +195,46 @@ function webhookRecoveryProbeSql(db: AppDbOrTx, now?: Date) {
   return sql`SELECT 1 WHERE EXISTS (${expired}) ${scopes.length ? sql`OR EXISTS (${failedWebhookRecoveryCandidatesQuery(db, at, 1, scopes, false)})` : sql``}`;
 }
 
+// Ingress locks the owner before the receipt. Recovery already has the receipts,
+// so skip busy owners and recheck their proofs in a fresh snapshot after locking.
+async function lockRecoveryBindings<T extends Pick<WebhookRecoveryRow, "id" | "scope">>(
+  tx: AppDbOrTx,
+  candidates: T[],
+) {
+  const ids = candidates.filter((row) => row.scope === "installation").map((row) => row.id);
+  if (!ids.length) return candidates;
+  const locked = await tx
+    .select({ id: webhookDeliveries.id })
+    .from(webhookDeliveries)
+    .innerJoin(
+      accountIntegrations,
+      eq(accountIntegrations.externalId, webhookDeliveries.installationId),
+    )
+    .innerJoin(accounts, eq(accounts.id, accountIntegrations.accountId))
+    .where(
+      and(
+        inArray(webhookDeliveries.id, ids),
+        eq(accountIntegrations.provider, "github_app"),
+        isNull(accounts.deletionStartedAt),
+      ),
+    )
+    .for("share", { skipLocked: true });
+  const current = await tx
+    .select({ id: webhookDeliveries.id })
+    .from(webhookDeliveries)
+    .where(
+      and(
+        inArray(
+          webhookDeliveries.id,
+          locked.map((row) => row.id),
+        ),
+        liveRecoveryBinding(),
+      ),
+    );
+  const live = new Set(current.map((row) => row.id));
+  return candidates.filter((row) => row.scope !== "installation" || live.has(row.id));
+}
+
 export async function claimWebhookRecoveries(
   db: AppDb,
   options: { limit?: number; now?: Date } = {},
@@ -208,7 +249,7 @@ export async function claimWebhookRecoveries(
     const now = await dueWorkTime(tx, options.now);
     const limit = options.limit ?? WEBHOOK_RECOVERY_BATCH;
     const expired = await expiredWebhookLeaseCandidatesQuery(tx, now, limit);
-    for (const row of expired) {
+    for (const row of await lockRecoveryBindings(tx, expired)) {
       await tx
         .update(webhookDeliveries)
         .set({
@@ -226,7 +267,7 @@ export async function claimWebhookRecoveries(
     const due = await failedWebhookRecoveryCandidatesQuery(tx, now, limit, scopes);
     const batches = new Map<WebhookDeliveryScope, WebhookRecoveryRow[]>();
     const until = new Date(now.getTime() + WEBHOOK_RECOVERY_CLAIM_MS);
-    for (const row of due) {
+    for (const row of await lockRecoveryBindings(tx, due)) {
       if (row.scope === "installation") {
         if (row.externalObservation)
           await gateForgeDueDemand(tx, "webhook_deliveries", row.id, undefined, true, now);

@@ -93,11 +93,29 @@ export async function mintCoverageInstallationToken(
       if (operation === "branch_rules" && (status === 403 || status === 422)) {
         // The installation read distinguishes a permission upgrade from other mint refusals.
         const minter = getForgeTokenMinter();
-        const live = await (
-          scope?.kind === "signing" && scope.automatic
-            ? minter.getInstallation(Number(installationId), undefined, mintFence)
-            : minter.getInstallation(Number(installationId))
-        ).catch(() => null);
+        const checkBinding = async () => {
+          if (
+            !(await db.transaction((tx) => lockCurrentBinding(tx, installationId, input.binding)))
+          ) {
+            refusal = new CoverageChangedError();
+            throw refusal;
+          }
+        };
+        const diagnosticFence: InstallationTokenOptions["mintFence"] = heldSigning
+          ? scope.automatic
+            ? guard
+            : undefined
+          : async (send) => {
+              await checkBinding();
+              send();
+            };
+        const live = await minter
+          .getInstallation(Number(installationId), undefined, diagnosticFence)
+          .catch(() => {
+            if (refusal) throw refusal;
+            return null;
+          });
+        if (!heldSigning) await checkBinding();
         if (live?.permissions && !["read", "write"].includes(live.permissions.administration ?? ""))
           throw new GithubAppAdministrationReadRequiredError();
       }

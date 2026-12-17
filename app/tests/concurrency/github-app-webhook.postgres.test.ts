@@ -463,6 +463,51 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         } else expect(await snapshot()).toEqual(before);
       },
     );
+    it.each(["current", "rebound"] as const)(
+      "checks the %s binding at the branch permission diagnostic send",
+      async (mode) => {
+        await seedTargetFence();
+        const { getForgeTokenMinter } = await import("@/server/git/forge-token-minter");
+        const { GithubAppTokenRefusedError } = await import("@/server/git/errors");
+        const { probeGithubInstallationOperation } =
+          await import("@/server/git/github-app/coverage-source");
+        const entered = barrier(),
+          resume = barrier();
+        const minter = getForgeTokenMinter();
+        vi.spyOn(minter, "mintInstallationToken").mockImplementation(
+          github.minter.mintInstallationToken.bind(github.minter),
+        );
+        vi.spyOn(minter, "getInstallation").mockImplementationOnce(async (...args) => {
+          entered.release();
+          await resume.wait;
+          return github.minter.getInstallation(...args);
+        });
+        github.setIntercept(({ path, body }) =>
+          path === "/app/installations/42/access_tokens" && body.includes("administration")
+            ? new Response("{}", { status: 422 })
+            : undefined,
+        );
+        const operation = probeGithubInstallationOperation(
+          first.db,
+          await freeze("b-target"),
+          "branch_rules",
+        );
+        try {
+          await Promise.race([entered.wait, operation]);
+          if (mode === "rebound") await bindSeed();
+          const reads = installationFetches(),
+            state = await snapshot();
+          resume.release();
+          await expect(operation).rejects.toBeInstanceOf(
+            mode === "rebound" ? connections.CoverageChangedError : GithubAppTokenRefusedError,
+          );
+          expect(installationFetches()).toBe(reads + (mode === "current" ? 1 : 0));
+          expect(await snapshot()).toEqual(state);
+        } finally {
+          resume.release();
+        }
+      },
+    );
     it("keeps an in-flight refused mint separate from the new credential epoch", async () => {
       await seedTargetFence();
       const { getForgeTokenMinter } = await import("@/server/git/forge-token-minter");
@@ -579,6 +624,10 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         },
       );
       await held.wait;
+      const receipt = () =>
+        keeper.query("select * from webhook_deliveries where delivery_id='grant'");
+      const before = await receipt();
+      expect(before).toMatchObject([{ status: "claimed", retry_attempts: 0 }]);
       resume.release();
       try {
         expect((await bind).kind).toBe("bound");
@@ -588,7 +637,8 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         release.release();
       }
       const calls = github.requests.length;
-      await pending;
+      expect((await pending).status).toBe(202);
+      expect(await receipt()).toEqual(before);
       expect(await runReconcileJob(third)).toEqual([]);
       expect(github.requests).toHaveLength(calls);
       await signal("fresh");
@@ -2533,6 +2583,38 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       expect(await storedFacts()).toHaveLength(1);
     },
   );
+
+  it("skips both expiry and recovery claims while reconnect owns the binding", async () => {
+    await bindSeed();
+    unregister.push(registerWebhookRedeliverer("installation", () => Promise.resolve(new Map())));
+    for (const id of ["expired", "failed"])
+      await claimWebhookDelivery(keeper.db, incoming(id, lifecycle("x").sha, "push"));
+    await keeper.query(`
+      update webhook_deliveries set lease_until=now()-interval '1 second' where delivery_id='expired';
+      update webhook_deliveries set status='failed',claim_token=null,lease_until=null,
+        next_attempt_at=now(),retry_attempts=1,retry_first_failed_at=now() where delivery_id='failed';
+    `);
+    const receipts = () => keeper.query("select * from webhook_deliveries order by delivery_id");
+    const before = await receipts();
+    expect(before).toHaveLength(2);
+    const gate = gateBeforeCommit(first, [], "kind");
+    const reconnect = syncInstallation(gate.db, {
+      installationId: 42,
+      trigger: "bind",
+      bind: { accountId: "gh-account", userId: "gh-user" },
+      github: github.deps,
+    });
+    try {
+      await Promise.race([gate.entered, reconnect]);
+      expect(await claimWebhookRecoveries(second.db)).toEqual([]);
+      expect(await receipts()).toEqual(before);
+    } finally {
+      gate.release();
+    }
+    expect((await reconnect).kind).toBe("bound");
+    expect(await claimWebhookRecoveries(second.db)).toEqual([]);
+    expect(await receipts()).toEqual(before);
+  });
 
   it.each(["historical", "before claim", "before run", "after list", "after post"] as const)(
     "fences scalar App redelivery %s",

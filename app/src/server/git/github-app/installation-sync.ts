@@ -1073,14 +1073,17 @@ export async function recordInstallationSyncFailure(
 ): Promise<{ lostClaim: boolean; integrationId: string | null }> {
   return db.transaction(async (tx) => {
     const authority = input.authority;
-    const admitted =
+    const admission =
       authority &&
       (await lockBoundInstallation(
         tx,
         authority.accountId,
         input.installationId,
         authority.generation,
-      )) === "locked";
+      ));
+    if (admission === "missing" || admission === "deleting")
+      return { lostClaim: true, integrationId: null };
+    const admitted = admission === "locked";
     if (!authority && input.expect) {
       const [active] = await tx
         .select({ id: accounts.id })
@@ -1099,12 +1102,15 @@ export async function recordInstallationSyncFailure(
     if (
       (input.jobToken &&
         !(await lockLiveInstallationClaim(tx, String(input.installationId), input.jobToken))) ||
-      (input.expect?.epoch !== undefined &&
-        input.expect.epoch !== (await currentBinding(tx, String(input.installationId)))?.epoch) ||
+      (input.expect?.epoch !== undefined && input.expect.epoch !== locked?.epoch) ||
       (input.unbound && locked) ||
-      (authority && (!admitted || !isExpectedRow(locked, authority))) ||
+      (authority && (authority.epoch !== locked?.epoch || !isExpectedRow(locked, authority))) ||
       (input.expect && !isExpectedRow(locked, input.expect))
     ) {
+      return { lostClaim: true, integrationId: null };
+    }
+    // Issuer rotation alone leaves the original installation eligible to retry.
+    if (admission === "refused") {
       await input.receipt?.complete(tx, false);
       return { lostClaim: false, integrationId: null };
     }
@@ -1116,7 +1122,7 @@ export async function recordInstallationSyncFailure(
       });
     }
     await keepInstallationReconcilePending(tx, String(input.installationId));
-    await input.receipt?.complete(tx, !!admitted && isExpectedRow(locked, authority));
+    await input.receipt?.complete(tx, admitted);
     return { lostClaim: false, integrationId: row?.id ?? null };
   });
 }
