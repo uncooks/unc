@@ -5664,11 +5664,26 @@ describePostgres("project remote storage", () => {
             and(eq(remoteBranchRules.remoteId, remote.id), eq(remoteBranchRules.branch, branch)),
           )
       )[0]?.required;
+    const directory = mkdtempSync(join(tmpdir(), "superseded-release-"));
+    const pin = await startObservers(transferSchema.parse(transfer), directory);
     const replica = await activationReplica(transfer);
     const checker = await env.session("recheck");
     try {
+      expect(
+        await replica.scan(() =>
+          runObserverAction(db, "observer", {
+            action: "scan",
+            accountId: owner.accountId,
+            integrationId: pat.id,
+            original: pin.original,
+            runId: pin.runId,
+          }),
+        ),
+      ).toMatchObject({ status: "complete" });
+      replica.ops.length = 0;
       // A Recheck reserves while the release's read is out: the release's
-      // clear cannot commit, so it yields no receipt and the veto stays.
+      // clear cannot commit, so activation fails without a receipt and the
+      // veto stays.
       const superseded = replica.hold();
       const activation = replica.activate(false);
       await superseded.reached;
@@ -5688,7 +5703,7 @@ describePostgres("project remote storage", () => {
         signingRuleObserved: false,
       });
       superseded.release();
-      expect(await activation).toEqual([]);
+      await expect(activation).rejects.toBeInstanceOf(CoverageChangedError);
       expect(await stored()).toBe(true);
 
       // A held release read that keeps its reservation commits the clear; its
@@ -5706,6 +5721,7 @@ describePostgres("project remote storage", () => {
       expect(replica.ops).toHaveLength(2);
     } finally {
       vi.restoreAllMocks();
+      rmSync(directory, { recursive: true, force: true });
       await replica.close();
     }
   }, 120_000);
