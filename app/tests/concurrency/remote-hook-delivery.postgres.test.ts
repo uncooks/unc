@@ -4903,8 +4903,14 @@ describePostgres("remote webhook transport", () => {
       await expectHealthyTagAndCi(healthy);
     }
 
-    it("held tag restart skips an admitted pipeline on a deleting project in the same live account", async () => {
+    it("held tag restart skips an admitted pipeline on a deleting project in the same live account", () =>
+      checkProjectDeletionIsolation("committed"));
+    it("held tag restart defers a pipeline while project deletion is uncommitted and replays after rollback", () =>
+      checkProjectDeletionIsolation("contended"));
+
+    async function checkProjectDeletionIsolation(fence: "committed" | "contended") {
       vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const { markProjectHardDeletionStarted } = await import("@/server/engine/hard-delete");
       const { createForgeMachine } = await import("@/server/integrations/forge/machine");
       const machine = createForgeMachine(second.db, { upgrade: () => Promise.resolve() });
       const healthy = await stageHealthyTagAndCi();
@@ -4933,14 +4939,39 @@ describePostgres("remote webhook transport", () => {
           access_target: { frozen: { machine: { state: "admitted" }, completion: null } },
         },
       ]);
-      await first.db
-        .update(projects)
-        .set({ canvasDeletionStartedAt: now() })
-        .where(eq(projects.id, row.target.projectId));
-      await machine.restart();
-      expect(await pending()).toEqual(before);
-      await expectHealthyTagAndCi(healthy);
-    });
+      const restart = async () => {
+        await machine.restart();
+        expect(await pending()).toEqual(before);
+        await expectHealthyTagAndCi(healthy);
+      };
+      const deletion = await env.session("project-deletion");
+      const mark = (tx: Tx) => markProjectHardDeletionStarted(tx, [row.target.projectId]);
+      if (fence === "committed") {
+        await deletion.db.transaction(mark);
+        await restart();
+        return;
+      }
+      const rollback = Error("roll back project deletion");
+      const marked = barrier();
+      const release = barrier();
+      const deleting = deletion.db.transaction(async (tx) => {
+        await mark(tx);
+        marked.release();
+        await release.wait;
+        throw rollback;
+      });
+      try {
+        await Promise.race([marked.wait, deleting]);
+        await restart();
+      } finally {
+        release.release();
+        await expect(deleting).rejects.toBe(rollback);
+      }
+      await machine.replay();
+      expect(await pending()).toMatchObject([
+        { access_target: { frozen: { completion: { kind: "handed_off" } } } },
+      ]);
+    }
 
     async function stageHealthyTagAndCi() {
       const { reconcilePinnedCiDemand } = await import("@/server/integrations/forge/ci-demand");
