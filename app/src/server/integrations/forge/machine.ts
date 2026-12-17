@@ -164,7 +164,6 @@ export function createForgeMachine(
         upgrade: deps.upgrade,
       }),
     installation: createRemoteGithubAppInstallationReceiver({
-      fanout: remoteHookDelivery.fanout,
       consumer,
     }),
     expireRemoteHookDeliveries,

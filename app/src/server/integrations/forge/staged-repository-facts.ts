@@ -122,9 +122,7 @@ interface RepositoryFactInput {
   reservation?: {
     pipelineId?: string;
     gitlabMr?: GitlabMr;
-    binding: string;
-    phase: "reserve" | "consume";
-  };
+  } & ({ binding: string; phase: "reserve" | "consume" } | { phase: "admit" });
 }
 
 function ownership(ref: RemoteRef) {
@@ -242,38 +240,38 @@ export async function stageForgeRepositoryFact(
         ),
       )
       .for("update");
-    const { binding, phase } = reservation;
+    const { phase } = reservation;
     if (existing) {
       const first = frozenSchema.parse(existing.accessTarget.frozen);
       const m = first.machine;
       if (
         existing.payloadHash !== payloadHash ||
         !m ||
-        (phase === "consume" && !m.copies.includes(binding) && m.state !== "admitted")
+        (phase === "consume" && !m.copies.includes(reservation.binding) && m.state !== "admitted")
       )
         throw Error("Unproved machine occurrence");
       if (m.state === "admitted" || first.completion) return "duplicate";
       if (m.gitlabMr && !isDeepStrictEqual(m.gitlabMr, reservation.gitlabMr))
         throw Error("Signed MR evidence changed");
-      if (phase === "consume") {
+      if (phase !== "reserve") {
         m.state = "admitted";
         if (payload.ci?.terminal && reservation.pipelineId) {
           m.terminalPipelineId = reservation.pipelineId;
         }
       } else {
         m.state = "reserved";
-        if (!m.copies.includes(binding)) m.copies.push(binding);
+        if (!m.copies.includes(reservation.binding)) m.copies.push(reservation.binding);
       }
       await tx
         .update(inbox)
         .set({ accessTarget: { ...existing.accessTarget, frozen: first } })
         .where(eq(inbox.id, existing.id));
-      return phase === "consume" ? "admitted" : "duplicate";
+      return phase !== "reserve" ? "admitted" : "duplicate";
     }
     if (phase === "consume") throw Error("Machine reservation missing");
     frozen.machine = {
-      state: "reserved",
-      copies: [binding],
+      state: phase === "admit" ? "admitted" : "reserved",
+      copies: phase === "admit" ? [] : [reservation.binding],
       gitlabMr: reservation.gitlabMr,
       recipients: await freezeRecipients(
         tx,
@@ -678,11 +676,9 @@ export async function recoverMachineFacts(db: AppDb) {
       const m = frozen.machine;
       if (m?.state === "reserved") {
         const copies = JSON.stringify(m.copies);
-        const { rows } =
-          await tx.execute(sql`select 1 from webhook_deliveries d left join webhook_installation_targets t on d.id=t.receipt_id and t.remote_id=${ref.remoteId}
-        where d.status <> 'done' and d.retry_gave_up_at is null and (
-          (d.scope='remote' and d.remote_id=${ref.remoteId} and ${copies}::jsonb ? (d.remote_retry#>>'{forgeRouting,machine,binding}')) or
-          (d.scope='installation' and t.outcome is null and ${copies}::jsonb ? (t.source#>>'{forgeRouting,machine,binding}'))) limit 1`);
+        const { rows } = await tx.execute(sql`select 1 from webhook_deliveries d
+        where d.status <> 'done' and d.retry_gave_up_at is null and
+          d.scope='remote' and d.remote_id=${ref.remoteId} and ${copies}::jsonb ? (d.remote_retry#>>'{forgeRouting,machine,binding}') limit 1`);
         if (!rows.length) {
           m.state = "discarded";
           await tx

@@ -1,3 +1,12 @@
+import { stagedPrompt, replyEndpoint, outboundLaneSql } from "../outbound/forge-lane";
+import { heldTarget, proofDigest } from "./held-route";
+import { supersedePrompt } from "./prompt";
+import { forgePromptCoordinatesSchema } from "./contracts";
+import {
+  forgeIdentityPrompts as prompts,
+  integrationInboxDeliveries as deliveries,
+  integrationInbox as inbox,
+} from "@/server/db/schema";
 import { runtimeAsleepSql } from "@/server/runtime/presence";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
 import { runtimeInAccountSql } from "@/server/runtime/ownership";
@@ -40,14 +49,35 @@ function owned(target: HardDeletionTarget) {
   return and(
     eq(journal.accountId, target.accountId),
     sql`${journal.destination}->>'provider' in ('github','gitlab')`,
-    target.kind === "account"
-      ? undefined
-      : sql`(${journal.projectId}=${target.projectId}
- or ${journal.destination}#>>'{coordinates,authority,anchor,projectId}'=${target.projectId}
- or ${journal.destination}#>>'{coordinates,sourceAuthority,anchor,projectId}'=${target.projectId})`,
+    target.kind === "account" ? undefined : replyEndpoint(sql`${target.projectId}`),
   );
 }
 function coordinates(row: OutboxRow) {
+  if (stagedPrompt(row)) {
+    const c = forgePromptCoordinatesSchema.safeParse(row.destination.coordinates).data;
+    if (
+      !c ||
+      row.resendCount !== 0 ||
+      row.identityHoldId !== c.prompt.holdId ||
+      row.recipientProviderUserId !== c.prompt.sender ||
+      row.destination.kind !== "connection_user" ||
+      row.destination.connection.connectionKey !== c.connectionKey ||
+      !("op" in row.payload) ||
+      row.payload.op !== "identity_prompt" ||
+      row.payload.holdId !== row.identityHoldId ||
+      row.disclosureGrantId ||
+      row.originChannel ||
+      ![c.authority, c.sourceAuthority].every(
+        (a) =>
+          a.accountId === row.accountId &&
+          a.provider === row.destination.provider &&
+          a.repository.id === c.repoId &&
+          a.repository.host === c.host,
+      )
+    )
+      return null;
+    return c;
+  }
   const c = forgeReplyCoordinatesSchema.safeParse(row.destination.coordinates).data;
   if (
     !c ||
@@ -70,6 +100,45 @@ function coordinates(row: OutboxRow) {
   return c;
 }
 
+async function promptProof(tx: Tx, row: OutboxRow) {
+  if (!stagedPrompt(row)) return true;
+  const c = forgePromptCoordinatesSchema.safeParse(row.destination.coordinates).data;
+  if (!c) return false;
+  const [origin] = await tx
+    .select({ d: deliveries, i: inbox })
+    .from(deliveries)
+    .innerJoin(inbox, eq(inbox.id, deliveries.inboxId))
+    .where(eq(deliveries.id, c.prompt.holdId))
+    .for("share", { noWait: true });
+  if (
+    !origin ||
+    origin.d.receiptId !== c.prompt.receiptId ||
+    origin.d.identityGeneration !== c.prompt.generation ||
+    origin.d.identityKey?.split(".")[0] !== c.prompt.key ||
+    origin.i.accountId !== row.accountId ||
+    origin.i.actor.providerUserId !== c.prompt.sender ||
+    origin.d.identityExpiresAt?.toISOString() !== c.prompt.expiresAt ||
+    origin.d.destinationProjectId !== c.authority.anchor.projectId
+  )
+    return false;
+  const bound = heldTarget(origin.i, origin.d.destinationProjectId);
+  const a = bound.authority.anchor;
+  const credentialKey =
+    "forge-remote:" + proofDigest([a.integrationId, a.lifecycleRevision, a.accessRevision, a.slot]);
+  if (!isDeepStrictEqual(c, { ...bound, prompt: { ...c.prompt, credentialKey } })) return false;
+  const [reservation] = await tx
+    .select()
+    .from(prompts)
+    .where(eq(prompts.outboxOpId, row.id))
+    .for("share", { noWait: true });
+  return (
+    !!reservation &&
+    reservation.state !== "sent" &&
+    reservation.accountId === row.accountId &&
+    reservation.providerUserId === c.prompt.sender &&
+    isDeepStrictEqual(reservation.coordinates, c)
+  );
+}
 async function lockRecipient(tx: Tx, row: OutboxRow, noWait = true) {
   if (!row.taskId || !row.channelId) return;
   await tx
@@ -97,6 +166,13 @@ const finished = {
 };
 type Found = Extract<ReconcileOutcome, { found: true }>;
 async function finish(tx: Tx, row: OutboxRow, result: Found | null) {
+  if (stagedPrompt(row)) {
+    if (!result) {
+      await supersedePrompt(tx, row);
+      return true;
+    }
+    if (!(await promptProof(tx, row))) return false;
+  }
   if (result && !(await recordReplyReceipt(tx, row, row, result.receipt))) return false;
   await tx
     .update(journal)
@@ -113,7 +189,8 @@ async function finish(tx: Tx, row: OutboxRow, result: Found | null) {
         : { ...finished, status: "superseded", lastErrorCode: "deletion_cancelled" },
     )
     .where(eq(journal.id, row.id));
-  if (result) await recordDisclosureOutcome(tx, row, result.providerMessageId, result.receipt);
+  if (result && !stagedPrompt(row))
+    await recordDisclosureOutcome(tx, row, result.providerMessageId, result.receipt);
   if (row.channelId && row.laneRole) await wakePendingLane(tx, row.channelId);
   return true;
 }
@@ -161,6 +238,8 @@ export async function acceptLateReply(tx: Tx, op: OutboxRow, outcome: DispatchOu
     row.projectId !== op.projectId ||
     row.op !== op.op ||
     row.attempts !== op.attempts ||
+    row.identityHoldId !== op.identityHoldId ||
+    row.recipientProviderUserId !== op.recipientProviderUserId ||
     row.resendCount !== op.resendCount ||
     !isDeepStrictEqual(op.providerCheckpoint, row.providerCheckpoint) ||
     !isDeepStrictEqual(
@@ -227,6 +306,13 @@ export async function checkDeletionReplyFrame(
     snapshot.status !== "unconfirmed" ||
     snapshot.reconcileClaimToken !== owner.claimToken ||
     (op &&
+      !(
+        stagedPrompt(snapshot) &&
+        op.type === "getCommentTarget" &&
+        op.target.kind === c.targetKind &&
+        op.target.number === c.number &&
+        op.expectedRepositoryId === c.repoId
+      ) &&
       (op.type !== "findCommentByMarker" ||
         op.target.kind !== c.targetKind ||
         op.target.number !== c.number ||
@@ -277,7 +363,8 @@ export async function checkDeletionReplyFrame(
       ),
     )
     .for("update", { noWait: true });
-  if (!request || !isDeepStrictEqual(row, snapshot)) throw new CoverageChangedError();
+  if (!request || !isDeepStrictEqual(row, snapshot) || !(await promptProof(tx, snapshot)))
+    throw new CoverageChangedError();
 }
 
 const capability = "repository-bound-reads-v1";
@@ -306,9 +393,7 @@ const readCheckpoint = sql`(${cpJson}->>'opId'=${journal.id}::text
  and ${windowMs} ~ '^[0-9]{1,14}$')`;
 const preflight = sql`${cpJson}=jsonb_build_object('stage','reply_preflight','opId',${journal.id},
  'resendCount',${journal.resendCount},'claimToken',${journal.claimToken})`;
-const replyWork = sql`${journal.destination}#>>'{coordinates,authority,mode}'='remote'
- and ${journal.op}='post' and ${journal.actor}->>'kind'='agent'
- and ${journal.subjectKind}='task_channel' and ${journal.taskId} is not null and ${journal.channelId} is not null
+const replyWork = sql`${outboundLaneSql(true)}
  and ((${journal.status} in ('pending','failed') and (${cpJson} is null or ${preflight} or ${readCheckpoint}))
  or (${journal.status}='sending' and ${preflight})
  or (${journal.status} in ('sending','unconfirmed') and ${readCheckpoint}))`;
@@ -344,7 +429,7 @@ export async function claimReplies(tx: Tx, { target, requestId }: Claim) {
       }
       continue;
     }
-    if (!cp || cp.reconcileAfter > Date.now()) continue;
+    if (!cp || cp.reconcileAfter > Date.now() || !(await promptProof(tx, row))) continue;
     if (asleep === undefined) {
       // A fresh compatible session ranks ahead of sleeping ones. No candidate
       // or a lost grant still takes the normal failure path.
@@ -404,6 +489,12 @@ export async function readReply(db: AppDb, claim: Claim, row: OutboxRow): Promis
       return beginProviderDispatchLease(tx, owner, SLACK_CLIENT_DEFAULT_MAX_CALL_WINDOW_MS);
     });
     const reader = deletionReplyReader(db, c.authority.anchor, { dispatchLease }, deletion);
+    if (stagedPrompt(row)) {
+      const current = await reader.getCommentTarget({
+        target: { kind: c.targetKind, number: c.number },
+      });
+      if (current.confidential !== c.confidential) return null;
+    }
     const result = await reconcileForgeComment(reader, row, cp);
     return "found" in result ? result : null;
   } catch {
@@ -437,6 +528,8 @@ export async function settleReplies(
       row.resendCount !== snapshot.resendCount ||
       row.attempts !== snapshot.attempts ||
       row.claimToken !== snapshot.claimToken ||
+      row.identityHoldId !== snapshot.identityHoldId ||
+      row.recipientProviderUserId !== snapshot.recipientProviderUserId ||
       row.channelId !== snapshot.channelId ||
       row.taskId !== snapshot.taskId ||
       !isDeepStrictEqual(row.payload, snapshot.payload) ||
@@ -503,7 +596,7 @@ export async function replyDeletionDemand(tx: Tx, runtimeId: string, now: Date, 
         eq(requests.accountId, journal.accountId),
         sql`${requests.blockedReason} is null and (
     (${requests.kind}='account' and exists(select from accounts a where a.id=${requests.accountId} and a.deletion_started_at is not null))
-    or (${requests.kind}='project' and ${requests.projectId} in (${journal.projectId},${journal.destination}#>>'{coordinates,sourceAuthority,anchor,projectId}')
+    or (${requests.kind}='project' and ${replyEndpoint(sql`${requests.projectId}`)}
      and exists(select from projects p join accounts a on a.id=p.account_id where p.id=${requests.projectId} and p.canvas_deletion_started_at is not null and a.deletion_started_at is null)))`,
       ),
     )

@@ -571,6 +571,10 @@ export async function observeRemoteAutomationAnchor(
   return result?.selection?.anchor ?? null;
 }
 
+export async function automationAnchors(tx: Tx, refs: readonly RemoteRef[]) {
+  return (await resolve(tx, refs, "automation")).map((r) => r?.selection?.anchor ?? null);
+}
+
 export async function requireRemoteSelection(
   db: AppDbOrTx,
   ref: Request,

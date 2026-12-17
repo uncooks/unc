@@ -154,6 +154,10 @@ export async function rearmIntegrationInputsOnTerminal(
     // Only the machine can settle the delivery after all recipients finish.
     if (inbox && isMachineDelivery(inbox)) {
       await removeInputs();
+      for (const entry of entries) {
+        const { closeMachineSlot } = await import("../forge/machine-progress");
+        await closeMachineSlot(tx, delivery.id, taskId, entry.id);
+      }
       if (entries.length)
         await tx
           .update(taskInputMailbox)

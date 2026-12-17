@@ -1,3 +1,4 @@
+import { appEpoch, type InstallationBinding } from "./installation-binding";
 import { and, eq } from "drizzle-orm";
 import type { JsonObject } from "@/lib/json-value";
 import { isJsonObject } from "@/lib/json-value";
@@ -31,6 +32,7 @@ export async function fanOutProjectWebhook(
   db: AppDb,
   input: {
     installationId: number;
+    binding: InstallationBinding;
     event: string;
     payload: JsonObject;
     deliveryId: string;
@@ -43,11 +45,18 @@ export async function fanOutProjectWebhook(
   const repoId = repository.id;
   if (typeof repoId !== "number" || !Number.isSafeInteger(repoId) || repoId <= 0) return;
   const [installation] = await db
-    .select({ id: accountIntegrations.id, accountId: accountIntegrations.accountId })
+    .select({
+      id: accountIntegrations.id,
+      accountId: accountIntegrations.accountId,
+      revision: accountIntegrations.lifecycleRevision,
+    })
     .from(accountIntegrations)
     .where(
       and(
         eq(accountIntegrations.provider, "github_app"),
+        eq(accountIntegrations.accountId, input.binding.accountId),
+        eq(accountIntegrations.id, input.binding.integrationId),
+        eq(appEpoch, input.binding.epoch),
         eq(accountIntegrations.externalId, String(input.installationId)),
       ),
     )
@@ -67,7 +76,9 @@ export async function fanOutProjectWebhook(
       connection?.kind !== "github_app" ||
       connection.integrationId !== installation.id ||
       connection.forgeRepoId !== String(repoId) ||
-      !connection.fence
+      // Rebind advances lifecycleRevision even when grants are identical.
+      // Ingest and failure replay check this exact revision under the integration lock.
+      connection.fence?.lifecycleRevision !== installation.revision
     )
       return;
     targets.push({
