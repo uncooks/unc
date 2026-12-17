@@ -3453,103 +3453,179 @@ describePostgres("remote webhook transport", () => {
       expect(await deliveries()).toHaveLength(0);
     });
 
-    it.each(["expiry", "disabled", "config", "installation"])(
-      "held tag demand is bound for proof and delivery-only waits (%s)",
-      async (mode) => {
-        const native = mode === "installation";
-        const { b } = await preparePinnedPrOwner("comment.created", headSha, false, native);
-        const { createForgeMachine } = await import("@/server/integrations/forge/machine");
-        const { runtimeRepositoryInFlightSql } = await import("@/server/runtime/repository-reach");
-        const m = createForgeMachine(first.db, { upgrade: () => Promise.resolve() });
-        consumer = m.consumer;
-        const raw = {
-          repository: { ...itemRepo, pushed_at: revisionTime },
-          sender: actor,
-          ref: "refs/tags/v1",
-          after: headSha,
-        };
+    it.each([
+      "expiry",
+      "disabled",
+      "config",
+      "installation",
+      "unchanged",
+      "tied",
+      "displaced",
+      "permission",
+      "nonwriter",
+    ])("held tag demand is bound for proof and delivery-only waits (%s)", async (mode) => {
+      const native = ["installation", "unchanged", "tied", "permission"].includes(mode);
+      const { b, taskId } = await preparePinnedPrOwner("comment.created", headSha, false, native);
+      const { currentRemoteSelection } = await import("@/server/git/remote-connection");
+      const { CoverageChangedError } = await import("@/server/git/coverage-changed-error");
+      const { anchor } = await requireRemoteSelection(first.db, b.target);
+      const { createForgeMachine } = await import("@/server/integrations/forge/machine");
+      const { runtimeRepositoryInFlightSql } = await import("@/server/runtime/repository-reach");
+      const m = createForgeMachine(first.db, { upgrade: () => Promise.resolve() });
+      consumer = m.consumer;
+      const raw = {
+        repository: { ...itemRepo, pushed_at: revisionTime },
+        sender: actor,
+        ref: "refs/tags/v1",
+        after: headSha,
+      };
+      expect(
+        (
+          await (native
+            ? signedNative("held-proof", raw, 42, "push")
+            : signedDirect(b, "held-proof", raw, "push"))
+        ).status,
+      ).toBe(200);
+      const other = await createTestRuntime(first.db, { accountId });
+      const wake = async (id: string, mode: "exact" | "candidate" = "exact") =>
+        (await first.db.execute(sql`select ${m.demand(id, undefined, mode)} is true as wake`))
+          .rows[0]?.wake;
+      const busy = async (id: string) =>
+        (
+          await first.db.execute(
+            sql`select ${runtimeRepositoryInFlightSql(id, undefined, "external")} as busy`,
+          )
+        ).rows[0]?.busy;
+      expect(await wake(runtimeId)).toBe(true);
+      expect(await wake(other.runtimeId)).toBe(false);
+      const [row] = await first.query<{ id: string }>(
+        "select id from integration_inbox where event_type='github.tag.state'",
+      );
+      const c = must(await m.tags.claim(must(row, "stage").id), "proof claim");
+      expect(await busy(runtimeId)).toBe(true);
+      expect(await busy(other.runtimeId)).toBe(false);
+      await m.tags.run(c);
+      expect(await busy(runtimeId)).toBe(false);
+      expect(await deliveries()).toHaveLength(1);
+      const wait = JSON.stringify([
+        "forge_runtime_wait",
+        "github",
+        "forge_inbound_tag_read:resolveTagCommit",
+        "credential",
+        "scope",
+      ]);
+      await first.query(
+        "update integration_inbox_deliveries set retry_first_failed_at=clock_timestamp(),retry_last_error=$1",
+        [wait],
+      );
+      expect(await wake(runtimeId)).toBe(true);
+      expect(await wake(other.runtimeId)).toBe(false);
+      expect(await wake(runtimeId, "candidate")).toBe(true);
+      if (["unchanged", "tied", "displaced", "permission", "nonwriter"].includes(mode)) {
+        if (mode === "tied" || mode === "displaced" || mode === "nonwriter")
+          await installApp(["project"], "competitor", "43");
+        if (mode === "permission" || mode === "nonwriter")
+          await first.query(
+            "update account_integrations set config=jsonb_set(config,'{capabilities,permissions,contents}','\"read\"') where provider='github_app'",
+          );
+        const active = mode === "unchanged" || mode === "nonwriter";
+        if (mode === "displaced")
+          expect((await requireRemoteSelection(second.db, b.target)).anchor.integrationId).toBe(
+            "competitor",
+          );
+        else if (!active)
+          await expect(requireRemoteSelection(second.db, b.target)).rejects.toBeInstanceOf(
+            CoverageChangedError,
+          );
+        const dispatch = currentRemoteSelection(second.db, anchor, { branchIndependent: true });
+        if (active) expect((await dispatch).anchor).toEqual(anchor);
+        else await expect(dispatch).rejects.toBeInstanceOf(CoverageChangedError);
+        expect(await wake(runtimeId)).toBe(active);
+        expect(await wake(runtimeId, "candidate")).toBe(active);
+        const { routingRuntimeNotHeldSql } = await import("@/server/runtime/repository-reach");
+        await first.query(
+          "update runtimes set capabilities=array_remove(capabilities,'repository-bound-reads-v1') where id=$1",
+          [runtimeId],
+        );
         expect(
           (
-            await (native
-              ? signedNative("held-proof", raw, 42, "push")
-              : signedDirect(b, "held-proof", raw, "push"))
-          ).status,
-        ).toBe(200);
-        const other = await createTestRuntime(first.db, { accountId });
-        const wake = async (id: string, mode: "exact" | "candidate" = "exact") =>
-          (await first.db.execute(sql`select ${m.demand(id, undefined, mode)} is true as wake`))
-            .rows[0]?.wake;
-        const busy = async (id: string) =>
-          (
             await first.db.execute(
-              sql`select ${runtimeRepositoryInFlightSql(id, undefined, "external")} as busy`,
+              sql`select ${routingRuntimeNotHeldSql("integration_inbox_deliveries")} as claimable from integration_inbox_deliveries`,
             )
-          ).rows[0]?.busy;
-        expect(await wake(runtimeId)).toBe(true);
-        expect(await wake(other.runtimeId)).toBe(false);
-        const [row] = await first.query<{ id: string }>(
-          "select id from integration_inbox where event_type='github.tag.state'",
-        );
-        const c = must(await m.tags.claim(must(row, "stage").id), "proof claim");
-        expect(await busy(runtimeId)).toBe(true);
-        expect(await busy(other.runtimeId)).toBe(false);
-        await m.tags.run(c);
-        expect(await busy(runtimeId)).toBe(false);
-        expect(await deliveries()).toHaveLength(1);
-        const wait = JSON.stringify([
-          "forge_runtime_wait",
-          "github",
-          "forge_inbound_tag_read:resolveTagCommit",
-          "credential",
-          "scope",
-        ]);
-        await first.query(
-          "update integration_inbox_deliveries set retry_first_failed_at=clock_timestamp(),retry_last_error=$1",
-          [wait],
-        );
-        expect(await wake(runtimeId)).toBe(true);
-        expect(await wake(other.runtimeId)).toBe(false);
-        expect(await wake(runtimeId, "candidate")).toBe(true);
-        if (mode === "expiry")
-          await first.query(
-            "update integration_inbox_deliveries set retry_first_failed_at=clock_timestamp()-interval '25 hours'",
-          );
-        else {
-          if (native)
-            await first.query(
-              "update account_integrations set access_revision=access_revision+1 where provider='github_app'",
-            );
-          else if (mode === "disabled")
-            await first.query("update project_subscriptions set enabled=false");
-          else
-            await first.query(
-              "update project_subscriptions set authority_config=jsonb_set(authority_config,'{repository,id}','\"999\"')",
-            );
-          expect(await wake(runtimeId)).toBe(false);
-          expect(await wake(runtimeId, "candidate")).toBe(false);
-          await first.query(
-            "update runtimes set capabilities=array_remove(capabilities,'repository-bound-reads-v1')",
-          );
-          const { routingRuntimeNotHeldSql } = await import("@/server/runtime/repository-reach");
-          expect(
-            (
-              await first.db.execute(
-                sql`select ${routingRuntimeNotHeldSql("integration_inbox_deliveries")} as claimable from integration_inbox_deliveries`,
-              )
-            ).rows,
-          ).toEqual([{ claimable: true }]);
-        }
+          ).rows,
+        ).toEqual([{ claimable: !active }]);
         const reads = operations.length;
         await processPending(second.db);
         expect(operations).toHaveLength(reads);
-        expect(await deliveries()).toMatchObject([
-          native
-            ? { status: "settled", decision: "ignored", reason: "forge_automation_not_configured" }
-            : { status: "settled", decision: "refused" },
-        ]);
-        expect(await aliases()).toHaveLength(0);
-      },
-    );
+        expect(
+          await first.query(
+            "select task_id from integration_inbox where connection_key='forge-confirmed-tag:v1'",
+          ),
+        ).toEqual([{ task_id: taskId }]);
+        if (active) {
+          expect(await deliveries()).toMatchObject([{ decision: null }]);
+          await first.query(
+            "update runtimes set capabilities=array_append(capabilities,'repository-bound-reads-v1') where id=$1",
+            [runtimeId],
+          );
+          await processPending(second.db);
+          expect(
+            operations.slice(reads).filter((o) => o.op.type === "resolveTagCommit"),
+          ).toMatchObject([
+            { repoUrl: b.target.repoUrl, op: { expectedRepositoryId: repoId, objectSha: headSha } },
+            { repoUrl: b.target.repoUrl, op: { expectedRepositoryId: repoId, tag: "v1" } },
+          ]);
+          expect(await deliveries(), await reportDeliveries()).toMatchObject([
+            { taskId, status: "settled", decision: "followup" },
+          ]);
+          expect(await aliases()).toHaveLength(1);
+        } else {
+          expect(await deliveries()).toMatchObject([
+            { status: "settled", decision: "ignored", reason: "forge_automation_not_configured" },
+          ]);
+          expect(await aliases()).toHaveLength(0);
+        }
+        return;
+      }
+      if (mode === "expiry")
+        await first.query(
+          "update integration_inbox_deliveries set retry_first_failed_at=clock_timestamp()-interval '25 hours'",
+        );
+      else {
+        if (native)
+          await first.query(
+            "update account_integrations set access_revision=access_revision+1 where provider='github_app'",
+          );
+        else if (mode === "disabled")
+          await first.query("update project_subscriptions set enabled=false");
+        else
+          await first.query(
+            "update project_subscriptions set authority_config=jsonb_set(authority_config,'{repository,id}','\"999\"')",
+          );
+        expect(await wake(runtimeId)).toBe(false);
+        expect(await wake(runtimeId, "candidate")).toBe(false);
+        await first.query(
+          "update runtimes set capabilities=array_remove(capabilities,'repository-bound-reads-v1')",
+        );
+        const { routingRuntimeNotHeldSql } = await import("@/server/runtime/repository-reach");
+        expect(
+          (
+            await first.db.execute(
+              sql`select ${routingRuntimeNotHeldSql("integration_inbox_deliveries")} as claimable from integration_inbox_deliveries`,
+            )
+          ).rows,
+        ).toEqual([{ claimable: true }]);
+      }
+      const reads = operations.length;
+      await processPending(second.db);
+      expect(operations).toHaveLength(reads);
+      expect(await deliveries()).toMatchObject([
+        native
+          ? { status: "settled", decision: "ignored", reason: "forge_automation_not_configured" }
+          : { status: "settled", decision: "refused" },
+      ]);
+      expect(await aliases()).toHaveLength(0);
+    });
 
     it.each(["survivor", "departing", "cancelled"])(
       "held tag preserves a disappearing competing project at the first-bind boundary (%s)",

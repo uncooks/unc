@@ -35,8 +35,7 @@ import {
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { Tx } from "@/server/task-state/tx";
 import { decideConnection, type CoverageCandidate } from "./connection";
-import { githubAppCandidatesSql, gitlabBotCandidatesSql } from "./connection-candidates";
-import { coverageIntegrationEligibleSql } from "./connection-target";
+import { remoteCandidateJoins, matchesAutomationWinnerSql } from "./remote-automation-winner";
 import { CoverageChangedError } from "./coverage-changed-error";
 import { freshInstallationPermissions } from "./github-app/capabilities";
 import { hasPushPermissions } from "./github-app/operation-permissions";
@@ -107,6 +106,7 @@ async function readRows(
   withDefaultRules: boolean,
   frozen?: { integrationId: string; deletionOwned: boolean },
   allowLogicalHttp = false,
+  expected?: RemoteAnchor,
 ) {
   const values = sql.join(
     requests.map((r, i) => {
@@ -115,22 +115,6 @@ async function readRows(
  ${setup?.repoUrl ?? null}::text,${setup?.gitProvider ?? null}::text,${setup?.origin ?? null}::text,${setup?.repoUrlKey ?? null}::text,${"forgeRepoId" in r ? (r.forgeRepoId ?? null) : null}::text)`;
     }),
     sql`,`,
-  );
-  const t = {
-    projectId: sql`t.project_id`,
-    accountId: sql`t.account_id`,
-    repoUrl: sql`t.repo_url`,
-    provider: sql`t.provider`,
-    forgeRepoId: sql`t.forge_repo_id`,
-  };
-  const patGranted = coverageIntegrationEligibleSql(
-    {
-      id: sql`p.id`,
-      accountId: sql`p.account_id`,
-      disabledAt: sql`p.disabled_at`,
-      accessMode: sql`p.access_mode`,
-    },
-    t,
   );
   return (
     await db.execute<Row>(sql`
@@ -158,24 +142,14 @@ async function readRows(
      ? sql`b.remote_id IS NOT NULL "branchRulesObserved",b.requires_signed_commits "requiresSignedCommits",b.read_error "branchRulesReadError"`
      : sql`false "branchRulesObserved",NULL::boolean "requiresSignedCommits",NULL::text "branchRulesReadError"`
  }
- FROM targets t LEFT JOIN LATERAL (
- SELECT 'github_app' kind,h.* FROM (${githubAppCandidatesSql(t)}) h
- UNION ALL SELECT 'gitlab_bot',b.* FROM (${gitlabBotCandidatesSql(t, true)}) b
- UNION ALL SELECT 'pat',p.id,0,NULL,NULL,p.lifecycle_revision,p.access_revision FROM account_integrations p
- WHERE p.provider='git_pat' AND ${patGranted} AND p.config->>'provider'=t.provider AND ${allowLogicalHttp ? sql`(p.config->>'origin'=t.origin OR t.repo_url LIKE 'http://%')` : sql`p.config->>'origin'=t.origin`}
- AND p.coverage @> jsonb_build_array(jsonb_build_object('repoUrlKey',t.url_key))
- ) c ON (${frozen?.integrationId ?? null}::text IS NULL OR c.integration_id=${frozen?.integrationId ?? null})
- LEFT JOIN account_integrations i ON i.id=c.integration_id AND i.account_id=t.account_id
- LEFT JOIN secrets s ON s.account_id=t.account_id AND s.scope='account' AND s.scope_id=i.id
- AND s.name=CASE c.kind WHEN 'pat' THEN ${SECRET_NAMES.gitPatToken} WHEN 'gitlab_bot' THEN ${SECRET_NAMES.gitlabBotToken} END
- AND s.bind_purpose='git-token' AND s.bind_label=''
- LEFT JOIN account_keys k ON k.id=s.kid AND k.account_id=t.account_id
+ FROM targets t ${remoteCandidateJoins(allowLogicalHttp, frozen?.integrationId)}
  ${
    withDefaultRules
      ? sql`LEFT JOIN remote_branch_rules b ON b.project_id=t.project_id AND b.remote_id=t.remote_id
      AND b.forge_repo_id=t.forge_repo_id AND b.branch=t.default_branch`
      : sql``
  }
+ ${expected ? sql`WHERE ${matchesAutomationWinnerSql(sql`${JSON.stringify(expected)}::jsonb`)}` : sql.empty()}
  `)
   ).rows;
 }
@@ -468,6 +442,7 @@ async function resolve(
   requests: readonly Request[],
   purpose: RemoteAnchor["purpose"],
   withDefaultRules = false,
+  expected?: RemoteAnchor,
 ) {
   if (!requests.length) return [];
   const groups = requests.map((): Row[] => []);
@@ -477,6 +452,7 @@ async function resolve(
     withDefaultRules,
     undefined,
     allowsLogicalHttp(purpose),
+    expected,
   ))
     groups[row.idx]?.push(row);
   return groups.map((rows) => decide(rows, purpose));
@@ -681,12 +657,20 @@ export async function currentRemoteSelection(
   anchor: RemoteAnchor,
   options?: { branchIndependent?: true },
 ) {
-  const current = await requireRemoteSelection(db, requestFor(anchor), anchor.purpose);
+  const request = requestFor(anchor);
+  // A branch-independent automation read must pass the same winner fence as
+  // its SQL wake/claim, in the same snapshot as full credential validation.
+  const fence =
+    options?.branchIndependent && anchor.purpose === "automation" && anchor.remoteId
+      ? anchor
+      : undefined;
+  const [current] = await resolve(db, [request], anchor.purpose, false, fence);
+  if (!current?.selection) throw new CoverageChangedError();
   const expected = options?.branchIndependent
-    ? { ...anchor, defaultBranch: current.anchor.defaultBranch }
+    ? { ...anchor, defaultBranch: current.selection.anchor.defaultBranch }
     : anchor;
-  if (!isDeepStrictEqual(current.anchor, expected)) throw new CoverageChangedError();
-  return current;
+  if (!isDeepStrictEqual(current.selection.anchor, expected)) throw new CoverageChangedError();
+  return { ...current.selection, nowMs: current.nowMs };
 }
 
 // Account UPDATE excludes FK inserts. A refresh can own any integration and need
