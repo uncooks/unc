@@ -586,7 +586,10 @@ export async function confirmPendingRoot(
     })
     .where(eq(taskSubscriptions.id, claim.id));
   const waiting = await tx
-    .select({ id: integrationInboxDeliveries.id })
+    .select({
+      id: integrationInboxDeliveries.id,
+      staged: routingDeliveryLaneSql("staged-forge").mapWith(Boolean),
+    })
     .from(integrationInboxDeliveries)
     .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
     .where(
@@ -611,6 +614,17 @@ export async function confirmPendingRoot(
       ),
     );
   if (waiting.length) {
+    // UPDATE can evaluate its predicate before waiting for a row lock.
+    // Take staged locks first so the wake deadline is checked after contention.
+    const staged = waiting.filter((row) => row.staged).map((row) => row.id);
+    if (staged.length)
+      await tx
+        .select({ id: integrationInboxDeliveries.id })
+        .from(integrationInboxDeliveries)
+        .where(inArray(integrationInboxDeliveries.id, staged))
+        .orderBy(integrationInboxDeliveries.id)
+        .for("update");
+
     await tx
       .update(integrationInboxDeliveries)
       .set({
@@ -623,7 +637,7 @@ export async function confirmPendingRoot(
       .where(
         and(
           eq(integrationInboxDeliveries.status, "held"),
-          sql`${integrationInboxDeliveries.holdUntil} > ${dbNow()}`,
+          sql`${integrationInboxDeliveries.holdUntil} > case when ${routingDeliveryLaneSql("staged-forge")} then clock_timestamp() else ${dbNow()} end`,
           inArray(
             integrationInboxDeliveries.id,
             waiting.map((row) => row.id),

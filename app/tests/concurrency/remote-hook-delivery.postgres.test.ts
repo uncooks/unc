@@ -2888,12 +2888,11 @@ describePostgres("remote webhook transport", () => {
         selectedRevisionId: revisionId,
       });
     });
-    for (const replace of [false, true])
+    for (const mode of ["original", "replacement", "task lock", "delivery lock"] as const)
       it.each(["github", "gitlab"] as const)(
-        "identity journey fences confirmed root " +
-          (replace ? "replacement" : "original") +
-          " on %s",
+        "identity journey fences confirmed root " + mode + " on %s",
         async (provider) => {
+          const replace = mode === "replacement";
           const h = await identityFixture(provider);
           await h.link();
           await h.poll();
@@ -2933,9 +2932,50 @@ describePostgres("remote webhook transport", () => {
               holdUntil: new Date(Date.now() + 60000),
             })
             .where(eq(integrationInboxDeliveries.id, d.id));
-          await first.db.transaction((tx) =>
-            confirmPendingRoot(tx, root.id, { scope: root.keyScope, key: root.key }),
-          );
+          const confirm = () =>
+            first.db.transaction((tx) =>
+              confirmPendingRoot(tx, root.id, { scope: root.keyScope, key: root.key }),
+            );
+          if (mode === "task lock" || mode === "delivery lock") {
+            await second.query(
+              "update integration_inbox_deliveries set hold_until=clock_timestamp()+interval '2 seconds' where id=$1",
+              [d.id],
+            );
+            const expired = async () =>
+              must(
+                (
+                  await second.query<{ expired: boolean }>(
+                    "select clock_timestamp()>=hold_until as expired from integration_inbox_deliveries where id=$1",
+                    [d.id],
+                  )
+                )[0],
+                "deadline",
+              ).expired;
+            await second.query("begin");
+            let run: Promise<void> | undefined;
+            try {
+              if (mode === "task lock")
+                await second.query("select id from tasks where id=$1 for update", [root.taskId]);
+              else
+                await second.query(
+                  "select id from integration_inbox_deliveries where id=$1 for update",
+                  [d.id],
+                );
+              run = confirm();
+              expect(await env.waitUntilBlocked(first, { operation: run })).toContain(second.pid);
+              expect(await expired()).toBe(false);
+              while (!(await expired()))
+                await new Promise<void>((resolve) => setImmediate(resolve));
+            } finally {
+              await second.query("rollback");
+              await run;
+            }
+            expect((await deliveries()).find((x) => x.id === d.id)?.status).toBe("held");
+            await processStagedForgeDelivery(second.db, d.id);
+            expect(await first.db.$count(taskInputMailbox)).toBe(0);
+            return;
+          }
+          await confirm();
           expect(
             (await deliveries()).find((x) => x.id === d.id)?.status,
             await reportDeliveries(),
