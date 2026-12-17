@@ -6893,6 +6893,65 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
 
+  it("pinned Retry and claim skip a locked unpublished snapshot on the same project and pin", async () => {
+    const { f, api, cause, links } = await blockedFixture();
+    const { createTaskWithLifecycle } = await import("@/server/task-state/create");
+    const { taskCreationPolicy, withTaskExecutionPolicy } = await import("@/lib/task-policy");
+    const owner = ulid();
+    await createTaskWithLifecycle(f.db, {
+      task: withTaskExecutionPolicy({
+        id: owner,
+        projectId: f.projectId,
+        number: 2,
+        slug: "published-pr",
+        title: "Published PR",
+        content: "Published PR",
+        kind: "regular",
+        workflowId: f.workflowId,
+        remoteId: f.remoteId,
+        baseBranch: "main",
+        createdBy: actorUserId,
+        ...taskCreationPolicy({ product: "code" }),
+      }),
+      commandId: "fixture:published:" + owner,
+      ingress: "browser",
+      receipt: { scope: "project", scopeId: f.projectId },
+    });
+    const [pr] = await f.db.delete(artifacts).where(eq(artifacts.id, f.artifactId)).returning();
+    if (!pr) throw Error("missing PR");
+    await f.db.insert(artifacts).values({ ...pr, id: randomUUID(), taskId: owner, seq: 3 });
+    await f.snapshotAttempt();
+    await holder.query("begin");
+    try {
+      await holder.query("select id from tasks where id=$1 for update", [f.taskId]);
+      await api.retry({ causeId: cause.id });
+      expect(await links()).toHaveLength(0);
+      expect((await f.read()).dueAt).not.toBeNull();
+      const claim = await f.claim();
+      expect(claim.owners.map((o) => o.taskId)).toEqual([owner]);
+    } finally {
+      await holder.query("rollback");
+    }
+  });
+
+  it("pinned Retry retains a published PR and expiry independently protects a live pending attempt", async () => {
+    const { f, age, links, expire } = await blockedFixture();
+    const { attemptId } = await f.attempt();
+    await age();
+    await expire();
+    expect(await links()).toHaveLength(1);
+    expect((await f.read()).pendingAttempts).toMatchObject([{ attemptId }]);
+    await f.db.delete(artifacts).where(eq(artifacts.id, f.artifactId));
+    await expire();
+    expect(await links()).toHaveLength(0);
+    expect((await f.read()).pendingAttempts).toMatchObject([{ attemptId }]);
+    await writer.query("update task_results set current_attempt_id=null where task_id=$1", [
+      f.taskId,
+    ]);
+    await expire();
+    expect(await f.db.select().from(heads)).toHaveLength(0);
+  });
+
   it.each(["designation", "push", "branch artifact"])(
     "pinned Retry and claim ignore an obsolete %s under a held sibling task",
     async (mode) => {
@@ -7733,7 +7792,7 @@ describePostgres("account Git PAT authority races", () => {
     });
     const pr = async (id = artifactId) =>
       (await db.select().from(artifacts).where(eq(artifacts.id, id)))[0]?.refData;
-    async function attempt() {
+    async function snapshotAttempt() {
       const { resultId, attemptId } = await seedSubmittedResult(db, taskId, "ready");
       const primaryItemId = randomUUID();
       await db.insert(resultItems).values({
@@ -7750,6 +7809,10 @@ describePostgres("account Git PAT authority races", () => {
         snapshotHeadSha: sha,
         snapshotProvider: provider,
       });
+      return { resultId, attemptId, primaryItemId };
+    }
+    async function attempt() {
+      const { resultId, attemptId, primaryItemId } = await snapshotAttempt();
       const publication = {
         id: randomUUID(),
         projectId,
@@ -7862,6 +7925,8 @@ describePostgres("account Git PAT authority races", () => {
       job,
       taskId,
       coordinatorId: task.coordinator.id,
+      workflowId: task.workflowId,
+      snapshotAttempt,
       projectId,
       remoteId: b.id,
       id,
