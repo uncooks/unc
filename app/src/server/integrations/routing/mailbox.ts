@@ -1007,9 +1007,9 @@ async function claimMailbox(
   if (lane === "staged-forge") {
     await db.execute(sql`update task_input_mailbox set due_at=${dbNow()} where id in (
       select m.id from task_input_mailbox m join task_states s on s.task_id=m.task_id
-      where s.phase not in ('setup','closed') and m.drained_at is null and m.due_at is null
+      where s.phase not in ('setup','closed') and m.drained_at is null and m.due_at is null and m.retry_gave_up_at is null
       and exists(select from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id where d.id=m.delivery_id and d.status='settled' and i.access_target#>>'{frozen,mode}'='remote_ingress')
-      order by m.sequence limit 32) and drained_at is null and due_at is null and ${drainable}`);
+      order by m.sequence limit 32) and drained_at is null and due_at is null and retry_gave_up_at is null and ${drainable}`);
   }
   if ("taskId" in source)
     return claimDueRows(db, {

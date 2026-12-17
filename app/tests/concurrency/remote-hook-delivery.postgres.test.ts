@@ -4644,6 +4644,128 @@ describePostgres("remote webhook transport", () => {
       expect(await first.db.$count(agents)).toBe(0);
       expect(operations).toHaveLength(offline);
     });
+    it.each(["coverage", "canonical"] as const)(
+      "runs a healthy staged delivery while an exhausted %s lock is busy",
+      async (lock) => {
+        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+        const row = await remote("a", "ra", "shared");
+        await installApp(["a"]);
+        const binding = await activate(row);
+        expect(
+          (await signedNative("busy", comment(63, 354, "@unc implement blocked"))).status,
+        ).toBe(200);
+        const busy = must((await deliveries())[0], "exhausted");
+        await first.query(
+          "update integration_inbox_deliveries set retry_gave_up_at=now(), due_at=null where id=$1",
+          [busy.id],
+        );
+        expect(
+          (await signedNative("healthy", comment(64, 355, "@unc implement healthy"))).status,
+        ).toBe(200);
+        const healthy = must(
+          (await deliveries()).find((d) => d.id !== busy.id),
+          "healthy",
+        );
+        if (lock === "coverage") {
+          await first.db.insert(accounts).values({ id: "busy", slug: "busy", createdAt: now() });
+          await first.query(
+            `update integration_inbox set account_id='busy',
+            access_target=replace(access_target::text,$2,'busy')::jsonb where id=$1`,
+            [busy.inboxId, accountId],
+          );
+          await first.query(
+            "update integration_inbox_deliveries set account_id='busy' where id=$1",
+            [busy.id],
+          );
+        }
+        const origin = must(
+          (
+            await first.db
+              .select()
+              .from(integrationInbox)
+              .where(eq(integrationInbox.id, busy.inboxId))
+          )[0],
+          "busy origin",
+        );
+        const { authority, routing } = forgeRoutingEvidenceSchema.parse(origin.accessTarget.frozen);
+        const { createStagedForgeDeliveryJob } =
+          await import("@/server/integrations/routing/processor");
+        await second.query("begin");
+        try {
+          if (lock === "coverage")
+            await second.query("select id from accounts where id=$1 for update", [
+              authority.accountId,
+            ]);
+          else {
+            const key = JSON.stringify([
+              "forge-routing-v1",
+              authority.accountId,
+              authority.provider,
+              new URL(authority.repository.url).origin,
+              authority.repository.id,
+              "occurrence",
+              routing.semanticId,
+            ]);
+            await second.query("select pg_advisory_xact_lock(hashtextextended($1,0))", [key]);
+          }
+          const job = createStagedForgeDeliveryJob(first.db);
+          const claimed = await job.claim(first.db, { limit: 2 });
+          expect(claimed.map((d) => d.id)).toEqual([healthy.id]);
+          const ready = must(claimed[0], "leased healthy delivery");
+          await job.complete(ready, await job.run(ready));
+          expect((await assertCreated(binding)).integrationProvenance?.forgeStart?.deliveryId).toBe(
+            healthy.id,
+          );
+          expect((await deliveries()).find((d) => d.id === busy.id)).toMatchObject({
+            status: "pending",
+          });
+        } finally {
+          await second.query("rollback");
+        }
+        await createStagedForgeDeliveryJob(first.db).claim(first.db, { limit: 2 });
+        expect((await deliveries()).find((d) => d.id === busy.id)).toMatchObject({
+          status: "settled",
+          reason: "dead_letter",
+        });
+      },
+    );
+
+    it("arms a healthy staged head without stamping an exhausted backlog", async () => {
+      const { seedProjectFixture, insertTaskWithBaselineState } =
+        await import("../helpers/postgres-task-state");
+      const project = await seedProjectFixture(first);
+      const backlog = await insertTaskWithBaselineState(first, project, { number: 1 });
+      const ready = await insertTaskWithBaselineState(first, project, { number: 2 });
+      await first.query("update task_states set phase='plan' where task_id in ($1,$2)", [
+        backlog,
+        ready,
+      ]);
+      // The first exhaustion page is scalar. The remaining 32 dead letters
+      // belong to the staged lane but cannot take any of its arming budget.
+      await first.query(
+        `WITH origins AS (
+        INSERT INTO integration_inbox(id,account_id,provider,connection_key,occurrence_id,
+          payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+        SELECT lpad(n::text,32,'0')::uuid,$1,'github','x',n::text,'hash','fresh','test','{}','{}','{}',
+          CASE WHEN n<=32 THEN '{}'::jsonb ELSE '{"frozen":{"mode":"remote_ingress"}}'::jsonb END, now()
+          FROM generate_series(1,65) n RETURNING id, account_id, occurrence_id::int n
+      ), deliveries AS (
+        INSERT INTO integration_inbox_deliveries(id,account_id,inbox_id,status)
+        SELECT id,account_id,id,'settled' FROM origins
+      )
+      INSERT INTO task_input_mailbox(task_id, delivery_id, sequence, payload,sender,retry_gave_up_at)
+      SELECT CASE WHEN n=65 THEN $3 ELSE $2 END,id,n,'entry','{}',CASE WHEN n<=64 THEN now() END FROM origins`,
+        [project.accountId, backlog, ready],
+      );
+      const claims = await createStagedForgeMailboxJob(second.db).claim(second.db, { limit: 1 });
+      expect(claims.map((m) => m.taskId)).toEqual([ready]);
+      expect(
+        await first.query(
+          "select id from task_input_mailbox where retry_gave_up_at is not null and due_at is not null",
+        ),
+      ).toEqual([]);
+    });
+
     it.each(["scalar", "staged"] as const)(
       "%s sweep rechecks and settles only its own expired claim",
       async (lane) => {
@@ -4695,8 +4817,8 @@ describePostgres("remote webhook transport", () => {
             FROM integration_inbox CROSS JOIN generate_series(1,100) n WHERE id=$1
             RETURNING id,account_id
           )
-          INSERT INTO integration_inbox_deliveries(id,inbox_id,account_id,retry_gave_up_at)
-          SELECT id,id,account_id,now() FROM prefix`,
+          INSERT INTO integration_inbox_deliveries(id,inbox_id,account_id,retry_gave_up_at,claim_token,claim_until)
+          SELECT id,id,account_id,now(),'expired','2020-01-01' FROM prefix`,
           [inboxId, lane === "scalar" ? "remote_ingress" : "scalar"],
         );
         const poll = (db: typeof first.db) =>

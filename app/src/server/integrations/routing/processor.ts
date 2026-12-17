@@ -1306,7 +1306,8 @@ function createRoutingDeliveryJob(
       },
       {
         key: `${name}:exhausted-resume-candidate`,
-        build: () => exhaustedRoutingProbe("80000000-0000-0000-0000-000000000000"),
+        build: () =>
+          exhaustedRoutingProbe({ id: "80000000-0000-0000-0000-000000000000", claimUntil: null }),
         ...exhaustedRoutingPlanRules,
       },
       {
@@ -1369,38 +1370,54 @@ const exhaustedRoutingPlanRules = {
   exactEligibilityIndex: "integration_inbox_deliveries_exhausted_idx",
 };
 
-function exhaustedRoutingProbe(after?: string) {
+interface ExhaustionCursor {
+  id: string;
+  // Preserve PostgreSQL precision across a lease tie.
+  claimUntil: string | null;
+}
+
+interface ExhaustionPage {
+  after?: ExhaustionCursor;
+  limit: number;
+  id?: string;
+}
+
+function exhaustedRoutingProbe(after?: ExhaustionCursor) {
   return exhaustedRoutingDeliveryPage({ after, limit: 1 });
 }
 
-/** Count raw witnesses against the page, including stale links and duplicate causes.
- * Filtering delivery eligibility here can walk an entire outage's decision roots. */
-function exhaustedRoutingDeliveryPage(page: { after?: string; limit: number; id?: string }) {
+/** One worklist: free rows and raw suppression witnesses in ID order, then
+ * expired leases in (claim_until, id) order. Each arm seeks its own index;
+ * only the bounded union needs to be sorted. Even stale links consume space. */
+function exhaustedRoutingDeliveryPage({ after, id: target, limit }: ExhaustionPage) {
   const { id, status, retryGaveUpAt, decisionSequence, claimToken, claimUntil } =
     integrationInboxDeliveries;
   const links = externalFailureBlockedWork;
-  const direct = page.id ? sql`AND ${eq(id, page.id)}` : sql``;
-  const open = sql`${openIntegrationDeliveryStatusSql(status)} AND ${decisionSequence} IS NULL ${direct}`;
-  const exhausted = sql`${open} AND ${retryGaveUpAt} IS NOT NULL`;
-  const expired = sql`${claimUntil} IS NOT NULL AND ${claimUntil} <= ${dbNow()}`;
-  const resume = page.after === undefined ? sql`` : sql`AND ${gt(id, page.after)}`;
-  const resumeLink = page.after === undefined ? sql`` : sql`AND ${gt(links.workId, page.after)}`;
-  const sameLink = page.id ? sql`AND ${eq(links.workId, page.id)}` : sql``;
-  return sql`SELECT id FROM (
-    (SELECT ${id} FROM ${integrationInboxDeliveries}
-      WHERE ${exhausted} AND ${claimToken} IS NULL ${resume}
-      ORDER BY ${id} LIMIT ${page.limit})
+  const direct = target ? sql`AND ${eq(id, target)}` : sql``;
+  const exhausted = sql`${openIntegrationDeliveryStatusSql(status)} AND ${decisionSequence} IS NULL
+    AND ${retryGaveUpAt} IS NOT NULL ${direct}`;
+  const leaseSeek = after?.claimUntil
+    ? sql`AND (${claimUntil}, ${id}) > (${after.claimUntil}::timestamptz, ${after.id}::uuid)`
+    : sql``;
+  const leases = sql`SELECT ${id}, ${claimUntil} FROM ${integrationInboxDeliveries}
+    WHERE ${exhausted} AND ${claimUntil} IS NOT NULL AND ${claimUntil} <= ${dbNow()} ${leaseSeek}
+    ORDER BY ${claimUntil}, ${id} LIMIT ${limit}`;
+  if (after?.claimUntil) return leases;
+  return sql`SELECT id, claim_until FROM (
+    (SELECT ${id}, NULL::timestamptz AS claim_until FROM ${integrationInboxDeliveries}
+      WHERE ${exhausted} AND ${claimToken} IS NULL ${after ? sql`AND ${gt(id, after.id)}` : sql``}
+      ORDER BY ${id} LIMIT ${limit})
     UNION ALL
-    (SELECT ${id} FROM ${integrationInboxDeliveries}
-      WHERE ${exhausted} AND ${expired} ${resume}
-      ORDER BY ${id} LIMIT ${page.limit})
+    (${leases})
     UNION ALL
-    (SELECT witness.work_id::uuid AS id FROM (
+    (SELECT witness.work_id::uuid AS id, NULL::timestamptz AS claim_until FROM (
       SELECT ${links.workId} FROM ${links}
-      WHERE ${links.workKind} = 'integration_inbox_deliveries' ${resumeLink} ${sameLink}
-      ORDER BY ${links.workId} LIMIT ${page.limit}
+      WHERE ${links.workKind} = 'integration_inbox_deliveries'
+        ${after ? sql`AND ${gt(links.workId, after.id)}` : sql``}
+        ${target ? sql`AND ${eq(links.workId, target)}` : sql``}
+      ORDER BY ${links.workId} LIMIT ${limit}
     ) AS witness)
-  ) AS inspected_page ORDER BY id LIMIT ${page.limit}`;
+  ) AS inspected_page ORDER BY claim_until NULLS FIRST, id LIMIT ${limit}`;
 }
 
 function openExhaustionOwner() {
@@ -1415,7 +1432,7 @@ function openExhaustionOwner() {
 /** Keep the inspected ID even when no eligible delivery survives the point probe. */
 export function exhaustedRoutingDeliveryCandidates(
   tx: AppDbOrTx,
-  page: { after?: string; limit: number; id?: string } = { limit: EXHAUSTED_SWEEP_PAGE_SIZE },
+  page: ExhaustionPage = { limit: EXHAUSTED_SWEEP_PAGE_SIZE },
 ) {
   const d = integrationInboxDeliveries;
   const inspectedId = sql<string>`inspected.id`;
@@ -1436,6 +1453,7 @@ export function exhaustedRoutingDeliveryCandidates(
   return tx
     .select({
       inspectedId,
+      inspectedClaimUntil: sql<string | null>`inspected.claim_until::text`,
       row: {
         id: owner.id,
         retryAttempts: owner.retryAttempts,
@@ -1446,9 +1464,9 @@ export function exhaustedRoutingDeliveryCandidates(
       lane: owner.lane,
     })
     .from(sql`(WITH inspected AS MATERIALIZED (${exhaustedRoutingDeliveryPage(page)})
-      SELECT id FROM inspected) AS inspected`)
+      SELECT id, claim_until FROM inspected) AS inspected`)
     .leftJoinLateral(owner, sql`true`)
-    .orderBy(inspectedId);
+    .orderBy(sql`inspected.claim_until NULLS FIRST`, inspectedId);
 }
 
 function lockExhaustedDelivery(
@@ -1489,8 +1507,8 @@ const EXHAUSTED_SWEEP_PAGE_SIZE = 100;
 
 /** Per-database resume point: the last row a full page inspected. */
 const exhaustedSweepCursors = {
-  scalar: new WeakMap<AppDb, string>(),
-  "staged-forge": new WeakMap<AppDb, string>(),
+  scalar: new WeakMap<AppDb, ExhaustionCursor>(),
+  "staged-forge": new WeakMap<AppDb, ExhaustionCursor>(),
 };
 
 /**
@@ -1521,13 +1539,13 @@ async function settleRoutingLaneExhaustion(
     return;
   }
   const candidates = await withoutJit(db, (tx) => exhaustedRoutingDeliveryCandidates(tx, page));
-  const last = candidates.at(-1)?.inspectedId;
+  const last = candidates.at(-1);
   if (candidates.length < pageSize || !last) cursors.delete(db);
-  else cursors.set(db, last);
-  let previous: string | undefined;
+  else cursors.set(db, { id: last.inspectedId, claimUntil: last.inspectedClaimUntil });
+  const seen = new Set<string>();
   for (const { inspectedId, row, retryGaveUpAtExact, lane: owner } of candidates) {
-    if (inspectedId === previous) continue;
-    previous = inspectedId;
+    if (seen.has(inspectedId)) continue;
+    seen.add(inspectedId);
     if (!row?.id || owner !== lane) continue;
     await settleExhaustedRoutingDelivery(db, { row, retryGaveUpAtExact }, lane, signal);
   }
@@ -1557,7 +1575,7 @@ async function settleExhaustedRoutingDelivery(
             and(eq(integrationInboxDeliveries.id, candidate.row.id), routingDeliveryLaneSql(lane)),
           );
         if (!loaded) return false;
-        await lockRemoteRouting(tx, loaded.inbox);
+        if (!(await lockRemoteRouting(tx, loaded.inbox, { nonWaiting: true }))) return false;
       }
       const locked = await lockFailureRecipientCandidates(
         tx,
