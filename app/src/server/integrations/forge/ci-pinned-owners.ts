@@ -30,7 +30,7 @@ import {
 import { effectiveGitRepoUrl, pullRequestBelongsToRepository } from "@/server/git/repo-url";
 import { frozenForgeSource, sameForgeSource } from "@/server/git/source-authority";
 import { artifactHeadShaSql } from "@/server/scheduler/due-owner-liveness";
-import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
+import { parentFirstTaskOrder, taskNotClosedSql } from "@/server/task-state/task-batch-locks";
 import type { Tx } from "@/server/task-state/tx";
 import { liveCiAttemptSql, submittedHeadAttempts } from "./ci-attempt-liveness";
 import type { ForgeFrozenAuthority } from "./contracts";
@@ -389,6 +389,8 @@ export async function lockedCiOwners(
   const retentionIds: string[] = [];
   const outsideDemand = (projectId: string) =>
     "projectIds" in scope && !scope.projectIds.includes(projectId);
+  // Closure can commit between discovery and the task lock statement.
+  const participating = "taskId" in scope ? undefined : taskNotClosedSql();
   const candidates = await tx
     .select({ id: tasks.id, projectId: tasks.projectId, remoteId: tasks.remoteId })
     .from(tasks)
@@ -397,6 +399,7 @@ export async function lockedCiOwners(
       and(
         eq(projects.accountId, scope.accountId),
         sql`${projects.canvasDeletionStartedAt} is null`,
+        participating,
         "taskId" in scope ? eq(tasks.id, scope.taskId) : headCandidateSql(scope, retention),
       ),
     )
@@ -451,9 +454,12 @@ export async function lockedCiOwners(
     .select()
     .from(tasks)
     .where(
-      inArray(
-        tasks.id,
-        candidates.filter((c) => c.remoteId && pins.has(c.remoteId)).map((c) => c.id),
+      and(
+        participating,
+        inArray(
+          tasks.id,
+          candidates.filter((c) => c.remoteId && pins.has(c.remoteId)).map((c) => c.id),
+        ),
       ),
     )
     .orderBy(...parentFirstTaskOrder);

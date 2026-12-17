@@ -1,6 +1,6 @@
 import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
 import { isDeepStrictEqual } from "node:util";
-import { lockTaskBatch } from "@/server/task-state/task-batch-locks";
+import { lockTaskBatch, taskNotClosedSql } from "@/server/task-state/task-batch-locks";
 import { recomputeTaskEntityFieldsBatch } from "@/server/task-state/entity-recompute";
 import { and, asc, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import { getDb, type AppDb } from "@/server/db/client";
@@ -173,14 +173,20 @@ export async function lockPinnedCiProjection(tx: Tx, heads: CiHandoffHead[]) {
         .select({ id: tasks.id })
         .from(tasks)
         .innerJoin(projects, eq(projects.id, tasks.projectId))
-        .where(and(inArray(tasks.id, [...ids]), sql`${projects.canvasDeletionStartedAt} is null`))
+        .where(
+          and(
+            inArray(tasks.id, [...ids]),
+            taskNotClosedSql(),
+            sql`${projects.canvasDeletionStartedAt} is null`,
+          ),
+        )
         .orderBy(projects.id)
         .for("share", { of: projects, noWait: true })
     : [];
   const locked = await lockTaskBatch(
     tx,
     live.map((t) => t.id),
-    { noWait: true },
+    { noWait: true, excludeClosed: true },
   );
   const read = () =>
     recomputeTaskEntityFieldsBatch(

@@ -6823,6 +6823,80 @@ describePostgres("account Git PAT authority races", () => {
     return { f, cause, links, age, expire, api, status };
   }
 
+  it.each(["before discovery", "after discovery", "projection lock"])(
+    "pinned Retry delivers during closed sibling cleanup (%s)",
+    async (timing) => {
+      const { f: b, api, cause, links } = await blockedFixture();
+      await b.activate();
+      await b.attempt();
+      const projection = timing === "projection lock";
+      const a = await pinnedFixture("github", { otherToken: true, skipDemand: projection });
+      if (projection)
+        await writer.query(
+          "delete from account_integration_projects where account_integration_id=$1",
+          [a.baseline.integrationId],
+        );
+      expect((await b.read()).projectIds.includes(a.projectId)).toBe(!projection);
+      expect((await b.read()).dueAt).toBeNull();
+      const retained = await a.pr();
+      const closeAndLock = async () => {
+        await holder.query(
+          "update task_states set phase='closed', outcome='abandoned', closure_cause='user', finished_at=now() where task_id=$1",
+          [a.taskId],
+        );
+        await holder.query("begin");
+        await holder.query("select id from tasks where id=$1 for update", [a.taskId]);
+      };
+      const recovery = await import("@/server/git/forge-recovery");
+      const batch = await import("@/server/task-state/task-batch-locks");
+      const lockProjects = recovery.lockLiveProjects;
+      const lockTasks = batch.lockTaskBatch;
+      const projectsSpy = vi.spyOn(recovery, "lockLiveProjects");
+      const tasksSpy = vi.spyOn(batch, "lockTaskBatch");
+      try {
+        if (timing === "before discovery") await closeAndLock();
+        if (timing === "after discovery")
+          projectsSpy.mockImplementationOnce(async (...args) => {
+            expect(args[2]).toContain(a.projectId);
+            await closeAndLock();
+            return lockProjects(...args);
+          });
+        await api.retry({ causeId: cause.id });
+        if (timing === "before discovery")
+          expect(projectsSpy.mock.calls[0]?.[2]).toEqual([b.projectId]);
+        expect(await links()).toHaveLength(0);
+        const rearmed = await b.read();
+        expect(rearmed.dueAt).toBeInstanceOf(Date);
+        expect(rearmed.authority.config).toMatchObject({ projectId: b.projectId });
+        if (projection)
+          tasksSpy.mockImplementationOnce(async (...args) => {
+            expect(args[1]).toContain(a.taskId);
+            await closeAndLock();
+            return lockTasks(...args);
+          });
+        const claim = await b.claim();
+        expect(claim.owners.map((o) => o.taskId)).toEqual([b.taskId]);
+        expect(
+          await writer.query("select phase from task_states where task_id=$1", [a.taskId]),
+        ).toEqual([{ phase: "closed" }]);
+        // The last fixture installs the shared runtime transport.
+        a.replies.push(inventory("failure"));
+        const m = machine();
+        await m.ci.complete(claim, await m.ci.run(claim));
+        await m.drain();
+        expect(a.sends.filter((op) => op === "readCommitChecks")).toHaveLength(1);
+        expect(await a.pr()).toEqual(retained);
+        expect(
+          (await b.db.select().from(pendingAgentInputs)).filter((r) => r.integrationDeliveryId),
+        ).toMatchObject([{ taskId: b.taskId }]);
+      } finally {
+        projectsSpy.mockRestore();
+        tasksSpy.mockRestore();
+        await holder.query("rollback");
+      }
+    },
+  );
+
   it.each(["head", "task"])("pinned Retry stays visible under a held %s", async (kind) => {
     const { f, api, cause } = await blockedFixture();
     await holder.query("begin");
