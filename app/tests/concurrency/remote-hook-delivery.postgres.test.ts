@@ -4632,6 +4632,98 @@ describePostgres("remote webhook transport", () => {
       expect(await first.db.$count(agents)).toBe(0);
       expect(operations).toHaveLength(offline);
     });
+    it.each(["scalar", "staged"] as const)(
+      "%s sweep rechecks and settles only its own expired claim",
+      async (lane) => {
+        const row = await remote("a", "ra", "shared");
+        await installApp(["a"]);
+        await activate(row);
+        expect(
+          (await signedNative("expired-worker", comment(63, 354, "@unc implement staged only")))
+            .status,
+        ).toBe(200);
+        const staged = must((await deliveries())[0], "staged delivery");
+        const [inbox] = await first.db
+          .select()
+          .from(integrationInbox)
+          .where(eq(integrationInbox.id, staged.inboxId));
+        const inboxId = randomUUID();
+        await first.db.insert(integrationInbox).values({
+          ...must(inbox, "staged inbox"),
+          id: inboxId,
+          occurrenceId: "scalar-expired-control",
+          accessTarget: { kind: "fixture", frozen: {} },
+        });
+        const scalarId = randomUUID();
+        await first.db
+          .insert(integrationInboxDeliveries)
+          .values({ id: scalarId, accountId, inboxId });
+        await first.query(
+          `UPDATE integration_inbox_deliveries SET retry_attempts=100, retry_gave_up_at=now(),
+            claim_token='expired', claim_until='2020-01-01'
+            WHERE id IN ($1,$2)`,
+          [staged.id, scalarId],
+        );
+        const target = lane === "scalar" ? scalarId : staged.id;
+        const other = (await deliveries()).find((d) => d.id !== target);
+        expect(other).toMatchObject({ status: "pending", claimToken: "expired" });
+        const { createStagedForgeDeliveryJob } =
+          await import("@/server/integrations/routing/processor");
+        expect(staged.decisionSequence).toBeNull();
+        // A whole page ahead of both targets belongs to the opposite lane or
+        // to neither worker. The remote marker alone forbids scalar fallback.
+        await first.query(
+          `WITH prefix AS (
+            INSERT INTO integration_inbox(id, account_id, provider, connection_key, occurrence_id,
+              payload_hash, event_class, event_type, actor, envelope, payload, access_target, received_at)
+            SELECT lpad(n::text,32,'0')::uuid, account_id,provider,connection_key,'prefix-'||n,
+              payload_hash,event_class,event_type,actor,envelope,payload,
+              jsonb_build_object('frozen',jsonb_build_object('mode',
+                CASE WHEN n=1 THEN 'pinned_machine' ELSE $2::text END)),received_at
+            FROM integration_inbox CROSS JOIN generate_series(1,100) n WHERE id=$1
+            RETURNING id,account_id
+          )
+          INSERT INTO integration_inbox_deliveries(id,inbox_id,account_id,retry_gave_up_at)
+          SELECT id,id,account_id,now() FROM prefix`,
+          [inboxId, lane === "scalar" ? "remote_ingress" : "scalar"],
+        );
+        const poll = (db: typeof first.db) =>
+          (lane === "scalar"
+            ? createIntegrationDeliveryJob(db)
+            : createStagedForgeDeliveryJob(db)
+          ).claim(db, { limit: 4 });
+        // A new database handle starts at the head and can progress independently.
+        for (const db of [second.db, first.db]) {
+          expect(await poll(db)).toEqual([]);
+          expect((await deliveries()).every((d) => d.status === "pending")).toBe(true);
+        }
+        const recheck = (sql: string) =>
+          /retry_gave_up_at[\s\S]*is not distinct from[\s\S]*for update of "integration_inbox_deliveries"/i.test(
+            sql,
+          );
+        const recorder = instrumentPostgresPool(first.db.$client, { captureParameters: recheck });
+        try {
+          recorder.start();
+          expect(await poll(first.db)).toEqual([]);
+          recorder.stop();
+          const locked = recorder.queries.filter((q) => recheck(q.sql));
+          expect(locked).toHaveLength(1);
+          expect(locked[0]?.parameters).toContain(target);
+          expect(locked[0]?.rowCount).toBe(1);
+        } finally {
+          recorder.restore();
+        }
+        const after = await deliveries();
+        expect(after.find((d) => d.id === target)).toMatchObject({
+          status: "settled",
+          decision: "refused",
+          reason: lane === "scalar" ? "receipt_expired" : "dead_letter",
+        });
+        expect(after.find((d) => d.id === other?.id)).toEqual(other);
+        expect(after.filter((d) => d.status === "pending")).toHaveLength(101);
+      },
+    );
+
     it("leaves pending staged work to the staged processor and starts the winner only in the converted lane", async () => {
       vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const row = await remote("a", "ra", "shared");

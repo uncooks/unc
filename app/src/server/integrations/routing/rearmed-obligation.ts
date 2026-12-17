@@ -1,9 +1,9 @@
 import { routingSubjectNamespace } from "../forge/remote-routing";
 import { assertDecisionGroupLocked } from "./decision-lock";
-import { liveDecisionMembers, decisionRoutingOutcome } from "./decision-group-state";
+import { decisionMembersWhere, decisionRoutingOutcome } from "./decision-group-state";
 import { loadEffectiveInbox } from "./occurrence-preparation";
 import { subjectRoutingBasis } from "./subject-basis";
-import { and, eq, inArray, lt, isNotNull } from "drizzle-orm";
+import { and, eq, inArray, or } from "drizzle-orm";
 import {
   integrationInboxDeliveries,
   integrationSubjects,
@@ -50,12 +50,15 @@ export async function lockRearmedObligation(
     .select()
     .from(integrationInboxDeliveries)
     .where(
-      inArray(integrationInboxDeliveries.id, [
-        delivery.id,
-        ...(decisionOriginal
-          ? [decisionOriginal.id, decisionOriginal.decisionGroupId ?? decisionOriginal.id]
+      or(
+        ...(decisionOriginal?.decisionKey
+          ? [decisionMembersWhere(decisionOriginal.decisionGroupId ?? decisionOriginal.id)]
           : []),
-      ]),
+        inArray(integrationInboxDeliveries.id, [
+          delivery.id,
+          ...(snapshot.canonicalDeliveryId ? [snapshot.canonicalDeliveryId] : []),
+        ]),
+      ),
     )
     .orderBy(integrationInboxDeliveries.id)
     .for("update");
@@ -68,20 +71,13 @@ export async function lockRearmedObligation(
     const sequence = delivery.decisionSequence;
     if (
       sequence &&
-      root &&
-      (
-        await tx
-          .select({ id: integrationInboxDeliveries.id })
-          .from(integrationInboxDeliveries)
-          .where(
-            and(
-              liveDecisionMembers(root.id),
-              lt(integrationInboxDeliveries.decisionSequence, sequence),
-              isNotNull(integrationInboxDeliveries.inputRearmedAt),
-            ),
-          )
-          .limit(1)
-      ).length
+      members.some(
+        (row) =>
+          row.decisionSequence &&
+          row.decisionSequence < sequence &&
+          row.inputRearmedAt &&
+          row.status !== "settled",
+      )
     )
       throw new RoutingDeferred("decision_predecessor_pending");
   }

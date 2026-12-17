@@ -509,7 +509,6 @@ export function withDispatchCollection<T extends AppDbOrTx>(db: T): T {
               executeFinalCardCursorStatement(tx, collection.cards.intents),
             );
             bindCardCursorResults(collection.cards, values);
-            exhaustionCommitChecks.get(tx)?.();
             return collected.value;
           } finally {
             sqlSeal?.handToDriver();
@@ -665,11 +664,4 @@ export function hasImmediateDispatchDemand(
 
 export function hasDispatchCollection(tx: AppDbOrTx): boolean {
   return Boolean(collectionFor(tx));
-}
-
-const exhaustionCommitChecks = new WeakMap<AppDbOrTx, () => void>();
-
-/** Limit reconciliation through the final statement, including dispatch preparation. */
-export function guardExhaustionCommit(tx: AppDbOrTx, check: () => void) {
-  exhaustionCommitChecks.set(tx, check);
 }

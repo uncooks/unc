@@ -1304,13 +1304,9 @@ export function registerSchedulerDueWorkJobs(
       pollMs: 1000,
       concurrency: 4,
       claim: async (connection, options) =>
-        (
-          await modules.effectClaims.claimEffects(connection, {
-            limit: options.limit,
-            now: options.now,
-            lane: "db",
-          })
-        ).map((effect) => ({ effect, now: options.now })),
+        (await modules.effectClaims.claimEffects(connection, { ...options, lane: "db" })).map(
+          (effect) => ({ effect, now: options.now }),
+        ),
       run: async ({ effect, now }) => {
         await modules.effects.runSocketFreeEffects(db, { claimedEffects: [effect], now });
         return { next: null };
