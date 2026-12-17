@@ -19,3 +19,15 @@ Construct createForgeMachine(db, {upgrade, stageVerified}) from integrations/for
 - Never grant ownership from a linked designation. Only common branch plus that exact MR counts. Preserve lagging progress, displaced sibling evidence, episode starts and outstanding recipient proofs. Access and subscription checks repeat at delivery; never expand original recipients or log scope.
 
 No live fleet, external hook registration or deployment is enabled by these adapters.
+
+## Signed tags and releases (held)
+
+Releases without a signed commit first received in the first 24 hours after verified intake starts or coverage resets permanently skip follow-ups, even on replay. Tag confirmation and releases with a signed commit are unaffected.
+
+Keep stop–migrate–start. Stopped transfer validates each pending tag against one admitted receipt and its original normalized evidence before sealing. A proved legacy observation is evidence only. Missing or ambiguous evidence stops transfer; scalar confirmations and undrained follow-ups stay in the clearance inventory. A transport ACK is not a successful continuation. Local GitLab identities without a provable link to a scalar success have a fixed 24-hour ambiguity guard. No new hook events or credentials are required.
+
+Do not mount the machine separately. All serving peers must share the same clearance, owner-change guards and deletion fences. Start a verified listener for the matched clearance before accepting requests. Inject that same listener into the machine and GitHub App handler. Under verified source coverage call its source hook prospectively with immutable repository digest and source epoch; invalidate on loss, transfer or unknown history. Checkpoint while continuously serving, overlap checkpoints before clean handoff, and stop on loss. Registration, inventory and worker restarts do not attest elapsed service. Run proof and staged delivery drains inside the serving listener context. Use the same consumer for direct callbacks, installation targets and recovery. No provider calls under database locks.
+
+The installation parent owner must call recordNativeReleaseReceipt in the locked first admission and all duplicate paths with its original account/integration binding and authenticated input, even for zero targets. An erased or legacy parent cannot confer scope. Call guardTagBirthsBeforeProjectCascade in the project deletion transaction under its live claim before removing ownership data. Hold activation until those adapters and the shared runtime demand and quiet checks are composed.
+
+Keep stage evidence through proof, retries and queued input, then expire terminal observations after 24 hours. Transport bodies resume normal 23-hour expiry after legacy disposition. First-day refusal digests remain account-owned; exact tag ownership is task-owned and contains no webhook body. Neither is scalar ownership or a new routing grant.

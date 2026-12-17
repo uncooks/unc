@@ -1,3 +1,4 @@
+import { scalarAmbiguity } from "./tag-history";
 import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import type { CandidateSnapshot } from "@/server/db/json-types";
@@ -209,6 +210,7 @@ export async function checkFrozenForgeCandidateRoute(
   const config = forgeRemoteSubscriptionConfigSchema.safeParse(subscription.authorityConfig);
   if (
     !subscription.enabled ||
+    (evidence.routing.tagProof !== undefined && loop.currentRevisionId !== candidate.revisionId) ||
     !loop.enabled ||
     loop.deletedAt ||
     loop.id !== candidate.loopId ||
@@ -382,6 +384,11 @@ export async function prepareForgeRoutingWinner(
   const evidence = remoteRoutingEvidence(inbox);
   if (!evidence) return;
   await lockRemoteRouting(tx, inbox);
+  if (
+    evidence.routing.tagProof &&
+    (await scalarAmbiguity(tx, evidence.authority.accountId, evidence.routing.tagProof.revision))
+  )
+    throw new RoutingRefusal("ambiguous_scalar");
   const key = semanticKey(evidence);
   const [winner] = await tx
     .select()

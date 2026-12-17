@@ -2029,6 +2029,7 @@ export async function assertProviderRuntime(
 
 function remoteForgeReadCapability(op: ProviderOperation): "repository-bound-reads-v1" | undefined {
   switch (op.type) {
+    case "resolveTagCommit":
     case "getCommentTarget":
     case "getPostingIdentity":
     case "postComment":
@@ -2168,7 +2169,8 @@ function checkRemoteOperation(
   )
     return;
   else if (
-    (op.type === "getPullRequestTarget" ||
+    (op.type === "resolveTagCommit" ||
+      op.type === "getPullRequestTarget" ||
       op.type === "listOpenPullRequestsByHead" ||
       (op.type === "getCollaboratorPermission" && anchor.provider === "github") ||
       (op.type === "getMemberAccessLevel" && anchor.provider === "gitlab")) &&
@@ -2333,6 +2335,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
               {
                 branchIndependent:
                   forgeCommand !== null ||
+                  op.type === "resolveTagCommit" ||
                   (op.type === "checkBranch" && !setupActor?.branchEdit) ||
                   op.type === "checkUserPushAccess" ||
                   (anchor.remoteId !== null && op.type === "branch_rules")

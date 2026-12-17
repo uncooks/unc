@@ -1,3 +1,4 @@
+import { beforeTagOwnerChange } from "@/server/integrations/forge/tag-owner";
 import { continuePinnedPublication, upsertRequestArtifact } from "../push";
 import { reserveArtifactInsert } from "../artifacts";
 import {
@@ -780,6 +781,7 @@ async function resetReusedPrArtifactHead(
     artifact.refData,
     withPrArtifactRepository(derived, repository),
   );
+  await beforeTagOwnerChange(tx, [taskId]);
   if (hashTaskStatePayload(next) === hashTaskStatePayload(artifact.refData)) return;
   await tx
     .update(artifacts)
@@ -905,6 +907,7 @@ async function settlePublicationSuccess(
           prepared.repository,
         );
       } else {
+        await beforeTagOwnerChange(tx, [payload.taskId]);
         const serial = await allocateProjectArtifactSerial(tx, payload.taskId);
         const artifactId = ulid();
         const title = `unc #${String(owner.task.number)}: ${owner.task.title}`;

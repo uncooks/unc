@@ -1,3 +1,4 @@
+import { revisionSchema } from "./tag-identity";
 import { z } from "zod";
 import { jsonValueSchema } from "@/lib/json-value";
 import { integrationActorSchema } from "../routing/actor-schema";
@@ -30,6 +31,18 @@ const designationSchema = z.union([
 ]);
 
 const frozenRoutingSchema = z.strictObject({
+  tagProof: z
+    .strictObject({
+      binding: z.uuid(),
+      birth: z.uuid(),
+      tag: id,
+      commit: id,
+      original: z.string().nullable(),
+      witness: id,
+      revision: revisionSchema,
+      observations: z.array(z.strictObject({ id: z.uuid(), hash: digest })),
+    })
+    .optional(),
   semanticId: id,
   // Optional for retained version-one snapshots and inbox evidence.
   semanticHash: digest.optional(),
@@ -59,7 +72,7 @@ export const forgeRoutingEvidenceSchema = z.strictObject({
 });
 export type ForgeRoutingEvidence = z.infer<typeof forgeRoutingEvidenceSchema>;
 
-const frozenOccurrenceSchema = z.strictObject({
+export const frozenOccurrenceSchema = z.strictObject({
   occurrenceId: id,
   payloadHash: digest,
   eventClass: z.enum(["fresh", "input_mutation", "state_fact"]),

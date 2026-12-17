@@ -1,3 +1,4 @@
+import { beforeTagOwnerChange } from "@/server/integrations/forge/tag-owner";
 import type { Tx } from "@/server/task-state/tx";
 import type { ArtifactInsertReservation } from "./artifacts";
 import { recordTaskCardUpsert } from "@/server/task-state/card-publication";
@@ -987,6 +988,7 @@ export async function upsertRequestArtifact(
       return "advanced" as const;
     }
     if (providerTargetBranch && existing.refData.headSha !== pr.headSha) {
+      await beforeTagOwnerChange(tx, [input.taskId]);
       // Only the exact live request and landing can replace head-specific state.
       // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Caller captures artifacts and artifacts.detail in this transaction.
       await tx

@@ -1,0 +1,173 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
+import { eq } from "drizzle-orm";
+import type { AppDb } from "@/server/db/client";
+import { instanceSettings } from "@/server/db/schema";
+import { dueWorkTime } from "@/server/scheduler/due-work-time";
+import type { Tx } from "@/server/task-state/tx";
+import { releaseReceipt, type ReleaseReceipt } from "./upgrade-state";
+import { digest } from "./legacy-authority";
+
+type Intake = NonNullable<ReleaseReceipt["intake"]>;
+const current = new AsyncLocalStorage<{
+  listener: VerifiedListener;
+  seq?: number;
+  authenticated?: boolean;
+}>();
+
+// The locked clearance row serializes all serving generations. An idle registration
+// cannot attest beyond its own last sample, regardless of liveness elsewhere.
+async function underCut<T>(tx: Tx, clearance: string, apply: (i: Intake, now: number) => T) {
+  const [row] = await tx
+    .select()
+    .from(instanceSettings)
+    .where(eq(instanceSettings.key, "git_release"))
+    .for("update");
+  const release = releaseReceipt.parse(row?.value);
+  if (release.clearance !== clearance) throw Error("Intake clearance changed");
+  const now = (await dueWorkTime(tx)).getTime();
+  const i = release.intake ?? { version: 1, gap: now, peers: {}, sources: {} };
+  const result = apply(i, now);
+  await tx
+    .update(instanceSettings)
+    .set({ value: { ...release, intake: i } })
+    .where(eq(instanceSettings.key, "git_release"));
+  return result;
+}
+
+export class VerifiedListener {
+  readonly id = randomUUID();
+  private ready = false;
+  private origin = 0;
+  private sequence = 0;
+  private pending = new Set<number>();
+  constructor(
+    private db: AppDb,
+    private clearance: string,
+  ) {}
+  async start() {
+    if (this.origin) throw Error("Listener generations cannot restart");
+    await this.db.transaction((tx) =>
+      underCut(tx, this.clearance, (i, now) => {
+        this.origin = now - performance.now();
+        i.peers[this.id] = { start: now, through: now, slots: [] };
+      }),
+    );
+    this.ready = true;
+  }
+  private sample(i: Intake, now: number) {
+    const peer = i.peers[this.id];
+    if (!this.ready || !peer || peer.through > now) throw Error("Lost verified intake");
+    if (!this.pending.size) peer.through = now;
+    return peer;
+  }
+  run<T>(job: () => T) {
+    return current.run({ listener: this }, job);
+  }
+  async checkpoint() {
+    return this.db.transaction((tx) =>
+      underCut(tx, this.clearance, (i, now) => this.sample(i, now).through),
+    );
+  }
+  // Called by the held coverage owner under its source lock. A new source or
+  // unexplained change starts prospective coverage, never retrospective credit.
+  async source(tx: Tx, repo: string, epoch: string | null) {
+    await underCut(tx, this.clearance, (i, now) => {
+      this.sample(i, now);
+      if (epoch === null) Reflect.deleteProperty(i.sources, repo);
+      else if (i.sources[repo]?.epoch !== digest([epoch]))
+        i.sources[repo] = { epoch: digest([epoch]), start: now };
+    });
+  }
+  // A generation declared lost cannot subsequently attest, even when its
+  // process resumes. Resolving its possible holes resets the coverage window.
+  async lostPeer(id: string) {
+    await this.db.transaction((tx) =>
+      underCut(tx, this.clearance, (i, now) => {
+        this.sample(i, now);
+        if (i.peers[id]) {
+          Reflect.deleteProperty(i.peers, id);
+          i.gap = now;
+        }
+      }),
+    );
+  }
+  async stop(lost = false) {
+    this.ready = false;
+    await this.db.transaction((tx) =>
+      underCut(tx, this.clearance, (i, now) => {
+        const peer = i.peers[this.id];
+        if (!peer) return;
+        if (lost || peer.slots.length || this.pending.size) i.gap = now;
+        for (const other of Object.values(i.peers))
+          if (other.start <= peer.through && other.through >= peer.start)
+            other.start = Math.min(other.start, peer.start);
+        Reflect.deleteProperty(i.peers, this.id);
+      }),
+    );
+  }
+  async enter(handle: (time: Date) => Promise<Response>) {
+    const time = new Date(this.origin + performance.now());
+    const seq = ++this.sequence;
+    this.pending.add(seq);
+    await this.db.transaction((tx) =>
+      underCut(tx, this.clearance, (i, now) => {
+        const peer = this.sample(i, now);
+        if (+time > now + 1 || +time < peer.start) i.gap = now;
+        peer.slots.push(seq);
+      }),
+    );
+    this.pending.delete(seq);
+    const entry = { listener: this, seq, authenticated: false };
+    const result = await current.run(entry, () => handle(time));
+    // Authentication failures close an untrusted slot. A verified request that
+    // missed the atomic journal handoff cannot certify continued coverage.
+    await this.db.transaction((tx) =>
+      this.resolve(tx, entry.authenticated || result.status >= 500, seq),
+    );
+    return result;
+  }
+  async resolve(tx: Tx, lost = false, seq = current.getStore()?.seq) {
+    if (seq === undefined) return;
+    await underCut(tx, this.clearance, (i, now) => {
+      const p = this.sample(i, now);
+      if (p.slots.includes(seq) && lost) i.gap = now;
+      p.slots = p.slots.filter((s) => s !== seq);
+    });
+  }
+  async cut(tx: Tx, repo: string) {
+    return underCut(tx, this.clearance, (i, now) => {
+      const p = this.sample(i, now);
+      let start = p.start;
+      const peers = Object.values(i.peers);
+      for (let prior = Infinity; start < prior;) {
+        prior = start;
+        for (const other of peers)
+          if (other.through >= start && other.start <= p.through)
+            start = Math.min(start, other.start);
+      }
+      const source = i.sources[repo];
+      return {
+        since: Math.max(start, i.gap, source?.start ?? now),
+        epoch: source?.epoch ?? null,
+        blocked: !!this.pending.size || peers.some((o) => o.slots.length > 0),
+      };
+    });
+  }
+}
+export function intakeCut(tx: Tx, repo: string) {
+  return current.getStore()?.listener.cut(tx, repo);
+}
+export function authenticatedTagEntry() {
+  const entry = current.getStore();
+  if (entry?.seq) entry.authenticated = true;
+}
+export function journaled(tx: Tx, lost = false) {
+  return current.getStore()?.listener.resolve(tx, lost);
+}
+export function receiveAtEntry(
+  listener: VerifiedListener | undefined,
+  handle: (time: Date) => Promise<Response>,
+) {
+  return listener ? listener.enter(handle) : handle(new Date());
+}

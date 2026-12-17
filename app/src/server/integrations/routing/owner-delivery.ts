@@ -352,6 +352,10 @@ export async function commitRoutingOwnerInput(
   if (headOwner && ("refused" in headOwner || headOwner.taskId !== profile.task.id))
     throw new RoutingRefusal("refused" in headOwner ? headOwner.refused : "owner_changed");
   const live = await lockRoutingDelivery(tx, context.delivery);
+  if (context.inbox.actor.machine)
+    await (
+      await import("../forge/tag-delivery")
+    ).settleTagDelivery(tx, context.inbox, context.delivery);
   const sourceAuthorization = await authorizeRoutingOwnerChannel(
     tx,
     context,

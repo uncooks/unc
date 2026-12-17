@@ -72,6 +72,17 @@ export const machineReceipt = z.strictObject({
 });
 export type MachineReceipt = z.infer<typeof machineReceipt>;
 export const releaseReceipt = z.strictObject({
+  intake: z
+    .strictObject({
+      version: z.literal(1),
+      gap: z.number(),
+      peers: z.record(
+        z.uuid(),
+        z.strictObject({ start: z.number(), through: z.number(), slots: z.array(z.number()) }),
+      ),
+      sources: z.record(hash, z.strictObject({ epoch: hash, start: z.number() })),
+    })
+    .optional(),
   ...receiptBinding,
   machine: hash,
   holds: z.array(z.strictObject({ id: z.string(), git_upgrade: upgradeState })),

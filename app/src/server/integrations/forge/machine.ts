@@ -1,3 +1,7 @@
+import { tagJob } from "./tag-proof";
+import { VerifiedListener } from "@/server/git/verified-intake";
+import { recordNativeReleaseReceipt } from "./tag-receipt";
+import { recoverTagReservations } from "./tag-stage";
 import { and, eq, gt, isNotNull, ne, sql, or } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import {
@@ -27,17 +31,22 @@ import { pinnedCiJob } from "./ci-pinned-job";
 import { lockedCiTask } from "./ci-pinned-owners";
 import { deliverMachineCi, writeMachineCi } from "./machine-receipts";
 import { MACHINE_MODE, REQUEST_KEY } from "./machine-inbox";
-import { createForgeRemoteIngress, type VerifiedStage } from "./remote-ingress";
+import { createForgeRemoteIngress, stageVerified, type VerifiedStage } from "./remote-ingress";
 import { requestsFor } from "./request-fence";
 import { armRequest, pollRequest, retireSupersededRequests } from "./request-work";
-import { recoverMachineFacts } from "./staged-repository-facts";
+import { guardTagBirthsBeforeProjectCascade, recoverMachineFacts } from "./staged-repository-facts";
 
 /** @public Only the exclusive scheduler owns this adapter. No timers or startup side effects. */
 export function createForgeMachine(
   db: AppDb,
-  deps: { upgrade: RemoteWebhookReceiverDeps["upgrade"]; stageVerified?: VerifiedStage },
+  deps: {
+    listener?: VerifiedListener;
+    upgrade: RemoteWebhookReceiverDeps["upgrade"];
+    stageVerified?: VerifiedStage;
+  },
 ) {
-  const consumer = createForgeRemoteIngress({ stageVerified: deps.stageVerified });
+  const consumer = createForgeRemoteIngress({ stageVerified: deps.stageVerified ?? stageVerified });
+  const tags = tagJob(db);
   const ci = pinnedCiJob(db, writeMachineCi);
   async function committed(taskId: string) {
     await reconcilePinnedCiDemand(db, taskId);
@@ -103,6 +112,7 @@ export function createForgeMachine(
       await ci.refresh(id);
   }
   async function drain() {
+    await tags.drain();
     // One bad provider read must not starve other owners or durable receipts.
     const failures: Error[] = [];
     const attempt = async (run: () => Promise<void>) => {
@@ -137,30 +147,42 @@ export function createForgeMachine(
     }
     if (failures.length) throw new AggregateError(failures, "Machine jobs failed");
   }
+  async function onAccess() {
+    await refresh();
+    if (deps.listener) await deps.listener.run(() => tags.drain());
+    else await tags.drain();
+  }
   async function replay() {
     await recoverRemoteHookDeliveries(db, consumer);
     await recoverMachineFacts(db);
+    await recoverTagReservations(db);
   }
   return {
     consumer,
+    listener: deps.listener,
+    recordNativeReleaseReceipt,
+    createListener: (clearance: string) => new VerifiedListener(db, clearance),
     ci,
+    tags,
+    guardTagBirthsBeforeProjectCascade,
     committed,
     sweep,
     refresh,
-    reconnect: refresh,
-    accessChanged: refresh,
-    drain,
+    reconnect: onAccess,
+    accessChanged: onAccess,
+    drain: () => (deps.listener ? deps.listener.run(drain) : drain()),
     replay,
     async restart() {
       await replay();
       await refresh();
-      await drain();
+      await (deps.listener ? deps.listener.run(drain) : drain());
     },
     receive: (request: Request, route: Parameters<typeof receiveRemoteWebhook>[1]) =>
       receiveRemoteWebhook(request, route, {
         db,
         consumer,
         delivery: remoteHookDelivery,
+        listener: deps.listener,
         upgrade: deps.upgrade,
       }),
     installation: createRemoteGithubAppInstallationReceiver({

@@ -1,3 +1,4 @@
+import { authenticatedTagEntry, receiveAtEntry, type VerifiedListener } from "../verified-intake";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { isJsonObject, jsonValueSchema, type JsonValue } from "@/lib/json-value";
 import { GitWebhookBodyError, readGitWebhookBody } from "@/server/api/git-webhook-body";
@@ -33,6 +34,7 @@ export type VerifiedGithubAppInstallationReceiver = (
 ) => Promise<Response | null>;
 
 export interface GithubAppWebhookDeps {
+  listener?: VerifiedListener;
   db: AppDb;
   github?: SyncInstallationInput["github"];
   loadCredentials?: () => Promise<GithubAppCredentials | null>;
@@ -86,6 +88,10 @@ export async function handleGithubAppWebhook(
   request: Request,
   deps: GithubAppWebhookDeps,
 ): Promise<Response> {
+  return receiveAtEntry(deps.listener, (receivedAt) => handleEntry(request, deps, receivedAt));
+}
+
+async function handleEntry(request: Request, deps: GithubAppWebhookDeps, receivedAt: Date) {
   let body: string;
   try {
     body = await readGitWebhookBody(request);
@@ -146,11 +152,18 @@ export async function handleGithubAppWebhook(
               action: incoming.action,
               bodySha256: incoming.bodySha256,
               payload,
-              receivedAt: new Date().toISOString(),
+              receivedAt: receivedAt.toISOString(),
               appSlug: credentials.slug,
             }
           : null;
       if (verified) {
+        if (
+          event === "release" ||
+          (event === "push" &&
+            typeof verified.payload.ref === "string" &&
+            verified.payload.ref.startsWith("refs/tags/"))
+        )
+          authenticatedTagEntry();
         const remote = await deps.receiveInstallation?.(deps.db, verified, {
           lifecycleBumped: false,
         });

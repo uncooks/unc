@@ -1,3 +1,4 @@
+import { authenticatedTagEntry, receiveAtEntry, type VerifiedListener } from "./verified-intake";
 import { createHash } from "node:crypto";
 import { and, eq, isNull } from "drizzle-orm";
 import { isJsonObject, jsonValueSchema, type JsonObject } from "@/lib/json-value";
@@ -22,6 +23,7 @@ import { WEBHOOK_EVENTS_VERSION } from "./webhook-setup";
 type Route = { projectId: string } & ({ kind: "legacy" } | { kind: "remote"; remoteId: string });
 
 export interface RemoteWebhookReceiverDeps {
+  listener?: VerifiedListener;
   db: AppDb;
   delivery: RemoteHookDeliveryApi;
   consumer: RemoteHookConsumer;
@@ -93,7 +95,17 @@ export async function receiveRemoteWebhook(
   route: Route,
   deps: RemoteWebhookReceiverDeps,
 ): Promise<Response> {
-  const receivedAt = new Date();
+  return receiveAtEntry(deps.listener, (receivedAt) =>
+    handleEntry(request, route, deps, receivedAt),
+  );
+}
+
+async function handleEntry(
+  request: Request,
+  route: Route,
+  deps: RemoteWebhookReceiverDeps,
+  receivedAt: Date,
+) {
   let body: string;
   try {
     body = await readGitWebhookBody(request);
@@ -194,6 +206,12 @@ export async function receiveRemoteWebhook(
   });
   if (!input.success) return remoteWebhookResponse(400, "invalid_delivery");
 
+  if (
+    input.data.event === "release" ||
+    input.data.event === "Release Hook" ||
+    (typeof payload.ref === "string" && payload.ref.startsWith("refs/tags/"))
+  )
+    authenticatedTagEntry();
   if (remote.webhookEventsVersion < WEBHOOK_EVENTS_VERSION && !remote.webhookCutoverIntegrationId) {
     try {
       await deps.upgrade(db, input.data);

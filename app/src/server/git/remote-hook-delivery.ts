@@ -1,3 +1,6 @@
+import { mergeDirectRelease } from "@/server/integrations/forge/tag-receipt";
+import { journaled } from "./verified-intake";
+import { tagTransportId } from "@/server/integrations/forge/tag-identity";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "@/server/integrations/forge/staged-fact-namespace";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -300,6 +303,7 @@ async function claimDirect(
   at?: Date,
   expectedReceiptId?: string,
   firstBind?: RemoteHookConsumer["firstBind"],
+  signedStages = false,
 ): Promise<Admission> {
   return db.transaction(async (tx) => {
     const { target } = input;
@@ -308,23 +312,55 @@ async function claimDirect(
     if (!liveAccount) return { outcome: "rejected" };
     const locked = await lockRemoteOwner(tx, target);
     if (!locked || locked.projectDeleting) return { outcome: "rejected" };
-    const [existing] = await tx
+    const key =
+      signedStages || input.forgeRouting?.machine?.staged?.startsWith("tag:")
+        ? tagTransportId(input)
+        : input.deliveryId;
+    const candidates = await tx
       .select()
       .from(receipts)
-      .where(remoteReceipt(target, input.deliveryId))
+      .where(or(remoteReceipt(target, key), remoteReceipt(target, input.deliveryId)))
       .for("update");
+    const matching = candidates.filter((row) => {
+      if (key === input.deliveryId) {
+        if (signedStages && row.remoteRetry && row.remoteRetry.deliveryId !== input.deliveryId)
+          throw new WebhookDeliveryConflictError();
+        return true;
+      }
+      const saved = remoteHookRetryEnvelopeSchema.parse(row.remoteRetry);
+      if (
+        saved.source.kind !== "direct" ||
+        input.source.kind !== "direct" ||
+        saved.deliveryId !== input.deliveryId ||
+        !isDeepStrictEqual(saved.target, target)
+      )
+        throw new WebhookDeliveryConflictError();
+      if (
+        saved.source.installedGeneration !== input.source.installedGeneration &&
+        row.deliveryId === input.deliveryId
+      )
+        return false;
+      if (!isDeepStrictEqual(saved.source, input.source)) throw new WebhookDeliveryConflictError();
+      return true;
+    });
+    if (matching.length > 1) throw new WebhookDeliveryConflictError();
+    const [existing] = matching;
     const now = await receiptClock(tx, at);
     const accepted = scheduled ? null : await validateSource(tx, input, locked, !existing);
     if (!scheduled && !accepted) return { outcome: "rejected" };
     if (existing) {
       if (expectedReceiptId && existing.id !== expectedReceiptId) return { outcome: "rejected" };
       checkEnvelope(existing, input.event, input.bodySha256);
+      if (signedStages && accepted && existing.remoteRetry)
+        await mergeDirectRelease(tx, input, existing.remoteRetry);
+      await journaled(tx);
       if (existing.status === "done") return { outcome: doneOutcome(existing) };
       if (!claimAvailable(existing, now, scheduled)) return { outcome: "in_progress" };
       return { claimed: await claimReceipt(tx, existing, now) };
     }
     if (!accepted) return { outcome: "rejected" };
     const winner = accepted.automation;
+    if (signedStages) await mergeDirectRelease(tx, input);
     const forgeRouting = await firstBind?.(tx, {
       input: { ...input, forgeRouting: undefined, automationWitness: undefined },
       automation: winner,
@@ -337,7 +373,7 @@ async function claimDirect(
         scope: "remote",
         projectId: target.projectId,
         remoteId: target.remoteId,
-        deliveryId: input.deliveryId,
+        deliveryId: key,
         event: input.event,
         action: input.action,
         bodySha256: input.bodySha256,
@@ -359,6 +395,7 @@ async function claimDirect(
       })
       .returning();
     if (!row) throw new Error("Remote receipt was not recorded");
+    await journaled(tx);
     return { claimed: await claimReceipt(tx, row, now) };
   });
 }
@@ -422,7 +459,15 @@ async function ingest(
   const input = remoteHookRetryEnvelopeSchema.parse(value);
   if (input.source.kind !== "direct")
     throw new Error("Installation delivery requires a fanout receipt");
-  const admission = await claimDirect(db, input, false, undefined, undefined, consumer.firstBind);
+  const admission = await claimDirect(
+    db,
+    input,
+    false,
+    undefined,
+    undefined,
+    consumer.firstBind,
+    consumer.signedStages,
+  );
   return "claimed" in admission ? runDirect(db, admission.claimed, consumer) : admission.outcome;
 }
 
@@ -447,7 +492,10 @@ async function claimFanout(
       sql`SELECT pg_advisory_xact_lock(hashtextextended(${JSON.stringify(["remote-hook-installation-v1", envelope.installationId, deliveryId])}, 0))`,
     );
     const [seen] = await tx.select().from(receipts).where(installationKey(input));
-    if (seen) checkEnvelope(seen, envelope.event, envelope.bodySha256);
+    if (seen) {
+      checkEnvelope(seen, envelope.event, envelope.bodySha256);
+      await journaled(tx);
+    }
     // Installation receipts already identify this exact provider delivery, even
     // without an attached fanout envelope or original remote designation.
     if (seen?.status === "done") return { outcome: doneOutcome(seen) };
@@ -513,6 +561,7 @@ async function claimFanout(
     const now = await receiptClock(tx);
     if (row) {
       checkEnvelope(row, envelope.event, envelope.bodySha256);
+      await journaled(tx);
       return claimBoundFanout(tx, row, input, false);
     }
     for (const [index, binding] of bindings.entries()) {
@@ -539,6 +588,12 @@ async function claimFanout(
     if (!row) throw new Error("Installation receipt was not recorded");
     if (rows.length)
       await tx.insert(targets).values(rows.map((item) => ({ ...item, receiptId: row.id })));
+    const unobserved =
+      envelope.event === "push" &&
+      typeof envelope.payload.ref === "string" &&
+      envelope.payload.ref.startsWith("refs/tags/") &&
+      rows.length === 0;
+    await journaled(tx, unobserved);
     return { claimed: await claimReceipt(tx, row, now) };
   });
 }
@@ -789,19 +844,20 @@ export async function expireRemoteHookDeliveries(
           isNull(receipts.claimToken),
           isNull(receipts.recoveryClaimToken),
           sql`${receipts.completedAt} <= ${cutoff}`,
-          // A timestamp-free legacy tag has no message identity outside its receipt.
-          sql`not exists (
-            select from integration_inbox i
-            where webhook_deliveries.scope='remote'
-              and remote_retry#>>'{target,provider}'='gitlab'
-              and remote_retry->>'signedGitlabMessage' is null
-              and i.connection_key=${FORGE_STAGED_FACT_CONNECTION_KEY}
-              and i.event_type='gitlab.tag.state' and i.payload->>'providerTime' is null
+          // Before transfer only the exact signed journal proves a legacy observation.
+          sql`not exists(select from integration_inbox i
+            where i.connection_key=${FORGE_STAGED_FACT_CONNECTION_KEY}
+            and i.event_type in ('github.tag.state','gitlab.tag.state')
+            and i.access_target#>>'{frozen,version}'='1'
+            and i.access_target#>'{frozen,legacy}' is null
+            and ((webhook_deliveries.scope='remote'
               and i.access_target#>'{frozen,target}'=remote_retry->'target'
               and i.access_target#>>'{frozen,source,installedGeneration}'=remote_retry#>>'{source,installedGeneration}'
-              and 'refs/tags/' || (i.payload->>'tag')=remote_retry#>>'{payload,ref}'
-              and i.payload->>'headSha'=lower(remote_retry#>>'{payload,checkout_sha}')
-          )`,
+              and 'refs/tags/' || (i.payload->>'tag')=remote_retry#>>'{payload,ref}')
+             or (webhook_deliveries.scope='installation' and exists(
+              select from webhook_installation_targets t where t.receipt_id=webhook_deliveries.id
+              and t.target=i.access_target#>'{frozen,target}'
+              and 'refs/tags/' || (i.payload->>'tag')=installation_fanout#>>'{payload,ref}'))))`,
           sql`NOT EXISTS (SELECT 1 FROM webhook_installation_targets t WHERE t.receipt_id = webhook_deliveries.id AND t.outcome IS NULL)`,
         ),
       )

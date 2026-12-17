@@ -1,3 +1,4 @@
+import { beforeTagOwnerChange } from "@/server/integrations/forge/tag-owner";
 import { isManagerKind } from "@/lib/manager-task";
 import { isRetryableDbError } from "@/server/db/error";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
@@ -490,6 +491,7 @@ export async function runTaskDataRetention(
           if (!(await ownsGroupClaims(tx, checked.taskIds, row.id, token))) return false;
           if ((await settleExactTaskDeletion(tx, checked.taskIds)).status === "deferred")
             return false;
+          await beforeTagOwnerChange(tx, checked.taskIds);
           const { validatedTaskIds } = await preDeleteTaskRetentionResults(tx, checked.taskIds);
           for (const member of checked.members) {
             await deleteUnretainedWireframesForTask(tx, {

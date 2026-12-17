@@ -5244,6 +5244,24 @@ describePostgres("account Git PAT authority races", () => {
       }
     },
   );
+  it("held tag read uses only a repository-bound runtime and the pinned repository ID", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture("github", { pushOnly: true });
+    const old = await f.connect([]);
+    const exact = await f.connect(["repository-bound-reads-v1"]);
+    const ref = { accountId, projectId: f.projectId, remoteId: f.remoteId };
+    const provider = await createRemoteProvider(
+      f.db,
+      ref,
+      (await requireRemoteSelection(f.db, ref)).anchor,
+      { branchIndependent: true },
+    );
+    expect(await provider.resolveTagCommit({ tag: "build/v1" })).toEqual({ sha, annotated: true });
+    expect(f.peers).toContain(exact);
+    expect(f.peers).not.toContain(old);
+    expect(f.sends).toEqual(["resolveTagCommit"]);
+  });
+
   it("pinned CI machine wakes an idle compatible peer for request work while CI is blocked", async () => {
     vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const f = await pinnedFixture("gitlab");
@@ -5510,6 +5528,164 @@ describePostgres("account Git PAT authority races", () => {
     "gitlab-unscoped",
     "unproved",
   ] as const;
+  it.each(["github", "gitlab"] as const)(
+    "held tag transfers only settled %s legacy revisions",
+    async (provider) => {
+      const { migrateStoppedGit } = await import("@/server/git/upgrade-convert");
+      const { transferStoppedMachine } =
+        await import("@/server/integrations/forge/machine-transfer");
+      const { forgeAuthorityKind, forgeConnectionKey, forgeReleasePayloadSchema } =
+        await import("@/server/integrations/forge/contracts");
+      const { integrationReceipts } = await import("@/server/db/schema");
+      const { ciReaderAuthority, lockedCiTask } =
+        await import("@/server/integrations/forge/ci-pinned-owners");
+      const { tagRevision } = await import("@/server/integrations/forge/tag-identity");
+      const { scalarAmbiguity } = await import("@/server/integrations/forge/tag-history");
+      await writer.db.transaction((tx) => migrateStoppedGit(tx));
+      const f = await pinnedFixture(provider, { legacy: true });
+      await f.activate();
+      const { db, taskId, projectId } = f;
+      const owner = await db.transaction((tx) => lockedCiTask(tx, taskId, sha));
+      if (!owner) throw Error("missing legacy pin");
+      const authority = ciReaderAuthority(owner.pin);
+      if (provider === "gitlab") {
+        const { legacyPatId } = await import("@/server/git/legacy-authority");
+        if (!authority.secretId || !authority.secretUpdatedAt) throw Error("missing legacy slot");
+        authority.secretUpdatedAt = new Date(authority.secretUpdatedAt).toISOString();
+        const prior = owner.pin.integrationId;
+        const migrated = legacyPatId(
+          { accountId, projectId },
+          { secretId: authority.secretId, secretUpdatedAt: authority.secretUpdatedAt },
+        );
+        await db.transaction(async (tx) => {
+          const grants = await tx
+            .delete(accountIntegrationProjects)
+            .where(eq(accountIntegrationProjects.accountIntegrationId, prior))
+            .returning();
+          await tx
+            .update(accountIntegrations)
+            .set({ id: migrated })
+            .where(eq(accountIntegrations.id, prior));
+          await tx.update(secrets).set({ scopeId: migrated }).where(eq(secrets.scopeId, prior));
+          await tx
+            .insert(accountIntegrationProjects)
+            .values(grants.map((g) => ({ ...g, accountIntegrationId: migrated })));
+        });
+      }
+      const repository = authority.repository;
+      const repo = {
+        accountId,
+        provider,
+        forgeRepoId: repository.id,
+        origin: new URL(repository.url).origin,
+      };
+      const at = new Date();
+      const actor = { providerUserId: "", machine: true, isBot: true };
+      for (const kind of ["tag", "release"] as const) {
+        const release = kind === "release";
+        const p = {
+          kind,
+          action: release ? (provider === "github" ? "published" : "update") : "pushed",
+          repository,
+          tag: "build/v1",
+          branch: null,
+          headSha: release ? null : sha,
+          title: "Release",
+          body: "notes",
+          url: null,
+          publishedAt: release ? at.toISOString() : null,
+          providerTime: !release && provider === "github" ? at.toISOString() : null,
+        };
+        const raw = { release: { id: 99, updated_at: at.toISOString() } };
+        const r = tagRevision(repo, forgeReleasePayloadSchema.parse(p), raw);
+        const eventType = provider + "." + kind;
+        const key = {
+          accountId,
+          provider,
+          connectionKey: forgeConnectionKey(provider, authority.config),
+          occurrenceId: r.legacyId,
+          payloadHash: "c".repeat(64),
+        };
+        const [receipt] = await db
+          .insert(integrationReceipts)
+          .values({ ...key, taskId, decision: "followup" })
+          .returning();
+        const [input] = await db
+          .insert(integrationInbox)
+          .values({
+            ...key,
+            eventClass: "fresh",
+            eventType,
+            payload: p,
+            actor,
+            receivedAt: at,
+            envelope: {
+              provider,
+              type: eventType,
+              actor,
+              subject: {},
+              receivedAt: at.toISOString(),
+            },
+            accessTarget: { kind: forgeAuthorityKind(provider), frozen: authority },
+          })
+          .returning();
+        if (!input || !receipt) throw Error("missing scalar evidence");
+        await db.insert(integrationInboxDeliveries).values({
+          inboxId: input.id,
+          accountId,
+          receiptId: receipt.id,
+          status: "settled",
+          decision: "followup",
+          taskId,
+          settledAt: at,
+          destinationProjectId: projectId,
+          candidates: [],
+        });
+      }
+      const migrate = () =>
+        db.transaction(async (tx) => {
+          await migrateStoppedGit(tx);
+          await transferStoppedMachine(tx);
+        });
+      await migrate();
+      const aliases = () =>
+        writer.query(
+          "select connection_key,occurrence_id,action_result from integration_receipts where connection_key like 'forge-routing-repo-v1:%' or connection_key='forge-scalar-tag-guard:v1' order by id",
+        );
+      const before = await aliases();
+      expect(before).toHaveLength(2);
+      await migrate();
+      expect(await aliases()).toEqual(before);
+      if (provider === "gitlab") {
+        const p = {
+          kind: "release" as const,
+          action: "update",
+          repository,
+          tag: "build/v1",
+          branch: null,
+          headSha: null,
+          title: "Release",
+          body: "notes",
+          url: null,
+          publishedAt: at.toISOString(),
+          providerTime: null,
+        };
+        for (const [title, held] of [
+          ["Release", true],
+          ["", true],
+          ["Change", false],
+        ] as const) {
+          const r = {
+            ...tagRevision(repo, { ...p, title }),
+            scope: "a".repeat(64),
+            message: "b".repeat(64),
+          };
+          expect(await db.transaction((tx) => scalarAmbiguity(tx, accountId, r))).toBe(held);
+        }
+      }
+    },
+  );
+
   it.each(transferScenarios)(
     "pinned CI machine transfers restored scalar %s exclusively",
     async (scenario) => {
@@ -6201,6 +6377,7 @@ describePostgres("account Git PAT authority races", () => {
       if (
         cmd.type !== "ProviderOp" ||
         ![
+          "resolveTagCommit",
           "readCommitChecks",
           "getPullRequestTarget",
           "getPullRequest",
@@ -6219,7 +6396,11 @@ describePostgres("account Git PAT authority races", () => {
       expect(cmd.op).toMatchObject({ expectedRepositoryId: "41" });
       await hooks.after?.();
       let value: object;
-      if (cmd.op.type === "getPullRequest") {
+      if (cmd.op.type === "resolveTagCommit") {
+        expect(args[7]).toBe("repository-bound-reads-v1");
+        expect(cmd.op).toMatchObject({ tag: "build/v1" });
+        value = { sha, annotated: true };
+      } else if (cmd.op.type === "getPullRequest") {
         if (hooks.denyMr) return { ...ack, result: denied };
         value = {
           id: providerId,
