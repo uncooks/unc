@@ -1,3 +1,4 @@
+import { legacyParkedResume, wakeIncarnation } from "./legacy-park";
 import { EXECUTION_REPO_INVALIDATED } from "./agent-execution-repo";
 import { isSpawnFailureFence } from "@/lib/agent-error-kind";
 import { goalChildInputIsCurrent } from "./goal-child-inputs";
@@ -1236,10 +1237,13 @@ export async function recoverDormantConversationWake(
           const state = await readTaskLifecycleState(tx, input.taskId);
           if (state === null) return declineAgentLiveTransition("task_no_longer_dormant");
           const nextGeneration = agent.executionGeneration + 1;
-          const digest = createHash("sha256")
-            .update(`${input.repairKey}:${lockedRuntime.id}`)
-            .digest("hex");
-          const incarnation = `${digest.slice(0, 8)}-${digest.slice(8, 12)}-4${digest.slice(13, 16)}-8${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
+          const incarnation = wakeIncarnation(input.repairKey, lockedRuntime.id);
+          const [currentTask] = await tx.select().from(tasks).where(eq(tasks.id, input.taskId));
+          if (!currentTask) return declineAgentLiveTransition("task_no_longer_dormant");
+          const park = replacement
+            ? undefined
+            : await legacyParkedResume(tx, currentTask, agent, lockedRuntime.id, true);
+          if (park === null) return declineAgentLiveTransition("park_unverified");
           await retireDormantTodoReminders(tx, input.taskId);
           const [lockedDemand] = await tx
             .select({ requiresPendingInput: taskEffects.conversationWakeRequiresPendingInput })
@@ -1325,6 +1329,7 @@ export async function recoverDormantConversationWake(
             .set({
               ...CLEARED_INTENTIONAL_STOP,
               ...CLEARED_RETRY_MARKER,
+              ...(park ? { executionRepo: park } : {}),
               ...(replacement
                 ? {
                     executionRepo: replacement.snapshot,
@@ -1410,6 +1415,8 @@ export async function recoverDormantConversationWake(
       }
       if (outcome.reason === "mutate_declined") {
         switch (outcome.declineReason) {
+          case "park_unverified":
+            return { refused: "Parked repository or branch could not be verified" };
           case "settled_without_wake":
           case "lost_lease":
           case "retryable_inadmissible":

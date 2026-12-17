@@ -1,3 +1,4 @@
+import { assertParkDispatch, preparePendingPark, preservesPark } from "@/server/engine/legacy-park";
 import { lockExecutionCredentialCoverage } from "@/server/git/remote-credentials";
 import {
   spawnCoverageSchema,
@@ -7,6 +8,7 @@ import {
 import {
   assertLegacyLinkedSpawnAllowed,
   assertParkedSpawn,
+  durableExpiries,
   assertSpawnRepositoryCredentials,
   hasBoundMainCredential,
   isBoundLinkedCredential,
@@ -988,6 +990,14 @@ async function lockRuntimeStartDispatchOwners(
     if (agent === undefined)
       throw new SessionSupersededError("Spawn owner changed before dispatch");
     assertParkedSpawn(agent, expiries);
+    await assertParkDispatch(
+      tx,
+      task,
+      agent.id,
+      agent.wireName,
+      expiries.find((e) => e.legacyPark)?.legacyPark,
+      input.attempt.codeTargetLaunch ?? input.attempt.launch?.codeTargetLaunch,
+    );
     if (input.launch.gitRepoOwner)
       assertSpawnGitExecution(input.launch.gitRepoOwner, agent.executionRepo);
     if (input.attempt.restartBudget !== "manual_reset" && isSpawnFailureFence(agent.errorType))
@@ -1189,7 +1199,7 @@ async function assertExactBoundWitness(
         eq(spawnCredentialWitnesses.runtimeId, attempt.runtimeId),
         eq(spawnCredentialWitnesses.generation, attempt.executionGeneration),
         eq(spawnCredentialWitnesses.incarnation, attempt.spawnIncarnationId),
-        sql`${spawnCredentialWitnesses.repoExpiries} = ${JSON.stringify(launch.repoExpiries)}::jsonb`,
+        sql`${spawnCredentialWitnesses.repoExpiries} = ${JSON.stringify(durableExpiries(launch.repoExpiries))}::jsonb`,
       ),
     )
     .for("share");
@@ -1233,7 +1243,7 @@ async function dispatchRuntimeStartFenced(
             generation: input.attempt.executionGeneration,
             incarnation: input.attempt.spawnIncarnationId,
             kind: input.effect.effectKind === "runtime_wake" ? "wake" : "start",
-            repoExpiries: input.launch.repoExpiries ?? [],
+            repoExpiries: durableExpiries(input.launch.repoExpiries ?? []),
             reissued: input.attempt.credentialReissueRoot !== undefined,
           })
           .onConflictDoNothing();
@@ -1559,7 +1569,13 @@ async function handleRuntimeStartAttempt(
         accountId: projects.accountId,
         connected: runtimeConnectedSql(now),
         eligible: runtimeTaskEligibilitySql(),
-        processEvidence: { pid: agents.pid, state: agents.state },
+        processEvidence: {
+          id: agents.id,
+          pid: agents.pid,
+          state: agents.state,
+          repo: agents.executionRepo,
+          path: agents.worktreePath,
+        },
       })
       .from(runtimes)
       .leftJoin(tasks, eq(tasks.id, attempt.taskId))
@@ -1671,6 +1687,27 @@ async function handleRuntimeStartAttempt(
       },
     );
     if (preparationRefusal) return preparationRefusal;
+    if (
+      preflight?.task?.remoteId &&
+      processEvidence?.path &&
+      processEvidence.repo?.kind === "git" &&
+      !processEvidence.repo.readOnly &&
+      !processEvidence.repo.verifiedOwner
+    ) {
+      if (effect.dispatchedAt || effect.attemptState === "dispatched")
+        return { outcome: "waiting", reason: "Waiting for exact parked execution receipt" };
+      if (
+        (preflight.task.codeTarget &&
+          (!attempt.codeTargetLaunch ||
+            !preservesPark(
+              preflight.task,
+              attempt.codeTargetLaunch.branch,
+              attempt.codeTargetLaunch,
+            ))) ||
+        !(await preparePendingPark(db, effect))
+      )
+        return { outcome: "waiting", reason: "Parked checkout has no verified unsent predecessor" };
+    }
     let authority;
     try {
       authority = authorityForRuntime(attempt.runtimeId);

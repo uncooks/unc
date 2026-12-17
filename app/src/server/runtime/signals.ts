@@ -4495,7 +4495,6 @@ async function handleRuntimeSignalCore(
         if (
           reason !== "sequence_superseded" ||
           signal.type !== "AgentSpawned" ||
-          signal.checkedOutHeadSha === undefined ||
           signal.spawnIncarnationId === undefined
         )
           return;
@@ -4519,14 +4518,48 @@ async function handleRuntimeSignalCore(
         const boundary = productionTaskEntityMutationBoundary(getDb());
         const committed = await runSignalFenced(db, (writer) =>
           boundary.mutateInTransaction(writer as Tx, owner.taskId, async (ownerTx) => {
-            const changed = await confirmCodeTargetCheckoutInTransaction(
-              ownerTx,
-              owner.taskId,
-              runtimeId,
-              signal,
-              false,
-            );
-            return { value: undefined, sources: changed ? ["tasks"] : [] };
+            // The reconnect snapshot can project the successor before its
+            // queued install receipt. Settle only this exact handoff.
+            const generation = signal.executionGeneration ?? 0;
+            const installed =
+              signal.worktreePath && signal.spawnIncarnationId
+                ? await ownerTx
+                    .update(agents)
+                    .set({ executionRepo: sql`${agents.executionRepo} - 'legacyPark'` })
+                    .where(
+                      and(
+                        eq(agents.taskId, owner.taskId),
+                        eq(agents.id, agentId),
+                        eq(agents.runtimeId, runtimeId),
+                        eq(agents.executionGeneration, generation),
+                        eq(agents.turnIncarnationId, signal.spawnIncarnationId),
+                        eq(agents.worktreePath, signal.worktreePath),
+                        sql`${agents.executionRepo}->'legacyPark'->>'runtimeId'=${runtimeId}`,
+                        sql`${agents.executionRepo}->'legacyPark'->>'worktreePath'=${signal.worktreePath}`,
+                        sql`coalesce(${agents.executionRepo}->'legacyPark'->>'wakeGeneration',${agents.executionRepo}->'legacyPark'->>'executionGeneration')=${String(generation)}`,
+                      ),
+                    )
+                    .returning({ id: agents.id })
+                : [];
+            const changed =
+              signal.checkedOutHeadSha !== undefined &&
+              (await confirmCodeTargetCheckoutInTransaction(
+                ownerTx,
+                owner.taskId,
+                runtimeId,
+                signal,
+                false,
+              ));
+            return {
+              value: undefined,
+              sources: installed.length
+                ? changed
+                  ? ["agents", "tasks"]
+                  : ["agents"]
+                : changed
+                  ? ["tasks"]
+                  : [],
+            };
           }),
         );
         if (committed)
@@ -4851,7 +4884,7 @@ async function handleRuntimeSignalCore(
                 if (
                   !signal.spawnIncarnationId ||
                   park.runtimeId !== runtimeId ||
-                  park.executionGeneration !== generation ||
+                  (park.wakeGeneration ?? park.executionGeneration) !== generation ||
                   park.worktreePath !== signal.worktreePath ||
                   current.worktreePath !== park.worktreePath
                 ) {

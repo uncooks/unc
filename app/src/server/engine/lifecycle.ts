@@ -1,3 +1,4 @@
+import { assertParkDispatch, parkSiblings, preservesPark } from "./legacy-park";
 import { allocateMcpRevision } from "@/server/runtime/mcp-config-revision";
 import { executionGitRepository } from "@/server/git/verified-repository-owner";
 import { sameRepositoryUrl } from "@/server/git/repo-url";
@@ -2235,7 +2236,10 @@ export async function executeSpawnWorker(
         ],
         initialPrompt: launch.initialPrompt,
         sessionId: launch.sessionId,
-        sessionResumePolicy: launch.sessionResumePolicy,
+        sessionResumePolicy:
+          opts.gitConfig?.legacyPark?.localBranch && launch.sessionId
+            ? "required"
+            : launch.sessionResumePolicy,
         forkFrom: opts.forkFrom,
         spawnIncarnationId: launch.spawnIncarnationId,
         continueInput,
@@ -4943,6 +4947,8 @@ export async function dispatchSpawnFenced(
     const [row] = await tx
       .select({
         managerAuthority: agentManagerAuthoritySql(agents.id),
+        branchName: agents.branchName,
+        wireName: agents.wireName,
         executionRepo: agents.executionRepo,
         worktreePath: agents.worktreePath,
         executionGeneration: agents.executionGeneration,
@@ -4972,6 +4978,14 @@ export async function dispatchSpawnFenced(
     )
       throw new SessionSupersededError("Manager authority changed before spawn dispatch");
     assertParkedSpawn(row, expiries);
+    await assertParkDispatch(
+      tx,
+      task,
+      opts.agentId,
+      row.wireName,
+      expiries.find((e) => e.legacyPark)?.legacyPark,
+      freezeCodeTargetLaunch(task),
+    );
     if (opts.gitRepoOwner) assertSpawnGitExecution(opts.gitRepoOwner, row.executionRepo);
     if (await readTaskExecutionPaused(tx, { taskId: opts.taskId, agentId: opts.agentId }))
       throw new TaskExecutionPausedBeforeDispatchError();
@@ -5051,6 +5065,7 @@ export async function respawnAgent(
       pinnedRuntime: runtimes,
       pinnedEligible: runtimeTaskEligibilitySql(),
       pinnedConnected: runtimeConnectedSql(opts?.now),
+      validator: roles.isValidator,
       validationReservation: {
         validationId: validations.id,
         runtimeId: validations.reservedRuntimeId,
@@ -5062,6 +5077,7 @@ export async function respawnAgent(
     .leftJoin(workflows, eq(workflows.id, tasks.workflowId))
     .leftJoin(users, eq(users.id, tasks.createdBy))
     .leftJoin(runtimes, eq(runtimes.id, tasks.runtimeId))
+    .leftJoin(roles, eq(roles.id, agents.roleId))
     .leftJoin(
       validations,
       and(
@@ -5153,6 +5169,7 @@ export async function respawnAgent(
         throw new CodeTargetRepositoryMismatchError(
           `The code target checkout is unavailable: ${err.message}`,
         );
+      if (agent.executionRepo?.kind === "git" && agent.executionRepo.legacyPark) throw err;
       if (!opts?.manual || !(err instanceof ExecutionRepoUnavailableError)) throw err;
       agent = await requireExecutionInvalidationTeardown(db, agent);
       executionTarget = await resolveNewAgentExecutionTarget(
@@ -5325,13 +5342,14 @@ export async function respawnAgent(
   const managerAuthority = snapshot.managerAuthority;
   const attempt = opts?.spawnAttempt;
   const credentialUse = attempt ? await readSpawnCredentialUse(db, attempt) : null;
-  if (credentialUse) assertParkedSpawn(agent, credentialUse.expiries);
+  if (credentialUse) assertParkedSpawn(agent, credentialUse.expiries, true);
   if (executionTarget.snapshot.kind === "git" && executionTarget.snapshot.legacyPark) {
     const park = executionTarget.snapshot.legacyPark;
     if (
       agent.worktreePath !== park.worktreePath ||
       rt.id !== park.runtimeId ||
-      agent.executionGeneration !== park.executionGeneration
+      (park.localBranch && agent.branchName !== park.localBranch.branch) ||
+      agent.executionGeneration !== (park.wakeGeneration ?? park.executionGeneration)
     )
       throw new SessionSupersededError("Parked execution moved");
   }
@@ -5702,6 +5720,47 @@ export async function respawnAgent(
 
     const taskUser = snapshot.user ?? undefined;
 
+    const gitConfig = await buildExecutionSpawnGitConfig(db, executionTarget, {
+      worktree: gitWorktree,
+      user: taskUser,
+      // The resolver ignores this value when a fresh reset selected another project.
+      preloadedOverride: snapshot.commitProjectId
+        ? { projectId: snapshot.commitProjectId, gitEmail: snapshot.commitEmailOverride }
+        : undefined,
+      actor: { userId: task.createdBy },
+      wireName: agent.wireName,
+      fresh: reissueRepo !== undefined && !mainReissue,
+      renew: mainExpiry?.repoUrl === reissueRepo ? mainReissue : undefined,
+      retained: mainExpiry?.repoUrl !== reissueRepo ? mainReissue : undefined,
+    });
+    if (
+      gitConfig &&
+      !executionTarget.snapshot.readOnly &&
+      (agent.wireName === "coordinator" || !snapshot.validator)
+    )
+      gitConfig.assignedBranchOnly = true;
+    if (gitConfig?.legacyPark?.localBranch) {
+      const work = gitConfig.worktree;
+      if (
+        work.type !== "Branch" ||
+        work.branch !== gitConfig.legacyPark.localBranch.branch ||
+        work.adoptRemoteHead ||
+        work.expectedRemoteHeadSha ||
+        work.adoptLocalExpectedSha ||
+        "startPointSha" in work ||
+        "reviewHeadSha" in work ||
+        !executionTarget.pinnedRepository ||
+        (agent.wireName === "coordinator" && !preservesPark(task, work.branch, codeTargetLaunch))
+      )
+        throw new SessionSupersededError("Parked branch launch changed");
+      const siblings = await parkSiblings(
+        db,
+        agent.id,
+        gitConfig.legacyPark,
+        executionTarget.pinnedRepository,
+      );
+      if (siblings.length) gitConfig.legacyPark = { ...gitConfig.legacyPark, siblings };
+    }
     await executeSpawnWorker({
       db,
       coordinatorRuntimeId: rt.id,
@@ -5715,19 +5774,7 @@ export async function respawnAgent(
         ? (committedLaunch.effort ?? undefined)
         : resolveSpawnEffort(agent.agentConfig, rt.availableAdapters),
       sessionId: freshExecutionReset ? undefined : (agent.sessionId ?? undefined),
-      gitConfig: await buildExecutionSpawnGitConfig(db, executionTarget, {
-        worktree: gitWorktree,
-        user: taskUser,
-        // The resolver ignores this value when a fresh reset selected another project.
-        preloadedOverride: snapshot.commitProjectId
-          ? { projectId: snapshot.commitProjectId, gitEmail: snapshot.commitEmailOverride }
-          : undefined,
-        actor: { userId: task.createdBy },
-        wireName: agent.wireName,
-        fresh: reissueRepo !== undefined && !mainReissue,
-        renew: mainExpiry?.repoUrl === reissueRepo ? mainReissue : undefined,
-        retained: mainExpiry?.repoUrl !== reissueRepo ? mainReissue : undefined,
-      }),
+      gitConfig,
       linkedRepos,
       requireCurrentLinkedSlug,
       autoResumeOnQuota: opts?.autoResumeOnQuota ?? project.autoResumeOnQuota,
