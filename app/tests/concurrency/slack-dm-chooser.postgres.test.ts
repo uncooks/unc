@@ -115,11 +115,12 @@ describePostgres("core DM decision protocol", () => {
     const f = await createSlackCoreHarness(seed.db, {
       mapped,
       fake: {
-        async onUpdate(args) {
+        onUpdate(args) {
           if (rejectRefresh && isJsonObject(args) && args.channel === channel) {
             rejectRefresh = false;
-            throw new SlackApiError("chat.update", "invalid_blocks");
+            return Promise.reject(new SlackApiError("chat.update", "invalid_blocks"));
           }
+          return Promise.resolve();
         },
         replies: messages,
         members: {
@@ -3186,7 +3187,7 @@ describePostgres("core DM decision protocol", () => {
               channel: projection.channelId,
               metadata: { event_payload: { marker: projection.createMarker } },
               blocks: [],
-              text: expect.stringContaining("chooser is closed"),
+              text: "This chooser is closed. Send a new message to start again.",
             },
           });
       } finally {
