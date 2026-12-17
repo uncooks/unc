@@ -199,16 +199,26 @@ export function catchUpRepositoryReads(queryClient: QueryClient): Promise<void> 
  * A project change can retire a remote, move its default or revoke its
  * integration coverage, and a membership change can revoke access, so nothing
  * these reads cached may be shown again; mounted readers fetch anew.
+ *
+ * `keepDefaultChecks` leaves the unscoped branch checks to the caller that
+ * already refreshed them, so each is read once per change.
  */
-export async function resetRepositoryReads(queryClient: QueryClient, projectId?: string) {
+export async function resetRepositoryReads(
+  queryClient: QueryClient,
+  projectId?: string,
+  { keepDefaultChecks = false } = {},
+) {
   const filters = {
     predicate: (query: { queryKey: QueryKey }) => {
       const head = query.queryKey[0];
-      if (!Array.isArray(head) || !REPOSITORY_READ_PATHS.has((head as string[]).join(".")))
-        return false;
-      if (projectId === undefined) return true;
-      const second = query.queryKey[1] as { input?: { projectId?: string } } | undefined;
-      return second?.input?.projectId === projectId;
+      if (!Array.isArray(head)) return false;
+      const path = (head as string[]).join(".");
+      if (!REPOSITORY_READ_PATHS.has(path)) return false;
+      const input = (
+        query.queryKey[1] as { input?: { projectId?: string; scope?: object } } | undefined
+      )?.input;
+      if (keepDefaultChecks && path === "project.checkBranchExists" && !input?.scope) return false;
+      return projectId === undefined || input?.projectId === projectId;
     },
   };
   await queryClient.cancelQueries(filters);
@@ -979,7 +989,8 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       add(utils.project.listLinks.invalidate());
       add(utils.projectRemotes.list.invalidate(undefined, replaceColdRead));
       for (const projectId of projectIds) {
-        add(resetRepositoryReads(queryClient, projectId));
+        // The signal's receipt already refreshed the default branch checks.
+        add(resetRepositoryReads(queryClient, projectId, { keepDefaultChecks: true }));
         add(utils.projectRemotes.get.invalidate({ projectId }, replaceColdRead));
         add(utils.project.getWebhookStatus.invalidate({ id: projectId }));
         add(refreshEligibility(utils, projectId));

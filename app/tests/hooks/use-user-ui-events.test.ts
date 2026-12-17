@@ -954,7 +954,7 @@ describe("connection edge during visibility catch-up", () => {
     },
   );
 
-  it("refreshes coverage and default branch checks but leaves task pins alone on projectChanged", async () => {
+  it("refreshes coverage and default branch checks at once and task pins once with the project's reset on projectChanged", async () => {
     const f = providerHarness();
     const projectId = scope.projectId;
     const branch = { projectId, branch: "release" };
@@ -978,10 +978,13 @@ describe("connection edge during visibility catch-up", () => {
     expect(check.read).toHaveBeenCalledOnce();
     expect(pinned.read).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(200);
+    // The signal expired the pin's grant; the reset reads it again, and
+    // leaves the default check to the read the receipt already started.
     expect(check.read).toHaveBeenCalledOnce();
-    expect(pinned.read).not.toHaveBeenCalled();
+    expect(pinned.read).toHaveBeenCalledOnce();
     expect(coverage.read).toHaveBeenCalledOnce();
     check.release();
+    pinned.release();
     coverage.release();
     await settle();
   });
@@ -1040,7 +1043,14 @@ describe("connection edge during visibility catch-up", () => {
     expect(queryClient.getQueryData(reads[0] ?? [])).toEqual({ cached: true });
 
     await vi.advanceTimersByTimeAsync(200);
-    for (const key of reads) expect(queryClient.getQueryData(key)).toBeUndefined();
+    // The default check is refreshed on receipt instead: kept, marked stale.
+    const [setupRead, defaultCheck, ...pinnedReads] = reads;
+    for (const key of [setupRead ?? [], ...pinnedReads])
+      expect(queryClient.getQueryData(key)).toBeUndefined();
+    expect(queryClient.getQueryState(defaultCheck ?? [])).toMatchObject({
+      data: { cached: true },
+      isInvalidated: true,
+    });
     expect(queryClient.getQueryData(otherProject)).toEqual({ cached: true });
 
     f.send({ type: "projectListChanged" });

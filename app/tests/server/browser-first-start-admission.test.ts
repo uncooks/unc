@@ -1,3 +1,7 @@
+// First: the branch-check mock below must be what first-start binds. Loading
+// it through a module that reaches the real runtime-pinning first would let a
+// circular import hand first-start the unmocked check.
+import { executeCanonicalFirstStart } from "@/server/task-state/seams/first-start";
 import {
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
   type RuntimeCommandBody,
@@ -52,7 +56,6 @@ import {
   reconcileAdmittedTaskResumeOwner,
   resumeTaskExecution,
 } from "@/server/engine/task-pause";
-import { executeCanonicalFirstStart } from "@/server/task-state/seams/first-start";
 import { deferredPostCommitWork } from "@/server/task-state/effects/deferred-dispatch";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { flushBackgroundWork } from "@/server/engine/background";
