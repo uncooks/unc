@@ -203,8 +203,7 @@ export async function readSlackDmProjection(db: AppDb | Tx, id: string) {
     .where(eq(slackDmChooserProjections.id, id));
   return row ?? null;
 }
-async function projection(tx: Tx, root: InboxDelivery, inbox: InboxOccurrence) {
-  const data = slackRoutingPayloadSchema.parse(inbox.payload);
+async function lockProjection(tx: Tx, root: InboxDelivery) {
   const [saved] = await tx
     .select()
     .from(slackDmChooserProjections)
@@ -215,6 +214,11 @@ async function projection(tx: Tx, root: InboxDelivery, inbox: InboxOccurrence) {
       ),
     )
     .for("no key update");
+  return saved;
+}
+async function projection(tx: Tx, root: InboxDelivery, inbox: InboxOccurrence) {
+  const data = slackRoutingPayloadSchema.parse(inbox.payload);
+  const saved = await lockProjection(tx, root);
   if (saved) return saved;
   if (!data.channelId || !root.createProjectId) throw new RoutingRefusal("decision_missing");
   const [created] = await tx
@@ -320,7 +324,10 @@ export async function notifySlackDmDecision(
   }
   const state = root.decisionState;
   if (!state) return;
-  const row = await projection(tx, root, inbox);
+  // A replan can reach its deadline before installing a chooser.
+  const row =
+    input.reason === "expired" ? await lockProjection(tx, root) : await projection(tx, root, inbox);
+  if (!row) return;
   if (state.phase === "awaiting") {
     await refreshChoices(tx, row, root, inbox);
     await guardReplacement(tx, root);
