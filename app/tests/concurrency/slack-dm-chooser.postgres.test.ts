@@ -1978,6 +1978,28 @@ describePostgres("core DM decision protocol", () => {
     }
   });
 
+  async function retireBurst(taskId: string, retirement: "claim-retired" | "channel-closed") {
+    const [claim] = await seed.db
+      .select()
+      .from(taskSubscriptions)
+      .where(
+        and(eq(taskSubscriptions.taskId, taskId), eq(taskSubscriptions.keyScope, "decision-group")),
+      );
+    if (!claim?.channelId) throw new Error("missing bounded continuation");
+    const channelId = claim.channelId;
+    await right.db.transaction(async (tx) => {
+      if (retirement === "channel-closed") {
+        await closeTaskChannel(tx, channelId, "channel_archived");
+        return;
+      }
+      await tx.select().from(tasks).where(eq(tasks.id, taskId)).for("no key update");
+      const { lockTaskRoutingKeys } = await import("@/server/integrations/routing/claim-lifecycle");
+      const { releaseRoutingClaim } = await import("@/server/integrations/routing/claims");
+      await lockTaskRoutingKeys(tx, taskId);
+      await releaseRoutingClaim(tx, claim.id, "hard_expired");
+    });
+  }
+
   it.each(["claim-retired", "channel-closed"] as const)(
     "a burst waiting for its quote cannot bypass a %s continuation",
     async (retirement) => {
@@ -1988,29 +2010,7 @@ describePostgres("core DM decision protocol", () => {
         const second = await f.send("Burst admitted before continuation retirement");
         expect((await row(first.id)).activationGate).not.toBeNull();
         expect((await row(second.id)).status).not.toBe("settled");
-        const [claim] = await seed.db
-          .select()
-          .from(taskSubscriptions)
-          .where(
-            and(
-              eq(taskSubscriptions.taskId, taskId),
-              eq(taskSubscriptions.keyScope, "decision-group"),
-            ),
-          );
-        if (!claim?.channelId) throw new Error("missing bounded continuation");
-        const channelId = claim.channelId;
-        await right.db.transaction(async (tx) => {
-          if (retirement === "channel-closed") {
-            await closeTaskChannel(tx, channelId, "channel_archived");
-            return;
-          }
-          await tx.select().from(tasks).where(eq(tasks.id, taskId)).for("no key update");
-          const { lockTaskRoutingKeys } =
-            await import("@/server/integrations/routing/claim-lifecycle");
-          const { releaseRoutingClaim } = await import("@/server/integrations/routing/claims");
-          await lockTaskRoutingKeys(tx, taskId);
-          await releaseRoutingClaim(tx, claim.id, "hard_expired");
-        });
+        await retireBurst(taskId, retirement);
         await f.outboxPass();
         await processDecisionGroup(left.db, first.id);
         expect((await row(second.id)).decision).toBe("refused");
@@ -3004,6 +3004,81 @@ describePostgres("core DM decision protocol", () => {
       } finally {
         await left.query("RESET search_path");
         await keeper.query("DROP SCHEMA IF EXISTS dm_cutoff CASCADE");
+        f.dispose();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "terminal active burst failure transfers the fresh suffix after holder retirement (competing chooser: %s)",
+    async (competing) => {
+      const f = await fixture();
+      const d = integrationInboxDeliveries;
+      try {
+        const first = await f.send("Active burst");
+        const root = await row(first.id);
+        expect(root).toMatchObject({ decisionReserved: false, decisionState: { phase: "active" } });
+        const taskId = requiredId((await f.createdTasks())[0]);
+        await seed.db
+          .update(d)
+          .set({
+            decisionClaimToken: randomUUID(),
+            decisionClaimUntil: new Date(Date.now() + 60000),
+          })
+          .where(eq(d.id, first.id));
+        const failed = await f.send("First followup before holder retirement");
+        const next = await f.send("Fresh suffix before holder retirement");
+        for (const id of [failed.id, next.id])
+          expect(await row(id)).toMatchObject({
+            decisionGroupId: first.id,
+            status: "awaiting_decision",
+            taskId: null,
+          });
+        await retireBurst(taskId, "claim-retired");
+        const other = competing ? await f.send("Separate fresh chooser") : null;
+        if (other) expect((await f.root()).id).toBe(other.id);
+        await f.outboxPass();
+        await seed.db
+          .update(d)
+          .set({ decisionClaimToken: null, decisionClaimUntil: null })
+          .where(eq(d.id, first.id));
+        const poll = async () =>
+          runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db), {
+            now: new Date(Date.now() + 5000),
+          });
+        await poll();
+        expect(await row(failed.id)).toMatchObject({
+          decision: "refused",
+          reason: "burst_expired",
+        });
+        expect(await row(next.id)).toMatchObject({ status: "awaiting_decision", taskId: null });
+        expect(await row(first.id)).toMatchObject({
+          decisionReserved: !competing,
+          decisionState: { phase: "failed" },
+        });
+        if (other) {
+          await poll();
+          expect((await f.root()).id).toBe(other.id);
+          expect((await row(first.id)).decisionRetryAttempts).toBe(0);
+          await f.press(left.db, await f.token("existing", other.id));
+          await f.outboxPass();
+          await processDecisionGroup(left.db, other.id);
+          expect((await row(other.id)).decisionReserved).toBe(false);
+          await poll();
+        }
+        await poll();
+        expect(await row(first.id)).toMatchObject({
+          decisionReserved: false,
+          decisionRetryLastError: null,
+          decisionState: { fallbackRootId: next.id },
+        });
+        expect(await f.root()).toMatchObject({
+          id: next.id,
+          decisionGroupId: null,
+          decisionKey: root.decisionKey,
+          decisionSequence: 3,
+        });
+      } finally {
         f.dispose();
       }
     },

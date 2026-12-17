@@ -19,7 +19,7 @@ import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { dbNow } from "@/server/db/sql-clock";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { getIntegrationProvider, type InboxDelivery, type InboxOccurrence } from "./registry";
-import { lockDecisionGroup } from "./decision-lock";
+import { assertDecisionGroupLocked, lockDecisionGroup } from "./decision-lock";
 import {
   assertDecisionGroupLease,
   initialDecisionGroup,
@@ -140,12 +140,13 @@ export async function failDecisionGroup(
       { ...live.decisionState, drainedThrough: through },
       "runtime",
     );
-    const remaining = members.some(
+    const suffix = members.filter(
       (row) =>
         row.id !== leader?.id &&
         row.status !== "settled" &&
         row.reason !== "deleted_before_decision",
     );
+    const remaining = suffix.length > 0;
     await lockRoutingKeys(tx, [{ scope: "decision-group", key }]);
     const claims = await tx
       .select()
@@ -163,8 +164,7 @@ export async function failDecisionGroup(
       .set({
         status: "settled",
         settledAt: live.settledAt ?? dbNow(),
-        // Reopened positions need disposition, not a new intake reservation.
-        decisionReserved: live.decisionReserved && remaining,
+        decisionReserved: await suffixReservation(tx, live, suffix),
         ...(exhausted || !remaining ? finishedDecisionGroupDemand : {}),
         ...(remaining || runtime.more || drained.more ? { decisionDueAt: dbNow() } : {}),
         decisionState: {
@@ -195,6 +195,29 @@ export async function failDecisionGroup(
 }
 
 const d = integrationInboxDeliveries;
+
+/** An active holder accepts fresh positions without a chooser reservation.
+ * On failure they need one for transfer; owner-bound rearms do not. */
+async function suffixReservation(tx: Tx, root: InboxDelivery, suffix: InboxDelivery[]) {
+  if (!suffix.length) return false;
+  if (root.decisionReserved) return true;
+  if (
+    root.decisionState?.fallbackRootId ||
+    root.decisionState?.missingFallback ||
+    !suffix.some((row) => row.status === "awaiting_decision" && !row.inputRearmedAt && !row.taskId)
+  )
+    return false;
+  if (!root.decisionKey) throw new RoutingRetry("decision_missing");
+  assertDecisionGroupLocked(tx, root.decisionKey);
+  const [other] = await tx
+    .select({ id: d.id })
+    .from(d)
+    .where(sql`
+      ${d.decisionKey} = ${root.decisionKey} AND ${d.id} <> ${root.id}
+      AND ${d.decisionGroupId} IS NULL AND (${d.status} = 'awaiting_decision' OR ${d.decisionReserved})`)
+    .limit(1);
+  return !other;
+}
 
 async function lockedRecovery(tx: Tx, root: InboxDelivery) {
   if (!root.decisionKey) throw new RoutingRetry("decision_missing");
@@ -279,13 +302,14 @@ export async function recoverFailedDecisionGroup(
     .orderBy(asc(d.decisionSequence))
     .limit(1);
   if (
+    !root.decisionReserved ||
     state.fallbackRootId ||
     !first ||
     first.inputRearmedAt ||
     first.status !== "awaiting_decision"
   ) {
     await db.transaction(async (tx) => {
-      const { state: current, more, suffix } = await lockedRecovery(tx, root);
+      const { live, state: current, more, suffix } = await lockedRecovery(tx, root);
       if (suffix[0]?.id !== first?.id) throw new RoutingRetry("decision_group_changed");
       const end = current.nextSequence - 1;
       if (current.fallbackRootId && !current.missingFallback && current.fallbackThrough < end) {
@@ -310,12 +334,15 @@ export async function recoverFailedDecisionGroup(
         );
       }
       const waiting = current.fallbackThrough < end && !current.missingFallback;
+      // A competing chooser can finish between polls. Reclaim only a free
+      // slot; waiting for its release does not consume failure attempts.
+      const reserved = await suffixReservation(tx, live, suffix);
       await tx
         .update(d)
         .set({
           decisionState: current,
-          decisionReserved: root.decisionReserved && !!suffix.length,
-          ...(more
+          decisionReserved: reserved,
+          ...(more || (reserved && !root.decisionReserved)
             ? { decisionDueAt: dbNow() }
             : waiting || suffix.length
               ? { decisionDueAt: new Date((await dueWorkTime(tx)).getTime() + 1000) }
