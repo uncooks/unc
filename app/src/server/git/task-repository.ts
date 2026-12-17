@@ -130,13 +130,29 @@ function pinnedRepository(row: Remote, baseBranch: string): PinnedExecutionRepos
   };
 }
 
+/** Capture with a fresh project read, never across an authorization wait. */
+export function repositoryFactsSelection() {
+  return {
+    id: projects.id,
+    repoUrl: projects.repoUrl,
+    held: sql<boolean>`${projects.gitUpgrade} is not null`,
+    hasRemotes: sql<boolean>`exists(select 1 from ${remotes} where project_id=projects.id)`,
+  };
+}
+
+async function repositoryFacts(db: AppDbOrTx, projectId: string) {
+  const [facts] = await db
+    .select(repositoryFactsSelection())
+    .from(projects)
+    .where(eq(projects.id, projectId));
+  return facts;
+}
+
+export type RepositoryFacts = NonNullable<Awaited<ReturnType<typeof repositoryFacts>>>;
+
 export async function projectHasRepositoryRows(db: AppDbOrTx, projectId: string): Promise<boolean> {
-  const [row] = await db
-    .select({ id: remotes.id })
-    .from(remotes)
-    .where(eq(remotes.projectId, projectId))
-    .limit(1);
-  return row !== undefined || (await projectUpgradeHeld(db, projectId));
+  const facts = await repositoryFacts(db, projectId);
+  return facts !== undefined && (facts.held || facts.hasRemotes);
 }
 
 async function executionProject(db: AppDbOrTx, projectId: string, project?: ExecutionProject) {
@@ -155,22 +171,26 @@ export async function readTaskExecutionRepository(
   db: AppDbOrTx,
   task: TaskExecutionRepositoryInput,
   project?: ExecutionProject,
+  freshFacts?: RepositoryFacts,
 ): Promise<TaskExecutionRepository> {
-  if (await projectUpgradeHeld(db, task.projectId)) throw new TaskRepositoryExecutionHeld();
   const target = task.codeTarget;
   const needsGit = target !== null || task.deliveryCode === "required";
   if (task.remoteId === null) {
+    const facts =
+      freshFacts?.id === task.projectId ? freshFacts : await repositoryFacts(db, task.projectId);
+    if (facts?.held) throw new TaskRepositoryExecutionHeld();
     if (!needsGit) return { kind: "scratch" };
-    const owner = await executionProject(db, task.projectId, project);
-    if (await projectHasRepositoryRows(db, task.projectId)) {
+    if (!facts) throw new TaskRepositoryUnavailable();
+    if (facts.hasRemotes) {
       if (!taskRepositoryExecutionEnabled()) throw new TaskRepositoryExecutionHeld();
       throw new TaskRepositoryUnavailable();
     }
-    if (taskRepositoryExecutionEnabled() && (owner.repoUrl !== null || target !== null))
+    if (taskRepositoryExecutionEnabled() && (facts.repoUrl !== null || target !== null))
       throw new TaskRepositoryUnavailable();
     return { kind: "legacy" };
   }
   if (!taskRepositoryExecutionEnabled()) throw new TaskRepositoryExecutionHeld();
+  if (await projectUpgradeHeld(db, task.projectId)) throw new TaskRepositoryExecutionHeld();
   if (!needsGit || !task.baseBranch) throw new TaskRepositoryUnavailable();
   const owner = await executionProject(db, task.projectId, project);
   const row = await readProjectRemote(db, {

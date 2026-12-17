@@ -113,6 +113,7 @@ import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { actionCredentials } from "../helpers/action-envelope";
 import { must } from "../helpers/assert";
+import { verifiedGitExecution, FIXTURE_GIT_ROUTE } from "../helpers/verified-git-execution";
 import { buildMcpSession, createValidatorTopology, updateTaskPolicy } from "../helpers/fixtures";
 import { describePostgres } from "../helpers/postgres";
 import { seedSubmittedGoalChildResult, seedSubmittedResultV2 } from "../helpers/result-fixtures";
@@ -466,6 +467,7 @@ describePostgres("product SQL budgets", () => {
   });
   const h = createSqlBudgetHarness({
     label: "product-sql-budget",
+    verifiedGit: true,
     reportPrefix: "PRODUCT_SQL_BUDGET",
     labelEffects: true,
     labelSignals: true,
@@ -606,7 +608,7 @@ describePostgres("product SQL budgets", () => {
     expect(sqlCounts(teardown.queries)).toMatchObject({
       // Exact Exited pause-owner prefix, fresh terminal-owner settlement and repair rechecks.
       // The ordinary exit's loss decision reads are in the same receipt transaction.
-      statements: 125 + extra,
+      statements: 124 + extra,
       transactions: 10,
       rollbacks: 0,
     });
@@ -707,16 +709,17 @@ describePostgres("product SQL budgets", () => {
     );
     // Each validator's exit settles at the closed owner's frozen generation:
     // four fenced statements per validator.
+    // The cleanup owner and socket write share one authority gate per terminal stop.
     const capPins: Record<ProductFlow, number> = {
-      "accept-merge": 21,
-      "accept-merge-memories": 21,
-      "accept-merge-memories-200": 21,
-      "accept-merge-updates-16": 21,
-      "accept-merge-updates-200": 21,
-      accept: 21,
-      "accept-sets-1": 21,
-      "accept-sets-3": 39,
-      "accept-no-round": 4,
+      "accept-merge": 19,
+      "accept-merge-memories": 19,
+      "accept-merge-memories-200": 19,
+      "accept-merge-updates-16": 19,
+      "accept-merge-updates-200": 19,
+      accept: 19,
+      "accept-sets-1": 19,
+      "accept-sets-3": 35,
+      "accept-no-round": 3,
       // The child's closed notice: its admission and the goalie's wake.
       "goalie-accept": 8,
       "approve-plan": 2,
@@ -1512,6 +1515,12 @@ describePostgres("product SQL budgets", () => {
           roleNames: [],
         };
     const taskId = fixture.scaffold.taskId;
+    await h.db
+      .update(agents)
+      .set({
+        executionRepo: { kind: "scratch", projectId: fixture.scaffold.projectId, readOnly: false },
+      })
+      .where(eq(agents.taskId, taskId));
     await updateTaskPolicy(h.db, taskId, {
       deliveryCode: "not_required",
       resultRequirement: "required",
@@ -1868,7 +1877,11 @@ describePostgres("product SQL budgets", () => {
       );
       return { queries, checkouts };
     };
-    const { m, response } = await measure({
+    const {
+      m,
+      response,
+      run: measured,
+    } = await measure({
       flow,
       run,
       fixture: f.fixture,
@@ -1890,6 +1903,43 @@ describePostgres("product SQL budgets", () => {
           settled,
         }),
     });
+    // The physical socket write must fall inside the exact owner's lock
+    // transaction, not just follow a successful preflight on that session.
+    const stops = h
+      .runFrames(measured)
+      .filter((frame) => frame.type === "StopAgent" && frame.command.reason === "task terminal");
+    if (run !== "replay") expect(stops.length).toBeGreaterThan(0);
+    const tail = must(m.buckets.teardown, "terminal teardown").queries;
+    for (const frame of stops) {
+      const leases = tail.filter(
+        (q) =>
+          q.sql.includes("AS effect_commit_clock") &&
+          q.label === "effect:worktree_cleanup" &&
+          (q.completedAt ?? Infinity) <= frame.sentAt &&
+          tail.some(
+            (commit) =>
+              commit.transaction === q.transaction &&
+              commit.kind === "commit" &&
+              commit.issuedAt >= frame.sentAt,
+          ),
+      );
+      expect(leases).toHaveLength(1);
+      const tx = must(leases[0], "fenced socket send").transaction;
+      const reads = tail
+        .filter((q) => q.transaction === tx && (q.completedAt ?? Infinity) <= frame.sentAt)
+        .map((q) => q.sql);
+      expect(reads).toEqual(
+        expect.arrayContaining([
+          expect.stringMatching(/from "runtime_authority_gates".*for share/),
+          expect.stringMatching(/from "tasks".*for no key update/),
+          expect.stringContaining('for update of "task_states"'),
+          expect.stringMatching(
+            /from "agents".*"execution_generation".*"turn_incarnation_id".*"worktree_path".*for share/,
+          ),
+          expect.stringMatching(/from "task_effects".*"lease_token".*for update/),
+        ]),
+      );
+    }
     assertClassified(m);
     if (f.merge) {
       // A local provider_merge_unresolved continuation is not an external failure.
@@ -2656,11 +2706,11 @@ describePostgres("product SQL budgets", () => {
         // Status-refresh discovery shares the task-lock checkout.
         // Exact prior-exit, retirement-witness and pass-capture reads: +3 in teardown.
         // The close retires the task's ambiguous runtime inputs: +1 statement.
-        statements: 1175,
-        transactions: 101,
+        statements: 1171,
+        transactions: 97,
         savepoints: 19,
         releases: 19,
-        checkouts: 327,
+        checkouts: 319,
       });
       finals.push(unscopedPublicationFinals(m).length);
     }
@@ -2691,7 +2741,7 @@ describePostgres("product SQL budgets", () => {
       // counted while matching the complete combination of legal stop orders.
       expect(sqlCounts(total.queries, total.checkouts)).toMatchObject({
         // Empty cutover and runtime inventory polls remain in the idle bucket.
-        // 39 gate controls, less two card/due-work statements coalesced by
+        // 35 gate controls, less two card/due-work statements coalesced by
         // root finalization. Each presentation-mutation card cursor publishes
         // its entity frame: a capture in the writer plus a recovery-marker
         // transaction.
@@ -2705,11 +2755,11 @@ describePostgres("product SQL budgets", () => {
         // Status-refresh discovery shares the task-lock checkout in either order.
         // Exact prior-exit, retirement-witness and pass-capture reads: +3 in teardown.
         // The close retires the task's ambiguous runtime inputs: +1 statement.
-        statements: order === "ack-first" ? 1175 : 1179,
-        transactions: 101,
+        statements: order === "ack-first" ? 1171 : 1175,
+        transactions: 97,
         savepoints: 19,
         releases: 19,
-        checkouts: 327,
+        checkouts: 319,
       });
       expect(sqlCounts(due.queries, due.checkouts)).toMatchObject({
         // One required postcommit slot wake adds 4 statements / 1 transaction,
@@ -2813,9 +2863,9 @@ describePostgres("product SQL budgets", () => {
           // The close retires the task's ambiguous runtime inputs: +1 statement.
           // The merge's memory graph refresh scans the project for short chunks
           // in its own statement: +1 statement and checkout.
-          statements: merging ? (cold ? 1356 : 1349) : cold ? 886 : 879,
-          transactions: merging ? (cold ? 114 : 113) : cold ? 76 : 75,
-          checkouts: merging ? (cold ? 347 : 345) : cold ? 249 : 247,
+          statements: merging ? (cold ? 1354 : 1347) : cold ? 884 : 877,
+          transactions: merging ? (cold ? 112 : 111) : cold ? 74 : 73,
+          checkouts: merging ? (cold ? 344 : 342) : cold ? 245 : 243,
           savepoints: merging ? 12 : 11,
           releases: merging ? 12 : 11,
           rollbacks: 0,
@@ -3082,6 +3132,7 @@ describePostgres("product SQL budgets", () => {
           .insert(agents)
           .values({
             taskId: childId,
+            ...verifiedGitExecution(scaffold.projectId),
             runtimeId,
             roleId: scaffold.coordinatorRoleId,
             state: "unknown",
@@ -3687,6 +3738,23 @@ describePostgres("product SQL budgets", () => {
   /** A second, never-started task in a live fixture's project: its first start spawns the coordinator. */
   async function startTaskFixture(unrelatedOwners = 0): Promise<MutationFixture> {
     const fixture = await h.createLiveTask(await freshAccount());
+    fixture.peer.responders.set("ProviderOp", {
+      ackResult: (command) => {
+        expect(command).toMatchObject({
+          repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+          provider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+          op: { type: "probe" },
+        });
+        return {
+          ok: true,
+          value: {
+            gitProvider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+            repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+            defaultBranch: "main",
+          },
+        };
+      },
+    });
     const s = fixture.scaffold;
     const unrelatedTaskIds: string[] = [];
     for (let index = 0; index < unrelatedOwners; index++) {

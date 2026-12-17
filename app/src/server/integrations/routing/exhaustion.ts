@@ -48,8 +48,8 @@ export async function sweepExhaustion(
     lockMs: number;
     signal?: AbortSignal;
     deadline?: number;
-    probe?: (tx: Tx) => Promise<boolean>;
-    pages: ((tx: Tx, limit: number, after?: Position) => Promise<Position[]>)[];
+    probe?: (tx: AppDb) => Promise<boolean>;
+    pages: ((tx: AppDb, limit: number, after?: Position) => Promise<Position[]>)[];
     settle: (tx: Tx, id: string) => Promise<void>;
   },
 ) {
@@ -119,7 +119,7 @@ export async function sweepExhaustion(
         options.probe &&
         !state.busy.length &&
         !state.streams.some((stream) => stream.after) &&
-        !(await bounded(options.probe))
+        !(await options.probe(db))
       )
         return;
       let left = size;
@@ -141,7 +141,8 @@ export async function sweepExhaustion(
         const page = pages[index];
         if (!stream || !page) throw new Error("Missing exhaustion stream");
         const limit = Math.min(left, stream.quota - stream.inspected);
-        const rows = await bounded((tx) => page(tx, limit, stream.after));
+        check();
+        const rows = await page(db, limit, stream.after);
         check();
         for (const row of rows) {
           const busy = await inspect(row.id);

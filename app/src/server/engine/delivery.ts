@@ -2374,6 +2374,8 @@ interface DrainPreflight {
   /** The tentative FIFO head; admission re-proves it under the locks. */
   head: PendingInputRow | null;
   headTrigger: PendingInputTrigger;
+  firstStartInbox: string | null;
+  plainAssignment: boolean;
   hasRows: boolean;
   dormantTaskIds: string[];
   /** A claim whose incarnation is not the agent's current one. */
@@ -2442,6 +2444,8 @@ async function readDrainPreflight(
         outcome: taskStates.outcome,
       },
       head: pendingAgentInputs,
+      firstStartInbox: tasks.inboxDeliveryId,
+      hasForgeStart: sql<boolean>`${tasks.integrationProvenance}->'forgeStart' IS NOT NULL`,
       triggerId: events.id,
       triggerType: sql<string | null>`${events.payload}->>'type'`,
       triggerKind: sql<string | null>`${events.payload}->>'kind'`,
@@ -2468,6 +2472,7 @@ async function readDrainPreflight(
     .leftJoin(runtimes, eq(runtimes.id, agents.runtimeId))
     .leftJoin(taskStates, eq(taskStates.taskId, agents.taskId))
     .leftJoin(pendingAgentInputs, eq(pendingAgentInputs.id, headId))
+    .leftJoin(tasks, eq(tasks.id, pendingAgentInputs.taskId))
     .leftJoin(
       events,
       and(
@@ -2490,6 +2495,13 @@ async function readDrainPreflight(
     runtime: row.runtime,
     ownerState: row.ownerState,
     head: row.head,
+    firstStartInbox: row.firstStartInbox,
+    plainAssignment: !!(
+      row.head?.kind === "task_assignment" &&
+      row.head.notificationId?.startsWith("first-start-assignment:") &&
+      !transportGuard(row.head) &&
+      !row.hasForgeStart
+    ),
     headTrigger: row.triggerId === null ? null : { type: row.triggerType, kind: row.triggerKind },
     hasRows: row.hasRows,
     dormantTaskIds: row.dormantTaskIds,
@@ -3054,6 +3066,8 @@ class PendingInputAssessGateError extends PendingInputPreDispatchStaleError {
 /** What the prepared send was built for; admission claims only this exact head. */
 /** What the claim admission and the final fence check for one row's send. */
 interface PendingInputClaimWitness {
+  /** Advisory only: both owner transactions must confirm the task has no forge binding. */
+  plainAssignment: boolean;
   id: string;
   fingerprint: string;
   agentId: number;
@@ -3112,7 +3126,9 @@ async function admitPendingInputClaim(
         .limit(1)
     )[0];
   if (!row) throw new PendingInputHeadMovedError();
-  const remote = await prepareInputAuthority(db, row, witness.executionGeneration);
+  const remote = witness.plainAssignment
+    ? null
+    : await prepareInputAuthority(db, row, witness.executionGeneration);
   type Admission = PendingInputAdmission | { refused: "moved" | "stale" | "assess" | "ordered" };
   let uncollected: ((db: AppDb) => Promise<void>)[] = [];
   const admit = async (tx: Tx): Promise<Admission> => {
@@ -3140,6 +3156,7 @@ async function admitPendingInputClaim(
       .select({
         id: tasks.id,
         inboxDeliveryId: tasks.inboxDeliveryId,
+        provenance: tasks.integrationProvenance,
       })
       .from(tasks)
       .where(inArray(tasks.id, taskIds))
@@ -3182,6 +3199,7 @@ async function admitPendingInputClaim(
     const targetTaskState = lockedTaskStates.find((state) => state.taskId === witness.taskId);
     if (
       lockedTasks.length !== taskIds.length ||
+      (witness.plainAssignment && !!task?.provenance?.forgeStart) ||
       !task ||
       !taskState ||
       (taskState.phase === "closed" && !closedTaskAdmitsInput(taskState, row)) ||
@@ -3391,7 +3409,12 @@ async function pendingInputFinalDispatchFence(
   authority: SessionAuthority | undefined,
   witness: Pick<
     PendingInputClaimWitness,
-    "agentId" | "taskId" | "runtimeId" | "executionGeneration" | "staleBlockerIds"
+    | "agentId"
+    | "taskId"
+    | "runtimeId"
+    | "executionGeneration"
+    | "staleBlockerIds"
+    | "plainAssignment"
   >,
   claim: PendingInputDispatchClaim,
   dispatch: () => void,
@@ -3400,7 +3423,9 @@ async function pendingInputFinalDispatchFence(
 ): Promise<void> {
   let uncollected: ((db: AppDb) => Promise<void>)[] = [];
   if (!(await checkpointInput(db, claim.row))) throw new PendingInputPreDispatchStaleError();
-  const remote = await prepareInputAuthority(db, claim.row, witness.executionGeneration);
+  const remote = witness.plainAssignment
+    ? null
+    : await prepareInputAuthority(db, claim.row, witness.executionGeneration);
   const fence = async (writer: AppDbOrTx) => {
     uncollected = [];
     const tx = writer as Tx;
@@ -3427,8 +3452,8 @@ async function pendingInputFinalDispatchFence(
     await lockLinkedChildInputParent(tx, linkedPermission);
     const handoffPermission = await prelockPendingHandoffReturn(tx, claim.row);
     const taskIds = [...new Set([claim.row.taskId, witness.taskId])].sort();
-    await tx
-      .select({ id: tasks.id })
+    const lockedTasks = await tx
+      .select({ id: tasks.id, provenance: tasks.integrationProvenance })
       .from(tasks)
       .where(inArray(tasks.id, taskIds))
       .orderBy(...parentFirstTaskOrder)
@@ -3507,6 +3532,8 @@ async function pendingInputFinalDispatchFence(
       agent.executionGeneration !== witness.executionGeneration ||
       agent.turnIncarnationId !== claim.sentSpawnIncarnationId ||
       states.length !== taskIds.length ||
+      (witness.plainAssignment &&
+        !lockedTasks.some((t) => t.id === claim.row.taskId && !t.provenance?.forgeStart)) ||
       states.some(
         (state) =>
           (state.phase === "closed" && !closedTaskAdmitsInput(state, claim.row)) ||
@@ -4054,7 +4081,7 @@ async function sendPendingInputPrefix(
       excludedRowIds.push(row.id);
       continue;
     }
-    if (!(await decisionRuntimeInputReady(db, row))) {
+    if (!(await decisionRuntimeInputReady(db, row, undefined, { id: pre.firstStartInbox }))) {
       excludedRowIds.push(row.id);
       examined += 1;
       continue;
@@ -4239,6 +4266,7 @@ async function sendPendingInputPrefix(
       excludedRowIds: [...excludedRowIds],
       fenceExemptOnly: heldByDreamWake,
       rearm: pre.staleClaims,
+      plainAssignment: pre.plainAssignment,
       ...(opts?.assessGate === undefined ? {} : { assessGate: opts.assessGate }),
       ...(unavailableNote === undefined ? {} : { unavailableUploadsNote: unavailableNote }),
       ...(staleBlockerIds === undefined ? {} : { staleBlockerIds }),

@@ -1,3 +1,4 @@
+import { allocateMcpRevision } from "@/server/runtime/mcp-config-revision";
 import { executionGitRepository } from "@/server/git/verified-repository-owner";
 import { sameRepositoryUrl } from "@/server/git/repo-url";
 import { lockExecutionCredentialCoverage } from "@/server/git/remote-credentials";
@@ -2058,14 +2059,26 @@ export function executeSpawnWorker(opts: ExecuteSpawnWorkerOptions): Promise<voi
 export async function executeSpawnWorker(
   opts: ExecuteSpawnWorkerOptions,
 ): Promise<CommandAckMessage | void> {
-  const [host] = await opts.db
-    .select({ taskId: tasks.id, kind: tasks.kind, workflowId: tasks.workflowId })
-    .from(tasks)
-    .innerJoin(agents, eq(agents.taskId, tasks.id))
-    .where(eq(agents.id, opts.workerAgentId))
-    .limit(1);
-  if (!host) throw new Error(`agent ${String(opts.workerAgentId)} has no task`);
-  if (isPatHost(host)) throw new McpToolError("PAT hosts cannot run agents");
+  const attempt = opts.spawnAttempt;
+  const checkHost = (host: {
+    taskId: string;
+    kind: typeof tasks.$inferSelect.kind;
+    workflowId: string | null;
+  }) => {
+    if (isPatHost(host)) throw new McpToolError("PAT hosts cannot run agents");
+    if (attempt && attempt.taskId !== host.taskId)
+      throw new SessionSupersededError("Spawn task changed");
+  };
+  if (!attempt || opts.preparedLaunch) {
+    const [host] = await opts.db
+      .select({ taskId: tasks.id, kind: tasks.kind, workflowId: tasks.workflowId })
+      .from(tasks)
+      .innerJoin(agents, eq(agents.taskId, tasks.id))
+      .where(eq(agents.id, opts.workerAgentId))
+      .limit(1);
+    if (!host) throw new Error(`agent ${String(opts.workerAgentId)} has no task`);
+    checkHost(host);
+  }
   if (
     opts.spawnAttempt &&
     (opts.spawnAttempt.agentId !== opts.workerAgentId ||
@@ -2087,6 +2100,7 @@ export async function executeSpawnWorker(
   const launch =
     opts.preparedLaunch ??
     (await prepareAgentLaunch(opts.db, {
+      checkHost,
       agentId: opts.workerAgentId,
       executionGeneration: opts.executionGeneration,
       agentConfig: {
@@ -2118,6 +2132,7 @@ export async function executeSpawnWorker(
       const [projectRow] = await db
         .select({
           taskId: tasks.id,
+          mcpRevision: allocateMcpRevision,
           managerAuthority: agentManagerAuthoritySql(agents.id),
           taskKind: tasks.kind,
           projectId: tasks.projectId,
@@ -2147,7 +2162,7 @@ export async function executeSpawnWorker(
   let { mcpConfigRevision, servers: customServers } = await loadAgentMcpConfig(
     opts.db,
     opts.workerAgentId,
-    { refreshExpiring: true },
+    { refreshExpiring: true, revision: projectRow.mcpRevision },
   );
 
   customServers = await filterMcpServersForRuntime(
@@ -2162,7 +2177,7 @@ export async function executeSpawnWorker(
       opts.coordinatorRuntimeId,
       spawnAgentCommand({
         agentId: String(opts.workerAgentId),
-        taskId: host.taskId,
+        taskId: projectRow.taskId,
         executionGeneration: opts.executionGeneration,
         adapterType: opts.adapterType,
         config: {

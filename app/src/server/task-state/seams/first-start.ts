@@ -92,6 +92,7 @@ import {
   pinnedRepositoryMatchesSnapshot,
   readPinnedRepositoryReadiness,
   readTaskExecutionRepository,
+  repositoryFactsSelection,
   taskRepositoryExecutionEnabled,
   TaskRepositoryUnavailable,
 } from "@/server/git/task-repository";
@@ -1069,6 +1070,7 @@ async function prepareFirstStart(
       },
       memoryRepairOnly: terminalMemoryRepairOnlySql(db, input.task.id),
       project: projectRepoSelection(),
+      repositoryFacts: repositoryFactsSelection(),
       runtime: runtimes,
       runtimeEligible: runtimeTaskEligibilitySql(),
       recordedAgent: agents,
@@ -1132,7 +1134,7 @@ async function prepareFirstStart(
   // required for new admission and again by every dispatch of a pending receipt.
   const taskRepository = recordedLaunchOwner
     ? null
-    : await readTaskExecutionRepository(db, input.task, project);
+    : await readTaskExecutionRepository(db, input.task, project, preparation?.repositoryFacts);
   const managerAuthority = hasManagerAuthority({
     source: "runtime",
     role: "coordinator",
@@ -2274,6 +2276,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       await preCreateWorkflowAgents(tx as AppDb & Tx, task.id, tx, lockedTaskPrefix, {
         task,
         workflow: workerWorkflow,
+        repository: lockedRepository,
       });
       await armTaskInputMailbox(tx, task.id);
       await markChannelStatusDirty(tx, task.id);

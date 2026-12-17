@@ -60,6 +60,7 @@ export async function decisionRuntimeInputReady(
     prefix: LockedLifecycleTaskPrefix;
     task: Pick<typeof tasks.$inferSelect, "id" | "inboxDeliveryId">;
   },
+  advisoryInbox?: { id: string | null },
 ): Promise<boolean> {
   if (
     owner &&
@@ -71,7 +72,7 @@ export async function decisionRuntimeInputReady(
   const delivery = await sourceDelivery(
     db,
     row,
-    owner ? { id: owner.task.inboxDeliveryId } : undefined,
+    owner ? { id: owner.task.inboxDeliveryId } : advisoryInbox,
   );
   if (!delivery?.decisionSequence) return true;
   const [root] = await db
