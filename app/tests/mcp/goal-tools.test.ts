@@ -5092,8 +5092,10 @@ async function goalChildPlan(
     validationEffort,
   });
   child.projectId = goal.projectId;
-  await seedVerifiedGitTaskAgents(db, child);
-  if (input.withValidator) await makeWorkerValidator(db, child.workerRoleId);
+  if (input.withValidator) {
+    await seedVerifiedGitTaskAgents(db, child);
+    await makeWorkerValidator(db, child.workerRoleId);
+  }
   const childSession = buildMcpSession(child, "coordinator", {
     taskKind: "regular",
     requirePlanApproval: true,
