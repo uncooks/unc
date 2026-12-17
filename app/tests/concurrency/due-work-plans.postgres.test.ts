@@ -53,7 +53,9 @@ import {
   describePostgres,
   instrumentPostgresPool,
   postgresTestUrl,
+  runPostgresCleanup,
   scratchDatabasePrefix,
+  trackPostgresPoolClosure,
   withDatabase,
   type QueryParam,
 } from "../helpers/postgres";
@@ -961,7 +963,7 @@ function useMigratedPlanDatabase(
   const name = `${scratchDatabasePrefix()}due_plans_${randomBytes(8).toString("hex")}`;
   let admin: Client | undefined;
   let observer: Client | undefined;
-  let pool: Pool | undefined;
+  let closePool: (() => Promise<void>) | undefined;
   let databaseCreated = false;
   beforeAll(async () => {
     const base = postgresTestUrl();
@@ -974,21 +976,25 @@ function useMigratedPlanDatabase(
     await runMigrations({ databaseUrl: connectionString });
     observer = new Client({ connectionString });
     await observer.connect();
-    pool = new Pool({ connectionString, max: 2 });
+    const pool = new Pool({ connectionString, max: 2 });
+    closePool = trackPostgresPoolClosure(pool);
     const db = withDispatchCollection(drizzle({ client: pool, relations: appRelations }));
     setTestDb(db);
     await ready({ db, observer, pool });
   }, 180_000);
   afterAll(async () => {
-    stop?.();
-    setTestDb(null);
-    await pool?.end();
-    await observer?.end();
-    try {
-      if (databaseCreated) await admin?.query(`DROP DATABASE ${name} WITH (FORCE)`);
-    } finally {
-      await admin?.end();
-    }
+    await runPostgresCleanup([
+      () => stop?.(),
+      () => {
+        setTestDb(null);
+      },
+      () => closePool?.(),
+      () => observer?.end(),
+      async () => {
+        if (databaseCreated) await admin?.query(`DROP DATABASE ${name} WITH (FORCE)`);
+      },
+      () => admin?.end(),
+    ]);
   });
 }
 
