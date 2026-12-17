@@ -443,9 +443,9 @@ fn git_is_on_first_parent_history(
 /// cancel an in-flight spawn and lets `active_agents()` report the agent as
 /// `Starting` so a reconnect mid-clone does not reconcile it away.
 struct SpawnReservation {
-    /// Fresh checkout verified before supervisor installation. Retirement must
+    /// The add and retirement share a pinned destination. Retirement must
     /// not sample a new inode from a reused path after cancellation.
-    checkout: Option<(crate::safe_remove::PinnedRoot, (u64, u64))>,
+    checkout: SpawnCheckout,
     review: bool,
     /// Cooperative cancel flag, checked at each spawn checkpoint. Set by
     /// `StopAgent`. Guarantees we never orphan a process: cancellation either
@@ -937,6 +937,35 @@ type ServicePhaseGate = (AgentId, ServicePhase, Arc<crate::blocking::DelayGate>)
 #[cfg(test)]
 type AgentDelayGate = Arc<std::sync::Mutex<Option<(AgentId, Arc<crate::blocking::DelayGate>)>>>;
 
+type SpawnCheckout = Arc<std::sync::OnceLock<(crate::safe_remove::PinnedRoot, (u64, u64))>>;
+
+/// Git accepts an empty directory. Create it exclusively under the admitted
+/// bucket so retirement has the add's identity even if the worker is cancelled
+/// before registration verification. The pin alone never authorizes removal.
+fn add_pinned_checkout(
+    pin: &SpawnCheckout,
+    roots: &CleanupRoots,
+    relative: &std::path::Path,
+    bare_identity: (u64, u64),
+    add: impl FnOnce() -> std::result::Result<(), crate::types::WorktreeCliError>,
+) -> Result<()> {
+    let bucket = roots.worktrees.child(
+        std::path::Path::new(workspace_removal::bucket(relative)?),
+        true,
+    )?;
+    let leaf = std::path::Path::new(relative.file_name().ok_or_else(review::mismatch)?);
+    std::fs::create_dir(bucket.descriptor_path().join(leaf))?;
+    let destination = bucket.child(leaf, false)?;
+    let identity = destination.identity()?;
+    pin.set((destination, bare_identity))
+        .map_err(|_| RuntimeError::Other("duplicate checkout reservation".into()))?;
+    if let Err(error) = add() {
+        let _ = bucket.remove_empty_child_if_identity(leaf, identity);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 /// Immutable descriptor metadata inputs, captured under short ownership guards.
 struct RetirementInput {
     checkout: Option<(crate::safe_remove::PinnedRoot, (u64, u64))>,
@@ -950,6 +979,12 @@ struct RetirementInput {
 /// A test hold on one spawn phase: the phase it parks and the gate it waits on.
 #[cfg(test)]
 type SpawnPhaseGate = (SpawnPhase, Arc<crate::blocking::DelayGate>);
+
+#[cfg(test)]
+type StatusProbeGate = (
+    Arc<crate::blocking::DelayGate>,
+    tokio::sync::oneshot::Sender<bool>,
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -994,6 +1029,7 @@ struct SpawnRepoSelection {
 /// Everything [`perform_spawn`] needs, captured by value so the spawn task can
 /// outlive the `handle_command` call.
 struct SpawnParams {
+    checkout_pin: SpawnCheckout,
     deadline: std::time::Instant,
     engine: RuntimeEngine,
     phase: Arc<AtomicU8>,
@@ -1915,6 +1951,8 @@ pub struct RuntimeEngine {
     #[cfg(test)]
     retirement_metadata_gate: AgentDelayGate,
     #[cfg(test)]
+    status_probe_gate: Arc<std::sync::Mutex<Option<StatusProbeGate>>>,
+    #[cfg(test)]
     spawn_git_gate: Arc<std::sync::Mutex<Option<Arc<crate::blocking::DelayGate>>>>,
     #[cfg(test)]
     prune_seams: Arc<std::sync::Mutex<Option<branch_prune::PruneSeams>>>,
@@ -2568,7 +2606,7 @@ impl RuntimeEngine {
 
     fn retirement_input_for_reservation(&self, reservation: &SpawnReservation) -> RetirementInput {
         RetirementInput {
-            checkout: reservation.checkout.clone(),
+            checkout: reservation.checkout.get().cloned(),
             git_worktree: reservation.bare_relative.is_some(),
             roots: self.cleanup_roots.clone(),
             worktree_relative: reservation.worktree_relative.clone(),
@@ -3336,6 +3374,8 @@ impl RuntimeEngine {
             workspace_identities: Arc::new(RwLock::new(HashMap::new())),
             worktree_cleanups: Arc::new(RwLock::new(HashMap::new())),
             worktree_cleanups_pruned_at: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            status_probe_gate: Default::default(),
             #[cfg(test)]
             spawn_git_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
@@ -7980,7 +8020,9 @@ impl RuntimeEngine {
                     Some(WorktreeKind::Branch { review_head_sha: Some(_), .. })
                 ).then(|| (engine.clone(), task_id.clone()));
                 let is_review = review_attempt.is_some();
+                let checkout_pin = SpawnCheckout::default();
                 let make_params = {
+                    let checkout_pin = checkout_pin.clone();
                     let engine = engine.clone();
                     let agent_id = agent_id.clone();
                     let phase = phase.clone();
@@ -7992,6 +8034,7 @@ impl RuntimeEngine {
                     let docker_claim = docker_claim.clone();
                     let completion = completion.clone();
                     move || SpawnParams {
+                        checkout_pin,
                         deadline: tokio::time::Instant::now().into_std() + SPAWN_TIMEOUT,
                         phase,
                         engine: engine.clone(),
@@ -8249,7 +8292,7 @@ impl RuntimeEngine {
                 spawning_w.insert(
                     agent_id.clone(),
                     SpawnReservation {
-                        checkout: None,
+                        checkout: checkout_pin,
                         review: is_review,
                         cancel,
                         keep_worktree_on_cancel,
@@ -8988,6 +9031,8 @@ impl RuntimeEngine {
                 let expected_bare = repo_root.clone();
                 let assigned_for_probe = assigned_branch.clone();
                 let probe_path = wt.clone();
+                #[cfg(test)]
+                let probe_gate = self.status_probe_gate.lock().unwrap().take();
                 let (status, probe) = crate::blocking::global_executor()
                     .run_timed(move || {
                         let _repo_guard = repo_guard;
@@ -9002,10 +9047,22 @@ impl RuntimeEngine {
                                 "WorktreeStatus workspace path changed".into(),
                             ));
                         }
+                        #[cfg(test)]
+                        if let Some((gate, _)) = &probe_gate {
+                            gate.wait();
+                        }
                         let status = worktree::monitor::worktree_status(
                             &probe_path,
                             WORKTREE_STATUS_MAX_PATHS,
-                        )?;
+                        );
+                        #[cfg(test)]
+                        if let Some((_, done)) = probe_gate {
+                            let _ = done.send(matches!(
+                                &status,
+                                Err(RuntimeError::WorktreeGitFailed { .. })
+                            ));
+                        }
+                        let status = status?;
                         let assigned_head = assigned_for_probe.as_deref().and_then(|branch| {
                             worktree::monitor::resolve_commit(
                                 &probe_path,
@@ -13821,6 +13878,7 @@ async fn perform_spawn_inner(
     launched: &AtomicBool,
 ) -> Result<SpawnOutcome> {
     let SpawnParams {
+        checkout_pin,
         deadline,
         engine,
         phase,
@@ -13986,7 +14044,7 @@ async fn perform_spawn_inner(
     // work. A cancel that removes the reused tree would
     // delete work no branch can give back.
     let mut created_git_worktree = false;
-    let mut durable_checkout = false;
+    let durable_git = review_target.is_none() && signal_tx.durable_store().is_some();
     let mut checked_out_head_sha = None;
     let (mut repo_root, mut worktree_path, worktree_name, parent_branch) = if let Some(gc) = git {
         let selection = repo_selection.expect("validated Git spawn has a store reservation");
@@ -14249,6 +14307,7 @@ async fn perform_spawn_inner(
                 .cleanup_roots
                 .clone()
                 .expect("Git spawn has admitted roots");
+            let add_pin = checkout_pin.clone();
             let checkout_relative = selection.layout.worktree_relative(&agent_id.0)?;
             let clone_failed = clone_failed.clone();
             git_blocking_phase(move || {
@@ -14430,7 +14489,14 @@ async fn perform_spawn_inner(
                             if cancelled() {
                                 return Ok(None);
                             }
-                            worktree::worktree_add_detached(&bare_path, &wt_path, &remote_ref)?;
+                            if durable_git {
+                                add_pinned_checkout(
+                                    &add_pin, &cleanup_roots, &checkout_relative, resolved.marker().bare_identity,
+                                    || worktree::add_detached_in_empty_dir(&bare_path, &wt_path, &remote_ref),
+                                )?;
+                            } else {
+                                worktree::worktree_add_detached(&bare_path, &wt_path, &remote_ref)?;
+                            }
                             #[cfg(test)]
                             if let Some((SpawnPhase::Worktree, gate)) = &after_add {
                                 gate.wait();
@@ -14555,15 +14621,20 @@ async fn perform_spawn_inner(
                                 if cancelled() {
                                     return Ok(None);
                                 }
-                                worktree::worktree_add_branch_with_eviction_policy(
-                                    &bare_path,
-                                    &wt_path,
-                                    &branch,
-                                    &start_point,
-                                    preserve_branch,
-                                    local_start_point,
-                                    true,
-                                )?;
+                                if durable_git {
+                                    add_pinned_checkout(
+                                        &add_pin, &cleanup_roots, &checkout_relative, resolved.marker().bare_identity,
+                                        || worktree::add_branch_in_empty_dir(
+                                            &bare_path, &wt_path, &branch, &start_point,
+                                            preserve_branch || local_start_point, true,
+                                        ),
+                                    )?;
+                                } else {
+                                    worktree::worktree_add_branch_with_eviction_policy(
+                                        &bare_path, &wt_path, &branch, &start_point,
+                                        preserve_branch, local_start_point, true,
+                                    )?;
+                                }
                                 #[cfg(test)]
                                 if let Some((SpawnPhase::Worktree, gate)) = &after_add {
                                     gate.wait();
@@ -14599,6 +14670,12 @@ async fn perform_spawn_inner(
                 // After a fresh add, even a cancelled launch needs verified
                 // checkout identity and a journalled cwd for exact Stop.
                 let checkout_root = stores.verify_workspace(&resolved, &wt_path)?;
+                if created_git_worktree && durable_git {
+                    let (original, bare) = add_pin.get_or_init(|| (checkout_root.clone(), resolved.marker().bare_identity));
+                    if original.identity()? != checkout_root.identity()? || *bare != resolved.marker().bare_identity {
+                        return Err(RuntimeError::Other("Git checkout replaced during creation".into()));
+                    }
+                }
                 if !cancelled() {
                     configure_git_identity(
                         &wt_path,
@@ -14661,18 +14738,6 @@ async fn perform_spawn_inner(
         else {
             return Ok(SpawnOutcome::Cancelled);
         };
-        if created && review_target.is_none() && signal_tx.durable_store().is_some() {
-            let mut reservations = spawning.write().await;
-            let reservation = reservations
-                .get_mut(&agent_id)
-                .filter(|r| {
-                    r.record.execution_generation == execution_generation
-                        && r.record.spawn_incarnation_id == spawn.spawn_incarnation_id
-                })
-                .ok_or_else(|| RuntimeError::Other("checkout reservation changed".into()))?;
-            reservation.checkout = Some((checkout_root.clone(), marker.bare_identity));
-            durable_checkout = true;
-        }
         created_git_worktree = created;
         checked_out_head_sha = checked_head;
         workspace_root = Some(checkout_root);
@@ -14796,7 +14861,7 @@ async fn perform_spawn_inner(
     if cancel.load(Ordering::SeqCst) {
         // A durable prelaunch exit owns this checkout. Keep and discard
         // share the same proof; only exited cleanup may consume it.
-        if durable_checkout {
+        if checkout_pin.get().is_some() {
             return Ok(SpawnOutcome::Cancelled);
         }
         // Recursive delete + `git worktree` subprocesses: off the async
@@ -20548,7 +20613,7 @@ esac
         engine.spawning.write().await.insert(
             id.clone(),
             SpawnReservation {
-                checkout: None,
+                checkout: Default::default(),
                 review: false,
                 cancel: Arc::new(AtomicBool::new(false)),
                 keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
@@ -23445,7 +23510,7 @@ esac
         fn spawning_reservation(&self, generation: u64) -> SpawnReservation {
             let join = tokio::spawn(std::future::pending::<()>());
             SpawnReservation {
-                checkout: None,
+                checkout: Default::default(),
                 review: false,
                 cancel: Arc::new(AtomicBool::new(false)),
                 keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
@@ -25209,7 +25274,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
-                checkout: None,
+                checkout: Default::default(),
                 review: false,
                 cancel: cancel.clone(),
                 keep_worktree_on_cancel,
@@ -25274,7 +25339,7 @@ esac
         abort: AbortHandle,
     ) -> SpawnReservation {
         SpawnReservation {
-            checkout: None,
+            checkout: Default::default(),
             review: false,
             cancel,
             keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
@@ -27252,7 +27317,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
-                checkout: None,
+                checkout: Default::default(),
                 review: false,
                 cancel: cancel.clone(),
                 keep_worktree_on_cancel: keep.clone(),
@@ -27581,7 +27646,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
-                checkout: None,
+                checkout: Default::default(),
                 review: false,
                 cancel: cancel.clone(),
                 keep_worktree_on_cancel: keep.clone(),
@@ -27856,14 +27921,35 @@ esac
         interrupted_checkout(false, CheckoutStop::ReplaceBeforeRetirement).await;
     }
 
+    #[tokio::test]
+    async fn cancelled_spawn_rejects_replacement_at_add() {
+        for detached in [false, true] {
+            interrupted_checkout(detached, CheckoutStop::ReplaceAfterAdd).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_spawn_qualified_remove_respects_retained_checkout() {
+        interrupted_checkout(false, CheckoutStop::QualifiedRemove).await;
+        interrupted_checkout(false, CheckoutStop::ReplaceAfterKeep).await;
+    }
+
     enum CheckoutStop {
+        ReplaceAfterAdd,
+        QualifiedRemove,
+        ReplaceAfterKeep,
         Discard,
         KeepThenDiscard,
         ReplaceBeforeRetirement,
     }
 
     async fn interrupted_checkout(detached: bool, stop_mode: CheckoutStop) {
-        let keep = matches!(stop_mode, CheckoutStop::KeepThenDiscard);
+        let keep = matches!(
+            stop_mode,
+            CheckoutStop::KeepThenDiscard
+                | CheckoutStop::QualifiedRemove
+                | CheckoutStop::ReplaceAfterKeep
+        );
         let replace = matches!(stop_mode, CheckoutStop::ReplaceBeforeRetirement);
         let _executors = crate::blocking::isolate_test_executors(4, 4);
         let (origin, _) = init_expected_parent_repo();
@@ -27934,6 +28020,27 @@ esac
         .await
         .unwrap();
         assert!(!stop.is_finished());
+        let replace_registered = || {
+            // Keep the original inode alive while registering a new tree at the same path.
+            let bare = layout.bare_path();
+            assert!(std::process::Command::new("git")
+                .arg("-C")
+                .arg(&bare)
+                .args(["worktree", "move"])
+                .arg(&path)
+                .arg(path.with_extension("original"))
+                .status()
+                .unwrap()
+                .success());
+            worktree::add_detached_to_absent_path(&bare, &path, "origin/goal/source").unwrap();
+            let stores = engine.repo_store().unwrap();
+            let resolved = stores.lookup(&binding).unwrap().unwrap();
+            stores.verify_removable_workspace(&resolved, &path).unwrap();
+            std::fs::write(path.join("other"), b"foreign").unwrap();
+        };
+        if matches!(stop_mode, CheckoutStop::ReplaceAfterAdd) {
+            replace_registered();
+        }
         gate.release();
         if replace {
             tokio::time::timeout(Duration::from_secs(5), retire.wait_for_entries(1))
@@ -27949,7 +28056,7 @@ esac
             .unwrap()
             .unwrap()
             .unwrap();
-        if replace {
+        if replace || matches!(stop_mode, CheckoutStop::ReplaceAfterAdd) {
             assert_eq!(reply, replacement_owned());
             assert_eq!(std::fs::read(path.join("other")).unwrap(), b"foreign");
             return;
@@ -27964,6 +28071,40 @@ esac
                 .unwrap();
             assert_eq!(saved.key.incarnation, incarnation);
             assert_eq!(saved.cwd.as_deref(), path.to_str());
+            if matches!(
+                stop_mode,
+                CheckoutStop::QualifiedRemove | CheckoutStop::ReplaceAfterKeep
+            ) {
+                let replaced = matches!(stop_mode, CheckoutStop::ReplaceAfterKeep);
+                if replaced {
+                    replace_registered();
+                }
+                let removal = engine
+                    .handle_command(Command::RemoveWorktree {
+                        repo_url: Some(binding.endpoint().into()),
+                        verified_owner: Some(spawn_test_owner("local")),
+                        worktree_path: path.to_str().unwrap().into(),
+                        expected_agent_id: Some(agent.clone()),
+                        expected_execution_generation: Some(0),
+                        expected_spawn_incarnation_id: Some(incarnation),
+                    })
+                    .await;
+                if replaced {
+                    removal.expect_err("the retained checkout is not the replacement");
+                    assert_eq!(std::fs::read(path.join("other")).unwrap(), b"foreign");
+                    assert!(engine
+                        .repo_store()
+                        .unwrap()
+                        .partial_unlink_proof(&path)
+                        .unwrap()
+                        .is_none());
+                    assert!(durable_cleanup_records(&engine).await.is_empty());
+                } else {
+                    removal.unwrap();
+                    assert!(!path.exists());
+                }
+                return;
+            }
             assert_eq!(engine.handle_command(command(false)).await.unwrap(), None);
         }
         assert!(!path.exists());
@@ -28035,7 +28176,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
-                checkout: None,
+                checkout: Default::default(),
                 review: false,
                 cancel: cancel.clone(),
                 keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
@@ -28197,7 +28338,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
-                checkout: None,
+                checkout: Default::default(),
                 review: false,
                 cancel: Arc::new(AtomicBool::new(cancel)),
                 keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
@@ -28857,7 +28998,7 @@ esac
         engine.spawning.write().await.insert(
             agent_id.clone(),
             SpawnReservation {
-                checkout: None,
+                checkout: Default::default(),
                 review: false,
                 cancel: Arc::new(AtomicBool::new(false)),
                 keep_worktree_on_cancel: Arc::new(AtomicBool::new(true)),
@@ -29751,27 +29892,44 @@ esac
         )
         .unwrap();
 
-        let gate = Arc::new(crate::blocking::DelayGate::default());
-        let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
-        let held = tokio::spawn(crate::blocking::global_executor().run({
-            let gate = gate.clone();
-            move || gate.wait()
-        }));
-        tokio::time::timeout(Duration::from_secs(5), gate.wait_for_entries(1))
-            .await
-            .unwrap();
-
+        let hold_probe = || {
+            let gate = Arc::new(crate::blocking::DelayGate::default());
+            let (done, failed) = tokio::sync::oneshot::channel();
+            *engine.status_probe_gate.lock().unwrap() = Some((gate.clone(), done));
+            (
+                gate.clone(),
+                crate::blocking::ReleaseGateOnDrop(gate),
+                failed,
+            )
+        };
+        let (gate, _release, failed) = hold_probe();
         {
             let cancelled = probe();
             tokio::pin!(cancelled);
             assert!(futures_util::poll!(&mut cancelled).is_pending());
+            tokio::time::timeout(Duration::from_secs(5), gate.wait_for_entries(1))
+                .await
+                .unwrap();
         }
+        gate.release();
+        assert!(failed.await.unwrap());
+        // The worker still holds the store lock until the blocking closure returns.
+        drop(
+            engine
+                .repo_locks
+                .acquire_normalized(resolved.bucket())
+                .await,
+        );
+        let (gate, _release, failed) = hold_probe();
         let superseded = probe();
         tokio::pin!(superseded);
         assert!(futures_util::poll!(&mut superseded).is_pending());
+        tokio::time::timeout(Duration::from_secs(5), gate.wait_for_entries(1))
+            .await
+            .unwrap();
         install().await;
         gate.release();
-        held.await.unwrap().unwrap();
+        assert!(failed.await.unwrap());
         let err = superseded.await.unwrap_err();
         assert!(
             matches!(err, RuntimeError::Other(ref msg) if msg.contains("execution owner changed"))

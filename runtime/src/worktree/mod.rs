@@ -125,6 +125,15 @@ pub(crate) fn add_detached_to_absent_path(
             ))
         }
     }
+    add_detached_in_empty_dir(bare_repo, worktree_path, remote_ref)
+}
+
+/// The caller owns an empty destination. Never reclaim it by name.
+pub(crate) fn add_detached_in_empty_dir(
+    bare_repo: &Path,
+    worktree_path: &Path,
+    remote_ref: &str,
+) -> Result<(), WorktreeCliError> {
     let status = crate::sandbox::git_worktree_command(worktree_path)
         .arg("-C")
         .arg(bare_repo)
@@ -490,7 +499,7 @@ pub fn checkout_remote_branch(
             Err(e) => return Err(resolve_error(e)),
         }
         let reference = repo.find_reference(&reference).map_err(resolve_error)?;
-        add_branch_worktree(&repo, worktree_path, &reference)?;
+        add_branch_worktree(&repo, worktree_path, &reference, worktree_add_detached)?;
     }
     let checked = git2::Repository::open(worktree_path)
         .and_then(|checkout| {
@@ -524,6 +533,7 @@ fn add_branch_worktree(
     repo: &git2::Repository,
     path: &Path,
     reference: &git2::Reference<'_>,
+    add_detached: fn(&Path, &Path, &str) -> Result<(), WorktreeCliError>,
 ) -> Result<(), WorktreeCliError> {
     let branch_ref = reference
         .name()
@@ -538,7 +548,7 @@ fn add_branch_worktree(
         .id();
     // Detached creation avoids Git's short-name/DWIM rules (including a branch named HEAD).
     // Git also canonicalizes the persistent linkage while accessing pinned root descriptors.
-    worktree_add_detached(repo.path(), path, &head.to_string())?;
+    add_detached(repo.path(), path, &head.to_string())?;
     let status = crate::sandbox::git_worktree_command(path)
         .arg("-C")
         .arg(path)
@@ -629,7 +639,7 @@ pub fn worktree_add_exact_start_branch(
         Err(_) => return Err(mismatch()),
     };
     require_branch_available(bare_repo, worktree_path, branch)?;
-    add_branch_worktree(&repo, worktree_path, &reference)?;
+    add_branch_worktree(&repo, worktree_path, &reference, worktree_add_detached)?;
     let checkout = git2::Repository::open(worktree_path).map_err(|_| mismatch())?;
     let head = checkout
         .head()
@@ -670,18 +680,37 @@ pub fn worktree_add_branch_with_eviction_policy(
         evict_branch_worktree(bare_repo, branch)?;
     }
 
+    add_branch_in_empty_dir(
+        bare_repo,
+        worktree_path,
+        branch,
+        start_point,
+        resume || local_start_point,
+        refuse_eviction,
+    )
+}
+
+/// Add without reclaiming a pinned destination or evicting any sibling.
+pub(crate) fn add_branch_in_empty_dir(
+    bare_repo: &Path,
+    worktree_path: &Path,
+    branch: &str,
+    start_point: &str,
+    preserve: bool,
+    refuse_eviction: bool,
+) -> Result<(), WorktreeCliError> {
     // Check if branch already exists.
     let branch_exists = branch_ref_exists(bare_repo, branch);
 
-    if refuse_eviction && (resume || local_start_point) && branch_exists {
+    if refuse_eviction && preserve && branch_exists {
         let repo = git2::Repository::open_bare(bare_repo)
             .map_err(|error| WorktreeCliError::CommandFailed(error.to_string()))?;
         let reference = repo
             .find_reference(&format!("refs/heads/{branch}"))
             .map_err(|error| WorktreeCliError::CommandFailed(error.to_string()))?;
-        return add_branch_worktree(&repo, worktree_path, &reference);
+        return add_branch_worktree(&repo, worktree_path, &reference, add_detached_in_empty_dir);
     }
-    let status = if (resume || local_start_point) && branch_exists {
+    let status = if preserve && branch_exists {
         // Resume, or a local-start-point create reusing an already-existing
         // branch: checkout existing branch in place, preserving commits.
         crate::sandbox::git_worktree_command(worktree_path)
