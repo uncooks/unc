@@ -44,6 +44,7 @@ export async function lockForgeCanonicalRouting(
   tx: Tx,
   authority: ForgeRemoteAuthority,
   keys: SubjectKeys & { semanticId: string },
+  options: { nonWaiting?: true } = {},
 ) {
   assertRemoteCoverageHeld(tx, authority.accountId);
   for (const [kind, value] of [
@@ -58,8 +59,16 @@ export async function lockForgeCanonicalRouting(
       kind,
       value,
     ]);
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${lock}, 0))`);
+    if (options.nonWaiting) {
+      const result = await tx.execute<{ locked: boolean }>(
+        sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${lock}, 0)) AS locked`,
+      );
+      if (!result.rows[0]?.locked) return false;
+    } else {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${lock}, 0))`);
+    }
   }
+  return true;
 }
 
 /** Connection-scoped legacy keys name the repo in their value, not their connection. */

@@ -17,6 +17,14 @@ function frozenMode(inbox: Pick<InboxOccurrence, "accessTarget">) {
   return frozen !== null && typeof frozen === "object" && !Array.isArray(frozen) && frozen.mode;
 }
 
+/** Project ownership without filtering the indexed page. Missing mail origins
+ * belong to scalar retention cleanup, never the staged worker. */
+export function discoveryLaneSql(inboxId: SQL) {
+  return sql<RoutingDeliveryLane | null>`CASE (
+    SELECT i.access_target#>>'{frozen,mode}' FROM integration_inbox i WHERE i.id = ${inboxId}
+  ) WHEN 'remote_ingress' THEN 'staged-forge' WHEN 'pinned_machine' THEN NULL ELSE 'scalar' END`;
+}
+
 export function routingDeliveryLaneSql(lane: RoutingDeliveryLane) {
   const staged = sql`EXISTS (
     SELECT 1 FROM integration_inbox i

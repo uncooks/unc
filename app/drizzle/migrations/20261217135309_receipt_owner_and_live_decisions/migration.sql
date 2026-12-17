@@ -1,2 +1,0 @@
-CREATE INDEX "integration_inbox_deliveries_decision_live_idx" ON "integration_inbox_deliveries" (coalesce("decision_group_id", "id"),"decision_sequence") WHERE "decision_sequence" IS NOT NULL AND "status" <> 'settled';--> statement-breakpoint
-CREATE INDEX "webhook_installation_targets_receipt_owner_idx" ON "webhook_installation_targets" ("receipt_id","installation_id");

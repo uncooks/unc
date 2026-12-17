@@ -18,6 +18,50 @@ import { createTestDatabase, destroyTestDatabase, observeTestDatabase } from "..
 import { scaffoldTask } from "../helpers/fixtures";
 
 describe("runtime lifecycle owner projection", () => {
+  it("refuses a runtime owner mutation without a task-state projection", async () => {
+    const { pglite } = await createTestDatabase();
+    const { db } = observeTestDatabase(pglite);
+    try {
+      const { taskId, coordinator } = await scaffoldTask(db, {
+        taskNumber: 2647,
+        taskSlug: "owner-missing-projection",
+        coordinatorState: "working",
+      });
+      await db.delete(taskStates).where(eq(taskStates.taskId, taskId));
+      await expect(
+        db.transaction((tx) =>
+          appendRuntimeAgentLifecycleWithMutations(tx, {
+            taskId,
+            agentId: coordinator.id,
+            signalId: "missing-projection",
+            payload: {
+              type: "WorktreeChanged",
+              agentId: coordinator.id,
+              runtimeId: "runtime-missing-projection",
+              executionGeneration: 0,
+              spawnIncarnationId: null,
+              dirty: true,
+              changedFileCount: 1,
+              uncommittedOnly: true,
+            },
+            ownerMutations: [
+              {
+                ownerKind: "agent",
+                ownerId: coordinator.id,
+                expected: { state: "working" },
+                changes: { state: "idle" },
+              },
+            ],
+          }),
+        ),
+      ).rejects.toThrow(`Task ${taskId} has no lifecycle projection`);
+      const [owner] = await db.select().from(agents).where(eq(agents.id, coordinator.id));
+      expect(owner?.state).toBe("working");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("publishes an owner mutation when its lifecycle projection is unchanged", async () => {
     const { pglite } = await createTestDatabase();
     const { db, queries } = observeTestDatabase(pglite);

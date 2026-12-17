@@ -13,10 +13,7 @@ import { withDbRetry } from "@/server/db/retry";
 import { replyOwnersOpen, stagedOperation, outboundLaneSql } from "./forge-lane";
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
-import {
-  canCloseAfterFailedSlackDmRefresh,
-  recordSlackDmChooserWitness,
-} from "../slack/dm-chooser-witness";
+import { recordSlackDmChooserWitness } from "../slack/dm-chooser-witness";
 import { ExternalAdmissionSupersededError } from "@/server/external-failure/types";
 import { outboxEnqueueObservationSql, outboxExternalSuppressedSql } from "./external-predicates";
 import {
@@ -961,12 +958,9 @@ async function prepareDispatch(
             .select()
             .from(integrationOutbox)
             .where(eq(integrationOutbox.id, op.dependsOnOpId));
-          const orderedAfterRefresh =
-            dependency?.status === "failed" &&
-            (await canCloseAfterFailedSlackDmRefresh(tx, op, dependency));
           if (
             !dependency ||
-            (dependency.status === "failed" && !orderedAfterRefresh) ||
+            dependency.status === "failed" ||
             dependency.resolution === "dismissed"
           ) {
             await tx
@@ -983,7 +977,7 @@ async function prepareDispatch(
             await recordBootstrapResultFailures(tx, op);
             return null;
           }
-          if (dependency.status !== "sent" && !orderedAfterRefresh) {
+          if (dependency.status !== "sent") {
             await defer(tx, op);
             return null;
           }
@@ -1237,7 +1231,7 @@ function outboxPhysicalDispatch(
   evidence?: PreparedSendEvidence,
   noticeEvidence?: object,
 ): NonNullable<ProviderAttemptOptions["dispatch"]> {
-  return async (send, checkWrite) => {
+  return async <T>(send: () => Promise<T>): Promise<T> => {
     const started = await db.transaction(async (tx) => {
       let input = await readOutboundDestination(tx, op, purpose);
       await prepareOutboxAccountAuthority(tx, op, noticeEvidence);
@@ -1277,7 +1271,6 @@ function outboxPhysicalDispatch(
       if ("refused" in check) throw new OutboxPreparationRefusal(check.refused);
       if (!lease.original)
         await assertNormalProviderDispatch(tx, op.accountId, op.projectId ?? undefined);
-      if (checkWrite) await checkWrite(tx, input.subject === "pre_task" ? input.deliveryId : null);
       const response = send();
       // A failed post-send commit must not leave a rejected network promise unobserved.
       void response.catch(() => undefined);
@@ -1936,15 +1929,12 @@ function dispatchJob(db: AppDb, staged: boolean): DueWorkJob<OutboxRow> {
             evidence,
             noticeEvidence,
           );
-          const dispatch: NonNullable<ProviderAttemptOptions["dispatch"]> = async (
-            send,
-            checkWrite,
-          ) => {
+          const dispatch: NonNullable<ProviderAttemptOptions["dispatch"]> = async (send) => {
             try {
               return await physicalDispatch(() => {
                 physical.started = true;
                 return send();
-              }, checkWrite);
+              });
             } catch (error) {
               if (!physical.started) physical.refused = true;
               throw error;
@@ -2501,7 +2491,7 @@ function reconcileJob(db: AppDb, staged: boolean, opId?: string): DueWorkJob<Out
                   signal,
                   providerCheckpoint: op.providerCheckpoint,
                   dispatchLease: prepared.dispatchLease,
-                  dispatch: async (send, checkWrite) =>
+                  dispatch: async (send) =>
                     outboxPhysicalDispatch(
                       db,
                       op,
@@ -2510,7 +2500,7 @@ function reconcileJob(db: AppDb, staged: boolean, opId?: string): DueWorkJob<Out
                     )(() => {
                       physical.contacted = true;
                       return send();
-                    }, checkWrite),
+                    }),
                 }),
               await providerDispatchSignal(db, prepared.dispatchLease),
             )) ?? { unknown: true };

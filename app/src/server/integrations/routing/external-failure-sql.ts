@@ -115,14 +115,18 @@ export function inboundFailureObservationSql(
       AS inbound_cause), '[]'::jsonb),
     'pending', ${inboundDeliveryHasBlockedWorkSql(deliveryId)})`;
 }
-export function inboundDeliveryCauseSuppressedSql(): SQL<boolean> {
+export function deliveryCauseMatchesSql() {
   const probes = inboundCauseProbes(sql`${deliveries.preparedOccurrence} IS NOT NULL`).map(
     (probe) => sql`EXISTS (${inboundCauseProbe(probe, sql`1`, true)})`,
   );
+  return sql`(${sql.join(probes, sql` OR `)})`;
+}
+export function inboundDeliveryCauseSuppressedSql(): SQL<boolean> {
   return sql<boolean>`EXISTS (SELECT 1 FROM ${integrationInbox}
     WHERE ${integrationInbox.id} = ${deliveries.inboxId}
-      AND (${sql.join(probes, sql` OR `)}) OFFSET 0)`;
+      AND ${deliveryCauseMatchesSql()} OFFSET 0)`;
 }
+
 export function inboundDeliverySuppressedSql(): SQL<boolean> {
   return sql<boolean>`(${inboundDeliveryHasBlockedWorkSql(sql`${deliveries.id}`)} OR
     ${inboundDeliveryCauseSuppressedSql()})`;
