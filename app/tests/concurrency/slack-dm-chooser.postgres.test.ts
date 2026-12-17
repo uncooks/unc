@@ -227,7 +227,7 @@ describePostgres("core DM decision protocol", () => {
       if (!row?.decisionKey) throw new Error("missing reserved group");
       return row;
     }
-    async function token(kind: "new" | "existing") {
+    async function token(kind: "new" | "existing", rootId?: string) {
       await f.outboxPass();
       const [projection] = await seed.db
         .select()
@@ -235,6 +235,7 @@ describePostgres("core DM decision protocol", () => {
         .where(
           and(
             eq(slackDmChooserProjections.installationId, f.installation.id),
+            rootId ? eq(slackDmChooserProjections.rootDeliveryId, rootId) : undefined,
             sql`${slackDmChooserProjections.createOpId} IS NOT NULL`,
           ),
         );
@@ -395,7 +396,7 @@ describePostgres("core DM decision protocol", () => {
       .set({ decisionClaimToken: randomUUID(), decisionClaimUntil: new Date(Date.now() + 60_000) })
       .where(eq(integrationInboxDeliveries.id, rootId));
     try {
-      await f.press(left.db, await f.token(kind));
+      await f.press(left.db, await f.token(kind, rootId));
       expect((await row(rootId)).decisionState?.phase).toBe("selected");
     } finally {
       await seed.db
@@ -2100,6 +2101,357 @@ describePostgres("core DM decision protocol", () => {
         expect((await row(seven.id)).taskId).toBe(sent.taskId);
         expect((await row(joined.id)).taskId).toBe(sent.taskId);
       } finally {
+        f.dispose();
+      }
+    },
+  );
+
+  it.each([2, 256])(
+    "proves delegated completion across %i deleted interior and trailing positions",
+    async (gap) => {
+      const f = await fixture();
+      const d = integrationInboxDeliveries;
+      try {
+        const { first, second, root } = await readyGroup(f);
+        const third = await f.send("Fresh anchor after delegation");
+        const fourth = await f.send("After missing messages");
+        await selectWithoutActivation(f, root.id, "existing");
+        const outcome = (await row(root.id)).decisionState?.outcome;
+        if (outcome?.kind !== "existing") throw new Error("Missing owner");
+        await right.db.transaction((tx) =>
+          closeTaskChannel(tx, outcome.channelId, "channel_archived"),
+        );
+        const last = 4 + gap;
+        const end = last + gap;
+        await seed.db.update(d).set({ decisionSequence: last }).where(eq(d.id, fourth.id));
+        await seed.db
+          .update(d)
+          .set({
+            decisionState: sql`jsonb_set(decision_state,'{nextSequence}',to_jsonb(${end + 1}::int))`,
+          })
+          .where(eq(d.id, root.id));
+        const poll = async () => {
+          await runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db), {
+            now: new Date(Date.now() + 60_000),
+          });
+          await flushBackgroundWork();
+        };
+        const restart = async () => {
+          await left.end();
+          left = await env.session("delegated-restart");
+          f.restartIngress();
+        };
+        const fail = async (id: string) => {
+          await seed.db
+            .update(d)
+            .set({ decisionRetryGaveUpAt: new Date(), decisionDueAt: null })
+            .where(eq(d.id, id));
+          await poll();
+          expect(await row(id)).toMatchObject({
+            decision: "refused",
+            reason: "decision_retry_exhausted",
+            decisionState: { phase: "failed" },
+          });
+        };
+        await fail(first.id);
+        await restart();
+        for (let i = 0; i < 5 && (await f.root()).id === first.id; i++) await poll();
+        const child = await f.root();
+        expect(child.id).toBe(second.id);
+        expect(child.decisionState).toMatchObject({
+          nextSequence: end + 1,
+          expiredSequences: [
+            [4, last - 1],
+            [last + 1, end],
+          ],
+        });
+        expect(JSON.stringify(child.decisionState).length).toBeLessThan(1500);
+        expect((await row(first.id)).decisionDueAt).not.toBeNull();
+        await fail(child.id);
+        await restart();
+        for (let i = 0; i < 5 && (await f.root()).id === second.id; i++) await poll();
+        expect((await f.root()).id).toBe(third.id);
+        for (const id of [first.id, second.id]) {
+          const parent = await row(id);
+          expect(parent.decisionState?.fallbackThrough).toBeLessThan(end);
+          expect(parent.decisionDueAt).not.toBeNull();
+        }
+        await restart();
+        for (let i = 0; i < 6; i++) {
+          await f.outboxPass();
+          await poll();
+        }
+        const active = await row(third.id);
+        expect(active.decision).toBe("created");
+        expect(active.decisionState).toMatchObject({ drainedThrough: end, expiredSequences: [] });
+        expect(await row(fourth.id)).toMatchObject({ taskId: active.taskId, decision: "followup" });
+        for (const id of [first.id, second.id])
+          expect(await row(id)).toMatchObject({
+            decisionReserved: false,
+            decisionDueAt: null,
+            decisionClaimToken: null,
+            decisionState: { fallbackThrough: end },
+          });
+        expect(await f.createdTasks()).toHaveLength(2);
+      } finally {
+        f.dispose();
+      }
+    },
+  );
+
+  it.each([4, 1024])(
+    "exhausts only the first reopened member of a retained %i-row prefix and transfers after owner disposition",
+    async (count) => {
+      const f = await fixture(true, { preStart: true });
+      const d = integrationInboxDeliveries;
+      const release = barrier();
+      let holder: Promise<void> | undefined;
+      try {
+        const { first, second, root } = await readyGroup(f);
+        const third = await f.send("Last owner-bound handoff");
+        await f.press(left.db, await f.token("existing"));
+        await f.outboxPass();
+        await processDecisionGroup(left.db, root.id);
+        const live = await row(first.id);
+        const taskId = live.taskId;
+        if (!taskId || !live.decisionState) throw new Error("Missing activated group");
+        await seed.db
+          .update(taskInputMailbox)
+          .set({ drainedAt: new Date(), dueAt: null })
+          .where(eq(taskInputMailbox.deliveryId, first.id));
+        const waiting = await f.admit("Fresh message waiting on rearmed members");
+        const end = 2 * count + 3;
+        await seed.db
+          .update(d)
+          .set({ decisionSequence: count + 3 })
+          .where(eq(d.id, third.id));
+        await seed.db
+          .update(d)
+          .set({ decisionSequence: count + 2 })
+          .where(eq(d.id, second.id));
+        await seed.db.execute(sql`
+        WITH history AS (
+          INSERT INTO integration_inbox
+            (account_id,provider,connection_key,occurrence_id,payload_hash,task_id,event_class,event_type,subject_key,actor,envelope,payload,access_target,received_at)
+          SELECT account_id,provider,connection_key,occurrence_id||'-retained-'||n,payload_hash,task_id,event_class,event_type,n::text,actor,envelope,payload,access_target,received_at
+          FROM integration_inbox,generate_series(2,${end}::int) n
+          WHERE id=${live.inboxId} AND n NOT IN (${count + 2},${count + 3})
+          RETURNING id,account_id,subject_key
+        )
+        INSERT INTO integration_inbox_deliveries
+          (inbox_id,account_id,subject_key,decision_group_id,decision_key,decision_generation,decision_sequence,decision_runtime_settled_at,task_id,status,decision,settled_at)
+        SELECT id,account_id,subject_key,${first.id},${live.decisionKey},${live.decisionGeneration},subject_key::int,now(),${taskId},'settled','followup',now()
+        FROM history`);
+        await seed.db
+          .update(d)
+          .set({
+            decisionReserved: true,
+            decisionRuntimeSettledAt: new Date(),
+            decisionState: {
+              ...live.decisionState,
+              nextSequence: end + 2,
+              drainedThrough: end,
+              runtimeThrough: count + 1,
+            },
+          })
+          .where(eq(d.id, first.id));
+        await seed.db
+          .update(d)
+          .set({
+            decisionKey: live.decisionKey,
+            decisionGroupId: first.id,
+            decisionSequence: end + 1,
+            decisionGeneration: live.decisionGeneration,
+            decisionExpiresAt: live.decisionExpiresAt,
+            status: "awaiting_decision",
+            decision: "awaiting_decision",
+            dueAt: null,
+          })
+          .where(eq(d.id, waiting.id));
+        const { rearmIntegrationInputsOnTerminal } =
+          await import("@/server/integrations/routing/claim-lifecycle");
+        await left.db.transaction(async (tx) => {
+          await tx.select().from(tasks).where(eq(tasks.id, taskId)).for("no key update");
+          await rearmIntegrationInputsOnTerminal(tx, taskId);
+        });
+        for (const id of [second.id, third.id])
+          expect((await row(id)).inputRearmedAt).not.toBeNull();
+        const entered = barrier();
+        holder = keeper.db.transaction(async (tx) => {
+          await tx
+            .select()
+            .from(d)
+            .where(and(eq(d.decisionGroupId, first.id), eq(d.decisionSequence, 2)))
+            .for("update");
+          entered.release();
+          await release.wait;
+        });
+        await entered.wait;
+        await seed.db
+          .update(d)
+          .set({ decisionDueAt: null, decisionRetryGaveUpAt: new Date() })
+          .where(eq(d.id, first.id));
+        const poll = async () => {
+          await runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db), {
+            now: new Date(Date.now() + 60_000),
+          });
+          await flushBackgroundWork();
+        };
+        await poll();
+        expect(await row(second.id)).toMatchObject({
+          status: "settled",
+          decision: "refused",
+          reason: "decision_retry_exhausted",
+        });
+        const { integrationReceipts } = await import("@/server/db/schema");
+        const receipt = (await row(second.id)).receiptId;
+        if (!receipt) throw new Error("Missing refusal receipt");
+        expect(
+          await seed.db
+            .select()
+            .from(integrationReceipts)
+            .where(eq(integrationReceipts.id, receipt)),
+        ).toMatchObject([{ decision: "refused", reason: "decision_retry_exhausted" }]);
+        expect((await f.root()).id).toBe(first.id);
+        expect((await row(first.id)).decisionDueAt).not.toBeNull();
+        expect((await row(third.id)).inputRearmedAt).not.toBeNull();
+        expect((await row(waiting.id)).taskId).toBeNull();
+        await left.end();
+        left = await env.session("retained-rearm-restart");
+        await processIntegrationDelivery(left.db, third.id);
+        expect(await row(third.id)).toMatchObject({
+          taskId,
+          status: "settled",
+          decision: "followup",
+        });
+        for (let i = 0; i < 3 && (await f.root()).id === first.id; i++) await poll();
+        expect((await f.root()).id).toBe(waiting.id);
+        expect(await row(first.id)).toMatchObject({
+          decisionReserved: false,
+          decisionState: { fallbackRootId: waiting.id },
+        });
+        expect((await row(third.id)).decisionRuntimeSettledAt).toBeNull();
+        const sent = runtimeInputs.length;
+        const agent = await f.startTask(taskId);
+        await seed.db.transaction((tx) => armTaskInputMailbox(tx, taskId));
+        await drainTaskInputMailbox(taskId, seed.db);
+        await dispatchPendingInputsForAgent(left.db, agent.id);
+        await flushBackgroundWork();
+        expect((await row(third.id)).decisionRuntimeSettledAt).not.toBeNull();
+        expect(
+          runtimeInputs.slice(sent).filter((text) => text.includes("Last owner-bound handoff")),
+        ).toHaveLength(1);
+      } finally {
+        release.release();
+        await holder;
+        f.dispose();
+      }
+    },
+  );
+
+  it.each(["join", "overflow"] as const)(
+    "rolls back a replacement %s crossing its original cutoff and routes the intake once",
+    async (mode) => {
+      const f = await fixture();
+      const d = integrationInboxDeliveries;
+      try {
+        const { root, second } = await readyGroup(f);
+        await left.db.transaction(async (tx) => {
+          await preserveDecisionSurvivors(tx, [root]);
+          await tx.delete(d).where(eq(d.id, root.id));
+        });
+        await processDecisionGroup(left.db, second.id);
+        const token = await f.token("new");
+        const joined = await f.send("Before the inherited cutoff");
+        const open = await f.root();
+        const cutoff = open.decisionExpiresAt;
+        if (!cutoff || !open.decisionState) throw new Error("Missing open chooser");
+        expect(cutoff).toEqual(root.decisionExpiresAt);
+        expect(open.decisionDueAt).toEqual(cutoff);
+        expect((await row(joined.id)).decisionExpiresAt).toEqual(cutoff);
+        if (mode === "overflow")
+          await seed.db
+            .update(d)
+            .set({
+              decisionState: {
+                ...open.decisionState,
+                policy: { ...open.decisionState.policy, maxMessages: 2 },
+              },
+            })
+            .where(eq(d.id, open.id));
+        const intake = await f.admit("New conversation at cutoff");
+        const receipt = (await row(intake.id)).receiptId;
+        if (!receipt) throw new Error("Missing intake receipt");
+        await left.query(`
+        CREATE SCHEMA dm_cutoff;
+        CREATE SEQUENCE dm_cutoff.ms;
+        CREATE FUNCTION dm_cutoff.clock_timestamp() RETURNS timestamptz LANGUAGE SQL AS
+          $$ SELECT to_timestamp(last_value/1000.0) FROM dm_cutoff.ms $$;
+        SET search_path TO dm_cutoff,public,pg_catalog;
+      `);
+        await keeper.query("SELECT setval('dm_cutoff.ms',$1)", [cutoff.getTime() - 1]);
+        const gate = await installTriggerGate(
+          keeper,
+          mode === "overflow" ? "integration_receipts" : "integration_inbox_deliveries",
+          "UPDATE",
+          mode === "overflow"
+            ? `NEW.id='${receipt}' AND NEW.reason='decision_capacity_exceeded'`
+            : `NEW.id='${intake.id}' AND NEW.decision_sequence IS NOT NULL`,
+        );
+        await gate.close();
+        const operation = processIntegrationDelivery(left.db, intake.id);
+        void Promise.allSettled([operation]);
+        try {
+          expect(await env.waitUntilBlocked(left, { operation })).toContain(keeper.pid);
+          await keeper.query("SELECT setval('dm_cutoff.ms',$1)", [cutoff.getTime()]);
+          expect(
+            await keeper.query("SELECT dm_cutoff.clock_timestamp()=$1::timestamptz as exact", [
+              cutoff.toISOString(),
+            ]),
+          ).toEqual([{ exact: true }]);
+        } finally {
+          await gate.open();
+          await operation;
+          await gate.drop();
+        }
+        expect(await row(intake.id)).toMatchObject({
+          status: "pending",
+          decisionSequence: null,
+          taskId: null,
+          receiptId: receipt,
+        });
+        expect((await f.root()).decisionState?.nextSequence).toBe(open.decisionState.nextSequence);
+        await f.press(left.db, token);
+        expect((await f.root()).decisionState?.outcome).toBeNull();
+        await runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db), {
+          now: new Date(cutoff.getTime() + 1),
+        });
+        expect(await row(second.id)).toMatchObject({
+          decision: "refused",
+          reason: "decision_expired",
+          decisionReserved: false,
+        });
+        await left.query("RESET search_path");
+        await f.inboxPass(new Date(Date.now() + 60_000));
+        expect((await f.root()).id).toBe(intake.id);
+        const fresh = (await f.root()).id;
+        await selectWithoutActivation(f, fresh, "new");
+        for (let pass = 0; pass < 3; pass++) {
+          await f.outboxPass();
+          await processDecisionGroup(left.db, fresh);
+        }
+        const sent = await row(intake.id);
+        expect(sent).toMatchObject({
+          decision: "created",
+          receiptId: receipt,
+          decisionSequence: 1,
+        });
+        await processIntegrationDelivery(left.db, intake.id);
+        expect((await row(intake.id)).taskId).toBe(sent.taskId);
+        expect(await f.createdTasks()).toHaveLength(2);
+      } finally {
+        await left.query("RESET search_path");
+        await keeper.query("DROP SCHEMA IF EXISTS dm_cutoff CASCADE");
         f.dispose();
       }
     },

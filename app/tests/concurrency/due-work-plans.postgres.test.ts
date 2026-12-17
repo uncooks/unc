@@ -1,3 +1,11 @@
+import { ReplicaTransport } from "@/server/replica/transport";
+import {
+  BrowserPublications,
+  browserPublications,
+  installBrowserPublications,
+} from "@/server/replica/browser";
+import { replicaTestNetwork } from "../helpers/replica";
+import { barrier } from "../helpers/postgres";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { createIntegrationDeliveryJob } from "@/server/integrations/routing/processor";
 import { createDecisionGroupJob } from "@/server/integrations/routing/decision-groups";
@@ -684,6 +692,64 @@ async function seedPublicationBacklog(
     ANALYZE result_attempts; ANALYZE artifacts; ANALYZE validation_rounds`);
 }
 /** The pool under test sees only production claims and committed effects. */
+async function holdFailurePublication(db: PlanDatabase, taskId: string) {
+  const previous = browserPublications();
+  const transport = new ReplicaTransport(replicaTestNetwork().endpoint().io);
+  await transport.start();
+  const send = transport.broadcast.bind(transport);
+  const entered = barrier(),
+    release = barrier();
+  const events: string[] = [];
+  transport.broadcast = async (...args) => {
+    const [topic, message] = args;
+    if (
+      topic === "browser" &&
+      message &&
+      typeof message === "object" &&
+      "type" in message &&
+      message.type === "task-event" &&
+      message.taskId === taskId
+    ) {
+      if (typeof message.eventId !== "string") throw new Error("Missing failed event id");
+      events.push(message.eventId);
+      if (events.length === 1) {
+        entered.release();
+        await release.wait;
+      }
+    }
+    await send(...args);
+  };
+  const port = new BrowserPublications(db, transport, {
+    deliver: () => Promise.resolve(),
+    pty: () => undefined,
+    reconnect: () => undefined,
+    localPtyViewers: () => [],
+  });
+  installBrowserPublications(port);
+  return {
+    events,
+    paused: async () => {
+      expect(
+        await Promise.race([
+          entered.wait.then(() => true),
+          flushBackgroundWork().then(() => false),
+        ]),
+      ).toBe(true);
+    },
+    resume: async () => {
+      release.release();
+      await flushBackgroundWork();
+    },
+    close: async () => {
+      release.release();
+      await flushBackgroundWork();
+      installBrowserPublications(previous);
+      await port.close();
+      await transport.close();
+    },
+  };
+}
+
 async function recordExhaustion(
   db: PlanDatabase,
   observer: Client,
@@ -706,7 +772,7 @@ async function recordExhaustion(
     tick += 1000;
     const items = await worker.claim(db, { limit: BATCH });
     expect(items).toHaveLength(0);
-    await flushBackgroundWork();
+    if (!mailbox) await flushBackgroundWork();
   };
   const page = decision ? 16 : mailbox ? 32 : 100;
   const account = fixture.accountId;
@@ -772,6 +838,7 @@ async function recordExhaustion(
         [prefix],
       );
     }
+    const publisher = mailbox ? await holdFailurePublication(db, fixture.taskId) : null;
     const start = queries.length;
     const result = async () =>
       (
@@ -794,12 +861,40 @@ async function recordExhaustion(
         );
         await poll();
         expect(await result(), prefix).toEqual([null, "refused"]);
+        await publisher?.paused();
       } finally {
         await observer.query("ROLLBACK");
       }
       const retry = queries.length;
       await poll();
       expect(await result(), prefix).toEqual(["refused", "refused"]);
+      if (publisher) {
+        const markers = queries
+          .slice(start)
+          .filter((q) => /^insert into "replica_publication_recoveries"/i.test(q.sql))
+          .map((q) => q.parameters?.[0]);
+        expect(markers).toHaveLength(2);
+        await publisher.resume();
+        const fanout = (
+          await observer.query<{ id: string }>(
+            "select id from events where task_id=$1 and dedupe_key=any($2)",
+            [fixture.taskId, [victim, next].map((id) => "integration-delivery-failed:" + id)],
+          )
+        ).rows;
+        expect(fanout).toHaveLength(2);
+        expect(publisher.events.sort()).toEqual(fanout.map((row) => row.id).sort());
+        for (const marker of markers)
+          expect(
+            queries
+              .slice(start)
+              .some(
+                (q) =>
+                  /^delete from "replica_publication_recoveries"/i.test(q.sql) &&
+                  typeof marker === "string" &&
+                  q.parameters?.includes(marker),
+              ),
+          ).toBe(true);
+      }
       const first = arm === "exhausted" ? "exhausted" : "exhausted-" + arm;
       const resume = arm === "page" ? "exhausted-resume-candidate" : first + "-resume";
       for (const shape of [first, resume]) {
@@ -823,6 +918,7 @@ async function recordExhaustion(
       if (decision)
         expect(exact.some((q) => /^update .*decision_claim_token/i.test(q.sql))).toBe(true);
     } finally {
+      await publisher?.close();
       if (mailbox)
         await observer.query("DELETE FROM task_input_mailbox WHERE task_id=$1", [fixture.taskId]);
       if (arm === "blocked")
@@ -1389,7 +1485,10 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
   it("checks reached reads and writes in a recorded batch per registered job", async () => {
     if (!observer || !pool) throw new Error("missing recorded-batch clients");
     const fixture = await scaffoldTask(db, { withWorker: false });
-    const recorder = instrumentPostgresPool(pool, { captureParameters: catchableSql });
+    const recorder = instrumentPostgresPool(pool, {
+      captureParameters: (statement) =>
+        catchableSql(statement) || /^insert into "replica_publication_recoveries"/i.test(statement),
+    });
     const problems = new Set<string>();
     const captured = [];
     const bySql = new Map<string, PlanSource>();
@@ -1404,7 +1503,9 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
           await runDueWorkJobBatch(db, job, { limit: BATCH });
           await recordExhaustion(db, observer, fixture, job, recorder.queries, cases);
         } catch (error) {
-          problems.add(`${job}: batch failed: ${String(error)}`);
+          problems.add(
+            `${job}: batch failed: ${error instanceof Error ? error.stack : String(error)}`,
+          );
         } finally {
           try {
             await flushBackgroundWork();

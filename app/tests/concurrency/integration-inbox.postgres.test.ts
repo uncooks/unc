@@ -9097,6 +9097,123 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
       );
   }
 
+  it("wraps behind displaced keys under sustained prefix and tail arrivals after finite overload", async () => {
+    const { sweepExhaustion } = await import("@/server/integrations/routing/exhaustion");
+    const { taskId } = await reviewFixture("collab");
+    const initial = Array.from({ length: 80 }, (_, i) => 1000 + 2 * i);
+    const pending = new Set(initial);
+    const busy = initial.slice(16, 33);
+    const retained = busy[0],
+      overflow = busy.at(-1);
+    const unseen = 1039;
+    if (!retained || !overflow) throw new Error("Missing busy identities");
+    const disposed = new Map<number, number>();
+    let turn = 0;
+    const poll = async () => {
+      turn++;
+      const inspected: number[] = [];
+      await sweepExhaustion(first.db, {
+        name: "under-load",
+        size: 16,
+        lockMs: 100,
+        pages: [
+          (_db, limit, after) =>
+            Promise.resolve(
+              [...pending]
+                .filter((value) => value > Number(after?.id ?? 0))
+                .sort((a, b) => a - b)
+                .slice(0, limit)
+                .map((id) => ({ id: String(id) })),
+            ),
+        ],
+        settle: async (tx, id) => {
+          const value = Number(id);
+          inspected.push(value);
+          if (busy.includes(value)) {
+            await tx.execute(sql`SELECT id FROM tasks WHERE id=${taskId} FOR UPDATE NOWAIT`);
+          } else if (value !== unseen) return;
+          if (!pending.delete(value)) throw new Error("Duplicate settlement");
+          disposed.set(value, turn);
+        },
+      });
+      expect(inspected.length).toBeLessThanOrEqual(16);
+    };
+    await keeper.query("BEGIN");
+    try {
+      await keeper.query("SELECT FROM tasks WHERE id=$1 FOR UPDATE", [taskId]);
+      for (let i = 0; i < 3; i++) await poll();
+      expect(disposed.size).toBe(0);
+      // The forward cursor has passed the new key; the busy ring is full.
+      pending.add(unseen);
+      for (let n = 0; n < 64; n++) pending.add(n + 1);
+    } finally {
+      await keeper.query("ROLLBACK");
+    }
+    for (let i = 0; i < 30 && disposed.size < 18; i++) {
+      for (let n = 0; n < 3; n++) pending.add(100 + i * 3 + n);
+      for (let n = 0; n < 20; n++) pending.add(2000 + i * 20 + n);
+      await poll();
+    }
+    expect(disposed.get(retained)).toBeLessThanOrEqual(5);
+    expect(disposed.has(overflow)).toBe(true);
+    expect(disposed.has(unseen)).toBe(true);
+    expect(disposed.size).toBe(18);
+  });
+
+  it("retains sweep ownership through a detached precommit flush and retries its rolled-back victim", async () => {
+    const { sweepExhaustion } = await import("@/server/integrations/routing/exhaustion");
+    const { collectPrecommitPreparation } = await import("@/server/scheduler/dispatch-collection");
+    const { deliveryId } = await reviewFixture("collab");
+    const entered = barrier(),
+      release = barrier();
+    let attempts = 0;
+    const controller = new AbortController();
+    const poll = () =>
+      sweepExhaustion(first.db, {
+        name: "precommit-watchdog",
+        size: 16,
+        lockMs: 100,
+        signal: attempts === 0 ? controller.signal : undefined,
+        pages: [(_db, _limit, after) => Promise.resolve(after ? [] : [{ id: deliveryId }])],
+        settle: async (tx, id) => {
+          attempts++;
+          await tx
+            .update(integrationInboxDeliveries)
+            .set({ retryLastError: "observed" })
+            .where(eq(integrationInboxDeliveries.id, id));
+          if (attempts === 1)
+            expect(
+              collectPrecommitPreparation(tx, "hold", async () => {
+                entered.release();
+                await release.wait;
+              }),
+            ).toBe(true);
+        },
+      });
+    const check = async () =>
+      (
+        await seed.db
+          .select({ error: integrationInboxDeliveries.retryLastError })
+          .from(integrationInboxDeliveries)
+          .where(eq(integrationInboxDeliveries.id, deliveryId))
+      )[0]?.error;
+    const running = poll();
+    try {
+      await Promise.race([entered.wait, running]);
+      expect(attempts).toBe(1);
+      controller.abort();
+      await poll();
+      expect(attempts).toBe(1);
+    } finally {
+      release.release();
+    }
+    await expect(running).rejects.toMatchObject({ name: "AbortError" });
+    expect(await check()).not.toBe("observed");
+    await poll();
+    expect(attempts).toBe(2);
+    expect(await check()).toBe("observed");
+  });
+
   it("an exhausted delivery with a busy recipient does not strand another sweep candidate", async () => {
     const held = await reviewFixture("collab");
     const available = await reviewFixture("collab");
