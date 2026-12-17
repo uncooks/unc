@@ -1,3 +1,4 @@
+import { WEBHOOK_CLAIM_LEASE_MS } from "./webhook-claim-lease";
 import { lockIngressBinding, type InstallationBinding } from "./github-app/installation-binding";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { randomUUID } from "node:crypto";
@@ -18,8 +19,7 @@ export class WebhookDeliveryConflictError extends Error {
   }
 }
 
-/** A webhook claim older than this is treated as abandoned. */
-export const WEBHOOK_CLAIM_LEASE_MS = 3 * 60_000;
+export { WEBHOOK_CLAIM_LEASE_MS };
 
 export interface WebhookDeliveryKey {
   scope: LegacyWebhookDeliveryScope;

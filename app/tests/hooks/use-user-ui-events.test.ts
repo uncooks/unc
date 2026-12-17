@@ -1019,11 +1019,47 @@ describe("connection edge during visibility catch-up", () => {
     expect(f.queryClient.getQueryData(key)).toEqual({ viewVersion: 4 });
   });
 
+  it("waits for subscription across initial connect, watchdog loss and replacement", async () => {
+    const f = providerHarness();
+    const socket = must(mocks.options, "user socket");
+    const reserve = vi.fn(() => ({
+      opener: null,
+      closed: false,
+      document: { URL: "about:blank" } as Document,
+      close: vi.fn(),
+    }));
+    const resolve = vi.fn(() =>
+      Promise.resolve("https://github.com/acme/api/commit/" + "a".repeat(40)),
+    );
+    const navigate = vi.fn();
+    const click = () =>
+      startHistoricalBranchOpen(
+        { ...scope, artifactId: "commit", remoteId: "a", sha: "a".repeat(40) },
+        scope.projectId,
+        { reserve, resolve, navigate, isCurrent: () => true },
+      ).outcome;
+    expect(await click()).toBe("stale");
+    f.send({ type: "runtimeChanged" });
+    expect(await click()).toBe("navigated");
+    socket.onDisconnect(null);
+    expect(await click()).toBe("stale");
+    socket.onConnecting?.(false);
+    socket.onOpen?.(false);
+    socket.onMessage("ping");
+    expect(await click()).toBe("stale");
+    expect(reserve).toHaveBeenCalledOnce();
+    expect(resolve).toHaveBeenCalledOnce();
+    f.send({ type: "runtimeChanged" });
+    expect(await click()).toBe("navigated");
+    expect(navigate).toHaveBeenCalledTimes(2);
+  });
+
   it.each(["projectChanged", "disconnect", "forced reconnect", "reconnect", "hidden reconnect"])(
     "discards a successful commit reply across %s before the artifact read settles",
     async (source) => {
       const f = providerHarness();
       const socket = must(mocks.options, "user socket");
+      f.send({ type: "runtimeChanged" });
       if (source !== "hidden reconnect") f.visible();
       await settle();
       const slice = f.holdRead(getQueryKey(trpc.task.artifactSlice, scope, "query"));

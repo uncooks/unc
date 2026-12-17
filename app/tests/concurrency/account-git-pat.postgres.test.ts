@@ -1,3 +1,11 @@
+import { accountGithubAppRouter } from "@/server/trpc/routers/account-github-app";
+import { registerUserSubscriber } from "@/server/ui/user-hub";
+import { parseUserSignalJson } from "@/lib/user-event-wire";
+import {
+  cancelHistoricalBranchOpensForProject,
+  setHistoricalCommitSocket,
+  startHistoricalBranchOpen,
+} from "@/lib/historical-branch-open";
 import { lockRemoteSettings, removalBlockers } from "@/server/git/remote-settings";
 import * as connection from "@/server/runtime/connection";
 import { socketOwnerTestReplicas } from "../helpers/replica";
@@ -13860,7 +13868,7 @@ describePostgres("account Git PAT authority races", () => {
     return { api, ref, sidebar, taskId, branch, href, open, checkAll, push, agentId };
   }
 
-  async function commitHistory() {
+  async function commitHistory(source: "pat" | "app" = "pat") {
     const { api, ref, taskId, agentId, branch } = await historicalBranch();
     const { runtimeId } = await createTestRuntime(writer.db, { accountId });
     const spawnIncarnationId = randomUUID();
@@ -13937,7 +13945,7 @@ describePostgres("account Git PAT authority races", () => {
     await writer.db.update(tasks).set({ cardChangeSeq: 1 }).where(eq(tasks.id, taskId));
     const input = { taskId, artifactId, projectId: PROJECT, remoteId: ref.remoteId, sha };
     const open = () => api.resolveHistoricalCommitLink(input);
-    const { integrationId } = await create();
+    const { integrationId } = source === "app" ? await installHistoricalApp() : await create();
     return {
       api,
       input,
@@ -14395,6 +14403,11 @@ describePostgres("account Git PAT authority races", () => {
 
   async function appHistory() {
     const history = await historicalBranch();
+    await installHistoricalApp();
+    return history;
+  }
+
+  async function installHistoricalApp() {
     await app("90");
     await writer.db
       .update(accountIntegrations)
@@ -14426,8 +14439,62 @@ describePostgres("account Git PAT authority races", () => {
         webhookSecretCiphertext: null,
       },
     });
-    return history;
+    return { integrationId: "90" };
   }
+
+  it("cancels a held historical commit success on removal of its only GitHub App grant", async () => {
+    const { open, input, href, integrationId } = await commitHistory("app");
+    const tab = {
+      opener: null,
+      closed: false,
+      document: { URL: "about:blank" } as Document,
+      close() {
+        this.closed = true;
+      },
+    };
+    const navigate = vi.fn();
+    const socket = {
+      readyState: 1 as const,
+      send(text: string) {
+        const signal = parseUserSignalJson(text);
+        if (signal?.type === "projectChanged")
+          cancelHistoricalBranchOpensForProject(signal.projectId);
+      },
+    };
+    const off = registerUserSubscriber(
+      { accountId, userId: actorUserId, membershipId: "pat-admin-membership" },
+      socket as import("ws").WebSocket,
+    );
+    const release = Promise.withResolvers<string>();
+    setHistoricalCommitSocket(socket);
+    try {
+      await withMintServer(
+        () => 200,
+        async () => {
+          const success = Promise.withResolvers<string | null>();
+          const pending = startHistoricalBranchOpen(input, PROJECT, {
+            reserve: () => tab,
+            resolve: async () => {
+              success.resolve(open());
+              return release.promise;
+            },
+            isCurrent: () => true,
+            navigate,
+          });
+          expect(await success.promise).toBe(href);
+          await accountGithubAppRouter.createCaller(apiContext()).remove({ integrationId });
+          expect(tab.closed).toBe(true);
+          release.resolve(href);
+          expect(await pending.outcome).toBe("stale");
+          expect(navigate).not.toHaveBeenCalled();
+        },
+      );
+    } finally {
+      off();
+      setHistoricalCommitSocket(null);
+      release.resolve(href);
+    }
+  });
 
   // Keep the App signer, production DNS/body preparation, Undici and dispatch
   // guards. Substitute only fixture credentials and a local token endpoint.

@@ -8,6 +8,7 @@ import {
   type WebSocketRoute,
 } from "@playwright/test";
 import superjson from "superjson";
+import { WS_KEEPALIVE_FRAME } from "../src/server/ws-heartbeat";
 import {
   connectFakeRuntime,
   type FakeProviderOpResults,
@@ -512,7 +513,17 @@ for (const mobile of [false, true]) {
       await commitJourney(page, await seedUser(request, mobile ? "rm" : "rd"), "retire");
     });
 
-    async function commitJourney(page: Page, user: Seed, change: "switch" | "retire") {
+    for (const change of ["gap", "revoke"] as const) {
+      test("[real router] stale SHA response during " + change, async ({ page, request }) => {
+        await commitJourney(page, await seedUser(request, (mobile ? "m" : "d") + change), change);
+      });
+    }
+
+    async function commitJourney(
+      page: Page,
+      user: Seed,
+      change: "switch" | "retire" | "gap" | "revoke",
+    ) {
       test.setTimeout(120000);
       const sha = "a".repeat(40);
       const probes: string[] = [];
@@ -659,6 +670,26 @@ for (const mobile of [false, true]) {
           expect([calls.length, tabs.length, probes.length]).toEqual(before);
         };
         const chat = page.locator(`.chat-transcript-scroll [data-artifact-id="${artifactId}"]`);
+        const grant = async (projectIds: string[]) => {
+          const target = { accountId: owner.accountId, integrationId };
+          const { lifecycleRevision, accessRevision } =
+            await client.accountGitPat.get.query(target);
+          await client.accountGitPat.setAccess.mutate({
+            ...target,
+            lifecycleRevision,
+            accessRevision,
+            access: { mode: "selected_projects", projectIds },
+          });
+        };
+        const resume = Promise.withResolvers<undefined>();
+        const userSockets: WebSocketRoute[] = [];
+        if (change === "gap") {
+          await page.routeWebSocket(/\/ws\/user(?:\?|$)/, async (socket) => {
+            if (userSockets.length) await resume.promise;
+            socket.connectToServer();
+            userSockets.push(socket);
+          });
+        }
         probes.length = 0;
         await openTask(page, taskId, mobile);
         await activate(chat, mobile);
@@ -666,6 +697,80 @@ for (const mobile of [false, true]) {
         expect(calls).toHaveLength(0);
         expect(probes).toEqual([]);
         expect(await activateSha(destination)).toEqual([A.repoUrl]);
+        const holdSuccess = async () => {
+          const held = Promise.withResolvers<undefined>();
+          const release = Promise.withResolvers<undefined>();
+          await page.route(
+            "**/api/trpc/" + resolver + "**",
+            async (route) => {
+              const response = await route.fetch();
+              expect(await response.json()).toMatchObject({
+                result: { data: { json: destination } },
+              });
+              held.resolve(undefined);
+              await release.promise;
+              await route.fulfill({ response }).catch(() => undefined);
+            },
+            { times: 1 },
+          );
+          const opened = page.context().waitForEvent("page");
+          await activate(action, mobile);
+          const reserved = await opened;
+          await held.promise;
+          return { reserved, release };
+        };
+        if (change === "gap" || change === "revoke") {
+          const { reserved, release } = await holdSuccess();
+          try {
+            if (change === "gap") {
+              expect(userSockets).toHaveLength(1);
+              await userSockets[0]?.close({ code: 1012, reason: "Service restart" });
+              await expect.poll(() => reserved.isClosed()).toBe(true);
+              await expect(action).toHaveAttribute("aria-busy", "false");
+              await activate(action, mobile);
+              // HTTP remains available while the user channel misses retirement.
+              await s.fixture({ kind: "retire", projectId, remoteId });
+              expect([calls.length, tabs.length, probes.length]).toEqual([2, 2, 2]);
+            } else {
+              const refreshing = Promise.withResolvers<undefined>();
+              // Invalidation can abort and replace a batched slice request.
+              // Hold every response until the cancelled click has settled.
+              await page.route("**/api/trpc/*task.artifactSlice**", async (route) => {
+                const response = await route.fetch();
+                expect(response.ok()).toBe(true);
+                refreshing.resolve(undefined);
+                await resume.promise;
+                await route.fulfill({ response }).catch((error: Error) => {
+                  if (!route.request().failure()) throw error;
+                });
+              });
+              await grant([]);
+              expect(
+                (
+                  await client.accountGitPat.get.query({
+                    accountId: owner.accountId,
+                    integrationId,
+                  })
+                ).grantedProjectIds,
+              ).toEqual([]);
+              await refreshing.promise;
+              await expect.poll(() => reserved.isClosed()).toBe(true);
+            }
+            release.resolve(undefined);
+            await copy();
+            expect(hits).toEqual([destination]);
+          } finally {
+            release.resolve(undefined);
+            resume.resolve(undefined);
+          }
+          if (change === "gap") {
+            await expectCopyOnly(sha);
+          } else {
+            await grant([projectId]);
+            expect(await activateSha(destination)).toEqual([A.repoUrl]);
+          }
+          return;
+        }
         if (change === "retire") {
           // Only the remote changes. No task update, reload or earlier denial
           // can withdraw this proven action for the mounted drawer.
@@ -739,26 +844,7 @@ for (const mobile of [false, true]) {
         await activate(sidebar, mobile);
         await copy();
         expect(await activateSha(destination)).toEqual([A.repoUrl]);
-        // Hold the real server's success while the visible SHA is rewritten in place.
-        const held = Promise.withResolvers<undefined>();
-        const release = Promise.withResolvers<undefined>();
-        await page.route(
-          "**/api/trpc/" + resolver + "**",
-          async (route) => {
-            const response = await route.fetch();
-            expect(await response.json()).toMatchObject({
-              result: { data: { json: destination } },
-            });
-            held.resolve(undefined);
-            await release.promise;
-            await route.fulfill({ response }).catch(() => undefined);
-          },
-          { times: 1 },
-        );
-        const opened = page.context().waitForEvent("page");
-        await activate(action, mobile);
-        const reserved = await opened;
-        await held.promise;
+        const { reserved, release } = await holdSuccess();
         const rewrite = (value: string) =>
           client.e2e.setCommitArtifactWithdrawn.mutate({
             ...pinned,
@@ -776,17 +862,6 @@ for (const mobile of [false, true]) {
         await rewrite(sha);
         await expect(action).toHaveText("aaaaaaa");
         expect(await activateSha(destination)).toEqual([A.repoUrl]);
-        const grant = async (projectIds: string[]) => {
-          const target = { accountId: owner.accountId, integrationId };
-          const { lifecycleRevision, accessRevision } =
-            await client.accountGitPat.get.query(target);
-          await client.accountGitPat.setAccess.mutate({
-            ...target,
-            lifecycleRevision,
-            accessRevision,
-            access: { mode: "selected_projects", projectIds },
-          });
-        };
         await grant([]);
         await page.reload();
         await suppressToastPointerEvents(page);
@@ -1279,17 +1354,29 @@ test.describe("historical branch links — desktop lifecycle", () => {
     const v35 = await s.push("v35", "b");
     const forge = await forgeRoutes(page.context());
     const hold = await holdResolver(page);
+    // Browser time advances across three deadlines while the server clock
+    // stays real. Keep live channels from hitting their silence watchdogs.
+    const sockets = new Set<WebSocketRoute>();
+    await page.routeWebSocket(/\/ws\/(user|ui)(?:\?|$)/, (socket) => {
+      socket.connectToServer();
+      sockets.add(socket);
+    });
+    const keepAlive = () => {
+      for (const socket of sockets) socket.send(WS_KEEPALIVE_FRAME);
+    };
     await page.clock.install();
     await openTask(page, s.taskId, false);
     await expect(transcriptBranch(page, v35.eventId)).toBeVisible();
     const ssh = await s.push("ssh", "c");
     await expect(transcriptBranch(page, ssh.eventId)).toBeVisible();
     await expect(sidebarBranch(page)).toBeVisible();
+    keepAlive();
     await expectStallThenRetry(page, hold, forge, sidebarBranch(page), {
       taskId: s.taskId,
       artifactId: ssh.artifactId,
     });
     for (const eventId of [v35.eventId, ssh.eventId]) {
+      keepAlive();
       await expectStallThenRetry(page, hold, forge, transcriptBranch(page, eventId), {
         taskId: s.taskId,
         eventId,

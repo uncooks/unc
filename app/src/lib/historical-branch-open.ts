@@ -136,6 +136,16 @@ const flights = new Set<Flight>();
 let closed = false;
 let pagehideInstalled = false;
 
+// Only an authenticated user frame confirms subscription. OPEN alone includes
+// the server's admission checks. Silent loss can go undetected until the
+// channel watchdog fires, so also check readyState before using any reply.
+let subscribedSocket: Pick<WebSocket, "readyState"> | null = null;
+
+export function setHistoricalCommitSocket(socket: Pick<WebSocket, "readyState"> | null): void {
+  subscribedSocket = socket;
+  if (!socket) cancelAllHistoricalBranchOpens();
+}
+
 function closeTab(tab: ReservedTab): void {
   try {
     if (!tab.closed) tab.close();
@@ -183,6 +193,8 @@ export function startHistoricalBranchOpen(
 ): HistoricalBranchOpenHandle {
   const key = historicalBranchItemKey(item);
   if (closed) return settled("ignored");
+  const connected = () => !("sha" in item) || subscribedSocket?.readyState === WebSocket.OPEN;
+  if (!connected()) return settled("stale");
   for (const flight of flights) {
     if (flight.key === key && (flight.refreshing || reservedBlank(flight)))
       return settled("ignored");
@@ -212,7 +224,7 @@ export function startHistoricalBranchOpen(
   installPagehide();
 
   const waiting = () => flights.has(flight) && (flight.refreshing || reservedBlank(flight));
-  const current = () => !closed && waiting() && deps.isCurrent();
+  const current = () => !closed && connected() && waiting() && deps.isCurrent();
   const { signal } = flight.controller;
   // Cancellation settles the open at once, whether or not the call honours the signal.
   const cancelled = new Promise<typeof CANCELLED>((resolve) => {

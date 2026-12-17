@@ -9,6 +9,7 @@ import {
   historicalBranchItemKey,
   navigateReservedTab,
   reopenHistoricalBranchOpens,
+  setHistoricalCommitSocket,
   startHistoricalBranchOpen,
   type HistoricalBranchItem,
   type HistoricalBranchOpenDeps,
@@ -180,7 +181,7 @@ beforeAll(() => {
 });
 
 afterEach(() => {
-  cancelAllHistoricalBranchOpens();
+  setHistoricalCommitSocket(null);
   reopenHistoricalBranchOpens();
 });
 
@@ -503,6 +504,7 @@ describe("useHistoricalBranchOpen", () => {
   let clicks: string[];
 
   beforeEach(() => {
+    setHistoricalCommitSocket({ readyState: 1 });
     hooks.slots.clear();
     hooks.cleanups.clear();
     hooks.layout.length = 0;
