@@ -11,47 +11,55 @@ import type { Tx } from "@/server/task-state/tx";
 import { withExpectedLockContention } from "@/server/tracing/expected-contention";
 
 export class RetiredOwner extends Error {}
-export const retired = (error: unknown) =>
+export const retired = <E>(error: E) =>
   error instanceof RetiredOwner || error instanceof AccountDeletionStartedError;
-export const busy = (error: unknown) =>
+export const busy = <E>(error: E) =>
   error instanceof RowLockBusyError ||
   error instanceof ExternalCauseBusyError ||
   (!(error instanceof UnsentDispatchContentionError) && describeDbError(error)?.code === "55P03");
 
-type Attempt = { yield: () => void; current?: (tx: Tx) => Promise<void> };
+interface Attempt {
+  yield: () => void;
+  current?: (tx: Tx) => Promise<void>;
+}
 const recovery = new AsyncLocalStorage<Attempt>();
 export const restarting = () => recovery.getStore() !== undefined;
-export const restartDeferral = (error: unknown) =>
+export const restartDeferral = <E>(error: E) =>
   restarting() && (busy(error) || retired(error) || error instanceof UnsentDispatchContentionError);
 
 // Serial until a captured response needs DB-only retries. Let later items
 // progress at that point, and join all continuations before returning.
 export async function restartBatch(enumerate: () => Promise<void>) {
-  const failures: unknown[] = [];
+  const failures: Error[] = [];
   const pending: Promise<void>[] = [];
   await batch.run({ pending, failures }, async () => {
     try {
       await enumerate();
     } catch (error) {
-      failures.push(error);
+      failures.push(
+        error instanceof Error ? error : Error("Forge restart failed", { cause: error }),
+      );
     }
     await Promise.all(pending);
   });
   if (failures.length) throw new AggregateError(failures, "Forge restart failed");
 }
-const batch = new AsyncLocalStorage<{ pending: Promise<void>[]; failures: unknown[] }>();
-export async function restartItem(run: () => Promise<unknown>) {
+const batch = new AsyncLocalStorage<{ pending: Promise<void>[]; failures: Error[] }>();
+export async function restartItem<T>(run: () => Promise<T>) {
   const group = batch.getStore();
   if (!group || restarting()) {
     await run();
     return;
   }
-  const yielded = Promise.withResolvers<void>();
-  const done = recovery.run({ yield: yielded.resolve }, async () => {
+  const yielded = Promise.withResolvers<boolean>();
+  const done = recovery.run({ yield: () => yielded.resolve(true) }, async () => {
     try {
       await withExpectedLockContention(run);
     } catch (error) {
-      if (!restartDeferral(error)) group.failures.push(error);
+      if (!restartDeferral(error))
+        group.failures.push(
+          error instanceof Error ? error : Error("Forge restart failed", { cause: error }),
+        );
     }
   });
   group.pending.push(done);
@@ -72,7 +80,7 @@ export function machineTransaction<T>(db: AppDb, run: (tx: Tx) => Promise<T>) {
 export async function recoverRow(db: AppDb, run: (tx: Tx) => Promise<void>) {
   try {
     await withExpectedLockContention(() =>
-      recovery.run({ yield: () => {} }, () => machineTransaction(db, run)),
+      recovery.run({ yield: () => undefined }, () => machineTransaction(db, run)),
     );
   } catch (error) {
     if (!busy(error) && !retired(error)) throw error;

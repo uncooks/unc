@@ -74,7 +74,13 @@ async function placeable(tx: Tx, row: ForgeCiHeadState) {
   return result.rows[0]?.ok === true;
 }
 
-async function readerFor(
+export function ciOperations(owners: PinnedOwner[]) {
+  return pinnedMrs(owners).length
+    ? ["readCommitChecks", "getPullRequestTarget"]
+    : ["readCommitChecks"];
+}
+
+export async function readerFor(
   tx: Tx,
   row: ForgeCiHeadState,
   owners: PinnedOwner[],
@@ -95,9 +101,9 @@ async function readerFor(
         eligible = false;
         break;
       }
-    if (eligible) return pin;
+    if (eligible) return { pin, blocked: false };
   }
-  return null;
+  return preferred[0] ? { pin: preferred[0], blocked: true } : null;
 }
 
 async function update(tx: Tx, id: string, fields: PgUpdateSetSource<typeof heads>) {
@@ -180,13 +186,22 @@ async function schedule(
     });
     return null;
   }
-  const operations = ["readCommitChecks"];
-  if (pinnedMrs(owners).length) operations.push("getPullRequestTarget");
-  const reader = await readerFor(tx, row, owners, operations);
-  if (!reader) {
-    await gateForgeDueDemand(tx, table, id, undefined, true, undefined, operations);
-    return null;
-  }
+  const pending = await tx
+    .select({ id: externalFailureBlockedWork.causeId })
+    .from(externalFailureBlockedWork)
+    .where(
+      and(
+        eq(externalFailureBlockedWork.workKind, table),
+        eq(externalFailureBlockedWork.workId, id),
+        sql`${externalFailureBlockedWork.unblockPendingAt} is not null`,
+      ),
+    )
+    .limit(1);
+  if (pending.length) return null;
+  const operations = ciOperations(owners);
+  const selected = await readerFor(tx, row, owners, operations);
+  if (!selected) return null;
+  const reader = selected.pin;
   const authority = ciReaderAuthority(reader);
   const key = forgeAuthorityFailureKey(
     authority,
@@ -214,6 +229,14 @@ async function schedule(
       ),
     )
     .returning();
+  if (selected.blocked) {
+    await update(tx, id, {
+      authority,
+      projectIds: [reader.projectId, ...row.projectIds.filter((p) => p !== reader.projectId)],
+    });
+    await gateForgeDueDemand(tx, table, id, key, true, undefined, operations);
+    return null;
+  }
   if (blocked && !changed && !obsolete.length) return null;
   await update(tx, id, {
     authority,

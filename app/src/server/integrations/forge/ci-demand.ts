@@ -142,6 +142,14 @@ export async function mergeCiHeadDemand(
   const [current] = await tx.select().from(forgeCiHeadStates).where(identity).for("update");
   if (!current) throw new Error("CI aggregate demand missing");
   const pending = await filterLiveCiAttempts(tx, current.pendingAttempts, sha);
+  // A parked or pending owner keeps its key until pinned re-admission.
+  const linked =
+    lane === "pinned" &&
+    (
+      await tx.execute(
+        sql`select 1 from external_failure_blocked_work where work_kind='forge_ci_head_states' and work_id=${current.id} limit 1`,
+      )
+    ).rows.length > 0;
   const witness = current.prWitnesses.find((w) => w.prNumber === input.prNumber);
   if (
     replay &&
@@ -232,7 +240,7 @@ export async function mergeCiHeadDemand(
   const [armed] = await tx
     .update(forgeCiHeadStates)
     .set({
-      authority,
+      authority: linked ? current.authority : authority,
       candidateAuthorities: [
         ...current.candidateAuthorities.filter(
           (candidate) => JSON.stringify(candidate.config) !== JSON.stringify(authority.config),
@@ -259,7 +267,7 @@ export async function mergeCiHeadDemand(
       // Settled demand survives a superseded in-flight read, so later hooks cannot debounce it.
       settledDemand,
       // Otherwise producer demand sets the deadline and ends the head's placeability wake eligibility.
-      ...(keepParked
+      ...(keepParked || linked
         ? {}
         : {
             runtimeUnplaceableSince: null,
@@ -268,7 +276,7 @@ export async function mergeCiHeadDemand(
               : trailingEdgeCiDemandSql(),
           }),
       updatedAt: dbNow(),
-      ...(current.retryGaveUpAt
+      ...(current.retryGaveUpAt && !linked
         ? {
             retryAttempts: 0,
             retryNotBefore: null,

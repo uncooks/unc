@@ -717,7 +717,9 @@ export function assertRemoteCoverageHeld(tx: Tx, accountId: string): void {
 /** Delivery and replay leave pending work to deletion once the account fence closes. */
 export async function lockLiveRemoteCoverage(tx: Tx, accountId: string) {
   const { rows } = await tx.execute(
-    sql`select id from accounts where id=${accountId} and deletion_started_at is null for update ${restarting() ? sql`nowait` : sql.empty()}`,
+    restarting()
+      ? sql`select id from accounts where id=${accountId} and deletion_started_at is null for update nowait`
+      : sql`select id from accounts where id=${accountId} and deletion_started_at is null for update`,
   );
   if (!rows.length) return false;
   await lockRemoteCoverage(tx, accountId);
@@ -734,7 +736,7 @@ export async function lockRemoteCoverage(
   } = {},
 ) {
   const account = await lockAccountDeletionAuthority(tx, accountId, "update", {
-    noWait: options.nonWaiting || (restarting() ? true : undefined),
+    noWait: options.nonWaiting ?? (restarting() ? true : undefined),
   });
   if (!options.deletionOwned) assertAccountNotDeleting(account);
   await options.sessionGate?.();
