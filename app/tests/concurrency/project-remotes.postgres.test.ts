@@ -1,5 +1,5 @@
 import { closeRuntimeSession } from "@/server/runtime/signals";
-import { CommandAckLostError } from "@/server/runtime/command-errors";
+import { CommandAckLostError, CommandNotDispatchedError } from "@/server/runtime/command-errors";
 import { installRuntimeReplicaPort } from "@/server/replica/runtime-port";
 import { appRouter } from "@/server/trpc/router";
 import * as appSync from "@/server/git/github-app/installation-sync";
@@ -14,7 +14,9 @@ import {
 import { runObserverAction } from "@/server/git/observer-scan";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { migrateStoppedGit } from "@/server/git/upgrade-convert";
-import { verifyUpgradeConnections } from "@/server/git/upgrade-verify";
+import { verifyUpgradeClearance } from "@/server/git/upgrade-clearance";
+import { checkpoint, serializeUpgrade } from "@/server/git/upgrade-checkpoint";
+import { startUpgradeVerification, verifyUpgradeConnections } from "@/server/git/upgrade-verify";
 import { installUpgradeHold, maintenanceHttp } from "@/server/runtime/maintenance";
 import { startScheduler } from "@/server/scheduler/runner";
 import * as remoteConnection from "@/server/git/remote-connection";
@@ -4293,19 +4295,70 @@ describePostgres("project remote storage", () => {
       await verifyUpgradeConnections(db);
       await first.query(`update projects set git_upgrade=git_upgrade || jsonb_build_object(
         'status','checking','attempt',gen_random_uuid(),'until',1) where id='one'`);
-      const replica = await activationReplica({});
+      let now = await db.transaction(observerInventory.observerClock);
+      const clock = vi
+        .spyOn(observerInventory, "observerClock")
+        .mockImplementation(() => Promise.resolve(now));
+      const blocker = await env.session("pat-dispatch");
+      let refuse = true;
+      let busy = true;
+      const replica = await activationReplica(
+        {},
+        "lost PAT ACK",
+        undefined,
+        async (_, dispatch) => {
+          if (refuse) {
+            refuse = false;
+            throw new CommandNotDispatchedError("Socket unavailable before dispatch");
+          }
+          if (busy) {
+            busy = false;
+            return blocker.db.transaction(async (tx) => {
+              await tx.execute(sql`select id from projects where id='one' for update`);
+              await dispatch();
+            });
+          }
+          await dispatch();
+        },
+      );
       try {
-        await replica.scan(async () => {
-          await verifyUpgradeConnections(db);
-          return {};
-        });
-        expect(replica.ops).toEqual([
-          { type: "verifyGitPatRepository", expectedRepositoryId: "42", cutoverExpiry: true },
-        ]);
+        const scan = () =>
+          replica.scan(async () => {
+            await verifyUpgradeConnections(db);
+            return {};
+          });
+        const pending = async () =>
+          (await db.transaction((tx) => checkpoint(tx, receipt))).owners.find(
+            (o) => o.id === owner.projectId,
+          )?.connection;
+        for (let i = 0; i < 2; i++) {
+          await scan();
+          expect(replica.ops).toEqual([]);
+          expect(await pending()).toBeUndefined();
+        }
+        await scan();
+        const lost = await pending();
+        expect(lost?.reply).toBeUndefined();
+        expect(lost?.drain).toBe(now + 180000);
+        now += 179999;
+        await scan();
+        expect(replica.ops).toHaveLength(1);
+        expect(await pending()).toEqual(lost);
+        now++;
+        await scan();
+        expect(await pending()).toBeUndefined();
+        expect(replica.ops).toEqual(
+          Array(2).fill({
+            type: "verifyGitPatRepository",
+            expectedRepositoryId: "42",
+            cutoverExpiry: true,
+          }),
+        );
         expect(
           await first.query("select git_upgrade->>'status' status from projects where id='one'"),
         ).toEqual([{ status: "verified" }]);
       } finally {
+        clock.mockRestore();
         await replica.close();
       }
     } finally {
@@ -4313,6 +4366,273 @@ describePostgres("project remote storage", () => {
       setTestDb(null);
     }
   }, 120_000);
+
+  it("rechecks an existing PAT through the maintenance relay without adding a grant", async () => {
+    const { db } = first;
+    await first.query("delete from instance_settings where key='git_upgrade'");
+    const pat = await seedGithubPat([
+      { repoUrl: root.repoUrl, repoUrlKey: "github.com/team/repo", forgeRepoId: "42", verifiedAt },
+    ]);
+    await first.query(
+      `update account_integrations set config=jsonb_set(config,'{owner,login}','"member"') where id=$1`,
+      [pat.id],
+    );
+    const baseline = await db.transaction(migrateStoppedGit);
+    vi.stubEnv("UNC_OBSERVER_RUN", undefined);
+    vi.stubGlobal("__gitUpgradeRun", undefined);
+    setTestDb(db);
+    try {
+      installUpgradeHold(baseline.run);
+      const replica = await activationReplica({});
+      try {
+        await replica.scan(async () => {
+          const stop = startUpgradeVerification(db);
+          try {
+            await stop.initial;
+          } finally {
+            stop();
+          }
+          return {};
+        });
+        expect(replica.ops).toEqual([
+          { type: "verifyGitPatRepository", expectedRepositoryId: "42", cutoverExpiry: true },
+        ]);
+        const proof = await db.transaction(async (tx) =>
+          verifyUpgradeClearance(tx, {
+            baseline,
+            holds: (await tx.select().from(projects).orderBy(projects.id)).flatMap((p) =>
+              p.gitUpgrade ? [{ id: p.id, git_upgrade: p.gitUpgrade }] : [],
+            ),
+          }),
+        );
+        expect(proof).not.toBeNull();
+        expect(
+          await first.query(
+            "select project_id from account_integration_projects where account_integration_id=$1",
+            [pat.id],
+          ),
+        ).toEqual([]);
+      } finally {
+        await replica.close();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+      setTestDb(null);
+    }
+  }, 120000);
+
+  it(
+    "observes then signs through the maintenance socket owner on automatic reconnect",
+    () => automaticReconnect(),
+    120000,
+  );
+
+  it.each(["gitlabBotCoverage", "branch_rules"] as const)(
+    "refuses automatic %s when the final account lock clears at exclusive expiry",
+    (op) => automaticReconnect(op),
+    120000,
+  );
+
+  it(
+    "accounts for an automatic bot inventory expiring before the first socket clock check",
+    () => automaticReconnect("checkpoint"),
+    120000,
+  );
+
+  it.each(["contention", "lost ACK", "settlement", "settlement at drain"] as const)(
+    "accounts for an automatic GitLab inventory across replica %s",
+    (failure) => automaticReconnect(failure),
+    120000,
+  );
+
+  async function automaticReconnect(
+    stall?:
+      | "checkpoint"
+      | "gitlabBotCoverage"
+      | "branch_rules"
+      | "contention"
+      | "lost ACK"
+      | "settlement"
+      | "settlement at drain",
+  ) {
+    const { db } = first;
+    const origin = "http://forge.example:444";
+    const repoUrl = origin + "/Team/Repo.git";
+    const effective = "https://forge.example:444/Team/Repo.git";
+    await first.query("delete from instance_settings where key='git_upgrade'");
+    const remote = await db.transaction((tx) =>
+      insertProjectRemote(tx, { ...repo, gitProvider: "gitlab", repoUrl, origin }),
+    );
+    // The bot's complete inventory omits this same-host ungranted attachment.
+    const sibling = await db.transaction((tx) =>
+      insertProjectRemote(tx, {
+        ...repo,
+        projectId: "two",
+        gitProvider: "gitlab",
+        origin,
+        repoUrl: origin + "/Team/Sibling.git",
+        forgeRepoId: "43",
+      }),
+    );
+    await seedGitlabBot(db, {
+      ...owner,
+      host: "forge.example:444",
+      memberships: [
+        {
+          kind: "project",
+          path: "team/repo",
+          accessLevel: 40,
+          projectId: "42",
+          membershipExpiresAt: null,
+        },
+      ],
+      grants: [owner.projectId],
+    });
+    await db.insert(remoteBranchRules).values({
+      projectId: owner.projectId,
+      remoteId: remote.id,
+      branch: "policy/exact",
+      forgeRepoId: "42",
+      requiresSignedCommits: true,
+      checkedAt: legacyAffirmative.checkedAt,
+    });
+    const baseline = await db.transaction(migrateStoppedGit);
+    vi.stubEnv("UNC_OBSERVER_RUN", undefined);
+    vi.stubGlobal("__gitUpgradeRun", undefined);
+    setTestDb(db);
+    const start = async () => {
+      const stop = startUpgradeVerification(db);
+      try {
+        await stop.initial;
+      } finally {
+        stop();
+      }
+      return {};
+    };
+    const proof = () =>
+      db.transaction(async (tx) =>
+        verifyUpgradeClearance(tx, {
+          baseline,
+          holds: (await tx.select().from(projects).orderBy(projects.id)).flatMap((p) =>
+            p.gitUpgrade ? [{ id: p.id, git_upgrade: p.gitUpgrade }] : [],
+          ),
+        }),
+      );
+    try {
+      installUpgradeHold(baseline.run);
+      await start();
+      expect(await proof()).toBeNull();
+      const startAt = await db.transaction(observerInventory.observerClock);
+      let now = startAt;
+      const clock = vi
+        .spyOn(observerInventory, "observerClock")
+        .mockImplementation(() => Promise.resolve(now));
+      const blocker = await env.session("socket-blocker");
+      let blocked = false;
+      const acquired = Promise.withResolvers<boolean>();
+      const release = Promise.withResolvers<boolean>();
+      let holding: Promise<void> | undefined;
+      const afterSend = stall === "settlement" || stall === "settlement at drain";
+      const target =
+        afterSend || stall === "checkpoint" || stall === "contention" ? "gitlabBotCoverage" : stall;
+      const replica = await activationReplica(
+        {},
+        stall === "lost ACK" ? "dropped reply" : undefined,
+        effective,
+        async (op, dispatch) => {
+          if (blocked || op.type !== target) return dispatch();
+          if (stall === "contention" || afterSend) {
+            if (afterSend) await dispatch();
+            holding = blocker.db.transaction(async (tx) => {
+              await tx.execute(sql`lock table project_git_remotes in share update exclusive mode`);
+              acquired.resolve(true);
+              await release.promise;
+            });
+            blocked = await Promise.race([acquired.promise, holding.then(() => false)]);
+            if (!afterSend) await dispatch();
+            return;
+          }
+          const { operation } = await blocker.db.transaction(async (tx) => {
+            if (stall === "checkpoint") await serializeUpgrade(tx);
+            else
+              await tx.execute(sql`select id from accounts where id=${owner.accountId} for update`);
+            const operation = dispatch();
+            const pids = await env.waitUntilBlocked(first, { operation });
+            blocked = pids.includes(blocker.pid);
+            now = startAt + 120000;
+            return { operation };
+          });
+          await operation;
+        },
+      );
+      try {
+        replica.setRule(false);
+        try {
+          await replica.scan(start);
+          if (afterSend) {
+            const held = await db.transaction((tx) => checkpoint(tx, baseline));
+            expect(held.pending[0]?.reply).toMatchObject({
+              accounted: true,
+              complete: true,
+              seen: [remote.id],
+            });
+            expect(held.scans[0]?.proof).toBeNull();
+            now = startAt + (stall === "settlement at drain" ? 275000 : 15000);
+          } else if (stall === "contention") {
+            const held = await db.transaction((tx) => checkpoint(tx, baseline));
+            expect(held.pending).toEqual([]);
+            now = startAt + 275000;
+          }
+        } finally {
+          release.resolve(true);
+          await holding;
+        }
+        if (stall === "lost ACK") {
+          expect(replica.ops.map((o) => o.type)).toEqual([
+            "gitlabBotIdentity",
+            "gitlabBotCoverage",
+          ]);
+          const held = await db.transaction((tx) => checkpoint(tx, baseline));
+          expect(held.scans[0]?.unknown).toContain(sibling.id);
+          expect(await proof()).toBeNull();
+          return;
+        }
+        if (stall) {
+          expect(blocked).toBe(true);
+          expect(replica.ops.map((o) => o.type)).toEqual(
+            target === "gitlabBotCoverage" && !afterSend
+              ? ["gitlabBotIdentity"]
+              : ["gitlabBotIdentity", "gitlabBotCoverage"],
+          );
+          expect(await proof()).toBeNull();
+          const held = await db.transaction((tx) => checkpoint(tx, baseline));
+          expect(baseline.observers[0]?.routes).toContain(sibling.id);
+          expect(held.scans[0]?.unknown).toEqual([]);
+          if (stall !== "settlement") replica.ops.length = 0;
+          await replica.scan(start);
+        }
+        expect(replica.ops.map((o) => o.type)).toEqual([
+          "gitlabBotIdentity",
+          "gitlabBotCoverage",
+          "branch_rules",
+        ]);
+        expect(replica.signingUrls).toEqual([effective]);
+        if (stall === "settlement") {
+          const settled = await db.transaction((tx) => checkpoint(tx, baseline));
+          expect(settled.scans[0]?.proof).toMatchObject({ at: startAt, until: startAt + 120000 });
+        }
+        expect(await proof()).not.toBeNull();
+        expect(maintenanceHttp("POST", "/api/trpc/reconcileObserver", "127.0.0.1")).toBe(false);
+        expect(runtimeConnections.readyRuntimeSessions()).toHaveLength(0);
+      } finally {
+        clock.mockRestore();
+        await replica.close();
+      }
+    } finally {
+      vi.unstubAllGlobals();
+      setTestDb(null);
+    }
+  }
 
   function activationReply(op: ProviderOperation, observed: boolean | null) {
     switch (op.type) {
@@ -4344,11 +4664,13 @@ describePostgres("project remote storage", () => {
   async function activationReplica(
     transfer: object,
     failure?:
+      | "lost PAT ACK"
       | "dropped reply"
       | "disconnect after identity"
       | "group failure"
       | "secret unavailable",
     gitlabProject?: string,
+    aroundFence?: (op: ProviderOperation, dispatch: () => Promise<void>) => Promise<void>,
   ) {
     const { db } = first;
     const { runtimeId } = await createTestRuntime(db, owner);
@@ -4387,7 +4709,11 @@ describePostgres("project remote storage", () => {
           .spyOn(runtimeConnections, "localReadySessions")
           .mockReturnValue([presence]);
         try {
-          await request.dispatchFence?.(() => ops.push(command.op));
+          const dispatch = async () => {
+            await request.dispatchFence?.(() => ops.push(command.op));
+          };
+          if (aroundFence) await aroundFence(command.op, dispatch);
+          else await dispatch();
         } finally {
           ready.mockRestore();
         }
@@ -4404,7 +4730,12 @@ describePostgres("project remote storage", () => {
             accepted: false,
             error: "secret_unavailable",
           };
-        if (failure === "dropped reply" && command.op.type === "gitlabBotCoverage")
+        if (
+          (failure === "dropped reply" && command.op.type === "gitlabBotCoverage") ||
+          (failure === "lost PAT ACK" &&
+            command.op.type === "verifyGitPatRepository" &&
+            ops.length === 1)
+        )
           throw new CommandAckLostError({
             runtimeId,
             commandId,
@@ -4474,6 +4805,9 @@ describePostgres("project remote storage", () => {
           await client.close();
           await transport.close();
         }
+      },
+      setRule(value: boolean) {
+        observed = value;
       },
       activate(required: boolean | null, steal = false) {
         stealReservation = steal;

@@ -10649,8 +10649,15 @@ async fn cutover_bot_filters_by_id_and_preserves_every_valid_sibling_before_refu
             assert_eq!(reply["repositoryObservations"][0]["repoId"], "1");
         } else if case != "ignored" {
             assert_eq!(
-                reply["repositoryObservations"][1]["repoId"], "101",
+                reply["repositoryObservations"][100]["repoId"], "101",
                 "{case}"
+            );
+        }
+        if case == "stable" {
+            assert_eq!(reply["memberships"], json!([]));
+            assert_eq!(
+                reply["repositoryObservations"][1],
+                json!({"gitProvider":"gitlab","repoId":"2","repoUrl":"https://forge.example:444/team/r2"})
             );
         }
         assert_eq!(

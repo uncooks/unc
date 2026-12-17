@@ -500,6 +500,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
     for (let attempt = 0; ; attempt += 1) {
       if (options.signal?.aborted) throw unsentProviderDeadline("Repository operation cancelled");
       const maintenance = maintenanceRead();
+      const automatic = maintenance?.kind === "upgrade" || !!maintenance?.automatic;
       const runtime = await selectRuntimeForProviderOp(this.db, {
         maintenanceRun: maintenance?.runId,
         ...this.snapshot,
@@ -552,6 +553,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         const publication = this.snapshot.publication;
         const command = {
           type: "ProviderOp" as const,
+          ...(automatic ? { upgradeRead: true as const } : {}),
           ...(publication ? { pinnedPublication: true as const } : {}),
           provider: this.snapshot.provider,
           repoUrl,
@@ -644,7 +646,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         const ack = await sendRuntimeCommand(
           runtime.id,
           command,
-          deadlineMs + 5_000,
+          deadlineMs + (automatic ? 35_000 : 5_000),
           authority,
           undefined,
           undefined,
@@ -662,7 +664,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
               ? pinnedCapability
               : requiredCapabilities?.find((capability) => capability !== operationCapability)),
         ).catch(async (error: Error) => {
-          if (op.type === "verifyGitPatRepository") {
+          if (op.type === "verifyGitPatRepository" && maintenance?.kind !== "upgrade") {
             if (error instanceof RuntimeRequiredError || error instanceof CommandNotDispatchedError)
               throw new RuntimeRequiredError();
             throw new GitProviderError("Git PAT verification did not complete", null, "transient");
@@ -739,7 +741,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
           if (
             !(publication && op.type === "createPullRequest") &&
             attempt === 0 &&
-            maintenance?.kind !== "upgrade" &&
+            !automatic &&
             credential.expiresAt !== null &&
             (!this.snapshot.remote || credential.principal === "github_app") &&
             (!this.snapshot.baseProvision || op.type !== "pushBranch") &&
@@ -1211,7 +1213,10 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
     );
   }
   private frozenPermissionIdentity() {
-    return this.snapshot.frozenForgeAuthority || this.snapshot.remote
+    const held = maintenanceRead();
+    return (held?.kind === "signing" && held.automatic) ||
+      this.snapshot.frozenForgeAuthority ||
+      this.snapshot.remote
       ? { expectedRepositoryId: this.expectedRepositoryId() }
       : {};
   }
@@ -1793,9 +1798,22 @@ const providerDispatchPolicy = defineDispatchPolicy(
       (send) =>
         withLockSite("provider dispatch fence", () =>
           db.transaction(async (tx) => {
+            let automaticUntil: number | undefined;
             if (maintenance?.kind === "upgrade") {
               const { assertUpgradeDispatch } = await import("./upgrade-source");
-              await assertUpgradeDispatch(tx, maintenance, command);
+              automaticUntil = await assertUpgradeDispatch(tx, maintenance, command);
+            }
+            if (maintenance && maintenance.kind !== "upgrade" && maintenance.automatic) {
+              const { assertClearanceDispatch } = await import("./upgrade-clearance");
+              try {
+                automaticUntil = await assertClearanceDispatch(tx, maintenance, command);
+              } catch (error) {
+                // Preserve certified pre-send refusal across the relay.
+                const { BackfillBlock } = await import("./backfill-evidence");
+                if (error instanceof BackfillBlock)
+                  throw new CommandNotDispatchedError("Automatic Git read no longer authorized");
+                throw error;
+              }
             }
             await prepareProviderDispatchAccount(tx, snapshot.accountId);
             if (snapshot.setupActor)
@@ -1934,10 +1952,23 @@ const providerDispatchPolicy = defineDispatchPolicy(
               await assertNormalProviderDispatch(tx, snapshot.accountId, deletionProjectId);
             if (snapshot.webhookFence)
               await assertWebhookRegistrationFence(tx, snapshot.webhookFence, snapshot, op);
+            if (automaticUntil !== undefined) {
+              const { observerClock } = await import("./observer-inventory");
+              if ((await observerClock(tx)) >= automaticUntil)
+                throw unsentProviderDeadline("Git upgrade read expired");
+            }
             if (Date.now() >= deadlineAt)
               throw unsentProviderDeadline("Repository operation deadline elapsed");
             if (send)
-              scopedProviderSend(maintenance, snapshot, op, coverageFence?.integrationId, send);
+              scopedProviderSend(
+                maintenance,
+                snapshot,
+                op,
+                maintenance?.kind === "signing" && maintenance.automatic
+                  ? maintenance.remoteId
+                  : coverageFence?.integrationId,
+                send,
+              );
           }),
         ),
       dispatch,
@@ -2012,6 +2043,9 @@ function checkRemoteOperation(
   maintenance?: ReturnType<typeof maintenanceRead>,
   reply = false,
 ) {
+  // Automatic signing uses the frozen snapshot dispatch fence exclusively.
+  if (maintenance && maintenance.kind !== "upgrade" && maintenance.automatic)
+    throw new CoverageChangedError();
   if (reply) {
     if (
       !actor &&

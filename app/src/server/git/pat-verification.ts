@@ -1,3 +1,4 @@
+import { maintenanceRead } from "../runtime/maintenance";
 import type { SetupActor } from "./setup-actor";
 import { TRPCError } from "@trpc/server";
 import {
@@ -159,6 +160,8 @@ function attestationDenial(repo: Repository, value: RepositoryObservation): Deni
   return null;
 }
 
+type Admission = <T>(read: () => Promise<T>) => Promise<T>;
+
 async function verifyRepository(
   db: AppDb,
   input: {
@@ -166,6 +169,7 @@ async function verifyRepository(
     token: SealedSecretInput;
     setupActor?: SetupActor;
     held?: HeldPath[];
+    admit?: Admission;
   },
   repo: Repository,
   expectedRepositoryId: string | undefined,
@@ -179,7 +183,8 @@ async function verifyRepository(
       actor: null,
       setupActor: input.setupActor,
     });
-    const result = await provider.verifyGitPatRepository(expectedRepositoryId, !!input.held);
+    const read = () => provider.verifyGitPatRepository(expectedRepositoryId, !!input.held);
+    const result = await (input.admit ? input.admit(read) : read());
     // Do not turn malformed replies or outer command failures into evidence
     // of permission loss.
     const decoded = providerOpResultSchemas.verifyGitPatRepository.safeParse({
@@ -190,6 +195,7 @@ async function verifyRepository(
       ? decoded.data.value
       : ({ denied: "unverified" } as const);
   } catch (error) {
+    if (maintenanceRead()?.kind === "upgrade") throw error;
     return {
       denied:
         error instanceof Error && isRuntimeRequiredError(error)
@@ -217,6 +223,7 @@ export async function verifyPatRepositories(
     origin: string;
     repositories: readonly Repository[];
     held?: HeldPath[];
+    admit?: Admission;
     retained?: Coverage;
     expected?: { repoUrlKey: string; forgeRepoId: string };
     refresh?: { knownTokenExpiry: string | null };

@@ -85,9 +85,12 @@ export async function mintCoverageInstallationToken(
         );
       if (operation === "branch_rules" && (status === 403 || status === 422)) {
         // The installation read distinguishes a permission upgrade from other mint refusals.
-        const live = await getForgeTokenMinter()
-          .getInstallation(Number(installationId))
-          .catch(() => null);
+        const minter = getForgeTokenMinter();
+        const live = await (
+          scope?.kind === "signing" && scope.automatic
+            ? minter.getInstallation(Number(installationId), undefined, mintFence)
+            : minter.getInstallation(Number(installationId))
+        ).catch(() => null);
         if (live?.permissions && !["read", "write"].includes(live.permissions.administration ?? ""))
           throw new GithubAppAdministrationReadRequiredError();
       }

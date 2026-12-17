@@ -988,6 +988,12 @@ pub enum WireCommand {
             skip_serializing_if = "Option::is_none"
         )]
         pinned_publication: Option<bool>,
+        #[serde(
+            default,
+            rename = "upgradeRead",
+            skip_serializing_if = "Option::is_none"
+        )]
+        upgrade_read: Option<bool>,
         op: crate::types::ProviderOperation,
         #[serde(rename = "resultFeatures", default)]
         result_features: Vec<crate::types::ProviderResultFeature>,
@@ -4946,6 +4952,7 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             op,
             result_features,
             pinned_publication: _,
+            upgrade_read: _,
             admitted_at,
         } => Ok(Command::ProviderOp {
             provider,
