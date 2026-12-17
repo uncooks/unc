@@ -1909,6 +1909,14 @@ describePostgres("product SQL budgets", () => {
       .runFrames(measured)
       .filter((frame) => frame.type === "StopAgent" && frame.command.reason === "task terminal");
     if (run !== "replay") expect(stops.length).toBeGreaterThan(0);
+    const terminalActions = Map.groupBy(f.fixture.peer.terminalStopActions, (a) => a.commandId);
+    expect(terminalActions.size, "ordered every terminal cleanup stop").toBe(stops.length);
+    for (const actions of terminalActions.values())
+      expect(actions.map((a) => a.stage)).toEqual(
+        terminalStopOrder === "ack-first"
+          ? ["ack", "effect-completed", "exit", "exit-completed"]
+          : ["exit", "exit-completed", "ack"],
+      );
     const tail = must(m.buckets.teardown, "terminal teardown").queries;
     for (const frame of stops) {
       const leases = tail.filter(
@@ -2778,12 +2786,6 @@ describePostgres("product SQL budgets", () => {
       // generation, every stop in the requested order.
       const stops = Map.groupBy(f.fixture.peer.terminalStopActions, (a) => a.commandId);
       expect(stops.size).toBe(4);
-      for (const actions of stops.values())
-        expect(actions.map((a) => a.stage)).toEqual(
-          order === "ack-first"
-            ? ["ack", "effect-completed", "exit", "exit-completed"]
-            : ["exit", "exit-completed", "ack"],
-        );
       console.log(
         `TERMINAL_ORDER_PROOF ${JSON.stringify({ order, signalConfirmations, total: sqlCounts(total.queries, total.checkouts), actions: f.fixture.peer.terminalStopActions })}`,
       );

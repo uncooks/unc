@@ -2289,10 +2289,11 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
         }
         return;
       }
+      // Qualified Git cleanup keeps the tree until the separate removal command.
       if (
         peer.terminalStopOrder &&
         command.type === "StopAgent" &&
-        command.keepWorktree === false
+        command.reason === "task terminal"
       ) {
         const commandId = parsed.data.commandId;
         const record = (stage: string) => peer.terminalStopActions.push({ commandId, stage });
