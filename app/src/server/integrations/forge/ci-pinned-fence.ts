@@ -4,6 +4,7 @@ import { z } from "zod";
 import { eq } from "drizzle-orm";
 import { forgeCiHeadStates } from "@/server/db/schema";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
+import { RetiredOwner } from "@/server/git/forge-recovery";
 import type { RemoteAnchor } from "@/server/git/remote-connection";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
@@ -61,7 +62,7 @@ export async function lockCiReadParticipants(
   tx: Tx,
   anchor: RemoteAnchor,
   fence: CiReadFence,
-  settling = false,
+  phase: "reader" | "settle" | "resume" = "reader",
 ) {
   const [sample] = await tx
     .select()
@@ -72,8 +73,10 @@ export async function lockCiReadParticipants(
   const { owners, deferred, retentionIds } = await lockedCiOwners(
     tx,
     sample,
-    settling ? "settle" : "reader",
+    phase === "settle" ? "settle" : "reader",
   );
+  // Only an eligible current owner can receive rearmed work on a resumed lease.
+  if (phase === "resume" && !owners.length) throw new RetiredOwner();
   const reader = owners.find((o) => isDeepStrictEqual(o.pin, anchor));
   if (!reader || ciReadFence(sample, owners).witnessHash !== fence.witnessHash)
     throw new CoverageChangedError();
@@ -93,7 +96,7 @@ export async function assertCiRead(
     tx,
     anchor,
     fence,
-    settling,
+    settling ? "settle" : "reader",
   );
   const publish = settling ? await lockPinnedCiProjection(tx, [sample]) : undefined;
   const [row] = await tx

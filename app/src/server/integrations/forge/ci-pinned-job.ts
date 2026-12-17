@@ -313,7 +313,7 @@ async function waitForRuntime(db: AppDb, claim: Claim): Promise<DueWorkOutcome> 
 // A null deadline alone doesn't distinguish a committed verdict from a stopped safety poll.
 const coveredReads = new WeakMap<DueWorkOutcome, Claim>();
 
-function bindCiClaim({ row, owners, fence }: Claim) {
+function bindCiClaim({ row, owners, fence }: Claim, phase: "reader" | "resume") {
   bindClaim(async (tx) => {
     const [live] = await tx
       .select({ id: heads.id })
@@ -321,22 +321,26 @@ function bindCiClaim({ row, owners, fence }: Claim) {
       .where(
         and(
           eq(heads.id, row.id),
+          eq(heads.accountId, row.accountId),
+          eq(heads.headSha, fence.sha),
           eq(heads.claimToken, fence.claimToken),
           sql`${heads.claimUntil}>clock_timestamp()`,
         ),
       );
     if (!live) throw new RetiredOwner();
+    // Resumed completion locks projects during release or participant validation.
+    // A surviving reader can own fresh demand after another project retires.
     await lockLiveProjects(
       tx,
       row.accountId,
-      owners.map((o) => o.pin.projectId),
+      phase === "reader" ? owners.map((o) => o.pin.projectId) : [],
     );
   });
 }
 
 async function run(db: AppDb, claim: Claim, write: PinnedCiReceiptWriter): Promise<DueWorkOutcome> {
   const { row, reader, owners, fence } = claim;
-  bindCiClaim(claim);
+  bindCiClaim(claim, "reader");
   const client = () => pinnedCiProvider(db, reader, fence);
   try {
     const settlement = { covered: false };
@@ -409,7 +413,7 @@ async function releaseCoveredRead(tx: Tx, claim: Claim, outcome: DueWorkOutcome)
     );
     // oxlint-disable-next-line unc/no-swallowed-tx-catch -- RetiredOwner signals a missing live project after a successful query. All SQL errors propagate.
   } catch (error) {
-    if (!(error instanceof RetiredOwner) || restarting()) throw error;
+    if (!(error instanceof RetiredOwner)) throw error;
     return false;
   }
 
@@ -444,14 +448,19 @@ async function releaseCoveredRead(tx: Tx, claim: Claim, outcome: DueWorkOutcome)
   return released.length > 0;
 }
 
-async function complete(tx: Tx, claim: Claim, outcome: DueWorkOutcome) {
+async function complete(
+  tx: Tx,
+  claim: Claim,
+  outcome: DueWorkOutcome,
+  phase: "reader" | "resume" = "reader",
+) {
   const { row, reader, fence } = claim;
   await lockRemoteCoverage(tx, row.accountId);
   if (await releaseCoveredRead(tx, claim, outcome)) return;
   // Successful operations can clear an external episode even on a retry-preserving
   // outcome. On authority loss, discard accounting and keep committed inventory and verdicts.
   try {
-    await lockCiReadParticipants(tx, reader, fence);
+    await lockCiReadParticipants(tx, reader, fence, phase);
   } catch (error) {
     if (!(error instanceof CoverageChangedError)) throw error;
     outcome = { next: await dueWorkTime(tx), preserveRetry: true };
@@ -554,8 +563,8 @@ export function pinnedCiJob(db: AppDb, write: PinnedCiReceiptWriter) {
       } catch (error) {
         if (!busy(error)) throw error;
         await restartItem(() => {
-          bindCiClaim(claim);
-          return settleResponse(db, finish);
+          bindCiClaim(claim, "resume");
+          return settleResponse(db, (tx) => complete(tx, claim, outcome, "resume"));
         }, group);
       }
     },
