@@ -1,12 +1,27 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { forgeOAuthTestOrigin } from "@/server/auth/forge-oauth-endpoints";
 import { e2eFixturesEnabled } from "@/lib/e2e-mode";
 import { TRPCError } from "@trpc/server";
 
 // Share registration with scheduler and independently bundled Next.js routes.
 const ORIGINS_KEY = Symbol.for("unc.e2e.forge-origins");
-type ForgeGlobal = typeof globalThis & { [ORIGINS_KEY]?: Map<string, string> };
+const METADATA_KEY = Symbol.for("unc.e2e.forge-metadata");
+type ForgeGlobal = typeof globalThis & {
+  [ORIGINS_KEY]?: Map<string, string>;
+  [METADATA_KEY]?: AsyncLocalStorage<string>;
+};
 const processGlobal: ForgeGlobal = globalThis;
 const origins = (processGlobal[ORIGINS_KEY] ??= new Map<string, string>());
+
+const metadataOrigin = (processGlobal[METADATA_KEY] ??= new AsyncLocalStorage<string>());
+
+/** GET /app carries no installation id. Scope only the matching diagnostic read,
+ * never the instance view or concurrent refreshes for other installations. */
+export function readRegisteredForgeApp<T>(installationId: string, read: () => Promise<T>) {
+  if (process.env.UNC_FORGE_FAKE !== "1") return undefined;
+  const origin = origins.get(installationId);
+  return origin ? metadataOrigin.run(origin, read) : undefined;
+}
 
 /** Same two-stage opt-in as the Slack running-app fake; never enables production I/O. */
 export function assertForgeE2eGate(): void {
@@ -47,7 +62,7 @@ export function forgeE2eAppFetch(input: string, init: RequestInit): Promise<Resp
     : url.pathname === "/installation/repositories" && tokenId
       ? origins.get(tokenId)
       : url.pathname === "/app"
-        ? [...origins.values()].at(-1)
+        ? metadataOrigin.getStore()
         : undefined;
   if (!origin) {
     // The launcher hosts authenticated App requests on the OAuth fake itself.
