@@ -1,6 +1,6 @@
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { taskSubscriptions, integrationInboxDeliveries } from "@/server/db/schema";
-import { and, asc, eq, or, inArray, sql, type SQL } from "drizzle-orm";
+import { and, isNull, asc, eq, or, inArray, sql, type SQL } from "drizzle-orm";
 import type { Tx } from "@/server/task-state/tx";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { DecisionGroupPolicy, IntegrationDecisionGroup } from "@/server/db/json-types";
@@ -504,6 +504,7 @@ export async function readDecisionGroupDemand(tx: Tx, key: string): Promise<bool
     .where(
       and(
         eq(integrationInboxDeliveries.decisionKey, key),
+        isNull(integrationInboxDeliveries.decisionGroupId),
         eq(integrationInboxDeliveries.decisionReserved, true),
       ),
     );

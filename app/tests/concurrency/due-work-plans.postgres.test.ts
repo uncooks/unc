@@ -2867,3 +2867,170 @@ describePostgres("due-work default-planner visit budgets", () => {
     },
   );
 });
+describePostgres("live delivery exhaustion rotation", () => {
+  let db: PlanDatabase, observer: Client, pool: Pool;
+  useMigratedPlanDatabase((clients) => {
+    ({ db, pool, observer } = clients);
+  });
+  it("services three growing streams and retries a locked intake head before waking its successor", async () => {
+    const { createSlackCoreHarness, runSlackCoreJobPass, SLACK_CORE } =
+      await import("../helpers/slack-core");
+    const { processIntegrationDelivery } = await import("@/server/integrations/routing/processor");
+    const channel = "DROTATION";
+    const f = await createSlackCoreHarness(db, {
+      mapped: true,
+      fake: { members: { [channel]: [SLACK_CORE.botUserId, SLACK_CORE.humanUserId] } },
+    });
+    const meter = instrumentPostgresPool(pool, {
+      captureParameters: (statement) =>
+        /integration_inbox_deliveries[\s\S]*for update[\s\S]*nowait/i.test(statement),
+    });
+    try {
+      await f.publishSeed("dm", { afterClose: { mode: "reopen", ttlDays: 1 } });
+      const loop = await f.seedLoop("dm");
+      await f.loops.setEnabled({ loopId: loop.id, enabled: true });
+      const admit = async (n: number) => {
+        const id = "EVROTATION" + n;
+        const message = {
+          type: "message",
+          text: id,
+          channel,
+          channel_type: "im",
+          ts: "180000000" + n + ".000100",
+          user: SLACK_CORE.humanUserId,
+        };
+        f.seedRemoteMessage(message);
+        expect((await f.receive(message, id)).status).toBe(200);
+        const [delivery] = (
+          await observer.query<{ id: string }>(
+            "select d.id from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id where i.occurrence_id=$1",
+            [id],
+          )
+        ).rows;
+        if (!delivery) throw new Error("Missing DM");
+        return delivery.id;
+      };
+      await processIntegrationDelivery(db, await admit(1));
+      const victim = await admit(2),
+        successor = await admit(3);
+      await processIntegrationDelivery(db, successor);
+      const state = async () =>
+        (
+          await pool.query<{
+            seq: number | null;
+            waiting: boolean;
+            due: boolean | null;
+            decision: string | null;
+            reason: string | null;
+            routing_trace: { step: string; reason: string }[];
+          }>(
+            `select v.decision,v.reason,s.retry_not_before is not null as waiting,
+        s.due_at<=now() as due,s.decision_sequence as seq,s.routing_trace from integration_inbox_deliveries v cross join integration_inbox_deliveries s where v.id=$1 and s.id=$2`,
+            [victim, successor],
+          )
+        ).rows[0];
+      expect(await state()).toMatchObject({
+        waiting: true,
+        seq: null,
+        routing_trace: [{ step: "deferred", reason: "decision_predecessor_pending" }],
+      });
+      // Keep the real deferral live independently of wall time spent processing the fixture.
+      await observer.query(
+        "update integration_inbox_deliveries set retry_not_before='2100-01-01' where id=$1",
+        [successor],
+      );
+      await observer.query(
+        "update integration_inbox_deliveries set retry_gave_up_at=now(),claim_token='expired',claim_until='2001-01-01 00:00:01.1405+00',due_at=null where id=$1",
+        [victim],
+      );
+      await observer.query(
+        `insert into external_failure_causes(id,account_id,system,scope_key,credential_key,work_kind,blocked_at)
+        values('rotation',$1,'slack','integration:rotation','slack:rotation','slack_inbound_enrichment:conversations.replies',now())`,
+        [f.scaffold.accountId],
+      );
+      // Staged work stays visible in each discovery index. Scalar probes test
+      // actual disposition, including a key inserted behind the resumed cursor.
+      const grow = async (start: number, length: number) => {
+        await pool.query(
+          `with slots as (
+            select n,arm, (lpad(to_hex(n),8,'0')||repeat('0',23)||arm)::uuid id
+            from generate_series($2::int,$2::int+$3::int-1) n cross join generate_series(1,3) arm
+          ), inbox as (
+            insert into integration_inbox(id,account_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+            select id,$1,'slack','rotation',id::text,repeat('a',64),'fresh','message','{}','{}','{}',
+            case when n in (1140,1150,1260) then '{"kind":"fixture_schedule","frozen":{"id":"00000000-0000-4000-8000-000000000001"}}'::jsonb
+            else '{"frozen":{"mode":"remote_ingress"}}'::jsonb end,now() from slots returning id
+          ), links as (
+            insert into external_failure_blocked_work(cause_id,work_kind,work_id,blocked_at)
+            select 'rotation','integration_inbox_deliveries',id::text,now() from slots where arm=3
+          )
+          insert into integration_inbox_deliveries(id,inbox_id,account_id,status,due_at,retry_gave_up_at,claim_token,claim_until)
+          select id,id,$1,'pending',null,case when arm<>3 then now() end,
+            case when arm=2 then 'expired' end,case when arm=2 then timestamptz '2001-01-01'+n*interval '1 millisecond' end
+          from slots join inbox using(id)`,
+          [f.scaffold.accountId, start, length],
+        );
+      };
+      await grow(1000, 150);
+      await grow(1151, 400);
+      let tick = 0;
+      const job = createIntegrationDeliveryJob(db, { clock: () => tick });
+      const pass = async (n: number) => {
+        tick += 1000;
+        await grow(900 - 2 * n, 2);
+        await grow(1600 + 4 * n, 4);
+        meter.start();
+        const claimed = await runSlackCoreJobPass(db, job);
+        await flushBackgroundWork();
+        meter.stop();
+        return claimed.map((r) => r.id);
+      };
+      const refused = async (n: number) =>
+        (
+          await pool.query(
+            "select id from integration_inbox_deliveries where left(id::text,8)=lpad(to_hex($1::int),8,'0') and decision='refused'",
+            [n],
+          )
+        ).rowCount;
+      for (let n = 1; n <= 4; n++) await pass(n);
+      expect(await refused(1140)).toBe(1);
+      await observer.query("BEGIN");
+      try {
+        await observer.query("select from integration_inbox_deliveries where id=$1 for update", [
+          victim,
+        ]);
+        await pass(5);
+        expect(
+          meter.queries.some((q) => q.parameters?.includes(victim) && q.errorCode === "55P03"),
+        ).toBe(true);
+        expect(await state()).toMatchObject({ waiting: true, seq: null, decision: null });
+        await grow(400, 100);
+      } finally {
+        await observer.query("ROLLBACK");
+      }
+      await pass(6);
+      expect(
+        meter.queries.some((q) => q.parameters?.includes(victim) && /for update/i.test(q.sql)),
+      ).toBe(true);
+      expect(await state()).toMatchObject({
+        decision: "refused",
+        reason: "dead_letter",
+        waiting: false,
+        due: true,
+        seq: null,
+      });
+      expect(await refused(1140)).toBe(3);
+      await grow(1150, 1);
+      expect(await pass(7)).toContain(successor);
+      expect(await state()).toMatchObject({ seq: 2 });
+      for (let n = 8; n <= 9; n++) await pass(n);
+      expect(await refused(1260)).toBe(3);
+      expect(await refused(1150)).toBe(0);
+      for (let n = 10; n <= 24; n++) await pass(n);
+      expect(await refused(1150)).toBe(3);
+    } finally {
+      meter.restore();
+      f.dispose();
+    }
+  }, 60000);
+});

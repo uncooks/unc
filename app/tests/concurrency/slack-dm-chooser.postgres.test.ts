@@ -43,6 +43,7 @@ import { runGuardedTerminalCommand } from "@/server/task-state/terminal-writers"
 import { armTaskInputMailbox, drainTaskInputMailbox } from "@/server/integrations/routing/mailbox";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import {
+  instrumentPostgresPool,
   createPostgresTestEnv,
   describePostgres,
   barrier,
@@ -314,6 +315,7 @@ describePostgres("core DM decision protocol", () => {
     return {
       ...f,
       assertPreStart,
+      resumeTask: (id: string) => f.startTask(id, undefined, { reportSpawned: true }),
       startTask,
       channel,
       otherChannel,
@@ -2358,7 +2360,7 @@ describePostgres("core DM decision protocol", () => {
       expect(await row(first.id)).toMatchObject({
         decisionState: { missingFallback: missing, fallbackThrough: 194, runtimeThrough: 194 },
         decisionDueAt: null,
-        decisionRetryGaveUpAt: expect.any(Date),
+        decisionRetryGaveUpAt: expect.any(Date) as Date,
         decisionRetryAttempts: 8,
       });
       expect(
@@ -2368,9 +2370,68 @@ describePostgres("core DM decision protocol", () => {
       f.dispose();
     }
   });
-  it.each([4, 1024])(
-    "exhausts only the first reopened member of a retained %i-row prefix and transfers after owner disposition",
-    async (count) => {
+  it("bounds exhausted recovery and fresh successor drain across retained histories", async () => {
+    const baseline = new Map<string, number[]>();
+    const mutations = await import("@/server/integrations/routing/mutations");
+    for (const count of [4, 1024]) {
+      const projections = vi.spyOn(mutations, "readOriginalSubjectProjection");
+      async function buffers() {
+        for (const connection of [seed, left])
+          await connection.query("SELECT pg_stat_force_next_flush()");
+        const [stats] = await right.query<{ n: string }>(
+          `select sum(coalesce(heap_blks_hit,0)+coalesce(heap_blks_read,0)+coalesce(idx_blks_hit,0)+coalesce(idx_blks_read,0)+coalesce(toast_blks_hit,0)+coalesce(toast_blks_read,0))::text n from pg_statio_user_tables where relname in ('integration_inbox','integration_inbox_deliveries')`,
+        );
+        return Number(stats?.n);
+      }
+      async function measure<T>(phase: string, run: () => Promise<T>) {
+        await flushBackgroundWork();
+        const before = await buffers();
+        const recorders = [seed, left].map((session) => instrumentPostgresPool(session.db.$client));
+        projections.mockClear();
+        try {
+          for (const meter of recorders) meter.start();
+          const result = await run();
+          await flushBackgroundWork();
+          for (const meter of recorders) meter.stop();
+          const queries = recorders.flatMap((m) => m.queries);
+          const work = [
+            queries.length,
+            recorders.flatMap((m) => m.checkouts).length,
+            projections.mock.calls.length,
+            queries
+              .filter((q) => /select [\s\S]*integration_inbox_deliveries/i.test(q.sql))
+              .reduce((sum, q) => sum + (q.rowCount ?? 0), 0),
+            (await buffers()) - before,
+          ];
+          if (count === 4) {
+            const prior = baseline.get(phase);
+            baseline.set(
+              phase,
+              work.map((n, i) => Math.max(n, prior?.[i] ?? 0)),
+            );
+          } else {
+            const small = baseline.get(phase);
+            if (!small) throw new Error("Unmeasured phase " + phase);
+            // Allow index depth and two narrow 64-row evidence pages, not a scan of retained payloads.
+            const [statements, checkouts, projected, rows, blocks] = small;
+            const limits = [
+              (statements ?? 0) + 16,
+              (checkouts ?? 0) + 5,
+              (projected ?? 0) + 1,
+              (rows ?? 0) + 128,
+              (blocks ?? 0) * 1.25 + 512,
+            ];
+            work.forEach((value, i) => {
+              expect(value, phase + " " + JSON.stringify({ small, work })).toBeLessThanOrEqual(
+                limits[i] ?? 0,
+              );
+            });
+          }
+          return result;
+        } finally {
+          for (const meter of recorders) meter.restore();
+        }
+      }
       const f = await fixture(true, { preStart: true });
       const d = integrationInboxDeliveries;
       const release = barrier();
@@ -2389,6 +2450,25 @@ describePostgres("core DM decision protocol", () => {
           .set({ drainedAt: new Date(), dueAt: null })
           .where(eq(taskInputMailbox.deliveryId, first.id));
         const waiting = await f.admit("Fresh message waiting on rearmed members");
+        const [preparing] = await seed.db
+          .update(d)
+          .set({ claimToken: randomUUID(), claimUntil: new Date(Date.now() + 60000) })
+          .where(eq(d.id, waiting.id))
+          .returning();
+        if (!preparing) throw new Error("Missing fresh member");
+        const [source] = await seed.db
+          .select()
+          .from(integrationInbox)
+          .where(eq(integrationInbox.id, preparing.inboxId));
+        if (!source) throw new Error("Missing fresh source");
+        const { prepareOccurrence } =
+          await import("@/server/integrations/routing/occurrence-preparation");
+        const inbox = await prepareOccurrence(seed.db, source, preparing);
+        await mutations.prepareOriginalSubject(seed.db, {
+          inbox,
+          delivery: preparing,
+          witness: null,
+        });
         const end = 2 * count + 3;
         await seed.db
           .update(d)
@@ -2399,6 +2479,8 @@ describePostgres("core DM decision protocol", () => {
           .set({ decisionSequence: count + 2 })
           .where(eq(d.id, second.id));
         await retainedHistory(live, taskId, end, count + 2);
+        await seed.query("VACUUM ANALYZE integration_inbox");
+        await seed.query("VACUUM ANALYZE integration_inbox_deliveries");
         await seed.db
           .update(d)
           .set({
@@ -2415,6 +2497,8 @@ describePostgres("core DM decision protocol", () => {
         await seed.db
           .update(d)
           .set({
+            claimToken: null,
+            claimUntil: null,
             decisionKey: live.decisionKey,
             decisionGroupId: first.id,
             decisionSequence: end + 1,
@@ -2448,13 +2532,14 @@ describePostgres("core DM decision protocol", () => {
           .update(d)
           .set({ decisionDueAt: null, decisionRetryGaveUpAt: new Date() })
           .where(eq(d.id, first.id));
-        const poll = async () => {
-          await runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db), {
-            now: new Date(Date.now() + 60_000),
+        const poll = (phase = "decision") =>
+          measure(phase, async () => {
+            await runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db), {
+              now: new Date(Date.now() + 60_000),
+            });
+            await flushBackgroundWork();
           });
-          await flushBackgroundWork();
-        };
-        await poll();
+        await poll("exhaustion");
         expect(await row(second.id)).toMatchObject({
           status: "settled",
           decision: "refused",
@@ -2475,13 +2560,13 @@ describePostgres("core DM decision protocol", () => {
         expect((await row(waiting.id)).taskId).toBeNull();
         await left.end();
         left = await env.session("retained-rearm-restart");
-        await processIntegrationDelivery(left.db, third.id);
+        await measure("handoff", () => processIntegrationDelivery(left.db, third.id));
         expect(await row(third.id)).toMatchObject({
           taskId,
           status: "settled",
           decision: "followup",
         });
-        for (let i = 0; i < 3 && (await f.root()).id === first.id; i++) await poll();
+        for (let i = 0; i < 3 && (await f.root()).id === first.id; i++) await poll("transfer");
         expect((await f.root()).id).toBe(waiting.id);
         expect(await row(first.id)).toMatchObject({
           decisionReserved: false,
@@ -2489,22 +2574,92 @@ describePostgres("core DM decision protocol", () => {
         });
         expect((await row(third.id)).decisionRuntimeSettledAt).toBeNull();
         const sent = runtimeInputs.length;
-        const agent = await f.startTask(taskId);
-        await seed.db.transaction((tx) => armTaskInputMailbox(tx, taskId));
-        await drainTaskInputMailbox(taskId, seed.db);
-        await dispatchPendingInputsForAgent(left.db, agent.id);
-        await flushBackgroundWork();
+        await measure("old start", async () => {
+          const agent = await f.startTask(taskId);
+          await seed.db.transaction((tx) => armTaskInputMailbox(tx, taskId));
+          await drainTaskInputMailbox(taskId, seed.db);
+          await dispatchPendingInputsForAgent(left.db, agent.id);
+          await flushBackgroundWork();
+        });
         expect((await row(third.id)).decisionRuntimeSettledAt).not.toBeNull();
         expect(
           runtimeInputs.slice(sent).filter((text) => text.includes("Last owner-bound handoff")),
         ).toHaveLength(1);
+        await left.end();
+        left = await env.session("retained-after-transfer");
+        f.restartIngress();
+        await f.expireBurst();
+        const sibling = await measure("join", () => f.send("Ordered fresh sibling"));
+        const control = await measure("chooser", () => f.token("new", waiting.id));
+        await measure("press", () => f.press(left.db, control));
+        for (let i = 0; i < 4; i++) {
+          await measure("choice outbox", () => f.outboxPass());
+          await poll();
+        }
+        const fresh = await row(waiting.id);
+        const freshId = fresh.taskId;
+        if (!freshId || freshId === taskId) throw new Error("Missing distinct successor task");
+        expect(fresh).toMatchObject({
+          decision: "created",
+          decisionState: { drainedThrough: end + 2 },
+        });
+        const freshAgent = await measure("fresh start", () => f.resumeTask(freshId));
+        const dispatch = async () => {
+          await seed.db.transaction((tx) => armTaskInputMailbox(tx, freshId));
+          await drainTaskInputMailbox(freshId, seed.db);
+          await dispatchPendingInputsForAgent(left.db, freshAgent.id);
+        };
+        await measure("fresh dispatch", dispatch);
+        expect((await row(waiting.id)).decisionRuntimeSettledAt).not.toBeNull();
+        expect(await row(sibling.id)).toMatchObject({
+          taskId: freshId,
+          decisionSequence: end + 2,
+          decisionRuntimeSettledAt: expect.any(Date) as Date,
+        });
+        const next = await measure("new intake", () => f.send("New after inherited boundary"));
+        for (let i = 0; i < 4; i++) {
+          await measure("new outbox", () => f.outboxPass());
+          await poll();
+        }
+        await measure("new dispatch", dispatch);
+        expect(await row(next.id)).toMatchObject({
+          decision: "followup",
+          taskId: freshId,
+          decisionGroupId: waiting.id,
+          decisionSequence: end + 3,
+          decisionRuntimeSettledAt: expect.any(Date) as Date,
+        });
+        for (let i = 0; i < 24 && (await row(first.id)).decisionDueAt; i++) await poll();
+        expect(await row(first.id)).toMatchObject({
+          decisionReserved: false,
+          decisionClaimToken: null,
+          decisionDueAt: null,
+          decisionState: { fallbackThrough: end + 1 },
+        });
+        await measure("replay", async () => {
+          await processIntegrationDelivery(left.db, next.id);
+          await dispatch();
+          await f.outboxPass();
+        });
+        await poll();
+        expect((await row(waiting.id)).decisionState?.runtimeThrough).toBe(end + 3);
+        expect(
+          runtimeInputs
+            .slice(sent)
+            .flatMap((text) =>
+              ["Ordered fresh sibling", "New after inherited boundary"].filter((value) =>
+                text.includes(value),
+              ),
+            ),
+        ).toEqual(["Ordered fresh sibling", "New after inherited boundary"]);
       } finally {
         release.release();
         await holder;
+        projections.mockRestore();
         f.dispose();
       }
-    },
-  );
+    }
+  }, 60000);
 
   const pairLegacyFallbacks = sql.raw(
     readFileSync(

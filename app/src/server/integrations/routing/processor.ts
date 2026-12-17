@@ -141,6 +141,7 @@ import {
   RoutingRetry,
   RoutingDeferred,
   settleRoutingDelivery,
+  wakeNextIntake,
 } from "./settlement";
 import { readSenderLinkingUnavailable } from "./sender-linking";
 import type { ConditionResult } from "./template-language/conditions";
@@ -1587,6 +1588,7 @@ async function settleExhaustedRoutingDeliveryInTx(
       .update(integrationReceipts)
       .set({ decision: "refused", reason, updatedAt: dbNow() })
       .where(eq(integrationReceipts.id, row.receiptId));
+  if (row.decisionSequence === null) await wakeNextIntake(tx, row);
   await retireParkedInput(tx, row.id, row.inputRearmedAt ? row.taskId : null);
   if (lane === "scalar") await declareCiHandoffSettled(tx, row.id);
   await recordDeadLetterTaskEvents(tx, {
