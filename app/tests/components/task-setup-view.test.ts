@@ -707,6 +707,8 @@ interface ElementProps {
   resultOnly?: boolean;
   startsDirect?: boolean;
   onCheckedChange?: (checked: boolean) => void;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
   onValueChange?: (value: string[]) => void;
   onBlur?: (markdown: string) => void;
   workflowList?: { id: string; isGoalWorkflow?: boolean; isCollabWorkflow?: boolean }[];
@@ -4622,12 +4624,48 @@ describe("repository pair in a project with remotes", () => {
           )?.props.children,
         };
       };
-      /** Paste a key into the SSH push dialog, and press Push. */
+      const keyField = () =>
+        deepNodes(render()).find(({ props }) => props["aria-label"] === "SSH private key");
+      const ssh = {
+        /** Open the SSH push dialog from the git menu. */
+        open: async () => {
+          const item = deepNodes(render()).find(
+            ({ props }) =>
+              props.onClick !== undefined &&
+              Array.isArray(props.children) &&
+              props.children.includes("Push with SSH key…"),
+          );
+          if (!item) throw new Error("Expected the Push with SSH key item");
+          item.props.onClick?.();
+          await vi.advanceTimersByTimeAsync(0);
+        },
+        paste: (key: string) => {
+          const { onChange } = (keyField()?.props ?? {}) as InputProps;
+          onChange?.({ target: { value: key } });
+        },
+        /** The dialog is open, and the key it holds. */
+        shown: () => {
+          const dialog = deepNodes(render()).find(
+            ({ props }) =>
+              typeof props.onOpenChange === "function" &&
+              deepNodes(props.children).some(
+                ({ props: inner }) => inner["aria-label"] === "SSH private key",
+              ),
+          );
+          return { open: dialog?.props.open, key: keyField()?.props.value };
+        },
+        cancel: () => {
+          const cancel = deepNodes(render()).find(
+            ({ props }) => props.onClick !== undefined && props.children === "Cancel",
+          );
+          if (!cancel) throw new Error("Expected the SSH Cancel button");
+          cancel.props.onClick?.();
+        },
+      };
+      /** Open the SSH push dialog, paste a key, and press Push. */
       const pushWithKey = async (key: string) => {
-        const field = () =>
-          deepNodes(render()).find(({ props }) => props["aria-label"] === "SSH private key");
-        const { onChange } = (field()?.props ?? {}) as InputProps;
-        onChange?.({ target: { value: key } });
+        await ssh.open();
+        ssh.paste(key);
         const push = deepNodes(render()).find(
           ({ props }) =>
             props.onClick !== undefined &&
@@ -4642,6 +4680,7 @@ describe("repository pair in a project with remotes", () => {
         render,
         goal,
         popover,
+        ssh,
         pushWithKey,
         unmount: () => {
           frame.unmount();
@@ -4931,6 +4970,62 @@ describe("repository pair in a project with remotes", () => {
         await ui.pushWithKey("-----BEGIN OPENSSH PRIVATE KEY-----");
         expect(fakes.seal).toHaveBeenCalledExactlyOnceWith(sshBinding("ssh://example.com"));
         expect(fakes.sshPush).toHaveBeenCalledOnce();
+      });
+
+      const TEST_KEY = "test-only-key";
+
+      it("discards a pasted key when Back leaves the task it was opened for, and seals nothing for the next", async () => {
+        task = { ...task, deliveryCode: "required" };
+        serveRepository(pinnedToB);
+        const ui = sidebarUi();
+        await ui.ssh.open();
+        ui.ssh.paste(TEST_KEY);
+        expect(ui.ssh.shown()).toEqual({ open: true, key: TEST_KEY });
+        Object.assign(route, { ...scope, taskId: "task-2" });
+        expect(ui.ssh.shown()).toEqual({ open: false, key: "" });
+        Object.assign(route, scope);
+        expect(ui.ssh.shown()).toEqual({ open: false, key: "" });
+        await ui.ssh.open();
+        expect(ui.ssh.shown()).toEqual({ open: true, key: "" });
+        expect(fakes.seal).not.toHaveBeenCalled();
+        expect(fakes.sshPush).not.toHaveBeenCalled();
+      });
+
+      it("discards a pasted key on Cancel, and a reopened dialog starts empty", async () => {
+        task = { ...task, deliveryCode: "required" };
+        serveRepository(pinnedToB);
+        const ui = sidebarUi();
+        await ui.ssh.open();
+        ui.ssh.paste(TEST_KEY);
+        ui.ssh.cancel();
+        expect(ui.ssh.shown()).toEqual({ open: false, key: "" });
+        await ui.ssh.open();
+        expect(ui.ssh.shown()).toEqual({ open: true, key: "" });
+        expect(fakes.sshPush).not.toHaveBeenCalled();
+      });
+
+      it("discards a pasted key when the task's remote moves to another host", async () => {
+        task = { ...task, deliveryCode: "required" };
+        serveRepository(pinnedToB);
+        const ui = sidebarUi();
+        await ui.ssh.open();
+        ui.ssh.paste(TEST_KEY);
+        serveRepository(convertedSetup);
+        expect(ui.ssh.shown()).toEqual({ open: false, key: "" });
+        await ui.ssh.open();
+        expect(ui.ssh.shown()).toEqual({ open: true, key: "" });
+        expect(fakes.seal).not.toHaveBeenCalled();
+        expect(fakes.sshPush).not.toHaveBeenCalled();
+      });
+
+      it("opens nothing while the setup is unverified", async () => {
+        task = { ...task, deliveryCode: "required" };
+        serveRepository(pinnedToB);
+        bumpRepositorySignal(scope.projectId);
+        const ui = sidebarUi();
+        await ui.ssh.open();
+        expect(ui.ssh.shown().open).toBe(false);
+        expect(fakes.errorToast).toHaveBeenCalledExactlyOnceWith(REPOSITORY_UNVERIFIED);
       });
     });
   });

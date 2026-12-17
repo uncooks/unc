@@ -1517,6 +1517,14 @@ function SubagentDrawerBody({ subagent }: { subagent: SubagentTranscriptEvent })
   );
 }
 
+/** The task and repository an SSH push dialog was opened for. */
+interface SshPushScope {
+  projectId: string;
+  taskId: string;
+  /** The repository URL the key is sealed for. */
+  binding: string;
+}
+
 interface TokenBreakdown {
   inputTokens: number;
   outputTokens: number;
@@ -2047,10 +2055,44 @@ function TaskRightSidebar() {
     setCancelDialogOpen(false);
     setRestartDialogOpen(false);
   }
-  /** "Push with SSH key…" dialog open state + textarea contents. The key is
-   * cleared whenever the dialog closes (cancel or successful push). */
-  const [sshPushDialogOpen, setSshPushDialogOpen] = useState(false);
-  const [sshPushKey, setSshPushKey] = useState("");
+  /**
+   * "Push with SSH key…": open while set. The pasted key belongs to the task
+   * and repository the dialog was opened for. Any close (Cancel, dismissal, a
+   * push started) discards it, and so does leaving that scope: another task,
+   * another selected remote or host. It is sealed only for that scope.
+   */
+  const [openedSshPush, setSshPush] = useState<{ scope: SshPushScope; key: string } | null>(null);
+  // The repository the key would be sealed for, read from the current
+  // projection: with remotes the task's selected remote, verified and not
+  // held; without, the project's repository.
+  const sshPushBinding = (): string | null =>
+    repositoryMode === "converted"
+      ? repository.current && !repository.isHeld()
+        ? (selectedRemote?.webUrl ?? null)
+        : null
+      : repositoryMode === "legacy"
+        ? (projectRow?.repoUrl ?? "")
+        : null;
+  // A known repository other than the scope's, or another task, ends the
+  // dialog and its key. An unverified one keeps them, and Push waits.
+  const sshPushKnownBinding =
+    repositoryMode === "converted"
+      ? (selectedRemote?.webUrl ?? null)
+      : repositoryMode === "legacy"
+        ? (projectRow?.repoUrl ?? "")
+        : null;
+  const sshPushLeft =
+    openedSshPush !== null &&
+    (openedSshPush.scope.projectId !== projectId ||
+      openedSshPush.scope.taskId !== taskId ||
+      (sshPushKnownBinding !== null && sshPushKnownBinding !== openedSshPush.scope.binding));
+  if (sshPushLeft) setSshPush(null);
+  const sshPush = sshPushLeft ? null : openedSshPush;
+  // The dialog as last committed, for a seal that finishes later.
+  const sshPushRef = useRef(sshPush);
+  useEffect(() => {
+    sshPushRef.current = sshPush;
+  });
 
   const utils = trpc.useUtils();
   const settingsScope = { projectId: projectId ?? "", taskId: taskId ?? "" };
@@ -2315,8 +2357,7 @@ function TaskRightSidebar() {
   const gitPushSsh = trpc.task.gitPushWithSshKey.useMutation({
     onSuccess: () => {
       toast.success("SSH push started. The result appears in task chat.");
-      setSshPushDialogOpen(false);
-      setSshPushKey("");
+      setSshPush(null);
       void utils.task.snapshot.invalidate({
         projectId: projectId ?? "",
         taskId: taskId ?? "",
@@ -3672,10 +3713,16 @@ function TaskRightSidebar() {
                       toast.info("A git action is already running");
                       return;
                     }
-                    if (projectId && taskId)
-                      setTimeout(() => {
-                        setSshPushDialogOpen(true);
-                      }, 0);
+                    if (!projectId || !taskId) return;
+                    const binding = sshPushBinding();
+                    if (binding === null) {
+                      toast.error(REPOSITORY_UNVERIFIED);
+                      return;
+                    }
+                    const scope = { projectId, taskId, binding };
+                    setTimeout(() => {
+                      setSshPush({ scope, key: "" });
+                    }, 0);
                   }}
                   disabled={
                     !readiness.canEditSettings ||
@@ -4096,10 +4143,9 @@ function TaskRightSidebar() {
        * persisted on this side.
        */}
       <Dialog
-        open={sshPushDialogOpen}
+        open={sshPush !== null}
         onOpenChange={(open) => {
-          setSshPushDialogOpen(open);
-          if (!open) setSshPushKey("");
+          if (!open) setSshPush(null);
         }}
       >
         <DialogContent className="sm:max-w-lg">
@@ -4111,9 +4157,10 @@ function TaskRightSidebar() {
             </DialogDescription>
           </DialogHeader>
           <Textarea
-            value={sshPushKey}
+            value={sshPush?.key ?? ""}
             onChange={(e) => {
-              setSshPushKey(e.target.value);
+              const key = e.target.value;
+              setSshPush((current) => (current ? { ...current, key } : current));
             }}
             placeholder={
               "-----BEGIN OPENSSH PRIVATE KEY-----\n…\n-----END OPENSSH PRIVATE KEY-----"
@@ -4129,7 +4176,7 @@ function TaskRightSidebar() {
             <Button
               variant="outline"
               onClick={() => {
-                setSshPushDialogOpen(false);
+                setSshPush(null);
               }}
               disabled={gitPushSsh.isPending}
             >
@@ -4137,28 +4184,24 @@ function TaskRightSidebar() {
             </Button>
             <Button
               onClick={() => {
-                if (
-                  !readiness.canEditSettings ||
-                  !readiness.canControlAgents ||
-                  !projectId ||
-                  !taskId
-                )
-                  return;
-                const trimmed = sshPushKey.trim();
+                const opened = sshPush;
+                if (!readiness.canEditSettings || !readiness.canControlAgents || !opened) return;
+                const trimmed = opened.key.trim();
                 if (trimmed.length === 0) return;
-                // With remotes, the key is sealed for the task's selected
-                // remote, read from the current projection now, never fetched;
-                // without, for the project's repository.
-                const bindingUrl =
-                  repositoryMode === "converted"
-                    ? repository.current && !repository.isHeld()
-                      ? (selectedRemote?.webUrl ?? null)
-                      : null
-                    : repositoryMode === "legacy"
-                      ? (projectRow?.repoUrl ?? "")
-                      : null;
+                const { scope } = opened;
+                // Sealed only for the scope the dialog opened with, and only
+                // while the current projection still names it.
+                const bindingUrl = sshPushBinding();
                 if (bindingUrl === null) {
                   toast.error(REPOSITORY_UNVERIFIED);
+                  return;
+                }
+                if (
+                  bindingUrl !== scope.binding ||
+                  scope.projectId !== projectId ||
+                  scope.taskId !== taskId
+                ) {
+                  setSshPush(null);
                   return;
                 }
                 void (async () => {
@@ -4176,9 +4219,12 @@ function TaskRightSidebar() {
                       trimmed,
                       sshKeyBinding(bindingUrl),
                     );
+                    // The dialog may have closed or left its scope while the
+                    // key was sealed: that envelope is dropped.
+                    if (sshPushRef.current?.scope !== scope) return;
                     gitPushSsh.mutate({
-                      projectId,
-                      taskId,
+                      projectId: scope.projectId,
+                      taskId: scope.taskId,
                       requestId: crypto.randomUUID(),
                       sshPrivateKey: envelope,
                     });
@@ -4192,7 +4238,7 @@ function TaskRightSidebar() {
                 !readiness.canControlAgents ||
                 !projectId ||
                 !taskId ||
-                sshPushKey.trim().length === 0 ||
+                (sshPush?.key.trim().length ?? 0) === 0 ||
                 gitPushSsh.isPending
               }
             >
