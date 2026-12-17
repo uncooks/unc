@@ -1,28 +1,35 @@
+import { digest } from "../src/server/git/legacy-authority";
+import {
+  checkObserverRelease,
+  freezeObservers,
+  observerRunSchema,
+  withObserverJournal,
+} from "../src/server/git/observer-journal";
 import { readFile } from "node:fs/promises";
 import { Pool } from "pg";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { appRelations } from "../src/server/db/schema";
-import { offlineSignedPolicy } from "../src/server/git/offline-signed-policy";
+import { offlineSignedPolicy, transferSchema } from "../src/server/git/offline-signed-policy";
 import { closeProdPool, getDb } from "../src/server/db/client";
 import { replicaTransport } from "../src/server/replica";
 import { activateSignedPolicy } from "../src/server/git/activate-signed-policy";
-import { BackfillBlock } from "../src/server/git/backfill-evidence";
+import { BackfillBlock, requireEvidence } from "../src/server/git/backfill-evidence";
 
 async function main() {
-  const [mode, file, ack, ...extra] = process.argv.slice(2);
+  const args = process.argv.slice(2);
+  const [mode, file, ack, ...extra] = args;
   const connectionString = process.env.DATABASE_URL;
   if (!connectionString || !file || extra.length) throw new Error();
-  if (ack !== (mode === "activate" ? "--activation-ingress-held" : "--writers-stopped"))
-    throw new Error();
-  // oxlint-disable-next-line typescript/no-restricted-types -- The offline boundary validates the JSON before use.
-  const input: unknown = JSON.parse(await readFile(file, "utf8"));
   if (mode === "activate") {
     try {
-      return await activateSignedPolicy(getDb(), input, replicaTransport());
+      return await activateSignedPolicy(getDb(), args, replicaTransport());
     } finally {
       await closeProdPool();
     }
   }
+  if (ack !== "--writers-stopped") throw new Error();
+  // oxlint-disable-next-line typescript/no-restricted-types -- The offline boundary validates the JSON before use.
+  const input: unknown = JSON.parse(await readFile(file, "utf8"));
   const client = new Pool({
     max: 1,
     connectionString,
@@ -30,13 +37,34 @@ async function main() {
   });
   try {
     const db = drizzle({ client, relations: appRelations });
-    if (
-      mode === "capture" ||
-      mode === "preflight" ||
-      mode === "apply" ||
-      mode === "verify" ||
-      mode === "release"
-    ) {
+    if (mode === "observers" || mode === "restart" || mode === "release") {
+      const directory = process.env.UNC_OBSERVER_DIR;
+      if (!directory) throw new Error();
+      const pin =
+        mode === "observers"
+          ? null
+          : observerRunSchema.parse({
+              original: process.env.UNC_OBSERVER_ORIGINAL,
+              runId: process.env.UNC_OBSERVER_RUN,
+            });
+      if (mode === "release")
+        return await withObserverJournal(directory, pin, "use", (state) =>
+          offlineSignedPolicy(db, input, "release", async (tx, transfer, receipts) => {
+            const report = await checkObserverRelease(tx, state, transfer);
+            if (transfer.tuples.length)
+              requireEvidence(
+                state.signingReceipts === digest(receipts),
+                "missing or mismatched signing completion",
+                "activation",
+              );
+            return report;
+          }),
+        );
+      const transfer = transferSchema.parse(input);
+      if (mode === "observers") await offlineSignedPolicy(db, transfer, "verify");
+      return await freezeObservers(db, directory, transfer, pin);
+    }
+    if (mode === "capture" || mode === "preflight" || mode === "apply" || mode === "verify") {
       return await offlineSignedPolicy(db, input, mode);
     }
     throw new Error();

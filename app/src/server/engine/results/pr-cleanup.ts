@@ -1,4 +1,15 @@
-import { PINNED_PR_PREFIX, legacyGitlabHost } from "./pinned-pr-key";
+import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
+import { projectGitRemotes } from "@/server/db/schema";
+import { effectiveGitRepoUrl } from "@/server/git/repo-url";
+import {
+  lockPinnedBranch,
+  lockPinnedPublication,
+  preparePinnedFence,
+  operationForCall,
+  type PinnedFence,
+} from "./pinned-publication-fence";
+import { pinnedAction, recover } from "./pinned-request";
+import { PINNED_PR_PREFIX, pinnedKey, legacyGitlabHost } from "./pinned-pr-key";
 import { and, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import type { z } from "zod";
 import type { AppDb } from "@/server/db/client";
@@ -37,6 +48,8 @@ import {
 } from "./publication-fence";
 import {
   lockPrTask,
+  releasePinnedAttempt,
+  settleJournalProof,
   isPrMutationKnownUnsent,
   prRequestIdentity,
   taskRepositoryPullRequest,
@@ -96,7 +109,7 @@ async function armOne(
   taskId: string,
   cycle: number,
   payload: CleanupPayload,
-  late = false,
+  late: boolean | "pinned" = false,
 ): Promise<void> {
   const target = `${payload.request.kind}:${payload.request.id}`;
   const hash = hashTaskStatePayload({ closure: payload.closure, cycle, target });
@@ -112,7 +125,14 @@ async function armOne(
         eq(taskEffects.target, target),
       ),
     );
-  if (existing.length && !(late && existing[0]?.state === "dead")) return;
+  if (
+    existing.length &&
+    !(
+      late &&
+      (existing[0]?.state === "dead" || (late === "pinned" && existing[0]?.state === "succeeded"))
+    )
+  )
+    return;
   await armOriginKeyEffects(
     tx,
     {
@@ -129,7 +149,13 @@ export async function armLatePrCleanup(
   locked: LockedTask,
   row: PrOperation,
 ): Promise<void> {
-  if (row.ownerKey?.startsWith(PINNED_PR_PREFIX)) return;
+  const pinned = row.ownerKey?.startsWith(PINNED_PR_PREFIX);
+  if (
+    pinned
+      ? !taskRepositoryExecutionEnabled() || !locked.task.remoteId
+      : taskRepositoryExecutionEnabled() && locked.task.remoteId
+  )
+    return;
   const closure = closureOf(locked);
   const repository = operationRepository(row);
   if (
@@ -137,13 +163,20 @@ export async function armLatePrCleanup(
     !repository ||
     locked.task.codeTarget ||
     !row.prEvidence ||
-    row.prEvidence.cycle !== locked.state.cycle ||
+    (!pinned && row.prEvidence.cycle !== locked.state.cycle) ||
     row.prEvidence.knownUnsent ||
     row.prEvidence.projectId !== locked.task.projectId
   )
     return;
+  if (
+    pinned &&
+    row.prEvidence.cleanup &&
+    closureMatches(locked, row.prEvidence.cleanup.cycle, row.prEvidence.cleanup)
+  )
+    return;
   const request = knownRequest(row);
   if (
+    !pinned &&
     request &&
     (await stagedOperations(tx, locked.task.id)).some((staged) =>
       stagedCleanupTarget(staged, repository, request),
@@ -159,7 +192,7 @@ export async function armLatePrCleanup(
       repository,
       request: { kind: "operation", id: row.id },
     },
-    true,
+    pinned ? "pinned" : true,
   );
 }
 
@@ -182,8 +215,24 @@ export async function armPrCleanup(tx: Tx, taskId: string): Promise<void> {
       ),
     );
   const seen = new Set<string>();
+  const converted = taskRepositoryExecutionEnabled() && task.remoteId;
   for (const row of operations) {
-    if (row.ownerKey?.startsWith(PINNED_PR_PREFIX)) continue;
+    if (row.ownerKey?.startsWith(PINNED_PR_PREFIX)) {
+      const repository = operationRepository(row);
+      if (
+        converted &&
+        repository &&
+        row.prEvidence?.projectId === task.projectId &&
+        !row.prEvidence.knownUnsent
+      )
+        await armOne(tx, taskId, state.cycle, {
+          closure,
+          repository,
+          request: { kind: "operation", id: row.id },
+        });
+      continue;
+    }
+    if (converted) continue;
     const repository = operationRepository(row);
     const evidence = row.prEvidence;
     if (
@@ -206,6 +255,7 @@ export async function armPrCleanup(tx: Tx, taskId: string): Promise<void> {
       request: { kind: "operation", id: row.id },
     });
   }
+  if (converted) return;
   const repository = await repositoryForTask(tx, task);
   if (!repository) return;
   const armKnown = async (request: Request) => {
@@ -259,11 +309,11 @@ export async function armPrCleanup(tx: Tx, taskId: string): Promise<void> {
   }
 }
 
-async function sharedOwner(
+export async function sharedOwner(
   tx: Tx,
   taskId: string,
   repository: Repository,
-  status: PullRequestStatus,
+  status: Pick<PullRequestStatus, "id" | "number" | "webUrl" | "headBranch" | "targetBranch">,
 ): Promise<boolean> {
   const active = and(ne(tasks.id, taskId), ne(taskStates.phase, "closed"));
   const codeTargets = await tx
@@ -574,6 +624,130 @@ function stagedCleanupTarget(
   );
 }
 
+/** A reserved operation is local. No credential lookup may prevent retiring it. */
+async function retireReservation(
+  db: AppDb,
+  effect: TaskEffectRow,
+  task: typeof tasks.$inferSelect,
+  payload: CleanupPayload,
+  operation: PrOperation,
+) {
+  const ev = operation.prEvidence;
+  if (!ev || !task.remoteId || operation.ownerKey !== pinnedKey("reserved", operation.id))
+    return false;
+  const remoteId = task.remoteId;
+  return db.transaction(async (tx) => {
+    const [remote] = await tx
+      .select()
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.id, remoteId))
+      .for("share");
+    const locked = await lockPrTask(tx, task.id);
+    if (
+      !remote ||
+      !locked ||
+      locked.task.remoteId !== remoteId ||
+      locked.task.codeTarget ||
+      remote.accountId !== operation.accountId ||
+      remote.projectId !== task.projectId ||
+      remote.gitProvider !== operation.provider ||
+      remote.forgeRepoId !== operation.repoId ||
+      remote.repoUrl !== ev.repoUrl ||
+      ev.projectId !== task.projectId ||
+      operation.host !== new URL(effectiveGitRepoUrl(ev.repoUrl)).host ||
+      operation.target !== ev.headBranch ||
+      effect.target !== "operation:" + operation.id ||
+      !closureMatches(locked, effect.originCycle, payload.closure)
+    )
+      return false;
+    await lockPinnedBranch(
+      tx,
+      {
+        provider: operation.provider,
+        repoUrl: effectiveGitRepoUrl(ev.repoUrl),
+        forgeRepoId: operation.repoId,
+      },
+      operation.target,
+    );
+    if (
+      (
+        await lockActiveEffectLeaseForCommit(tx, {
+          id: effect.id,
+          leaseToken: effect.leaseToken ?? "",
+        })
+      ).outcome !== "applied"
+    )
+      return false;
+    return releasePinnedAttempt(tx, operation.id, "reserved");
+  });
+}
+
+async function preparePinnedCleanup(
+  db: AppDb,
+  effect: TaskEffectRow,
+  task: typeof tasks.$inferSelect,
+  payload: CleanupPayload,
+  operation: PrOperation,
+) {
+  const ev = operation.prEvidence;
+  if (
+    !ev ||
+    ev.knownUnsent ||
+    operation.taskId !== effect.taskId ||
+    ev.projectId !== task.projectId ||
+    payload.repository.repoUrl !== ev.repoUrl ||
+    payload.repository.host !== operation.host ||
+    payload.repository.provider !== operation.provider ||
+    payload.repository.forgeRepoId !== operation.repoId ||
+    payload.request.kind !== "operation" ||
+    payload.request.id !== operation.id ||
+    effect.target !== "operation:" + operation.id
+  )
+    return null;
+  if (await retireReservation(db, effect, task, payload, operation)) return null;
+  const owner = {
+    taskId: task.id,
+    projectId: task.projectId,
+    cycle: effect.originCycle,
+    baseBranch: ev.baseBranch,
+    headBranch: ev.headBranch,
+    operationId: operation.id,
+    producer: {
+      kind: "cleanup" as const,
+      effect: { id: effect.id, leaseToken: effect.leaseToken ?? "" },
+    },
+  };
+  const fence = await preparePinnedFence(db, owner);
+  const current = await db.transaction(async (tx) => {
+    await lockPinnedPublication(tx, fence);
+    return operationForCall(tx, fence.anchor, owner, operation.id);
+  });
+  const stamp = current.prEvidence?.cleanup;
+  if (
+    stamp?.cycle === effect.originCycle &&
+    stamp.kind === payload.closure.kind &&
+    stamp.stamp === payload.closure.stamp
+  )
+    return null;
+  let request = knownRequest(current);
+  if (!request) {
+    const status = await recover(db, fence, operation.id);
+    if (!status) throw new Error("Unresolved request");
+    await db.transaction(async (tx) => {
+      await lockPinnedPublication(tx, fence);
+      await settleJournalProof(tx, fence, operation.id, status);
+    });
+    request = {
+      kind: "known",
+      id: status.id,
+      number: status.number,
+      headBranch: ev.headBranch,
+      baseBranch: ev.baseBranch,
+    };
+  }
+  return { request, fence, operationId: operation.id };
+}
+
 async function handlePrCloseEffectInner(
   db: AppDb,
   effect: TaskEffectRow,
@@ -582,6 +756,7 @@ async function handlePrCloseEffectInner(
   const { repository, closure } = payload;
   const leaseRef = { id: effect.id, leaseToken: effect.leaseToken ?? "" };
   let operationName = "getPullRequest";
+  let pinnedFailure = false;
   try {
     const [task] = await db.select().from(tasks).where(eq(tasks.id, effect.taskId));
     const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, effect.taskId));
@@ -593,106 +768,162 @@ async function handlePrCloseEffectInner(
     )
       return { outcome: "succeeded" };
     const staged = await stagedOperations(db, task.id);
-    if (staged.some((row) => stagedCleanupTarget(row, repository, payload.request)))
-      return { outcome: "succeeded" };
-    const [operation] =
-      payload.request.kind === "operation"
-        ? await db
-            .select()
-            .from(forgeSelfOperations)
-            .where(eq(forgeSelfOperations.id, payload.request.id))
-        : [];
-    const counterpart = operation && knownRequest(operation);
-    if (counterpart && staged.some((row) => stagedCleanupTarget(row, repository, counterpart)))
-      return { outcome: "succeeded" };
-    const [project] = await db.select().from(projects).where(eq(projects.id, task.projectId));
-    if (
-      !project ||
-      project.forgeRepoId !== repository.forgeRepoId ||
-      project.repoUrl !== repository.repoUrl ||
-      project.gitProvider !== repository.provider
-    )
-      return { outcome: "succeeded" };
-    const prepared = await preparePublicationFence(db, task.projectId, repository);
-    const provider = await createGitProviderForProject(db, {
-      projectId: task.projectId,
-      taskId: task.id,
-      actor: { userId: task.createdBy },
-      expectedRepository: repository,
-    });
+    const pinnedRow = staged.find((row) => stagedCleanupTarget(row, repository, payload.request));
+    const converted = taskRepositoryExecutionEnabled() && task.remoteId;
+    pinnedFailure = !!converted;
+    if (converted ? !pinnedRow : !!pinnedRow) return { outcome: "succeeded" };
+    const pinned =
+      converted && pinnedRow
+        ? await preparePinnedCleanup(db, effect, task, payload, pinnedRow)
+        : null;
+    if (converted && !pinned) return { outcome: "succeeded" };
     let request: Request | null;
-    if (payload.request.kind === "known") request = payload.request;
-    else {
+    let prepared: Awaited<ReturnType<typeof preparePublicationFence>> | PinnedFence;
+    let provider: Pick<
+      Awaited<ReturnType<typeof createGitProviderForProject>>,
+      "getPullRequestStatus" | "updatePullRequest"
+    >;
+    if (pinned) {
+      request = pinned.request;
+      prepared = pinned.fence;
+      const { number } = request;
+      const call = { number, operationId: pinned.operationId };
+      provider = {
+        getPullRequestStatus: (ref) =>
+          pinnedAction(db, pinned.fence, call, "getPullRequest", (p) =>
+            p.getPullRequestStatus(ref),
+          ),
+        updatePullRequest: (ref, patch) =>
+          pinnedAction(db, pinned.fence, call, "updatePullRequest", (p) =>
+            p.updatePullRequest(ref, patch),
+          ),
+      };
+    } else {
+      const [operation] =
+        payload.request.kind === "operation"
+          ? await db
+              .select()
+              .from(forgeSelfOperations)
+              .where(eq(forgeSelfOperations.id, payload.request.id))
+          : [];
+      const counterpart = operation && knownRequest(operation);
+      if (counterpart && staged.some((row) => stagedCleanupTarget(row, repository, counterpart)))
+        return { outcome: "succeeded" };
+      const [project] = await db.select().from(projects).where(eq(projects.id, task.projectId));
       if (
-        !operation?.prEvidence ||
-        operation.taskId !== task.id ||
-        !sameForgeSource(operationRepository(operation), repository) ||
-        operation.prEvidence.knownUnsent
+        !project ||
+        project.forgeRepoId !== repository.forgeRepoId ||
+        project.repoUrl !== repository.repoUrl ||
+        project.gitProvider !== repository.provider
       )
         return { outcome: "succeeded" };
-      request = knownRequest(operation);
-      const ev = operation.prEvidence;
-      if (!request) {
-        if (Date.now() < Date.parse(ev.deadlineAt))
-          return { outcome: "retryable", error: "Pull request creation is still reconciling" };
-        operationName = "findPullRequests";
-        const found = (
-          await provider.findPullRequests({ headBranch: ev.headBranch, baseBranch: ev.baseBranch })
-        ).filter(
-          (candidate) =>
-            candidate.state === "open" &&
-            candidate.headBranch === ev.headBranch &&
-            candidate.targetBranch === ev.baseBranch &&
-            candidate.headSha.toLowerCase() === operation.sha?.toLowerCase() &&
-            taskRepositoryPullRequest(candidate, repository.forgeRepoId),
-        );
-        const candidate = found.length === 1 ? found[0] : undefined;
-        if (!candidate)
-          return { outcome: "retryable", error: "Created pull request identity is unresolved" };
-        const identity = prRequestIdentity(candidate, repository.forgeRepoId);
-        if (!identity) return { outcome: "succeeded" };
-        const recovered = await db.transaction(async (tx) => {
-          await fencePublicationFence(tx, prepared);
-          const locked = await lockPrTask(tx, task.id);
-          if (
-            !locked ||
-            !closureMatches(locked, effect.originCycle, closure) ||
-            (await lockActiveEffectLeaseForCommit(tx, leaseRef)).outcome !== "applied"
-          )
-            return null;
-          const [current] = await tx
-            .select()
-            .from(forgeSelfOperations)
-            .where(eq(forgeSelfOperations.id, operation.id));
-          if (!current?.prEvidence || current.prEvidence.knownUnsent) return null;
-          if (current.prEvidence.request) return knownRequest(current);
-          const [updated] = await tx
-            .update(forgeSelfOperations)
-            .set({
-              prEvidence: {
-                ...current.prEvidence,
-                request: identity,
-                completedAt: new Date().toISOString(),
-              },
-            })
-            .where(eq(forgeSelfOperations.id, current.id))
-            .returning();
-          return updated ? knownRequest(updated) : null;
-        });
-        if (!recovered) return { outcome: "lost_lease" };
-        request = recovered;
+      prepared = await preparePublicationFence(db, task.projectId, repository);
+      const scalar = await createGitProviderForProject(db, {
+        projectId: task.projectId,
+        taskId: task.id,
+        actor: { userId: task.createdBy },
+        expectedRepository: repository,
+      });
+      provider = scalar;
+      if (payload.request.kind === "known") request = payload.request;
+      else {
+        if (
+          !operation?.prEvidence ||
+          operation.taskId !== task.id ||
+          !sameForgeSource(operationRepository(operation), repository) ||
+          operation.prEvidence.knownUnsent
+        )
+          return { outcome: "succeeded" };
+        request = knownRequest(operation);
+        const ev = operation.prEvidence;
+        if (!request) {
+          if (Date.now() < Date.parse(ev.deadlineAt))
+            return { outcome: "retryable", error: "Pull request creation is still reconciling" };
+          operationName = "findPullRequests";
+          const found = (
+            await scalar.findPullRequests({ headBranch: ev.headBranch, baseBranch: ev.baseBranch })
+          ).filter(
+            (candidate) =>
+              candidate.state === "open" &&
+              candidate.headBranch === ev.headBranch &&
+              candidate.targetBranch === ev.baseBranch &&
+              candidate.headSha.toLowerCase() === operation.sha?.toLowerCase() &&
+              taskRepositoryPullRequest(candidate, repository.forgeRepoId),
+          );
+          const candidate = found.length === 1 ? found[0] : undefined;
+          if (!candidate)
+            return { outcome: "retryable", error: "Created pull request identity is unresolved" };
+          const identity = prRequestIdentity(candidate, repository.forgeRepoId);
+          if (!identity) return { outcome: "succeeded" };
+          const recovered = await db.transaction(async (tx) => {
+            if ("anchor" in prepared) throw new Error("Unexpected pinned request");
+            await fencePublicationFence(tx, prepared);
+            const locked = await lockPrTask(tx, task.id);
+            if (
+              !locked ||
+              !closureMatches(locked, effect.originCycle, closure) ||
+              (await lockActiveEffectLeaseForCommit(tx, leaseRef)).outcome !== "applied"
+            )
+              return null;
+            const [current] = await tx
+              .select()
+              .from(forgeSelfOperations)
+              .where(eq(forgeSelfOperations.id, operation.id));
+            if (!current?.prEvidence || current.prEvidence.knownUnsent) return null;
+            if (current.prEvidence.request) return knownRequest(current);
+            const [updated] = await tx
+              .update(forgeSelfOperations)
+              .set({
+                prEvidence: {
+                  ...current.prEvidence,
+                  request: identity,
+                  completedAt: new Date().toISOString(),
+                },
+              })
+              .where(eq(forgeSelfOperations.id, current.id))
+              .returning();
+            return updated ? knownRequest(updated) : null;
+          });
+          if (!recovered) return { outcome: "lost_lease" };
+          request = recovered;
+        }
       }
     }
-    const sampledAt = new Date();
-    operationName = "getPullRequest";
-    const status = await provider.getPullRequestStatus({ number: request.number });
-    if (!exactStatus(status, request, repository) || status.state === "merged")
-      return { outcome: "succeeded" };
-    if (status.state === "closed") {
-      const closedAt = status.closedAt;
-      if (closedAt)
-        await db.transaction(async (tx) => {
-          await fencePublicationFence(tx, prepared);
+    const fence = async (tx: Tx) => {
+      if ("anchor" in prepared) await lockPinnedPublication(tx, prepared);
+      else await fencePublicationFence(tx, prepared);
+    };
+    const drained = async (
+      tx: Tx,
+      status: PullRequestStatus,
+      disposition: "terminal" | "shared",
+    ) => {
+      if (!pinned) return;
+      const row = await operationForCall(
+        tx,
+        pinned.fence.anchor,
+        pinned.fence.owner,
+        pinned.operationId,
+      );
+      const ev = row.prEvidence;
+      if (
+        ev?.request?.id !== status.id ||
+        ev.request.number !== status.number ||
+        ev.request.url !== status.webUrl
+      )
+        throw new Error("Cleanup identity changed");
+      await tx
+        .update(forgeSelfOperations)
+        .set({
+          prEvidence: { ...ev, cleanup: { ...closure, cycle: effect.originCycle, disposition } },
+        })
+        .where(eq(forgeSelfOperations.id, row.id));
+    };
+    const terminal = async (status: PullRequestStatus) => {
+      if (!pinned && !status.closedAt) return;
+      await db.transaction(async (tx) => {
+        await fence(tx);
+        if (status.state === "closed" && status.closedAt)
           await bindCleanupCloseReceipt(tx, task.id, {
             provider: repository.provider,
             repository,
@@ -700,13 +931,24 @@ async function handlePrCloseEffectInner(
             number: status.number,
             id: status.id,
             headBranch: status.headBranch,
-            occurredAt: new Date(closedAt),
+            occurredAt: new Date(status.closedAt),
           });
-        });
+        await drained(tx, status, "terminal");
+      });
+    };
+    const sampledAt = new Date();
+    operationName = "getPullRequest";
+    const status = await provider.getPullRequestStatus({ number: request.number });
+    if (!exactStatus(status, request, repository))
+      return pinned
+        ? { outcome: "retryable", error: "Request identity changed" }
+        : { outcome: "succeeded" };
+    if (status.state !== "open") {
+      await terminal(status);
       return { outcome: "succeeded" };
     }
     const admission = await db.transaction(async (tx) => {
-      await fencePublicationFence(tx, prepared);
+      await fence(tx);
       const locked = await lockPrTask(tx, task.id);
       if (!locked || !closureMatches(locked, effect.originCycle, closure)) return null;
       if ((await lockActiveEffectLeaseForCommit(tx, leaseRef)).outcome !== "applied") return null;
@@ -723,6 +965,18 @@ async function handlePrCloseEffectInner(
             eq(forgeSelfOperations.host, repository.host),
           ),
         );
+      if (
+        pinned &&
+        earlier.some(
+          ({ prEvidence: ev }) =>
+            ev?.request?.id === status.id &&
+            ev.closure &&
+            closureMatches(locked, ev.cycle, ev.closure) &&
+            ev.completedAt &&
+            !ev.knownUnsent,
+        )
+      )
+        return "awaiting_close" as const;
       await markCleanupOpenObservation(tx, task.id, earlier, sampledAt);
       if (
         earlier.some(
@@ -734,7 +988,19 @@ async function handlePrCloseEffectInner(
         )
       )
         return null;
-      if (await sharedOwner(tx, task.id, repository, status)) return null;
+      if (pinned) {
+        const row = await operationForCall(
+          tx,
+          pinned.fence.anchor,
+          pinned.fence.owner,
+          pinned.operationId,
+        );
+        if (row.prEvidence?.request?.url !== status.webUrl) throw new Error("Request URL changed");
+      }
+      if (await sharedOwner(tx, task.id, repository, status)) {
+        await drained(tx, status, "shared");
+        return null;
+      }
       if (
         earlier.some(
           ({ prEvidence: ev }) =>
@@ -765,7 +1031,8 @@ async function handlePrCloseEffectInner(
       const [record] = await tx
         .insert(forgeSelfOperations)
         .values({
-          accountId: prepared.resolution.accountId,
+          accountId:
+            "anchor" in prepared ? prepared.anchor.accountId : prepared.resolution.accountId,
           provider: repository.provider,
           host: repository.host,
           repoId: repository.forgeRepoId,
@@ -797,23 +1064,13 @@ async function handlePrCloseEffectInner(
     }
     operationName = "getPullRequest";
     const after = await provider.getPullRequestStatus({ number: status.number });
-    if (!exactStatus(after, request, repository)) return { outcome: "succeeded" };
+    if (!exactStatus(after, request, repository))
+      return pinned
+        ? { outcome: "retryable", error: "Closed request identity changed" }
+        : { outcome: "succeeded" };
     if (after.state === "open")
       return { outcome: "retryable", error: "Pull request close is still reconciling" };
-    const closedAt = after.closedAt;
-    if (after.state === "closed" && closedAt)
-      await db.transaction(async (tx) => {
-        await fencePublicationFence(tx, prepared);
-        await bindCleanupCloseReceipt(tx, task.id, {
-          provider: repository.provider,
-          repository,
-          projectId: task.projectId,
-          number: after.number,
-          id: after.id,
-          headBranch: after.headBranch,
-          occurredAt: new Date(closedAt),
-        });
-      });
+    await terminal(after);
     return { outcome: "succeeded" };
   } catch (error) {
     if (error instanceof UnsentDispatchContentionError) throw error;
@@ -825,8 +1082,11 @@ async function handlePrCloseEffectInner(
       });
       return { outcome: "retryable", error: connectionReason };
     }
+    // A pinned provider has already admitted and recorded its own repository key.
     const external =
-      error instanceof Error ? await effectExternalFailure(error, operationName) : undefined;
+      !pinnedFailure && error instanceof Error
+        ? await effectExternalFailure(error, operationName)
+        : undefined;
     return { outcome: "retryable", error: "Pull request cleanup could not be verified", external };
   }
 }

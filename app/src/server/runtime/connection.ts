@@ -1,3 +1,5 @@
+import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
+import { maintenanceMode, requireMaintenanceSend } from "./maintenance";
 import { PINNED_PUBLICATION_CAPABILITY } from "./protocol";
 import {
   pinnedSocketPolicy,
@@ -293,6 +295,7 @@ interface SocketStateStream {
 }
 
 interface RuntimeWsGlobals {
+  heldSessions?: Map<string, LocalReadySession>;
   readySessions?: Map<string, LocalReadySession>;
   socketsByRuntimeId: Map<string, WebSocket>;
   runtimeIdBySocket: Map<WebSocket, string>;
@@ -383,6 +386,7 @@ const boundedRepoFetches = (runtimeWsState.boundedRepoFetches ??= new Map<
   Promise<CommandAckMessage>
 >());
 const activeSeqByRuntimeId = (runtimeWsState.activeSeqByRuntimeId ??= new Map<string, number>());
+const heldSessions = (runtimeWsState.heldSessions ??= new Map<string, LocalReadySession>());
 const readySessions = (runtimeWsState.readySessions ??= new Map<string, LocalReadySession>());
 const authorityBySocket = (runtimeWsState.authorityBySocket ??= new Map<
   WebSocket,
@@ -715,6 +719,10 @@ export function attachRuntimeWebSocket(
   server.on("upgrade", (req, socket, head) => {
     // Every route below may write a refusal before (or instead of) ws.
     guardUpgradeSocket(socket);
+    if (maintenanceMode() && (req.method !== "GET" || req.url !== "/ws/runtime")) {
+      socket.destroy();
+      return;
+    }
     const host = req.headers.host ?? "localhost";
     const url = new URL(req.url ?? "/", `http://${host}`);
     if (url.pathname === "/ws/runtime") {
@@ -1089,7 +1097,7 @@ function wireRuntimeClient(
         `[runtime-ws] Invalid inbound runtime message ${invalid.signalType ?? "(unknown type)"} from runtime ${runtimeId}: ${invalid.issues.join(", ")}`,
       );
       const releasable = invalid.releasable;
-      if (!releasable) return;
+      if (maintenanceMode() || !releasable) return;
       // No resend makes this envelope valid; left unacknowledged it replays on
       // every handshake. Record it and release it like any permanent refusal.
       const frameBytes = rawDataByteLength(data);
@@ -1300,6 +1308,13 @@ function wireRuntimeClient(
     // ActiveAgents can share a read with AdmissionProof, before authority is
     // installed, so arrival is recorded at parse.
     if (msg.signal.type === "ActiveAgents") activeAgentsReceived.add(ws);
+    if (
+      maintenanceMode() &&
+      msg.signal.type !== "Handshake" &&
+      msg.signal.type !== "ActiveAgents" &&
+      msg.signal.type !== "RuntimeDraining"
+    )
+      return;
 
     // Backdate to receipt while creating spans only for work that actually runs;
     // invalidated queued frames therefore leave no open spans.
@@ -2073,6 +2088,29 @@ async function handleSignalMessage(
               snapshotAdmission: { accepted: false, reason: "epoch_mismatch" },
             };
           }
+          if (maintenanceMode()) {
+            const session = authorityBySocket.get(ws);
+            if (
+              !session ||
+              !(await session.authority.runFenced(getDb(), () => Promise.resolve(true)))
+            )
+              return;
+            if (
+              maintenanceMode() === "activation" &&
+              !drainingSockets().has(ws) &&
+              !isSocketInvalidated(ws) &&
+              socketsByRuntimeId.get(runtimeId) === ws
+            ) {
+              heldSessions.set(runtimeId, {
+                runtimeId,
+                connectionId: session.connectionId,
+                activeConnectionSeq: session.activeConnectionSeq,
+              });
+              runtimeReplicaPort()?.changed();
+            }
+            // No snapshotAdmission: no durable or socket replay barrier.
+            return;
+          }
         } else if (isOrderedProjectionStateSignal(signal)) {
           const allowsMissingOrder =
             signal.type === "WorktreeChanged" || signal.type === "CommitDetected";
@@ -2260,6 +2298,9 @@ export function localRuntimePresence(): RuntimePresence[] {
       activeConnectionSeq: authority.activeConnectionSeq,
       capabilities: [...(capabilitiesBySocket.get(ws) ?? [])],
       ready: readySessions.get(runtimeId)?.connectionId === authority.connectionId,
+      ...(heldSessions.get(runtimeId)?.connectionId === authority.connectionId
+        ? { maintenanceRun: process.env.UNC_OBSERVER_RUN }
+        : {}),
     });
   }
   return sessions;
@@ -2323,6 +2364,19 @@ export async function sendCommandWithAckLocal(
   if (message.command.type === "ProviderOp") {
     const capability = providerOperationCapability(message.command.op);
     if (capability !== undefined) required.add(capability);
+  }
+  if (message.command.type === "FetchRepo" && message.command.requestHead) {
+    const policy = dispatchFence?.policy;
+    if (
+      !authority ||
+      policy?.kind !== "repo-runtime" ||
+      !policy.args ||
+      typeof policy.args !== "object" ||
+      !("lineageDigest" in policy.args) ||
+      policy.args.lineageDigest !== hashTaskStatePayload(message.command)
+    )
+      throw new CommandNotDispatchedError("Missing request lineage policy");
+    required.add("pinned-lineage-v1");
   }
   const pinned = pinnedSocketPolicy(message.command, dispatchFence?.policy, !!beforeDispatch);
   if (pinned) {
@@ -2422,6 +2476,15 @@ export async function sendCommandWithAckLocal(
         span.end();
         reject(error);
         throw error;
+      }
+      if (maintenanceMode()) {
+        const held = heldSessions.get(runtimeId);
+        requireMaintenanceSend(
+          message.command,
+          !!held &&
+            held.connectionId === dispatchAuthority?.connectionId &&
+            held.activeConnectionSeq === dispatchAuthority.activeConnectionSeq,
+        );
       }
       requireSocketCapabilities();
       // The socket owner retains the physical operation across relay/client timeouts.
@@ -2647,6 +2710,11 @@ export function markRuntimeUnready(
   connectionId: string,
   activeConnectionSeq: number,
 ): void {
+  const held = heldSessions.get(runtimeId);
+  if (held?.connectionId === connectionId && held.activeConnectionSeq === activeConnectionSeq) {
+    heldSessions.delete(runtimeId);
+    runtimeReplicaPort()?.changed();
+  }
   const current = readySessions.get(runtimeId);
   if (
     current?.connectionId === connectionId &&
@@ -2695,19 +2763,23 @@ export function isRuntimeSessionMarkedReady(authority: SessionAuthority): boolea
   );
 }
 
-export function localReadySessions(): LocalReadySession[] {
-  return [...readySessions.values()].map((session) => ({ ...session }));
+export function localReadySessions(runId?: string): LocalReadySession[] {
+  if (runId && (maintenanceMode() !== "activation" || runId !== process.env.UNC_OBSERVER_RUN))
+    return [];
+  return [...(runId ? heldSessions : readySessions).values()].map((session) => ({ ...session }));
 }
 
 /** Ready routing candidates across replicas; maintenance uses localReadySessions. */
-export function readyRuntimeSessions(): LocalReadySession[] {
-  const sessions = new Map(localReadySessions().map((session) => [session.runtimeId, session]));
+export function readyRuntimeSessions(runId?: string): LocalReadySession[] {
+  const sessions = new Map(
+    localReadySessions(runId).map((session) => [session.runtimeId, session]),
+  );
   const port = runtimeReplicaPort();
   for (const id of port?.remoteIds() ?? []) {
     const remote = port?.remote(id);
     if (
       !remote ||
-      !remote.ready ||
+      (runId ? remote.maintenanceRun !== runId : !remote.ready) ||
       (sessions.get(id)?.activeConnectionSeq ?? -1) >= remote.activeConnectionSeq
     )
       continue;
@@ -2851,6 +2923,7 @@ export function registerStubRuntimeSocket(
 export function resetRuntimeConnectionsForTests(): void {
   for (const ws of credentialsBySocket.keys()) clearSessionCredential(ws);
   for (const ws of pendingAdmissionBySocket.keys()) clearPendingAdmission(ws);
+  heldSessions.clear();
   readySessions.clear();
   socketsByRuntimeId.clear();
   runtimeIdBySocket.clear();

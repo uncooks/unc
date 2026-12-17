@@ -1,3 +1,6 @@
+import { authorizePrompt } from "./prompt";
+import { isStagedForgeDelivery } from "../routing/delivery-lane";
+import { verifiedReply, lockReplyAttachments } from "./reply-authority";
 import {
   checkFrozenForgeDestination,
   forgeTaskPinMatches,
@@ -48,7 +51,7 @@ import {
   forgeHostSchema,
   forgeAuthorityKind,
   forgeConnectionKey,
-  forgeCoordinatesSchema,
+  forgeSendCoordinatesSchema,
   forgeFrozenAuthoritySchema,
   forgePayloadSchema,
   forgeRepositorySchema,
@@ -509,6 +512,15 @@ async function authorizeForgeSend(
       hold.inbox.accessTarget.kind !== forgeAuthorityKind(provider)
     )
       return { refused: "destination_unauthorized" };
+    if (isStagedForgeDelivery(hold.inbox)) {
+      const coordinates = await authorizePrompt(tx, op, input.purpose ?? "send", hold.inbox);
+      if (!coordinates || !verifyForgeSendEvidence(input, coordinates, evidence))
+        return { refused: "destination_unauthorized" };
+      return mintSendAuthorityProof(tx, {
+        ...input,
+        outboxRow: { ...op, destination: { ...op.destination, coordinates } },
+      });
+    }
     const frozen = forgeFrozenAuthoritySchema.safeParse(hold.inbox.accessTarget.frozen);
     const origin = await resolveForgeIdentityPromptOrigin(tx, input.authorization.identity_hold);
     if (
@@ -534,7 +546,7 @@ async function authorizeForgeSend(
   }
   if (input.subject === "task_user" || input.subject === "provider_projection")
     return { refused: "destination_unauthorized" };
-  const coordinates = forgeCoordinatesSchema.safeParse(destination.coordinates);
+  const coordinates = forgeSendCoordinatesSchema.safeParse(destination.coordinates);
   if (
     !coordinates.success ||
     !["issue_comment", "pr_comment"].includes(destination.kind) ||
@@ -559,7 +571,7 @@ async function authorizeForgeSend(
       input.channelRow.logicalKey !== destination.logicalKey ||
       (input.channelRow.status === "closed" && input.purpose !== "reconcile") ||
       !isDeepStrictEqual(
-        forgeCoordinatesSchema.safeParse(input.channelRow.coordinates).data,
+        forgeSendCoordinatesSchema.safeParse(input.channelRow.coordinates).data,
         coordinates.data,
       ))
   )
@@ -573,7 +585,16 @@ async function authorizeForgeSend(
     op.bindingRevision !== revisions.bindingRevision
   )
     return { refused: "destination_access_revoked" };
-  if (!(await revalidateForgeConnection(tx, coordinates.data.authority, input.projectId)))
+  if ("sourceAuthority" in coordinates.data) {
+    if (
+      input.subject !== "task_channel" ||
+      op.op !== "post" ||
+      op.actor?.kind !== "agent" ||
+      !verifiedReply(input.channelRow, input.accountId, input.projectId) ||
+      !(await lockReplyAttachments(tx, coordinates.data))
+    )
+      return { refused: "destination_access_revoked" };
+  } else if (!(await revalidateForgeConnection(tx, coordinates.data.authority, input.projectId)))
     return { refused: "destination_access_revoked" };
   if (!verifyForgeSendEvidence(input, coordinates.data, evidence))
     return { refused: "send_evidence_stale" };
@@ -887,6 +908,21 @@ export function createForgeRepositoryAuthority(provider: ForgeProvider): Authori
       return forgeRemoteSubscriptionConfigSchema.safeParse(config).data ?? {};
     },
     async testMatchAuthority(tx, input) {
+      if (input.occurrence) {
+        const { previewRemoteRouting } = await import("./remote-ingress");
+        const remote = await previewRemoteRouting(tx, input.projectId, input.occurrence);
+        if (remote) {
+          if ("refused" in remote) return { refused: remote.refused };
+          const config = forgeRemoteSubscriptionConfigSchema.safeParse(input.config).data;
+          if (
+            !config ||
+            config.repository.host !== remote.authority.repository.host ||
+            config.repository.id !== remote.authority.repository.id
+          )
+            return { refused: "repository_identity_mismatch" };
+          return { ok: true, accessTarget: { kind, frozen: remote } };
+        }
+      }
       const config = forgeSubscriptionConfigSchema.safeParse(input.config);
       if (!config.success) return { refused: "invalid_authority_config" };
       const payload = forgePayloadSchema.safeParse(input.payload);

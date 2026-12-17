@@ -391,6 +391,7 @@ export async function prepareCanvasHardDelete(tx: Tx, scope: HardDeleteScope): P
   const discovered = await discover(tx, scope);
   if (preparations.has(tx)) throw new HardDeletePreparationChanged();
   await lockCanvasTasksInTransaction(tx, discovered.canvasTaskIds);
+  await scope.afterCanvasLocks?.(tx);
   const taskOnly = scope.projectIds.length === 0 && !scope.accountIds?.length;
   const accounts = [];
   for (const id of discovered.accountIds)

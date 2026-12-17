@@ -1,5 +1,8 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
+import { readCurrentProject } from "@/lib/project-remote-writes";
+
 import { useRef } from "react";
 import { trpc } from "@/components/providers";
 import { useTaskNavigate } from "@/components/task-link";
@@ -53,6 +56,7 @@ export function useCreateManagerTask(projectId: string) {
   const createMutation = trpc.task.createManager.useMutation();
   const startMutation = trpc.task.startTask.useMutation();
   const utils = trpc.useUtils();
+  const queryClient = useQueryClient();
   const { taskPath } = useEntityUrls();
   const navigate = useTaskNavigate();
   const slugs = useProjectSlugs().get(projectId);
@@ -62,7 +66,7 @@ export function useCreateManagerTask(projectId: string) {
   ): Promise<CreateManagerResult> => {
     const { open = false, draftId, documentRefs, start } = options;
     // Resolve an opening destination before creation even while the shared directory loads.
-    const project = open && !slugs ? await utils.project.get.fetch({ id: projectId }) : null;
+    const project = open && !slugs ? await readCurrentProject(utils, queryClient, projectId) : null;
     const accountSlug = slugs?.accountSlug ?? project?.accountSlug;
     const projectSlug = slugs?.projectSlug ?? project?.slug;
     const key = JSON.stringify([projectId, brief, draftId, documentRefs]);

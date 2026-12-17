@@ -10,7 +10,9 @@ import { accountGitPatRouter } from "@/server/trpc/routers/account-git-pat";
 import { accountGitlabBotRouter } from "@/server/trpc/routers/account-gitlab-bot";
 import { accountGitlabInstanceRouter } from "@/server/trpc/routers/account-gitlab-instance";
 import { loopRouter } from "@/server/trpc/routers/loop";
-import { router } from "@/server/trpc/init";
+import { TRPCError } from "@trpc/server";
+import { observerAction, runObserverAction } from "@/server/git/observer-scan";
+import { protectedProcedure, router } from "@/server/trpc/init";
 import { accountRouter } from "@/server/trpc/routers/account";
 import { notificationsRouter } from "@/server/trpc/routers/notifications";
 import { pushSubscriptionsRouter } from "@/server/trpc/routers/push-subscriptions";
@@ -46,8 +48,11 @@ import { uploadRouter } from "@/server/trpc/routers/upload";
 import { userRouter } from "@/server/trpc/routers/user";
 import { workflowRouter } from "@/server/trpc/routers/workflow";
 import { wireframeRouter } from "@/server/trpc/routers/wireframe";
+import { remoteCutoverRouter } from "@/server/trpc/routers/remote-cutover";
+import type { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
 
-export const appRouter = router({
+/** Procedures served over `/api/trpc`. */
+const served = {
   externalFailure: externalFailureRouter,
   outgoingWebhooks: outgoingWebhooksRouter,
   loop: loopRouter,
@@ -76,6 +81,17 @@ export const appRouter = router({
   accountGithubApp: accountGithubAppRouter,
   accountGitlabBot: accountGitlabBotRouter,
   accountGitPat: accountGitPatRouter,
+  reconcileObserver: protectedProcedure.input(observerAction).mutation(async ({ ctx, input }) => {
+    try {
+      return await runObserverAction(ctx.db, ctx.session.user.id, input);
+    } catch {
+      throw new TRPCError({
+        code: "PRECONDITION_FAILED",
+        message:
+          "Observer blocked: check activation, account admin, run, receipt and frozen inventory.",
+      });
+    }
+  }),
   accountGitlabInstance: accountGitlabInstanceRouter,
   projectTransfer: projectTransferRouter,
   role: roleRouter,
@@ -95,6 +111,17 @@ export const appRouter = router({
   image: imageRouter,
   upload: uploadRouter,
   upNext: upNextRouter,
-});
+  remoteCutover: remoteCutoverRouter,
+};
 
-export type AppRouter = typeof appRouter;
+export const appRouter = router(served);
+
+/**
+ * Client contract. `projectRemotes` is typed for the client but deliberately
+ * not served: it is mounted only at the coordinated offline cutover described
+ * in `server/git/remote-coverage.md`. `remoteCutover.surfaces` reports which of
+ * its procedures the served router actually exposes.
+ */
+export type AppRouter = ReturnType<
+  typeof router<typeof served & { projectRemotes: typeof projectRemotesRouter }>
+>;

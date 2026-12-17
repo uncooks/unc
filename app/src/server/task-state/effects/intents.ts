@@ -119,6 +119,10 @@ export const resultAcceptOutcomePayloadSchema = z.strictObject({
 export const dbRepairPayloadSchema = z
   .object({
     repairKey: z.string().min(1),
+    invalidationBinding: z
+      .string()
+      .regex(/^[0-9a-f]{64}$/)
+      .optional(),
     exactStops: reportedProcessIdentitiesSchema.optional(),
     taskPauseResume: z
       .object({ resumeOwnerId: z.string().min(1) })
@@ -480,6 +484,7 @@ export const EFFECT_INTENT_SPECS = {
       z
         .object({
           mode: z.literal("binding_repair"),
+          pinnedArchive: pinnedArchiveProvenanceSchema.optional(),
           receiptId: z.string().min(1),
           sourceReceiptId: z.string().min(1),
           attemptId: z.string().min(1),
@@ -697,6 +702,7 @@ export const EFFECT_INTENT_SPECS = {
       .object({
         restartBudget: z.enum(["charge", "manual_reset", "none"]).optional(),
         purpose: z.enum(["pending_input", "runtime_reconnect"]).optional(),
+        coordinatorWakeId: z.string().min(1).optional(),
         invalidationBinding: z
           .string()
           .regex(/^[0-9a-f]{64}$/)

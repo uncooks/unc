@@ -405,18 +405,18 @@ pub async fn run_http_supervisor(
         parent_branch.as_deref(),
     );
     let pid = child.id().unwrap_or(0);
-    let _ = signal_tx
-        .send(Signal::AgentSpawned {
-            checked_out_head_sha,
-            agent_id: agent_id.clone(),
-            execution_generation,
-            spawn_incarnation_id,
-            turn_epoch: Some(crate::engine::signal_identity(&status_tx).1),
-            pid,
-            worktree_name: worktree_name.clone(),
-            worktree_path: worktree_path.clone(),
-        })
-        .await;
+    if let Some(spawned) = signal_tx.defer_http_review(Signal::AgentSpawned {
+        checked_out_head_sha,
+        agent_id: agent_id.clone(),
+        execution_generation,
+        spawn_incarnation_id,
+        turn_epoch: Some(crate::engine::signal_identity(&status_tx).1),
+        pid,
+        worktree_name: worktree_name.clone(),
+        worktree_path: worktree_path.clone(),
+    }) {
+        let _ = signal_tx.send(spawned).await;
+    }
     emit_state(
         &signal_tx,
         &status_tx,

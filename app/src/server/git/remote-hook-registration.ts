@@ -1,3 +1,4 @@
+import { checkHookActor } from "./remote-settings-lock";
 import { randomBytes, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { and, desc, eq, isNotNull, isNull, ne, sql } from "drizzle-orm";
@@ -6,6 +7,7 @@ import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-autho
 import type { AppDb } from "@/server/db/client";
 import {
   accounts,
+  hardDeletionRequests,
   members,
   projectGitRemotes as remotes,
   projectHookCleanups as cleanups,
@@ -26,7 +28,7 @@ import {
   requireRemoteSelection,
   type RemoteRef,
 } from "./remote-connection";
-import { definitiveGitlabHookDenial } from "./remote-hook-cleanup";
+import { definitiveGitlabHookDenial, wakeDeletion } from "./remote-hook-cleanup";
 import { RuntimeRequiredError } from "./runtime-required";
 import {
   remoteHookCallbackSchema,
@@ -57,6 +59,7 @@ import { classifyWebhookSetupFailure } from "./webhook-setup-failure";
 type Remote = typeof remotes.$inferSelect;
 type Attempt = typeof attempts.$inferSelect;
 type Cleanup = typeof cleanups.$inferSelect;
+type Settings = RemoteHookRegistrationFence["settings"];
 type Restore = RemoteHookRegistrationFence["restore"];
 type InstalledPatch = Pick<
   typeof remotes.$inferInsert,
@@ -90,8 +93,9 @@ export class RemoteHookRegistrationPendingError extends Error {
 }
 
 export interface RemoteHookRegistration extends RemoteHookRegistrationApi {
+  acknowledgeInTransaction: typeof acknowledgeInTransaction;
   status(
-    db: AppDb,
+    db: AppDbOrTx,
     ref: RemoteRef,
   ): Promise<
     RemoteHookStatus & {
@@ -99,7 +103,12 @@ export interface RemoteHookRegistration extends RemoteHookRegistrationApi {
       setupFailure: Remote["webhookSetupFailure"];
     }
   >;
-  register(db: AppDb, ref: RemoteRef, restore?: Restore): Promise<RemoteHookSetupOutcome>;
+  register(
+    db: AppDb,
+    ref: RemoteRef,
+    restore?: Restore,
+    settings?: Settings,
+  ): Promise<RemoteHookSetupOutcome>;
   upgrade(db: AppDb, input: RemoteHookRetryEnvelope): Promise<void>;
 }
 
@@ -459,6 +468,41 @@ async function currentPrepared(tx: Tx, prepared: PreparedRemoteHookAdmin, restor
   return row;
 }
 
+function compensationFilter(row: RemoteRef) {
+  return and(
+    eq(cleanups.remoteId, row.remoteId),
+    eq(cleanups.remoteProjectId, row.projectId),
+    eq(cleanups.accountId, row.accountId),
+    isNull(cleanups.installedGeneration),
+    sql`(${cleanups.completedAt} IS NULL OR (${cleanups.manualBlock} IS NOT NULL AND ${cleanups.manualResolution} IS NULL))`,
+  );
+}
+
+/** The journal may transfer an unknown provider result to compensation. */
+export async function registrationPending(db: AppDbOrTx, ref: RemoteRef) {
+  const [attempt] = await db
+    .select({ id: attempts.id })
+    .from(attempts)
+    .where(
+      and(
+        eq(attempts.remoteId, ref.remoteId),
+        eq(attempts.projectId, ref.projectId),
+        eq(attempts.purpose, "register"),
+        ne(attempts.state, "retired"),
+        isNull(attempts.manualBlock),
+        isNull(attempts.manualResolution),
+      ),
+    )
+    .limit(1);
+  if (attempt) return true;
+  const [cleanup] = await db
+    .select({ id: cleanups.id })
+    .from(cleanups)
+    .where(and(compensationFilter(ref), isNull(cleanups.manualBlock)))
+    .limit(1);
+  return !!cleanup;
+}
+
 async function readManualBlock(
   db: AppDbOrTx,
   ref: RemoteRef,
@@ -543,7 +587,7 @@ export function createRemoteHookRegistration(
   dispatch: RemoteHookDispatchApi,
   cleanup: RemoteHookCleanupApi,
 ): RemoteHookRegistration {
-  async function status(db: AppDb, ref: RemoteRef) {
+  async function status(db: AppDbOrTx, ref: RemoteRef) {
     const row = await readRemote(db, ref);
     if (!row || !["attached", "retiring"].includes(row.state))
       throw new WebhookRegistrationChangedError();
@@ -574,9 +618,14 @@ export function createRemoteHookRegistration(
     prepared: PreparedRemoteHookAdmin,
     webhookUrl: string,
     restore: Restore,
+    settings?: Settings,
   ): Promise<Admission> {
     const ref = prepared.target;
     return db.transaction(async (tx) => {
+      if (settings) {
+        await lockRemoteCoverage(tx, ref.accountId);
+        await checkHookActor(tx, ref, settings);
+      }
       const row = await currentPrepared(tx, prepared, restore);
       if (await appDelivery(tx, ref)) return { kind: "skip", outcome: "app_delivery" };
       const at = new Date(await databaseTime(tx));
@@ -747,15 +796,7 @@ export function createRemoteHookRegistration(
         .select({ work: cleanups, proof: attempts })
         .from(cleanups)
         .leftJoin(attempts, eq(attempts.id, cleanups.id))
-        .where(
-          and(
-            eq(cleanups.remoteId, row.id),
-            eq(cleanups.remoteProjectId, row.projectId),
-            eq(cleanups.accountId, row.accountId),
-            isNull(cleanups.installedGeneration),
-            sql`(${cleanups.completedAt} IS NULL OR (${cleanups.manualBlock} IS NOT NULL AND ${cleanups.manualResolution} IS NULL))`,
-          ),
-        )
+        .where(compensationFilter(ref))
         .orderBy(cleanups.createdAt, cleanups.id)
         .for("update", { of: cleanups });
       for (const { work, proof } of compensations) {
@@ -780,9 +821,13 @@ export function createRemoteHookRegistration(
     });
   }
 
-  async function recover(db: AppDb, admission: Extract<Admission, { kind: "recover" }>) {
+  async function recover(
+    db: AppDb,
+    admission: Extract<Admission, { kind: "recover" }>,
+    settings?: Settings,
+  ) {
     const { row, journal, restore } = admission;
-    const fence = mutateFence(row, journal, restore);
+    const fence = { ...mutateFence(row, journal, restore), ...(settings ? { settings } : {}) };
     let foundId: string | null = null;
     let blockCode: RemoteHookManualBlock["code"] = "registration_unconfirmed";
     try {
@@ -981,6 +1026,58 @@ export function createRemoteHookRegistration(
         hookId,
         ...(provenDisabled ? { disabledCandidateAttemptId: fence.attemptId } : {}),
       });
+      // Exact late CREATE evidence converts the original marker debt to
+      // known-ID cleanup in this transaction. A concurrent lookup loses its token.
+      if (
+        current &&
+        ref.provider === "gitlab" &&
+        current.attempt.callbackUrl === fence.callback.url &&
+        current.attempt.repoUrl === ref.repoUrl &&
+        current.attempt.forgeRepoId === ref.forgeRepoId &&
+        isDeepStrictEqual(witnessOf(current.attempt).credentialWitness, fence.credentialWitness)
+      ) {
+        const [marker] = await tx
+          .update(cleanups)
+          .set({
+            outcome: "cancelled",
+            completedAt: sql`clock_timestamp()`,
+            dueAt: null,
+            claimToken: null,
+            claimUntil: null,
+            manualBlock: null,
+          })
+          .where(
+            and(
+              eq(cleanups.remoteId, ref.remoteId),
+              eq(cleanups.remoteProjectId, ref.projectId),
+              eq(cleanups.accountId, ref.accountId),
+              eq(cleanups.registrationId, fence.attemptId),
+              eq(cleanups.callbackUrl, fence.callback.url),
+              eq(cleanups.repoUrl, ref.repoUrl),
+              eq(cleanups.forgeRepoId, ref.forgeRepoId),
+              isNull(cleanups.completedAt),
+              sql`${cleanups.credentialWitness}->>'integrationId'=${fence.credentialWitness.integrationId} and ${cleanups.credentialWitness}->>'kind'=${fence.credentialWitness.kind}`,
+            ),
+          )
+          .returning();
+        if (marker?.deletionRequestId) {
+          await tx
+            .update(cleanups)
+            .set({ deletionRequestId: marker.deletionRequestId })
+            .where(
+              and(
+                eq(cleanups.remoteId, ref.remoteId),
+                eq(cleanups.hookId, hookId),
+                isNull(cleanups.completedAt),
+                isNull(cleanups.deletionRequestId),
+              ),
+            );
+          await wakeDeletion(
+            tx,
+            account.deletionStartedAt ? ref.accountId : marker.deletionRequestId,
+          );
+        }
+      }
       if (current) await retireAttempt(tx, ref, fence.attemptId, provenDisabled);
       if (denied) {
         const { integrationId, lifecycleRevision } = fence.credentialWitness;
@@ -999,9 +1096,10 @@ export function createRemoteHookRegistration(
     admission: Extract<Admission, { kind: "ready" }>,
     prepared: PreparedRemoteHookAdmin,
     restore: Restore,
+    settings?: Settings,
   ) {
     const { row, journal } = admission;
-    const fence = mutateFence(row, journal, restore);
+    const fence = { ...mutateFence(row, journal, restore), ...(settings ? { settings } : {}) };
     const ref = fence.target;
     const tokenSecret = randomBytes(32).toString("hex");
     const signingSecret = `whsec_${randomBytes(32).toString("base64")}`;
@@ -1171,7 +1269,7 @@ export function createRemoteHookRegistration(
     });
   }
 
-  async function register(db: AppDb, ref: RemoteRef, restore?: Restore) {
+  async function register(db: AppDb, ref: RemoteRef, restore?: Restore, settings?: Settings) {
     const captured = await readRemote(db, ref);
     if (captured?.state !== "attached") throw new WebhookRegistrationChangedError();
     if (await appDelivery(db, ref)) return "app_delivery" as const;
@@ -1206,12 +1304,12 @@ export function createRemoteHookRegistration(
         prepared = undefined;
         prepared = await dispatch.prepare(db, ref);
         if (!sameTarget(captured, prepared.target)) throw new CoverageChangedError();
-        const admission = await reserve(db, prepared, url, restore);
+        const admission = await reserve(db, prepared, url, restore, settings);
         if (admission.kind === "skip") return admission.outcome;
         if (admission.kind === "pending") throw pending(admission.notBefore);
-        if (admission.kind === "recover") return await recover(db, admission);
+        if (admission.kind === "recover") return await recover(db, admission, settings);
         if (admission.kind === "ready") {
-          const outcome = await create(db, admission, prepared, restore);
+          const outcome = await create(db, admission, prepared, restore, settings);
           if (outcome !== "bot_denied") return outcome;
         }
         fallback = true;
@@ -1358,116 +1456,165 @@ export function createRemoteHookRegistration(
     }
   }
 
-  return { status, register, upgrade, acknowledgeManualResolution };
+  return { status, register, upgrade, acknowledgeManualResolution, acknowledgeInTransaction };
 }
 
-async function rearmRestoreDemand(tx: Tx, row: Remote, ref: RemoteRef) {
-  if (row.state !== "attached" || !row.webhookCutoverIntegrationId || (await appDelivery(tx, ref)))
-    return;
-  const [existing] = await tx
-    .select({ remoteId: demands.remoteId })
-    .from(demands)
-    .where(and(eq(demands.remoteId, ref.remoteId), eq(demands.projectId, ref.projectId)))
-    .for("update");
-  if (existing) await armRemoteHookReconcile(tx, ref);
+async function rearmAfterResolution(tx: Tx, row: Remote, ref: RemoteRef) {
+  if (row.state !== "attached" || (await appDelivery(tx, ref))) return;
+  await armRemoteHookReconcile(tx, ref);
 }
 
 async function acknowledgeManualResolution(db: AppDb, input: RemoteHookManualResolutionInput) {
   return db.transaction(async (tx) => {
-    const account = await lockAccountDeletionAuthority(tx, input.accountId);
-    const [actor] = await tx
-      .select({ role: members.role })
-      .from(members)
+    const account = await lockRemoteCoverage(tx, input.accountId, { deletionOwned: true });
+    const id = account.deletionStartedAt ? input.accountId : input.projectId;
+    const [request] = await tx
+      .select({
+        id: hardDeletionRequests.id,
+        kind: hardDeletionRequests.kind,
+        projectId: hardDeletionRequests.projectId,
+        blockedReason: hardDeletionRequests.blockedReason,
+        live: sql<boolean>`(${hardDeletionRequests.claimUntil} > clock_timestamp()) is true`,
+      })
+      .from(hardDeletionRequests)
       .where(
-        and(eq(members.organizationId, input.accountId), eq(members.userId, input.actorUserId)),
+        and(eq(hardDeletionRequests.accountId, input.accountId), eq(hardDeletionRequests.id, id)),
       )
-      .for("share");
-    if (actor?.role !== "owner" && actor?.role !== "admin") return false;
-    const row = await lockRemote(tx, input, true);
-    if (!row || row.state === "quarantined") return false;
-    const audit = remoteHookManualResolutionSchema.parse({
-      generation: input.generation,
-      actorUserId: input.actorUserId,
-      resolvedAt: await databaseTime(tx),
-      evidence: input.evidence,
-    });
-
-    if (input.kind === "registration") {
-      const current = await lockAttempt(tx, input, input.attemptId);
+      .for("no key update");
+    if (request?.id !== input.requestId) return false;
+    if (request) {
       if (
-        !current ||
-        current.dispatchLive ||
-        !["unknown", "failed"].includes(current.attempt.state) ||
-        current.attempt.manualBlock?.generation !== input.generation ||
-        current.attempt.manualResolution
+        request.blockedReason ||
+        request.live ||
+        (account.deletionStartedAt
+          ? request.kind !== "account"
+          : request.projectId !== input.projectId)
       )
         return false;
-      await tx
-        .update(attempts)
-        .set({
-          state: "retired",
-          manualResolution: audit,
-          updatedAt: sql`clock_timestamp()`,
-        })
-        .where(remoteAttempt(input, input.attemptId));
-      if (!account.deletionStartedAt) await rearmRestoreDemand(tx, row, input);
-      return true;
+      if (!account.deletionStartedAt) {
+        const [project] = await tx
+          .select({ clock: projects.canvasDeletionStartedAt })
+          .from(projects)
+          .where(eq(projects.id, input.projectId))
+          .for("no key update");
+        if (!project?.clock) return false;
+      }
     }
+    const resolved = await settleManual(tx, input, "operator");
+    if (resolved && request) await wakeDeletion(tx, request.id);
+    return resolved;
+  });
+}
+async function acknowledgeInTransaction(tx: Tx, input: RemoteHookManualResolutionInput) {
+  return settleManual(tx, input, "browser");
+}
 
-    const [current] = await tx
-      .select({
-        cleanup: cleanups,
-        live: sql<boolean>`coalesce(${cleanups.claimUntil} > clock_timestamp(), false)
-        OR coalesce(${cleanups.providerDispatchLeaseUntil} > clock_timestamp(), false)`,
-      })
-      .from(cleanups)
-      .where(
-        and(
-          eq(cleanups.id, input.cleanupId),
-          eq(cleanups.remoteId, input.remoteId),
-          eq(cleanups.remoteProjectId, input.projectId),
-          eq(cleanups.accountId, input.accountId),
-        ),
-      )
-      .for("update");
+async function settleManual(
+  tx: Tx,
+  input: RemoteHookManualResolutionInput,
+  path: "operator" | "browser",
+) {
+  const account = await lockAccountDeletionAuthority(tx, input.accountId);
+  const [actor] = await tx
+    .select({ role: members.role })
+    .from(members)
+    .where(and(eq(members.organizationId, input.accountId), eq(members.userId, input.actorUserId)))
+    .for("share");
+  if (actor?.role !== "owner" && (account.deletionStartedAt || actor?.role !== "admin"))
+    return false;
+  const row = await lockRemote(tx, input, true);
+  if (!row || row.state === "quarantined") return false;
+  const audit = remoteHookManualResolutionSchema.parse({
+    generation: input.generation,
+    actorUserId: input.actorUserId,
+    resolvedAt: await databaseTime(tx),
+    evidence: input.evidence,
+  });
+
+  if (input.kind === "registration") {
+    const current = await lockAttempt(tx, input, input.attemptId);
     if (
       !current ||
-      current.live ||
-      current.cleanup.manualBlock?.generation !== input.generation ||
-      current.cleanup.manualResolution ||
-      (current.cleanup.outcome && current.cleanup.outcome !== "gave_up")
+      current.dispatchLive ||
+      !["unknown", "failed"].includes(current.attempt.state) ||
+      current.attempt.manualBlock?.generation !== input.generation ||
+      (path === "browser" && current.attempt.provider === "github" && !current.attempt.webhookId) ||
+      current.attempt.manualResolution
     )
       return false;
     await tx
-      .update(cleanups)
+      .update(attempts)
       .set({
-        outcome: "manual_resolved",
-        completedAt: sql`clock_timestamp()`,
-        dueAt: null,
-        claimToken: null,
-        claimUntil: null,
+        state: "retired",
         manualResolution: audit,
         updatedAt: sql`clock_timestamp()`,
       })
-      .where(eq(cleanups.id, current.cleanup.id));
-    if (
-      row.webhookInstalledGeneration &&
-      row.webhookInstalledGeneration === current.cleanup.installedGeneration &&
-      row.webhookId === current.cleanup.hookId &&
-      row.webhookCallbackUrl === current.cleanup.callbackUrl &&
-      row.forgeRepoId === current.cleanup.forgeRepoId &&
-      row.repoUrl === current.cleanup.repoUrl &&
-      row.gitProvider === current.cleanup.provider
-    )
-      await tx
-        .update(remotes)
-        .set({
-          ...NOT_INSTALLED,
-          webhookReplacementPendingAt: sql`clock_timestamp()`,
-        })
-        .where(owner(input));
-    if (!account.deletionStartedAt && !current.cleanup.deletionRequestId)
-      await rearmRestoreDemand(tx, row, input);
+      .where(remoteAttempt(input, input.attemptId));
+    if (!account.deletionStartedAt && !input.requestId) await rearmAfterResolution(tx, row, input);
     return true;
-  });
+  }
+
+  const [current] = await tx
+    .select({
+      cleanup: cleanups,
+      live: sql<boolean>`coalesce(${cleanups.claimUntil} > clock_timestamp(), false)
+        OR coalesce(${cleanups.providerDispatchLeaseUntil} > clock_timestamp(), false)`,
+    })
+    .from(cleanups)
+    .where(
+      and(
+        eq(cleanups.id, input.cleanupId),
+        eq(cleanups.remoteId, input.remoteId),
+        eq(cleanups.remoteProjectId, input.projectId),
+        eq(cleanups.accountId, input.accountId),
+      ),
+    )
+    .for("update");
+  if (
+    !current ||
+    current.live ||
+    (input.requestId && current.cleanup.deletionRequestId !== input.requestId) ||
+    current.cleanup.manualBlock?.generation !== input.generation ||
+    (path === "browser" &&
+      current.cleanup.provider === "github" &&
+      (!!current.cleanup.registrationId || !current.cleanup.hookId)) ||
+    current.cleanup.manualResolution ||
+    (current.cleanup.outcome && current.cleanup.outcome !== "gave_up")
+  )
+    return false;
+  await tx
+    .update(cleanups)
+    .set({
+      outcome: "manual_resolved",
+      completedAt: sql`clock_timestamp()`,
+      dueAt: null,
+      claimToken: null,
+      claimUntil: null,
+      manualResolution: audit,
+      updatedAt: sql`clock_timestamp()`,
+    })
+    .where(eq(cleanups.id, current.cleanup.id));
+  const clearsInstalled =
+    row.webhookInstalledGeneration !== null &&
+    row.webhookInstalledGeneration === current.cleanup.installedGeneration &&
+    row.webhookId === current.cleanup.hookId &&
+    row.webhookCallbackUrl === current.cleanup.callbackUrl &&
+    row.forgeRepoId === current.cleanup.forgeRepoId &&
+    row.repoUrl === current.cleanup.repoUrl &&
+    row.gitProvider === current.cleanup.provider;
+  if (clearsInstalled)
+    await tx
+      .update(remotes)
+      .set({
+        ...NOT_INSTALLED,
+        webhookReplacementPendingAt: sql`clock_timestamp()`,
+      })
+      .where(owner(input));
+  if (
+    !account.deletionStartedAt &&
+    !current.cleanup.deletionRequestId &&
+    (!current.cleanup.installedGeneration || clearsInstalled)
+  )
+    await rearmAfterResolution(tx, row, input);
+  return true;
 }

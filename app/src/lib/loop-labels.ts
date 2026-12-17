@@ -78,6 +78,25 @@ const REASONLESS_DECISIONS: Record<string, string> = {
 export const LOOP_REASON_LABELS: Record<string, string> = {
   forge_automation_not_configured:
     "Forge automation isn't connected for this project. Connect it in Project Settings → Repository & Git.",
+  no_pull_request: "No open pull or merge request was found for this branch.",
+  subject_origin_unverified: "unc couldn't verify which repository the original message came from.",
+  subject_origin_not_settled:
+    "The original message hasn't been delivered as task input, so unc can't apply this change.",
+  forge_occurrence_conflict:
+    "This repository event conflicts with an earlier event with the same identifier.",
+  forge_semantic_duplicate: "unc already handled the same repository event in another delivery.",
+  late_forge_owner:
+    "unc found the task that owns this repository conversation while routing the event.",
+  delivery_lane_changed: "The way this event is routed changed during delivery.",
+  remote_forge_decision_unsupported:
+    "This repository event doesn't support asking the sender to choose a conversation.",
+  remote_forge_pending_root_unsupported:
+    "This repository event can't be routed while the original conversation is unconfirmed.",
+  remote_forge_reopen_unsupported: "This repository event can't reopen a closed task.",
+  remote_forge_state_fact_unsupported:
+    "This repository connection doesn't support provider state updates.",
+  remote_forge_rearm_unsupported: "This repository input can't be scheduled for delivery again.",
+  refused: "unc declined to route this event.",
   account_is_being_deleted: "This organization is being deleted, so unc didn't route the event.",
   project_is_being_deleted: "This project is being deleted, so unc didn't route the event.",
   invalid_base_branch:
@@ -110,6 +129,8 @@ export const LOOP_REASON_LABELS: Record<string, string> = {
   decision_lease_lost: "Another worker is handling this routing choice.",
   decision_not_due: "unc is holding this routing choice until it's due.",
   decision_policy_missing: "unc couldn't find the routing settings for this group of messages.",
+  scalar_predecessor: "unc is waiting for confirmation of an earlier delivery to this task.",
+  mailbox_predecessor: "unc is waiting for the task to process an earlier queued message.",
   decision_predecessor_pending: "unc is waiting for the earlier message to finish routing.",
   decision_loop_changed: "The selected loop changed before unc could apply the routing choice.",
   failed: "unc couldn't apply the routing choice.",

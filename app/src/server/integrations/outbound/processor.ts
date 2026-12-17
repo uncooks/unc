@@ -1,3 +1,16 @@
+import { stagedPrompt } from "./forge-lane";
+import {
+  promptLinkingUnavailable,
+  promptRetracted,
+  sweepInactivePrompts,
+  reservePrompt,
+  disposeFailedPrompt,
+  supersedePrompt,
+} from "../forge/prompt";
+import { isDeepStrictEqual } from "node:util";
+import { lockReplyOwner, recordReplyReceipt } from "../forge/reply-fence";
+import { withDbRetry } from "@/server/db/retry";
+import { replyOwnersOpen, stagedOperation, outboundLaneSql } from "./forge-lane";
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { recordSlackDmChooserWitness } from "../slack/dm-chooser-witness";
@@ -398,7 +411,7 @@ export async function prepareOutboxAccountAuthority(
   if (await prelockOutboundNoticeRoot(tx, op, noticeEvidence)) {
     await assertAccountDeletionAuthorityHeld(tx, op.accountId);
   } else {
-    await lockAccountDeletionAuthority(tx, op.accountId);
+    await lockAccountDeletionAuthority(tx, op.accountId, stagedOperation(op) ? "update" : "share");
   }
 }
 
@@ -526,7 +539,7 @@ export async function finalizeOutboxSendAuthority(
 }
 
 /** Caller holds the channel; wake transitions without stealing another worker's claim or retry gate. */
-async function wakePendingLane(tx: Tx, channelId: string): Promise<void> {
+export async function wakePendingLane(tx: Tx, channelId: string): Promise<void> {
   await tx
     .update(integrationOutbox)
     .set({ dueAt: sql`greatest(${dbNow()},${integrationOutbox.retryAfter})`, updatedAt: dbNow() })
@@ -602,13 +615,26 @@ function firstReconcileAt(op: OutboxRow, now: Date): Date {
     : now;
 }
 
+// A staged worker must replace this exact claim witness with the marker
+// checkpoint before the socket can admit a post. Absence alone proves nothing.
+export function replyPreflight(row: OutboxRow) {
+  return {
+    stage: "reply_preflight",
+    opId: row.id,
+    resendCount: row.resendCount,
+    claimToken: row.claimToken,
+  };
+}
+
 /** Dispatch recovery never reposts an expired sending lease. Reconcile has independent lease state. */
-function expiredOutboxDispatchQuery(db: AppDb, now: Date, limit: number) {
+function expiredOutboxDispatchQuery(db: AppDb, now: Date, limit: number, staged = false) {
   return db
     .select()
     .from(integrationOutbox)
     .where(
       and(
+        outboundLaneSql(staged),
+        staged ? replyOwnersOpen : undefined,
         lte(integrationOutbox.claimExpiresAt, now),
         sql`${integrationOutbox.status} IN ('pending', 'sending')`,
       ),
@@ -617,8 +643,8 @@ function expiredOutboxDispatchQuery(db: AppDb, now: Date, limit: number) {
     .limit(limit);
 }
 
-async function recoverExpired(db: AppDb, now: Date, limit: number): Promise<void> {
-  const candidates = await expiredOutboxDispatchQuery(db, now, limit);
+async function recoverExpired(db: AppDb, now: Date, limit: number, staged: boolean): Promise<void> {
+  const candidates = await expiredOutboxDispatchQuery(db, now, limit, staged);
   for (const candidate of candidates)
     await db.transaction(async (tx) => {
       // Recovery records an existing send outcome under the subject's settlement locks.
@@ -642,6 +668,8 @@ async function recoverExpired(db: AppDb, now: Date, limit: number): Promise<void
         .for("update", { skipLocked: true });
       if (
         !row ||
+        stagedOperation(row) !== staged ||
+        row.resendCount !== candidate.resendCount ||
         row.claimToken !== candidate.claimToken ||
         row.claimExpiresAt?.getTime() !== candidate.claimExpiresAt?.getTime() ||
         !row.claimExpiresAt ||
@@ -649,13 +677,15 @@ async function recoverExpired(db: AppDb, now: Date, limit: number): Promise<void
         (row.status !== "pending" && row.status !== "sending")
       )
         return;
-      const ambiguous = row.status === "sending";
+      const ambiguous =
+        row.status === "sending" &&
+        !(staged && isDeepStrictEqual(row.providerCheckpoint, replyPreflight(row)));
       await tx
         .update(integrationOutbox)
         .set({
           status: ambiguous ? "unconfirmed" : "pending",
-          claimToken: null,
-          claimExpiresAt: null,
+          claimToken: ambiguous && staged ? row.claimToken : null,
+          claimExpiresAt: ambiguous && staged ? row.claimExpiresAt : null,
           // A claimed row keeps a not-before that moved while it was claimed.
           dueAt: ambiguous ? null : row.dueAt && row.dueAt > now ? row.dueAt : now,
           lastErrorCode: ambiguous ? "lease_expired" : row.lastErrorCode,
@@ -678,7 +708,13 @@ function outboxClaimSuppressedSql(now: Date | SQL): SQL<boolean> {
     (CASE WHEN integration_outbox.status = 'unconfirmed' THEN integration_outbox.reconcile_first_failed_at
       ELSE integration_outbox.retry_first_failed_at END) + interval '24 hours' <= ${now}) IS TRUE`;
 }
-function outboxDispatchCandidatesQuery(db: AppDbOrTx, now: Date, limit: number, lock = true) {
+function outboxDispatchCandidatesQuery(
+  db: AppDbOrTx,
+  now: Date,
+  limit: number,
+  lock = true,
+  staged = false,
+) {
   const query = db
     .select({
       ...getColumns(integrationOutbox),
@@ -688,6 +724,8 @@ function outboxDispatchCandidatesQuery(db: AppDbOrTx, now: Date, limit: number, 
     .from(integrationOutbox)
     .where(
       and(
+        outboundLaneSql(staged),
+        staged ? replyOwnersOpen : undefined,
         isNotNull(integrationOutbox.dueAt),
         isNull(integrationOutbox.claimToken),
         sql`${integrationOutbox.status} = 'pending'`,
@@ -707,19 +745,25 @@ function outboxDispatchCandidatesQuery(db: AppDbOrTx, now: Date, limit: number, 
 
 async function claimDispatch(
   db: AppDb,
+  staged: boolean,
   options: { limit: number; now?: Date },
 ): Promise<OutboxRow[]> {
   return outboxWorkerBoundary(async () => {
     const now = await dueWorkTime(db, options.now);
-    await recoverExpired(db, now, options.limit);
-    if (idleClaimProbe(db) && !(await outboxDispatchCandidatesQuery(db, now, 1, false)).length)
+    await recoverExpired(db, now, options.limit, staged);
+    if (staged) await sweepInactivePrompts(db, options.limit);
+    if (
+      idleClaimProbe(db) &&
+      !(await outboxDispatchCandidatesQuery(db, now, 1, false, staged)).length
+    )
       return [];
     return db.transaction(async (tx) => {
-      const rows = await outboxDispatchCandidatesQuery(tx, now, options.limit);
+      const rows = await outboxDispatchCandidatesQuery(tx, now, options.limit, true, staged);
       const result: OutboxRow[] = [];
       for (const row of rows) {
         if (row.externalSuppressed) {
           await settleExternalOutboxClaim(tx, row, now);
+          await disposeFailedPrompt(tx, row);
           continue;
         }
         const [claimed] = await tx
@@ -747,6 +791,8 @@ function forgeOutboxNotHeldSql(now: Date | SQL): SQL {
 }
 function dispatchFence(op: OutboxRow) {
   return and(
+    outboundLaneSql(stagedOperation(op)),
+    eq(integrationOutbox.resendCount, op.resendCount),
     eq(integrationOutbox.id, op.id),
     eq(integrationOutbox.claimToken, op.claimToken ?? ""),
     sql`${integrationOutbox.claimExpiresAt} > ${dbNow()}`,
@@ -754,16 +800,18 @@ function dispatchFence(op: OutboxRow) {
 }
 function reconcileFence(op: OutboxRow) {
   return and(
+    outboundLaneSql(stagedOperation(op)),
+    eq(integrationOutbox.resendCount, op.resendCount),
     eq(integrationOutbox.id, op.id),
     eq(integrationOutbox.reconcileClaimToken, op.reconcileClaimToken ?? ""),
     sql`${integrationOutbox.reconcileClaimExpiresAt} > ${dbNow()}`,
   );
 }
-async function defer(tx: Tx, op: OutboxRow): Promise<void> {
+async function defer(tx: Tx, op: OutboxRow, delaySeconds = 1): Promise<void> {
   await tx
     .update(integrationOutbox)
     .set({
-      dueAt: sql`${dbNow()} + interval '1 second'`,
+      dueAt: sql`${dbNow()} + ${delaySeconds} * interval '1 second'`,
       claimToken: null,
       claimExpiresAt: null,
       updatedAt: dbNow(),
@@ -1051,6 +1099,14 @@ async function prepareDispatch(
             }
           }
         }
+        if (stagedPrompt(op)) {
+          const result = await reservePrompt(tx, op);
+          if (result !== "owned") {
+            if (result === "duplicate") await supersedePrompt(tx, op);
+            else await defer(tx, op);
+            return null;
+          }
+        }
         const notice = await prepareOutboundNotice(tx, op, noticeEvidence);
         if (!op.claimToken) throw new OutboxError("lease_lost");
         const dispatchLease = await beginProviderDispatchLease(
@@ -1062,6 +1118,7 @@ async function prepareDispatch(
           .update(integrationOutbox)
           .set({
             status: "sending",
+            ...(stagedOperation(op) ? { providerCheckpoint: replyPreflight(op) } : {}),
             resolution: null,
             rootClaimId,
             attempts: op.attempts + 1,
@@ -1224,7 +1281,27 @@ function outboxPhysicalDispatch(
 }
 
 async function settleDispatch(db: AppDb, op: OutboxRow, outcome: DispatchOutcome): Promise<void> {
+  const evidence = stagedOperation(op) && ("sent" in outcome || "not_sent" in outcome);
+  // Retry only the database settlement. Never repeat the physical POST.
+  const settle = () => settleDispatchTransaction(db, op, outcome, evidence);
+  if (evidence) await withDbRetry(settle, { extraRetryableCodes: new Set(["55P03"]) });
+  else await settle();
+}
+
+async function settleDispatchTransaction(
+  db: AppDb,
+  op: OutboxRow,
+  outcome: DispatchOutcome,
+  evidence: boolean,
+) {
   await db.transaction(async (tx) => {
+    if (evidence) {
+      const { acceptLateReply } = await import("../forge/deletion-replies");
+      if (await acceptLateReply(tx, op, outcome)) return;
+    }
+    const retracted = "not_sent" in outcome && (await promptRetracted(tx, op));
+    const checking = stagedOperation(op) && "sent" in outcome;
+    const allowed = !checking || stagedPrompt(op) || (await lockReplyOwner(tx, op));
     const destination = await readOutboundDestination(tx, op);
     if (op.op === "create_root" && "sent" in outcome) await settleOutboxRoot(tx, null, op, outcome);
     else if (destination.subject === "task_channel") {
@@ -1248,7 +1325,33 @@ async function settleDispatch(db: AppDb, op: OutboxRow, outcome: DispatchOutcome
         .for("update");
     const [live] = await tx.select().from(integrationOutbox).where(dispatchFence(op)).for("update");
     if (live?.status !== "sending") return;
+    if (
+      checking &&
+      "sent" in outcome &&
+      (!allowed || !(await recordReplyReceipt(tx, op, live, outcome.receipt)))
+    )
+      outcome = { ambiguous: true };
+    if (
+      stagedOperation(live) &&
+      "ambiguous" in outcome &&
+      isDeepStrictEqual(live.providerCheckpoint, replyPreflight(live))
+    )
+      outcome = { not_sent: true, retryable: true };
     const now = await dueWorkTime(tx);
+    if (stagedPrompt(live) && !("ambiguous" in outcome) && !("sent" in outcome)) {
+      await tx
+        .update(integrationOutbox)
+        .set({
+          providerCheckpoint: null,
+          providerDispatchLeaseUntil: null,
+          providerDispatchStartedAt: null,
+        })
+        .where(dispatchFence(op));
+    }
+    if (retracted) {
+      await supersedePrompt(tx, live);
+      return;
+    }
     if (outcome.admissionSuperseded) {
       await tx
         .update(integrationOutbox)
@@ -1344,6 +1447,7 @@ async function settleDispatch(db: AppDb, op: OutboxRow, outcome: DispatchOutcome
             updatedAt: now,
           })
           .where(dispatchFence(op));
+        await disposeFailedPrompt(tx, live);
         await recordBootstrapResultFailures(tx, live);
         return;
       }
@@ -1379,6 +1483,9 @@ async function settleDispatch(db: AppDb, op: OutboxRow, outcome: DispatchOutcome
         .set({
           ...common,
           status: "sent",
+          ...(stagedPrompt(live)
+            ? { providerDispatchLeaseUntil: null, providerDispatchStartedAt: null }
+            : {}),
           providerMessageId: outcome.providerMessageId ?? null,
           receipt: outcome.receipt ?? null,
           sentAt: now,
@@ -1481,6 +1588,7 @@ async function settleDispatch(db: AppDb, op: OutboxRow, outcome: DispatchOutcome
         await armConvergence(tx, live, now, true);
     }
     if (live.channelId && live.laneRole) await wakePendingLane(tx, live.channelId);
+    await disposeFailedPrompt(tx, live);
     await recordBootstrapResultFailures(tx, live);
   });
 }
@@ -1621,6 +1729,7 @@ async function preparationFailed(db: AppDb, op: OutboxRow, error: unknown): Prom
         updatedAt: dbNow(),
       })
       .where(dispatchFence(op));
+    await disposeFailedPrompt(tx, live);
     await recordBootstrapResultFailures(tx, live);
     return providerContacted &&
       code === "destination_deleted" &&
@@ -1707,6 +1816,13 @@ async function admitOutboxAttempt(
   return false;
 }
 export function createIntegrationOutboxDispatchJob(db: AppDb): DueWorkJob<OutboxRow> {
+  return dispatchJob(db, false);
+}
+/** @public Explicit boot seam. No automatic registration. */
+export function createStagedForgeOutboxDispatchJob(db: AppDb) {
+  return dispatchJob(db, true);
+}
+function dispatchJob(db: AppDb, staged: boolean): DueWorkJob<OutboxRow> {
   return {
     planCases: () => [
       {
@@ -1725,12 +1841,13 @@ export function createIntegrationOutboxDispatchJob(db: AppDb): DueWorkJob<Outbox
         build: (db) => expiredOutboxDispatchQuery(db, new Date(), 4).getSQL(),
       },
     ],
-    name: "integration-outbox-dispatch",
+    name: staged ? "staged-forge-outbox-dispatch" : "integration-outbox-dispatch",
     pollMs: 1000,
     concurrency: 32,
-    claim: claimDispatch,
+    claim: (connection, options) => claimDispatch(connection, staged, options),
     run: (claimed) =>
       outboxWorkerBoundary(async () => {
+        if (stagedOperation(claimed) !== staged) return { next: null };
         if (await retireOutboxOperation(db, claimed, dispatchFence(claimed))) return { next: null };
         if (claimed.op === "closure_notice" && !outboundSpec(claimed)?.handlers.closure_notice) {
           await db.transaction(async (tx) => {
@@ -1781,6 +1898,10 @@ export function createIntegrationOutboxDispatchJob(db: AppDb): DueWorkJob<Outbox
         let evidence: PreparedSendEvidence | undefined;
         let noticeEvidence: object | undefined;
         try {
+          if (await promptLinkingUnavailable(db, claimed)) {
+            await db.transaction((tx) => defer(tx, claimed, 60));
+            return { next: null };
+          }
           if (!(await admitOutboxAttempt(db, claimed, "send"))) return { next: null };
           evidence = await prepareOutboxSendEvidence(db, claimed);
           noticeEvidence = await prepareOutboundNoticeEvidence(db, claimed);
@@ -1832,7 +1953,10 @@ export function createIntegrationOutboxDispatchJob(db: AppDb): DueWorkJob<Outbox
                       dispatch,
                       dispatchLease: prepared.dispatchLease,
                       notice: prepared.notice,
-                      checkpoint: (value) => writeProviderCheckpoint(db, prepared.op, value),
+                      checkpoint: async (value) => {
+                        await writeProviderCheckpoint(db, prepared.op, value);
+                        if (stagedOperation(prepared.op)) prepared.op.providerCheckpoint = value;
+                      },
                       beforeSettle,
                     },
                   )
@@ -1845,7 +1969,10 @@ export function createIntegrationOutboxDispatchJob(db: AppDb): DueWorkJob<Outbox
                       dispatch,
                       dispatchLease: prepared.dispatchLease,
                       notice: prepared.notice,
-                      checkpoint: (value) => writeProviderCheckpoint(db, prepared.op, value),
+                      checkpoint: async (value) => {
+                        await writeProviderCheckpoint(db, prepared.op, value);
+                        if (stagedOperation(prepared.op)) prepared.op.providerCheckpoint = value;
+                      },
                       beforeSettle,
                     },
                   ) ??
@@ -1898,6 +2025,7 @@ function outboxReconcileCandidatesQuery(
   limit: number,
   opId?: string,
   lock = true,
+  staged = false,
 ) {
   const query = db
     .select({
@@ -1908,6 +2036,8 @@ function outboxReconcileCandidatesQuery(
     .from(integrationOutbox)
     .where(
       and(
+        outboundLaneSql(staged),
+        staged ? replyOwnersOpen : undefined,
         opId ? eq(integrationOutbox.id, opId) : undefined,
         sql`${integrationOutbox.status} = 'unconfirmed'`,
         sql`${integrationOutbox.resolution} IS DISTINCT FROM 'dismissed'`,
@@ -1933,18 +2063,34 @@ function outboxReconcileCandidatesQuery(
 
 async function claimReconcile(
   db: AppDb,
+  staged: boolean,
   options: { limit: number; now?: Date; opId?: string },
 ): Promise<OutboxRow[]> {
   return outboxWorkerBoundary(async () => {
     if (
       idleClaimProbe(db) &&
-      !(await outboxReconcileCandidatesQuery(db, options.now ?? dbNow(), 1, options.opId, false))
-        .length
+      !(
+        await outboxReconcileCandidatesQuery(
+          db,
+          options.now ?? dbNow(),
+          1,
+          options.opId,
+          false,
+          staged,
+        )
+      ).length
     )
       return [];
     return db.transaction(async (tx) => {
       const now = await dueWorkTime(tx, options.now);
-      const rows = await outboxReconcileCandidatesQuery(tx, now, options.limit, options.opId);
+      const rows = await outboxReconcileCandidatesQuery(
+        tx,
+        now,
+        options.limit,
+        options.opId,
+        true,
+        staged,
+      );
       const result: OutboxRow[] = [];
       for (const row of rows) {
         if (row.externalSuppressed) {
@@ -2029,6 +2175,8 @@ async function settleReconcile(
   failureCode?: string,
 ): Promise<void> {
   await db.transaction(async (tx) => {
+    const checking = stagedOperation(op) && "found" in outcome;
+    const allowed = !checking || stagedPrompt(op) || (await lockReplyOwner(tx, op));
     const destination = await readOutboundDestination(tx, op);
     if ("found" in outcome && op.op === "create_root")
       await settleOutboxRoot(tx, null, op, {
@@ -2061,6 +2209,17 @@ async function settleReconcile(
       .where(reconcileFence(op))
       .for("update");
     if (live?.status !== "unconfirmed") return;
+    if (
+      checking &&
+      "found" in outcome &&
+      (!allowed || !(await recordReplyReceipt(tx, op, live, outcome.receipt)))
+    )
+      outcome = { unknown: true };
+    if (stagedOperation(live) && "rejected" in outcome) {
+      failed = true;
+      failureCode = outcome.code;
+      outcome = { unknown: true };
+    }
     const now = await dueWorkTime(tx);
     if (outcome.admissionSuperseded) {
       await tx
@@ -2177,6 +2336,9 @@ async function settleReconcile(
         .set({
           ...common,
           status: "sent",
+          ...(stagedPrompt(live)
+            ? { providerDispatchLeaseUntil: null, providerDispatchStartedAt: null }
+            : {}),
           providerMessageId: outcome.providerMessageId,
           receipt: outcome.receipt,
           sentAt: now,
@@ -2265,10 +2427,14 @@ async function settleReconcile(
     if (live.channelId && live.laneRole) await wakePendingLane(tx, live.channelId);
   });
 }
-export function createIntegrationOutboxReconcileJob(
-  db: AppDb,
-  opId?: string,
-): DueWorkJob<OutboxRow> {
+export function createIntegrationOutboxReconcileJob(db: AppDb, opId?: string) {
+  return reconcileJob(db, false, opId);
+}
+/** @public Marker reconciliation on the original operation only. */
+export function createStagedForgeOutboxReconcileJob(db: AppDb, opId?: string) {
+  return reconcileJob(db, true, opId);
+}
+function reconcileJob(db: AppDb, staged: boolean, opId?: string): DueWorkJob<OutboxRow> {
   return {
     planCases: () => [
       {
@@ -2301,12 +2467,13 @@ export function createIntegrationOutboxReconcileJob(
           ).getSQL(),
       },
     ],
-    name: "integration-outbox-reconcile",
+    name: staged ? "staged-forge-outbox-reconcile" : "integration-outbox-reconcile",
     pollMs: 1000,
     concurrency: 16,
-    claim: (connection, options) => claimReconcile(connection, { ...options, opId }),
+    claim: (connection, options) => claimReconcile(connection, staged, { ...options, opId }),
     run: (op) =>
       outboxWorkerBoundary(async () => {
+        if (stagedOperation(op) !== staged) return { next: null };
         let result: ReconcileOutcome = { unknown: true };
         let failed = false;
         let failureCode: string | undefined;

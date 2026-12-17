@@ -284,6 +284,7 @@ export interface AuthorityKindSpec {
       subscriptionId: string;
       config: JsonObject;
       actor?: IntegrationActor;
+      occurrence?: NormalizedOccurrence;
       /** Synthetic preview input only; never transport authority. */
       payload?: JsonValue;
     },

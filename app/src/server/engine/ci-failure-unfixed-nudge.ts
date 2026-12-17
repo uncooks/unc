@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { and, desc, eq, isNull } from "drizzle-orm";
 import { ulid } from "ulid";
 import { taskEventIdSql } from "@/server/engine/event-id";
-import { deriveCiState, failingCiCheckKeys } from "@/lib/ci-status";
+import { deriveCiState, failingCiCheckKeys, readGitlabCiScope } from "@/lib/ci-status";
 import { hasConversationRetention } from "@/lib/task-policy";
 import type { AppDb } from "@/server/db/client";
 import {
@@ -382,7 +382,12 @@ async function settledFailingCi(
 
   const failingChecks = await failingCheckNames(tx, taskId, pr.refData);
   const firstKey = failingKeys[0];
-  const firstErr = firstKey === undefined ? undefined : pr.refData[`${firstKey}_err`];
+  const scope = readGitlabCiScope(pr.refData);
+  const firstErr = scope
+    ? scope.failures[0]?.error
+    : firstKey === undefined
+      ? undefined
+      : pr.refData[`${firstKey}_err`];
   return {
     failingKeys,
     failingChecks,

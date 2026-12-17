@@ -1,3 +1,4 @@
+import { ForgeStartDenied, lockForgeStart } from "@/server/integrations/forge/start-authority";
 import { and, asc, eq, isNotNull, like, lt, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
@@ -28,6 +29,7 @@ import { markTaskOwnerAcquisition } from "@/server/task-state/entry-lock-order";
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import { resolveNewAgentExecutionTarget } from "./agent-execution-repo";
 import {
+  TaskRepositoryExecutionHeld,
   assertPinnedRepositoryReady,
   readTaskExecutionRepository,
   taskRepositoryLaunchAllowedSql,
@@ -222,6 +224,7 @@ export async function startRoutedTask(db: AppDb, taskId: string): Promise<Routed
     const snapshot = await withDispatchCollection(db).transaction(async (tx) => {
       const [discovered] = await tx
         .select({
+          provenance: tasks.integrationProvenance,
           goalTaskId: tasks.goalTaskId,
           projectId: tasks.projectId,
           parentTaskId: tasks.parentTaskId,
@@ -233,6 +236,8 @@ export async function startRoutedTask(db: AppDb, taskId: string): Promise<Routed
         .limit(1);
       // Runtime-first prefix (`lockChildRuntime`) before any parent/child owner.
       if (!discovered || discovered.autoStartRequestedAt === null) return null;
+      const key = discovered.provenance?.forgeStart;
+      const check = key ? await lockForgeStart(tx, taskId, key) : null;
       const lockedRuntime = await lockChildRuntime(tx, discovered);
       // Serialize the selected pair with setup edits and remote changes.
       if (!(await lockRoutedProject(tx, discovered.projectId))) return null;
@@ -250,6 +255,10 @@ export async function startRoutedTask(db: AppDb, taskId: string): Promise<Routed
         .limit(1)
         .for("no key update");
       if (!task || task.autoStartRequestedAt === null) return null;
+      if (task.integrationProvenance?.forgeStart && !check?.(task)) {
+        await clearMarker(tx, task);
+        return null;
+      }
       // A user-managed child cannot carry automatic start demand: it waits for
       // a member's Start, and any marker it carries is withdrawn.
       if (task.parentTaskId !== null && task.userManaged) {
@@ -321,7 +330,8 @@ export async function startRoutedTask(db: AppDb, taskId: string): Promise<Routed
         requireRoutedStartDemand: true,
       });
     } catch (error) {
-      if (error instanceof RoutedStartDemandWithdrawnError) return "skipped";
+      if (error instanceof ForgeStartDenied || error instanceof RoutedStartDemandWithdrawnError)
+        return "skipped";
       if (error instanceof CodeTargetRepositoryMismatchError)
         return await failRoutedTask(db, task, cycle, {
           kind: "blocked",
@@ -341,6 +351,7 @@ export async function startRoutedTask(db: AppDb, taskId: string): Promise<Routed
     });
     return "started";
   } catch (error) {
+    if (error instanceof TaskRepositoryExecutionHeld) return "waiting";
     logStateDecision({
       subject: "task",
       subjectId: taskId,
@@ -375,7 +386,7 @@ export function routedStartCandidatesQuery(
     .where(
       and(
         isNotNull(tasks.autoStartRequestedAt),
-        taskRepositoryLaunchAllowedSql(tasks.id),
+        sql`(${taskRepositoryLaunchAllowedSql(tasks.id)} OR ${tasks.integrationProvenance}->'forgeStart' IS NOT NULL)`,
         lt(tasks.autoStartRequestedAt, new Date(now.getTime() - 10_000)),
         cursor.afterTaskId === null
           ? undefined

@@ -239,9 +239,23 @@ export const loopRouter = router({
       const current = await currentForgeConnection(ctx.db, project.id);
       // Selected mutations belong to their origin, not every project sharing its repo.
       const mutationProject = sql`coalesce(${integrationInboxDeliveries.destinationProjectId}, ${integrationInboxDeliveries.createProjectId})`;
+      // An unconfigured attachment can refuse before any destination or loop is selected.
+      const frozen = sql`${integrationInbox.accessTarget}->'frozen'`;
+      const anchor = sql`${frozen}->'authority'->'anchor'`;
+      const sourceRefusal = sql`(${integrationInboxDeliveries.destinationProjectId} is null
+        AND ${integrationInboxDeliveries.createProjectId} is null
+        AND ${integrationInboxDeliveries.candidates} = '[]'::jsonb
+        AND ${integrationInboxDeliveries.reason} = 'forge_automation_not_configured'
+        AND ${frozen}->>'mode' = 'remote_ingress'
+        AND ${frozen}->'authority'->>'accountId' = ${project.accountId}
+        AND ${anchor}->>'accountId' = ${project.accountId}
+        AND ${anchor}->>'projectId' = ${project.id}
+        AND ${anchor}->>'remoteId' <> ''
+        AND ${frozen}->'routing'->>'createProjectId' IS NULL
+        AND ${frozen}->'routing'->'owner'->>'projectId' IS NULL)`;
       const scope = sql`CASE WHEN ${integrationInbox.eventClass} = 'input_mutation' AND ${mutationProject} IS NOT NULL
         THEN ${mutationProject} = ${project.id}
-        ELSE (${integrationInboxDeliveries.createProjectId} = ${project.id} OR ${integrationInboxDeliveries.destinationProjectId} = ${project.id} OR ${integrationInboxDeliveries.candidates} @> ${JSON.stringify([{ projectId: project.id }])}::jsonb OR (${integrationInbox.provider} = ${current?.provider ?? ""} AND ${integrationInbox.connectionKey} = ${current?.connectionKey ?? ""} AND ${integrationInbox.accessTarget}->'frozen'->'repository'->>'host' = ${current?.host ?? ""} AND ${integrationInbox.accessTarget}->'frozen'->'repository'->>'id' = ${current?.repositoryId ?? ""})) END`;
+        ELSE (${sourceRefusal} OR ${integrationInboxDeliveries.createProjectId} = ${project.id} OR ${integrationInboxDeliveries.destinationProjectId} = ${project.id} OR ${integrationInboxDeliveries.candidates} @> ${JSON.stringify([{ projectId: project.id }])}::jsonb OR (${integrationInbox.provider} = ${current?.provider ?? ""} AND ${integrationInbox.connectionKey} = ${current?.connectionKey ?? ""} AND ${integrationInbox.accessTarget}->'frozen'->'repository'->>'host' = ${current?.host ?? ""} AND ${integrationInbox.accessTarget}->'frozen'->'repository'->>'id' = ${current?.repositoryId ?? ""})) END`;
       const cursor = input.cursor;
       const rows = await ctx.db
         .select({
@@ -586,6 +600,20 @@ export const loopRouter = router({
               projectId: head.projectId,
               subscriptionId: subscription.id,
               config: previewSubscription.authorityConfig,
+              ...(["github", "gitlab"].includes(subscription.provider)
+                ? {
+                    occurrence: loopPreviewRows(
+                      head,
+                      previewSubscription,
+                      input.payload,
+                      ctx.session.user.id,
+                      revision.id,
+                      input.sample,
+                      undefined,
+                      input.eventType,
+                    ).occurrence,
+                  }
+                : {}),
               actor: loopPreviewActor(subscription, input.sample),
               payload: input.payload,
             },
@@ -614,9 +642,13 @@ export const loopRouter = router({
             input.eventType,
             authority.actor,
           );
-          const snapshot = await selectCandidateSnapshot(tx, occurrence, {
-            accessTarget: authority.accessTarget,
-          });
+          const { forgeRoutingEvidenceSchema } =
+            await import("@/server/integrations/forge/remote-ingress-contracts");
+          const snapshot =
+            forgeRoutingEvidenceSchema.safeParse(authority.accessTarget?.frozen).data?.routing ??
+            (await selectCandidateSnapshot(tx, occurrence, {
+              accessTarget: authority.accessTarget,
+            }));
           delivery.createProjectId = snapshot.createProjectId;
           delivery.candidates = snapshot.candidates;
           if (snapshot.projectRefusal)

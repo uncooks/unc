@@ -1,3 +1,15 @@
+import {
+  applyPriorVerdict,
+  blockedByEarlierInput,
+  checkpointMatches,
+  checkpointInput,
+  claimGuard,
+  prepareInputAuthority,
+  retireUnsent,
+  scalarRecoveryAllowed,
+  transportGuard,
+  afterClaimClear,
+} from "./input-transport";
 import { asError } from "@/server/tracing";
 import { readReviewReminderOwner } from "@/server/engine/review-reminder-owners";
 import { insertChildTransitionCompanion, type CompanionChildTransition } from "./child-transition";
@@ -81,6 +93,7 @@ import {
   notInArray,
   or,
   sql,
+  type SQL,
 } from "drizzle-orm";
 import { ulid } from "ulid";
 import { automaticRecoveryRefusal } from "@/server/db/lifecycle";
@@ -2109,8 +2122,16 @@ export async function clearPendingInputDispatchClaim(
   db: AppDbOrTx,
   claim: PendingInputDispatchClaimIdentity,
 ): Promise<boolean> {
+  return clearClaim(db, claim, false);
+}
+
+async function clearClaim(
+  db: AppDbOrTx,
+  claim: PendingInputDispatchClaimIdentity,
+  certified: boolean,
+): Promise<boolean> {
   if ("$client" in db) {
-    return db.transaction((tx) => clearPendingInputDispatchClaim(tx, claim));
+    return db.transaction((tx) => clearClaim(tx, claim, certified));
   }
   const [row] = await db
     .select()
@@ -2118,12 +2139,35 @@ export async function clearPendingInputDispatchClaim(
     .where(pendingInputDispatchClaimPredicate(claim))
     .limit(1);
   if (!row) return false;
-  if (row.integrationDeliveryId)
+  if (row.integrationDeliveryId || transportGuard(row))
     await db.select().from(tasks).where(eq(tasks.id, row.taskId)).for(TASK_ROW_LOCK);
   else await lockDecisionRuntimeOwner(db, row);
+  let guard = transportGuard(row);
+  if (guard) {
+    const [live] = await db
+      .select()
+      .from(pendingAgentInputs)
+      .where(pendingInputDispatchClaimPredicate(claim))
+      .for("update");
+    if (!live || live.taskId !== row.taskId || live.targetAgentId !== row.targetAgentId)
+      return false;
+    guard = transportGuard(live);
+    const attempt = guard?.attempt;
+    if (
+      !attempt ||
+      attempt.pendingId !== row.id ||
+      attempt.agentId !== row.targetAgentId ||
+      attempt.taskId !== row.taskId ||
+      attempt.attemptId !== claim.deliveryAttemptId ||
+      attempt.incarnation !== claim.sentSpawnIncarnationId ||
+      (!certified && attempt.phase !== "pre_frame")
+    )
+      return false;
+  }
   const cleared = await db
     .update(pendingAgentInputs)
     .set({
+      ...(guard ? { dispatchGuard: { ...guard, attempt: undefined } } : {}),
       dispatchClaimedAt: null,
       deliveryAttemptId: null,
       sentSpawnIncarnationId: null,
@@ -2131,7 +2175,10 @@ export async function clearPendingInputDispatchClaim(
     .where(pendingInputDispatchClaimPredicate(claim))
     .returning();
   if (cleared.length !== 1) return false;
-  for (const input of cleared) await resetDecisionRuntimeInput(db, input);
+  for (const input of cleared) {
+    await resetDecisionRuntimeInput(db, input);
+    if (guard) await afterClaimClear(db, input);
+  }
   await markChannelInputWorking(db, row.integrationDeliveryId, "queued");
   const [target] = await db
     .select({ runtimeId: agents.runtimeId })
@@ -2171,6 +2218,8 @@ export async function claimPendingInputDispatchRow(
     .where(
       and(
         eq(pendingAgentInputs.id, input.id),
+        // The bare CAS has no runtime authority. Guarded rows use locked admission.
+        sql`coalesce(${pendingAgentInputs.dispatchGuard}->>'kind','') not in ('forge_assignment','integration_input')`,
         isNull(pendingAgentInputs.dispatchClaimedAt),
         pendingInputMaterializedFor(input),
       ),
@@ -2185,11 +2234,14 @@ export async function claimPendingInputDispatchRow(
  */
 async function claimPendingInputDispatchRowWithMore(
   db: Tx,
-  input: Parameters<typeof claimPendingInputDispatchRow>[1],
+  input: Parameters<typeof claimPendingInputDispatchRow>[1] & {
+    guard: PendingInputRow["dispatchGuard"];
+  },
 ): Promise<{ row: PendingInputRow; more: boolean } | null> {
   const [claimed] = await db
     .update(pendingAgentInputs)
     .set({
+      dispatchGuard: input.guard,
       dispatchClaimedAt: dbNow(),
       deliveryAttemptId: input.deliveryAttemptId,
       sentSpawnIncarnationId: input.spawnIncarnationId,
@@ -2332,6 +2384,11 @@ interface DrainPreflight {
   gate: DeliveryGateRead | null;
 }
 
+// Both the optimistic and locked head must select a rebuilt initial
+// assignment before mail that requires its receipt, regardless of timestamp.
+const forgeAssignmentPriority = (guard: SQL | typeof pendingAgentInputs.dispatchGuard) =>
+  sql`(${guard}->>'kind'='forge_assignment') IS TRUE DESC`;
+
 const dreamInputKindsSql = () =>
   sql.join(
     dreamAgentInputKinds.map((kind) => sql`${kind}`),
@@ -2367,7 +2424,7 @@ async function readDrainPreflight(
     ? sql` AND (c.kind = 'memory_review' OR c.notification_id LIKE 'validation-round:%:settlement')`
     : sql``;
   // A dreaming recipient only takes dream input (`agentInputCapability`).
-  const headId = sql`(SELECT c.id FROM pending_agent_inputs c WHERE c.target_agent_id = ${agents.id} AND c.dispatch_claimed_at IS NULL AND (${agents.dreamingRequestedAt} IS NULL OR c.kind IN (${dreamInputKindsSql()}))${excluded}${exempt} ORDER BY c.created_at, c.id LIMIT 1)`;
+  const headId = sql`(SELECT c.id FROM pending_agent_inputs c WHERE c.target_agent_id = ${agents.id} AND c.dispatch_claimed_at IS NULL AND (${agents.dreamingRequestedAt} IS NULL OR c.kind IN (${dreamInputKindsSql()}))${excluded}${exempt} ORDER BY ${forgeAssignmentPriority(sql`c.dispatch_guard`)}, c.created_at, c.id LIMIT 1)`;
   const gate = input.gate;
   const [row] = await db
     .select({
@@ -2479,6 +2536,7 @@ export async function rearmStaleClaimsInTransaction(
       and(
         eq(pendingAgentInputs.targetAgentId, agent.id),
         isNotNull(pendingAgentInputs.dispatchClaimedAt),
+        scalarRecoveryAllowed(),
         sql`${pendingAgentInputs.sentSpawnIncarnationId} IS DISTINCT FROM ${agent.turnIncarnationId}`,
       ),
     )
@@ -3054,7 +3112,8 @@ async function admitPendingInputClaim(
         .limit(1)
     )[0];
   if (!row) throw new PendingInputHeadMovedError();
-  type Admission = PendingInputAdmission | { refused: "moved" | "stale" | "assess" };
+  const remote = await prepareInputAuthority(db, row, witness.executionGeneration);
+  type Admission = PendingInputAdmission | { refused: "moved" | "stale" | "assess" | "ordered" };
   let uncollected: ((db: AppDb) => Promise<void>)[] = [];
   const admit = async (tx: Tx): Promise<Admission> => {
     uncollected = [];
@@ -3072,6 +3131,7 @@ async function admitPendingInputClaim(
       return result;
     };
     await authority?.assertHeld(tx);
+    const verify = await remote?.(tx);
     const linkedPermission = await childInputAdmission(tx, row);
     await lockLinkedChildInputParent(tx, linkedPermission);
     const handoffPermission = await prelockPendingHandoffReturn(tx, row);
@@ -3173,7 +3233,11 @@ async function admitPendingInputClaim(
             : undefined,
         ),
       )
-      .orderBy(asc(pendingAgentInputs.createdAt), asc(pendingAgentInputs.id))
+      .orderBy(
+        forgeAssignmentPriority(pendingAgentInputs.dispatchGuard),
+        asc(pendingAgentInputs.createdAt),
+        asc(pendingAgentInputs.id),
+      )
       .limit(1)
       .for("update", { of: pendingAgentInputs });
     if (
@@ -3181,6 +3245,12 @@ async function admitPendingInputClaim(
       head.row.id !== witness.id ||
       pendingInputFingerprint(head.row) !== witness.fingerprint
     ) {
+      return settle({ refused: "moved" });
+    }
+    if (await applyPriorVerdict(tx, head.row)) return settle({ refused: "moved" });
+    if (await blockedByEarlierInput(tx, head.row)) return settle({ refused: "ordered" });
+    if (verify && !(await verify(tx))) {
+      await retireUnsent(tx, head.row);
       return settle({ refused: "moved" });
     }
     const gate = witness.assessGate;
@@ -3225,6 +3295,12 @@ async function admitPendingInputClaim(
       return settle({ refused: "stale" });
     }
     const claimed = await claimPendingInputDispatchRowWithMore(tx, {
+      guard: await claimGuard(tx, head.row, {
+        runtimeId: witness.runtimeId,
+        executionGeneration: agent.executionGeneration,
+        incarnation: witness.spawnIncarnationId,
+        attemptId: witness.deliveryAttemptId,
+      }),
       id: row.id,
       deliveryAttemptId: witness.deliveryAttemptId,
       executionGeneration: agent.executionGeneration,
@@ -3273,6 +3349,8 @@ async function admitPendingInputClaim(
     );
   }
   if ("refused" in admitted) {
+    if (admitted.refused === "ordered")
+      throw new PendingInputReservedHeadError("Waiting for ordered input verdict");
     if (admitted.refused === "moved") throw new PendingInputHeadMovedError();
     if (admitted.refused === "assess") throw new PendingInputAssessGateError();
     throw new PendingInputPreDispatchStaleError();
@@ -3321,6 +3399,8 @@ async function pendingInputFinalDispatchFence(
   review: PendingReviewCheckout | null = null,
 ): Promise<void> {
   let uncollected: ((db: AppDb) => Promise<void>)[] = [];
+  if (!(await checkpointInput(db, claim.row))) throw new PendingInputPreDispatchStaleError();
+  const remote = await prepareInputAuthority(db, claim.row, witness.executionGeneration);
   const fence = async (writer: AppDbOrTx) => {
     uncollected = [];
     const tx = writer as Tx;
@@ -3335,6 +3415,7 @@ async function pendingInputFinalDispatchFence(
         uncollected,
       );
     };
+    const verify = await remote?.(tx);
     const linkedPermission = await childInputAdmission(tx, claim.row);
     await lockDraftNoticeSource(
       tx,
@@ -3420,6 +3501,8 @@ async function pendingInputFinalDispatchFence(
     if (
       !agent ||
       !current ||
+      !checkpointMatches(current.row, claim.row) ||
+      pendingInputFingerprint(current.row) !== pendingInputFingerprint(claim.row) ||
       agent.runtimeId !== witness.runtimeId ||
       agent.executionGeneration !== witness.executionGeneration ||
       agent.turnIncarnationId !== claim.sentSpawnIncarnationId ||
@@ -3453,6 +3536,10 @@ async function pendingInputFinalDispatchFence(
     // assignment against the commit checked out for it.
     if (!(await reviewCheckoutIsCurrent(tx, current.row, review)))
       throw new PendingInputPreDispatchStaleError("Review checkout no longer current");
+    if (verify && !(await verify(tx))) {
+      await retireUnsent(tx, current.row);
+      return false;
+    }
     if (callerFence) await callerFence(dispatch, claim.deliveryAttemptId, writer);
     else dispatch();
     collect();
@@ -3470,6 +3557,9 @@ function pendingInputFingerprint(row: PendingInputRow): string {
     .update(
       JSON.stringify({
         ...row,
+        dispatchGuard: transportGuard(row)
+          ? { ...row.dispatchGuard, attempt: undefined, prior: undefined }
+          : row.dispatchGuard,
         dispatchClaimedAt: null,
         deliveryAttemptId: null,
         sentSpawnIncarnationId: null,
@@ -4120,6 +4210,7 @@ async function sendPendingInputPrefix(
     if (opts?.signal?.aborted) return finishDrain(sent > 0 ? "sent" : "queue");
 
     const deliveryState: PendingInputDeliveryState = {
+      entered: false,
       claimCommitted: false,
       claim: null,
       more: true,
@@ -4184,6 +4275,8 @@ async function sendPendingInputPrefix(
           witness,
           claim,
           () => {
+            if (dispatchProgress.started) throw new Error("Duplicate input dispatch");
+            deliveryState.entered = true;
             dispatchProgress.started = true;
             dispatch();
           },
@@ -4343,6 +4436,7 @@ async function checkoutReviewHead(
 }
 
 interface PendingInputDeliveryState {
+  entered: boolean;
   claimCommitted: boolean;
   claim: PendingInputDispatchClaim | null;
   more: boolean;
@@ -4417,9 +4511,12 @@ async function settlePendingInputSend(
         };
       }
     }
-    const disposition = classifyPendingInputDispatchError(cause, state.claimCommitted);
+    const disposition =
+      transportGuard(row) && state.entered && !(cause instanceof CommandAckRejectedError)
+        ? "leave_claim"
+        : classifyPendingInputDispatchError(cause, state.claimCommitted);
     if (disposition === "clear_and_retry" && state.claimCommitted && state.claim) {
-      await clearPendingInputDispatchClaim(db, state.claim);
+      await clearClaim(db, state.claim, true);
     }
     return {
       kind: "failed",

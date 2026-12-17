@@ -8,6 +8,33 @@ import { sql, type SQL } from "drizzle-orm";
 import { runtimeTaskEligibleSql } from "@/server/runtime/ownership";
 import { runtimePlaceableSql } from "@/server/runtime/presence";
 
+/** One exact wake chain for conversion, legacy wait accounting and FIFO demand. */
+export function coordinatorWakeEvidenceSql(
+  parentId: string | SQL,
+  taskId: string | SQL,
+  cycle: number | SQL,
+) {
+  return sql`
+    SELECT repair.state AS parent_state, repair.result IS NOT NULL AS converted,
+      wake.state AS child_state, coalesce(wake.last_error, repair.last_error) AS reason,
+      coordinator.id IS NOT NULL AS current_owner
+    FROM task_effects repair
+    LEFT JOIN task_effects wake ON wake.id = repair.result->>'childEffectId'
+      AND wake.task_id = repair.task_id AND wake.origin_cycle = repair.origin_cycle
+      AND wake.effect_kind = 'runtime_wake' AND wake.agent_id = repair.target
+      AND wake.execution_generation::text = repair.result->>'executionGeneration'
+      AND wake.spawn_incarnation_id = repair.result->>'spawnIncarnationId'
+    LEFT JOIN agents coordinator ON coordinator.task_id = wake.task_id
+      AND coordinator.id::text = wake.agent_id AND coordinator.wire_name = 'coordinator'
+      AND coordinator.runtime_id = wake.runtime_id
+      AND coordinator.execution_generation = wake.execution_generation
+      AND coordinator.turn_incarnation_id = wake.spawn_incarnation_id
+    WHERE repair.id = ${parentId} AND repair.task_id = ${taskId} AND repair.origin_cycle = ${cycle}
+      AND repair.effect_kind = 'db_repair' AND repair.payload ? 'invalidationBinding'
+      AND starts_with(repair.payload->>'repairKey','conversation_wake:' || repair.target || ':')
+      AND split_part(repair.payload->>'repairKey', ':', 5) = repair.payload->>'invalidationBinding'`;
+}
+
 /** Conversion-time gates shared by request placement and FIFO predecessor reads. */
 export function spawnRequestConversionEligibilitySql(input: {
   effect: SQL;
@@ -21,6 +48,10 @@ export function spawnRequestConversionEligibilitySql(input: {
   const { effect: e, agent: a, task: t, state: s } = input;
   return sql<boolean>`(
     coalesce(${e}.execution_generation, CASE WHEN split_part(${e}.target, ':', 2) ~ '^[0-9]{1,9}$' THEN split_part(${e}.target, ':', 2)::integer END) = ${a}.execution_generation
+    AND CASE WHEN ${e}.payload ? 'coordinatorWakeId' THEN EXISTS (
+      SELECT 1 FROM (${coordinatorWakeEvidenceSql(sql`${e}.payload->>'coordinatorWakeId'`, sql`${e}.task_id`, sql`${e}.origin_cycle`)}) dependency
+      WHERE dependency.current_owner AND dependency.child_state = 'succeeded'
+    ) ELSE true END
     AND ${a}.pid IS NULL AND ${a}.state IN ('unknown', 'errored')
     AND ${
       input.ownTaskJoined

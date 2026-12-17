@@ -1,3 +1,4 @@
+import { legacyParkSchema } from "@/server/git/verified-repository-owner";
 import { agentResourceUsageSchema } from "@/lib/agent-resource-usage";
 import { wireFeedbackRequestSchema } from "@/lib/feedback";
 import { toolchainsErrorTailSchema } from "@/lib/toolchains-error-tail";
@@ -680,6 +681,7 @@ export const gitConfigSchema = z
     ...verifiedGitRepositoryFields,
     ...gitCredentialFields,
     worktree: worktreeKindSchema,
+    legacyPark: legacyParkSchema.optional(),
     userName: z.string().max(256).optional(),
     userEmail: z.string().max(320).optional(),
   })
@@ -860,6 +862,7 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
     .strict(),
   z.strictObject({
     type: z.literal("verifyGitPatRepository"),
+    cutoverExpiry: z.literal(true).optional(),
     bot: z
       .strictObject({
         userId: forgeWireIdSchema,
@@ -976,6 +979,7 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("mergePullRequest"),
+      expectedRepositoryId: forgeWireIdSchema.optional(),
       number: z.number().int().positive(),
       expectedHeadSha: z.string().regex(/^[0-9a-f]{7,64}$/i),
       expectedBaseBranch: z.string().min(1),
@@ -1008,7 +1012,10 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
     .object({
       type: z.literal("readCommitChecks"),
       verifyEmptyCommit: z.literal(true).optional(),
+      separatePipelines: z.literal(true).optional(),
+      proveTagExclusions: z.literal(true).optional(),
       expectedPullRequestId: forgeWireIdSchema.optional(),
+      retainedPipelineIds: z.array(forgeWireIdSchema).max(100).optional(),
       expectedRepositoryId: forgeWireIdSchema,
       sha: z.string().regex(/^[a-fA-F0-9]{40}$/),
       pullRequestNumber: z.number().int().positive().optional(),
@@ -1048,6 +1055,7 @@ export const providerOperationSchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("gitlabBotCoverage"),
+      cutoverPagination: z.literal(true).optional(),
       includeEvidence: z.literal(true).optional(),
       userId: z.string().regex(/^[1-9][0-9]{0,19}$/),
     })
@@ -1088,8 +1096,12 @@ export function repositoryHookCapability(op: ProviderOperation) {
 }
 
 export const GITLAB_CI_PROOF = "gitlab-ci-proof-v2";
+export const SCOPED_GITLAB_CI = "gitlab-ci-proof-v6";
+export const PINNED_GITLAB_CI = [GITLAB_CI_PROOF, SCOPED_GITLAB_CI] as const;
 /** Shared by runtime preference and the last physical-socket check. */
 export function providerOperationCapability(op: ProviderOperation) {
+  if (op.type === "mergePullRequest" && op.expectedRepositoryId) return "pinned-merge-v1";
+  if (op.type === "readCommitChecks" && op.separatePipelines) return SCOPED_GITLAB_CI;
   if (op.type === "readCommitChecks" && op.verifyEmptyCommit) return GITLAB_CI_PROOF;
   const hook = repositoryHookCapability(op);
   if (hook) return hook;
@@ -1223,6 +1235,12 @@ export const readCommitChecksValueSchema = z.discriminatedUnion("status", [
   z
     .object({
       status: z.literal("ok"),
+      commonPipelineIds: z.array(forgeWireIdSchema).optional(),
+      excludedTagPipelineIds: z.array(forgeWireIdSchema).max(100).optional(),
+      commonReplacements: z
+        .array(z.strictObject({ previous: forgeWireIdSchema, current: forgeWireIdSchema }))
+        .max(100)
+        .optional(),
       /** Bound GitLab MR only: null proves that the MR has no head pipeline. */
       mrPipelineId: z
         .string()
@@ -1233,6 +1251,7 @@ export const readCommitChecksValueSchema = z.discriminatedUnion("status", [
         z
           .object({
             kind: z.enum(["suite", "run", "workflow_run", "status", "pipeline", "job", "bridge"]),
+            pipelineId: forgeWireIdSchema.optional(),
             id: z.string(),
             attempt: z.number().int().nullable(),
             name: z.string().max(256),
@@ -1384,6 +1403,7 @@ const providerOperationValueSchemas = {
         "unverified",
         "transient",
       ]),
+      cutoverExpiresAt: z.iso.datetime().nullable().optional(),
       repositoryObservation: repositoryObservationSchema.optional(),
     }),
     z.strictObject({
@@ -1487,6 +1507,7 @@ const providerOperationValueSchemas = {
     .strict(),
   gitlabBotCoverage: z.union([
     z.strictObject({
+      paginationComplete: z.literal(true).optional(),
       writeEvidence: z
         .strictObject({ canPush: z.boolean(), tokenExpiresAt: z.iso.date().nullable() })
         .optional(),
@@ -1508,10 +1529,13 @@ const providerOperationValueSchemas = {
         .max(2000),
       repositoryObservations: botRepositoryObservationsSchema.optional(),
     }),
-    z.strictObject({
-      denied: z.enum(["unverified", "transient"]),
-      repositoryObservations: botRepositoryObservationsSchema.min(1),
-    }),
+    z
+      .strictObject({
+        denied: z.enum(["unverified", "transient"]),
+        observationsAccounted: z.literal(true).optional(),
+        repositoryObservations: botRepositoryObservationsSchema,
+      })
+      .refine((reply) => reply.observationsAccounted ?? reply.repositoryObservations.length > 0),
   ]),
   gitlabBotProjects: z
     .object({
@@ -1829,6 +1853,7 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
   z
     .object({
       type: z.literal("ProviderOp"),
+      upgradeRead: z.literal(true).optional(),
       pinnedPublication: z.literal(true).optional(),
       provider: z.enum(["github", "gitlab"]),
       repoUrl: z.string().min(1).max(4096),
@@ -2295,6 +2320,12 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
       agentId: repositoryInspectionAgentIdSchema,
       ...verifiedGitRepositoryFields,
       ...gitCredentialFields,
+      requestHead: z
+        .strictObject({
+          number: z.number().int().positive(),
+          sha: z.string().regex(/^(?!0+$)(?:[a-f0-9]{40}|[a-f0-9]{64})$/i),
+        })
+        .optional(),
       branch: z.string().min(1).max(256).optional(),
       deadlineMs: z.number().int().positive().max(Number.MAX_SAFE_INTEGER).optional(),
     })
@@ -2303,6 +2334,7 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
     .refine(matchingGitProvider, "authScheme does not match provider")
     .refine(matchingGitCredential, "gitToken and authScheme must both be present or null")
     .refine((command) => {
+      if (command.requestHead && (!command.deadlineMs || command.branch)) return false;
       if (command.branch === undefined) return true;
       const branch = normalizeBranchName(command.branch);
       return branch.ok && branch.value === command.branch;

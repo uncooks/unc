@@ -1143,6 +1143,67 @@ async fn github_merge_classifies_base_branch_race_from_its_refusal() {
     }
 }
 #[tokio::test]
+async fn merge_bound_status_and_put_survive_path_replacement() {
+    for provider in [GitProviderKind::Github, GitProviderKind::Gitlab] {
+        let github = provider == GitProviderKind::Github;
+        let (root, request) = if github {
+            ("/repos/o/r", "/repositories/17/pulls/2")
+        } else {
+            (
+                "/api/v4/projects/g%2Fp",
+                "/api/v4/projects/17/merge_requests/2",
+            )
+        };
+        let changed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let path_replaced = changed.clone();
+        let merged = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let updated = merged.clone();
+        use std::sync::atomic::Ordering::SeqCst;
+        let (t, task) = fake(provider, move |event| {
+            match (event.method.as_str(), event.uri.as_str()) {
+                ("GET", path) if path == root => {
+                    response(200, json!({"id":if path_replaced.load(SeqCst){18}else{17}}))
+                }
+                ("GET", "/api/v4/projects/17/repository/branches/main") => {
+                    response(200, json!({"commit":{"id":"a".repeat(40)}}))
+                }
+                ("GET", path)
+                    if path == request
+                        || path == format!("{request}?with_merge_status_recheck=true") =>
+                {
+                    path_replaced.store(true, SeqCst);
+                    let mut data = pull();
+                    if updated.load(SeqCst) {
+                        data["state"] = json!("merged");
+                        data["merge_commit_sha"] = json!("c".repeat(40));
+                        data["merged_at"] = json!("2026-01-01T00:00:00Z");
+                    }
+                    response(200, data)
+                }
+                ("PUT", path) if path == format!("{request}/merge") => {
+                    assert!(path_replaced.load(SeqCst));
+                    assert!(!updated.swap(true, SeqCst));
+                    response(200, json!({"merged":true,"sha":"c".repeat(40)}))
+                }
+                _ => panic!("unbound request {}", event.uri),
+            }
+        })
+        .await;
+        let mut op = merge_op("main");
+        op["expectedRepositoryId"] = json!("17");
+        let value = if github {
+            gh(&t, op).await
+        } else {
+            gl(&t, op).await
+        }
+        .unwrap();
+        assert_eq!(value["state"], "merged");
+        assert!(merged.load(SeqCst));
+        task.abort();
+    }
+}
+
+#[tokio::test]
 async fn merge_refuses_to_send_into_a_retargeted_base() {
     for provider in [GitProviderKind::Github, GitProviderKind::Gitlab] {
         let (t, task, events) = recorded(provider, |e| {
@@ -9069,7 +9130,7 @@ async fn git_pat_github_public_gate_is_off_by_default_and_id_bound_when_exercise
             ),
         );
         assert_eq!(checks.load(std::sync::atomic::Ordering::Relaxed), 0);
-        let exercised = pat::github(&t, Some("17"), true, &mut None).await;
+        let exercised = pat::github(&t, Some("17"), true, &mut None, None).await;
         if let Some(denied) = expected {
             assert_eq!(exercised.unwrap_err(), denied);
         } else {
@@ -9252,6 +9313,7 @@ async fn git_pat_http_refusal_sends_no_authenticated_request() {
     })
     .await;
     let op = ProviderOperation::VerifyGitPatRepository {
+        cutover_expiry: None,
         bot: None,
         expected_repository_id: None,
     };
@@ -10703,4 +10765,282 @@ async fn bound_github_branch_check_requires_branch_list_access_on_404() {
         }
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn cutover_pat_denial_carries_authenticated_minimum_expiry() {
+    let (t, task) = fake_with_token(
+        GitProviderKind::Github,
+        GitAuthScheme::GithubToken,
+        "ghp_example-pat",
+        |e| match e.uri.as_str() {
+            "/user" => with_header(
+                response(200, json!({"id":42,"login":"writer"})),
+                "github-authentication-token-expiration",
+                "2998-05-01T00:00:00Z",
+            ),
+            "/repos/o/r" => with_header(
+                response(200, github_pat_repo("private")),
+                "github-authentication-token-expiration",
+                "2999-05-01T00:00:00Z",
+            ),
+            _ => panic!(),
+        },
+    )
+    .await;
+    let value = gh(
+        &t,
+        json!({"type":"verifyGitPatRepository","expectedRepositoryId":"18","cutoverExpiry":true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(value["denied"], "repository_identity_mismatch");
+    assert_eq!(value["repositoryObservation"]["repoId"], "17");
+    assert_eq!(value["cutoverExpiresAt"], "2998-05-01T00:00:00Z");
+    task.abort();
+}
+
+#[tokio::test]
+async fn cutover_bot_filters_by_id_and_preserves_every_valid_sibling_before_refusal() {
+    for case in [
+        "group failure",
+        "limited",
+        "truncated",
+        "shift",
+        "duplicate",
+        "route",
+        "missing",
+        "ignored",
+        "classification",
+        "continuation",
+        "stable",
+    ] {
+        let (mut t, server) = fake_host(move |e| {
+            assert_eq!(e.auth.as_deref(), Some("runtime-bot-secret"));
+            let page = |rows: Value, total: &'static str, next: &'static str| {
+                let reply = with_header(response(200, rows), "x-total", total);
+                let reply = with_header(reply, "x-page", "1");
+                with_header(reply, "x-next-page", next)
+            };
+            match e.uri.split('?').next().unwrap() {
+                "/api/v4/personal_access_tokens/self" => response(
+                    200,
+                    json!({
+                        "user_id":42,"active":true,"revoked":false,
+                        "scopes":["read_api"],"expires_at":null
+                    }),
+                ),
+                "/api/v4/groups" if case == "group failure" => raw(503, ""),
+                "/api/v4/groups" if case == "stable" => {
+                    let url = url::Url::parse(&format!("http://example.test{}", e.uri)).unwrap();
+                    let excluded: Vec<_> = url
+                        .query_pairs()
+                        .filter(|(k, _)| k == "skip_groups[]")
+                        .map(|(_, v)| v.parse::<u64>().unwrap())
+                        .collect();
+                    if excluded.is_empty() {
+                        let groups = (1..=100)
+                            .map(|id| json!({"id":id,"full_path":format!("g{id}")}))
+                            .collect::<Vec<_>>();
+                        page(json!(groups), "101", "2")
+                    } else {
+                        assert_eq!(excluded, (1..=100).collect::<Vec<_>>());
+                        page(json!([{"id":101,"full_path":"g101"}]), "1", "")
+                    }
+                }
+                "/api/v4/groups" => page(json!([]), "0", ""),
+                path if path.starts_with("/api/v4/groups/") => raw(404, ""),
+                "/api/v4/projects" => {
+                    assert_ne!(case, "group failure");
+                    if case == "limited" {
+                        // Headers arrive but the error body never finishes.
+                        return raw(
+                            429,
+                            Body::from_stream(futures_util::stream::pending::<
+                                std::io::Result<String>,
+                            >()),
+                        );
+                    }
+                    assert!(e.uri.contains("page=1") && !e.uri.contains("&page=2"));
+                    let after = e.uri.contains("id_after=100");
+                    // Access to 1 is replaced by access to 201. Ordinary page
+                    // two would begin at 102 despite continuous access to 101.
+                    let start = if after && case != "ignored" { 101 } else { 1 };
+                    let rows = (start..start + 100)
+                        .map(|id| {
+                            let path = format!(
+                                "team/r{}",
+                                if case == "route" && id == 102 {
+                                    100
+                                } else {
+                                    id
+                                }
+                            );
+                            let mut row = json!({
+                                "id":if case=="duplicate" && id==102 {101} else {id},
+                                "path_with_namespace":path,
+                                "web_url":format!("https://forge.example:444/{path}"),
+                                "permissions":{"project_access":null}
+                            });
+                            if id == 101 || id == 1 {
+                                row["permissions"]["project_access"] = json!({"access_level":30});
+                            }
+                            if case == "classification" && id == 102 {
+                                row.as_object_mut().unwrap().remove("permissions");
+                            }
+                            row
+                        })
+                        .collect::<Vec<_>>();
+                    if !after {
+                        return page(json!(rows), "200", "2");
+                    }
+                    if case == "truncated" {
+                        return raw(200, "[{");
+                    }
+                    let total = if case == "shift" { "101" } else { "100" };
+                    let next = if case == "continuation" { "3" } else { "" };
+                    let mut reply = page(json!(rows), total, next);
+                    if case == "missing" {
+                        reply.headers_mut().remove("x-total");
+                    }
+                    reply
+                }
+                "/api/v4/projects/1/members/42" | "/api/v4/projects/101/members/42" => raw(404, ""),
+                other => panic!("unexpected {other}"),
+            }
+        })
+        .await;
+        t.repository_url = url::Url::parse("https://forge.example:444/").unwrap();
+        let reply = gl(&t, json!({
+            "type":"gitlabBotCoverage", "userId":"42", "includeEvidence":true, "cutoverPagination":true
+        })).await.unwrap();
+        assert_eq!(
+            reply["observationsAccounted"] == true,
+            !matches!(case, "stable" | "classification" | "truncated"),
+            "{case}"
+        );
+        if matches!(case, "group failure" | "limited") {
+            assert_eq!(reply["observationsAccounted"], true);
+            assert_eq!(reply["repositoryObservations"], json!([]));
+            if case == "group failure" {
+                assert_eq!(reply["denied"], "transient");
+            }
+        } else if case == "truncated" {
+            assert!(reply.get("observationsAccounted").is_none());
+            assert_eq!(reply["repositoryObservations"][0]["repoId"], "1");
+        } else if case != "ignored" {
+            assert_eq!(
+                reply["repositoryObservations"][100]["repoId"], "101",
+                "{case}"
+            );
+        }
+        if case == "stable" {
+            assert_eq!(reply["memberships"], json!([]));
+            assert_eq!(
+                reply["repositoryObservations"][1],
+                json!({"gitProvider":"gitlab","repoId":"2","repoUrl":"https://forge.example:444/team/r2"})
+            );
+        }
+        assert_eq!(
+            reply["paginationComplete"] == true,
+            case == "stable",
+            "{case}"
+        );
+        assert_eq!(reply.get("denied").is_some(), case != "stable");
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn gitlab_commit_checks_scope_detached_siblings_before_ref_reduction() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let red = std::sync::Arc::new(AtomicBool::new(false));
+    let branch = red.clone();
+    let (t, task) = fake(GitProviderKind::Gitlab, move |e| {
+        let failed = branch.load(Ordering::SeqCst);
+        if e.uri == "/api/v4/projects/g%2Fp" { return response(200, json!({"id":17})); }
+        let pipeline = |id: u64| json!({"id":id,"sha":"b".repeat(40),"ref":"feature",
+            "source": if id <= 10 || id == 15 {"push"} else {"merge_request_event"},
+            "status": if id < 13 && !(id == 10 && failed) {"success"} else {"failed"}});
+        if e.uri.contains("/pipelines?") {
+            return response(200,json!([pipeline(15),pipeline(14),pipeline(13),pipeline(12),pipeline(10),pipeline(9),pipeline(8),pipeline(7)]));
+        }
+        if e.uri.ends_with("/pipelines/7") { return response(503,json!({})); }
+        for id in [8, 9, 10, 15] {
+            if e.uri.ends_with(&format!("/pipelines/{id}")) {
+                let mut detail = pipeline(id);
+                detail["tag"] = json!(id == 15 || id == 9);
+                return response(200, detail);
+            }
+        }
+        if e.uri.ends_with("/merge_requests/4") { return response(404,json!({"message":"Not found"})); }
+        for number in [2,3,5] {
+            if e.uri.ends_with(&format!("/merge_requests/{number}")) {
+                let mut mr=pull();
+                mr["iid"]=json!(number);
+                mr["id"]=json!(number-1);
+                mr["head_pipeline"]=if number==5 {Value::Null} else {pipeline(number+10)};
+                return response(200,mr);
+            }
+        }
+        for id in [10,12,13] {
+            if e.uri.contains(&format!("/pipelines/{id}/")) {
+                let bridge=e.uri.contains("/bridges?");
+                return response(200,json!([{"id":id*10+i32::from(bridge),"name":if bridge {"bridge"} else {"job"},"status":if id==13 || (failed && id==10) {"failed"} else {"success"}}]));
+            }
+        }
+        panic!("unexpected {}",e.uri);
+    }).await;
+    for number in [None, Some(2), Some(3), Some(4), Some(5), Some(2)] {
+        let mut op = commit_checks_op(number);
+        op["verifyEmptyCommit"] = json!(true);
+        op["separatePipelines"] = json!(true);
+        if number == Some(5) {
+            op["proveTagExclusions"] = json!(true);
+            op["retainedPipelineIds"] = json!(["7", "8", "9", "12", "15", "16"]);
+        }
+        if let Some(n) = number {
+            op["expectedPullRequestId"] = json!((n - 1).to_string());
+        }
+        if number == Some(4) {
+            assert!(gl(&t, op).await.is_err());
+            continue;
+        }
+        let result = gl(&t, op).await.unwrap();
+        assert_eq!(result["commonPipelineIds"], json!(["10"]));
+        if number == Some(5) {
+            assert_eq!(result["excludedTagPipelineIds"], json!(["15", "9"]));
+        } else {
+            assert!(result.get("excludedTagPipelineIds").is_none());
+        }
+        if number == Some(5) {
+            assert_eq!(
+                result["commonReplacements"],
+                json!([{"previous":"8","current":"10"}])
+            );
+        }
+        let items = result["items"].as_array().unwrap();
+        assert_eq!(
+            items.len(),
+            if matches!(number, Some(2 | 3)) { 6 } else { 3 }
+        );
+        for item in items {
+            assert!(
+                item["pipelineId"] == "10"
+                    || number.is_some_and(|n| item["pipelineId"] == (n + 10).to_string())
+            );
+        }
+        if red.load(Ordering::SeqCst) {
+            assert_eq!(result["failedJobs"][0]["jobId"], "100");
+        } else if number == Some(3) {
+            assert_eq!(result["failedJobs"][0]["jobId"], "130");
+        } else {
+            assert_eq!(result["failedJobs"], json!([]));
+            if number == Some(5) {
+                assert_eq!(result["mrPipelineId"], Value::Null);
+                red.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+    task.abort();
 }

@@ -4,7 +4,7 @@ import type { GitProvider } from "@/server/db/schema";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { verifiedPatCoverage } from "./pat-storage";
 import { readProjectRemote } from "./project-remotes";
-import { repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
+import { effectiveGitRepoUrl, repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
 
 export function digest(value: object) {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -21,6 +21,25 @@ interface Generation {
 
 export function legacyOriginId({ accountId, projectId }: Owner) {
   return digest(["legacy-origin-v1", accountId, projectId]);
+}
+
+export function legacyHookGeneration(
+  owner: Owner,
+  forgeRepoId: string,
+  hookId: string,
+  callbackUrl: string,
+) {
+  const parts = [
+    "legacy-hook-installed-v1",
+    legacyOriginId(owner),
+    forgeRepoId,
+    hookId,
+    callbackUrl,
+  ];
+  // A digest-derived UUID keeps independent checkpoints reproducible without storing another mapping.
+  const hash = digest(parts);
+  const variant = ((Number.parseInt(hash.slice(16, 17), 16) & 3) | 8).toString(16);
+  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-8${hash.slice(13, 16)}-${variant}${hash.slice(17, 20)}-${hash.slice(20, 32)}`;
 }
 
 export function legacyPatId(owner: Owner, witness: Generation) {
@@ -76,7 +95,11 @@ export async function originalPatAuthority(
     !coverage.some(
       (entry) =>
         entry.forgeRepoId === witness.forgeRepoId &&
-        matchesClone(remote, entry.repoUrl, witness.provider),
+        matchesClone(
+          repositoryCoordinates(effectiveGitRepoUrl(remote.repoUrl)),
+          entry.repoUrl,
+          witness.provider,
+        ),
     )
   )
     return null;

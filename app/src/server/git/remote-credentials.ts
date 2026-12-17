@@ -49,6 +49,7 @@ import { RuntimeGitProvider } from "./provider";
 import type { ForgeOperationOptions } from "./provider-types";
 import {
   currentRemoteSelection,
+  originalReplySelection,
   finishRemoteFence,
   lockRemoteCoverage,
   requireRemoteSelection,
@@ -156,9 +157,11 @@ async function issue(
   db: AppDb,
   anchor: RemoteAnchor,
   input: GitCredentialIssueInput,
-  options?: { branchIndependent?: true },
+  options?: { branchIndependent?: true; deletion?: boolean },
 ): Promise<ResolvedGitCredential> {
-  const { candidate, envelope } = await currentRemoteSelection(db, anchor, options);
+  const { candidate, envelope } = options?.deletion
+    ? await originalReplySelection(db, anchor)
+    : await currentRemoteSelection(db, anchor, options);
   if (input.fresh && anchor.kind !== "github_app") throw new CoverageChangedError();
   if (candidate?.kind === "github_app") {
     const credential = await coverageSource(candidate.kind).issueCredential(db, candidate, {
@@ -192,7 +195,9 @@ async function issue(
 export async function pinnedCiProvider(
   db: AppDb,
   anchor: RemoteAnchor,
-  fence: import("@/server/integrations/forge/ci-pinned-fence").CiReadFence,
+  fence:
+    | import("@/server/integrations/forge/ci-pinned-fence").CiReadFence
+    | import("@/server/integrations/forge/request-fence").RequestFence,
 ) {
   await currentRemoteSelection(db, anchor);
   return provider(db, anchor, undefined, { kind: "ci", fence });
@@ -206,11 +211,21 @@ function provider(
   options?:
     | { kind: "publication"; call: PinnedCall }
     | {
+        kind: "reply";
+        options: ForgeOperationOptions;
+        deletion?: { requestId: string; token: string };
+      }
+    | {
         kind: "forge";
         branchIndependent?: true;
         readOptions: Pick<ForgeOperationOptions, "deadlineAt" | "signal"> | undefined;
       }
-    | { kind: "ci"; fence: import("@/server/integrations/forge/ci-pinned-fence").CiReadFence }
+    | {
+        kind: "ci";
+        fence:
+          | import("@/server/integrations/forge/ci-pinned-fence").CiReadFence
+          | import("@/server/integrations/forge/request-fence").RequestFence;
+      }
     | { kind: "execution"; taskId?: string; recipe?: BaseBranchProvisionPayload }
     | { kind: "setup"; actor?: SetupActor; historicalRead?: HistoricalRead },
 ) {
@@ -219,31 +234,48 @@ function provider(
   const setup = options?.kind === "setup" ? options : undefined;
   const historicalRead = setup?.historicalRead;
   const setupActor = setup?.actor;
+  const deletion = options?.kind === "reply" ? options.deletion : undefined;
   const mintFence: GitCredentialIssueInput["mintFence"] =
-    historicalRead || setupActor?.recovery || setupActor?.branchEdit
+    deletion && options?.kind === "reply"
       ? (send) =>
           db.transaction(async (tx) => {
+            const lease = options.options.dispatchLease;
+            if (lease?.owner.kind !== "outbox") throw new CoverageChangedError();
             await lockRemoteCoverage(tx, anchor.accountId, {
-              sessionGate: setupActor
-                ? () => lockRemoteSetupDispatch(tx, anchor, setupActor)
-                : undefined,
+              deletionOwned: true,
               nonWaiting: true,
             });
-            if (historicalRead) await lockHistoricalRead(tx, anchor, historicalRead);
-            if (setupActor?.branchEdit)
-              await lockBranchTarget(tx, anchor, setupActor.branchEdit.version, true);
-            const now = await finishRemoteFence(tx, anchor, undefined, "read", {
-              expectedRecoveryVersion: setupActor?.recovery?.version,
-            });
-            if (setupActor?.branchEdit && now >= setupActor.branchEdit.deadline)
-              throw new CoverageChangedError();
+            const { checkDeletionReplyFrame } =
+              await import("@/server/integrations/forge/deletion-replies");
+            await checkDeletionReplyFrame(tx, anchor, null, lease.owner, deletion, 1);
             send();
           })
-      : undefined;
+      : historicalRead || setupActor?.recovery || setupActor?.branchEdit
+        ? (send) =>
+            db.transaction(async (tx) => {
+              await lockRemoteCoverage(tx, anchor.accountId, {
+                sessionGate: setupActor
+                  ? () => lockRemoteSetupDispatch(tx, anchor, setupActor)
+                  : undefined,
+                nonWaiting: true,
+              });
+              if (historicalRead) await lockHistoricalRead(tx, anchor, historicalRead);
+              if (setupActor?.branchEdit)
+                await lockBranchTarget(tx, anchor, setupActor.branchEdit.version, true);
+              const now = await finishRemoteFence(tx, anchor, undefined, "read", {
+                expectedRecoveryVersion: setupActor?.recovery?.version,
+              });
+              if (setupActor?.branchEdit && now >= setupActor.branchEdit.deadline)
+                throw new CoverageChangedError();
+              send();
+            })
+        : undefined;
   return new RuntimeGitProvider(
     db,
     {
       remote: anchor,
+      reply: options?.kind === "reply",
+      replyDeletion: deletion,
       publication,
       ciRead: options?.kind === "ci" ? options.fence : undefined,
       setupActor,
@@ -269,20 +301,49 @@ function provider(
               db,
               anchor,
               { op, operation, fresh, actor: null, targetKind, mintFence },
-              selected ||
-                operation === "checkUserPushAccess" ||
-                (options?.kind === "forge" && options.branchIndependent)
-                ? branchIndependent
-                : undefined,
+              deletion
+                ? { branchIndependent: true, deletion: true }
+                : publication ||
+                    options?.kind === "reply" ||
+                    selected ||
+                    operation === "checkUserPushAccess" ||
+                    (options?.kind === "forge" && options.branchIndependent)
+                  ? branchIndependent
+                  : undefined,
             ),
       onCredentialUsed: (_, credential) => onUsed?.(credential),
     },
     {
       ...(options?.kind === "forge" ? options.readOptions : {}),
-      readOnly: publication ? publication.owner.producer.kind === "cleanup" : !selected?.recipe,
+      ...(options?.kind === "reply" ? options.options : {}),
+      readOnly: deletion
+        ? true
+        : options?.kind === "reply"
+          ? false
+          : publication
+            ? publication.owner.producer.kind === "archive"
+            : !selected?.recipe,
       historicalRead,
     },
   );
+}
+
+export function deletionReplyReader(
+  db: AppDb,
+  anchor: RemoteAnchor,
+  options: ForgeOperationOptions,
+  deletion: { requestId: string; token: string },
+): Pick<RuntimeGitProvider, "findCommentByMarker"> {
+  return provider(db, anchor, undefined, { kind: "reply", options, deletion });
+}
+
+export function createRemoteReplyProvider(
+  db: AppDb,
+  anchor: RemoteAnchor,
+  options: ForgeOperationOptions,
+) {
+  if (options.dispatchLease?.owner.kind !== "outbox") throw new CoverageChangedError();
+  return provider(db, anchor, undefined, { kind: "reply", options });
 }
 
 export function pinnedProvider(
@@ -293,6 +354,8 @@ export function pinnedProvider(
   RuntimeGitProvider,
   | "findPullRequests"
   | "getPullRequestStatus"
+  | "mergePullRequest"
+  | "updatePullRequest"
   | "recoverBranch"
   | "readForgeItem"
   | "createPullRequest"
@@ -337,6 +400,7 @@ export async function createRemoteProvider(
     | "branchRules"
     | "branchPolicyEvidence"
     | "repository"
+    | "getCommentTarget"
     | "getPullRequestTarget"
     | "listOpenPullRequestsByHead"
     | "getCollaboratorPermission"
@@ -348,7 +412,7 @@ export async function createRemoteProvider(
       expectedAnchor.accountId !== ref.accountId ||
       expectedAnchor.projectId !== ref.projectId ||
       expectedAnchor.remoteId !== ref.remoteId ||
-      expectedAnchor.purpose !== "automation"
+      (expectedAnchor.purpose !== "automation" && expectedAnchor.purpose !== "held_signing")
     )
       throw new CoverageChangedError();
     const { branchIndependent, ...readOptions } = options ?? {};

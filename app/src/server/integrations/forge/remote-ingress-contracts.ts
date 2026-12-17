@@ -31,6 +31,8 @@ const designationSchema = z.union([
 
 const frozenRoutingSchema = z.strictObject({
   semanticId: id,
+  pendingOriginal: z.strictObject({ deliveryId: id, receiptId: id }).optional(),
+  retraction: z.strictObject({ deliveryId: id, receiptId: id }).optional(),
   // Optional for retained version-one snapshots and inbox evidence.
   semanticHash: digest.optional(),
   designation: designationSchema.nullable(),
@@ -89,6 +91,7 @@ const frozenOccurrenceSchema = z.strictObject({
 export const forgeRoutingSnapshotSchema = z.strictObject({
   version: z.literal(1),
   authority: forgeRemoteAuthoritySchema.nullable(),
+  machine: z.strictObject({ binding: z.uuid(), staged: z.string().min(1).optional() }).optional(),
   occurrences: z.array(frozenOccurrenceSchema).max(32),
 });
 export type ForgeRoutingSnapshot = z.infer<typeof forgeRoutingSnapshotSchema>;

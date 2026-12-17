@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { and, arrayContains, asc, eq, inArray, isNull } from "drizzle-orm";
 import {
   accountIntegrations,
@@ -26,7 +27,11 @@ import {
   forgeRoutingAttemptId,
   readForgeRepositoryDefaultProject,
 } from "../routing/admission";
-import { readForgeMutationOrigin } from "../routing/mutation-origin";
+import {
+  readForgeMutationOrigin,
+  heldRetraction,
+  pendingRetraction,
+} from "../routing/mutation-origin";
 import type { NormalizedOccurrence } from "../routing/registry";
 import {
   forgeConnectionKey,
@@ -35,10 +40,10 @@ import {
   forgeRepositorySchema,
   type ForgeRemoteAuthority,
 } from "./contracts";
-import { normalizeCredentiallessForgeFacts } from "./core-facts";
+import { gitlabCiRequest, normalizeCredentiallessForgeFacts } from "./core-facts";
 import { normalizeGithub } from "./github/normalize";
 import { normalizeGitlab } from "./gitlab/normalize";
-import { forgeObservedRepository } from "./normalize";
+import { forgeObservedRepository, id, object } from "./normalize";
 import { resolveRemoteForgeProjectDesignation } from "./project-designation";
 import {
   isForgeRemoteActivated,
@@ -88,12 +93,14 @@ function normalizationRepository(input: RemoteHookRetryEnvelope, authority: Forg
 }
 
 /** Discovery uses the retained account prefix, never locks another destination out of order. */
-async function discoverDestinations(
+export async function discoverDestinations(
   tx: Tx,
-  input: RemoteHookRetryEnvelope,
+  target: Pick<
+    RemoteHookRetryEnvelope["target"],
+    "accountId" | "remoteId" | "provider" | "origin" | "forgeRepoId"
+  >,
   source: ForgeRemoteAuthority,
 ) {
-  const { target } = input;
   const rows = await tx
     .select({
       remoteId: projectGitRemotes.id,
@@ -246,6 +253,7 @@ async function freezeRouting(
   occurrence: NormalizedOccurrence,
   source: ForgeRemoteAuthority,
   discovery: Awaited<ReturnType<typeof discoverDestinations>>,
+  mode: "bind" | "preview" = "bind",
 ): Promise<Routing> {
   const { authorized, destinations, overflow } = discovery;
   const payload = forgePayloadSchema.parse(occurrence.payload);
@@ -259,11 +267,25 @@ async function freezeRouting(
       })
     : null;
   const semanticId = occurrence.occurrenceId;
-  await lockForgeCanonicalRouting(tx, source, {
-    conversationKey: occurrence.conversationKey,
-    subjectKey: occurrence.subjectKey,
-    semanticId,
-  });
+  if (mode === "bind")
+    await lockForgeCanonicalRouting(tx, source, {
+      conversationKey: occurrence.conversationKey,
+      subjectKey: occurrence.subjectKey,
+      semanticId,
+    });
+  const deletion = await heldRetraction(tx, occurrence, source);
+  if (deletion)
+    return {
+      semanticId,
+      designation: null,
+      owner: null,
+      ownerRefusal: null,
+      projectRefusal: null,
+      createProjectId: deletion.target.anchor.projectId,
+      destinations: [deletion.target],
+      candidates: [],
+      retraction: deletion.retraction,
+    };
   const conversationOwner = await readForgeCanonicalOwner(tx, source, occurrence);
   const requiresHead =
     payload.kind === "push" ||
@@ -345,7 +367,17 @@ async function freezeRouting(
     createProjectId = null;
     projectRefusal = "forge_automation_not_configured";
   }
+  const pendingOriginal =
+    mode === "bind" &&
+    !owner &&
+    !ownerRefusal &&
+    !projectRefusal &&
+    createProjectId &&
+    original === createProjectId
+      ? await pendingRetraction(tx, occurrence, source, createProjectId)
+      : undefined;
   const base = {
+    ...(pendingOriginal ? { pendingOriginal } : {}),
     semanticId,
     designation,
     destinations: [...destinations.values()],
@@ -357,6 +389,53 @@ async function freezeRouting(
   return { ...base, candidates: await frozenSubscriptions(tx, occurrence, base) };
 }
 
+/** Synthetic Test Match shares the local routing snapshot, never the signed receipt writer. */
+export async function previewRemoteRouting(
+  tx: Tx,
+  projectId: string,
+  occurrence: NormalizedOccurrence,
+): Promise<ForgeRoutingEvidence | { refused: string } | null> {
+  const payload = forgePayloadSchema.safeParse(occurrence.payload).data;
+  if (!payload) return null;
+  const r = projectGitRemotes;
+  const rows = await tx
+    .select({
+      remoteId: r.id,
+      accountId: r.accountId,
+      projectId: r.projectId,
+      epoch: r.forgeAutomationEpoch,
+      active: r.forgeAutomation,
+      origin: r.origin,
+    })
+    .from(r)
+    .where(
+      and(
+        eq(r.accountId, occurrence.accountId),
+        eq(r.projectId, projectId),
+        eq(r.forgeRepoId, payload.repository.id),
+        eq(r.origin, new URL(payload.repository.url).origin),
+      ),
+    );
+  if (!rows.length) return null;
+  const [ref] = rows;
+  if (!ref || rows.length !== 1) return { refused: "repository_identity_mismatch" } as const;
+  const authority = await prepareForgeRemoteAuthority(tx, ref);
+  if (
+    !authority ||
+    !sameRepositoryUrl(payload.repository.url, authority.repository.url, authority.provider) ||
+    occurrence.connectionKey !== connectionOf(authority).connectionKey ||
+    !(await revalidateForgeRemoteAuthority(tx, authority, { activation: "enabled" }))
+  )
+    return { refused: "forge_automation_not_configured" } as const;
+  const discovery = await discoverDestinations(
+    tx,
+    { ...ref, provider: authority.provider, forgeRepoId: authority.repository.id },
+    authority,
+  );
+  const routing = await freezeRouting(tx, occurrence, authority, discovery, "preview");
+  return { mode: "remote_ingress", authority, routing } satisfies ForgeRoutingEvidence;
+}
+
 async function firstBind(
   tx: Tx,
   { input, automation }: RemoteHookAdmittedDelivery,
@@ -366,7 +445,7 @@ async function firstBind(
     ? await prepareForgeRemoteAuthority(tx, input.target, automation)
     : null;
   if (!authority) return { version: 1, authority: null, occurrences: [] };
-  const discovery = await discoverDestinations(tx, input, authority);
+  const discovery = await discoverDestinations(tx, input.target, authority);
   const bots =
     input.target.provider === "gitlab"
       ? await tx
@@ -455,7 +534,11 @@ async function firstBind(
   return forgeRoutingSnapshotSchema.parse({ version: 1, authority, occurrences });
 }
 
-async function stageFacts(tx: Tx, input: RemoteHookRetryEnvelope) {
+async function stageFacts(
+  tx: Tx,
+  input: RemoteHookRetryEnvelope,
+  reservation?: { binding: string; phase: "reserve" | "consume" },
+) {
   const { target, source } = input;
   const repository = forgeRepositorySchema.parse({
     host: new URL(target.origin).host,
@@ -467,6 +550,15 @@ async function stageFacts(tx: Tx, input: RemoteHookRetryEnvelope) {
     authority: { provider: target.provider, accountId: target.accountId, repository },
     receivedAt: new Date(input.receivedAt),
   });
+  // Routing evidence only: preserve semantic keys and payload hashes on replay.
+  const pipelineId =
+    target.provider === "gitlab"
+      ? id(
+          input.event === "Pipeline Hook"
+            ? object(input.payload.object_attributes).id
+            : input.payload.pipeline_id,
+        )
+      : "";
   let admitted = false;
   for (const occurrence of facts)
     if (
@@ -474,6 +566,12 @@ async function stageFacts(tx: Tx, input: RemoteHookRetryEnvelope) {
         target,
         source,
         occurrence,
+        reservation: reservation && {
+          ...reservation,
+          pipelineId,
+          gitlabMr:
+            target.provider === "gitlab" ? gitlabCiRequest(input.event, input.payload) : undefined,
+        },
         signedGitlabId: input.signedGitlabMessage ? input.deliveryId : undefined,
       })) === "admitted"
     )
@@ -488,7 +586,11 @@ async function consume(
   const { target, forgeRouting: snapshot } = input;
   assertRemoteCoverageHeld(tx, target.accountId);
   if (!snapshot) return "rejected";
-  const { admitted: factsAdmitted, hasFacts } = await stageFacts(tx, input);
+  const { admitted: factsAdmitted, hasFacts } = await stageFacts(
+    tx,
+    input,
+    snapshot.machine && { binding: snapshot.machine.binding, phase: "consume" },
+  );
   const source = snapshot.authority;
   if (
     !source ||
@@ -540,9 +642,36 @@ async function consume(
 }
 
 /** @public Staged receiver and recovery share this exact first-bind and admission pair. */
-export function createForgeRemoteIngress(): RemoteHookConsumer {
-  return Object.assign(consume, { firstBind });
+export function createForgeRemoteIngress(options?: {
+  stageVerified?: VerifiedStage;
+}): RemoteHookConsumer {
+  if (!options) return Object.assign(consume, { firstBind });
+  const receiver: RemoteHookConsumer = (tx, d) => {
+    if (!d.input.forgeRouting?.machine) throw Error("Missing first-bound machine evidence");
+    return consume(tx, d);
+  };
+  receiver.firstBind = async (tx, d) => {
+    const snapshot = await firstBind(tx, d);
+    const binding = randomUUID();
+    const { hasFacts } = await stageFacts(tx, d.input, { binding, phase: "reserve" });
+    const { payload, event } = d.input;
+    const requiresStage =
+      snapshot.occurrences.length > 0 ||
+      !hasFacts ||
+      /release|tag/i.test(event) ||
+      (typeof payload.ref === "string" && payload.ref.startsWith("refs/tags/"));
+    const staged = requiresStage
+      ? await options.stageVerified?.(tx, { ...d, binding, snapshot })
+      : undefined;
+    if (requiresStage && !staged) throw Error("Verified Forge input staging required");
+    return forgeRoutingSnapshotSchema.parse({ ...snapshot, machine: { binding, staged } });
+  };
+  return receiver;
 }
+export type VerifiedStage = (
+  tx: Tx,
+  source: RemoteHookAdmittedDelivery & { binding: string; snapshot: ForgeRoutingSnapshot },
+) => Promise<string | undefined>;
 
 /** @public Historical webhook transport receipts alone are not Forge success evidence. */
 export async function readHistoricalForgeRoutingWinner(

@@ -1,3 +1,4 @@
+import { legacyParkSchema } from "@/server/git/verified-repository-owner";
 import { z } from "zod";
 import { sealedEnvelopeSchema } from "@/lib/sealed-secret";
 import { executionFetchCredentialWitnessSchema } from "@/server/git/remote-credential-contract";
@@ -34,6 +35,7 @@ export type SpawnRemoteCredential = z.infer<typeof spawnRemoteCredentialSchema>;
 export const spawnRepoExpirySchema = z.strictObject({
   repoUrl: z.string(),
   expiresAt: z.iso.datetime().nullable(),
+  legacyPark: legacyParkSchema.optional(),
   remote: spawnRemoteCredentialSchema.optional(),
 });
 export const spawnRepoExpiriesSchema = z.array(spawnRepoExpirySchema).max(65);

@@ -1,3 +1,4 @@
+import { maintenanceMode, maintenanceRead, upgradeRun } from "@/server/runtime/maintenance";
 import { githubAppCandidatesSql } from "../connection-candidates";
 import { and, eq } from "drizzle-orm";
 import { gitTokenBinding, sealSecret } from "@/lib/sealed-secret";
@@ -62,16 +63,34 @@ export async function mintCoverageInstallationToken(
     });
   } catch (error) {
     if (refusal) throw refusal;
+    const scope = maintenanceRead();
+    const heldUpgrade =
+      operation === "push" &&
+      scope?.kind === "upgrade" &&
+      scope.source === "github_app" &&
+      scope.runId === upgradeRun() &&
+      !!mintFence &&
+      scope.forgeRepoId === String(input.repoId);
+    if (heldUpgrade && error instanceof GithubAppApiError) throw error;
     const status = error instanceof GithubAppApiError ? error.status : null;
     if (status !== null && [401, 403, 404, 422].includes(status)) {
-      await db.transaction((tx) =>
-        bumpInstallationReconcile(tx, installationId, { inlineReconcile: false }),
-      );
+      const heldSigning =
+        operation === "branch_rules" &&
+        maintenanceMode() === "activation" &&
+        scope?.kind === "signing" &&
+        scope.runId === process.env.UNC_OBSERVER_RUN;
+      if (!heldSigning && !heldUpgrade)
+        await db.transaction((tx) =>
+          bumpInstallationReconcile(tx, installationId, { inlineReconcile: false }),
+        );
       if (operation === "branch_rules" && (status === 403 || status === 422)) {
         // The installation read distinguishes a permission upgrade from other mint refusals.
-        const live = await getForgeTokenMinter()
-          .getInstallation(Number(installationId))
-          .catch(() => null);
+        const minter = getForgeTokenMinter();
+        const live = await (
+          scope?.kind === "signing" && scope.automatic
+            ? minter.getInstallation(Number(installationId), undefined, mintFence)
+            : minter.getInstallation(Number(installationId))
+        ).catch(() => null);
         if (live?.permissions && !["read", "write"].includes(live.permissions.administration ?? ""))
           throw new GithubAppAdministrationReadRequiredError();
       }

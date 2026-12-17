@@ -14,6 +14,14 @@ import {
   type ReactNode,
 } from "react";
 import { useQueryClient, hashKey, type QueryClient, type QueryKey } from "@tanstack/react-query";
+import {
+  replaceColdRead,
+  refreshEligibility,
+  refreshDefaultChecks,
+  refreshProjectDefault,
+  refreshRetirements,
+  refreshWorkflowList,
+} from "@/lib/project-remote-writes";
 import { getQueryKey } from "@trpc/react-query";
 import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server";
 import { trpc, type TrpcUtils } from "@/components/providers";
@@ -874,10 +882,17 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       add(utils.account.listDeletionOutcomes.invalidate());
       // Membership and credential coverage affect every derived validity projection.
       add(utils.project.forgeAutomation.invalidate());
+      add(utils.projectRemotes.hookStatus.invalidate(undefined, replaceColdRead));
+      add(utils.projectRemotes.forgeAutomation.invalidate(undefined, replaceColdRead));
       add(utils.loop.list.invalidate());
       add(utils.loop.get.invalidate());
       // A deleted link target leaves every source's link list.
       add(utils.project.listLinks.invalidate());
+      // Project creation and membership change which remotes, and which grants, apply.
+      add(utils.projectRemotes.list.invalidate());
+      add(utils.projectRemotes.get.invalidate());
+      add(refreshRetirements(queryClient));
+      add(utils.projectRemotes.coverage.invalidate());
     }
     if (p.runtime) {
       p.runtime = false;
@@ -892,6 +907,8 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       add(utils.directory.listProjectIntegrations.invalidate());
       add(utils.directory.getAccountIntegration.invalidate());
       add(utils.project.forgeAutomation.invalidate());
+      add(utils.projectRemotes.hookStatus.invalidate(undefined, replaceColdRead));
+      add(utils.projectRemotes.forgeAutomation.invalidate(undefined, replaceColdRead));
       add(utils.loop.list.invalidate());
       add(utils.loop.get.invalidate());
     }
@@ -937,10 +954,11 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       for (const projectId of workflowProjects) {
         add(utils.loop.list.invalidate({ projectId }));
         add(utils.project.forgeAutomation.invalidate({ projectId }));
-        add(utils.workflow.list.invalidate({ projectId }));
+        add(utils.projectRemotes.hookStatus.invalidate({ projectId }, replaceColdRead));
+        add(utils.projectRemotes.forgeAutomation.invalidate({ projectId }, replaceColdRead));
         add(utils.workflow.matrix.invalidate({ projectId }));
         add(utils.workflow.get.invalidate({ projectId }));
-        add(utils.workflow.childConfigs.invalidate({ projectId }));
+        add(utils.workflow.childConfigs.invalidate({ projectId }, replaceColdRead));
         add(utils.task.projectSetupSlice.invalidate({ projectId }));
         add(utils.task.validationSlice.invalidate({ projectId }));
         add(utils.task.taskMetaSlice.invalidate({ projectId }));
@@ -952,22 +970,23 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
     if (p.projectProjects.size > 0) {
       const projectIds = [...p.projectProjects];
       p.projectProjects.clear();
-      add(utils.project.list.invalidate());
-      add(utils.project.listForAccount.invalidate());
+      add(utils.project.list.invalidate(undefined, replaceColdRead));
+      add(utils.project.listForAccount.invalidate(undefined, replaceColdRead));
       add(utils.project.artifactViewer.invalidate());
       add(utils.loop.get.invalidate());
       // Every source lists its link targets' slugs, and the changed project
       // may be one of them (rename) or a source (link added or removed).
       add(utils.project.listLinks.invalidate());
+      add(utils.projectRemotes.list.invalidate(undefined, replaceColdRead));
       for (const projectId of projectIds) {
         add(resetRepositoryReads(queryClient, projectId));
-        add(utils.project.get.invalidate({ id: projectId }));
+        add(utils.projectRemotes.get.invalidate({ projectId }, replaceColdRead));
         add(utils.project.getWebhookStatus.invalidate({ id: projectId }));
-        add(utils.playbook.listForProject.invalidate({ projectId }));
+        add(refreshEligibility(utils, projectId));
         add(utils.project.forgeAutomation.invalidate({ projectId }));
+        add(utils.projectRemotes.hookStatus.invalidate({ projectId }, replaceColdRead));
+        add(utils.projectRemotes.forgeAutomation.invalidate({ projectId }, replaceColdRead));
         add(utils.loop.list.invalidate({ projectId }));
-        // The repository gates a collab's goal-workflow options.
-        add(utils.workflow.childConfigs.invalidate({ projectId }));
         add(utils.task.agentSlice.invalidate({ projectId }));
         add(utils.task.joinableRolesSlice.invalidate({ projectId }));
         add(utils.task.getValidationTarget.invalidate({ projectId }));
@@ -1022,6 +1041,11 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
           // Before the batch: a read answered after this point may predate it.
           bumpRepositorySignal();
           cancelAllHistoricalBranchOpens();
+          void trackResourceRead(
+            observeClientWork(
+              utils.directory.integrationCapabilities.invalidate(undefined, replaceColdRead),
+            ),
+          );
           void markProjectMembershipChanged(queryClient);
           pendingRef.current.projectList = true;
           scheduleFlush();
@@ -1119,12 +1143,14 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
           break;
 
         case "workflowChanged":
-          pendingRef.current.workflowProjects.add(signal.projectId);
-          scheduleFlush();
-          break;
-
         case "roleChanged":
-          pendingRef.current.roleProjects.add(signal.projectId);
+          // A move may commit before the coalesced refresh, even without
+          // an observer. Retire each superseded decision input on receipt.
+          void trackResourceRead(
+            observeClientWork(refreshWorkflowList(utils, signal.projectId).then(() => undefined)),
+          );
+          if (signal.type === "roleChanged") pendingRef.current.roleProjects.add(signal.projectId);
+          else pendingRef.current.workflowProjects.add(signal.projectId);
           scheduleFlush();
           break;
 
@@ -1151,6 +1177,16 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
         case "projectChanged":
           bumpRepositorySignal(signal.projectId);
           cancelHistoricalBranchOpensForProject(signal.projectId);
+          // Fence branch verdicts before publishing the replacement default.
+          void trackResourceRead(
+            observeClientWork(
+              Promise.allSettled([
+                refreshDefaultChecks(utils, signal.projectId),
+                refreshProjectDefault(utils, signal.projectId),
+                refreshRetirements(queryClient, signal.projectId),
+              ]).then(() => undefined),
+            ),
+          );
           void trackResourceRead(observeClientWork(invalidateListedProjectDoneReads(queryClient)));
           setLatestProjectChange({ projectId: signal.projectId, slug: signal.slug });
           pendingRef.current.projectProjects.add(signal.projectId);

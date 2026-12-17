@@ -161,6 +161,8 @@ export interface SeedRecoveryProgress {
   pending?: SeedTarget[];
   nextCursor?: string | null;
   done?: boolean;
+  unfinished?: boolean;
+  held?: number;
 }
 
 /** Bounded recovery; settled rows and outstanding demands survive process restarts. */
@@ -173,6 +175,7 @@ export async function reconcileIntegrationLoopSeeds(
     maxPages?: number;
     maxMs?: number;
     progress?: SeedRecoveryProgress;
+    startup?: boolean;
     /** Explicit staged Forge lane; keep scalar Forge and Slack on their own job. */
     mode?: "scalar" | "remote-forge" | "slack";
   } = {},
@@ -207,10 +210,23 @@ export async function reconcileIntegrationLoopSeeds(
     if (!provider?.listSeedTargets) break;
     if (!progress.pending) {
       try {
-        const pageInput = { cursor: progress.cursor, limit };
+        const pageInput = {
+          cursor: progress.cursor,
+          limit,
+          ...(options.startup ? { includeSettled: true } : {}),
+        };
         const page =
           options.mode === "remote-forge" && (provider.id === "github" || provider.id === "gitlab")
-            ? await listRemoteForgeSeedTargets(db, provider.id, pageInput)
+            ? await listRemoteForgeSeedTargets(
+                db,
+                provider.id,
+                pageInput,
+                options.startup
+                  ? () => {
+                      progress.held = (progress.held ?? 0) + 1;
+                    }
+                  : undefined,
+              )
             : await provider.listSeedTargets(db, pageInput);
         options.signal?.throwIfAborted();
         pages++;
@@ -242,7 +258,10 @@ export async function reconcileIntegrationLoopSeeds(
             // Nonwaiting and scheduler-only: never wait here while retaining provider owners.
             const lock = await tx.execute<{ locked: boolean }>(sql`SELECT pg_try_advisory_xact_lock(
             hashtextextended(${seedTargetLockKey(target.projectId, provider.id, storageKey)}, 0)) AS locked`);
-            if (!lock.rows[0]?.locked) return false;
+            if (!lock.rows[0]?.locked) {
+              if (options.startup) progress.unfinished = true;
+              return false;
+            }
             if (provider.seedCatalogVersion !== undefined) {
               const check = await tx.execute<{ pending: boolean }>(
                 sql`SELECT ${seedTargetPendingSql(
@@ -252,6 +271,18 @@ export async function reconcileIntegrationLoopSeeds(
                   provider.seedCatalogVersion,
                 )} AS pending`,
               );
+              if (options.startup) {
+                const verification = await tx.execute<{ outstanding: boolean }>(
+                  sql`SELECT ${seedTargetPendingSql(
+                    target.projectId,
+                    provider.id,
+                    storageKey,
+                    provider.seedCatalogVersion,
+                    true,
+                  )} AS outstanding`,
+                );
+                if (verification.rows[0]?.outstanding) progress.unfinished = true;
+              }
               if (!check.rows[0]?.pending) return false;
             }
             options.signal?.throwIfAborted();
@@ -303,6 +334,7 @@ export async function reconcileIntegrationLoopSeeds(
       progress.cursor = undefined;
     } else progress.cursor = progress.nextCursor;
   }
+  if (options.startup && (failed || attempted || !providers.length)) progress.unfinished = true;
   progress.done = progress.providerIndex >= providers.length;
   if (failed)
     logRoutingDiagnostic({ stage: "worker", code: "retryable_failure", reason: "delivery_failed" });
@@ -398,5 +430,29 @@ export function createIntegrationLoopSeedJob(
       // An unfinished cycle continues at base cadence.
       return { worked: attempted > 0 || !progress.done };
     },
+  };
+}
+
+/** Volatile cursors only accelerate a single scan. Durable applied versions and
+ * demands, including those in backoff, are authoritative on every restart. */
+export function createSeedCatchUp(db: AppDb, mode: "slack" | "remote-forge") {
+  let progress: SeedRecoveryProgress = { providerIndex: 0 };
+  return async (
+    budget: { maxPages?: number; maxTargets?: number; maxMs?: number; pageSize?: number } = {},
+  ) => {
+    const result = await reconcileIntegrationLoopSeeds(db, {
+      ...budget,
+      mode,
+      startup: true,
+      progress,
+    });
+    const { done, unfinished, held = 0 } = progress;
+    if (done) progress = { providerIndex: 0 };
+    return {
+      ...result,
+      held,
+      status: !done ? "scanning" : unfinished ? "retry" : held ? "held" : "settled",
+      retryInMs: done && unfinished ? 1000 : 0,
+    } as const;
   };
 }

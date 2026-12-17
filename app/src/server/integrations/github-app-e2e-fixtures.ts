@@ -16,6 +16,8 @@ export async function seedGithubAppInstallationFixture(
     repositorySelection: "all" | "selected";
     /** A full name takes its position as its id; an entry with `repoId` keeps that id. */
     repositories: (string | { fullName: string; repoId: string })[];
+    /** Records the push permissions an installation needs; `capabilities` replaces them. */
+    pushReady?: boolean;
     state: "active" | "suspended" | "sync_failed" | "uninstalled";
     /** A fresh installation permission snapshot, as a completed capability read records. */
     capabilities?: { permissions: Record<string, "read" | "write"> };
@@ -38,14 +40,25 @@ export async function seedGithubAppInstallationFixture(
       suspendedAt: input.state === "suspended" ? now.toISOString() : null,
       boundByUserId: userId,
       coverageSyncedAt: now.toISOString(),
-      ...(input.capabilities && {
-        capabilities: {
-          events: ["push"],
-          permissions: input.capabilities.permissions,
-          appPermissions: input.capabilities.permissions,
-          checkedAt: now.toISOString(),
-        },
-      }),
+      ...(input.capabilities
+        ? {
+            capabilities: {
+              events: ["push"],
+              permissions: input.capabilities.permissions,
+              appPermissions: input.capabilities.permissions,
+              checkedAt: now.toISOString(),
+            },
+          }
+        : input.pushReady
+          ? {
+              capabilities: {
+                checkedAt: now.toISOString(),
+                events: null,
+                appPermissions: null,
+                permissions: { contents: "write", workflows: "write", metadata: "read" },
+              },
+            }
+          : {}),
     },
     coverage:
       input.state === "uninstalled"

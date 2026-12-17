@@ -39,6 +39,7 @@ const presenceSchema = z.object({
   activeConnectionSeq: z.number().int().nonnegative(),
   capabilities: z.array(z.string()),
   ready: z.boolean(),
+  maintenanceRun: z.uuid().optional(),
 });
 const requestSchema = z.object({
   session: presenceSchema,
@@ -140,7 +141,8 @@ export class RuntimeReplicaRouter implements RuntimeReplicaPort {
                 s.connectionId === session.connectionId &&
                 s.activeConnectionSeq === session.activeConnectionSeq,
             );
-          if (!localSession) throw new SessionSupersededError("Runtime relay session changed");
+          if (!localSession || session.maintenanceRun !== localSession.maintenanceRun)
+            throw new SessionSupersededError("Runtime relay session changed");
           const missingCapabilities = request.requiredCapabilities.filter(
             (capability) => !localSession.capabilities.includes(capability),
           );

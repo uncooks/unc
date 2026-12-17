@@ -293,6 +293,10 @@ async fn bind_operation(
             expected_repository_id: Some(expected),
             ..
         }
+        | MergePullRequest {
+            expected_repository_id: Some(expected),
+            ..
+        }
         | PushBranch {
             expected_repository_id: Some(expected),
             ..
@@ -357,12 +361,32 @@ async fn bind_operation(
             ..
         } => expected_repository_id,
         ReadCommitChecks {
+            separate_pipelines,
+            prove_tag_exclusions,
+            retained_pipeline_ids,
             verify_empty_commit,
             expected_pull_request_id,
             expected_repository_id,
             sha,
             pull_request_number,
         } => {
+            if (!retained_pipeline_ids.is_empty()
+                && (*separate_pipelines != Some(true)
+                    || (expected_pull_request_id.is_none() && prove_tag_exclusions.is_none())
+                    || retained_pipeline_ids.len() > 100
+                    || retained_pipeline_ids.iter().any(|id| {
+                        !id.parse::<u64>()
+                            .is_ok_and(|n| n > 0 && n.to_string() == *id)
+                    })))
+                || prove_tag_exclusions.is_some()
+                    && (*prove_tag_exclusions != Some(true) || *separate_pipelines != Some(true))
+                || separate_pipelines.is_some()
+                    && (*separate_pipelines != Some(true) || *verify_empty_commit != Some(true))
+            {
+                return Err(transport::ProviderError::invalid(
+                    "invalid scoped pipeline proof",
+                ));
+            }
             if expected_pull_request_id.is_some()
                 != (verify_empty_commit == &Some(true) && pull_request_number.is_some())
             {

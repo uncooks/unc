@@ -1,3 +1,4 @@
+import { stagedPrompt } from "../outbound/forge-lane";
 import { createForgeChannelRead } from "./channel-read";
 import type { ChannelReadOperation } from "../routing/registry";
 import type {
@@ -10,7 +11,7 @@ import { assertSendAuthorityProof } from "../routing/registry";
 import {
   forgeAuthorityKind,
   forgeConversationKey,
-  forgeCoordinatesSchema,
+  forgeSendCoordinatesSchema,
   forgeLogicalCoordinates,
   type ForgeProvider,
 } from "./contracts";
@@ -27,7 +28,7 @@ export function forgeSendFence(provider: ForgeProvider, input: OutboundDestinati
   const key =
     input.subject === "connection_user"
       ? input.connection.connectionKey
-      : forgeCoordinatesSchema.parse(
+      : forgeSendCoordinatesSchema.parse(
           input.subject === "task_channel"
             ? input.channelRow.coordinates
             : input.destination.coordinates,
@@ -49,6 +50,7 @@ export async function recheckForgeSendDestination(
   assertSendAuthorityProof(tx, input, proof);
   if (input.subject === "connection_user") {
     if (!("identity_hold" in input.authorization)) return { refused: "destination_unauthorized" };
+    if (stagedPrompt(input.outboxRow)) return { ok: true as const };
     const origin = await resolveForgeIdentityPromptOrigin(tx, input.authorization.identity_hold);
     return origin ? { ok: true as const } : { refused: "destination_unauthorized" };
   }

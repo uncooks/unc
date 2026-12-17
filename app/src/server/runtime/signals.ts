@@ -1,3 +1,5 @@
+import { settleTransportReceipt } from "@/server/engine/input-transport";
+import { maintenanceMode } from "./maintenance";
 import { LifecycleCorruptionError } from "@/server/lifecycle/reducer";
 import type { AgentResourceUsage } from "@/lib/agent-resource-usage";
 import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
@@ -4525,6 +4527,31 @@ async function handleRuntimeSignalCore(
             await boundary.settle(Promise.resolve(committed), [owner.taskId]);
           });
       };
+      // A stream barrier supersedes lifecycle state, not the verdict of an
+      // earlier attempt which no longer appears in the snapshot.
+      if (
+        receiptTx &&
+        runtimeId &&
+        (!streamObsoleteReason || streamObsoleteReason === "sequence_superseded") &&
+        (signal.type === "AgentStateChanged" || signal.type === "InputDeliveryDropped") &&
+        signal.spawnIncarnationId
+      ) {
+        const ids =
+          signal.type === "InputDeliveryDropped"
+            ? signal.deliveryAttemptIds
+            : signal.startedDeliveryId
+              ? [signal.startedDeliveryId]
+              : [];
+        for (const attemptId of ids)
+          await settleTransportReceipt(receiptTx, {
+            attemptId,
+            agentId: Number(signal.agentId),
+            runtimeId,
+            executionGeneration: signal.executionGeneration ?? 0,
+            incarnation: signal.spawnIncarnationId,
+            verdict: signal.type === "InputDeliveryDropped" ? "dropped" : "started",
+          });
+      }
       if (streamObsoleteReason) {
         await confirmSupersededTargetCheckout(streamObsoleteReason);
         await journalObsoleteRuntimeAgentFact(streamObsoleteReason);
@@ -4807,6 +4834,26 @@ async function handleRuntimeSignalCore(
               (signal.spawnIncarnationId === undefined ||
                 current.turnIncarnationId === signal.spawnIncarnationId)
             ) {
+              const parked =
+                current.executionRepo?.kind === "git" && current.executionRepo.legacyPark
+                  ? current.executionRepo
+                  : null;
+              const installed = parked ? { ...parked } : null;
+              if (installed?.legacyPark) {
+                const park = installed.legacyPark;
+                if (
+                  !signal.spawnIncarnationId ||
+                  park.runtimeId !== runtimeId ||
+                  park.executionGeneration !== generation ||
+                  park.worktreePath !== signal.worktreePath ||
+                  current.worktreePath !== park.worktreePath
+                ) {
+                  dropAtExecutionFence("execution_generation_mismatch", agentId);
+                  await journalObsoleteRuntimeAgentFact("execution_generation_mismatch");
+                  return;
+                }
+                delete installed.legacyPark;
+              }
               const processIdentity = runtimeLifecyclePayloadIdentity({
                 agentId,
                 runtimeId,
@@ -4875,8 +4922,10 @@ async function handleRuntimeSignalCore(
                             turnIncarnationId: current.turnIncarnationId,
                             turnEpoch: current.turnEpoch,
                             lastSpawnAt: current.lastSpawnAt,
+                            ...(parked ? { executionRepo: parked } : {}),
                           },
                           changes: {
+                            ...(installed ? { executionRepo: installed } : {}),
                             runtimeId: current.runtimeId,
                             executionGeneration: current.executionGeneration,
                             pid: signal.pid,
@@ -9460,6 +9509,8 @@ async function closeRuntimeSessionSteps(
   if (authority)
     markRuntimeUnready(runtimeId, authority.connectionId, authority.activeConnectionSeq);
 
+  if (maintenanceMode() && authority) return releaseRuntimeLease(db, runtimeId, authority, signal);
+
   // These in-memory effects are runtime-keyed too: a stale socket must not
   // reject a replacement's waiters. Hold durable
   // authority across each synchronous effect just as we do for DB mutations.
@@ -9717,6 +9768,16 @@ async function closeRuntimeSessionSteps(
     );
   }
 
+  if (ownerConflict && options.retainOnOwnerConflict) return "incomplete";
+  return releaseRuntimeLease(db, runtimeId, authority, signal);
+}
+
+async function releaseRuntimeLease(
+  db: AppDb,
+  runtimeId: string,
+  authority?: SessionAuthority,
+  signal?: AbortSignal,
+): Promise<RuntimeSessionCloseResult> {
   // Clear durable authority only after every effect that needs to prove it.
   // Do NOT clear connectedAt on disconnect. Its semantics are "first-or-most-recent
   // connection timestamp", not "live-connection timestamp". The handshake gate in
@@ -9739,7 +9800,7 @@ async function closeRuntimeSessionSteps(
         ),
       )
       .returning();
-  if (ownerConflict && options.retainOnOwnerConflict) return "incomplete";
+
   const disconnectedRows = await db
     .transaction(async (tx) => {
       await lockRuntimeAuthorityGates(tx, [runtimeId], "update");

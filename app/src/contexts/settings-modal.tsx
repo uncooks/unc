@@ -17,7 +17,8 @@ import { usePageScopedStack } from "@/hooks/use-page-scoped-stack";
 
 interface ProjectSettingsFocus {
   memoryId?: string;
-  focus?: "webhook";
+  focus?: "webhook" | "forge";
+  remoteId?: string;
 }
 
 export type SettingsModalTarget =
@@ -121,7 +122,7 @@ export function SettingsModalProvider({ children }: { children: React.ReactNode 
   const clearProjectFocus = useCallback(() => {
     setTarget((t) =>
       t?.kind === "project" && (t.memoryId || t.focus)
-        ? { ...t, memoryId: undefined, focus: undefined }
+        ? { ...t, memoryId: undefined, focus: undefined, remoteId: undefined }
         : t,
     );
   }, []);

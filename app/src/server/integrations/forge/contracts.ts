@@ -201,8 +201,31 @@ export const forgeCoordinatesSchema = z.strictObject({
 });
 export type ForgeCoordinates = z.infer<typeof forgeCoordinatesSchema>;
 export const forgeRemoteCoordinatesSchema = forgeCoordinatesSchema.extend({
+  sourceAuthority: forgeRemoteAuthoritySchema.optional(),
   authority: forgeRemoteAuthoritySchema,
 });
+export const forgeReplyCoordinatesSchema = forgeRemoteCoordinatesSchema.required({
+  sourceAuthority: true,
+});
+export type ForgeReplyCoordinates = z.infer<typeof forgeReplyCoordinatesSchema>;
+export const forgePromptCoordinatesSchema = forgeReplyCoordinatesSchema.extend({
+  prompt: z.strictObject({
+    credentialKey: z.string(),
+    holdId: z.uuid(),
+    receiptId: z.uuid(),
+    sender: forgeIdSchema,
+    key: z.string().startsWith("forge-hold:"),
+    generation: z.number().int(),
+    expiresAt: z.iso.datetime(),
+  }),
+});
+export type ForgePromptCoordinates = z.infer<typeof forgePromptCoordinatesSchema>;
+export const forgeSendCoordinatesSchema = z.union([
+  forgePromptCoordinatesSchema,
+  forgeCoordinatesSchema,
+  forgeReplyCoordinatesSchema,
+]);
+export type ForgeSendCoordinates = z.infer<typeof forgeSendCoordinatesSchema>;
 /** Public identity accepts public destination DTOs as well as full frozen channel coordinates. */
 export const forgeLogicalCoordinatesSchema = z.object({
   host: forgeHostSchema,
@@ -446,6 +469,7 @@ export const forgeCoreStatePayloadSchema = z.strictObject({
       pipelineSha: fullGitShaSchema.optional(),
       sourceSha: fullGitShaSchema.optional(),
       mergeRequestIid: coreNumber.optional(),
+      terminalPipelineId: forgeIdSchema.optional(),
       terminal: z.boolean().optional(),
       branch: z.string().min(1).max(1024).optional(),
     })

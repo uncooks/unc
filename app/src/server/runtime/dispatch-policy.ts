@@ -16,6 +16,7 @@ export function pinnedSocketPolicy(
   const staged =
     command.type === "ProviderOp" &&
     (command.pinnedPublication === true ||
+      (command.op.type === "mergePullRequest" && command.op.expectedRepositoryId !== undefined) ||
       (command.op.type === "createPullRequest" && command.op.expectedHeadSha !== undefined) ||
       (command.op.type === "listForgeItems" && command.op.recoveryBranch !== undefined));
   if (!staged && policy?.kind !== PINNED_PR_POLICY) return;

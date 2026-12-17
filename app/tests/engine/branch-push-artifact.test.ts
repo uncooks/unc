@@ -44,25 +44,6 @@ vi.mock("@/server/git/repository-conflict", async (importOriginal) => {
     ),
   };
 });
-vi.mock("@/server/git/remote-connection", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/git/remote-connection")>();
-  return {
-    ...actual,
-    requireRemoteSelection: vi.fn(
-      async (...args: Parameters<typeof actual.requireRemoteSelection>) => {
-        try {
-          const selection = await actual.requireRemoteSelection(...args);
-          historical.selections.push(true);
-          return selection;
-        } catch (error) {
-          historical.selections.push(false);
-          throw error;
-        }
-      },
-    ),
-  };
-});
-
 const BRANCH = "unc/frozen";
 const RUNNING_HEAD = "b".repeat(40);
 const STALE_HEAD = "a".repeat(40);
@@ -344,6 +325,20 @@ it.each(["explicit", "known", "missing", "mismatch"] as const)(
 describe("historical branch e2e fixture evidence", () => {
   it("reaches the real resolver's repository check with A's coordinates, and each transition denies at its stage", async () => {
     const { db, pglite } = await createTestDatabase();
+    const connection = await import("@/server/git/remote-connection");
+    const select = connection.requireRemoteSelection;
+    const selection = vi
+      .spyOn(connection, "requireRemoteSelection")
+      .mockImplementation(async (...args) => {
+        try {
+          const proof = await select(...args);
+          historical.selections.push(true);
+          return proof;
+        } catch (error) {
+          historical.selections.push(false);
+          throw error;
+        }
+      });
     try {
       const s = await scaffoldTask(db, { withWorker: false });
       const [{ e2eRouter }, { taskRouter }] = await Promise.all([
@@ -466,6 +461,7 @@ describe("historical branch e2e fixture evidence", () => {
       expect(historical.pinned).toEqual([null]);
       expect(historical.selections).toEqual([]);
     } finally {
+      selection.mockRestore();
       vi.unstubAllEnvs();
       await destroyTestDatabase(pglite);
     }

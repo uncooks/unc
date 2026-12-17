@@ -10,6 +10,8 @@ import {
 } from "./contracts";
 import { FORGE_OWNER_RESOLVER } from "./routing-types";
 
+export const CI_FOLLOWUP_TEMPLATE = "{payload.failureSummary}";
+
 export interface ForgeSeedDefinition {
   definition: z.input<typeof createLoopInput>;
   options: NonNullable<Parameters<typeof seedProjectLoop>[3]>;
@@ -313,7 +315,7 @@ export function forgeSeedDefinitions(
           ...renamedLogFirst,
           config: {
             ...renamedLogFirst.config,
-            messages: { [`${provider}.${event}`]: "{payload.failureSummary}" },
+            messages: { [`${provider}.${event}`]: CI_FOLLOWUP_TEMPLATE },
           },
         },
         {

@@ -16,6 +16,41 @@ import { CI_FAILED_CONCLUSIONS } from "./ci-aggregate";
 type InventoryRead = Extract<CommitChecks, { status: "ok" }>;
 type FailedJob = InventoryRead["failedJobs"][number];
 
+/** Represent each failed pipeline by its failed jobs and bridges, or by
+ * the parent itself when GitLab provides no failed children (e.g. invalid YAML). */
+export function scopedGitlabFailures(read: InventoryRead) {
+  const lanes = new Map<string, Map<string, string>>();
+  function lane(id: string) {
+    const checks = lanes.get(id) ?? new Map<string, string>();
+    lanes.set(id, checks);
+    return checks;
+  }
+  for (const item of read.items) {
+    if (
+      item.pipelineId &&
+      (item.kind === "job" || item.kind === "bridge") &&
+      CI_FAILED_CONCLUSIONS.has(item.conclusion ?? "")
+    )
+      lane(item.pipelineId).set(item.name, item.name);
+  }
+  for (const s of read.settlements) {
+    const id = s.progress?.pipelineId;
+    if (s.kind !== "completed" || id === undefined) continue;
+    for (const name of s.failed) lane(String(id)).set(name, s.errorByCheck?.[name] ?? name);
+  }
+  for (const item of read.items) {
+    if (
+      item.kind === "pipeline" &&
+      !lanes.has(item.id) &&
+      CI_FAILED_CONCLUSIONS.has(item.conclusion ?? "")
+    )
+      lane(item.id).set(item.name, item.name);
+  }
+  return [...lanes.values()]
+    .flatMap((checks) => [...checks].map(([name, error]) => ({ name, error })))
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+}
+
 /** One failed job's provider details and its attached log and artifact zip, when it has them. */
 export interface CiJobRead {
   job: FailedJob;
@@ -141,9 +176,11 @@ export function createCiFailureNotice(
   return formatCiFailureNotice(
     {
       headSha,
-      failedNames: read.items
-        .filter((item) => CI_FAILED_CONCLUSIONS.has(item.conclusion ?? ""))
-        .map((item) => item.name),
+      failedNames: read.items.some((i) => i.kind === "pipeline" && i.pipelineId)
+        ? scopedGitlabFailures(read).map((f) => f.name)
+        : read.items
+            .filter((item) => CI_FAILED_CONCLUSIONS.has(item.conclusion ?? ""))
+            .map((item) => item.name),
       cancelledNames: cancelledCiNames(read),
       jobs: jobs.map(({ job, log, artifacts: zip }) => ({
         name: job.name,

@@ -135,7 +135,7 @@ fn prepare_rewrap(
 pub const RUNTIME_ALREADY_CONNECTED_CLOSE_CODE: u16 = 4409;
 pub(crate) const MAX_JAVASCRIPT_SAFE_INTEGER: u64 = 9_007_199_254_740_991;
 
-fn canonical_uuid<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn canonical_uuid<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<uuid::Uuid, D::Error> {
     let raw = String::deserialize(deserializer)?;
@@ -951,6 +951,13 @@ pub struct WireGitPushSshPermission {
     allowed: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireRequestHead {
+    number: u64,
+    sha: String,
+}
+
 // SpawnAgent carries substantially more data than other variants by design.
 #[allow(clippy::large_enum_variant)]
 #[derive(Deserialize)]
@@ -981,6 +988,12 @@ pub enum WireCommand {
             skip_serializing_if = "Option::is_none"
         )]
         pinned_publication: Option<bool>,
+        #[serde(
+            default,
+            rename = "upgradeRead",
+            skip_serializing_if = "Option::is_none"
+        )]
+        upgrade_read: Option<bool>,
         op: crate::types::ProviderOperation,
         #[serde(rename = "resultFeatures", default)]
         result_features: Vec<crate::types::ProviderResultFeature>,
@@ -1321,6 +1334,8 @@ pub enum WireCommand {
         auth_scheme: Option<crate::types::GitAuthScheme>,
     },
     FetchRepo {
+        #[serde(default, rename = "requestHead")]
+        request_head: Option<WireRequestHead>,
         #[serde(default, rename = "deadlineMs")]
         deadline_ms: Option<u64>,
         #[serde(default)]
@@ -1982,6 +1997,7 @@ impl WireMcpServerEntry {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WireGitConfig {
+    pub legacy_park: Option<crate::types::LegacyPark>,
     pub repo_url: String,
     pub verified_owner: VerifiedRepoOwner,
     pub git_token: Option<WireSecret>,
@@ -4936,6 +4952,7 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             op,
             result_features,
             pinned_publication: _,
+            upgrade_read: _,
             admitted_at,
         } => Ok(Command::ProviderOp {
             provider,
@@ -5000,7 +5017,21 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             continue_input,
         } => {
             config.guardrail_policy.validate()?;
+            let legacy_park = git_config.as_ref().and_then(|gc| gc.legacy_park.clone());
+            if legacy_park.as_ref().is_some_and(|park| {
+                park.execution_generation != execution_generation
+                    || park.spawn_incarnation_id.is_nil()
+                    || !park.worktree_path.is_absolute()
+                    || park.published_heads.len() > 4096
+                    || park
+                        .published_heads
+                        .iter()
+                        .any(|sha| sha.len() != 40 || !sha.bytes().all(|c| c.is_ascii_hexdigit()))
+            }) {
+                return Err("invalid legacy checkout witness".into());
+            }
             let spawn = SpawnConfig {
+                legacy_park,
                 model: config.model,
                 execution_generation: Some(execution_generation),
                 effort: config.effort,
@@ -5544,6 +5575,7 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             auth_scheme,
         }),
         WireCommand::FetchRepo {
+            request_head,
             agent_id,
             repo_url,
             verified_owner,
@@ -5561,7 +5593,18 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
             if deadline_ms.is_some_and(|value| value == 0 || value > 9_007_199_254_740_991) {
                 return Err("FetchRepo deadline is invalid".into());
             }
+            if let Some(head) = &request_head {
+                if branch.is_some()
+                    || deadline_ms.is_none()
+                    || head.number == 0
+                    || head.number > 9_007_199_254_740_991
+                {
+                    return Err("Invalid request head selector".into());
+                }
+                validate_optional_remote_sha(Some(&head.sha), "requestHead.sha")?;
+            }
             Ok(Command::FetchRepo {
+                request_head: request_head.map(|h| (h.number, h.sha)),
                 agent_id: AgentId::new(agent_id),
                 repo_url,
                 verified_owner,
@@ -6901,6 +6944,14 @@ mod tests {
                 },
                 "gitConfig": {
                     "repoUrl": "https://github.com/owner/repo", "verifiedOwner": {"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"},
+                    "legacyPark": {
+                        "frozenRepoUrl":"https://github.com/owner/repo",
+                        "runtimeId":"01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                        "executionGeneration":7,
+                        "spawnIncarnationId":"00000000-0000-4000-8000-000000000006",
+                        "worktreePath":"/repos/worktrees/github.com-owner-repo/42",
+                        "publishedHeads":[]
+                    },
                     "authScheme": "github_token", "gitToken": "ghp_test123",
                     "worktree": {
                         "type": "Branch",
@@ -6940,6 +6991,7 @@ mod tests {
                 assert_eq!(agent_id.0, "42");
                 assert_eq!(adapter, "claude");
                 assert_eq!(spawn.model, "sonnet");
+                assert_eq!(spawn.legacy_park.as_ref().unwrap().execution_generation, 7);
                 assert_eq!(spawn.execution_generation, Some(7));
                 assert_eq!(
                     spawn.spawn_incarnation_id,
@@ -9228,6 +9280,23 @@ mod tests {
             } else {
                 assert!(command.is_err());
             }
+        }
+    }
+
+    #[test]
+    fn bounded_fetch_validates_request_head() {
+        for (number, sha, branch, valid) in [
+            (3, "a".repeat(40), None, true),
+            (0, "a".repeat(40), None, false),
+            (3, "0".repeat(40), None, false),
+            (3, "c".repeat(39), None, false),
+            (3, "b".repeat(40), Some("main"), false),
+        ] {
+            let raw = serde_json::json!({"v":PROTOCOL_VERSION,"kind":"command","commandId":"fetch",
+                "command":{"type":"FetchRepo","agentId":"1","repoUrl":"https://forge/repo", "verifiedOwner": {"provider":"gitlab","forgeOrigin":"https://forge","repositoryId":"17"},
+                    "gitToken":null,"authScheme":null,"deadlineMs":1000,"branch":branch,"requestHead":{"number":number,"sha":sha}}});
+            let msg: ControlPlaneMessage = decode_message(&raw.to_string()).unwrap();
+            assert_eq!(wire_command_to_command(msg.command).is_ok(), valid);
         }
     }
 

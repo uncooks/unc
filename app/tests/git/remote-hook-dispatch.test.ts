@@ -4,6 +4,9 @@ import { gitTokenBinding } from "@/lib/sealed-secret";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
 import {
   accountIntegrations,
+  hardDeletionRequests,
+  users,
+  members,
   projectGitRemotes,
   projectHookCleanups,
   projects,
@@ -306,6 +309,42 @@ describe("remote hook dispatch", () => {
             operation: { ...register, expectedRepositoryId: "12" },
           }),
         ).rejects.toMatchObject({ mutationUnsent: true });
+        const userId = crypto.randomUUID();
+        await db.insert(users).values({ id: userId, email: "actor@example.test", name: "actor" });
+        await db.insert(members).values({
+          id: userId,
+          userId,
+          organizationId: accountId,
+          role: "admin",
+          createdAt: new Date(),
+        });
+        const { lockRemoteSettings } = await import("@/server/git/remote-settings-lock");
+        for (const change of ["actor", "version"]) {
+          const { version } = await db.transaction((tx) =>
+            lockRemoteSettings(tx, { accountId, projectId }),
+          );
+          transport.mockImplementationOnce(async (...args) => {
+            if (change === "actor")
+              await db.update(members).set({ role: "member" }).where(eq(members.id, userId));
+            else
+              await db
+                .update(projectGitRemotes)
+                .set({ updatedAt: new Date(1000) })
+                .where(eq(projectGitRemotes.id, a.remoteId));
+            return originalTransport(...args);
+          });
+          await expect(
+            remoteHookDispatch.send(db, {
+              fence: { ...fence, settings: { userId, memberId: userId, version } },
+              operation: register,
+            }),
+          ).rejects.toMatchObject({ mutationUnsent: true });
+          await db.update(members).set({ role: "admin" }).where(eq(members.id, userId));
+          await db
+            .update(projectWebhookRegistrations)
+            .set({ providerDispatchLeaseUntil: null, providerDispatchStartedAt: null })
+            .where(eq(projectWebhookRegistrations.id, fence.attemptId));
+        }
         const relay = await socketOwnerTestReplicas(db, runtimeId);
         replicas = relay;
         await vi.waitFor(() => {
@@ -560,6 +599,256 @@ describe("remote hook dispatch", () => {
           .from(projectHookCleanups)
           .where(eq(projectHookCleanups.id, cleanup.cleanupId));
         expect(renewed?.witness).toMatchObject({ integrationId: pat.id, accessRevision: 7 });
+        if (provider === "gitlab" && renewed?.witness) {
+          let deletionClaim = crypto.randomUUID();
+          const service = createRemoteHookCleanup({
+            dispatch: remoteHookDispatch,
+            admission: remoteHookDelivery,
+          });
+          const pass = () =>
+            service.teardownForDeletion(db, {
+              accountId,
+              projectId,
+              requestId: projectId,
+              deletionClaim,
+            });
+          await db
+            .update(projectWebhookRegistrations)
+            .set({ state: "retired" })
+            .where(eq(projectWebhookRegistrations.id, fence.attemptId));
+
+          const long = sql`clock_timestamp()+interval '3 minutes'`,
+            short = sql`clock_timestamp()+interval '2 seconds'`;
+          const { requestHardDeletion } = await import("@/server/engine/hard-deletion");
+          const criteria = eq(projectHookCleanups.id, cleanup.cleanupId);
+          const expired = sql`clock_timestamp()-interval '1 second'`;
+          const job = createRemoteHookCleanupJob(db, service.worker, {
+            resolveCleanupWitness: resolveRemoteHookCleanupWitness,
+          });
+          await db.transaction(async (tx) => {
+            await lockAccountDeletionAuthority(tx, accountId);
+            await service.recordTarget(tx, {
+              target: pb.target,
+              callback: cleanup.callback,
+              credentialWitness: cleanup.credentialWitness,
+              hookId: "19",
+              installedGeneration: null,
+            });
+          });
+          const [late] = await job.claim(db, { limit: 1 });
+          if (!late) throw new Error("Missing delayed cleanup");
+          reply = { ok: true, value: null };
+          const success = await job.run(late);
+          expect(received.at(-1)).toMatchObject({ type: "deleteWebhook", webhookId: "19" });
+          const beforeRetirement = [...received];
+          const credentialWitness = renewed.witness;
+          await db.transaction(async (tx) => {
+            await lockAccountDeletionAuthority(tx, accountId);
+            await service.recordTarget(tx, {
+              target: pb.target,
+              callback: cleanup.callback,
+              credentialWitness,
+              hookId: "18",
+              installedGeneration: null,
+            });
+          });
+          const [ordinary] = await job.claim(db, { limit: 1 });
+          if (!ordinary) throw new Error("Missing ordinary retirement claim");
+          expect(ordinary.row.hookId).toBe("18");
+          transport.mockImplementationOnce(async (...args) => {
+            await requestHardDeletion(
+              db,
+              {
+                target: { kind: "project", accountId, projectId },
+                actorUserId: userId,
+                forceAbandonSlackCanvases: false,
+                forceAbandonSlackTokens: false,
+              },
+              deletionClaim,
+            );
+            return originalTransport(...args);
+          });
+          const refusal = await job.run(ordinary);
+          expect(refusal).toMatchObject({ deleteUnsent: true });
+          await job.complete(ordinary, refusal);
+          await socketCheckpoint(ws);
+          expect(received).toEqual(beforeRetirement);
+          const retiring = eq(projectHookCleanups.id, ordinary.row.id);
+          const [released] = await db.select().from(projectHookCleanups).where(retiring);
+          expect(released).toMatchObject({
+            deletionRequestId: null,
+            claimToken: null,
+            claimUntil: null,
+            outcome: null,
+            completedAt: null,
+            retryAttempts: 0,
+            manualBlock: null,
+          });
+          expect(released?.providerDispatchLeaseUntil).toBeInstanceOf(Date);
+          expect(released?.retryNotBefore).toBeInstanceOf(Date);
+          const delayed = eq(projectHookCleanups.id, late.row.id);
+          await db
+            .update(projectHookCleanups)
+            .set({ claimUntil: expired, providerDispatchLeaseUntil: expired })
+            .where(delayed);
+          await pass();
+          expect((await db.select().from(projectHookCleanups).where(delayed))[0]).toMatchObject({
+            credentialWitness: renewed.witness,
+            deletionRequestId: projectId,
+            claimToken: late.row.claimToken,
+          });
+          await job.complete(late, success);
+          expect((await db.select().from(projectHookCleanups).where(delayed))[0]?.outcome).toBe(
+            "deleted",
+          );
+          await db
+            .update(projectHookCleanups)
+            .set({ providerDispatchLeaseUntil: expired, retryNotBefore: null })
+            .where(retiring);
+          reply = { ok: true, value: null };
+          {
+            // Restart after claim commit, before the next socket reservation.
+            using attempt = vi.spyOn(remoteHookDispatch, "send");
+            let snapshot;
+            attempt.mockImplementationOnce(async () => {
+              [snapshot] = await db.select().from(projectHookCleanups).where(retiring);
+              await db.update(projectHookCleanups).set({ claimUntil: expired }).where(retiring);
+              await pass();
+              throw new Error("Interrupted before reservation");
+            });
+            await pass();
+            expect(snapshot).toMatchObject({
+              providerDispatchStartedAt: null,
+              providerDispatchLeaseUntil: expect.any(Date) as Date,
+            });
+          }
+          expect(received).toHaveLength(beforeRetirement.length + 1);
+          expect(received.at(-1)).toMatchObject({ type: "deleteWebhook", webhookId: "18" });
+          expect((await db.select().from(projectHookCleanups).where(retiring))[0]).toMatchObject({
+            deletionRequestId: projectId,
+            outcome: "deleted",
+          });
+          const before = [...received];
+          await db
+            .update(projectHookCleanups)
+            .set({ claimToken: null, claimUntil: null })
+            .where(criteria);
+          const freshBudget = async () => {
+            deletionClaim = crypto.randomUUID();
+            await db
+              .update(hardDeletionRequests)
+              .set({ claimToken: deletionClaim, claimUntil: long })
+              .where(eq(hardDeletionRequests.id, projectId));
+            await db
+              .update(projectHookCleanups)
+              .set({
+                retryNotBefore: null,
+                providerDispatchLeaseUntil: sql`clock_timestamp()-interval '1 second'`,
+              })
+              .where(criteria);
+          };
+          for (const budget of [short, expired])
+            for (const parent of [true, false]) {
+              await freshBudget();
+              const count = transport.mock.calls.length;
+              transport.mockImplementationOnce(async (...args) => {
+                if (parent)
+                  await db
+                    .update(hardDeletionRequests)
+                    .set({ claimUntil: budget })
+                    .where(eq(hardDeletionRequests.id, projectId));
+                else
+                  await db
+                    .update(projectHookCleanups)
+                    .set({ claimUntil: budget })
+                    .where(eq(projectHookCleanups.id, cleanup.cleanupId));
+                return originalTransport(...args);
+              });
+              await expect(pass()).resolves.toMatchObject({ settled: false });
+              expect(transport.mock.calls).toHaveLength(count + 1);
+              await socketCheckpoint(ws);
+              expect(received).toEqual(before);
+              const [deferred] = await db.select().from(projectHookCleanups).where(criteria);
+              expect(deferred).toMatchObject({
+                claimToken: null,
+                claimUntil: null,
+                completedAt: null,
+                outcome: null,
+              });
+              expect(deferred?.providerDispatchStartedAt).toBeInstanceOf(Date);
+              expect(deferred?.retryNotBefore).toBeInstanceOf(Date);
+              const [request] = await db
+                .select()
+                .from(hardDeletionRequests)
+                .where(eq(hardDeletionRequests.id, projectId));
+              expect(request?.claimToken).toBe(deletionClaim);
+              if (parent && budget === expired)
+                expect(request?.claimUntil?.getTime()).toBeLessThan(Date.now());
+              expect(deferred?.retryLastError).not.toBe("deletion_dispatch_unknown");
+            }
+          await db.update(members).set({ role: "owner" }).where(eq(members.id, userId));
+          for (const kind of ["project", "account"] as const) {
+            await freshBudget();
+            const nextToken = crypto.randomUUID();
+            const target =
+              kind === "project" ? { kind, accountId, projectId } : { kind, accountId };
+            const requestId = kind === "project" ? projectId : accountId;
+            transport.mockImplementationOnce(async (...args) => {
+              if (kind === "project")
+                await db
+                  .update(hardDeletionRequests)
+                  .set({ blockedReason: "failed", claimUntil: expired })
+                  .where(eq(hardDeletionRequests.id, projectId));
+              await requestHardDeletion(
+                db,
+                {
+                  target,
+                  actorUserId: userId,
+                  forceAbandonSlackCanvases: false,
+                  forceAbandonSlackTokens: false,
+                },
+                nextToken,
+              );
+              return originalTransport(...args);
+            });
+            await expect(pass()).resolves.toMatchObject({ settled: false });
+            await socketCheckpoint(ws);
+            expect(received).toEqual(before);
+            const [next] = await db
+              .select()
+              .from(hardDeletionRequests)
+              .where(eq(hardDeletionRequests.id, requestId));
+            expect(next?.claimToken).toBe(nextToken);
+            const [unsent] = await db.select().from(projectHookCleanups).where(criteria);
+            expect(unsent).toMatchObject({
+              deletionRequestId: projectId,
+              claimToken: null,
+              completedAt: null,
+              outcome: null,
+            });
+            if (kind === "account") {
+              await db
+                .update(hardDeletionRequests)
+                .set({ claimUntil: expired })
+                .where(eq(hardDeletionRequests.id, projectId));
+              await db
+                .update(projectHookCleanups)
+                .set({ providerDispatchLeaseUntil: expired, retryNotBefore: null })
+                .where(criteria);
+              reply = { ok: true, value: null };
+              await service.teardownForDeletion(db, {
+                accountId,
+                projectId,
+                requestId,
+                deletionClaim: nextToken,
+              });
+              expect(received).toHaveLength(before.length + 1);
+              expect(
+                (await db.select().from(projectHookCleanups).where(criteria))[0],
+              ).toMatchObject({ deletionRequestId: accountId, outcome: "deleted" });
+            }
+          }
+        }
 
         if (provider === "github") {
           const appId = crypto.randomUUID();
@@ -723,6 +1012,51 @@ describe("remote hook dispatch", () => {
             .where(eq(projectHookCleanups.id, cleanupId));
           expect(drained?.outcome).toBe("deleted");
           expect(drained?.providerDispatchStartedAt).toBeInstanceOf(Date);
+
+          // Expire the original claim after reservation but before socket policy replay.
+          await db.transaction(async (tx) => {
+            await lockAccountDeletionAuthority(tx, accountId);
+            await service.recordTarget(tx, {
+              target: pb.target,
+              hookId: "18",
+              callback: cleanup.callback,
+              installedGeneration: null,
+              credentialWitness: cleanup.credentialWitness,
+            });
+          });
+          const [attempt] = await jobs.claim(db, { limit: 1 });
+          if (!attempt) throw Error("Missing retirement reservation");
+          const target = eq(projectHookCleanups.id, attempt.row.id);
+          const expired = sql`clock_timestamp()-interval '1 second'`;
+          const before = [...received];
+          transport.mockImplementationOnce(async (...args) => {
+            await db.update(projectHookCleanups).set({ claimUntil: expired }).where(target);
+            return originalTransport(...args);
+          });
+          const refusal = await jobs.run(attempt);
+          expect(refusal).toMatchObject({ deleteUnsent: true });
+          await jobs.complete(attempt, refusal);
+          await socketCheckpoint(ws);
+          expect(received).toEqual(before);
+          const [history] = await db.select().from(projectHookCleanups).where(target);
+          expect(history?.providerDispatchStartedAt).toBeInstanceOf(Date);
+          expect(history?.retryNotBefore).toBeInstanceOf(Date);
+          expect(history?.claimToken).toBeNull();
+          await db
+            .update(projectHookCleanups)
+            .set({ providerDispatchLeaseUntil: expired, dueAt: expired, retryNotBefore: expired })
+            .where(target);
+          const [retry] = await jobs.claim(db, { limit: 1 });
+          if (!retry) throw Error("Missing certified retry");
+          expect(retry.row).toMatchObject({ id: attempt.row.id, providerDispatchStartedAt: null });
+          await jobs.complete(retry, await jobs.run(retry));
+          expect(received).toEqual([
+            ...before,
+            expect.objectContaining({ type: "deleteWebhook", webhookId: "18" }),
+          ]);
+          expect((await db.select().from(projectHookCleanups).where(target))[0]?.outcome).toBe(
+            "deleted",
+          );
         }
       } finally {
         transport.mockRestore();

@@ -269,6 +269,8 @@ pub enum ProviderOperation {
     },
     VerifyGitPatRepository {
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        cutover_expiry: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         bot: Option<ExpectedBotGrant>,
         #[serde(
             default,
@@ -382,6 +384,8 @@ pub enum ProviderOperation {
         number: u64,
     },
     MergePullRequest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_repository_id: Option<String>,
         number: u64,
         expected_head_sha: String,
         /// The branch the merge was authorized into. The adapter refuses to
@@ -404,6 +408,12 @@ pub enum ProviderOperation {
         user_id: String,
     },
     ReadCommitChecks {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        separate_pipelines: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prove_tag_exclusions: Option<bool>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        retained_pipeline_ids: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         verify_empty_commit: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -438,6 +448,8 @@ pub enum ProviderOperation {
     GitlabBotIdentity,
     /// Host-scoped: the bot's direct group and project memberships.
     GitlabBotCoverage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cutover_pagination: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         include_evidence: Option<bool>,
         user_id: String,

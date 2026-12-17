@@ -573,6 +573,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             number: 7,
         },
         MergePullRequest {
+            expected_repository_id: None,
             number: 7,
             expected_head_sha: "a".repeat(40),
             expected_base_branch: "main".into(),
@@ -582,7 +583,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
             target_branch: "main".into(),
         },
         ReadCommitChecks {
-            verify_empty_commit: None,
+            separate_pipelines: None, prove_tag_exclusions: None, retained_pipeline_ids: vec![], verify_empty_commit: None,
             expected_pull_request_id: None,
             expected_repository_id: "8".into(),
             sha: "a".repeat(40),
@@ -614,6 +615,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
         },
         GitlabBotIdentity,
         GitlabBotCoverage {
+            cutover_pagination: None,
             include_evidence: Some(true),
             user_id: "4242".into(),
         },
@@ -875,6 +877,7 @@ fn verification_provider_cases() -> impl Iterator<Item = Value> {
             ("https://github.com/owner/repo", sealed("git-token"))
         };
         let op = ProviderOperation::VerifyGitPatRepository {
+            cutover_expiry: None,
             bot:None,
             expected_repository_id,
         };

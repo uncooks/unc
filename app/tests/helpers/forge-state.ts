@@ -135,3 +135,57 @@ export {
   applyMergeabilityStatusInTransaction,
   updateWebhookArtifactInTransaction,
 } from "@/server/integrations/forge/artifact-state";
+
+/** Fill the resident entity before subscribing, as an open task view does. */
+export async function observeCiView(
+  db: AppDb,
+  taskId: string,
+  projectId: string,
+  accountId: string,
+  userId: string,
+) {
+  const { members } = await import("@/server/db/schema");
+  const { registerUiTaskSubscriber } = await import("@/server/ui/hub");
+  const { recomputeTaskEntityFields } = await import("@/server/task-state/entity-recompute");
+  const { taskEntityChangeFrameSchema } = await import("@/lib/task-entity-frame");
+  const { onTestFinished } = await import("vitest");
+  const [member] = await db
+    .select()
+    .from(members)
+    .where(and(eq(members.organizationId, accountId), eq(members.userId, userId)));
+  if (!member) throw Error("missing member");
+  const boundary = productionTaskEntityMutationBoundary(db);
+  boundary.evict([taskId]);
+  const initial = await boundary.settleFill(
+    db.transaction((tx) => boundary.fillInTransaction(tx, taskId)),
+    taskId,
+  );
+  const frames: import("@/lib/task-entity-frame").TaskEntityChangeFrame[] = [];
+  const socket = {
+    readyState: 1,
+    send(data: string) {
+      const frame = taskEntityChangeFrameSchema.safeParse(JSON.parse(data));
+      if (frame.success) frames.push(frame.data);
+    },
+  };
+  onTestFinished(
+    // eslint-disable-next-line @typescript-eslint/no-restricted-types -- Test socket implements only the outbound task channel.
+    registerUiTaskSubscriber(taskId, socket as unknown as import("ws").WebSocket, "verbose", {
+      membershipId: member.id,
+      userId,
+      projectId,
+      accountId,
+    }),
+  );
+  const fresh = () =>
+    db.transaction(
+      async (tx) =>
+        (
+          await recomputeTaskEntityFields(tx, taskId, {
+            entityFields: ["ciOutcomeHandoff", "reviewChecksPending", "ciReportDueBy", "version"],
+            internalFields: [],
+          })
+        )?.entity,
+    );
+  return { frames, initial: initial?.entity, fresh };
+}

@@ -1,3 +1,4 @@
+import { appRelations } from "../src/server/db/schema";
 import { access, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -49,6 +50,7 @@ export function migrationFailureMessage(error: unknown): string {
 }
 
 export interface MigrationRunnerOptions {
+  afterGit?: (tx: import("../src/server/task-state/tx").Tx) => Promise<void>;
   databaseUrl?: string;
   migrationsFolder?: string;
 }
@@ -96,7 +98,27 @@ export async function runMigrations(options: MigrationRunnerOptions = {}): Promi
     await client.query("SELECT pg_advisory_lock($1::bigint)", [MIGRATION_LOCK]);
     locked = true;
     await testLockBarrier();
-    await migrate(drizzle({ client }), { migrationsFolder });
+    const db = drizzle({ client, relations: appRelations });
+    await migrate(db, { migrationsFolder });
+    if (!options.migrationsFolder) {
+      const { migrateStoppedGit } = await import("../src/server/git/upgrade-convert");
+      try {
+        const receipt = await db.transaction(async (tx) => {
+          const baseline = await migrateStoppedGit(tx);
+          await options.afterGit?.(tx);
+          return baseline;
+        });
+        if (receipt.converted)
+          console.info(
+            "Git conversion saved; ordinary ingress held. Start matched peers for automatic connection checks.",
+          );
+      } catch (error) {
+        if (dbErrorSummary(error)) throw error;
+        throw new MigrationRunnerError(
+          "Git conversion incomplete. Keep writers stopped, check matched keys and source data, then retry.",
+        );
+      }
+    }
   } finally {
     try {
       if (locked) await client.query("SELECT pg_advisory_unlock($1::bigint)", [MIGRATION_LOCK]);

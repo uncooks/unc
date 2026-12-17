@@ -91,8 +91,8 @@ pub(crate) use outbox::MAX_SUPERSEDED_KEYS;
 pub(crate) use outbox::{
     DurableLiveSessionFacts, DurableRelativePath, DurableSignalStore, ExitedAgentDisposition,
     ExitedAgentKey, ExitedAgentPhase, ExitedAgentRecord, ExitedAgentTerminalKind, RetainedItem,
-    SessionExecution, SessionExecutionKey, SessionPurgeReceipt, SessionPurgeTargets, SessionRepo,
-    SpawnCleanupRecord, WorktreeCleanupPhase, WorktreeCleanupRecord,
+    ReviewProof, SessionExecution, SessionExecutionKey, SessionPurgeReceipt, SessionPurgeTargets,
+    SessionRepo, SpawnCleanupRecord, WorktreeCleanupPhase, WorktreeCleanupRecord,
 };
 
 /// How long `begin_shutdown` waits for a live session to write its draining
@@ -103,10 +103,14 @@ const DRAINING_ANNOUNCE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Host-dependent support for opencode credential operations.
 pub const OPENCODE_AUTH_CAPABILITY: &str = "opencode-auth-v1";
 const GUARDED_FEEDBACK_CAPABILITY: &str = "guarded_feedback_v1";
+pub const GITLAB_SCOPED_CI_V5: &str = "gitlab-ci-proof-v5";
+pub const GITLAB_SCOPED_CI: &str = "gitlab-ci-proof-v6";
 pub const GITLAB_CI_PROOF: &str = "gitlab-ci-proof-v2";
 pub const SETTINGS_BRANCH_PROOF_CAPABILITY: &str = "settings-branch-proof-v1";
 pub const REPOSITORY_EDITOR_READS_CAPABILITY: &str = "repository-editor-reads-v1";
 pub const REPOSITORY_BOUND_READS_CAPABILITY: &str = "repository-bound-reads-v1";
+pub const PINNED_MERGE_CAPABILITY: &str = "pinned-merge-v1";
+pub const PINNED_LINEAGE_CAPABILITY: &str = "pinned-lineage-v1";
 pub const PINNED_PUBLICATION_CAPABILITY: &str = "pinned-publication-v1";
 pub const REPOSITORY_BOUND_HOOKS_CAPABILITY: &str = "repository-bound-hooks-v1";
 pub const REPOSITORY_BOUND_BRANCHES_CAPABILITY: &str = "repository-bound-branches-v1";
@@ -1043,10 +1047,14 @@ impl WsClient {
                     SPAWN_CONTINUE_INPUT_CAPABILITY.to_owned(),
                     REPOSITORY_BOUND_READS_CAPABILITY.to_owned(),
                     PINNED_PUBLICATION_CAPABILITY.to_owned(),
+                    PINNED_MERGE_CAPABILITY.to_owned(),
+                    PINNED_LINEAGE_CAPABILITY.to_owned(),
                     REPOSITORY_BOUND_HOOKS_CAPABILITY.to_owned(),
                     REPOSITORY_EDITOR_READS_CAPABILITY.to_owned(),
                     "pinned_push_v1".to_owned(),
                     GITLAB_CI_PROOF.to_owned(),
+                    GITLAB_SCOPED_CI_V5.to_owned(),
+                    GITLAB_SCOPED_CI.to_owned(),
                     SETTINGS_BRANCH_PROOF_CAPABILITY.to_owned(),
                     REPOSITORY_BOUND_BRANCHES_CAPABILITY.to_owned(),
                     GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY.to_owned(),
@@ -2804,6 +2812,9 @@ impl Backoff {
 }
 
 #[cfg(test)]
+pub(crate) use tests::review_ack_peer;
+
+#[cfg(test)]
 mod tests {
     #[allow(dead_code)]
     mod test_kbs {
@@ -3370,10 +3381,14 @@ mod tests {
                     SPAWN_CONTINUE_INPUT_CAPABILITY,
                     REPOSITORY_BOUND_READS_CAPABILITY,
                     PINNED_PUBLICATION_CAPABILITY,
+                    PINNED_MERGE_CAPABILITY,
+                    PINNED_LINEAGE_CAPABILITY,
                     REPOSITORY_BOUND_HOOKS_CAPABILITY,
                     REPOSITORY_EDITOR_READS_CAPABILITY,
                     "pinned_push_v1",
                     GITLAB_CI_PROOF,
+                    GITLAB_SCOPED_CI_V5,
+                    GITLAB_SCOPED_CI,
                     SETTINGS_BRANCH_PROOF_CAPABILITY,
                     REPOSITORY_BOUND_BRANCHES_CAPABILITY,
                     GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY
@@ -4308,6 +4323,95 @@ mod tests {
         assert_eq!(store.pending_export_cleanups().await.unwrap(), vec!["live"]);
     }
 
+    fn loopback_client(
+        root: &std::path::Path,
+        port: u16,
+        engine: Arc<RuntimeEngine>,
+    ) -> (watch::Sender<bool>, WsClient) {
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let client = WsClient::new(
+            WsClientConfig {
+                url: url::Url::parse(&format!("ws://127.0.0.1:{port}/ws/runtime")).unwrap(),
+                runtime_id: "01TEST00000000000000000000".into(),
+                api_key: "test-api-key".into(),
+                attestation_mode: Default::default(),
+                kbs_url: None,
+                version: "test".into(),
+                adapter_catalog: Arc::new(AdapterCatalog::empty()),
+                supports_opencode_auth: false,
+                mcp_url: None,
+                allow_stdio_mcp: false,
+                stdio_mcp_launchers: Default::default(),
+                upstream_transport: Default::default(),
+                workdir: root.to_path_buf(),
+                repos_dir: None,
+                codex_home: root.join("codex-home"),
+                ping_interval: Duration::from_secs(60),
+                connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            },
+            engine.clone(),
+            shutdown_rx,
+        );
+        (shutdown_tx, client)
+    }
+
+    /// Drive the same signal releases and service cleanup as a connected runtime.
+    pub(crate) async fn review_ack_peer(
+        root: &std::path::Path,
+        engine: Arc<RuntimeEngine>,
+        durable: Arc<DurableSignalStore>,
+    ) -> (impl Sized, Arc<tokio::sync::Mutex<()>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let broker = test_kbs::FakeKbs::default();
+        let (shutdown, client) =
+            loopback_client(root, listener.local_addr().unwrap().port(), engine);
+        let session = SessionWorkerTask(tokio::spawn(async move {
+            let (work_tx, work_rx) = mpsc::channel(SESSION_WORK_CAPACITY);
+            let worker =
+                SessionWorkerTask(tokio::spawn(client.clone().run_session_worker(work_rx)));
+            let mut signals = client.engine.subscribe_signals();
+            let mut persisted = durable.subscribe();
+            client
+                .connect_and_run_session(
+                    &mut signals,
+                    &mut persisted,
+                    &durable,
+                    &work_tx,
+                    &mut None,
+                )
+                .await
+                .unwrap();
+            drop(worker);
+        }));
+        let mut socket = test_kbs::accept_from(&listener, &broker).await;
+        let ack_gate = Arc::new(tokio::sync::Mutex::new(()));
+        let send_gate = ack_gate.clone();
+        let peer = SessionWorkerTask(tokio::spawn(async move {
+            while let Some(frame) = socket.next().await {
+                match frame.unwrap() {
+                    tungstenite::Message::Text(text) => {
+                        let frame: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        if let Some(id) = frame["signalId"].as_str() {
+                            let _send = send_gate.lock().await;
+                            let ack = serde_json::json!({
+                                "v":wire::PROTOCOL_VERSION, "kind":"signalAck", "signalId":id
+                            });
+                            socket
+                                .send(tungstenite::Message::Text(ack.to_string().into()))
+                                .await
+                                .unwrap();
+                        }
+                    }
+                    tungstenite::Message::Ping(p) => {
+                        socket.send(tungstenite::Message::Pong(p)).await.unwrap()
+                    }
+                    _ => {}
+                }
+            }
+        }));
+        ((shutdown, session, peer), ack_gate)
+    }
+
     async fn exit_ack_cleanup_fixture(
         port: u16,
     ) -> (
@@ -4344,6 +4448,9 @@ mod tests {
             runtime_private: Some(test_cleanup_relative(&root.path().join("repos/runtime"))),
             agent_dir: Some(test_cleanup_relative(&root.path().join("repos/agents"))),
             live_session_facts: DurableLiveSessionFacts::default(),
+            review_reservation: false,
+            physical_cleanup_complete: false,
+            installed_checkout: false,
             superseded: Vec::new(),
         };
         let prepared = durable
@@ -4368,30 +4475,7 @@ mod tests {
         engine
             .install_dev_server_for_test(AgentId::new("ack-disconnect"), Some(7), Some(incarnation))
             .await;
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let client = WsClient::new(
-            WsClientConfig {
-                url: url::Url::parse(&format!("ws://127.0.0.1:{port}/ws/runtime")).unwrap(),
-                runtime_id: "01TEST00000000000000000000".into(),
-                api_key: "test-api-key".into(),
-                attestation_mode: Default::default(),
-                kbs_url: None,
-                version: "test".into(),
-                adapter_catalog: Arc::new(AdapterCatalog::empty()),
-                supports_opencode_auth: false,
-                mcp_url: None,
-                allow_stdio_mcp: false,
-                stdio_mcp_launchers: Default::default(),
-                upstream_transport: Default::default(),
-                workdir: root.path().to_path_buf(),
-                repos_dir: None,
-                codex_home: root.path().join("codex-home"),
-                ping_interval: Duration::from_secs(60),
-                connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-            },
-            engine.clone(),
-            shutdown_rx,
-        );
+        let (shutdown_tx, client) = loopback_client(root.path(), port, engine.clone());
         ((root, shutdown_tx), engine, durable, client)
     }
 
@@ -4956,8 +5040,16 @@ mod tests {
             false,
         )
         .unwrap();
-        let source_commit =
-            crate::git_transport::test_forge::git(&source_worktree, &["rev-parse", "HEAD"]);
+        let run_git = crate::git_transport::test_forge::git;
+        run_git(
+            &source_worktree,
+            &["commit", "--allow-empty", "-m", "Unpublished source work"],
+        );
+        let source_commit = run_git(&source_worktree, &["rev-parse", "HEAD"]);
+        assert_ne!(
+            source_commit,
+            run_git(&repo.layout.bare_path(), &["rev-parse", "HEAD"])
+        );
         let source_session = Uuid::new_v4().to_string();
         let attempt = Uuid::new_v4();
         let spawn_id = socket_command_id("fork-across-reconnect");

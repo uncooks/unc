@@ -273,7 +273,7 @@ export const instanceSettings = pgTable(
   (t) => [
     check(
       "instance_settings_key_check",
-      sql`${t.key} IN ('github_app', 'auth_config', 'telemetry', 'unc_cloud', 'private_forge_hosts')`,
+      sql`${t.key} IN ('github_app', 'auth_config', 'telemetry', 'unc_cloud', 'private_forge_hosts', 'git_upgrade', 'git_upgrade_clearance', 'git_machine', 'git_release')`,
     ),
     check(
       "instance_settings_private_forge_hosts_shape",
@@ -688,7 +688,9 @@ function repositoryHookColumns() {
 export const projects = pgTable(
   "projects",
   {
+    // Drizzle uses the first selected column to detect a missing project in left joins.
     id: text("id").primaryKey(),
+    gitUpgrade: jsonb("git_upgrade").$type<import("../git/upgrade-state").UpgradeState>(),
     slug: text("slug").notNull(),
     accountId: text("account_id")
       .notNull()
@@ -3847,6 +3849,7 @@ export type AgentExecutionRepo =
       kind: "git";
       projectId: string;
       repoUrl: string;
+      legacyPark?: import("@/server/git/verified-repository-owner").LegacyPark;
       /** Absent on historical snapshots that still require independent ownership proof. */
       effectiveRepoUrl?: string;
       verifiedOwner?: VerifiedRepositoryOwner;
@@ -6596,7 +6599,35 @@ export type ReviewReminderOwner =
     };
 
 /** Eligibility facts persisted with a runtime input and checked under owner locks. */
+export interface InputTransportAttempt {
+  taskId: string;
+  agentId: number;
+  deadline: string;
+  verdict?: "started" | "dropped";
+  phase: "pre_frame" | "possible_send";
+  runtimeId: string;
+  executionGeneration: number;
+  incarnation: string;
+  attemptId: string;
+  pendingId: string;
+}
+
 export type PendingInputDispatchGuard =
+  | {
+      kind: "integration_input";
+      slotId: string | null;
+      deliveryId: string;
+      staged: boolean;
+      scalarRequeue?: true;
+      prior?: InputTransportAttempt;
+      attempt?: InputTransportAttempt;
+    }
+  | {
+      kind: "forge_assignment";
+      deliveryId: string;
+      executionGeneration: number;
+      attempt?: InputTransportAttempt;
+    }
   | { kind: "git_push_remote_head_moved"; cycle: number; coordinatorAgentId: number; epoch: number }
   | {
       kind: "nudge";
@@ -7938,6 +7969,7 @@ export const gitReviewRequests = pgTable(
     projectId: text("project_id")
       .notNull()
       .references(() => projects.id, { onDelete: "cascade" }),
+    /** Literal scalar URL or namespaced pinned repository/request/operation key. */
     repoUrl: text("repo_url").notNull(),
     prNumber: integer("pr_number").notNull(),
     linkId: text("link_id").notNull(),
@@ -8083,7 +8115,16 @@ export const forgeTagConfirmations = pgTable(
  * insert) is the base branch the runtime merges the head with before pushing.
  */
 type StoredPushProbeAuthority = Extract<GitCredentialAuthority, { kind: "pat" | "bot" }>;
+/** Landing-only evidence, never authority to send Git or to select credentials. */
+interface LandingReview {
+  pushId: string;
+  linkId: string;
+  accountId: string;
+  providerId: string;
+  connectionKey: string;
+}
 export interface PinnedPushFence {
+  review?: LandingReview | null;
   /** Current landing that releases this failed automatic writer. */
   publishedByPushId?: string;
   checkout: import("zod").infer<
@@ -8143,7 +8184,9 @@ export const gitPushRequests = pgTable(
      * Coverage revisions `command` was issued under, written with `command`.
      * Every send of the frozen command re-checks it; NULL (PAT or legacy) skips.
      */
-    credentialFence: jsonb("credential_fence").$type<CoverageFence | PinnedPushFence>(),
+    credentialFence: jsonb("credential_fence").$type<
+      CoverageFence | PinnedPushFence | { review: LandingReview | null }
+    >(),
     /** Exact cause key and generation of the credential sealed into `command`. */
     credentialIdentity: jsonb("credential_identity").$type<CredentialIdentity>(),
     credentialExpiresAt: timestamp("credential_expires_at", { mode: "date", withTimezone: true }),
@@ -11653,7 +11696,26 @@ export const forgeCiHeadStates = pgTable(
       .default([]),
     projectIds: text("project_ids").array().notNull(),
     prWitnesses: jsonb("pr_witnesses")
-      .$type<{ prNumber: number; pipelineSha: string | null }[]>()
+      .$type<
+        {
+          prNumber: number;
+          pipelineSha: string | null;
+          coveredMrId?: string;
+          /** Exact pinned demand on a shared GitLab SHA. Only valid at this revision. */
+          scope?: {
+            revision: number;
+            requestId: string;
+            state: "covered" | "outstanding" | "displaced";
+          };
+          /** Exact GitLab MR-only pipeline and proven clocks on live artifacts. */
+          provenMrPipelineIds?: string[];
+          terminalHints?: { id: string | null; mr?: number; mrPipelineRequestId?: string }[];
+          pipelineId?: string | null;
+          status?: "empty" | "passed" | "failed" | "cancelled" | "unknown" | "pending";
+          episodeStart?: number;
+          fingerprint?: string;
+        }[]
+      >()
       .notNull()
       .default([]),
     observedBranches: jsonb("observed_branches").$type<string[]>().notNull().default([]),
@@ -12699,6 +12761,46 @@ export const integrationChannelContext = pgTable(
   ],
 );
 
+/** Canonical same-head checkout for one resolver-selected subject. */
+export interface ForgeTargetAdoption {
+  taskId: string;
+  originalId: string;
+  remoteId: string;
+  projectId: string;
+  pushId: string;
+  branch: string;
+  head: string;
+  artifactId: string;
+  number: number;
+  epoch: number;
+  launchEpoch: number;
+  eventId: string;
+}
+
+/** Private admission evidence; never part of a transcript or client presentation. */
+export interface ForgeMailObligation {
+  originalId: string;
+  revisionId: string;
+  subscriptionId: string | null;
+  subjectRevision: string | null;
+  reopen: boolean;
+  acceptedAt: string;
+  acceptedCycle: number;
+  originalUserId: string;
+  targetProof?: ForgeTargetAdoption & { slotId: string };
+  cycle: number;
+  expiresAt?: string;
+  claim?: {
+    id: string;
+    generation: number;
+    keyScope: string;
+    key: string;
+    channelId: string | null;
+  };
+  stagedActor?: IntegrationActor;
+  stagedSource?: import("@/server/db/json-types").IntegrationAccessTarget;
+}
+
 export const taskInputMailbox = pgTable(
   "task_input_mailbox",
   {
@@ -12716,6 +12818,7 @@ export const taskInputMailbox = pgTable(
       .$type<import("@/server/engine/system-input-payload").SystemInputSender>()
       .notNull(),
     presentation: jsonb("presentation").$type<{
+      obligation?: ForgeMailObligation;
       body: string;
       integration: IntegrationInputPresentationJson;
     }>(),

@@ -40,6 +40,27 @@ import {
 import { protectedProcedure, requireActiveOrganizationId, router } from "@/server/trpc/init";
 import { previewSlackAccountTeardown } from "@/server/integrations/slack/teardown";
 
+export function accountDeletionProcedure(remove: typeof deleteOrAcceptHardDeletion) {
+  return protectedProcedure
+    .input(
+      z.object({
+        accountId: z.string().min(1),
+        forceAbandonSlackCanvases: z.literal(true).optional(),
+        forceAbandonSlackTokens: z.literal(true).optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const userId = ctx.session.user.id;
+      await assertOwnerOfAccount(ctx.db, userId, input.accountId);
+      return await remove(ctx.db, {
+        target: { kind: "account", accountId: input.accountId },
+        actorUserId: userId,
+        forceAbandonSlackCanvases: input.forceAbandonSlackCanvases === true,
+        forceAbandonSlackTokens: input.forceAbandonSlackTokens === true,
+      });
+    });
+}
+
 export const accountRouter = router({
   hostedKbs: protectedProcedure.query(() => ({ enabled: !!serverEnv().UNC_HOSTED_KBS })),
   kbsStatus: protectedProcedure
@@ -456,24 +477,7 @@ export const accountRouter = router({
     }),
 
   /** Delete an organization. Owner-only. Removes account runtimes before cascading delete. */
-  delete: protectedProcedure
-    .input(
-      z.object({
-        accountId: z.string().min(1),
-        forceAbandonSlackCanvases: z.literal(true).optional(),
-        forceAbandonSlackTokens: z.literal(true).optional(),
-      }),
-    )
-    .mutation(async ({ ctx, input }) => {
-      const userId = ctx.session.user.id;
-      await assertOwnerOfAccount(ctx.db, userId, input.accountId);
-      return await deleteOrAcceptHardDeletion(ctx.db, {
-        target: { kind: "account", accountId: input.accountId },
-        actorUserId: userId,
-        forceAbandonSlackCanvases: input.forceAbandonSlackCanvases === true,
-        forceAbandonSlackTokens: input.forceAbandonSlackTokens === true,
-      });
-    }),
+  delete: accountDeletionProcedure(deleteOrAcceptHardDeletion),
 
   /**
    * Whether deleting this account would actually revoke every Slack app

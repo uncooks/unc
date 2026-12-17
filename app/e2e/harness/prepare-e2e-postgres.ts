@@ -12,7 +12,6 @@
  * Only databases named `unc_e2e_<hex>` are ever dropped, so a mistyped URL cannot
  * reach an application database.
  */
-import path from "node:path";
 import pg from "pg";
 import { runMigrations } from "../../scripts/db-migrate";
 import { connectWhenReady } from "../../scripts/postgres-concurrency-connect.mjs";
@@ -49,10 +48,9 @@ async function prepareE2ePostgres(adminUrl: string, databaseUrl: string): Promis
   } finally {
     await admin.end();
   }
-  await runMigrations({
-    databaseUrl,
-    migrationsFolder: process.env.E2E_MIGRATIONS_FOLDER ?? path.resolve("drizzle", "migrations"),
-  });
+  // An explicit migrationsFolder asks the runner for schema only. A server
+  // needs the matched conversion receipt as well, even for an empty database.
+  await runMigrations({ databaseUrl });
   console.log(`[e2e] fresh Postgres database ${name} migrated`);
 }
 

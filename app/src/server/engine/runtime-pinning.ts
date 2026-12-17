@@ -869,9 +869,10 @@ export async function selectRuntimeForProviderOp(
     taskId?: string;
     requiredCapability?: string;
     requiredCapabilities?: readonly string[];
+    maintenanceRun?: string;
   },
 ): Promise<typeof runtimes.$inferSelect> {
-  const ready = readyRuntimeSessions();
+  const ready = readyRuntimeSessions(opts.maintenanceRun);
   const connected = await accountScopedRuntimes(db, opts.accountId, runtimeConnectedSql());
   const candidates = connected.filter(
     (runtime) =>

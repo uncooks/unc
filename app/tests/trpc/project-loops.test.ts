@@ -9861,6 +9861,20 @@ describe("explicit forge automation Connect", () => {
       }),
     ).rejects.toMatchObject({ code: "CONFLICT" });
     await staged.setForgeRoutingDefault(defaultForm);
+    const { createSeedCatchUp } = await import("@/server/integrations/routing/loop-seeds");
+    const catchUp = createSeedCatchUp(db, "remote-forge");
+    expect((await catchUp({ maxPages: 1, pageSize: 1 })).status).toBe("scanning");
+    const resumed = createSeedCatchUp(db, "remote-forge");
+    expect((await resumed()).status).toBe("retry");
+    expect((await resumed()).status).toBe("settled");
+    expect((await staged.forgeAutomation(first)).status.routingDefault).toEqual({
+      savedProjectId: s.projectId,
+      eligible: true,
+    });
+    expect((await staged.forgeAutomation(second)).status.routingDefault).toEqual({
+      savedProjectId: null,
+      eligible: false,
+    });
     await db.transaction(async (tx) => {
       const connection = {
         accountId: s.accountId,
@@ -10511,6 +10525,49 @@ describe("explicit forge automation Connect", () => {
       });
       expect(pageTwo.events).toHaveLength(2);
       expect(new Set([...page.events, ...pageTwo.events].map((row) => row.id)).size).toBe(52);
+      const peerId = randomUUID();
+      await db
+        .insert(projects)
+        .values({ id: peerId, accountId: s.accountId, slug: "other-project" });
+      const remoteInbox = randomUUID();
+      await db.insert(integrationInbox).values({
+        ...historical,
+        id: remoteInbox,
+        occurrenceId: randomUUID(),
+        connectionKey: "non-default-pat",
+        accessTarget: {
+          kind: historical.accessTarget.kind,
+          frozen: jsonValueSchema.parse({
+            mode: "remote_ingress",
+            authority: {
+              accountId: s.accountId,
+              anchor: { accountId: s.accountId, projectId: s.projectId, remoteId: "non-default" },
+            },
+            routing: {
+              projectRefusal: "forge_automation_not_configured",
+              createProjectId: null,
+              owner: null,
+            },
+          }),
+        },
+      });
+      const refusal = randomUUID();
+      await db.insert(integrationInboxDeliveries).values({
+        id: refusal,
+        inboxId: remoteInbox,
+        receiptId: required(admitted.receiptId),
+        accountId: s.accountId,
+        status: "settled",
+        decision: "ignored",
+        reason: "forge_automation_not_configured",
+        candidates: [],
+      });
+      expect(
+        (await caller.listProjectForgeEvents({ projectId: s.projectId })).events.find(
+          (row) => row.id === refusal,
+        ),
+      ).toMatchObject({ decision: "ignored", reason: "forge_automation_not_configured" });
+      expect((await caller.listProjectForgeEvents({ projectId: peerId })).events).toEqual([]);
       expect(await db.select().from(integrationOutbox)).toHaveLength(0);
       const outsider = await scaffoldTask(db);
       await expect(

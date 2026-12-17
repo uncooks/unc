@@ -8,7 +8,11 @@ import type { ChildTaskTransitionPayload } from "@/lib/child-task-transition";
 import type { ExternalFailureOperation } from "@/lib/chat-failure-operation";
 import type { RuntimeAdapterType, RuntimeModelTier } from "@/lib/adapter-types";
 import type { HistoricalRuntimeSignal } from "@/server/runtime/protocol";
-import type { PendingAgentInputKind, GitProvider } from "@/server/db/schema";
+import type {
+  FrozenDocumentManifestEntry,
+  PendingAgentInputKind,
+  GitProvider,
+} from "@/server/db/schema";
 import type { LegacyTaskStatus, TaskStateTransitionEvent } from "@/lib/task-state/events";
 import type { GoalBaseProvisionIntent } from "@/lib/task-state/first-start-provision";
 import type { AgentLifecycleEventPayload, TaskLifecycleEventPayload } from "@/lib/lifecycle-events";
@@ -416,6 +420,8 @@ export type PendingAnswerJson = SlackModalPendingAnswerJson;
 
 /** Task-bound provider-operation evidence. Times are ISO strings in JSON. */
 export interface PullRequestOperationEvidence {
+  /** Only the landing that opened this request may initiate reviewer automation. */
+  firstPushId?: string;
   projectId: string;
   cycle: number;
   repoUrl: string;
@@ -432,6 +438,12 @@ export interface PullRequestOperationEvidence {
     targetRepositoryId: string;
   };
   closure?: { kind: "abandoned" | "error_archived"; stamp: string };
+  cleanup?: {
+    cycle: number;
+    kind: "abandoned" | "error_archived";
+    stamp: string;
+    disposition: "terminal" | "shared";
+  };
   closeOccurredAt?: string;
   observedOpenAt?: string;
 }
@@ -1599,9 +1611,17 @@ export const INSTANCE_SETTING_KEYS = [
   "telemetry",
   "unc_cloud",
   "private_forge_hosts",
+  "git_upgrade",
+  "git_upgrade_clearance",
+  "git_machine",
+  "git_release",
 ] as const;
 export type InstanceSettingKey = (typeof INSTANCE_SETTING_KEYS)[number];
 export type InstanceSettingValue =
+  | import("../git/upgrade-state").MachineReceipt
+  | import("../git/upgrade-state").ReleaseReceipt
+  | import("../git/upgrade-state").UpgradeReceipt
+  | import("../git/upgrade-checkpoint").Clearance
   | GithubAppSettingValue
   | AuthConfigSettingValue
   | TelemetrySettingValue
@@ -1610,6 +1630,7 @@ export type InstanceSettingValue =
 
 /** Expiry and sealed bound credential evidence, frozen for one dispatched command. */
 export interface SpawnRepoExpiry {
+  legacyPark?: import("@/server/git/verified-repository-owner").LegacyPark;
   repoUrl: string;
   expiresAt: string | null;
   remote?: import("@/server/task-state/spawn-dispatch-contract").SpawnRemoteCredential;
@@ -1756,6 +1777,25 @@ export interface RenderedSegment {
 }
 
 export interface TaskIntegrationProvenance {
+  forgeAssignment?: {
+    notificationId: string;
+    agentId: number;
+    executionGeneration: number;
+    pendingId: string;
+    payload: string;
+    documentManifest: readonly FrozenDocumentManifestEntry[];
+    refused?: true;
+  };
+  forgeStart?: {
+    edit?: { accessTarget: IntegrationAccessTarget; actor: IntegrationActor; eventType: string };
+    deliveryId: string;
+    runtimeId: string;
+    actorId: string;
+    subscriptionId: string;
+    revisionId: string;
+    subjectRevision: string | null;
+    baseBranch: string | null;
+  };
   title?: RenderedSegment[];
   brief?: RenderedSegment[];
   content?: RenderedSegment[];

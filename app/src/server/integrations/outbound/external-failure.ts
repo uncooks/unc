@@ -25,7 +25,7 @@ import type {
   OutboxOpHandler,
   ReconcileHandler,
 } from "../routing/registry";
-import { forgeCoordinatesSchema } from "../forge/contracts";
+import { forgeCoordinatesSchema, forgePromptCoordinatesSchema } from "../forge/contracts";
 import {
   externalCauseGate,
   withExternalCause,
@@ -67,6 +67,15 @@ export function outboxExternalKey(row: OutboxRow, operation: string): ExternalCa
       workKind: `outgoing_webhook:${operation}`,
     };
   if (provider !== "github" && provider !== "gitlab") return null;
+  const prompt = forgePromptCoordinatesSchema.safeParse(row.destination.coordinates).data;
+  if (prompt && row.op === "identity_prompt")
+    return {
+      ...base,
+      system: provider,
+      scopeKey: `repo:${provider}:${prompt.host}:${prompt.repoId}`,
+      credentialKey: prompt.prompt.credentialKey,
+      workKind: `forge_outbox:${operation}`,
+    };
   const parsed = forgeCoordinatesSchema.safeParse(row.destination.coordinates);
   if (!parsed.success) return null;
   const c = parsed.data;
@@ -89,7 +98,10 @@ export function outboxExternalKey(row: OutboxRow, operation: string): ExternalCa
 function outboxExternalOperations(row: OutboxRow, intent: "send" | "reconcile"): string[] {
   if (row.destination.provider === "outgoing_webhook") return ["POST"];
   if (row.destination.provider !== "slack") {
-    if (intent === "reconcile") return ["findCommentByMarker"];
+    if (intent === "reconcile")
+      return row.op === "identity_prompt" && row.destination.coordinates.prompt
+        ? ["getCommentTarget", "findCommentByMarker"]
+        : ["findCommentByMarker"];
     return [
       "getCommentTarget",
       "getPostingIdentity",

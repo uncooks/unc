@@ -3506,43 +3506,46 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                   groupProjectId={group.projectId}
                   value={childWorkflowOverrides}
                   onChange={persistCollabChildWorkflows}
-                  render={(control) => (
+                  row={(content) => (
                     <SetupRow
                       label={group.slug ? `Subtasks · ${group.slug}` : "Subtasks"}
                       stack="never"
                       compact
                     >
-                      <ChildWorkflowsSelect
-                        className={PICKER_EDGE_END}
-                        disabled={!readiness.canEditSettings}
-                        hideLabel
-                        scopeLabel={group.slug}
-                        triggerTestId={
-                          group.slug
-                            ? `task-setup-child-workflows-trigger-${group.slug}`
-                            : "task-setup-child-workflows-trigger"
-                        }
-                        workflows={control.workflows}
-                        selectedRuntime={selectedRuntime}
-                        value={control.value}
-                        onChange={control.onChange}
-                        asyncState={workerCtl.asyncProps["data-async"]}
-                        roleState={workerCtl.stateForRole}
-                        renderValidationEffort={(workflow) =>
-                          !workflow.isGoalWorkflow && workflow.hasValidator ? (
-                            <SetupChildEffort
-                              workflow={workflow}
-                              {...scope}
-                              parentKind="collab"
-                              value={task.goalChildValidationEffort?.[workflow.id] ?? null}
-                              queue={configQueue}
-                              disabled={!readiness.canEditSettings}
-                              guard={validateCollab}
-                            />
-                          ) : null
-                        }
-                      />
+                      {content}
                     </SetupRow>
+                  )}
+                  render={(control) => (
+                    <ChildWorkflowsSelect
+                      className={PICKER_EDGE_END}
+                      disabled={!readiness.canEditSettings}
+                      hideLabel
+                      scopeLabel={group.slug}
+                      triggerTestId={
+                        group.slug
+                          ? `task-setup-child-workflows-trigger-${group.slug}`
+                          : "task-setup-child-workflows-trigger"
+                      }
+                      workflows={control.workflows}
+                      selectedRuntime={selectedRuntime}
+                      value={control.value}
+                      onChange={control.onChange}
+                      asyncState={workerCtl.asyncProps["data-async"]}
+                      roleState={workerCtl.stateForRole}
+                      renderValidationEffort={(workflow) =>
+                        !workflow.isGoalWorkflow && workflow.hasValidator ? (
+                          <SetupChildEffort
+                            workflow={workflow}
+                            {...scope}
+                            parentKind="collab"
+                            value={task.goalChildValidationEffort?.[workflow.id] ?? null}
+                            queue={configQueue}
+                            disabled={!readiness.canEditSettings}
+                            guard={validateCollab}
+                          />
+                        ) : null
+                      }
+                    />
                   )}
                 />
               ))}

@@ -30,6 +30,11 @@ import {
   accountSubdomainsRollback,
   accountSubdomainsScenario,
 } from "./e2e/harness/account-subdomains";
+import {
+  assertRemoteScenarioExclusive,
+  REMOTE_SCENARIO_SPECS,
+  remoteScenario,
+} from "./e2e/harness/remote-scenarios";
 import { globalServerStateSpecs, specFilesPattern } from "./e2e/harness/global-state-specs";
 import { LOCAL_TSX_BIN, WEB_SERVER_COMMAND } from "./e2e/harness/web-server-command";
 import { E2E_POSTGRES_URL_ENV, e2ePostgresDatabaseUrl } from "./e2e/harness/e2e-postgres-database";
@@ -81,6 +86,11 @@ const allowNestedRuntime = process.env.UNC_E2E_ALLOW_NESTED_RUNTIME === "1";
 // must check and provision those refs too. Select this lane before the server
 // key, CA and child environment are resolved.
 if (allowNestedRuntime) process.env.UNC_E2E_REAL_GIT ??= "1";
+// A remote scenario runs one spec on its own server. The cutover journey proves
+// real provider operations, so it is selected before the server key as well.
+const remote = remoteScenario();
+assertRemoteScenarioExclusive();
+if (remote === "cutover") process.env.UNC_E2E_REAL_GIT ??= "1";
 const testRunDir = fs.mkdtempSync(path.join(os.tmpdir(), "unc-playwright-"));
 process.env.UNC_TEST_RUN_DIR = testRunDir;
 const behavioralExclusionNoticeEnv = "UNC_E2E_BEHAVIORAL_EXCLUSION_NOTIFIED";
@@ -276,9 +286,14 @@ function webServerLog(): string {
   return path.join(dir, "webserver.log");
 }
 
+const isolatedSpecs = [
+  /onboarding-first-run\.spec\.ts/,
+  ACCOUNT_SUBDOMAINS_SPEC,
+  ...Object.values(REMOTE_SCENARIO_SPECS),
+];
 const nestedRuntimeIgnore = allowNestedRuntime
-  ? [/onboarding-first-run\.spec\.ts/, ACCOUNT_SUBDOMAINS_SPEC]
-  : [/onboarding-first-run\.spec\.ts/, ACCOUNT_SUBDOMAINS_SPEC, /behavioral-runtime.*\.spec\.ts/];
+  ? isolatedSpecs
+  : [...isolatedSpecs, /behavioral-runtime.*\.spec\.ts/];
 const globalStateSpecs = specFilesPattern(globalServerStateSpecs(path.resolve("e2e")));
 
 const reporters: ReporterDescription[] = ci
@@ -373,7 +388,18 @@ export default defineConfig({
           outputDir: `e2e-logs/${accountSubdomainsProject}-results`,
         },
       ]
-    : baselineProjects,
+    : remote
+      ? [
+          {
+            // Its own fresh instance walks first-run onboarding itself, so it
+            // depends on no other project.
+            name: `remote-${remote}`,
+            testMatch: REMOTE_SCENARIO_SPECS[remote],
+            use: { ...browserUse, actionTimeout: 60_000, navigationTimeout: 60_000 },
+            outputDir: `e2e-logs/remote-${remote}-results`,
+          },
+        ]
+      : baselineProjects,
   webServer: {
     // On CI the server's own output goes to e2e-logs/webserver.log, a job artifact. The line
     // reporter relays every output chunk with blank lines around it, which pushed the job log

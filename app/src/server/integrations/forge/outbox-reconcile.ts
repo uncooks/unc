@@ -3,16 +3,16 @@ import type { OutboxReceipt } from "@/server/db/json-types";
 import type { ForgeRuntimeProvider } from "@/server/git/provider-types";
 import type { OutboxRow, ReconcileOutcome } from "../routing/registry";
 import {
-  forgeCoordinatesSchema,
+  forgeSendCoordinatesSchema,
   forgeIdSchema,
   forgeMarkerSchema,
-  type ForgeCoordinates,
+  type ForgeSendCoordinates,
 } from "./contracts";
 import { projectForgeCoordinates } from "./destinations";
 
 export const FORGE_COMMAND_WINDOW_MS = 45_000;
 export const forgeCheckpointSchema = z.strictObject({
-  coordinates: forgeCoordinatesSchema,
+  coordinates: forgeSendCoordinatesSchema,
   authorId: forgeIdSchema,
   marker: forgeMarkerSchema,
   reconcileAfter: z.number().int(),
@@ -23,7 +23,7 @@ export const forgeCheckpointSchema = z.strictObject({
 });
 export type ForgeCheckpoint = z.infer<typeof forgeCheckpointSchema>;
 export function forgeOutboxReceipt(
-  coordinates: ForgeCoordinates,
+  coordinates: ForgeSendCoordinates,
   comment: { commentId: string; url: string; authorId: string },
   marker: string,
 ): OutboxReceipt {
@@ -35,7 +35,7 @@ export function forgeOutboxReceipt(
 
 /** Absence never authorizes a resend. The original command's admission window must elapse. */
 export async function reconcileForgeComment(
-  client: ForgeRuntimeProvider,
+  client: Pick<ForgeRuntimeProvider, "findCommentByMarker">,
   op: OutboxRow,
   checkpoint: ForgeCheckpoint,
   onProviderContact?: () => void,

@@ -118,7 +118,10 @@ import type { SessionAuthority } from "@/server/runtime/session-authority";
 import { RuntimeCapacityExhaustedError } from "@/server/task-state/runtime-capacity-error";
 import { reportPublicFailure, reportRuntimeDispatchFailure } from "@/server/public-error";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
-import type { SpawnFailureMarker } from "@/server/engine/agent-execution-repo";
+import {
+  invalidationProgress,
+  type SpawnFailureMarker,
+} from "@/server/engine/agent-execution-repo";
 import { decryptPushAuth } from "@/server/app-secrets";
 import { wireCommandId } from "@/server/runtime/command-id";
 import {
@@ -252,6 +255,7 @@ export type EffectHandlerResult =
   | { outcome: "not_implemented_in_wave_1" };
 
 export interface EffectHandlerContext {
+  workspaceDeletion?: import("@/server/engine/workspace-deletion").InvalidationOwner;
   sendWitness?: SendWitness;
   db: AppDb;
   now?: Date;
@@ -711,6 +715,7 @@ async function handleDbRepair(
         lease: { id: effect.id, leaseToken: effect.leaseToken },
       });
       if (typeof recovered === "object") {
+        if ("refused" in recovered) return { outcome: "compensated", error: recovered.refused };
         const [deferred] = await rearmEffect(context.db, effect.id, {
           availableAt: recovered.waitForRetryAt,
           predicate: and(
@@ -722,6 +727,12 @@ async function handleDbRepair(
         return deferred ? { outcome: "retry_scheduled" } : { outcome: "lost_lease" };
       }
       switch (recovered) {
+        case "waiting_cleanup":
+          return {
+            outcome: "waiting",
+            reason: "Waiting for invalidated execution cleanup",
+            diagnosticOwner: { agentId: targetAgentId },
+          };
         case "retryable_no_runtime":
           return {
             outcome: "waiting",
@@ -1910,17 +1921,12 @@ export const reconcileRuntimeEffectOwner: RuntimeOwnerReconciliationProvider = a
     owner.turnIncarnationId === effect.spawnIncarnationId &&
     owner.errorType === "execution_repo_invalidated"
   ) {
-    const purgeSession =
-      "purgeSession" in invalidationCleanup && invalidationCleanup.purgeSession === true;
-    const cleanupConfirmed =
-      owner.worktreePath === "" && (!purgeSession || owner.sessionId === null);
-    return cleanupConfirmed
-      ? {
-          status: "confirmed_succeeded",
-          expected,
-          observed,
-          checkedAgainstPersistedOwner: true,
-        }
+    const [current] = await db
+      .select({ result: taskEffects.result })
+      .from(taskEffects)
+      .where(eq(taskEffects.id, effect.id));
+    return current && invalidationProgress(current)?.stopAccepted
+      ? { status: "confirmed_continuation", expected, observed, checkedAgainstPersistedOwner: true }
       : { status: "unavailable" };
   }
   if (

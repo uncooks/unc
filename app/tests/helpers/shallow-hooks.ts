@@ -54,6 +54,12 @@ export function shallowHooks() {
         }, deps);
       },
       useRef: <T>(initial: T) => slot(() => ({ current: initial }), []),
+      /** Calls whatever the latest render passed, like React's effect event. */
+      useEffectEvent: <A extends Slot[], R>(callback: (...args: A) => R) => {
+        const latest = slot(() => ({ current: callback }), []);
+        latest.current = callback;
+        return (...args: A): R => latest.current(...args);
+      },
       useState: <T>(initial?: T | (() => T)) => {
         const storage = slot(
           () => ({

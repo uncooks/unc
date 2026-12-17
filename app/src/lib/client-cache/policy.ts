@@ -99,10 +99,16 @@ export function isNonPersistedQuery(queryKey: QueryKey): boolean {
   // `uncommitted` is whatever is on disk right now, `task` moves on every
   // commit, and the blob read asks for the literal rev `HEAD`. Persisted, those
   // paint a three-day-old worktree before revalidation can say otherwise.
+  //
+  // `projectRemotes.*` and `remoteCutover.*`: repository setup reads gate
+  // writes on coverage, versions and the served contract. A restored copy would
+  // paint Ready or a stale version before revalidation.
   if (
     path.startsWith("analytics.") ||
     path.startsWith("document.") ||
     path.startsWith("diff.") ||
+    path.startsWith("projectRemotes.") ||
+    path.startsWith("remoteCutover.") ||
     NON_PERSISTED_QUERY_PATHS.has(path) ||
     taskEntityEnvelopeKind(path) !== null
   )

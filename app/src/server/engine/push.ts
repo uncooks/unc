@@ -1,3 +1,6 @@
+import type { Tx } from "@/server/task-state/tx";
+import type { ArtifactInsertReservation } from "./artifacts";
+import { recordTaskCardUpsert } from "@/server/task-state/card-publication";
 import {
   preparePinnedFence,
   PinnedGoalOwnerRefusal,
@@ -905,25 +908,177 @@ async function findBranchPullRequests(
  * The existence check under the card lock covers two pushes that both adopted
  * or created the same PR.
  */
+interface RequestArtifactInput {
+  taskId: string;
+  projectId: string;
+  agentId: number;
+  branch: string;
+  title: string;
+  task: typeof tasks.$inferSelect;
+  prepared: PreparedPublicationFence | PinnedFence;
+  pr: { id: string; number: number; webUrl: string; headSha: string };
+  /** Locked owner check; a displaced owner records nothing (`not-owned`). */
+  stillOwned?: (tx: AppDbOrTx) => Promise<boolean>;
+}
+
+/** The caller holds the task, request and serial locks through its own commit. */
+export async function upsertRequestArtifact(
+  tx: Tx,
+  input: RequestArtifactInput,
+  reservation: ArtifactInsertReservation,
+  postcommit: FrozenResultInvalidationPostcommitCollector,
+  designation: boolean,
+) {
+  const { pr } = input;
+  const providerTargetBranch = "owner" in input.prepared ? input.prepared.owner.baseBranch : null;
+  if ("owner" in input.prepared) {
+    const evidence = await pinnedEvidence(tx, input.prepared);
+    if (
+      evidence.kind !== "known" ||
+      !evidence.operationId ||
+      evidence.id !== pr.id ||
+      evidence.number !== pr.number ||
+      evidence.url !== pr.webUrl
+    )
+      throw new Error("Request evidence changed");
+  }
+  const [existing] = await tx
+    .select()
+    .from(artifacts)
+    .where(
+      and(
+        eq(artifacts.taskId, input.taskId),
+        eq(artifacts.type, "pr"),
+        eq(artifacts.prNumber, pr.number),
+        sql`${artifacts.refData}->>'providerId' = ${pr.id}`,
+        sql`${artifacts.refData}->>'headBranch' = ${input.branch}`,
+      ),
+    )
+    .limit(1);
+  if (existing) {
+    const exactRepository = authorizesPrArtifactRepository(existing, input.prepared.repository, pr);
+    if (!exactRepository) {
+      // A logical-host artifact requires the same completed legacy journal
+      // and verified adoption under the final task and branch locks.
+      const evidence = "owner" in input.prepared ? await pinnedEvidence(tx, input.prepared) : null;
+      if (
+        evidence?.kind !== "known" ||
+        !evidence.operationId ||
+        evidence.id !== pr.id ||
+        evidence.number !== pr.number ||
+        evidence.url !== pr.webUrl
+      )
+        throw new Error("PR artifact repository changed");
+    }
+    if (
+      exactRepository &&
+      providerTargetBranch &&
+      existing.refData.headSha === pr.headSha &&
+      existing.refData.providerTargetBranch !== providerTargetBranch
+    ) {
+      // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Caller captures the exact adoption in the reserved task card transaction.
+      await tx
+        .update(artifacts)
+        .set({
+          refData: { ...existing.refData, providerTargetBranch },
+        })
+        .where(eq(artifacts.id, existing.id));
+      if (!designation) await recordTaskCardUpsert(tx, reservation.card);
+      return "advanced" as const;
+    }
+    if (providerTargetBranch && existing.refData.headSha !== pr.headSha) {
+      // Only the exact live request and landing can replace head-specific state.
+      // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Caller captures artifacts and artifacts.detail in this transaction.
+      await tx
+        .update(artifacts)
+        .set({
+          ciNextCheckAt: null,
+          ciClaimToken: null,
+          ciClaimUntil: null,
+          ciReconcileHead: null,
+          mergeabilityNextCheckAt: null,
+          mergeabilityClaimToken: null,
+          mergeabilityClaimUntil: null,
+          mergeabilityCheckAttempts: 0,
+          refData: withPrArtifactRepository(
+            {
+              ...(existing.refData.excludedTagCi && {
+                excludedTagCi: existing.refData.excludedTagCi,
+              }),
+              providerId: pr.id,
+              headBranch: input.branch,
+              headSha: pr.headSha,
+              providerTargetBranch,
+            },
+            input.prepared.repository,
+          ),
+        })
+        .where(eq(artifacts.id, existing.id));
+      if (!designation) await recordTaskCardUpsert(tx, reservation.card);
+      return "advanced" as const;
+    }
+    if (!designation) await cancelTaskCardMutation(tx, reservation.card);
+    return null;
+  }
+  const id = ulid();
+  await insertArtifact(
+    tx,
+    {
+      id,
+      taskId: input.taskId,
+      agentId: input.agentId,
+      type: "pr",
+      title: input.title,
+      refData: withPrArtifactRepository(
+        providerTargetBranch
+          ? {
+              providerId: pr.id,
+              headBranch: input.branch,
+              headSha: pr.headSha,
+              providerTargetBranch,
+            }
+          : await withTaskMergeabilityHead(
+              tx,
+              input.taskId,
+              {},
+              { providerId: pr.id, headBranch: input.branch, headSha: pr.headSha },
+            ),
+        input.prepared.repository,
+      ),
+      prNumber: pr.number,
+      prUrl: pr.webUrl,
+    },
+    {
+      reservation,
+      deferCardPublication: designation,
+      resultInvalidationPostcommit: postcommit,
+      stagedPr: providerTargetBranch ? true : undefined,
+    },
+  );
+  if (!providerTargetBranch) await armMergeabilityRecheck(tx, id);
+  return await insertTaskEventRow(tx, {
+    taskId: input.taskId,
+    agentId: input.agentId,
+    eventType: "ArtifactCreated",
+    source: "system",
+    payload: {
+      type: "ArtifactCreated",
+      artifactType: "pr",
+      title: `PR #${String(pr.number)}: ${input.title}`,
+      subtitle: input.branch,
+      url: pr.webUrl,
+      artifactId: id,
+    },
+  });
+}
+
 async function recordPullRequestArtifact(
   db: AppDb,
-  input: {
-    taskId: string;
-    projectId: string;
-    agentId: number;
-    branch: string;
-    title: string;
-    task: typeof tasks.$inferSelect;
-    prepared: PreparedPublicationFence | PinnedFence;
-    pr: { id: string; number: number; webUrl: string; headSha: string };
-    /** Locked owner check; a displaced owner records nothing (`not-owned`). */
-    stillOwned?: (tx: AppDbOrTx) => Promise<boolean>;
-  },
+  input: RequestArtifactInput,
 ): Promise<"recorded" | "not-owned"> {
-  const { pr } = input;
+  const boundary = productionTaskEntityMutationBoundary(db);
   const postcommit: FrozenResultInvalidationPostcommitCollector = [];
   const inserted = await db.transaction(async (tx) => {
-    const staged = "owner" in input.prepared;
     if ("owner" in input.prepared) {
       const live = await lockPinnedPublication(tx, input.prepared);
       if (live.mode === "skip_goal_owner") throw new PinnedGoalOwnerRefusal(live.mode);
@@ -943,85 +1098,24 @@ async function recordPullRequestArtifact(
       await cancelTaskCardMutation(tx, reservation.card);
       return "not-owned" as const;
     }
-    const [existing] = await tx
-      .select()
-      .from(artifacts)
-      .where(
-        and(
-          eq(artifacts.taskId, input.taskId),
-          eq(artifacts.type, "pr"),
-          eq(artifacts.prNumber, pr.number),
-          sql`${artifacts.refData}->>'providerId' = ${pr.id}`,
-          sql`${artifacts.refData}->>'headBranch' = ${input.branch}`,
-        ),
-      )
-      .limit(1);
-    if (existing) {
-      if (!authorizesPrArtifactRepository(existing, input.prepared.repository, pr)) {
-        // A logical-host artifact requires the same completed legacy journal
-        // and verified adoption under the final task and branch locks.
-        const evidence =
-          "owner" in input.prepared ? await pinnedEvidence(tx, input.prepared) : null;
-        if (
-          evidence?.kind !== "known" ||
-          !evidence.operationId ||
-          evidence.id !== pr.id ||
-          evidence.number !== pr.number ||
-          evidence.url !== pr.webUrl
-        )
-          throw new Error("PR artifact repository changed");
-      }
-      await cancelTaskCardMutation(tx, reservation.card);
-      return null;
-    }
-    const id = ulid();
-    await insertArtifact(
-      tx,
-      {
-        id,
-        taskId: input.taskId,
-        agentId: input.agentId,
-        type: "pr",
-        title: input.title,
-        refData: withPrArtifactRepository(
-          staged
-            ? { providerId: pr.id, headBranch: input.branch, headSha: pr.headSha }
-            : await withTaskMergeabilityHead(
-                tx,
-                input.taskId,
-                {},
-                { providerId: pr.id, headBranch: input.branch, headSha: pr.headSha },
-              ),
-          input.prepared.repository,
-        ),
-        prNumber: pr.number,
-        prUrl: pr.webUrl,
-      },
-      {
-        reservation,
-        resultInvalidationPostcommit: postcommit,
-        stagedPr: staged ? true : undefined,
-      },
-    );
-    if (!staged) await armMergeabilityRecheck(tx, id);
-    return await insertTaskEventRow(tx, {
-      taskId: input.taskId,
-      agentId: input.agentId,
-      eventType: "ArtifactCreated",
-      source: "system",
-      payload: {
-        type: "ArtifactCreated",
-        artifactType: "pr",
-        title: `PR #${String(pr.number)}: ${input.title}`,
-        subtitle: input.branch,
-        url: pr.webUrl,
-        artifactId: id,
-      },
-    });
+    const result = await upsertRequestArtifact(tx, input, reservation, postcommit, false);
+    if (result !== "advanced") return result;
+    return {
+      publication: await boundary.captureCommittedBatchInTransaction(tx, [
+        {
+          taskId: input.taskId,
+          sources: ["artifacts", "artifacts.detail"],
+        },
+      ]),
+    };
   });
   if (inserted === "not-owned") return "not-owned";
   if (!inserted) return "recorded";
 
+  if ("publication" in inserted) {
+    await boundary.settle(Promise.resolve(inserted.publication), [input.taskId]);
+    return "recorded";
+  }
   // The ArtifactCreated row carries the `artifacts` slice refresh.
   await publishInsertedTaskEvent(db, inserted);
   if (postcommit.length > 0) {
@@ -1034,12 +1128,13 @@ async function recordPullRequestArtifact(
 export async function continuePinnedPublication(
   db: AppDb,
   source: PublicationSource,
+  prepared?: PinnedFence,
 ): Promise<PinnedOutcome> {
   const mode = await db.transaction((tx) => pinnedGoalMode(tx, source));
   if (mode === "skip_goal_owner" || mode === "defer_goal_owner") return { kind: mode };
   let f: PinnedFence;
   try {
-    f = await preparePinnedFence(db, source);
+    f = prepared ?? (await preparePinnedFence(db, source));
   } catch (error) {
     if (error instanceof CoverageChangedError) {
       const current = await db.transaction((tx) => pinnedGoalMode(tx, source));

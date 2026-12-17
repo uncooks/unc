@@ -1,7 +1,8 @@
 import { and, eq, isNotNull, isNull } from "drizzle-orm";
 import type { Notice } from "@/lib/notices";
 import type { WebhookSetupFailureCode } from "@/server/db/json-types";
-import { members, projects } from "@/server/db/schema";
+import { remoteConnections } from "@/server/git/remote-connection";
+import { members, projects, projectGitRemotes as remotes } from "@/server/db/schema";
 import { projectAccessSql } from "@/server/db/normal-work-authority";
 import { loadProjectHookMode } from "@/server/git/github-app/project-hook-mode";
 import type { NoticeContext, NoticeSource } from "@/server/notices/types";
@@ -68,6 +69,68 @@ function failureDetails(
 
 async function run({ accountId, db, userId }: NoticeContext): Promise<Notice[]> {
   if (!accountId) return [];
+  const { appRouter } = await import("@/server/trpc/router");
+  const { remoteSurfaces } = await import("@/server/trpc/routers/remote-cutover");
+  if (remoteSurfaces(appRouter._def.procedures).remotes) {
+    const failures = await db
+      .select({
+        accountId: remotes.accountId,
+        remoteId: remotes.id,
+        projectId: projects.id,
+        slug: projects.slug,
+        name: remotes.name,
+        provider: remotes.gitProvider,
+        providerUrl: remotes.repoUrl,
+        failure: remotes.webhookSetupFailure,
+      })
+      .from(remotes)
+      .innerJoin(
+        projects,
+        and(eq(projects.id, remotes.projectId), eq(projects.accountId, remotes.accountId)),
+      )
+      .innerJoin(
+        members,
+        and(eq(members.organizationId, projects.accountId), eq(members.userId, userId)),
+      )
+      .where(
+        and(
+          eq(projects.accountId, accountId),
+          projectAccessSql(projects.id),
+          eq(remotes.state, "attached"),
+          isNull(remotes.webhookId),
+          isNotNull(remotes.webhookSetupFailure),
+        ),
+      )
+      .orderBy(projects.slug, remotes.name, remotes.id);
+    if (!failures.length) return [];
+    const connections = await remoteConnections(db, failures);
+    const notices: Notice[] = [];
+    for (const [i, row] of failures.entries()) {
+      if (!row.failure || connections[i]?.kind === "github_app") continue;
+      const { code } = row.failure;
+      const [cause] = failureDetails(
+        code,
+        row.provider === "gitlab" ? "GitLab" : "GitHub",
+        new URL(row.providerUrl).host,
+      );
+      notices.push({
+        key: `webhookRegistrationFailed:${accountId}:${row.projectId}:${row.remoteId}`,
+        kind: "webhookRegistrationFailed",
+        level: "warning",
+        fingerprint: code,
+        message: `${row.slug} (${row.name}): ${cause} Review Webhook in Repository & Git. Check the original connection in Integrations.`,
+        action: {
+          type: "projectSettings",
+          projectId: row.projectId,
+          remoteId: row.remoteId,
+          tab: "general",
+          focus: "webhook",
+          label: "Open webhook settings",
+        },
+      });
+    }
+    return notices;
+  }
   const rows = await db
     .select({
       id: projects.id,

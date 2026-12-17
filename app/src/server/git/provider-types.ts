@@ -223,6 +223,7 @@ export type GitProvider = Readonly<{
     sha: string;
     pullRequestNumber?: number;
     expectedPullRequestId?: string;
+    retainedPipelineIds?: string[];
   }) => Promise<CommitChecks>;
   getPullRequestTarget: (input: {
     number: number;

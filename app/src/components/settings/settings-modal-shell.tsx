@@ -101,6 +101,23 @@ interface SettingsSubviewApi {
 
 const SettingsSubviewContext = React.createContext<SettingsSubviewApi | null>(null);
 
+/**
+ * Opens a subview whose content can dismiss only its own entry: a late
+ * completion after Back, or after another subview replaced it, closes nothing else.
+ */
+export function openOwnSubview(
+  subview: Pick<SettingsSubviewApi, "open" | "close">,
+  view: (dismiss: () => void) => SettingsSubview,
+): number {
+  let id = Number.NaN;
+  id = subview.open(
+    view(() => {
+      subview.close(id);
+    }),
+  );
+  return id;
+}
+
 /** Push an in-place panel (with a back arrow) into the settings modal instead of
  *  opening a nested dialog. Returns null outside a settings modal. */
 export function useSettingsSubview(): SettingsSubviewApi | null {

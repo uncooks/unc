@@ -1,3 +1,6 @@
+import { canonicalRepoUrl, effectiveGitRepoUrl } from "@/server/git/repo-url";
+import { runtimeCommandBodySchema } from "@/server/runtime/protocol";
+import { legacyParkSchema } from "@/server/git/verified-repository-owner";
 import { purgeRepository, type PurgeRepository } from "@/server/engine/session-purge-owner";
 import type { LinkedRepoOwner } from "@/server/task-state/spawn-dispatch-contract";
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
@@ -42,13 +45,14 @@ import { requestDispatch } from "@/server/scheduler/wakeups";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { lockNormalTaskCreation } from "@/server/db/normal-work-authority";
 import { rearmEffect } from "@/server/task-state/effects/rearm";
-import { and, desc, eq, isNull, ne, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import type { PgUpdateSetSource } from "drizzle-orm/pg-core";
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
 import { withDbRetry } from "@/server/db/retry";
 import {
   agents,
+  gitPushRequests,
   events,
   projectLinks,
   projects,
@@ -403,6 +407,195 @@ export async function resolveStoredReadOnlyExecutionTarget(
   return assertStoredSelection(snapshot, project, selection, "required");
 }
 
+// Only a provider-verified token send binds a historical commit to its
+// destination. A cached request ID and a URL-only success are insufficient.
+function publishedHead(row: typeof gitPushRequests.$inferSelect, pin: PinnedExecutionRepository) {
+  const fence = row.credentialFence;
+  if (
+    row.state !== "succeeded" ||
+    !row.completedAt ||
+    !row.headSha ||
+    !/^[0-9a-f]{40}$/.test(row.headSha) ||
+    !row.command ||
+    !row.sendAttempts ||
+    !row.dispatchInstanceId ||
+    row.renewalCommand ||
+    row.renewalRequestId ||
+    !fence ||
+    !("checkout" in fence) ||
+    row.gitProvider !== pin.verifiedOwner.provider ||
+    row.forgeRepoId !== pin.verifiedOwner.repositoryId ||
+    row.repoUrl !== pin.savedUrl ||
+    row.projectId !== pin.ref.projectId
+  )
+    return null;
+  const body = { ...row.command };
+  delete body.probeAuthority;
+  const result = runtimeCommandBodySchema.safeParse(body);
+  if (!result.success || result.data.type !== "GitPush") return null;
+  const cmd = result.data;
+  const exact = cmd.pinned;
+  return cmd.pushId === row.id &&
+    cmd.agentId === String(row.coordinatorAgentId) &&
+    cmd.branch === row.branch &&
+    cmd.prePushHookTimeoutSecs === row.timeoutSeconds &&
+    (cmd.expectedRemoteHeadSha ?? null) === row.expectedRemoteHeadSha &&
+    (cmd.mergeCheckBase ?? null) === row.mergeCheckBase &&
+    cmd.repoUrl === pin.repoUrl &&
+    cmd.gitToken &&
+    gitOwnersMatch(cmd.verifiedOwner, pin.verifiedOwner) &&
+    exact?.taskId === row.taskId &&
+    exact.worktreePath === fence.checkout.worktreePath &&
+    exact.expectedExecutionGeneration === fence.checkout.expectedExecutionGeneration &&
+    exact.expectedSpawnIncarnationId === fence.checkout.expectedSpawnIncarnationId &&
+    gitOwnersMatch(fence.checkout.verifiedOwner, pin.verifiedOwner) &&
+    exact.sourceSha === fence.sourceSha &&
+    (!exact.sourceSha || exact.sourceSha === row.headSha)
+    ? row.headSha
+    : null;
+}
+
+/** Called under task and agent locks before rotating the parked incarnation. */
+export async function legacyValidatorResume(
+  tx: Tx,
+  task: typeof tasks.$inferSelect,
+  agent: typeof agents.$inferSelect,
+  runtimeId: string,
+): Promise<AgentExecutionRepo | undefined | null> {
+  const old = agent.executionRepo;
+  if (
+    old?.kind !== "git" ||
+    old.readOnly ||
+    (old.verifiedOwner && old.effectiveRepoUrl) ||
+    !agent.worktreePath ||
+    !agent.roleId ||
+    !task.remoteId
+  )
+    return;
+  const [role] = await tx
+    .select({ validator: roles.isValidator })
+    .from(roles)
+    .where(
+      and(eq(roles.id, agent.roleId), eq(roles.projectId, task.projectId), isNull(roles.deletedAt)),
+    );
+  if (!role?.validator) return;
+
+  if (
+    old.verifiedOwner !== undefined ||
+    old.effectiveRepoUrl !== undefined ||
+    old.legacyPark ||
+    agent.source !== "runtime" ||
+    agent.pid !== null ||
+    !agent.turnIncarnationId ||
+    agent.runtimeId !== runtimeId ||
+    task.runtimeId !== runtimeId ||
+    agent.taskId !== task.id ||
+    agent.executionProjectId !== task.projectId ||
+    old.projectId !== task.projectId ||
+    agent.workspaceCleanedAt ||
+    agent.workspaceCleanClaimId ||
+    !agent.branchName ||
+    agent.errorType === EXECUTION_REPO_INVALIDATED
+  )
+    return null;
+  const pin = await readTaskExecutionRepository(tx, task);
+  if (pin.kind !== "pinned" || pin.verifiedOwner.provider !== old.gitProvider) return null;
+  // Remote insertion canonicalizes an explicit HTTPS default port. Keep the
+  // literal execution URL for the volume while requiring the exact TLS route.
+  try {
+    if (
+      (pin.savedUrl !== old.repoUrl && pin.savedUrl !== canonicalRepoUrl(old.repoUrl)) ||
+      pin.repoUrl !== effectiveGitRepoUrl(old.repoUrl)
+    )
+      return null;
+  } catch {
+    return null;
+  }
+  const parent = agent.worktreePath.slice(0, agent.worktreePath.lastIndexOf("/") + 1);
+  if (
+    !parent.startsWith("/") ||
+    !/\/worktrees\/[^/]+\/$/.test(parent) ||
+    parent + String(agent.id) !== agent.worktreePath
+  )
+    return null;
+  const siblings = await tx
+    .select({ repo: agents.executionRepo })
+    .from(agents)
+    .where(
+      and(
+        eq(agents.runtimeId, runtimeId),
+        ne(agents.id, agent.id),
+        sql`starts_with(${agents.worktreePath}, ${parent})`,
+      ),
+    );
+  for (const { repo } of siblings) {
+    if (
+      repo?.kind !== "git" ||
+      repo.gitProvider !== old.gitProvider ||
+      repo.projectId !== old.projectId
+    )
+      return null;
+    // A v35 sibling has only its literal route. A matched sibling can carry
+    // the canonical spelling while occupying the same registered bucket.
+    if (repo.verifiedOwner === undefined && repo.effectiveRepoUrl === undefined) {
+      if (repo.repoUrl !== old.repoUrl) return null;
+    } else if (
+      repo.effectiveRepoUrl !== pin.repoUrl ||
+      !pinnedRepositoryMatchesSnapshot(pin, repo)
+    ) {
+      return null;
+    }
+  }
+  const pushes = await tx
+    .select()
+    .from(gitPushRequests)
+    .where(
+      or(
+        eq(gitPushRequests.taskId, task.id),
+        and(
+          eq(gitPushRequests.projectId, task.projectId),
+          eq(gitPushRequests.forgeRepoId, pin.verifiedOwner.repositoryId),
+          eq(gitPushRequests.state, "succeeded"),
+        ),
+      ),
+    );
+  let proven = task.codeTarget?.repository.forgeRepoId === pin.verifiedOwner.repositoryId;
+  const heads = new Set<string>();
+  for (const push of pushes) {
+    if (
+      push.taskId === task.id &&
+      (push.projectId !== task.projectId ||
+        (push.repoUrl !== old.repoUrl && push.repoUrl !== pin.savedUrl) ||
+        push.gitProvider !== old.gitProvider ||
+        (push.forgeRepoId !== null && push.forgeRepoId !== pin.verifiedOwner.repositoryId) ||
+        (push.command?.verifiedOwner &&
+          !gitOwnersMatch(push.command.verifiedOwner, pin.verifiedOwner)))
+    )
+      return null;
+    const head = publishedHead(push, pin);
+    if (head) {
+      heads.add(head);
+      if (push.taskId === task.id) proven = true;
+    }
+  }
+  if (!proven) return null;
+  const park = legacyParkSchema.safeParse({
+    frozenRepoUrl: old.repoUrl,
+    runtimeId,
+    executionGeneration: agent.executionGeneration,
+    spawnIncarnationId: agent.turnIncarnationId,
+    worktreePath: agent.worktreePath,
+    publishedHeads: [...heads].sort(),
+  });
+  if (!park.success) return null;
+  return {
+    ...old,
+    effectiveRepoUrl: pin.repoUrl,
+    verifiedOwner: pin.verifiedOwner,
+    legacyPark: park.data,
+  };
+}
+
 function assertStoredSelection(
   snapshot: AgentExecutionRepo,
   project: RepoProject,
@@ -666,6 +859,7 @@ export async function buildExecutionSpawnGitConfig(
     repoUrl: effectiveRepoUrl,
     verifiedOwner,
     ...credentials,
+    ...(target.snapshot.legacyPark ? { legacyPark: target.snapshot.legacyPark } : {}),
     credentialProjectId: target.project.id,
     worktree: target.snapshot.readOnly
       ? { type: "Detached", parentBranch: target.snapshot.defaultBranch }
@@ -895,6 +1089,73 @@ async function claimAgentRowForRuntimeSwitch(
   );
 }
 
+type StopRow = typeof taskEffects.$inferSelect;
+export function invalidationProgress(effect: Pick<StopRow, "result">) {
+  return effect.result && "invalidation" in effect.result ? effect.result.invalidation : undefined;
+}
+
+/** Join the live address to the immutable stop before releasing the snapshot lock. */
+export async function joinInvalidationWitness(
+  tx: Tx,
+  agent: typeof agents.$inferSelect,
+  witness: { eventId: string; executionGeneration: number; worktreePath: string },
+) {
+  const stop = await latestInvalidationStopEffect(tx, agent);
+  if (!stop || (stop.state !== "pending" && stop.state !== "leased")) return;
+  const cleanup = invalidationCleanupPayload(stop.payload);
+  const repo = purgeRepository(agent.executionRepo);
+  if (
+    !cleanup ||
+    cleanup.repoUrl !== repo.repoUrl ||
+    (repo.repoUrl !== null && !gitOwnersMatch(cleanup.verifiedOwner, repo.verifiedOwner)) ||
+    !agent.turnIncarnationId ||
+    agent.turnIncarnationId !== stop.spawnIncarnationId ||
+    agent.runtimeId !== stop.runtimeId ||
+    stop.target !== String(agent.id) ||
+    (stop.executionGeneration !== agent.executionGeneration - 1 &&
+      !(
+        cleanup.reconciliationWitnessId && stop.executionGeneration === agent.executionGeneration
+      )) ||
+    (witness.executionGeneration !== stop.executionGeneration &&
+      witness.executionGeneration !== agent.executionGeneration) ||
+    (agent.worktreePath !== cleanup.worktreePath && agent.worktreePath !== witness.worktreePath)
+  )
+    return;
+  const prior = invalidationProgress(stop)?.witness;
+  if (
+    prior ||
+    (cleanup.worktreePath === witness.worktreePath &&
+      stop.executionGeneration === witness.executionGeneration)
+  )
+    return;
+  await storeInvalidationWitness(
+    tx,
+    stop.id,
+    witness,
+    invalidationProgress(stop)?.dispatchedWitnessId,
+  );
+}
+
+async function storeInvalidationWitness(
+  tx: AppDbOrTx,
+  effectId: string,
+  witness: { eventId: string; executionGeneration: number; worktreePath: string },
+  dispatchedWitnessId?: string | null,
+) {
+  // Keep the predecessor's send version, never its acceptance for another address.
+  // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- result evidence inside the ActiveAgents lifecycle transaction.
+  await tx
+    .update(taskEffects)
+    .set({ result: { invalidation: { witness, dispatchedWitnessId } } })
+    .where(
+      and(
+        eq(taskEffects.id, effectId),
+        inArray(taskEffects.state, ["pending", "leased"]),
+        sql`${taskEffects.result}->'invalidation'->'witness' IS NULL`,
+      ),
+    );
+}
+
 async function latestInvalidationStopEffect(
   db: AppDbOrTx,
   agent: Pick<typeof agents.$inferSelect, "id" | "taskId" | "executionGeneration">,
@@ -919,8 +1180,9 @@ async function latestInvalidationStopEffect(
 }
 
 /**
- * Read the original execution from its exact persisted invalidation effect.
- * The current generation is only a fence; it never becomes the purge target.
+ * Resolve one ordered chain. Only a runtime snapshot can promote the fence
+ * generation to a physical owner. Historical addresses authorize terminal
+ * claims, but only the newest completed owner proves cleanup.
  */
 export async function readInvalidatedSessionOwner(
   db: AppDbOrTx,
@@ -944,41 +1206,82 @@ export async function readInvalidatedSessionOwner(
         sql`${taskEffects.payload}->'executionInvalidationCleanup'->>'supersedingExecutionGeneration' = ${String(agent.executionGeneration)}`,
       ),
     )
+    .orderBy(desc(taskEffects.createdAt), desc(taskEffects.id))
     .limit(33);
   if (rows.length === 33) return null;
-  const candidates = rows.flatMap((effect) => {
+  const chain = [];
+  for (const effect of rows) {
     const cleanup = invalidationCleanupPayload(effect.payload);
     if (
       !cleanup?.purgeSession ||
-      effect.executionGeneration === null ||
       (effect.executionGeneration !== agent.executionGeneration - 1 &&
         !(
           cleanup.reconciliationWitnessId &&
           effect.executionGeneration === agent.executionGeneration
-        )) ||
-      (agent.worktreePath !== "" && agent.worktreePath !== cleanup.worktreePath)
+        ))
     )
-      return [];
-    return [{ effect, cleanup }];
-  });
-  const settled = candidates.filter(({ effect }) => effect.state === "succeeded");
-  const eligible = settled.length > 0 ? settled : candidates;
-  if (eligible.length !== 1) return null;
-  const match = eligible[0];
-  if (!match || match.effect.executionGeneration === null) return null;
-  const { effect, cleanup } = match;
-  const executionGeneration = match.effect.executionGeneration;
-  return {
-    settled: effect.state === "succeeded",
-    owner: {
+      return null;
+    const witness = invalidationProgress(effect)?.witness;
+    if (
+      witness &&
+      witness.executionGeneration !== agent.executionGeneration &&
+      witness.executionGeneration !== effect.executionGeneration
+    )
+      return null;
+    const baseline = {
       agentId: agent.id,
       runtimeId: agent.runtimeId,
-      executionGeneration,
+      executionGeneration: effect.executionGeneration,
       spawnIncarnationId: agent.turnIncarnationId,
       worktreePath: cleanup.worktreePath,
       repoUrl: cleanup.repoUrl,
       verifiedOwner: cleanup.verifiedOwner,
-    },
+    };
+    const owner = witness
+      ? {
+          ...baseline,
+          executionGeneration: witness.executionGeneration,
+          worktreePath: witness.worktreePath,
+        }
+      : baseline;
+    chain.push({ effect, baseline, owner });
+  }
+  const head = chain[0];
+  if (
+    !head ||
+    chain
+      .slice(1)
+      .some(
+        ({ effect, owner }) =>
+          effect.state === "pending" ||
+          effect.state === "leased" ||
+          owner.repoUrl !== head.owner.repoUrl ||
+          ((owner.verifiedOwner ?? head.owner.verifiedOwner) &&
+            !gitOwnersMatch(owner.verifiedOwner, head.owner.verifiedOwner)),
+      )
+  )
+    return null;
+  // Physical claims survive failed attempts. A successful removal of a shared
+  // path covers its older claim, but cannot settle any other checkout.
+  const unresolved = new Map<string, typeof head.owner>();
+  for (const { effect, baseline, owner } of chain.toReversed()) {
+    for (const address of [baseline, owner]) {
+      if (!address.worktreePath) continue;
+      if (effect.state === "succeeded") unresolved.delete(address.worktreePath);
+      else unresolved.set(address.worktreePath, address);
+    }
+  }
+  // Retention must freeze the exact address even when drift prevents dispatch.
+  const projectionMatches =
+    agent.worktreePath === "" || agent.worktreePath === head.owner.worktreePath;
+  return {
+    projectionMatches,
+    supersedingExecutionGeneration: agent.executionGeneration,
+    unresolved,
+    settled: projectionMatches && unresolved.size === 0 && head.effect.state === "succeeded",
+    owner: head.owner,
+    effect: head.effect,
+    addresses: chain.flatMap(({ baseline, owner }) => [baseline, owner]),
   };
 }
 
@@ -1021,7 +1324,7 @@ async function armExecutionInvalidationReconciliationStop(
       .orderBy(desc(taskEffects.createdAt), desc(taskEffects.id))
       .limit(64);
     const [witnessEvent] = await tx
-      .select({ createdAt: events.createdAt })
+      .select({ id: events.id, createdAt: events.createdAt })
       .from(events)
       .where(
         and(
@@ -1040,9 +1343,11 @@ async function armExecutionInvalidationReconciliationStop(
     const exactWitnessEffect = priorEffects.find((effect) => {
       const cleanup = invalidationCleanupPayload(effect.payload);
       return (
-        cleanup?.reconciliationWitnessId === witness.reconciliationId &&
+        (cleanup?.reconciliationWitnessId === witness.reconciliationId ||
+          invalidationProgress(effect)?.witness?.eventId === witnessEvent.id) &&
         effect.runtimeId === witness.runtimeId &&
-        effect.executionGeneration === witness.executionGeneration &&
+        (invalidationProgress(effect)?.witness?.executionGeneration ??
+          effect.executionGeneration) === witness.executionGeneration &&
         effect.spawnIncarnationId === witness.spawnIncarnationId
       );
     });
@@ -1064,7 +1369,8 @@ async function armExecutionInvalidationReconciliationStop(
         return (
           cleanup?.supersedingExecutionGeneration === current.executionGeneration &&
           effect.runtimeId === witness.runtimeId &&
-          effect.executionGeneration === witness.executionGeneration &&
+          (invalidationProgress(effect)?.witness?.executionGeneration ??
+            effect.executionGeneration) === witness.executionGeneration &&
           effect.spawnIncarnationId === witness.spawnIncarnationId
         );
       });
@@ -1089,9 +1395,11 @@ async function armExecutionInvalidationReconciliationStop(
       return (
         cleanup !== null &&
         effect.runtimeId === witness.runtimeId &&
-        effect.executionGeneration === witness.executionGeneration &&
+        (invalidationProgress(effect)?.witness?.executionGeneration ??
+          effect.executionGeneration) === witness.executionGeneration &&
         effect.spawnIncarnationId === witness.spawnIncarnationId &&
-        cleanup.worktreePath === witness.worktreePath &&
+        (invalidationProgress(effect)?.witness?.worktreePath ?? cleanup.worktreePath) ===
+          witness.worktreePath &&
         effect.state !== "pending" &&
         effect.state !== "leased" &&
         effect.updatedAt.getTime() >= witnessEvent.createdAt.getTime()
@@ -1105,10 +1413,32 @@ async function armExecutionInvalidationReconciliationStop(
       };
     }
 
+    const chain = await readInvalidatedSessionOwner(tx, current);
+    const repo = purgeRepository(current.executionRepo);
+    if (
+      !chain ||
+      chain.owner.repoUrl !== repo.repoUrl ||
+      (repo.repoUrl !== null && !gitOwnersMatch(chain.owner.verifiedOwner, repo.verifiedOwner))
+    )
+      return null;
+    const outstanding = [...chain.unresolved.values()].filter(
+      (address) => address.worktreePath !== witness.worktreePath,
+    );
+    // One stop can cover the witnessed checkout and one independent baseline.
+    // More addresses or conflicting paths for one execution require intervention.
+    const [baseline] = outstanding;
+    if (
+      outstanding.length > 1 ||
+      (baseline &&
+        (baseline.executionGeneration !== current.executionGeneration - 1 ||
+          witness.executionGeneration !== current.executionGeneration))
+    )
+      return null;
+
     const cleanup: ExecutionInvalidationCleanup = {
       supersedingExecutionGeneration: current.executionGeneration,
-      worktreePath: witness.worktreePath,
-      ...purgeRepository(current.executionRepo),
+      worktreePath: baseline?.worktreePath ?? witness.worktreePath,
+      ...repo,
       purgeSession: true,
       reconciliationWitnessId: witness.reconciliationId,
     };
@@ -1152,7 +1482,7 @@ async function armExecutionInvalidationReconciliationStop(
           runtimeOwner: {
             runtimeId: witness.runtimeId,
             agentId: String(current.id),
-            executionGeneration: witness.executionGeneration,
+            executionGeneration: baseline?.executionGeneration ?? witness.executionGeneration,
             spawnIncarnationId: witness.spawnIncarnationId,
           },
         },
@@ -1182,6 +1512,13 @@ async function armExecutionInvalidationReconciliationStop(
         ),
       )
       .limit(1);
+    if (effect && baseline && !transition.replayed) {
+      await storeInvalidationWitness(tx, effect.id, {
+        eventId: witnessEvent.id,
+        executionGeneration: witness.executionGeneration,
+        worktreePath: witness.worktreePath,
+      });
+    }
     return effect ? { kind: "effect" as const, effectId: effect.id, transition } : null;
   });
   if (!armed) return null;
@@ -1199,6 +1536,7 @@ async function armExecutionInvalidationStop(
   db: AppDb,
   agent: typeof agents.$inferSelect,
   authority?: SessionAuthority,
+  admission?: (tx: Tx) => Promise<void>,
 ): Promise<string | null> {
   if (agent.errorType === EXECUTION_REPO_INVALIDATED) {
     const existing = await latestInvalidationStopEffect(db, agent);
@@ -1354,8 +1692,10 @@ async function armExecutionInvalidationStop(
       // agent and returns the invalidation stop effect the winner recorded.
       transition = await withDbRetry(() =>
         db.transaction(async (tx) => {
+          await admission?.(tx);
           const result = await mutateTaskPresentationInTransaction(tx, command, serialized);
           await armErrorNotice(tx, result.replayed);
+          await admission?.(tx);
           return result;
         }),
       );
@@ -1402,24 +1742,14 @@ export type ExecutionInvalidationTeardownStatus = "succeeded" | "retryable" | "m
 
 /** Browser Start may drive only the cleanup of its admitted execution. */
 export async function invalidatedStartCleanup(db: AppDbOrTx, agent: typeof agents.$inferSelect) {
-  const stop = await latestInvalidationStopEffect(db, agent);
-  const cleanup = stop && invalidationCleanupPayload(stop.payload);
+  const resolved = await readInvalidatedSessionOwner(db, agent);
+  if (!resolved?.projectionMatches || (resolved.effect.state === "succeeded" && !resolved.settled))
+    return null;
+  const { effect: stop, owner } = resolved;
   const repo = purgeRepository(agent.executionRepo);
   if (
-    !stop ||
-    !cleanup?.purgeSession ||
-    !agent.runtimeId ||
-    !agent.turnIncarnationId ||
-    stop.runtimeId !== agent.runtimeId ||
-    stop.spawnIncarnationId !== agent.turnIncarnationId ||
-    stop.target !== String(agent.id) ||
-    (stop.executionGeneration !== agent.executionGeneration - 1 &&
-      !(
-        cleanup.reconciliationWitnessId && stop.executionGeneration === agent.executionGeneration
-      )) ||
-    cleanup.repoUrl !== repo.repoUrl ||
-    (repo.repoUrl !== null && !gitOwnersMatch(cleanup.verifiedOwner, repo.verifiedOwner)) ||
-    (agent.worktreePath !== "" && cleanup.worktreePath !== agent.worktreePath)
+    owner.repoUrl !== repo.repoUrl ||
+    (repo.repoUrl !== null && !gitOwnersMatch(owner.verifiedOwner, repo.verifiedOwner))
   )
     return null;
   return stop;
@@ -1438,6 +1768,8 @@ export async function ensureExecutionInvalidationTeardown(
     witness: ExecutionInvalidationLiveWitness;
     authority: SessionAuthority;
   },
+  admission?: (tx: Tx) => Promise<void>,
+  workspaceDeletion?: import("./workspace-deletion").InvalidationOwner,
 ): Promise<ExecutionInvalidationTeardownStatus> {
   let effect;
   if (reconciliation) {
@@ -1464,7 +1796,7 @@ export async function ensureExecutionInvalidationTeardown(
   }
   if (!effect) {
     if (reconciliation) return "manual";
-    const armedId = await armExecutionInvalidationStop(db, agent);
+    const armedId = await armExecutionInvalidationStop(db, agent, undefined, admission);
     if (armedId !== null) {
       [effect] = await db.select().from(taskEffects).where(eq(taskEffects.id, armedId)).limit(1);
     }
@@ -1473,13 +1805,21 @@ export async function ensureExecutionInvalidationTeardown(
   if (effect.state === "succeeded") return "succeeded";
   if (effect.state === "ambiguous" || effect.state === "dead") return "manual";
   if (effect.state === "leased") return "retryable";
-  await retryInvalidationStop(db, agent.taskId, effect.id);
+  await retryInvalidationStop(db, agent.taskId, effect.id, admission, workspaceDeletion);
   const [settled] = await db
     .select({ state: taskEffects.state })
     .from(taskEffects)
     .where(eq(taskEffects.id, effect.id))
     .limit(1);
   if (settled?.state === "succeeded") {
+    const joined = invalidationProgress(effect)?.witness;
+    if (
+      joined &&
+      reconciliation &&
+      joined.worktreePath === reconciliation.witness.worktreePath &&
+      joined.executionGeneration === reconciliation.witness.executionGeneration
+    )
+      return "succeeded";
     const cleanup = invalidationCleanupPayload(effect.payload);
     if (
       reconciliation &&
@@ -1497,7 +1837,13 @@ export async function ensureExecutionInvalidationTeardown(
   return "manual";
 }
 
-async function retryInvalidationStop(db: AppDb, taskId: string, effectId: string) {
+async function retryInvalidationStop(
+  db: AppDb,
+  taskId: string,
+  effectId: string,
+  admission?: (tx: Tx) => Promise<void>,
+  workspaceDeletion?: import("./workspace-deletion").InvalidationOwner,
+) {
   // An explicit Start or ActiveAgents reconnect is fresh evidence that the
   // runtime may now accept the exact persisted effect. Do not leave that
   // recovery behind the backoff written by an earlier disconnected attempt.
@@ -1505,16 +1851,21 @@ async function retryInvalidationStop(db: AppDb, taskId: string, effectId: string
   // active lease; the outbox lease remains the sole dispatch owner.
   const rearmBoundary = productionTaskEntityMutationBoundary(db);
   await rearmBoundary.settle(
-    db.transaction((tx) =>
-      rearmBoundary.mutateInTransaction(tx, taskId, async (ownerTx) => {
-        await rearmEffect(ownerTx, effectId, { predicate: eq(taskEffects.state, "pending") });
+    db.transaction(async (tx) => {
+      await admission?.(tx);
+      return rearmBoundary.mutateInTransaction(tx, taskId, async (ownerTx) => {
+        await rearmEffect(ownerTx, effectId, {
+          clearRetryGate: true,
+          predicate: eq(taskEffects.state, "pending"),
+        });
         // Only the backoff clock moves; no entity field or slice reads it.
         return { value: undefined, sources: [] };
-      }),
-    ),
+      });
+    }),
     [taskId],
   );
   await runEffectSweep(db, {
+    workspaceDeletion,
     kinds: NORMAL_RUNTIME_EFFECT_KINDS,
     effectIds: [effectId],
     limit: 1,
@@ -1584,7 +1935,7 @@ export async function requireExecutionInvalidationTeardown(
 /** Stop and fence every agent whose immutable target matches the invalidated identity. */
 export async function invalidateAgentExecutionTargets(
   db: AppDb,
-  input: { executionProjectId: string; hostProjectId?: string },
+  input: { executionProjectId: string; hostProjectId?: string; scalarDeletion?: true },
 ): Promise<void> {
   const conditions = [
     eq(agents.executionProjectId, input.executionProjectId),
@@ -1601,7 +1952,14 @@ export async function invalidateAgentExecutionTargets(
     const effectId = await armExecutionInvalidationStop(db, agent);
     if (effectId !== null && agent.runtimeId !== null && authorityForRuntime(agent.runtimeId)) {
       const [current] = await db.select().from(agents).where(eq(agents.id, agent.id)).limit(1);
-      if (current) await ensureExecutionInvalidationTeardown(db, current);
+      if (current)
+        await ensureExecutionInvalidationTeardown(
+          db,
+          current,
+          undefined,
+          undefined,
+          input.scalarDeletion ? { scalarProjectId: input.executionProjectId } : undefined,
+        );
     }
   }
 }

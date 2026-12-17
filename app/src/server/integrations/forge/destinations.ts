@@ -137,7 +137,12 @@ async function resolve(
       ? { privacy: "private" as const, ownerUserId: ownerUserId ?? "" }
       : { privacy: "public" as const, ownerUserId: null }),
     ...forgeChannelRevisions(authority),
-    coordinates: { ...coordinates, connectionKey, authority },
+    coordinates: {
+      ...coordinates,
+      connectionKey,
+      authority,
+      ...(remote ? { sourceAuthority: remote.authority } : {}),
+    },
   };
 }
 export function checkForgeDestination(tx: Tx, input: InboxChannelDestinationInput) {

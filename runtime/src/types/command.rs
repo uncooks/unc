@@ -583,6 +583,7 @@ pub enum Command {
     /// fetch themselves). Used before a rebase so the worktree sees a fresh
     /// `origin/<default_branch>`.
     FetchRepo {
+        request_head: Option<(u64, String)>,
         deadline_ms: Option<u64>,
         agent_id: AgentId,
         repo_url: String,

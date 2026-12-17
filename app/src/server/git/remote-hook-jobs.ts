@@ -32,8 +32,10 @@ import {
 import { repositoryRuntimeWaitableSql } from "@/server/runtime/repository-reach";
 import { githubAppCandidatesSql, gitlabBotCandidatesSql } from "./connection-candidates";
 import {
+  recoverHookAttempt,
   cancelRestoredRemoteHookCleanup,
   expireRemoteHookCleanup,
+  freeOfInstalledPointer,
   type RemoteHookCleanupWorker,
 } from "./remote-hook-cleanup";
 import { CoverageChangedError } from "./coverage-changed-error";
@@ -121,6 +123,7 @@ async function liveRemote(tx: Tx, ref: RemoteRef, lock: "share" | "no key update
         eq(projects.id, ref.projectId),
         eq(projects.accountId, ref.accountId),
         isNull(projects.canvasDeletionStartedAt),
+        isNull(projects.gitUpgrade),
       ),
     )
     .for(lock);
@@ -174,7 +177,13 @@ async function armAccountRemoteHooks(tx: Tx, accountId: string, affected?: SQL) 
   const owners = await tx
     .select({ id: projects.id })
     .from(projects)
-    .where(and(eq(projects.accountId, accountId), isNull(projects.canvasDeletionStartedAt)))
+    .where(
+      and(
+        eq(projects.accountId, accountId),
+        isNull(projects.canvasDeletionStartedAt),
+        isNull(projects.gitUpgrade),
+      ),
+    )
     .orderBy(asc(projects.id))
     .for("share");
   if (!owners.length) return 0;
@@ -348,6 +357,7 @@ async function claimReconciles(db: AppDb, limit: number, now?: Date) {
         and(
           eq(remotes.state, "attached"),
           isNull(projects.canvasDeletionStartedAt),
+          isNull(projects.gitUpgrade),
           isNull(accounts.deletionStartedAt),
           isNull(reconciles.retryGaveUpAt),
           or(
@@ -392,6 +402,7 @@ async function claimCleanup(db: AppDb, limit: number, now?: Date) {
     const rows = await tx
       .select({
         id: cleanups.id,
+        interrupted: sql<boolean>`${cleanups.registrationId} is null and ${cleanups.claimToken} is not null and ${cleanups.providerDispatchStartedAt} is not null`,
         expired: sql<boolean>`(${cleanups.claimUntil} <= ${at}::timestamptz) IS TRUE`,
       })
       .from(cleanups)
@@ -402,6 +413,7 @@ async function claimCleanup(db: AppDb, limit: number, now?: Date) {
         and(
           inArray(remotes.state, ["attached", "retiring"]),
           isNull(projects.canvasDeletionStartedAt),
+          isNull(projects.gitUpgrade),
           isNull(accounts.deletionStartedAt),
           isNull(cleanups.deletionRequestId),
           isNull(cleanups.manualBlock),
@@ -418,10 +430,26 @@ async function claimCleanup(db: AppDb, limit: number, now?: Date) {
       .limit(limit)
       .for("update", { of: cleanups, skipLocked: true });
     if (!rows.length) return [];
+    // Keep the reservation token so a delayed reply can still prove its outcome.
+    for (const row of rows) {
+      if (!row.interrupted) continue;
+      await tx
+        .update(cleanups)
+        .set({
+          dueAt: null,
+          retryLastError: "deletion_dispatch_unknown",
+          manualBlock: { code: "cleanup_unconfirmed", generation: crypto.randomUUID() },
+          updatedAt: at,
+        })
+        .where(eq(cleanups.id, row.id));
+    }
+    const ready = rows.filter((row) => !row.interrupted);
+    if (!ready.length) return [];
     const claimed = await tx
       .update(cleanups)
       .set({
         dueAt: null,
+        providerDispatchStartedAt: null,
         claimToken: sql`gen_random_uuid()::text`,
         claimUntil: new Date(at.getTime() + LEASE_MS),
         updatedAt: at,
@@ -429,7 +457,7 @@ async function claimCleanup(db: AppDb, limit: number, now?: Date) {
       .where(
         inArray(
           cleanups.id,
-          rows.map(({ id }) => id),
+          ready.map(({ id }) => id),
         ),
       )
       .returning();
@@ -558,8 +586,6 @@ export async function retainPatHook(
       id: cleanups.id,
       claimUntil: cleanups.claimUntil,
       claimLive: sql<boolean>`(${cleanups.claimUntil} > clock_timestamp()) IS TRUE`,
-      dispatchLeaseUntil: cleanups.providerDispatchLeaseUntil,
-      dispatchLive: sql<boolean>`(${cleanups.providerDispatchLeaseUntil} > clock_timestamp()) IS TRUE`,
     })
     .from(cleanups)
     .where(
@@ -578,6 +604,7 @@ export async function retainPatHook(
         sql`${cleanups.credentialWitness}->>'kind' = ${credential.kind}`,
         isNull(cleanups.registrationId),
         isNull(cleanups.providerDispatchStartedAt),
+        isNull(cleanups.providerDispatchLeaseUntil),
         isNull(cleanups.completedAt),
         isNull(cleanups.deletionRequestId),
         claim
@@ -593,16 +620,7 @@ export async function retainPatHook(
   if (!unsent) return { kind: "not_applicable" };
   // Distinguish an untouched cleanup with a live lease from a possible send.
   // Registration must wait without arming replacement when it cannot cancel.
-  if ((!claim && unsent.claimLive) || unsent.dispatchLive)
-    return {
-      kind: "pending",
-      notBefore: new Date(
-        Math.max(
-          claim ? 0 : (unsent.claimUntil?.getTime() ?? 0),
-          unsent.dispatchLeaseUntil?.getTime() ?? 0,
-        ),
-      ),
-    };
+  if (!claim && unsent.claimLive) return { kind: "pending", notBefore: unsent.claimUntil };
   if (claim)
     await tx
       .update(cleanups)
@@ -652,6 +670,7 @@ async function prepareReconcile(
       .where(and(liveClaim(row, now), eq(reconciles.demandGeneration, row.demandGeneration)))
       .for("update");
     if (!current) return null;
+    if (await recoverHookAttempt(tx, remote)) return null;
     const desired = await desiredHook(tx, remote, target);
     if (desired.kind === "register")
       return (await retainPatHook(tx, remote, target, desired.credential)).kind === "retained"
@@ -933,6 +952,7 @@ async function retainBeforeCleanup(db: AppDb, row: Cleanup) {
     row.credentialWitness?.kind !== "git_pat" ||
     !row.installedGeneration ||
     row.providerDispatchStartedAt ||
+    row.providerDispatchLeaseUntil ||
     row.registrationId ||
     row.deletionRequestId
   )
@@ -1029,7 +1049,7 @@ export async function remoteHookRuntimeDemand(
                 AND request.account_id = ${ref.accountId}
                 AND request.blocked_reason IS NULL
                 AND ((request.kind = 'project' AND request.project_id = ${ref.projectId}
-                      AND ${projects.canvasDeletionStartedAt} IS NOT NULL)
+                      AND ${projects.canvasDeletionStartedAt} IS NOT NULL AND ${accounts.deletionStartedAt} IS NULL)
                   OR (request.kind = 'account' AND request.project_id IS NULL
                       AND ${accounts.deletionStartedAt} IS NOT NULL)))`,
         repositoryRuntimeWaitableSql(sql`${ref.accountId}`, now, REPOSITORY_BOUND_HOOKS_CAPABILITY),
@@ -1151,6 +1171,7 @@ async function lockCleanupOwner(tx: Tx, ref: RemoteRef) {
         eq(projects.id, ref.projectId),
         eq(projects.accountId, ref.accountId),
         isNull(projects.canvasDeletionStartedAt),
+        isNull(projects.gitUpgrade),
       ),
     )
     .for("share");
@@ -1234,15 +1255,14 @@ async function rearmRotatedCleanup(
   }
 }
 
-/** @public Settings-facing retry after authorization. This does not acknowledge provider resolution. */
-export async function retryRemoteHookCleanupWithVerifiedRegistrar(
+async function retryableCleanup(
   tx: Tx,
   ref: RemoteRef,
   input: { cleanupId: string; expectedManualGeneration: string },
   resolve: ResolveRemoteHookCleanupWitness,
-): Promise<boolean> {
-  if (!(await lockCleanupOwner(tx, ref))) return false;
-  const [row] = await tx
+  lock: boolean,
+) {
+  const query = tx
     .select()
     .from(cleanups)
     .where(
@@ -1253,9 +1273,9 @@ export async function retryRemoteHookCleanupWithVerifiedRegistrar(
         sql`${cleanups.manualBlock}->>'generation' = ${input.expectedManualGeneration}`,
         isNull(cleanups.manualResolution),
       ),
-    )
-    .for("update");
-  if (!row) return false;
+    );
+  const [row] = await (lock ? query.for("update") : query);
+  if (!row) return null;
   const target = cleanupTarget(row);
   const credential = await cleanupWitness(tx, row, resolve);
   if (
@@ -1267,7 +1287,30 @@ export async function retryRemoteHookCleanupWithVerifiedRegistrar(
       operation: row.registrationId ? "findWebhookRegistration" : "deleteWebhook",
     }))
   )
-    return false;
+    return null;
+  return row;
+}
+
+/** Read-only projection. Dispatch always rechecks under the owner and cleanup locks. */
+export async function canRetryRemoteHookCleanup(
+  tx: Tx,
+  ref: RemoteRef,
+  input: { cleanupId: string; expectedManualGeneration: string },
+  resolve: ResolveRemoteHookCleanupWitness,
+) {
+  return !!(await retryableCleanup(tx, ref, input, resolve, false));
+}
+
+/** @public Settings-facing retry after authorization. This does not acknowledge provider resolution. */
+export async function retryRemoteHookCleanupWithVerifiedRegistrar(
+  tx: Tx,
+  ref: RemoteRef,
+  input: { cleanupId: string; expectedManualGeneration: string },
+  resolve: ResolveRemoteHookCleanupWitness,
+): Promise<boolean> {
+  if (!(await lockCleanupOwner(tx, ref))) return false;
+  const row = await retryableCleanup(tx, ref, input, resolve, true);
+  if (!row) return false;
   await tx
     .update(cleanups)
     .set({ ...cleanupWorkReset(), manualBlock: null })
@@ -1284,7 +1327,7 @@ const remoteHookCleanupExpiry: TasklessExpiryEntry = {
   // have no retry authority once both claim and dispatch leases are gone.
   ownerFree: sql`${cleanups.remoteId} IS NOT NULL AND ${cleanups.outcome} IN ('deleted', 'cancelled')
     AND ${cleanups.manualBlock} IS NULL AND ${cleanups.manualResolution} IS NULL
-    AND ${cleanups.deletionRequestId} IS NULL`,
+    AND ${cleanups.deletionRequestId} IS NULL AND ${freeOfInstalledPointer}`,
   discoveryPredicate: (now) => sql`${cleanups.completedAt} <= ${now} - ${TASKLESS_EXPIRY_CUTOFF}`,
   leaseColumns: [cleanups.claimUntil, cleanups.providerDispatchLeaseUntil],
   async handler(tx, candidate, guards) {

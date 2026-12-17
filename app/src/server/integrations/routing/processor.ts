@@ -1,3 +1,5 @@
+import { checkHeldWriter, prepareHeldPrivacy, isHeldRoute } from "../forge/held-route";
+import { owedTaskId, recheckScalarDeferral, retireParkedInput } from "./owed-input";
 import {
   checkFrozenForgeCandidateRoute,
   ForgeSemanticDuplicate,
@@ -39,7 +41,7 @@ import {
 import { routeExternalBot } from "./passive-context";
 import { readEarlyIgnoredDisposition } from "./early-disposition";
 import type { RoutingTitleMutation } from "./task-title";
-import { readMutationOrigin } from "./mutation-origin";
+import { hasRetraction, readMutationOrigin } from "./mutation-origin";
 import { routingRefusalDecision } from "./settlement";
 import { notifyProjectSelectionRefusal } from "./project-refusal";
 import { MessageTextAttachmentRequired, prepareMessageTextAttachment } from "./message-render";
@@ -56,7 +58,8 @@ import {
   publishHumanTextAttachments,
   type HumanTextAttachments,
 } from "@/server/engine/human-text-attachments";
-import { routeIdentityHold } from "./identity-holds";
+import { RoutingIdentityChanged } from "./settlement-errors";
+import { routeIdentityHold, expireStagedIdentities } from "./identity-holds";
 import {
   effectiveInbox,
   loadEffectiveInbox,
@@ -133,6 +136,7 @@ import {
 import { prepareTaskChannelDestinations } from "./channel-destinations";
 import { deliverExplicitTarget } from "./explicit-target";
 import {
+  deferHeldWithdrawal,
   lockRoutingDelivery,
   RoutingRefusal,
   RoutingRetry,
@@ -149,6 +153,7 @@ import {
 } from "./delivery-lane";
 
 export interface RoutingPlan {
+  heldClaim?: import("./owner-delivery").OwnerRoutingProfile["claim"];
   previousChannelContext?: import("@/server/db/json-types").PreviousChannelContext;
   decision:
     | "created"
@@ -172,6 +177,7 @@ export interface RoutingPlan {
   renderedIntent: RenderedIntent | null;
 }
 export interface RoutingStageContext {
+  heldPrivacy?: { key: string; token: string | null; checkedAt: number };
   inbox: InboxOccurrence;
   delivery: InboxDelivery;
   witness: JsonValue | null;
@@ -297,6 +303,7 @@ export async function lockRoutingApplicationAuthority(
       (plan.decision === "created" && remote.routing.createProjectId !== plan.candidate.projectId))
   )
     throw new RoutingRefusal("destination_access_revoked");
+  if (remote && plan.decision === "created") await checkHeldWriter(tx, context, plan);
   if (remote && plan.decision === "created") await checkForgeCreateOwner(tx, inbox);
   await prepareForgeRoutingWinner(tx, inbox, delivery);
   delivery.destinationProjectId = plan.candidate.projectId;
@@ -429,7 +436,11 @@ export async function applyRouting(
     return applyRoutingInTransaction(tx, context, plan, application);
   });
   await publishRoutingApplication(db, application);
-  if (taskId && !isStagedForgeDelivery(context.inbox))
+  if (
+    taskId &&
+    (!isStagedForgeDelivery(context.inbox) ||
+      (!context.inbox.actor.machine && !context.inbox.actor.isBot))
+  )
     await startMaterializedTask(db, taskId, context.delivery.id);
 }
 
@@ -456,6 +467,7 @@ function resetClaimFilterMismatch(context: RoutingStageContext): void {
 }
 
 async function routeLateForgeOwner(db: AppDb, context: RoutingStageContext, taskId: string) {
+  if (isHeldRoute(context.delivery)) throw new RoutingRefusal("owner_changed");
   if (context.lateForgeOwnerTaskId && context.lateForgeOwnerTaskId !== taskId)
     throw new RoutingRefusal("owner_changed");
   context.lateForgeOwnerTaskId = taskId;
@@ -482,7 +494,7 @@ async function dispatch(db: AppDb, context: RoutingStageContext): Promise<void> 
     context.groupRearmed =
       !!root?.decisionState && root.decisionState.drainedThrough >= delivery.decisionSequence;
   }
-  if (context.groupRearmed) {
+  if (context.groupRearmed || (delivery.inputRearmedAt && isStagedForgeDelivery(context.inbox))) {
     await routeRearmedIntegrationInput(db, context);
     return;
   }
@@ -543,6 +555,13 @@ async function dispatch(db: AppDb, context: RoutingStageContext): Promise<void> 
     const hook = stages[inbox.eventClass];
     if (hook && (await hook(db, context))) return;
     throw new RoutingRefusal("unsupported_class");
+  }
+  if (isStagedForgeDelivery(inbox) && (type.decisionGroup || type.needsDecision)) {
+    const { holdForgeInput } = await import("./pending-root");
+    await db.transaction(async (tx) =>
+      holdForgeInput(tx, await lockRoutingDelivery(tx, delivery), "decision_unavailable"),
+    );
+    return;
   }
   if (!context.createOnly && type.decisionGroup && (await routeDecisionGroup(db, context))) return;
   if (!context.createOnly && (await (stages.claims ?? routeExistingClaims)(db, context))) return;
@@ -633,12 +652,17 @@ async function lockDeliveryWithFailureRecipients(tx: Tx, context: RoutingStageCo
     .where(eq(integrationInboxDeliveries.id, context.delivery.id));
   if (!candidate) throw new RoutingRetry("lost_lease");
   const locked = await lockFailureRecipientCandidates(tx, [
+    ...(candidate.inputRearmedAt ? [await owedTaskId(tx, candidate.id)] : []),
     effectiveFailureOwner(context, candidate),
     await readReceiptTaskId(tx, candidate.receiptId),
   ]);
   const live = await lockRoutingDelivery(tx, context.delivery, { allowMissingReceipt: true });
   const owner = effectiveFailureOwner(context, live);
-  const owners = locked.verify([owner, await readReceiptTaskId(tx, live.receiptId)]);
+  const owners = locked.verify([
+    ...(live.inputRearmedAt ? [await owedTaskId(tx, live.id)] : []),
+    owner,
+    await readReceiptTaskId(tx, live.receiptId),
+  ]);
   if (!owners) throw new RoutingRetry("failure_owner_moved");
   return { live, owners, owner: owner && owners.has(owner) ? owner : null };
 }
@@ -722,18 +746,36 @@ async function processClaimedIntegrationDeliveryInternal(
       if (lane === "staged-forge") {
         if (!remoteRoutingEvidence(inbox)) throw new RoutingRefusal("destination_access_revoked");
         if (
+          delivery.status === "held" ||
           delivery.decisionKey ||
           delivery.decisionGroupId ||
           delivery.decisionSequence !== null ||
           delivery.status === "awaiting_decision" ||
           delivery.decisionActivation
-        )
-          throw new RoutingRefusal("remote_forge_decision_unsupported");
+        ) {
+          const { holdForgeInput } = await import("./pending-root");
+          await db.transaction(async (tx) =>
+            holdForgeInput(
+              tx,
+              await lockRoutingDelivery(tx, delivery),
+              delivery.reason === "parent_unresolved"
+                ? "parent_unresolved"
+                : "decision_unavailable",
+            ),
+          );
+          return;
+        }
         if (inbox.eventClass === "provider_state_fact")
           throw new RoutingRefusal("remote_forge_state_fact_unsupported");
       }
+      if (lane === "staged-forge" && delivery.inputRearmedAt) {
+        await routeRearmedIntegrationInput(db, context);
+        return;
+      }
       const earlyIgnored = await db.transaction(async (tx) => {
         await lockRemoteRouting(tx, inbox);
+        if (delivery.status === "pending" && (await deferHeldWithdrawal(tx, delivery, inbox)))
+          return true;
         const reason = await readEarlyIgnoredDisposition(tx, inbox);
         if (!reason) return false;
         const live = await lockRoutingDelivery(tx, delivery);
@@ -809,6 +851,13 @@ async function processClaimedIntegrationDeliveryInternal(
         if (await routeIdentityHeldDeletion(db, context)) return;
       }
       context.senderLinkingUnavailable = await readSenderLinkingUnavailable(db, inbox);
+      // A linked hold is still unconsumed. Poll before the ordinary loop gate
+      // can mistake a temporary sign-in outage for a lack of routing demand.
+      if (lane === "staged-forge" && isHeldRoute(delivery) && context.senderLinkingUnavailable) {
+        context.inbox = effectiveInbox(inbox, delivery);
+        await routeIdentityHold(db, context);
+        return;
+      }
       if (await settleUnavailable(contentPrepared ? context.inbox : inbox, contentPrepared)) return;
       if (!contentPrepared) {
         if (inbox.eventClass === "input_mutation")
@@ -823,15 +872,20 @@ async function processClaimedIntegrationDeliveryInternal(
           context.senderLinkingUnavailable,
         );
         if (await settleUnavailable(context.inbox, true)) return;
-        context.witness = await prepareRoutingWitness(db, context.inbox);
-        const provider = getIntegrationProvider(inbox.provider);
-        context.senderResolution =
+        const resolveSender = async () =>
           context.inbox.eventClass === "capability_press"
             ? null
             : (context.inbox.actor.uncUserId ??
               (await db.transaction(
-                (tx) => provider.resolveSender?.(tx, context.inbox) ?? Promise.resolve(null),
+                (tx) =>
+                  readinessProvider.resolveSender?.(tx, context.inbox) ?? Promise.resolve(null),
               )));
+        // If a sender links during the permission read, hold arming detects
+        // the change and retries both reads instead of using an unlinked proof.
+        if (lane === "staged-forge") context.senderResolution = await resolveSender();
+        context.witness = await prepareRoutingWitness(db, context.inbox);
+        await prepareHeldPrivacy(db, context);
+        if (lane === "scalar") context.senderResolution = await resolveSender();
         if (delivery.decisionActivation) {
           context.selectionActor = delivery.decisionActivation.actor;
           context.selectionWitness = await prepareRoutingWitness(
@@ -922,7 +976,11 @@ async function processClaimedIntegrationDeliveryInternal(
         if (error instanceof CodeOwnershipObservationChanged) {
           await resetPreparedOccurrence(db, delivery);
           contentPrepared = false;
-        } else if (error instanceof PrivateAccessTargetChanged) contentPrepared = false;
+        } else if (
+          error instanceof PrivateAccessTargetChanged ||
+          (lane === "staged-forge" && error instanceof RoutingIdentityChanged)
+        )
+          contentPrepared = false;
         continue;
       }
       const reason =
@@ -938,7 +996,7 @@ async function processClaimedIntegrationDeliveryInternal(
         if (!remoteRoutingEvidence(context.inbox))
           await notifyProjectSelectionRefusal(tx, context.inbox, delivery, reason);
         const { live, owners } =
-          reason === "dead_letter"
+          reason === "dead_letter" || delivery.inputRearmedAt
             ? await lockDeliveryWithFailureRecipients(tx, context)
             : {
                 live: await lockRoutingDelivery(tx, delivery, { allowMissingReceipt: true }),
@@ -1004,6 +1062,8 @@ export async function processClaimedIntegrationDelivery(
       const reason = [
         "runtime_offline",
         "blocked_pending_disposition",
+        "scalar_predecessor",
+        "mailbox_predecessor",
         "enrichment_pending",
         "ci_inventory_pending",
       ].includes(error.reason)
@@ -1060,6 +1120,20 @@ async function runIntegrationDeliveryAttempt(
       preserveRetry: !isForgeRuntimeWaitCode(live?.retryLastError ?? null),
     };
   } catch (error) {
+    if (
+      error instanceof RoutingDeferred &&
+      (error.reason === "scalar_predecessor" || error.reason === "mailbox_predecessor")
+    ) {
+      const { dueWorkTime } = await import("@/server/scheduler/due-work-time");
+      return {
+        next: new Date((await dueWorkTime(db)).getTime() + 30_000),
+        preserveRetry: true,
+        fenceExternal:
+          error.reason === "scalar_predecessor"
+            ? (tx) => recheckScalarDeferral(tx, row)
+            : undefined,
+      };
+    }
     if (error instanceof RoutingDeferred)
       return {
         retryable:
@@ -1227,6 +1301,7 @@ function createRoutingDeliveryJob(
     drainBacklog: true,
     claim: (owner, { limit, now }) =>
       routingWorkerBoundary(async () => {
+        if (lane === "staged-forge") await expireStagedIdentities(db, limit);
         const claimed = await claimDueRows(owner, claim, { limit, now });
         // After the claim: its expired-lease completion can exhaust the retry budget.
         await sweep(owner);
@@ -1437,13 +1512,20 @@ async function settleExhaustedRoutingDelivery(
       }
       const locked = await lockFailureRecipientCandidates(
         tx,
-        [candidate.row.failureOwnerTaskId, await readReceiptTaskId(tx, candidate.row.receiptId)],
+        [
+          await owedTaskId(tx, candidate.row.id),
+          candidate.row.failureOwnerTaskId,
+          await readReceiptTaskId(tx, candidate.row.receiptId),
+        ],
         { noWait: true },
       );
       const [current] = await exhaustedRoutingDeliveryCandidates(tx, candidate, undefined, lane);
       if (!current) return false;
       const { row, inbox, externalObservation } = current;
+      if (isHeldRoute(row) && !row.taskId && (await hasRetraction(tx, { i: inbox, d: row })))
+        return false;
       const owners = locked.verify([
+        await owedTaskId(tx, row.id),
         row.failureOwnerTaskId,
         await readReceiptTaskId(tx, row.receiptId),
       ]);
@@ -1468,6 +1550,7 @@ async function settleExhaustedRoutingDelivery(
         .update(integrationInboxDeliveries)
         .set({
           status: "settled",
+          inputRearmedAt: null,
           identityHoldActive: false,
           failureOwnerTaskId: null,
           decision: "refused",
@@ -1489,6 +1572,7 @@ async function settleExhaustedRoutingDelivery(
           .update(integrationReceipts)
           .set({ decision: "refused", reason, updatedAt: dbNow() })
           .where(eq(integrationReceipts.id, row.receiptId));
+      await retireParkedInput(tx, row.id, row.inputRearmedAt ? row.taskId : null);
       if (lane === "scalar") await declareCiHandoffSettled(tx, row.id);
       await recordDeadLetterTaskEvents(tx, {
         deliveryId: row.id,

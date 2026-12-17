@@ -1,3 +1,4 @@
+import { maintenanceRead } from "../runtime/maintenance";
 import type { SetupActor } from "./setup-actor";
 import { TRPCError } from "@trpc/server";
 import {
@@ -159,9 +160,17 @@ function attestationDenial(repo: Repository, value: RepositoryObservation): Deni
   return null;
 }
 
+type Admission = <T>(read: () => Promise<T>) => Promise<T>;
+
 async function verifyRepository(
   db: AppDb,
-  input: { accountId: string; token: SealedSecretInput; setupActor?: SetupActor },
+  input: {
+    accountId: string;
+    token: SealedSecretInput;
+    setupActor?: SetupActor;
+    held?: HeldPath[];
+    admit?: Admission;
+  },
   repo: Repository,
   expectedRepositoryId: string | undefined,
 ) {
@@ -174,7 +183,8 @@ async function verifyRepository(
       actor: null,
       setupActor: input.setupActor,
     });
-    const result = await provider.verifyGitPatRepository(expectedRepositoryId);
+    const read = () => provider.verifyGitPatRepository(expectedRepositoryId, !!input.held);
+    const result = await (input.admit ? input.admit(read) : read());
     // Do not turn malformed replies or outer command failures into evidence
     // of permission loss.
     const decoded = providerOpResultSchemas.verifyGitPatRepository.safeParse({
@@ -185,6 +195,7 @@ async function verifyRepository(
       ? decoded.data.value
       : ({ denied: "unverified" } as const);
   } catch (error) {
+    if (maintenanceRead()?.kind === "upgrade") throw error;
     return {
       denied:
         error instanceof Error && isRuntimeRequiredError(error)
@@ -192,6 +203,13 @@ async function verifyRepository(
           : ("transient" as const),
     };
   }
+}
+
+export interface HeldPath {
+  route: string;
+  id: string;
+  outcome: "success" | "write_denied" | "repository_identity_mismatch";
+  deadline: string | null;
 }
 
 /** No database transaction spans ProviderOp I/O. Only complete lists produce a proof. */
@@ -204,7 +222,10 @@ export async function verifyPatRepositories(
     gitProvider: GitProvider;
     origin: string;
     repositories: readonly Repository[];
+    held?: HeldPath[];
+    admit?: Admission;
     retained?: Coverage;
+    expected?: { repoUrlKey: string; forgeRepoId: string };
     refresh?: { knownTokenExpiry: string | null };
     start: number;
     verifiedAt: Date;
@@ -220,6 +241,7 @@ export async function verifyPatRepositories(
 > {
   assertRuntimeIoOutsideTransaction("ProviderOp");
   const expectedIds = new Map(input.retained?.map((row) => [row.repoUrlKey, row.forgeRepoId]));
+  if (input.expected) expectedIds.set(input.expected.repoUrlKey, input.expected.forgeRepoId);
   const ids = new Set<string>();
   const coverage: Coverage = [];
   const observedCoverage: MembershipObservation[] = [];
@@ -250,6 +272,23 @@ export async function verifyPatRepositories(
       if (observed && !attestationDenial(repo, observed)) {
         const { gitProvider, repoUrl, repoId } = observed;
         repositoryObservations.push({ gitProvider, repoUrl, repoId });
+        if (input.held && expectedId) {
+          if (
+            "denied" in result &&
+            gitProvider === "github" &&
+            "cutoverExpiresAt" in result &&
+            result.cutoverExpiresAt !== undefined &&
+            ((result.denied === "write_denied" && repoId === expectedId) ||
+              (result.denied === "repository_identity_mismatch" && repoId !== expectedId))
+          ) {
+            input.held.push({
+              route: repo.repoUrl,
+              id: repoId,
+              outcome: result.denied,
+              deadline: result.cutoverExpiresAt,
+            });
+          }
+        }
       }
       if ("denied" in result) {
         if (result.denied !== "membership_expired") {
@@ -290,6 +329,13 @@ export async function verifyPatRepositories(
         continue;
       }
       ids.add(result.repoId);
+      if (expectedId === result.repoId)
+        input.held?.push({
+          route: repo.repoUrl,
+          id: result.repoId,
+          outcome: "success",
+          deadline: earliestPatExpiry(result.expiresAt, result.membershipExpiresAt),
+        });
       const observation = {
         forgeRepoId: result.repoId,
         repoUrlKey: repo.repoUrlKey,

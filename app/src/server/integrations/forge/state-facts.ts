@@ -212,6 +212,7 @@ export async function mergeForgeCiDemandInTransaction(
     pipelineSha: ci.pipelineSha,
     branch: ci.branch,
     terminal: ci.terminal,
+    terminalPipelineId: ci.terminalPipelineId,
     settled: Boolean(ci.terminal) && PIPELINE_TERMINAL_EVENTS.has(input.payload.event),
   });
   // The cores staged their frames before this demand existed.

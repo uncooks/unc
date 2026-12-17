@@ -463,6 +463,7 @@ import { useNow } from "@/hooks/use-now";
 import {
   deriveCiProgress,
   deriveCiState,
+  readGitlabCiScope,
   readCiRun,
   type CiJobStatus,
   type CiProgress,
@@ -1334,6 +1335,8 @@ export function prCiHandoff(
   handoff: CiOutcomeHandoff | null,
   refData: ArtifactRefData,
 ): CiOutcomeHandoff | null {
+  const scope = readGitlabCiScope(refData)?.status;
+  if (scope === "success" || scope === "running") return null;
   return handoff &&
     typeof refData.headSha === "string" &&
     refData.headSha.toLowerCase() === handoff.headSha.toLowerCase()
@@ -2984,7 +2987,8 @@ function TaskRightSidebar() {
                     groupProjectId={group.projectId}
                     value={goalChildOverrides}
                     onChange={persistCollabChildOverrides}
-                    render={(control) => (
+                    render={(control) => collabChildSelect(group, control)}
+                    row={(content) => (
                       // The slug truncates first so the select stays usable.
                       <div
                         className="flex h-[26px] min-w-0 items-center gap-1.5"
@@ -2996,7 +3000,7 @@ function TaskRightSidebar() {
                         <span className="sect shrink-0" aria-hidden="true">
                           ·
                         </span>
-                        <div className="shrink-0">{collabChildSelect(group, control)}</div>
+                        <div className="min-w-0 truncate">{content}</div>
                       </div>
                     )}
                   />

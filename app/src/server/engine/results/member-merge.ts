@@ -1,3 +1,14 @@
+import {
+  readTaskExecutionRepository,
+  type PinnedExecutionRepository,
+} from "@/server/git/task-repository";
+import { exactDesignationCurrent } from "./publication";
+import {
+  preparePinnedFence,
+  lockPinnedPublication,
+  type PinnedFence,
+} from "./pinned-publication-fence";
+import { pinnedAction } from "./pinned-request";
 import { collectTaskEventPublication } from "@/server/engine/events";
 import { insertChatFailureEvent } from "@/server/engine/chat-failure-events";
 import {
@@ -613,7 +624,8 @@ export async function acceptAndMergeResultInTransaction(
           owner.result.cycle === owner.attempt.cycle &&
           owner.state.cycle === owner.attempt.cycle &&
           assessing;
-        if (!current) throw new McpToolError("rendered Result merge action is stale");
+        if (!current || !(await exactDesignationCurrent(tx, owner.publication)))
+          throw new McpToolError("rendered Result merge action is stale");
         await assertGoalMemberCompletionAllowed(tx, owner.task, owner.attempt.id);
         await assertMemberMergeAcceptanceGates(tx, owner.attempt, {
           frozenItems,
@@ -1724,9 +1736,10 @@ async function rejectCommand(
 async function ingestMergedStatus(
   db: AppDb,
   input: Parameters<typeof ingestProviderTerminalEvent>[1],
+  options?: Parameters<typeof ingestProviderTerminalEvent>[2],
 ): Promise<Awaited<ReturnType<typeof ingestProviderTerminalEvent>>> {
   try {
-    return await ingestProviderTerminalEvent(db, input);
+    return await ingestProviderTerminalEvent(db, input, options);
   } catch (error) {
     if (error instanceof ValidationCancellationConflictError) {
       throw new McpToolError(RESULT_MERGE_UNRESOLVED_MESSAGE);
@@ -1741,8 +1754,13 @@ export async function settleMemberMergeFromProviderStatus(
   status: PullRequestStatus,
   providerPullRequestId: string,
   repository?: ProviderTerminalRepository | null,
+  pin?: { selected: PinnedExecutionRepository; fence: PinnedFence },
 ): Promise<MemberAcceptAndMergeResult | "application_pending"> {
   if (
+    (pin &&
+      (status.sourceRepositoryId !== pin.fence.anchor.forgeRepoId ||
+        status.targetRepositoryId !== pin.fence.anchor.forgeRepoId ||
+        status.targetBranch !== pin.fence.owner.baseBranch)) ||
     !status.mergeCommitSha ||
     status.state !== "merged" ||
     !exactProviderWitness(status, command, providerPullRequestId)
@@ -1756,6 +1774,7 @@ export async function settleMemberMergeFromProviderStatus(
       entitySources: [],
     },
     async (tx) => {
+      if (pin) await lockPinnedPublication(tx, pin.fence);
       await tx
         .update(resultMemberMergeCommands)
         .set({ state: "reconciling", ...RELEASED_CLAIM })
@@ -1789,6 +1808,23 @@ export async function settleMemberMergeFromProviderStatus(
       mergeCommitSha: status.mergeCommitSha,
       occurredAt: statusReceipt?.occurredAt ?? new Date(),
     }),
+    pin
+      ? {
+          archiveTaskPin: {
+            repository: pin.selected,
+            memberCommandId: command.id,
+            assertRequestEvidence: async (tx) => {
+              const o = pin.fence.owner;
+              if (!("terminal" in o) || o.producer.kind !== "member")
+                throw new McpToolError(RESULT_MERGE_AUTHORITY_LOST_MESSAGE);
+              await lockPinnedPublication(tx, {
+                ...pin.fence,
+                owner: { ...o, producer: { ...o.producer, claim: null } },
+              });
+            },
+          },
+        }
+      : undefined,
   );
   // The review this status read committed, or the one an earlier webhook
   // receipt of the same merge committed. Ingress ignores the status receipt as
@@ -2015,11 +2051,13 @@ async function executeReservedMemberMerge(
   const [frozen] = await db
     .select({
       command: resultMemberMergeCommands,
+      task: tasks,
       project: projectRepoSelection(),
       providerPullRequestId: resultAttemptPublications.providerPullRequestId,
       baseBranch: resultAttemptPublications.baseBranch,
     })
     .from(resultMemberMergeCommands)
+    .innerJoin(tasks, eq(tasks.id, resultMemberMergeCommands.taskId))
     .innerJoin(projects, eq(projects.id, resultMemberMergeCommands.projectId))
     .innerJoin(
       resultAttemptPublications,
@@ -2105,27 +2143,57 @@ async function executeReservedMemberMerge(
     if (ready !== "proceed") return ready;
   }
 
-  await assertEffectExternalOperation("getPullRequest");
+  const selected = frozen.task.remoteId
+    ? await readTaskExecutionRepository(db, frozen.task, frozen.project)
+    : null;
+  if (!selected) await assertEffectExternalOperation("getPullRequest");
   const [freshCommand] = await db
     .select()
     .from(resultMemberMergeCommands)
     .where(eq(resultMemberMergeCommands.id, frozen.command.id))
     .limit(1);
   if (!freshCommand) throw new McpToolError(RESULT_MERGE_RETRY_MESSAGE);
-  const repository = await db.transaction((tx) =>
-    freezeProviderTerminalRepository(tx, frozen.project.id, frozen.project),
-  );
+  const pin =
+    selected?.kind === "pinned"
+      ? {
+          selected,
+          fence: await preparePinnedFence(db, {
+            terminal: true,
+            taskId: freshCommand.taskId,
+            projectId: freshCommand.projectId,
+            cycle: freshCommand.cycle,
+            baseBranch: frozen.baseBranch,
+            headBranch: freshCommand.branch,
+            producer: {
+              kind: "member",
+              effect: ref,
+              commandId: freshCommand.id,
+              claim: claim.outcome === "acquired" ? claim.token : null,
+              number: freshCommand.prNumber,
+              sha: freshCommand.submittedHeadSha,
+              requestId: frozen.providerPullRequestId,
+            },
+          }),
+        }
+      : undefined;
+  const repository = pin
+    ? { host: pin.fence.repository.host, forgeRepoId: pin.fence.repository.forgeRepoId }
+    : await db.transaction((tx) =>
+        freezeProviderTerminalRepository(tx, frozen.project.id, frozen.project),
+      );
   const statusLease =
     claim.outcome === "reconcile_only"
       ? await leaseEffectProviderAttempt(db, ref, MEMBER_MERGE_PROVIDER_TIMEOUT_MS)
       : await leaseMemberMergeProviderAttempt(db, freshCommand.id, claim.token);
-  const provider = await createGitProviderForProject(db, {
-    dispatchLease: statusLease,
-    readOnly: claim.outcome === "reconcile_only",
-    projectId: frozen.project.id,
-    taskId: freshCommand.taskId,
-    actor: { userId: freshCommand.actorUserId },
-  });
+  const provider = pin
+    ? null
+    : await createGitProviderForProject(db, {
+        dispatchLease: statusLease,
+        readOnly: claim.outcome === "reconcile_only",
+        projectId: frozen.project.id,
+        taskId: freshCommand.taskId,
+        actor: { userId: freshCommand.actorUserId },
+      });
   const context: RepositoryEvidenceContext = {
     projectId: freshCommand.projectId,
     taskId: freshCommand.taskId,
@@ -2143,26 +2211,45 @@ async function executeReservedMemberMerge(
         eq(artifacts.prNumber, freshCommand.prNumber),
       ),
     );
-  const conflictSnapshot = repository
-    ? conflictCandidates.find((artifact) =>
-        authorizesPrArtifactRepository(artifact, {
-          ...repository,
-          provider: freshCommand.provider,
-          repoUrl: frozen.project.repoUrl ?? "",
-          pullRequestId: frozen.providerPullRequestId,
-        }),
-      )
-    : undefined;
+  const conflictSnapshot =
+    !pin && repository
+      ? conflictCandidates.find((artifact) =>
+          authorizesPrArtifactRepository(artifact, {
+            ...repository,
+            provider: freshCommand.provider,
+            repoUrl: frozen.project.repoUrl ?? "",
+            pullRequestId: frozen.providerPullRequestId,
+          }),
+        )
+      : undefined;
   const conflictAuthority = conflictSnapshot
     ? await freezeForgeProjectConnection(db, frozen.project)
     : null;
   let status: PullRequestStatus;
   try {
-    status = await readRepositoryPullRequestStatus({
-      git: provider,
-      leaseDeadlineAt: statusLease.monotonicDeadlineAt,
-      context,
-    });
+    if (pin) {
+      status = await pinnedAction(
+        db,
+        pin.fence,
+        { number: freshCommand.prNumber },
+        "getPullRequest",
+        (p) =>
+          p.getPullRequestStatus({ number: freshCommand.prNumber, dispatchLease: statusLease }),
+      );
+      if (
+        status.sourceRepositoryId !== repository?.forgeRepoId ||
+        status.targetRepositoryId !== repository?.forgeRepoId ||
+        status.targetBranch !== frozen.baseBranch
+      )
+        throw new McpToolError(RESULT_MERGE_AUTHORITY_LOST_MESSAGE);
+      await db.transaction((tx) => lockPinnedPublication(tx, pin.fence));
+    } else if (provider)
+      status = await readRepositoryPullRequestStatus({
+        git: provider,
+        leaseDeadlineAt: statusLease.monotonicDeadlineAt,
+        context,
+      });
+    else throw new McpToolError(RESULT_MERGE_AUTHORITY_LOST_MESSAGE);
   } catch (error) {
     if (claim.outcome === "acquired") {
       await releaseClaimAfterStatusFailure(db, freshCommand.id, claim.token);
@@ -2213,6 +2300,7 @@ async function executeReservedMemberMerge(
       status,
       frozen.providerPullRequestId,
       repository,
+      pin,
     );
   }
   if (claim.outcome === "reconcile_only") {
@@ -2263,11 +2351,13 @@ async function executeReservedMemberMerge(
   await hooks.afterCommandClaimed?.();
   // Allocate while still not_started: the fresh attempt cannot inherit historical authority
   // merely because its subsequent durable dispatch marker changes the command state.
-  const mergeProvider = await createGitProviderForProject(db, {
-    projectId: frozen.project.id,
-    taskId: freshCommand.taskId,
-    actor: { userId: freshCommand.actorUserId },
-  });
+  const mergeProvider = pin
+    ? null
+    : await createGitProviderForProject(db, {
+        projectId: frozen.project.id,
+        taskId: freshCommand.taskId,
+        actor: { userId: freshCommand.actorUserId },
+      });
   if (repository?.forgeRepoId)
     await recordForgeSelfOperation(db, {
       accountId: frozen.project.accountId,
@@ -2289,14 +2379,24 @@ async function executeReservedMemberMerge(
   }
   const preMergeMergeable = status.mergeable;
   try {
-    status = await mergeProvider.mergePullRequest({
+    const mutation = {
       number: freshCommand.prNumber,
       expectedHeadSha: status.headSha,
       expectedBaseBranch: frozen.baseBranch,
       traceId: freshCommand.commandId,
       deadlineAt: new Date(mergeLease.deadlineAt).getTime(),
       dispatchLease: mergeLease,
-    });
+    };
+    if (pin)
+      status = await pinnedAction(
+        db,
+        pin.fence,
+        { number: freshCommand.prNumber },
+        "mergePullRequest",
+        (p) => p.mergePullRequest(mutation),
+      );
+    else if (mergeProvider) status = await mergeProvider.mergePullRequest(mutation);
+    else throw new McpToolError(RESULT_MERGE_AUTHORITY_LOST_MESSAGE);
   } catch (error) {
     if (error instanceof UnsentDispatchContentionError) {
       await releaseUnsentMerge(db, freshCommand.id, claim.token, "owner_contention");
@@ -2412,6 +2512,7 @@ async function executeReservedMemberMerge(
     status,
     frozen.providerPullRequestId,
     repository,
+    pin,
   );
 }
 

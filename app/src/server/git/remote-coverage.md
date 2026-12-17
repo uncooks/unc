@@ -225,32 +225,146 @@ AND NOT EXISTS (
 );
 ```
 
-Start only matching protocol-36 app and runtime peers behind the hold. Expose runtime WebSockets and an authenticated operator-only allowlist for the three refresh procedures below. Reject general traffic, direct access to the app listener and mixed tRPC batches; do not merely hide the SSH button. Keep ordinary integration and grant changes frozen. Save this worklist with `cutover_sql` after backfill so it includes migrated PATs, unhealthy integrations and ungranted integrations:
+### Observer compatibility and outage boundary
 
-```sql
-SELECT account_id, id, provider, lifecycle_revision, access_revision,
-       health_checked_at, health_error, config->>'refreshSeq' AS refresh_seq,
-       COALESCE(config #>> '{capabilities,permissionsCheckedAt}',
-                config #>> '{capabilities,checkedAt}') AS permissions_checked_at
-FROM account_integrations
-WHERE provider IN ('github_app', 'gitlab_bot', 'git_pat')
-  AND disabled_at IS NULL AND teardown_pending_at IS NULL
-ORDER BY account_id, provider, id;
+**Before scheduling the outage**, run ordinary authenticated App coverage refresh
+for each enabled installation. A current complete, unsuspended count from 0 to
+100 fits this upgrade. A suspended, failed or otherwise unverified response is
+**size not verified**, even if cached coverage is small. Stop on unknown size
+or overflow. Multi-page App inventories require future stable provider proof.
+For bots rehearse the largest cumulative group exclusion query through the same
+GitLab and proxy versions, including URI limits and pagination headers. These
+are compatibility checks, never release evidence. Stage valid sessions for
+current account admins, including for accounts without granted integrations.
+Finish ordinary non-worklist branch refreshes before stopping normal writers
+or defer them until after the switch; they cannot run in maintenance.
+
+Drain App reconciles, ordinary jobs and live agent work, stop all old replicas
+and runtimes. Keep integration, membership, issuer, key and forge access changes
+frozen. After transfer verification, with writers still stopped, capture once.
+Protect the signed journal outside the repo on local durable storage owned by
+the app user. Keep its checkpoints on the same filesystem: publishing a synced
+file under its sequence number requires hard links and directory sync.
+Preserve the same deployment auth secret and keyring; never print
+credentials, cookies, responses from the provider or sealed payloads. Independently
+retain the original pin and append-only checkpoints (protected backup on every
+change). Neither the app account nor an operator who can replace **both**
+history and current state is outside the trust boundary. Do not copy older
+files over live state. Allow only one activation writer.
+
+Native: as the service user set:
+
+```sh
+export UNC_OBSERVER_DIR="$(realpath "$(mktemp -d)")"
+observer_cli() { cutover_tsx scripts/git-signed-policy-cutover.ts "$@" /dev/stdin --writers-stopped; }
 ```
 
-For each worklist row, an account admin invokes the existing refresh action or makes an authenticated `POST /api/trpc/<procedure>` with content type `application/json` and body `{"json":{...}}`:
+Compose: instead use a private bind mount and pass the run pins into one-shot
+commands. Keep the environment and mounts for these commands through release:
 
-| Provider    | Procedure                          | Input                                                               |
-| ----------- | ---------------------------------- | ------------------------------------------------------------------- |
-| GitHub App  | `accountGithubApp.refreshCoverage` | `integrationId`                                                     |
-| GitLab bot  | `accountGitlabBot.refresh`         | `integrationId`                                                     |
-| Account PAT | `accountGitPat.refresh`            | `accountId`, `integrationId`, `lifecycleRevision`, `accessRevision` |
+```sh
+export OBSERVER_HOST_DIR="$(realpath "$(mktemp -d)")"
+base_compose run --rm --no-deps -T --user 0:0 -v "$OBSERVER_HOST_DIR:/run/observers" \
+  --entrypoint /bin/sh app -ec 'chmod 700 /run/observers; chown 1001:1001 /run/observers'
+observer_cli() {
+  base_compose run --rm --no-deps -T -v "$OBSERVER_HOST_DIR:/run/observers" \
+    -e UNC_OBSERVER_DIR=/run/observers -e UNC_OBSERVER_RUN -e UNC_OBSERVER_ORIGINAL \
+    --entrypoint /app/node_modules/.bin/tsx app scripts/git-signed-policy-cutover.ts "$@" /dev/stdin --writers-stopped
+}
+```
 
-Record successful full-scan responses and re-run the inventory with `cutover_sql`. Check the same integration IDs, accounts, provider and access revisions; credential refresh can change lifecycle revisions. For App, require a non-suspended response and a permissions timestamp advanced past the saved value and staged startup. For bot and PAT, require ordinary success, a greater refresh sequence, a post-start health timestamp and no health error. A generic timestamp alone does not prove a complete scan. A denial, suspension, partial result or failure keeps ingress closed until a full successful retry. If denial persists (even if it correctly recorded a replacement), keep ingress closed until the **reconcile-denied-observers** per-route completion and audited retirement workflow is available. Do not remove an inventoried observer or manipulate SQL to pass reconciliation.
+Both:
+
+```sh
+observer_cli observers < "$TRANSFER" > "$CUTOVER_DIR/original.json"
+export UNC_OBSERVER_ORIGINAL="$(jq -er .original "$CUTOVER_DIR/original.json")"
+export UNC_OBSERVER_RUN="$(jq -er .runId "$CUTOVER_DIR/original.json")"
+export UNC_GIT_MAINTENANCE=activation
+```
+
+Use the **matched** v36 builds with cutover proof support, not just any v36.
+Pass all four UNC variables (directory, both pins and maintenance mode) to the
+activation app. For replicas pass all four to the outbound signing CLI too.
+Use the same protected, writable journal directory (not a copy), service UID,
+deployment secret and database for the app, CLI and stopped checks. Serialize
+all scans, signing and stopped commands; never remove a live busy guard.
+Keep public traffic closed. Isolate direct listener access to trusted runtime
+and operator sources. Allow only /ws/runtime with existing admission and PoP,
+the single unbatched admin POST below, and required authenticated custody:
+local POST /api/kbs/v0/auth and /api/kbs/v0/attest and GET
+/api/kbs/v0/resource/{accountId}/account-key/current, or Trustee POST
+/api/kbs/v0/launch-statement and existing external Trustee endpoints. Preserve
+TLS, API key and cookie protections. No sign-in or ordinary API access. GET
+/api/health is private loopback only for Compose liveness. Rehearse cold
+admission and readmission before relying on this setup. Scheduler and ordinary
+socket processing remain paused; normal reconnect must replay retained work.
+
+**After activation startup and before triggering signing**, for every observer
+in original.json, including ungranted and unhealthy ones, use the staged account
+admin session to POST /api/trpc/reconcileObserver with application/json:
+
+```json
+{
+  "json": {
+    "action": "scan",
+    "original": "ORIGINAL_UUID",
+    "runId": "RUN_UUID",
+    "accountId": "ACCOUNT",
+    "integrationId": "INTEGRATION"
+  }
+}
+```
+
+- Require complete (or explicitly retired below). The App must supply fresh
+  installation permissions, explicit null suspension and one authenticated
+  inventory with matching unique IDs/routes, total and no continuation. Bot
+  proof requires explicit direct/non-direct classification, complete direct
+  evidence and authenticated first pages ordered by ID using id_after for
+  projects and skip_groups[] for groups. X-Page, X-Next-Page and filtered
+  X-Total must prove the remainder. Missing headers, ignored filters, changing
+  sets, limits or unsupported builds: keep held, check proxy and provider
+  support and retry after remediation. No offset fallback or grant workaround.
+  PAT requires every configured path. Absence from a complete enumeration
+  does not verify a route.
+- Incomplete: investigate access, expiry, provider support and runtime
+  availability; retry under the hold. A definitive HTTP refusal at headers
+  (even if its body disconnects), a certified no-execution refusal, or a
+  fully classified page without pagination proof requires a complete retry.
+  None adds or clears a lost-response veto. Keep valid contradictions even
+  on failure. A lost reply, truncated successful inventory or unclassified
+  row requires fresh positive evidence; omission on retry is insufficient.
+  `unresolved` counts interrupted routes
+  requiring fresh positive evidence. `unresolvedMarkers` lists attachments
+  still needing a fresh contradictory observation and committed marker.
+  Denied: repeat the scan. Only two
+  consecutive independently completed PAT vectors with identical exact
+  identities and definitive write denial or identity mismatch, and current
+  deadline evidence, permit confirm. GitLab denials without authenticated
+  deadlines are ineligible. Review both protected attempt digests, scope,
+  markers and the returned receiptId. With the writer idle, read the private
+  journal as the service user (the first 64 characters are its authentication
+  tag; the rest is JSON). Match the current run, account and integration duty,
+  distinct first/last attempts, equal path identity digests and outcomes, and
+  current deadline. Do not copy the journal into the request. Only then have a current admin repeat
+  the POST with action "retire" and that exact "receiptId" added. Preserve
+  the actor, time, run, generations and proofs in private history. This retires
+  only the run duty, not access, integration, or marker. No waiver for unknowns.
+- On interruption, drift or stale evidence, stop activation and investigate.
+  Preserve history. After proving no owner remains, archive an orphan busy
+  guard. Use `observer_cli restart < "$TRANSFER"` saving output to a fresh
+  protected file. Keep original pin and set UNC_OBSERVER_RUN to the new runId;
+  update activation environments, restart and rescan **all**. Never repeat
+  initial capture to drop duties. A lost response requires fresh positive
+  identity on every possibly affected route; a refused contradiction needs
+  a committed marker on that exact attachment. Omission cannot resolve either.
+  If immutable obligations changed, proof cannot be recovered or checkpoints
+  are corrupt, keep closed and escalate; do not edit evidence. Rollback requires
+  the compatible stopped DB, runtime volumes and key custody as a set; preserve
+  unresolved evidence and revalidate before reopening.
 
 ### Mandatory post-activation policy release check
 
-Keep ingress held during the hook switch. Refresh other branches first;
+Keep ingress held during the hook switch. Do not refresh unrelated branches here;
 reserve every tuple in `transfer.json` (including attached-only rules) for
 the final exact refresh below instead of refreshing it twice. Use existing
 credentials only. Choose one activation path:
@@ -310,8 +424,13 @@ credentials only. Choose one activation path:
   services:
     app:
       environment:
+        UNC_GIT_MAINTENANCE: activation
+        UNC_OBSERVER_DIR: /run/observers
+        UNC_OBSERVER_ORIGINAL: ${UNC_OBSERVER_ORIGINAL:?}
+        UNC_OBSERVER_RUN: ${UNC_OBSERVER_RUN:?}
         UNC_SIGNED_POLICY_ACTIVATION_DIR: /run/unc-signed-policy
       volumes:
+        - "${OBSERVER_HOST_DIR:?}:/run/observers"
         - type: bind
           source: ${SIGNED_POLICY_HOST_DIR:?stage the protected transfer directory}
           target: /run/unc-signed-policy
@@ -367,8 +486,8 @@ credentials only. Choose one activation path:
 
   Then repeat the signal and receipt copy.
   Do not use the activation override on normal startup. After the stopped
-  release check below passes, recreate `app` using the original Compose files
-  **without** the temporary override, so neither the mount nor the activation
+  release check below passes, recreate `app` using the fenced-normal override below
+  **without** the activation override, so neither the mount nor the activation
   variable survives. Keep ingress held until the rest of the release gates pass.
 
 - **Existing Redis replica deployment.** Run the operator CLI from `app/` on
@@ -386,37 +505,38 @@ credentials only. Choose one activation path:
 
 None of these paths exposes an HTTP route, a browser token or repository credentials.
 Restrict files, process signaling and the app environment to trusted deployment
-operators; the HTTP allowlist remains runtime WebSockets and the three admin
-observer operations above.
+operators; use only the maintenance allowlist above.
 
 A blocked log without a newly published receipt is not success. For a native
 retry, wait for the attempt to finish and move any existing receipt to a
 protected audit file before signaling again. No Redis or storage migration is
 needed for either single-app path.
 
-The output includes only completed exact false receipts, not credentials.
-A retained exact true does not require a receipt; if no captured rules were
-refreshed and all remain true, `[]` is sufficient for the stopped release check.
-Unknown or unselectable authority does not produce a receipt; a credential-less
-route may instead retain its transferred true without acquiring a grant. A
-reservation timestamp or successful inventory is not a completion receipt. If
-the command fails, keep the gate closed and retry under the hold (don't use
-a partial or empty output from a
-failed invocation). Do not run any further branch refresh after collecting
-receipts; another reservation or settlement can invalidate them.
+Run the **entire exact worklist** even when every transferred rule remains
+true. A successful invocation records completion and the ordered false-receipt
+digest in the authenticated journal for this run and transfer. Use only its
+published output, including `[]` when no false receipts resulted. For nonempty
+worklists, writing `[]` yourself without completion cannot pass. A new scan,
+restart or signing attempt invalidates previous completion. On failure, hold
+and rerun the whole list after remediation; never splice attempts.
+
+An exact existing true remains an SSH veto if selection finds only a missing
+credential or a fenced App read establishes missing Administration read.
+Neither grants access or earns false credit. Do not broaden grants. Unknown
+policy, stale authority, settlement loss and partial attempts block completion.
+Do not refresh any branch again before the switch.
 
 Drain and freeze writers again after the **last** activation refresh and
 before opening ingress. Build the final check input using the saved transfer.
-Run the release check with the same command group as capture; for Compose,
-`cutover_tsx` uses the original Compose files, not the activation override.
+Use the stopped observer command group for joint release.
 The serving app stays stopped:
 
 ```sh
 jq -n --slurpfile transfer "$TRANSFER" \
   --slurpfile receipts "$CUTOVER_DIR/activation-false-receipts.json" \
   '{transfer:$transfer[0],receipts:$receipts[0]}' > "$CUTOVER_DIR/release.json"
-cutover_tsx scripts/git-signed-policy-cutover.ts release /dev/stdin --writers-stopped \
-  < "$CUTOVER_DIR/release.json"
+observer_cli release \
+  < "$CUTOVER_DIR/release.json" > "$CUTOVER_DIR/checked-$UNC_OBSERVER_RUN.json"
 ```
 
 This checks unchanged routes, the original exact tuples, and either retained
@@ -436,13 +556,37 @@ WHERE state = 'attached' AND repository_conflict_revision IS NOT NULL
 ORDER BY account_id, project_id, id;
 ```
 
-After the release and SQL audits pass, remove any native activation opt-in and
-start the matched app under the hold. For Compose, recreate the app with its
-normal configuration, with no activation override:
+**Independent parent gate — currently blocked.** Neither stopped success nor
+staged tests authorize ingress. Require the [production pinned CI and replay
+rehearsal](remote-hook-cutover.md#production-pinned-ci-and-replay-gate) on
+the matched build; leave controls and ingress off without that evidence.
+
+After joint release and SQL audits pass, retain the run-bound checkedAt and
+exclusive validUntil deadline (null only when none). Stop activation, remove
+all activation pins, opt-ins and mounts from serving processes, and start the
+matched app with **only UNC_GIT_MAINTENANCE=fenced** added to its normal
+environment. For Compose:
 
 ```sh
-base_compose up -d --no-deps --force-recreate app
+printf '%s\n' 'services:' '  app:' '    environment:' '      UNC_GIT_MAINTENANCE: fenced' > "$CUTOVER_DIR/fenced.yml"
+base_compose -f "$CUTOVER_DIR/fenced.yml" up -d --no-deps --force-recreate app
 ```
+
+Require a fresh runtime connection to this fenced app. Verify private health,
+lease and store/key evidence, and that observer POST, provider dispatch and
+ordinary work are unavailable. Neither fenced phase should advance reseal
+demand, consume first-runtime role setup or acknowledge retained work.
+Keep all writers fenced until the ingress boundary. Require the protected
+check output for the pinned original and active run; reject missing, malformed
+or mismatched output. At the actual switch require trusted UTC at or after
+checkedAt, and trusted UTC plus clock uncertainty and maximum switch duration
+strictly before validUntil (unless explicitly null). If late or uncertain, do not switch; stop and restart
+reconciliation under the original obligations. Only at that boundary enable
+normal traffic and scheduled writers by rolling in matched apps without the
+fence (Compose: `base_compose up -d --no-deps --force-recreate app`). Require
+a fresh normal runtime connection, first-runtime adapter/model repair where
+due, retiring-key reseal demand and exactly-once retained work reconciliation.
+Do not promote a fenced socket in place. The CLI does not open ingress.
 
 ### Historical branch links — required before reopening ingress
 
@@ -557,3 +701,53 @@ The protected projectRemotesRouter in trpc/routers/project-remotes.ts is deliber
 ### Release blockers
 
 Stop intake, drain with old consumers and stop workers. Run app/scripts/task-repository-preflight.sql before checkpoint and after backfill. Require all counts zero, including missing_bases, before resume. Establish reachable bases from frozen evidence for the pinned repository (PR target or goal source where applicable), never later defaults. Keep unverifiable history blocked. Verify seeded task pins. Require remote-aware execution, policy, task setup, hook reconciliation and Forge consumers. All claim writers (including linked execution/resume, cleanup and provider queues) must lock project before remote/task and recheck attachment; do not enable removal until then. Under the account coverage fence, block removal for the exact intake or frozen selected/continuation attachment across pending transport and taskless routing, undrained mail (original and winning edit sources plus the actual destination), staged observations, and unresolved dispatch or reconciliation. Disconnect stops new authority; it does not cancel those obligations or block unrelated siblings. Use the staged hook teardown contract: commit the retiring state with frozen cleanup evidence, let the dedicated worker settle it, and finalize only after a locked settled read. Settings must not perform background or provider teardown themselves. Gate **both project and organization hard deletion** before irreversible work until hook teardown and runtime cleanup use every remote (including non-default) and retained cleanup authority. Do not cascade away unresolved ownership.
+
+## UI cutover
+
+The client is built on the projectRemotes contract but switches on what the server serves. remoteCutover.surfaces reports four groups from appRouter._def.procedures: remotes (list, get, coverage, probe, probeOnboarding, createForAccount, createOnboarding, add, setDefault), removal (removalPreflight, remove), branchEditing (updateBranch) and recovery (reverify). A group is on only when every procedure in it is mounted. Until then New project, the Projects table, onboarding and Repository & Git settings use the scalar procedures unchanged. The UI does not ship separately: release it only together with the mount and the e2e reruns below.
+
+- **Switch.** Mounting projectRemotes in the served record of trpc/router.ts is the only switch. There is no flag and no NODE_ENV gate. Every write forces a fresh surfaces read as its last await before sending, and sends only if the form, draft and path that started it are still current. On a mismatch it sends nothing and shows the stale notice. Remounted forms then use the served contract.
+- **Scalar retirement in the same release.** surfaces detects capability; it does not fence writes. A tab loaded before the switch can still call the scalar procedures. Retire every scalar Git route at the same offline switch, together with its token reads and secret writes:
+  - project.probeRepository;
+  - project.repositoryCoverage;
+  - the Git fields of project.createForAccount, including the onboarding intent it carries;
+  - project.update repository URL, default branch and git token replacement.
+
+  After that, a stale scalar write fails with NOT_FOUND instead of writing the old shape. Keep the non-Git fields of project.update.
+
+- **Account PAT listing.** Ordinary forms never ask for a token. A PAT reaches a project only through account PAT management with an explicit grant. Org Integrations must list the account PATs and focus the one named by a connection's integrationId. Re-verify this on the mounted router with the e2e case "a PAT-backed remote's Connection Open → opens its integration". Onboarding keeps its PAT step and sends the sealed token only for the PAT source.
+- **Integration signals.** Coverage reads refetch on mount, on focus and after a denial (staleTime 0), so returning from Integrations shows the new answer. No user signal is published when an integration's grants change, or when it is installed, suspended, revoked or deleted. Publish projectChanged for affected projects on both grant and lifecycle changes before cross-tab live updates can be relied on.
+- **removal gate.** Mount removalPreflight and remove only after every claim writer locks project before remote/task and rechecks attachment (see Release blockers). The dialog treats preflight as advisory. A stale answer (CONFLICT or PRECONDITION_FAILED) starts one recovery per dialog session: a fresh get, then at most one preflight at the returned version. Check again repeats that recovery on request.
+- **branchEditing gate.** The staged save checks the exact repository and branch and rechecks authority. Deploy compatible replicas and runtimes together and verify the mounted save before enabling branch editing. The branch editor is built and tested against the typed contract but stays read-only until branchEditing is on.
+- **Playbook eligibility.** Listing and installation use attachment metadata. At offline cutover switch mountedMetadataMode from pre-cutover (scalar fallback only with no remote history) to remote-only. Verify both operations against the mounted router after first attach, disconnection, last removal and reattachment. Only attachment counts, not readiness.
+- **Recovery.** Mount reverify only with authenticated conflict producers, reconciled evidence and matching socket owners. Check the reviewed identity with admin and member accounts. Refresh project and connection views without replaying work.
+- **Per-remote hooks and Forge.** Settings show one connection per remote. They send no scalar hook or Forge request for a non-default remote. Webhook and Forge actions per remote come with their repository-scoped server contracts.
+- **Rollback boundary.** Before the first write through the new contract, rolling back means redeploying without the mount; the UI then returns to the scalar path. Any new-path write ends that window: a create with or without Git, a first attach, an add, a default change, a branch save, identity verification or a removal. After one, the scalar fields no longer describe the project (there is no scalar mirror), so roll forward instead.
+
+### Verification at cutover
+
+The browser CI job is disabled. These targeted local fixtures stub the projectRemotes contract and prove client behaviour only; they are not required CI checks:
+
+- e2e/project-settings.spec.ts, its remotes describe block;
+- e2e/onboarding-remote-fixtures.spec.ts.
+
+Convert them to the mounted router at cutover and retire e2e/helpers/remote-fixtures.ts with them. Keep their assertions.
+
+Mandatory at cutover, against the mounted router:
+
+- The live lane, on its own instance: `pnpm test:e2e project-remotes-cutover.spec.ts`. It intercepts nothing, uses real Git (UNC_E2E_REAL_GIT=1), and fails setup unless the real surfaces report remotes and removal. Its updateBranch case requires branchEditing. Add a CI step in shard 1 after the onboarding remote fixtures step: `unset PLAYWRIGHT_BASE_URL; pnpm test:e2e project-remotes-cutover.spec.ts`.
+- e2e/onboarding-first-run.spec.ts, with its legacy assertions moved to the served contract. Keep the URL sanitization, the no-secret check and the second-tab race.
+- The PAT Connection Open case above.
+
+The remaining gates are not covered by any lane: Release blockers, the removal, recovery and branchEditing gates, playbook eligibility, integration signals and scalar retirement.
+
+### Legacy removal points
+
+Remove these after the scalar retirement above:
+
+- components/project-settings-repository.tsx: RepositoryRows, RepoAttachForm with AttachConfirmDialog and localAttachErrors, GitTokenForm and the legacy branch of ProjectSettingsRepository. ProjectConnectionRow, BranchNameTemplateField and WebhookRow stay.
+- components/project-create-form.tsx: the scalar normal and onboarding paths (probeRepository, createForAccount, GitTokenRow and PAT sealing in normal mode).
+- components/onboarding-git.tsx: the scalar branch of continueWithRepository (project.probeRepository).
+- components/repository-fields.tsx: the legacy branch of useRepositoryCoverage.
+- contexts/user-ui-events.tsx, app/onboarding/page.tsx and onboarding-git.tsx: project.repositoryCoverage invalidations.
+- Once no rollback is possible: hooks/use-remote-surfaces.ts, components/repository-cutover.tsx, the remoteCutover router and every surfaces check.

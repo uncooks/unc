@@ -21,6 +21,7 @@ function normalizeForgeCoreObservation(
   event: string,
   raw: JsonObject,
   context: ForgeObservationContext,
+  terminalPipelineId?: string,
 ) {
   const { provider, repository } = context.authority;
   const repositoryId =
@@ -135,6 +136,7 @@ function normalizeForgeCoreObservation(
             ...(headSha ? { headSha } : {}),
             ...(provider === "gitlab"
               ? {
+                  ...(terminalPipelineId ? { terminalPipelineId } : {}),
                   ...(pipelineSha ? { pipelineSha } : {}),
                   ...(sourceSha ? { sourceSha } : {}),
                   ...(typeof object(raw.merge_request).iid === "number"
@@ -177,9 +179,22 @@ export function normalizeForgeCoreFact(
   raw: JsonObject,
   context: ForgeNormalizationContext,
 ) {
-  return normalizeForgeCoreObservation(event, raw, context).map((fact) =>
+  // Credentialless reservations keep the signed pipeline ID outside the hashed payload.
+  const pipelineId = event === "Pipeline Hook" ? id(object(raw.object_attributes).id) : undefined;
+  return normalizeForgeCoreObservation(event, raw, context, pipelineId).map((fact) =>
     withForgeOccurrenceAuthority(fact, context.authority),
   );
+}
+
+/** Signed routing evidence stays outside the hashed occurrence for replay compatibility.
+ * A pipeline may run in a fork: its project does not identify the MR's target. */
+export function gitlabCiRequest(event: string, raw: JsonObject) {
+  if (!["Pipeline Hook", "Job Hook", "Build Hook"].includes(event)) return undefined;
+  const pipeline =
+    event === "Pipeline Hook" && object(raw.object_attributes).source === "merge_request_event";
+  if (raw.merge_request == null && !pipeline) return undefined;
+  const mr = object(raw.merge_request);
+  return { requestId: id(mr.id), targetProjectId: id(mr.target_project_id), pipeline };
 }
 
 /** Source verification owns repository identity; staged facts carry no automation credential. */

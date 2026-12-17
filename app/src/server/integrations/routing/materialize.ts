@@ -1,3 +1,4 @@
+import { stagedRoutingSource } from "./source-channel";
 import {
   frozenForgeDestination,
   remoteRoutingEvidence,
@@ -352,6 +353,31 @@ export async function materializeIntegrationTask(
       segments: [...(intent.content?.segments ?? []), { text, trusted: false }],
     };
   }
+  const launchBase =
+    codeTarget?.baseBranch ??
+    (config.product === "code" ? (baseBranch ?? destination?.anchor.defaultBranch ?? null) : null);
+  const edit = stagedRoutingSource(inbox)?.inbox;
+  const forgeStart =
+    remote && !inbox.actor.machine && !inbox.actor.isBot
+      ? {
+          deliveryId: delivery.id,
+          ...(edit
+            ? {
+                edit: {
+                  accessTarget: edit.accessTarget,
+                  actor: edit.actor,
+                  eventType: edit.eventType,
+                },
+              }
+            : {}),
+          runtimeId: runtime.runtime.id,
+          actorId: createdBy,
+          subscriptionId: candidate.subscriptionId,
+          revisionId: revision.id,
+          subjectRevision: inbox.subjectRevision ?? null,
+          baseBranch: launchBase,
+        }
+      : undefined;
   await createTaskWithLifecycle(tx, {
     task: {
       id,
@@ -363,7 +389,7 @@ export async function materializeIntegrationTask(
       source: getIntegrationProvider(inbox.provider).source,
       workflowId: workflow.id,
       runtimeId: runtime.runtime.id,
-      autoStartRequestedAt: remote ? null : new Date(),
+      autoStartRequestedAt: remote && !forgeStart ? null : new Date(),
       labelId: revision.labelId,
       title: intent.title?.text ?? "",
       brief: intent.brief?.text ?? "",
@@ -376,6 +402,7 @@ export async function materializeIntegrationTask(
           ? channelLogicalKey(originChannel)
           : null,
       integrationProvenance: {
+        ...(forgeStart ? { forgeStart } : {}),
         title: intent.title?.segments ?? [],
         brief: intent.brief?.segments ?? [],
         content: intent.content?.segments ?? [],
@@ -385,11 +412,7 @@ export async function materializeIntegrationTask(
       resultRequirement: policy.resultRequirement,
       executionPolicy: policy,
       ...(remoteId ? { remoteId } : {}),
-      baseBranch:
-        codeTarget?.baseBranch ??
-        (config.product === "code"
-          ? (baseBranch ?? destination?.anchor.defaultBranch ?? null)
-          : null),
+      baseBranch: launchBase,
       codeTarget,
       validationEffort: config.validationEffort,
       runDevServer: config.runDevServer,
@@ -487,6 +510,7 @@ export async function materializeIntegrationTask(
         });
       }
       await handoffOriginalSubject(ownerTx, inbox, {
+        originalUserId: principal.userId,
         taskId: task.id,
         materialized: true,
         delivery,
@@ -513,6 +537,7 @@ export async function materializeIntegrationTask(
           .set({
             content: intent.content.text,
             integrationProvenance: {
+              ...(forgeStart ? { forgeStart } : {}),
               title: intent.title?.segments ?? [],
               brief: intent.brief?.segments ?? [],
               content: intent.content.segments,

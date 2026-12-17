@@ -21,6 +21,7 @@ import type { SystemInputSender } from "@/server/engine/system-input-payload";
 import type { RoutingSourceAuthorization } from "./source-channel";
 import {
   insertIntegrationInput,
+  integrationInputIdentity,
   type IntegrationAdmission,
   type IntegrationAttachmentNotices,
 } from "./mailbox";
@@ -64,6 +65,8 @@ export async function deliverIntegrationFollowUp(
     displayBody: string;
     sender: SystemInputSender;
     origin: IntegrationAdmission["origin"];
+    replacesScalarRequeue?: boolean;
+    replacementSlot?: IntegrationAdmission["replacementSlot"];
     createdAt?: Date;
     attachmentNotices?: IntegrationAttachmentNotices;
   },
@@ -78,7 +81,8 @@ export async function deliverIntegrationFollowUp(
   return insertIntegrationInput(tx, {
     sourceAuthorization: input.sourceAuthorization,
     taskId: input.task.id,
-    deliveryId: input.delivery.id,
+    replacementSlot: input.replacementSlot,
+    ...integrationInputIdentity(input.origin.inbox, input.delivery, input.replacesScalarRequeue),
     payload: input.payload,
     displayBody: input.displayBody,
     sender: input.sender,

@@ -1,3 +1,5 @@
+import { readCiRun } from "@/lib/ci-status";
+import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
@@ -24,7 +26,7 @@ import {
   requireRemoteSelection,
   type RemoteAnchor,
 } from "@/server/git/remote-connection";
-import { pullRequestBelongsToRepository } from "@/server/git/repo-url";
+import { effectiveGitRepoUrl, pullRequestBelongsToRepository } from "@/server/git/repo-url";
 import { frozenForgeSource, sameForgeSource } from "@/server/git/source-authority";
 import { artifactHeadShaSql } from "@/server/scheduler/due-owner-liveness";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
@@ -42,7 +44,7 @@ type Coordinates = Pick<Pin, "projectId" | "provider" | "repoUrl" | "forgeRepoId
 export function pinnedSource(pin: Coordinates) {
   return {
     provider: pin.provider,
-    host: new URL(pin.repoUrl).host,
+    host: new URL(effectiveGitRepoUrl(pin.repoUrl)).host,
     forgeRepoId: pin.forgeRepoId,
     repoUrl: pin.repoUrl,
   };
@@ -71,9 +73,17 @@ export function ciReaderAuthority(pin: Pin): ForgeFrozenAuthority {
   };
 }
 
-async function pinFor(tx: Tx, ref: { accountId: string; projectId: string; remoteId: string }) {
+async function pinFor(
+  tx: Tx,
+  ref: { accountId: string; projectId: string; remoteId: string },
+  publication: boolean,
+) {
   try {
-    const { anchor, nowMs } = await requireRemoteSelection(tx, ref);
+    const { anchor, nowMs } = await requireRemoteSelection(
+      tx,
+      ref,
+      publication ? "publication" : "automation",
+    );
     if (!anchor.forgeRepoId || !anchor.remoteId || !anchor.projectId) return null;
     if (anchor.kind === "github_app") {
       const [installation] = await tx
@@ -103,7 +113,7 @@ async function pinFor(tx: Tx, ref: { accountId: string; projectId: string; remot
 
 async function attemptEvidence(
   tx: Tx,
-  taskId: string,
+  task: typeof tasks.$inferSelect,
   pin: Coordinates,
   sha: string,
   prs: Artifact[],
@@ -111,6 +121,7 @@ async function attemptEvidence(
   branches: Artifact[],
   pushes: (typeof gitPushRequests.$inferSelect)[],
 ) {
+  const taskId = task.id;
   const [link] = await submittedHeadAttempts(tx, sha, [pin.projectId], taskId);
   if (!link) return null;
   const [item] = await tx
@@ -130,7 +141,11 @@ async function attemptEvidence(
   if (
     !item?.snapshotBranch ||
     (item.snapshotPrUrl &&
-      !pullRequestBelongsToRepository(item.snapshotPrUrl, pin.repoUrl, pin.provider))
+      !pullRequestBelongsToRepository(
+        item.snapshotPrUrl,
+        effectiveGitRepoUrl(pin.repoUrl),
+        pin.provider,
+      ))
   )
     return null;
   const [publication] = await tx
@@ -138,6 +153,7 @@ async function attemptEvidence(
     .from(resultAttemptPublications)
     .where(eq(resultAttemptPublications.attemptId, link.attemptId));
   if (!publication) {
+    if (task.codeTarget) return null;
     const branch = item.snapshotBranch;
     const evidence =
       pushes.some((p) => p.branch === branch && p.headSha?.toLowerCase() === sha) ||
@@ -155,9 +171,28 @@ async function attemptEvidence(
     (item.snapshotPrNumber !== null &&
       item.snapshotPrNumber !== publication.providerPullRequestNumber) ||
     (item.snapshotPrUrl !== null && item.snapshotPrUrl !== publication.providerPullRequestUrl) ||
-    !pullRequestBelongsToRepository(publication.providerPullRequestUrl, pin.repoUrl, pin.provider)
+    !pullRequestBelongsToRepository(
+      publication.providerPullRequestUrl,
+      effectiveGitRepoUrl(pin.repoUrl),
+      pin.provider,
+    )
   )
     return null;
+  if (task.codeTarget) {
+    const { exactDesignationCurrent } = await import("@/server/engine/results/publication");
+    if (
+      !taskRepositoryExecutionEnabled() ||
+      task.codeTargetRemoteHeadSha?.toLowerCase() !== sha ||
+      task.codeTarget.branch !== publication.headBranch ||
+      task.codeTarget.baseBranch !== publication.baseBranch ||
+      !forgeWireIdSchema.safeParse(publication.providerPullRequestId).success ||
+      Number(/\/(\d+)\/?$/.exec(new URL(publication.providerPullRequestUrl).pathname)?.[1]) !==
+        publication.providerPullRequestNumber ||
+      !(await exactDesignationCurrent(tx, publication))
+    )
+      return null;
+    return { link, designation: publication, pr: null };
+  }
   const matches = (a: Artifact) =>
     a.prNumber === publication.providerPullRequestNumber &&
     a.prUrl === publication.providerPullRequestUrl &&
@@ -172,19 +207,53 @@ async function attemptEvidence(
     : null;
 }
 
-export interface PinnedOwner {
+export interface PinnedOwner extends StructuralCiOwner {
   pin: Pin;
+}
+
+/** Exact ownership without authority to read the provider. */
+export interface StructuralCiOwner {
+  pin: Coordinates & { remoteId: string };
+  linked?: boolean;
   taskId: string;
   prs: Artifact[];
   pushId: string | null;
+  pushBranch?: string;
   branches: Artifact[];
   attempt: Exclude<Awaited<ReturnType<typeof attemptEvidence>>, { deferred: true }>;
+}
+
+type CoverageHead = typeof forgeCiHeadStates.$inferSelect;
+export function hasMrPipelineProof(witness: CoverageHead["prWitnesses"][number], id: string) {
+  return (
+    !!witness.prNumber &&
+    !!witness.coveredMrId &&
+    witness.provenMrPipelineIds?.includes(id) === true
+  );
+}
+
+export function currentMrCoverage(
+  head: CoverageHead,
+  witness: CoverageHead["prWitnesses"][number] | undefined,
+) {
+  return (
+    head.coveredDemandRevision === head.demandRevision ||
+    (head.provider === "gitlab" &&
+      !!witness?.prNumber &&
+      !!witness.coveredMrId &&
+      witness.scope?.revision === head.demandRevision &&
+      witness.scope.state === "covered" &&
+      witness.scope.requestId === witness.coveredMrId)
+  );
 }
 
 /** Demand hints do not prove that the inventory included an MR's synthetic pipeline. */
 export function coversPinnedMr(
   head: Pick<typeof forgeCiHeadStates.$inferSelect, "prWitnesses">,
-  artifact: Artifact,
+  artifact: {
+    prNumber: number | null;
+    refData: { providerId?: import("@/lib/json-value").JsonValue };
+  },
 ) {
   return head.prWitnesses.some(
     (w) =>
@@ -195,9 +264,27 @@ export function coversPinnedMr(
   );
 }
 
+/** Read witnesses only. Linked designations never join the artifact owner list. */
+export function pinnedRequests(owner: PinnedOwner) {
+  const requests = owner.prs.map((a) => ({
+    prNumber: a.prNumber,
+    refData: { providerId: a.refData.providerId },
+    retainedPipeline: readCiRun(a.refData)?.pipelineId,
+  }));
+  const d = owner.attempt?.designation;
+  if (owner.linked && d)
+    requests.push({
+      prNumber: d.providerPullRequestNumber,
+      refData: { providerId: d.providerPullRequestId },
+      retainedPipeline: undefined,
+    });
+  return requests;
+}
 export function pinnedMrs(owners: PinnedOwner[]) {
   const numbers = owners.flatMap((o) =>
-    o.pin.provider === "gitlab" ? o.prs.flatMap((a) => (a.prNumber ? [a.prNumber] : [])) : [],
+    o.pin.provider === "gitlab"
+      ? pinnedRequests(o).flatMap((a) => (a.prNumber ? [a.prNumber] : []))
+      : [],
   );
   return [...new Set(numbers)].sort((a, b) => a - b);
 }
@@ -205,9 +292,22 @@ export function pinnedMrs(owners: PinnedOwner[]) {
 /** Caller owns account coverage. Acquire pin and task prefixes before locking the aggregate. */
 export async function lockedCiOwners(
   tx: Tx,
-  scope: Head | { accountId: string; taskId: string; headSha: string },
+  scope:
+    | Head
+    | {
+        accountId: string;
+        taskId: string;
+        headSha: string;
+        publication?: true;
+        structuralOnly?: true;
+      },
+  retainClocks = false,
 ) {
   const sha = scope.headSha;
+  const retention = retainClocks && "provider" in scope && scope.provider === "gitlab";
+  const retentionIds: string[] = [];
+  const outsideDemand = (projectId: string) =>
+    "projectIds" in scope && !scope.projectIds.includes(projectId);
   const candidates = await tx
     .select({ id: tasks.id, projectId: tasks.projectId, remoteId: tasks.remoteId })
     .from(tasks)
@@ -218,8 +318,16 @@ export async function lockedCiOwners(
         "taskId" in scope
           ? eq(tasks.id, scope.taskId)
           : and(
-              inArray(tasks.projectId, scope.projectIds),
+              retention
+                ? sql`(${inArray(tasks.projectId, scope.projectIds)} OR EXISTS (
+                  SELECT 1 FROM project_git_remotes r JOIN artifacts a ON a.task_id=${tasks.id}
+                  WHERE r.id=${tasks.remoteId} AND r.project_id=${tasks.projectId}
+                    AND r.account_id=${scope.accountId} AND r.state='attached'
+                    AND r.git_provider='gitlab' AND r.forge_repo_id=${scope.forgeRepoId}
+                    AND a.type='pr' AND ${artifactHeadShaSql(sql`a`)}=${sha}))`
+                : inArray(tasks.projectId, scope.projectIds),
               sql`(EXISTS (SELECT 1 FROM artifacts a WHERE a.task_id=${tasks.id} AND a.type IN ('pr','branch-pushed') AND ${artifactHeadShaSql(sql`a`)}=${sha})
+      OR EXISTS (SELECT 1 FROM result_attempt_publications rp WHERE rp.task_id=${tasks.id} AND rp.submitted_head_sha=${sha})
       OR EXISTS (SELECT 1 FROM git_push_requests p WHERE p.task_id=${tasks.id} AND p.state='succeeded' AND lower(p.head_sha)=${sha}))`,
             ),
       ),
@@ -250,12 +358,21 @@ export async function lockedCiOwners(
     if (!remote?.forgeRepoId) continue;
     const coordinates = { ...remote, projectId, forgeRepoId: remote.forgeRepoId };
     if ("provider" in scope && !sameForgeSource(scope, pinnedSource(coordinates))) continue;
-    pins.set(remoteId, { coordinates, reader: await pinFor(tx, ref) });
+    pins.set(remoteId, {
+      coordinates,
+      reader:
+        outsideDemand(projectId) || ("structuralOnly" in scope && scope.structuralOnly)
+          ? null
+          : await pinFor(tx, ref, "publication" in scope && !!scope.publication),
+    });
   }
   const owners: PinnedOwner[] = [];
+  let witness: StructuralCiOwner | undefined;
   const deferred: (typeof forgeCiHeadStates.$inferSelect)["pendingAttempts"] = [];
   let liveWitness = false;
-  if (!pins.size) return { owners, liveWitness, deferred };
+  // An admitted mailbox input needs current access, not an outstanding CI owner.
+  const taskPin = "taskId" in scope ? pins.values().next().value?.reader : undefined;
+  if (!pins.size) return { owners, liveWitness, deferred, taskPin, witness, retentionIds };
   const locked = await tx
     .select()
     .from(tasks)
@@ -297,13 +414,17 @@ export async function lockedCiOwners(
       (a) =>
         a.type === "pr" &&
         a.prNumber &&
-        (!a.prUrl || pullRequestBelongsToRepository(a.prUrl, pin.repoUrl, pin.provider)),
+        (!a.prUrl ||
+          pullRequestBelongsToRepository(a.prUrl, effectiveGitRepoUrl(pin.repoUrl), pin.provider)),
     );
     // Number-only MR hints cannot contribute to reads, badges or exact readiness.
     const prs =
       pin.provider === "gitlab"
         ? hints.filter((a) => forgeWireIdSchema.safeParse(a.refData.providerId).success)
         : hints;
+    // Retention-only peers never join dispatch, receipts or demand liveness.
+    if (retention) for (const pr of prs) retentionIds.push(pr.id);
+    if (outsideDemand(task.projectId)) continue;
     if (hints.length) liveWitness = true;
     const branchEvidence = evidence.filter((a) => a.type === "branch-pushed");
     const target = task.codeTarget;
@@ -345,19 +466,30 @@ export async function lockedCiOwners(
         ? branchEvidence.filter((a) => a.refData.branch === branch && a.agentId === agent?.id)
         : [];
     const candidate = matches
-      ? await attemptEvidence(tx, task.id, pin, sha, prs, hints, branchEvidence, pushes)
+      ? await attemptEvidence(tx, task, pin, sha, prs, hints, branchEvidence, pushes)
       : null;
     const attempt = candidate?.deferred ? null : candidate;
     if (candidate?.deferred) deferred.push(candidate.link);
     if (!prs.length && !branches.length && !pushId && !attempt) continue;
     liveWitness = true;
-    if (reader) owners.push({ pin: reader, taskId: task.id, prs, branches, pushId, attempt });
+    const evidenceOwner = {
+      linked: !!target,
+      taskId: task.id,
+      prs,
+      branches,
+      pushId,
+      ...(pushId && branch ? { pushBranch: branch } : {}),
+      attempt,
+    };
+    if ("taskId" in scope && task.remoteId)
+      witness = { ...evidenceOwner, pin: { ...pin, remoteId: task.remoteId } };
+    if (reader) owners.push({ ...evidenceOwner, pin: reader });
     else if (attempt) deferred.push(attempt.link);
   }
-  return { owners, liveWitness, deferred };
+  return { owners, liveWitness, deferred, taskPin, witness, retentionIds };
 }
 
-export async function lockedCiTask(tx: Tx, taskId: string, headSha: string) {
+export async function lockedCiTask(tx: Tx, taskId: string, headSha: string, publication?: true) {
   const [project] = await tx
     .select({ accountId: projects.accountId })
     .from(tasks)
@@ -367,6 +499,6 @@ export async function lockedCiTask(tx: Tx, taskId: string, headSha: string) {
   await lockRemoteCoverage(tx, project.accountId);
   const {
     owners: [owner],
-  } = await lockedCiOwners(tx, { ...project, taskId, headSha: headSha.toLowerCase() });
+  } = await lockedCiOwners(tx, { ...project, taskId, headSha: headSha.toLowerCase(), publication });
   return owner ?? null;
 }

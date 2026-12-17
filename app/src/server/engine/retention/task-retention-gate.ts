@@ -1,4 +1,6 @@
+import { unresolvedRemoteSendSql } from "@/server/integrations/outbound/forge-lane";
 /* oxlint-disable unc/no-owner-write-outside-task-boundary */
+import { pinnedWritePendingSql } from "@/server/engine/results/pinned-pr-key";
 import { inArray, sql, type SQL } from "drizzle-orm";
 import {
   integrationOutbox,
@@ -47,12 +49,12 @@ export type RetentionBlocker = "provider_receipt_work_pending" | "integration_ou
 /**
  * Outbox work that is still live: a send in flight, a live dispatch lease, or
  * an unconfirmed row whose reconcile is scheduled or claimed. An unconfirmed
- * row without either (reconcile spent or unsupported, dismissed, or parked on
+ * scalar row without either (reconcile spent or unsupported, dismissed, or parked on
  * an external cause) has no owner that would settle it, so it expires with its
  * task instead of pinning the group forever.
  */
 export const outboxBlocksSql = (): SQL => sql`(
-  ${integrationOutbox.status} = 'sending'
+  ${unresolvedRemoteSendSql} OR ${integrationOutbox.status} = 'sending'
   OR ${integrationOutbox.providerDispatchLeaseUntil} > clock_timestamp()
   OR (
     ${integrationOutbox.status} = 'unconfirmed'
@@ -66,6 +68,25 @@ const idList = (taskIds: string[]) =>
     taskIds.map((id) => sql`${id}`),
     sql`, `,
   );
+
+/** A reporting timeout is not a terminal push receipt, including SSH. */
+const unresolvedDispatchSql = sql`(send_attempts>0 and failure_cause='runtime_no_report'
+ and not exists(select from git_push_requests proof
+ where git_push_requests.credential_fence ? 'checkout'
+ and proof.id=git_push_requests.credential_fence->>'recoveredByPushId'
+ and proof.task_id=git_push_requests.task_id and proof.project_id=git_push_requests.project_id
+ and proof.origin in ('manual','ssh') and proof.state='succeeded' and proof.head_sha is not null))`;
+
+/** Link changes keep active pushes waiting; the flag can survive a terminal receipt. */
+export const pendingRepositoryPushSql = sql`(state not in ('succeeded','failed') or ${unresolvedDispatchSql})`;
+
+export function pendingTaskRequestSql(taskIds: string[]) {
+  return sql`(exists(select from git_push_requests where task_id in (${idList(taskIds)}) and ${unresolvedDispatchSql}) or exists(select from forge_self_operations op where op.task_id in (${idList(taskIds)}) and ${pinnedWritePendingSql()})
+    or exists(select from pending_agent_inputs p where p.task_id in (${idList(taskIds)})
+      and (p.dispatch_guard->>'kind'='forge_assignment' or p.dispatch_guard->>'staged'='true'))
+    or exists(select from task_input_mailbox m where m.task_id in (${idList(taskIds)})
+      and m.drained_at is null and m.presentation->'obligation' is not null))`;
+}
 
 /**
  * Cleanup-gate statement 1: the full inspection's lock set (project, parent-first
@@ -193,6 +214,7 @@ export async function renewThroughCleanupGate(
         WHERE n.id IS NOT NULL AND n.id NOT IN (${ids})
       )
       AND (SELECT unpinned FROM pins)
+      AND NOT ${pendingTaskRequestSql(taskIds)}
       AND NOT EXISTS (
         SELECT 1 FROM ${providerEventReceipts}
         WHERE ${inArray(providerEventReceipts.taskId, taskIds)} AND ${receiptBlocksSql(at)}

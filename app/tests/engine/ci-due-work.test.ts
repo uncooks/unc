@@ -2900,6 +2900,7 @@ describe("forge per-head CI settlement journeys", () => {
       if (kind === "gitlab" && event === "Pipeline Hook")
         expect((await db.select().from(forgeCiHeadStates))[0]?.prWitnesses).toEqual([
           { prNumber: 42, pipelineSha: "b".repeat(40) },
+          { prNumber: 0, pipelineSha: null, terminalHints: [{ id: "70", mr: 42 }] },
         ]);
       await settle();
       await deliver();
@@ -4172,6 +4173,23 @@ describe("forge per-head CI settlement journeys", () => {
       expect(row.dueAt?.getTime()).toBeGreaterThanOrEqual(before + 30_000);
     },
   );
+  it("consumes scalar terminal evidence before a new GitLab tag observation", async () => {
+    await setupForge("gitlab");
+    await incoming(...pipelineHook());
+    await settle();
+    expect(required(await db.select().from(forgeCiHeadStates))).toMatchObject({
+      terminalDemand: false,
+      prWitnesses: [{ prNumber: 1 }],
+    });
+    await incoming("Pipeline Hook", {
+      merge_request: null,
+      object_attributes: { id: 302, sha: head, ref: "v1", tag: true, status: "failed" },
+    });
+    expect(required(await db.select().from(forgeCiHeadStates))).toMatchObject({
+      terminalDemand: true,
+      prWitnesses: [{ prNumber: 1 }, { prNumber: 0, terminalHints: [{ id: "302" }] }],
+    });
+  });
   it("settled demand keeps a genuine provider retry floor", async () => {
     await setupForge();
     await incoming();

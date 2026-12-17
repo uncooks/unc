@@ -1,3 +1,4 @@
+import { deriveCiState } from "@/lib/ci-status";
 import { taskStateDbNow } from "./time";
 import {
   isErroredWithoutEnabledRetrySql,
@@ -99,9 +100,14 @@ const openUserQuestionPredicate = and(
   eq(todos.targetType, "user"),
   eq(todos.completed, false),
 );
-const runningCiPredicate = sql`jsonb_path_exists(
-  ${artifacts.refData},
-  '$.keyvalue() ? (((@.key like_regex "^ci_") && !(@.key like_regex "_err$") && @.value == "running") || (@.key == "merge_conflict" && @.value == "checking"))'
+export const runningCiPredicate = sql`(
+  ${artifacts.refData}->>'merge_conflict'='checking' OR
+  CASE WHEN ${artifacts.refData}#>>'{repository,provider}'='gitlab'
+    AND ${artifacts.refData}#>>'{gitlabCiScope,status}' IN ('success','running','failure')
+    THEN ${artifacts.refData}#>>'{gitlabCiScope,status}'='running'
+    ELSE jsonb_path_exists(${artifacts.refData},
+      '$.keyvalue() ? (@.key like_regex "^ci_" && !(@.key like_regex "_err$") && @.value == "running")')
+  END
 )`;
 const agentOwnerFactSelection = {
   id: agents.id,
@@ -296,11 +302,7 @@ export function completedResultValidationOwnersQuery(tx: Tx, taskId: string) {
 }
 
 function artifactHasRunningCi(refData: ArtifactRefData): boolean {
-  return Object.entries(refData).some(
-    ([key, value]) =>
-      (key.startsWith("ci_") && !key.endsWith("_err") && value === "running") ||
-      (key === "merge_conflict" && value === "checking"),
-  );
+  return deriveCiState(refData).hasRunning;
 }
 
 /** Read every owner fact used by invariants/actions on the same transaction. */

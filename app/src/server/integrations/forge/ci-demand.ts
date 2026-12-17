@@ -1,4 +1,12 @@
-import { ciReaderAuthority, lockedCiTask } from "./ci-pinned-owners";
+import { lockPinnedCiProjection } from "./ci-handoff";
+import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
+import type { AppDb } from "@/server/db/client";
+import {
+  currentMrCoverage,
+  ciReaderAuthority,
+  pinnedSource,
+  lockedCiTask,
+} from "./ci-pinned-owners";
 import { forgeDueObservationSql } from "@/server/git/forge-due-sql";
 import { gateForgeDueDemand } from "@/server/git/forge-retry";
 import { isRepositoryRuntimeWaitable } from "@/server/runtime/repository-reach";
@@ -9,6 +17,7 @@ import {
   gitPushRequests,
   integrationInbox,
   projects,
+  resultAttemptPublications,
   tasks,
   taskStates,
 } from "@/server/db/schema";
@@ -45,10 +54,15 @@ export interface ForgeCiDemand {
   sha: string;
   projectIds: string[];
   prNumber?: number;
+  requestId?: string;
+  signedRequestId?: string;
   pipelineSha?: string;
   pendingAttempt?: { attemptId: string; taskId: string; projectId: string };
   observation?: boolean;
   terminal?: boolean;
+  terminalPipelineId?: string;
+  /** A signed MR pipeline source or a frozen exact provider binding, not merely an IID. */
+  terminalMrPipeline?: boolean;
   /** Pipeline-level terminal hook: the read is due now instead of after the debounce. */
   settled?: boolean;
   branch?: string;
@@ -83,6 +97,7 @@ export async function mergeCiHeadDemand(
   tx: Tx,
   input: ForgeCiDemand,
   lane: "scalar" | "pinned" = "scalar",
+  replay = false,
 ): Promise<void> {
   if (!/^[a-f0-9]{40}$/i.test(input.sha) || !input.projectIds.length) return;
   const sha = input.sha.toLowerCase();
@@ -104,7 +119,7 @@ export async function mergeCiHeadDemand(
     eq(forgeCiHeadStates.headSha, sha),
   );
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Repository/head demand spans task owners; the calling producer owns its task publication.
-  await tx
+  const inserted = await tx
     .insert(forgeCiHeadStates)
     .values({
       accountId: authority.accountId,
@@ -117,10 +132,34 @@ export async function mergeCiHeadDemand(
       projectIds: [...new Set(input.projectIds)].sort(),
       dueAt: sql`clock_timestamp() + interval '30 seconds'`,
     })
-    .onConflictDoNothing();
+    .onConflictDoNothing()
+    .returning();
   const [current] = await tx.select().from(forgeCiHeadStates).where(identity).for("update");
   if (!current) throw new Error("CI aggregate demand missing");
   const pending = await filterLiveCiAttempts(tx, current.pendingAttempts, sha);
+  const witness = current.prWitnesses.find((w) => w.prNumber === input.prNumber);
+  if (
+    replay &&
+    !inserted.length &&
+    lane === "pinned" &&
+    input.projectIds.every((id) => current.projectIds.includes(id)) &&
+    (!input.prNumber || witness) &&
+    (!incoming ||
+      // Verified empty has no outcome receipt. A restart must not replace
+      // its covered dwell with a new trailing-edge demand on every sweep.
+      ((current.provider === "gitlab" && input.requestId
+        ? witness?.coveredMrId === input.requestId && currentMrCoverage(current, witness)
+        : current.coveredDemandRevision === current.demandRevision) &&
+        (current.provider === "gitlab" ? witness?.status : current.inventoryStatus) === "empty") ||
+      pending.some(
+        (a) =>
+          a.attemptId === incoming.attemptId &&
+          a.taskId === incoming.taskId &&
+          a.projectId === incoming.projectId,
+      ) ||
+      (await hasSettledAttempt(tx, current, incoming, lane)))
+  )
+    return;
   if (
     incoming &&
     !pending.some((attempt) => attempt.attemptId === incoming.attemptId) &&
@@ -139,7 +178,51 @@ export async function mergeCiHeadDemand(
     (lane === "pinned" || !(await isRepositoryRuntimeWaitable(tx, authority.accountId)));
   const witnesses = current.prWitnesses.filter((witness) => witness.prNumber !== input.prNumber);
   if (input.prNumber)
-    witnesses.push({ prNumber: input.prNumber, pipelineSha: input.pipelineSha ?? null });
+    witnesses.push(
+      (lane === "pinned" || replay) && witness
+        ? witness
+        : { prNumber: input.prNumber, pipelineSha: input.pipelineSha ?? null },
+    );
+  if (
+    lane === "pinned" &&
+    authority.provider === "gitlab" &&
+    input.signedRequestId &&
+    input.prNumber
+  ) {
+    const revision = current.demandRevision + 1;
+    for (const w of witnesses) {
+      if (w.prNumber === input.prNumber) {
+        w.scope = { revision, requestId: input.signedRequestId, state: "outstanding" };
+      } else if (
+        w.prNumber &&
+        w.coveredMrId &&
+        currentMrCoverage(current, w) &&
+        w.status &&
+        w.status !== "unknown" &&
+        w.status !== "pending"
+      ) {
+        w.scope = { revision, requestId: w.coveredMrId, state: "covered" };
+      } else if (w.scope?.revision === current.demandRevision) {
+        w.scope = { ...w.scope, revision };
+      }
+    }
+  }
+  if (authority.provider === "gitlab" && input.terminal) {
+    const zero = witnesses.find((w) => w.prNumber === 0);
+    const hints = current.terminalDemand ? (zero?.terminalHints ?? [{ id: null }]) : [];
+    const id = input.terminalPipelineId ?? null;
+    const mr = input.prNumber;
+    const bound =
+      lane === "pinned" && id && mr && input.terminalMrPipeline && input.signedRequestId;
+    const hint = hints.find((h) => h.id === id && h.mr === mr);
+    if (!hint) hints.push({ id, mr, ...(bound && { mrPipelineRequestId: bound }) });
+    else if (bound && !hint.mrPipelineRequestId) hint.mrPipelineRequestId = bound;
+    if (zero) witnesses.splice(witnesses.indexOf(zero), 1);
+    witnesses.push({
+      ...(zero ?? { prNumber: 0, pipelineSha: null }),
+      terminalHints: hints.length > 100 ? [{ id: null }] : hints,
+    });
+  }
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Repository/head demand spans task owners; the calling producer owns its task publication.
   const [armed] = await tx
     .update(forgeCiHeadStates)
@@ -207,7 +290,9 @@ async function hasSettledAttempt(
   lane: "scalar" | "pinned",
 ): Promise<boolean> {
   if (current.generation === 0) return false;
-  const start = lane === "pinned" ? await pinnedEpisodeStart(tx, current) : current.generation;
+  const scoped = lane === "pinned" && current.provider === "gitlab";
+  const start =
+    lane === "pinned" && !scoped ? await pinnedEpisodeStart(tx, current) : current.generation;
   const rows = await tx
     .select({ payload: integrationInbox.payload, occurrenceId: integrationInbox.occurrenceId })
     .from(integrationInbox)
@@ -230,6 +315,17 @@ async function hasSettledAttempt(
   return rows.some(({ payload, occurrenceId }) => {
     const result = forgeCiPayloadSchema.safeParse(payload);
     const mark = result.data?.settlement;
+    if (scoped && mark)
+      return (
+        mark.headStateId === current.id &&
+        mark.generation <= current.generation &&
+        current.prWitnesses.some(
+          (w) =>
+            w.episodeStart &&
+            w.episodeStart <= mark.generation &&
+            occurrenceId === ciOutcomeOccurrenceId(current, mark.generation) + ":mr:" + w.prNumber,
+        )
+      );
     if (
       lane === "pinned" &&
       (!mark ||
@@ -366,7 +462,7 @@ export async function demandPushedResultCi(
 /** Artifact-only authority permits externally advanced heads without a task-owned push. */
 export async function demandArtifactCi(tx: Tx, artifactId: string): Promise<boolean> {
   const [row] = await tx
-    .select({ artifact: artifacts, project: projectRepoSelection() })
+    .select({ artifact: artifacts, project: projectRepoSelection(), remoteId: tasks.remoteId })
     .from(artifacts)
     .innerJoin(tasks, eq(tasks.id, artifacts.taskId))
     .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
@@ -374,7 +470,8 @@ export async function demandArtifactCi(tx: Tx, artifactId: string): Promise<bool
     .where(
       and(eq(artifacts.id, artifactId), eq(artifacts.type, "pr"), ne(taskStates.phase, "closed")),
     );
-  if (!row?.artifact.prNumber || typeof row.artifact.refData.headSha !== "string") return false;
+  if (row?.remoteId || !row?.artifact.prNumber || typeof row.artifact.refData.headSha !== "string")
+    return false;
   if (!/^[a-f0-9]{40}$/i.test(row.artifact.refData.headSha)) return false;
   const authority = await freezeForgeProjectConnection(tx, row.project);
   if (!authority) return false;
@@ -413,25 +510,73 @@ export async function demandTaskArtifactCi(tx: Tx, taskId: string): Promise<void
 export async function demandPinnedCi(
   tx: Tx,
   input: { taskId: string; sha: string; attemptId?: string; artifactId?: string },
+  replay = false,
 ) {
-  const owner = await lockedCiTask(tx, input.taskId, input.sha);
-  if (!owner) return false;
+  const owner = await lockedCiTask(tx, input.taskId, input.sha, replay ? true : undefined);
+  if (!owner || (owner.linked && !owner.attempt?.designation)) return false;
   const artifact = [...owner.prs, ...owner.branches].find((a) => a.id === input.artifactId);
   if (input.artifactId !== undefined && !artifact) return false;
   if (input.attemptId !== undefined && owner.attempt?.link.attemptId !== input.attemptId)
     return false;
   if (!input.artifactId && !input.attemptId && !owner.pushId) return false;
+  let attempt = owner.attempt;
+  if (replay && attempt) {
+    const { exactDesignationCurrent } = await import("@/server/engine/results/publication");
+    if (!attempt.designation || !(await exactDesignationCurrent(tx, attempt.designation))) {
+      if (input.attemptId) return false;
+      attempt = null;
+    }
+  }
+  const publish = await lockPinnedCiProjection(tx, [
+    { ...pinnedSource(owner.pin), accountId: owner.pin.accountId, headSha: input.sha },
+  ]);
   await mergeCiHeadDemand(
     tx,
     {
       authority: ciReaderAuthority(owner.pin),
       sha: input.sha,
       projectIds: [owner.pin.projectId],
-      prNumber: artifact?.prNumber ?? undefined,
+      prNumber: artifact?.prNumber ?? attempt?.designation?.providerPullRequestNumber ?? undefined,
+      requestId:
+        typeof artifact?.refData.providerId === "string"
+          ? artifact.refData.providerId
+          : (attempt?.designation?.providerPullRequestId ?? undefined),
       observation: !!artifact,
-      pendingAttempt: owner.attempt?.link,
+      pendingAttempt: attempt?.link,
     },
     "pinned",
+    replay,
   );
+  await publish();
   return true;
+}
+
+/** Isolated producer composition only. Restart from committed evidence, not publication leases.
+ * The caller must stop scalar writers, claims, wakes and deliveries for this database. */
+export async function ownerEvidence(db: AppDb | Tx, taskId: string) {
+  const pushes = await db
+    .selectDistinct({ sha: gitPushRequests.headSha })
+    .from(gitPushRequests)
+    .where(and(eq(gitPushRequests.taskId, taskId), eq(gitPushRequests.state, "succeeded")));
+  const witnessed = await db
+    .select({ artifactId: artifacts.id, sha: artifactHeadShaSql(sql`artifacts`) })
+    .from(artifacts)
+    .where(and(eq(artifacts.taskId, taskId), inArray(artifacts.type, ["pr", "branch-pushed"])))
+    .orderBy(asc(artifacts.id));
+  const attempts = await db
+    .select({
+      attemptId: resultAttemptPublications.attemptId,
+      sha: resultAttemptPublications.submittedHeadSha,
+    })
+    .from(resultAttemptPublications)
+    .where(eq(resultAttemptPublications.taskId, taskId));
+  return [...witnessed, ...attempts, ...pushes];
+}
+export async function reconcilePinnedCiDemand(db: AppDb, taskId: string) {
+  if (!taskRepositoryExecutionEnabled()) return;
+  for (const witness of await ownerEvidence(db, taskId)) {
+    const sha = witness.sha;
+    if (typeof sha !== "string") continue;
+    await db.transaction((tx) => demandPinnedCi(tx, { ...witness, sha, taskId }, true));
+  }
 }
