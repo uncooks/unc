@@ -100,7 +100,6 @@ import * as effectDispatcher from "@/server/task-state/effects/dispatcher";
 import * as effectClaims from "@/server/task-state/effects/claim";
 import * as effectSettlement from "@/server/task-state/effects/settlement";
 import * as liveConfig from "@/server/mcp/live-config";
-import * as runtimeSpawnSettlement from "@/server/task-state/effects/runtime-spawn-settlement";
 import { runResultMemoryApplication } from "@/server/engine/results/memory-application";
 import {
   localReadySessions,
@@ -4037,12 +4036,21 @@ describePostgres("product SQL budgets", () => {
       // Order the two post-commit continuations, leaving both drain calls and
       // all publication work intact. Observe the actual claimant in the SQL.
       let firstPass = Promise.withResolvers<undefined>();
+      // Compare the same committed Spawned projection at both cardinalities.
+      // Its in-transaction effect update alone does not establish that order:
+      // the fallback can race local installation of the task entity.
+      let spawnReceipt:
+        | { agentId: string; configured: PromiseWithResolvers<undefined> }
+        | undefined;
       const queueConfig = liveConfig.queueAgentMcpConfig;
       const configSpy = vi
         .spyOn(liveConfig, "queueAgentMcpConfig")
         .mockImplementation(async (...args) => {
           await queueConfig(...args);
-          if (!signalFirst && String(args[1]) === spawnReceipt?.agentId) await firstPass.promise;
+          if (String(args[1]) === spawnReceipt?.agentId) {
+            spawnReceipt.configured.resolve(undefined);
+            if (!signalFirst) await firstPass.promise;
+          }
         });
       const counts = [];
       const activePasses = new Map<number, number>();
@@ -4059,20 +4067,6 @@ describePostgres("product SQL budgets", () => {
         await priorExit?.(agentId);
         activePasses.set(agentId, (activePasses.get(agentId) ?? 0) - 1);
       };
-      // The accepted spawn ACK leaves the effect to Spawned evidence. Pin the
-      // measured order: the Spawned receipt settles the effect under its task lock
-      // before the sweep's ambiguous fallback opens, so that fallback waits for
-      // the receipt commit and then loses its lease without a write.
-      let spawnReceipt: { agentId: string; settled: PromiseWithResolvers<undefined> } | undefined;
-      const settleFromEvidence = runtimeSpawnSettlement.settleRuntimeSpawnEffectsFromEvidence;
-      const evidenceSpy = vi
-        .spyOn(runtimeSpawnSettlement, "settleRuntimeSpawnEffectsFromEvidence")
-        .mockImplementation(async (tx, evidence, owners) => {
-          const settled = await settleFromEvidence(tx, evidence, owners);
-          if (String(evidence.agentId) === spawnReceipt?.agentId)
-            spawnReceipt.settled.resolve(undefined);
-          return settled;
-        });
       const settle = effectSettlement.settleEffectOwnerMutation;
       const settlementSpy = vi
         .spyOn(effectSettlement, "settleEffectOwnerMutation")
@@ -4081,7 +4075,7 @@ describePostgres("product SQL budgets", () => {
             effect.effectKind === "runtime_spawn" &&
             String(effect.agentId) === spawnReceipt?.agentId
           ) {
-            await spawnReceipt.settled.promise;
+            await spawnReceipt.configured.promise;
             const result = await settle(root, effect, mutate);
             if (signalFirst) await firstPass.promise;
             return result;
@@ -4116,7 +4110,7 @@ describePostgres("product SQL budgets", () => {
               ).length;
               spawnReceipt = {
                 agentId: String(command.agentId),
-                settled: Promise.withResolvers<undefined>(),
+                configured: Promise.withResolvers<undefined>(),
               };
               peer.ordered({ type: "AgentSpawned", ...identity, turnEpoch: 0, pid: 4242 });
             },
@@ -4164,7 +4158,6 @@ describePostgres("product SQL budgets", () => {
         firstPass.resolve(undefined);
         configSpy.mockRestore();
         settlementSpy.mockRestore();
-        evidenceSpy.mockRestore();
         afterRuntimeSignal = undefined;
         drainLaneTestHooks.onPassStart = priorStart;
         drainLaneTestHooks.beforeLaneExit = priorExit;
