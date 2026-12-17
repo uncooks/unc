@@ -99,6 +99,62 @@ test.describe("auth (Playwright)", () => {
     expect(caught).toBe(true);
   });
 
+  test.describe("signed-out paths that name no page", () => {
+    // The 404 page must be in the server HTML, not only in the client payload.
+    test.use({ javaScriptEnabled: false });
+
+    function withoutScripts(html: string): string {
+      return html.replace(/<script\b[^>]*>[\s\S]*?<\/script>/g, "");
+    }
+
+    test("answer a server-rendered 404 instead of the sign-in redirect", async ({
+      page,
+      request,
+    }) => {
+      // Requested through Node's URL parser, which keeps `%63` encoded.
+      for (const path of [
+        "/.env.old",
+        "/ads.txt",
+        "/assets/wordmark.svg",
+        "/acme/web/x.json",
+        "/email/x.json",
+        "/%63laim/x.json",
+      ]) {
+        const response = await request.get(path, { maxRedirects: 0 });
+        expect(response.status(), path).toBe(404);
+        expect(response.headers().location, path).toBeUndefined();
+        const html = withoutScripts(await response.text());
+        expect(html, path).toContain("Page not found</h1>");
+        expect(html, path).toMatch(/<a [^>]*href="\/login"[^>]*>Sign in<\/a>/);
+      }
+      for (const path of ["/.env.old", "/assets/wordmark.svg"]) {
+        const response = await page.goto(path);
+        expect(response?.status(), path).toBe(404);
+        await expect(page.getByRole("heading", { name: "Page not found" })).toBeVisible();
+        await expect(page.getByRole("link", { name: "Sign in" })).toHaveAttribute("href", "/login");
+      }
+    });
+
+    test("keep the sign-in redirect for page-shaped paths and serve public files", async ({
+      request,
+    }) => {
+      for (const [path, next] of [
+        ["/concepts/goals", "%2Fconcepts%2Fgoals"],
+        ["/home", "%2Fhome"],
+      ] as const) {
+        const response = await request.get(path, { maxRedirects: 0 });
+        expect(response.status(), path).toBe(307);
+        const location = new URL(response.headers().location ?? "", projectBaseURL());
+        expect(location.pathname + location.search, path).toBe(`/login?next=${next}`);
+      }
+      for (const path of ["/email/wordmark-dark.png", "/email/wordmark-dark%2Epng"]) {
+        const response = await request.get(path, { maxRedirects: 0 });
+        expect(response.status(), path).toBe(200);
+        expect(response.headers()["content-type"], path).toBe("image/png");
+      }
+    });
+  });
+
   test.describe("login UI", () => {
     // Same seeded user; parallel tests can race Better Auth / session state.
     test.describe.configure({ mode: "serial" });

@@ -502,9 +502,17 @@ describe("document diff comments", () => {
         taskId: host.taskId,
         commandId: "document-comments-revoked",
         target: { kind: "proposal_diff", proposalRef: proposal.result_ref },
-        comments: [{ field: "body", side: "after", quote: "Proposed", body: "Revise this." }],
+        comments: [
+          {
+            field: "body",
+            side: "after",
+            quote: "Proposed",
+            body: `Revise this: ${document.resultRef}`,
+          },
+        ],
       }),
     ).rejects.toMatchObject({ code: "NOT_FOUND" });
+    expect(await attachedDocumentIds(db, host.taskId)).toEqual([]);
     expect(
       await db.select().from(events).where(eq(events.eventType, "UserDocumentDiffComments")),
     ).toHaveLength(0);

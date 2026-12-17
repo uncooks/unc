@@ -112,6 +112,11 @@ impl BlockingExecutor {
             gate: None,
         }
     }
+    /// Callers waiting for a permit right now.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.waiting.load(Ordering::Relaxed)
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_gate(mut self, gate: Arc<DelayGate>) -> Self {
         self.gate = Some(gate);

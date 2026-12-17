@@ -24,6 +24,19 @@ const mocks = vi.hoisted(() => ({
   },
 }));
 
+const commandDrafts = await vi.hoisted(async () => {
+  const { CommandDraftStore } = await import("@/lib/command-drafts");
+  return new CommandDraftStore();
+});
+
+vi.mock("@/components/command-draft-provider", () => ({
+  useCommandDraftStore: () => commandDrafts,
+  useCommandDraftState: (owner: string, field: string, initial: string) => [
+    commandDrafts.get(owner)[field] ?? initial,
+    vi.fn(),
+  ],
+}));
+
 // Render the field without loading the interactive Milkdown editor.
 vi.mock("@/components/comments/surface-note-field", () => ({
   SurfaceNoteField: ({ value }: { value: string }) =>
@@ -41,7 +54,15 @@ vi.mock("@/components/providers", () => ({
         useMutation: () => ({ isPending: false, mutate: vi.fn() }),
       },
     },
-    memory: { taskChanges: { useQuery: () => mocks.taskChangesQuery } },
+    memory: {
+      taskChanges: { useQuery: () => mocks.taskChangesQuery },
+      // The shared memory is still there.
+      getBySeq: {
+        useQuery: (input: { seq: number }, opts: { enabled: boolean }) => ({
+          data: opts.enabled ? { seq: input.seq } : undefined,
+        }),
+      },
+    },
   },
 }));
 // The memory review renders drawer header parts outside a Vaul root.
@@ -49,11 +70,15 @@ vi.mock("@/components/ui/drawer", async (importOriginal) => {
   const box = ({ children }: { children?: ReactNode }) => createElement("div", null, children);
   return {
     ...(await importOriginal<typeof import("@/components/ui/drawer")>()),
+    DrawerClose: box,
     DrawerHeader: box,
     DrawerTitle: box,
     DrawerDescription: box,
   };
 });
+vi.mock("@/contexts/route-entities", () => ({
+  useRouteEntities: () => ({ projectId: "p" }),
+}));
 vi.mock("@/contexts/task-navigation", () => ({
   useTaskNavigation: () => null,
   useInPlaceTaskNavigate: () => null,
@@ -395,7 +420,8 @@ describe("DocumentDiffReview rendering", () => {
       ],
     });
 
-    function renderView(submitter: DocumentDiffReviewSubmitter) {
+    function renderView(submitter: DocumentDiffReviewSubmitter, feedback = "") {
+      commandDrafts.set(submitter.owner, "feedback", feedback);
       return renderToStaticMarkup(
         createElement(DocumentDiffReviewView, { diff: changed, expanded: true, submitter }),
       );
@@ -405,7 +431,8 @@ describe("DocumentDiffReview rendering", () => {
       const html = renderView({
         pending: false,
         note: "Comments go to the coordinator.",
-        feedback: { value: "", onChange: vi.fn(), composerRef: { current: null } },
+        owner: "rendered-document-diff",
+        discardLateUploads: vi.fn(),
         submit: vi.fn(),
       });
       expect(html).not.toContain("Comment on title");
@@ -423,17 +450,18 @@ describe("DocumentDiffReview rendering", () => {
       const submitter = {
         pending: false,
         note: "Comments go to the coordinator.",
-        feedback: { value: "Overall feedback", onChange: vi.fn(), composerRef: { current: null } },
+        owner: "rendered-document-diff",
+        discardLateUploads: vi.fn(),
         submit: vi.fn(),
       };
-      const html = renderView(submitter);
+      const html = renderView(submitter, "Overall feedback");
       expect(html).toContain("Overall feedback");
       const buttonPattern = /<button[^>]*data-testid="document-diff-comments-submit"[^>]*>/;
       const button = buttonPattern.exec(html)?.[0];
       expect(button).toBeDefined();
       expect(button).not.toMatch(/\sdisabled(?:=""|(?=\s|>))/);
       expect(html).not.toContain('data-testid="comment-list-trigger"');
-      const blocked = renderView({ ...submitter, feedback: { ...submitter.feedback, value: "" } });
+      const blocked = renderView(submitter);
       expect(buttonPattern.exec(blocked)?.[0]).toMatch(/\sdisabled(?:=""|(?=\s|>))/);
     });
   });

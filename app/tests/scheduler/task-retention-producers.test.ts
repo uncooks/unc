@@ -5,7 +5,7 @@ import {
   integrationActionReceipts,
   pendingAgentInputs,
   projects,
-  taskDocumentAttachments,
+  taskAttachments,
   taskEffects,
   tasks,
   taskStates,
@@ -249,10 +249,10 @@ describe("task retention demand from real writers", () => {
         taskId: s.taskId,
       });
     await expect(revoke(failTaskDemand(s.taskId))).rejects.toThrow("retention producer rollback");
-    expect((await db.select().from(taskDocumentAttachments))[0]?.revokedAt).toBeNull();
+    expect((await db.select().from(taskAttachments))[0]?.revokedAt).toBeNull();
     expect((await loadRetentionTask(db, s.taskId)).taskDataRetentionDueAt).toBeNull();
     await revoke(db);
-    expect((await db.select().from(taskDocumentAttachments))[0]?.revokedAt).toBeInstanceOf(Date);
+    expect((await db.select().from(taskAttachments))[0]?.revokedAt).toBeInstanceOf(Date);
     expect((await loadRetentionTask(db, s.taskId)).taskDataRetentionDueAt).toBeInstanceOf(Date);
   });
 
@@ -396,14 +396,14 @@ describe("task retention demand from real writers", () => {
       expect((await loadRetentionTask(db, host.taskId)).taskDataRetentionDueAt).toBeNull();
       expect(
         kind === "attachment"
-          ? await db.select().from(taskDocumentAttachments)
+          ? await db.select().from(taskAttachments)
           : await db.select().from(integrationActionReceipts),
       ).toHaveLength(1);
       await remove(db);
       expect(await db.select().from(projects).where(eq(projects.id, source.projectId))).toEqual([]);
       expect(
         kind === "attachment"
-          ? await db.select().from(taskDocumentAttachments)
+          ? await db.select().from(taskAttachments)
           : await db.select().from(integrationActionReceipts),
       ).toEqual([]);
       expect((await loadRetentionTask(db, host.taskId)).taskDataRetentionDueAt).toBeInstanceOf(

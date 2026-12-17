@@ -1,5 +1,8 @@
 /* eslint-disable @typescript-eslint/no-restricted-types -- transaction proxies preserve production callbacks at the test boundary */
 import { createHash, randomUUID } from "node:crypto";
+import { formatTaskRef } from "@/lib/unc-ref";
+import { seedSlackIntegration } from "../helpers/slack";
+import { seedProviderDocumentBinding } from "../helpers/provider";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { resultAcceptanceRefusalWarning } from "@/lib/result-acceptance-refusal";
 import { resultAcceptanceRefusalTestHooks } from "@/server/engine/results/acceptance-refusal";
@@ -10,6 +13,7 @@ import { toTaskAvailableAction } from "@/lib/task-state/presentation-dto";
 import type { AppDb } from "@/server/db/client";
 import { setTestDb } from "@/server/db/client";
 import {
+  accountIntegrations,
   agents,
   externalIdentities,
   integrationDisclosureGrants,
@@ -199,7 +203,7 @@ describePostgres("Slack Result card decision races", () => {
   }
   type Admitted = Awaited<ReturnType<typeof admit>>;
 
-  async function changesPayload(f: SlackReviewFixture) {
+  async function changesPayload(f: SlackReviewFixture, text = "Explain the rollout plan.") {
     const fake = createFakeSlackClient();
     const opener = normalizeSlackPress(
       f.slack.integration,
@@ -229,7 +233,7 @@ describePostgres("Slack Result card decision races", () => {
         id: "VRESULT",
         hash: randomUUID(),
         private_metadata: metadata,
-        state: { values: { feedback: { feedback: { value: "Explain the rollout plan." } } } },
+        state: { values: { feedback: { feedback: { value: text } } } },
       },
     });
   }
@@ -277,6 +281,62 @@ describePostgres("Slack Result card decision races", () => {
       expect(["target_stale", "result_review_conflict"]).toContain(row?.reason);
     }
   }
+
+  it("locks the Result card and a different document installation in one ordered batch", async () => {
+    const f = await seedSlackReviewFixture(seed.db, { proposal: false });
+    const cardInstallationId = f.slack.integration.id;
+    const foreign = await seedSlackIntegration(seed.db, f.task, {
+      integration: { id: ulid(Date.now() + 60_000), externalWorkspaceId: "TRESULTDOCUMENT" },
+    });
+    expect(cardInstallationId < foreign.integration.id).toBe(true);
+    const ref = formatTaskRef(f.task.projectSlug, f.task.taskNumber);
+    const change = await changesPayload(f, `Explain the rollout plan for ${ref}.`);
+    await seedProviderDocumentBinding(seed.db, {
+      integration: foreign.integration,
+      projectId: f.task.projectId,
+      projectIntegrationId: foreign.binding.id,
+      documentId: f.current.id,
+      externalId: "FRESULTDOCUMENT",
+    });
+    const admitted = await admit(f, change());
+    const held = barrier();
+    const release = barrier();
+    const blocker = second.db.transaction(async (tx) => {
+      await tx
+        .select({ id: accountIntegrations.id })
+        .from(accountIntegrations)
+        .where(eq(accountIntegrations.id, cardInstallationId))
+        .for("update");
+      held.release();
+      await release.wait;
+    });
+    void blocker.catch(() => undefined);
+    await Promise.race([held.wait, blocker]);
+    const committing = processIntegrationDelivery(first.db, admitted.deliveryId);
+    void committing.catch(() => undefined);
+    try {
+      expect(await env.waitUntilBlocked(first, { operation: committing })).toContain(second.pid);
+      const [waiting] = await env.readCommitted<{ query: string }>(
+        "SELECT query FROM pg_stat_activity WHERE pid = $1",
+        [first.pid],
+      );
+      expect(waiting?.query).toMatch(/select "id" from "account_integrations".*for update/i);
+      // The card installation sorts first; waiting on its final lock cannot pin the later owner.
+      const probe = await seed.db.transaction((tx) =>
+        tx
+          .select({ id: accountIntegrations.id })
+          .from(accountIntegrations)
+          .where(eq(accountIntegrations.id, foreign.integration.id))
+          .for("update", { noWait: true }),
+      );
+      expect(probe).toEqual([{ id: foreign.integration.id }]);
+    } finally {
+      release.release();
+      await Promise.allSettled([blocker, committing]);
+    }
+    await committing;
+    await assertTransition(f, "changes_requested");
+  });
 
   for (const [leadingKind, trailingKind] of [
     ["accept", "accept"],

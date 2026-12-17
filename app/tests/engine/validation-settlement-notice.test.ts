@@ -11,6 +11,7 @@ import {
   formatSubmissionOutlook,
   type SubmissionOutlook,
 } from "@/server/engine/messages";
+import { formatValidationFindingRef } from "@/lib/unc-ref";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { createValidatorTopology, scaffoldTask } from "../helpers/fixtures";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
@@ -201,6 +202,43 @@ describe("composeChildValidationSettlementNotice", () => {
       `${copy.criticalReading}\nPlan ${PLAN} was rejected. Record a finding_decision on unc://unc/validation/464/1, then submit_plan a revision with current_plan: ${PLAN}.\n${copy.coordinator}`,
     );
     expect(notice).not.toContain("Resolve authorized findings in the next submission.");
+  });
+
+  it("asks for a decision on an earlier finding when the round itself reported none", () => {
+    const clean = payload({
+      targetKind: "plan",
+      planId: "plan-1",
+      resultId: null,
+      attemptId: null,
+    });
+    const pass = clean.passes[0];
+    if (!pass) throw new Error("fixture pass missing");
+    pass.findings = [];
+    const earlier = formatValidationFindingRef("unc", 301, 2);
+    const notice = composeChildValidationSettlementNotice(
+      clean,
+      outlook({ undecidedRefs: [earlier] }),
+    );
+    expect(notice).toContain(
+      `\nPlan ${PLAN} was rejected. Record a finding_decision on ${earlier}, then submit_plan a revision with current_plan: ${PLAN}.\n${copy.coordinator}`,
+    );
+  });
+
+  it("asks nothing of a released target's coordinator about advice outside the round", () => {
+    const clean = payload();
+    const pass = clean.passes[0];
+    if (!pass) throw new Error("fixture pass missing");
+    pass.findings = [];
+    const notice = composeChildValidationSettlementNotice(
+      clean,
+      outlook({
+        kind: "result",
+        targetRef: ATTEMPT,
+        state: "submitted",
+        undecidedRefs: [formatValidationFindingRef("unc", 302, 1)],
+      }),
+    );
+    expect(notice).not.toContain(copy.coordinator);
   });
 
   it("renders the report line, the summary, the findings and the action tail — no labels, no rules", () => {

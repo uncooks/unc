@@ -71,6 +71,9 @@ services:
       DATABASE_URL: postgresql://unc:${POSTGRES_PASSWORD}@db:5432/unc
       LOCAL_KBS_MASTER_KEY: ${LOCAL_KBS_MASTER_KEY:?set LOCAL_KBS_MASTER_KEY in .env (64 hex chars)}
       APP_SECRETS_KEYRING: ${APP_SECRETS_KEYRING:?set APP_SECRETS_KEYRING in .env (kid:hex64)}
+      # Match the app URL policy for persisted attachment classification.
+      UNC_PUBLIC_URL: https://${APP_HOST:?set APP_HOST in .env}
+      UNC_ACCOUNT_SUBDOMAINS: ${UNC_ACCOUNT_SUBDOMAINS:-false}
       GITHUB_APP_ID: ${GITHUB_APP_ID:-}
       GITHUB_APP_SLUG: ${GITHUB_APP_SLUG:-}
       GITHUB_APP_CLIENT_ID: ${GITHUB_APP_CLIENT_ID:-}
@@ -120,6 +123,8 @@ services:
       # Client code reads window.location.origin, so these matter server-side:
       # auth callbacks, webhook and OAuth redirect URLs, Slack links.
       UNC_PUBLIC_URL: https://${APP_HOST:?set APP_HOST in .env}
+      # Enable together with the unc-tenants router, wildcard DNS and DNS-01.
+      UNC_ACCOUNT_SUBDOMAINS: ${UNC_ACCOUNT_SUBDOMAINS:-false}
       UNC_DEPLOY_MODE: compose
       UNC_CLOUD_ACCESS: ${UNC_CLOUD_ACCESS:-}
       DO_NOT_TRACK: ${DO_NOT_TRACK:-}
@@ -150,9 +155,6 @@ services:
       # and a wildcard certificate, which the TLS-ALPN challenge above cannot
       # issue — switch the resolver to a DNS-01 provider before enabling.
       # PREVIEW_BASE_HOST: ${APP_HOST}
-      # Optional account subdomains. Enable this and the unc-tenants router
-      # below together, with wildcard DNS and the DNS-01 resolver above.
-      # UNC_ACCOUNT_SUBDOMAINS: "true"
     volumes:
       - uploads:/app/uploads
       - hf-cache:/app/.cache/huggingface

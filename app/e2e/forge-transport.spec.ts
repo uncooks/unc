@@ -549,14 +549,17 @@ test.describe("Forge signed running-app journeys", () => {
     forge: Awaited<ReturnType<typeof setup>>["forge"],
     outcome: "failure" | "success",
     revision: number,
+    item: { id: string; kind: "job" | "run"; attempt: number | null } = {
+      id: "201",
+      kind: "run",
+      attempt: revision,
+    },
   ) {
     forge.rest.setChecks({
       status: "ok",
       items: [
         {
-          kind: "run",
-          id: "201",
-          attempt: revision,
+          ...item,
           name: "tests",
           status: "completed",
           conclusion: outcome,
@@ -567,15 +570,15 @@ test.describe("Forge signed running-app journeys", () => {
           kind: "completed",
           failed: outcome === "failure" ? ["tests"] : [],
           succeeded: outcome === "success" ? ["tests"] : [],
-          failedJobs: outcome === "failure" ? [{ name: "tests", id: "201" }] : [],
+          failedJobs: outcome === "failure" ? [{ name: "tests", id: item.id }] : [],
           cleared: [],
           statusRevision: revision,
         },
       ],
       failedJobs:
-        outcome === "failure" ? [{ checkName: "tests", jobId: "201", name: "unit tests" }] : [],
+        outcome === "failure" ? [{ checkName: "tests", jobId: item.id, name: "unit tests" }] : [],
     });
-    forge.rest.setJobLog("201", "FAIL expected green\nAssertionError: fixture failure excerpt\n");
+    forge.rest.setJobLog(item.id, "FAIL expected green\nAssertionError: fixture failure excerpt\n");
   }
 
   for (const provider of ["github", "gitlab"] as const) {
@@ -915,9 +918,14 @@ test.describe("Forge signed running-app journeys", () => {
               product: "other",
             },
           });
-          checks(forge, "failure", 1);
           const job = scenario.startsWith("job-");
           const lateBranch = scenario === "job-late-branch";
+          const item =
+            provider === "gitlab"
+              ? ({ kind: "job", attempt: null } as const)
+              : ({ kind: "run", attempt: 1 } as const);
+          const retryJobId = 202;
+          checks(forge, "failure", 1, lateBranch ? { ...item, id: "201" } : undefined);
           const event = job
             ? provider === "github"
               ? "workflow_job"
@@ -944,15 +952,30 @@ test.describe("Forge signed running-app journeys", () => {
             await expect
               .poll(async () => {
                 await forge.route();
-                return (await forge.inspect()).ci[0]?.generation;
+                return (await forge.inspect()).ci[0];
               })
-              .toBe(1);
-            await expect
-              .poll(async () => {
-                await forge.route();
-                return (await forge.inspect()).tasks;
-              })
-              .toHaveLength(lateBranch ? 0 : 1);
+              .toMatchObject({ generation: 1, inventoryStatus: "failed", dueAt: null });
+            if (!lateBranch)
+              await expect
+                .poll(async () => {
+                  await forge.route();
+                  return (await forge.inspect()).tasks;
+                })
+                .toHaveLength(1);
+
+            const initial = await forge.inspect();
+            const head = initial.ci[0];
+            if (!head) throw new Error("Missing settled CI head");
+            const notices = (state: typeof initial) =>
+              state.inbox.filter((row) => row.eventType === `${provider}.ci`);
+            if (lateBranch) {
+              expect(head.observedBranches).toEqual([]);
+              expect(head.coveredDemandRevision).toBe(head.demandRevision);
+              expect(initial.tasks).toHaveLength(0);
+              expect(notices(initial)).toMatchObject([
+                { payload: { branch: null, outcome: "failed" } },
+              ]);
+            }
             const companion = forge.pipeline({
               kind: "workflow_run",
               conclusion: "failure",
@@ -963,6 +986,46 @@ test.describe("Forge signed running-app journeys", () => {
             await forge.route();
             expect((await forge.deliver(companionEvent, companion)).status).toBe(200);
             await forge.route();
+            if (lateBranch) {
+              await expect
+                .poll(async () => {
+                  await forge.route();
+                  const current = (await forge.inspect()).ci.find((row) => row.id === head.id);
+                  return (
+                    current && {
+                      observedBranches: current.observedBranches,
+                      advanced: current.demandRevision > head.demandRevision,
+                      covered: current.coveredDemandRevision === current.demandRevision,
+                      inventoryStatus: current.inventoryStatus,
+                      dueAt: current.dueAt,
+                      retryLastError: current.retryLastError,
+                    }
+                  );
+                })
+                .toEqual({
+                  observedBranches: ["main"],
+                  advanced: true,
+                  covered: true,
+                  inventoryStatus: "failed",
+                  dueAt: null,
+                  retryLastError: null,
+                });
+              const unchanged = await forge.inspect();
+              expect(unchanged.ci).toMatchObject([{ id: head.id, generation: 1 }]);
+              expect(notices(unchanged).map(({ id }) => id)).toEqual(
+                notices(initial).map(({ id }) => id),
+              );
+              expect(unchanged.tasks).toHaveLength(0);
+
+              checks(forge, "failure", 2, { ...item, id: String(retryJobId) });
+              const retry = forge.pipeline({
+                kind: "workflow_run",
+                id: retryJobId,
+                conclusion: "failure",
+                branch: "main",
+              });
+              expect((await forge.deliver(companionEvent, retry)).status).toBe(200);
+            }
           }
           if (conflict) {
             const other = forge.pipeline({
@@ -1021,7 +1084,9 @@ test.describe("Forge signed running-app journeys", () => {
           expect(task.content).not.toContain("fixture failure excerpt");
           expect(state.uploads.length).toBeGreaterThan(0);
           expect(state.uploads.every((upload) => upload.taskId === created.id)).toBe(true);
-          expect(state.uploads.map((upload) => upload.filename)).toContain("ci-tests-201.log");
+          expect(state.uploads.map((upload) => upload.filename)).toContain(
+            `ci-tests-${lateBranch ? retryJobId : 201}.log`,
+          );
           await forge.deliver(event, payload, deliveryId);
           await forge.route();
           expect((await forge.inspect()).tasks).toHaveLength(1);

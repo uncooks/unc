@@ -1,3 +1,4 @@
+import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import { NormalWorkPreparationChangedError } from "@/server/db/normal-work-authority";
 import { recheckSlackCanvasPublicationSources } from "./canvas-publication-sources";
@@ -23,7 +24,7 @@ import {
   type CanvasPublicationDemand,
 } from "./canvas-publication-demand";
 import { CanvasDocumentOwnerChangedError } from "./canvas-document-lock";
-import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
 import { CANVAS_DOCUMENT_KIND_NAME } from "@/lib/document-markdown";
 import { flushDocumentSyncDrains } from "./due-work/arm";
 import { CanvasLeaseLostError } from "./due-work/canvas-lease";
@@ -36,7 +37,7 @@ import {
   documents,
   projects,
   slackCanvasBindingState,
-  taskDocumentAttachments,
+  taskAttachments,
   slackCanvasPublicationDocuments,
   tasks,
   taskChannels,
@@ -176,14 +177,14 @@ export async function ensureCanvasBinding(
     locked.sourceTaskId !== input.hostTaskId
   ) {
     const [attachment] = await tx
-      .select({ id: taskDocumentAttachments.id })
-      .from(taskDocumentAttachments)
+      .select({ id: taskAttachments.id })
+      .from(taskAttachments)
       .where(
         and(
-          eq(taskDocumentAttachments.documentProjectId, input.projectId),
-          eq(taskDocumentAttachments.documentId, input.documentId),
-          eq(taskDocumentAttachments.taskId, input.hostTaskId),
-          isNull(taskDocumentAttachments.revokedAt),
+          eq(taskAttachments.sourceProjectId, input.projectId),
+          eq(taskAttachments.documentId, input.documentId),
+          eq(taskAttachments.taskId, input.hostTaskId),
+          activeDocumentTaskAttachmentSql(taskAttachments),
         ),
       )
       .limit(1);

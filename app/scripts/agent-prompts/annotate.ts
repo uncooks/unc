@@ -11,9 +11,11 @@ export const SPAN_LABELS = {
   MEM: "memory on",
   MEM_STAGE: "goal stages memory changes",
   FAN_OUT: "fan-out workflow",
+  FOCUSED: "focused workflow",
   ROSTER: "colleagues at spawn",
-  TEAM: "not a Manager task",
-  NO_TEAM: "Manager task",
+  NOT_MANAGER: "not a Manager task",
+  MANAGER: "Manager task",
+  GIT: "writable git worktree",
 } as const;
 
 export type SpanTag = keyof typeof SPAN_LABELS;

@@ -13,7 +13,7 @@ import {
   type ReviewReminderOwner,
 } from "@/server/db/schema";
 import { coordinatorHasOpenAssignmentSince } from "@/server/engine/delegated-work";
-import { partitionFindingsByOwnerWait } from "@/server/engine/findings";
+import { owedOrdinaryFindings, partitionFindingsByOwnerWait } from "@/server/engine/findings";
 import {
   hasCommitAfterResultSnapshot,
   loadWorkerIntegrationGap,
@@ -32,6 +32,7 @@ export async function readActionableRoundReminder(
     .from(validations)
     .where(eq(validations.roundId, input.roundId));
   if (passes.length === 0 || passes.some((pass) => pass.requesterKind === "goalie")) return null;
+  const outlook = await loadSubmissionOutlook(db, { taskId: input.taskId, kind: input.kind });
   const open = await db
     .select({ id: validationFindings.id })
     .from(validationFindings)
@@ -44,14 +45,20 @@ export async function readActionableRoundReminder(
         eq(validationFindings.status, "open"),
       ),
     );
-  if (open.length === 0) return null;
-  const { actionable } = await partitionFindingsByOwnerWait(
-    db,
-    open.map((finding) => finding.id),
-  );
+  // A rejected target may be held by an earlier finding still owed a decision
+  // (an owner comment reopened it), not by anything this round reported. The
+  // round owns that reminder too; carried findings keep their own arm.
+  const owed =
+    outlook?.state === "rejected" || outlook?.state === "changes_requested"
+      ? (await owedOrdinaryFindings(db, { taskId: input.taskId, kind: input.kind })).filter(
+          (finding) => finding.carriedToTaskId !== input.taskId,
+        )
+      : [];
+  const candidates = [...new Set([...open, ...owed].map((finding) => finding.id))];
+  if (candidates.length === 0) return null;
+  const { actionable } = await partitionFindingsByOwnerWait(db, candidates);
   const earliest = actionable[0]?.createdAt;
   if (!earliest) return null;
-  const outlook = await loadSubmissionOutlook(db, { taskId: input.taskId, kind: input.kind });
   if (actionable.every((finding) => finding.disputed) && !resubmissionOwed(outlook)) return null;
   if (await coordinatorHasOpenAssignmentSince(db, input.coordinatorId, earliest)) return null;
   return { outlook };

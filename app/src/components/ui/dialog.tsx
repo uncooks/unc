@@ -6,6 +6,7 @@ import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { DrawerFocusBridge } from "@/components/ui/drawer-focus-bridge";
+import { RefContextsReset } from "@/components/ref-header/ref-contexts";
 import { XIcon } from "lucide-react";
 
 function Dialog({ ...props }: DialogPrimitive.Root.Props) {
@@ -65,7 +66,9 @@ function DialogContent({
           )}
           {...props}
         >
-          {children}
+          {/* A dialog opened from a drawer body is that drawer's React child,
+              but never takes its expand, close or requested ref. */}
+          <RefContextsReset>{children}</RefContextsReset>
           {showCloseButton && (
             <DialogPrimitive.Close
               data-slot="dialog-close"
@@ -86,14 +89,16 @@ function DialogContent({
  * `DialogContent`, it pauses a Vaul drawer's focus trap and stays
  * hit-testable under the drawer's body pointer lock.
  */
-function DialogPopup({ className, ...props }: DialogPrimitive.Popup.Props) {
+function DialogPopup({ className, children, ...props }: DialogPrimitive.Popup.Props) {
   return (
     <DrawerFocusBridge>
       <DialogPrimitive.Popup
         data-slot="dialog-popup"
         className={cn("pointer-events-auto", className)}
         {...props}
-      />
+      >
+        <RefContextsReset>{children}</RefContextsReset>
+      </DialogPrimitive.Popup>
     </DrawerFocusBridge>
   );
 }

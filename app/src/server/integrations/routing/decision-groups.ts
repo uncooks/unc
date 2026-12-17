@@ -11,7 +11,12 @@ import {
 import { inboundDeliverySuppressedSql } from "./external-failure-sql";
 import { MessageTextAttachmentRequired, prepareMessageTextAttachment } from "./message-render";
 import { withRoutingAuthorityPrefix } from "./access-fence";
-import { prepareRoutingHumanDocumentRefParticipants } from "./human-document-refs";
+import {
+  lockRoutingHumanTaskRefAuthorities,
+  lockRoutingHumanTaskRefOwners,
+  lockRoutingHumanTaskRefResources,
+  prepareRoutingHumanDocumentRefParticipants,
+} from "./human-document-refs";
 import { readChannelRoutingProfile } from "./claim-profile";
 import { OutboxError } from "../outbound/errors";
 import {
@@ -25,7 +30,11 @@ import {
   recoverFailedDecisionGroup,
   settleChooserExpiry,
 } from "./decision-group-fallback";
-import { RoutingHolderHandoff, materializationKeys } from "./materialize";
+import {
+  RoutingHolderHandoff,
+  materializationKeys,
+  prelockMaterializationRuntimeForRefs,
+} from "./materialize";
 import { deriveHolderKeys } from "./holder-keys";
 import { hasConversationRetention } from "@/lib/task-policy";
 import { getCoordinatorAgentForTask } from "@/server/engine/coordinator";
@@ -724,7 +733,7 @@ async function drainClaimedDecisionGroup(db: AppDb, claimed: InboxDelivery): Pro
   const result = { taskId: null as string | null };
   let notifyAllowed = true;
   const principals = new Map<string, string | undefined>();
-  const prelock = async (tx: Tx) => {
+  const prelock = async (tx: Tx, deferOwners = false) => {
     if (application && outcome?.kind === "new") application.reservedTaskId = outcome.taskId;
     const target = handoffProfile?.task ?? owner;
     const targetTaskId = target?.id ?? (outcome?.kind === "new" ? outcome.taskId : undefined);
@@ -735,6 +744,8 @@ async function drainClaimedDecisionGroup(db: AppDb, claimed: InboxDelivery): Pro
           const profile = profiles.get(context.delivery.id);
           return {
             inbox: context.inbox,
+            delivery: context.delivery,
+            creating: !profile && !target,
             taskId: profile?.task.id ?? targetTaskId,
             projectId:
               profile?.task.projectId ?? target?.projectId ?? plan?.revision?.projectId ?? "",
@@ -761,7 +772,10 @@ async function drainClaimedDecisionGroup(db: AppDb, claimed: InboxDelivery): Pro
         if ("delivery" in context) {
           const profile = profiles.get(context.delivery.id);
           if (profile) {
-            principals.set(context.delivery.id, await fenceRoutingOwner(tx, context, profile));
+            principals.set(
+              context.delivery.id,
+              await fenceRoutingOwner(tx, context, profile, undefined, true),
+            );
             continue;
           }
           const sender = await authorizeRoutingActor(
@@ -785,8 +799,12 @@ async function drainClaimedDecisionGroup(db: AppDb, claimed: InboxDelivery): Pro
           }
         }
       }
+      await lockRoutingHumanTaskRefAuthorities(tx);
+      if (application && leader && plan?.decision === "created" && plan.revision)
+        await prelockMaterializationRuntimeForRefs(tx, leader.inbox, plan.revision);
     });
     await lockDecisionGroup(tx, rootKey);
+    if (!deferOwners) await lockRoutingHumanTaskRefOwners(tx);
   };
   const activationReady = async (tx: Tx, liveRoot: InboxDelivery) => {
     const state = liveRoot.decisionState;
@@ -952,6 +970,7 @@ async function drainClaimedDecisionGroup(db: AppDb, claimed: InboxDelivery): Pro
       outcome: selectedOutcome ?? outcome,
     });
     if ("refused" in selectionCheck) throw new RoutingRefusal(selectionCheck.refused);
+    await lockRoutingHumanTaskRefResources(tx);
     // Adopt all member leases under the root lease. Stale individual workers lose their fence.
     const token = ulid();
     for (const context of contexts) {
@@ -1124,7 +1143,14 @@ async function drainClaimedDecisionGroup(db: AppDb, claimed: InboxDelivery): Pro
           generation: profile.claim.generation,
         },
       },
-      beforeTaskLock: prelock,
+      beforeTaskLock: (tx) => prelock(tx, true),
+      reopenParticipants: [
+        {
+          key: "routing-citation-owners",
+          prelock: lockRoutingHumanTaskRefOwners,
+          applyPinned: () => Promise.resolve(),
+        },
+      ],
       integrationSettlement: (tx, reopened) =>
         drain(tx, reopened.reopening ? { coordinatorId: reopened.agent.id } : undefined),
     };

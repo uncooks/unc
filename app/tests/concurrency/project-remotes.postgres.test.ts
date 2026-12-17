@@ -115,6 +115,7 @@ import { publishLoopRevision } from "@/server/integrations/routing/loop-publicat
 import { forgeSeedStorageKey } from "@/server/integrations/routing/seed-state";
 import { forgeRepositoryDefaultKey } from "@/server/integrations/routing/forge-defaults";
 import { prepareLoopSeed } from "@/server/integrations/routing/metadata-authority";
+import { admitFrozenForgeOccurrence } from "@/server/integrations/routing/admission";
 import {
   createIntegrationDeliveryJob,
   processIntegrationDelivery,
@@ -1324,6 +1325,72 @@ describePostgres("project remote storage", () => {
         payload: { headSha },
       });
       expect(resolveTagCommit).toHaveBeenLastCalledWith({ tag: "v1" });
+      const { forgeRoutingEvidenceSchema } =
+        await import("@/server/integrations/forge/remote-ingress-contracts");
+      const authority = {
+        mode: "remote",
+        accountId: owner.accountId,
+        provider,
+        repository,
+        config: { via: "pat", projectId: owner.projectId },
+        anchor: {
+          ...owner,
+          remoteId: remote.id,
+          purpose: "automation",
+          kind: "pat",
+          repoUrl: remote.repoUrl,
+          provider,
+          forgeRepoId: repository.id,
+          defaultBranch: remote.defaultBranch,
+          integrationId: registrar.integrationId,
+          lifecycleRevision: registrar.lifecycleRevision,
+          accessRevision: registrar.accessRevision,
+          installationId: null,
+          slot: null,
+          patMembershipExpiresAt: null,
+          grant: null,
+          expiresAt: null,
+        },
+        activationEpoch: "retained-remote-epoch",
+      };
+      const frozen = forgeRoutingEvidenceSchema.parse({
+        mode: "remote_ingress",
+        authority,
+        routing: {
+          semanticId: "retained-remote-release",
+          designation: null,
+          destinations: [authority],
+          createProjectId: owner.projectId,
+          projectRefusal: null,
+          ownerRefusal: null,
+          owner: null,
+          candidates: [],
+        },
+      });
+      // Even with usable scalar evidence, frozen remote occurrences cannot fall back.
+      factory.mockClear();
+      for (const [eventType, payload] of [
+        [release.eventType, release.payload],
+        [
+          `${provider}.tag`,
+          { ...z.record(z.string(), z.json()).parse(storedTag.payload), headSha: null },
+        ],
+      ] as const) {
+        expect(
+          await enrich(db, {
+            inbox: {
+              ...release,
+              eventType,
+              envelope: { ...release.envelope, type: eventType, ignoredReason: undefined },
+              payload,
+              accessTarget: { kind: release.accessTarget.kind, frozen },
+            },
+            signal: new AbortController().signal,
+          }),
+        ).toMatchObject({ payload: { headSha: null, routingRefusal: "tag_commit_unverified" } });
+      }
+      expect(factory).not.toHaveBeenCalled();
+      expect(await db.$count(integrationInboxDeliveries)).toBe(0);
       await db.delete(integrationInbox).where(eq(integrationInbox.id, scalarTagId));
 
       await first.query("update integration_inbox set created_at='2000-01-01'");
@@ -2594,7 +2661,11 @@ describePostgres("project remote storage", () => {
     });
   }
 
-  function publishPrHeadRevision(ref: RemoteRef, product: "code" | "other") {
+  function publishPrHeadRevision(
+    ref: RemoteRef,
+    product: "code" | "other",
+    useFrozenDefault = false,
+  ) {
     return first.db.transaction(async (tx) => {
       await lockRemoteCoverage(tx, ref.accountId);
       const frozen = must(await prepareForgeRemoteAuthority(tx, ref), "exact remote authority");
@@ -2648,7 +2719,7 @@ describePostgres("project remote storage", () => {
               title: "{payload.title}",
               content: "{payload.body}",
               product,
-              workOn: "trigger_pr_head",
+              ...(useFrozenDefault ? {} : { workOn: "trigger_pr_head" }),
             },
           },
           choices.runAsUserId,
@@ -2941,7 +3012,7 @@ describePostgres("project remote storage", () => {
     expect(await readProjectRemote(db, destination)).toMatchObject({ state: "retired" });
   }
 
-  it("migrates Forge authority and routes signed PRs to exact remotes through a default switch", async () => {
+  async function assertSignedRemoteRouting(baseMode: "trigger head" | "frozen default") {
     stubFakeGithubAppEnv(vi.stubEnv);
     const mint = vi
       .spyOn(getForgeTokenMinter(), "mintInstallationToken")
@@ -3383,7 +3454,14 @@ describePostgres("project remote storage", () => {
         },
         patBinding.runAsUserId,
       );
-      const codeRevision = await publishPrHeadRevision(originalRef, "code");
+      const useFrozenDefault = baseMode === "frozen default";
+      const frozenDefault = "release/original-default";
+      if (useFrozenDefault)
+        await db
+          .update(projectGitRemotes)
+          .set({ defaultBranch: frozenDefault })
+          .where(eq(projectGitRemotes.id, originalRef.remoteId));
+      const codeRevision = await publishPrHeadRevision(originalRef, "code", useFrozenDefault);
       const otherRevision = await publishPrHeadRevision(siblingRef, "other");
 
       const prId = "same-provider-pr-delivery";
@@ -3406,11 +3484,144 @@ describePostgres("project remote storage", () => {
         .from(tasks)
         .where(eq(tasks.projectId, owner.projectId));
       expect(afterRouting).toHaveLength(3);
+      if (useFrozenDefault) {
+        const task = must(
+          afterRouting.find(({ remoteId }) => remoteId === originalRef.remoteId),
+          "remote task",
+        );
+        expect((await defaultProjectRemote(db, owner))?.defaultBranch).not.toBe(frozenDefault);
+        const [project] = await db
+          .select({ base: projects.defaultBranch })
+          .from(projects)
+          .where(eq(projects.id, owner.projectId));
+        expect(project?.base).not.toBe(frozenDefault);
+        const [codeLoop] = await db
+          .select({ config: projectLoopRevisions.config })
+          .from(projectLoopRevisions)
+          .where(eq(projectLoopRevisions.id, codeRevision.revisionId));
+        expect(must(codeLoop, "code loop revision").config).toMatchObject({
+          baseBranch: null,
+          workOn: "new_branch",
+        });
+        expect(task).toMatchObject({
+          remoteId: originalRef.remoteId,
+          deliveryCode: "required",
+          loopRevisionId: codeRevision.revisionId,
+          baseBranch: frozenDefault,
+          codeTarget: null,
+          integrationProvenance: { forgeStart: { baseBranch: frozenDefault } },
+        });
+        const key = must(task.integrationProvenance?.forgeStart, "human Forge Start key");
+        const { lockForgeStart } = await import("@/server/integrations/forge/start-authority");
+        await db.transaction(async (tx) => {
+          const authorize = must(
+            await lockForgeStart(tx, task.id, key),
+            "frozen Forge Start authority",
+          );
+          expect(authorize(task)).toBe(true);
+          expect(authorize({ ...task, remoteId: siblingRef.remoteId })).toBe(false);
+          expect(authorize({ ...task, baseBranch: prBase })).toBe(false);
+        });
+
+        // The original route is usable (it just created work), but frozen tag and
+        // release occurrences must refuse even with a live runtime and sibling default.
+        await flushBackgroundWork();
+        const before = {
+          tasks: await db.$count(tasks),
+          work: await readInputsAndReplies(),
+          operations: operations.length,
+          tokens: mint.mock.calls.length,
+        };
+        for (const kind of ["release", "tag"] as const) {
+          const type = `github.${kind}`;
+          const occurrenceId = `frozen-original-${kind}`;
+          await db.transaction(async (tx) => {
+            await lockRemoteCoverage(tx, owner.accountId);
+            const authority = must(
+              await prepareForgeRemoteAuthority(tx, originalRef),
+              "original remote after default switch",
+            );
+            const receivedAt = new Date();
+            expect(
+              await admitFrozenForgeOccurrence(
+                tx,
+                {
+                  accountId: owner.accountId,
+                  provider: "github",
+                  connectionKey: forgeConnectionKey("github", authority.config),
+                  occurrenceId,
+                  payloadHash: createHash("sha256").update(occurrenceId).digest("hex"),
+                  eventClass: "fresh",
+                  receivedAt,
+                  routingKeys: [],
+                  envelope: {
+                    provider: "github",
+                    type,
+                    actor: { providerUserId: String(forgeActor.id), isBot: false, machine: true },
+                    subject: { tag: "v1" },
+                    receivedAt: receivedAt.toISOString(),
+                  },
+                  payload: {
+                    kind,
+                    repository: authority.repository,
+                    tag: "v1",
+                    title: "v1",
+                    body: "",
+                    action: kind === "release" ? "published" : "created",
+                    url: null,
+                    headSha: kind === "tag" ? "a".repeat(40) : null,
+                    branch: null,
+                    publishedAt: kind === "release" ? receivedAt.toISOString() : null,
+                    providerTime: receivedAt.toISOString(),
+                  },
+                },
+                {
+                  mode: "remote_ingress",
+                  authority,
+                  routing: {
+                    semanticId: occurrenceId,
+                    designation: null,
+                    destinations: [authority],
+                    createProjectId: owner.projectId,
+                    projectRefusal: null,
+                    ownerRefusal: null,
+                    owner: null,
+                    candidates: [],
+                  },
+                },
+                [],
+              ),
+            ).toEqual({ duplicate: false, conflict: false });
+          });
+          expect(
+            await createIntegrationDeliveryJob(db).claim(db, { limit: 10, now: new Date() }),
+          ).toEqual([]);
+          expect(
+            await processFreshForge(type, {
+              status: "settled",
+              decision: "refused",
+              reason: "tag_commit_unverified",
+            }),
+          ).toBe(1);
+        }
+        await flushBackgroundWork();
+        expect({
+          tasks: await db.$count(tasks),
+          work: await readInputsAndReplies(),
+          operations: operations.length,
+          tokens: mint.mock.calls.length,
+        }).toEqual(before);
+        return;
+      }
       for (const [ref, repository, revision, deliveryCode] of [
         [originalRef, root, codeRevision, "required"],
         [siblingRef, prSibling, otherRevision, "not_required"],
       ] as const) {
-        expect(afterRouting.find((task) => task.remoteId === ref.remoteId)).toMatchObject({
+        const task = must(
+          afterRouting.find((task) => task.remoteId === ref.remoteId),
+          "remote task",
+        );
+        expect(task).toMatchObject({
           autoStartRequestedAt: null,
           deliveryCode,
           loopRevisionId: revision.revisionId,
@@ -3692,7 +3903,13 @@ describePostgres("project remote storage", () => {
       await server.close();
       setTestDb(null);
     }
-  }, 600_000);
+  }
+
+  it.each(["trigger head", "frozen default"] as const)(
+    "migrates Forge authority and routes signed PRs to exact remotes through a default switch (%s)",
+    assertSignedRemoteRouting,
+    600_000,
+  );
 
   const legacyAffirmative = {
     projectId: owner.projectId,

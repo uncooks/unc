@@ -633,14 +633,29 @@ export function applyStartModeSpans(template: string, startsDirect: boolean): st
 }
 
 /**
- * Resolves `coordinator.md`'s `[FAN_OUT]` span from the workflow's delegation
- * style: a `fan_out` workflow keeps the parallelization goal, a `focused` one
- * drops it. A span inside a dropped `[PLAN]` span is already gone.
+ * Resolves `coordinator.md`'s delegation-style spans: a `fan_out` workflow
+ * keeps `[FAN_OUT]` text (parallel steps, the parallelization goal) and drops
+ * `[FOCUSED]` text; a `focused` workflow keeps `[FOCUSED]` (work bundled by
+ * owner worker with handoffs) and drops `[FAN_OUT]`. A span inside a dropped
+ * `[PLAN]` span is already gone.
  */
 function applyDelegationSpans(template: string, delegationStyle: WorkflowDelegationStyle): string {
-  return delegationStyle === "fan_out"
-    ? template.replace(/\[\/?FAN_OUT\]/g, "")
-    : template.replace(/\[FAN_OUT\][\s\S]*?\[\/FAN_OUT\]/g, "");
+  const [keep, drop] =
+    delegationStyle === "fan_out" ? ["FAN_OUT", "FOCUSED"] : ["FOCUSED", "FAN_OUT"];
+  return template
+    .replace(new RegExp(`\\[${drop}\\][\\s\\S]*?\\[\\/${drop}\\]`, "g"), "")
+    .replace(new RegExp(`\\[\\/?${keep}\\]`, "g"), "");
+}
+
+/**
+ * Resolves `coordinator.md`'s `[GIT]` span: branch, commit and integration
+ * text is kept only in a writable git worktree. A scratch directory or a
+ * read-only advisory checkout has nothing to commit.
+ */
+function applyWorkspaceSpans(template: string, workspaceMode: WorkspaceMode): string {
+  return workspaceMode === "git-writable"
+    ? template.replace(/\[\/?GIT\]/g, "")
+    : template.replace(/\[GIT\][\s\S]*?\[\/GIT\]/g, "");
 }
 
 /**
@@ -653,11 +668,16 @@ function applyRosterSpans(template: string, hasColleagues: boolean): string {
     : template.replace(/\[ROSTER\][\s\S]*?\[\/ROSTER\]/g, "");
 }
 
-/** Structural Manager tasks execute without colleagues. */
-function applyTeamSpans(template: string, takesColleagues: boolean): string {
-  return takesColleagues
-    ? template.replace(/\[NO_TEAM\][\s\S]*?\[\/NO_TEAM\]/g, "").replace(/\[\/?TEAM\]/g, "")
-    : template.replace(/\[TEAM\][\s\S]*?\[\/TEAM\]/g, "").replace(/\[\/?NO_TEAM\]/g, "");
+/**
+ * Resolves the `[NOT_MANAGER]`/`[MANAGER]` spans: structural Manager tasks
+ * execute without colleagues, so they drop delegation text.
+ */
+function applyManagerSpans(template: string, managerTask: boolean): string {
+  return managerTask
+    ? template
+        .replace(/\[NOT_MANAGER\][\s\S]*?\[\/NOT_MANAGER\]/g, "")
+        .replace(/\[\/?MANAGER\]/g, "")
+    : template.replace(/\[MANAGER\][\s\S]*?\[\/MANAGER\]/g, "").replace(/\[\/?NOT_MANAGER\]/g, "");
 }
 
 function formatRole(r: { name: string; description: string }): string {
@@ -1362,15 +1382,18 @@ export function coordinatorPromptParts(
         : COORDINATOR_SYSTEM_PROMPT;
   const systemPrompt = renderSystemPrompt(
     applyMemorySpans(
-      applyDelegationSpans(
-        applyRosterSpans(
-          applyTeamSpans(
-            applyStartModeSpans(coordinatorTemplate, input.startsDirect),
-            input.taskKind !== "manager",
+      applyWorkspaceSpans(
+        applyDelegationSpans(
+          applyRosterSpans(
+            applyManagerSpans(
+              applyStartModeSpans(coordinatorTemplate, input.startsDirect),
+              input.taskKind === "manager",
+            ),
+            input.roster !== "",
           ),
-          input.roster !== "",
+          input.delegationStyle,
         ),
-        input.delegationStyle,
+        input.workspaceMode,
       ),
       input.memoryEnabled,
       input.stagesMemory,

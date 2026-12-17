@@ -401,12 +401,9 @@ describe("validator finding tools", () => {
         expect(lastMeta?.entityRef?.ref).toMatch(
           new RegExp(`/validation/${String(pass?.number)}$`),
         );
+        // Advice and suggestions both wait on the coordinator's decision.
         const [finding] = await db.select().from(validationFindings);
-        expect(finding).toMatchObject(
-          needsDecision
-            ? { status: "open", closedReason: null }
-            : { status: "closed", closedReason: "accepted" },
-        );
+        expect(finding).toMatchObject({ status: "open", closedReason: null });
         const [delivery] = await db
           .select()
           .from(pendingAgentInputs)

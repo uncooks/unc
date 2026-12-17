@@ -54,7 +54,11 @@ const harness = await vi.hoisted(async () => {
 vi.mock("react", async (original) => ({
   ...(await original<typeof import("react")>()),
   ...harness.hooks,
-  useContext: () => ({ policy: { canonicalOrigin: "", subdomains: false }, tenantSlug: null }),
+  // The page renders the editor without a document drawer's header slot.
+  useContext: (context: { displayName?: string }) =>
+    context.displayName === "DocumentHeaderSlot"
+      ? null
+      : { policy: { canonicalOrigin: "", subdomains: false }, tenantSlug: null },
 }));
 vi.mock("next/navigation", () => ({ useRouter: () => ({ replace: vi.fn(), refresh: vi.fn() }) }));
 vi.mock("@/components/milkdown-editor", () => ({ MilkdownEditor: () => null }));

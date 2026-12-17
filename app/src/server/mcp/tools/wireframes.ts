@@ -1,6 +1,7 @@
 import { runtimeUnavailableMessage } from "@/server/runtime/presence";
 import { ulid } from "ulid";
 import * as z from "zod";
+import { hasManagerAuthority } from "@/lib/manager-authority";
 import { parseUncRef } from "@/lib/unc-ref";
 import type { AppDb } from "@/server/db/client";
 import { McpToolError } from "@/server/engine/delivery";
@@ -197,6 +198,11 @@ export function registerWireframeTools(
         }
 
         const paths = await materializeWireframeBundleToRuntime(ioDb, {
+          readScope: {
+            branch: "host",
+            managerAuthority: hasManagerAuthority(session),
+            userId: session.userId,
+          },
           accountId: session.accountId,
           hostProjectId: session.projectId,
           targetProjectId: session.projectId,

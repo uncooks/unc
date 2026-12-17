@@ -319,6 +319,8 @@ export const LOOP_REASON_LABELS: Record<string, string> = {
   no_pr_follow_up_loop: "No follow-up loop matched the pull or merge request.",
   loop_unpublished:
     "The loop has no published revision. Save the loop settings before sending another event.",
+  attachment_destination_changed:
+    "The destination project for this message's references is no longer available.",
   canvas_source_pending: "Waiting for Slack to confirm the canvas that belongs to this event.",
   channel_authority_disabled:
     "This channel's connection is disabled. Check the source integration.",
@@ -387,6 +389,8 @@ export const LOOP_REASON_LABELS: Record<string, string> = {
   mailbox_origin_missing: "unc couldn't find the original event for the pending task input.",
   mailbox_owner_closed: "The receiving task closed before unc could deliver the input.",
   mailbox_source_missing: "unc couldn't identify the source of the pending task input.",
+  materialization_runtime_changed:
+    "The sender's selected runtime changed while unc tried to create the task. unc will check again.",
   normal_project_participants_changed:
     "The projects involved in routing changed. unc will check them again.",
   obligation_changed: "The pending input changed. unc will check it again before delivering.",
@@ -437,6 +441,8 @@ export const LOOP_REASON_LABELS: Record<string, string> = {
   target_stale: "The target changed. Open the latest item and try again.",
   task_cancelled_before_assignment: "The task was cancelled before it received an assignment.",
   task_condition_mismatch: "The existing task didn't match the loop's follow-up conditions.",
+  task_reference_participants_changed:
+    "The tasks or resources involved in this message's references changed. unc will check them again.",
   unaddressed_attachment:
     "The event isn't addressed to unc, so its conversation wasn't attached to the task.",
   unarchive_noop: "The Slack channel didn't need to be reopened.",

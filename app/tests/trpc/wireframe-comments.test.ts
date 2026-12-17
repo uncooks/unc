@@ -9,7 +9,7 @@ import {
   events,
   pendingAgentInputs,
   taskStates,
-  taskWireframeAttachments,
+  taskAttachments,
 } from "@/server/db/schema";
 import { associateWireframeWithTask, createWireframe } from "@/server/engine/wireframes";
 import { getWireframeCommentEligibility } from "@/server/engine/wireframe-comment-eligibility";
@@ -349,8 +349,8 @@ describe("wireframe.submitComments", () => {
     expect(
       await db
         .select()
-        .from(taskWireframeAttachments)
-        .where(eq(taskWireframeAttachments.wireframeId, cited.wireframeId)),
+        .from(taskAttachments)
+        .where(eq(taskAttachments.wireframeId, cited.wireframeId)),
     ).toHaveLength(0);
     expect(
       await db.select().from(events).where(eq(events.eventType, "UserWireframeComments")),
@@ -372,11 +372,11 @@ describe("wireframe.submitComments", () => {
     expect(
       await db
         .select()
-        .from(taskWireframeAttachments)
+        .from(taskAttachments)
         .where(
           and(
-            eq(taskWireframeAttachments.taskId, scaffold.taskId),
-            eq(taskWireframeAttachments.wireframeId, cited.wireframeId),
+            eq(taskAttachments.taskId, scaffold.taskId),
+            eq(taskAttachments.wireframeId, cited.wireframeId),
           ),
         ),
     ).toHaveLength(1);

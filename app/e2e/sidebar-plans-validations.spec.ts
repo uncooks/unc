@@ -279,7 +279,9 @@ test.describe("Right sidebar — plans and validation passes", () => {
     await gotoResolved(page, `${origin}/api/go/task/${taskId}?planId=${firstPlanId}`);
     await suppressToastPointerEvents(page);
 
-    const drawer = page.locator('[data-slot="drawer-content"]').filter({ hasText: "Plan 1-1" });
+    const drawer = page.locator('[data-slot="drawer-content"]').filter({
+      has: page.locator('[data-slot="ref-header"] [data-copy-ref$="/plan/1-1"]'),
+    });
     await expect(drawer).toBeVisible({ timeout: UI_TIMEOUT });
     await expect(drawer.getByText("Rejected", { exact: true })).toBeVisible();
     await expect(drawer.getByText("First attempt at the thing.")).toBeVisible();
@@ -298,7 +300,9 @@ test.describe("Right sidebar — plans and validation passes", () => {
     await gotoResolved(page, `${origin}/api/go/task/${taskId}?planId=${firstPlanId}`);
     await suppressToastPointerEvents(page);
 
-    const drawer = page.locator('[data-slot="drawer-content"]').filter({ hasText: "Plan 1-1" });
+    const drawer = page.locator('[data-slot="drawer-content"]').filter({
+      has: page.locator('[data-slot="ref-header"] [data-copy-ref$="/plan/1-1"]'),
+    });
     await expect(drawer).toBeVisible({ timeout: UI_TIMEOUT });
 
     // A dot here was a mark with no name, and in a read-only plan it is the
@@ -340,7 +344,9 @@ test.describe("Right sidebar — plans and validation passes", () => {
     await page.goto(linked.toString());
     await suppressToastPointerEvents(page);
 
-    const drawer = page.locator('[data-slot="drawer-content"]').filter({ hasText: "Plan 1-3" });
+    const drawer = page.locator('[data-slot="drawer-content"]').filter({
+      has: page.locator('[data-slot="ref-header"] [data-copy-ref$="/plan/1-3"]'),
+    });
     await expect(drawer).toBeVisible({ timeout: UI_TIMEOUT });
     await expect(drawer.getByText("Step 80 of the long plan body.")).toHaveCount(1);
     const approve = drawer.getByTestId("plan-approve-drawer-primary");
@@ -416,7 +422,9 @@ test.describe("Right sidebar — plans and validation passes", () => {
     if (!rowBox) throw new Error("Plan row geometry missing");
     await planRow.click({ position: { x: 16, y: rowBox.height / 2 } });
 
-    const drawer = page.locator('[data-slot="drawer-content"]').filter({ hasText: "Plan 1-3" });
+    const drawer = page.locator('[data-slot="drawer-content"]').filter({
+      has: page.locator('[data-slot="ref-header"] [data-copy-ref$="/plan/1-3"]'),
+    });
     await expect(drawer).toBeVisible({ timeout: UI_TIMEOUT });
     await expect(drawer.getByText("Pending approval", { exact: true })).toBeVisible();
     await expect(drawer.getByTestId("plan-approve-drawer-primary")).toBeVisible();

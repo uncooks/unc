@@ -718,12 +718,19 @@ describe("goal-child-plan-review", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const f = await setupChildPlanRound(db);
-        await reportFinding(db, {
+        const advice = await reportFinding(db, {
           validationId: f.pass.id,
           callerAgentId: f.validatorAgentId,
           commandId: "minor-advice",
           severity: "MINOR",
           title: "Name the rollback step",
+        });
+        await decideFinding(db, {
+          findingId: advice.id,
+          commandId: "dispute-advice",
+          actor: { kind: "coordinator", agentId: f.child.coordinator.id },
+          decision: "wont_fix",
+          comment: "Rollback is covered by the release runbook.",
         });
         await f.complete();
 
@@ -747,6 +754,32 @@ describe("goal-child-plan-review", () => {
         expect(await planReviewEffects(db, f.child.taskId, f.planId)).toEqual([
           expect.objectContaining({ target: f.goal.taskId, state: "succeeded" }),
         ]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    });
+
+    it("rejects the child's Plan on undecided advice without telling the goalie", async () => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const f = await setupChildPlanRound(db);
+        await reportFinding(db, {
+          validationId: f.pass.id,
+          callerAgentId: f.validatorAgentId,
+          commandId: "minor-advice",
+          severity: "MINOR",
+          title: "Name the rollback step",
+        });
+        await f.complete();
+
+        expect((await resolveTaskState(db, f.child.taskId))?.planGate).toBe("authoring");
+        const settlement = `validation-round:${f.pass.roundId}:settlement`;
+        const childInputs = await inputsFor(db, f.child.coordinator.id);
+        expect(childInputs.find((row) => row.notificationId === settlement)?.payload).toContain(
+          "Name the rollback step",
+        );
+        expect(await inputsFor(db, f.goal.coordinator.id)).toEqual([]);
+        expect(await planReviewEffects(db, f.child.taskId, f.planId)).toEqual([]);
       } finally {
         await destroyTestDatabase(pglite);
       }

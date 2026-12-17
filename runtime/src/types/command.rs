@@ -193,6 +193,14 @@ pub enum RetainedScope {
     Locator,
 }
 
+/// The branches of one repository that a `PruneBranches` must keep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchKeepSet {
+    pub repo_url: String,
+    /// Bare branch names, without `refs/heads/`.
+    pub keep_branches: Vec<String>,
+}
+
 /// Inbound commands (from control plane / harness).
 // SpawnAgent carries substantially more data than other variants by design;
 // the enum itself is short-lived and typically moved, not cloned en-masse.
@@ -483,6 +491,15 @@ pub enum Command {
     ReconcileRetainedMetadata {
         entry: crate::types::RetainedEntry,
         scope: crate::types::RetainedScope,
+    },
+    /// Delete stale local branches (`refs/heads/*`) of every bare clone under
+    /// `--repos-dir`. `repos` is the KEEP set by repo URL; a clone without an
+    /// entry keeps no names. The runtime deletes only merged branches that no
+    /// checkout, symbolic ref or recent spawn holds, within
+    /// [`crate::repo::PRUNE_BRANCHES_BUDGET`], and answers
+    /// `{ deleted, failed, reposSkipped }` in the ack `result`.
+    PruneBranches {
+        repos: Vec<BranchKeepSet>,
     },
     /// Enumerate worktree directories on disk. Read-only: it never deletes,
     /// prunes, or repairs anything — the control plane inspects the listing and
@@ -899,6 +916,7 @@ impl Command {
             | Command::RemoveWorktree { .. }
             | Command::ListRetainedMetadata { .. }
             | Command::ReconcileRetainedMetadata { .. }
+            | Command::PruneBranches { .. }
             | Command::ListWorktrees { .. }
             | Command::QueryClaudeUsage { .. } => None,
         }
@@ -945,6 +963,7 @@ impl Command {
             Command::CleanWorktree { .. } => "CleanWorktree",
             Command::ListRetainedMetadata { .. } => "ListRetainedMetadata",
             Command::ReconcileRetainedMetadata { .. } => "ReconcileRetainedMetadata",
+            Command::PruneBranches { .. } => "PruneBranches",
             Command::ListWorktrees { .. } => "ListWorktrees",
             Command::WorktreeStatus { .. } => "WorktreeStatus",
             Command::InspectGitMerge { .. } => "InspectGitMerge",
@@ -1031,6 +1050,11 @@ impl Command {
             ),
             Command::ListRetainedMetadata { .. } => "ListRetainedMetadata".to_owned(),
             Command::ReconcileRetainedMetadata { entry,.. } => format!("ReconcileRetainedMetadata(agent_id={})",entry.agent_id()),
+            Command::PruneBranches { repos } => format!(
+                "PruneBranches(repos={}, keep_branches={})",
+                repos.len(),
+                repos.iter().map(|repo| repo.keep_branches.len()).sum::<usize>()
+            ),
             Command::ListWorktrees {
                 repo_url,
                 include_sizes,

@@ -7,6 +7,7 @@ import { asError } from "@/server/tracing";
 import { TRPCError } from "@trpc/server";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import {
   survivingResultReviewActorWhere,
@@ -34,6 +35,7 @@ import {
 } from "@/server/db/schema";
 import {
   HardDeleteCleanupPending,
+  HardDeletePreparationChanged,
   prepareHardDelete,
   preflightHardDelete,
   markAccountHardDeletionStarted,
@@ -79,6 +81,7 @@ import {
 } from "@/server/integrations/slack/teardown";
 import {
   beginResultCardDeletion,
+  captureTaskAttachmentRelease,
   clearResultCardDeletionFence,
   preDeleteWave1ProjectData,
   ResultCardDrainError,
@@ -853,23 +856,33 @@ async function deleteProjectRowsOnce(
   remoteHooks?: RemoteHookHardDeletion,
 ): Promise<void> {
   const settled = await withNotificationPublicationTransaction(db, async (tx) => {
+    const projectIds = [input.projectId];
+    const release = await captureTaskAttachmentRelease(tx, { projectIds });
     await prepareHardDelete(tx, {
       taskIds: [],
-      projectIds: [input.projectId],
+      projectIds,
       afterCanvasLocks: remoteHooks?.prefix,
+      authorityProjectIds: release.projectIds,
     });
     await prelockProjectHandoffDeletion(tx, input.projectId);
-    const authority = await lockProjectArtifactDeletion(tx, [input.projectId], async () => {
-      const settled = await settleProjectHandoffDeletion(tx, input.accountId, input.projectId);
-      if (settled.status === "deferred") return settled;
-      if (!(await deletionHooksSettled(tx, [input.projectId], remoteHooks)))
-        return { status: "deferred", reason: "cleanup_unavailable" } as const;
-      await detachDeletedResultReviewActors(tx, { projectIds: [input.projectId] });
-      return settled;
-    });
+    const authority = await lockProjectArtifactDeletion(
+      tx,
+      projectIds,
+      async () => {
+        if (!isDeepStrictEqual(await captureTaskAttachmentRelease(tx, { projectIds }), release))
+          throw new HardDeletePreparationChanged();
+        const settled = await settleProjectHandoffDeletion(tx, input.accountId, input.projectId);
+        if (settled.status === "deferred") return settled;
+        if (!(await deletionHooksSettled(tx, projectIds, remoteHooks)))
+          return { status: "deferred", reason: "cleanup_unavailable" } as const;
+        await detachDeletedResultReviewActors(tx, { projectIds });
+        return settled;
+      },
+      { releaseTaskIds: release.rearmTaskIds },
+    );
     if (authority.status === "deferred") return authority;
     await preDeleteProjectRoutingData(tx, [input.projectId]);
-    await preDeleteWave1ProjectData(tx, [input.projectId]);
+    await preDeleteWave1ProjectData(tx, projectIds, release);
     const notificationTaskIds = await tx
       .select({ id: tasks.id })
       .from(tasks)
@@ -1133,11 +1146,13 @@ async function runAccountDeletion(
           .from(projects)
           .where(eq(projects.accountId, input.accountId));
         const projectIds = projectRows.map((r) => r.id).sort();
+        const release = await captureTaskAttachmentRelease(tx, { projectIds });
         await prepareHardDelete(tx, {
           taskIds: [],
           projectIds,
           accountIds: [input.accountId],
           afterCanvasLocks: input.remoteHooks?.prefix,
+          authorityProjectIds: release.projectIds,
         });
         for (const projectId of projectIds) await prelockProjectHandoffDeletion(tx, projectId);
         const accountRuntimes = () =>
@@ -1148,44 +1163,51 @@ async function runAccountDeletion(
             .orderBy(asc(runtimes.id));
         // Runtime authority follows Canvas/document owners and precedes shared counters.
         let runtimeIds: string[] = [];
-        const authority = await lockProjectArtifactDeletion(tx, projectIds, async () => {
-          const settled = await settleProjectHandoffDeletions(
-            tx,
-            input.accountId,
-            projectIds,
-            true,
-          );
-          if (settled.status === "deferred") return settled;
-          runtimeIds = (await accountRuntimes()).map(({ id }) => id);
-          await lockRuntimeAuthorityGates(tx, runtimeIds, "update", { noWait: true });
-          if (runtimeIds.length > 0)
-            await tx
-              .select({ id: runtimes.id })
-              .from(runtimes)
-              .where(inArray(runtimes.id, runtimeIds))
-              .orderBy(asc(runtimes.id))
-              .for("update", { noWait: true });
-          const deletedTaskRows =
-            projectIds.length > 0
-              ? await tx
-                  .select({ id: tasks.id })
-                  .from(tasks)
-                  .where(inArray(tasks.projectId, projectIds))
-              : [];
-          const deletedTaskIds = new Set(deletedTaskRows.map((task) => task.id));
-          const enclosed = enclosedValidationEntityPublication(new Set());
-          await terminalizeValidationReservationsForRuntimesInTransaction(tx, runtimeIds, {
-            mutate: (ownerTx, taskId, run) =>
-              deletedTaskIds.has(taskId)
-                ? enclosed.mutate(ownerTx, taskId, run)
-                : publication.mutate(ownerTx, taskId, run),
-          });
-          await armStrandedRepairForRuntimes(tx, runtimeIds);
-          if (!(await deletionHooksSettled(tx, projectIds, input.remoteHooks)))
-            return { status: "deferred", reason: "cleanup_unavailable" } as const;
-          await detachDeletedResultReviewActors(tx, { projectIds });
-          return settled;
-        });
+        const authority = await lockProjectArtifactDeletion(
+          tx,
+          projectIds,
+          async () => {
+            if (!isDeepStrictEqual(await captureTaskAttachmentRelease(tx, { projectIds }), release))
+              throw new HardDeletePreparationChanged();
+            const settled = await settleProjectHandoffDeletions(
+              tx,
+              input.accountId,
+              projectIds,
+              true,
+            );
+            if (settled.status === "deferred") return settled;
+            runtimeIds = (await accountRuntimes()).map(({ id }) => id);
+            await lockRuntimeAuthorityGates(tx, runtimeIds, "update", { noWait: true });
+            if (runtimeIds.length > 0)
+              await tx
+                .select({ id: runtimes.id })
+                .from(runtimes)
+                .where(inArray(runtimes.id, runtimeIds))
+                .orderBy(asc(runtimes.id))
+                .for("update", { noWait: true });
+            const deletedTaskRows =
+              projectIds.length > 0
+                ? await tx
+                    .select({ id: tasks.id })
+                    .from(tasks)
+                    .where(inArray(tasks.projectId, projectIds))
+                : [];
+            const deletedTaskIds = new Set(deletedTaskRows.map((task) => task.id));
+            const enclosed = enclosedValidationEntityPublication(new Set());
+            await terminalizeValidationReservationsForRuntimesInTransaction(tx, runtimeIds, {
+              mutate: (ownerTx, taskId, run) =>
+                deletedTaskIds.has(taskId)
+                  ? enclosed.mutate(ownerTx, taskId, run)
+                  : publication.mutate(ownerTx, taskId, run),
+            });
+            await armStrandedRepairForRuntimes(tx, runtimeIds);
+            if (!(await deletionHooksSettled(tx, projectIds, input.remoteHooks)))
+              return { status: "deferred", reason: "cleanup_unavailable" } as const;
+            await detachDeletedResultReviewActors(tx, { projectIds });
+            return settled;
+          },
+          { releaseTaskIds: release.rearmTaskIds },
+        );
         if (authority.status === "deferred") return authority;
         // Exclusive account ownership comes only after the complete Canvas/deletion graph.
         await tx
@@ -1201,7 +1223,7 @@ async function runAccountDeletion(
           throw new AccountRuntimeInventoryChanged("A runtime arrived during account deletion");
         if (projectIds.length > 0) {
           await preDeleteProjectRoutingData(tx, projectIds);
-          await preDeleteWave1ProjectData(tx, projectIds);
+          await preDeleteWave1ProjectData(tx, projectIds, release);
           await deleteProjectMemoryHistory(tx, projectIds);
           await tx.delete(tasks).where(inArray(tasks.projectId, projectIds));
           await deleteProjectRoutingLoops(tx, projectIds);

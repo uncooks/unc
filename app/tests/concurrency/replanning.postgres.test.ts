@@ -62,7 +62,7 @@ vi.mock("@/server/runtime/commands", async (importOriginal) => {
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
-import { releaseApprovedPlan, mcpSubmitPlan, recordPlanApproval } from "@/server/engine/plan";
+import { releaseApprovedPlan } from "@/server/engine/plan";
 import { PLAN_APPROVED } from "@/server/engine/messages";
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
@@ -190,7 +190,7 @@ describePostgres("replanning transaction ordering", () => {
     ).toEqual([{ count: "1" }]);
   });
 
-  it("preserves a worker threshold budget when replanning wins admission", async () => {
+  it("trips a worker threshold once when replanning wins admission", async () => {
     const seed = await env.session("counter seed");
     const nudger = await env.session("counter nudger");
     const replanner = await env.session("counter replan");
@@ -236,32 +236,14 @@ describePostgres("replanning transaction ordering", () => {
       commandId: ulid(),
       instructions: "Revise",
     });
-    expect(await tryIncrementAndMaybeError(seed.db, opts)).toEqual({
-      allowed: false,
-      errored: false,
-    });
-    enterThreshold.release();
-    expect(await nudge).toEqual({ allowed: false, errored: false });
-    const [worker] = await seed.db.select().from(agents).where(eq(agents.id, s.worker.id));
-    expect(worker?.systemInputCount).toBe(14);
-    expect(worker?.state).not.toBe("errored");
-    const submitted = await mcpSubmitPlan(
-      seed.db,
-      buildMcpSession(s, "coordinator", { requirePlanApproval: true }),
-      "Replacement",
-      { commandId: ulid(), currentPlanId: planId },
-    );
-    await recordPlanApproval(seed.db, {
-      taskId: s.taskId,
-      planId: submitted.planId,
-      userId: s.userId,
-    });
-    await releaseApprovedPlan(seed.db, { taskId: s.taskId });
-    await flushBackgroundWork();
+    // Planning does not hold a todo reminder: the charge serialized after the
+    // replanning commit still spends the last budget unit.
     expect(await tryIncrementAndMaybeError(seed.db, opts)).toEqual({
       allowed: true,
       errored: true,
     });
+    enterThreshold.release();
+    expect(await nudge).toEqual({ allowed: false, errored: true });
     const [tripped] = await seed.db.select().from(agents).where(eq(agents.id, s.worker.id));
     expect(tripped).toMatchObject({ state: "errored", systemInputCount: 15 });
   });

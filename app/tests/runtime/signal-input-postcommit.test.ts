@@ -22,6 +22,7 @@ import { hasOrderedProjectionStateIdentity } from "@/server/runtime/protocol";
 import { advanceRuntimeSignalPrefix } from "@/server/runtime/state-stream-order";
 import * as delivery from "@/server/engine/delivery";
 import * as pendingInputOutbox from "@/server/engine/pending-input-outbox";
+import * as repoFetchDue from "@/server/engine/repo-fetch-due";
 import { mcpRaiseBlocker } from "@/server/engine/todo-create";
 import { mcpResolveBlocker } from "@/server/engine/todos";
 import { assertRuntimeIoOutsideTransaction } from "@/server/db/transaction-scope";
@@ -645,5 +646,27 @@ describe("steer delivery proof after turn completion", () => {
     expect(runtime?.sequence).toBe(1);
     await handleRuntimeSignal(settlement, ctx);
     expect(await pending()).toHaveLength(0);
+  });
+});
+
+describe("supervisor fetch hint", () => {
+  it("finishes the signal while the fetch it started is still pending", async () => {
+    const { workerId, runtimeId, spawnIncarnationId, ctx } = await setup();
+    let release = (): void => undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const fetch = vi.spyOn(repoFetchDue, "handleRepoFetchDue").mockImplementation(() => held);
+    const signal = {
+      type: "RepoFetchDue" as const,
+      agentId: String(workerId),
+      executionGeneration: 0,
+      spawnIncarnationId,
+    };
+    await handleRuntimeSignal(signal, ctx);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0]?.slice(1)).toEqual([runtimeId, signal]);
+    release();
+    await flushBackgroundWork();
   });
 });

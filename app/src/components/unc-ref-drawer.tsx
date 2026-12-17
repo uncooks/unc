@@ -3,13 +3,11 @@
 import { useMemo, useState } from "react";
 import { trpc } from "@/components/providers";
 import { ArtifactDialog } from "@/components/artifact-renderer";
-import {
-  Drawer,
-  DrawerContent,
-  DrawerEntryAnimation,
-  DrawerHeader,
-  DrawerTitle,
-} from "@/components/ui/drawer";
+import { Drawer, DrawerEntryAnimation } from "@/components/ui/drawer";
+import { RequestedRefContext } from "@/components/ref-header/ref-contexts";
+import { RefDrawerContent } from "@/components/ref-header/ref-drawer-content";
+import { RefHeader } from "@/components/ref-header/ref-header";
+import { HandoffBody } from "@/components/unc-ref/handoff-body";
 import { TaskBody } from "@/components/unc-ref/task-body";
 import { TodoBody } from "@/components/unc-ref/todo-body";
 import { DocumentBody } from "@/components/unc-ref/document-body";
@@ -36,10 +34,12 @@ import { parseUncRef } from "@/lib/unc-ref";
  * outcome: pending shows a spinner, a miss names the ref, and a failure
  * offers Retry. This contract applies to every entity kind.
  *
- * The shell owns the surface and the stacking. It does NOT own the chrome
- * inside: the headers genuinely differ (task status badge, todo kind badge,
- * plan validation chips) and so do the scroll contracts, so each body renders
- * its own `DrawerContent` from the shared class. `PlanApprovalView` needs a
+ * The shell owns the surface and the stacking, and hands every body the href
+ * it was opened from (`RequestedRefContext`): a header shows it as the ref
+ * until the body has the canonical one. It does NOT own the chrome inside: the
+ * header slots genuinely differ (task status dot, todo kind chip, plan
+ * validation chips) and so do the scroll contracts, so each body renders its
+ * own `RefDrawerContent` and `RefHeader` from the shared class. `PlanApprovalView` needs a
  * bounded flex parent and pins an action row under its own `ScrollArea`; one
  * outer scroller around every ready body would either nest two of them or let
  * Approve/Reject scroll off the bottom of a long plan.
@@ -157,6 +157,7 @@ export function UncRefDrawer({
         artifact={resolved?.kind === "artifact" ? resolved.artifact : null}
         open
         onOpenChange={guard}
+        requestedRef={entry.href}
         unresolved={
           <RefDrawerState
             state={shellState === "ready" ? "missing" : shellState}
@@ -170,100 +171,107 @@ export function UncRefDrawer({
 
   if (shellState !== "ready" || !resolved) {
     return (
-      <Drawer open direction="right" shouldScaleBackground={false} onOpenChange={guard}>
-        <DrawerContent className={UNC_REF_DRAWER_CONTENT_CLASS}>
-          <DrawerHeader>
-            <DrawerTitle>Reference</DrawerTitle>
-          </DrawerHeader>
-          <RefDrawerState
-            state={shellState === "ready" ? "missing" : shellState}
-            label={entry.href ?? "This reference"}
-            onRetry={retryResolver}
-          />
-        </DrawerContent>
-      </Drawer>
+      <RequestedRefContext.Provider value={entry.href ?? null}>
+        <Drawer open direction="right" shouldScaleBackground={false} onOpenChange={guard}>
+          <RefDrawerContent
+            className={UNC_REF_DRAWER_CONTENT_CLASS}
+            header={<RefHeader surface="drawer" kind="link" kindLabel="Reference" />}
+          >
+            <RefDrawerState
+              state={shellState === "ready" ? "missing" : shellState}
+              label={entry.href ?? "This reference"}
+              onRetry={retryResolver}
+            />
+          </RefDrawerContent>
+        </Drawer>
+      </RequestedRefContext.Provider>
     );
   }
 
   return (
-    <Drawer open direction="right" shouldScaleBackground={false} onOpenChange={guard}>
-      <DrawerEntryAnimation startedAt={entryStartedAt}>
-        {resolved.kind === "task" || resolved.kind === "taskNumber" ? (
-          <TaskBody
-            target={
-              resolved.kind === "task" ? { taskId: resolved.taskId } : { number: resolved.number }
-            }
-            projectId={projectId ?? ""}
-            onClose={onClose}
-          />
-        ) : resolved.kind === "todo" ? (
-          <TodoBody projectId={projectId ?? ""} taskId={resolved.taskId} seq={resolved.seq} />
-        ) : resolved.kind === "document" || resolved.kind === "documentSeq" ? (
-          <DocumentBody
-            viewId={`drawer:${projectId ?? ""}-${String(entry.id)}`}
-            target={
-              resolved.kind === "document"
-                ? {
-                    projectId,
-                    documentId: resolved.documentId,
-                    revisionId: resolved.revisionId,
-                    actingTaskId: entry.actingTaskId,
-                  }
-                : { projectId, seq: resolved.seq, actingTaskId: entry.actingTaskId }
-            }
-            routeProjectId={routeProjectId}
-            routeTaskId={routeTaskId}
-            review={
-              ref?.kind === "documentRevision" && entry.reviewTask
-                ? { task: entry.reviewTask, revision: ref }
-                : undefined
-            }
-            onClose={onClose}
-          />
-        ) : resolved.kind === "plan" ? (
-          <PlanBody
-            projectId={projectId ?? ""}
-            taskId={resolved.taskId}
-            planId={resolved.planId}
-            onClose={onClose}
-          />
-        ) : resolved.kind === "wireframe" ? (
-          <WireframeBody
-            projectId={projectId ?? ""}
-            initialRef={resolved.ref}
-            wire={resolved.wire}
-            actingTaskId={
-              entry.actingTaskId ?? (routeProjectId === projectId ? routeTaskId : undefined)
-            }
-            onClose={onClose}
-          />
-        ) : resolved.kind === "result" ? (
-          <ResultBody
-            projectId={projectId ?? ""}
-            taskId={resolved.taskId}
-            resultId={resolved.resultId}
-            attemptId={resolved.attemptId}
-            itemRef={resolved.itemRef}
-            onClose={onClose}
-          />
-        ) : resolved.kind === "uncover" ? (
-          <UncoverBody item={resolved.item} taskScope={resolved.taskScope} onClose={onClose} />
-        ) : resolved.kind === "uncoverSearch" ? (
-          <UncoverSearchBody
-            search={resolved.search}
-            taskScope={resolved.taskScope}
-            onClose={onClose}
-          />
-        ) : (
-          <ValidationRefBody
-            projectId={projectId ?? ""}
-            taskId={resolved.taskId}
-            selection={resolved.selection}
-            focusFindingRef={resolved.findingRef}
-            onClose={onClose}
-          />
-        )}
-      </DrawerEntryAnimation>
-    </Drawer>
+    <RequestedRefContext.Provider value={entry.href ?? null}>
+      <Drawer open direction="right" shouldScaleBackground={false} onOpenChange={guard}>
+        <DrawerEntryAnimation startedAt={entryStartedAt}>
+          {resolved.kind === "handoff" ? (
+            <HandoffBody
+              projectId={projectId ?? ""}
+              taskId={resolved.taskId}
+              handoffId={resolved.handoffId}
+              onClose={onClose}
+            />
+          ) : resolved.kind === "task" || resolved.kind === "taskNumber" ? (
+            <TaskBody
+              target={
+                resolved.kind === "task" ? { taskId: resolved.taskId } : { number: resolved.number }
+              }
+              projectId={projectId ?? ""}
+              onClose={onClose}
+            />
+          ) : resolved.kind === "todo" ? (
+            <TodoBody projectId={projectId ?? ""} taskId={resolved.taskId} seq={resolved.seq} />
+          ) : resolved.kind === "document" || resolved.kind === "documentSeq" ? (
+            <DocumentBody
+              viewId={`drawer:${projectId ?? ""}-${String(entry.id)}`}
+              target={
+                resolved.kind === "document"
+                  ? {
+                      projectId,
+                      documentId: resolved.documentId,
+                      revisionId: resolved.revisionId,
+                      actingTaskId: entry.actingTaskId,
+                    }
+                  : { projectId, seq: resolved.seq, actingTaskId: entry.actingTaskId }
+              }
+              routeProjectId={routeProjectId}
+              routeTaskId={routeTaskId}
+              review={
+                ref?.kind === "documentRevision" && entry.reviewTask
+                  ? { task: entry.reviewTask, revision: ref }
+                  : undefined
+              }
+              onClose={onClose}
+            />
+          ) : resolved.kind === "plan" ? (
+            <PlanBody
+              projectId={projectId ?? ""}
+              taskId={resolved.taskId}
+              planId={resolved.planId}
+              onClose={onClose}
+            />
+          ) : resolved.kind === "wireframe" ? (
+            <WireframeBody
+              projectId={projectId ?? ""}
+              initialRef={resolved.ref}
+              wire={resolved.wire}
+              actingTaskId={
+                entry.actingTaskId ?? (routeProjectId === projectId ? routeTaskId : undefined)
+              }
+              onClose={onClose}
+            />
+          ) : resolved.kind === "result" ? (
+            <ResultBody
+              projectId={projectId ?? ""}
+              taskId={resolved.taskId}
+              resultId={resolved.resultId}
+              attemptId={resolved.attemptId}
+              itemRef={resolved.itemRef}
+              onClose={onClose}
+            />
+          ) : resolved.kind === "uncover" ? (
+            <UncoverBody item={resolved.item} taskScope={resolved.taskScope} onClose={onClose} />
+          ) : resolved.kind === "uncoverSearch" ? (
+            <UncoverSearchBody search={resolved.search} taskScope={resolved.taskScope} />
+          ) : (
+            <ValidationRefBody
+              projectId={projectId ?? ""}
+              taskId={resolved.taskId}
+              selection={resolved.selection}
+              focusFindingRef={resolved.findingRef}
+              onClose={onClose}
+            />
+          )}
+        </DrawerEntryAnimation>
+      </Drawer>
+    </RequestedRefContext.Provider>
   );
 }

@@ -119,3 +119,15 @@ export function memoryChangeFields(sides: {
     ];
   });
 }
+
+/**
+ * Whether a task's newest change to a memory left it in shared memory: applied,
+ * not a delete, and not settled into goal staging (an `s`-prefixed applied
+ * version), whose content reaches shared memory only when the goal applies it.
+ * The task's own history cannot see a later delete by anyone else, so a ref to
+ * the seq also needs the shared memory to still be there.
+ */
+export function memoryChangeLeavesShared(newest: TaskMemoryChange): boolean {
+  if (newest.status !== "applied" || newest.op === "delete") return false;
+  return newest.source === "changelog" || !newest.appliedVersion?.startsWith("s");
+}

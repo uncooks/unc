@@ -347,25 +347,47 @@ describePostgres("transactional task pause and resume", () => {
         originCycle: 1,
       })),
     );
-    await seed.query(
-      `INSERT INTO tasks (id, slug, project_id, number, workflow_id, title, content, execution_policy, created_by)
-      SELECT 'pause-history-' || n, 'ph-' || n, $1, 1000 + n, $2, 'history', 'history', $3::jsonb, $4
-      FROM generate_series(1, 50000) n`,
-      [
-        f.projectId,
-        f.workflowId,
-        JSON.stringify(withTaskExecutionPolicy({}).executionPolicy),
-        f.userId,
-      ],
-    );
+    await seed.query("BEGIN");
+    try {
+      // Keep the plan warmed on the small table throughout the burst.
+      await seed.query("LOCK TABLE task_retention_guards IN SHARE UPDATE EXCLUSIVE MODE");
+      await seed.query("ANALYZE task_retention_guards");
+      await seed.query("SET LOCAL plan_cache_mode = force_generic_plan");
+      await seed.query("SELECT task_retention_invalidate(ARRAY[$1::text])", [f.taskId]);
+      await seed.query(
+        `INSERT INTO tasks (id, slug, project_id, number, workflow_id, title, content, execution_policy, created_by)
+        SELECT 'pause-history-' || n, 'ph-' || n, $1, 1000 + n, $2, 'history', 'history', $3::jsonb, $4
+        FROM generate_series(1, 50000) n`,
+        [
+          f.projectId,
+          f.workflowId,
+          JSON.stringify(withTaskExecutionPolicy({}).executionPolicy),
+          f.userId,
+        ],
+      );
+      const guard = planRoot(
+        await seed.query<ExplainRow>(
+          "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT task_retention_invalidate(ARRAY[$1::text])",
+          [f.taskId],
+        ),
+      );
+      expect(guard["Shared Hit Blocks"] + guard["Shared Read Blocks"]).toBeLessThan(128);
+      await seed.query("COMMIT");
+    } catch (error) {
+      await seed.query("ROLLBACK");
+      throw error;
+    }
     await seed.query(`INSERT INTO events (id, task_id, event_type, source, payload, dedupe_key, lifecycle_subject_kind, lifecycle_task_id)
       SELECT lpad((20000000 + n)::text, 26, '0'), 'pause-history-' || n, 'TaskCreated', 'system',
       '{"type":"TaskCreated","cycle":1}'::jsonb, 'pause-perf-created', 'task', 'pause-history-' || n
       FROM generate_series(1, 50000) n`);
     await seed.query(
-      `INSERT INTO task_states SELECT (jsonb_populate_record(NULL::task_states,
-      to_jsonb(base) || jsonb_build_object('task_id', 'pause-history-' || n, 'phase', 'setup', 'last_lifecycle_event_id', lpad((20000000+n)::text,26,'0')))).*
-      FROM task_states base CROSS JOIN generate_series(1, 50000) n WHERE base.task_id=$1`,
+      `INSERT INTO task_states SELECT history.*
+      FROM task_states base CROSS JOIN generate_series(1, 50000) n
+      CROSS JOIN LATERAL jsonb_populate_record(NULL::task_states, to_jsonb(base) ||
+        jsonb_build_object('task_id', 'pause-history-' || n, 'phase', 'setup',
+          'last_lifecycle_event_id', lpad((20000000+n)::text,26,'0'))) history
+      WHERE base.task_id=$1`,
       [f.taskId],
     );
     await seed.query("ANALYZE tasks");

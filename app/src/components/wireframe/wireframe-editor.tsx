@@ -2,8 +2,7 @@
 
 import { useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { CircleHelp, Redo2, Undo2 } from "lucide-react";
-import { Button } from "@/components/ui/button";
-import { DialogTitle } from "@/components/ui/dialog";
+import { RefHeader, RefHeaderAction } from "@/components/ref-header/ref-header";
 import { SidebarResizeHandle } from "@/components/ui/sidebar";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
@@ -40,14 +39,23 @@ export function useWireframeHistory(initialDocument?: WireframeDocument) {
   }));
 }
 
+/**
+ * The wireframe editor, headed by the dialog's ref header: the root frame's
+ * name as its title, then help, undo and redo ahead of the host's `actions`.
+ */
 export function WireframeEditor({
   state,
-  toolbarActions,
-  status,
+  refValue,
+  facts,
+  actions,
 }: {
   state: ReturnType<typeof useWireframeHistory>;
-  toolbarActions?: ReactNode;
-  status?: ReactNode;
+  /** The revision being edited; `null` for a wireframe never saved. */
+  refValue: string | null;
+  /** Beside the ref: unsaved state, a save error. */
+  facts?: ReactNode;
+  /** After undo and redo: the host's save controls. */
+  actions?: ReactNode;
 }) {
   const [history, setHistory] = state;
   const canvasRef = useRef<WireframeCanvasHandle>(null);
@@ -150,6 +158,9 @@ export function WireframeEditor({
   return (
     <div
       className={styles.editor}
+      // A host focuses this on open, so undo, nudge and delete work at once.
+      tabIndex={-1}
+      data-wireframe-editor=""
       onKeyDown={(event) => {
         if (
           event.target instanceof HTMLElement &&
@@ -185,51 +196,50 @@ export function WireframeEditor({
         }
       }}
     >
-      <div className={styles.toolbar}>
-        {/* The root frame's name, edited in the inspector. */}
-        <DialogTitle className={styles.title}>
-          {root.name?.trim() ? root.name : "Untitled wireframe"}
-        </DialogTitle>
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <button
-                type="button"
-                className="iconbtn size-7 shrink-0 text-t3"
-                aria-label="Editor help"
-              />
-            }
-          >
-            <CircleHelp className="size-4" />
-          </TooltipTrigger>
-          <TooltipContent side="bottom" className="max-w-64">
-            Drag components onto the canvas. Alt-drag to copy. Resize from the corner. Snap to
-            nearby elements.
-          </TooltipContent>
-        </Tooltip>
-        <div>
-          <Button
-            size="icon-sm"
-            variant="ghost"
-            aria-label="Undo"
-            disabled={!history.past.length}
-            onClick={undo}
-          >
-            <Undo2 />
-          </Button>
-          <Button
-            size="icon-sm"
-            variant="ghost"
-            aria-label="Redo"
-            disabled={!history.future.length}
-            onClick={redo}
-          >
-            <Redo2 />
-          </Button>
-        </div>
-        <div className={styles.toolbarStatus}>{status}</div>
-        <div className={styles.toolbarActions}>{toolbarActions}</div>
-      </div>
+      <RefHeader
+        surface="dialog"
+        kind="wireframe"
+        kindLabel="Wireframe"
+        // The root frame's name, edited in the inspector.
+        title={root.name?.trim() ? root.name : "Untitled wireframe"}
+        refValue={refValue}
+        facts={facts}
+        actions={
+          <>
+            {/* Its tooltip is the content, so a tap shows it on touch too. */}
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <button
+                    type="button"
+                    className="iconbtn size-7 shrink-0"
+                    aria-label="Editor help"
+                  />
+                }
+              >
+                <CircleHelp className="size-3.5" aria-hidden="true" />
+              </TooltipTrigger>
+              <TooltipContent side="bottom" className="max-w-64">
+                Drag components onto the canvas. Alt-drag to copy. Resize from the corner. Snap to
+                nearby elements.
+              </TooltipContent>
+            </Tooltip>
+            <RefHeaderAction
+              label="Undo"
+              icon={<Undo2 className="size-3.5" aria-hidden="true" />}
+              disabled={!history.past.length}
+              onClick={undo}
+            />
+            <RefHeaderAction
+              label="Redo"
+              icon={<Redo2 className="size-3.5" aria-hidden="true" />}
+              disabled={!history.future.length}
+              onClick={redo}
+            />
+            {actions}
+          </>
+        }
+      />
       <div
         className={styles.body}
         style={{ "--wireframe-sidebar-width": `${String(sidebarWidth)}px` } as CSSProperties}

@@ -523,6 +523,7 @@ pub(crate) fn command_ack_policy(command: &crate::wire::WireCommand) -> AckConte
         WireCommand::CleanWorktree { .. } => AckContentPolicy::Structural,
         WireCommand::ListRetainedMetadata { .. }
         | WireCommand::ReconcileRetainedMetadata { .. }
+        | WireCommand::PruneBranches { .. }
         | WireCommand::ListWorktrees { .. } => AckContentPolicy::Structural,
         WireCommand::WorktreeStatus { .. } => AckContentPolicy::Structural,
         WireCommand::InspectGitMerge { .. } | WireCommand::InspectGitMergeability { .. } => {
