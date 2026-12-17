@@ -72,6 +72,7 @@ import {
   decisionGroupDeadline,
   decisionMembersWhere,
   lockDecisionMembers,
+  liveDecisionMembers,
   reserveDecisionSelection,
   assertDecisionGroupLease,
   contiguousDecisionFrontier,
@@ -1330,7 +1331,18 @@ async function settleExhaustedDecisionGroups(db: AppDb, signal?: AbortSignal) {
             routingDeliveryLaneSql("scalar"),
           ),
         );
-      if (row?.decisionKey) await failDecisionGroup(tx, row, "decision_retry_exhausted", true);
+      if (!row?.decisionKey) return;
+      // Retained exhaustion evidence stays visible to the bounded ID scan.
+      // Avoid relocking a quiet chain unless a live position has reopened.
+      if (row.decisionState?.missingFallback && !row.decisionDueAt) {
+        const [live] = await tx
+          .select({ id: d.id })
+          .from(d)
+          .where(liveDecisionMembers(id))
+          .limit(1);
+        if (!live) return;
+      }
+      await failDecisionGroup(tx, row, "decision_retry_exhausted", true);
     },
   });
 }

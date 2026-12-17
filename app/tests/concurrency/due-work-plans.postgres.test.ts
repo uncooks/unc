@@ -2137,7 +2137,9 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
         "integration-inbox-delivery:claim",
       ]) ?? [];
     if (!probe || !claim) return;
-    // The catalog and suppression fixtures roll back live rows, not their index pages.
+    // Repository demand visits the artifact arm before the inbox. Reclaim
+    // rolled-back heap pages too, regardless of autovacuum timing.
+    await observer.query("VACUUM (FULL, ANALYZE) artifacts, pr_reconciles");
     await observer.query(
       "VACUUM (ANALYZE) external_failure_blocked_work, external_failure_causes, secrets, projects, integration_inbox_deliveries, integration_inbox",
     );

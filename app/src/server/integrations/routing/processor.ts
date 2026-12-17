@@ -1480,114 +1480,122 @@ async function settleRoutingLaneExhaustion(
     ),
     settle: async (tx, id) => {
       const [candidate] = await exhaustedDeliveryById(tx, id, lane);
-      if (candidate) await settleExhaustedRoutingDelivery(tx, candidate, lane, signal, true);
+      if (candidate) await settleExhaustedRoutingDeliveryInTx(tx, candidate, lane, true, signal);
     },
   });
 }
 
+interface ExhaustedCandidate {
+  row: Pick<InboxDelivery, "id" | "retryAttempts" | "failureOwnerTaskId" | "receiptId">;
+  retryGaveUpAtExact: string | null;
+}
+
 async function settleExhaustedRoutingDelivery(
   db: AppDbOrTx,
-  candidate: {
-    row: Pick<InboxDelivery, "id" | "retryAttempts" | "failureOwnerTaskId" | "receiptId">;
-    retryGaveUpAtExact: string | null;
-  },
+  candidate: ExhaustedCandidate,
   lane: RoutingDeliveryLane,
-  signal?: AbortSignal,
-  background = false,
-): Promise<boolean> {
-  signal?.throwIfAborted();
+) {
   try {
-    // The rollback (or rollback to a savepoint) must complete before a busy
-    // recipient is treated as a skipped victim.
     return await db.transaction(async (tx) => {
       await disableTransactionJit(tx);
-      if (lane === "staged-forge") {
-        const [loaded] = await tx
-          .select({ inbox: integrationInbox })
-          .from(integrationInboxDeliveries)
-          .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
-          .where(
-            and(eq(integrationInboxDeliveries.id, candidate.row.id), routingDeliveryLaneSql(lane)),
-          );
-        if (!loaded) return false;
-        await lockRemoteRouting(tx, loaded.inbox);
-      }
-      const locked = await lockFailureRecipientCandidates(
-        tx,
-        [
-          await owedTaskId(tx, candidate.row.id),
-          candidate.row.failureOwnerTaskId,
-          await readReceiptTaskId(tx, candidate.row.receiptId),
-        ],
-        { noWait: true },
-      );
-      const [current] = await lockedExhaustedDelivery(tx, candidate, lane, background);
-      if (!current) return false;
-      const { row, inbox, externalObservation } = current;
-      if (isHeldRoute(row) && !row.taskId && (await hasRetraction(tx, { i: inbox, d: row })))
-        return false;
-      const owners = locked.verify([
-        await owedTaskId(tx, row.id),
-        row.failureOwnerTaskId,
-        await readReceiptTaskId(tx, row.receiptId),
-      ]);
-      if (!owners) return false;
-      if (inboundObservationNeedsSettlement(externalObservation)) {
-        if (await gateInboundDelivery(tx, row, inbox, externalObservation)) return false;
-      }
-      signal?.throwIfAborted();
-      if (!row.retryGaveUpAt) return false;
-      const lastTrace = row.routingTrace.at(-1);
-      const deferredReason = row.retryLastError?.startsWith("deferred:")
-        ? row.retryLastError.slice("deferred:".length)
-        : lastTrace?.step === "deferred"
-          ? lastTrace.reason
-          : null;
-      const reason = row.receiptId
-        ? deferredReason
-          ? `deferred_exhausted:${deferredReason}`
-          : "dead_letter"
-        : "receipt_expired";
-      await tx
-        .update(integrationInboxDeliveries)
-        .set({
-          status: "settled",
-          inputRearmedAt: null,
-          identityHoldActive: false,
-          failureOwnerTaskId: null,
-          decision: "refused",
-          reason,
-          settledAt: dbNow(),
-          dueAt: null,
-          routingTrace: [
-            ...row.routingTrace.slice(-63),
-            {
-              step: "retry",
-              reason: publicRoutingRetryReason(row.retryLastError ?? "retry_exhausted"),
-            },
-          ],
-        })
-        .where(eq(integrationInboxDeliveries.id, row.id));
-      signal?.throwIfAborted();
-      if (row.receiptId)
-        await tx
-          .update(integrationReceipts)
-          .set({ decision: "refused", reason, updatedAt: dbNow() })
-          .where(eq(integrationReceipts.id, row.receiptId));
-      await retireParkedInput(tx, row.id, row.inputRearmedAt ? row.taskId : null);
-      if (lane === "scalar") await declareCiHandoffSettled(tx, row.id);
-      await recordDeadLetterTaskEvents(tx, {
-        deliveryId: row.id,
-        provider: inbox.provider,
-        eventType: inbox.eventType,
-        reason: deferredReason ? "deferred_exhausted" : "dead_letter",
-        ownerTaskIds: owners,
-      });
-      signal?.throwIfAborted();
-      return true;
+      return settleExhaustedRoutingDeliveryInTx(tx, candidate, lane, false);
     });
   } catch (error) {
-    if (background || describeDbError(error)?.code !== "55P03") throw error;
+    if (describeDbError(error)?.code !== "55P03") throw error;
     return false;
   }
+}
+
+async function settleExhaustedRoutingDeliveryInTx(
+  tx: Tx,
+  candidate: ExhaustedCandidate,
+  lane: RoutingDeliveryLane,
+  background: boolean,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  signal?.throwIfAborted();
+  if (lane === "staged-forge") {
+    const [loaded] = await tx
+      .select({ inbox: integrationInbox })
+      .from(integrationInboxDeliveries)
+      .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
+      .where(
+        and(eq(integrationInboxDeliveries.id, candidate.row.id), routingDeliveryLaneSql(lane)),
+      );
+    if (!loaded) return false;
+    await lockRemoteRouting(tx, loaded.inbox);
+  }
+  const locked = await lockFailureRecipientCandidates(
+    tx,
+    [
+      await owedTaskId(tx, candidate.row.id),
+      candidate.row.failureOwnerTaskId,
+      await readReceiptTaskId(tx, candidate.row.receiptId),
+    ],
+    { noWait: true },
+  );
+  const [current] = await lockedExhaustedDelivery(tx, candidate, lane, background);
+  if (!current) return false;
+  const { row, inbox, externalObservation } = current;
+  if (isHeldRoute(row) && !row.taskId && (await hasRetraction(tx, { i: inbox, d: row })))
+    return false;
+  const owners = locked.verify([
+    await owedTaskId(tx, row.id),
+    row.failureOwnerTaskId,
+    await readReceiptTaskId(tx, row.receiptId),
+  ]);
+  if (!owners) return false;
+  if (inboundObservationNeedsSettlement(externalObservation)) {
+    if (await gateInboundDelivery(tx, row, inbox, externalObservation)) return false;
+  }
+  signal?.throwIfAborted();
+  if (!row.retryGaveUpAt) return false;
+  const lastTrace = row.routingTrace.at(-1);
+  const deferredReason = row.retryLastError?.startsWith("deferred:")
+    ? row.retryLastError.slice("deferred:".length)
+    : lastTrace?.step === "deferred"
+      ? lastTrace.reason
+      : null;
+  const reason = row.receiptId
+    ? deferredReason
+      ? `deferred_exhausted:${deferredReason}`
+      : "dead_letter"
+    : "receipt_expired";
+  await tx
+    .update(integrationInboxDeliveries)
+    .set({
+      status: "settled",
+      inputRearmedAt: null,
+      identityHoldActive: false,
+      failureOwnerTaskId: null,
+      decision: "refused",
+      reason,
+      settledAt: dbNow(),
+      dueAt: null,
+      routingTrace: [
+        ...row.routingTrace.slice(-63),
+        {
+          step: "retry",
+          reason: publicRoutingRetryReason(row.retryLastError ?? "retry_exhausted"),
+        },
+      ],
+    })
+    .where(eq(integrationInboxDeliveries.id, row.id));
+  signal?.throwIfAborted();
+  if (row.receiptId)
+    await tx
+      .update(integrationReceipts)
+      .set({ decision: "refused", reason, updatedAt: dbNow() })
+      .where(eq(integrationReceipts.id, row.receiptId));
+  await retireParkedInput(tx, row.id, row.inputRearmedAt ? row.taskId : null);
+  if (lane === "scalar") await declareCiHandoffSettled(tx, row.id);
+  await recordDeadLetterTaskEvents(tx, {
+    deliveryId: row.id,
+    provider: inbox.provider,
+    eventType: inbox.eventType,
+    reason: deferredReason ? "deferred_exhausted" : "dead_letter",
+    ownerTaskIds: owners,
+  });
+  signal?.throwIfAborted();
+  return true;
 }

@@ -97,7 +97,7 @@ import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import * as effectDispatcher from "@/server/task-state/effects/dispatcher";
 import * as effectClaims from "@/server/task-state/effects/claim";
 import * as effectSettlement from "@/server/task-state/effects/settlement";
-import * as runtimeSpawnSettlement from "@/server/task-state/effects/runtime-spawn-settlement";
+import * as publications from "@/server/scheduler/dispatch-collection";
 import { runResultMemoryApplication } from "@/server/engine/results/memory-application";
 import {
   authorityForRuntime,
@@ -4009,19 +4009,32 @@ describePostgres("product SQL budgets", () => {
       await priorExit?.(agentId);
       activePasses.set(agentId, (activePasses.get(agentId) ?? 0) - 1);
     };
-    // The accepted spawn ACK leaves the effect to Spawned evidence. Pin the
-    // measured order: the Spawned receipt settles the effect under its task lock
-    // before the sweep's ambiguous fallback opens, so that fallback waits for
-    // the receipt commit and then loses its lease without a write.
-    let spawnReceipt: { agentId: string; settled: PromiseWithResolvers<undefined> } | undefined;
-    const settleFromEvidence = runtimeSpawnSettlement.settleRuntimeSpawnEffectsFromEvidence;
-    const evidenceSpy = vi
-      .spyOn(runtimeSpawnSettlement, "settleRuntimeSpawnEffectsFromEvidence")
-      .mockImplementation(async (tx, evidence, owners) => {
-        const settled = await settleFromEvidence(tx, evidence, owners);
-        if (String(evidence.agentId) === spawnReceipt?.agentId)
-          spawnReceipt.settled.resolve(undefined);
-        return settled;
+    // Hold the committed Spawned frame until the sweep loses its lease.
+    // The fallback then sees the new locked cursor before the local entity
+    // install, independently of which caller wins the assignment drain.
+    let spawnReceipt:
+      | {
+          agentId: string;
+          committed: PromiseWithResolvers<undefined>;
+          fallback: PromiseWithResolvers<undefined>;
+        }
+      | undefined;
+    const collect = publications.collectPostcommitPublication;
+    const publicationSpy = vi
+      .spyOn(publications, "collectPostcommitPublication")
+      .mockImplementation((tx, key, publish) => {
+        const receipt = spawnReceipt;
+        if (
+          !receipt ||
+          sqlPhaseLabel() !== "signal:AgentSpawned" ||
+          !key.startsWith("task-entity:")
+        )
+          return collect(tx, key, publish);
+        return collect(tx, key, async (...args) => {
+          receipt.committed.resolve(undefined);
+          await receipt.fallback.promise;
+          return publish(...args);
+        });
       });
     const settle = effectSettlement.settleEffectOwnerMutation;
     const settlementSpy = vi
@@ -4030,8 +4043,15 @@ describePostgres("product SQL budgets", () => {
         if (
           effect.effectKind === "runtime_spawn" &&
           String(effect.agentId) === spawnReceipt?.agentId
-        )
-          await spawnReceipt.settled.promise;
+        ) {
+          const receipt = spawnReceipt;
+          await receipt.committed.promise;
+          try {
+            return await settle(root, effect, mutate);
+          } finally {
+            receipt.fallback.resolve(undefined);
+          }
+        }
         return settle(root, effect, mutate);
       });
     try {
@@ -4062,7 +4082,8 @@ describePostgres("product SQL budgets", () => {
             ).length;
             spawnReceipt = {
               agentId: String(command.agentId),
-              settled: Promise.withResolvers<undefined>(),
+              committed: Promise.withResolvers<undefined>(),
+              fallback: Promise.withResolvers<undefined>(),
             };
             peer.ordered({ type: "AgentSpawned", ...identity, turnEpoch: 0, pid: 4242 });
           },
@@ -4105,7 +4126,7 @@ describePostgres("product SQL budgets", () => {
       directSpy.mockRestore();
       dispatchSpy.mockRestore();
       settlementSpy.mockRestore();
-      evidenceSpy.mockRestore();
+      publicationSpy.mockRestore();
       afterRuntimeSignal = undefined;
       drainLaneTestHooks.onPassStart = priorStart;
       drainLaneTestHooks.beforeLaneExit = priorExit;

@@ -2416,7 +2416,7 @@ describePostgres("core DM decision protocol", () => {
     },
   );
 
-  it.each(["parent", "child", "covered"] as const)(
+  it.each(["parent", "child", "covered", "exhausted"] as const)(
     "migrates a parked legacy chain and releases both anchors (%s first)",
     async (mode) => {
       const f = await fixture();
@@ -2428,6 +2428,7 @@ describePostgres("core DM decision protocol", () => {
         const missing = randomUUID();
         const retry = {
           decisionRetryAttempts: 2,
+          decisionRetryGaveUpAt: mode === "exhausted" ? new Date(Date.now() - 1000) : null,
           decisionRetryLastError: "decision_deferred",
           decisionRetryNotBefore: new Date(Date.now() - 10000),
           decisionRetryFirstFailedAt: new Date(Date.now() - 20000),
@@ -2466,6 +2467,7 @@ describePostgres("core DM decision protocol", () => {
               decisionState: {
                 ...state,
                 phase: "failed",
+                failure: "legacy_failure",
                 drainedThrough: 2,
                 runtimeThrough: 2,
                 fallbackThrough: 10,
@@ -2529,12 +2531,14 @@ describePostgres("core DM decision protocol", () => {
           await remove(root.id);
           expect((await row(second.id)).decisionState?.fallbackParent).toBeUndefined();
         }
-        expect((await poll()).map((r) => r.id)).toContain(second.id);
+        const claims = await poll();
+        if (mode === "exhausted") expect(claims).toHaveLength(0);
+        else expect(claims.map((r) => r.id)).toContain(second.id);
         expect(await row(second.id)).toMatchObject({
           ...retry,
           decisionDueAt: null,
           decisionClaimToken: null,
-          decisionState: { missingFallback: missing },
+          decisionState: { missingFallback: missing, failure: "legacy_failure" },
         });
         expect(await poll()).toHaveLength(0);
         await remove(second.id);

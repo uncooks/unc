@@ -85,6 +85,16 @@ export async function failDecisionGroup(
         live.decisionRetryGaveUpAt.getTime() !== root.decisionRetryGaveUpAt?.getTime()
       )
         return;
+      // A parked proof is not a new activation failure. Only live members
+      // can require exhaustion disposition on this root.
+      if (live.decisionState.missingFallback && members.every((row) => row.status === "settled")) {
+        if (live.decisionDueAt)
+          await tx
+            .update(integrationInboxDeliveries)
+            .set({ decisionDueAt: null })
+            .where(eq(integrationInboxDeliveries.id, live.id));
+        return;
+      }
       const d = integrationInboxDeliveries;
       const [reserved] = await tx
         .update(d)
