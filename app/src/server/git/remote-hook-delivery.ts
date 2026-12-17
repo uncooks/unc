@@ -1,4 +1,5 @@
-import { busy, recoverRow, restarting } from "@/server/git/forge-recovery";
+import { busy, recoverRow, restarting, recordReplayFailure } from "@/server/git/forge-recovery";
+import { asError } from "@/server/tracing";
 import { tagTransportId } from "@/server/integrations/forge/tag-identity";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "@/server/integrations/forge/staged-fact-namespace";
 import { randomUUID } from "node:crypto";
@@ -462,7 +463,7 @@ export async function recoverRemoteHookDeliveries(
       try {
         const input = remoteHookRetryEnvelopeSchema.parse(row.remoteRetry);
         if (input.source.kind !== "direct") throw Error("Invalid direct receipt");
-        let outcome: "failed" | "done" | undefined;
+        let outcome: Error | "done" | undefined;
         await recoverRow(db, async (tx) => {
           const admission = await claimDirect(tx, input, true, options.now, row.id);
           if (!("claimed" in admission)) return;
@@ -475,12 +476,16 @@ export async function recoverRemoteHookDeliveries(
           } catch (error) {
             if (busy(error)) throw error;
             await fail(tx, admission.claimed, options.now);
-            outcome = "failed";
+            outcome = asError(error);
           }
         });
         if (outcome) retried++;
-        if (outcome === "failed") failed++;
-      } catch {
+        if (outcome && outcome !== "done") {
+          failed++;
+          recordReplayFailure(outcome);
+        }
+      } catch (error) {
+        recordReplayFailure(asError(error));
         // Retry metadata, not request payload or exception text, is the durable diagnostic.
         failed++;
       }

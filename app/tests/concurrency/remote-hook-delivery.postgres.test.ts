@@ -4487,6 +4487,36 @@ describePostgres("remote webhook transport", () => {
       else expect((await snapshot()).length).toBe(original.length);
     });
 
+    it("held tag restart reports failed direct admission after healthy siblings progress", async () => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const { createForgeMachine } = await import("@/server/integrations/forge/machine");
+      const machine = createForgeMachine(second.db, { upgrade: () => Promise.resolve() });
+      const { a, owner } = await departing();
+      consumer = stopAtAdmission(machine);
+      expect((await signedDirect(a, "broken", githubTag(), "push")).status).toBe(500);
+      const healthy = await stageHealthyTagAndCi(true);
+      await first.query(
+        "update integration_inbox set access_target=jsonb_set(access_target,'{frozen,body}',to_jsonb(repeat('0',64))) where account_id=$1 and event_type='github.tag.state'",
+        [owner],
+      );
+      await first.query(
+        "update webhook_deliveries set next_attempt_at=to_timestamp(1), updated_at=case when delivery_id='broken' then to_timestamp(1) else to_timestamp(2) end where status='failed'",
+      );
+      const attempts = (await receipt("broken")).retryAttempts;
+      const failure = await machine.restart().catch((error: Error) => error);
+      expect(failure).toBeInstanceOf(AggregateError);
+      if (failure instanceof AggregateError)
+        expect(failure.errors[0]).toBeInstanceOf(WebhookDeliveryConflictError);
+      await expectHealthyTagAndCi(healthy);
+      const retry = await receipt("broken");
+      expect(retry).toMatchObject({ status: "failed", retryAttempts: attempts + 1 });
+      expect(
+        await recoverRemoteHookDeliveries(first.db, machine.consumer, {
+          now: must(retry.nextAttemptAt, "retry"),
+        }),
+      ).toEqual({ retried: 1, failed: 1 });
+    });
+
     it("held tag restart passes a locked legacy installation parent before due direct work", async () => {
       vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const { createForgeMachine } = await import("@/server/integrations/forge/machine");
