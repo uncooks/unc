@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { attachTestRemote, repositoryPreflight } from "../helpers/postgres-task-state";
 import { setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { fixtureCredentials, insertFixtureCredential } from "../helpers/fixture-authority";
@@ -200,6 +201,62 @@ describePostgres("INB-05 integration inbox concurrency", () => {
   let keeper: PostgresSession;
   const firstQueries: string[] = [];
   const secondQueries: string[] = [];
+
+  it("pairs exact legacy fallback edges and isolates only unproved waits on matched upgrade", async () => {
+    const migrate = sql.raw(
+      readFileSync(
+        new URL(
+          "../../drizzle/migrations/20261217051419_pair_decision_fallbacks/migration.sql",
+          import.meta.url,
+        ),
+        "utf8",
+      ),
+    );
+    await seed.db.transaction(async (tx) => {
+      await tx.execute(sql`CREATE TEMP TABLE integration_inbox_deliveries
+        (LIKE integration_inbox_deliveries INCLUDING DEFAULTS) ON COMMIT DROP`);
+      await tx.execute(sql`INSERT INTO integration_inbox_deliveries
+        (id, inbox_id, account_id, decision_key, decision_generation, decision_state,
+         decision_due_at, status, decision_retry_attempts)
+        SELECT md5(n::text)::uuid, gen_random_uuid(), 'account','conversation', n,
+          jsonb_build_object('phase','failed','fallbackRootId',md5((n+1)::text)::uuid,
+            'fallbackThrough', case when n=5 then 10 else 1 end,
+            'drainedThrough',1,'nextSequence',11,'expiredSequences',jsonb_build_array(2)),
+          now(), 'settled', case when n=3 then 1 else 0 end
+        FROM unnest(array[1,2,3,5]) n`);
+      const snapshot = () =>
+        tx.execute(sql`SELECT decision_state AS state, decision_due_at IS NULL AS quiet
+        FROM integration_inbox_deliveries ORDER BY decision_generation`);
+      await expect(
+        tx.transaction(async (nested) => {
+          await nested.execute(migrate);
+          throw new Error("interrupt");
+        }),
+      ).rejects.toThrow("interrupt");
+      expect((await snapshot()).rows[0]).toMatchObject({ quiet: false });
+      await tx.execute(migrate);
+      const rows = (await snapshot()).rows;
+      expect(rows).toMatchObject([
+        { quiet: true, state: { fallbackGeneration: 2, missingFallback: expect.any(String) } },
+        {
+          quiet: true,
+          state: {
+            fallbackGeneration: 3,
+            fallbackParent: { generation: 1, boundary: 11 },
+            expiredSequences: [2],
+          },
+        },
+        {
+          quiet: false,
+          state: { fallbackParent: { generation: 2 }, missingFallback: expect.any(String) },
+        },
+        { quiet: true, state: { fallbackThrough: 10 } },
+      ]);
+      expect(rows[3]?.state).not.toHaveProperty("missingFallback");
+      await tx.execute(migrate);
+      expect((await snapshot()).rows).toEqual(rows);
+    });
+  });
 
   beforeAll(async () => {
     registerFixtureProvider();

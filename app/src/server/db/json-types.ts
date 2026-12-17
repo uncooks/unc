@@ -1730,6 +1730,11 @@ export interface IntegrationDecisionGroup {
   runtimeThrough: number;
   fallbackThrough: number;
   fallbackRootId: string | null;
+  /** Reciprocal routing witnesses only. Runtime receipt order stays local to each root. */
+  fallbackGeneration?: number;
+  fallbackParent?: { id: string; generation: number; boundary: number };
+  /** An incomplete legacy edge with no surviving target is not completion. */
+  missingFallback?: string;
   renderRevision: number;
   outcome: DecisionGroupOutcome | null;
   /** Ordinary create-key handoff; the signed selection remains immutable. */
