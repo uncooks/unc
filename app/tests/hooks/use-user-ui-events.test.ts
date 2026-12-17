@@ -997,6 +997,27 @@ describe("connection edge during visibility catch-up", () => {
     await settle();
   });
 
+  it("refreshes mounted artifact slices only in the changed project without dropping cached rows", async () => {
+    const f = providerHarness();
+    const key = getQueryKey(trpc.task.artifactSlice, scope, "query");
+    const current = f.holdRead(key);
+    const other = f.holdRead(
+      getQueryKey(trpc.task.artifactSlice, { ...scope, projectId: "other-project" }, "query"),
+    );
+    const cached = { viewVersion: 3, artifacts: [{ id: "commit" }], commitCandidates: ["commit"] };
+    f.queryClient.setQueryData(key, cached);
+    f.visible();
+    f.send({ type: "projectChanged", projectId: scope.projectId, slug: "project" });
+    expect(current.read).toHaveBeenCalledOnce();
+    expect(f.queryClient.getQueryData(key)).toEqual(cached);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(current.read).toHaveBeenCalledOnce();
+    expect(other.read).not.toHaveBeenCalled();
+    current.release();
+    await settle();
+    expect(f.queryClient.getQueryData(key)).toEqual({ viewVersion: 4 });
+  });
+
   it("refreshes the open workflow library only for the changed project", async () => {
     const f = providerHarness();
     const library = f.holdRead(

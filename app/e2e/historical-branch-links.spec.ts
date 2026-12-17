@@ -502,6 +502,17 @@ for (const mobile of [false, true]) {
     test("[real router] historical commit opens only A across the production default switch", async ({
       page,
     }) => {
+      await commitJourney(page, seed, "switch");
+    });
+
+    test("[real router] retirement removes Open from a mounted commit without a task update", async ({
+      page,
+      request,
+    }) => {
+      await commitJourney(page, await seedUser(request, mobile ? "rm" : "rd"), "retire");
+    });
+
+    async function commitJourney(page: Page, user: Seed, change: "switch" | "retire") {
       test.setTimeout(120000);
       const sha = "a".repeat(40);
       const probes: string[] = [];
@@ -512,7 +523,7 @@ for (const mobile of [false, true]) {
         if (url === SIBLING.repoUrl) return SIBLING.forgeRepoId;
         throw new Error("Unrecognized forge repository " + url);
       };
-      const s = await scenario(page, seed, {
+      const s = await scenario(page, user, {
         probe: ({ repoUrl }) => {
           probes.push(repoUrl);
           if (transient) return { ok: true, value: { denied: "transient" } };
@@ -550,7 +561,7 @@ for (const mobile of [false, true]) {
         },
       });
       const { client, projectId, taskId, remoteId } = s;
-      const owner = { projectId, accountId: seed.organizationId };
+      const owner = { projectId, accountId: user.organizationId };
       const pinned = { projectId, taskId };
       const resolver = "task.resolveHistoricalCommitLink";
       try {
@@ -655,6 +666,23 @@ for (const mobile of [false, true]) {
         expect(calls).toHaveLength(0);
         expect(probes).toEqual([]);
         expect(await activateSha(destination)).toEqual([A.repoUrl]);
+        if (change === "retire") {
+          // Only the remote changes. No task update, reload or earlier denial
+          // can withdraw this proven action for the mounted drawer.
+          const before = await client.task.artifactSlice.query(pinned);
+          expect(before.commitCandidates).toContain(artifactId);
+          await expect(action).toBeVisible();
+          await s.fixture({ kind: "retire", projectId, remoteId });
+          await expectCopyOnly(sha);
+          const after = await client.task.artifactSlice.query(pinned);
+          expect(after.viewVersion).toBe(before.viewVersion);
+          expect(after.commitCandidates).not.toContain(artifactId);
+          expect(calls).toHaveLength(1);
+          expect(probes).toEqual([A.repoUrl]);
+          expect(tabs).toHaveLength(1);
+          expect(hits).toEqual([destination]);
+          return;
+        }
         await page.keyboard.press("Escape");
         await expect(action).toHaveCount(0);
         const b = await client.e2e.attachProjectRemote.mutate({
@@ -817,7 +845,7 @@ for (const mobile of [false, true]) {
       } finally {
         await s.runtime.close();
       }
-    });
+    }
 
     test("[simulated reply] a delayed verified reply opens the sidebar, stored v35 and live SSH rows exactly once each", async ({
       page,

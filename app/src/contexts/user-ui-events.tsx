@@ -1206,6 +1206,12 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
                 refreshDefaultChecks(utils, signal.projectId),
                 refreshProjectDefault(utils, signal.projectId),
                 refreshRetirements(queryClient, signal.projectId),
+                // Retirement changes commit eligibility without advancing the task version.
+                // Invalidate rather than reset so mounted drawers keep their rows and Copy.
+                utils.task.artifactSlice.invalidate(
+                  { projectId: signal.projectId },
+                  replaceColdRead,
+                ),
               ]).then(() => undefined),
             ),
           );
