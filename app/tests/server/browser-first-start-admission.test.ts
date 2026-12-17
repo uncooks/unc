@@ -39,6 +39,7 @@ import {
   accountIntegrations,
   agents,
   events,
+  externalFailureBlockedWork,
   runtimes,
   integrationOutbox,
   projects,
@@ -1967,9 +1968,16 @@ describe("goal base consent and branch policy", () => {
       await runEffectSweep(db, { effectIds: [ruled.provision.id] });
       expect(await provisionRow(ruled.provision.id)).toMatchObject({ state: "dead" });
       // The veto is this attempt's own committed observation.
-      expect(await failuresOf(ruled.goal)).toMatchObject([
-        { payload: { operation: "base_branch" } },
-      ]);
+      const signingFailure = (branch: string) => [
+        {
+          payload: {
+            type: "SystemExternalFailed",
+            operation: "base_branch",
+            reason: `Branch "${branch}" requires signed commits. unc cannot push to it.`,
+          },
+        },
+      ];
+      expect(await failuresOf(ruled.goal)).toEqual(signingFailure("feat/rule"));
       expect(pushesOf("feat/rule")).toEqual([]);
       expect(await storedRule("feat/rule")).toBe(true);
       const ruledSpawn = (await p.effectsOf(ruled.goal)).find(
@@ -2061,9 +2069,75 @@ describe("goal base consent and branch policy", () => {
       await runEffectSweep(db, { effectIds: [denied.provision.id] });
       expect(await provisionRow(denied.provision.id)).toMatchObject({ state: "dead" });
       expect(pushesOf("feat/denied")).toEqual([]);
-      expect(await failuresOf(denied.goal)).toMatchObject([
-        { payload: { operation: "base_branch" } },
-      ]);
+      const accessFailure = [
+        {
+          payload: {
+            type: "SystemExternalFailed",
+            operation: "base_branch",
+            reason:
+              "Repository access is missing or was revoked. Reconnect the credential in Project settings › Repository & Git, then retry",
+          },
+        },
+      ];
+      expect(await failuresOf(denied.goal)).toEqual(accessFailure);
+
+      for (const mixed of [false, true]) {
+        const branch = mixed ? "feat/mixed" : "feat/appeared";
+        const pending = await startConsented(branch);
+        existing.add(branch);
+        rules.mockResolvedValueOnce({
+          requiresSignedCommits: true,
+          ...(mixed ? { credentialRejected: true } : {}),
+        });
+        await runEffectSweep(db, { effectIds: [pending.provision.id] });
+        expect(await provisionRow(pending.provision.id)).toMatchObject({ state: "dead" });
+        expect(await failuresOf(pending.goal)).toEqual(
+          mixed ? accessFailure : signingFailure(branch),
+        );
+        expect(pushesOf(branch)).toEqual([]);
+        expect(await storedRule(branch)).toBe(true);
+      }
+
+      // Exercise the send binder and wire error classification, not just a bare rejection.
+      const tracked = await startConsented("feat/tracked");
+      rules.mockRestore();
+      const send = checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(
+        async (...args) => {
+          const ack = await acceptRuntimeCommand(...args);
+          return {
+            ...ack,
+            result: {
+              ok: false,
+              error: {
+                class: "unauthorized",
+                httpStatus: 401,
+                message: "Rejected",
+                diagnostic: "provider sentinel",
+              },
+            },
+          };
+        },
+      );
+      try {
+        await runEffectSweep(db, { effectIds: [tracked.provision.id] });
+        expect(send.mock.calls.map(([, command]) => command)).toMatchObject([
+          {
+            type: "ProviderOp",
+            op: { type: "branch_rules", branch: "feat/tracked", expectedRepositoryId: "19" },
+          },
+        ]);
+        expect(await provisionRow(tracked.provision.id)).toMatchObject({ state: "dead" });
+        expect(
+          await db
+            .select()
+            .from(externalFailureBlockedWork)
+            .where(eq(externalFailureBlockedWork.workId, tracked.provision.id)),
+        ).toMatchObject([{ workKind: "task_effects" }]);
+        expect(await failuresOf(tracked.goal)).toEqual(accessFailure);
+        expect(pushesOf("feat/tracked")).toEqual([]);
+      } finally {
+        send.mockRestore();
+      }
     } finally {
       rules.mockRestore();
       lookup.mockRestore();

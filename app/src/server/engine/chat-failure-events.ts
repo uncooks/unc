@@ -1,3 +1,4 @@
+import { signedCommitsBaseMessage } from "@/lib/connection-label";
 import { and, eq, inArray } from "drizzle-orm";
 import type { ExternalFailureOperation } from "@/lib/chat-failure-operation";
 import type { TaskEffectKind } from "@/lib/task-state/effects";
@@ -281,13 +282,15 @@ export async function emitEffectFailureNotice(
   const owner = await spec.currentOwner(tx, current, notice);
   if (!owner || owner.taskId !== current.taskId) return;
   const reason =
-    notice.stage === "goal_push_start"
-      ? publicFailureReason(notice.cause)
-      : forgeFailureReason({
-          ...notice.forgeDetail,
-          cause: notice.cause,
-          operation: forgeStageOperation[notice.stage],
-        });
+    notice.stage === "base_branch" && notice.cause === "signed_commits_required"
+      ? signedCommitsBaseMessage(current.target)
+      : notice.stage === "goal_push_start"
+        ? publicFailureReason(notice.cause)
+        : forgeFailureReason({
+            ...notice.forgeDetail,
+            cause: notice.cause,
+            operation: forgeStageOperation[notice.stage],
+          });
   await insertChatFailureEvent(tx, {
     ...owner,
     payload: spec.event(reason),

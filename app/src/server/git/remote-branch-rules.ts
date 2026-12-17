@@ -12,6 +12,7 @@ import {
   GithubAppAdministrationReadRequiredError,
   GitProviderError,
   SigningCredentialRefusal,
+  SignedCommitsRequiredError,
 } from "./errors";
 import {
   finishRemoteFence,
@@ -427,7 +428,7 @@ export async function settleSelectedMissingBranchPolicy(
     },
     { branchIndependent: true },
   );
-  if (observed === true) throw new GitProviderError(signedCommitsBaseMessage(branch));
+  if (observed === true) throw new SignedCommitsRequiredError(branch);
   if (observed === false) return;
   if (!contended && evidence.runtimeAbsent)
     throw new RuntimeRequiredError("Connect a runtime that can read this branch's signing policy.");
@@ -463,7 +464,7 @@ export async function assertSelectedRemoteBranchRules(
       503,
       "transient",
     );
-  if (observed ?? stored) throw new GitProviderError(signedCommitsBaseMessage(branch));
+  if (observed ?? stored) throw new SignedCommitsRequiredError(branch);
 }
 
 function refresh(

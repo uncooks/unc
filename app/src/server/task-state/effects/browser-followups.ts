@@ -29,7 +29,7 @@ import {
   ensureBaseBranchAvailable,
   ensureSelectedBaseBranchAvailable,
 } from "@/server/engine/runtime-pinning";
-import { GitProviderError } from "@/server/git/errors";
+import { GitProviderError, SignedCommitsRequiredError } from "@/server/git/errors";
 import { isTransientProviderError } from "@/server/external-failure/classify";
 import { EFFECT_INTENT_SPECS } from "./intents";
 import type { TaskEffectRow } from "./claim";
@@ -86,12 +86,32 @@ async function handleBrowserFollowupInner(
         (payload.bound !== undefined || (await isRepositoryRuntimeWaitable(db, project.accountId)))
       )
         return { outcome: "waiting", reason: "base branch provisioning waits for a runtime" };
+      // Bound reads can fail with or without a tracked send. Keep provider diagnostics
+      // out of the notice without changing the report used to settle the effect.
+      const notice = (disposition: string | undefined, retryable: boolean) => {
+        if (payload.bound && error instanceof SignedCommitsRequiredError)
+          return forgeFailureNotice("base_branch", undefined, undefined, "signed_commits_required");
+        if (
+          payload.bound &&
+          error instanceof GitProviderError &&
+          error.errorClass === "unauthorized"
+        )
+          return forgeFailureNotice("base_branch", undefined, "access");
+        const failure = forgeFailureNotice(
+          "base_branch",
+          error,
+          disposition,
+          retryable ? "provider_unavailable" : "unknown",
+        );
+        if (payload.bound) delete failure.forgeDetail;
+        return failure;
+      };
       const external = await effectExternalFailure(error, "checkBranch");
       if (external)
         return {
           outcome: "retryable",
           error: external.failure.message,
-          chatFailure: forgeFailureNotice("base_branch", error, external.failure.disposition),
+          chatFailure: notice(external.failure.disposition, true),
           external:
             external.failure.disposition === "ambiguous"
               ? {
@@ -109,12 +129,7 @@ async function handleBrowserFollowupInner(
       return {
         outcome: retryable ? "retryable" : "compensated",
         error: reportPublicFailure(error, "browser-followup"),
-        chatFailure: forgeFailureNotice(
-          "base_branch",
-          error,
-          undefined,
-          retryable ? "provider_unavailable" : "unknown",
-        ),
+        chatFailure: notice(undefined, retryable),
       };
     }
     return { outcome: "succeeded" };

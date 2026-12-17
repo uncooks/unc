@@ -1,3 +1,9 @@
+import { runtimeSpawnAttemptFromEffect } from "@/server/task-state/effects/runtime-spawn";
+import {
+  deferredPostCommitWork,
+  type DeferredPostCommitWork,
+} from "@/server/task-state/effects/deferred-dispatch";
+import { startRoutedTask } from "@/server/engine/routed-task-start";
 import { taskActionsContext } from "../helpers/action-envelope";
 import { createRemoteAutomation } from "@/server/git/remote-automation";
 import { closeRuntimeSession } from "@/server/runtime/signals";
@@ -3126,6 +3132,11 @@ describePostgres("project remote storage", () => {
     setTestDb(runtime.db);
     const server = await startRuntimeWsTestServer();
     const operations: { repoUrl: string; op: ProviderOperation }[] = [];
+    const frozenDefault = "release/original-default";
+    const launches: {
+      commandId: string;
+      command: Extract<ControlPlaneToRuntimeMessage["command"], { type: "SpawnAgent" }>;
+    }[] = [];
     let heartbeat: ReturnType<typeof setInterval> | undefined;
     try {
       const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/runtime`);
@@ -3138,6 +3149,7 @@ describePostgres("project remote storage", () => {
         const frame = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(bytes.toString()));
         if (!frame.success) return;
         if (frame.data.command.type === "SpawnAgent") {
+          launches.push({ commandId: frame.data.commandId, command: frame.data.command });
           ws.send(
             JSON.stringify({
               v: RUNTIME_PROTOCOL_VERSION,
@@ -3156,6 +3168,18 @@ describePostgres("project remote storage", () => {
         );
         const value = (() => {
           switch (op.type) {
+            case "checkBranch":
+            case "branch_rules":
+              if (
+                !repository ||
+                op.expectedRepositoryId !== repository.forgeRepoId ||
+                op.branch !==
+                  (baseMode === "frozen default" && repository === root ? frozenDefault : prBase)
+              )
+                return undefined;
+              return op.type === "checkBranch"
+                ? { exists: true }
+                : { requiresSignedCommits: false };
             case "getCollaboratorPermission":
               return { permission: "write", userId: String(forgeActor.id) };
             case "updateWebhookEvents":
@@ -3224,7 +3248,12 @@ describePostgres("project remote storage", () => {
             availableAdapters: [
               { id: "claude", name: "Claude", models: [{ id: "sonnet", efforts: [] }] },
             ],
-            capabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY, "repository-bound-reads-v1"],
+            capabilities: [
+              REPOSITORY_BOUND_HOOKS_CAPABILITY,
+              "repository-bound-reads-v1",
+              "repository-bound-branches-v1",
+              "settings-branch-proof-v1",
+            ],
           }),
         ),
       );
@@ -3443,6 +3472,11 @@ describePostgres("project remote storage", () => {
         pendingInputs: await db.$count(pendingAgentInputs),
         outboundOperations: await db.$count(integrationOutbox),
       });
+      await flushBackgroundWork();
+      expect(launches.at(-1)?.command.taskId).toBe(
+        newNativeTasks.find(({ id }) => id !== nativePrior.taskId)?.id,
+      );
+      const beforeLaunch = launches.length;
       const beforeDisabled = await readInputsAndReplies();
       expect((await native("pull_request", siblingPr, "disabled-sibling")).status).toBe(200);
       expect(await db.transaction((tx) => hasPendingForgeRepositoryFacts(tx, siblingRef))).toBe(
@@ -3551,7 +3585,6 @@ describePostgres("project remote storage", () => {
         patBinding.runAsUserId,
       );
       const useFrozenDefault = baseMode === "frozen default";
-      const frozenDefault = "release/original-default";
       if (useFrozenDefault)
         await db
           .update(projectGitRemotes)
@@ -3580,6 +3613,118 @@ describePostgres("project remote storage", () => {
         .from(tasks)
         .where(eq(tasks.projectId, owner.projectId));
       expect(afterRouting).toHaveLength(3);
+      const routes = [
+        [originalRef, root, codeRevision, "required"],
+        [siblingRef, prSibling, otherRevision, "not_required"],
+      ] as const;
+      // Both human deliveries carry a Start key, including Other on a PR head.
+      expect(launches).toHaveLength(beforeLaunch);
+      for (const [ref, repository, revision, deliveryCode] of routes) {
+        const task = must(
+          afterRouting.find((task) => task.remoteId === ref.remoteId),
+          "remote task",
+        );
+        const trigger = !useFrozenDefault || repository !== root;
+        const baseBranch = trigger ? prBase : frozenDefault;
+        expect(task.autoStartRequestedAt).toBeInstanceOf(Date);
+        expect(task).toMatchObject({
+          deliveryCode,
+          loopRevisionId: revision.revisionId,
+          baseBranch,
+          integrationProvenance: {
+            forgeStart: { runtimeId, baseBranch, revisionId: revision.revisionId },
+          },
+          codeTarget: trigger
+            ? {
+                kind: "trigger_pr_head",
+                repository: { provider: "github", forgeRepoId: repository.forgeRepoId },
+                branch: prHead,
+                baseBranch,
+                initialHeadSha: prHeads.get(repository.forgeRepoId),
+              }
+            : null,
+        });
+      }
+      async function launchRoutes() {
+        const execution = process.env.UNC_TASK_REPOSITORY_EXECUTION;
+        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+        try {
+          for (const [ref, repository] of routes) {
+            const task = must(
+              afterRouting.find((task) => task.remoteId === ref.remoteId),
+              "remote task",
+            );
+            const work: DeferredPostCommitWork[] = [];
+            expect(await deferredPostCommitWork.run(work, () => startRoutedTask(db, task.id))).toBe(
+              "started",
+            );
+            for (const job of work) await job.run(db);
+            expect(await startRoutedTask(db, task.id)).toBe("skipped");
+            const [started] = await db.select().from(tasks).where(eq(tasks.id, task.id));
+            expect(started).toMatchObject({
+              autoStartRequestedAt: null,
+              remoteId: ref.remoteId,
+              baseBranch: task.baseBranch,
+            });
+            const spawns = await db
+              .select()
+              .from(taskEffects)
+              .where(
+                and(eq(taskEffects.taskId, task.id), eq(taskEffects.effectKind, "runtime_spawn")),
+              );
+            expect(spawns).toHaveLength(1);
+            const spawn = must(spawns[0], "PR spawn");
+            expect(
+              await db
+                .select()
+                .from(pendingAgentInputs)
+                .where(
+                  and(
+                    eq(pendingAgentInputs.taskId, task.id),
+                    eq(pendingAgentInputs.kind, "task_assignment"),
+                  ),
+                ),
+            ).toMatchObject([
+              {
+                id: started?.integrationProvenance?.forgeAssignment?.pendingId,
+                dispatchGuard: {
+                  kind: "forge_assignment",
+                  deliveryId: task.integrationProvenance?.forgeStart?.deliveryId,
+                },
+              },
+            ]);
+            expect(launches.filter(({ command }) => command.taskId === task.id)).toMatchObject([
+              {
+                commandId: runtimeSpawnAttemptFromEffect(spawn).commandId,
+                command: {
+                  agentId: spawn.agentId,
+                  gitConfig: {
+                    repoUrl: repository.repoUrl,
+                    verifiedOwner: {
+                      provider: "github",
+                      forgeOrigin: repository.origin,
+                      repositoryId: repository.forgeRepoId,
+                    },
+                    worktree: {
+                      parentBranch: task.baseBranch,
+                      ...(task.codeTarget
+                        ? {
+                            branch: prHead,
+                            expectedRemoteHeadSha: prHeads.get(repository.forgeRepoId),
+                          }
+                        : {}),
+                    },
+                  },
+                },
+              },
+            ]);
+          }
+          await flushBackgroundWork();
+          expect(launches).toHaveLength(beforeLaunch + routes.length);
+        } finally {
+          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", execution);
+        }
+      }
       if (useFrozenDefault) {
         const task = must(
           afterRouting.find(({ remoteId }) => remoteId === originalRef.remoteId),
@@ -3707,29 +3852,11 @@ describePostgres("project remote storage", () => {
           operations: operations.length,
           tokens: mint.mock.calls.length,
         }).toEqual(before);
+        expect(launches).toHaveLength(beforeLaunch);
+        await launchRoutes();
         return;
       }
-      for (const [ref, repository, revision, deliveryCode] of [
-        [originalRef, root, codeRevision, "required"],
-        [siblingRef, prSibling, otherRevision, "not_required"],
-      ] as const) {
-        const task = must(
-          afterRouting.find((task) => task.remoteId === ref.remoteId),
-          "remote task",
-        );
-        expect(task).toMatchObject({
-          autoStartRequestedAt: null,
-          deliveryCode,
-          loopRevisionId: revision.revisionId,
-          baseBranch: prBase,
-          codeTarget: {
-            kind: "trigger_pr_head",
-            repository: { provider: "github", forgeRepoId: repository.forgeRepoId },
-            branch: prHead,
-            baseBranch: prBase,
-            initialHeadSha: prHeads.get(repository.forgeRepoId),
-          },
-        });
+      for (const [, repository] of routes) {
         const reads = operations
           .slice(beforeRouting)
           .filter(({ repoUrl }) => repoUrl === repository.repoUrl)
@@ -3752,6 +3879,7 @@ describePostgres("project remote storage", () => {
         Number(root.forgeRepoId),
       );
 
+      await launchRoutes();
       const beforePatReplay = await fixture.readPublished();
       expect(
         (await direct("issues", fixture.prior.body, fixture.prior.deliveryId, "wrong secret"))
@@ -3811,6 +3939,14 @@ describePostgres("project remote storage", () => {
       });
       expect(siblingScratch.loopRevisionId).not.toBe(scratch?.loopRevisionId);
 
+      await flushBackgroundWork();
+      expect(
+        launches
+          .slice(beforeLaunch + routes.length)
+          .map(({ command }) => command.taskId)
+          .sort(),
+      ).toEqual([scratch?.id, siblingScratch.id].sort());
+      const beforeMismatchLaunches = launches.length;
       const beforeMismatch = await readInputsAndReplies();
       const mismatchNumber = prNumber + 1;
       const mismatches = [
@@ -3842,12 +3978,14 @@ describePostgres("project remote storage", () => {
         expect(await readInputsAndReplies()).toEqual(beforeMismatch);
       }
 
-      const commentSlots = () =>
+      await flushBackgroundWork();
+      expect(launches).toHaveLength(beforeMismatchLaunches);
+      const legacySlots = () =>
         db
           .select()
           .from(integrationSubjects)
           .where(eq(integrationSubjects.subjectKey, fixture.legacySlot.subjectKey));
-      expect(await commentSlots()).toEqual([fixture.legacySlot]);
+      expect(await legacySlots()).toEqual([fixture.legacySlot]);
       const pendingId = must(fixture.legacySlot.pendingInputId, "retained pending comment");
       const originalInput = () =>
         db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.id, pendingId));
@@ -3858,18 +3996,111 @@ describePostgres("project remote storage", () => {
           dispatchClaimedAt: null,
         },
       ]);
-      let replacementId: string | undefined;
+
       const editRevision = new Date(Date.parse(verifiedAt) + 60_000).toISOString();
       const deleteRevision = new Date(Date.parse(verifiedAt) + 120_000).toISOString();
+
+      // A scalar subject has no frozen author for a new mailbox obligation.
+      expect(fixture.legacySlot.winningContent?.routingBasis).not.toHaveProperty("originalUserId");
+      const beforeLegacyEdit = await readInputsAndReplies();
+      const retainedInput = await originalInput();
+      const oldEdit = JSON.stringify({
+        ...fixture.legacyComment,
+        action: "edited",
+        comment: {
+          ...fixture.legacyComment.comment,
+          body: "@unc discuss a legacy revision",
+          updated_at: editRevision,
+        },
+      });
+      expect((await direct("issue_comment", oldEdit, "legacy-edit")).status).toBe(200);
+      const [oldAttempt] = await db
+        .select({ id: integrationInboxDeliveries.id })
+        .from(integrationInboxDeliveries)
+        .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
+        .where(
+          and(
+            eq(integrationInbox.eventType, "github.comment.edited"),
+            eq(integrationInbox.subjectKey, fixture.legacySlot.subjectKey),
+          ),
+        );
+      const oldId = must(oldAttempt, "legacy edit").id;
+      await processStagedForgeDelivery(db, oldId);
+      expect(
+        await db
+          .select()
+          .from(integrationInboxDeliveries)
+          .where(eq(integrationInboxDeliveries.id, oldId)),
+      ).toMatchObject([
+        {
+          status: "settled",
+          decision: "ignored",
+          reason: "context_only",
+          taskId: null,
+          pendingInputId: null,
+        },
+      ]);
+      expect(await legacySlots()).toEqual([fixture.legacySlot]);
+      expect(await originalInput()).toEqual(retainedInput);
+      expect(await readInputsAndReplies()).toEqual(beforeLegacyEdit);
+      expect(launches).toHaveLength(beforeMismatchLaunches);
+
+      // Admit a new signed comment to the same issue and keep its author through replacement.
+      const currentComment = {
+        ...fixture.legacyComment,
+        comment: {
+          ...fixture.legacyComment.comment,
+          id: 1702,
+          html_url: fixture.legacyComment.comment.html_url.replace("1701", "1702"),
+        },
+      };
+      expect(
+        (await direct("issue_comment", JSON.stringify(currentComment), "current-comment")).status,
+      ).toBe(200);
+      expect(
+        await processFreshForge("github.comment.created", {
+          status: "settled",
+          decision: "followup",
+          reason: null,
+        }),
+      ).toBe(1);
+      const [fresh] = await db
+        .select({ subjectKey: integrationInbox.subjectKey })
+        .from(integrationInbox)
+        .where(
+          and(
+            eq(integrationInbox.eventType, "github.comment.created"),
+            sql`${integrationInbox.subjectKey} <> ${fixture.legacySlot.subjectKey}`,
+          ),
+        );
+      const commentKey = must(fresh?.subjectKey, "current subject");
+      const commentSlots = () =>
+        db.select().from(integrationSubjects).where(eq(integrationSubjects.subjectKey, commentKey));
+      const [current] = await commentSlots();
+      const currentSlot = must(current, "current comment");
+      const canonicalId = must(currentSlot.canonicalDeliveryId, "current canonical comment");
+      expect(currentSlot).toMatchObject({
+        taskId: fixture.prior.taskId,
+        winningRevision: verifiedAt,
+        winningContent: {
+          routingBasis: { originalId: canonicalId, originalUserId: patBinding.runAsUserId },
+        },
+      });
+      const originalMail = () =>
+        db.select().from(taskInputMailbox).where(eq(taskInputMailbox.deliveryId, canonicalId));
+      expect(await originalMail()).toMatchObject([
+        { id: currentSlot.mailboxEntryId, taskId: fixture.prior.taskId, drainedAt: null },
+      ]);
+      let replacementId: string | undefined;
       for (const [action, revision, reason] of [
         ["edited", editRevision, "edited"],
         ["deleted", deleteRevision, "deleted"],
       ] as const) {
         const body = JSON.stringify({
-          ...fixture.legacyComment,
+          ...currentComment,
           action,
           comment: {
-            ...fixture.legacyComment.comment,
+            ...currentComment.comment,
             body: "@unc unrelated-project implement a revised checklist",
             updated_at: revision,
           },
@@ -3881,7 +4112,12 @@ describePostgres("project remote storage", () => {
           .select({ id: integrationInboxDeliveries.id })
           .from(integrationInboxDeliveries)
           .innerJoin(integrationInbox, eq(integrationInboxDeliveries.inboxId, integrationInbox.id))
-          .where(eq(integrationInbox.eventType, `github.comment.${action}`));
+          .where(
+            and(
+              eq(integrationInbox.eventType, `github.comment.${action}`),
+              eq(integrationInbox.subjectKey, currentSlot.subjectKey),
+            ),
+          );
         const mutationId = must(mutation, "signed mutation attempt").id;
         await processStagedForgeDelivery(db, mutationId);
         const [settled] = await db
@@ -3893,21 +4129,27 @@ describePostgres("project remote storage", () => {
           decision: "followup",
           reason,
           taskId: fixture.prior.taskId,
-          canonicalDeliveryId: fixture.legacySlot.canonicalDeliveryId,
+          canonicalDeliveryId: currentSlot.canonicalDeliveryId,
           destinationProjectId: owner.projectId,
         });
         const slots = await commentSlots();
         expect(slots).toMatchObject([
           {
             pendingInputId: null,
-            connectionKey: fixture.legacySlot.connectionKey,
+            connectionKey: currentSlot.connectionKey,
             taskId: fixture.prior.taskId,
-            canonicalDeliveryId: fixture.legacySlot.canonicalDeliveryId,
+            canonicalDeliveryId: currentSlot.canonicalDeliveryId,
             winningRevision: action === "deleted" ? `~deleted:${revision}` : revision,
             tombstone: action === "deleted",
           },
         ]);
-        expect(await originalInput()).toEqual([]);
+        expect(await originalMail()).toEqual([]);
+        expect(
+          await db
+            .select()
+            .from(pendingAgentInputs)
+            .where(eq(pendingAgentInputs.integrationDeliveryId, canonicalId)),
+        ).toEqual([]);
         if (action === "edited")
           replacementId = must(slots[0]?.mailboxEntryId, "unmounted replacement input");
         else expect(slots[0]?.mailboxEntryId).toBeNull();
@@ -3916,11 +4158,23 @@ describePostgres("project remote storage", () => {
           .from(taskInputMailbox)
           .where(eq(taskInputMailbox.id, must(replacementId, "replacement input")));
         if (action === "deleted") expect(replacements).toEqual([]);
-        else
+        else {
           expect(replacements).toMatchObject([
-            { taskId: fixture.prior.taskId, deliveryId: mutationId, dueAt: null },
+            {
+              id: currentSlot.mailboxEntryId,
+              taskId: fixture.prior.taskId,
+              deliveryId: mutationId,
+              dueAt: null,
+              presentation: {
+                obligation: { originalId: canonicalId, originalUserId: patBinding.runAsUserId },
+              },
+            },
           ]);
+          expect(replacements[0]?.payload).toContain("revised checklist");
+        }
       }
+      await flushBackgroundWork();
+      expect(launches).toHaveLength(beforeMismatchLaunches);
       expect(
         await db.select().from(tasks).where(eq(tasks.projectId, owner.projectId)),
       ).toHaveLength(5);

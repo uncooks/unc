@@ -830,7 +830,9 @@ async function makeGoal(db: TestDb, options: { planning?: boolean } = {}) {
   });
   await seedVerifiedGitCoordinator(db, s);
   const probe = vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(fixtureGitProbe);
-  onTestFinished(() => probe.mockRestore());
+  onTestFinished(() => {
+    probe.mockRestore();
+  });
   if (!options.planning) {
     await db.update(taskStates).set({ phase: "execute" }).where(eq(taskStates.taskId, s.taskId));
   }
