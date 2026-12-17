@@ -3193,6 +3193,105 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
 
+  it.each([
+    ["ordinary", false],
+    ["ordinary", true],
+    ["restart", false],
+    ["restart", true],
+    ["committed", false],
+  ] as const)(
+    "pinned CI preserves shared retry after reader deletion (%s, new demand: %s)",
+    async (path, renew) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const b = await pinnedFixture("github", { pushOnly: true });
+      const a = await pinnedFixture("github", { pushOnly: true, otherToken: true });
+      // Both pins use the same credential, so B can clear A's exact cause.
+      await writer.query(
+        "update account_integration_projects set account_integration_id=$1 where account_integration_id=$2 and project_id=$3",
+        [a.baseline.integrationId, b.baseline.integrationId, b.projectId],
+      );
+      const causes = () => a.db.select().from(externalFailureCauses);
+      a.replies.push({
+        ok: false,
+        error: { class: "transient", httpStatus: 503, message: "unavailable" },
+      });
+      const initial = await a.claim();
+      expect(initial.reader.projectId).toBe(a.projectId);
+      expect(initial.owners).toHaveLength(2);
+      await a.job.complete(initial, await a.job.run(initial));
+      const episode = await causes();
+      expect(episode).toMatchObject([{ episode: 0, failureCount: 1, disposition: "transient" }]);
+      expect(episode[0]?.firstFailedAt).toBeInstanceOf(Date);
+      await writer.query(
+        "update forge_ci_head_states set retry_not_before=to_timestamp(1), due_at=to_timestamp(1) where id=$1",
+        [a.id],
+      );
+      const before = await a.read();
+      expect(before.retryAttempts).toBe(1);
+      const remove = async () => {
+        await writer.query(
+          "update projects set canvas_deletion_started_at=clock_timestamp() where id=$1",
+          [a.projectId],
+        );
+        if (renew) await b.demand();
+        return a.read();
+      };
+      let captured: Awaited<ReturnType<typeof a.read>> | undefined;
+      a.hooks.after = async () => {
+        a.hooks.after = undefined;
+        if (path !== "committed") captured = await remove();
+      };
+      if (path === "restart") await machine().restart();
+      else {
+        const claim = await a.claim();
+        expect(claim.reader.projectId).toBe(a.projectId);
+        const response = await a.job.run(claim);
+        if (path === "committed") captured = await remove();
+        expect(await causes()).toEqual(episode);
+        await a.job.complete(claim, response);
+      }
+      if (!captured) throw Error("missing deletion barrier");
+      expect(a.sends).toEqual(["readCommitChecks", "readCommitChecks"]);
+      expect(await causes()).toEqual(episode);
+      const after = await b.read();
+      expect(after).toMatchObject({
+        inventoryStatus: path === "committed" ? "passed" : null,
+        generation: captured.generation,
+        demandRevision: captured.demandRevision,
+        retryAttempts: before.retryAttempts,
+        retryNotBefore: before.retryNotBefore,
+        retryFirstFailedAt: before.retryFirstFailedAt,
+        retryLastError: before.retryLastError,
+      });
+      if (renew) {
+        expect(captured.dueAt).toBeInstanceOf(Date);
+        expect(after.dueAt).toEqual(captured.dueAt);
+      }
+      if (path === "restart") {
+        // Advance the abandoned lease and any fresh demand past its trailing edge.
+        await writer.query(
+          "update forge_ci_head_states set claim_until=case when claim_token is not null then to_timestamp(1) end, due_at=case when due_at is not null then to_timestamp(1) end where id=$1",
+          [a.id],
+        );
+        await machine().restart();
+      } else {
+        const next = await b.claim();
+        expect(next.reader.projectId).toBe(b.projectId);
+        await b.job.complete(next, await b.job.run(next));
+      }
+      expect(a.sends).toHaveLength(3);
+      expect(await b.read()).toMatchObject({
+        inventoryStatus: "passed",
+        claimToken: null,
+        retryAttempts: 0,
+        retryNotBefore: null,
+      });
+      expect(await causes()).toMatchObject([
+        { id: episode[0]?.id, episode: 1, failureCount: 0, firstFailedAt: null },
+      ]);
+    },
+  );
+
   it("pinned CI rolls back receipt refusal and retains one readable failure log on replay", async () => {
     const f = await pinnedFixture();
     const a = await f.attempt();

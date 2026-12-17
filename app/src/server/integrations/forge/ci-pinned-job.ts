@@ -368,15 +368,13 @@ async function run(db: AppDb, claim: Claim, write: PinnedCiReceiptWriter): Promi
 
 async function complete(tx: Tx, { row, reader, fence }: Claim, outcome: DueWorkOutcome) {
   await lockRemoteCoverage(tx, row.accountId);
-  if ("retryable" in outcome && outcome.external) {
-    // Check participation before even the old-credential failure path below.
-    // The locked head separately fences newer demand and lease changes.
-    try {
-      await lockCiReadParticipants(tx, reader, fence);
-    } catch (error) {
-      if (!(error instanceof CoverageChangedError)) throw error;
-      outcome = { next: await dueWorkTime(tx), preserveRetry: true };
-    }
+  // Successful operations can clear an external episode even on a retry-preserving
+  // outcome. Discard all accounting, not an already committed inventory or verdict.
+  try {
+    await lockCiReadParticipants(tx, reader, fence);
+  } catch (error) {
+    if (!(error instanceof CoverageChangedError)) throw error;
+    outcome = { next: await dueWorkTime(tx), preserveRetry: true };
   }
   const publish = await lockPinnedCiProjection(tx, [row]);
   const [current] = await tx.select().from(heads).where(eq(heads.id, row.id)).for("update");
