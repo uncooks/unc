@@ -2526,14 +2526,32 @@ describePostgres("remote webhook transport", () => {
         expect(operations.some((x) => x.op.type === "postComment")).toBe(false);
       },
     );
-    it.each(["direct", "native", "inbox"])(
+    it.each(["direct", "native", "inbox", "resumed retry", "before locked acceptance"])(
       "identity journey canonical veto %s",
       async (transport) => {
         const h = await identityFixture("github");
         await h.link();
         await h.poll();
-        if (transport === "inbox") expect((await h.send(872, "deleted")).status).toBe(200);
-        else
+        expect((await deliveries()).find((d) => d.id === h.held.id)?.status).toBe("pending");
+        const admit = async () => {
+          expect((await h.send(872, "deleted")).status).toBe(200);
+        };
+        const retry = transport === "direct" || transport === "native";
+        if (transport === "resumed retry") {
+          await processStagedForgeDelivery(second.db, h.held.id, {
+            beforeCreateApplication: () => Promise.reject(new RoutingDeferred("runtime_offline")),
+          });
+          expect((await deliveries())[0]).toMatchObject({
+            status: "pending",
+            retryLastError: "deferred:runtime_offline",
+          });
+          await first.query(
+            "update integration_inbox_deliveries set due_at=now()-interval '1 second',retry_not_before=null where id=$1",
+            [h.held.id],
+          );
+        }
+        if (transport === "inbox" || transport === "resumed retry") await admit();
+        if (retry)
           await failAfterInboxInsert(async () => {
             const result =
               transport === "direct"
@@ -2541,10 +2559,31 @@ describePostgres("remote webhook transport", () => {
                 : await signedNative("deleted872", deletionPayload());
             expect(result.status).toBe(500);
           });
-        await processStagedForgeDelivery(second.db, h.held.id);
+        await processStagedForgeDelivery(
+          second.db,
+          h.held.id,
+          transport === "before locked acceptance" ? { beforeCreateApplication: admit } : undefined,
+        );
         expect(await first.db.$count(tasks), await reportDeliveries()).toBe(0);
-        if (transport !== "inbox") await recover("deleted872");
+        expect((await deliveries()).find((d) => d.id === h.held.id)).toMatchObject({
+          status: "pending",
+          claimToken: null,
+          decision: null,
+          ...(transport === "resumed retry" ? { retryAttempts: 1 } : {}),
+        });
+        if (retry) await recover("deleted872");
+        const deletion = must(
+          (await deliveries()).find((d) => d.id !== h.held.id),
+          "delete",
+        );
+        await processStagedForgeDelivery(first.db, deletion.id);
+        await expectDisposition(h.held, withdrawn);
+        await expectDisposition(deletion, withdrawn);
         await processPending();
+        await runPrompt();
+        expect(operations.some((x) => x.op.type === "postComment")).toBe(false);
+        expect(runtimeCommands).not.toContain("SpawnAgent");
+        expect(await first.db.$count(tasks)).toBe(0);
         expect(
           (await first.db.select().from(integrationSubjects))[0]?.tombstone,
           await reportDeliveries(),

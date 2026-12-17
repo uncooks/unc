@@ -26,9 +26,15 @@ import { dbNow } from "@/server/db/sql-clock";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { enqueueOutboxOp } from "../outbound/enqueue";
 import { lockIntegrationSubject } from "./subject-lock";
-import { hasRetraction, heldDisposition } from "./mutation-origin";
+import { heldDisposition } from "./mutation-origin";
 import { readSubject, readOriginalSubjectProjection, subjectWhere } from "./mutations";
-import { lockRoutingDelivery, settleRoutingDelivery, RoutingRetry } from "./settlement";
+import {
+  IDENTITY_POLL_MS,
+  deferHeldWithdrawal,
+  lockRoutingDelivery,
+  settleRoutingDelivery,
+  RoutingRetry,
+} from "./settlement";
 import { processIntegrationDelivery, type RoutingStageHook } from "./processor";
 import { readSenderLinkingUnavailable, senderLinkUnavailableReason } from "./sender-linking";
 import {
@@ -93,7 +99,6 @@ export async function loadIdentityHoldOrigin(
 }
 
 const HOLD_TTL_MS = 24 * 60 * 60 * 1000;
-const IDENTITY_POLL_MS = 60_000;
 
 export function identityHoldKey(
   inbox: ConnectionIdentity & {
@@ -338,14 +343,11 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
         return;
       }
       if (!isHeldRoute(live)) throw new RoutingRefusal("destination_access_revoked");
-      // The signed deletion worker owns both receipts. Keep polling on the fixed
-      // deadline instead of treating its pending tombstone as a route refusal.
-      const binding = (await hasRetraction(tx, { i: inbox, d: live }))
-        ? null
-        : await bindHeldRoute(tx, inbox, live, "poll");
-      if (linkedWait && binding && binding.linkedKey !== live.identityKey)
+      if (await deferHeldWithdrawal(tx, live, inbox)) return;
+      const binding = await bindHeldRoute(tx, inbox, live, "poll");
+      if (linkedWait && binding.linkedKey !== live.identityKey)
         throw new RoutingRefusal("destination_access_revoked");
-      if (linkedWait || !binding?.linkedKey || (await readSenderLinkingUnavailable(tx, inbox))) {
+      if (linkedWait || !binding.linkedKey || (await readSenderLinkingUnavailable(tx, inbox))) {
         await tx
           .update(integrationInboxDeliveries)
           .set({

@@ -41,7 +41,7 @@ import {
 import { routeExternalBot } from "./passive-context";
 import { readEarlyIgnoredDisposition } from "./early-disposition";
 import type { RoutingTitleMutation } from "./task-title";
-import { readMutationOrigin } from "./mutation-origin";
+import { hasRetraction, readMutationOrigin } from "./mutation-origin";
 import { routingRefusalDecision } from "./settlement";
 import { notifyProjectSelectionRefusal } from "./project-refusal";
 import { MessageTextAttachmentRequired, prepareMessageTextAttachment } from "./message-render";
@@ -136,6 +136,7 @@ import {
 import { prepareTaskChannelDestinations } from "./channel-destinations";
 import { deliverExplicitTarget } from "./explicit-target";
 import {
+  deferHeldWithdrawal,
   lockRoutingDelivery,
   RoutingRefusal,
   RoutingRetry,
@@ -773,6 +774,8 @@ async function processClaimedIntegrationDeliveryInternal(
       }
       const earlyIgnored = await db.transaction(async (tx) => {
         await lockRemoteRouting(tx, inbox);
+        if (delivery.status === "pending" && (await deferHeldWithdrawal(tx, delivery, inbox)))
+          return true;
         const reason = await readEarlyIgnoredDisposition(tx, inbox);
         if (!reason) return false;
         const live = await lockRoutingDelivery(tx, delivery);
@@ -1519,6 +1522,8 @@ async function settleExhaustedRoutingDelivery(
       const [current] = await exhaustedRoutingDeliveryCandidates(tx, candidate, undefined, lane);
       if (!current) return false;
       const { row, inbox, externalObservation } = current;
+      if (isHeldRoute(row) && !row.taskId && (await hasRetraction(tx, { i: inbox, d: row })))
+        return false;
       const owners = locked.verify([
         await owedTaskId(tx, row.id),
         row.failureOwnerTaskId,
