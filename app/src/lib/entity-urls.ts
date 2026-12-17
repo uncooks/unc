@@ -202,15 +202,26 @@ export function parseDocumentWireSegment(segment: string): number | null {
  * a link the app serves, or accepting one it does not.
  */
 export function parseEntityPath(pathname: string): ParsedEntityPath | null {
-  // `split("/")` on a leading-slash path yields a leading empty segment; a
-  // trailing slash yields a trailing one. Both are dropped, and any OTHER
-  // empty segment (`//`, `/a//b`) makes the path unparseable rather than
-  // collapsing into a shorter one that happens to match.
-  const raw = pathname.split("/");
-  if (raw[0] === "") raw.shift();
-  if (raw.length > 0 && raw[raw.length - 1] === "") raw.pop();
+  const raw = trimmedSegments(pathname);
+  // Any empty segment left inside (`//`, `/a//b`) makes the path unparseable
+  // rather than collapsing into a shorter one that happens to match.
   if (raw.some((segment) => segment === "")) return null;
+  return parseEntitySegments(raw);
+}
 
+/**
+ * `split("/")` on a leading-slash path yields a leading empty segment; a
+ * trailing slash yields a trailing one. Both are dropped. Any other empty
+ * segment stays for the caller to refuse.
+ */
+function trimmedSegments(pathname: string): string[] {
+  const segments = pathname.split("/");
+  if (segments[0] === "") segments.shift();
+  if (segments.length > 0 && segments[segments.length - 1] === "") segments.pop();
+  return segments;
+}
+
+function parseEntitySegments(raw: readonly string[]): ParsedEntityPath | null {
   const [accountSlug, projectSlug, third, fourth, fifth, sixth] = raw;
   if (!accountSlug || !projectSlug) return null;
   if (!PATH_SEGMENT.test(accountSlug) || !PATH_SEGMENT.test(projectSlug)) return null;
@@ -246,4 +257,73 @@ export function parseEntityPath(pathname: string): ParsedEntityPath | null {
   }
 
   return null;
+}
+
+/**
+ * What the app serves at two or more path segments outside the
+ * `(app)/[accountSlug]` tree. Every such page or route belongs in
+ * `GLOBAL_ROUTES` and every nested `public/` file in `PUBLIC_FILES`; a unit
+ * drift guard walks both trees.
+ *
+ * Next matches an App Router static segment literally, so a route pattern
+ * compares raw segments: `/%63laim/x` is not `/claim/<token>`. `"*"` is any one
+ * segment and a trailing `"**"` is one or more. Public files are served by
+ * their decoded path, so they compare decoded segments.
+ */
+const GLOBAL_ROUTES: readonly (readonly string[])[] = [
+  // Catch-alls, Proxy-matcher exclusions and Next's own namespace.
+  [".well-known", "**"],
+  ["_next", "**"],
+  ["api", "**"],
+  ["embed", "**"],
+  ["claim", "*"],
+  ["invitations", "*"],
+  ["internal", "wireframe-capture", "*"],
+  ["login", "complete"],
+  ["fixtures", "drawer-popups"],
+  ["fixtures", "task-state"],
+];
+
+const PUBLIC_FILES: readonly (readonly string[])[] = [
+  ["email", "wordmark-dark.png"],
+  ["email", "wordmark-light.png"],
+];
+
+function matchesSegments(pattern: readonly string[], segments: readonly string[]): boolean {
+  for (const [index, part] of pattern.entries()) {
+    if (part === "**") return segments.length > index;
+    if (index >= segments.length || (part !== "*" && part !== segments[index])) return false;
+  }
+  return segments.length === pattern.length;
+}
+
+/**
+ * Whether a canonical pathname has two or more segments that only the
+ * `(app)/[accountSlug]` tree could take, yet names none of its pages. Next would
+ * route such a path into that tree, where a signed-out visit meets the sign-in
+ * redirect before any page can refuse it, so the Proxy answers it as not found
+ * instead.
+ *
+ * The account segments are percent-decoded before the grammar applies, because
+ * Next decodes route params: `/%61cme/web` is the `acme/web` project. Splitting
+ * happens first, so an encoded `/` never adds a segment, and a segment that
+ * does not decode names nothing.
+ */
+export function isUnknownPagePath(pathname: string): boolean {
+  const raw = trimmedSegments(pathname);
+  if (raw.length < 2) return false;
+  if (raw.some((segment) => segment === "")) return true;
+  if (GLOBAL_ROUTES.some((pattern) => matchesSegments(pattern, raw))) return false;
+  let decoded: string[];
+  try {
+    decoded = raw.map((segment) => decodeURIComponent(segment));
+  } catch {
+    return true;
+  }
+  if (PUBLIC_FILES.some((file) => matchesSegments(file, decoded))) return false;
+  const [accountSlug = "", projectSlug = "", third, fourth] = decoded;
+  if (!PATH_SEGMENT.test(accountSlug) || !PATH_SEGMENT.test(projectSlug)) return true;
+  if (decoded.length === 2) return false;
+  if (decoded.length === 4 && third === "documents" && fourth === "new") return false;
+  return parseEntitySegments(decoded) === null;
 }

@@ -290,6 +290,12 @@ test.describe("Task route navigation", () => {
     await loginViaApi(page, fixture.user);
     await page.goto(unknown);
     await expect(page).toHaveURL(/\/home$/, { timeout: 20_000 });
+    // Paths that name no page at all go home too, whether or not the account
+    // tree could take them.
+    for (const junk of ["/.env.old", "/assets/wordmark.svg"]) {
+      await page.goto(junk);
+      await expect(page).toHaveURL(/\/home$/, { timeout: 20_000 });
+    }
 
     await page.goto(alpha.path);
     await expectTask(page, alpha);

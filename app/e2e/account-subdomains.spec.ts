@@ -124,6 +124,7 @@ async function seedTenantOwner(request: APIRequestContext, apex: string) {
 if (!accountSubdomainsRollback()) {
   test.use({ ignoreHTTPSErrors: true });
   test("shares the apex session, navigates and renames on the tenant, and returns there from OAuth", async ({
+    browser,
     page,
     request,
     baseURL,
@@ -150,6 +151,22 @@ if (!accountSubdomainsRollback()) {
       slug: "other-workspace",
     });
     if (!project || !otherProject) throw new Error("Missing project fixture");
+
+    // Signed out, the tenant's short project path keeps its sign-in redirect,
+    // while a path that names no page under it is a 404.
+    const signedOut = await browser.newContext({ ignoreHTTPSErrors: true });
+    try {
+      const visitor = await signedOut.newPage();
+      await visitor.goto(`${acmeOrigin}/${project.slug}`);
+      await expect(visitor).toHaveURL(
+        `${acmeOrigin}/login?next=${encodeURIComponent(`/${project.slug}`)}`,
+      );
+      const missing = await visitor.goto(`${acmeOrigin}/${project.slug}/x.json`);
+      expect(missing?.status()).toBe(404);
+      await expect(visitor.getByRole("heading", { name: "Page not found" })).toBeVisible();
+    } finally {
+      await signedOut.close();
+    }
     const role = await client.role.create.mutate({
       projectId: project.id,
       name: "Coordinator",

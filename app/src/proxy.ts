@@ -5,6 +5,7 @@ import {
   isEmbedPath,
   slackReviewEmbedCsp,
 } from "@/lib/embed-security";
+import { isUnknownPagePath } from "@/lib/entity-urls";
 import { SIGN_IN_RETURN_HEADER, signInReturnPath } from "@/lib/safe-next-path";
 import { parseTenantHost, toCanonicalPath } from "@/lib/tenant-host";
 import { getUrlPolicy } from "@/server/routing/url-policy";
@@ -46,7 +47,8 @@ function newNonce(): string {
  * the bare 404 for anything else there) gets a fresh nonce, the embed CSP (also
  * on the request, where Next reads the nonce for its own scripts) and the
  * no-store/no-referrer headers. Other pages get their frame policy from
- * `next.config.ts`.
+ * `next.config.ts`. A path that only the account tree could take but that names
+ * none of its pages is answered by the root not-found page.
  */
 export async function proxy(request: NextRequest): Promise<Response> {
   const pathname = request.nextUrl.pathname;
@@ -65,6 +67,14 @@ export async function proxy(request: NextRequest): Promise<Response> {
     headers.set(SIGN_IN_RETURN_HEADER, signInReturnPath(request.nextUrl));
     const tenantSlug = parseTenantHost(headers.get("host"), getUrlPolicy());
     const pathname = toCanonicalPath(request.nextUrl.pathname, tenantSlug);
+    // The `(app)` layout's sign-in redirect would run before any account-tree
+    // page could refuse such a path, and a `notFound()` thrown from that layout
+    // serves no HTML fallback. Next's own not-found route renders the page.
+    if (isUnknownPagePath(pathname)) {
+      const target = request.nextUrl.clone();
+      target.pathname = "/_not-found";
+      return NextResponse.rewrite(target, { request: { headers } });
+    }
     if (pathname !== request.nextUrl.pathname) {
       const target = request.nextUrl.clone();
       target.pathname = pathname;
