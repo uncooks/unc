@@ -3604,13 +3604,15 @@ describePostgres("project remote storage", () => {
         [originalRef, root, codeRevision, "required"],
         [siblingRef, prSibling, otherRevision, "not_required"],
       ] as const;
+      const routeTask = (remoteId: string) =>
+        must(
+          afterRouting.find((task) => task.remoteId === remoteId),
+          "remote task",
+        );
       // Both human deliveries carry a Start key, including Other on a PR head.
       expect(launches).toHaveLength(beforeLaunch);
       for (const [ref, repository, revision, deliveryCode] of routes) {
-        const task = must(
-          afterRouting.find((task) => task.remoteId === ref.remoteId),
-          "remote task",
-        );
+        const task = routeTask(ref.remoteId);
         const trigger = !useFrozenDefault || repository !== root;
         const baseBranch = trigger ? prBase : frozenDefault;
         expect(task.autoStartRequestedAt).toBeInstanceOf(Date);
@@ -3632,94 +3634,113 @@ describePostgres("project remote storage", () => {
             : null,
         });
       }
+      async function checkLaunchedRoutes() {
+        await flushBackgroundWork();
+        const current = await db.select().from(tasks).where(eq(tasks.projectId, owner.projectId));
+        expect(current.map(({ id }) => id).sort()).toEqual(afterRouting.map(({ id }) => id).sort());
+        const assignments: string[] = [];
+        for (const [ref, repository] of routes) {
+          const task = routeTask(ref.remoteId);
+          const started = current.find(({ id }) => id === task.id);
+          expect(await startRoutedTask(db, task.id)).toBe("skipped");
+          expect(started).toMatchObject({
+            autoStartRequestedAt: null,
+            remoteId: ref.remoteId,
+            baseBranch: task.baseBranch,
+          });
+          const assignment = must(
+            started?.integrationProvenance?.forgeAssignment?.pendingId,
+            "PR assignment",
+          );
+          assignments.push(assignment);
+          const spawns = await db
+            .select()
+            .from(taskEffects)
+            .where(
+              and(eq(taskEffects.taskId, task.id), eq(taskEffects.effectKind, "runtime_spawn")),
+            );
+          expect(spawns).toHaveLength(1);
+          const spawn = must(spawns[0], "PR spawn");
+          expect(
+            await db
+              .select()
+              .from(pendingAgentInputs)
+              .where(
+                and(
+                  eq(pendingAgentInputs.taskId, task.id),
+                  eq(pendingAgentInputs.kind, "task_assignment"),
+                ),
+              ),
+          ).toMatchObject([
+            {
+              id: assignment,
+              dispatchGuard: {
+                kind: "forge_assignment",
+                deliveryId: task.integrationProvenance?.forgeStart?.deliveryId,
+              },
+            },
+          ]);
+          expect(launches.filter(({ command }) => command.taskId === task.id)).toMatchObject([
+            {
+              commandId: runtimeSpawnAttemptFromEffect(spawn).commandId,
+              command: {
+                agentId: spawn.agentId,
+                gitConfig: {
+                  repoUrl: repository.repoUrl,
+                  verifiedOwner: {
+                    provider: "github",
+                    forgeOrigin: repository.origin,
+                    repositoryId: repository.forgeRepoId,
+                  },
+                  worktree: {
+                    type: "Branch",
+                    branch: task.codeTarget
+                      ? prHead
+                      : defaultAgentBranchName(task, COORDINATOR_WIRE_NAME),
+                    parentBranch: task.baseBranch,
+                    ...(task.codeTarget
+                      ? {
+                          expectedRemoteHeadSha: prHeads.get(repository.forgeRepoId),
+                        }
+                      : {}),
+                  },
+                },
+              },
+            },
+          ]);
+        }
+        await flushBackgroundWork();
+        expect(launches).toHaveLength(beforeLaunch + routes.length);
+        return assignments;
+      }
       async function launchRoutes() {
         const execution = process.env.UNC_TASK_REPOSITORY_EXECUTION;
         vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
         try {
-          for (const [ref, repository] of routes) {
-            const task = must(
-              afterRouting.find((task) => task.remoteId === ref.remoteId),
-              "remote task",
-            );
+          for (const [ref] of routes) {
+            const task = routeTask(ref.remoteId);
             const work: DeferredPostCommitWork[] = [];
             expect(await deferredPostCommitWork.run(work, () => startRoutedTask(db, task.id))).toBe(
               "started",
             );
             for (const job of work) await job.run(db);
-            expect(await startRoutedTask(db, task.id)).toBe("skipped");
-            const [started] = await db.select().from(tasks).where(eq(tasks.id, task.id));
-            expect(started).toMatchObject({
-              autoStartRequestedAt: null,
-              remoteId: ref.remoteId,
-              baseBranch: task.baseBranch,
-            });
-            const spawns = await db
-              .select()
-              .from(taskEffects)
-              .where(
-                and(eq(taskEffects.taskId, task.id), eq(taskEffects.effectKind, "runtime_spawn")),
-              );
-            expect(spawns).toHaveLength(1);
-            const spawn = must(spawns[0], "PR spawn");
-            expect(
-              await db
-                .select()
-                .from(pendingAgentInputs)
-                .where(
-                  and(
-                    eq(pendingAgentInputs.taskId, task.id),
-                    eq(pendingAgentInputs.kind, "task_assignment"),
-                  ),
-                ),
-            ).toMatchObject([
-              {
-                id: started?.integrationProvenance?.forgeAssignment?.pendingId,
-                dispatchGuard: {
-                  kind: "forge_assignment",
-                  deliveryId: task.integrationProvenance?.forgeStart?.deliveryId,
-                },
-              },
-            ]);
-            expect(launches.filter(({ command }) => command.taskId === task.id)).toMatchObject([
-              {
-                commandId: runtimeSpawnAttemptFromEffect(spawn).commandId,
-                command: {
-                  agentId: spawn.agentId,
-                  gitConfig: {
-                    repoUrl: repository.repoUrl,
-                    verifiedOwner: {
-                      provider: "github",
-                      forgeOrigin: repository.origin,
-                      repositoryId: repository.forgeRepoId,
-                    },
-                    worktree: {
-                      type: "Branch",
-                      branch: task.codeTarget
-                        ? prHead
-                        : defaultAgentBranchName(task, COORDINATOR_WIRE_NAME),
-                      parentBranch: task.baseBranch,
-                      ...(task.codeTarget
-                        ? {
-                            expectedRemoteHeadSha: prHeads.get(repository.forgeRepoId),
-                          }
-                        : {}),
-                    },
-                  },
-                },
-              },
-            ]);
           }
-          await flushBackgroundWork();
-          expect(launches).toHaveLength(beforeLaunch + routes.length);
+          const assignments = await checkLaunchedRoutes();
+          const originalReplay = await direct("pull_request", originalPr, prId);
+          const siblingReplay = await native("pull_request", siblingPr, prId);
+          const pending = await processFreshForge("github.pr.updated");
+          expect(await checkLaunchedRoutes()).toEqual(assignments);
+          expect(pending).toBe(0);
+          for (const response of [originalReplay, siblingReplay]) {
+            expect(response.status).toBe(200);
+            expect(await response.json()).toEqual({ status: "duplicate" });
+          }
         } finally {
           vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", execution);
         }
       }
       if (useFrozenDefault) {
-        const task = must(
-          afterRouting.find(({ remoteId }) => remoteId === originalRef.remoteId),
-          "remote task",
-        );
+        const task = routeTask(originalRef.remoteId);
         expect((await defaultProjectRemote(db, owner))?.defaultBranch).not.toBe(frozenDefault);
         const [project] = await db
           .select({ base: projects.defaultBranch })
@@ -4171,6 +4192,7 @@ describePostgres("project remote storage", () => {
                 deliveryId: mutationId,
                 dueAt: must(settled.settledAt, "edit transaction clock"),
                 drainedAt: null,
+                sender: { userId: authorId },
                 presentation: {
                   obligation: { originalId: canonicalId, originalUserId: authorId },
                 },
