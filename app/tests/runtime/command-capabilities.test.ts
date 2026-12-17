@@ -1035,6 +1035,16 @@ describe("runtime command dispatch", () => {
           accepted: true,
         });
       }
+      await expect(
+        sendRuntimeCommand(old.runtimeId, {
+          ...base,
+          op: { type: "branch_rules", branch: "main" },
+          resultFeatures: ["branch_rule_credentials"],
+        }),
+      ).rejects.toMatchObject({
+        name: "CommandNotDispatchedError",
+        missingCapabilities: ["branch-rule-credentials-v1"],
+      });
       // Branch-policy evidence needs its own capability, bound or not.
       const evidence = {
         type: "branch_rules",

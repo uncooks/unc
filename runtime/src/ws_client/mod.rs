@@ -1058,6 +1058,7 @@ impl WsClient {
                     SETTINGS_BRANCH_PROOF_CAPABILITY.to_owned(),
                     REPOSITORY_BOUND_BRANCHES_CAPABILITY.to_owned(),
                     GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY.to_owned(),
+                    "branch-rule-credentials-v1".to_owned(),
                 ])
                 .chain(
                     self.config
@@ -3391,7 +3392,8 @@ mod tests {
                     GITLAB_SCOPED_CI,
                     SETTINGS_BRANCH_PROOF_CAPABILITY,
                     REPOSITORY_BOUND_BRANCHES_CAPABILITY,
-                    GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY
+                    GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY,
+                    "branch-rule-credentials-v1"
                 ])
             );
             shutdown_tx.send_replace(true);

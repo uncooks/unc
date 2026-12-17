@@ -630,7 +630,7 @@ export function rethrowListFilesError(
     });
   }
   if (e instanceof GitProviderError) {
-    throw new TRPCError({ code: "BAD_REQUEST", message: e.message });
+    throw new TRPCError({ code: "BAD_REQUEST", message: e.message, cause: e });
   }
   if (isTransientNetworkError(e)) {
     console.error("[project] repository transport failed:", e);

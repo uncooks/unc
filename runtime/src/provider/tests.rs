@@ -4094,6 +4094,41 @@ async fn serve_branch_policy_cases() {
 #[tokio::test]
 async fn signed_commit_branch_rules_combine_sources_and_keep_denials_unknown() {
     serve_branch_policy_cases().await;
+    for refuse_ruleset in [true, false] {
+        for veto in [true, false] {
+            let (mut t, task) = fake(GitProviderKind::Github, move |e| {
+                if !e.uri.contains("/rules/branches/")
+                    && !e.uri.ends_with("/protection/required_signatures")
+                {
+                    return response(200, json!({"id":1}));
+                }
+                let rules = e.uri.contains("/rules/branches/");
+                if rules == refuse_ruleset {
+                    response(401, json!({"message":"Bad credentials"}))
+                } else if rules {
+                    response(
+                        200,
+                        if veto {
+                            json!([{"type":"required_signatures"}])
+                        } else {
+                            json!([])
+                        },
+                    )
+                } else {
+                    response(200, json!({"enabled":veto}))
+                }
+            })
+            .await;
+            let op = json!({"type":"branch_rules","branch":"main","expectedRepositoryId":"1"});
+            let mut expected = json!({"requiresSignedCommits":veto.then_some(true)});
+            assert_eq!(gh(&t, op.clone()).await.unwrap(), expected);
+            t.result_features
+                .push(crate::types::ProviderResultFeature::BranchRuleCredentials);
+            expected["credentialRejected"] = json!(true);
+            assert_eq!(gh(&t, op).await.unwrap(), expected);
+            task.abort();
+        }
+    }
     for (rules, classic, expected) in [
         (200, 200, json!(false)),
         (403, 200, Value::Null),

@@ -1118,10 +1118,20 @@ async fn branch_rules(
                 &format!("/branches/{branch}/protection/required_signatures"),
                 &[],
             )
-            .await
-            .ok()
-            .and_then(|v| v["enabled"].as_bool());
-        return Ok(json!({"requiresSignedCommits":signing_verdict(rules.ok(), classic)}));
+            .await;
+        // A credential refusal and a positive from the other endpoint are independent.
+        let rejected = rules.as_ref().is_err_and(|e| e.class == "unauthorized")
+            || classic.as_ref().is_err_and(|e| e.class == "unauthorized");
+        let classic = classic.ok().and_then(|v| v["enabled"].as_bool());
+        let mut reply = json!({"requiresSignedCommits":signing_verdict(rules.ok(), classic)});
+        if rejected
+            && expected.is_some()
+            && t.result_features
+                .contains(&crate::types::ProviderResultFeature::BranchRuleCredentials)
+        {
+            reply["credentialRejected"] = json!(true);
+        }
+        return Ok(reply);
     };
     let rules = match rules {
         Ok(rules) => Some(rules),

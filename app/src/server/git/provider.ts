@@ -113,6 +113,7 @@ import {
   PINNED_GITLAB_CI,
   SCOPED_GITLAB_CI,
   providerOperationCapability,
+  BRANCH_RULE_CREDENTIALS_CAPABILITY,
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
 } from "@/server/runtime/protocol";
 import {
@@ -573,6 +574,13 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
           deadlineMs,
           op,
           ...(options.resultFeatures ? { resultFeatures: options.resultFeatures } : {}),
+          ...(op.type === "branch_rules" &&
+          op.expectedRepositoryId &&
+          !op.branchPolicyEvidence &&
+          this.snapshot.provider === "github" &&
+          runtimeHasCapability(runtime.id, BRANCH_RULE_CREDENTIALS_CAPABILITY)
+            ? { resultFeatures: ["branch_rule_credentials" as const] }
+            : {}),
         } satisfies RuntimeCommandBody;
         const context = { db: this.db as AppDb, authority, command };
         const common = {

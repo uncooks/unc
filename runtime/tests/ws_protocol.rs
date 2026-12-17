@@ -105,6 +105,7 @@ const BASE_CAPABILITIES: &[&str] = &[
     "settings-branch-proof-v1",
     "repository-bound-branches-v1",
     "github-branch-policy-evidence-v1",
+    "branch-rule-credentials-v1",
 ];
 
 #[tokio::test]

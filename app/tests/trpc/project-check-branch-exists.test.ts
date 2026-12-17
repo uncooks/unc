@@ -29,6 +29,11 @@ import { eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { getAuth } from "@/server/auth/auth";
 import { createTRPCContext } from "@/server/trpc/context";
+import { createTRPCClient, httpLink } from "@trpc/client";
+import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
+import { QueryClient } from "@tanstack/react-query";
+import superjson from "superjson";
+import { repositoryAccessKey, repositoryAccessLedger } from "@/lib/repository-access-ledger";
 import { appRouter } from "@/server/trpc/router";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { signUpAndCreateOrganization } from "../helpers/fixtures";
@@ -382,6 +387,7 @@ interface FakeRuntime {
 let installationIds = 1800;
 const CAPABLE = [
   ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+  "branch-rule-credentials-v1",
   GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY,
 ];
 const OLD = [...REPOSITORY_BOUND_PROVISION_CAPABILITIES];
@@ -613,6 +619,7 @@ async function scopedFixture(db: TestDb, authority: Authority, opts: { gitlab?: 
     a,
     b,
     forgeRepoId,
+    ctx,
     caller,
     runtime,
     serve,
@@ -980,6 +987,66 @@ describe("project.checkBranchExists scoped branch policy", () => {
     expect(gitlab.runtime.sent.map((op) => op.type)).toEqual(["branch_rules", "checkBranch"]);
   });
 
+  it("delivers a mixed rules refusal and veto through HTTP even with readable contents", async () => {
+    const f = await scopedFixture(db, "installation");
+    const client = createTRPCClient<typeof appRouter>({
+      links: [
+        httpLink({
+          url: "http://test.local/trpc",
+          transformer: superjson,
+          fetch: (url, init) =>
+            fetchRequestHandler({
+              endpoint: "/trpc",
+              req: new Request(url, init),
+              router: appRouter,
+              createContext: () => f.ctx,
+            }),
+        }),
+      ],
+    });
+    const { projectId, taskId } = f;
+    const { cardChangeSeq } = await f.caller.task.repositorySetup({ projectId, taskId });
+    const pair = { remoteId: f.b.id, baseBranch: "feat/x-y" };
+    const input = {
+      projectId,
+      branch: pair.baseBranch,
+      scope: { taskId, expectedCardChangeSeq: cardChangeSeq, remoteId: f.b.id },
+    };
+    const cache = new QueryClient();
+    const ledger = repositoryAccessLedger(cache);
+    const key = repositoryAccessKey(projectId, taskId, pair);
+    const read = () =>
+      cache.query({
+        retry: false,
+        queryKey: [["project", "checkBranchExists"], { input, type: "query" }],
+        queryFn: () => client.project.checkBranchExists.query(input),
+      });
+    f.runtime.check = () => ({ ok: true, value: { exists: true } });
+    f.runtime.ordinary = () => ({
+      ok: true,
+      value: { requiresSignedCommits: null, credentialRejected: true },
+    });
+    await expect(f.read("recheck")).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(f.runtime.sent.map((op) => op.type)).toEqual(["checkBranch", "branch_rules"]);
+    f.runtime.ordinary = () => ({
+      ok: true,
+      value: { requiresSignedCommits: true, credentialRejected: true },
+    });
+    await expect(read()).rejects.toMatchObject({
+      data: { code: "BAD_REQUEST", signingVeto: true },
+    });
+    expect(ledger.pair(key).state).toBe("denied");
+    expect(ledger.verdict(key).signing).toBe("veto");
+    f.runtime.ordinary = () => ({ ok: true, value: { requiresSignedCommits: null } });
+    await expect(read()).resolves.toMatchObject({ exists: true });
+    expect(ledger.pair(key).state).toBe("granted");
+    expect(ledger.verdict(key).signing).toBe("veto");
+    f.runtime.ordinary = () => ({ ok: true, value: { requiresSignedCommits: false } });
+    await read();
+    expect(ledger.verdict(key).signing).toBe("clear");
+    cache.clear();
+  });
+
   it("keeps the unscoped check as it is: a rules refusal is no verdict and no error", async () => {
     const f = await scopedFixture(db, "installation");
     await db.transaction((tx) =>
@@ -1012,6 +1079,20 @@ describe("project.checkBranchExists scoped branch policy", () => {
       "branch_rules",
       "checkBranch",
     ]);
+  });
+
+  it("keeps a positive unscoped verdict alongside a credential rejection", async () => {
+    const f = await scopedFixture(db, "installation");
+    await db.transaction((tx) =>
+      setDefaultProjectRemote(tx, { accountId: f.accountId, projectId: f.projectId, id: f.b.id }),
+    );
+    f.runtime.ordinary = () => ({
+      ok: true,
+      value: { requiresSignedCommits: true, credentialRejected: true },
+    });
+    await expect(
+      f.caller.project.checkBranchExists({ projectId: f.projectId, branch: "feat/x-y" }),
+    ).rejects.toThrow(/requires signed commits/);
   });
 
   it("decides an ordinary scoped check from the exact branch's rule", async () => {

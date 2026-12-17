@@ -116,6 +116,7 @@ const REPOSITORY_BOUND_READS_CAPABILITY = "repository-bound-reads-v1" as const;
  * and answers `branchPolicy`, the policy a missing branch would get.
  */
 export const GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY = "github-branch-policy-evidence-v1" as const;
+export const BRANCH_RULE_CREDENTIALS_CAPABILITY = "branch-rule-credentials-v1" as const;
 /** Provision checks signing rules before checking or creating the branch. */
 export const REPOSITORY_BOUND_PROVISION_CAPABILITIES = [
   REPOSITORY_BOUND_BRANCHES_CAPABILITY,
@@ -1416,6 +1417,7 @@ const providerOperationValueSchemas = {
   branch_rules: z
     .object({
       requiresSignedCommits: z.boolean().nullable(),
+      credentialRejected: z.literal(true).optional(),
       /** Present only when a flagged read settled the policy. */
       branchPolicy: z.object({ requiresSignedCommits: z.boolean() }).strict().optional(),
     })
@@ -1861,7 +1863,9 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
       authScheme: gitAuthSchemeSchema,
       deadlineMs: z.number().int().nonnegative(),
       op: providerOperationSchema,
-      resultFeatures: z.array(z.enum(["missing_commit", "component_detail"])).optional(),
+      resultFeatures: z
+        .array(z.enum(["missing_commit", "component_detail", "branch_rule_credentials"]))
+        .optional(),
     })
     .strict()
     .refine(

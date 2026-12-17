@@ -62,7 +62,7 @@ export type RepositoryReadProcedure = "checkBranchExists" | "listRepoFiles";
  * row, Retry or Go). Each dimension follows the latest-asked check carrying
  * it: `exists` expires with grants at a repository signal; `signing` is a
  * veto (the signed-commit error) or a clear (an observed `false`), and only a
- * newer clear lifts a veto. Like a grant, an answer asked before the pair's
+ * newer clear lifts a veto. Like a grant, a clear asked before the pair's
  * latest refusal says nothing. `attempt` is the latest-asked check: pending,
  * answered or failed. `failure` is the latest failed check's error until a
  * newer check answers: a recoverable one (a timeout), which changes no
@@ -171,7 +171,7 @@ function verdictOf(record: PairRecord): RepositoryPairVerdict {
   const { existence, signing, refusal } = record;
   return {
     exists: existence && (!refusal || existence.ask > refusal.at) ? existence.exists : null,
-    signing: signing && (!refusal || signing.ask > refusal.at) ? signing.value : null,
+    signing: signing?.value ?? null,
     attempt: record.attempt?.status ?? null,
     failure: record.failure?.message ?? null,
     failureBlocks: record.failure?.blocks ?? false,
@@ -320,7 +320,14 @@ export class RepositoryAccessLedger {
     const current = asked.signal === readRepositorySignal(read.projectId);
     if (evidence.exists !== undefined && current && (!pair.existence || ask > pair.existence.ask))
       pair.existence = { ask, signal: asked.signal, exists: evidence.exists };
-    if (evidence.signing !== undefined && (!pair.signing || ask > pair.signing.ask))
+    // Restoring contents access cannot clear a signing veto. Only trust a
+    // clear asked under the current authority after the latest refusal.
+    if (
+      evidence.signing !== undefined &&
+      current &&
+      (!pair.refusal || ask > pair.refusal.at) &&
+      (!pair.signing || ask > pair.signing.ask)
+    )
       pair.signing = { ask, value: evidence.signing };
     const error = "error" in answer ? answer.error : null;
     const code = error ? repositoryErrorCode(error) : undefined;

@@ -112,6 +112,7 @@ pub enum ForgeReaction {
 pub enum ProviderResultFeature {
     MissingCommit,
     ComponentDetail,
+    BranchRuleCredentials,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

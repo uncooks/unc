@@ -8,7 +8,11 @@ import type { AppDb } from "@/server/db/client";
 import { remoteBranchRules } from "@/server/db/schema";
 import { assertRuntimeIoOutsideTransaction } from "@/server/db/transaction-scope";
 import { CoverageChangedError } from "./coverage-changed-error";
-import { GithubAppAdministrationReadRequiredError, GitProviderError } from "./errors";
+import {
+  GithubAppAdministrationReadRequiredError,
+  GitProviderError,
+  SigningCredentialRefusal,
+} from "./errors";
 import {
   finishRemoteFence,
   lockRemoteCoverage,
@@ -73,9 +77,23 @@ export function classifyRuleReadFailure(error: Error): { readError: RuleReadErro
 async function observeSigningRule(
   provider: Pick<RuntimeGitProvider, "branchRules">,
   branch: string,
-): Promise<{ required: boolean | null; readError: RuleReadError }> {
+  scoped = true,
+): Promise<{
+  required: boolean | null;
+  readError: RuleReadError;
+  refusal?: SigningCredentialRefusal;
+}> {
   try {
-    const { requiresSignedCommits: required } = await provider.branchRules(branch);
+    const { requiresSignedCommits: required, credentialRejected } =
+      await provider.branchRules(branch);
+    if (scoped && credentialRejected) {
+      if (required) return { required, readError: null, refusal: new SigningCredentialRefusal() };
+      throw new GitProviderError(
+        "GitHub rejected the signing policy credential.",
+        401,
+        "unauthorized",
+      );
+    }
     return { required, readError: null };
   } catch (error) {
     return { required: null, ...classifyRuleReadFailure(error as Error) };
@@ -129,7 +147,8 @@ export async function readEditorBranchSigningRule(
   forgeRepoId: string | null,
   branch: string,
 ): Promise<{ top: boolean | null; retained: boolean | null }> {
-  const { required: top } = await observeSigningRule(provider, branch);
+  const { required: top, refusal } = await observeSigningRule(provider, branch);
+  if (refusal) throw refusal;
   const retained = forgeRepoId ? await readObservedSigningRule(db, ref, forgeRepoId, branch) : null;
   return { top, retained };
 }
@@ -311,7 +330,7 @@ async function settleOnlineSigningObservation(
   for (let attempt = 1; ; attempt++) {
     const reservation = await reserveSigningObservation(db, anchor, branch, options);
     // Provider I/O is outside the reservation and settlement transactions.
-    const { required, readError } = await read();
+    const { required, readError, refusal } = await read();
     const settled = await db.transaction(async (tx) => {
       await lockRemoteCoverage(tx, accountId);
       await finishRemoteFence(tx, anchor, undefined, "read", options);
@@ -330,12 +349,17 @@ async function settleOnlineSigningObservation(
               .returning({ required: remoteBranchRules.requiresSignedCommits });
       if (applied) return { applied: true, stored: applied.required };
       const [row] = await tx
-        .select({ required: remoteBranchRules.requiresSignedCommits })
+        .select({
+          required: remoteBranchRules.requiresSignedCommits,
+          owned: sql<boolean>`${remoteBranchRules.checkedAt} = ${reservation.checkedAt}::timestamptz`,
+        })
         .from(remoteBranchRules)
         .where(current);
-      return { applied: false, stored: row?.required ?? null };
+      return { applied: required === null && row?.owned, stored: row?.required ?? null };
     });
-    if (required === null || settled.applied || required)
+    // Preserve a mixed reply's veto before refusing access, outside the transaction.
+    if (refusal) throw refusal;
+    if (settled.applied || required)
       return { observed: required, stored: settled.stored, contended: false };
     if (attempt >= SIGNING_SETTLEMENT_ATTEMPTS)
       return { observed: null, stored: settled.stored, contended: true };
@@ -368,7 +392,12 @@ export async function recheckEditorBranchSigningRule(
       };
     },
   );
-  if (contended) return { requiresSignedCommits: null, signingRuleObserved: false };
+  if (contended)
+    throw new GitProviderError(
+      "The branch's signing policy could not be confirmed yet.",
+      503,
+      "transient",
+    );
   return { requiresSignedCommits: observed ?? stored, signingRuleObserved: observed !== null };
 }
 
@@ -385,7 +414,7 @@ export async function settleSelectedMissingBranchPolicy(
   branch: string,
 ): Promise<void> {
   const evidence = { runtimeAbsent: false };
-  const { observed } = await settleOnlineSigningObservation(
+  const { observed, contended } = await settleOnlineSigningObservation(
     db,
     anchor,
     branch,
@@ -400,7 +429,7 @@ export async function settleSelectedMissingBranchPolicy(
   );
   if (observed === true) throw new GitProviderError(signedCommitsBaseMessage(branch));
   if (observed === false) return;
-  if (evidence.runtimeAbsent)
+  if (!contended && evidence.runtimeAbsent)
     throw new RuntimeRequiredError("Connect a runtime that can read this branch's signing policy.");
   throw new GitProviderError(
     "The branch's signing policy could not be confirmed yet.",
@@ -450,7 +479,7 @@ function refresh(
     branch,
     async () => {
       const provider = await createRemoteProvider(db, ref, anchor);
-      return observeSigningRule(provider, branch);
+      return observeSigningRule(provider, branch, false);
     },
     options,
   );

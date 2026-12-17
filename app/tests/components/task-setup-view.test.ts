@@ -5501,6 +5501,27 @@ describe("scoped repository reads", () => {
     expect(repositoryErrorOutcome(new Error("Failed to fetch"), "main")).toBe(null);
   });
 
+  it.each(["refusal", "signal"])(
+    "requires a fresh clear after a %s even with contents restored",
+    async (event) => {
+      await heldRead("checkBranchExists", checkInput).fail("BAD_REQUEST", signed);
+      const clear = { ...grant, requiresSignedCommits: false, signingRuleObserved: true };
+      const early = heldRead("checkBranchExists", checkInput);
+      if (event === "signal") bumpRepositorySignal("project");
+      else await heldRead("listRepoFiles", treeInput).fail("FORBIDDEN");
+      await early.resolve(clear);
+      await heldRead("checkBranchExists", checkInput).resolve({
+        ...grant,
+        requiresSignedCommits: null,
+        signingRuleObserved: false,
+      });
+      expect(ledger().pair(key).state).toBe("granted");
+      expect(ledger().verdict(key).signing).toBe("veto");
+      await heldRead("checkBranchExists", checkInput).resolve(clear);
+      expect(ledger().verdict(key).signing).toBe("clear");
+    },
+  );
+
   it("lets no grant asked before a refusal lift it, whenever it arrives", async () => {
     const early = heldRead("checkBranchExists", checkInput);
     const refused = heldRead("listRepoFiles", treeInput);

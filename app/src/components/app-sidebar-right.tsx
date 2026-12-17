@@ -4248,6 +4248,10 @@ function TaskRightSidebar() {
                 if (sealing.current || !projectRow || !sshCurrent.current?.()) return;
                 sealing.current = scope;
                 const signal = repository.readSignal();
+                const stillCurrent = () =>
+                  sealing.current === scope &&
+                  repository.readSignal() === signal &&
+                  sshCurrent.current?.();
                 setSshPush({ scope, key: "" });
                 void (async () => {
                   try {
@@ -4257,12 +4261,7 @@ function TaskRightSidebar() {
                       }),
                       { accountId: projectRow.accountId },
                     );
-                    if (
-                      sealing.current !== scope ||
-                      repository.readSignal() !== signal ||
-                      !sshCurrent.current?.()
-                    )
-                      return;
+                    if (!stillCurrent()) return;
                     const envelope = await sealSecret(
                       key.publicKey,
                       key.kid,
@@ -4271,12 +4270,7 @@ function TaskRightSidebar() {
                     );
                     // The dialog may have closed or left its scope while the
                     // key was sealed: that envelope is dropped.
-                    if (
-                      sealing.current !== scope ||
-                      repository.readSignal() !== signal ||
-                      !sshCurrent.current?.()
-                    )
-                      return;
+                    if (!stillCurrent()) return;
                     closeSshPush();
                     gitPushSsh.mutate({
                       projectId: scope.projectId,

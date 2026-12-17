@@ -192,10 +192,16 @@ export function branchCheckEvidence(
   answer: { data: object | undefined } | { error: { message: string } },
   pair: RepositoryPair,
 ): BranchCheckEvidence {
-  if ("error" in answer)
-    return answer.error.message === signedCommitsBaseMessage(pair.baseBranch)
+  if ("error" in answer) {
+    const data = "data" in answer.error ? answer.error.data : null;
+    return (data &&
+      typeof data === "object" &&
+      "signingVeto" in data &&
+      data.signingVeto === true) ||
+      answer.error.message === signedCommitsBaseMessage(pair.baseBranch)
       ? { signing: "veto" }
       : {};
+  }
   const { data } = answer;
   if (!repositoryResponseMatches(data, pair) || !data || !("exists" in data)) return {};
   const exists = data.exists === true;

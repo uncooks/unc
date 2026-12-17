@@ -5249,6 +5249,21 @@ it("sends branch-policy evidence once, with the remote's authority, only to a ca
       GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY,
     ];
     const old = [...REPOSITORY_BOUND_PROVISION_CAPABILITIES];
+    for (const enabled of [false, true]) {
+      await reconnectWith(FALLBACK, enabled ? [...capable, "branch-rule-credentials-v1"] : old);
+      result = {
+        ok: true,
+        value: {
+          requiresSignedCommits: true,
+          ...(enabled ? { credentialRejected: true as const } : {}),
+        },
+      };
+      const provider = await createRemoteProvider(db, ref(appRemote.id));
+      await expect(provider.branchRules("main")).resolves.toEqual(result.value);
+      const [, command] = must(vi.mocked(sendRuntimeCommand).mock.lastCall, "rules");
+      if (command.type !== "ProviderOp") throw new Error("Expected ProviderOp");
+      expect(command.resultFeatures).toEqual(enabled ? ["branch_rule_credentials"] : undefined);
+    }
     result = {
       ok: true,
       value: { requiresSignedCommits: null, branchPolicy: { requiresSignedCommits: false } },

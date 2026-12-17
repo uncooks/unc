@@ -359,7 +359,7 @@ interface HeldRuleRead {
  * they are sent. A read is sent only after its caller's reservation commits,
  * so receiving one proves the reservation is in place.
  */
-function heldRuleProvider() {
+function heldRuleProvider(rejected = false) {
   const arrived: HeldRuleRead[] = [];
   const waiting: ((read: HeldRuleRead) => void)[] = [];
   let sent = 0;
@@ -376,6 +376,7 @@ function heldRuleProvider() {
     provider: {
       branchRules: async (branch: string) => ({
         requiresSignedCommits: await hold("branchRules", branch),
+        ...(rejected ? { credentialRejected: true as const } : {}),
       }),
       branchPolicyEvidence: async (branch: string) => {
         const required = await hold("branchPolicyEvidence", branch);
@@ -5846,6 +5847,60 @@ describePostgres("project remote storage", () => {
 
   const clear = { requiresSignedCommits: false, signingRuleObserved: true };
 
+  it("retains a signing veto when the other rules endpoint rejects Start credentials", async () => {
+    const pair = await pinnedPairFixture();
+    try {
+      await pair.save(false);
+      const rejected = heldRuleProvider(true);
+      const first = pair.start(rejected);
+      (await rejected.next(first)).answer(true);
+      await expect(first).rejects.toMatchObject({ errorClass: "unauthorized" });
+      expect((await pair.stored()).required).toBe(true);
+      const restored = heldRuleProvider();
+      const second = pair.start(restored);
+      (await restored.next(second)).answer(null);
+      await expect(second).rejects.toThrow(signedCommitsBaseMessage(pair.branch));
+      const third = pair.start(restored);
+      (await restored.next(third)).answer(false);
+      await expect(third).resolves.toEqual({ exists: true });
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it.each(["start", "recheck"] as const)(
+    "retries superseded inconclusive %s and stops retryably despite a stored clear",
+    async (kind) => {
+      const pair = await pinnedPairFixture();
+      try {
+        await pair.save(false);
+        const rules = heldRuleProvider();
+        const result = pair[kind](rules);
+        void result.catch(() => undefined);
+        for (let i = 0; i < SIGNING_SETTLEMENT_ATTEMPTS; i++) {
+          const own = await rules.next(result);
+          const other = heldRuleProvider();
+          const newer = pair.recheck(other);
+          (await other.next(newer)).answer(null);
+          (await other.next(newer)).answer(null);
+          await expect(newer).resolves.toEqual({
+            requiresSignedCommits: false,
+            signingRuleObserved: false,
+          });
+          own.answer(null);
+          if (kind === "recheck") (await rules.next(result)).answer(null);
+        }
+        await expect(result).rejects.toMatchObject({ errorClass: "transient" });
+        expect((await pair.stored()).required).toBe(false);
+        const control = pair.start(rules);
+        (await rules.next(control)).answer(null);
+        await expect(control).resolves.toEqual({ exists: true });
+      } finally {
+        vi.restoreAllMocks();
+      }
+    },
+  );
+
   it("clears a removed signing rule through overlapping Rechecks and starts that re-reserve", async () => {
     const pair = await pinnedPairFixture();
     try {
@@ -5919,6 +5974,9 @@ describePostgres("project remote storage", () => {
       expect((await pair.stored()).required).toBe(true);
       for (const [index, { rules, result }] of contenders.entries()) {
         must(contenderReads[index], "contender read").answer(null);
+        (await rules.next(result)).fail(ruleReadTimeout());
+        // Earlier reservations must retry even when their answers are inconclusive.
+        (await rules.next(result)).answer(null);
         (await rules.next(result)).fail(ruleReadTimeout());
         await expect(result).resolves.toEqual({
           requiresSignedCommits: true,
@@ -6039,6 +6097,9 @@ describePostgres("project remote storage", () => {
       expect((await pair.stored()).required).toBe(true);
       for (const [index, { rules, result }] of contenders.entries()) {
         must(contenderReads[index], "contender read").answer(null);
+        (await rules.next(result)).fail(ruleReadTimeout());
+        // Earlier reservations must retry even when their answers are inconclusive.
+        (await rules.next(result)).answer(null);
         (await rules.next(result)).fail(ruleReadTimeout());
         await expect(result).resolves.toEqual({
           requiresSignedCommits: true,
