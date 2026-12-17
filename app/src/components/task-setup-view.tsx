@@ -89,6 +89,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import {
+  codeUnavailableReason,
   defaultRepositoryPair,
   goalBaseProvisionCandidate,
   grantLineMessage,
@@ -1382,7 +1383,15 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       integrationOriginChannelKey: task.integrationOriginChannelKey,
     }) &&
     task.hasCodeTarget !== true;
-  const codeReady = codeDeliverableAvailable && codeBlockedReason === null;
+  const projectCodeReady = codeDeliverableAvailable && codeBlockedReason === null;
+  // With remotes and a confirmed setup, Code follows the task's selection,
+  // never the project's scalar connection: existing Code its pin (Go gates
+  // on it), Other the default remote the server would select.
+  const repositoryCodeMode = repositoryMode === "converted" && repository.confirmed;
+  const codeUnavailable =
+    repositoryCodeMode && repositorySetup ? codeUnavailableReason(repositorySetup) : null;
+  const codeReady = repositoryCodeMode ? codeUnavailable === null : projectCodeReady;
+  const codeUnavailableId = useId();
   const identityCtl = useAsyncControl<IdentityChoice>({
     key: "identity",
     value: {
@@ -1410,13 +1419,19 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       if (!id) throw new Error("Pick a workflow");
       const current = identityCtl.getAcknowledged();
       if (identityEditable && (kind === "regular" || kind === "goal" || kind === "collab")) {
-        if (deliveryCode === "required" && current.deliveryCode !== "required" && !codeReady)
-          throw new Error(codeBlockedReason ?? "Code tasks need a repository");
+        const toCode = deliveryCode === "required" && current.deliveryCode !== "required";
         const deliverable = deliveryCode === "required" ? "code" : "answer";
         // A Type change moves the task's pair, so a project with remotes
         // writes it against the card revision; the mode is read first when
         // it is not known yet.
         const setup = repositoryMode === "legacy" ? null : await readRepositoryForWrite();
+        // Code needs a ready repository: the selected remote's, read just
+        // now, with remotes; the project's connection without.
+        if (toCode && setup && !setup.legacy) {
+          const unavailable = codeUnavailableReason(setup);
+          if (unavailable !== null) throw new Error(unavailable);
+        } else if (toCode && !projectCodeReady)
+          throw new Error(codeBlockedReason ?? "Code tasks need a repository");
         if (setup && !setup.legacy) {
           const expected =
             deliverable === "answer"
@@ -2535,7 +2550,12 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   // Type choices the project can satisfy (its workflows, a ready repository);
   // the current one always stays. A task that keeps its identity has none.
   const typeOptions = identityEditable
-    ? offeredTypes({ workflows: workflowList, codeReady, current: displayedType })
+    ? offeredTypes({
+        workflows: workflowList,
+        codeReady,
+        codeUnavailable: codeUnavailable !== null,
+        current: displayedType,
+      })
     : [];
   // A Manager task runs on the protected Manager workflow only, which general
   // workflow lists never carry: its picker is that one entry, for the
@@ -2593,6 +2613,8 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   // A Type the current workflow cannot carry takes the Type's first workflow.
   const selectType = (type: TaskIdentityType) => {
     if (type === displayedType) return;
+    // A disabled Code choice sends nothing.
+    if (type === "code" && codeUnavailable !== null) return;
     const current = workflowList.find((w) => w.id === identityCtl.value.workflowId);
     const target =
       current && workflowMatchesType(type, current)
@@ -3286,9 +3308,18 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                       key={type}
                       value={type}
                       aria-label={TYPE_LABELS[type].aria}
-                      disabled={!readiness.canEditSettings}
+                      disabled={
+                        !readiness.canEditSettings ||
+                        (type === "code" && codeUnavailable !== null && displayedType !== "code")
+                      }
                       aria-describedby={
-                        type === "code" && codeBlockedReason !== null ? codeBlockedId : undefined
+                        type !== "code"
+                          ? undefined
+                          : codeUnavailable !== null
+                            ? codeUnavailableId
+                            : !repositoryCodeMode && codeBlockedReason !== null
+                              ? codeBlockedId
+                              : undefined
                       }
                       data-testid={`task-setup-deliverable-${type}`}
                     >
@@ -3305,9 +3336,22 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                 </ToggleGroup>
               </SetupRow>
             )}
+            {/* Why Other cannot become Code with remotes: the default remote
+                is not ready. */}
+            {codeUnavailable !== null &&
+            displayedType !== "code" &&
+            typeOptions.includes("code") ? (
+              <p
+                id={codeUnavailableId}
+                className="-mt-1 mb-1 text-right text-12 text-t3 wrap-anywhere"
+                data-testid="task-setup-code-unavailable"
+              >
+                {codeUnavailable}
+              </p>
+            ) : null}
             {/* Why a Code task on a repository whose connection is not ready
                 cannot start; Go carries the same reason. */}
-            {displayedType === "code" && codeBlockedReason !== null ? (
+            {!repositoryCodeMode && displayedType === "code" && codeBlockedReason !== null ? (
               <span id={codeBlockedId} className="sr-only" data-testid="task-setup-code-blocked">
                 {codeBlockedReason}
               </span>

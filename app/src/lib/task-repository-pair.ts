@@ -226,6 +226,18 @@ export function grantLineMessage(setup: RepositorySetup): string | null {
   return `Will be created on ${remote} from ${grant.sourceRef} when the goal starts.`;
 }
 
+/**
+ * Why Other cannot become Code: the default remote the server selects for an
+ * unpinned task is not ready. A pinned task follows its own pair, which Go
+ * gates on.
+ */
+export function codeUnavailableReason(setup: RepositorySetup): string | null {
+  if (setup.legacy || setup.remoteId !== null) return null;
+  const remote = setup.remotes.find(({ isDefault }) => isDefault);
+  if (!remote || remote.ready) return null;
+  return `Code needs ${remote.name}: ${remote.problem ?? REPOSITORY_NOT_READY}`;
+}
+
 /** The message for a branch the check reports missing on its remote. */
 export function missingBranchMessage(setup: RepositorySetup, pair: RepositoryPair): string {
   const remote = repositoryRemote(setup, pair.remoteId)?.name ?? "the remote";

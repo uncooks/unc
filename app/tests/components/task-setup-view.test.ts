@@ -2716,6 +2716,66 @@ describe("repository pair in a project with remotes", () => {
     });
   });
 
+  it("offers Code from the default remote's setup readiness, never the project's connection", async () => {
+    projectReady = false;
+    task = { ...task, deliveryCode: "not_required", baseBranch: null };
+    serveRepository({ ...convertedSetup, remoteId: null, baseBranch: null });
+    const ui = pairUi();
+    await ui.settle();
+    const line = () =>
+      jsxNodes<ElementProps>(ui.find(() => true)).find(
+        ({ props }) => props["data-testid"] === "task-setup-code-unavailable",
+      ) ?? null;
+    // The project's scalar connection is not ready; origin is, in the setup.
+    expect(ui.pick("task-setup-deliverable-code")).toMatchObject({ disabled: false });
+    expect(line()).toBeNull();
+    ui.type().onValueChange?.(["code"]);
+    await ui.settle();
+    expect(fakes.setTaskKind.mock.calls).toEqual([
+      [{ ...kindWrite("code")[0], expectedCardChangeSeq: 5 }],
+    ]);
+  });
+
+  it("disables Code while the default remote is not ready, naming it, and sends nothing", async () => {
+    task = { ...task, deliveryCode: "not_required", baseBranch: null };
+    const problem = "No eligible credential. Check repository coverage in Integrations.";
+    serveRepository({
+      ...convertedSetup,
+      remoteId: null,
+      baseBranch: null,
+      remotes: [{ ...originRemote, ready: false, problem }, anotherRemote],
+    });
+    const ui = pairUi();
+    await ui.settle();
+    const line = () =>
+      jsxNodes<ElementProps & { id?: string }>(ui.find(() => true)).find(
+        ({ props }) => props["data-testid"] === "task-setup-code-unavailable",
+      ) ?? null;
+    const code = ui.pick("task-setup-deliverable-code") as ElementProps & {
+      disabled?: boolean;
+      "aria-describedby"?: string;
+    };
+    expect(code.disabled).toBe(true);
+    expect(line()?.props.children).toBe(`Code needs origin: ${problem}`);
+    expect(code["aria-describedby"]).toBe(line()?.props.id);
+    ui.type().onValueChange?.(["code"]);
+    await ui.settle();
+    expect(fakes.setTaskKind).not.toHaveBeenCalled();
+    // The default switched to a ready remote, confirmed: Code is enabled.
+    serveRepository({
+      ...convertedSetup,
+      remoteId: null,
+      baseBranch: null,
+      remotes: [
+        { ...originRemote, ready: false, problem, isDefault: false },
+        { ...anotherRemote, isDefault: true },
+      ],
+    });
+    await ui.settle();
+    expect(ui.pick("task-setup-deliverable-code")).toMatchObject({ disabled: false });
+    expect(line()).toBeNull();
+  });
+
   it("sends no Type write when the setup cannot be read, and reverts the control", async () => {
     task = { ...task, deliveryCode: "not_required", baseBranch: null };
     serveRepository({ ...convertedSetup, remoteId: null, baseBranch: null });
