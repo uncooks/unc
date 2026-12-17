@@ -325,7 +325,7 @@ export class RepositoryAccessLedger {
     if (
       evidence.signing !== undefined &&
       current &&
-      (!pair.refusal || ask > pair.refusal.at) &&
+      (evidence.signing === "veto" || !pair.refusal || ask > pair.refusal.at) &&
       (!pair.signing || ask > pair.signing.ask)
     )
       pair.signing = { ask, value: evidence.signing };

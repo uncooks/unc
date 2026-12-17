@@ -1015,11 +1015,14 @@ describe("project.checkBranchExists scoped branch policy", () => {
     const cache = new QueryClient();
     const ledger = repositoryAccessLedger(cache);
     const key = repositoryAccessKey(projectId, taskId, pair);
-    const read = () =>
+    const read = (release = Promise.resolve()) =>
       cache.query({
         retry: false,
         queryKey: [["project", "checkBranchExists"], { input, type: "query" }],
-        queryFn: () => client.project.checkBranchExists.query(input),
+        queryFn: async () => {
+          await release;
+          return client.project.checkBranchExists.query(input);
+        },
       });
     f.runtime.check = () => ({ ok: true, value: { exists: true } });
     f.runtime.ordinary = () => ({
@@ -1032,7 +1035,20 @@ describe("project.checkBranchExists scoped branch policy", () => {
       ok: true,
       value: { requiresSignedCommits: true, credentialRejected: true },
     });
-    await expect(read()).rejects.toMatchObject({
+    const release = Promise.withResolvers<void>();
+    const mixed = read(release.promise);
+    const tree = { projectId, ref: pair.baseBranch, scope: input.scope };
+    await expect(
+      cache.query({
+        retry: false,
+        queryKey: [["project", "listRepoFiles"], { input: tree, type: "query" }],
+        queryFn: () =>
+          Promise.reject(Object.assign(new Error("Denied"), { data: { code: "FORBIDDEN" } })),
+      }),
+    ).rejects.toThrow("Denied");
+    expect(ledger.pair(key).state).toBe("denied");
+    release.resolve();
+    await expect(mixed).rejects.toMatchObject({
       data: { code: "BAD_REQUEST", signingVeto: true },
     });
     expect(ledger.pair(key).state).toBe("denied");

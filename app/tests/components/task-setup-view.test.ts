@@ -3833,7 +3833,7 @@ describe("repository pair in a project with remotes", () => {
       ["gone", false],
       ["still there", true],
     ])(
-      "asks again for an outdated signing-rule answer; Retry finds the rule %s",
+      "retains a signing veto across a concurrent refusal; Retry finds the rule %s",
       async (_rule, current) => {
         const policy = () => rpcError("BAD_REQUEST", signedCommitsBaseMessage("main"));
         const ui = pairUi();
@@ -3845,8 +3845,7 @@ describe("repository pair in a project with remotes", () => {
         await heldRead("listRepoFiles", treeInput).resolve(listed);
         await ui.settle();
         expect(fakes.checkBranch).toHaveBeenCalledTimes(1);
-        // Refused again while the automatic read is out: the rule it reports
-        // was read before that refusal.
+        // A concurrent tree refusal invalidates a clear but not a veto.
         await heldRead("listRepoFiles", treeInput).fail("FORBIDDEN", "No access");
         recheck.reject(policy());
         await ui.settle();
@@ -3854,9 +3853,9 @@ describe("repository pair in a project with remotes", () => {
         await heldRead("listRepoFiles", treeInput).resolve(listed);
         for (let pass = 0; pass < 3; pass += 1) await ui.settle();
         expect(fakes.checkBranch).toHaveBeenCalledTimes(1);
-        expect(ui.message()).toBe("Branch not checked");
+        expect(ui.message()).toBe(signedCommitsBaseMessage("main"));
         expect(ui.retry("check")).not.toBeNull();
-        expect(ui.goDisabled()).toBe(false);
+        expect(ui.goDisabled()).toBe(true);
         // A keyboard Retry: a gone rule drops the line, so focus moves on; a
         // rule still there keeps it, with Retry as a Recheck of the branch.
         if (current) fakes.checkBranch.mockRejectedValueOnce(policy());
