@@ -67,9 +67,15 @@ export async function firstRelease(
     const start = d.at - 86400000;
     // Compare each earlier authenticated entry to its own source and gap
     // boundary. A pending receipt only awaits proof of listener overlap.
-    if (freshEntry && (!d.epoch || cut.entryFloor > start)) {
+    if (
+      freshEntry &&
+      (!d.epoch || cut.entryBounds.some((bound) => bound > start && bound <= d.at))
+    ) {
       d.pending = false;
       d.skip = "first_day";
+    } else if (freshEntry && cut.entryBounds.some((bound) => bound > d.at)) {
+      d.pending = false;
+      d.skip = "ambiguous_copy";
     } else if (cut.serviceSince <= start) {
       d.pending = false;
     } else if (cut.serviceSince > d.at || cut.since > d.at || cut.epoch !== d.epoch) {
@@ -95,7 +101,10 @@ export async function firstRelease(
   if (earlier) {
     actionResult.at = at;
     actionResult.epoch = cut?.entryEpoch ?? null;
-    actionResult.pending = actionResult.skip !== "first_day";
+    // A faster retry can prove an exact refusal, not that the earlier
+    // entry also occurred on the first day. Recompute only its comparison.
+    if (actionResult.skip) actionResult.skip = "ambiguous_copy";
+    actionResult.pending = true;
   }
   if (!actionResult.epoch) {
     actionResult.skip = "first_day";

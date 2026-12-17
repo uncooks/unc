@@ -3035,7 +3035,7 @@ describePostgres("remote webhook transport", () => {
       expect(await deliveries()).toEqual([]);
     });
 
-    it("held tag GitLab signed commit bypasses first day and same-generation recreation is independent", async () => {
+    async function gitlabReleaseOwner() {
       const row = await remote("project", "b", "shared", "gitlab");
       await installPat(row);
       const b = await activate(row);
@@ -3070,6 +3070,146 @@ describePostgres("remote webhook transport", () => {
           },
         }),
       );
+      return { b, taskId };
+    }
+
+    it.each(["reset before registration", "short listener", "retry before original"] as const)(
+      "held tag scheduled GitLab release after %s",
+      async (mode) => {
+        const { p, q, id } = await heldPeer();
+        const { b: a, taskId } = await gitlabReleaseOwner();
+        const b = await remote("sibling", "copy", "shared", "gitlab");
+        await first.db
+          .update(projectGitRemotes)
+          .set({
+            webhookEventsVersion: WEBHOOK_EVENTS_VERSION,
+            webhookSecret: encryptAppSecret(
+              {
+                table: "project_git_remotes",
+                column: "webhook_secret_ciphertext",
+                rowId: b.target.remoteId,
+              },
+              gitlabSecret,
+            ),
+          })
+          .where(eq(projectGitRemotes.id, b.target.remoteId));
+        const project = { id: 100, web_url: a.target.repoUrl };
+        const publication = Date.now() + 60000;
+        const release = {
+          project,
+          tag: "build/v1",
+          action: "update",
+          name: "release",
+          released_at: new Date(publication).toISOString(),
+        };
+        const send = (
+          listener: VerifiedListener,
+          row: Remote,
+          key: string,
+          pause?: ReturnType<typeof pauseBody>,
+        ) => signedDirect(row, key, release, "Release Hook", listener, pause);
+        function nextEntry(listener: VerifiedListener, at: number) {
+          const enter = listener.enter.bind(listener);
+          vi.spyOn(listener, "enter").mockImplementationOnce((handle) =>
+            enter(() => handle(new Date(at))),
+          );
+        }
+        async function expire() {
+          await first.query("delete from webhook_deliveries");
+          await first.query(
+            "delete from integration_inbox where event_type='gitlab.release.state'",
+          );
+        }
+        const skips = () =>
+          first.query(
+            "select action_result->>'skip' reason from integration_receipts where connection_key='forge-first-release:v1' order by reason",
+          );
+        expect((await send(p, a, "original-a")).status).toBe(200);
+        expect(await skips()).toEqual([{ reason: "first_day" }]);
+        await expire();
+        await coverDay(p, a);
+        let serving = p;
+        if (mode === "reset before registration") {
+          const owner = await env.session("registration race");
+          await owner.query("begin");
+          await owner.query("select key from instance_settings where key='git_release' for update");
+          const lost = q.stop(true);
+          let waiting;
+          try {
+            expect(await env.waitUntilBlocked(second, { operation: lost })).toContain(owner.pid);
+            nextEntry(p, Date.now() - 30000);
+            waiting = send(p, b, "b");
+            expect(
+              (await env.waitUntilBlocked(first, { operation: waiting })).length,
+            ).toBeGreaterThan(0);
+          } finally {
+            await owner.query("commit");
+          }
+          await lost;
+          expect((await waiting).status).toBe(200);
+        } else {
+          if (mode === "short listener") {
+            await q.stop();
+            await p.stop();
+            serving = new VerifiedListener(first.db, id);
+            await serving.start();
+          } else nextEntry(p, Date.now() - 30000);
+          const pause = pauseBody();
+          const original = send(serving, b, "b", pause);
+          await pause.reading;
+          try {
+            if (mode === "short listener") {
+              await first.db.transaction((tx) => serving.source(tx, b.target, "replacement"));
+            } else {
+              await q.stop(true);
+              expect((await send(p, b, "b")).status).toBe(200);
+              expect(await skips()).toEqual([{ reason: "first_day" }, { reason: "first_day" }]);
+            }
+          } finally {
+            pause.resume();
+            expect((await original).status).toBe(200);
+          }
+        }
+        const independent = mode === "short listener";
+        expect(await skips()).toEqual([
+          { reason: independent ? "first_day" : "ambiguous_copy" },
+          { reason: "first_day" },
+        ]);
+        await expire();
+        await coverDay(serving, a);
+        const push = {
+          project,
+          ref: "refs/tags/" + release.tag,
+          after: headSha,
+          checkout_sha: headSha,
+          event_created_at: new Date().toISOString(),
+        };
+        expect((await signedDirect(a, "signed-tag", push, "Tag Push Hook", serving)).status).toBe(
+          200,
+        );
+        await serving.run(() => tagJob(second.db).drain());
+        await serving.run(() => processPending(second.db));
+        expect(
+          (await deliveries()).filter((d) => d.taskId === taskId && d.decision === "followup"),
+        ).toHaveLength(1);
+        // Same scheduled publication, now published and inside the proof window.
+        nextEntry(serving, publication + 1000);
+        expect((await send(serving, a, "new-a")).status).toBe(200);
+        await serving.run(() => tagJob(second.db).drain());
+        await serving.run(() => processPending(second.db));
+        expect(
+          (await deliveries()).filter((d) => d.taskId === taskId && d.decision === "followup"),
+          JSON.stringify(
+            await first.query(
+              "select access_target#>>'{frozen,refusal}' reason from integration_inbox where event_type='gitlab.release.state'",
+            ),
+          ),
+        ).toHaveLength(independent ? 1 : 2);
+      },
+    );
+
+    it("held tag GitLab signed commit bypasses first day and same-generation recreation is independent", async () => {
+      const { b, taskId } = await gitlabReleaseOwner();
       const project = { id: 100, web_url: b.target.repoUrl },
         tag = "build/v1";
       for (const id of ["push", "push", "recreate"]) {

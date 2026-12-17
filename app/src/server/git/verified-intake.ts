@@ -24,7 +24,7 @@ const current = new AsyncLocalStorage<{
   seq?: number;
   authenticated?: boolean;
   failedBody?: boolean;
-  registration?: Pick<Intake, "gap" | "sources">;
+  registration?: Pick<Intake, "gap" | "sources"> & { earliest: number };
 }>();
 
 // The locked clearance row serializes all serving generations. An idle registration
@@ -146,7 +146,11 @@ export class VerifiedListener {
           peer.slots.push({ seq, at: +time });
           // This parsed snapshot stays request-local. Only authenticated
           // admission can select a source; later resets still fence settlement.
-          return { gap: i.gap, sources: i.sources };
+          return {
+            gap: i.gap,
+            sources: i.sources,
+            earliest: Math.min(...Object.values(i.peers).map((peer) => peer.start)),
+          };
         }),
       );
     } catch (error) {
@@ -220,12 +224,15 @@ export class VerifiedListener {
         return !repository || s?.repository === repository ? s : undefined;
       };
       const source = matching(i);
-      const entry = current.getStore()?.registration ?? i;
+      const registration = current.getStore()?.registration;
+      const entry = registration ?? i;
       const original = matching(entry);
       const earliest = Math.min(...peers.map((o) => o.start));
       return {
         entryEpoch: original?.epoch ?? null,
-        entryFloor: Math.max(entry.gap, original?.start ?? now),
+        // Do not collapse these into max(): a reset after entry can neither
+        // prove a first-day original nor erase an earlier short history.
+        entryBounds: [entry.gap, original?.start ?? now, registration?.earliest ?? earliest],
         serviceSince: start,
         possibleServiceSince: earliest,
         since: Math.max(start, i.gap, source?.start ?? now),
