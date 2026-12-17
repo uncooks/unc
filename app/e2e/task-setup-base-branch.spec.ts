@@ -786,10 +786,34 @@ async function stubRemoteProviders(
       ...identity,
     });
   };
+  /** A branch check travels on its own request: answer it alone, as the server would. */
+  const interceptAlone = async (route: Route, url: URL) => {
+    const path = decodeURIComponent(url.pathname.split("/api/trpc/")[1] ?? "");
+    const raw = url.searchParams.get("input");
+    if (route.request().method() !== "GET" || path !== "project.checkBranchExists" || raw === null)
+      return route.fallback();
+    const read = scoped(
+      path,
+      superjson.deserialize<StubInput>(
+        JSON.parse(raw) as Parameters<typeof superjson.deserialize>[0],
+      ),
+    );
+    if (!read) return route.fallback();
+    try {
+      const entry = await answer(read);
+      const status =
+        "error" in entry
+          ? superjson.deserialize<{ data: { httpStatus: number } }>(entry.error).data.httpStatus
+          : 200;
+      await route.fulfill({ status, contentType: "application/json", body: JSON.stringify(entry) });
+    } finally {
+      settled.push(`${read.procedure}:${read.remoteId}:${read.baseBranch}`);
+    }
+  };
   const intercept = async (route: Route) => {
     const request = route.request();
     const url = new URL(request.url());
-    if (!url.searchParams.has("batch")) return route.fallback();
+    if (!url.searchParams.has("batch")) return interceptAlone(route, url);
     const procedures = decodeURIComponent(url.pathname.split("/api/trpc/")[1] ?? "").split(",");
     const post = request.method() === "POST";
     const setupIndex = post ? -1 : procedures.indexOf("task.repositorySetup");
@@ -1559,8 +1583,10 @@ test.describe("task setup: base branch with several remotes", () => {
       workflowId: workflowFor.get(bareProjectId) ?? "",
       title: "No project URL",
     });
+    // The project was created without a repository; its view reports the
+    // default remote's address, never one of its own.
     const project = await client.project.get.query({ id: bareProjectId });
-    expect(project.repoUrl).toBeNull();
+    expect(project.repoUrl).toBe("https://github.com/org/bare");
     const runtime = await startableRuntime(client, bareProjectId);
     const stub = await stubRemoteProviders(page, { remotes, ready: () => ready });
     const gate = await gateCommandProcedure(page, "task.startTask");
