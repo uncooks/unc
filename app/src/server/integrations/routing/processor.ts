@@ -1170,10 +1170,13 @@ async function runIntegrationDeliveryAttempt(
   }
 }
 
-const integrationDeliveryExternalClaim = (lane: RoutingDeliveryLane) => ({
+const integrationDeliveryExternalClaim = (
+  lane: RoutingDeliveryLane,
+  options?: { boundedLocks: boolean },
+) => ({
   externalSuppressed: inboundDeliveryCauseSuppressedSql(),
   externalSettlement: async (owner: AppDbOrTx, row: InboxDelivery) => {
-    await settleExhaustedRoutingDelivery(owner, { row, retryGaveUpAtExact: null }, lane);
+    await settleExhaustedRoutingDelivery(owner, { row, retryGaveUpAtExact: null }, lane, options);
   },
 });
 const runnableDeliverySql = (lane: RoutingDeliveryLane, now?: Date | SQL) =>
@@ -1287,7 +1290,7 @@ function createRoutingDeliveryJob(
   );
   const claim = defineDueClaim({
     ...integrationDeliveryColumns,
-    ...integrationDeliveryExternalClaim(lane),
+    ...integrationDeliveryExternalClaim(lane, { boundedLocks: true }),
     directRangeClaim: true,
     name,
     extraPredicate: (now) => runnableDeliverySql(lane, now),
@@ -1328,7 +1331,15 @@ function createRoutingDeliveryJob(
           await expireStagedIdentities(db, limit);
           signal?.throwIfAborted();
         }
-        const claimed = await claimDueRows(owner, claim, { limit, now });
+        const claimed = await claimDueRows(owner, claim, {
+          limit,
+          now,
+          deferMixedSettlement: (settle) => {
+            runAfterCommit(owner, "routing suppressed deliveries", (root) =>
+              routingWorkerBoundary(() => settle(root)),
+            );
+          },
+        });
         // Expired-lease completion can exhaust the retry budget. Never make
         // committed leases wait for the sweep's separate watchdog or publication.
         if (claimed.length)
@@ -1553,7 +1564,7 @@ async function settleRoutingLaneExhaustion(
     if (seen.has(inspectedId)) continue;
     seen.add(inspectedId);
     if (!row?.id || owner !== lane) continue;
-    await settleExhaustedRoutingDelivery(db, { row, retryGaveUpAtExact }, lane, signal);
+    await settleExhaustedRoutingDelivery(db, { row, retryGaveUpAtExact }, lane, { signal });
   }
 }
 
@@ -1564,7 +1575,7 @@ async function settleExhaustedRoutingDelivery(
     retryGaveUpAtExact: string | null;
   },
   lane: RoutingDeliveryLane,
-  signal?: AbortSignal,
+  { signal, boundedLocks }: { signal?: AbortSignal; boundedLocks?: boolean } = {},
 ): Promise<boolean> {
   signal?.throwIfAborted();
   try {
@@ -1574,7 +1585,7 @@ async function settleExhaustedRoutingDelivery(
       await disableTransactionJit(tx);
       // The sweep also writes receipts, parked inputs and events. Roll back
       // this candidate on secondary lock contention and continue the page.
-      if (signal) await tx.execute(sql`SET LOCAL lock_timeout = '100ms'`);
+      if (signal || boundedLocks) await tx.execute(sql`SET LOCAL lock_timeout = '100ms'`);
       if (lane === "staged-forge") {
         const [loaded] = await tx
           .select({ inbox: integrationInbox })

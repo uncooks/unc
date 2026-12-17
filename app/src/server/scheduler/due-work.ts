@@ -509,6 +509,8 @@ export interface DueClaimDefinition<
 }
 
 export interface DueClaimPollOptions {
+  /** A mixed batch can hand off unleased, recheckable settlements before returning leases. */
+  deferMixedSettlement?: (settle: (root: AppDb) => Promise<void>) => void;
   limit: number;
   now?: Date;
   leaseMs?: number;
@@ -678,7 +680,13 @@ export async function claimDueRows<T extends PgTable, K extends DueRowKey<T>>(
     if (!poll) throw new TypeError("due claim poll options missing");
     assertClaimInputs(poll.limit, poll.leaseMs);
     if (await source.idleMiss(db, poll.now)) return [];
-    return claimRows(db, source.columns, poll.now, (tx, at) => source.query(tx, { ...poll, at }));
+    return claimRows(
+      db,
+      source.columns,
+      poll.now,
+      (tx, at) => source.query(tx, { ...poll, at }),
+      poll.deferMixedSettlement,
+    );
   }
   assertClaimInputs(source.limit, source.leaseMs);
   if (
@@ -747,6 +755,7 @@ async function claimRows<T extends PgTable, K extends DueRowKey<T>>(
   options: DueRowColumns<T, K>,
   now: Date | undefined,
   statement: (tx: AppDbOrTx, at: Date) => SQL,
+  deferMixedSettlement?: DueClaimPollOptions["deferMixedSettlement"],
 ): Promise<DueRow<T, K>[]> {
   const settlement = settlementOf(options);
   const claimedBatch = await withoutJit(db, async (tx) => {
@@ -842,7 +851,14 @@ async function claimRows<T extends PgTable, K extends DueRowKey<T>>(
     return { runnable, settlements, at };
   });
   // No lease is assigned to filtered candidates; their owner-prefix settler rechecks current state.
-  for (const row of claimedBatch.settlements) await settlement?.(db, row, { now: claimedBatch.at });
+  if (settlement && claimedBatch.settlements.length) {
+    const settle = async (owner: AppDbOrTx) => {
+      for (const row of claimedBatch.settlements)
+        await settlement(owner, row, { now: claimedBatch.at });
+    };
+    if (claimedBatch.runnable.length && deferMixedSettlement) deferMixedSettlement(settle);
+    else await settle(db);
+  }
   return claimedBatch.runnable;
 }
 

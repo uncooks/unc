@@ -3455,6 +3455,82 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     });
   }
 
+  it("returns and runs a healthy lease before mixed suppression settles against a busy receipt", async () => {
+    const { deferredPostCommitWork } =
+      await import("@/server/task-state/effects/deferred-dispatch");
+    const work: import("@/server/task-state/effects/deferred-dispatch").DeferredPostCommitWork[] =
+      [];
+    const f = await runningOwner();
+    const suppressed = await admitOwner(f);
+    const healthy = await admitOwner(f);
+    await seed.query(
+      `UPDATE integration_inbox SET provider='slack',connection_key='witness'
+       WHERE id=(SELECT inbox_id FROM integration_inbox_deliveries WHERE id=$1)`,
+      [suppressed.deliveryId],
+    );
+    // Give each arm its first due row in the shared fixture database.
+    const due = new Date(-1);
+    await seed.query(
+      `UPDATE integration_inbox_deliveries SET due_at=$3,
+        prepared_occurrence=CASE WHEN id=$1 THEN NULL ELSE prepared_occurrence END
+       WHERE id IN ($1,$2)`,
+      [suppressed.deliveryId, healthy.deliveryId, due],
+    );
+    await seed.query(
+      `INSERT INTO external_failure_causes
+        (id,account_id,system,scope_key,credential_key,work_kind,first_failed_at)
+       VALUES ($1,$2,'slack','integration:witness','slack:witness',
+         'slack_inbound_enrichment:conversations.replies',now()-interval '25 hours')`,
+      [randomUUID(), f.accountId],
+    );
+    const job = createIntegrationDeliveryJob(first.db);
+    const pager = await env.session("unlinked suppression");
+    const observed = instrumentPostgresPool(pager.db.$client);
+    await keeper.query("BEGIN");
+    try {
+      await keeper.query("SELECT id FROM integration_receipts WHERE id=$1 FOR NO KEY UPDATE", [
+        suppressed.receiptId,
+      ]);
+      // Hold post-commit work until the healthy lease has actually run.
+      const claims = await deferredPostCommitWork.run(work, () =>
+        job.claim(first.db, { limit: 1 }),
+      );
+      expect(claims.map((row) => row.id)).toEqual([healthy.deliveryId]);
+      const [row] = claims;
+      if (!row) throw new Error("Missing healthy delivery");
+      await job.complete(row, await job.run(row));
+      expect(
+        await env.readCommitted("SELECT decision FROM integration_receipts WHERE id=$1", [
+          healthy.receiptId,
+        ]),
+      ).toEqual([{ decision: "followup" }]);
+
+      observed.start();
+      for (const effect of work) await effect.run(pager.db);
+      observed.stop();
+      expect(
+        observed.queries.some(
+          (q) => q.errorCode === "55P03" && /update "integration_receipts"/i.test(q.sql),
+        ),
+      ).toBe(true);
+      expect(
+        await env.readCommitted(
+          "SELECT status, claim_token FROM integration_inbox_deliveries WHERE id=$1",
+          [suppressed.deliveryId],
+        ),
+      ).toEqual([{ status: "pending", claim_token: null }]);
+    } finally {
+      await keeper.query("ROLLBACK");
+      observed.restore();
+    }
+    expect(await job.claim(first.db, { limit: 1, now: due })).toEqual([]);
+    expect(
+      await env.readCommitted("SELECT decision, reason FROM integration_receipts WHERE id=$1", [
+        suppressed.receiptId,
+      ]),
+    ).toEqual([{ decision: "refused", reason: "external_cause_blocked" }]);
+  });
+
   async function seedFollowupMail(f: Owner, entry: Awaited<ReturnType<typeof admitOwner>>) {
     await seed.db
       .update(integrationInboxDeliveries)
