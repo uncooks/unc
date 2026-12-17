@@ -606,6 +606,7 @@ async function seedInboxBacklog(
   backlog: number,
   root?: string,
   fixedDecisionFixture = false,
+  staged = false,
 ) {
   // Give both decision scale fixtures the same first five identities and insertion order.
   // Expiry fixtures instead place the eligible rows at the back of the heap.
@@ -628,7 +629,7 @@ async function seedInboxBacklog(
       INSERT INTO integration_inbox(id,account_id,provider,connection_key,occurrence_id,payload_hash,
         event_class,event_type,actor,envelope,payload,access_target,received_at,created_at)
       SELECT md5($2 || '-inbox-' || n)::uuid,$1,'fixture',$2,'occ-' || n,repeat('a',64),
-        'fresh','message','{}','{}','{}','{}',created_at,created_at FROM rows ORDER BY n
+        'fresh','message','{}','{}','{}',$7::jsonb,created_at,created_at FROM rows ORDER BY n
     )
     INSERT INTO integration_inbox_deliveries(id,inbox_id,account_id,receipt_id,decision_due_at,
       decision_retry_not_before,decision_state,admitted_at)
@@ -639,7 +640,15 @@ async function seedInboxBacklog(
       '{"phase":"awaiting","nextSequence":1,"drainedThrough":0,"runtimeThrough":0,"fallbackThrough":0}',created_at
     FROM rows ORDER BY n
   `,
-    [accountId, prefix, backlog, root ?? null, BATCH, fixedDecisionFixture],
+    [
+      accountId,
+      prefix,
+      backlog,
+      root ?? null,
+      BATCH,
+      fixedDecisionFixture,
+      JSON.stringify(staged ? { frozen: { mode: "remote_ingress" } } : {}),
+    ],
   );
 }
 
@@ -1997,6 +2006,79 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
       await observer.query("ROLLBACK");
     }
   }, 120_000);
+
+  it.each(["scalar", "staged-forge"] as const)(
+    "filters 100,000 due foreign deliveries before buffering or suppressing %s claims",
+    async (lane) => {
+      if (!observer) throw new Error("missing plan observer");
+      const staged = lane === "staged-forge";
+      const { createStagedForgeDeliveryJob } =
+        await import("@/server/integrations/routing/processor");
+      const claim = staged
+        ? createStagedForgeDeliveryJob(db)
+            .planCases()
+            .find((item) => item.key === "staged-forge-inbox-delivery:claim")
+        : cases.find((item) => item.key === "integration-inbox-delivery:claim");
+      if (!claim) throw new Error("missing lane claim plan");
+      const { accountId } = await scaffoldTask(db, { withWorker: false });
+      await observer.query("BEGIN");
+      try {
+        await seedInboxBacklog(
+          observer,
+          accountId,
+          "foreign",
+          100_000 - BATCH,
+          undefined,
+          false,
+          !staged,
+        );
+        await observer.query(
+          "UPDATE integration_inbox_deliveries SET due_at='2020-01-01' WHERE account_id=$1",
+          [accountId],
+        );
+        for (const matches of [0, 4]) {
+          if (matches) {
+            await seedInboxBacklog(observer, accountId, "local", 0, undefined, false, staged);
+            await observer.query(`UPDATE integration_inbox_deliveries SET due_at='2020-01-02'
+              WHERE id IN (SELECT md5('local-delivery-' || n)::uuid FROM generate_series(1,4) n)`);
+          }
+          await observer.query(
+            "ANALYZE integration_inbox; ANALYZE integration_inbox_deliveries; ANALYZE external_failure_causes; ANALYZE external_failure_blocked_work",
+          );
+          const plan = await analyzeCase(claim, true);
+          expect(plan["Actual Rows"]).toBe(matches);
+          expect(plan).toMatchObject({ "Temp Written Blocks": 0, "Temp Read Blocks": 0 });
+          const all = nodes(plan);
+          for (const name of ["CTE eligible", "CTE candidates", "CTE claimed"]) {
+            expect(all.find((n) => n["Subplan Name"] === name)?.["Actual Rows"], name).toBe(
+              matches,
+            );
+          }
+          const scans = all.filter((n) => n["Relation Name"] === "integration_inbox");
+          expect(scans).toHaveLength(1);
+          const [scan] = scans;
+          if (!scan) throw new Error("missing inbox scan");
+          const visits =
+            (scan["Actual Rows"] + (scan["Rows Removed by Filter"] ?? 0)) * scan["Actual Loops"];
+          expect(visits).toBeLessThanOrEqual(100_000 + BATCH);
+          if (staged) expect(scan["Actual Loops"]).toBe(1);
+          else expectBoundedScans(plan, ["integration_inbox"], 100_000 + BATCH);
+          for (const n of all) {
+            if (n["Node Type"] === "Sort") expect(n["Actual Rows"]).toBeLessThanOrEqual(matches);
+            if (
+              n["Relation Name"] === "external_failure_causes" ||
+              n["Relation Name"] === "external_failure_blocked_work"
+            )
+              expect(n["Actual Loops"]).toBeLessThanOrEqual(matches);
+          }
+        }
+      } finally {
+        await observer.query("ROLLBACK");
+        await reclaimStructuralBacklog(observer);
+      }
+    },
+    120_000,
+  );
 });
 
 describePostgres("due-work plan guard negative controls", () => {

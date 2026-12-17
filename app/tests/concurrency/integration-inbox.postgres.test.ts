@@ -3482,8 +3482,8 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     );
     const kind = `inline-press-${randomUUID()}`;
     registerCapabilityHandler(kind, {
-      authorize: async () => ({ ok: true }),
-      execute: async () => ({ accepted: true }),
+      authorize: () => Promise.resolve({ ok: true }),
+      execute: () => Promise.resolve({ accepted: true }),
     });
     const input = f.occurrence();
     input.eventClass = "capability_press";

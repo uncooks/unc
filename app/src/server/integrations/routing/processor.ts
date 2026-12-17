@@ -14,7 +14,7 @@ import {
   isForgeRuntimeWaitCode,
   publicRoutingRetryReason,
 } from "./runtime-wait";
-import { routingRuntimeNotHeldSql } from "@/server/runtime/repository-reach";
+import { deliveryClaimClass, runnableDeliverySql } from "./delivery-claim";
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import { onCollectorDiscard, runAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import { describeDbError } from "@/server/db/error";
@@ -37,8 +37,6 @@ import {
   inboundFailureObservationSql,
   inboundDeliverySuppressedSql,
   inboundDeliveryCauseSuppressedSql,
-  deliveryClaimSuppressionSql,
-  inboundDeliveryHasBlockedWorkSql,
 } from "./external-failure-sql";
 import { routeExternalBot } from "./passive-context";
 import { readEarlyIgnoredDisposition } from "./early-disposition";
@@ -96,7 +94,7 @@ import {
   discardStagedSubject,
   routeIdentityHeldDeletion,
 } from "./mutations";
-import { and, or, sql, eq, isNull, isNotNull, inArray, gt, type SQL } from "drizzle-orm";
+import { and, or, sql, eq, isNull, isNotNull, gt } from "drizzle-orm";
 import type { JsonValue } from "@/lib/json-value";
 import { getDb, type AppDb } from "@/server/db/client";
 import type { CandidateSnapshot, RenderedIntent, IntegrationActor } from "@/server/db/json-types";
@@ -113,7 +111,6 @@ import type { Tx } from "@/server/task-state/tx";
 import {
   claimDueRows,
   completeDueRow,
-  defineDueClaim,
   registeredDueWorkJobs,
   registerDueWorkJob,
   runDueWorkJobBatch,
@@ -1181,12 +1178,6 @@ const integrationDeliveryExternalClaim = (
     await settleExhaustedRoutingDelivery(owner, { row, retryGaveUpAtExact: null }, lane, options);
   },
 });
-const runnableDeliverySql = (now?: Date | SQL) =>
-  sql`${inArray(integrationInboxDeliveries.status, ["pending", "held", "awaiting_decision", "awaiting_identity"])}
-    AND ${integrationInboxDeliveries.retryGaveUpAt} IS NULL
-    AND ${routingRuntimeNotHeldSql("integration_inbox_deliveries", now)}
-    AND NOT ${inboundDeliveryHasBlockedWorkSql(sql`${integrationInboxDeliveries.id}`)}`;
-
 async function processIntegrationDeliveryInternal(
   db: AppDb,
   id: string,
@@ -1289,14 +1280,12 @@ function createRoutingDeliveryJob(
   const clock = options.clock ?? (() => performance.now());
   const sweep = routingRecoveryGate("routing exhausted sweep", clock, true);
   const settleSuppressed = routingRecoveryGate("routing suppressed deliveries", clock, false);
-  const claim = defineDueClaim({
-    ...integrationDeliveryColumns,
-    ...integrationDeliveryExternalClaim(lane, { boundedLocks: true }),
-    directRangeClaim: true,
+  const DeliveryClaim = deliveryClaimClass();
+  const claim = new DeliveryClaim(
     name,
-    extraPredicate: runnableDeliverySql,
-    externalSuppressed: deliveryClaimSuppressionSql(lane),
-  });
+    lane,
+    integrationDeliveryExternalClaim(lane, { boundedLocks: true }).externalSettlement,
+  );
   return {
     planCases: () => [
       ...claim.planCases(),

@@ -5,6 +5,7 @@ import { ensureRegistration } from "@/server/unc-cloud/registration";
 import { UNC_CLOUD_PATHS } from "@/server/unc-cloud/protocol";
 import * as dueWorkModule from "@/server/scheduler/due-work";
 import { dialectOf } from "@/server/db/compiled-sql";
+import { deliveryClaimClass } from "@/server/integrations/routing/delivery-claim";
 import { runTasklessExpiry, type TasklessExpiryEntry } from "@/server/scheduler/taskless-expiry";
 import { EMAIL_OUTBOX_LEASE_MS } from "@/server/email/outbox";
 import { PENDING_INPUT_CANCELLATION_LEASE_MS } from "@/server/engine/pending-input-cancellations";
@@ -738,12 +739,14 @@ describe("compiled due claims", () => {
       includeBackgroundRefresh: true,
     });
     const query = vi.spyOn(dueWorkModule.DueClaim.prototype, "query");
+    const deliveryQuery = vi.spyOn(deliveryClaimClass().prototype, "query");
     const render = vi.spyOn(dialectOf(db), "sqlToQuery");
     const uncompiled: string[] = [];
     const claiming: string[] = [];
     try {
       for (const name of registeredDueWorkJobs()) {
         query.mockClear();
+        deliveryQuery.mockClear();
         render.mockClear();
         await runDueWorkJobBatch(db, name).catch(() => undefined);
         const claimed = render.mock.results.some(
@@ -753,10 +756,12 @@ describe("compiled due claims", () => {
         );
         if (!claimed) continue;
         claiming.push(name);
-        if (query.mock.calls.length === 0) uncompiled.push(name);
+        const expected = name === "integration-inbox-delivery" ? deliveryQuery : query;
+        if (expected.mock.calls.length === 0) uncompiled.push(name);
       }
     } finally {
       query.mockRestore();
+      deliveryQuery.mockRestore();
       render.mockRestore();
     }
     expect(claiming).toEqual(
