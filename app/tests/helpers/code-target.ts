@@ -10,6 +10,7 @@ export async function installTestCodeTarget(
   taskId: string,
   options: {
     branch?: string;
+    forgeRepoId?: string;
     initialHeadSha?: string;
     remoteHeadSha?: string | null;
     adoptFromSha?: string | null;
@@ -27,7 +28,11 @@ export async function installTestCodeTarget(
     throw new Error("Missing target fixture repository");
   const target = taskCodeTargetSchema.parse({
     kind: "trigger_pr_head",
-    repository: { repoUrl: project.repoUrl, provider: project.gitProvider, forgeRepoId: null },
+    repository: {
+      repoUrl: project.repoUrl,
+      provider: project.gitProvider,
+      forgeRepoId: options.forgeRepoId ?? null,
+    },
     branch: options.branch ?? "b1",
     baseBranch: "main",
     initialHeadSha: options.initialHeadSha ?? "a".repeat(40),

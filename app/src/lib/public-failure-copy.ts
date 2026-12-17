@@ -37,6 +37,7 @@ export const publicFailureCopy = {
     "The branch has no commits beyond the base branch. Commit work on the branch, then push again",
   pr_base_missing:
     "The pull request's base branch does not exist on the forge. Create it or change the task's base branch, then retry",
+  signed_commits_required: "This branch requires signed commits. unc cannot push to it.",
   protected_branch:
     "The forge's branch protection refused the operation. Adjust the protection rules or use a pull request, then retry",
   merge_conflict: "The branch conflicts with its base. Resolve the conflict, then retry",

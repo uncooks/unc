@@ -2599,6 +2599,7 @@ describe("RuntimeGitProvider", () => {
 });
 
 describe("GitHub App credentials", () => {
+  const binding = { accountId: ACCOUNT, integrationId: "provider-app", epoch: 0 };
   beforeEach(async () => {
     await db.insert(accountIntegrations).values({
       id: "provider-app",
@@ -2790,8 +2791,8 @@ describe("GitHub App credentials", () => {
           ? { issues: "read", metadata: "read" }
           : { pull_requests: "read", metadata: "read" };
       expect(mint.mock.calls).toEqual([
-        [4242, { repositoryIds: [17], permissions, fresh: false }],
-        [4242, { repositoryIds: [17], permissions, fresh: true }],
+        [4242, { binding, repositoryIds: [17], permissions, fresh: false }],
+        [4242, { binding, repositoryIds: [17], permissions, fresh: true }],
       ]);
       expect(vi.mocked(sendRuntimeCommand).mock.calls).toHaveLength(2);
       for (const call of vi.mocked(sendRuntimeCommand).mock.calls) {
@@ -2846,6 +2847,7 @@ describe("GitHub App credentials", () => {
       actor: null,
     });
     expect(mint).toHaveBeenCalledWith(4242, {
+      binding,
       repositoryIds: [17],
       permissions: expected,
       fresh: undefined,

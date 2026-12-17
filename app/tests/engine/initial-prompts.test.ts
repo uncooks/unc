@@ -1,3 +1,4 @@
+import { scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 import { AGENT_AUDIENCE_ALL, AGENT_AUDIENCE_BITS, type AgentAudience } from "@/lib/guardrails";
 import { DOCUMENT_LIMITS } from "@/lib/document-markdown";
 import { joinPromptParts, type PromptPart } from "@/server/engine/prompt-parts";
@@ -748,7 +749,11 @@ describe("unified-coordinator-context", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         // Default scaffold: coordinator + a non-validator "dev" worker role.
-        const s = await scaffoldTask(db, { taskSlug: "multi", taskNumber: 3, withWorker: false });
+        const s = await scaffoldVerifiedGitTask(db, {
+          taskSlug: "multi",
+          taskNumber: 3,
+          withWorker: false,
+        });
         expect(await isSoloTask(db, s.taskId)).toBe(true);
 
         const prompt = await buildCoordinatorInitialPrompt(db, {

@@ -1,3 +1,11 @@
+import { RuntimeGitProvider } from "@/server/git/provider";
+import {
+  fixtureGitProbe,
+  seedVerifiedGitAgents,
+  seedVerifiedGitCoordinator,
+  seedVerifiedGitTaskAgents,
+  verifiedGitExecution,
+} from "../helpers/verified-git-execution";
 import { GENERAL_DOCUMENT_KIND_NAME } from "@/lib/document-markdown";
 import {
   grantDocumentAttachmentAsHuman,
@@ -137,7 +145,7 @@ import {
   parseUncRef,
 } from "@/lib/unc-ref";
 import type { LegacyTaskStatus } from "@/lib/task-state/events";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { markTaskSeen } from "@/server/trpc/routers/task-seen";
 import { isDraftUnseen } from "@/lib/task-unseen";
 import { and, asc, desc, eq, inArray, like, sql } from "drizzle-orm";
@@ -820,6 +828,11 @@ async function makeGoal(db: TestDb, options: { planning?: boolean } = {}) {
     requirePlanApproval: options.planning ?? false,
     coordinatorState: "working",
   });
+  await seedVerifiedGitCoordinator(db, s);
+  const probe = vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(fixtureGitProbe);
+  onTestFinished(() => {
+    probe.mockRestore();
+  });
   if (!options.planning) {
     await db.update(taskStates).set({ phase: "execute" }).where(eq(taskStates.taskId, s.taskId));
   }
@@ -911,6 +924,7 @@ async function insertChild(
       agentConfig: { type: "claude", model: "sonnet" },
       worktreePath: "/wc",
       branchName: "child-branch",
+      ...verifiedGitExecution(s.projectId),
       runtimeId: goalCoordinator?.runtimeId ?? null,
       wireName: "coordinator",
       instanceIndex: 1,
@@ -4880,6 +4894,7 @@ describe("goal-child Plan review flow", () => {
         validationEffort: "light",
       });
       child.projectId = goal.projectId;
+      await seedVerifiedGitTaskAgents(db, child);
       await makeWorkerValidator(db, child.workerRoleId);
       const childSession = buildMcpSession(child, "coordinator", {
         taskKind: "regular",
@@ -5077,7 +5092,10 @@ async function goalChildPlan(
     validationEffort,
   });
   child.projectId = goal.projectId;
-  if (input.withValidator) await makeWorkerValidator(db, child.workerRoleId);
+  if (input.withValidator) {
+    await seedVerifiedGitTaskAgents(db, child);
+    await makeWorkerValidator(db, child.workerRoleId);
+  }
   const childSession = buildMcpSession(child, "coordinator", {
     taskKind: "regular",
     requirePlanApproval: true,
@@ -6727,6 +6745,7 @@ describe("goalie request_validation provisions a validator per pass", () => {
       relatedTaskId: goal.taskId,
     });
     child.projectId = goal.projectId;
+    await seedVerifiedGitTaskAgents(db, child);
     const result = await seedSubmittedGoalChildResultFixture(db, child.taskId);
     return { child, result };
   }
@@ -6896,6 +6915,11 @@ describe("goalie request_validation provisions a validator per pass", () => {
         state: "idle",
         roleNamePrefix: "reviewer",
       });
+      await seedVerifiedGitAgents(
+        db,
+        goal,
+        topology.validators.map(({ agent }) => agent.id),
+      );
       const existing = topology.validators[0]?.agent;
       if (!existing) throw new Error("validator fixture missing");
       const role = slugOf("reviewer-1");
@@ -6950,6 +6974,11 @@ describe("goalie request_validation provisions a validator per pass", () => {
         state: "unknown",
         roleNamePrefix: "check",
       });
+      await seedVerifiedGitAgents(
+        db,
+        goal,
+        topology.validators.map(({ agent }) => agent.id),
+      );
       const { result } = await goalChildResult(db, goal, 2);
       const before = (await goalAgents(db, goal.taskId)).length;
       const response = await mcpRequestValidation(
@@ -7061,6 +7090,7 @@ describe("goalie request_validation provisions a validator per pass", () => {
         validationEffort: "off",
       });
       child.projectId = goal.projectId;
+      await seedVerifiedGitTaskAgents(db, child);
       const result = await seedSubmittedResultV2(db, child.taskId, { attemptNumber: 2 });
       const old = await seedValidationRound(db, child, {
         target: {

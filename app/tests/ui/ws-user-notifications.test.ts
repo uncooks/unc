@@ -173,7 +173,10 @@ async function retainAfterCleanup(
     expect(purgeRejected).toBe(true);
     const refused = dispatched.splice(0);
     expect(refused.map(({ runtimeId, command }) => [runtimeId, command])).toEqual([
-      [runtimeId, { type: "RemoveWorktree", expectedAgentId: agentId, ...address }],
+      [
+        runtimeId,
+        { type: "RemoveWorktree", expectedAgentId: agentId, ...address, ...FIXTURE_GIT_ROUTE },
+      ],
       [
         runtimeId,
         { type: "PurgeAgentSession", taskId: f.taskId, agentId, ...address, ...FIXTURE_GIT_ROUTE },
