@@ -441,7 +441,7 @@ export async function replacementOpen(db: AppDbOrTx, root: InboxDelivery, awaiti
         eq(d.decisionGeneration, root.decisionGeneration),
         sql`${d.decisionExpiresAt}>clock_timestamp()`,
         awaiting
-          ? sql`${d.decisionReserved} AND ${d.decisionState}->>'phase'='awaiting'`
+          ? sql`${d.decisionReserved} AND ${d.decisionGroupId} IS NULL AND ${d.decisionState}->>'replacementCutoff'='true' AND ${d.decisionState}->>'phase'='awaiting'`
           : undefined,
       ),
     );

@@ -2266,6 +2266,108 @@ describePostgres("core DM decision protocol", () => {
     },
   );
 
+  async function retainedHistory(
+    live: Awaited<ReturnType<typeof row>>,
+    taskId: string,
+    end: number,
+    skip: number,
+  ) {
+    await seed.db.execute(sql`
+        WITH history AS (
+          INSERT INTO integration_inbox
+            (account_id,provider,connection_key,occurrence_id,payload_hash,task_id,event_class,event_type,subject_key,actor,envelope,payload,access_target,received_at)
+          SELECT account_id,provider,connection_key,occurrence_id||'-retained-'||n,payload_hash,task_id,event_class,event_type,n::text,actor,envelope,payload,access_target,received_at
+          FROM integration_inbox,generate_series(2,${end}::int) n
+          WHERE id=${live.inboxId} AND n NOT IN (${skip},${skip + 1})
+          RETURNING id,account_id,subject_key
+        )
+        INSERT INTO integration_inbox_deliveries
+          (inbox_id,account_id,subject_key,decision_group_id,decision_key,decision_generation,decision_sequence,decision_runtime_settled_at,task_id,status,decision,settled_at)
+        SELECT id,account_id,subject_key,${live.id},${live.decisionKey},${live.decisionGeneration},subject_key::int,now(),${taskId},'settled','followup',now()
+        FROM history`);
+  }
+  it("continues paged runtime proof after parking an exhausted missing fallback", async () => {
+    const f = await fixture();
+    try {
+      const { first, second, taskId } = await selectedExisting(f);
+      const agent = await f.startTask(taskId);
+      await seed.db.transaction((tx) => armTaskInputMailbox(tx, taskId));
+      await drainTaskInputMailbox(taskId, seed.db);
+      const dispatch = async () => {
+        await dispatchPendingInputsForAgent(left.db, agent.id);
+        await flushBackgroundWork();
+      };
+      await dispatch();
+      const [input] = await seed.db
+        .select()
+        .from(pendingAgentInputs)
+        .where(eq(pendingAgentInputs.integrationDeliveryId, first.id));
+      if (!input?.sentSpawnIncarnationId) throw new Error("Missing first send");
+      const live = await row(first.id);
+      if (!live.decisionState) throw new Error("Missing group");
+      const missing = randomUUID();
+      await seed.db
+        .update(integrationInboxDeliveries)
+        .set({ decisionSequence: 194 })
+        .where(eq(integrationInboxDeliveries.id, second.id));
+      await retainedHistory(live, taskId, 193, 194);
+      await seed.db
+        .update(integrationInboxDeliveries)
+        .set({
+          decisionState: {
+            ...live.decisionState,
+            phase: "failed",
+            nextSequence: 196,
+            drainedThrough: 194,
+            runtimeThrough: 194,
+            fallbackThrough: 194,
+            fallbackRootId: missing,
+          },
+          decisionReserved: false,
+          decisionRetryGaveUpAt: new Date(),
+          decisionRetryAttempts: 8,
+          decisionDueAt: new Date(),
+        })
+        .where(eq(integrationInboxDeliveries.id, first.id));
+      await seed.db.execute(pairLegacyFallbacks);
+      const { unclaimPendingInputsForIncarnation } =
+        await import("@/server/engine/pending-input-outbox");
+      const incarnation = input.sentSpawnIncarnationId;
+      await right.db.transaction((tx) =>
+        unclaimPendingInputsForIncarnation(tx, agent.id, incarnation),
+      );
+      const sent = runtimeInputs.length;
+      await dispatch();
+      expect((await row(first.id)).decisionState?.runtimeThrough).toBe(64);
+      await left.end();
+      left = await env.session("parked-runtime-restart");
+      const poll = async () => {
+        await runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db));
+        await flushBackgroundWork();
+      };
+      await poll();
+      expect((await row(first.id)).decisionState?.runtimeThrough).toBe(128);
+      await dispatch();
+      expect((await row(second.id)).decisionRuntimeSettledAt).toBeNull();
+      await poll();
+      await dispatch();
+      expect((await row(second.id)).decisionRuntimeSettledAt).not.toBeNull();
+      await poll();
+      await poll();
+      await dispatch();
+      expect(await row(first.id)).toMatchObject({
+        decisionState: { missingFallback: missing, fallbackThrough: 194, runtimeThrough: 194 },
+        decisionDueAt: null,
+        decisionRetryGaveUpAt: expect.any(Date),
+        decisionRetryAttempts: 8,
+      });
+      expect(
+        runtimeInputs.slice(sent).filter((text) => text.includes("Second staged member")),
+      ).toHaveLength(1);
+    } finally {
+      f.dispose();
+    }
+  });
   it.each([4, 1024])(
     "exhausts only the first reopened member of a retained %i-row prefix and transfers after owner disposition",
     async (count) => {
@@ -2296,19 +2398,7 @@ describePostgres("core DM decision protocol", () => {
           .update(d)
           .set({ decisionSequence: count + 2 })
           .where(eq(d.id, second.id));
-        await seed.db.execute(sql`
-        WITH history AS (
-          INSERT INTO integration_inbox
-            (account_id,provider,connection_key,occurrence_id,payload_hash,task_id,event_class,event_type,subject_key,actor,envelope,payload,access_target,received_at)
-          SELECT account_id,provider,connection_key,occurrence_id||'-retained-'||n,payload_hash,task_id,event_class,event_type,n::text,actor,envelope,payload,access_target,received_at
-          FROM integration_inbox,generate_series(2,${end}::int) n
-          WHERE id=${live.inboxId} AND n NOT IN (${count + 2},${count + 3})
-          RETURNING id,account_id,subject_key
-        )
-        INSERT INTO integration_inbox_deliveries
-          (inbox_id,account_id,subject_key,decision_group_id,decision_key,decision_generation,decision_sequence,decision_runtime_settled_at,task_id,status,decision,settled_at)
-        SELECT id,account_id,subject_key,${first.id},${live.decisionKey},${live.decisionGeneration},subject_key::int,now(),${taskId},'settled','followup',now()
-        FROM history`);
+        await retainedHistory(live, taskId, end, count + 2);
         await seed.db
           .update(d)
           .set({
@@ -2757,6 +2847,135 @@ describePostgres("core DM decision protocol", () => {
     }
   });
 
+  async function promotedChooser(f: Awaited<ReturnType<typeof fixture>>) {
+    const { root, second } = await readyGroup(f);
+    const third = await f.send("Last original member");
+    await f.outboxPass();
+    await left.db.transaction(async (tx) => {
+      await preserveDecisionSurvivors(tx, [root]);
+      await tx.delete(integrationInboxDeliveries).where(eq(integrationInboxDeliveries.id, root.id));
+    });
+    await processDecisionGroup(left.db, second.id);
+    const live = await row(second.id);
+    if (!live.decisionExpiresAt || !live.decisionState?.replacementCutoff)
+      throw new Error("Missing cutoff");
+    const expire = await replacementClock(live.decisionExpiresAt);
+    await seed.query("SET search_path TO dm_cutoff,public,pg_catalog");
+    return { head: second.id, tail: third.id, cutoff: live.decisionExpiresAt, expire };
+  }
+
+  async function clearClock() {
+    await left.query("RESET search_path");
+    await seed.query("RESET search_path");
+    await keeper.query("DROP SCHEMA IF EXISTS dm_cutoff CASCADE");
+  }
+
+  it.each(["post", "update", "reconcile"])(
+    "closes a replacement at physical %s after the delivery lock",
+    async (mode) => {
+      const f = await fixture();
+      const chooser = await import("@/server/integrations/slack/dm-chooser");
+      const candidates = chooser.slackDmCandidates;
+      const spy = vi.spyOn(chooser, "slackDmCandidates");
+      try {
+        const { head, cutoff } = await promotedChooser(f);
+        if (mode !== "post") {
+          expect(await f.token("new", head)).toContain("unc.dm.v1.");
+          await f.send("Trigger replacement update");
+        }
+        const [op] = await seed.query<{ id: string }>(
+          `UPDATE integration_outbox SET attempts=7,
+        status=CASE WHEN $2 THEN 'unconfirmed' ELSE 'pending' END,
+        reconcile_due_at=CASE WHEN $2 THEN now() END
+        WHERE delivery_id=$1 AND status='pending' AND idempotency_key LIKE 'dm-chooser:%' RETURNING id`,
+          [head, mode === "reconcile"],
+        );
+        if (!op) throw new Error("No replacement write");
+        const before = f.client.calls.length;
+        await keeper.query("BEGIN");
+        spy.mockImplementationOnce(async (...args) => {
+          const result = await candidates(...args);
+          await keeper.query("SELECT FROM integration_inbox_deliveries WHERE id=$1 FOR UPDATE", [
+            head,
+          ]);
+          return result;
+        });
+        const operation = mode === "reconcile" ? f.reconcilePass() : f.outboxPass();
+        void Promise.allSettled([operation]);
+        try {
+          expect(await env.waitUntilBlocked(seed, { operation })).toContain(keeper.pid);
+          await keeper.query("SELECT setval('dm_cutoff.ms',$1)", [cutoff.getTime()]);
+        } finally {
+          await keeper.query("COMMIT");
+          await operation;
+        }
+        const writes = f.client.calls
+          .slice(before)
+          .filter((c) => c.method === (mode === "post" ? "chat.postMessage" : "chat.update"));
+        expect(writes).toHaveLength(1);
+        expect(JSON.stringify(writes)).toContain("chooser is closed");
+        expect(JSON.stringify(writes)).not.toContain("unc.dm.v1.");
+        expect(
+          await seed.query("SELECT status FROM integration_outbox WHERE id=$1", [op.id]),
+        ).toEqual([{ status: "sent" }]);
+      } finally {
+        spy.mockRestore();
+        await clearClock();
+        f.dispose();
+      }
+    },
+  );
+
+  it.each([true, false])(
+    "expires the exhausted replacement cohort (already due: %s)",
+    async (due) => {
+      const f = await fixture();
+      try {
+        const { head, tail, cutoff, expire } = await promotedChooser(f);
+        await seed.query(
+          "UPDATE integration_inbox_deliveries SET decision_retry_gave_up_at=now(),decision_due_at=null WHERE id=$1",
+          [head],
+        );
+        const poll = (now: Date) =>
+          runSlackCoreJobPass(left.db, createDecisionGroupJob(left.db), { now });
+        if (!due) {
+          expect((await poll(new Date(cutoff.getTime() - 1))).map((r) => r.id)).toContain(head);
+          expect(await row(head)).toMatchObject({
+            status: "settled",
+            decisionReserved: true,
+            decisionDueAt: cutoff,
+            decisionRetryNotBefore: null,
+            decisionRetryAttempts: 0,
+            decisionClaimToken: null,
+          });
+          expect((await row(tail)).status).toBe("awaiting_decision");
+        }
+        await expire();
+        await left.end();
+        left = await env.session("replacement-expiry-restart");
+        await left.query("SET search_path TO dm_cutoff,public,pg_catalog");
+        await poll(cutoff);
+        expect(await row(head)).toMatchObject({
+          decisionReserved: false,
+          decisionDueAt: null,
+          decisionClaimToken: null,
+          reason: due ? "decision_expired" : "decision_retry_exhausted",
+        });
+        expect(await row(tail)).toMatchObject({
+          status: "settled",
+          decision: "refused",
+          reason: "decision_expired",
+        });
+        const fresh = await f.send("Independent fresh arrival");
+        expect((await f.root()).id).toBe(fresh.id);
+        await poll(cutoff);
+        expect((await row(tail)).reason).toBe("decision_expired");
+      } finally {
+        await clearClock();
+        f.dispose();
+      }
+    },
+  );
   async function replacementClock(cutoff: Date) {
     await left.query(`
       CREATE SCHEMA dm_cutoff;

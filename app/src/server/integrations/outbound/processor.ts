@@ -1231,7 +1231,7 @@ function outboxPhysicalDispatch(
   evidence?: PreparedSendEvidence,
   noticeEvidence?: object,
 ): NonNullable<ProviderAttemptOptions["dispatch"]> {
-  return async <T>(send: () => Promise<T>): Promise<T> => {
+  return async (send, checkWrite) => {
     const started = await db.transaction(async (tx) => {
       let input = await readOutboundDestination(tx, op, purpose);
       await prepareOutboxAccountAuthority(tx, op, noticeEvidence);
@@ -1271,6 +1271,7 @@ function outboxPhysicalDispatch(
       if ("refused" in check) throw new OutboxPreparationRefusal(check.refused);
       if (!lease.original)
         await assertNormalProviderDispatch(tx, op.accountId, op.projectId ?? undefined);
+      if (checkWrite) await checkWrite(tx, input.subject === "pre_task" ? input.deliveryId : null);
       const response = send();
       // A failed post-send commit must not leave a rejected network promise unobserved.
       void response.catch(() => undefined);
@@ -1929,12 +1930,15 @@ function dispatchJob(db: AppDb, staged: boolean): DueWorkJob<OutboxRow> {
             evidence,
             noticeEvidence,
           );
-          const dispatch: NonNullable<ProviderAttemptOptions["dispatch"]> = async (send) => {
+          const dispatch: NonNullable<ProviderAttemptOptions["dispatch"]> = async (
+            send,
+            checkWrite,
+          ) => {
             try {
               return await physicalDispatch(() => {
                 physical.started = true;
                 return send();
-              });
+              }, checkWrite);
             } catch (error) {
               if (!physical.started) physical.refused = true;
               throw error;
@@ -2491,7 +2495,7 @@ function reconcileJob(db: AppDb, staged: boolean, opId?: string): DueWorkJob<Out
                   signal,
                   providerCheckpoint: op.providerCheckpoint,
                   dispatchLease: prepared.dispatchLease,
-                  dispatch: async (send) =>
+                  dispatch: async (send, checkWrite) =>
                     outboxPhysicalDispatch(
                       db,
                       op,
@@ -2500,7 +2504,7 @@ function reconcileJob(db: AppDb, staged: boolean, opId?: string): DueWorkJob<Out
                     )(() => {
                       physical.contacted = true;
                       return send();
-                    }),
+                    }, checkWrite),
                 }),
               await providerDispatchSignal(db, prepared.dispatchLease),
             )) ?? { unknown: true };

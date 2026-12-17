@@ -88,11 +88,16 @@ export async function failDecisionGroup(
       // A parked proof is not a new activation failure. Only live members
       // can require exhaustion disposition on this root.
       if (live.decisionState.missingFallback && members.every((row) => row.status === "settled")) {
-        if (live.decisionDueAt)
+        if (live.decisionDueAt) {
+          const runtime = await decisionProgress(tx, live, live.decisionState, "runtime");
           await tx
             .update(integrationInboxDeliveries)
-            .set({ decisionDueAt: null })
+            .set({
+              decisionState: { ...live.decisionState, runtimeThrough: runtime.through },
+              decisionDueAt: runtime.more ? dbNow() : null,
+            })
             .where(eq(integrationInboxDeliveries.id, live.id));
+        }
         return;
       }
       const d = integrationInboxDeliveries;
@@ -106,6 +111,22 @@ export async function failDecisionGroup(
         .where(and(eq(d.id, root.id), routingDeliveryLaneSql("scalar")))
         .returning({ id: d.id });
       if (!reserved) return;
+      if (
+        live.decisionReserved &&
+        live.decisionState.replacementCutoff &&
+        !(await replacementOpen(tx, live))
+      ) {
+        await closeReplacement(
+          tx,
+          live,
+          live.decisionState,
+          members
+            .filter((row) => row.status !== "settled")
+            .sort((a, b) => (a.decisionSequence ?? 0) - (b.decisionSequence ?? 0)),
+          "decision_expired",
+        );
+        return;
+      }
     } else assertDecisionGroupLease(live, root.decisionClaimToken ?? "", await dueWorkTime(tx));
     const leader = members
       .filter((row) => row.status !== "settled" && row.reason !== "deleted_before_decision")
@@ -195,6 +216,48 @@ export async function failDecisionGroup(
 }
 
 const d = integrationInboxDeliveries;
+
+async function closeReplacement(
+  tx: Tx,
+  live: InboxDelivery,
+  current: IntegrationDecisionGroup,
+  suffix: InboxDelivery[],
+  reason: string,
+) {
+  if (
+    suffix.some(
+      (row) => row.taskId !== null || row.status !== "awaiting_decision" || row.inputRearmedAt,
+    )
+  )
+    throw new RoutingRetry("decision_group_changed");
+  for (const row of suffix) {
+    const token = ulid();
+    await tx
+      .update(d)
+      .set({
+        claimToken: token,
+        claimUntil: new Date((await dueWorkTime(tx)).getTime() + 60000),
+      })
+      .where(eq(d.id, row.id));
+    await settleRoutingDelivery(tx, { ...row, claimToken: token }, "refused", reason);
+    await tx.update(d).set({ claimToken: null, claimUntil: null }).where(eq(d.id, row.id));
+  }
+  await tx
+    .update(d)
+    .set({
+      decisionReserved: false,
+      ...finishedDecisionGroupDemand,
+      decisionState: {
+        ...current,
+        phase: "settled",
+        failure: reason,
+        replacementCutoff: undefined,
+        drainedThrough: current.nextSequence - 1,
+        runtimeThrough: current.nextSequence - 1,
+      },
+    })
+    .where(eq(d.id, live.id));
+}
 
 /** An active holder accepts fresh positions without a chooser reservation.
  * On failure they need one for transfer; owner-bound rearms do not. */
@@ -356,6 +419,24 @@ export async function recoverFailedDecisionGroup(
     });
     return;
   }
+  if (state.replacementCutoff && root.status === "settled") {
+    await db.transaction(async (tx) => {
+      const { live, state: current, suffix } = await lockedRecovery(tx, root);
+      if (
+        !current.replacementCutoff ||
+        live.status !== "settled" ||
+        suffix[0]?.id !== first.id ||
+        suffix.some(
+          (row) => row.taskId !== null || row.status !== "awaiting_decision" || row.inputRearmedAt,
+        )
+      )
+        throw new RoutingRetry("decision_group_changed");
+      if (await replacementOpen(tx, live)) {
+        await tx.update(d).set({ decisionDueAt: d.decisionExpiresAt }).where(eq(d.id, live.id));
+      } else await closeReplacement(tx, live, current, suffix, "decision_expired");
+    });
+    return;
+  }
   const [original] = await db
     .select()
     .from(integrationInbox)
@@ -470,33 +551,7 @@ export async function recoverFailedDecisionGroup(
         }
       }
       if (!(await replacementOpen(tx, live))) reason = "decision_expired";
-      for (const row of suffix) {
-        const token = ulid();
-        await tx
-          .update(d)
-          .set({
-            claimToken: token,
-            claimUntil: new Date((await dueWorkTime(tx)).getTime() + 60000),
-          })
-          .where(eq(d.id, row.id));
-        await settleRoutingDelivery(tx, { ...row, claimToken: token }, "refused", reason);
-        await tx.update(d).set({ claimToken: null, claimUntil: null }).where(eq(d.id, row.id));
-      }
-      await tx
-        .update(d)
-        .set({
-          decisionReserved: false,
-          ...finishedDecisionGroupDemand,
-          decisionState: {
-            ...current,
-            phase: "settled",
-            failure: reason,
-            replacementCutoff: undefined,
-            drainedThrough: current.nextSequence - 1,
-            runtimeThrough: current.nextSequence - 1,
-          },
-        })
-        .where(eq(d.id, live.id));
+      await closeReplacement(tx, live, current, suffix, reason);
       return;
     }
     if (
