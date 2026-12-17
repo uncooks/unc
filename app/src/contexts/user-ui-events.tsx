@@ -230,11 +230,13 @@ export async function resetRepositoryReads(
   await queryClient.resetQueries(filters);
 }
 
-// Retirement can change commit eligibility without a task update. Keep cached
-// rows, but don't let a remount join an inactive pre-signal read.
-function refreshProjectArtifacts(queryClient: QueryClient, projectId: string) {
-  const filters = { queryKey: getQueryKey(trpc.task.artifactSlice, { projectId }, "query") };
-  return Promise.all([queryClient.cancelQueries(filters), queryClient.invalidateQueries(filters)]);
+// Invalidation alone leaves inactive requests alive. Cancel before the scoped
+// or broad refresh so a remount keeps cached rows but cannot join a stale read.
+function cancelArtifactReads(queryClient: QueryClient, projectId?: string) {
+  const scope = projectId === undefined ? undefined : { projectId };
+  return queryClient.cancelQueries({
+    queryKey: getQueryKey(trpc.task.artifactSlice, scope, "query"),
+  });
 }
 
 /**
@@ -1213,7 +1215,8 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
                 refreshDefaultChecks(utils, signal.projectId),
                 refreshProjectDefault(utils, signal.projectId),
                 refreshRetirements(queryClient, signal.projectId),
-                refreshProjectArtifacts(queryClient, signal.projectId),
+                cancelArtifactReads(queryClient, signal.projectId),
+                utils.task.artifactSlice.invalidate({ projectId: signal.projectId }),
               ]).then(() => undefined),
             ),
           );
@@ -1271,6 +1274,8 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
     await Promise.allSettled([
       observeClientWork(catchUpRepositoryReads(queryClient)),
       observeClientWork(reconcileTaskLists(queryClient, utils)),
+      // A missed retirement changes commit eligibility without a task update.
+      observeClientWork(cancelArtifactReads(queryClient)),
       observeClientWork(
         utils.invalidate(undefined, {
           predicate: (query) =>
