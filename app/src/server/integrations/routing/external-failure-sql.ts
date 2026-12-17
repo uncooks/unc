@@ -5,6 +5,7 @@ import {
   integrationInbox,
   integrationInboxDeliveries as deliveries,
 } from "@/server/db/schema";
+import type { RoutingDeliveryLane } from "./delivery-lane";
 import type { ExternalCauseKey } from "@/server/external-failure/types";
 
 // Keep SQL construction independent of routing and settlement: claim predicates are built at import time.
@@ -115,13 +116,33 @@ export function inboundFailureObservationSql(
       AS inbound_cause), '[]'::jsonb),
     'pending', ${inboundDeliveryHasBlockedWorkSql(deliveryId)})`;
 }
-export function inboundDeliveryCauseSuppressedSql(): SQL<boolean> {
+function deliveryCauseMatchesSql() {
   const probes = inboundCauseProbes(sql`${deliveries.preparedOccurrence} IS NOT NULL`).map(
     (probe) => sql`EXISTS (${inboundCauseProbe(probe, sql`1`, true)})`,
   );
+  return sql`(${sql.join(probes, sql` OR `)})`;
+}
+export function inboundDeliveryCauseSuppressedSql(): SQL<boolean> {
   return sql<boolean>`EXISTS (SELECT 1 FROM ${integrationInbox}
     WHERE ${integrationInbox.id} = ${deliveries.inboxId}
-      AND (${sql.join(probes, sql` OR `)}) OFFSET 0)`;
+      AND ${deliveryCauseMatchesSql()} OFFSET 0)`;
+}
+
+/** Direct-range claims require IS TRUE for settlement and IS FALSE for a lease.
+ * A foreign inbox returns NULL (neither arm), sharing the suppression lookup. */
+export function deliveryClaimSuppressionSql(lane: RoutingDeliveryLane): SQL<boolean | null> {
+  const mode = sql`${integrationInbox.accessTarget}#>>'{frozen,mode}'`;
+  const eligible =
+    lane === "staged-forge"
+      ? sql`${mode} = 'remote_ingress'`
+      : sql`(${mode} IN ('remote_ingress','pinned_machine')) IS NOT TRUE`;
+  // Seek the first ID at the lower bound before requiring equality, as in
+  // inboundCauseProbe. A scalar subquery otherwise scans small heaps per row.
+  return sql<boolean | null>`(SELECT ${deliveryCauseMatchesSql()} FROM (
+      SELECT * FROM ${integrationInbox} WHERE ${integrationInbox.id} >= ${deliveries.inboxId}
+      ORDER BY ${integrationInbox.id} LIMIT 1
+    ) AS integration_inbox
+    WHERE ${integrationInbox.id} = ${deliveries.inboxId} AND ${eligible})`;
 }
 export function inboundDeliverySuppressedSql(): SQL<boolean> {
   return sql<boolean>`(${inboundDeliveryHasBlockedWorkSql(sql`${deliveries.id}`)} OR

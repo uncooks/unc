@@ -16,7 +16,7 @@ import {
 } from "./runtime-wait";
 import { routingRuntimeNotHeldSql } from "@/server/runtime/repository-reach";
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
-import { runAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
+import { onCollectorDiscard, runAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import { describeDbError } from "@/server/db/error";
 import {
   lockFailureRecipientCandidates,
@@ -37,6 +37,7 @@ import {
   inboundFailureObservationSql,
   inboundDeliverySuppressedSql,
   inboundDeliveryCauseSuppressedSql,
+  deliveryClaimSuppressionSql,
   inboundDeliveryHasBlockedWorkSql,
 } from "./external-failure-sql";
 import { routeExternalBot } from "./passive-context";
@@ -628,10 +629,12 @@ async function dispatch(db: AppDb, context: RoutingStageContext): Promise<void> 
     });
     return;
   }
-  const canonical = await db.transaction(async (tx) => {
-    await lockRemoteRouting(tx, inbox);
-    return readFrozenForgeOwner(tx, inbox);
-  });
+  const canonical = isStagedForgeDelivery(inbox)
+    ? await db.transaction(async (tx) => {
+        await lockRemoteRouting(tx, inbox);
+        return readFrozenForgeOwner(tx, inbox);
+      })
+    : null;
   if (canonical) {
     if ("refused" in canonical) throw new RoutingRefusal(canonical.refused);
     if (!remoteRoutingEvidence(inbox)?.routing.owner)
@@ -1174,15 +1177,13 @@ const integrationDeliveryExternalClaim = (
   lane: RoutingDeliveryLane,
   options?: { boundedLocks: boolean },
 ) => ({
-  externalSuppressed: inboundDeliveryCauseSuppressedSql(),
   externalSettlement: async (owner: AppDbOrTx, row: InboxDelivery) => {
     await settleExhaustedRoutingDelivery(owner, { row, retryGaveUpAtExact: null }, lane, options);
   },
 });
-const runnableDeliverySql = (lane: RoutingDeliveryLane, now?: Date | SQL) =>
+const runnableDeliverySql = (now?: Date | SQL) =>
   sql`${inArray(integrationInboxDeliveries.status, ["pending", "held", "awaiting_decision", "awaiting_identity"])}
     AND ${integrationInboxDeliveries.retryGaveUpAt} IS NULL
-    AND ${routingDeliveryLaneSql(lane)}
     AND ${routingRuntimeNotHeldSql("integration_inbox_deliveries", now)}
     AND NOT ${inboundDeliveryHasBlockedWorkSql(sql`${integrationInboxDeliveries.id}`)}`;
 
@@ -1195,8 +1196,13 @@ async function processIntegrationDeliveryInternal(
   const rows = await claimDueRows(db, {
     ...integrationDeliveryColumns,
     ...integrationDeliveryExternalClaim(lane),
+    externalSuppressed: inboundDeliveryCauseSuppressedSql(),
     limit: 1,
-    extraPredicate: and(runnableDeliverySql(lane), eq(integrationInboxDeliveries.id, id)),
+    extraPredicate: and(
+      runnableDeliverySql(),
+      routingDeliveryLaneSql(lane),
+      eq(integrationInboxDeliveries.id, id),
+    ),
   });
   for (const row of rows) {
     const outcome = await runIntegrationDeliveryAttempt(db, row, lane, options);
@@ -1240,27 +1246,27 @@ async function routingWorkerBoundary<T>(work: () => Promise<T>): Promise<T> {
 
 const INTEGRATION_DELIVERY_POLL_MS = 1000;
 
-/**
- * At most one exhausted-delivery sweep per poll interval across timer polls,
- * backlog refills and wake batches, which all share the registered job. A
- * skipped sweep runs on a later timer poll.
- */
-function exhaustedSweepGate(intervalMs: number, clock: () => number, lane: RoutingDeliveryLane) {
-  let lastAt: number | null = null;
-  let running: object | null = null;
-  return async (db: AppDb): Promise<void> => {
-    if (running || (lastAt !== null && clock() - lastAt < intervalMs)) return;
-    const thisRun = {};
-    running = thisRun;
-    lastAt = clock();
-    try {
-      await runWithTickWatchdog(
-        { name: "routing exhausted sweep", deadlineMs: BACKGROUND_SWEEP_WATCHDOG_MS },
-        (signal) => settleRoutingLaneExhaustion(db, lane, signal),
-      );
-    } finally {
-      if (running === thisRun) running = null;
-    }
+/** Reserve before enqueue, including time spent waiting for a pool checkout.
+ * The next poll rediscovers skipped work; never queue a trailing batch. */
+function routingRecoveryGate(label: string, clock: () => number, throttleInline: boolean) {
+  let running = false;
+  let nextAt = -Infinity;
+  return async (owner: AppDb, hasLeases: boolean, recover: (db: AppDb) => Promise<void>) => {
+    if (running || ((hasLeases || throttleInline) && clock() < nextAt)) return;
+    running = true;
+    const run = async (root: AppDb) => {
+      nextAt = clock() + INTEGRATION_DELIVERY_POLL_MS;
+      try {
+        await recover(root);
+      } finally {
+        running = false;
+      }
+    };
+    if (!hasLeases) return run(owner);
+    onCollectorDiscard(() => {
+      running = false;
+    });
+    runAfterCommit(owner, label, (root) => routingWorkerBoundary(() => run(root)));
   };
 }
 
@@ -1283,17 +1289,16 @@ function createRoutingDeliveryJob(
 ): DueWorkJob<InboxDelivery> {
   ensureInboundFailureRegistry();
   const name = lane === "scalar" ? "integration-inbox-delivery" : "staged-forge-inbox-delivery";
-  const sweep = exhaustedSweepGate(
-    INTEGRATION_DELIVERY_POLL_MS,
-    options.clock ?? (() => performance.now()),
-    lane,
-  );
+  const clock = options.clock ?? (() => performance.now());
+  const sweep = routingRecoveryGate("routing exhausted sweep", clock, true);
+  const settleSuppressed = routingRecoveryGate("routing suppressed deliveries", clock, false);
   const claim = defineDueClaim({
     ...integrationDeliveryColumns,
     ...integrationDeliveryExternalClaim(lane, { boundedLocks: true }),
     directRangeClaim: true,
     name,
-    extraPredicate: (now) => runnableDeliverySql(lane, now),
+    extraPredicate: runnableDeliverySql,
+    externalSuppressed: deliveryClaimSuppressionSql(lane),
   });
   return {
     planCases: () => [
@@ -1334,19 +1339,16 @@ function createRoutingDeliveryJob(
         const claimed = await claimDueRows(owner, claim, {
           limit,
           now,
-          deferMixedSettlement: (settle) => {
-            runAfterCommit(owner, "routing suppressed deliveries", (root) =>
-              routingWorkerBoundary(() => settle(root)),
-            );
-          },
+          handleSettlements: (settle, hasLeases) => settleSuppressed(owner, hasLeases, settle),
         });
         // Expired-lease completion can exhaust the retry budget. Never make
         // committed leases wait for the sweep's separate watchdog or publication.
-        if (claimed.length)
-          runAfterCommit(owner, "routing exhausted sweep", (root) =>
-            routingWorkerBoundary(() => sweep(root)),
-          );
-        else await sweep(owner);
+        await sweep(owner, claimed.length > 0, (root) =>
+          runWithTickWatchdog(
+            { name: "routing exhausted sweep", deadlineMs: BACKGROUND_SWEEP_WATCHDOG_MS },
+            (deadline) => settleRoutingLaneExhaustion(root, lane, deadline),
+          ),
+        );
         return claimed;
       }),
     run: (row) => routingWorkerBoundary(() => runIntegrationDeliveryAttempt(db, row, lane)),

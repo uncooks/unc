@@ -1302,6 +1302,33 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
     expect([...problems]).toEqual([]);
   }, 120_000);
 
+  it("shares one indexed inbox lookup between lane and suppression for each due row", async () => {
+    if (!observer) throw new Error("missing plan observer");
+    const claim = cases.find(({ key }) => key === "integration-inbox-delivery:claim");
+    if (!claim) throw new Error("missing inbox claim plan");
+    const { accountId } = await scaffoldTask(db, { withWorker: false });
+    for (const size of [100, 10_000]) {
+      await observer.query("BEGIN");
+      try {
+        await seedInboxBacklog(observer, accountId, "due-scalar", size - BATCH);
+        await observer.query(
+          "UPDATE integration_inbox_deliveries SET due_at='2020-01-01' WHERE account_id=$1",
+          [accountId],
+        );
+        await observer.query(
+          "ANALYZE integration_inbox; ANALYZE integration_inbox_deliveries; ANALYZE external_failure_causes; ANALYZE external_failure_blocked_work",
+        );
+        const plan = await analyzeCase(claim, true);
+        expect(plan["Actual Rows"]).toBe(4);
+        const inbox = nodes(plan).filter((node) => node["Relation Name"] === "integration_inbox");
+        expect(inbox).toHaveLength(1);
+        expectBoundedScans(plan, ["integration_inbox"], size);
+      } finally {
+        await observer.query("ROLLBACK");
+      }
+    }
+  }, 120_000);
+
   it("probes both suppression ledgers by key with the default inbox-claim planner", async () => {
     if (!observer) throw new Error("missing plan observer");
     const claim = cases.find(({ key }) => key === "integration-inbox-delivery:claim");

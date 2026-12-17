@@ -509,8 +509,8 @@ export interface DueClaimDefinition<
 }
 
 export interface DueClaimPollOptions {
-  /** A mixed batch can hand off unleased, recheckable settlements before returning leases. */
-  deferMixedSettlement?: (settle: (root: AppDb) => Promise<void>) => void;
+  /** A job can coalesce unleased, recheckable settlement batches across polls. */
+  handleSettlements?: (settle: (root: AppDb) => Promise<void>, hasLeases: boolean) => Promise<void>;
   limit: number;
   now?: Date;
   leaseMs?: number;
@@ -685,7 +685,7 @@ export async function claimDueRows<T extends PgTable, K extends DueRowKey<T>>(
       source.columns,
       poll.now,
       (tx, at) => source.query(tx, { ...poll, at }),
-      poll.deferMixedSettlement,
+      poll.handleSettlements,
     );
   }
   assertClaimInputs(source.limit, source.leaseMs);
@@ -755,7 +755,7 @@ async function claimRows<T extends PgTable, K extends DueRowKey<T>>(
   options: DueRowColumns<T, K>,
   now: Date | undefined,
   statement: (tx: AppDbOrTx, at: Date) => SQL,
-  deferMixedSettlement?: DueClaimPollOptions["deferMixedSettlement"],
+  handleSettlements?: DueClaimPollOptions["handleSettlements"],
 ): Promise<DueRow<T, K>[]> {
   const settlement = settlementOf(options);
   const claimedBatch = await withoutJit(db, async (tx) => {
@@ -856,7 +856,7 @@ async function claimRows<T extends PgTable, K extends DueRowKey<T>>(
       for (const row of claimedBatch.settlements)
         await settlement(owner, row, { now: claimedBatch.at });
     };
-    if (claimedBatch.runnable.length && deferMixedSettlement) deferMixedSettlement(settle);
+    if (handleSettlements) await handleSettlements(settle, claimedBatch.runnable.length > 0);
     else await settle(db);
   }
   return claimedBatch.runnable;

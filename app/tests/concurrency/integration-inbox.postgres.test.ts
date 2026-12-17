@@ -2159,6 +2159,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       condition,
     );
     await gate.close();
+    firstQueries.length = 0;
     const winner = processIntegrationDelivery(first.db, admitted.deliveryId);
     const observed = Promise.allSettled([winner]);
     let loser: Promise<void> | undefined;
@@ -2187,6 +2188,15 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       expect(settled).toHaveLength(1);
       expect(settled[0]?.status).toBe("settled");
       expect(settled[0]?.decision).toBe("created");
+      // Scalar creation needs no canonical Forge lookup transaction between
+      // planning the loop revision and applying it.
+      const planRead = firstQueries.findIndex((q) => /from "project_loop_revisions"/i.test(q));
+      expect(planRead).toBeGreaterThan(0);
+      expect(
+        firstQueries
+          .slice(planRead)
+          .some((q, i, queries) => /^begin/i.test(q) && /^commit/i.test(queries[i + 1] ?? "")),
+      ).toBe(false);
       expect(settled[0]?.task_id).toBeTruthy();
       expect(
         await env.readCommitted("SELECT id FROM tasks WHERE loop_revision_id = $1", [f.revisionId]),
@@ -3455,14 +3465,23 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     });
   }
 
-  it("returns and runs a healthy lease before mixed suppression settles against a busy receipt", async () => {
-    const { deferredPostCommitWork } =
-      await import("@/server/task-state/effects/deferred-dispatch");
-    const work: import("@/server/task-state/effects/deferred-dispatch").DeferredPostCommitWork[] =
-      [];
+  async function mixedBatch(count: number) {
     const f = await runningOwner();
+    await seed.db
+      .update(projectLoopRevisions)
+      .set({
+        config: {
+          ...f.config,
+          followups: {
+            ...f.config.followups,
+            repeats: { ...f.config.followups.repeats, max: count },
+          },
+        },
+      })
+      .where(eq(projectLoopRevisions.id, f.revisionId));
     const suppressed = await admitOwner(f);
-    const healthy = await admitOwner(f);
+    const healthy = [];
+    for (let i = 0; i < count; i++) healthy.push(await admitOwner(f));
     await seed.query(
       `UPDATE integration_inbox SET provider='slack',connection_key='witness'
        WHERE id=(SELECT inbox_id FROM integration_inbox_deliveries WHERE id=$1)`,
@@ -3473,8 +3492,8 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     await seed.query(
       `UPDATE integration_inbox_deliveries SET due_at=$3,
         prepared_occurrence=CASE WHEN id=$1 THEN NULL ELSE prepared_occurrence END
-       WHERE id IN ($1,$2)`,
-      [suppressed.deliveryId, healthy.deliveryId, due],
+       WHERE id=$1 OR id=ANY($2::uuid[])`,
+      [suppressed.deliveryId, healthy.map((row) => row.deliveryId), due],
     );
     await seed.query(
       `INSERT INTO external_failure_causes
@@ -3483,6 +3502,20 @@ describePostgres("INB-05 integration inbox concurrency", () => {
          'slack_inbound_enrichment:conversations.replies',now()-interval '25 hours')`,
       [randomUUID(), f.accountId],
     );
+    return { suppressed, healthy, due };
+  }
+
+  it("returns and runs a healthy lease before mixed suppression settles against a busy receipt", async () => {
+    const { deferredPostCommitWork } =
+      await import("@/server/task-state/effects/deferred-dispatch");
+    const work: import("@/server/task-state/effects/deferred-dispatch").DeferredPostCommitWork[] =
+      [];
+    const {
+      suppressed,
+      healthy: [healthy],
+      due,
+    } = await mixedBatch(1);
+    if (!healthy) throw new Error("Missing healthy fixture");
     const job = createIntegrationDeliveryJob(first.db);
     const pager = await env.session("unlinked suppression");
     const observed = instrumentPostgresPool(pager.db.$client);
@@ -3526,6 +3559,84 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     expect(await job.claim(first.db, { limit: 1, now: due })).toEqual([]);
     expect(
       await env.readCommitted("SELECT decision, reason FROM integration_receipts WHERE id=$1", [
+        suppressed.receiptId,
+      ]),
+    ).toEqual([{ decision: "refused", reason: "external_cause_blocked" }]);
+  });
+
+  it("coalesces mixed suppression across 16 claims while checkout and receipt access are blocked", async () => {
+    const { deferredPostCommitWork } =
+      await import("@/server/task-state/effects/deferred-dispatch");
+    const work: import("@/server/task-state/effects/deferred-dispatch").DeferredPostCommitWork[] =
+      [];
+    const { suppressed, healthy, due } = await mixedBatch(16);
+    let clock = 0;
+    const job = createIntegrationDeliveryJob(first.db, { clock: () => clock });
+    const pager = await env.session("suppression checkout");
+    const pool = pager.db.$client;
+    const observed = instrumentPostgresPool(pool);
+    const claims = [];
+    const checkout = await pool.connect();
+    let recovery: Promise<void> | undefined;
+    await keeper.query("BEGIN");
+    try {
+      await keeper.query("LOCK TABLE integration_receipts IN ACCESS EXCLUSIVE MODE");
+      observed.start();
+      try {
+        for (let i = 0; i < 16; i++) {
+          const [row] = await deferredPostCommitWork.run(work, () =>
+            job.claim(first.db, { limit: 1 }),
+          );
+          if (!row) throw new Error("Missing healthy lease");
+          claims.push(row);
+          if (i === 0) {
+            const effect = work.find((item) => item.label === "routing suppressed deliveries");
+            if (!effect) throw new Error("Missing suppression recovery");
+            recovery = effect.run(pager.db);
+          }
+          // Advancing the poll clock cannot reopen a slot waiting for checkout.
+          clock += job.pollMs;
+        }
+        expect(new Set(claims.map((row) => row.id))).toEqual(
+          new Set(healthy.map((row) => row.deliveryId)),
+        );
+        expect(work.map((item) => item.label)).toEqual([
+          "routing suppressed deliveries",
+          "routing exhausted sweep",
+        ]);
+        expect(pool.waitingCount).toBe(1);
+      } finally {
+        checkout.release();
+        await recovery;
+      }
+      observed.stop();
+      expect(observed.checkouts).toHaveLength(1);
+      expect(observed.queries.filter((q) => q.errorCode === "55P03").map((q) => q.sql)).toEqual([
+        expect.stringMatching(/from "integration_receipts"/i),
+      ]);
+      expect(
+        await env.readCommitted(
+          "SELECT status, claim_token FROM integration_inbox_deliveries WHERE id=$1",
+          [suppressed.deliveryId],
+        ),
+      ).toEqual([{ status: "pending", claim_token: null }]);
+    } finally {
+      await keeper.query("ROLLBACK");
+      observed.restore();
+    }
+    for (const effect of work)
+      if (effect.label === "routing exhausted sweep") await effect.run(pager.db);
+    for (const row of claims) await job.complete(row, await job.run(row));
+    expect(
+      await env.readCommitted(
+        "SELECT id FROM integration_receipts WHERE id=ANY($1::uuid[]) AND decision='followup'",
+        [healthy.map((row) => row.receiptId)],
+      ),
+    ).toHaveLength(16);
+    const restart = createIntegrationDeliveryJob(second.db);
+    expect(await restart.claim(second.db, { limit: 1, now: due })).toEqual([]);
+    expect(
+      await env.readCommitted("SELECT decision,reason FROM integration_receipts WHERE id=$1", [
         suppressed.receiptId,
       ]),
     ).toEqual([{ decision: "refused", reason: "external_cause_blocked" }]);
