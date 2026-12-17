@@ -3638,6 +3638,61 @@ test.describe("task setup: a goal's new base branch through the real router", ()
     ).toBe(true);
   });
 
+  test("at 1280px a long source keeps the missing line and Create beside the field, truncated, through consent", async ({
+    page,
+  }, info) => {
+    test.setTimeout(120_000);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    const client = await apiClient(page);
+    const target = fixture("long");
+    const { projectId } = target;
+    const view = ui(page);
+    provider.answer(B_ID, TYPED, "unrelated_literal_signing");
+    const goalId = await createGoal(client, target);
+    const created = await client.task.repositorySetup.query({ projectId, taskId: goalId });
+    await client.task.update.mutate({
+      projectId,
+      taskId: goalId,
+      expectedCardChangeSeq: created.cardChangeSeq,
+      remoteId: target.bRemoteId,
+      baseBranch: LONG_SOURCE,
+    });
+    await openTask(page, goalId);
+    await expect(view.rest).toHaveText(`b/${LONG_SOURCE}`, { timeout: 20_000 });
+    // The row at its usual height: its own floor, the same as any compact row.
+    const row = view.rest.locator("xpath=ancestor::*[@data-setup-row][1]");
+    const rowHeight = await row.evaluate((node) => parseFloat(getComputedStyle(node).minHeight));
+    await view.rest.click();
+    await view.branch.fill(TYPED);
+    await view.branch.press("Enter");
+    await expect(view.rest).toHaveText(`b/${TYPED}`);
+    const create = `Create from ${LONG_SOURCE}`;
+    await expect(view.create).toHaveText(create, { timeout: 20_000 });
+    await expect(view.line).toHaveText(missingLine);
+    // One line beside the field, the row its usual height: the long source
+    // truncates on screen and stays whole in the name and title.
+    await expect(view.create).toHaveAccessibleName(create);
+    await expect(view.create.locator("span")).toHaveAttribute("title", create);
+    expect(await besideField(view.line, view.rest)).toBe(true);
+    expect(await besideField(view.create, view.rest)).toBe(true);
+    expect(await lineCount(view.line)).toBe(1);
+    expect((await row.boundingBox())?.height).toBe(rowHeight);
+    expect(
+      await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+    ).toBe(true);
+    await shoot(page, info, "goal-base-long-create-desktop", view.rest, view.line, view.create);
+
+    await view.create.click();
+    const grantLine = `Will be created from ${LONG_SOURCE} when the goal starts.`;
+    await expect(view.line).toHaveText(grantLine);
+    await expect(view.line).toHaveAttribute("title", grantLine);
+    expect(await besideField(view.line, view.rest)).toBe(true);
+    expect(await lineCount(view.line)).toBe(1);
+    expect(await fullyShown(view.line)).toBe(false);
+    expect((await row.boundingBox())?.height).toBe(rowHeight);
+    await shoot(page, info, "goal-base-long-grant-desktop", view.rest, view.line);
+  });
+
   test("at 390px a long source and target keep to the row through Create, consent, a keyboard Retry and Go", async ({
     page,
   }, info) => {

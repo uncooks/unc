@@ -3683,6 +3683,10 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                       <span
                         className={cn(
                           "flex max-w-full min-w-0 flex-wrap items-center justify-end gap-x-2 text-right text-12 wrap-anywhere",
+                          // A branch line takes the room left of the field as
+                          // one shrinking line, whatever its names' lengths:
+                          // it never wraps under the field on its own.
+                          branchLine && !setupLine && "sm:flex-1 sm:basis-0 sm:flex-nowrap",
                           repositoryBlocksStart || repositoryNotice === checkLine
                             ? "text-[var(--tone-error)]"
                             : "text-t3",
@@ -3698,11 +3702,13 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                         {createCandidate !== null && heldCheckRetry === null && (
                           // The source is a branch name of any length: the
                           // button keeps to the row, its label wrapping on a
-                          // phone and truncated beside the field from `sm`.
+                          // phone. Beside the field from `sm` it keeps its
+                          // width up to half the line, truncated past that,
+                          // and the line's text gives way first.
                           <Button
                             size="xs"
                             variant="outline"
-                            className="h-auto min-h-6 max-w-full min-w-0 shrink py-0.5 text-left whitespace-normal sm:h-6 sm:py-0"
+                            className="h-auto min-h-6 max-w-full min-w-0 shrink py-0.5 text-left whitespace-normal sm:h-6 sm:max-w-1/2 sm:shrink-0 sm:py-0"
                             data-testid="task-setup-base-branch-create"
                             aria-disabled={creatingBase || undefined}
                             onMouseDown={(event) => {
