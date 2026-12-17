@@ -26,7 +26,7 @@ import { dbNow } from "@/server/db/sql-clock";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { enqueueOutboxOp } from "../outbound/enqueue";
 import { lockIntegrationSubject } from "./subject-lock";
-import { heldDisposition } from "./mutation-origin";
+import { hasRetraction, heldDisposition } from "./mutation-origin";
 import { readSubject, readOriginalSubjectProjection, subjectWhere } from "./mutations";
 import { lockRoutingDelivery, settleRoutingDelivery, RoutingRetry } from "./settlement";
 import { processIntegrationDelivery, type RoutingStageHook } from "./processor";
@@ -338,10 +338,14 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
         return;
       }
       if (!isHeldRoute(live)) throw new RoutingRefusal("destination_access_revoked");
-      const binding = await bindHeldRoute(tx, inbox, live, "poll");
-      if (linkedWait && binding.linkedKey !== live.identityKey)
+      // The signed deletion worker owns both receipts. Keep polling on the fixed
+      // deadline instead of treating its pending tombstone as a route refusal.
+      const binding = (await hasRetraction(tx, { i: inbox, d: live }))
+        ? null
+        : await bindHeldRoute(tx, inbox, live, "poll");
+      if (linkedWait && binding && binding.linkedKey !== live.identityKey)
         throw new RoutingRefusal("destination_access_revoked");
-      if (linkedWait || !binding.linkedKey || (await readSenderLinkingUnavailable(tx, inbox))) {
+      if (linkedWait || !binding?.linkedKey || (await readSenderLinkingUnavailable(tx, inbox))) {
         await tx
           .update(integrationInboxDeliveries)
           .set({
