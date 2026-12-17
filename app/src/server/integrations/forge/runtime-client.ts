@@ -1,19 +1,24 @@
 import type { AppDb } from "@/server/db/client";
 import { prepareForgeRuntimeProvider } from "@/server/git/provider";
-import { createRemoteProvider } from "@/server/git/remote-credentials";
+import { createRemoteProvider, createRemoteReplyProvider } from "@/server/git/remote-credentials";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { RoutingRefusal } from "../routing/settlement-errors";
 import type { ForgeOperationOptions, ForgeRuntimeProvider } from "@/server/git/provider-types";
-import type { ForgeFrozenAuthority } from "./contracts";
+import type { ForgeRoutingAuthority } from "./contracts";
 import type { ForgeRoutingClientFactory } from "./client";
 import { forgeRemoteRef, revalidateForgeRemoteAuthority } from "./remote-authority";
 
 export type ForgeClientFactory = (
   db: AppDb,
-  frozen: ForgeFrozenAuthority,
+  frozen: ForgeRoutingAuthority,
   options?: ForgeOperationOptions & { projectId?: string },
 ) => ForgeRuntimeProvider | Promise<ForgeRuntimeProvider>;
-export const defaultForgeClientFactory: ForgeClientFactory = prepareForgeRuntimeProvider;
+export const defaultForgeClientFactory: ForgeClientFactory = async (db, frozen, options) => {
+  if (!("mode" in frozen)) return prepareForgeRuntimeProvider(db, frozen, options);
+  if (!options?.dispatchLease || options.projectId !== frozen.anchor.projectId)
+    throw new CoverageChangedError();
+  return createRemoteReplyProvider(db, frozen.anchor, options);
+};
 
 /** Explicit inbound adapter. Unsupported remote reads never borrow scalar credentials. */
 export const createForgeRoutingRuntimeClient: ForgeRoutingClientFactory = async (

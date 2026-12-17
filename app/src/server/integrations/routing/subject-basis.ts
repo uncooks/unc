@@ -1,9 +1,30 @@
 import { z } from "zod";
 import type { LoopRevisionConfig } from "@/server/db/json-types";
-import type { integrationSubjects } from "@/server/db/schema";
+import type { ForgeTargetAdoption, integrationSubjects } from "@/server/db/schema";
+
+const targetAdoption = z.object({
+  taskId: z.string(),
+  originalId: z.string(),
+  remoteId: z.string(),
+  projectId: z.string(),
+  pushId: z.string(),
+  branch: z.string(),
+  head: z.string(),
+  artifactId: z.string(),
+  number: z.number(),
+  epoch: z.number(),
+  launchEpoch: z.number(),
+  eventId: z.string(),
+}) satisfies z.ZodType<ForgeTargetAdoption>;
 
 const routingBasisSchema = z.object({
+  resolverEpoch: z.number().optional(),
+  targetAdoption: targetAdoption.optional(),
   revisionId: z.string().nullable(),
+  originalId: z.string().optional(),
+  originalUserId: z.string().optional(),
+  reopen: z.boolean().optional(),
+  claimId: z.string().nullable().optional(),
   admittedAt: z.iso.datetime(),
   sourceChannelId: z.string().nullable(),
 });

@@ -248,6 +248,7 @@ async function freezeRouting(
   occurrence: NormalizedOccurrence,
   source: ForgeRemoteAuthority,
   discovery: Awaited<ReturnType<typeof discoverDestinations>>,
+  mode: "bind" | "preview" = "bind",
 ): Promise<Routing> {
   const { authorized, destinations, overflow } = discovery;
   const payload = forgePayloadSchema.parse(occurrence.payload);
@@ -261,11 +262,12 @@ async function freezeRouting(
       })
     : null;
   const semanticId = occurrence.occurrenceId;
-  await lockForgeCanonicalRouting(tx, source, {
-    conversationKey: occurrence.conversationKey,
-    subjectKey: occurrence.subjectKey,
-    semanticId,
-  });
+  if (mode === "bind")
+    await lockForgeCanonicalRouting(tx, source, {
+      conversationKey: occurrence.conversationKey,
+      subjectKey: occurrence.subjectKey,
+      semanticId,
+    });
   const conversationOwner = await readForgeCanonicalOwner(tx, source, occurrence);
   const requiresHead =
     payload.kind === "push" ||
@@ -357,6 +359,53 @@ async function freezeRouting(
     owner,
   };
   return { ...base, candidates: await frozenSubscriptions(tx, occurrence, base) };
+}
+
+/** Synthetic Test Match shares the local routing snapshot, never the signed receipt writer. */
+export async function previewRemoteRouting(
+  tx: Tx,
+  projectId: string,
+  occurrence: NormalizedOccurrence,
+): Promise<ForgeRoutingEvidence | { refused: string } | null> {
+  const payload = forgePayloadSchema.safeParse(occurrence.payload).data;
+  if (!payload) return null;
+  const r = projectGitRemotes;
+  const rows = await tx
+    .select({
+      remoteId: r.id,
+      accountId: r.accountId,
+      projectId: r.projectId,
+      epoch: r.forgeAutomationEpoch,
+      active: r.forgeAutomation,
+      origin: r.origin,
+    })
+    .from(r)
+    .where(
+      and(
+        eq(r.accountId, occurrence.accountId),
+        eq(r.projectId, projectId),
+        eq(r.forgeRepoId, payload.repository.id),
+        eq(r.origin, new URL(payload.repository.url).origin),
+      ),
+    );
+  if (!rows.length) return null;
+  const [ref] = rows;
+  if (!ref || rows.length !== 1) return { refused: "repository_identity_mismatch" } as const;
+  const authority = await prepareForgeRemoteAuthority(tx, ref);
+  if (
+    !authority ||
+    !sameRepositoryUrl(payload.repository.url, authority.repository.url, authority.provider) ||
+    occurrence.connectionKey !== connectionOf(authority).connectionKey ||
+    !(await revalidateForgeRemoteAuthority(tx, authority, { activation: "enabled" }))
+  )
+    return { refused: "forge_automation_not_configured" } as const;
+  const discovery = await discoverDestinations(
+    tx,
+    { ...ref, provider: authority.provider, forgeRepoId: authority.repository.id },
+    authority,
+  );
+  const routing = await freezeRouting(tx, occurrence, authority, discovery, "preview");
+  return { mode: "remote_ingress", authority, routing } satisfies ForgeRoutingEvidence;
 }
 
 async function firstBind(

@@ -1,3 +1,4 @@
+import { settleTransportReceipt } from "@/server/engine/input-transport";
 import { maintenanceMode } from "./maintenance";
 import { LifecycleCorruptionError } from "@/server/lifecycle/reducer";
 import type { AgentResourceUsage } from "@/lib/agent-resource-usage";
@@ -4526,6 +4527,31 @@ async function handleRuntimeSignalCore(
             await boundary.settle(Promise.resolve(committed), [owner.taskId]);
           });
       };
+      // A stream barrier supersedes lifecycle state, not the verdict of an
+      // earlier attempt which no longer appears in the snapshot.
+      if (
+        receiptTx &&
+        runtimeId &&
+        (!streamObsoleteReason || streamObsoleteReason === "sequence_superseded") &&
+        (signal.type === "AgentStateChanged" || signal.type === "InputDeliveryDropped") &&
+        signal.spawnIncarnationId
+      ) {
+        const ids =
+          signal.type === "InputDeliveryDropped"
+            ? signal.deliveryAttemptIds
+            : signal.startedDeliveryId
+              ? [signal.startedDeliveryId]
+              : [];
+        for (const attemptId of ids)
+          await settleTransportReceipt(receiptTx, {
+            attemptId,
+            agentId: Number(signal.agentId),
+            runtimeId,
+            executionGeneration: signal.executionGeneration ?? 0,
+            incarnation: signal.spawnIncarnationId,
+            verdict: signal.type === "InputDeliveryDropped" ? "dropped" : "started",
+          });
+      }
       if (streamObsoleteReason) {
         await confirmSupersededTargetCheckout(streamObsoleteReason);
         await journalObsoleteRuntimeAgentFact(streamObsoleteReason);

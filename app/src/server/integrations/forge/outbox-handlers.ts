@@ -1,3 +1,4 @@
+import { stagedOperation } from "../outbound/forge-lane";
 import { ExternalAdmissionSupersededError } from "@/server/external-failure/types";
 import {
   admitExternalOutbox,
@@ -44,7 +45,7 @@ import { resolveForgeIdentityPromptOrigin } from "./authority";
 import {
   forgeAuthorityKind,
   forgeReactionSchema,
-  type ForgeCoordinates,
+  type ForgeSendCoordinates,
   type ForgeProvider,
 } from "./contracts";
 import { forgePublicCoordinatesSchema } from "./destinations";
@@ -141,7 +142,7 @@ export function classifyForgeWriteFailure(error: Error | null): DispatchOutcome 
     external: error ? externalFailureFromError(error) : undefined,
   };
 }
-function target(coordinates: ForgeCoordinates) {
+function target(coordinates: ForgeSendCoordinates) {
   return { kind: coordinates.targetKind, number: coordinates.number };
 }
 function markedBody(text: string, marker: string) {
@@ -378,7 +379,8 @@ export function createForgeOutbound(
               .where(eq(forgeIdentityPrompts.outboxOpId, op.id));
           return { ambiguous: true, code: "posting_identity_mismatch" };
         }
-        await saveReceipt(ctx.db, op, checkpoint, result, "message");
+        if (!("sourceAuthority" in coordinates))
+          await saveReceipt(ctx.db, op, checkpoint, result, "message");
         if (payload.op === "identity_prompt")
           await ctx.db
             .update(forgeIdentityPrompts)
@@ -423,6 +425,17 @@ export function createForgeOutbound(
       }
       return { rejected: true, code: "channel_op_unsupported" };
     } catch (error) {
+      if (
+        mutationStarted &&
+        stagedOperation(op) &&
+        !(error instanceof CommandNotDispatchedError) &&
+        !(error instanceof ExternalAdmissionSupersededError) &&
+        !(
+          (error instanceof GitProviderError || error instanceof RuntimeRequiredError) &&
+          error.mutationUnsent
+        )
+      )
+        return { ambiguous: true, providerContacted };
       const outcome = classifyForgeWriteFailure(error instanceof Error ? error : null);
       if (mutationStarted && "ambiguous" in outcome && op.op === "identity_prompt")
         await ctx.db
@@ -456,7 +469,6 @@ export function createForgeOutbound(
     async reconcile(op, destination, ctx) {
       let providerContacted = false;
       try {
-        // Keep unknown send evidence for an exact, staged reconciliation adapter.
         // An unsupported remote attempt must never fall back to a scalar sender.
         if (await remoteForgeSendRefusal(ctx.db, destination)) return { unknown: true };
         if (!["post", "create_root", "result_card", "status", "identity_prompt"].includes(op.op))
@@ -485,7 +497,8 @@ export function createForgeOutbound(
           const receipt = z
             .object({ commentId: z.string(), url: z.string(), authorId: z.string() })
             .safeParse(result.receipt.providerReceipt);
-          if (receipt.success) await saveReceipt(ctx.db, op, parsed.data, receipt.data, "message");
+          if (receipt.success && !("sourceAuthority" in coordinates))
+            await saveReceipt(ctx.db, op, parsed.data, receipt.data, "message");
           if (op.op === "identity_prompt")
             await ctx.db
               .update(forgeIdentityPrompts)

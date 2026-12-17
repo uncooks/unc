@@ -780,6 +780,10 @@ function materializeFields(source: TaskCloneSource, purpose: TaskClonePurpose): 
     // Only a pinned child can resolve an ordinary base on its own remote.
     fields.baseBranch = null;
   }
+  if (fields.integrationProvenance?.forgeStart) {
+    const { title, brief, content } = fields.integrationProvenance;
+    fields.integrationProvenance = { title, brief, content };
+  }
   if (fields.integrationProvenance === null && source.loopRevisionId != null) {
     fields.integrationProvenance = {
       title: [{ text: source.title, trusted: false }],

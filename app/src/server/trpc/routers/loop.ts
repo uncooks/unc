@@ -586,6 +586,20 @@ export const loopRouter = router({
               projectId: head.projectId,
               subscriptionId: subscription.id,
               config: previewSubscription.authorityConfig,
+              ...(["github", "gitlab"].includes(subscription.provider)
+                ? {
+                    occurrence: loopPreviewRows(
+                      head,
+                      previewSubscription,
+                      input.payload,
+                      ctx.session.user.id,
+                      revision.id,
+                      input.sample,
+                      undefined,
+                      input.eventType,
+                    ).occurrence,
+                  }
+                : {}),
               actor: loopPreviewActor(subscription, input.sample),
               payload: input.payload,
             },
@@ -614,9 +628,13 @@ export const loopRouter = router({
             input.eventType,
             authority.actor,
           );
-          const snapshot = await selectCandidateSnapshot(tx, occurrence, {
-            accessTarget: authority.accessTarget,
-          });
+          const { forgeRoutingEvidenceSchema } =
+            await import("@/server/integrations/forge/remote-ingress-contracts");
+          const snapshot =
+            forgeRoutingEvidenceSchema.safeParse(authority.accessTarget?.frozen).data?.routing ??
+            (await selectCandidateSnapshot(tx, occurrence, {
+              accessTarget: authority.accessTarget,
+            }));
           delivery.createProjectId = snapshot.createProjectId;
           delivery.candidates = snapshot.candidates;
           if (snapshot.projectRefusal)

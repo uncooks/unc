@@ -24,10 +24,10 @@ import { isRuntimeAbsentError, RuntimeRequiredError } from "@/server/git/runtime
 import { CommandNotDispatchedError } from "@/server/runtime/connection";
 import type { ChannelOutboundSpec, OutboundDestinationInput } from "../routing/registry";
 import {
-  forgeCoordinatesSchema,
+  forgeSendCoordinatesSchema,
   forgeRemoteCoordinatesSchema,
   forgeConnectionKey,
-  type ForgeCoordinates,
+  type ForgeSendCoordinates,
 } from "./contracts";
 import { resolveForgeIdentityPromptOrigin, revalidateForgeConnection } from "./authority";
 import { defaultForgeClientFactory, type ForgeClientFactory } from "./runtime-client";
@@ -35,7 +35,7 @@ import { revalidateForgeRemoteAuthority } from "./remote-authority";
 
 export const FORGE_SEND_EVIDENCE_TTL_MS = 60_000;
 export const forgeSendEvidenceSchema = z.strictObject({
-  coordinates: forgeCoordinatesSchema,
+  coordinates: forgeSendCoordinatesSchema,
   opId: z.string(),
   resendCount: z.number().int(),
   rootGeneration: z.number().int().nullable(),
@@ -44,19 +44,19 @@ export const forgeSendEvidenceSchema = z.strictObject({
 export async function forgeSendCoordinates(
   db: Parameters<NonNullable<ChannelOutboundSpec["prepareSend"]>>[0],
   input: OutboundDestinationInput,
-): Promise<ForgeCoordinates | null> {
+): Promise<ForgeSendCoordinates | null> {
   if (input.subject === "connection_user") {
     if (!("identity_hold" in input.authorization)) return null;
     const origin = await resolveForgeIdentityPromptOrigin(db, input.authorization.identity_hold);
     return origin?.coordinates ?? null;
   }
   if (input.subject === "task_user") return null;
-  const result = forgeCoordinatesSchema.safeParse(
+  const result = forgeSendCoordinatesSchema.safeParse(
     input.subject === "task_channel" ? input.channelRow.coordinates : input.destination.coordinates,
   );
   return result.success ? result.data : null;
 }
-/** A staged channel is never dispatched by the scalar Forge outbox adapter. */
+/** Only explicit posts on a proven pair may use the remote adapter. */
 export async function remoteForgeSendRefusal(
   db: Parameters<NonNullable<ChannelOutboundSpec["prepareSend"]>>[0],
   input: OutboundDestinationInput,
@@ -87,11 +87,22 @@ export async function remoteForgeSendRefusal(
     return "destination_unauthorized";
   if (!(await revalidateForgeRemoteAuthority(db, authority, { activation: "enabled" })))
     return "destination_access_revoked";
-  return "remote_forge_send_unsupported";
+  if (
+    input.subject !== "task_channel" ||
+    input.outboxRow.op !== "post" ||
+    input.outboxRow.actor?.kind !== "agent" ||
+    !saved.data.sourceAuthority
+  )
+    return "remote_forge_send_unsupported";
+  if (
+    !(await revalidateForgeRemoteAuthority(db, saved.data.sourceAuthority, { activation: "epoch" }))
+  )
+    return "destination_access_revoked";
+  return null;
 }
 export function verifyForgeSendEvidence(
   input: OutboundDestinationInput,
-  coordinates: ForgeCoordinates,
+  coordinates: ForgeSendCoordinates,
   evidence?: JsonValue,
 ): boolean {
   if (input.purpose === "reconcile" || input.purpose === "enqueue") return true;
@@ -158,6 +169,7 @@ export function createForgeSendPreparer(
       const coordinates = await forgeSendCoordinates(db, input);
       if (!coordinates) return { refused: "destination_unauthorized" };
       if (
+        !("sourceAuthority" in coordinates) &&
         !(await revalidateForgeConnection(
           db,
           coordinates.authority,

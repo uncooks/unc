@@ -1,3 +1,4 @@
+import { unresolvedRemoteSend } from "./forge-lane";
 import { isAddressed } from "../routing/address";
 import { and, eq, sql, type SQL } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
@@ -24,6 +25,7 @@ export type RetirementRow = OutboxRow & {
 
 /** Pure policy shared by dispatch, reconciliation, repair and cleanup migration. */
 export function isRetiredOperation(row: RetirementRow): boolean {
+  if (unresolvedRemoteSend(row)) return false;
   if (row.op === "identity_prompt" && row.identityAddressed === false) return true;
   if (/^(question-notice:|question-answer:|slack-question-card:)/.test(row.idempotencyKey))
     return true;
@@ -49,6 +51,7 @@ export async function retireOutboxOperation(
   row: OutboxRow,
   fence?: SQL,
 ): Promise<OutboxRow | null> {
+  if (unresolvedRemoteSend(row)) return null;
   const run = async (tx: Tx) => {
     const [task] = row.taskId ? await tx.select().from(tasks).where(eq(tasks.id, row.taskId)) : [];
     const [channel] = row.channelId

@@ -55,6 +55,7 @@ import {
   acquireOutboxSendAuthority,
   prepareOutboxAccountAuthority,
   createIntegrationOutboxDispatchJob,
+  createStagedForgeOutboxDispatchJob,
   createIntegrationOutboxReconcileJob,
   readOutboundDestination,
 } from "@/server/integrations/outbound/processor";
@@ -5372,7 +5373,6 @@ describe("forge receipt-bearing outbound handlers", () => {
       const prepare = vi
         .spyOn(spec, "prepareSend")
         .mockImplementation(createForgeSendPreparer(factory));
-      await db.delete(integrationOutbox).where(eq(integrationOutbox.id, op.id));
       await db.update(tasks).set({ remoteId: remote.id }).where(eq(tasks.id, s.taskId));
       await db
         .update(taskChannels)
@@ -5384,7 +5384,17 @@ describe("forge receipt-bearing outbound handlers", () => {
           bindingRevision: authority.anchor.lifecycleRevision,
         })
         .where(eq(taskChannels.id, channelId));
-      const queued = await post("persisted staged post");
+      await expect(post("automatic system post")).rejects.toThrow();
+      const queued = op;
+      await db
+        .update(integrationOutbox)
+        .set({
+          actor: { kind: "agent", agentId: s.coordinator.id },
+          destination: op.destination,
+          accessRevision: authority.anchor.accessRevision,
+          bindingRevision: authority.anchor.lifecycleRevision,
+        })
+        .where(eq(integrationOutbox.id, op.id));
       expect(await row(queued.id)).toMatchObject({
         status: "pending",
         destination: { coordinates: stagedCoordinates },
@@ -5405,7 +5415,11 @@ describe("forge receipt-bearing outbound handlers", () => {
             accessRevision: authority.anchor.accessRevision + 1,
           })
           .where(eq(accountIntegrations.id, integrationId));
-      await dispatch();
+      expect(await dispatch()).toEqual([]);
+      expect(prepare).not.toHaveBeenCalled();
+      const worker = createStagedForgeOutboxDispatchJob(db);
+      const claim = required((await worker.claim(db, { limit: 1 }))[0]);
+      await worker.run(claim);
       expect(prepare).toHaveBeenCalledTimes(1);
       expect(await row(queued.id)).toMatchObject({
         status: "failed",

@@ -1,0 +1,29 @@
+import { sql } from "drizzle-orm";
+import { integrationOutbox as journal } from "@/server/db/schema";
+import type { OutboxRow } from "../routing/registry";
+import type { JsonObject } from "@/lib/json-value";
+
+/** Use immutable enqueue evidence, not the current channel or the installed workers. */
+export function remoteCoordinates(coordinates: JsonObject) {
+  const a = coordinates.authority;
+  return (
+    coordinates.stagedUnproven === true ||
+    (!!a && typeof a === "object" && !Array.isArray(a) && a.mode === "remote")
+  );
+}
+export function stagedOperation(op: OutboxRow) {
+  return (
+    (op.destination.provider === "github" || op.destination.provider === "gitlab") &&
+    remoteCoordinates(op.destination.coordinates)
+  );
+}
+export function unresolvedRemoteSend(op: OutboxRow) {
+  return stagedOperation(op) && (op.status === "sending" || op.status === "unconfirmed");
+}
+const remote = sql`coalesce((${journal.destination}->>'provider' in ('github','gitlab') and ${journal.destination}#>>'{coordinates,authority,mode}'='remote'),false)`;
+export const unresolvedRemoteSendSql = sql`(${remote} and ${journal.status} in ('sending','unconfirmed'))`;
+export function outboundLaneSql(staged: boolean) {
+  return staged
+    ? sql`(${remote} and ${journal.op}='post' and ${journal.actor}->>'kind'='agent' and ${journal.channelId} is not null and ${journal.taskId} is not null)`
+    : sql`not ${remote}`;
+}
