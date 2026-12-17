@@ -939,16 +939,64 @@ type AgentDelayGate = Arc<std::sync::Mutex<Option<(AgentId, Arc<crate::blocking:
 
 #[derive(Clone)]
 struct CheckoutPin {
-    // None for an unpublished checkout or a durably rolled-back allocation.
+    // None when retirement has no proven directory to target.
     workspace: Option<crate::safe_remove::PinnedRoot>,
     bare_identity: (u64, u64),
 }
 
 type SpawnCheckout = Arc<std::sync::Mutex<Option<CheckoutPin>>>;
 
-/// Publish an already pinned directory. Only Linux can give Git the
-/// descriptor itself rather than reopening a possibly replaced pathname.
-/// False means Git added across mounts without a cleanup handoff.
+/// mkdirat acquires the public name exclusively but returns no descriptor.
+/// Watch the pinned parent through open so a same-uid rename or replacement
+/// cannot substitute another empty directory. Never unlink on this mount.
+#[cfg(target_os = "linux")]
+fn acquire_cross_mount_checkout(
+    bucket: &crate::safe_remove::PinnedRoot,
+    leaf: &std::path::Path,
+    #[cfg(test)] gate: &Option<SpawnPhaseGate>,
+) -> Result<crate::safe_remove::PinnedRoot> {
+    use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
+    use std::io::Error;
+
+    let watch = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).map_err(Error::from)?;
+    let wd = inotify::add_watch(
+        &watch,
+        bucket.descriptor_path(),
+        WatchFlags::CREATE
+            | WatchFlags::DELETE
+            | WatchFlags::MOVE
+            | WatchFlags::MOVE_SELF
+            | WatchFlags::DELETE_SELF,
+    )
+    .map_err(Error::from)?;
+    rustix::fs::mkdirat(bucket.descriptor(), leaf, rustix::fs::Mode::RWXU).map_err(Error::from)?;
+    #[cfg(test)]
+    if let Some((SpawnPhase::FallbackOpen, gate)) = gate {
+        gate.wait();
+    }
+    let destination = bucket.child(leaf, false)?;
+    // A directory read takes the parent's shared inode lock, waiting for
+    // namespace writers racing open to finish queuing their notifications.
+    std::fs::read_dir(bucket.descriptor_path())?
+        .next()
+        .transpose()?;
+    // The repo lock serializes checkout creation. Require exactly our mkdir;
+    // any other event (including overflow or watch loss) fails closed.
+    let mut buffer = [std::mem::MaybeUninit::uninit(); 512];
+    let mut reader = inotify::Reader::new(watch, &mut buffer);
+    let created = reader.next().map_err(Error::from)?;
+    if created.wd() != wd
+        || created.events() != (ReadFlags::CREATE | ReadFlags::ISDIR)
+        || created.file_name().map(|n| n.to_bytes()) != Some(leaf.as_os_str().as_encoded_bytes())
+        || !matches!(reader.next(), Err(rustix::io::Errno::AGAIN))
+    {
+        return Err(review::mismatch());
+    }
+    Ok(destination)
+}
+
+/// Only protected publication hands a pin to retirement. A separate mount
+/// returns a launch-only descriptor for verification, never for cleanup.
 #[cfg(target_os = "linux")]
 fn try_add_pinned_checkout(
     pin: &SpawnCheckout,
@@ -957,7 +1005,7 @@ fn try_add_pinned_checkout(
     bare_identity: (u64, u64),
     #[cfg(test)] gate: &Option<SpawnPhaseGate>,
     add: impl FnOnce(&std::path::Path) -> std::result::Result<(), crate::types::WorktreeCliError>,
-) -> Result<bool> {
+) -> Result<Option<crate::safe_remove::PinnedRoot>> {
     use std::path::Path;
     // A failed publication must never resample the public leaf at exit,
     // including when it is a file or symlink rather than a directory.
@@ -1011,8 +1059,7 @@ fn try_add_pinned_checkout(
         };
         if let Err(error) = publish() {
             private.remove_empty_child_if_identity(leaf, identity)?;
-            // Only EXDEV *at publication* permits the unpinned creation
-            // path. Never fall back after Git or if the leaf is occupied.
+            // Only cross-device publication permits local acquisition.
             if error.kind() == std::io::ErrorKind::CrossesDevices
                 && roots.worktrees.directory_identity(relative)?.is_none()
             {
@@ -1020,17 +1067,26 @@ fn try_add_pinned_checkout(
                 if let Some((SpawnPhase::FallbackAdd, gate)) = gate {
                     gate.wait();
                 }
-                // The verified predecessor is already gone. Never run a
-                // stale-path reclaimer across the fallback handoff.
-                let path = roots.worktrees.descriptor_path().join(relative);
-                match path.symlink_metadata() {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                    Ok(_) => return Err(review::mismatch()),
+                let destination = acquire_cross_mount_checkout(
+                    &bucket,
+                    leaf,
+                    #[cfg(test)]
+                    gate,
+                )?;
+                let identity = destination.identity()?;
+                if roots.worktrees.directory_identity(relative)? != Some(identity) {
+                    return Err(review::mismatch());
+                }
+                #[cfg(test)]
+                if let Some((SpawnPhase::GitAdd, gate)) = gate {
+                    gate.wait();
+                }
+                add(&destination.descriptor_path())?;
+                if roots.worktrees.directory_identity(relative)? != Some(identity) {
+                    return Err(review::mismatch());
                 }
                 *pin.lock().unwrap() = None;
-                add(&path)?;
-                return Ok(false);
+                return Ok(Some(destination));
             }
             return Err(error.into());
         }
@@ -1074,7 +1130,7 @@ fn try_add_pinned_checkout(
             }
             return Err(error.into());
         }
-        Ok(true)
+        Ok(None)
     })();
     staging.remove_empty_child_if_identity(stage, stage_identity)?;
     if rolled_back {
@@ -1113,6 +1169,8 @@ enum SpawnPhase {
     LinkedRepos,
     #[cfg(all(test, target_os = "linux"))]
     FallbackAdd,
+    #[cfg(all(test, target_os = "linux"))]
+    FallbackOpen,
     #[cfg(all(test, target_os = "linux"))]
     PublishCheckout,
     #[cfg(all(test, target_os = "linux"))]
@@ -14652,6 +14710,8 @@ async fn perform_spawn_inner(
                 let ordinary_add = !pin_fresh_add;
                 #[cfg(target_os = "linux")]
                 let mut pin_fresh_add = pin_fresh_add;
+                #[cfg(target_os = "linux")]
+                let mut launch_only = None;
                 let created_git_worktree;
                 let mut checked_out_head = None;
                 let user_name = gc.user_name.clone();
@@ -14670,11 +14730,12 @@ async fn perform_spawn_inner(
                             }
                             #[cfg(target_os = "linux")]
                             if pin_fresh_add {
-                                pin_fresh_add = try_add_pinned_checkout(
+                                launch_only = try_add_pinned_checkout(
                                     &add_pin, &cleanup_roots, &checkout_relative, resolved.marker().bare_identity,
                                     #[cfg(test)] &add_gate,
                                     |dest| worktree::add_detached_in_empty_dir(&bare_path, dest, &remote_ref),
                                 )?;
+                                pin_fresh_add = launch_only.is_none();
                             }
                             if ordinary_add {
                                 worktree::worktree_add_detached(&bare_path, &wt_path, &remote_ref)?;
@@ -14805,7 +14866,7 @@ async fn perform_spawn_inner(
                                 }
                                 #[cfg(target_os = "linux")]
                                 if pin_fresh_add {
-                                    pin_fresh_add = try_add_pinned_checkout(
+                                    launch_only = try_add_pinned_checkout(
                                         &add_pin, &cleanup_roots, &checkout_relative, resolved.marker().bare_identity,
                                         #[cfg(test)] &add_gate,
                                         |dest| worktree::add_branch_at_destination(
@@ -14813,6 +14874,7 @@ async fn perform_spawn_inner(
                                             preserve_branch || local_start_point, true, Some(dest),
                                         ),
                                     )?;
+                                    pin_fresh_add = launch_only.is_none();
                                 }
                                 if ordinary_add {
                                     worktree::worktree_add_branch_with_eviction_policy(
@@ -14858,6 +14920,12 @@ async fn perform_spawn_inner(
                 // After a fresh add, even a cancelled launch needs verified
                 // checkout identity and a journalled cwd for exact Stop.
                 let checkout_root = stores.verify_workspace(&resolved, &wt_path)?;
+                #[cfg(target_os = "linux")]
+                if let Some(original) = launch_only {
+                    if original.identity()? != checkout_root.identity()? {
+                        return Err(review::mismatch());
+                    }
+                }
                 if created_git_worktree && pin_fresh_add {
                     let pinned = add_pin.lock().unwrap().clone().ok_or_else(review::mismatch)?;
                     let original = pinned.workspace.ok_or_else(review::mismatch)?;
@@ -28145,37 +28213,61 @@ esac
     }
 
     #[cfg(target_os = "linux")]
+    fn separate_checkout_mount(roots: &mut CleanupRoots) -> Option<tempfile::TempDir> {
+        // Prefer a real cross-device rename in either TMPDIR layout.
+        let mount = ["/dev/shm", "/tmp"]
+            .into_iter()
+            .filter_map(|dir| tempfile::tempdir_in(dir).ok())
+            .find_map(|other| {
+                let root = crate::safe_remove::PinnedRoot::admit(other.path(), false).ok()?;
+                (root.identity().ok()?.0 != roots.worktrees.identity().ok()?.0)
+                    .then_some((other, root))
+            });
+        if let Some((other, root)) = mount {
+            roots.runtime_private = root;
+            Some(other)
+        } else {
+            roots.inject_checkout_exdev = true;
+            None
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn cancelled_spawn_restart_before_checkout_registration() {
-        restart_interrupted_checkout(false);
+        restart_interrupted_checkout(false, false);
+        restart_interrupted_checkout(false, true);
     }
 
     #[cfg(target_os = "linux")]
     #[test]
     fn cancelled_spawn_restart_after_checkout_registration() {
-        restart_interrupted_checkout(true);
+        restart_interrupted_checkout(true, false);
+        restart_interrupted_checkout(true, true);
     }
 
     #[cfg(target_os = "linux")]
-    fn restart_interrupted_checkout(registered: bool) {
+    fn restart_interrupted_checkout(registered: bool, separate: bool) {
         use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
         let repos = tempfile::tempdir().unwrap();
         let admit = || {
-            CleanupRoots::admit_with(
+            let mut roots = CleanupRoots::admit_with(
                 repos.path(),
                 &repos.path().join("claude"),
                 &repos.path().join("codex"),
             )
-            .unwrap()
+            .unwrap();
+            let mount = separate.then(|| separate_checkout_mount(&mut roots));
+            (roots, mount)
         };
         let binding = repo::RepoBinding::local(&repos.path().join("origin")).unwrap();
 
-        // Unwind past both rollback and stage retirement. Only the filesystem
-        // survives this scope, including the abandoned private stage.
+        // Unwind past rollback and retirement. Reopen without the publisher
+        // or any of its directory descriptors.
         struct Interrupted((u64, u64));
         let original = catch_unwind(AssertUnwindSafe(|| {
-            let roots = admit();
+            let (roots, _mount) = admit();
             let (resolved, _) = fork_capture::tests::fixture_store(&roots.repo_store, &binding);
             let relative = resolved.layout().worktree_relative("17").unwrap();
             try_add_pinned_checkout(
@@ -28204,7 +28296,7 @@ esac
         .0;
 
         for _ in 0..2 {
-            let roots = admit();
+            let (roots, _mount) = admit();
             let store = &roots.repo_store;
             let listing = worktree::list_worktrees_for_store(
                 store,
@@ -28306,6 +28398,7 @@ esac
                 Ok(())
             })
             .unwrap()
+            .is_none()
         );
         let owner = pin.lock().unwrap().clone().unwrap().workspace.unwrap();
         let conflict = SpawnCheckout::default();
@@ -28348,6 +28441,16 @@ esac
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn cancelled_spawn_exdev_never_adopts_an_empty_occupant() {
+        for detached in [false, true] {
+            interrupted_checkout(detached, CheckoutStop::FallbackEmpty).await;
+            interrupted_checkout(detached, CheckoutStop::FallbackOpenSwap).await;
+            interrupted_checkout(detached, CheckoutStop::FallbackGitSwap).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn cancelled_spawn_exdev_conflicts_publish_failure_without_sampling_the_leaf() {
         interrupted_checkout(false, CheckoutStop::FileConflict).await;
         interrupted_checkout(true, CheckoutStop::SymlinkConflict).await;
@@ -28366,6 +28469,9 @@ esac
         CrossMount,
         CrossMountRun,
         FallbackConflict,
+        FallbackEmpty,
+        FallbackOpenSwap,
+        FallbackGitSwap,
         ExistingFile,
         ExistingSymlink,
         FileConflict,
@@ -28397,11 +28503,15 @@ esac
         let repos = tempfile::tempdir().unwrap();
         let disk = tempfile::tempdir().unwrap();
         let mut engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_owned()));
-        let cross_mount = matches!(
-            stop_mode,
-            CheckoutStop::CrossMount | CheckoutStop::CrossMountRun | CheckoutStop::FallbackConflict
-        );
-        let occupied = matches!(stop_mode, CheckoutStop::FallbackConflict);
+        let open_swap = matches!(stop_mode, CheckoutStop::FallbackOpenSwap);
+        let git_swap = matches!(stop_mode, CheckoutStop::FallbackGitSwap);
+        let empty = open_swap || git_swap || matches!(stop_mode, CheckoutStop::FallbackEmpty);
+        let occupied = empty || matches!(stop_mode, CheckoutStop::FallbackConflict);
+        let cross_mount = occupied
+            || matches!(
+                stop_mode,
+                CheckoutStop::CrossMount | CheckoutStop::CrossMountRun
+            );
         let early = matches!(
             stop_mode,
             CheckoutStop::ExistingFile | CheckoutStop::ExistingSymlink
@@ -28417,24 +28527,8 @@ esac
         let unconfined = matches!(stop_mode, CheckoutStop::Unconfined);
         let roots = engine.cleanup_roots.as_mut().unwrap();
         roots.isolated_checkout_stage = !unconfined;
-        // Prefer a real cross-device rename, including when TMPDIR is on
-        // tmpfs. With only one usable mount, inject EXDEV at publication.
         let _other_mount = if cross_mount {
-            let mount = ["/dev/shm", "/tmp"]
-                .into_iter()
-                .filter_map(|dir| tempfile::tempdir_in(dir).ok())
-                .find_map(|other| {
-                    let root = crate::safe_remove::PinnedRoot::admit(other.path(), false).ok()?;
-                    (root.identity().ok()?.0 != roots.worktrees.identity().ok()?.0)
-                        .then_some((other, root))
-                });
-            if let Some((other, root)) = mount {
-                roots.runtime_private = root;
-                Some(other)
-            } else {
-                roots.inject_checkout_exdev = true;
-                None
-            }
+            separate_checkout_mount(roots)
         } else {
             roots.inject_checkout_exdev = conflict;
             None
@@ -28481,7 +28575,11 @@ esac
         let gate = Arc::new(crate::blocking::DelayGate::default());
         let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
         *engine.spawn_phase_gate.lock().unwrap() = Some((
-            if occupied {
+            if open_swap {
+                SpawnPhase::FallbackOpen
+            } else if git_swap {
+                SpawnPhase::GitAdd
+            } else if occupied {
                 SpawnPhase::FallbackAdd
             } else if conflict {
                 SpawnPhase::PublishCheckout
@@ -28553,7 +28651,14 @@ esac
             expected_spawn_incarnation_id: Some(incarnation),
         };
         if failed_add || conflict || occupied || early {
-            if occupied {
+            let occupant = empty.then(|| {
+                if open_swap || git_swap {
+                    std::fs::rename(&path, path.with_extension("original")).unwrap();
+                }
+                std::fs::create_dir(&path).unwrap();
+                crate::safe_remove::PinnedRoot::admit(&path, false).unwrap()
+            });
+            if occupied && !empty {
                 std::fs::create_dir_all(path.join("nested")).unwrap();
                 std::fs::write(path.join("nested/foreign"), b"keep").unwrap();
             } else if conflict && symlink {
@@ -28568,9 +28673,13 @@ esac
             gate.release();
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
-                    if let Signal::SpawnFailed { agent_id, .. } = signals.recv().await.unwrap() {
-                        assert_eq!(agent_id, agent);
-                        break;
+                    match signals.recv().await.unwrap() {
+                        Signal::SpawnFailed { agent_id, .. } => {
+                            assert_eq!(agent_id, agent);
+                            break;
+                        }
+                        Signal::AgentSpawned { .. } => panic!("occupied checkout launched"),
+                        _ => {}
                     }
                 }
             })
@@ -28596,7 +28705,34 @@ esac
                     .handle_command(command(false))
                     .await
                     .expect_err("blocked path cannot be acknowledged as cleaned");
-                if occupied {
+                if let Some(occupant) = occupant {
+                    assert_eq!(
+                        crate::safe_remove::PinnedRoot::admit(&path, false)
+                            .unwrap()
+                            .identity()
+                            .unwrap(),
+                        occupant.identity().unwrap()
+                    );
+                    assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+                    let registrations = git2::Repository::open_bare(layout.bare_path()).unwrap();
+                    let names = registrations.worktrees().unwrap();
+                    if git_swap {
+                        // Git must operate on the acquired directory even when
+                        // its published name changes immediately before add.
+                        let original = path.with_extension("original");
+                        assert!(original.join("file.txt").exists());
+                        assert_eq!(names.len(), 1);
+                        let name = names.iter().next().unwrap().unwrap().unwrap();
+                        assert_eq!(registrations.find_worktree(name).unwrap().path(), original);
+                    } else {
+                        assert!(names.is_empty());
+                    }
+                    assert!(store
+                        .session_locator(agent.0.clone())
+                        .await
+                        .unwrap()
+                        .is_none());
+                } else if occupied {
                     assert_eq!(std::fs::read(path.join("nested/foreign")).unwrap(), b"keep");
                     assert!(!path.join(".git").exists());
                 } else if symlink {
