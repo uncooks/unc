@@ -60,7 +60,7 @@ export const GIT_GROUP: Group = {
       symbol: "formatBrowserGitSyncInstruction",
       module: "webhooks.ts",
       onBarrel: true,
-      what: "A browser sync sends this instruction as user chat and queues the same text for the coordinator. A goal child syncing against its local goal branch uses a heads ref, not an origin ref.",
+      what: "Browser sync posts the instruction as user chat and queues it for the coordinator, using `refs/heads/<branch>` for local goal branches.",
       senders: ["server/engine/git-sync-action.ts"],
       recipient: "the coordinator",
       trigger: "the user presses rebase or merge in the task UI",

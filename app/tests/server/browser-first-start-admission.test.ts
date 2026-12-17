@@ -2098,7 +2098,7 @@ describe("goal base consent and branch policy", () => {
         expect(await storedRule(branch)).toBe(true);
       }
 
-      // Exercise the send binder and wire error classification, not just a bare rejection.
+      // Exercise the send binder and wire error classification with a tracked 401.
       const tracked = await startConsented("feat/tracked");
       rules.mockRestore();
       const send = checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(
