@@ -41,6 +41,7 @@ import {
   SPAWN_CONTINUE_INPUT_CAPABILITY,
   pinnedPushCapability,
   providerOperationCapability,
+  BRANCH_RULE_CREDENTIALS_CAPABILITY,
   RUNTIME_PROTOCOL_VERSION,
   controlPlaneToRuntimeMessageSchema,
   type ControlPlaneToRuntimeMessage,
@@ -120,6 +121,9 @@ export async function sendRuntimeCommand(
       controlPlaneToRuntimeMessageSchema.parse(envelope);
       const requiredCapabilities = [
         pinnedPushCapability(command),
+        command.type === "ProviderOp" && command.resultFeatures?.includes("branch_rule_credentials")
+          ? BRANCH_RULE_CREDENTIALS_CAPABILITY
+          : undefined,
         command.type === "ProviderOp" ? providerOperationCapability(command.op) : undefined,
         command.type === "OpencodeAuth" ? OPENCODE_AUTH_CAPABILITY : undefined,
         command.type === "ConfigureToolchains" ? TOOLCHAINS_CAPABILITY : undefined,

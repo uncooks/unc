@@ -251,6 +251,16 @@ describe("repo-blob-url", () => {
         expect(result).toBe("https://github.com/owner/repo/blob/main/src/my%20file.ts");
       });
 
+      it("opens a remote's browser address at a slash ref", () => {
+        expect(
+          getRepoBlobUrl({
+            repoUrl: "https://github.com/org/another",
+            ref: "release/next",
+            path: "src/index.ts",
+          }),
+        ).toBe("https://github.com/org/another/blob/release%2Fnext/src/index.ts");
+      });
+
       it("encodes the ref", () => {
         const result = getRepoBlobUrl({
           repoUrl: "https://github.com/owner/repo",
@@ -280,6 +290,16 @@ describe("repo-blob-url", () => {
             path: "README.md",
           }),
         ).toBe("https://gitlab.com/group/project/-/blob/main/README.md");
+      });
+
+      it("keeps a self-hosted origin's port and encodes a slash ref under nested groups", () => {
+        expect(
+          getRepoBlobUrl({
+            repoUrl: "https://gl.example:8443/group/sub/project",
+            ref: "release/next",
+            path: "docs/a b.md",
+          }),
+        ).toBe("https://gl.example:8443/group/sub/project/-/blob/release%2Fnext/docs/a%20b.md");
       });
 
       it("handles self-hosted GitLab with nested groups", () => {

@@ -5143,6 +5143,226 @@ describe("effect operation healthy SQL budgets", () => {
   });
 });
 
+it("sends branch-policy evidence once, with the remote's authority, only to a capable runtime", async () => {
+  const { insertProjectRemote, retireProjectRemote } = await import("@/server/git/project-remotes");
+  const { createRemoteProvider } = await import("@/server/git/remote-credentials");
+  const { GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY, REPOSITORY_BOUND_PROVISION_CAPABILITIES } =
+    await import("@/server/runtime/protocol");
+  const { BRANCH_POLICY_EVIDENCE_BUDGET_MS } = await import("@/server/git/provider");
+  const owned = {
+    accountId: ACCOUNT,
+    projectId: PROJECT,
+    state: "attached",
+    gitProvider: "github",
+    origin: "https://github.com",
+    defaultBranch: "main",
+  } as const;
+  const [appRemote, patRemote] = await db.transaction(async (tx) => [
+    await insertProjectRemote(tx, {
+      ...owned,
+      repoUrl: "https://github.com/o/policy-app",
+      name: "policy-app",
+      forgeRepoId: "23",
+    }),
+    await insertProjectRemote(tx, {
+      ...owned,
+      repoUrl: "https://github.com/o/policy-pat",
+      name: "policy-pat",
+      forgeRepoId: "29",
+    }),
+  ]);
+  const mint = vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
+    token: "policy-evidence-token",
+    expiresAt: new Date(Date.now() + 600_000),
+    permissions: { metadata: "read", administration: "read" },
+    repositoryIds: [23],
+    repositorySelection: "selected",
+  });
+  try {
+    await db.insert(accountIntegrations).values({
+      id: "policy-evidence-app",
+      accountId: ACCOUNT,
+      provider: "github_app",
+      externalId: "2323",
+      displayName: "Policy evidence",
+      config: {
+        targetLogin: "o",
+        targetType: "Organization",
+        repositorySelection: "selected",
+        suspendedAt: null,
+        boundByUserId: null,
+        coverageSyncedAt: null,
+        capabilities: {
+          events: null,
+          appPermissions: null,
+          checkedAt: new Date().toISOString(),
+          permissions: {
+            metadata: "read",
+            contents: "write",
+            workflows: "write",
+            administration: "read",
+          },
+        },
+      },
+      coverage: [{ repoId: "23", key: "o/policy-app", fullName: "o/policy-app" }],
+    });
+    // An account PAT verified for the second repository only.
+    const { accountIntegrationProjects } = await import("@/server/db/schema");
+    const { unverifiedPat } = await import("../helpers/secrets");
+    const { getEnvelopeWithIdentity, putSealedSecret } = await import("@/server/kbs/secrets-store");
+    const { SECRET_NAMES } = await import("@/server/kbs/secret-names");
+    const { repositoryCoordinates } = await import("@/server/git/repo-url");
+    const pat = unverifiedPat(ACCOUNT);
+    const patConfig = { ...pat.config, provider: "github" as const, origin: "https://github.com" };
+    await db.insert(accountIntegrations).values({ ...pat, config: patConfig });
+    await db
+      .insert(accountIntegrationProjects)
+      .values({ accountId: ACCOUNT, projectId: PROJECT, accountIntegrationId: pat.id });
+    const slot = {
+      accountId: ACCOUNT,
+      scope: "account" as const,
+      scopeId: pat.id,
+      name: SECRET_NAMES.gitPatToken,
+    };
+    await putSealedSecret(db, { ...slot, ...(await sealTestSecret(db, ACCOUNT, "policy-pat")) });
+    const stored = must(await getEnvelopeWithIdentity(db, slot), "policy PAT");
+    await db
+      .update(accountIntegrations)
+      .set({
+        config: {
+          ...patConfig,
+          verifiedSecret: { id: stored.secretId, updatedAt: stored.secretUpdatedAt },
+        },
+        coverage: [
+          {
+            repoUrl: patRemote.repoUrl,
+            forgeRepoId: "29",
+            repoUrlKey: repositoryCoordinates(patRemote.repoUrl).repoUrlKey,
+            verifiedAt: new Date().toISOString(),
+          },
+        ],
+      })
+      .where(eq(accountIntegrations.id, pat.id));
+    const ref = (remoteId: string) => ({ accountId: ACCOUNT, projectId: PROJECT, remoteId });
+    const capable = [
+      ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+      GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY,
+    ];
+    const old = [...REPOSITORY_BOUND_PROVISION_CAPABILITIES];
+    for (const enabled of [false, true]) {
+      await reconnectWith(FALLBACK, enabled ? [...capable, "branch-rule-credentials-v1"] : old);
+      result = {
+        ok: true,
+        value: {
+          requiresSignedCommits: true,
+          ...(enabled ? { credentialRejected: true as const } : {}),
+        },
+      };
+      const provider = await createRemoteProvider(db, ref(appRemote.id));
+      await expect(provider.branchRules("main")).resolves.toEqual(result.value);
+      const [, command] = must(vi.mocked(sendRuntimeCommand).mock.lastCall, "rules");
+      if (command.type !== "ProviderOp") throw new Error("Expected ProviderOp");
+      expect(command.resultFeatures).toEqual(enabled ? ["branch_rule_credentials"] : undefined);
+    }
+    result = {
+      ok: true,
+      value: { requiresSignedCommits: null, branchPolicy: { requiresSignedCommits: false } },
+    };
+    await reconnectWith(FALLBACK, capable);
+    for (const [remote, authority, id] of [
+      [appRemote, "installation", "23"],
+      [patRemote, "account", "29"],
+    ] as const) {
+      vi.mocked(sendRuntimeCommand).mockClear();
+      const git = await createRemoteProvider(db, ref(remote.id));
+      await expect(git.branchPolicyEvidence("feat/x-y")).resolves.toEqual({
+        requiresSignedCommits: false,
+      });
+      expect(sendRuntimeCommand).toHaveBeenCalledTimes(1);
+      const [runtimeId, command] = must(vi.mocked(sendRuntimeCommand).mock.lastCall, "evidence");
+      expect(runtimeId).toBe(FALLBACK);
+      if (command.type !== "ProviderOp") throw new Error("Expected ProviderOp");
+      expect(command.op).toEqual({
+        type: "branch_rules",
+        branch: "feat/x-y",
+        expectedRepositoryId: id,
+        branchPolicyEvidence: authority,
+      });
+      expect(command.deadlineMs).toBeLessThanOrEqual(BRANCH_POLICY_EVIDENCE_BUDGET_MS);
+    }
+    // An answer without the evidence stays undecided.
+    result = { ok: true, value: { requiresSignedCommits: null } };
+    await expect(
+      (await createRemoteProvider(db, ref(appRemote.id))).branchPolicyEvidence("feat/x-y"),
+    ).resolves.toBeNull();
+
+    // Only an older runtime: nothing is sent.
+    await reconnectWith(FALLBACK, old);
+    vi.mocked(sendRuntimeCommand).mockClear();
+    await expect(
+      (await createRemoteProvider(db, ref(appRemote.id))).branchPolicyEvidence("feat/x-y"),
+    ).rejects.toMatchObject({ name: "RuntimeRequiredError" });
+    expect(sendRuntimeCommand).not.toHaveBeenCalled();
+
+    // Selected capable, then reconnected older before dispatch: unsent, so
+    // inconclusive. The older socket's own refusal of the flagged command is
+    // asserted with the runtime command capabilities.
+    await reconnectWith(FALLBACK, capable);
+    vi.mocked(sendRuntimeCommand).mockClear();
+    vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+      await reconnectWith(args[0], old);
+      return sendCommandWithAckLocal(
+        args[0],
+        wireEnvelopeOf(args),
+        args[2],
+        undefined,
+        args[3],
+        undefined,
+        args[6],
+      );
+    });
+    await expect(
+      (await createRemoteProvider(db, ref(appRemote.id))).branchPolicyEvidence("feat/x-y"),
+    ).rejects.toMatchObject({ name: "RuntimeRequiredError", mutationUnsent: true });
+    expect(sendRuntimeCommand).toHaveBeenCalledTimes(1);
+
+    // Reconnected capable: flagged again.
+    await reconnectWith(FALLBACK, capable);
+    result = {
+      ok: true,
+      value: { requiresSignedCommits: null, branchPolicy: { requiresSignedCommits: true } },
+    };
+    await expect(
+      (await createRemoteProvider(db, ref(appRemote.id))).branchPolicyEvidence("feat/x-y"),
+    ).resolves.toEqual({ requiresSignedCommits: true });
+    expect(vi.mocked(sendRuntimeCommand).mock.lastCall?.[1]).toMatchObject({
+      op: { branchPolicyEvidence: "installation" },
+    });
+
+    // GitLab: nothing to read, nothing sent.
+    vi.mocked(sendRuntimeCommand).mockClear();
+    await expect(
+      (await snapshot("https://gitlab.com/o/r", "gitlab")).branchPolicyEvidence("feat/x-y"),
+    ).resolves.toBeNull();
+    expect(sendRuntimeCommand).not.toHaveBeenCalled();
+  } finally {
+    mint.mockRestore();
+    const { projectGitRemotes } = await import("@/server/db/schema");
+    await db.transaction(async (tx) => {
+      for (const remote of [patRemote, appRemote])
+        for (const next of ["retiring", "retired"] as const)
+          await retireProjectRemote(
+            tx,
+            { accountId: ACCOUNT, projectId: PROJECT, id: remote.id },
+            next,
+          );
+    });
+    expect(
+      (await db.select().from(projectGitRemotes)).filter((row) => row.state !== "retired"),
+    ).toEqual([]);
+  }
+});
+
 it("binds the selected branch provider to the repository ID and fences mutation by its effect lease", async () => {
   const { insertProjectRemote } = await import("@/server/git/project-remotes");
   const { createSelectedBranchProvider } = await import("@/server/git/remote-credentials");

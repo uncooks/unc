@@ -511,6 +511,7 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
         BranchRules {
             expected_repository_id:None,
             branch: "main".into(),
+            branch_policy_evidence: Some(unc_runtime::types::BranchPolicyAuthority::Installation),
         },
         Probe {expected_repository_id:Some("17".into())},
         ValidateCredentials {
@@ -801,7 +802,9 @@ fn provider_success(op: &unc_runtime::types::ProviderOperation) -> Value {
         GitlabProjectLookup { .. } => {
             json!({"id":"91","pathWithNamespace":"team/platform","defaultBranch":null})
         }
-        BranchRules { .. } => json!({"requiresSignedCommits":true}),
+        BranchRules { .. } => {
+            json!({"requiresSignedCommits":null,"branchPolicy":{"requiresSignedCommits":false}})
+        }
         Probe { .. } => {
             json!({"gitProvider":"github","defaultBranch":"main","repoUrl":"https://github.com/owner/repo","repoId":"17"})
         }

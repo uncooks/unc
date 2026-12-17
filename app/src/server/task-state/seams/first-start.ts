@@ -167,6 +167,8 @@ export const firstStartActionEnvelopeSchema = z
   })
   .loose();
 export interface FirstStartActionEnvelope {
+  /** Only task.startTask sets this. Null denotes a cursorless browser command. */
+  editorCardChangeSeq?: number | null;
   commandId: string;
 }
 
@@ -1866,6 +1868,19 @@ async function executeCanonicalFirstStartInOutboxBoundary(
           `Task ${task.id} no longer has routed start demand`,
         );
 
+      // Only fresh starts need a live editor witness. The same command
+      // can replay its committed result after the cursor advances.
+      const cursor = input.action.editorCardChangeSeq;
+      if (
+        cursor !== undefined &&
+        (cursor === null
+          ? task.kind !== "manager" && (task.remoteId !== null || writer?.repository.hasRemotes)
+          : cursor !== task.cardChangeSeq)
+      )
+        throw new TRPCError({
+          code: "CONFLICT",
+          message: "Task settings changed. Review them before starting.",
+        });
       if (
         task.remoteId !== input.task.remoteId ||
         task.kind !== input.task.kind ||

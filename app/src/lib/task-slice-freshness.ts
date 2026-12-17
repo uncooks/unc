@@ -22,6 +22,7 @@ import type {
 } from "@/lib/task-entity-cache";
 import type { TaskEntityChangeFrame } from "@/lib/task-entity-frame";
 import { getTaskSliceInvalidationCoalescer } from "@/lib/task-slice-invalidation-coalescer";
+import { subscribeWhileAlive } from "@/lib/owned-subscription";
 
 export interface TaskFreshnessScope {
   projectId: string;
@@ -182,8 +183,8 @@ export class TaskSliceFreshnessController {
       }
       this.schedule();
     });
-    this.unsubscribeReset = onClientCacheReset(() => {
-      this.stop();
+    this.unsubscribeReset = subscribeWhileAlive(this, onClientCacheReset, (controller) => {
+      controller.stop();
     });
     // A queued frame invalidation is pending work for its slice before any
     // query-cache event says so.

@@ -18,6 +18,7 @@ import { useUncLink } from "@/contexts/unc-link";
 import { useDocumentDiffDrawer } from "@/contexts/document-diff-drawer";
 import { CUSTOM_LINK_PROTOCOL_RE, parseCustomLink, type CustomLink } from "@/lib/custom-link";
 import { resolveFileLinkUrl } from "@/lib/repo-blob-url";
+import { repositoryFileUrl, type RepositoryFileLinks } from "@/lib/task-repository-pair";
 import { useProjectSlugs } from "@/contexts/project-slugs";
 import { resolveUncProjectId, unopenableProjectMessage } from "@/lib/ref-project";
 
@@ -30,6 +31,8 @@ interface CustomLinkInterceptorOptions {
   taskId?: string | null;
   repoUrl?: string | null;
   defaultBranch?: string | null;
+  /** Where file references open; overrides `repoUrl` and `defaultBranch`. */
+  fileLinks?: RepositoryFileLinks;
 }
 
 interface CustomLinkInterceptorResult {
@@ -90,6 +93,12 @@ interface OpenCustomLinkScope {
   taskId?: string | null;
   repoUrl?: string | null;
   defaultBranch?: string | null;
+  /**
+   * Where file references open: one repository pair's browser address at its
+   * branch, or `inert` while there is none. Overrides `repoUrl` and
+   * `defaultBranch`.
+   */
+  fileLinks?: RepositoryFileLinks;
 }
 
 export type OpenCustomLink = (
@@ -108,6 +117,7 @@ export function useOpenCustomLink({
   taskId,
   repoUrl,
   defaultBranch,
+  fileLinks,
 }: OpenCustomLinkScope): {
   effectiveProjectId?: string;
   effectiveTaskId?: string;
@@ -283,6 +293,14 @@ export function useOpenCustomLink({
           else toast.error("Uploads can't be opened from this view", { description: href });
           return;
         case "file": {
+          // A scoped editor opens only its confirmed pair. An inert reference
+          // renders without an href, so a click reaching here opens nothing.
+          if (fileLinks !== undefined) {
+            const scopedUrl =
+              fileLinks === "inert" ? null : repositoryFileUrl(fileLinks, link.path);
+            if (scopedUrl) window.open(scopedUrl, "_blank", "noopener,noreferrer");
+            return;
+          }
           // Null for a repo-less project. This was a deliberate no-op — better
           // than linking to a repository that does not exist — but under the
           // invariant above, saying so beats saying nothing: collab projects are
@@ -302,6 +320,7 @@ export function useOpenCustomLink({
       defaultBranch,
       documentDiff,
       fileDialog,
+      fileLinks,
       effectiveProjectId,
       effectiveTaskId,
       openProjectSettings,
@@ -330,12 +349,14 @@ export function useCustomLinkInterceptor({
   taskId,
   repoUrl,
   defaultBranch,
+  fileLinks,
 }: CustomLinkInterceptorOptions): CustomLinkInterceptorResult {
   const { effectiveProjectId, effectiveTaskId, openCustomLink } = useOpenCustomLink({
     projectId,
     taskId,
     repoUrl,
     defaultBranch,
+    fileLinks,
   });
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const suppressNextClickHrefRef = useRef<string | null>(null);

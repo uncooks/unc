@@ -9,8 +9,14 @@ import { events, members, projects, tasks, taskStates } from "@/server/db/schema
 import { insertTaskEventRow } from "@/server/engine/events";
 import {
   readTaskExecutionRepository,
+  readTaskRepositoryIdentity,
+  repositoryFixed,
+  TaskRepositoryUnavailable,
   type PinnedExecutionRepository,
 } from "@/server/git/task-repository";
+import { readTaskPinnedRepository } from "@/server/git/repository-conflict";
+import { remoteCredentialReadiness } from "@/server/git/remote-connection";
+import { REPOSITORY_NOT_READY } from "@/lib/task-repository-pair";
 import type { VerifiedRepositoryOwner } from "@/server/git/verified-repository-owner";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { registerTaskCardUpsert } from "./card-cursor";
@@ -22,15 +28,21 @@ type GoalIdentity = Pick<
   "id" | "kind" | "parentTaskId" | "goalTaskId" | "codeTarget" | "deliveryCode"
 >;
 
+/**
+ * A consent names the selection it was given for: the remote, its verified
+ * owner, or both; each one named must match the locked selection.
+ */
 export type GoalBaseProvisionRequest =
   | { kind: "revoke" }
-  | {
+  | ({
       kind: "create_if_missing";
       expectedCardChangeSeq: number | null;
       branch: string;
-      repositoryOwner: VerifiedRepositoryOwner;
       sourceRef: string;
-    };
+    } & (
+      | { remoteId: string; repositoryOwner?: VerifiedRepositoryOwner }
+      | { remoteId?: string; repositoryOwner: VerifiedRepositoryOwner }
+    ));
 
 function eligible(goal: GoalIdentity) {
   return (
@@ -59,7 +71,7 @@ export async function saveGoalBaseProvisionIntent(
   request: GoalBaseProvisionRequest,
 ) {
   const [authority] = await tx
-    .select({ phase: taskStates.phase, role: members.role })
+    .select({ phase: taskStates.phase, role: members.role, accountId: projects.accountId })
     .from(taskStates)
     .innerJoin(projects, eq(projects.id, lockedGoal.projectId))
     .innerJoin(
@@ -86,18 +98,47 @@ export async function saveGoalBaseProvisionIntent(
     return;
   }
 
-  const selected = await readTaskExecutionRepository(tx, lockedGoal);
+  // The pinned remote row stays shared-locked (task, then remote, as every
+  // pinned read locks) until the grant commits: an identity observation
+  // committed first is seen below, a later one waits.
+  const pinned = await readTaskPinnedRepository(
+    tx,
+    { accountId: authority.accountId, projectId: lockedGoal.projectId, taskId: lockedGoal.id },
+    { lock: "share" },
+  );
+  let selected: PinnedExecutionRepository;
+  try {
+    selected = await readTaskRepositoryIdentity(tx, lockedGoal);
+  } catch (error) {
+    if (error instanceof TaskRepositoryUnavailable) conflict();
+    throw error;
+  }
   if (
     lockedGoal.cardChangeSeq !== request.expectedCardChangeSeq ||
-    selected.kind !== "pinned" ||
     selected.baseBranch !== request.branch ||
     selected.baseBranch === selected.remoteDefaultBranch ||
     selected.remoteDefaultBranch !== request.sourceRef ||
-    !isDeepStrictEqual(selected.verifiedOwner, request.repositoryOwner)
+    (request.remoteId !== undefined && selected.ref.remoteId !== request.remoteId) ||
+    (request.repositoryOwner !== undefined &&
+      !isDeepStrictEqual(selected.verifiedOwner, request.repositoryOwner))
+  )
+    conflict();
+  if (await repositoryFixed(tx, lockedGoal))
+    throw new TRPCError({
+      code: "PRECONDITION_FAILED",
+      message: "This goal's repository is fixed; its base branch can no longer be created",
+    });
+  // Authority now: the remote must still authenticate and carry no recorded
+  // identity conflict.
+  const [credential] = await remoteCredentialReadiness(tx, [selected.ref]);
+  if (
+    pinned?.id !== selected.ref.remoteId ||
+    pinned.repositoryConflictRevision !== null ||
+    credential?.ready !== true
   )
     throw new TRPCError({
-      code: "CONFLICT",
-      message: "Goal base selection changed; confirm branch creation again",
+      code: "PRECONDITION_FAILED",
+      message: REPOSITORY_NOT_READY,
     });
   await appendIntent(tx, lockedGoal.id, actor.userId, {
     kind: "grant",
@@ -108,6 +149,13 @@ export async function saveGoalBaseProvisionIntent(
     sourceRef: request.sourceRef,
   });
   advanceConsentRevision(tx, lockedGoal);
+}
+
+function conflict(): never {
+  throw new TRPCError({
+    code: "CONFLICT",
+    message: "Goal base selection changed; confirm branch creation again",
+  });
 }
 
 function advanceConsentRevision(tx: Tx, goal: Pick<Goal, "id" | "projectId">) {
@@ -150,6 +198,37 @@ async function appendIntent(
       intent,
     }),
   });
+}
+
+/**
+ * The grant the setup reports for a goal's saved pair: the latest intent when
+ * it is a grant, the goal is eligible and in setup, and the grant names the
+ * saved remote (id and URL) and branch. Stored rows only, no provider call.
+ */
+export async function readGoalBaseProvisionGrant(
+  db: AppDbOrTx,
+  goal: GoalIdentity & Pick<Goal, "remoteId" | "baseBranch"> & { phase: string },
+  remote: { id: string; repoUrl: string },
+): Promise<{ remoteId: string; branch: string; sourceRef: string } | null> {
+  if (
+    !eligible(goal) ||
+    goal.phase !== "setup" ||
+    goal.remoteId !== remote.id ||
+    goal.baseBranch === null
+  )
+    return null;
+  const [event] = await latest(db, goal.id);
+  if (!event) return null;
+  const parsed = goalBaseProvisionIntentSchema.safeParse(event.payload);
+  if (!parsed.success || parsed.data.intent.kind !== "grant") return null;
+  const { intent } = parsed.data;
+  if (
+    intent.remoteId !== remote.id ||
+    intent.repoUrl !== remote.repoUrl ||
+    intent.branch !== goal.baseBranch
+  )
+    return null;
+  return { remoteId: intent.remoteId, branch: intent.branch, sourceRef: intent.sourceRef };
 }
 
 /** Source ref is the consent-time ref. A later default change cannot retarget it. */

@@ -6,7 +6,14 @@ import { z } from "zod";
 import type { AppDb } from "@/server/db/client";
 import { projectGitRemotes as remotes, tasks, taskStates } from "@/server/db/schema";
 import { taskVisibleToUserSql } from "@/server/db/task-visibility";
-import { remoteConnections } from "@/server/git/remote-connection";
+import { remoteCredentialReadiness } from "@/server/git/remote-connection";
+import {
+  connectionProblemText,
+  REPOSITORY_IDENTITY_CONFLICT_MESSAGE,
+  REPOSITORY_IDENTITY_CONFLICT_PROBLEM,
+} from "@/lib/connection-label";
+import { readGoalBaseProvisionGrant } from "@/server/task-state/goal-base-provision-intent";
+import { effectiveGitRepoUrl } from "@/server/git/repo-url";
 import {
   repositoryFixed,
   selectTaskRepository,
@@ -53,6 +60,8 @@ async function projectContext(tx: Tx, userId: string, projectId: string) {
       state: remotes.state,
       isDefault: remotes.isDefault,
       repoUrl: remotes.repoUrl,
+      forgeRepoId: remotes.forgeRepoId,
+      repositoryConflictRevision: remotes.repositoryConflictRevision,
     })
     .from(remotes)
     .where(eq(remotes.projectId, projectId))
@@ -90,7 +99,9 @@ export function repositorySetup(
         projectId,
       );
       const { task, phase, cardChangeSeq } = await visibleTask(tx, userId, projectId, taskId);
-      const connections = await remoteConnections(
+      // Readiness is credential health and identity only: the exact branch
+      // check owns branch policy.
+      const credentials = await remoteCredentialReadiness(
         tx,
         attached.map((r) => ({ accountId: project.accountId, projectId, remoteId: r.id })),
       );
@@ -101,23 +112,71 @@ export function repositorySetup(
               remoteId: task.remoteId,
               baseBranch: task.baseBranch ?? (legacy ? project.defaultBranch : null),
             };
+      const pinned = attached.find(({ id }) => id === task.remoteId);
       return {
         legacy,
         cardChangeSeq,
+        // Other and Collab can share a null pair. Go needs the identity of
+        // this exact card, not a separately refreshed task metadata slice.
+        identity: { kind: task.kind, deliveryCode: task.deliveryCode, workflowId: task.workflowId },
         ...pair,
         local: localBase(task),
         fixed: phase !== "setup" || (await repositoryFixed(tx, task)),
-        remotes: attached.map(({ id, name, defaultBranch, isDefault }, i) => ({
-          id,
-          name,
-          defaultBranch,
-          isDefault,
-          ready: connections[i]?.ready ?? false,
-        })),
+        remotes: attached.map(
+          ({ id, name, defaultBranch, isDefault, repoUrl, repositoryConflictRevision }, i) => {
+            const credential = credentials[i];
+            const conflicted = repositoryConflictRevision !== null;
+            const ready = !conflicted && (credential?.ready ?? false);
+            return {
+              id,
+              name,
+              defaultBranch,
+              isDefault,
+              ready,
+              problem: ready
+                ? null
+                : connectionProblemText([
+                    ...(conflicted
+                      ? [
+                          {
+                            code: REPOSITORY_IDENTITY_CONFLICT_PROBLEM,
+                            message: REPOSITORY_IDENTITY_CONFLICT_MESSAGE,
+                          },
+                        ]
+                      : []),
+                    ...(credential?.problems ?? []),
+                  ]),
+              webUrl: remoteWebUrl(repoUrl),
+            };
+          },
+        ),
+        // A goal's saved consent to create its missing base branch.
+        baseProvision: pinned
+          ? await readGoalBaseProvisionGrant(tx, { ...task, phase }, pinned)
+          : null,
       };
     },
     { isolationLevel: "repeatable read" },
   );
+}
+
+/**
+ * The browser address of a remote: the verified HTTPS endpoint Git and the
+ * provider proof use, without the clone suffix or any credentials. Null when
+ * the stored URL no longer parses, so no link is built from it.
+ */
+export function remoteWebUrl(repoUrl: string): string | null {
+  try {
+    const url = new URL(effectiveGitRepoUrl(repoUrl));
+    url.username = "";
+    url.password = "";
+    url.search = "";
+    url.hash = "";
+    url.pathname = url.pathname.replace(/\/+$/, "").replace(/\.git$/i, "");
+    return url.href.replace(/\/+$/, "");
+  } catch {
+    return null;
+  }
 }
 
 function stale(): never {
@@ -209,6 +268,7 @@ export function editorRepository(
         kind: "remote" as const,
         owner: { accountId: project.accountId, projectId, remoteId: remote.id },
         repoUrl: remote.repoUrl,
+        forgeRepoId: remote.forgeRepoId,
         identity: { remoteId: remote.id, baseBranch },
       };
     },
