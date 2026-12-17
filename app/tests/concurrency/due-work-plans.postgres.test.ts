@@ -1325,6 +1325,7 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
         expectBoundedScans(plan, ["integration_inbox"], size);
       } finally {
         await observer.query("ROLLBACK");
+        await reclaimStructuralBacklog(observer);
       }
     }
   }, 120_000);
@@ -1880,6 +1881,72 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
       await observer.query("DELETE FROM integration_receipts WHERE account_id=$1", [
         fixture.accountId,
       ]);
+    }
+  }, 120_000);
+
+  it("seeks the expired delivery continuation by exact lease time and id inside a dense tie", async () => {
+    if (!observer) throw new Error("missing plan observer");
+    const { exhaustedRoutingDeliveryCandidates } =
+      await import("@/server/integrations/routing/processor");
+    const { accountId } = await scaffoldTask(db, { withWorker: false });
+    await observer.query("BEGIN");
+    try {
+      await seedInboxBacklog(observer, accountId, "expired-prefix", 10_000 - BATCH);
+      await observer.query(
+        `UPDATE integration_inbox_deliveries SET retry_gave_up_at='2020-01-01',
+           claim_token=id::text, claim_until='2020-01-02 00:00:00.123456+00', due_at=NULL
+           WHERE account_id=$1`,
+        [accountId],
+      );
+      await observer.query("ANALYZE integration_inbox_deliveries; ANALYZE integration_inbox");
+      // Start near the tail and use the exact cursor returned by a full worker page.
+      const {
+        rows: [start],
+      } = await observer.query<{ id: string; at: string }>(
+        "SELECT id,claim_until::text AS at FROM integration_inbox_deliveries WHERE account_id=$1 ORDER BY id OFFSET 9799 LIMIT 1",
+        [accountId],
+      );
+      if (!start) throw new Error("missing expired lease prefix");
+      const page = exhaustedRoutingDeliveryCandidates(db, {
+        after: { id: start.id, claimUntil: start.at },
+        limit: 100,
+      }).toSQL();
+      // The first two columns are the inspected key even for a missing owner.
+      const { rows } = await observer.query<[string, string]>({
+        rowMode: "array",
+        text: page.sql,
+        values: page.params,
+      });
+      expect(rows).toHaveLength(100);
+      const last = rows.at(-1);
+      if (!last) throw new Error("missing expired lease cursor");
+      const [id, claimUntil] = last;
+      expect(claimUntil).toContain(".123456");
+      const continuation = exhaustedRoutingDeliveryCandidates(db, {
+        after: { id, claimUntil },
+        limit: 100,
+      });
+      const { sql: statement, params } = continuation.toSQL();
+      const plan = await explain(observer, statement, {
+        values: params,
+        analyzed: true,
+        defaultPlanner: true,
+        withinTransaction: true,
+      });
+      const seek = nodes(plan).find(
+        (n) => n["Index Name"] === "integration_inbox_deliveries_exhausted_lease_idx",
+      );
+      if (!seek) throw new Error("missing exhausted lease index seek");
+      const condition = seek["Index Cond"] ?? "";
+      expect(condition).toMatch(/ROW\((?:\w+\.)?claim_until, (?:\w+\.)?id\) > ROW\(/);
+      expect(condition).toContain(".123456");
+      expect(condition).toContain(id);
+      expect(plan["Actual Rows"]).toBe(100);
+      expectBoundedScans(plan, ["integration_inbox_deliveries", "integration_inbox"], 100);
+      console.info("EXPIRED_LEASE_SEEK", condition, seek["Actual Rows"], planBlocks(seek));
+    } finally {
+      await observer.query("ROLLBACK");
+      await reclaimStructuralBacklog(observer);
     }
   }, 120_000);
 

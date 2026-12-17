@@ -45,7 +45,7 @@ import { armTaskInputMailbox, drainTaskInputMailbox } from "@/server/integration
 import { channelLogicalKey } from "@/server/integrations/routing/channels";
 import { integer, pgTable, text, uuid } from "drizzle-orm/pg-core";
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { JsonObject } from "@/lib/json-value";
 import type { ChannelStatusSnapshot, LoopCreateRevisionConfig } from "@/server/db/json-types";
@@ -3492,8 +3492,8 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     await seed.query(
       `UPDATE integration_inbox_deliveries SET due_at=$3,
         prepared_occurrence=CASE WHEN id=$1 THEN NULL ELSE prepared_occurrence END
-       WHERE id=$1 OR id=ANY($2::uuid[])`,
-      [suppressed.deliveryId, healthy.map((row) => row.deliveryId), due],
+       WHERE account_id=$2`,
+      [suppressed.deliveryId, f.accountId, due],
     );
     await seed.query(
       `INSERT INTO external_failure_causes
@@ -3628,10 +3628,18 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       if (effect.label === "routing exhausted sweep") await effect.run(pager.db);
     for (const row of claims) await job.complete(row, await job.run(row));
     expect(
-      await env.readCommitted(
-        "SELECT id FROM integration_receipts WHERE id=ANY($1::uuid[]) AND decision='followup'",
-        [healthy.map((row) => row.receiptId)],
-      ),
+      await seed.db
+        .select({ id: integrationReceipts.id })
+        .from(integrationReceipts)
+        .where(
+          and(
+            inArray(
+              integrationReceipts.id,
+              healthy.map((row) => row.receiptId),
+            ),
+            eq(integrationReceipts.decision, "followup"),
+          ),
+        ),
     ).toHaveLength(16);
     const restart = createIntegrationDeliveryJob(second.db);
     expect(await restart.claim(second.db, { limit: 1, now: due })).toEqual([]);
