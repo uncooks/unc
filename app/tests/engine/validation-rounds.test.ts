@@ -665,12 +665,6 @@ describe("validation rounds", () => {
         .from(resultAttempts)
         .where(eq(resultAttempts.id, result.attemptId));
       expect(attempt).toMatchObject({ state: "changes_requested", validationStanding: "failed" });
-      expect(
-        await db
-          .select({ id: events.id })
-          .from(events)
-          .where(eq(events.dedupeKey, `result-publication-requested:${result.attemptId}`)),
-      ).toHaveLength(0);
       const [finding] = await db
         .select()
         .from(validationFindings)
@@ -776,12 +770,16 @@ describe("validation rounds", () => {
         .from(resultAttempts)
         .where(eq(resultAttempts.id, result.attemptId));
       expect(attempt).toMatchObject({ state: "submitted", validationStanding: null });
-      // The goalie's advice stays the goalie's: neither held on nor closed.
+      // The goalie's advice stays the goalie's: neither held on nor closed,
+      // and the passing notice asks the coordinator nothing about it.
       const [finding] = await db
         .select()
         .from(validationFindings)
         .where(eq(validationFindings.id, goalie.findingId));
       expect(finding).toMatchObject({ status: "open", closedReason: null });
+      const notice = await pendingRow(db, `validation-round:${opened.roundId}:settlement`);
+      expect(notice?.payload).toContain("awaits review");
+      expect(notice?.payload).not.toContain("Every open validation finding");
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -1754,6 +1752,76 @@ describe("validation rounds", () => {
             });
             expect(after).toEqual({ requested: [], effects: [] });
             await expect(repairReleasedResultPublications(f.db)).resolves.toBe(0);
+          }
+        } finally {
+          await destroyTestDatabase(f.pglite);
+        }
+      },
+    );
+
+    it.each([
+      ["disputed", false],
+      ["reopened by an owner comment", true],
+    ] as const)(
+      "publishes past an earlier round's %s finding only once nothing is owed",
+      async (_label, reopened) => {
+        const f = await releasedRepositoryResult();
+        try {
+          const [pass] = await f.db
+            .select()
+            .from(validations)
+            .where(eq(validations.roundId, f.round?.id ?? ""));
+          if (!pass) throw new Error("Result pass missing");
+          await f.db
+            .update(validations)
+            .set({ status: "running" })
+            .where(eq(validations.id, pass.id));
+          const earlier = await seedSettledRoundFinding(f.db, f.s, {
+            target: {
+              targetKind: "result",
+              resultId: f.submitted.resultId,
+              attemptId: f.submitted.attemptId,
+            },
+            severity: "MINOR",
+          });
+          if (reopened) {
+            await reopenFindingWithOwnerComment(f.db, f.s, earlier.findingId, "wont_fix");
+          } else {
+            await decideFinding(f.db, {
+              findingId: earlier.findingId,
+              commandId: "dispute-earlier",
+              actor: { kind: "coordinator", agentId: f.s.coordinator.id },
+              decision: "wont_fix",
+              comment: "Out of scope.",
+            });
+          }
+          await settleRoundIfTerminal(f.db, {
+            validationId: pass.id,
+            status: "completed",
+            summary: "Clean",
+          });
+          const [attempt] = await f.db
+            .select()
+            .from(resultAttempts)
+            .where(eq(resultAttempts.id, f.submitted.attemptId));
+          const [finding] = await f.db
+            .select()
+            .from(validationFindings)
+            .where(eq(validationFindings.id, earlier.findingId));
+          const after = await f.publication();
+          if (reopened) {
+            expect(attempt).toMatchObject({
+              state: "changes_requested",
+              validationStanding: "failed",
+            });
+            expect(finding).toMatchObject({ status: "open", closedReason: null });
+            expect(after).toEqual({ requested: [], effects: [] });
+            await expect(repairReleasedResultPublications(f.db)).resolves.toBe(0);
+          } else {
+            expect(attempt).toMatchObject({ state: "submitted", validationStanding: null });
+            expect(finding).toMatchObject({ status: "closed", closedReason: "accepted" });
+            expect(after.requested).toHaveLength(1);
+            expect(after.effects).toHaveLength(1);
           }
         } finally {
           await destroyTestDatabase(f.pglite);

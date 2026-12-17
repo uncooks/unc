@@ -453,11 +453,14 @@ export function formatChildValidationSettlementNotice(
         ? "The owner owes the pending finding decisions; wait for the recorded answers."
         : "Resolve authorized findings in the next submission.",
     );
-  // The outlook's undecided refs are what the submission gate refuses on, and
-  // they may lie outside this round: an earlier finding an owner comment
-  // reopened holds the target as surely as a fresh one.
+  // The outlook's undecided refs are what the submission gate refuses on. A
+  // rejected target may be held by one outside this round (an earlier finding
+  // an owner comment reopened); a released target asks only about this
+  // round's own findings, never about someone else's open advice.
   const needsCoordinatorDecision = outlook
-    ? outlook.undecidedRefs.length > 0
+    ? outlook.state === "rejected" || outlook.state === "changes_requested"
+      ? outlook.undecidedRefs.length > 0
+      : openFindings.some((finding) => outlook.undecidedRefs.includes(finding.ref))
     : openFindings.some((finding) => finding.decisionStatus !== "pending");
   if (needsCoordinatorDecision) lines.push(COORDINATOR_FINDING_DECISION_GUIDANCE);
   return lines.join("\n");
