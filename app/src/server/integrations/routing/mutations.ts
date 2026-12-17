@@ -16,7 +16,7 @@ import { recordHumanTaskActionInEntityMutation } from "@/server/engine/human-tas
 import { readWakeBotPrincipal, withWakeBotDelivery, claimWakeBotDelivery } from "./wake-bots";
 import { integrationActorSchema } from "./actor-schema";
 import { routePassiveContextMutation } from "./passive-context";
-import { readMutationOrigin } from "./mutation-origin";
+import { canRetractHeldOriginal, readMutationOrigin } from "./mutation-origin";
 import { readForgeRoutingSubject } from "../forge/remote-routing-owner";
 import {
   forgeMutationDestinationSchema,
@@ -973,24 +973,17 @@ async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext
         const retired =
           original.status === "settled" && original.reason === "deleted_before_identity";
         const retained = remoteRoutingEvidence(inbox)?.routing.retraction;
-        if (
-          retained &&
-          (retained.deliveryId !== originalId || retained.receiptId !== original.receiptId)
-        )
-          throw new RoutingRefusal("subject_changed");
-        // A deletion frozen before taskless refusal still owns the retraction
-        // of this occurrence, not the disposition of the original receipt.
-        const settledRetraction =
-          retained &&
-          inbox.isDelete &&
-          isHeldRoute(original) &&
-          !original.taskId &&
-          original.status === "settled" &&
-          (original.decision === "refused" || original.decision === "ignored");
-        if (
+        if (retained) {
+          if (
+            !inbox.isDelete ||
+            retained.deliveryId !== originalId ||
+            retained.receiptId !== original.receiptId
+          )
+            throw new RoutingRefusal("subject_changed");
+          if (!canRetractHeldOriginal(original)) throw new RoutingRetry("subject_changed");
+        } else if (
           original.status !== "awaiting_identity" &&
           !retired &&
-          !settledRetraction &&
           !(isHeldRoute(original) && original.status === "pending" && !original.taskId)
         )
           throw new RoutingRetry("subject_changed");
@@ -1014,7 +1007,7 @@ async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext
         if (
           slot?.canonicalDeliveryId !== originalId ||
           slot.handoff !== "awaiting_identity" ||
-          (settledRetraction && slot.taskId)
+          (retained && slot.taskId)
         )
           throw new RoutingRetry("subject_changed");
         const heldDestination =
@@ -1079,7 +1072,7 @@ async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext
           })
           .where(subjectWhere(inbox, slot));
         if (inbox.isDelete) {
-          if (!settledRetraction)
+          if (original.status !== "settled")
             await settleIdentityHeldDelivery(tx, original, "deleted_before_identity");
           const proof = semanticOriginal(source);
           if (proof && isHeldRoute(original)) {

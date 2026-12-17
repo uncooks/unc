@@ -15,7 +15,8 @@ import {
   tasks,
 } from "@/server/db/schema";
 import type { Tx } from "@/server/task-state/tx";
-import type { NormalizedOccurrence } from "./registry";
+import { isHeldRoute } from "../forge/held-route";
+import type { InboxDelivery, NormalizedOccurrence } from "./registry";
 
 type Mutation = Pick<
   NormalizedOccurrence,
@@ -167,6 +168,17 @@ export async function readMutationOrigin(tx: Tx, inbox: Mutation): Promise<strin
   return scalarStagingProject(subject);
 }
 
+/** Expiry ends work authorization, not the retained author's right to retract. */
+export function canRetractHeldOriginal(d: InboxDelivery) {
+  return (
+    isHeldRoute(d) &&
+    !d.taskId &&
+    (d.status === "awaiting_identity" ||
+      d.status === "pending" ||
+      (d.status === "settled" && (d.decision === "refused" || d.decision === "ignored")))
+  );
+}
+
 /** Signed retraction conveys no permission to create or deliver input. */
 export async function heldRetraction(
   tx: Tx,
@@ -185,6 +197,7 @@ export async function heldRetraction(
     !found ||
     !("subject" in found) ||
     found.legacy ||
+    found.subject.taskId ||
     found.subject.handoff !== "awaiting_identity" ||
     !found.subject.canonicalDeliveryId
   )
@@ -205,8 +218,7 @@ export async function heldRetraction(
     i.conversationKey !== item.conversationKey ||
     !d.receiptId ||
     !d.destinationProjectId ||
-    !d.identityKey?.startsWith("forge-hold:") ||
-    d.status === "settled"
+    !canRetractHeldOriginal(d)
   )
     return null;
   const target = frozenForgeDestination(e, d.destinationProjectId);

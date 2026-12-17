@@ -2410,60 +2410,68 @@ describePostgres("remote webhook transport", () => {
         expect((await h.journal()).status).toBe("superseded");
       },
     );
-    it("identity journey GitHub expiry before an admitted retraction preserves the terminal receipt", async () => {
-      const h = await identityFixture("github");
-      await h.elect("c");
-      const raw = comment(65, 872, "@unc implement held command");
-      expect((await signedDirect(h.b, "copy", raw)).status).toBe(200);
-      const copy = must(
-        (await deliveries()).find((d) => d.id !== h.held.id),
-        "copy",
-      );
-      expect(copy.createProjectId).toBe("c");
-      expect((await h.send(872, "deleted")).status).toBe(200);
-      const deletion = must(
-        (await deliveries()).find((d) => d.id !== h.held.id && d.id !== copy.id),
-        "delete",
-      );
-      await first.query("update integration_inbox_deliveries set due_at=now()+interval '1 hour'");
-      await first.query(
-        "update integration_inbox_deliveries set identity_expires_at=now()-interval '1 minute' where status='awaiting_identity'",
-      );
-      const { createStagedForgeDeliveryJob } =
-        await import("@/server/integrations/routing/processor");
-      await createStagedForgeDeliveryJob(first.db).claim(first.db, { limit: 1 });
-      await createStagedForgeOutboxDispatchJob(first.db).claim(first.db, { limit: 1 });
-      await agePrompts();
-      const original = async () => (await deliveries()).find((d) => d.id === h.held.id);
-      expect(await original(), await reportDeliveries()).toMatchObject({
-        status: "settled",
-        reason: "identity_expired",
-      });
-      await first.query(
-        "update integration_inbox_deliveries set due_at=now()-interval '1 second' where status='pending'",
-      );
-      await processStagedForgeDelivery(second.db, deletion.id);
-      for (const id of [copy.id, deletion.id])
+    it.each(["before", "after"] as const)(
+      "identity journey GitHub deletion admitted %s expiry preserves the terminal receipt",
+      async (timing) => {
+        const h = await identityFixture("github");
+        await h.elect("c");
+        const raw = comment(65, 872, "@unc implement held command");
+        expect((await signedDirect(h.b, "copy", raw)).status).toBe(200);
+        const copy = must(
+          (await deliveries()).find((d) => d.id !== h.held.id),
+          "copy",
+        );
+        expect(copy.createProjectId).toBe("c");
+        const admitDelete = async () => {
+          expect((await h.send(872, "deleted")).status).toBe(200);
+        };
+        if (timing === "before") await admitDelete();
+        await first.query("update integration_inbox_deliveries set due_at=now()+interval '1 hour'");
+        await first.query(
+          "update integration_inbox_deliveries set identity_expires_at=now()-interval '1 minute' where status='awaiting_identity'",
+        );
+        const { createStagedForgeDeliveryJob } =
+          await import("@/server/integrations/routing/processor");
+        await createStagedForgeDeliveryJob(first.db).claim(first.db, { limit: 1 });
+        await createStagedForgeOutboxDispatchJob(first.db).claim(first.db, { limit: 1 });
+        const original = async () => (await deliveries()).find((d) => d.id === h.held.id);
+        expect(await original(), await reportDeliveries()).toMatchObject({
+          status: "settled",
+          reason: "identity_expired",
+        });
+        if (timing === "after") await admitDelete();
+        const deletion = must(
+          (await deliveries()).find((d) => d.id !== h.held.id && d.id !== copy.id),
+          "delete",
+        );
+        expect(deletion.createProjectId).toBe("b");
+        await agePrompts();
+        await first.query(
+          "update integration_inbox_deliveries set due_at=now()-interval '1 second' where status='pending'",
+        );
+        await processStagedForgeDelivery(second.db, deletion.id);
+        for (const id of [copy.id, deletion.id])
+          expect(
+            (await deliveries()).find((d) => d.id === id),
+            await reportDeliveries(),
+          ).toMatchObject({ decision: "ignored", reason: "deleted_before_identity" });
+        expect((await original())?.reason).toBe("identity_expired");
         expect(
-          (await deliveries()).find((d) => d.id === id),
-          await reportDeliveries(),
-        ).toMatchObject({ decision: "ignored", reason: "deleted_before_identity" });
-      expect((await original())?.reason).toBe("identity_expired");
-      expect(
-        (
-          await first.db
-            .select()
-            .from(integrationReceipts)
-            .where(eq(integrationReceipts.id, must(h.held.receiptId, "original receipt")))
-        )[0],
-      ).toMatchObject({ decision: "refused", reason: "identity_expired" });
-      expect(
-        (await first.db.select().from(integrationSubjects))[0]?.winningContent?.retractedOriginal,
-      ).toBeTruthy();
-      await h.link();
-      await processPending();
-      expect(await first.db.$count(tasks)).toBe(0);
-    });
+          (
+            await first.db
+              .select()
+              .from(integrationReceipts)
+              .where(eq(integrationReceipts.id, must(h.held.receiptId, "original receipt")))
+          )[0],
+        ).toMatchObject({ decision: "refused", reason: "identity_expired" });
+        expect(
+          (await first.db.select().from(integrationSubjects))[0]?.winningContent?.retractedOriginal,
+        ).toBeTruthy();
+        await h.link();
+        await processPending();
+        expect(await first.db.$count(tasks)).toBe(0);
+      },
+    );
     it("identity journey GitHub signed copy remains retracted through transport expiry", async () => {
       const h = await identityFixture("github");
       await h.elect("c");
