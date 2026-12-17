@@ -341,7 +341,8 @@ async function serve(db: AppDb, id: string, taskId: string) {
       : [];
     // lockedCiOwners holds the attachment independently of reader availability.
     // A new Connect epoch can never authorize an earlier admission.
-    const remote =
+    const retainedRemote =
+      evidence.transfer &&
       state?.remote === r.remoteId &&
       (await readForgeRemote(tx, {
         accountId: input.accountId,
@@ -377,7 +378,7 @@ async function serve(db: AppDb, id: string, taskId: string) {
     const stale =
       grant === "stale" ||
       (!r.mailboxId && (!policy || !!policy.deleted || policy.current !== r.revisionId)) ||
-      (!!remote && remote.activationEpoch !== r.activation) ||
+      (!!retainedRemote && retainedRemote.activationEpoch !== r.activation) ||
       !!mail?.drainedAt ||
       state?.phase === "closed" ||
       state?.remote !== r.remoteId ||

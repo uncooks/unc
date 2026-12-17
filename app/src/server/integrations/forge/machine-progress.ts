@@ -187,6 +187,13 @@ export async function machineGrant(
   const ref = { accountId, projectId: r.projectId, remoteId: r.remoteId };
   if (!transfer && !r.grant) return "stale";
   const frozen = r.grant?.authority;
+  const remote = await readForgeRemote(tx, ref);
+  // Disconnect can supersede an activation while its App remains suspended.
+  if (
+    frozen &&
+    (!remote || remote.activationEpoch !== r.activation || !isForgeRemoteActivated(remote, frozen))
+  )
+    return "stale";
   if (frozen && r.grant && (await credentialEpoch(tx, frozen)) !== r.grant.epoch) return "stale";
   // Coverage locks keep the original integration stable. A 404 disables the
   // row without rotating its epoch; only a new bind can revive it.
@@ -241,7 +248,6 @@ export async function machineGrant(
     )
       return "stale";
   }
-  const remote = await readForgeRemote(tx, ref);
   return remote && isForgeRemoteActivated(remote, live) ? "live" : "unavailable";
 }
 

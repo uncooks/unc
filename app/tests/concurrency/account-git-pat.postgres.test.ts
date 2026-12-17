@@ -5503,6 +5503,7 @@ describePostgres("account Git PAT authority races", () => {
     item: typeof pendingAgentInputs.$inferSelect,
     beforeFence?: () => Promise<void>,
     expectClaim = false,
+    frames?: string[],
   ) {
     const { deferredPostCommitWork } =
       await import("@/server/task-state/effects/deferred-dispatch");
@@ -5520,10 +5521,15 @@ describePostgres("account Git PAT authority races", () => {
     const socket = vi.fn();
     vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
       if (args[1].type === "ProviderOp" && original) return original(...args);
-      if (beforeFence && args[1].type === "SendInput") {
+      if ((beforeFence || frames) && args[1].type === "SendInput") {
         const fence = args[6];
         if (!fence) throw Error("missing send fence");
-        args[6] = () => fence(socket);
+        const text = args[1].text;
+        args[6] = () =>
+          fence(() => {
+            if (frames) frames.push(text);
+            else socket();
+          });
       }
       return acceptRuntimeCommand(...args);
     });
@@ -5685,6 +5691,77 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
 
+  it.each(["before enqueue", "queued"] as const)(
+    "native CI disconnect during App suspension retires the recipient (%s)",
+    async (timing) => {
+      const { disconnectRemoteForgeAutomation } =
+        await import("@/server/integrations/forge/automation");
+      const f = await pinnedFixture("github", { appReader: true });
+      await f.activate();
+      mockAppMint();
+      const { ci } = machine();
+      await f.demand();
+      const claim = await f.claim();
+      f.replies.push(inventory("failure"));
+      await ci.complete(claim, await ci.run(claim));
+      const ref = { accountId, projectId: f.projectId, remoteId: f.remoteId };
+      const grant = await prepareForgeRemoteAuthority(f.db, ref);
+      if (grant?.anchor.kind !== "github_app") throw Error("missing original App");
+      const view = await watchCi(f);
+      expect(view.initial?.ciOutcomeHandoff?.stage).toBe("sending");
+      if (timing === "queued") await machine().drain();
+      await writer.query(
+        "delete from account_integration_projects where account_integration_id=$1",
+        [f.baseline.integrationId],
+      );
+      await writer.query(
+        "update account_integrations set config=jsonb_set(config,'{suspendedAt}',to_jsonb(now())) where id='99'",
+      );
+      expect(await prepareForgeRemoteAuthority(f.db, ref)).toBeNull();
+      const frames: string[] = [];
+      const [item] = (await f.db.select().from(pendingAgentInputs)).filter(
+        (i) => i.integrationDeliveryId,
+      );
+      if (timing === "queued") {
+        if (!item) throw Error("missing queued recipient");
+        await f.db.insert(pendingAgentInputs).values({
+          id: ulid(),
+          taskId: f.taskId,
+          targetAgentId: item.targetAgentId,
+          kind: "review_notice",
+          payload: "next coordinator message",
+          createdAt: new Date(item.createdAt.getTime() + 1),
+        });
+        await expect(dispatchMachineInput(f, item, undefined, false, frames)).rejects.toThrow(
+          "installation_temporarily_unavailable",
+        );
+        expect(frames).toEqual([]);
+      } else {
+        await machine().drain();
+        expect(await f.db.select().from(pendingAgentInputs)).toHaveLength(0);
+      }
+      expect(await f.db.select().from(integrationInboxDeliveries)).toMatchObject([
+        { status: "pending" },
+      ]);
+      const result = await disconnectRemoteForgeAutomation(
+        f.db,
+        { ...ref, expectedEpoch: grant.activationEpoch },
+        actorUserId,
+      );
+      expect(result.epoch).not.toBe(grant.activationEpoch);
+      if (item)
+        expect(await dispatchMachineInput(f, item, undefined, false, frames)).toBeUndefined();
+      else await machine().drain();
+      expect(frames).toEqual(timing === "queued" ? ["next coordinator message"] : []);
+      expect(await f.db.select().from(integrationInboxDeliveries)).toMatchObject([
+        { status: "settled", decision: "ignored" },
+      ]);
+      expect((await f.db.select().from(integrationInbox))[0]?.accessTarget.frozen).toMatchObject({
+        recipients: [{ disposition: "stale" }],
+      });
+      expect(view.frames.at(-1)?.entity).toMatchObject({ ciOutcomeHandoff: null });
+    },
+  );
   it.each(["refresh", "reconnect", "remove"] as const)(
     "native CI App grant after %s",
     async (change) => {
