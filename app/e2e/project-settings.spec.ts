@@ -2157,8 +2157,19 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     await expect(page.getByTestId("attachment-focus")).toBeVisible();
     await page.getByTestId("attachment-focus-retry").click();
     await expect(panel).toContainText("group/notice");
+    await expect(panel).toContainText("Ask an organization admin to manage this webhook");
     await page.getByTestId("settings-modal-back").click();
+    const reopening = f.mark();
     await switchTab(page, "desktop", "loops", "Loops");
+    // Retire B only after Loops has loaded its notice, not during the mount refetch.
+    await expect
+      .poll(
+        () =>
+          f
+            .callsTo("projectRemotes.forgeAutomation", reopening)
+            .find((call) => JSON.stringify(call.input).includes(b))?.outcome?.kind,
+      )
+      .toBe("result");
     await expect(link).toBeVisible();
     f.retire(project.id, "second");
     await link.click();
@@ -2375,6 +2386,14 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       await page.getByTestId("project-remote-remove-submit").click();
       const retirement = section.getByTestId("project-remote-retirement");
       await expect(retirement).toContainText("Hook cleanup pending");
+      // A second signal must refresh the drain even while get is already stale.
+      const warm = f.hold("get");
+      const firstCheck = f.hold("removalPreflight");
+      await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
+      await firstCheck.arrived;
+      firstCheck.release();
+      await warm.arrived;
+      await expect(retirement).toContainText("Hook cleanup pending");
       const owner = { kind: "cleanup" as const, cleanupId: "actual-blocker" };
       const generation = crypto.randomUUID();
       hook.manualBlock = {
@@ -2397,7 +2416,11 @@ test.describe("Project settings — project remotes on the fixture contract", ()
           marker: null,
         },
       });
+      const secondCheck = f.hold("removalPreflight");
       await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
+      await secondCheck.arrived;
+      warm.release();
+      secondCheck.release();
       await expect(retirement).toContainText("actual-blocker");
       await expect(retirement).not.toContainText("different-owner");
       await retirement
@@ -2405,7 +2428,17 @@ test.describe("Project settings — project remotes on the fixture contract", ()
         .press("Enter");
       await expect(retirement).toContainText("Callback changed");
       await retirement.getByRole("button", { name: "Verify manually" }).press("Enter");
-      await retirement.getByLabel("Verification evidence").fill("Audit reference 42");
+      const evidence = retirement.getByLabel("Verification evidence");
+      await evidence.fill("Audit reference 42");
+      const unchanged = f.hold("removalPreflight");
+      await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
+      await unchanged.arrived;
+      const acknowledge = retirement.getByRole("button", { name: "Acknowledge cleanup" });
+      await expect(acknowledge).toBeDisabled();
+      await expect(evidence).toHaveValue("Audit reference 42");
+      unchanged.release();
+      await expect(acknowledge).toBeEnabled();
+      await expect(evidence).toHaveValue("Audit reference 42");
       const old = f.remotesOf(project.id).find((row) => row.id === b)?.cleanup;
       if (old?.kind !== "manual") throw new Error("Missing manual recovery");
       f.hookCleanup(project.id, "second", {

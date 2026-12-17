@@ -81,6 +81,7 @@ import {
   reverifyRemote,
   setDefaultRemote,
   updateRemoteBranch,
+  watchRetirement,
   type ProjectRemote,
   type ProjectRemotesView,
   type RemoteOwner,
@@ -959,10 +960,27 @@ function RemoteBranchEditor({
 }
 
 /** Where the removal check of one dialog session stands. */
+interface RemovalAnswer {
+  status: "answered";
+  session: number;
+  version: string;
+  blockers: string[];
+  retirement: Retirement;
+}
 type RemovalCheck =
-  | { status: "checking" }
-  | { status: "answered"; version: string; blockers: string[]; retirement: Retirement }
-  | { status: "failed"; message: string };
+  | { status: "checking"; review?: RemovalAnswer }
+  | RemovalAnswer
+  | { status: "failed"; message: string; review?: RemovalAnswer };
+
+// Keep a manual review mounted, but never let a retained answer authorize a write.
+function retainedReview(check: RemovalCheck) {
+  const prior = check.status === "answered" ? check : check.review;
+  return prior?.retirement?.kind === "manual" ? prior : undefined;
+}
+
+function refreshingRemoval(check: RemovalCheck): RemovalCheck {
+  return { status: "checking", review: retainedReview(check) };
+}
 
 function RetirementStatus({ status }: { status: NonNullable<Retirement> }) {
   if (status.kind === "settled") return <p>Hook cleanup complete.</p>;
@@ -1031,7 +1049,9 @@ function RemoveRemoteDialog({
   /** A removal is being prepared or sent: a second press sends nothing. */
   const removing = useRef(false);
   const live = (id: number) => session.current === id;
-  const status = check.status === "answered" ? check.retirement : null;
+  const refreshAfterRemoval = useRef(false);
+  const answer = check.status === "answered" ? check : check.review;
+  const status = answer?.retirement;
   const clean =
     check.status === "answered" &&
     check.blockers.length === 0 &&
@@ -1059,6 +1079,7 @@ function RemoveRemoteDialog({
       setRefusal(null);
       setCheck({
         status: "answered",
+        session: id,
         version,
         blockers: answer.blockers,
         retirement: answer.retirement,
@@ -1070,20 +1091,28 @@ function RemoveRemoteDialog({
         await recover(id);
         return;
       }
-      setCheck({ status: "failed", message: errorText(error, REMOVAL_CHECK_FAILED) });
+      setCheck((prior) => ({
+        review: retainedReview(prior),
+        status: "failed",
+        message: errorText(error, REMOVAL_CHECK_FAILED),
+      }));
     }
   }
 
   /** A fresh read of the remotes, then one preflight for the version it shows. */
   async function recover(id: number): Promise<void> {
-    setCheck({ status: "checking" });
+    setCheck(refreshingRemoval);
     setCheckFailed(false);
     let fresh: ProjectRemotesView;
     try {
       fresh = await readView();
     } catch (error) {
       if (!live(id)) return;
-      setCheck({ status: "failed", message: errorText(error, REMOVAL_CHECK_FAILED) });
+      setCheck((prior) => ({
+        review: retainedReview(prior),
+        status: "failed",
+        message: errorText(error, REMOVAL_CHECK_FAILED),
+      }));
       return;
     }
     if (!live(id)) return;
@@ -1115,34 +1144,23 @@ function RemoveRemoteDialog({
     };
   }, [open]);
 
-  // Cleanup can change without advancing the attachment version. Follow the
-  // same project invalidation as Manage, without treating local reads as signals.
-  const refreshDrain = useEffectEvent(() => {
-    if (fence.stale || removing.current) return;
+  const refreshDrain = useEffectEvent(async () => {
+    if (fence.stale) return;
+    if (removing.current) {
+      refreshAfterRemoval.current = true;
+      return;
+    }
     const id = ++session.current;
-    setCheck({ status: "checking" });
-    void preflight(id, view.version, true);
+    setCheck(refreshingRemoval);
+    await preflight(id, view.version, true);
   });
   useEffect(() => {
     if (!open || !retiring) return;
-    const queryKey = getQueryKey(
-      trpc.projectRemotes.get,
-      { accountId: owner.accountId, projectId: owner.projectId },
-      "query",
-    );
-    const cache = queryClient.getQueryCache();
-    return cache.subscribe((event) => {
-      if (
-        event.type === "updated" &&
-        event.action.type === "invalidate" &&
-        event.query === cache.find({ queryKey, exact: true })
-      )
-        refreshDrain();
-    });
-  }, [open, retiring, queryClient, owner.accountId, owner.projectId]);
+    return watchRetirement(queryClient, owner.projectId, () => refreshDrain());
+  }, [open, retiring, queryClient, owner.projectId]);
 
   async function confirmRemove(): Promise<void> {
-    if (!clean || removing.current) return;
+    if (!clean || !live(check.session) || removing.current) return;
     removing.current = true;
     const id = session.current;
     const target = { ...owner, version: check.version, remoteId: remote.id };
@@ -1185,6 +1203,11 @@ function RemoveRemoteDialog({
     } finally {
       removing.current = false;
       setPending(false);
+      if (refreshAfterRemoval.current && live(id)) {
+        refreshAfterRemoval.current = false;
+        setCheck(refreshingRemoval);
+        await preflight(++session.current, view.version, true);
+      }
     }
   }
 
@@ -1201,14 +1224,20 @@ function RemoveRemoteDialog({
       >
         {check.status === "checking" ? <span>Checking hook cleanup…</span> : null}
         {status?.kind === "manual" &&
-        check.status === "answered" &&
+        answer &&
         surfaces?.remotes &&
         surfaces.hooks &&
         surfaces.removal ? (
           <RemoteWebhook
-            key={status.block.generation}
+            key={JSON.stringify([answer.version, status.owner, status.block.generation])}
             target={{ ...owner, remoteId: remote.id }}
-            removal={{ status, version: check.version, refresh: () => recover(session.current) }}
+            removal={{
+              status,
+              version: answer.version,
+              checking: check.status !== "answered",
+              current: () => check.status === "answered" && live(check.session),
+              refresh: () => recover(++session.current),
+            }}
           />
         ) : status ? (
           <RetirementStatus status={status} />
@@ -1227,7 +1256,7 @@ function RemoveRemoteDialog({
             className="btn btn-ghost"
             disabled={pending || check.status === "checking"}
             onClick={() => {
-              void recover(session.current);
+              void recover(++session.current);
             }}
           >
             Check again

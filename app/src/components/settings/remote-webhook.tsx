@@ -44,6 +44,8 @@ const reasons = {
 interface Removal {
   status: Extract<Retirement, { kind: "manual" }>;
   version: string;
+  checking: boolean;
+  current: () => boolean;
   refresh: () => Promise<void>;
 }
 export function RemoteWebhook({ target, removal }: { target: Attachment; removal?: Removal }) {
@@ -66,7 +68,7 @@ export function RemoteWebhook({ target, removal }: { target: Attachment; removal
         else await utils.projectRemotes.get.invalidate({ projectId: target.projectId });
       }
     },
-    !!removal,
+    removal?.current,
   );
   const status = query.data;
   const check = (
@@ -78,12 +80,18 @@ export function RemoteWebhook({ target, removal }: { target: Attachment; removal
         void action.run();
       }}
     >
-      Check again
+      {removal ? "Check webhook" : "Check again"}
     </button>
   );
   if (action.stale) return <p role="alert">Repository setup changed. Reopen settings.</p>;
-  if (action.failed || query.error || (removal && status && status.version !== removal.version))
-    return <div role="alert">Couldn’t verify webhook settings. {removal ? null : check}</div>;
+  const unverified = !!(action.failed || query.error);
+  if (
+    (unverified && !(removal && status)) ||
+    (removal && status && status.version !== removal.version)
+  )
+    return <div role="alert">Couldn’t verify webhook settings. {check}</div>;
+  const reviewPending =
+    action.pending || !!(removal && (removal.checking || query.isFetching || unverified));
   if (!status || !query.isFetchedAfterMount) return <SettingsLoading />;
   const manual = removal
     ? { ...removal.status.block, owner: removal.status.owner }
@@ -140,7 +148,7 @@ export function RemoteWebhook({ target, removal }: { target: Attachment; removal
               <button
                 type="button"
                 className="btn btn-ghost"
-                disabled={action.pending}
+                disabled={reviewPending}
                 onClick={() => {
                   void action.run(verify, async () => {
                     await client.retryHook.mutate({
@@ -158,7 +166,7 @@ export function RemoteWebhook({ target, removal }: { target: Attachment; removal
             {coordinates && (coordinates.hookId || coordinates.marker) ? (
               <Acknowledge
                 key={JSON.stringify([target, status.version, manual])}
-                pending={action.pending}
+                pending={reviewPending}
                 submit={(evidence) => {
                   void action.run(verify, async () => {
                     await client.acknowledgeHook.mutate({
@@ -187,6 +195,7 @@ export function RemoteWebhook({ target, removal }: { target: Attachment; removal
   if (removal)
     return (
       <>
+        {unverified ? <div role="alert">Couldn’t verify webhook settings. {check}</div> : null}
         {content}
         {!status.canManage ? <p>Ask an organization admin to review this hook.</p> : null}
       </>

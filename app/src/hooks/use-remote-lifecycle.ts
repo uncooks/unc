@@ -45,9 +45,9 @@ export function useLifecycleReads(target: Attachment) {
 export function useLifecycleAction(
   group: "hooks" | "forge",
   refresh: () => Promise<void>,
-  retiring = false,
+  retirementCurrent?: () => boolean,
 ) {
-  const fence = useCutoverFence(group, true, retiring);
+  const fence = useCutoverFence(group, true, !!retirementCurrent);
   const actions = useFormActions();
   const utils = trpc.useUtils();
   const busy = useRef(false);
@@ -59,7 +59,8 @@ export function useLifecycleAction(
     busy.current = true;
     setPending(true);
     setMessage("");
-    const current = actions.begin();
+    const active = actions.begin();
+    const current = () => active() && (!retirementCurrent || retirementCurrent());
     let sent = false,
       confirmed = false;
     try {

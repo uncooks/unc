@@ -19,6 +19,7 @@ import {
   refreshEligibility,
   refreshDefaultChecks,
   refreshProjectDefault,
+  refreshRetirements,
   refreshWorkflowList,
 } from "@/lib/project-remote-writes";
 import { getQueryKey } from "@trpc/react-query";
@@ -869,6 +870,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       // Project creation and membership change which remotes, and which grants, apply.
       add(utils.projectRemotes.list.invalidate());
       add(utils.projectRemotes.get.invalidate());
+      add(refreshRetirements(queryClient));
       add(utils.projectRemotes.coverage.invalidate());
     }
     if (p.runtime) {
@@ -1152,6 +1154,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
               Promise.allSettled([
                 refreshDefaultChecks(utils, signal.projectId),
                 refreshProjectDefault(utils, signal.projectId),
+                refreshRetirements(queryClient, signal.projectId),
               ]).then(() => undefined),
             ),
           );
