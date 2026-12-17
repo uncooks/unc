@@ -218,12 +218,14 @@ export function grantMatches(setup: RepositorySetup, pair: RepositoryPair | null
   );
 }
 
-/** The line for a missing branch the goal's first start will create. */
+/**
+ * The line for a missing branch the goal's first start will create. The
+ * field above it already names the repository.
+ */
 export function grantLineMessage(setup: RepositorySetup): string | null {
   const grant = setup.baseProvision;
   if (!grant) return null;
-  const remote = repositoryRemote(setup, grant.remoteId)?.name ?? "the remote";
-  return `Will be created on ${remote} from ${grant.sourceRef} when the goal starts.`;
+  return `Will be created from ${grant.sourceRef} when the goal starts.`;
 }
 
 /**

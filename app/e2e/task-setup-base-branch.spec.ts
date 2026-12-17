@@ -2961,6 +2961,8 @@ test.describe("task setup: a goal's new base branch through the real router", ()
   let seed: Awaited<ReturnType<typeof seedAuthUserAndOrg>>;
   let org = "";
   let installationId = 0;
+  /** The seeded installation's integration, for Refresh. */
+  let integrationId = "";
   const A_ID = "7101";
   const B_ID = "7102";
   const aUrl = () => `https://github.com/${org}/a`;
@@ -3110,7 +3112,7 @@ test.describe("task setup: a goal's new base branch through the real router", ()
     const view = ui(page);
     await expect(view.create).toHaveText("Create from develop");
     await view.create.click();
-    await expect(view.line).toHaveText("Will be created on b from develop when the goal starts.");
+    await expect(view.line).toHaveText("Will be created from develop when the goal starts.");
     await expect(view.create).toHaveCount(0);
   }
   const missingLine = `Branch "${TYPED}" does not exist on b.`;
@@ -3120,6 +3122,31 @@ test.describe("task setup: a goal's new base branch through the real router", ()
     await expect(view.line).toHaveText(missingLine);
     await expect(view.create).toHaveCount(0);
     await expect(view.primary).toBeDisabled();
+  }
+  /**
+   * Whether a line sits beside the field, within its height: on a desktop row
+   * it must not push the rows below down.
+   */
+  async function besideField(line: Locator, field: Locator) {
+    const [text, control] = await Promise.all([line.boundingBox(), field.boundingBox()]);
+    if (!text || !control) throw new Error("Expected the line and the field");
+    return (
+      text.x + text.width <= control.x &&
+      text.y >= control.y - 1 &&
+      text.y + text.height <= control.y + control.height + 1
+    );
+  }
+  /** Whether a text shows whole: nothing clipped or ellipsized. */
+  function fullyShown(text: Locator) {
+    return text.evaluate((node) => node.scrollWidth <= node.clientWidth);
+  }
+  /** Rendered lines of a text, from its height and line height. */
+  function lineCount(text: Locator) {
+    return text.evaluate((node) =>
+      Math.round(
+        node.getBoundingClientRect().height / parseFloat(getComputedStyle(node).lineHeight),
+      ),
+    );
   }
   async function shoot(page: Page, info: TestInfo, name: string, ...parts: Locator[]) {
     const boxes = await Promise.all(parts.map((part) => part.boundingBox()));
@@ -3225,7 +3252,7 @@ test.describe("task setup: a goal's new base branch through the real router", ()
       { fullName: `${org}/a`, repoId: A_ID },
       { fullName: `${org}/b`, repoId: B_ID },
     ];
-    await client.e2e.seedGithubAppInstallation.mutate({
+    ({ integrationId } = await client.e2e.seedGithubAppInstallation.mutate({
       accountId: seed.organizationId,
       installationId,
       targetLogin: org,
@@ -3234,7 +3261,7 @@ test.describe("task setup: a goal's new base branch through the real router", ()
       repositories,
       state: "active",
       capabilities: { permissions: { ...INSTALLATION_PERMISSIONS } },
-    });
+    }));
     await registerGithubInstallation({
       installationId,
       permissions: { ...INSTALLATION_PERMISSIONS },
@@ -3412,6 +3439,17 @@ test.describe("task setup: a goal's new base branch through the real router", ()
           { metadata: "read", administration: "read" },
         ]);
         await expect(view.intent).toHaveCount(1);
+        expect(await fullyShown(view.line)).toBe(true);
+        if (viewport.name === "desktop") expect(await lineCount(view.line)).toBe(1);
+        expect(await besideField(view.line, view.rest)).toBe(viewport.name === "desktop");
+        // Create is the neutral secondary button, not the line's red.
+        expect(
+          await view.create.evaluate((button) => [
+            getComputedStyle(button).color ===
+              getComputedStyle(button.parentElement ?? button).color,
+            getComputedStyle(button).backgroundColor,
+          ]),
+        ).toEqual([false, expect.not.stringMatching(/^rgba\(0, 0, 0, 0\)$|^transparent$/)]);
         await shoot(
           page,
           info,
@@ -3455,6 +3493,16 @@ test.describe("task setup: a goal's new base branch through the real router", ()
         expect(
           (await client.task.repositorySetup.query({ projectId, taskId: goalId })).baseProvision,
         ).toMatchObject({ remoteId: target.bRemoteId, sourceRef: "develop" });
+        // Beside the field on a desktop, one line; under it on a phone,
+        // wrapping. The whole sentence shows either way, and stays in the
+        // title for a name truncated on a desktop.
+        await expect(view.line).toHaveAttribute(
+          "title",
+          "Will be created from develop when the goal starts.",
+        );
+        expect(await fullyShown(view.line)).toBe(true);
+        if (viewport.name === "desktop") expect(await lineCount(view.line)).toBe(1);
+        expect(await besideField(view.line, view.rest)).toBe(viewport.name === "desktop");
         await shoot(page, info, `goal-base-grant-${viewport.name}`, view.rest, view.line);
 
         // 6. Go reads the consented policy again, then starts once; a reload
@@ -3466,10 +3514,9 @@ test.describe("task setup: a goal's new base branch through the real router", ()
         expect(provider.sent(B_ID, TYPED, goOps)).toContain("branch_rules:installation");
         await refuseStart(page, gate);
         await page.reload();
-        await expect(view.line).toHaveText(
-          "Will be created on b from develop when the goal starts.",
-          { timeout: 20_000 },
-        );
+        await expect(view.line).toHaveText("Will be created from develop when the goal starts.", {
+          timeout: 20_000,
+        });
         await nextFrame(page);
         expect(gate.calls).toHaveLength(2);
         expect(
@@ -3492,9 +3539,7 @@ test.describe("task setup: a goal's new base branch through the real router", ()
               )?.defaultBranch,
           )
           .toBe("release");
-        await expect(view.line).toHaveText(
-          "Will be created on b from develop when the goal starts.",
-        );
+        await expect(view.line).toHaveText("Will be created from develop when the goal starts.");
 
         // 8. With A still the default on main, the goal's amendment falls back
         // to B's default.
@@ -3598,10 +3643,9 @@ test.describe("task setup: a goal's new base branch through the real router", ()
       provider.answer(B_ID, TYPED, "unrelated_literal_signing");
       const retryOps = provider.ops.length;
       await view.retry.click();
-      await expect(view.line).toHaveText(
-        "Will be created on b from develop when the goal starts.",
-        { timeout: 20_000 },
-      );
+      await expect(view.line).toHaveText("Will be created from develop when the goal starts.", {
+        timeout: 20_000,
+      });
       expect(
         provider.sent(B_ID, TYPED, retryOps).filter((command) => command.includes(":")),
       ).toEqual(["branch_rules:installation"]);
@@ -3630,7 +3674,7 @@ test.describe("task setup: a goal's new base branch through the real router", ()
         const goOps = provider.ops.length;
         await view.primary.click();
         await expect(view.line).not.toHaveText(
-          "Will be created on b from develop when the goal starts.",
+          "Will be created from develop when the goal starts.",
           { timeout: 20_000 },
         );
         await expect(view.line).not.toHaveText(missingLine);
@@ -3751,9 +3795,7 @@ test.describe("task setup: a goal's new base branch through the real router", ()
       .toBe(TYPED);
     await expect(view.create).toHaveText("Create from develop", { timeout: 20_000 });
     await view.create.click();
-    await expect(view.line).toHaveText(
-      "Will be created on origin from develop when the goal starts.",
-    );
+    await expect(view.line).toHaveText("Will be created from develop when the goal starts.");
 
     // A locked goal: its saved missing branch offers nothing to create.
     const locked = await createGoal(client, target);
@@ -3797,6 +3839,10 @@ test.describe("task setup: a goal's new base branch through the real router", ()
       permissions: { contents: "write", workflows: "write", metadata: "read" },
       repositories,
     });
+    // The server takes the new permissions in now, as Refresh does. The
+    // reconcile a refused mint queues then finds nothing to change, so it
+    // cannot move the coverage under a branch check in flight.
+    await client.accountGithubApp.refreshCoverage.mutate({ integrationId });
     try {
       provider.answer(B_ID, TYPED, "unrelated_literal_signing");
       const opsBefore = provider.ops.length;
@@ -3816,6 +3862,7 @@ test.describe("task setup: a goal's new base branch through the real router", ()
         permissions: { ...INSTALLATION_PERMISSIONS },
         repositories,
       });
+      await client.accountGithubApp.refreshCoverage.mutate({ integrationId });
     }
   });
 });

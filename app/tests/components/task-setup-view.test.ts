@@ -2425,7 +2425,7 @@ describe("repository pair in a project with remotes", () => {
     // consented check and starts on a missing branch.
     await ui.settle();
     expect(create()).toBeNull();
-    expect(ui.message()).toBe("Will be created on another from trunk when the goal starts.");
+    expect(ui.message()).toBe("Will be created from trunk when the goal starts.");
     expect(ui.goDisabled()).toBe(false);
     ui.go();
     await ui.settle();
@@ -3919,7 +3919,7 @@ describe("repository pair in a project with remotes", () => {
     });
     const grant = { remoteId: "r-another", branch: "feat/x-y", sourceRef: "trunk" };
     const missingLine = 'Branch "feat/x-y" does not exist on another.';
-    const grantLine = "Will be created on another from trunk when the goal starts.";
+    const grantLine = "Will be created from trunk when the goal starts.";
     const signing = (branch = "feat/x-y") =>
       rpcError("BAD_REQUEST", signedCommitsBaseMessage(branch));
     const timeout = () => rpcError("TIMEOUT", "The provider did not answer");

@@ -919,7 +919,7 @@ function BaseBranchRetry({
     <Button
       ref={button}
       size="xs"
-      variant="ghost"
+      variant="outline"
       data-testid={testId}
       aria-disabled={pending || undefined}
       onMouseDown={(event) => {
@@ -2348,6 +2348,15 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   const heldCheckRetry =
     retrying?.kind === "check" && retrying.key === retryPairKey ? retrying : null;
   const checkLine = heldCheckRetry?.message ?? repositoryMessage;
+  // The missing-branch and grant lines name a branch. Beside the field (from
+  // `sm`) they keep one line, a long name truncated on screen and whole in
+  // the text and its title; under it on a phone they wrap, breaking a long
+  // name within the column.
+  const branchLine =
+    checkLine !== null &&
+    checkLine === verdictMessage &&
+    !signingVeto &&
+    pairVerdict.exists === false;
   const checkLineRetry = heldCheckRetry !== null || offerCheckRetry;
   const setupLine = repository.failed || retrying?.kind === "setup";
   /** The Base branch control a focused Retry hands focus to as its line goes. */
@@ -3555,9 +3564,12 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                 missing, so a row that can change height sits at the end. */}
             {showBaseBranchRow && repositoryLayout !== "none" && (
               <SetupRow label="Base branch" stack="never" compact>
+                {/* From `sm`, the row's lines sit left of the field and keep
+                    the row's height; one that does not fit wraps under it,
+                    right-aligned. A phone stacks them under the field. */}
                 <div
                   ref={baseRowRef}
-                  className="flex min-w-0 max-w-full flex-col items-end gap-1"
+                  className="flex min-w-0 max-w-full flex-col items-end gap-1 sm:flex-row-reverse sm:flex-wrap sm:items-center sm:justify-start sm:gap-x-3"
                   data-goal-base-intent={typedMissing ? "typed" : undefined}
                 >
                   {/* Controlled: every keystroke lands in `editBaseBranch`, so
@@ -3654,7 +3666,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                   <div ref={noticesRef} className="contents">
                     {setupLine && (
                       <span
-                        className="flex max-w-full flex-wrap items-center justify-end gap-x-2 text-right text-12 text-[var(--tone-error)] wrap-anywhere"
+                        className="flex max-w-full min-w-0 flex-wrap items-center justify-end gap-x-2 text-right text-12 text-[var(--tone-error)] wrap-anywhere"
                         data-testid="task-setup-base-branch-unverified"
                       >
                         {REPOSITORY_UNVERIFIED}.
@@ -3670,17 +3682,23 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                     {converted && (!setupLine || heldCheckRetry !== null) && checkLine !== null && (
                       <span
                         className={cn(
-                          "flex max-w-full flex-wrap items-center justify-end gap-x-2 text-right text-12 wrap-anywhere",
+                          "flex max-w-full min-w-0 flex-wrap items-center justify-end gap-x-2 text-right text-12 wrap-anywhere",
                           repositoryBlocksStart || repositoryNotice === checkLine
                             ? "text-[var(--tone-error)]"
                             : "text-t3",
                         )}
                       >
-                        <span data-testid="task-setup-base-branch-error">{checkLine}</span>
+                        <span
+                          data-testid="task-setup-base-branch-error"
+                          className={cn(branchLine && "sm:max-w-full sm:min-w-0 sm:truncate")}
+                          title={branchLine ? checkLine : undefined}
+                        >
+                          {checkLine}
+                        </span>
                         {createCandidate !== null && heldCheckRetry === null && (
                           <Button
                             size="xs"
-                            variant="ghost"
+                            variant="outline"
                             data-testid="task-setup-base-branch-create"
                             aria-disabled={creatingBase || undefined}
                             onMouseDown={(event) => {
