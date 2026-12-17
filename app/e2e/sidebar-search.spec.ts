@@ -70,11 +70,11 @@ test.describe("Sidebar global search + N-done collapse", () => {
   let mentionTaskId = "";
   let relatedChildId = "";
   let relatedChildTitle = "";
-  // A three-task related chain whose titles each run past the 120-character
-  // label cap and wrap over several tooltip lines (`longParent` holds one
-  // unbroken token wider than the tooltip itself).
+  // Every title exceeds 120 characters and wraps. Two wide unbroken tokens
+  // make the tooltip taller than the short viewport across runner fonts.
   const longChain = {
     root: { id: "", title: "" },
+    ancestor: { id: "", title: "" },
     parent: { id: "", title: "" },
     child: { id: "", title: "" },
   };
@@ -290,12 +290,12 @@ test.describe("Sidebar global search + N-done collapse", () => {
           ...(relatedTaskId ? { relatedTaskId } : {}),
         })
       ).id;
-    // Near the 200-character title cap, so the three lines together stand
-    // taller than the short-viewport test's 240px even in the wide tooltip.
     longChain.root.title = `long root ${uniqueSuffix()} is the oldest related ancestor and its title keeps going well past the sidebar row and the old label cap of the tooltip, then on past its width`;
     longChain.root.id = await createLong(longChain.root.title);
+    longChain.ancestor.title = `long ancestor ${uniqueSuffix()} ${"W".repeat(145)} with more words`;
+    longChain.ancestor.id = await createLong(longChain.ancestor.title, longChain.root.id);
     longChain.parent.title = `long parent ${uniqueSuffix()} ${"W".repeat(145)} then more words after it`;
-    longChain.parent.id = await createLong(longChain.parent.title, longChain.root.id);
+    longChain.parent.id = await createLong(longChain.parent.title, longChain.ancestor.id);
     longChain.child.title = `long child ${uniqueSuffix()} is the hovered task whose whole title the tooltip must show even though the sidebar row itself cuts it off early and well before its end`;
     longChain.child.id = await createLong(longChain.child.title, longChain.parent.id);
   });
@@ -691,7 +691,7 @@ test.describe("Sidebar global search + N-done collapse", () => {
     await expect(page.getByTestId(`sidebar-task-tooltip-${longChain.child.id}`)).toBeVisible({
       timeout: UI_TIMEOUT,
     });
-    for (const line of [longChain.root, longChain.parent, longChain.child]) {
+    for (const line of Object.values(longChain)) {
       expect(line.title.length).toBeGreaterThan(120);
       const title = page.getByTestId(`sidebar-task-tooltip-title-${line.id}`);
       await expect(title).toHaveText(line.title, { timeout: UI_TIMEOUT });
@@ -712,14 +712,17 @@ test.describe("Sidebar global search + N-done collapse", () => {
     await page.getByTestId(`sidebar-task-link-${longChain.child.id}`).hover();
     const body = page.getByTestId(`sidebar-task-tooltip-${longChain.child.id}`);
     await expect(body).toBeVisible({ timeout: UI_TIMEOUT });
+    const rootTitle = body.getByTestId(`sidebar-task-tooltip-title-${longChain.root.id}`);
+    const childTitle = body.getByTestId(`sidebar-task-tooltip-title-${longChain.child.id}`);
+    await expect(rootTitle).toHaveText(longChain.root.title, { timeout: UI_TIMEOUT });
+    await expect
+      .poll(() => body.evaluate((el) => el.scrollHeight - el.clientHeight))
+      .toBeGreaterThan(0);
     const box = await body.boundingBox();
     if (!box) throw new Error("Tooltip body has no box");
     expect(box.y).toBeGreaterThanOrEqual(0);
     expect(box.y + box.height).toBeLessThanOrEqual(240);
-    expect(await body.evaluate((el) => el.scrollHeight - el.clientHeight)).toBeGreaterThan(0);
 
-    const rootTitle = page.getByTestId(`sidebar-task-tooltip-title-${longChain.root.id}`);
-    const childTitle = page.getByTestId(`sidebar-task-tooltip-title-${longChain.child.id}`);
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 4 });
     await expect(body).toBeVisible();
     expect(await isWithinScrollport(body, rootTitle)).toBe(true);
@@ -781,7 +784,7 @@ test.describe("Sidebar global search + N-done collapse", () => {
       expect(bodyBox.y).toBeGreaterThanOrEqual(rowBox.y + rowBox.height);
       expect(bodyBox.x).toBeGreaterThanOrEqual(0);
       expect(bodyBox.x + bodyBox.width).toBeLessThanOrEqual(390);
-      for (const line of [longChain.root, longChain.parent, longChain.child]) {
+      for (const line of Object.values(longChain)) {
         const title = page.getByTestId(`sidebar-task-tooltip-title-${line.id}`);
         await expect(title).toHaveText(line.title);
         const box = await title.boundingBox();
