@@ -5,6 +5,7 @@ import { e2eFixturesEnabled } from "@/lib/e2e-mode";
 import { forgeAutomationChoicesSchema } from "@/lib/forge-automation";
 import { computeLast4, gitTransportTokenBinding, sealSecret } from "@/lib/sealed-secret";
 import { executionPolicyFields, withTaskExecutionPolicy } from "@/lib/task-policy";
+import { normalizeBranchName } from "@/lib/git-ref";
 import {
   seedMemoryApplicationFixture,
   seedMemoryStageFixtures,
@@ -1032,6 +1033,76 @@ export const e2eRouter = router({
         }),
       );
       return { id: remote.id, name: remote.name };
+    }),
+
+  /**
+   * Moves a remote's recorded default branch as the provider would report it,
+   * with no provider check, and tells the project's viewers.
+   */
+  setRemoteDefaultBranch: protectedProcedure
+    .input(
+      z.strictObject({
+        accountId: z.string().min(1),
+        projectId: z.string().min(1),
+        remoteId: z.string().min(1),
+        defaultBranch: z.string().min(1).max(255),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      assertBehavioralE2eGate();
+      await assertAdminOfAccount(ctx.db, ctx.session.user.id, input.accountId);
+      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      if (project.accountId !== input.accountId)
+        throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
+      const branch = normalizeBranchName(input.defaultBranch);
+      if (!branch.ok || !branch.value) fixtureBadRequest("Invalid default branch");
+      const defaultBranch = branch.value;
+      const updated = await ctx.db.transaction((tx) =>
+        tx
+          .update(projectGitRemotes)
+          .set({ defaultBranch, updatedAt: sql`date_trunc('milliseconds', now())` })
+          .where(
+            and(
+              eq(projectGitRemotes.id, input.remoteId),
+              eq(projectGitRemotes.projectId, project.id),
+              eq(projectGitRemotes.accountId, input.accountId),
+              eq(projectGitRemotes.state, "attached"),
+            ),
+          )
+          .returning({ id: projectGitRemotes.id }),
+      );
+      if (!updated.length) throw new TRPCError({ code: "NOT_FOUND", message: "Remote not found" });
+      await publishProjectChanged(ctx.db, project.id);
+      return { defaultBranch };
+    }),
+
+  /**
+   * Makes an attached remote the project's default through the production
+   * write the remote settings use, and tells the project's viewers.
+   */
+  setDefaultRemote: protectedProcedure
+    .input(
+      z.strictObject({
+        accountId: z.string().min(1),
+        projectId: z.string().min(1),
+        remoteId: z.string().min(1),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      assertBehavioralE2eGate();
+      await assertAdminOfAccount(ctx.db, ctx.session.user.id, input.accountId);
+      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      if (project.accountId !== input.accountId)
+        throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
+      await ctx.db.transaction((tx) =>
+        setDefaultProjectRemote(tx, {
+          accountId: input.accountId,
+          projectId: project.id,
+          id: input.remoteId,
+        }),
+      );
+      await publishProjectChanged(ctx.db, project.id);
+      return { remoteId: input.remoteId };
     }),
 
   releaseApprovedPlan: protectedProcedure
@@ -8272,8 +8343,21 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         targetLogin: z.string().min(1),
         targetType: z.enum(["User", "Organization"]),
         repositorySelection: z.enum(["all", "selected"]),
-        repositories: z.array(z.string().min(1)).max(500),
+        repositories: z
+          .array(
+            z.union([
+              z.string().min(1),
+              z.strictObject({
+                fullName: z.string().min(1),
+                repoId: z.string().regex(/^[1-9][0-9]{0,19}$/),
+              }),
+            ]),
+          )
+          .max(500),
         state: z.enum(["active", "suspended", "sync_failed", "uninstalled"]),
+        capabilities: z
+          .strictObject({ permissions: z.record(z.string(), z.enum(["read", "write"])) })
+          .optional(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
