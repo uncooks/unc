@@ -1042,7 +1042,7 @@ pub(crate) fn list_worktrees_for_store(
     cursor: Option<&str>,
 ) -> Result<WorktreeListing, String> {
     let resolved = match binding {
-        Some(binding) => match store.lookup(binding).map_err(|e| e.to_string())? {
+        Some(binding) => match store.lookup_inventory(binding).map_err(|e| e.to_string())? {
             Some(repo) => Some(repo),
             None if cursor.is_none() => return Ok(WorktreeListing::default()),
             None => return Err("ListWorktrees cursor has no resolved repository".into()),

@@ -28145,43 +28145,146 @@ esac
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn cancelled_spawn_interrupted_add_stage_cannot_quarantine_registered_checkout() {
+    fn cancelled_spawn_restart_before_checkout_registration() {
+        restart_interrupted_checkout(false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancelled_spawn_restart_after_checkout_registration() {
+        restart_interrupted_checkout(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn restart_interrupted_checkout(registered: bool) {
+        use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+
         let repos = tempfile::tempdir().unwrap();
-        let roots = CleanupRoots::admit_with(
-            repos.path(),
-            &repos.path().join("claude"),
-            &repos.path().join("codex"),
-        )
-        .unwrap();
+        let admit = || {
+            CleanupRoots::admit_with(
+                repos.path(),
+                &repos.path().join("claude"),
+                &repos.path().join("codex"),
+            )
+            .unwrap()
+        };
         let binding = repo::RepoBinding::local(&repos.path().join("origin")).unwrap();
-        let (resolved, _) = fork_capture::tests::fixture_store(&roots.repo_store, &binding);
-        let relative = resolved.layout().worktree_relative("agent").unwrap();
-        // Re-open with the live stage still on disk, as on restart after
-        // Git has registered the checkout but before stage cleanup.
-        try_add_pinned_checkout(
-            &SpawnCheckout::default(),
-            &roots,
-            &relative,
-            resolved.marker().bare_identity,
-            &None,
-            |dest| {
-                worktree::add_detached_in_empty_dir(&resolved.layout().bare_path(), dest, "HEAD")?;
-                assert!(std::fs::read_dir(roots.runtime_private.descriptor_path())
-                    .unwrap()
-                    .any(|entry| entry
+
+        // Unwind past both rollback and stage retirement. Only the filesystem
+        // survives this scope, including the abandoned private stage.
+        struct Interrupted((u64, u64));
+        let original = catch_unwind(AssertUnwindSafe(|| {
+            let roots = admit();
+            let (resolved, _) = fork_capture::tests::fixture_store(&roots.repo_store, &binding);
+            let relative = resolved.layout().worktree_relative("17").unwrap();
+            try_add_pinned_checkout(
+                &SpawnCheckout::default(),
+                &roots,
+                &relative,
+                resolved.marker().bare_identity,
+                &None,
+                |dest| {
+                    if registered {
+                        worktree::add_detached_in_empty_dir(
+                            &resolved.layout().bare_path(),
+                            dest,
+                            "HEAD",
+                        )?;
+                    }
+                    let id = roots.worktrees.directory_identity(&relative)?.unwrap();
+                    resume_unwind(Box::new(Interrupted(id)))
+                },
+            )
+            .unwrap();
+        }))
+        .unwrap_err()
+        .downcast::<Interrupted>()
+        .unwrap_or_else(|e| resume_unwind(e))
+        .0;
+
+        for _ in 0..2 {
+            let roots = admit();
+            let store = &roots.repo_store;
+            let listing = worktree::list_worktrees_for_store(
+                store,
+                &roots.worktrees,
+                &roots.agents,
+                Some(&binding),
+                false,
+                10,
+                None,
+            );
+            if registered {
+                let listing = listing.unwrap();
+                assert_eq!(listing.entries.len(), 1);
+                assert_eq!(listing.entries[0].agent_id, 17);
+                assert!(listing.entries[0].has_gitdir);
+            } else {
+                assert!(listing.is_err());
+                assert!(repo::RepoStore::verified_retention_scope_at(roots.repos.clone()).is_err());
+            }
+
+            let resolved = store.lookup(&binding).unwrap().unwrap();
+            let layout = resolved.layout();
+            let relative = layout.worktree_relative("17").unwrap();
+            let path = layout.worktree_path("17").unwrap();
+            let unlink = |rel, id| {
+                workspace_removal::unlink_git_workspace(
+                    &roots,
+                    rel,
+                    Some(&binding),
+                    None,
+                    Some(id),
+                    None,
+                )
+            };
+            if registered {
+                assert_eq!(
+                    store
+                        .verify_workspace(&resolved, &path)
                         .unwrap()
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with(".unc-add-")));
-                let restarted = repo::RepoStore::open(roots.repos.clone()).unwrap();
-                let admitted = restarted.lookup(&binding).unwrap().unwrap();
-                restarted
-                    .verify_workspace(&admitted, &roots.worktrees.path().join(&relative))
-                    .unwrap();
-                Ok(())
-            },
-        )
-        .unwrap();
+                        .identity()
+                        .unwrap(),
+                    original
+                );
+            } else {
+                assert!(store.verify_workspace(&resolved, &path).is_err());
+                unlink(&relative, original).unwrap_err();
+                try_add_pinned_checkout(
+                    &SpawnCheckout::default(),
+                    &roots,
+                    &relative,
+                    resolved.marker().bare_identity,
+                    &None,
+                    |_| panic!("must not adopt interrupted checkout"),
+                )
+                .unwrap_err();
+            }
+
+            let sibling = layout.worktree_relative("18").unwrap();
+            try_add_pinned_checkout(
+                &SpawnCheckout::default(),
+                &roots,
+                &sibling,
+                resolved.marker().bare_identity,
+                &None,
+                |dest| worktree::add_detached_in_empty_dir(&layout.bare_path(), dest, "HEAD"),
+            )
+            .unwrap();
+            let sibling_path = layout.worktree_path("18").unwrap();
+            let checkout = store.verify_workspace(&resolved, &sibling_path).unwrap();
+            unlink(&sibling, checkout.identity().unwrap()).unwrap();
+            assert!(!sibling_path.exists());
+            assert_eq!(
+                roots.worktrees.directory_identity(&relative).unwrap(),
+                Some(original)
+            );
+            if registered {
+                store.verify_workspace(&resolved, &path).unwrap();
+            } else {
+                assert_eq!(std::fs::read_dir(path).unwrap().count(), 0);
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]
