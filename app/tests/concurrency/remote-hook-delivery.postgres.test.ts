@@ -673,7 +673,10 @@ describePostgres("remote webhook transport", () => {
           const value =
             op.type === "resolveTagCommit"
               ? "objectSha" in op
-                ? { sha: tagCommits.get(op.objectSha) ?? readHeadSha, annotated: true }
+                ? {
+                    sha: tagCommits.get(must(op.objectSha, "signed tag object")) ?? readHeadSha,
+                    annotated: true,
+                  }
                 : liveTag
                   ? { sha: liveTag, annotated: false }
                   : { status: "notFound" }
