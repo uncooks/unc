@@ -1,6 +1,10 @@
+import { recoverRow, restarting } from "@/server/git/forge-recovery";
+import { tagAccess, tagStageSchema, tagStages, type TagStage } from "./tag-stage";
+import { CHANGE, lockTagRepository, atBirth } from "./tag-owner";
 import { isDeepStrictEqual } from "node:util";
 import { lockPinnedCiProjection } from "./ci-handoff";
 import type { AppDb } from "@/server/db/client";
+
 import { ownerEvidence, mergeCiHeadDemand } from "./ci-demand";
 import {
   hasMrPipelineProof,
@@ -22,8 +26,10 @@ import {
   tasks,
 } from "@/server/db/schema";
 import { assertAccountDeletionAuthorityHeld } from "@/server/db/account-deletion-authority";
+import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import {
   assertRemoteCoverageHeld,
+  lockLiveRemoteCoverage,
   lockRemoteCoverage,
   type RemoteRef,
 } from "@/server/git/remote-connection";
@@ -241,7 +247,7 @@ export async function stageForgeRepositoryFact(
           eq(inbox.occurrenceId, occurrenceId),
         ),
       )
-      .for("update");
+      .for("update", restarting() ? { noWait: true } : {});
     const { binding, phase } = reservation;
     if (existing) {
       const first = frozenSchema.parse(existing.accessTarget.frozen);
@@ -324,11 +330,18 @@ async function completion(tx: Tx, kind: NonNullable<FrozenFact["completion"]>["k
 }
 
 /** @public Staged receiver integration; never used by the scalar state worker. */
+function destinationTag(ref: RemoteRef) {
+  return and(
+    tagStages,
+    eq(inbox.accountId, ref.accountId),
+    sql`${inbox.accessTarget}#>'{frozen,route,routing,destinations}' @> ${JSON.stringify([{ anchor: { projectId: ref.projectId, remoteId: ref.remoteId } }])}::jsonb`,
+  );
+}
 export async function hasPendingForgeRepositoryFacts(tx: Tx, ref: RemoteRef): Promise<boolean> {
   const [row] = await tx
     .select({ id: inbox.id })
     .from(inbox)
-    .where(and(ownership(ref), pending()))
+    .where(and(or(ownership(ref), destinationTag(ref)), pending()))
     .limit(1);
   return !!row;
 }
@@ -426,7 +439,7 @@ export async function handoffStagedForgeRepositoryFact(
 /** @public Staged hard-delete dependency. A matching request and live deletion clock own cancellation. */
 export async function cancelStagedForgeRepositoryFactsForDeletion(
   tx: Tx,
-  ref: RemoteRef & { requestId: string },
+  ref: RemoteRef & { requestId: string; claimToken?: string },
 ): Promise<void> {
   await lockRemoteCoverage(tx, ref.accountId, { deletionOwned: true });
   const account = await assertAccountDeletionAuthorityHeld(tx, ref.accountId);
@@ -470,6 +483,26 @@ export async function cancelStagedForgeRepositoryFactsForDeletion(
     .for("no key update");
   if (!remote || !request)
     throw new Error("Staged Forge fact cancellation has no deletion authority");
+  const affected = await tx
+    .select()
+    .from(inbox)
+    .where(and(tagStages, or(ownership(ref), destinationTag(ref)), pending()))
+    .for("update");
+  const claim = { ...ref, claimToken: ref.claimToken ?? "" };
+  if (affected.length) {
+    await liveDeletion(tx, claim, !!account.deletionStartedAt);
+    for (const row of affected) {
+      const s = tagStageSchema.parse(row.accessTarget.frozen);
+      if (s.target.remoteId === ref.remoteId) {
+        s.claim = null;
+        s.state = "discarded";
+      } else excludeProject(s, ref.projectId, ref.remoteId);
+      await tx
+        .update(inbox)
+        .set({ accessTarget: tagAccess(s) })
+        .where(eq(inbox.id, row.id));
+    }
+  }
   const terminal = await completion(tx, "deletion_cancelled");
   await tx
     .update(inbox)
@@ -477,6 +510,7 @@ export async function cancelStagedForgeRepositoryFactsForDeletion(
       accessTarget: sql`jsonb_set(${inbox.accessTarget}, '{frozen,completion}', ${JSON.stringify(terminal)}::jsonb)`,
     })
     .where(and(ownership(ref), pending()));
+  if (affected.length) await liveDeletion(tx, claim, !!account.deletionStartedAt);
 }
 
 function matchesGitlabRequest(
@@ -664,15 +698,21 @@ export async function recoverMachineFacts(db: AppDb) {
     )
     .orderBy(inbox.id);
   for (const row of rows)
-    await db.transaction(async (tx) => {
+    await recoverRow(db, async (tx) => {
       const ref = frozenSchema.parse(row.access.frozen).target;
-      await lockRemoteCoverage(tx, ref.accountId);
-      await lockForgeRemoteTargets(tx, [ref]);
+      if (!(await lockLiveRemoteCoverage(tx, ref.accountId))) return;
+      try {
+        await lockForgeRemoteTargets(tx, [ref]);
+      } catch (error) {
+        // Project deletion fences the target before it cancels the frozen fact.
+        if (error instanceof CoverageChangedError) return;
+        throw error;
+      }
       const [current] = await tx
         .select()
         .from(inbox)
         .where(and(eq(inbox.id, row.id), pending()))
-        .for("update");
+        .for("update", { noWait: true });
       if (!current) return;
       const frozen = frozenSchema.parse(current.accessTarget.frozen);
       const m = frozen.machine;
@@ -802,4 +842,104 @@ export async function recoverMachineFacts(db: AppDb) {
       });
       await publish();
     });
+}
+
+interface TagDeletionClaim {
+  requestId: string;
+  accountId: string;
+  projectId: string;
+  claimToken: string;
+}
+async function liveDeletion(tx: Tx, input: TagDeletionClaim, account = false) {
+  const [row] = await tx
+    .select()
+    .from(requests)
+    .where(
+      and(
+        eq(requests.id, input.requestId),
+        eq(requests.accountId, input.accountId),
+        eq(requests.kind, account ? "account" : "project"),
+        account ? isNull(requests.projectId) : eq(requests.projectId, input.projectId),
+        eq(requests.claimToken, input.claimToken),
+        isNull(requests.blockedReason),
+        sql`${requests.claimUntil}>clock_timestamp()`,
+        account
+          ? undefined
+          : sql`not exists(select from hard_deletion_requests takeover where takeover.account_id=${input.accountId} and takeover.kind='account')`,
+      ),
+    )
+    .for("no key update");
+  if (!row || !input.claimToken) throw Error("Tag deletion claim displaced");
+}
+function excludeProject(s: TagStage, id: string, remote?: string) {
+  const route = s.route?.routing;
+  if (
+    route?.destinations.some(
+      (d) => d.anchor.projectId === id && (!remote || d.anchor.remoteId === remote),
+    )
+  ) {
+    route.destinations = route.destinations.filter((d) => d.anchor.projectId !== id);
+    route.candidates = route.candidates.filter((c) => c.projectId !== id);
+  }
+  if (s.owner?.projectId === id && (!remote || s.owner.remoteId === remote)) {
+    s.excluded.push("*");
+    s.owner = null;
+  }
+}
+
+/** @public Must run inside the project cascade before removing any owner evidence. */
+export async function guardTagBirthsBeforeProjectCascade(tx: Tx, input: TagDeletionClaim) {
+  const { accountId, projectId } = input;
+  const account = await lockRemoteCoverage(tx, accountId, { deletionOwned: true });
+  if (account.deletionStartedAt) throw Error("Account deletion supersedes project");
+  const [project] = await tx
+    .select()
+    .from(projects)
+    .where(and(eq(projects.id, projectId), eq(projects.accountId, accountId)))
+    .for("update");
+  if (!project?.canvasDeletionStartedAt) throw Error("Missing project deletion");
+  await liveDeletion(tx, input);
+  const rows = await tx
+    .select()
+    .from(inbox)
+    .where(and(eq(inbox.accountId, accountId), tagStages))
+    .orderBy(inbox.id)
+    .for("update");
+  const stages = rows.map((row) => tagStageSchema.parse(row.accessTarget.frozen));
+  const repos = new Set(stages.map((s) => s.repo));
+  for (const repo of [...repos].sort()) await lockTagRepository(tx, repo);
+  await liveDeletion(tx, input);
+  // Proof consults the shared birth, even when cancellation finished its
+  // own stage. The outstanding copies determine which births need fencing.
+  const unresolved = new Set(
+    stages
+      .filter((s) => s.target.projectId !== projectId && !s.completion && !s.owner)
+      .map((s) => s.birth),
+  );
+  for (const [index, s] of stages.entries()) {
+    if (unresolved.has(s.binding) && !s.owner) {
+      const payload = forgePayloadSchema.safeParse(rows[index]?.payload).data;
+      if (!payload || !("tag" in payload)) s.excluded.push("*");
+      else
+        for await (const h of atBirth(tx, s.target, s.interval, { projectId })) {
+          if (!h.tag || h.tag === payload.tag) s.excluded.push(digest([s.birth, h.head]));
+        }
+    }
+    excludeProject(s, projectId);
+    await liveDeletion(tx, input);
+    await tx
+      .update(inbox)
+      .set({ accessTarget: tagAccess(s) })
+      .where(eq(inbox.id, s.binding));
+  }
+  await tx
+    .delete(inbox)
+    .where(
+      and(
+        eq(inbox.accountId, accountId),
+        eq(inbox.connectionKey, CHANGE),
+        sql`${inbox.payload}->>'projectId'=${projectId}`,
+      ),
+    );
+  await liveDeletion(tx, input);
 }

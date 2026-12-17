@@ -103,6 +103,11 @@ export async function prepareOccurrence(
     if (result && "refused" in result) throw new RoutingRefusal(result.refused);
     return effective;
   };
+  if (
+    (inbox.eventType.endsWith(".tag") || inbox.eventType.endsWith(".release")) &&
+    (await (await import("../forge/tag-delivery")).prepareTagDelivery(db, inbox, delivery))
+  )
+    return validate(inbox);
   if (delivery.preparedOccurrence) return validate(effectiveInbox(inbox, delivery));
   if (!provider.enrichOccurrence) return validate(inbox);
   let supplied: EnrichedOccurrenceProjection;

@@ -1,3 +1,5 @@
+import { taskRepositoryExecutionEnabled } from "./task-repository";
+import { restartDeferral, restarting, settleResponse } from "@/server/git/forge-recovery";
 import {
   forgeFailureDetail,
   providerErrorCause,
@@ -440,7 +442,7 @@ export async function forgeDueCall<T>(
       (error.statusCode === 404 || error.errorClass === "not_found")
     )
       throw error;
-    if (error instanceof UnsentDispatchContentionError) throw error;
+    if (restartDeferral(error) || error instanceof UnsentDispatchContentionError) throw error;
     if (error instanceof ExternalAdmissionSupersededError) throw error;
     if (context && admission && error instanceof Error) {
       const report =
@@ -467,6 +469,8 @@ async function contentionDueWait(
   console.warn("[forge-due]", describeLockContention(error, error.site));
   return { next: new Date((await dueWorkTime(db, now)).getTime() + 1000), preserveRetry: true };
 }
+
+export const deferredRead = new WeakSet<DueWorkOutcome>();
 
 export async function runForgeDueUnit(
   db: AppDb,
@@ -586,6 +590,15 @@ export async function runForgeDueUnit(
         return successes.length ? { ...outcome, externalSuccesses: successes } : outcome;
       } catch (caught) {
         const error = caught instanceof Error ? caught : new Error("Forge work failed");
+        if (restartDeferral(error)) {
+          const outcome: DueWorkOutcome = {
+            next: null,
+            preserveRetry: true,
+            externalSuccesses: [...(scope.getStore()?.successes.values() ?? [])],
+          };
+          deferredRead.add(outcome);
+          return outcome;
+        }
         if (error instanceof UnsentDispatchContentionError)
           return {
             ...(await contentionDueWait(db, error, now)),
@@ -639,6 +652,10 @@ export async function runForgeDueUnit(
   );
 }
 
+function pinned(table: string) {
+  return table === "forge_ci_head_states" && taskRepositoryExecutionEnabled();
+}
+
 function sameKey(
   a: ExternalCauseKey,
   b: Pick<ExternalCause, "accountId" | "system" | "scopeKey" | "credentialKey" | "workKind">,
@@ -662,6 +679,7 @@ async function lockPrefix(tx: AppDbOrTx, d: Descriptor, row: Owner): Promise<boo
   )
     return false;
   if (
+    !pinned(getTableName(d.table)) &&
     row.project_id &&
     !(
       await lockOwnersSkipLocked(tx, schema.projects, [row.project_id], {
@@ -696,6 +714,12 @@ async function lockLinks(tx: AppDbOrTx, links: readonly BlockedExternalWork[]) {
   const locked: BlockedExternalWork[] = [],
     skipped: BlockedExternalWork[] = [];
   for (const link of links) {
+    if (pinned(link.workKind)) {
+      const { pinnedHead } = await import("@/server/integrations/forge/ci-pinned-links");
+      if ((await pinnedHead(tx, link.workId)) === "busy") skipped.push(link);
+      else locked.push(link);
+      continue;
+    }
     const d = descriptor(link.workKind),
       row = await owner(tx, d, link.workId);
     if (!row || (await lockPrefix(tx, d, row))) locked.push(link);
@@ -852,13 +876,33 @@ for (const kind of [...new Set(descriptors.map((d) => d.kind))])
             row,
           );
           if (!key || !sameKey(key, cause)) continue;
+          const shared = pinned(getTableName(d.table));
+          let publish: (() => Promise<void>) | undefined;
+          if (shared) {
+            const { pinnedHead } = await import("@/server/integrations/forge/ci-pinned-links");
+            const current = await pinnedHead(tx, id, true);
+            if (!current || current === "busy") continue;
+            const { ciOperations } = await import("@/server/integrations/forge/ci-pinned-job");
+            const { ciReaderAuthority } =
+              await import("@/server/integrations/forge/ci-pinned-owners");
+            const op = cause.workKind.slice(cause.workKind.indexOf(":") + 1);
+            if (
+              !ciOperations(current.owners).includes(op) ||
+              !sameKey(forgeAuthorityFailureKey(current.head.authority, kind, op), cause) ||
+              !current.owners.some((o) =>
+                sameKey(forgeAuthorityFailureKey(ciReaderAuthority(o.pin), kind, op), cause),
+              )
+            )
+              continue;
+            publish = current.publish;
+          }
           await linkBlockedWork(
             tx,
             cause.id,
             {
               workKind: getTableName(d.table),
               workId: id,
-              projectId: row.project_id,
+              projectId: shared ? null : row.project_id,
               taskId: row.task_id,
             },
             await dueWorkTime(tx),
@@ -867,6 +911,7 @@ for (const kind of [...new Set(descriptors.map((d) => d.kind))])
             const current = await owner(tx, d, id);
             if (current && !current.live)
               await park(tx, d, current, true, cause.blockedAt ?? undefined);
+            await publish?.();
           }
         }
       }
@@ -890,6 +935,11 @@ for (const kind of [...new Set(descriptors.map((d) => d.kind))])
       );
       await markUnblockPending(tx, skipped);
       for (const link of locked) {
+        if (pinned(link.workKind)) {
+          const { resumePinned } = await import("@/server/integrations/forge/ci-pinned-links");
+          await resumePinned(tx, link);
+          continue;
+        }
         const d = descriptor(link.workKind),
           row = await owner(tx, d, link.workId);
         if (!row) continue;
@@ -988,7 +1038,12 @@ export async function gateForgeDueDemand(
         await linkBlockedWork(
           tx,
           admission.causeId,
-          { workKind: table, workId: id, projectId: row.project_id, taskId: row.task_id },
+          {
+            workKind: table,
+            workId: id,
+            projectId: pinned(table) ? null : row.project_id,
+            taskId: row.task_id,
+          },
           admission.now,
         );
       await park(tx, d, row, true, now ?? admission.now);
@@ -1094,14 +1149,19 @@ export async function forgeOptionalReadDetailed<T>(
   const { lockCurrent } = options;
   // Retry only the database work. A healthy read with no prior cause skips settlement.
   const settle = <R>(write: (db: AppDbOrTx) => Promise<R>) =>
-    lockCurrent
-      ? withDbRetry(() =>
-          db.transaction(async (tx) => {
-            await lockCurrent(tx);
-            return write(tx);
-          }),
-        )
-      : write(db);
+    restarting()
+      ? settleResponse(db, async (tx) => {
+          await lockCurrent?.(tx);
+          return write(tx);
+        })
+      : lockCurrent
+        ? withDbRetry(() =>
+            db.transaction(async (tx) => {
+              await lockCurrent(tx);
+              return write(tx);
+            }),
+          )
+        : write(db);
   let guardedSettlement = false;
   try {
     const result = await withExternalCause(admission, run);
@@ -1112,7 +1172,12 @@ export async function forgeOptionalReadDetailed<T>(
     return { status: "ok", data: result };
   } catch (error) {
     // A local settlement refusal must propagate without becoming a provider failure.
-    if (guardedSettlement || error instanceof UnsentDispatchContentionError) throw error;
+    if (
+      guardedSettlement ||
+      restartDeferral(error) ||
+      error instanceof UnsentDispatchContentionError
+    )
+      throw error;
     if (error instanceof Error) {
       await settle((tx) => recordExternalFailure(tx, externalFailureReport(admission, error)));
     }

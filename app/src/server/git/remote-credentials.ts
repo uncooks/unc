@@ -399,6 +399,7 @@ export async function createRemoteProvider(
     | "listFiles"
     | "branchRules"
     | "repository"
+    | "resolveTagCommit"
     | "getCommentTarget"
     | "getPullRequestTarget"
     | "listOpenPullRequestsByHead"

@@ -29,7 +29,39 @@ const designationSchema = z.union([
   z.strictObject({ status: z.enum(["invalid", "ambiguous"]), slug: id }),
 ]);
 
+export const tagWitnessSchema = z.strictObject({
+  taskId: z.string(),
+  projectId: z.string(),
+  remoteId: z.string(),
+  epoch: z.number(),
+  witness: z.string(),
+});
+
+const hash = z.string().length(64);
+export const revisionSchema = z.strictObject({
+  base: hash,
+  pushedAt: z.string().nullable(),
+  semanticId: z.string(),
+  legacyId: z.string(),
+  key: hash,
+  scope: hash.nullable(),
+  message: hash.nullable(),
+  fields: z.record(z.string(), hash),
+});
+
 const frozenRoutingSchema = z.strictObject({
+  tagProof: z
+    .strictObject({
+      binding: z.uuid(),
+      birth: z.uuid(),
+      tag: id,
+      commit: id,
+      original: z.string().nullable(),
+      witness: id,
+      revision: revisionSchema,
+      observations: z.array(z.strictObject({ id: z.uuid(), hash: digest })),
+    })
+    .optional(),
   semanticId: id,
   pendingOriginal: z.strictObject({ deliveryId: id, receiptId: id }).optional(),
   retraction: z.strictObject({ deliveryId: id, receiptId: id }).optional(),
@@ -61,7 +93,7 @@ export const forgeRoutingEvidenceSchema = z.strictObject({
 });
 export type ForgeRoutingEvidence = z.infer<typeof forgeRoutingEvidenceSchema>;
 
-const frozenOccurrenceSchema = z.strictObject({
+export const frozenOccurrenceSchema = z.strictObject({
   occurrenceId: id,
   payloadHash: digest,
   eventClass: z.enum(["fresh", "input_mutation", "state_fact"]),

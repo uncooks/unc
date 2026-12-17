@@ -1,3 +1,4 @@
+import { restarting } from "@/server/git/forge-recovery";
 import { and, eq } from "drizzle-orm";
 import type { JsonValue } from "@/lib/json-value";
 import {
@@ -78,7 +79,7 @@ export async function insertMachineWork(
         eq(inbox.occurrenceId, occurrenceId),
       ),
     )
-    .for("update");
+    .for("update", restarting() ? { noWait: true } : undefined);
   if (!old || old.hash !== payloadHash) throw Error("Machine occurrence conflict");
   return { delivery: old.delivery, created: false };
 }

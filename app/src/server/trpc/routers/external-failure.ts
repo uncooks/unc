@@ -1,10 +1,11 @@
+import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import { visibleIntegrationProvider } from "@/server/integrations/visible-provider";
 import {
   externalMutationTransaction,
   lockExternalCauseMutation,
 } from "@/server/external-failure/mutation-fence";
 import { z } from "zod";
-import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, sql, or } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import {
   accountIntegrations,
@@ -26,6 +27,13 @@ export const externalFailureRouter = router({
         ctx.session.user.id,
         project.accountId,
       );
+      const pinned = taskRepositoryExecutionEnabled()
+        ? await ctx.db.transaction(async (tx) => {
+            const { pinnedProjectCauses } =
+              await import("@/server/integrations/forge/ci-pinned-links");
+            return pinnedProjectCauses(tx, project.accountId, input.projectId);
+          })
+        : [];
       const rows = await ctx.db
         .select()
         .from(causes)
@@ -33,7 +41,15 @@ export const externalFailureRouter = router({
           and(
             eq(causes.accountId, project.accountId),
             inArray(causes.system, ["github", "gitlab", "git"]),
-            sql`(${causes.projectId} = ${input.projectId} OR EXISTS (SELECT 1 FROM ${links} WHERE ${links.causeId} = ${causes.id} AND ${links.projectId} = ${input.projectId}))`,
+            or(
+              pinned.length ? inArray(causes.id, pinned) : undefined,
+              and(
+                taskRepositoryExecutionEnabled()
+                  ? sql`not exists(select 1 from ${links} where ${links.causeId}=${causes.id} and ${links.workKind}='forge_ci_head_states')`
+                  : undefined,
+                sql`(${causes.projectId} = ${input.projectId} OR EXISTS (SELECT 1 FROM ${links} WHERE ${links.causeId} = ${causes.id} AND ${links.projectId} = ${input.projectId}))`,
+              ),
+            ),
             isNotNull(causes.blockedAt),
           ),
         );

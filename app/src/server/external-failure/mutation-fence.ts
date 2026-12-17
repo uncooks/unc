@@ -1,3 +1,4 @@
+import { restarting, boundWait } from "@/server/git/forge-recovery";
 import { sql } from "drizzle-orm";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { withDbRetry } from "@/server/db/retry";
@@ -38,6 +39,11 @@ export async function externalMutationTransaction<T>(
   run: (tx: AppDbOrTx, prelockedDomains?: ReadonlySet<string | null>) => Promise<T>,
   recoverDomains?: (tx: AppDbOrTx) => Promise<readonly (string | null)[]>,
 ): Promise<T> {
+  if (restarting())
+    return db.transaction(async (tx) => {
+      await boundWait(tx);
+      return run(tx);
+    });
   if (!("$client" in db)) return db.transaction(run);
   try {
     return await withDbRetry(() => db.transaction(run));

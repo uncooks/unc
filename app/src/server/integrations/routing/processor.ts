@@ -766,6 +766,7 @@ async function processClaimedIntegrationDeliveryInternal(
     });
   }
   for (let attempt = 0; attempt < 3; attempt++) {
+    if (remoteRoutingEvidence(inbox)?.routing.tagProof) contentPrepared = false;
     try {
       if (lane === "staged-forge") {
         if (!remoteRoutingEvidence(inbox)) throw new RoutingRefusal("destination_access_revoked");

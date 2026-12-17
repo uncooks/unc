@@ -294,6 +294,7 @@ export interface RemoteHookAdmittedDelivery {
 }
 
 export interface RemoteHookConsumer {
+  signedStages?: boolean;
   (tx: Tx, delivery: RemoteHookAdmittedDelivery): Promise<"admitted" | "duplicate" | "rejected">;
   /** DB-only, after transport authentication and once per initially bound target. */
   firstBind?: (tx: Tx, delivery: RemoteHookAdmittedDelivery) => Promise<ForgeRoutingSnapshot>;

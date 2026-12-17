@@ -1,3 +1,4 @@
+import { beforeTagOwnerChange } from "@/server/integrations/forge/tag-owner";
 import { projectUpgradeHeld } from "@/server/git/upgrade-state";
 import { applicableForgeAutomation } from "@/lib/forge-automation";
 import { loadGoalPublicationOwner } from "@/server/task-state/effects/goal-publication-owner";
@@ -2363,6 +2364,8 @@ export async function settleGitPush(
           currentLease &&
           (await isCurrentOwner(ownerTx, candidate, { sshCheckoutOnly: true })) &&
           (await replacementOwnerMatches(ownerTx, candidate, true, true));
+        if (outcome.state === "succeeded" && candidate)
+          await beforeTagOwnerChange(ownerTx, [candidate.taskId]);
         const settled = await ownerTx
           .update(gitPushRequests)
           .set({

@@ -1,3 +1,4 @@
+import { tagEvidenceNeeded } from "../forge/tag-stage";
 import { isDeepStrictEqual } from "node:util";
 import {
   hasRetraction,
@@ -229,6 +230,7 @@ async function expireInbox(
 
   await lockRoutingAccountPrefix(tx, [snapshot.accountId]);
   if (!observed) {
+    if (await tagEvidenceNeeded(tx, snapshot)) return false;
     if (!(await guards.lock()) || (await deliveryByInbox(tx, id)).length) return false;
     return guards.delete();
   }
