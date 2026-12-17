@@ -680,6 +680,8 @@ async function consume(
 export function createForgeRemoteIngress(options?: {
   stageVerified?: VerifiedStage;
 }): RemoteHookConsumer {
+  const writer = options?.stageVerified;
+  const dedicated = writer === stageVerified;
   const installation: NonNullable<RemoteHookConsumer["installation"]> = async (
     tx,
     deliveries,
@@ -706,7 +708,7 @@ export function createForgeRemoteIngress(options?: {
       const snapshot = await firstBind(
         tx,
         d,
-        options?.stageVerified === stageVerified
+        dedicated
           ? (item) => {
               tag = item;
             }
@@ -720,7 +722,7 @@ export function createForgeRemoteIngress(options?: {
           (typeof payload.ref === "string" && payload.ref.startsWith("refs/tags/")))
       ) {
         const binding = randomUUID();
-        const staged = await options.stageVerified?.(tx, { ...d, binding, snapshot, tag });
+        const staged = await writer?.(tx, { ...d, binding, snapshot, tag });
         if (staged?.startsWith("tag:")) snapshot.machine = { binding, staged };
         if (!staged) throw Error("Verified tag staging required");
       }
@@ -732,14 +734,14 @@ export function createForgeRemoteIngress(options?: {
     if (!d.input.forgeRouting?.machine) throw Error("Missing first-bound machine evidence");
     const { binding, staged } = d.input.forgeRouting.machine;
     if (
-      receiver.signedStages &&
+      dedicated &&
       (observedTag(d.input)
         ? staged !== "tag:" + binding
         : !staged && d.input.forgeRouting.occurrences.length)
     )
       throw new WebhookDeliveryConflictError();
     if (
-      options.stageVerified === stageVerified &&
+      dedicated &&
       staged !== undefined &&
       !staged.startsWith("tag:") &&
       staged !== journalReference(d.input, binding)
@@ -747,10 +749,8 @@ export function createForgeRemoteIngress(options?: {
       throw new WebhookDeliveryConflictError();
     return consume(tx, d);
   };
-  receiver.signedStages = options.stageVerified === stageVerified;
   receiver.installation = installation;
   receiver.firstBind = async (tx, d) => {
-    const dedicated = options.stageVerified === stageVerified;
     let tag: FrozenTag | undefined;
     const snapshot = await firstBind(
       tx,
@@ -766,9 +766,7 @@ export function createForgeRemoteIngress(options?: {
 
     const requiresStage =
       !!tag || snapshot.occurrences.length > 0 || !hasFacts || !!observedTag(d.input);
-    const staged = requiresStage
-      ? await options.stageVerified?.(tx, { ...d, binding, snapshot, tag })
-      : undefined;
+    const staged = requiresStage ? await writer?.(tx, { ...d, binding, snapshot, tag }) : undefined;
     if (requiresStage && !staged) throw Error("Verified Forge input staging required");
     return forgeRoutingSnapshotSchema.parse({ ...snapshot, machine: { binding, staged } });
   };

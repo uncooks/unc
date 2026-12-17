@@ -4628,7 +4628,6 @@ describePostgres("remote webhook transport", () => {
     ) {
       return Object.assign(() => Promise.reject(Error("stop after bind")), {
         firstBind: machine.consumer.firstBind,
-        signedStages: true,
       });
     }
     it.each([
