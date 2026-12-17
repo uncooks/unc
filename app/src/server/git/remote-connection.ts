@@ -1,3 +1,4 @@
+import { restarting } from "@/server/git/forge-recovery";
 import type { RemoteAnchor } from "./remote-credential-contract";
 export type { RemoteAnchor } from "./remote-credential-contract";
 import { recoveryVersion } from "./repository-conflict";
@@ -716,7 +717,7 @@ export function assertRemoteCoverageHeld(tx: Tx, accountId: string): void {
 /** Delivery and replay leave pending work to deletion once the account fence closes. */
 export async function lockLiveRemoteCoverage(tx: Tx, accountId: string) {
   const { rows } = await tx.execute(
-    sql`select id from accounts where id=${accountId} and deletion_started_at is null for update`,
+    sql`select id from accounts where id=${accountId} and deletion_started_at is null for update ${restarting() ? sql`nowait` : sql.empty()}`,
   );
   if (!rows.length) return false;
   await lockRemoteCoverage(tx, accountId);
@@ -733,7 +734,7 @@ export async function lockRemoteCoverage(
   } = {},
 ) {
   const account = await lockAccountDeletionAuthority(tx, accountId, "update", {
-    noWait: options.nonWaiting,
+    noWait: options.nonWaiting || (restarting() ? true : undefined),
   });
   if (!options.deletionOwned) assertAccountNotDeleting(account);
   await options.sessionGate?.();

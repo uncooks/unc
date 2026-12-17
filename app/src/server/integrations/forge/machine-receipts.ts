@@ -1,3 +1,4 @@
+import { machineTransaction, lockLiveProjects, restarting } from "@/server/git/forge-recovery";
 import { lockPinnedCiProjection } from "./ci-handoff";
 import { and, arrayContains, eq, isNull, sql } from "drizzle-orm";
 import { z } from "zod";
@@ -259,7 +260,7 @@ function readWork(tx: Tx, id: string) {
 }
 
 async function serve(db: AppDb, id: string, taskId: string) {
-  const result = await db.transaction(async (tx) => {
+  const result = await machineTransaction(db, async (tx) => {
     const [sample] = await readWork(tx, id);
     if (!sample) return null;
     const input = sample.inbox;
@@ -271,6 +272,7 @@ async function serve(db: AppDb, id: string, taskId: string) {
     if (input.provider !== "gitlab" && input.provider !== "github") return null;
     const { attemptId } = r;
     await lockRemoteCoverage(tx, input.accountId);
+    if (restarting()) await lockLiveProjects(tx, input.accountId, [r.projectId]);
     const [result] = attemptId
       ? await tx
           .select()
@@ -587,7 +589,7 @@ async function serve(db: AppDb, id: string, taskId: string) {
 }
 
 export async function deliverMachineCi(db: AppDb, id: string) {
-  const [row] = await db.transaction((tx) => readWork(tx, id));
+  const [row] = await machineTransaction(db, (tx) => readWork(tx, id));
   if (!row) return 0;
   let count = 0;
   for (const recipient of machineReceiptSchema.parse(row.inbox.accessTarget.frozen).recipients)

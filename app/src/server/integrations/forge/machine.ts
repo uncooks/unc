@@ -1,3 +1,4 @@
+import { machineTransaction, restartBatch, restartItem } from "@/server/git/forge-recovery";
 import { tagJob } from "./tag-proof";
 import { recoverTagReservations } from "./tag-stage";
 import { and, eq, gt, isNotNull, ne, sql, or } from "drizzle-orm";
@@ -48,7 +49,7 @@ export function createForgeMachine(
   async function committed(taskId: string) {
     await reconcilePinnedCiDemand(db, taskId);
     const live: string[] = [];
-    await db.transaction(async (tx) => {
+    await machineTransaction(db, async (tx) => {
       for (const sha of new Set((await ownerEvidence(tx, taskId)).map((e) => e.sha))) {
         if (typeof sha !== "string") continue;
         const owner = await lockedCiTask(tx, taskId, sha);
@@ -97,7 +98,7 @@ export function createForgeMachine(
       )
       .orderBy(tasks.id)
       .limit(64);
-    for (const { id } of page) await committed(id);
+    for (const { id } of page) await restartItem(() => committed(id));
     return page.length === 64 ? page.at(-1)?.id : undefined;
   }
   async function refresh() {
@@ -106,19 +107,20 @@ export function createForgeMachine(
       cursor = await sweep(cursor);
     } while (cursor);
     for (const { id } of await db.select({ id: heads.id }).from(heads).orderBy(heads.id))
-      await ci.refresh(id);
+      await restartItem(() => ci.refresh(id));
   }
   async function drain() {
     // One bad provider read must not starve other owners or durable receipts.
     const failures: Error[] = [];
-    const attempt = async (run: () => Promise<void>) => {
+    const attempt = async (run: () => Promise<void>, perItem = true) => {
       try {
-        await run();
+        if (perItem) await restartItem(run);
+        else await run();
       } catch (error) {
         failures.push(error instanceof Error ? error : Error("Machine job failed"));
       }
     };
-    await attempt(() => tags.drain());
+    await attempt(() => tags.drain(), false);
     for (const { id } of await db.select({ id: heads.id }).from(heads).orderBy(heads.id)) {
       await attempt(async () => {
         const claim = await ci.claim(id);
@@ -166,9 +168,11 @@ export function createForgeMachine(
     drain,
     replay,
     async restart() {
-      await replay();
-      await refresh();
-      await drain();
+      await restartBatch(async () => {
+        await replay();
+        await refresh();
+        await drain();
+      });
     },
     receive: (request: Request, route: Parameters<typeof receiveRemoteWebhook>[1]) =>
       receiveRemoteWebhook(request, route, {

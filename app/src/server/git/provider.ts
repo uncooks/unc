@@ -1,3 +1,4 @@
+import { restarting, boundWait } from "@/server/git/forge-recovery";
 import {
   maintenanceMode,
   maintenanceRead,
@@ -475,7 +476,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
     if (options.readOnly && credentialOp(op) !== "provider_read")
       throw new GitProviderError("Read-only provider attempt cannot mutate", null, "forbidden");
     const nonWaiting =
-      providerEffectOwnsDispatch(this.db) || currentProviderSendBinder()?.nonWaiting
+      restarting() || providerEffectOwnsDispatch(this.db) || currentProviderSendBinder()?.nonWaiting
         ? true
         : undefined;
     options.dispatchLease ??= await leaseCurrentEffectProviderAttempt(this.db, budgetMs);
@@ -627,6 +628,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
                     ...common,
                     anchor: remote,
                     ciRead: this.snapshot.ciRead,
+                    restartRead: restarting() ? true : undefined,
                     ...(forgeCapability
                       ? { forgeCommandDigest: remoteCommandDigest(command) }
                       : {}),
@@ -2216,6 +2218,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     op: providerOperationSchema,
     deadlineAt: z.number(),
     nonWaiting: z.literal(true).optional(),
+    restartRead: z.literal(true).optional(),
     forgeCommandDigest: z
       .string()
       .regex(/^[a-f0-9]{64}$/)
@@ -2237,6 +2240,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
       op,
       deadlineAt,
       nonWaiting,
+      restartRead,
       forgeCommandDigest,
     },
     dispatch,
@@ -2268,6 +2272,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
       (send) =>
         withLockSite("remote provider dispatch", () =>
           db.transaction(async (tx) => {
+            if (restartRead) await boundWait(tx);
             await lockRemoteCoverage(tx, anchor.accountId, {
               deletionOwned: !!deletion,
               sessionGate: async () => {
@@ -2276,7 +2281,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
                 await lockRuntimeAuthorityGates(tx, [runtime.id], "share", { noWait: true });
                 await authority.assertHeld(tx);
               },
-              nonWaiting: historicalRead ? true : undefined,
+              nonWaiting: historicalRead || restartRead ? true : undefined,
             });
             await assertProviderRuntime(tx, runtime, anchor.accountId, maintenance?.runId);
             if (
@@ -2411,7 +2416,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
           }),
         ),
       dispatch,
-      historicalRead ? true : nonWaiting,
+      historicalRead || restartRead ? true : nonWaiting,
     );
   },
 );

@@ -1,8 +1,9 @@
+import { busy, recoverRow, restarting } from "@/server/git/forge-recovery";
 import { tagTransportId } from "@/server/integrations/forge/tag-identity";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "@/server/integrations/forge/staged-fact-namespace";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { and, asc, eq, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, ne, or, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { isJsonObject, type JsonValue } from "@/lib/json-value";
 import {
@@ -95,9 +96,13 @@ async function lockRemoteOwner(tx: Tx, ref: RemoteRef) {
     .select({ deletion: projects.canvasDeletionStartedAt })
     .from(projects)
     .where(and(eq(projects.id, ref.projectId), eq(projects.accountId, ref.accountId)))
-    .for("share");
+    .for("share", restarting() ? { noWait: true } : undefined);
   if (!project) return null;
-  const [remote] = await tx.select().from(projectGitRemotes).where(owner(ref)).for("update");
+  const [remote] = await tx
+    .select()
+    .from(projectGitRemotes)
+    .where(owner(ref))
+    .for("update", restarting() ? { noWait: true } : undefined);
   return remote ? { remote, projectDeleting: project.deletion !== null } : null;
 }
 
@@ -228,7 +233,11 @@ async function claimReceipt(tx: Tx, row: Receipt, now: Date): Promise<Claim> {
 
 async function lockClaim(tx: Tx, claim: Claim, at?: Date) {
   // At real runtime use the database clock after crossing the lock wait.
-  const [row] = await tx.select().from(receipts).where(tokenFence(claim)).for("update");
+  const [row] = await tx
+    .select()
+    .from(receipts)
+    .where(tokenFence(claim))
+    .for("update", restarting() ? { noWait: true } : undefined);
   return row?.leaseUntil && row.leaseUntil > (await receiptClock(tx, at)) ? row : null;
 }
 
@@ -282,7 +291,7 @@ async function fail(tx: Tx, claim: Claim, at?: Date) {
 }
 
 async function claimDirect(
-  db: AppDb,
+  tx: Tx,
   input: RemoteHookRetryEnvelope,
   scheduled: boolean,
   at?: Date,
@@ -290,94 +299,135 @@ async function claimDirect(
   firstBind?: RemoteHookConsumer["firstBind"],
   signedStages = false,
 ): Promise<Admission> {
-  return db.transaction(async (tx) => {
-    const { target } = input;
-    const liveAccount = await lockLiveRemoteCoverage(tx, target.accountId);
-    // Deletion cancels journal ownership explicitly; no new work takes its place.
-    if (!liveAccount) return { outcome: "rejected" };
-    const locked = await lockRemoteOwner(tx, target);
-    if (!locked || locked.projectDeleting) return { outcome: "rejected" };
-    const key =
-      signedStages || input.forgeRouting?.machine?.staged?.startsWith("tag:")
-        ? tagTransportId(input)
-        : input.deliveryId;
-    const candidates = await tx
-      .select()
-      .from(receipts)
-      .where(or(remoteReceipt(target, key), remoteReceipt(target, input.deliveryId)))
-      .for("update");
-    const matching = candidates.filter((row) => {
-      if (key === input.deliveryId) {
-        if (signedStages && row.remoteRetry && row.remoteRetry.deliveryId !== input.deliveryId)
-          throw new WebhookDeliveryConflictError();
-        return true;
-      }
-      const saved = remoteHookRetryEnvelopeSchema.parse(row.remoteRetry);
-      if (
-        saved.source.kind !== "direct" ||
-        input.source.kind !== "direct" ||
-        saved.deliveryId !== input.deliveryId ||
-        !isDeepStrictEqual(saved.target, target)
-      )
+  const { target } = input;
+  const liveAccount = await lockLiveRemoteCoverage(tx, target.accountId);
+  // Deletion cancels journal ownership explicitly; no new work takes its place.
+  if (!liveAccount) return { outcome: "rejected" };
+  const locked = await lockRemoteOwner(tx, target);
+  if (!locked || locked.projectDeleting) return { outcome: "rejected" };
+  const key =
+    signedStages || input.forgeRouting?.machine?.staged?.startsWith("tag:")
+      ? tagTransportId(input)
+      : input.deliveryId;
+  const candidates = await tx
+    .select()
+    .from(receipts)
+    .where(or(remoteReceipt(target, key), remoteReceipt(target, input.deliveryId)))
+    .for("update", restarting() ? { noWait: true } : undefined);
+  const matching = candidates.filter((row) => {
+    if (key === input.deliveryId) {
+      if (signedStages && row.remoteRetry && row.remoteRetry.deliveryId !== input.deliveryId)
         throw new WebhookDeliveryConflictError();
-      if (
-        saved.source.installedGeneration !== input.source.installedGeneration &&
-        row.deliveryId === input.deliveryId
-      )
-        return false;
-      if (!isDeepStrictEqual(saved.source, input.source)) throw new WebhookDeliveryConflictError();
       return true;
-    });
-    if (matching.length > 1) throw new WebhookDeliveryConflictError();
-    const [existing] = matching;
-    const now = await receiptClock(tx, at);
-    const accepted = scheduled ? null : await validateSource(tx, input, locked, !existing);
-    if (!scheduled && !accepted) return { outcome: "rejected" };
-    if (existing) {
-      if (expectedReceiptId && existing.id !== expectedReceiptId) return { outcome: "rejected" };
-      checkEnvelope(existing, input.event, input.bodySha256);
-      if (existing.status === "done") return { outcome: doneOutcome(existing) };
-      if (!claimAvailable(existing, now, scheduled)) return { outcome: "in_progress" };
-      return { claimed: await claimReceipt(tx, existing, now) };
     }
-    if (!accepted) return { outcome: "rejected" };
-    const winner = accepted.automation;
-    const forgeRouting = await firstBind?.(tx, {
-      input: { ...input, forgeRouting: undefined, automationWitness: undefined },
-      automation: winner,
-    });
-    // A project-scoped historical receipt is not evidence that this remote admitted it.
-    const [row] = await tx
-      .insert(receipts)
-      .values({
-        id: ulid(),
-        scope: "remote",
-        projectId: target.projectId,
-        remoteId: target.remoteId,
-        deliveryId: key,
-        event: input.event,
-        action: input.action,
-        bodySha256: input.bodySha256,
-        status: "failed",
-        remoteRetry: {
-          ...input,
-          forgeRouting,
-          automationWitness: winner && {
-            kind: winner.kind,
-            integrationId: winner.integrationId,
-            installationId: winner.installationId,
-            lifecycleRevision: winner.lifecycleRevision,
-            accessRevision: winner.accessRevision,
-            ...(forgeRouting === undefined ? {} : { slot: winner.slot }),
-          },
-        },
-        createdAt: now,
-        updatedAt: now,
-      })
-      .returning();
-    if (!row) throw new Error("Remote receipt was not recorded");
-    return { claimed: await claimReceipt(tx, row, now) };
+    const saved = remoteHookRetryEnvelopeSchema.parse(row.remoteRetry);
+    if (
+      saved.source.kind !== "direct" ||
+      input.source.kind !== "direct" ||
+      saved.deliveryId !== input.deliveryId ||
+      !isDeepStrictEqual(saved.target, target)
+    )
+      throw new WebhookDeliveryConflictError();
+    if (
+      saved.source.installedGeneration !== input.source.installedGeneration &&
+      row.deliveryId === input.deliveryId
+    )
+      return false;
+    if (!isDeepStrictEqual(saved.source, input.source)) throw new WebhookDeliveryConflictError();
+    return true;
   });
+  if (matching.length > 1) throw new WebhookDeliveryConflictError();
+  const [existing] = matching;
+  const now = await receiptClock(tx, at);
+  const accepted = scheduled ? null : await validateSource(tx, input, locked, !existing);
+  if (!scheduled && !accepted) return { outcome: "rejected" };
+  if (existing) {
+    if (expectedReceiptId && existing.id !== expectedReceiptId) return { outcome: "rejected" };
+    checkEnvelope(existing, input.event, input.bodySha256);
+    if (existing.status === "done") return { outcome: doneOutcome(existing) };
+    if (!claimAvailable(existing, now, scheduled)) return { outcome: "in_progress" };
+    return { claimed: await claimReceipt(tx, existing, now) };
+  }
+  if (!accepted) return { outcome: "rejected" };
+  const winner = accepted.automation;
+  const forgeRouting = await firstBind?.(tx, {
+    input: { ...input, forgeRouting: undefined, automationWitness: undefined },
+    automation: winner,
+  });
+  // A project-scoped historical receipt is not evidence that this remote admitted it.
+  const [row] = await tx
+    .insert(receipts)
+    .values({
+      id: ulid(),
+      scope: "remote",
+      projectId: target.projectId,
+      remoteId: target.remoteId,
+      deliveryId: key,
+      event: input.event,
+      action: input.action,
+      bodySha256: input.bodySha256,
+      status: "failed",
+      remoteRetry: {
+        ...input,
+        forgeRouting,
+        automationWitness: winner && {
+          kind: winner.kind,
+          integrationId: winner.integrationId,
+          installationId: winner.installationId,
+          lifecycleRevision: winner.lifecycleRevision,
+          accessRevision: winner.accessRevision,
+          ...(forgeRouting === undefined ? {} : { slot: winner.slot }),
+        },
+      },
+      createdAt: now,
+      updatedAt: now,
+    })
+    .returning();
+  if (!row) throw new Error("Remote receipt was not recorded");
+  return { claimed: await claimReceipt(tx, row, now) };
+}
+
+async function admitDirect(
+  tx: Tx,
+  claim: Claim,
+  consumer: RemoteHookConsumer,
+  at?: Date,
+): Promise<RemoteHookAdmissionOutcome> {
+  const claimedInput = remoteHookRetryEnvelopeSchema.parse(claim.receipt.remoteRetry);
+
+  if (!(await lockLiveRemoteCoverage(tx, claimedInput.target.accountId))) return "in_progress";
+  const owner = await lockRemoteOwner(tx, claimedInput.target);
+  if (!owner || owner.projectDeleting) return "in_progress";
+  const now = await receiptClock(tx, at);
+  const row = await lockClaim(tx, claim, at);
+  if (!row) return "in_progress";
+  // A destination can retire its routes while this worker waits on coverage.
+  const input = remoteHookRetryEnvelopeSchema.parse(row.remoteRetry);
+  if (exhausted(row, now)) {
+    await finish(tx, row.id, "exhausted", now);
+    return "rejected";
+  }
+  const witness = input.automationWitness;
+  const accepted = await validateSource(tx, input, owner, witness != null);
+  const current = accepted?.automation;
+  // Old unbound evidence cannot discover authority on retry. An explicitly
+  // empty witness still admits machine facts without automation.
+  const matching =
+    witness === null ||
+    (witness !== undefined &&
+      current?.kind === witness.kind &&
+      current.integrationId === witness.integrationId &&
+      current.installationId === witness.installationId &&
+      (input.forgeRouting === undefined || isDeepStrictEqual(current.slot, witness.slot)));
+  const outcome =
+    accepted && (matching || input.forgeRouting !== undefined)
+      ? await consumer(tx, {
+          input,
+          automation: matching && witness !== null ? accepted.automation : null,
+        })
+      : "rejected";
+  await finish(tx, row.id, outcome, await receiptClock(tx, at));
+  return outcome;
 }
 
 async function runDirect(
@@ -388,41 +438,7 @@ async function runDirect(
 ): Promise<RemoteHookAdmissionOutcome> {
   const claimedInput = remoteHookRetryEnvelopeSchema.parse(claim.receipt.remoteRetry);
   try {
-    return await db.transaction(async (tx) => {
-      if (!(await lockLiveRemoteCoverage(tx, claimedInput.target.accountId))) return "in_progress";
-      const owner = await lockRemoteOwner(tx, claimedInput.target);
-      if (!owner || owner.projectDeleting) return "in_progress";
-      const now = await receiptClock(tx, at);
-      const row = await lockClaim(tx, claim, at);
-      if (!row) return "in_progress";
-      // A destination can retire its routes while this worker waits on coverage.
-      const input = remoteHookRetryEnvelopeSchema.parse(row.remoteRetry);
-      if (exhausted(row, now)) {
-        await finish(tx, row.id, "exhausted", now);
-        return "rejected";
-      }
-      const witness = input.automationWitness;
-      const accepted = await validateSource(tx, input, owner, witness != null);
-      const current = accepted?.automation;
-      // Old unbound evidence cannot discover authority on retry. An explicitly
-      // empty witness still admits machine facts without automation.
-      const matching =
-        witness === null ||
-        (witness !== undefined &&
-          current?.kind === witness.kind &&
-          current.integrationId === witness.integrationId &&
-          current.installationId === witness.installationId &&
-          (input.forgeRouting === undefined || isDeepStrictEqual(current.slot, witness.slot)));
-      const outcome =
-        accepted && (matching || input.forgeRouting !== undefined)
-          ? await consumer(tx, {
-              input,
-              automation: matching && witness !== null ? accepted.automation : null,
-            })
-          : "rejected";
-      await finish(tx, row.id, outcome, await receiptClock(tx, at));
-      return outcome;
-    });
+    return await db.transaction((tx) => admitDirect(tx, claim, consumer, at));
   } catch (error) {
     await db.transaction(async (tx) => {
       if (!(await lockLiveRemoteCoverage(tx, claimedInput.target.accountId))) return;
@@ -441,14 +457,8 @@ async function ingest(
   const input = remoteHookRetryEnvelopeSchema.parse(value);
   if (input.source.kind !== "direct")
     throw new Error("Installation delivery requires a fanout receipt");
-  const admission = await claimDirect(
-    db,
-    input,
-    false,
-    undefined,
-    undefined,
-    consumer.firstBind,
-    consumer.signedStages,
+  const admission = await db.transaction((tx) =>
+    claimDirect(tx, input, false, undefined, undefined, consumer.firstBind, consumer.signedStages),
   );
   return "claimed" in admission ? runDirect(db, admission.claimed, consumer) : admission.outcome;
 }
@@ -742,57 +752,90 @@ export async function recoverRemoteHookDeliveries(
   options: { limit?: number; now?: Date } = {},
 ) {
   const now = await receiptClock(db, options.now);
-  const due = await db
-    .select()
+  const predicate = and(
+    ownedReceipt,
+    ne(receipts.status, "done"),
+    or(isNull(receipts.nextAttemptAt), sql`${receipts.nextAttemptAt} <= ${now}`),
+    or(isNull(receipts.leaseUntil), sql`${receipts.leaseUntil} <= ${now}`),
+    or(isNull(receipts.recoveryClaimUntil), sql`${receipts.recoveryClaimUntil} <= ${now}`),
+  );
+  const position = { at: sql<string>`${receipts.updatedAt}::text`, id: receipts.id };
+  const [last] = await db
+    .select(position)
     .from(receipts)
-    .where(
-      and(
-        ownedReceipt,
-        ne(receipts.status, "done"),
-        or(isNull(receipts.nextAttemptAt), sql`${receipts.nextAttemptAt} <= ${now}`),
-        or(isNull(receipts.leaseUntil), sql`${receipts.leaseUntil} <= ${now}`),
-        or(isNull(receipts.recoveryClaimUntil), sql`${receipts.recoveryClaimUntil} <= ${now}`),
-      ),
-    )
-    .orderBy(asc(receipts.updatedAt), asc(receipts.id))
-    .limit(options.limit ?? 20);
-  let retried = 0;
-  let failed = 0;
-  for (const row of due) {
-    try {
-      if (row.scope === "remote") {
-        const input = remoteHookRetryEnvelopeSchema.parse(row.remoteRetry);
-        const admission = await claimDirect(db, input, true, options.now, row.id);
-        if ("claimed" in admission) {
-          retried++;
-          await runDirect(db, admission.claimed, consumer, options.now);
+    .where(predicate)
+    .orderBy(desc(receipts.updatedAt), desc(receipts.id))
+    .limit(1);
+  let retried = 0,
+    failed = 0;
+  let cursor: typeof last | undefined;
+  const limit = options.limit ?? 20;
+  const key = sql`(${receipts.updatedAt},${receipts.id})`;
+  while (last && retried < limit) {
+    const due = await db
+      .select({ row: receipts, ...position })
+      .from(receipts)
+      .where(
+        and(
+          predicate,
+          sql`${key} <= (${last.at},${last.id})`,
+          cursor ? sql`${key} > (${cursor.at},${cursor.id})` : undefined,
+        ),
+      )
+      .orderBy(asc(receipts.updatedAt), asc(receipts.id))
+      .limit(20);
+    if (!due.length) break;
+    for (const { row, at, id } of due) {
+      cursor = { at, id };
+      if (retried >= limit) break;
+      try {
+        if (row.scope === "remote") {
+          const input = remoteHookRetryEnvelopeSchema.parse(row.remoteRetry);
+          let outcome: "failed" | "done" | undefined;
+          await recoverRow(db, async (tx) => {
+            const admission = await claimDirect(tx, input, true, options.now, row.id);
+            if (!("claimed" in admission)) return;
+            try {
+              // Coverage belongs to the exact savepoint handle passed to the consumer.
+              await tx.transaction((child) =>
+                admitDirect(child, admission.claimed, consumer, options.now),
+              );
+              outcome = "done";
+            } catch (error) {
+              if (busy(error)) throw error;
+              await fail(tx, admission.claimed, options.now);
+              outcome = "failed";
+            }
+          });
+          if (outcome) retried++;
+          if (outcome === "failed") failed++;
+        } else {
+          const envelope = remoteHookInstallationEnvelopeSchema.parse(row.installationFanout);
+          const admission = await db.transaction(async (tx): Promise<Admission> => {
+            const [current] = await tx
+              .select()
+              .from(receipts)
+              .where(eq(receipts.id, row.id))
+              .for("update");
+            return current?.installationFanout
+              ? claimBoundFanout(
+                  tx,
+                  current,
+                  { ...envelope, deliveryId: row.deliveryId },
+                  true,
+                  options.now,
+                )
+              : { outcome: "rejected" };
+          });
+          if ("claimed" in admission) {
+            retried++;
+            await runFanout(db, admission.claimed, consumer, options.now);
+          }
         }
-      } else {
-        const envelope = remoteHookInstallationEnvelopeSchema.parse(row.installationFanout);
-        const admission = await db.transaction(async (tx): Promise<Admission> => {
-          const [current] = await tx
-            .select()
-            .from(receipts)
-            .where(eq(receipts.id, row.id))
-            .for("update");
-          return current?.installationFanout
-            ? claimBoundFanout(
-                tx,
-                current,
-                { ...envelope, deliveryId: row.deliveryId },
-                true,
-                options.now,
-              )
-            : { outcome: "rejected" };
-        });
-        if ("claimed" in admission) {
-          retried++;
-          await runFanout(db, admission.claimed, consumer, options.now);
-        }
+      } catch {
+        // Retry metadata, not request payload or exception text, is the durable diagnostic.
+        failed++;
       }
-    } catch {
-      // Retry metadata, not request payload or exception text, is the durable diagnostic.
-      failed++;
     }
   }
   return { retried, failed };

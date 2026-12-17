@@ -1,3 +1,4 @@
+import { restartDeferral } from "@/server/git/forge-recovery";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 /* eslint-disable @typescript-eslint/no-restricted-types -- Proxy forwards typed adapter calls without inspecting provider payloads. */
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -259,6 +260,7 @@ function wrapInboundClient<T extends object>(
             }),
           );
         } catch (error) {
+          if (restartDeferral(error)) throw error;
           if (error instanceof ExternalAdmissionSupersededError) {
             if (error.reason === "credential" && installation)
               throw new SlackExternalAdmissionSuperseded();

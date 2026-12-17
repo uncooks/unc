@@ -1,3 +1,4 @@
+import { lockForgeIdentity } from "@/server/git/forge-recovery";
 import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { integrationInbox as inbox, projectGitRemotes as remotes, tasks } from "@/server/db/schema";
@@ -36,7 +37,7 @@ const origin = (url: string) => {
 };
 
 export async function lockTagRepository(tx: Tx, repo: string) {
-  await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${"tag-owner:" + repo},0))`);
+  await lockForgeIdentity(tx, "tag-owner:" + repo);
 }
 
 const unresolved = (repo: string) =>

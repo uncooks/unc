@@ -1,3 +1,4 @@
+import { lockLiveProjects, restarting } from "@/server/git/forge-recovery";
 import { readCiRun } from "@/lib/ci-status";
 import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
@@ -315,6 +316,7 @@ export async function lockedCiOwners(
     .where(
       and(
         eq(projects.accountId, scope.accountId),
+        sql`${projects.canvasDeletionStartedAt} is null`,
         "taskId" in scope
           ? eq(tasks.id, scope.taskId)
           : and(
@@ -335,6 +337,12 @@ export async function lockedCiOwners(
     .orderBy(asc(tasks.projectId), asc(tasks.remoteId), asc(tasks.id));
   // Reader loss is reversible. Only the attached coordinates and live task
   // evidence decide whether outstanding demand can be retired.
+  if (candidates.length)
+    await lockLiveProjects(
+      tx,
+      scope.accountId,
+      candidates.map((c) => c.projectId),
+    );
   const pins = new Map<string, { coordinates: Coordinates; reader: Pin | null }>();
   for (const { projectId, remoteId } of candidates) {
     if (!remoteId || pins.has(remoteId)) continue;
@@ -491,12 +499,13 @@ export async function lockedCiOwners(
 
 export async function lockedCiTask(tx: Tx, taskId: string, headSha: string, publication?: true) {
   const [project] = await tx
-    .select({ accountId: projects.accountId })
+    .select({ accountId: projects.accountId, project: projects.id })
     .from(tasks)
     .innerJoin(projects, eq(projects.id, tasks.projectId))
     .where(eq(tasks.id, taskId));
   if (!project || !/^[a-f0-9]{40}$/i.test(headSha)) return null;
   await lockRemoteCoverage(tx, project.accountId);
+  if (restarting()) await lockLiveProjects(tx, project.accountId, [project.project]);
   const {
     owners: [owner],
   } = await lockedCiOwners(tx, { ...project, taskId, headSha: headSha.toLowerCase(), publication });

@@ -1,3 +1,9 @@
+import {
+  machineTransaction,
+  restarting,
+  checkClaim,
+  restartDeferral,
+} from "@/server/git/forge-recovery";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { filterLiveCiAttempts, submittedHeadAttempts } from "./ci-attempt-liveness";
 import {
@@ -304,6 +310,20 @@ async function readHeadInventory(
   return inventory;
 }
 
+function renewInventory(db: AppDb, row: ForgeCiHeadState) {
+  if (!restarting())
+    return renewDueRowLease(db, forgeCiColumns, row.id, row.claimToken ?? "", FORGE_CI_LEASE_MS);
+  return machineTransaction(db, async (tx) => {
+    await checkClaim(tx);
+    await tx
+      .select({ id: forgeCiHeadStates.id })
+      .from(forgeCiHeadStates)
+      .where(eq(forgeCiHeadStates.id, row.id))
+      .for("update", { noWait: true });
+    return renewDueRowLease(tx, forgeCiColumns, row.id, row.claimToken ?? "", FORGE_CI_LEASE_MS);
+  });
+}
+
 /** Collect the full union without applying partial facts. */
 export async function collectCiInventory(
   db: AppDb,
@@ -360,10 +380,7 @@ export async function collectCiInventory(
   const displaced = new Set<number>();
   const validated: { number: number; id: string }[] = [];
   for (const number of numbers) {
-    if (
-      !(await renewDueRowLease(db, forgeCiColumns, row.id, row.claimToken ?? "", FORGE_CI_LEASE_MS))
-    )
-      throw new StaleCiRead();
+    if (!(await renewInventory(db, row))) throw new StaleCiRead();
     const target = await inventoryCall(
       () => provider.getPullRequestTarget({ number }),
       () => true,
@@ -389,10 +406,7 @@ export async function collectCiInventory(
   let unknown = false;
   // Each witnessed read includes exact-SHA pipelines as well as its validated synthetic MR pipeline.
   for (const mr of validated.length ? validated : [undefined]) {
-    if (
-      !(await renewDueRowLease(db, forgeCiColumns, row.id, row.claimToken ?? "", FORGE_CI_LEASE_MS))
-    )
-      throw new StaleCiRead();
+    if (!(await renewInventory(db, row))) throw new StaleCiRead();
     const retainedPipelineIds = [
       ...new Set([
         ...(pinned?.flatMap((a) =>
@@ -897,10 +911,7 @@ export async function prepareFailureLogs(
     return { filename, uploadId };
   };
   const renew = async () => {
-    if (
-      !(await renewDueRowLease(db, forgeCiColumns, row.id, row.claimToken ?? "", FORGE_CI_LEASE_MS))
-    )
-      throw new StaleCiRead();
+    if (!(await renewInventory(db, row))) throw new StaleCiRead();
   };
   const artifacts = ciArtifactCollector({ db, authority, projectId, client, renew, staged });
   try {
@@ -951,7 +962,7 @@ export async function prepareFailureLogs(
       } catch (error) {
         // Failure details are optional; the authoritative outcome still routes.
         // Certified-unsent contention re-arms the settlement instead.
-        if (error instanceof UnsentDispatchContentionError) throw error;
+        if (restartDeferral(error) || error instanceof UnsentDispatchContentionError) throw error;
       }
       // Only the jobs the notice lists get their logs attached.
       const log =

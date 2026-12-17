@@ -1,3 +1,4 @@
+import { restartDeferral, restarting, settleResponse } from "@/server/git/forge-recovery";
 import {
   forgeFailureDetail,
   providerErrorCause,
@@ -440,7 +441,7 @@ export async function forgeDueCall<T>(
       (error.statusCode === 404 || error.errorClass === "not_found")
     )
       throw error;
-    if (error instanceof UnsentDispatchContentionError) throw error;
+    if (restartDeferral(error) || error instanceof UnsentDispatchContentionError) throw error;
     if (error instanceof ExternalAdmissionSupersededError) throw error;
     if (context && admission && error instanceof Error) {
       const report =
@@ -467,6 +468,8 @@ async function contentionDueWait(
   console.warn("[forge-due]", describeLockContention(error, error.site));
   return { next: new Date((await dueWorkTime(db, now)).getTime() + 1000), preserveRetry: true };
 }
+
+export const deferredRead = new WeakSet<DueWorkOutcome>();
 
 export async function runForgeDueUnit(
   db: AppDb,
@@ -586,6 +589,15 @@ export async function runForgeDueUnit(
         return successes.length ? { ...outcome, externalSuccesses: successes } : outcome;
       } catch (caught) {
         const error = caught instanceof Error ? caught : new Error("Forge work failed");
+        if (restartDeferral(error)) {
+          const outcome: DueWorkOutcome = {
+            next: null,
+            preserveRetry: true,
+            externalSuccesses: [...(scope.getStore()?.successes.values() ?? [])],
+          };
+          deferredRead.add(outcome);
+          return outcome;
+        }
         if (error instanceof UnsentDispatchContentionError)
           return {
             ...(await contentionDueWait(db, error, now)),
@@ -1094,14 +1106,19 @@ export async function forgeOptionalReadDetailed<T>(
   const { lockCurrent } = options;
   // Retry only the database work. A healthy read with no prior cause skips settlement.
   const settle = <R>(write: (db: AppDbOrTx) => Promise<R>) =>
-    lockCurrent
-      ? withDbRetry(() =>
-          db.transaction(async (tx) => {
-            await lockCurrent(tx);
-            return write(tx);
-          }),
-        )
-      : write(db);
+    restarting()
+      ? settleResponse(db, async (tx) => {
+          await lockCurrent?.(tx);
+          return write(tx);
+        })
+      : lockCurrent
+        ? withDbRetry(() =>
+            db.transaction(async (tx) => {
+              await lockCurrent(tx);
+              return write(tx);
+            }),
+          )
+        : write(db);
   let guardedSettlement = false;
   try {
     const result = await withExternalCause(admission, run);
@@ -1112,7 +1129,12 @@ export async function forgeOptionalReadDetailed<T>(
     return { status: "ok", data: result };
   } catch (error) {
     // A local settlement refusal must propagate without becoming a provider failure.
-    if (guardedSettlement || error instanceof UnsentDispatchContentionError) throw error;
+    if (
+      guardedSettlement ||
+      restartDeferral(error) ||
+      error instanceof UnsentDispatchContentionError
+    )
+      throw error;
     if (error instanceof Error) {
       await settle((tx) => recordExternalFailure(tx, externalFailureReport(admission, error)));
     }

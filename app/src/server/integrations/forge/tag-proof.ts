@@ -1,3 +1,13 @@
+import {
+  machineTransaction,
+  lockLiveProjects,
+  restarting,
+  restartDeferral,
+  bindClaim,
+  settleResponse,
+  restartItem,
+  RetiredOwner,
+} from "@/server/git/forge-recovery";
 import { dueProofSql, tagProofLiveSql } from "./tag-work";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { randomUUID } from "node:crypto";
@@ -100,7 +110,7 @@ export async function readTag(
   if (!s.authority || !(await sourceLive(db, s))) throw new RoutingRefusal("connection_changed");
   const refs =
     p.kind === "release" && !p.headSha
-      ? await db.transaction(async (tx) => {
+      ? await machineTransaction(db, async (tx) => {
           await lockRemoteCoverage(tx, s.target.accountId);
           return supports(tx, s, p);
         })
@@ -242,7 +252,7 @@ export function tagJob(
   factory: ForgeRoutingClientFactory = createForgeRoutingRuntimeClient,
 ) {
   async function claim(id: string) {
-    return db.transaction(async (tx) => {
+    return machineTransaction(db, async (tx) => {
       const [row] = await tx
         .select()
         .from(inbox)
@@ -253,7 +263,7 @@ export function tagJob(
       const now = +(await dueWorkTime(tx));
       const token = randomUUID();
       s.claim = { token, until: now + 90000 };
-      s.failed ??= now;
+
       await tx
         .update(inbox)
         .set({ accessTarget: tagAccess(s) })
@@ -263,7 +273,7 @@ export function tagJob(
         token,
         s,
         p: forgeReleasePayloadSchema.parse(row.payload),
-        expired: now - s.failed >= DAY,
+        expired: s.failed !== null && now - s.failed >= DAY,
       };
     });
   }
@@ -272,9 +282,11 @@ export function tagJob(
     c: Claim,
     result?: Awaited<ReturnType<typeof readTag>> & { fingerprint: string },
     reason?: string,
+    defer = false,
   ) {
-    await db.transaction(async (tx) => {
-      await lockRemoteCoverage(tx, c.s.target.accountId);
+    await (defer ? machineTransaction : settleResponse)(db, async (tx) => {
+      if (defer) await lockLiveProjects(tx, c.s.target.accountId, [c.s.target.projectId]);
+      else await lockRemoteCoverage(tx, c.s.target.accountId);
       const evidence = result ? await tagEvidence(tx, c.s, true) : undefined;
       const [row] = evidence
         ? []
@@ -295,9 +307,14 @@ export function tagJob(
       const now = +(await dueWorkTime(tx));
       if (s.claim.until <= now) throw new RoutingDeferred("lost_lease");
       s.claim = null;
-      if (result || reason || now - (s.failed ?? now) >= DAY)
-        await finishTag(tx, s, reason ?? (result ? null : "tag_proof_expired"));
-      else s.due = now + 30000;
+      if (!defer) {
+        if (result || reason || now - (s.failed ?? now) >= DAY)
+          await finishTag(tx, s, reason ?? (result ? null : "tag_proof_expired"));
+        else {
+          s.failed ??= now;
+          s.due = now + 30000;
+        }
+      }
       await tx
         .update(inbox)
         .set({ accessTarget: tagAccess(s) })
@@ -305,6 +322,19 @@ export function tagJob(
     });
   }
   async function run(c: Claim) {
+    bindClaim(async (tx) => {
+      const [live] = await tx
+        .select({ id: inbox.id })
+        .from(inbox)
+        .where(
+          and(
+            eq(inbox.id, c.id),
+            sql`${inbox.accessTarget}#>>'{frozen,claim,token}'=${c.token} and (${inbox.accessTarget}#>>'{frozen,claim,until}')::bigint > extract(epoch from clock_timestamp())*1000`,
+          ),
+        );
+      if (!live) throw new RetiredOwner();
+      await lockLiveProjects(tx, c.s.target.accountId, [c.s.target.projectId]);
+    });
     try {
       if (c.expired) {
         await settle(c, undefined, "tag_proof_expired");
@@ -324,6 +354,11 @@ export function tagJob(
         fingerprint,
       });
     } catch (error) {
+      if (restartDeferral(error)) {
+        if (!(error instanceof RetiredOwner)) await settle(c, undefined, undefined, true);
+        return;
+      }
+      if (restarting() && error instanceof Error && "query" in error) throw error;
       await settle(c, undefined, error instanceof RoutingRefusal ? error.reason : undefined);
     }
   }
@@ -339,8 +374,10 @@ export function tagJob(
       const failures: Error[] = [];
       for (const row of rows) {
         try {
-          const c = await claim(row.id);
-          if (c) await run(c);
+          await restartItem(async () => {
+            const c = await claim(row.id);
+            if (c) await run(c);
+          });
         } catch (error) {
           failures.push(error instanceof Error ? error : Error("Tag job failed"));
         }

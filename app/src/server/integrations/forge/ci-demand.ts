@@ -1,3 +1,4 @@
+import { lockForgeIdentity, machineTransaction } from "@/server/git/forge-recovery";
 import { lockPinnedCiProjection } from "./ci-handoff";
 import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import type { AppDb } from "@/server/db/client";
@@ -80,7 +81,11 @@ type CiHeadIdentity = Pick<
 >;
 
 /** Demand and expiry serialize on the identity even when there is no head row. */
-export async function lockCiHeadIdentity(tx: Tx, identity: CiHeadIdentity): Promise<void> {
+export async function lockCiHeadIdentity(
+  tx: Tx,
+  identity: CiHeadIdentity,
+  nonWaiting?: boolean,
+): Promise<void> {
   const key = JSON.stringify([
     "forge-ci-head",
     identity.accountId,
@@ -89,7 +94,7 @@ export async function lockCiHeadIdentity(tx: Tx, identity: CiHeadIdentity): Prom
     identity.forgeRepoId,
     identity.headSha.toLowerCase(),
   ]);
-  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
+  await lockForgeIdentity(tx, key, nonWaiting);
 }
 
 /** Caller holds its source/project/task fences before the aggregate row. No provider I/O. */
@@ -577,6 +582,6 @@ export async function reconcilePinnedCiDemand(db: AppDb, taskId: string) {
   for (const witness of await ownerEvidence(db, taskId)) {
     const sha = witness.sha;
     if (typeof sha !== "string") continue;
-    await db.transaction((tx) => demandPinnedCi(tx, { ...witness, sha, taskId }, true));
+    await machineTransaction(db, (tx) => demandPinnedCi(tx, { ...witness, sha, taskId }, true));
   }
 }

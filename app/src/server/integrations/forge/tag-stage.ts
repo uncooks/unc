@@ -1,3 +1,4 @@
+import { recoverRow } from "@/server/git/forge-recovery";
 import { lockTagRepository, nextInterval, tagOwner, witnessSchema } from "./tag-owner";
 import type { AppDb } from "@/server/db/client";
 import { lockLiveRemoteCoverage } from "@/server/git/remote-connection";
@@ -373,7 +374,7 @@ export async function recoverTagReservations(db: AppDb) {
     .select({ id: inbox.id, account: inbox.accountId })
     .from(inbox)
     .where(reserved)) {
-    await db.transaction(async (tx) => {
+    await recoverRow(db, async (tx) => {
       if (!(await lockLiveRemoteCoverage(tx, row.account))) return;
       const [orphan] = await tx
         .select()

@@ -1,10 +1,10 @@
+import { recoverRow } from "@/server/git/forge-recovery";
 import { tagAccess, tagStageSchema, tagStages, type TagStage } from "./tag-stage";
 import { CHANGE, lockTagRepository, atBirth } from "./tag-owner";
 import { isDeepStrictEqual } from "node:util";
 import { lockPinnedCiProjection } from "./ci-handoff";
 import type { AppDb } from "@/server/db/client";
-import { describeDbError } from "@/server/db/error";
-import { withExpectedLockContention } from "@/server/tracing/expected-contention";
+
 import { ownerEvidence, mergeCiHeadDemand } from "./ci-demand";
 import {
   hasMrPipelineProof,
@@ -685,15 +685,6 @@ async function freezeRecipients(
   return recipients;
 }
 
-async function recoverFactTransaction(db: AppDb, run: (tx: Tx) => Promise<void>) {
-  try {
-    await withExpectedLockContention(() => db.transaction(run));
-  } catch (error) {
-    // NOWAIT aborts this transaction. Leave the fact to deletion or a later replay.
-    if (describeDbError(error)?.code !== "55P03") throw error;
-  }
-}
-
 export async function recoverMachineFacts(db: AppDb) {
   const rows = await db
     .select({ id: inbox.id, access: inbox.accessTarget })
@@ -707,7 +698,7 @@ export async function recoverMachineFacts(db: AppDb) {
     )
     .orderBy(inbox.id);
   for (const row of rows)
-    await recoverFactTransaction(db, async (tx) => {
+    await recoverRow(db, async (tx) => {
       const ref = frozenSchema.parse(row.access.frozen).target;
       if (!(await lockLiveRemoteCoverage(tx, ref.accountId))) return;
       try {

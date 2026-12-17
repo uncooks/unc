@@ -167,7 +167,20 @@ export async function lockPinnedCiProjection(tx: Tx, heads: CiHandoffHead[]) {
         AND i.payload->>'designationId' IS NOT NULL`);
     for (const row of linked.rows) ids.add(row.task_id);
   }
-  const locked = await lockTaskBatch(tx, ids, { noWait: true });
+  const live = ids.size
+    ? await tx
+        .select({ id: tasks.id })
+        .from(tasks)
+        .innerJoin(projects, eq(projects.id, tasks.projectId))
+        .where(and(inArray(tasks.id, [...ids]), sql`${projects.canvasDeletionStartedAt} is null`))
+        .orderBy(projects.id)
+        .for("share", { of: projects, noWait: true })
+    : [];
+  const locked = await lockTaskBatch(
+    tx,
+    live.map((t) => t.id),
+    { noWait: true },
+  );
   const read = () =>
     recomputeTaskEntityFieldsBatch(
       tx,
