@@ -8,9 +8,11 @@
  * and uses the answer once.
  *
  * The click reserves a blank tab synchronously, while the browser still counts
- * it as a user gesture, and detaches the tab's opener. The tab is navigated only
- * if the reply is still current when it arrives; otherwise it is closed, so no
- * open leaves an orphaned blank tab behind. Every open in this document is
+ * it as a user gesture, detaches the tab's opener and captures its blank
+ * document. The tab is navigated only if the reply is still current when it
+ * arrives; otherwise it is closed, so no open leaves an orphaned blank tab
+ * behind. A tab the user took elsewhere is no longer the open's: it is never
+ * navigated or closed, and a new click may start a fresh open. Every open in this document is
  * owned by one registry, which page unload, sign-out, auth loss and observed
  * access or project changes cancel synchronously.
  *
@@ -110,6 +112,8 @@ interface Flight {
   readonly key: string;
   readonly projectId: string;
   readonly tab: ReservedTab;
+  /** The blank document the tab held once its opener was detached. */
+  readonly document: Document;
   readonly controller: AbortController;
 }
 
@@ -128,10 +132,23 @@ function closeTab(tab: ReservedTab): void {
   }
 }
 
+/**
+ * Whether the tab is still open on the blank document reserved for it. A tab
+ * navigated elsewhere, or one whose document can no longer be read, is not.
+ */
+function reservedBlank(flight: Flight): boolean {
+  try {
+    const { tab } = flight;
+    return !tab.closed && tab.document === flight.document && tab.document.URL === "about:blank";
+  } catch {
+    return false;
+  }
+}
+
 function discard(flight: Flight): void {
   if (!flights.delete(flight)) return;
   flight.controller.abort();
-  closeTab(flight.tab);
+  if (reservedBlank(flight)) closeTab(flight.tab);
 }
 
 function installPagehide(): void {
@@ -155,24 +172,26 @@ export function startHistoricalBranchOpen(
   const key = historicalBranchItemKey(item);
   if (closed) return settled("ignored");
   for (const flight of flights) {
-    if (flight.key === key && !flight.tab.closed) return settled("ignored");
+    if (flight.key === key && reservedBlank(flight)) return settled("ignored");
   }
   // A newer open supersedes any other in flight, including one whose tab the
   // user closed.
   cancelAllHistoricalBranchOpens();
   const tab = deps.reserve();
   if (!tab) return settled("blocked");
+  let document: Document;
   try {
     tab.opener = null;
+    document = tab.document;
   } catch {
     closeTab(tab);
     return settled("blocked");
   }
-  const flight: Flight = { key, projectId, tab, controller: new AbortController() };
+  const flight: Flight = { key, projectId, tab, document, controller: new AbortController() };
   flights.add(flight);
   installPagehide();
 
-  const current = () => !closed && flights.has(flight) && !tab.closed && deps.isCurrent();
+  const current = () => !closed && flights.has(flight) && reservedBlank(flight) && deps.isCurrent();
   const { signal } = flight.controller;
   // Cancellation settles the open at once, whether or not the call honours the signal.
   const cancelled = new Promise<typeof CANCELLED>((resolve) => {
@@ -231,7 +250,7 @@ export function startHistoricalBranchOpen(
     cancel: () => {
       discard(flight);
     },
-    isWaiting: () => flights.has(flight) && !tab.closed,
+    isWaiting: () => flights.has(flight) && reservedBlank(flight),
   };
 }
 

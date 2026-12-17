@@ -22,9 +22,11 @@ const EVENT: HistoricalBranchItem = { taskId: "task-a", eventId: "event-a" };
 interface FakeTab extends ReservedTab {
   closed: boolean;
   closes: number;
+  /** The user may take the tab elsewhere. */
+  document: Document;
 }
 
-function fakeTab(document = {} as Document): FakeTab {
+function fakeTab(document = { URL: "about:blank" } as Document): FakeTab {
   const tab: FakeTab = {
     opener: { app: true },
     closed: false,
@@ -239,6 +241,57 @@ describe("historical branch opens", () => {
     expect(second.isWaiting()).toBe(false);
   });
 
+  it.each([
+    [
+      "navigated to another document",
+      (tab: FakeTab) => (tab.document = { URL: URL_A } as Document),
+    ],
+    [
+      "moved off about:blank",
+      (tab: FakeTab) => Object.assign(tab.document, { URL: "https://example.test/" }),
+    ],
+    [
+      "no longer readable",
+      (tab: FakeTab) =>
+        Object.defineProperty(tab, "document", {
+          get: () => {
+            throw new DOMException("Blocked a frame", "SecurityError");
+          },
+        }),
+    ],
+  ] as const)(
+    "leaves a reserved tab the user %s alone, and lets a click start afresh",
+    async (_how, takeElsewhere) => {
+      const h = harness();
+      const first = startHistoricalBranchOpen(SIDEBAR, "p", h.deps);
+      const tab = h.tabs[0];
+      if (!tab) throw new Error("Expected a reserved tab");
+      takeElsewhere(tab);
+      expect(first.isWaiting()).toBe(false);
+      // Not a duplicate: the new click reserves and sends; the old tab stays open.
+      const second = startHistoricalBranchOpen(SIDEBAR, "p", h.deps);
+      expect(h.tabs).toHaveLength(2);
+      await expect(first.outcome).resolves.toBe("stale");
+      expect(tab.closes).toBe(0);
+      h.replies[0]?.resolve(URL_A);
+      h.replies[1]?.resolve(URL_A);
+      await expect(second.outcome).resolves.toBe("navigated");
+      expect(h.navigate).toHaveBeenCalledExactlyOnceWith(h.tabs[1], URL_A);
+    },
+  );
+
+  it("neither navigates nor closes a tab taken elsewhere before the reply", async () => {
+    const h = harness();
+    const open = startHistoricalBranchOpen(SIDEBAR, "p", h.deps);
+    const tab = h.tabs[0];
+    if (!tab) throw new Error("Expected a reserved tab");
+    tab.document = { URL: URL_A } as Document;
+    h.replies[0]?.resolve(URL_A);
+    await expect(open.outcome).resolves.toBe("stale");
+    expect(h.navigate).not.toHaveBeenCalled();
+    expect(tab.closes).toBe(0);
+  });
+
   it("lets a newer open supersede an older one", async () => {
     const h = harness();
     const older = startHistoricalBranchOpen(SIDEBAR, "p", h.deps);
@@ -397,7 +450,12 @@ describe("useHistoricalBranchOpen", () => {
       },
     });
     const container = { append: () => undefined };
-    tab = fakeTab({ createElement: node, head: container, body: container } as object as Document);
+    tab = fakeTab({
+      URL: "about:blank",
+      createElement: node,
+      head: container,
+      body: container,
+    } as object as Document);
     hooks.open.mockReset().mockReturnValue(tab);
     reply = deferred<string | null>();
     hooks.mutate.mockReturnValue(reply.promise);
