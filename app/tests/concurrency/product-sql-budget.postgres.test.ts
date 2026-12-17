@@ -834,6 +834,23 @@ describePostgres("product SQL budgets", () => {
     const audit = process.env.UNC_FIRST_START_AUDIT;
     if (audit) writeFileSync(`${audit}.${m.run}.json`, JSON.stringify(m));
     const all = must(m.buckets.toSettled, "first-start settled");
+    // Spawned resolves the new agent's socket lane once. Idle hits that lane
+    // but rediscovers the mutable owner and replacement parent in its receipt.
+    expect(
+      all.queries.filter(
+        (q) =>
+          q.label === "runtime/other" &&
+          q.sql.startsWith('select "agents"."task_id", "tasks"."project_id"'),
+      ),
+      "socket lane lookup",
+    ).toHaveLength(1);
+    const parentDiscovery = all.queries.filter(
+      (q) =>
+        q.label === "signal:AgentStateChanged" && q.sql.includes('"replacement_source_attempt_id"'),
+    );
+    expect(parentDiscovery, "idle replacement discovery").toHaveLength(1);
+    expect(parentDiscovery[0]?.sql).toContain('"agents"."execution_generation"');
+    expect(parentDiscovery[0]?.sql).toContain('"agents"."turn_incarnation_id"');
     const overhead = guardrailQueries(must(m.buckets.total, "total").queries);
     const phaseExtra = (label: string) =>
       all.queries.filter(

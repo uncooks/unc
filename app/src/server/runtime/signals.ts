@@ -2588,6 +2588,7 @@ async function discoverRuntimeSignalOwnerTask(
   kind: TaskKind;
   goalTaskId: string | null;
   parentTaskId: string | null;
+  replacementSourceAttemptId: string | null;
 } | null> {
   if (signalOwnerLockClass(signal) === "none" || !("agentId" in signal)) return null;
   const agentId = Number.parseInt(signal.agentId, 10);
@@ -2604,6 +2605,7 @@ async function discoverRuntimeSignalOwnerTask(
       kind: tasks.kind,
       goalTaskId: tasks.goalTaskId,
       parentTaskId: tasks.parentTaskId,
+      replacementSourceAttemptId: tasks.replacementSourceAttemptId,
       state: agents.state,
     })
     .from(agents)
@@ -2737,6 +2739,11 @@ async function lockRuntimeSignalOwners(
       ? await goalChildReplacementStartFailureModule.lockReplacementStartFailureParentRows(
           tx,
           discovered.taskId,
+          // Only fresh receipt discovery can supply parent evidence. Socket
+          // hints and pre-authority canvas discovery need a separate read.
+          signal.type === "AgentStateChanged" && "replacementSourceAttemptId" in discovered
+            ? discovered
+            : undefined,
         )
       : null;
 
