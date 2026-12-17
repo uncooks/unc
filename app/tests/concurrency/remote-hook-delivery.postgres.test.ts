@@ -2273,7 +2273,7 @@ describePostgres("remote webhook transport", () => {
 
     async function coverDay(p: VerifiedListener, row: Remote) {
       const repo = tagRepoKey(row.target);
-      await first.db.transaction((tx) => p.source(tx, repo, "verified"));
+      await first.db.transaction((tx) => p.source(tx, row.target, "verified"));
       const past = Date.now() - 25 * 3600000;
       await first.query(
         "update instance_settings set value=jsonb_set(jsonb_set(jsonb_set(value,'{intake,gap}',to_jsonb($1::bigint)),array['intake','peers',$2,'start'],to_jsonb($1::bigint)),array['intake','sources',$3,'start'],to_jsonb($1::bigint)) where key='git_release'",
@@ -2466,6 +2466,89 @@ describePostgres("remote webhook transport", () => {
       const succeeds = mode !== "gap" && mode !== "later" && mode !== "unbound-after";
       expect(followups, await reportDeliveries()).toHaveLength(succeeds ? 1 : 0);
       if (succeeds) expect(followups[0]?.taskId).toBe(taskId);
+    });
+
+    it("held tag binds the immutable source before a checkpoint prunes an unbound gap ahead of registration", async () => {
+      const { p, q } = await heldPeer();
+      const { b } = await preparePinnedPrOwner("comment.created", headSha);
+      await publishPinnedPrFollowup(b, "release", true);
+      await first.query(
+        "update project_subscriptions set enabled=false where 'github.tag'=any(event_types)",
+      );
+      await coverDay(p, b);
+      const ref = "refs/tags/v1";
+      const at = Date.now() - 120000;
+      const push = {
+        repository: { ...itemRepo, pushed_at: new Date(at).toISOString() },
+        sender: actor,
+        ref,
+        after: "d".repeat(40),
+      };
+      expect((await signedDirect(b, "prior", push, "push", p)).status).toBe(200);
+      expect((await signedNative("no-installation", push, 999, "push", p)).status).toBe(404);
+      const repo = tagRepoKey(b.target),
+        key = unboundTagKey(b.target);
+      const [gap] = await first.query<{ marker: string; source: string }>(
+        "select value#>>array['intake','unbound',$1] marker,value#>>array['intake','sources',$2,'start'] source from instance_settings where key='git_release'",
+        [key, repo],
+      );
+      expect(gap?.marker).toBeTypeOf("string");
+      expect(gap?.source).toBe(gap?.marker);
+      const owner = await env.session("registration fence");
+      await owner.query("begin");
+      // Age both copies of the same reset together. T is before its cutoff,
+      // but the checkpoint gets the lock after it and before registration.
+      const boundary = Date.now() - 30000;
+      await owner.query(
+        "update instance_settings set value=jsonb_set(jsonb_set(value,array['intake','unbound',$1],to_jsonb($3::bigint)),array['intake','sources',$2,'start'],to_jsonb($3::bigint)) where key='git_release'",
+        [key, repo, boundary - 86400000],
+      );
+      const checkpoint = p.checkpoint();
+      const enter = q.enter.bind(q);
+      vi.spyOn(q, "enter").mockImplementationOnce((handle) =>
+        enter(() => handle(new Date(boundary - 1))),
+      );
+      let waiting;
+      try {
+        expect(await env.waitUntilBlocked(first, { operation: checkpoint })).toContain(owner.pid);
+        waiting = signedDirect(
+          b,
+          "before-expiry",
+          {
+            repository: itemRepo,
+            sender: actor,
+            action: "published",
+            release: { id: 100, tag_name: "v1", published_at: new Date(at + 1000).toISOString() },
+          },
+          "release",
+          q,
+        );
+        expect((await env.waitUntilBlocked(second, { operation: waiting })).length).toBeGreaterThan(
+          0,
+        );
+      } finally {
+        await owner.query("commit");
+      }
+      await checkpoint;
+      expect((await waiting).status).toBe(200);
+      expect(
+        await first.query(
+          "select value#>>array['intake','unbound',$1] marker from instance_settings where key='git_release'",
+          [key],
+        ),
+      ).toEqual([{ marker: null }]);
+      expect(
+        await first.query(
+          "select action_result->>'skip' reason from integration_receipts where connection_key='forge-first-release:v1'",
+        ),
+      ).toEqual([{ reason: "first_day" }]);
+      await q.run(() => tagJob(second.db).drain());
+      expect(
+        await first.query(
+          "select id from integration_inbox where connection_key='forge-confirmed-tag:v1'",
+        ),
+      ).toHaveLength(1);
+      expect(await deliveries()).toHaveLength(0);
     });
 
     it("held tag pins unbound gaps through the oldest open entry", async () => {
@@ -2741,7 +2824,14 @@ describePostgres("remote webhook transport", () => {
       expect(await aliases()).toHaveLength(0);
     });
 
-    it.each(["late", "independent", "delayed", "reset"] as const)(
+    it.each([
+      "late",
+      "independent",
+      "delayed",
+      "reset",
+      "earlier-reset",
+      "early-cutoff-reset",
+    ] as const)(
       "held tag GitLab skip compares only independently early receipts (%s B)",
       async (order) => {
         const { p, q: initial, id: clearance } = await heldPeer();
@@ -2819,8 +2909,24 @@ describePostgres("remote webhook transport", () => {
         await first.query("delete from webhook_deliveries");
         await first.query("delete from integration_inbox");
         if (order !== "independent") await coverDay(p, a);
-        if (order === "reset") {
+        if (order.endsWith("reset")) {
           await initial.stop();
+          const pause = order === "reset" ? null : pauseBody();
+          const earlierAt = Date.now() - 60000;
+          if (order === "early-cutoff-reset") {
+            await first.query(
+              "update instance_settings set value=jsonb_set(value,array['intake','sources',$1,'start'],to_jsonb($2::bigint)) where key='git_release'",
+              [tagRepoKey(b.target), earlierAt - 86400000 + 1],
+            );
+          }
+          if (pause) {
+            const enter = p.enter.bind(p);
+            vi.spyOn(p, "enter").mockImplementationOnce((handle) =>
+              enter(() => handle(new Date(earlierAt))),
+            );
+          }
+          const earlier = pause ? signedDirect(b, "b", payload, "Release Hook", p, pause) : null;
+          if (pause) await pause.reading;
           const q = new VerifiedListener(second.db, clearance);
           await q.start();
           await first.query(
@@ -2836,12 +2942,27 @@ describePostgres("remote webhook transport", () => {
           // B has no Connect and no proof worker to resolve the overlap.
           await p.checkpoint();
           await q.stop(true);
+          if (pause && earlier) {
+            pause.resume();
+            expect((await earlier).status).toBe(200);
+            expect(
+              await first.query(
+                "select action_result->>'skip' reason from integration_receipts where connection_key='forge-first-release:v1' and action_result->>'at'=$1",
+                [String(earlierAt)],
+              ),
+            ).toEqual([
+              { reason: order === "early-cutoff-reset" ? "first_day" : "ambiguous_copy" },
+            ]);
+          }
           await send(b, "b");
           expect(
             await first.query(
               "select action_result->>'skip' reason from integration_receipts where connection_key='forge-first-release:v1' order by reason",
             ),
-          ).toEqual([{ reason: "ambiguous_copy" }, { reason: "first_day" }]);
+          ).toEqual([
+            { reason: order === "early-cutoff-reset" ? "first_day" : "ambiguous_copy" },
+            { reason: "first_day" },
+          ]);
           await coverDay(p, a);
         } else await send(b, "b");
         if (order === "independent") await coverDay(p, a);
@@ -2852,11 +2973,11 @@ describePostgres("remote webhook transport", () => {
           "select action_result->>'skip' reason from integration_receipts where connection_key='forge-first-release:v1' order by created_at,id",
         );
         expect(results.filter((x) => x.reason === "first_day")).toHaveLength(
-          order === "independent" ? 2 : 1,
+          order === "independent" || order === "early-cutoff-reset" ? 2 : 1,
         );
         expect(results.filter((x) => x.reason === "ambiguous_copy")).toHaveLength(1);
         expect(results.filter((x) => x.reason === null)).toHaveLength(
-          order === "independent" ? 1 : 2,
+          order === "independent" || order === "early-cutoff-reset" ? 1 : 2,
         );
       },
     );

@@ -7,6 +7,11 @@ import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import type { Tx } from "@/server/task-state/tx";
 import { releaseReceipt, type ReleaseReceipt } from "./upgrade-state";
 import { digest } from "./legacy-authority";
+import {
+  tagRepoKey,
+  unboundTagKey,
+  type TagRepository,
+} from "@/server/integrations/forge/tag-identity";
 
 type Loss = boolean | string | { unbound: string };
 type Intake = NonNullable<ReleaseReceipt["intake"]>;
@@ -19,6 +24,7 @@ const current = new AsyncLocalStorage<{
   seq?: number;
   authenticated?: boolean;
   failedBody?: boolean;
+  registration?: Pick<Intake, "gap" | "sources">;
 }>();
 
 // The locked clearance row serializes all serving generations. An idle registration
@@ -87,12 +93,17 @@ export class VerifiedListener {
   }
   // Called by the held coverage owner under its source lock. A new source or
   // unexplained change starts prospective coverage, never retrospective credit.
-  async source(tx: Tx, repo: string, epoch: string | null) {
+  async source(tx: Tx, target: TagRepository, epoch: string | null) {
+    const repo = tagRepoKey(target);
+    const repository = unboundTagKey(target);
     await underCut(tx, this.clearance, (i, now) => {
       this.sample(i, now);
       if (epoch === null) Reflect.deleteProperty(i.sources, repo);
-      else if (i.sources[repo]?.epoch !== digest([epoch]))
-        i.sources[repo] = { epoch: digest([epoch]), start: now };
+      else if (
+        i.sources[repo]?.epoch !== digest([epoch]) ||
+        i.sources[repo].repository !== repository
+      )
+        i.sources[repo] = { epoch: digest([epoch]), repository, start: now };
     });
   }
   // A generation declared lost cannot subsequently attest, even when its
@@ -126,12 +137,16 @@ export class VerifiedListener {
     const time = new Date(this.origin + performance.now());
     const seq = ++this.sequence;
     this.pending.add(seq);
+    let registration;
     try {
-      await this.db.transaction((tx) =>
+      registration = await this.db.transaction((tx) =>
         underCut(tx, this.clearance, (i, now) => {
           const peer = this.sample(i, now);
           if (+time > now + 1 || +time < peer.start) i.gap = now;
           peer.slots.push({ seq, at: +time });
+          // This parsed snapshot stays request-local. Only authenticated
+          // admission can select a source; later resets still fence settlement.
+          return { gap: i.gap, sources: i.sources };
         }),
       );
     } catch (error) {
@@ -153,7 +168,7 @@ export class VerifiedListener {
     } finally {
       this.pending.delete(seq);
     }
-    const entry = { listener: this, seq, authenticated: false, failedBody: false };
+    const entry = { listener: this, seq, authenticated: false, failedBody: false, registration };
     let result: Response;
     try {
       result = await current.run(entry, () => handle(time));
@@ -200,21 +215,23 @@ export class VerifiedListener {
           if (other.through >= start && other.start <= p.through)
             start = Math.min(start, other.start);
       }
-      const source = i.sources[repo];
-      if (source && repository) {
-        source.repository = repository;
-        source.start = Math.max(source.start, i.unbound?.[repository] ?? 0);
-      }
+      const matching = (snapshot: Pick<Intake, "sources">) => {
+        const s = snapshot.sources[repo];
+        return !repository || s?.repository === repository ? s : undefined;
+      };
+      const source = matching(i);
+      const entry = current.getStore()?.registration ?? i;
+      const original = matching(entry);
+      const earliest = Math.min(...peers.map((o) => o.start));
       return {
+        entryEpoch: original?.epoch ?? null,
+        entryFloor: Math.max(entry.gap, original?.start ?? now),
         serviceSince: start,
+        possibleServiceSince: earliest,
         since: Math.max(start, i.gap, source?.start ?? now),
         // An older generation can still attest across this join. Its start
         // alone can defer a decision, never establish positive coverage.
-        possibleSince: Math.max(
-          Math.min(...peers.map((o) => o.start)),
-          i.gap,
-          source?.start ?? now,
-        ),
+        possibleSince: Math.max(earliest, i.gap, source?.start ?? now),
         epoch: source?.epoch ?? null,
         blocked: !!this.pending.size || peers.some((o) => o.slots.length > 0),
       };

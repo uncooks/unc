@@ -62,37 +62,29 @@ export async function firstRelease(
   if (!old && at === undefined) return;
   const cut = checkpoint ?? (await intakeCut(tx, tagRepoKey(repo), unboundTagKey(repo)));
   type Decision = z.infer<typeof decision>;
-  function classify(d: Decision, provisional: boolean) {
+  function classify(d: Decision, freshEntry: boolean) {
     if (!d.pending || !cut) return;
-    if (provisional) {
-      // Source and gap history qualified at T; only the listener overlap
-      // remained open. A later reset can refuse settlement, never backdate
-      // a first-day original. Without a bridge, dismiss only this copy.
-      if (cut.serviceSince <= d.at - 86400000) {
-        d.pending = false;
-        return;
-      }
-      if (cut.since > d.at || cut.epoch !== d.epoch) {
-        d.pending = false;
-        d.skip = "ambiguous_copy";
-        return;
-      }
+    const start = d.at - 86400000;
+    // Compare each earlier authenticated entry to its own source and gap
+    // boundary. A pending receipt only awaits proof of listener overlap.
+    if (freshEntry && (!d.epoch || cut.entryFloor > start)) {
+      d.pending = false;
+      d.skip = "first_day";
+    } else if (cut.serviceSince <= start) {
+      d.pending = false;
+    } else if (cut.serviceSince > d.at || cut.since > d.at || cut.epoch !== d.epoch) {
+      d.pending = false;
+      d.skip = "ambiguous_copy";
+    } else if (cut.possibleServiceSince > start) {
+      d.pending = false;
+      d.skip = "first_day";
     }
-    if (d.epoch && d.epoch === cut.epoch) {
-      if (cut.since <= d.at - 86400000) {
-        d.pending = false;
-        return;
-      }
-      if (cut.possibleSince <= d.at - 86400000) return;
-    }
-    d.pending = false;
-    d.skip = "first_day";
   }
   const actionResult =
     old ??
     decision.parse({
       at,
-      epoch: cut?.epoch ?? null,
+      epoch: cut?.entryEpoch ?? null,
       skip: null,
       pending: true,
       scope: r.scope,
@@ -102,13 +94,14 @@ export async function firstRelease(
   const earlier = at !== undefined && at < actionResult.at;
   if (earlier) {
     actionResult.at = at;
+    actionResult.epoch = cut?.entryEpoch ?? null;
     actionResult.pending = actionResult.skip !== "first_day";
   }
   if (!actionResult.epoch) {
     actionResult.skip = "first_day";
     actionResult.pending = false;
   }
-  classify(actionResult, !!old?.pending && !earlier);
+  classify(actionResult, !old || earlier);
   // A positive exact lookup can precede an earlier entry on a slower hook.
   // Re-evaluate the entire comparison set after the admission barrier.
   let waiting = false;
@@ -116,7 +109,7 @@ export async function firstRelease(
     if (row === exact) continue;
     const other = decision.parse(row.actionResult);
     if (!samePossibleUpdate(other, r)) continue;
-    classify(other, true);
+    classify(other, false);
     if (other.pending) waiting = true;
     if (other.skip === "first_day" && !actionResult.skip && !actionResult.pending)
       actionResult.skip = "ambiguous_copy";
