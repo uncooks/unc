@@ -772,12 +772,30 @@ for (const mobile of [false, true]) {
         await copy();
         expect(await activateSha(destination)).toEqual([A.repoUrl]);
         // A temporary forge failure leaves the same drawer eligible to retry.
-        const refreshed = page.waitForResponse(
-          (response) => response.ok() && response.url().includes("task.artifactSlice"),
+        const refreshReady = Promise.withResolvers<undefined>();
+        const releaseRefresh = Promise.withResolvers<undefined>();
+        await page.route(
+          "**/api/trpc/*task.artifactSlice**",
+          async (route) => {
+            const response = await route.fetch();
+            expect(response.ok()).toBe(true);
+            refreshReady.resolve(undefined);
+            await releaseRefresh.promise;
+            await route.fulfill({ response });
+          },
+          { times: 1 },
         );
         transient = true;
-        expect(await activateSha(null)).toEqual([A.repoUrl]);
-        await refreshed;
+        try {
+          expect(await activateSha(null)).toEqual([A.repoUrl]);
+          await refreshReady.promise;
+          await expect(action).toHaveAttribute("aria-busy", "true");
+          const before = [calls.length, tabs.length, probes.length];
+          await activate(action, mobile);
+          expect([calls.length, tabs.length, probes.length]).toEqual(before);
+        } finally {
+          releaseRefresh.resolve(undefined);
+        }
         await expect(action).toHaveAttribute("aria-busy", "false");
         transient = false;
         expect(await activateSha(destination)).toEqual([A.repoUrl]);

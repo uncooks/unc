@@ -15,7 +15,6 @@ import {
 /** One committed (row, viewer) identity; revoked in the commit that replaces it. */
 interface Ownership {
   live: boolean;
-  refreshing: boolean;
   handle: HistoricalBranchOpenHandle | null;
 }
 
@@ -39,7 +38,7 @@ export function useHistoricalBranchOpen(
   const [pendingHandle, setPendingHandle] = useState<HistoricalBranchOpenHandle | null>(null);
 
   useLayoutEffect(() => {
-    const token: Ownership = { live: true, refreshing: false, handle: null };
+    const token: Ownership = { live: true, handle: null };
     owner.current = token;
     return () => {
       token.live = false;
@@ -52,33 +51,55 @@ export function useHistoricalBranchOpen(
 
   const open = () => {
     const token = owner.current;
-    if (!token?.live || token.refreshing) return;
+    if (!token?.live) return;
     // Repeated clicks on a live reservation add nothing; a closed tab ends it.
     if (token.handle?.isWaiting()) return;
     token.handle?.cancel();
+    const slice = { projectId, taskId: item.taskId };
     const handle = startHistoricalBranchOpen(item, projectId, {
       reserve: () => window.open("about:blank", "_blank"),
       resolve: (input, signal) =>
         "sha" in input
           ? utils.client.task.resolveHistoricalCommitLink.mutate(input, { signal })
           : utils.client.task.resolveHistoricalBranchLink.mutate(input, { signal }),
+      // A direct read cannot populate the shared cache after cancellation.
+      recheckCommit:
+        "sha" in item
+          ? async (signal) => {
+              const fresh = await utils.client.task.artifactSlice.query(slice, { signal });
+              return (
+                fresh.remoteId === item.remoteId &&
+                fresh.commitCandidates.includes(item.artifactId) &&
+                fresh.artifacts.some(
+                  (row) => row.id === item.artifactId && row.refData.sha === item.sha,
+                )
+              );
+            }
+          : undefined,
       isCurrent: () => token.live && !isRealtimeShutdown(),
     });
     token.handle = handle;
     setPendingHandle(handle);
-    void handle.outcome.then(async (outcome) => {
+    void handle.outcome.then((outcome) => {
       if (token.live && token.handle === handle && !isRealtimeShutdown()) {
         const kind = "sha" in item ? "commit" : "branch";
-        if (outcome === "denied") {
+        if (outcome === "ineligible" && "sha" in item) {
+          // Remove only this action; never replay an older artifact list over a rewrite.
+          utils.task.artifactSlice.setData(slice, (current) => {
+            if (
+              current?.remoteId !== item.remoteId ||
+              current.artifacts.find((row) => row.id === item.artifactId)?.refData.sha !== item.sha
+            )
+              return undefined;
+            return {
+              ...current,
+              commitCandidates: current.commitCandidates.filter((id) => id !== item.artifactId),
+            };
+          });
+        }
+        if (outcome === "denied" || outcome === "ineligible")
           toast.error("Couldn't verify this " + kind);
-          if ("sha" in item) {
-            // The probe can record a conflict without changing the task version.
-            // Let the drawer's local read decide whether a retry is still valid.
-            token.refreshing = true;
-            await utils.task.artifactSlice.invalidate({ projectId, taskId: item.taskId });
-            token.refreshing = false;
-          }
-        } else if (outcome === "blocked") toast.error("Couldn't open a new tab for this " + kind);
+        else if (outcome === "blocked") toast.error("Couldn't open a new tab for this " + kind);
       }
       if (token.handle === handle) token.handle = null;
       setPendingHandle((current) => (current === handle ? null : current));

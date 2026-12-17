@@ -84,13 +84,20 @@ function harness(overrides: Partial<HistoricalBranchOpenDeps> = {}) {
 // eslint-disable-next-line typescript/no-restricted-types -- Hook slots hold heterogeneous state, narrowed by slot position.
 type SlotValue = unknown;
 
+const eligibleSlice = {
+  remoteId: COMMIT.remoteId,
+  commitCandidates: [COMMIT.artifactId],
+  artifacts: [{ id: COMMIT.artifactId, refData: { sha: COMMIT.sha } }],
+};
+
 const hooks = vi.hoisted(() => ({
   cursor: 0,
   slots: new Map<number, SlotValue>(),
   layout: [] as (() => void)[],
   cleanups: new Map<number, () => void>(),
   viewerId: "viewer-a",
-  invalidate: vi.fn<() => Promise<undefined>>(),
+  query: vi.fn<(input: object, opts: { signal: AbortSignal }) => Promise<typeof eligibleSlice>>(),
+  setData: vi.fn(),
   mutate: vi.fn<(input: object, opts: { signal: AbortSignal }) => Promise<string | null>>(),
   open: vi.fn<(url: string, target: string) => object | null>(),
   toast: { error: vi.fn() },
@@ -101,9 +108,10 @@ vi.mock("@/contexts/viewer", () => ({ useViewer: () => ({ id: hooks.viewerId }) 
 vi.mock("@/components/providers", () => ({
   trpc: {
     useUtils: () => ({
-      task: { artifactSlice: { invalidate: hooks.invalidate } },
+      task: { artifactSlice: { setData: hooks.setData } },
       client: {
         task: {
+          artifactSlice: { query: hooks.query },
           resolveHistoricalBranchLink: { mutate: hooks.mutate },
           resolveHistoricalCommitLink: { mutate: hooks.mutate },
         },
@@ -500,7 +508,8 @@ describe("useHistoricalBranchOpen", () => {
     hooks.layout.length = 0;
     hooks.viewerId = "viewer-a";
     hooks.toast.error.mockReset();
-    hooks.invalidate.mockReset();
+    hooks.query.mockReset();
+    hooks.setData.mockReset();
     hooks.mutate.mockReset();
     clicks = [];
     const node = () => ({
@@ -548,24 +557,81 @@ describe("useHistoricalBranchOpen", () => {
     },
   );
 
-  it("blocks a second reservation until a denied SHA's local eligibility refresh settles", async () => {
-    const refresh = deferred<undefined>();
-    const started = deferred<undefined>();
-    hooks.invalidate.mockImplementation(() => {
-      started.resolve(undefined);
-      return refresh.promise;
+  describe("commit denial and local eligibility share one deadline", () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     });
-    commit(COMMIT).open?.();
-    reply.resolve(null);
-    await started.promise;
-    expect(hooks.invalidate).toHaveBeenCalledExactlyOnceWith({ projectId: "p", taskId: "a" });
-    expect(tab.closes).toBe(1);
-    expect(commit(COMMIT).pending).toBe(true);
-    commit(COMMIT).open?.();
-    expect(hooks.open).toHaveBeenCalledTimes(1);
-    refresh.resolve(undefined);
-    await refresh.promise;
-    expect(commit(COMMIT).pending).toBe(false);
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    async function holdRefresh() {
+      const refresh = deferred<typeof eligibleSlice>();
+      hooks.query.mockReturnValue(refresh.promise);
+      commit(COMMIT).open?.();
+      await vi.advanceTimersByTimeAsync(HISTORICAL_BRANCH_OPEN_DEADLINE_MS - 100);
+      reply.resolve(null);
+      await vi.advanceTimersByTimeAsync(0);
+      const signal = hooks.mutate.mock.calls[0]?.[1].signal;
+      if (!signal) throw new Error("Missing open signal");
+      expect(hooks.query).toHaveBeenCalledExactlyOnceWith(
+        { projectId: "p", taskId: "a" },
+        { signal },
+      );
+      expect(tab.closes).toBe(1);
+      expect(commit(COMMIT).pending).toBe(true);
+      commit(COMMIT).open?.();
+      expect(hooks.open).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(99);
+      expect(signal.aborted).toBe(false);
+      return { signal, refresh };
+    }
+
+    it.each([true, false])(
+      "accepts a delayed read inside the deadline (eligible: %s)",
+      async (eligible) => {
+        const { refresh } = await holdRefresh();
+        refresh.resolve(eligible ? eligibleSlice : { ...eligibleSlice, commitCandidates: [] });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(commit(COMMIT).pending).toBe(false);
+        expect(hooks.setData).toHaveBeenCalledTimes(eligible ? 0 : 1);
+        expect(vi.getTimerCount()).toBe(0);
+      },
+    );
+
+    it.each(["deadline", "changed SHA"])(
+      "ignores a late conflict after %s while a new open is pending",
+      async (end) => {
+        const { signal, refresh } = await holdRefresh();
+        const next = end === "deadline" ? COMMIT : { ...COMMIT, sha: "b".repeat(40) };
+        if (end === "deadline") await vi.advanceTimersByTimeAsync(1);
+        else {
+          commit(next);
+          await vi.advanceTimersByTimeAsync(0);
+        }
+        expect(signal.aborted).toBe(true);
+        expect(commit(next).pending).toBe(false);
+        expect(tab.closes).toBe(1);
+        const retry = deferred<string | null>();
+        const retryTab = fakeTab(tab.document);
+        hooks.open.mockReturnValue(retryTab);
+        hooks.mutate.mockReturnValue(retry.promise);
+        commit(next).open?.();
+        expect(hooks.mutate).toHaveBeenCalledTimes(2);
+        refresh.resolve({ ...eligibleSlice, commitCandidates: [] });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(hooks.setData).not.toHaveBeenCalled();
+        expect(commit(next).pending).toBe(true);
+        expect(retryTab.closes).toBe(0);
+        expect(clicks).toEqual([]);
+        const url = "https://github.com/acme/api/commit/" + next.sha;
+        retry.resolve(url);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(clicks).toEqual([url]);
+        expect(commit(next).pending).toBe(false);
+        expect(hooks.toast.error).toHaveBeenCalledTimes(end === "deadline" ? 1 : 0);
+      },
+    );
   });
 
   it("ignores a denied SHA reply after the drawer changes commits", async () => {
@@ -575,7 +641,7 @@ describe("useHistoricalBranchOpen", () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(tab.closes).toBe(1);
-    expect(hooks.invalidate).not.toHaveBeenCalled();
+    expect(hooks.query).not.toHaveBeenCalled();
     expect(hooks.toast.error).not.toHaveBeenCalled();
   });
 
@@ -607,7 +673,7 @@ describe("useHistoricalBranchOpen", () => {
     await vi.waitFor(() => {
       expect(hooks.toast.error).toHaveBeenCalledExactlyOnceWith("Couldn't verify this branch");
     });
-    expect(hooks.invalidate).not.toHaveBeenCalled();
+    expect(hooks.query).not.toHaveBeenCalled();
     expect(tab.closes).toBe(1);
     expect(clicks).toEqual([]);
     hooks.mutate.mockReturnValue(new Promise(() => undefined));

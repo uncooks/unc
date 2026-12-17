@@ -23,8 +23,7 @@
  */
 
 /**
- * How long one click waits for its proof. It covers a slow forge check behind
- * the call; past it, the user can retry rather than watch a blank tab.
+ * One budget for the forge proof and any local eligibility read after denial.
  */
 export const HISTORICAL_BRANCH_OPEN_DEADLINE_MS = 30_000;
 
@@ -83,18 +82,27 @@ export function navigateReservedTab(tab: ReservedTab, url: string): void {
  * - `navigated`: the reserved tab is on its way to the verified branch.
  * - `denied`: the server returned no link, failed, or missed the click's
  *   deadline; the tab is closed and any later reply is dropped.
+ * - `ineligible`: the denied commit no longer has local evidence for Open.
  * - `blocked`: the browser refused the tab; nothing was sent.
  * - `stale`: cancelled or no longer current; the tab is closed, the reply ignored.
  * - `ignored`: the same item is already opening in a tab that is still open, or
  *   opens are closed for this session.
  */
-export type HistoricalBranchOutcome = "navigated" | "denied" | "blocked" | "stale" | "ignored";
+export type HistoricalBranchOutcome =
+  | "navigated"
+  | "denied"
+  | "ineligible"
+  | "blocked"
+  | "stale"
+  | "ignored";
 
 export interface HistoricalBranchOpenDeps {
   /** Must run synchronously inside the click so the browser allows the tab. */
   reserve: () => ReservedTab | null;
   /** One server call; never retried. */
   resolve: (item: HistoricalBranchItem, signal: AbortSignal) => Promise<string | null>;
+  /** Read only: a late answer must not update shared drawer state. */
+  recheckCommit?: (signal: AbortSignal) => Promise<boolean>;
   /** Reply-time check of the opener's committed identity (row, task, viewer). */
   isCurrent: () => boolean;
   navigate?: (tab: ReservedTab, url: string) => void;
@@ -105,8 +113,8 @@ export interface HistoricalBranchOpenHandle {
   /** Close the tab and drop the reply. A no-op once the open has settled. */
   cancel: () => void;
   /**
-   * Still waiting, with its reserved tab open. A user who closed the tab has
-   * given up on this open, so a new click may start a fresh one.
+   * Waiting on a reserved tab or rechecking a denial after closing it.
+   * If the user closes the tab during proof, a fresh click can start.
    */
   isWaiting: () => boolean;
 }
@@ -118,6 +126,7 @@ interface Flight {
   /** The blank document the tab held once its opener was detached. */
   readonly document: Document;
   readonly controller: AbortController;
+  refreshing: boolean;
 }
 
 const CANCELLED = Symbol("cancelled");
@@ -175,7 +184,8 @@ export function startHistoricalBranchOpen(
   const key = historicalBranchItemKey(item);
   if (closed) return settled("ignored");
   for (const flight of flights) {
-    if (flight.key === key && reservedBlank(flight)) return settled("ignored");
+    if (flight.key === key && (flight.refreshing || reservedBlank(flight)))
+      return settled("ignored");
   }
   // A newer open supersedes any other in flight, including one whose tab the
   // user closed.
@@ -190,11 +200,19 @@ export function startHistoricalBranchOpen(
     closeTab(tab);
     return settled("blocked");
   }
-  const flight: Flight = { key, projectId, tab, document, controller: new AbortController() };
+  const flight: Flight = {
+    key,
+    projectId,
+    tab,
+    document,
+    controller: new AbortController(),
+    refreshing: false,
+  };
   flights.add(flight);
   installPagehide();
 
-  const current = () => !closed && flights.has(flight) && reservedBlank(flight) && deps.isCurrent();
+  const waiting = () => flights.has(flight) && (flight.refreshing || reservedBlank(flight));
+  const current = () => !closed && waiting() && deps.isCurrent();
   const { signal } = flight.controller;
   // Cancellation settles the open at once, whether or not the call honours the signal.
   const cancelled = new Promise<typeof CANCELLED>((resolve) => {
@@ -213,47 +231,41 @@ export function startHistoricalBranchOpen(
     }, HISTORICAL_BRANCH_OPEN_DEADLINE_MS);
   });
   const outcome = (async (): Promise<HistoricalBranchOutcome> => {
-    let url: string | null;
     try {
-      const reply = await Promise.race([deps.resolve(item, signal), cancelled, expired]);
-      if (reply === CANCELLED) return "stale";
-      if (reply === EXPIRED) {
-        // Aborting drops the reply still in transit; this open is over.
-        const live = current();
-        discard(flight);
-        return live ? "denied" : "stale";
+      const url = await Promise.race([
+        deps.resolve(item, signal).catch(() => null),
+        cancelled,
+        expired,
+      ]);
+      if (url === CANCELLED || !current()) return "stale";
+      if (url === EXPIRED) return "denied";
+      if (url === null || !isWebUrl(url)) {
+        if ("sha" in item && deps.recheckCommit) {
+          // Release the tab now, but keep the same cancellation and deadline.
+          flight.refreshing = true;
+          closeTab(tab);
+          const eligible = await Promise.race([deps.recheckCommit(signal), cancelled, expired]);
+          if (eligible === CANCELLED || !current()) return "stale";
+          if (eligible === false) return "ineligible";
+        }
+        return "denied";
       }
-      url = reply;
+      flights.delete(flight);
+      (deps.navigate ?? navigateReservedTab)(tab, url);
+      return "navigated";
     } catch {
-      const live = current();
-      discard(flight);
-      return live ? "denied" : "stale";
+      return current() ? "denied" : "stale";
     } finally {
       clearTimeout(deadline);
-    }
-    if (!current()) {
       discard(flight);
-      return "stale";
     }
-    if (url === null || !isWebUrl(url)) {
-      discard(flight);
-      return "denied";
-    }
-    flights.delete(flight);
-    try {
-      (deps.navigate ?? navigateReservedTab)(tab, url);
-    } catch {
-      // The user took the tab elsewhere, so its document is no longer ours.
-      return "stale";
-    }
-    return "navigated";
   })();
   return {
     outcome,
     cancel: () => {
       discard(flight);
     },
-    isWaiting: () => flights.has(flight) && reservedBlank(flight),
+    isWaiting: waiting,
   };
 }
 
