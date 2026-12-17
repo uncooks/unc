@@ -685,9 +685,36 @@ impl Transport {
         root: bool,
         accept: Option<&str>,
     ) -> Result<reqwest::Response> {
+        let mutation = method != Method::GET && method != Method::HEAD;
+        self.send_marked(method, suffix, query, body, root, accept, mutation)
+            .await
+    }
+
+    /// A read-only GraphQL query. It is sent as a POST but never marks the
+    /// operation as mutated, so its deadline stays a plain `deadline`.
+    pub(super) async fn graphql_read(&self, body: Value) -> Result<Reply> {
+        let response = self
+            .send_marked(Method::POST, "/graphql", &[], Some(body), true, None, false)
+            .await?;
+        self.read_response(response, false).await
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The request shape plus whether it may change provider state."
+    )]
+    async fn send_marked(
+        &self,
+        method: Method,
+        suffix: &str,
+        query: &[(&str, &str)],
+        body: Option<Value>,
+        root: bool,
+        accept: Option<&str>,
+        mutation: bool,
+    ) -> Result<reqwest::Response> {
         let remaining = self.remaining()?;
         let url = self.url(suffix, query, root)?;
-        let mutation = method != Method::GET && method != Method::HEAD;
         let mut request = self.client.request(method, url).timeout(remaining);
         request = match self.auth_scheme {
             crate::types::GitAuthScheme::GithubToken => request

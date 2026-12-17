@@ -43,6 +43,8 @@ import { RuntimeRequiredError } from "@/server/git/runtime-required";
 
 const mockRules = vi.fn<(branch: string) => Promise<{ requiresSignedCommits: boolean | null }>>();
 const mockCheckBranch = vi.fn<(branch: string) => Promise<{ exists: boolean }>>();
+const mockPolicyEvidence =
+  vi.fn<(branch: string) => Promise<{ requiresSignedCommits: boolean } | null>>();
 
 const mockPushBranch = vi.fn((_opts: { branchName: string; baseShaOrRef: string }) =>
   Promise.resolve({ branchName: _opts.branchName, tipSha: "a".repeat(40) }),
@@ -92,6 +94,8 @@ beforeEach(async () => {
   await seedProjectGitToken(db, { accountId: project.accountId, projectId: project.id });
   mockRules.mockReset();
   mockRules.mockResolvedValue({ requiresSignedCommits: null });
+  mockPolicyEvidence.mockReset();
+  mockPolicyEvidence.mockResolvedValue(null);
   mockCheckBranch.mockReset();
   mockPushBranch.mockClear();
   vi.mocked(createGitProviderForProject).mockClear();
@@ -253,6 +257,7 @@ describe("pinned base branch policy", () => {
         anchor: (await requireRemoteSelection(db, ref)).anchor,
         provider: {
           branchRules: mockRules,
+          branchPolicyEvidence: mockPolicyEvidence,
           checkBranch: mockCheckBranch,
           pushBranch: mockPushBranch,
         },

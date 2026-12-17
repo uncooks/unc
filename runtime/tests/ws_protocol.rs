@@ -100,9 +100,11 @@ const BASE_CAPABILITIES: &[&str] = &[
     "pinned-publication-v1",
     "repository-bound-hooks-v1",
     "repository-editor-reads-v1",
+    "pinned_push_v1",
     "gitlab-ci-proof-v2",
     "settings-branch-proof-v1",
     "repository-bound-branches-v1",
+    "github-branch-policy-evidence-v1",
 ];
 
 #[tokio::test]

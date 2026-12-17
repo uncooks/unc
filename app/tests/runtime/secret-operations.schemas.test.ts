@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
 import {
   mcpOAuthRefreshResultSchema,
   rewrapAccountSecretsCommandSchema,
@@ -25,6 +26,7 @@ import {
   type ProviderOpResult,
 } from "@/server/runtime/protocol";
 import { TEST_SEALED_ENVELOPE } from "../fixtures/sealed-envelope";
+import { GITHUB_APP_OPERATION_PERMISSIONS } from "@/server/git/github-app/operation-permissions";
 import { spawnAgentCommand, CommandAckRejectedError } from "@/server/runtime/commands";
 
 const sha = "a".repeat(40);
@@ -777,6 +779,72 @@ describe("secret-consuming runtime operation schemas", () => {
       }
     },
   );
+
+  it("accepts every GitHub branch-policy fixture output and its exact installation permissions", () => {
+    const policy = JSON.parse(
+      readFileSync(
+        new URL("../../../runtime/tests/fixtures/github_branch_policy.json", import.meta.url),
+        "utf8",
+      ),
+    ) as {
+      tokens: Record<string, { installation?: ProviderOperationType; permissions?: object }>;
+      cases: {
+        name: string;
+        branch: string;
+        checkBranch: { exists: boolean };
+        runs: {
+          evidence: "installation" | "account" | null;
+          value?: { requiresSignedCommits: boolean | null; branchPolicy?: object };
+          error?: string;
+        }[];
+      }[];
+    };
+    const installations = Object.values(policy.tokens).filter((token) => token.installation);
+    expect(installations.length).toBeGreaterThan(0);
+    for (const token of installations)
+      expect(token.permissions).toEqual(
+        GITHUB_APP_OPERATION_PERMISSIONS[
+          token.installation as keyof typeof GITHUB_APP_OPERATION_PERMISSIONS
+        ],
+      );
+    for (const policyCase of policy.cases) {
+      expect(
+        providerOpResultSchemas.checkBranch.parse({ ok: true, value: policyCase.checkBranch }),
+      ).toEqual({ ok: true, value: policyCase.checkBranch });
+      for (const run of policyCase.runs) {
+        const op = {
+          type: "branch_rules",
+          branch: policyCase.branch,
+          expectedRepositoryId: "18",
+          ...(run.evidence ? { branchPolicyEvidence: run.evidence } : {}),
+        };
+        expect(providerOperationSchema.parse(op)).toEqual(op);
+        if (run.error === undefined)
+          expect(
+            providerOpResultSchemas.branch_rules.parse({ ok: true, value: run.value }),
+          ).toEqual({ ok: true, value: run.value });
+        else
+          expect(
+            providerOpErrorSchema.parse({ class: run.error, message: "Provider operation failed" }),
+          ).toMatchObject({ class: run.error });
+        // The unflagged answer never carries the evidence.
+        if (!run.evidence && run.value) expect(run.value).not.toHaveProperty("branchPolicy");
+      }
+    }
+    expect(
+      providerOpResultSchemas.branch_rules.safeParse({
+        ok: true,
+        value: { requiresSignedCommits: null, branchPolicy: { requiresSignedCommits: null } },
+      }).success,
+    ).toBe(false);
+    expect(
+      providerOperationSchema.safeParse({
+        type: "branch_rules",
+        branch: "main",
+        branchPolicyEvidence: "bot",
+      }).success,
+    ).toBe(false);
+  });
 
   it("admits a full-length literal branch ref only with an immutable repository ID", () => {
     const source = `refs/heads/${"a".repeat(256)}`;

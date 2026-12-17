@@ -110,6 +110,9 @@ pub const REPOSITORY_BOUND_READS_CAPABILITY: &str = "repository-bound-reads-v1";
 pub const PINNED_PUBLICATION_CAPABILITY: &str = "pinned-publication-v1";
 pub const REPOSITORY_BOUND_HOOKS_CAPABILITY: &str = "repository-bound-hooks-v1";
 pub const REPOSITORY_BOUND_BRANCHES_CAPABILITY: &str = "repository-bound-branches-v1";
+/// A flagged `branch_rules` also reads GitHub's classic protection inventory
+/// and answers `branchPolicy`.
+pub const GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY: &str = "github-branch-policy-evidence-v1";
 pub const TOOLCHAINS_CAPABILITY: &str = "toolchains-v1";
 /// `SpawnAgent.continueInput` is honoured. A runtime without it ignores the
 /// field, so the control plane never sends it there.
@@ -1046,6 +1049,7 @@ impl WsClient {
                     GITLAB_CI_PROOF.to_owned(),
                     SETTINGS_BRANCH_PROOF_CAPABILITY.to_owned(),
                     REPOSITORY_BOUND_BRANCHES_CAPABILITY.to_owned(),
+                    GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY.to_owned(),
                 ])
                 .chain(
                     self.config
@@ -3371,7 +3375,8 @@ mod tests {
                     "pinned_push_v1",
                     GITLAB_CI_PROOF,
                     SETTINGS_BRANCH_PROOF_CAPABILITY,
-                    REPOSITORY_BOUND_BRANCHES_CAPABILITY
+                    REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+                    GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY
                 ])
             );
             shutdown_tx.send_replace(true);

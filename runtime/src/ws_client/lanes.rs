@@ -180,11 +180,13 @@ mod tests {
     fn bounded_fetch_lane_leaves_agent_commands_responsive() {
         let bounded: WireCommand = serde_json::from_value(serde_json::json!({
             "type":"FetchRepo", "agentId":"coordinator", "repoUrl":"https://forge/repo",
+            "verifiedOwner":{"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"},
             "gitToken":null, "authScheme":null, "branch":"main", "deadlineMs":123,
         }))
         .unwrap();
         let normal: WireCommand = serde_json::from_value(serde_json::json!({
             "type":"FetchRepo", "agentId":"coordinator", "repoUrl":"https://forge/repo", "gitToken":null, "authScheme":null,
+            "verifiedOwner":{"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"},
         })).unwrap();
         assert_eq!(command_lane_keys(&normal), vec![agent("coordinator")]);
         let mut lanes = LaneScheduler::new();
@@ -202,7 +204,7 @@ mod tests {
             ),
             (
                 "push",
-                serde_json::json!({"type":"GitPush","agentId":"coordinator","repoUrl":"https://forge/repo","gitToken":null,"authScheme":null,"credentialExpiresAt":null,"branch":"feature","pushId":"push","prePushHookTimeoutSecs":30}),
+                serde_json::json!({"type":"GitPush","agentId":"coordinator","repoUrl":"https://forge/repo","verifiedOwner":{"provider":"github","forgeOrigin":"https://github.com","repositoryId":"17"},"gitToken":null,"authScheme":null,"credentialExpiresAt":null,"branch":"feature","pushId":"push","prePushHookTimeoutSecs":30}),
             ),
         ];
         for (label, value) in commands {

@@ -182,6 +182,9 @@ import {
 } from "@/server/runtime/protocol";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 
+/** Budget of one GitHub branch-policy evidence read, inventory included. */
+export const BRANCH_POLICY_EVIDENCE_BUDGET_MS = 8_000;
+
 export type { GitProvider } from "@/server/git/provider-types";
 export { RuntimeRequiredError } from "@/server/git/runtime-required";
 
@@ -810,6 +813,37 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       { type: "branch_rules", branch, ...this.frozenPermissionIdentity() },
       providerOpResultSchemas.branch_rules,
     );
+  }
+  /**
+   * The signing policy a GitHub branch would get, from rulesets and the
+   * classic protection inventory, read with the same credential operation:
+   * `null` when undecided or not a GitHub App or account-token remote, in
+   * which case nothing is sent. Sent only to a runtime advertising the
+   * evidence capability, read-only, under `BRANCH_POLICY_EVIDENCE_BUDGET_MS`.
+   */
+  async branchPolicyEvidence(branch: string): Promise<{ requiresSignedCommits: boolean } | null> {
+    const kind = this.snapshot.remote?.kind;
+    const authority =
+      this.snapshot.provider !== "github"
+        ? null
+        : kind === "github_app"
+          ? ("installation" as const)
+          : kind === "pat"
+            ? ("account" as const)
+            : null;
+    if (authority === null) return null;
+    const reply = await this.run(
+      {
+        type: "branch_rules",
+        branch,
+        branchPolicyEvidence: authority,
+        ...this.frozenPermissionIdentity(),
+      },
+      providerOpResultSchemas.branch_rules,
+      { readOnly: true },
+      BRANCH_POLICY_EVIDENCE_BUDGET_MS,
+    );
+    return reply.branchPolicy ?? null;
   }
   async probe() {
     const reply = await this.probeRepositoryIdentity();
