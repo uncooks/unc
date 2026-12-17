@@ -315,12 +315,11 @@ export async function startFakeForgeOAuth(caDirectory: string, port = 0, callbac
         url.pathname === "/installation/repositories" &&
         request.headers.authorization === "Bearer e2e-installation"
       ) {
-        json(200, {
-          repositories: [
-            { id: 1, full_name: "e2e-owner/web-app", private: true, default_branch: "main" },
-            { id: 2, full_name: "e2e-owner/api", private: false, default_branch: "develop" },
-          ],
-        });
+        const repositories = [
+          { id: 1, full_name: "e2e-owner/web-app", private: true, default_branch: "main" },
+          { id: 2, full_name: "e2e-owner/api", private: false, default_branch: "develop" },
+        ];
+        json(200, { total_count: repositories.length, repositories });
         return;
       }
       const grant = tokens.get(request.headers.authorization?.replace(/^Bearer /, "") ?? "");

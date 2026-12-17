@@ -1,3 +1,4 @@
+import { forgeOAuthTestOrigin } from "@/server/auth/forge-oauth-endpoints";
 import { e2eFixturesEnabled } from "@/lib/e2e-mode";
 import { TRPCError } from "@trpc/server";
 
@@ -48,7 +49,12 @@ export function forgeE2eAppFetch(input: string, init: RequestInit): Promise<Resp
       : url.pathname === "/app"
         ? [...origins.values()].at(-1)
         : undefined;
-  if (!origin) return undefined;
+  if (!origin) {
+    // The launcher hosts authenticated App requests on the OAuth fake itself.
+    // Never forward its credentials to a registered installation server.
+    if (url.origin !== forgeOAuthTestOrigin()) return undefined;
+    return fetch(input, { ...init, redirect: "error" });
+  }
   // App JWTs stay in the control plane; the fake receives no credential headers.
   return fetch(`${origin}${url.pathname}${url.search}`, {
     method: init.method,
