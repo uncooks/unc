@@ -920,44 +920,102 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     return { cause, before, expire };
   }
 
+  async function expireScheduledWrite(expire: (offset: number) => Promise<void>) {
+    await demand();
+    const claim = () =>
+      keeper.query<{ claim_token: string | null; claim_until: Date | null }>(
+        "select * from github_app_installation_reconciles",
+      );
+    const binding = await installationRow();
+    const running = scheduled();
+    let admitted;
+    try {
+      expect(await env.waitUntilBlocked(first, { operation: running })).toContain(second.pid);
+      admitted = await claim();
+      expect(admitted).toHaveLength(1);
+      expect(admitted[0]?.claim_token).toBeTypeOf("string");
+      expect(admitted[0]?.claim_until).toBeInstanceOf(Date);
+      await expire(3600000);
+    } finally {
+      await second.query("rollback");
+    }
+    await (await running).complete();
+    expect(await claim()).toEqual(admitted);
+    expect(await installationRow()).toEqual(binding);
+    await first.query("reset search_path");
+    // The first sweep charges the expired lease; the next one admits the retry.
+    const job = createGithubAppInstallationReconcileJob(db(first), { github: github.deps });
+    const now = new Date(Date.now() + 3600000);
+    expect(await job.claim(db(first), { limit: 1, now })).toEqual([]);
+    expect(await claim()).toMatchObject([{ claim_token: null, retry_last_error: "lease_expired" }]);
+    return async () => {
+      await (await scheduled(new Date(now.getTime() + 300_000))).complete();
+      expect(await claim()).toMatchObject([{ claim_token: null }]);
+    };
+  }
+
+  it.each(["full", "partial"] as const)(
+    "rolls back scheduled %s repository observations when the attachment wait outlives the claim",
+    async (mode) => {
+      const remote = await pinAppRoute();
+      await bindSeed();
+      github.install(42, { repos: [{ ...A, id: 21 }, B] });
+      if (mode === "partial") {
+        github.setPageSize(1);
+        github.setIntercept(({ path, search }) =>
+          path === "/installation/repositories" && search.get("page") === "2"
+            ? new Response("{}", { status: 503 })
+            : undefined,
+        );
+      }
+      const expire = await leaseClock();
+      const causes = await mandatoryCauses();
+      expect((await remote())?.repositoryConflictRevision).toBeNull();
+      await second.query("begin");
+      await second.query("select id from project_git_remotes for update");
+      const retry = await expireScheduledWrite(expire);
+      expect((await remote())?.repositoryConflictRevision).toBeNull();
+      expect(await mandatoryCauses()).toEqual(causes);
+      await retry();
+      expect((await remote())?.repositoryConflictRevision).toEqual(expect.any(String));
+      expect(await coverageIds()).toEqual(mode === "full" ? [21, B.id] : [A.id, B.id]);
+    },
+  );
+
+  it.each(["success", "failure"] as const)(
+    "rolls back scheduled %s when change publication waits past the claim",
+    async (mode) => {
+      await bindSeed();
+      github.install(42, { repos: [C] });
+      if (mode === "failure")
+        github.setIntercept(({ path }) =>
+          path === lookup ? new Response("{}", { status: 503 }) : undefined,
+        );
+      const events = () => keeper.query("select id from integration_change_events order by id");
+      const before = await events(),
+        causes = await mandatoryCauses();
+      const expire = await leaseClock();
+      await second.query("begin");
+      await second.query("lock table integration_change_events in share mode");
+      const retry = await expireScheduledWrite(expire);
+      expect(await events()).toEqual(before);
+      expect(await mandatoryCauses()).toEqual(causes);
+      await retry();
+      expect(await events()).toHaveLength(before.length + 1);
+      if (mode === "failure") expect((await installationRow())?.health_error).toBe("sync_failed");
+      else expect(await coverageIds()).toEqual([C.id]);
+    },
+  );
+
   it.each(["clear", "record"])(
     "rolls back optional getApp %s after scheduled expiry during the cause wait",
     async (operation) => {
       const { cause, before, expire } = await metadataBarrier(operation);
-      await demand();
-      const claim = () =>
-        keeper.query<{ claim_token: string | null; claim_until: Date | null }>(
-          "select * from github_app_installation_reconciles",
-        );
-      const binding = await installationRow();
-      const running = scheduled();
-      let admitted;
-      try {
-        expect(await env.waitUntilBlocked(first, { operation: running })).toContain(second.pid);
-        admitted = await claim();
-        expect(admitted).toHaveLength(1);
-        expect(admitted[0]?.claim_token).toBeTypeOf("string");
-        expect(admitted[0]?.claim_until).toBeInstanceOf(Date);
-        await expire(3600000);
-      } finally {
-        await second.query("rollback");
-      }
-      await (await running).complete();
-      expect(await claim()).toEqual(admitted);
+      const retry = await expireScheduledWrite(expire);
       expect(await cause()).toEqual(before);
-      expect(await installationRow()).toEqual(binding);
-      await first.query("reset search_path");
-      // The first sweep charges the expired lease; the next one admits the retry.
-      const job = createGithubAppInstallationReconcileJob(db(first), { github: github.deps });
-      const now = new Date(Date.now() + 3600000);
-      expect(await job.claim(db(first), { limit: 1, now })).toEqual([]);
-      expect(await claim()).toMatchObject([
-        { claim_token: null, retry_last_error: "lease_expired" },
-      ]);
       github.setIntercept(({ path }) => (path === "/app" ? metadata() : undefined));
-      await (await scheduled(new Date(now.getTime() + 300_000))).complete();
+      await retry();
       expect(await cause()).toMatchObject([{ failure_count: 0 }]);
-      expect(await claim()).toMatchObject([{ claim_token: null }]);
     },
   );
 

@@ -433,27 +433,15 @@ async function fetchState(
                   ))
                 )
                   throw new InstallationIssuerConflict();
-                const deadline = input.jobToken
-                  ? await lockLiveInstallationClaim(tx, String(installationId), input.jobToken)
-                  : undefined;
-                if (deadline === null) throw new InstallationIssuerConflict();
-                const receipt = input.receipt;
-                if (receipt && !(await receipt.lock(tx))) throw new InstallationIssuerConflict();
-                if (!deadline && !receipt) return;
-                return async () => {
-                  if (
-                    (receipt && !(await receipt.lock(tx))) ||
-                    (deadline && !(await liveDeadline(tx, deadline)))
-                  )
-                    throw new InstallationIssuerConflict();
-                };
+                return lockWriteLease(tx, input);
               },
             },
           )
         : await read();
   } catch (error) {
     if (admission.stale) throw new InstallationIssuerConflict();
-    if (error instanceof InstallationSyncError) throw error;
+    if (error instanceof InstallationSyncError || error instanceof LostInstallationClaim)
+      throw error;
     app = null;
   }
   const capabilities: GithubAppCapabilities = {
@@ -553,7 +541,36 @@ function sameCoverage(
   );
 }
 
-export class LostInlineReceipt extends Error {}
+export class LostInstallationClaim extends Error {}
+
+/** Hold the original owner across a write and check the database clock again after waits.
+ * Inline completion checks its captured deadline itself when consuming the receipt. */
+async function lockWriteLease(
+  tx: SyncTx,
+  input: { installationId: number; jobToken?: string; receipt?: Pick<SyncReceiptHooks, "lock"> },
+) {
+  const { receipt, jobToken } = input;
+  if (!receipt && !jobToken) return;
+  if (receipt && !(await receipt.lock(tx))) throw new LostInstallationClaim();
+  const deadline = jobToken
+    ? await lockLiveInstallationClaim(tx, String(input.installationId), jobToken)
+    : undefined;
+  if (deadline === null) throw new LostInstallationClaim();
+  return async () => {
+    if ((receipt && !(await receipt.lock(tx))) || (deadline && !(await liveDeadline(tx, deadline))))
+      throw new LostInstallationClaim();
+  };
+}
+
+async function writeObservations(
+  tx: SyncTx,
+  accountId: string,
+  observations: readonly RepositoryObservation[],
+  assertFresh?: () => Promise<void>,
+) {
+  await recordRepositoryObservationsInTransaction(tx, accountId, observations, assertFresh);
+  await assertFresh?.();
+}
 
 async function settleInstallationObservations(
   db: AppDb,
@@ -583,23 +600,12 @@ async function settleInstallationObservations(
     const current = await lockRow(tx, input.installationId);
     if (
       !isExpectedRow(current, { integrationId: binding.id, accountId: binding.accountId }) ||
-      !(await currentAttempt(tx, input, bindingOf(binding)))
+      !(await lockCurrentBinding(tx, String(input.installationId), bindingOf(binding)))
     )
       return;
+    const assertFresh = await lockWriteLease(tx, input);
     await input.observer?.before(tx);
-    const receipt = input.receipt;
-    const assertFresh = receipt
-      ? async () => {
-          if (!(await receipt.lock(tx))) throw new LostInlineReceipt();
-        }
-      : undefined;
-    await recordRepositoryObservationsInTransaction(
-      tx,
-      binding.accountId,
-      observations,
-      assertFresh,
-    );
-    await assertFresh?.();
+    await writeObservations(tx, binding.accountId, observations, assertFresh);
     return true;
   });
   if (input.observer && !committed) throw new InstallationSyncError("conflict");
@@ -722,6 +728,7 @@ export async function syncInstallation(
           input.observer,
         );
       } catch (error) {
+        if (error instanceof LostInstallationClaim) throw error;
         if (error instanceof GithubPartialRepositoryListError)
           await settleInstallationObservations(
             db,
@@ -870,12 +877,7 @@ async function commitFetched(
             repositoryObservationCandidatesSql(row.accountId, observations),
           )
         : await lockInstallationReconcile(tx, String(input.installationId));
-    if (input.receipt && !(await input.receipt.lock(tx))) return { kind: "lost_claim" } as const;
-    if (
-      input.jobToken &&
-      !(await lockLiveInstallationClaim(tx, String(input.installationId), input.jobToken))
-    )
-      return { kind: "lost_claim" } as const;
+    const assertFresh = await lockWriteLease(tx, input);
     if (
       input.bind &&
       reconcile !== "settle" &&
@@ -886,7 +888,7 @@ async function commitFetched(
       // Even a concurrent detach filtered out by the locking recheck can
       // leave a remote locked. Always commit before publication in this case.
       if (!row) throw new StaleSnapshot();
-      await recordRepositoryObservationsInTransaction(tx, row.accountId, observations);
+      await writeObservations(tx, row.accountId, observations, assertFresh);
       return null;
     }
     if (isStale(snapshot, row, reconcile)) {
@@ -920,7 +922,6 @@ async function commitFetched(
       );
     }
     if (outcome.kind === "bound") await retireInstallationDemand(tx, String(input.installationId));
-    await input.receipt?.complete(tx);
     if (input.observer && outcome.kind === "synced" && !outcome.suspended) {
       const current = await lockRow(tx, input.installationId);
       const capabilities = githubAppInstallationConfigSchema.safeParse(current?.config).data
@@ -936,6 +937,8 @@ async function commitFetched(
         throw new InstallationSyncError("conflict");
       await input.observer.after(tx, "complete");
     }
+    if (input.receipt) await input.receipt.complete(tx);
+    else await assertFresh?.();
     return outcome;
   });
   if (result) return result;
@@ -1123,8 +1126,6 @@ export async function recordInstallationSyncFailure(
     }
     const locked = await lockRow(tx, input.installationId);
     if (
-      (input.jobToken &&
-        !(await lockLiveInstallationClaim(tx, String(input.installationId), input.jobToken))) ||
       (input.expect?.epoch !== undefined && input.expect.epoch !== locked?.epoch) ||
       (input.unbound && locked) ||
       (authority && (authority.epoch !== locked?.epoch || !isExpectedRow(locked, authority))) ||
@@ -1132,10 +1133,8 @@ export async function recordInstallationSyncFailure(
     ) {
       return { lostClaim: true, integrationId: null };
     }
-    if (input.receipt) {
-      await lockInstallationReconcile(tx, String(input.installationId));
-      if (!(await input.receipt.lock(tx))) return { lostClaim: true, integrationId: null };
-    }
+    if (input.receipt) await lockInstallationReconcile(tx, String(input.installationId));
+    const assertFresh = await lockWriteLease(tx, input);
     // Issuer rotation alone leaves the original installation eligible to retry.
     if (admission === "refused") {
       await input.receipt?.complete(tx, false);
@@ -1149,7 +1148,8 @@ export async function recordInstallationSyncFailure(
       });
     }
     await keepInstallationReconcilePending(tx, String(input.installationId));
-    await input.receipt?.complete(tx, admitted);
+    if (input.receipt) await input.receipt.complete(tx, admitted);
+    else await assertFresh?.();
     return { lostClaim: false, integrationId: row?.id ?? null };
   });
 }

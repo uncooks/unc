@@ -22,7 +22,7 @@ import {
 } from "../webhook-deliveries";
 import {
   InstallationIssuerConflict,
-  LostInlineReceipt,
+  LostInstallationClaim,
   lockInstallationEvidence,
   type InstallationFetchAuthority,
   InstallationSyncError,
@@ -48,7 +48,7 @@ export type DeliveryOutcome = "done" | "failed" | "lost_claim";
 type Claimed = Extract<WebhookClaim, { kind: "claimed" }>;
 
 async function checkDeadline(tx: Tx, deadline: Date | null) {
-  if (!deadline || !(await liveDeadline(tx, deadline))) throw new LostInlineReceipt();
+  if (!deadline || !(await liveDeadline(tx, deadline))) throw new LostInstallationClaim();
 }
 
 export async function failUnexpectedInlineDelivery(db: AppDb, id: string, claim: Claimed) {
@@ -66,7 +66,7 @@ export async function failUnexpectedInlineDelivery(db: AppDb, id: string, claim:
       return failed;
     });
   } catch (error) {
-    if (error instanceof LostInlineReceipt) return false;
+    if (error instanceof LostInstallationClaim) return false;
     throw error;
   }
 }
@@ -77,7 +77,7 @@ export async function processInstallationDelivery(
   try {
     return await runInstallationDelivery(...args);
   } catch (error) {
-    if (error instanceof LostInlineReceipt) return "lost_claim";
+    if (error instanceof LostInstallationClaim) return "lost_claim";
     throw error;
   }
 }
@@ -111,7 +111,8 @@ async function runInstallationDelivery(
     complete: async (tx) => {
       const deadline = await lockedWebhookDeadline(tx, receiptId, claimToken);
       await checkDeadline(tx, deadline);
-      if (!(await finishWebhookDelivery(tx, receiptId, claimToken))) throw new LostInlineReceipt();
+      if (!(await finishWebhookDelivery(tx, receiptId, claimToken)))
+        throw new LostInstallationClaim();
       await checkDeadline(tx, deadline);
       completedDeadline = deadline;
     },
@@ -167,7 +168,7 @@ async function runInstallationDelivery(
           );
         } catch (error) {
           // Coverage and receipt already committed. Leave the observed cause for a live retry.
-          if (!(error instanceof LostInlineReceipt)) throw error;
+          if (!(error instanceof LostInstallationClaim)) throw error;
         }
       }
     }
@@ -193,7 +194,7 @@ async function runInstallationDelivery(
             const deadline = await lockedWebhookDeadline(tx, receiptId, claimToken);
             await checkDeadline(tx, deadline);
             if (!(await failWebhookDelivery(tx, receiptId, claimToken, { code: `sync_${reason}` })))
-              throw new LostInlineReceipt();
+              throw new LostInstallationClaim();
             if (current) {
               for (const success of successfulReads)
                 if (success.observedFailure) await clearExternalFailureCause(tx, success);
@@ -253,6 +254,7 @@ async function reconcilePendingInstallationInner(
     });
     return { next: null };
   } catch (error) {
+    if (error instanceof LostInstallationClaim) return { next: null };
     if (!(error instanceof InstallationSyncError)) throw error;
     console.warn("[github-app] pending installation reconcile failed", {
       installationId: id,
@@ -310,6 +312,7 @@ export async function reconcilePendingInstallation(
         }),
       );
     } catch (error) {
+      if (error instanceof LostInstallationClaim) return { next: null };
       if (!isRetryableDbError(error)) throw error;
       console.warn("[github-app] installation failure write deferred", { installationId });
       return {
@@ -334,4 +337,4 @@ export async function reconcilePendingInstallation(
   return { ...outcome, fenceExternal: guard };
 }
 
-export class LostInstallationClaim extends Error {}
+export { LostInstallationClaim };
