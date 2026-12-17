@@ -26,7 +26,8 @@ import { dbNow } from "@/server/db/sql-clock";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { enqueueOutboxOp } from "../outbound/enqueue";
 import { lockIntegrationSubject } from "./subject-lock";
-import { readOriginalSubjectProjection, subjectWhere } from "./mutations";
+import { heldDisposition } from "./mutation-origin";
+import { readSubject, readOriginalSubjectProjection, subjectWhere } from "./mutations";
 import { lockRoutingDelivery, settleRoutingDelivery, RoutingRetry } from "./settlement";
 import { processIntegrationDelivery, type RoutingStageHook } from "./processor";
 import { readSenderLinkingUnavailable, senderLinkUnavailableReason } from "./sender-linking";
@@ -437,6 +438,22 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
   const key = identityHoldKey(inbox);
   const holdId = await db.transaction(async (tx) => {
     await lockRemoteRouting(tx, inbox);
+    if (staged && inbox.subjectKey) {
+      const subject = await readSubject(tx, inbox);
+      const disposition = await heldDisposition(
+        tx,
+        inbox,
+        delivery.id,
+        subject?.canonicalDeliveryId ?? null,
+      );
+      if (disposition) {
+        const live = await lockRoutingDelivery(tx, delivery);
+        if (disposition === "duplicate")
+          await settleRoutingDelivery(tx, live, "deduped", "forge_semantic_duplicate");
+        else await settleRoutingDelivery(tx, live, "ignored", "tombstoned");
+        return null;
+      }
+    }
     const now = await dueWorkTime(tx);
     const defaultExpiry = new Date(now.getTime() + HOLD_TTL_MS);
     const observed = await tx

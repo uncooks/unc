@@ -31,6 +31,7 @@ const designationSchema = z.union([
 
 const frozenRoutingSchema = z.strictObject({
   semanticId: id,
+  pendingOriginal: z.strictObject({ deliveryId: id, receiptId: id }).optional(),
   retraction: z.strictObject({ deliveryId: id, receiptId: id }).optional(),
   // Optional for retained version-one snapshots and inbox evidence.
   semanticHash: digest.optional(),

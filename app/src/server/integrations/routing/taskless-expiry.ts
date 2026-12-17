@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import {
-  hasAdmittedRetraction,
+  hasRetraction,
   readHeldOriginal,
   semanticOriginal,
   verifiedPendingCopies,
@@ -145,23 +145,10 @@ function cohortRootId(row: InboxDelivery) {
 
 // Under the account fence, preserve both sides of the canonical handoff
 // until a frozen deletion can install its own semantic tombstone.
-async function retainRetractionOrigin(
-  tx: Tx,
-  account: string,
-  subject: string,
-  deliveryId: string,
-) {
+async function retainHeldOrigin(tx: Tx, account: string, subject: string, deliveryId: string) {
   const held = await readHeldOriginal(tx, deliveryId);
   if (!held) return false;
-  if (
-    (await hasAdmittedRetraction(tx, held)) ||
-    (await replayable(
-      tx,
-      account,
-      sql`occurrence#>>'{routing,retraction,deliveryId}' = ${deliveryId}`,
-    ))
-  )
-    return true;
+  if (await hasRetraction(tx, held)) return true;
 
   // Preserve the canonical delivery and its receipt until the last verified
   // copy loses the ability to start work or a tombstone carries the proof.
@@ -176,7 +163,7 @@ async function retainRetractionOrigin(
     .where(
       and(
         eq(integrationSubjects.accountId, account),
-        eq(integrationSubjects.provider, "github"),
+        eq(integrationSubjects.provider, held.i.provider),
         eq(integrationSubjects.connectionKey, proof.repository),
         eq(integrationSubjects.subjectKey, subject),
         eq(integrationSubjects.canonicalDeliveryId, deliveryId),
@@ -202,7 +189,7 @@ function replayableOriginal(
     tx,
     account,
     sql`
-    frozen#>>'{authority,provider}'='github'
+    frozen#>>'{authority,provider}'=(${namespace}::jsonb->>1)
     and frozen#>>'{authority,repository,id}'=(${namespace}::jsonb->>3)
     and regexp_replace(substring(frozen#>>'{authority,repository,url}', '^(https?://[^/]+)'), '^(http://.*):80$', '\\1')=(${namespace}::jsonb->>2)
     and occurrence->>'subjectKey'=${subject} and occurrence#>>'{envelope,actor,providerUserId}'=${proof.sender}
@@ -346,10 +333,10 @@ async function expireInbox(
   if (!(await guards.lock())) return false;
   if (
     staged &&
-    snapshot.provider === "github" &&
     snapshot.subjectKey &&
-    live.identityKey &&
-    (await retainRetractionOrigin(tx, snapshot.accountId, snapshot.subjectKey, live.id))
+    (live.identityKey
+      ? await retainHeldOrigin(tx, snapshot.accountId, snapshot.subjectKey, live.id)
+      : await hasRetraction(tx, { i: snapshot, d: live }))
   )
     return false;
   const root = members.find((row) => row.id === rootId);
@@ -471,10 +458,9 @@ async function expireSubject(
         ),
       );
     if (
-      row?.provider === "github" &&
-      row.handoff === "awaiting_identity" &&
+      row?.handoff === "awaiting_identity" &&
       row.canonicalDeliveryId &&
-      (await retainRetractionOrigin(tx, accountId, row.subjectKey, row.canonicalDeliveryId))
+      (await retainHeldOrigin(tx, accountId, row.subjectKey, row.canonicalDeliveryId))
     )
       return false;
     const proof = z

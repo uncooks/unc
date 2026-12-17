@@ -1,3 +1,4 @@
+import { hasRetraction, readHeldOriginal } from "../routing/mutation-origin";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
 import type { Tx } from "@/server/task-state/tx";
@@ -62,6 +63,7 @@ async function promptCoordinates(tx: Tx, id: string, i: InboxOccurrence, read: b
     if (
       d.status !== "awaiting_identity" ||
       !d.identityHoldActive ||
+      (await hasRetraction(tx, { i, d })) ||
       (await readSenderLinkingUnavailable(tx, i))
     )
       return null;
@@ -120,6 +122,14 @@ export async function authorizePrompt(
     if (error instanceof RoutingRefusal) return null;
     throw error;
   }
+}
+/** Only for fenced, certified non-sends. Never dispose of a possible send. */
+export async function promptRetracted(tx: Tx, row: OutboxRow) {
+  if (!stagedPrompt(row) || !row.identityHoldId) return false;
+  const original = await readHeldOriginal(tx, row.identityHoldId);
+  if (!original) return false;
+  await lockRemoteRouting(tx, original.i);
+  return original.d.reason === "deleted_before_identity" || hasRetraction(tx, original);
 }
 export async function promptLinkingUnavailable(db: AppDb, row: OutboxRow) {
   if (!stagedPrompt(row) || !row.identityHoldId) return false;

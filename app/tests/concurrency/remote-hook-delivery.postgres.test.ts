@@ -2008,7 +2008,11 @@ describePostgres("remote webhook transport", () => {
 
     async function identityFixture(
       provider: "github" | "gitlab",
-      options: { linkBeforeHold?: "arm" | "witness"; anyComment?: boolean } = {},
+      options: {
+        beforeArm?: boolean;
+        linkBeforeHold?: "arm" | "witness";
+        anyComment?: boolean;
+      } = {},
     ) {
       const a = await remote("a", "ra", "shared", provider);
       const b = await remote("b", "rb", "shared", provider);
@@ -2040,6 +2044,7 @@ describePostgres("remote webhook transport", () => {
         action: "create" | "update" | "deleted" = "create",
         row = a,
         text?: string,
+        transportId = action + id,
       ) {
         const body = text ?? "@unc implement " + (action === "update" ? "changed" : "held command");
         const changed = "2026-10-20T10:01:00.000Z";
@@ -2075,7 +2080,7 @@ describePostgres("remote webhook transport", () => {
               };
         return signedDirect(
           row,
-          action + id,
+          transportId,
           payload,
           provider === "github" ? "issue_comment" : "Note Hook",
         );
@@ -2107,11 +2112,15 @@ describePostgres("remote webhook transport", () => {
           });
         }
       }
-      await processPending();
+      if (!options.beforeArm) await processPending();
       const held = must((await deliveries())[0], "identity hold");
       expect(held, await reportDeliveries()).toMatchObject({
-        status: options.linkBeforeHold ? "settled" : "awaiting_identity",
-        destinationProjectId: "b",
+        status: options.beforeArm
+          ? "pending"
+          : options.linkBeforeHold
+            ? "settled"
+            : "awaiting_identity",
+        ...(options.beforeArm ? { createProjectId: "b" } : { destinationProjectId: "b" }),
       });
       async function poll() {
         await first.query(
@@ -2397,16 +2406,166 @@ describePostgres("remote webhook transport", () => {
       expect(await first.db.$count(agents)).toBe(1);
       expect(operations.filter((x) => x.op.type === "postComment")).toHaveLength(1);
     });
+    function deletionPayload(id = 872) {
+      const body = "@unc implement held command";
+      return {
+        ...comment(65, id, body),
+        action: "deleted",
+        comment: { id, body, user: actor, updated_at: "2026-10-20T10:01:00.000Z" },
+      };
+    }
+    async function runPrompt() {
+      const job = createStagedForgeOutboxDispatchJob(second.db);
+      for (const op of await job.claim(second.db, { limit: 1 }))
+        await job.complete(op, await job.run(op));
+    }
+    it.each(["original", "deletion"])(
+      "identity journey deletion before arm, %s first",
+      async (order) => {
+        const h = await identityFixture("github", { beforeArm: true });
+        expect((await h.send(872, "deleted")).status).toBe(200);
+        const deletion = must(
+          (await deliveries()).find((d) => d.id !== h.held.id),
+          "delete",
+        );
+        await h.elect("c");
+        await failAfterInboxInsert(async () => {
+          expect(
+            (await signedDirect(h.b, "copy", comment(65, 872, "@unc implement held command")))
+              .status,
+          ).toBe(500);
+        });
+        if (order === "original") {
+          await processStagedForgeDelivery(first.db, h.held.id);
+          await runPrompt();
+          await agePrompts();
+          expect(
+            (await deliveries()).find((d) => d.id === h.held.id)?.status,
+            await reportDeliveries(),
+          ).toBe("settled");
+        }
+        await processStagedForgeDelivery(second.db, deletion.id);
+        expect(
+          (await first.db.select().from(integrationSubjects))[0]?.winningContent?.retractedOriginal,
+          await reportDeliveries(),
+        ).toBeTruthy();
+        await agePrompts();
+        await first.query("update integration_subjects set created_at=now()-interval '2 days'");
+        await runTasklessExpiry(first.db, { tables: ["integration_subjects"] });
+        await h.link();
+        await recover("copy");
+        await processPending();
+        await runPrompt();
+        expect(await first.db.$count(tasks), await reportDeliveries()).toBe(0);
+        expect(operations.some((x) => x.op.type === "postComment")).toBe(false);
+      },
+    );
+    it.each(["direct", "native", "inbox"])(
+      "identity journey canonical veto %s",
+      async (transport) => {
+        const h = await identityFixture("github");
+        await h.link();
+        await h.poll();
+        if (transport === "inbox") expect((await h.send(872, "deleted")).status).toBe(200);
+        else
+          await failAfterInboxInsert(async () => {
+            const result =
+              transport === "direct"
+                ? await h.send(872, "deleted")
+                : await signedNative("deleted872", deletionPayload());
+            expect(result.status).toBe(500);
+          });
+        await processStagedForgeDelivery(second.db, h.held.id);
+        expect(await first.db.$count(tasks), await reportDeliveries()).toBe(0);
+        if (transport !== "inbox") await recover("deleted872");
+        await processPending();
+        expect(
+          (await first.db.select().from(integrationSubjects))[0]?.tombstone,
+          await reportDeliveries(),
+        ).toBe(true);
+      },
+    );
+    it.each(["inbox", "retry", "claimed", "uncertain", "unrelated"])(
+      "identity journey prompt veto %s",
+      async (timing) => {
+        const h = await identityFixture("github");
+        if (timing === "uncertain") {
+          await h.dispatch(false);
+          await socketClosed;
+          await reconnect();
+        }
+        if (timing === "unrelated") {
+          expect(
+            (
+              await signedDirect(h.b, "wrong-author", {
+                ...deletionPayload(),
+                sender: { ...actor, id: 78 },
+              })
+            ).status,
+          ).toBe(200);
+          expect((await h.send(873, "deleted")).status).toBe(200);
+          await h.dispatch();
+          return;
+        }
+        const job = createStagedForgeOutboxDispatchJob(second.db);
+        const claimed =
+          timing === "claimed"
+            ? must((await job.claim(second.db, { limit: 1 }))[0], "prompt")
+            : null;
+        if (timing === "retry")
+          await failAfterInboxInsert(async () => {
+            expect((await signedNative("del", deletionPayload())).status).toBe(500);
+          });
+        else expect((await h.send(872, "deleted")).status).toBe(200);
+        if (timing === "uncertain") {
+          await processPending();
+          await agePrompts();
+          expect(await identityBlockers(h.a)).not.toEqual([]);
+          expect(await identityBlockers(h.b)).not.toEqual([]);
+          markerResult = "found";
+          await reconcilePrompt();
+          expect((await h.journal()).status).toBe("sent");
+          expect(operations.filter((x) => x.op.type === "postComment")).toHaveLength(1);
+          return;
+        }
+        if (claimed) await job.complete(claimed, await job.run(claimed));
+        else await runPrompt();
+        expect(operations.some((x) => x.op.type === "postComment")).toBe(false);
+        expect((await h.journal()).status).toBe("superseded");
+        expect(await first.query("select state from forge_identity_prompts")).toEqual([]);
+      },
+    );
+    it("identity journey fences GitHub deletion after the post checkpoint", async () => {
+      const h = await identityFixture("github");
+      const cp = await import("@/server/integrations/outbound/checkpoints");
+      const write = cp.writeProviderCheckpoint;
+      let status: number | undefined;
+      const spy = vi
+        .spyOn(cp, "writeProviderCheckpoint")
+        .mockImplementationOnce(async (...args) => {
+          await write(...args);
+          status = (await h.send(872, "deleted")).status;
+        });
+      try {
+        await runPrompt();
+      } finally {
+        spy.mockRestore();
+      }
+      expect(status).toBe(200);
+      expect(operations.some((x) => x.op.type === "postComment")).toBe(false);
+      expect((await h.journal()).status).toBe("superseded");
+      expect(await first.query("select state from forge_identity_prompts")).toEqual([]);
+    });
     it("identity journey accepted before frozen GitHub deletion", async () => {
       const h = await identityFixture("github");
       await h.link();
       await h.poll();
+      await processStagedForgeDelivery(second.db, h.held.id);
       expect((await h.send(872, "deleted")).status).toBe(200);
       const deletion = must(
         (await deliveries()).find((d) => d.id !== h.held.id),
         "delete",
       );
-      await processStagedForgeDelivery(second.db, h.held.id);
       const task = await assertCreated(h.selected);
       await processStagedForgeDelivery(first.db, deletion.id);
       expect(
@@ -2464,6 +2623,50 @@ describePostgres("remote webhook transport", () => {
         expect((await h.journal()).status).toBe("superseded");
       },
     );
+    for (const provider of ["github", "gitlab"] as const)
+      it.each([true, false])(
+        "identity journey refused " + provider + " stays frozen through cleanup, transport=%s",
+        async (retry) => {
+          const h = await identityFixture(provider);
+          await h.dispatch();
+          await h.elect("c");
+          const copy = () => h.send(872, "create", h.b, undefined, "refused-copy");
+          if (retry)
+            await failAfterInboxInsert(async () => {
+              expect((await copy()).status).toBe(500);
+            });
+          else expect((await copy()).status).toBe(200);
+          await first.db
+            .update(projectLoops)
+            .set({ enabled: false })
+            .where(eq(projectLoops.id, h.selected.loopId));
+          await h.link();
+          await h.poll();
+          await processStagedForgeDelivery(second.db, h.held.id);
+          expect(
+            (await deliveries()).find((d) => d.id === h.held.id)?.status,
+            await reportDeliveries(),
+          ).toBe("settled");
+          const sweep = async () => {
+            await first.query("update integration_subjects set created_at=now()-interval '2 days'");
+            await agePrompts();
+            await runTasklessExpiry(first.db, { tables: ["integration_subjects"] });
+          };
+          await sweep();
+          expect(await first.db.$count(integrationSubjects)).toBe(1);
+          if (retry) await recover("refused-copy");
+          await processPending(second.db);
+          await runPrompt();
+          expect(
+            (await deliveries()).find((d) => d.createProjectId === "c")?.reason,
+            await reportDeliveries(),
+          ).toBe("forge_semantic_duplicate");
+          expect(await first.db.$count(tasks)).toBe(0);
+          expect(operations.filter((x) => x.op.type === "postComment")).toHaveLength(1);
+          await sweep();
+          expect(await first.db.$count(integrationSubjects)).toBe(0);
+        },
+      );
     it.each(["before", "after"] as const)(
       "identity journey GitHub deletion admitted %s expiry preserves the terminal receipt",
       async (timing) => {
@@ -2526,7 +2729,7 @@ describePostgres("remote webhook transport", () => {
         expect(await first.db.$count(tasks)).toBe(0);
       },
     );
-    it.each(["held", "copy first", "transport"] as const)(
+    it.each(["held", "copy first", "transport", "direct retry", "native retry"] as const)(
       "identity journey GitHub retains retraction authority through expiry: %s",
       async (ordering) => {
         const h = await identityFixture("github");
@@ -2541,9 +2744,10 @@ describePostgres("remote webhook transport", () => {
           if (ordering === "held") {
             await processPending();
             expect(
-              (await deliveries()).find((d) => d.createProjectId === "c")?.status,
+              (await deliveries()).find((d) => d.createProjectId === "c")?.reason,
               await reportDeliveries(),
-            ).toBe("awaiting_identity");
+            ).toBe("forge_semantic_duplicate");
+            expect((await signedDirect(h.c, "pending-copy", raw)).status).toBe(200);
           }
         }
         await first.query("update integration_inbox_deliveries set due_at=now()+interval '1 hour'");
@@ -2560,12 +2764,17 @@ describePostgres("remote webhook transport", () => {
         await runTasklessExpiry(first.db, { tables: ["integration_subjects"] });
         const original = async () => (await deliveries()).find((d) => d.id === h.held.id);
         expect((await original())?.reason, await reportDeliveries()).toBe("identity_expired");
-        expect((await h.send(872, "deleted")).status).toBe(200);
-        const deletion = must(
-          (await deliveries()).find((d) => d.id !== h.held.id && d.createProjectId === "b"),
-          "delete at B",
-        );
-        if (ordering === "copy first") {
+        const retry = ordering.endsWith("retry");
+        if (retry)
+          await failAfterInboxInsert(async () => {
+            const res =
+              ordering === "native retry"
+                ? await signedNative("deleted872", deletionPayload())
+                : await h.send(872, "deleted");
+            expect(res.status).toBe(500);
+          });
+        else expect((await h.send(872, "deleted")).status).toBe(200);
+        if (ordering === "copy first" || retry) {
           await h.link();
           const copy = must(
             (await deliveries()).find((d) => d.createProjectId === "c"),
@@ -2582,12 +2791,20 @@ describePostgres("remote webhook transport", () => {
           ).toBe("tombstoned");
           expect(await first.db.$count(tasks)).toBe(0);
         }
+        if (retry) {
+          await agePrompts();
+          await recover("deleted872");
+        }
+        const deletion = must(
+          (await deliveries()).find((d) => d.id !== h.held.id && d.createProjectId === "b"),
+          "delete at B",
+        );
         await processStagedForgeDelivery(second.db, deletion.id);
         expect(
           (await first.db.select().from(integrationSubjects))[0]?.winningContent?.retractedOriginal,
           await reportDeliveries(),
         ).toBeTruthy();
-        if (ordering !== "copy first") await h.link();
+        if (ordering !== "copy first" && !retry) await h.link();
         if (ordering === "transport") await recover("copy");
         await first.query(
           "update integration_inbox_deliveries set due_at=now()-interval '1 second' where status<>'settled'",
@@ -2614,7 +2831,10 @@ describePostgres("remote webhook transport", () => {
       expect(
         (await deliveries()).filter((d) => d.reason === "deleted_before_identity").length,
         await reportDeliveries(),
-      ).toBe(3);
+      ).toBe(2);
+      expect(
+        (await deliveries()).filter((d) => d.reason === "forge_semantic_duplicate"),
+      ).toHaveLength(1);
       await first.query("update integration_subjects set created_at=now()-interval '2 days'");
       const sweep = () => runTasklessExpiry(first.db, { tables: ["integration_subjects"] });
       await sweep();

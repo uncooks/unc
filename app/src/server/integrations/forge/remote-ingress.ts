@@ -27,7 +27,11 @@ import {
   forgeRoutingAttemptId,
   readForgeRepositoryDefaultProject,
 } from "../routing/admission";
-import { readForgeMutationOrigin, heldRetraction } from "../routing/mutation-origin";
+import {
+  readForgeMutationOrigin,
+  heldRetraction,
+  pendingRetraction,
+} from "../routing/mutation-origin";
 import type { NormalizedOccurrence } from "../routing/registry";
 import {
   forgeConnectionKey,
@@ -363,7 +367,17 @@ async function freezeRouting(
     createProjectId = null;
     projectRefusal = "forge_automation_not_configured";
   }
+  const pendingOriginal =
+    mode === "bind" &&
+    !owner &&
+    !ownerRefusal &&
+    !projectRefusal &&
+    createProjectId &&
+    original === createProjectId
+      ? await pendingRetraction(tx, occurrence, source, createProjectId)
+      : undefined;
   const base = {
+    ...(pendingOriginal ? { pendingOriginal } : {}),
     semanticId,
     designation,
     destinations: [...destinations.values()],

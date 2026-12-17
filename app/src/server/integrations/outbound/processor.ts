@@ -1,6 +1,7 @@
 import { stagedPrompt } from "./forge-lane";
 import {
   promptLinkingUnavailable,
+  promptRetracted,
   sweepInactivePrompts,
   reservePrompt,
   disposeFailedPrompt,
@@ -1298,6 +1299,7 @@ async function settleDispatchTransaction(
       const { acceptLateReply } = await import("../forge/deletion-replies");
       if (await acceptLateReply(tx, op, outcome)) return;
     }
+    const retracted = "not_sent" in outcome && (await promptRetracted(tx, op));
     const checking = stagedOperation(op) && "sent" in outcome;
     const allowed = !checking || stagedPrompt(op) || (await lockReplyOwner(tx, op));
     const destination = await readOutboundDestination(tx, op);
@@ -1345,6 +1347,10 @@ async function settleDispatchTransaction(
           providerDispatchStartedAt: null,
         })
         .where(dispatchFence(op));
+    }
+    if (retracted) {
+      await supersedePrompt(tx, live);
+      return;
     }
     if (outcome.admissionSuperseded) {
       await tx
