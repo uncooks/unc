@@ -2452,6 +2452,115 @@ describe("repository pair in a project with remotes", () => {
     },
   );
 
+  it("uses the visible replacement pin for a fresh explicit Type choice", async () => {
+    serveRepository({ ...convertedSetup, baseBranch: "develop" });
+    await observeTaskMeta();
+    const ui = pairUi();
+    await ui.settle();
+    const held = Promise.withResolvers<undefined>();
+    fakes.setApproval.mockImplementationOnce(() => held.promise);
+    ui.approval().onCheckedChange?.(true);
+    await ui.settle();
+    expect(fakes.setApproval).toHaveBeenCalledOnce();
+    ui.workflow().onSelectWorkflow?.("B");
+    await ui.settle();
+    expect(ui.type().value).toEqual(["code"]);
+    expect(ui.pair().value).toEqual({ remoteId: "r-origin", branch: "develop" });
+    repo.server = { ...repo.server, cardChangeSeq: 6, remoteId: "r-another", baseBranch: "main" };
+    await serveSetup();
+    await ui.settle();
+    expect(ui.pair().value).toEqual({ remoteId: "r-another", branch: "main" });
+    ui.type().onValueChange?.(["answer"]);
+    await ui.settle();
+    expect(ui.pairNodes()).toEqual([]);
+    expect(fakes.setTaskKind).not.toHaveBeenCalled();
+    held.resolve(undefined);
+    await ui.settle();
+    expect(fakes.errorToast).not.toHaveBeenCalledWith(REPOSITORY_CHANGED);
+    expect(fakes.setTaskKind).toHaveBeenCalledExactlyOnceWith({
+      ...kindWrite("answer")[0],
+      workflowId: "B",
+      expectedCardChangeSeq: 6,
+    });
+  });
+
+  it.each([
+    "competing pin",
+    "accepted",
+    "refused",
+    "refused then replaced",
+    "accepted then replaced",
+  ])("binds Other to the displayed draft across a held blur save (%s)", async (scenario) => {
+    serveRepository({ ...convertedSetup, baseBranch: "develop" });
+    await observeTaskMeta();
+    const ui = pairUi();
+    await ui.settle();
+    const draft = { remoteId: "r-origin", branch: "typed-feature" };
+    await ui.choose(draft);
+    expect(ui.pair().value).toEqual(draft);
+    const replacePin = () => {
+      repo.server = {
+        ...repo.server,
+        cardChangeSeq: repo.server.cardChangeSeq + 1,
+        remoteId: "r-another",
+        baseBranch: "main",
+      };
+    };
+    if (scenario === "competing pin") {
+      replacePin();
+      await serveSetup();
+      await ui.settle();
+    }
+    expect(ui.pair().value).toEqual(draft);
+    const blurRead = Promise.withResolvers<undefined>();
+    fakes.fetchSetup.mockImplementationOnce(async () => {
+      await blurRead.promise;
+      return serveSetup();
+    });
+    if (scenario.startsWith("refused")) {
+      fakes.update.mockImplementationOnce(() => {
+        if (scenario === "refused then replaced") replacePin();
+        return Promise.reject(new Error("Branch refused"));
+      });
+    } else if (scenario === "accepted then replaced") {
+      const save = fakes.update.getMockImplementation();
+      fakes.update.mockImplementationOnce(async (input: object) => {
+        const result = await (save?.(input) as Promise<{ repositoryPairRevision: number | null }>);
+        replacePin();
+        return result;
+      });
+    }
+    await ui.leave();
+    expect(fakes.fetchSetup).toHaveBeenCalledOnce();
+    expect(ui.pair().value).toEqual(draft);
+    ui.type().onValueChange?.(["answer"]);
+    await ui.settle();
+    expect(fakes.setTaskKind).not.toHaveBeenCalled();
+    if (scenario !== "accepted") {
+      ui.go();
+      await ui.settle();
+    }
+    blurRead.resolve(undefined);
+    await ui.settle();
+    expect(fakes.enqueue).not.toHaveBeenCalled();
+    if (scenario === "competing pin") expect(fakes.update).not.toHaveBeenCalled();
+    else expect(fakes.update.mock.calls).toEqual([pairWrite(draft.branch, 5)]);
+    if (scenario === "competing pin" || scenario.endsWith("then replaced")) {
+      expect(fakes.setTaskKind).not.toHaveBeenCalled();
+      expect(repo.server).toMatchObject({
+        remoteId: "r-another",
+        baseBranch: "main",
+        identity: { deliveryCode: "required" },
+      });
+    } else {
+      expect(fakes.setTaskKind).toHaveBeenCalledExactlyOnceWith({
+        ...kindWrite("answer")[0],
+        expectedCardChangeSeq: scenario === "accepted" ? 6 : 5,
+      });
+      expect(repo.server).toMatchObject({ remoteId: null, baseBranch: null });
+    }
+  });
+
   it("lets a queued Other clear this editor's acknowledged replacement pin", async () => {
     serveRepository({ ...convertedSetup, baseBranch: "develop" });
     const ui = pairUi();

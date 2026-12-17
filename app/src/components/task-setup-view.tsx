@@ -1692,14 +1692,25 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       ? unreadWrite.expected
       : savedRepositoryPair(converted)
     : null;
-  // Workflow refinements keep the original choice’s predecessor through the
-  // pending overlay. Acknowledged local writes advance its identity and pin.
-  const predecessor: IdentityPredecessor = identityCtl.value.predecessor ?? {
-    identity: acknowledgedIdentity,
-    localWrite: identityWrite.current,
-    pair: converted ? savedPair : undefined,
-    pairAcks: repositoryWrites.current.acks,
-  };
+  // A draft carries the pin it began on. A hidden Type choice keeps its
+  // predecessor through refinements. A visible confirmed pin can be chosen anew.
+  const pendingChoice = identityCtl.value.predecessor;
+  const branchDraft = editBaseBranch?.repository;
+  const pinVisible =
+    showBaseBranchRow &&
+    !enteringCode &&
+    !branchDraft &&
+    repository.confirmed &&
+    savedPair !== null;
+  const predecessor: IdentityPredecessor =
+    pendingChoice && !pinVisible
+      ? pendingChoice
+      : {
+          identity: pendingChoice?.identity ?? acknowledgedIdentity,
+          localWrite: pendingChoice ? pendingChoice.localWrite : identityWrite.current,
+          pair: branchDraft ? branchDraft.basis : converted ? savedPair : undefined,
+          pairAcks: branchDraft?.acks ?? repositoryWrites.current.acks,
+        };
   const restingPair = enteringCode
     ? identityCtl.value.preview
     : converted
@@ -3170,8 +3181,8 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     const initialFailures = failureRevision();
     const attempt: StartAttempt = {
       identity: identityCtl.value,
-      pair: converted ? acknowledgedPair(converted) : undefined,
-      acks: repositoryWrites.current.acks,
+      pair: predecessor.pair,
+      acks: predecessor.pairAcks,
       rereads: 0,
     };
     try {
