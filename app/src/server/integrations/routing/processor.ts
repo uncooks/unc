@@ -1213,12 +1213,9 @@ async function processIntegrationDeliveryInternal(
       outcome,
     });
   }
-  if (lane === "scalar") await settleExhaustedRoutingDeliveries(db);
-  else {
-    const [candidate] = await exhaustedRoutingDeliveryCandidates(db, { limit: 1, id });
-    if (candidate?.row?.id && candidate.lane === lane)
-      await settleExhaustedRoutingDelivery(db, { ...candidate, row: candidate.row }, lane);
-  }
+  const [candidate] = await exhaustedRoutingDeliveryCandidates(db, { limit: 1, id });
+  if (candidate?.row?.id && candidate.lane === lane)
+    await settleExhaustedRoutingDelivery(db, { ...candidate, row: candidate.row }, lane);
 }
 export async function processIntegrationDelivery(db: AppDb, id: string): Promise<void> {
   await routingWorkerBoundary(() => processIntegrationDeliveryInternal(db, id, "scalar"));

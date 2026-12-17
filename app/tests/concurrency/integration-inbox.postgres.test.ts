@@ -69,7 +69,10 @@ import {
   projectLoops,
   runtimes,
 } from "@/server/db/schema";
-import { setConnectionDefaultProject } from "@/server/integrations/routing/admission";
+import {
+  admitAndProcessNow,
+  setConnectionDefaultProject,
+} from "@/server/integrations/routing/admission";
 import { signCapabilityTarget } from "@/server/integrations/routing/capabilities";
 import {
   confirmPendingRoot,
@@ -3464,6 +3467,69 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       }
     });
   }
+
+  it("returns an inline press past a locked receipt and recovers only the requested exhausted ID beyond a page", async () => {
+    const f = await runningOwner();
+    const admissions = [];
+    for (let i = 0; i < 101; i++) admissions.push(await admitOwner(f));
+    admissions.sort((a, b) => a.deliveryId.localeCompare(b.deliveryId));
+    const busy = admissions[0];
+    const target = admissions.at(-1);
+    if (!busy || !target) throw new Error("Missing exhausted fixtures");
+    await seed.query(
+      "UPDATE integration_inbox_deliveries SET retry_gave_up_at=now(), due_at=NULL WHERE account_id=$1",
+      [f.accountId],
+    );
+    const kind = `inline-press-${randomUUID()}`;
+    registerCapabilityHandler(kind, {
+      authorize: async () => ({ ok: true }),
+      execute: async () => ({ accepted: true }),
+    });
+    const input = f.occurrence();
+    input.eventClass = "capability_press";
+    input.envelope.type = "press";
+    input.envelope.actor = {
+      providerUserId: "presser",
+      uncUserId: f.userId,
+      isBot: false,
+      machine: false,
+    };
+    input.capabilityTarget = signCapabilityTarget({
+      kind,
+      targetId: randomUUID(),
+      generation: 1,
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    });
+    await keeper.query("BEGIN");
+    try {
+      await keeper.query("SELECT id FROM integration_receipts WHERE id=$1 FOR NO KEY UPDATE", [
+        busy.receiptId,
+      ]);
+      // A blocked UPDATE must fail the test, not look like a skipped victim.
+      await first.query("SET statement_timeout='5s'");
+      expect(await admitAndProcessNow(input, first.db)).toMatchObject({
+        decision: "action",
+        actionResult: { accepted: true },
+      });
+      await processIntegrationDelivery(first.db, target.deliveryId);
+      expect(
+        await env.readCommitted(
+          "SELECT id,decision,reason FROM integration_receipts WHERE account_id=$1 AND decision='refused'",
+          [f.accountId],
+        ),
+      ).toEqual([{ id: target.receiptId, decision: "refused", reason: "dead_letter" }]);
+      expect(
+        await env.readCommitted(
+          "SELECT count(*)::int AS pending FROM integration_inbox_deliveries WHERE account_id=$1 AND status='pending' AND id < $2",
+          [f.accountId, target.deliveryId],
+        ),
+      ).toEqual([{ pending: 100 }]);
+    } finally {
+      await keeper.query("ROLLBACK");
+      await first.query("RESET statement_timeout");
+      await seed.query("DELETE FROM integration_inbox WHERE account_id=$1", [f.accountId]);
+    }
+  });
 
   async function mixedBatch(count: number) {
     const f = await runningOwner();
