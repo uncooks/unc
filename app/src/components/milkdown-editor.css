@@ -1267,6 +1267,27 @@
   @apply ring-2 ring-ring;
 }
 
+/* A file reference with nowhere to open (`setFileLinksInert`): the pill or
+   formatted link renders as a span, so it is plain text in the pill's shape,
+   with the text cursor and none of the link affordances. */
+.md-prose [data-ref-inert] {
+  cursor: text;
+}
+
+.md-prose span.md-ref[data-ref-inert] .md-ref-label {
+  @apply font-mono;
+}
+
+.md-prose span.md-ref[data-ref-inert].ProseMirror-selectednode {
+  @apply ring-2 ring-ring;
+}
+
+.milkdown-wrap .ProseMirror span.md-ref[data-ref-inert],
+.milkdown-wrap .ProseMirror span.md-ref[data-ref-inert] * {
+  -webkit-user-select: auto;
+  user-select: auto;
+}
+
 /* Pointer cursor on links when cmd/ctrl is held */
 .milkdown-cmd-held .ProseMirror a {
   cursor: pointer;

@@ -51,9 +51,11 @@ beforeEach(() => {
   cache = new TaskEntityCache();
   client.setQueryData(listKey, [entity("task")]);
   cleanups = [cache.attach(client)];
+  vi.stubGlobal("window", {});
   controller = getTaskSliceFreshness(client, cache, { fetchEntity });
 });
 afterEach(() => {
+  vi.unstubAllGlobals();
   controller.stop();
   for (const stop of cleanups.reverse()) stop();
   client.clear();

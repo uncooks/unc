@@ -131,6 +131,25 @@ describe("createAppTrpcLinks", () => {
     expect(sliceRequest?.url).toContain("batch=1");
   });
 
+  it("sends a branch check on its own request, so it cannot hold the page's slices", async () => {
+    const { requests, fetchImpl } = holdingFetch();
+    const client = createTRPCClient<AppRouter>({
+      links: createAppTrpcLinks("http://test.local/api/trpc", fetchImpl),
+    });
+    const input = { projectId: "p", taskId: "t" };
+
+    const ignore = () => undefined;
+    void client.project.checkBranchExists.query({ projectId: "p", branch: "main" }).catch(ignore);
+    void client.task.agentSlice.query(input).catch(ignore);
+
+    await vi.waitFor(() => {
+      expect(requests).toHaveLength(2);
+    });
+    const check = requests.find((request) => request.url.includes("project.checkBranchExists"));
+    expect(check?.url).not.toContain("batch=1");
+    expect(check?.url).not.toContain("task.agentSlice");
+  });
+
   it("sends a historical branch open alone even beside a mutation from the same tick", async () => {
     const requests: { url: string; method: string | undefined; body: string }[] = [];
     const fetchImpl = ((input: RequestInfo | URL, init?: RequestInit) => {

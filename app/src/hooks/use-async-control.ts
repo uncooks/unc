@@ -218,6 +218,8 @@ export function useAsyncControl<T, R = unknown>({
   };
   return {
     value: snapshot.overlay.has ? snapshot.overlay.value : readSource(),
+    /** A choice is written or awaiting its read-back. */
+    pending: snapshot.overlay.has,
     state,
     set,
     asyncProps,

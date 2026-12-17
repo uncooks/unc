@@ -114,6 +114,7 @@ import {
   PINNED_GITLAB_CI,
   SCOPED_GITLAB_CI,
   providerOperationCapability,
+  BRANCH_RULE_CREDENTIALS_CAPABILITY,
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
 } from "@/server/runtime/protocol";
 import {
@@ -194,6 +195,9 @@ import {
   type providerOpErrorSchema,
 } from "@/server/runtime/protocol";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
+
+/** Budget of one GitHub branch-policy evidence read, inventory included. */
+export const BRANCH_POLICY_EVIDENCE_BUDGET_MS = 8_000;
 
 export type { GitProvider } from "@/server/git/provider-types";
 export { RuntimeRequiredError } from "@/server/git/runtime-required";
@@ -571,6 +575,13 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
           deadlineMs,
           op,
           ...(options.resultFeatures ? { resultFeatures: options.resultFeatures } : {}),
+          ...(op.type === "branch_rules" &&
+          op.expectedRepositoryId &&
+          !op.branchPolicyEvidence &&
+          this.snapshot.provider === "github" &&
+          runtimeHasCapability(runtime.id, BRANCH_RULE_CREDENTIALS_CAPABILITY)
+            ? { resultFeatures: ["branch_rule_credentials" as const] }
+            : {}),
         } satisfies RuntimeCommandBody;
         const context = { db: this.db as AppDb, authority, command };
         const common = {
@@ -866,6 +877,37 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       { type: "branch_rules", branch, ...this.frozenPermissionIdentity() },
       providerOpResultSchemas.branch_rules,
     );
+  }
+  /**
+   * The signing policy a GitHub branch would get, from rulesets and the
+   * classic protection inventory, read with the same credential operation:
+   * `null` when undecided or not a GitHub App or account-token remote, in
+   * which case nothing is sent. Sent only to a runtime advertising the
+   * evidence capability, read-only, under `BRANCH_POLICY_EVIDENCE_BUDGET_MS`.
+   */
+  async branchPolicyEvidence(branch: string): Promise<{ requiresSignedCommits: boolean } | null> {
+    const kind = this.snapshot.remote?.kind;
+    const authority =
+      this.snapshot.provider !== "github"
+        ? null
+        : kind === "github_app"
+          ? ("installation" as const)
+          : kind === "pat"
+            ? ("account" as const)
+            : null;
+    if (authority === null) return null;
+    const reply = await this.run(
+      {
+        type: "branch_rules",
+        branch,
+        branchPolicyEvidence: authority,
+        ...this.frozenPermissionIdentity(),
+      },
+      providerOpResultSchemas.branch_rules,
+      { readOnly: true },
+      BRANCH_POLICY_EVIDENCE_BUDGET_MS,
+    );
+    return reply.branchPolicy ?? null;
   }
   async probe() {
     const reply = await this.probeRepositoryIdentity();

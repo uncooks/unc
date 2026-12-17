@@ -49,13 +49,23 @@ export function baseBranchValidation(input: {
   exists?: boolean;
   error?: { message: string; data?: { code?: string } | null } | null;
   allowMissing?: boolean;
+  /** The remote the branch was checked on; a project without remotes checks origin. */
+  remoteName?: string;
+  /** Error codes that hold Go back; any other error is shown as advice. */
+  blockingCodes?: readonly string[];
 }): { message: string | null; blocking: boolean } {
   if (!input.branch || input.branch !== input.checkedBranch)
     return { message: null, blocking: false };
   if (input.error)
-    return { message: input.error.message, blocking: input.error.data?.code === "BAD_REQUEST" };
+    return {
+      message: input.error.message,
+      blocking: (input.blockingCodes ?? ["BAD_REQUEST"]).includes(input.error.data?.code ?? ""),
+    };
   if (input.exists === false && !input.allowMissing)
-    return { message: `Branch "${input.branch}" does not exist on origin.`, blocking: true };
+    return {
+      message: `Branch "${input.branch}" does not exist on ${input.remoteName ?? "origin"}.`,
+      blocking: true,
+    };
   return { message: null, blocking: false };
 }
 

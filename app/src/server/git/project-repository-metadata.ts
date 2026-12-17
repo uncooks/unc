@@ -1,3 +1,7 @@
+import {
+  REPOSITORY_IDENTITY_CONFLICT_MESSAGE,
+  REPOSITORY_IDENTITY_CONFLICT_PROBLEM,
+} from "@/lib/connection-label";
 import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { projectAccessSql } from "@/server/db/normal-work-authority";
 import { projects, projectGitRemotes as remotes } from "@/server/db/schema";
@@ -111,9 +115,8 @@ export async function defaultRepositoryConnections(
           sshReady: false,
           problems: [
             {
-              code: "repository_identity_conflict",
-              message:
-                "Repository identity conflict. Ask an admin to restore the original repository at this URL and reverify it in Repository & Git.",
+              code: REPOSITORY_IDENTITY_CONFLICT_PROBLEM,
+              message: REPOSITORY_IDENTITY_CONFLICT_MESSAGE,
             },
             ...view.problems,
           ],

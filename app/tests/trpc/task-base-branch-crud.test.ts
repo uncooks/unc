@@ -16,6 +16,8 @@ import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { signUpAndCreateOrganization } from "../helpers/fixtures";
 import { runGuardedTerminalCommand } from "@/server/task-state/terminal-writers";
 import { resolveTaskState } from "@/server/task-state/resolve";
+import { eq } from "drizzle-orm";
+import { tasks } from "@/server/db/schema";
 
 async function setup(email: string, handle: string) {
   const auth = await getAuth();
@@ -232,6 +234,29 @@ describe("task.update — baseBranch normalization + setup gating", () => {
         baseBranch: "feature-base",
       });
       expect(updated.baseBranch).toBe("feature-base");
+      // A save that changed the pair reports the card revision it was
+      // stamped at; a re-save or another field's edit reports none.
+      const stamped = async () =>
+        must(
+          (
+            await db.select({ seq: tasks.cardChangeSeq }).from(tasks).where(eq(tasks.id, task.id))
+          )[0],
+          "task row",
+        ).seq;
+      expect(updated.repositoryPairRevision).toBe(await stamped());
+      expect(updated.repositoryPairRevision).not.toBeNull();
+      const resaved = await caller.task.update({
+        projectId: project.id,
+        taskId: task.id,
+        baseBranch: "feature-base",
+      });
+      expect(resaved.repositoryPairRevision).toBeNull();
+      const retitled = await caller.task.update({
+        projectId: project.id,
+        taskId: task.id,
+        title: "Renamed",
+      });
+      expect(retitled.repositoryPairRevision).toBeNull();
 
       const cleared = await caller.task.update({
         projectId: project.id,

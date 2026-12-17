@@ -36,13 +36,16 @@ import { projects } from "@/server/db/schema";
  * this test never dispatches a provider operation.
  */
 import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
-import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { requireRemoteSelection } from "@/server/git/remote-connection";
 import { GitProviderError } from "@/server/git/errors";
 import { RuntimeRequiredError } from "@/server/git/runtime-required";
+import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
+import { GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY } from "@/server/runtime/protocol";
 
 const mockRules = vi.fn<(branch: string) => Promise<{ requiresSignedCommits: boolean | null }>>();
 const mockCheckBranch = vi.fn<(branch: string) => Promise<{ exists: boolean }>>();
+const mockPolicyEvidence =
+  vi.fn<(branch: string) => Promise<{ requiresSignedCommits: boolean } | null>>();
 
 const mockPushBranch = vi.fn((_opts: { branchName: string; baseShaOrRef: string }) =>
   Promise.resolve({ branchName: _opts.branchName, tipSha: "a".repeat(40) }),
@@ -92,6 +95,8 @@ beforeEach(async () => {
   await seedProjectGitToken(db, { accountId: project.accountId, projectId: project.id });
   mockRules.mockReset();
   mockRules.mockResolvedValue({ requiresSignedCommits: null });
+  mockPolicyEvidence.mockReset();
+  mockPolicyEvidence.mockResolvedValue(null);
   mockCheckBranch.mockReset();
   mockPushBranch.mockClear();
   vi.mocked(createGitProviderForProject).mockClear();
@@ -253,6 +258,7 @@ describe("pinned base branch policy", () => {
         anchor: (await requireRemoteSelection(db, ref)).anchor,
         provider: {
           branchRules: mockRules,
+          branchPolicyEvidence: mockPolicyEvidence,
           checkBranch: mockCheckBranch,
           pushBranch: mockPushBranch,
         },
@@ -292,6 +298,9 @@ describe("pinned base branch policy", () => {
     expect(await observations()).toMatchObject([{ remoteId: siblingId }]);
     mockRules.mockResolvedValueOnce({ requiresSignedCommits: true });
     await expect(checkSelectedBaseBranch(db, target)).rejects.toThrow("requires signed commits");
+    expect(mockCheckBranch).not.toHaveBeenCalled();
+    // An existing branch keeps the retained veto through an unknown read.
+    mockCheckBranch.mockResolvedValue({ exists: true });
     mockRules.mockRejectedValueOnce(new RuntimeRequiredError());
     await expect(ensureSelectedBaseBranchAvailable(db, target, provision)).rejects.toThrow(
       'Branch "release/v2" requires signed commits',
@@ -301,9 +310,7 @@ describe("pinned base branch policy", () => {
         expect.objectContaining({ remoteId: selected.ref.remoteId, requiresSignedCommits: true }),
       ]),
     );
-    expect(mockCheckBranch).not.toHaveBeenCalled();
 
-    mockCheckBranch.mockResolvedValue({ exists: true });
     mockRules.mockResolvedValueOnce({ requiresSignedCommits: false });
     await expect(ensureSelectedBaseBranchAvailable(db, target, provision)).resolves.toBeUndefined();
     await expect(checkSelectedBaseBranch(db, selected, { branch })).resolves.toEqual({
@@ -319,11 +326,77 @@ describe("pinned base branch policy", () => {
         }),
       ]),
     );
-    expect(mockCheckBranch.mock.calls).toEqual([[branch], [branch]]);
+    expect(mockCheckBranch.mock.calls).toEqual([[branch], [branch], [branch]]);
+    expect(mockPolicyEvidence).not.toHaveBeenCalled();
     expect(mockPushBranch).not.toHaveBeenCalled();
   });
 
-  it("rejects a stale writable observation superseded by a newer reservation", async () => {
+  it("creates a missing branch only after its own fresh, committed clear", async () => {
+    const rules = () =>
+      db
+        .select({ required: remoteBranchRules.requiresSignedCommits })
+        .from(remoteBranchRules)
+        .where(
+          and(
+            eq(remoteBranchRules.remoteId, selected.ref.remoteId),
+            eq(remoteBranchRules.branch, "topic"),
+          ),
+        );
+    await db.insert(remoteBranchRules).values({
+      projectId: project.id,
+      remoteId: selected.ref.remoteId,
+      forgeRepoId: "19",
+      branch: "topic",
+      requiresSignedCommits: true,
+      checkedAt: new Date(),
+    });
+    mockCheckBranch.mockResolvedValue({ exists: false });
+    // Undecided evidence is retryable; the retained veto is neither used nor erased.
+    await expect(ensureSelectedBaseBranchAvailable(db, selected, recipe)).rejects.toMatchObject({
+      errorClass: "transient",
+    });
+    expect(await rules()).toEqual([{ required: true }]);
+    // No runtime able to read the evidence waits for one.
+    mockPolicyEvidence.mockRejectedValueOnce(new RuntimeRequiredError());
+    await expect(ensureSelectedBaseBranchAvailable(db, selected, recipe)).rejects.toBeInstanceOf(
+      RuntimeRequiredError,
+    );
+    mockPolicyEvidence.mockRejectedValueOnce(
+      new CommandNotDispatchedError("old runtime", {
+        missingCapabilities: [GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY],
+      }),
+    );
+    await expect(ensureSelectedBaseBranchAvailable(db, selected, recipe)).rejects.toBeInstanceOf(
+      RuntimeRequiredError,
+    );
+    const unauthorized = new GitProviderError("token rejected", 401, "unauthorized");
+    mockPolicyEvidence.mockRejectedValueOnce(unauthorized);
+    await expect(ensureSelectedBaseBranchAvailable(db, selected, recipe)).rejects.toBe(
+      unauthorized,
+    );
+    mockPolicyEvidence.mockResolvedValueOnce({ requiresSignedCommits: true });
+    await expect(ensureSelectedBaseBranchAvailable(db, selected, recipe)).rejects.toThrow(
+      'Branch "topic" requires signed commits',
+    );
+    mockRules.mockResolvedValueOnce({ requiresSignedCommits: true });
+    await expect(ensureSelectedBaseBranchAvailable(db, selected, recipe)).rejects.toThrow(
+      'Branch "topic" requires signed commits',
+    );
+    expect(mockPolicyEvidence).toHaveBeenCalledTimes(5);
+    expect(mockPushBranch).not.toHaveBeenCalled();
+    expect(await rules()).toEqual([{ required: true }]);
+
+    mockPolicyEvidence.mockResolvedValueOnce({ requiresSignedCommits: false });
+    await ensureSelectedBaseBranchAvailable(db, selected, recipe);
+    expect(await rules()).toEqual([{ required: false }]);
+    expect(mockPushBranch).toHaveBeenCalledExactlyOnceWith({
+      branchName: "topic",
+      baseShaOrRef: "refs/heads/frozen-source",
+    });
+    expect(mockCheckBranch).toHaveBeenCalledTimes(7);
+  });
+
+  it("reads again when a newer reservation supersedes a clear, and refuses on its own signing read", async () => {
     const started = Promise.withResolvers<boolean>();
     const resumed = Promise.withResolvers<{ requiresSignedCommits: boolean }>();
     mockRules
@@ -331,9 +404,10 @@ describe("pinned base branch policy", () => {
         started.resolve(true);
         return resumed.promise;
       })
+      .mockResolvedValueOnce({ requiresSignedCommits: true })
       .mockResolvedValueOnce({ requiresSignedCommits: true });
     const stale = checkSelectedBaseBranch(db, selected);
-    const rejected = expect(stale).rejects.toThrow(CoverageChangedError);
+    const rejected = expect(stale).rejects.toThrow("requires signed commits");
     try {
       await started.promise;
       await expect(checkSelectedBaseBranch(db, selected)).rejects.toThrow(
@@ -343,6 +417,7 @@ describe("pinned base branch policy", () => {
       resumed.resolve({ requiresSignedCommits: false });
       await rejected;
     }
+    expect(mockRules).toHaveBeenCalledTimes(3);
     expect(await db.select().from(remoteBranchRules)).toMatchObject([
       { branch: "topic", requiresSignedCommits: true },
     ]);
@@ -370,14 +445,17 @@ describe("pinned base branch policy", () => {
     const unauthorized = new GitProviderError("token rejected", 401, "unauthorized");
     mockRules.mockRejectedValueOnce(mismatch).mockRejectedValueOnce(unauthorized);
     await expect(checkSelectedBaseBranch(db, selected)).rejects.toBe(mismatch);
+    expect(mockCheckBranch).not.toHaveBeenCalled();
+    mockCheckBranch.mockResolvedValue({ exists: true });
     await expect(ensureSelectedBaseBranchAvailable(db, selected, recipe)).rejects.toBe(
       unauthorized,
     );
-    expect(mockCheckBranch).not.toHaveBeenCalled();
+    expect(mockCheckBranch).toHaveBeenCalledOnce();
     expect(mockPushBranch).not.toHaveBeenCalled();
   });
 
   it("uses the frozen source and reconciles ambiguous creation by lookup without repeating the write", async () => {
+    mockPolicyEvidence.mockResolvedValue({ requiresSignedCommits: false });
     mockCheckBranch
       .mockResolvedValueOnce({ exists: false })
       .mockResolvedValueOnce({ exists: true });
@@ -399,6 +477,7 @@ describe("pinned base branch policy", () => {
     "passes the frozen source %s as a literal branch, not a SHA or tag",
     async (sourceRef) => {
       mockCheckBranch.mockResolvedValue({ exists: false });
+      mockPolicyEvidence.mockResolvedValue({ requiresSignedCommits: false });
       await ensureSelectedBaseBranchAvailable(db, selected, {
         ...recipe,
         defaultBranch: sourceRef,
@@ -451,6 +530,32 @@ it("persists explicit goal consent at setup save, freezes the source, and revoke
         forgeRepoId: "19",
       });
       return [a, b] as const;
+    });
+    // Consent needs the selected remote's credential to be ready.
+    await db.insert(accountIntegrations).values({
+      id: crypto.randomUUID(),
+      accountId,
+      provider: "github_app",
+      externalId: "4242",
+      displayName: "Consent installation",
+      config: {
+        targetLogin: "o",
+        targetType: "Organization",
+        repositorySelection: "selected",
+        suspendedAt: null,
+        boundByUserId: null,
+        coverageSyncedAt: null,
+        capabilities: {
+          events: null,
+          appPermissions: null,
+          permissions: { metadata: "read", contents: "write", workflows: "write" },
+          checkedAt: new Date().toISOString(),
+        },
+      },
+      coverage: [
+        { repoId: "7", key: "o/a", fullName: "o/a" },
+        { repoId: "19", key: "o/b", fullName: "o/b" },
+      ],
     });
     const taskId = crypto.randomUUID();
     await createTaskWithLifecycle(db, {

@@ -1,0 +1,875 @@
+{
+  "description": "One private GitHub repository and its tokens. The fake forge enforces each token's permissions: rulesets need Metadata, branch reads need Contents, classic protection reads and the GraphQL branchProtectionRules inventory need Administration (403 / FORBIDDEN otherwise). viewerCanAdminister is true only for the admin classic PAT. Each run sends branch_rules for the case's branch, bound to the repository id, with or without branchPolicyEvidence.",
+  "repository": {
+    "fullName": "o/r",
+    "databaseId": 18
+  },
+  "tokens": {
+    "ghs_branch_rules": {
+      "installation": "branch_rules",
+      "permissions": {
+        "metadata": "read",
+        "administration": "read"
+      }
+    },
+    "ghs_check_branch": {
+      "installation": "checkBranch",
+      "permissions": {
+        "contents": "read",
+        "metadata": "read"
+      }
+    },
+    "ghp_admin": {
+      "classic": true,
+      "admin": true
+    },
+    "ghp_reader": {
+      "classic": true,
+      "admin": false
+    },
+    "github_pat_fine_grained": {
+      "permissions": {
+        "contents": "read",
+        "metadata": "read"
+      }
+    }
+  },
+  "cases": [
+    {
+      "name": "no_rules",
+      "branch": "feat/x-y",
+      "exists": false,
+      "rulesets": [],
+      "classic": [],
+      "checkBranch": {
+        "exists": false
+      },
+      "runs": [
+        {
+          "token": "ghs_branch_rules",
+          "evidence": "installation",
+          "value": {
+            "requiresSignedCommits": null,
+            "branchPolicy": {
+              "requiresSignedCommits": false
+            }
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": "account",
+          "value": {
+            "requiresSignedCommits": null,
+            "branchPolicy": {
+              "requiresSignedCommits": false
+            }
+          }
+        },
+        {
+          "token": "ghs_branch_rules",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghs_check_branch",
+          "evidence": "installation",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_reader",
+          "evidence": "account",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "github_pat_fine_grained",
+          "evidence": "account",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "unrelated_literal_signing",
+      "branch": "feat/x-y",
+      "exists": false,
+      "rulesets": [],
+      "classic": [
+        {
+          "pattern": "main",
+          "requiresCommitSignatures": true
+        },
+        {
+          "pattern": "release/*",
+          "requiresCommitSignatures": false
+        }
+      ],
+      "checkBranch": {
+        "exists": false
+      },
+      "runs": [
+        {
+          "token": "ghs_branch_rules",
+          "evidence": "installation",
+          "value": {
+            "requiresSignedCommits": null,
+            "branchPolicy": {
+              "requiresSignedCommits": false
+            }
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": "account",
+          "value": {
+            "requiresSignedCommits": null,
+            "branchPolicy": {
+              "requiresSignedCommits": false
+            }
+          }
+        },
+        {
+          "token": "ghs_branch_rules",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "applicable_literal_signing",
+      "branch": "feat/x-y",
+      "exists": false,
+      "rulesets": [],
+      "classic": [
+        {
+          "pattern": "feat/x-y",
+          "requiresCommitSignatures": true
+        }
+      ],
+      "checkBranch": {
+        "exists": false
+      },
+      "runs": [
+        {
+          "token": "ghs_branch_rules",
+          "evidence": "installation",
+          "value": {
+            "requiresSignedCommits": null,
+            "branchPolicy": {
+              "requiresSignedCommits": true
+            }
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": "account",
+          "value": {
+            "requiresSignedCommits": null,
+            "branchPolicy": {
+              "requiresSignedCommits": true
+            }
+          }
+        },
+        {
+          "token": "ghs_branch_rules",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "ambiguous_signing_wildcard",
+      "branch": "feat/x-y",
+      "exists": false,
+      "rulesets": [],
+      "classic": [
+        {
+          "pattern": "feat/*",
+          "requiresCommitSignatures": true
+        }
+      ],
+      "checkBranch": {
+        "exists": false
+      },
+      "runs": [
+        {
+          "token": "ghs_branch_rules",
+          "evidence": "installation",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": "account",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghs_branch_rules",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "ambiguous_signing_other_wildcard",
+      "branch": "feat/x-y",
+      "exists": false,
+      "rulesets": [],
+      "classic": [
+        {
+          "pattern": "release/*",
+          "requiresCommitSignatures": true
+        }
+      ],
+      "checkBranch": {
+        "exists": false
+      },
+      "runs": [
+        {
+          "token": "ghs_branch_rules",
+          "evidence": "installation",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": "account",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghs_branch_rules",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "ambiguous_signing_case",
+      "branch": "feat/x-y",
+      "exists": false,
+      "rulesets": [],
+      "classic": [
+        {
+          "pattern": "Feat/X-Y",
+          "requiresCommitSignatures": true
+        }
+      ],
+      "checkBranch": {
+        "exists": false
+      },
+      "runs": [
+        {
+          "token": "ghs_branch_rules",
+          "evidence": "installation",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": "account",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghs_branch_rules",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "ruleset_signing",
+      "branch": "feat/x-y",
+      "exists": false,
+      "rulesets": [
+        {
+          "type": "required_signatures",
+          "ruleset_source_type": "Repository",
+          "ruleset_source": "o/r",
+          "ruleset_id": 1
+        }
+      ],
+      "classic": [],
+      "checkBranch": {
+        "exists": false
+      },
+      "runs": [
+        {
+          "token": "ghs_branch_rules",
+          "evidence": "installation",
+          "value": {
+            "requiresSignedCommits": true,
+            "branchPolicy": {
+              "requiresSignedCommits": true
+            }
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": "account",
+          "value": {
+            "requiresSignedCommits": true,
+            "branchPolicy": {
+              "requiresSignedCommits": true
+            }
+          }
+        },
+        {
+          "token": "ghs_branch_rules",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": true
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": true
+          }
+        }
+      ]
+    },
+    {
+      "name": "incomplete_pages",
+      "branch": "feat/x-y",
+      "exists": false,
+      "rulesets": [],
+      "classic": [],
+      "checkBranch": {
+        "exists": false
+      },
+      "inventory": {
+        "endless": true
+      },
+      "runs": [
+        {
+          "token": "ghs_branch_rules",
+          "evidence": "installation",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": "account",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghs_branch_rules",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "incomplete_count",
+      "branch": "feat/x-y",
+      "exists": false,
+      "rulesets": [],
+      "classic": [
+        {
+          "pattern": "main",
+          "requiresCommitSignatures": true
+        }
+      ],
+      "checkBranch": {
+        "exists": false
+      },
+      "inventory": {
+        "totalCount": 2
+      },
+      "runs": [
+        {
+          "token": "ghs_branch_rules",
+          "evidence": "installation",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": "account",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghs_branch_rules",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "missing_database_id",
+      "branch": "feat/x-y",
+      "exists": false,
+      "rulesets": [],
+      "classic": [],
+      "checkBranch": {
+        "exists": false
+      },
+      "inventory": {
+        "databaseId": null
+      },
+      "runs": [
+        {
+          "token": "ghs_branch_rules",
+          "evidence": "installation",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": "account",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghs_branch_rules",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "graphql_errors",
+      "branch": "feat/x-y",
+      "exists": false,
+      "rulesets": [],
+      "classic": [],
+      "checkBranch": {
+        "exists": false
+      },
+      "inventory": {
+        "errors": [
+          {
+            "type": "INTERNAL",
+            "message": "Something went wrong"
+          }
+        ]
+      },
+      "runs": [
+        {
+          "token": "ghs_branch_rules",
+          "evidence": "installation",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": "account",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghs_branch_rules",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "ruleset_forbidden",
+      "branch": "feat/x-y",
+      "exists": false,
+      "rulesets": [],
+      "classic": [],
+      "checkBranch": {
+        "exists": false
+      },
+      "rulesetStatus": 403,
+      "runs": [
+        {
+          "token": "ghs_branch_rules",
+          "evidence": "installation",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": "account",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghs_branch_rules",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "hidden_repository",
+      "branch": "feat/x-y",
+      "exists": false,
+      "rulesets": [],
+      "classic": [],
+      "checkBranch": {
+        "exists": false
+      },
+      "inventory": {
+        "hidden": true
+      },
+      "runs": [
+        {
+          "token": "ghs_branch_rules",
+          "evidence": "installation",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": "account",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghs_branch_rules",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "existing_unprotected",
+      "branch": "topic",
+      "exists": true,
+      "rulesets": [],
+      "classic": [],
+      "checkBranch": {
+        "exists": true
+      },
+      "runs": [
+        {
+          "token": "ghs_branch_rules",
+          "evidence": "installation",
+          "value": {
+            "requiresSignedCommits": null,
+            "branchPolicy": {
+              "requiresSignedCommits": false
+            }
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": "account",
+          "value": {
+            "requiresSignedCommits": null,
+            "branchPolicy": {
+              "requiresSignedCommits": false
+            }
+          }
+        },
+        {
+          "token": "ghs_branch_rules",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_reader",
+          "evidence": "account",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "credential_rejected",
+      "branch": "feat/x-y",
+      "exists": false,
+      "rulesets": [],
+      "classic": [],
+      "checkBranch": {
+        "exists": false
+      },
+      "rejects": "graphql",
+      "runs": [
+        {
+          "token": "ghs_branch_rules",
+          "evidence": "installation",
+          "error": "unauthorized"
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": "account",
+          "error": "unauthorized"
+        },
+        {
+          "token": "ghs_branch_rules",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "credential_rejected_existing",
+      "branch": "topic",
+      "exists": true,
+      "rulesets": [],
+      "classic": [],
+      "checkBranch": {
+        "exists": true
+      },
+      "rejects": "classic",
+      "runs": [
+        {
+          "token": "ghs_branch_rules",
+          "evidence": "installation",
+          "error": "unauthorized"
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": "account",
+          "error": "unauthorized"
+        },
+        {
+          "token": "ghs_branch_rules",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "inventory_other_repository",
+      "branch": "feat/x-y",
+      "exists": false,
+      "rulesets": [],
+      "classic": [],
+      "checkBranch": {
+        "exists": false
+      },
+      "inventory": {
+        "databaseId": 99
+      },
+      "runs": [
+        {
+          "token": "ghs_branch_rules",
+          "evidence": "installation",
+          "error": "repository_identity_mismatch"
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": "account",
+          "error": "repository_identity_mismatch"
+        },
+        {
+          "token": "ghs_branch_rules",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "held_inventory",
+      "branch": "feat/x-y",
+      "exists": false,
+      "rulesets": [],
+      "classic": [],
+      "checkBranch": {
+        "exists": false
+      },
+      "hold": "graphql",
+      "runs": [
+        {
+          "token": "ghs_branch_rules",
+          "evidence": "installation",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": "account",
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghs_branch_rules",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": null,
+          "value": {
+            "requiresSignedCommits": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "held_ruleset",
+      "branch": "feat/x-y",
+      "exists": false,
+      "rulesets": [],
+      "classic": [],
+      "checkBranch": {
+        "exists": false
+      },
+      "hold": "rulesets",
+      "runs": [
+        {
+          "token": "ghs_branch_rules",
+          "evidence": "installation",
+          "error": "deadline"
+        },
+        {
+          "token": "ghp_admin",
+          "evidence": "account",
+          "error": "deadline"
+        }
+      ]
+    }
+  ]
+}

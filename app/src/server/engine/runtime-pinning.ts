@@ -185,9 +185,20 @@ export async function ensureSelectedBaseBranchAvailable(
 ) {
   if (!recipe.bound || !selected.taskWitness || recipe.branch !== selected.baseBranch)
     throw new GitProviderError("Base branch provisioning authority is missing.");
+  const normalized = normalizeBranchName(recipe.branch);
+  if (!normalized.ok || normalized.value !== recipe.branch)
+    throw new GitProviderError("Invalid base branch.");
   const { createSelectedBranchProvider } = await import("@/server/git/remote-credentials");
+  const { assertSelectedRemoteBranchRules, settleSelectedMissingBranchPolicy } =
+    await import("@/server/git/remote-branch-rules");
   const target = await createSelectedBranchProvider(db, selected, recipe);
-  if ((await checkSelectedBranch(db, target, recipe.branch)).exists) return;
+  // One existence read. An existing branch only needs its signing check; a
+  // missing one needs this caller's own fresh, committed clear before creation.
+  if ((await target.provider.checkBranch(recipe.branch)).exists) {
+    await assertSelectedRemoteBranchRules(db, target, recipe.branch);
+    return;
+  }
+  await settleSelectedMissingBranchPolicy(db, target, recipe.branch);
   await target.provider.pushBranch({
     branchName: recipe.branch,
     baseShaOrRef: boundBaseProvisionSource(recipe),

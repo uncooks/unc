@@ -9,11 +9,14 @@ export {
   type CursorRef,
 } from "./card-cursor-intents";
 import {
+  bindCardCursor,
+  taskCardTransactionState,
   registerTaskCardUpsert as registerUpsertIntent,
   mergeCardCursorOptions,
   registerCardFloor,
 } from "./card-cursor-intents";
 import { recordBrowserCommandCursor } from "./browser-command-context";
+import { AsyncLocalStorage } from "node:async_hooks";
 /**
  * Transactional project-card cursor allocation.
  *
@@ -38,6 +41,44 @@ export interface PendingCardCursorReservation extends CardCursorTarget {
   cursorRef: CursorRef;
 }
 
+interface TaskCardVersionCapture {
+  taskId: string;
+  version: number | null;
+  /** The card transaction whose statement bound `version`. */
+  statement?: object;
+}
+const taskCardVersionCaptures = new AsyncLocalStorage<TaskCardVersionCapture>();
+
+/**
+ * Run `run`, capturing the card revision `taskId` was stamped with by the
+ * last transaction that upserted its card: the highest revision that
+ * transaction's final statement assigned the task, which is the task's
+ * `card_change_seq` once it committed. Null when none was stamped. A retried
+ * transaction binds again from its own statement, so the attempt that
+ * commits is the one reported.
+ */
+export async function captureTaskCardVersion<T>(
+  taskId: string,
+  run: () => Promise<T>,
+): Promise<{ value: T; version: number | null }> {
+  const capture: TaskCardVersionCapture = { taskId, version: null };
+  const value = await taskCardVersionCaptures.run(capture, run);
+  return { value, version: capture.version };
+}
+
+function captureTaskCardCursor(tx: AppDbOrTx, taskId: string, ref: CursorRef) {
+  const capture = taskCardVersionCaptures.getStore();
+  if (capture?.taskId !== taskId) return;
+  const statement = taskCardTransactionState(tx);
+  bindCardCursor(tx, ref, (version) => {
+    if (capture.statement !== statement) {
+      capture.statement = statement;
+      capture.version = version;
+    } else if (version !== null)
+      capture.version = capture.version === null ? version : Math.max(capture.version, version);
+  });
+}
+
 export function registerTaskCardUpsert(
   tx: AppDbOrTx,
   target: CardCursorTarget,
@@ -45,6 +86,7 @@ export function registerTaskCardUpsert(
 ): CursorRef {
   const ref = registerUpsertIntent(tx, target, options);
   recordBrowserCommandCursor(tx as Tx, target.taskId, ref);
+  captureTaskCardCursor(tx, target.taskId, ref);
   if (options.boundaryFrame !== true) noteOwnerCardCursor(tx, target.taskId);
   return ref;
 }
@@ -56,6 +98,7 @@ export function recordPendingCardCursor(
 ): CursorRef {
   mergeCardCursorOptions(tx, reservation.cursorRef, options);
   recordBrowserCommandCursor(tx, reservation.taskId, reservation.cursorRef);
+  captureTaskCardCursor(tx, reservation.taskId, reservation.cursorRef);
   if (options.boundaryFrame !== true) noteOwnerCardCursor(tx, reservation.taskId);
   return reservation.cursorRef;
 }
