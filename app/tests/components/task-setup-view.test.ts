@@ -13,7 +13,7 @@ import type { AgentConfig } from "@/server/db/json-types";
 import type { TaskSetupFieldUpdate } from "@/lib/task-setup-edits";
 import { TaskEntityCache } from "@/lib/task-entity-cache";
 import { taskEntityFixture, taskSnapshotEnvelope } from "../helpers/task-entity";
-import { callChild, jsxNodes } from "../helpers/shallow-component";
+import { callChild, jsxNodes, jsxText } from "../helpers/shallow-component";
 
 const harness = await vi.hoisted(async () => {
   const { shallowHooks } = await import("../helpers/shallow-hooks");
@@ -2411,7 +2411,7 @@ describe("repository pair in a project with remotes", () => {
     expect(ui.message()).toBe('Branch "goal/x-y" does not exist on another.');
     expect(ui.goDisabled()).toBe(true);
     const button = create();
-    expect(button?.props.children).toContain("trunk");
+    expect(jsxText(button)).toBe("Create from trunk");
     button?.props.onClick?.();
     await ui.settle();
     expect(fakes.update.mock.calls.at(-1)).toEqual([
@@ -4344,7 +4344,7 @@ describe("repository pair in a project with remotes", () => {
       expect(ui.message()).toBe(missingLine);
       await ui.choose({ remoteId: "r-another", branch: "feat/x-z" });
       await ui.commit();
-      expect(createButton(ui)?.props.children).toContain("develop");
+      expect(jsxText(createButton(ui))).toBe("Create from develop");
     });
 
     it("offers no Create once another editor saved the pair again, and a forced press sends nothing", async () => {

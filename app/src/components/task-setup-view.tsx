@@ -3696,9 +3696,13 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                           {checkLine}
                         </span>
                         {createCandidate !== null && heldCheckRetry === null && (
+                          // The source is a branch name of any length: the
+                          // button keeps to the row, its label wrapping on a
+                          // phone and truncated beside the field from `sm`.
                           <Button
                             size="xs"
                             variant="outline"
+                            className="h-auto min-h-6 max-w-full min-w-0 shrink py-0.5 text-left whitespace-normal sm:h-6 sm:py-0"
                             data-testid="task-setup-base-branch-create"
                             aria-disabled={creatingBase || undefined}
                             onMouseDown={(event) => {
@@ -3713,7 +3717,12 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                               icon={GitBranchPlus}
                               className="size-3"
                             />
-                            Create from {createCandidate.sourceDefault}
+                            <span
+                              className="min-w-0 wrap-anywhere sm:truncate"
+                              title={`Create from ${createCandidate.sourceDefault}`}
+                            >
+                              Create from {createCandidate.sourceDefault}
+                            </span>
                           </Button>
                         )}
                         {checkLineRetry && (

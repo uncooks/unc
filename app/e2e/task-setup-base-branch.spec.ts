@@ -2946,6 +2946,11 @@ const INSTALLATION_PERMISSIONS = {
   administration: "read",
 } as const;
 const TYPED = "feat/x-y";
+/** Branch names longer than a phone's row, for the row's layout. */
+const LONG_SOURCE =
+  "release/2026/customer-platform-integration/harden-installation-reconciliation-and-provider-dispatch";
+const LONG_TARGET =
+  "feature/customer-platform-integration/goal-provisioning-with-an-unbreakably-long-branch-name";
 
 /**
  * A goal's new base branch, end to end through the real router: the scoped
@@ -2975,7 +2980,7 @@ test.describe("task setup: a goal's new base branch through the real router", ()
     bRemoteId: string;
   }
   const fixtures = new Map<string, Fixture>();
-  const provider = branchPolicyProvider();
+  const provider = branchPolicyProvider({ exists: (_, branch) => branch !== LONG_TARGET });
   let runtime: FakeRuntime | null = null;
 
   async function apiClient(page: Page) {
@@ -3196,7 +3201,15 @@ test.describe("task setup: a goal's new base branch through the real router", ()
     const client = await apiClient(page);
     const unique = `${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
     // Separate projects keep each case's stored branch observations apart.
-    for (const name of ["journey-desktop", "journey-mobile", "veto", "signing", "misc", "single"]) {
+    for (const name of [
+      "journey-desktop",
+      "journey-mobile",
+      "veto",
+      "signing",
+      "misc",
+      "single",
+      "long",
+    ]) {
       const single = name === "single";
       const project = await client.project.createForAccount.mutate({
         accountId: seed.organizationId,
@@ -3217,7 +3230,8 @@ test.describe("task setup: a goal's new base branch through the real router", ()
         });
       // A project's first remote is origin, and its default.
       const aRemoteId = single ? "" : (await attach("origin", aUrl(), "main", A_ID)).id;
-      const bRemoteId = (await attach(single ? "origin" : "b", bUrl(), "develop", B_ID)).id;
+      const bDefault = name === "long" ? LONG_SOURCE : "develop";
+      const bRemoteId = (await attach(single ? "origin" : "b", bUrl(), bDefault, B_ID)).id;
       const role = await client.role.create.mutate({
         projectId: project.id,
         name: "Coordinator",
@@ -3267,6 +3281,11 @@ test.describe("task setup: a goal's new base branch through the real router", ()
       permissions: { ...INSTALLATION_PERMISSIONS },
       repositories: repositories.map(({ fullName, repoId }) => ({ id: Number(repoId), fullName })),
     });
+    // The fake names the installation's account `e2e-owner`, not the seeded
+    // login. Refresh takes that in now: otherwise the first reconcile (queued
+    // by any refused mint) changes the installation's lifecycle, and a branch
+    // check in flight then fails as a changed connection.
+    await client.accountGithubApp.refreshCoverage.mutate({ integrationId });
     runtime = await connectRuntime(client, POLICY_RUNTIME_CAPABILITIES);
 
     // Both remotes are ready on the setup's own readiness, with no patch.
@@ -3619,6 +3638,81 @@ test.describe("task setup: a goal's new base branch through the real router", ()
     ).toBe(true);
   });
 
+  test("at 390px a long source and target keep to the row through Create, consent, a keyboard Retry and Go", async ({
+    page,
+  }, info) => {
+    test.setTimeout(150_000);
+    await page.setViewportSize({ width: 390, height: 844 });
+    const client = await apiClient(page);
+    const target = fixture("long");
+    const { projectId } = target;
+    const view = ui(page);
+    const gate = await gateCommandProcedure(page, "task.startTask");
+    /** No horizontal scroll, and each part inside the viewport, shown whole. */
+    const fits = async (...parts: Locator[]) => {
+      expect(
+        await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+      ).toBe(true);
+      for (const part of parts) {
+        const box = await part.boundingBox();
+        if (!box) throw new Error("Expected a shown part");
+        expect(box.x).toBeGreaterThanOrEqual(0);
+        expect(box.x + box.width).toBeLessThanOrEqual(390);
+        expect(await fullyShown(part)).toBe(true);
+      }
+    };
+    try {
+      const goalId = await createGoal(client, target);
+      const created = await client.task.repositorySetup.query({ projectId, taskId: goalId });
+      await client.task.update.mutate({
+        projectId,
+        taskId: goalId,
+        expectedCardChangeSeq: created.cardChangeSeq,
+        remoteId: target.bRemoteId,
+        baseBranch: LONG_SOURCE,
+      });
+      await openTask(page, goalId);
+      await expect(view.rest).toHaveText(`b/${LONG_SOURCE}`, { timeout: 20_000 });
+      await view.rest.click();
+      await view.branch.fill(LONG_TARGET);
+      await view.branch.press("Enter");
+      await expect(view.rest).toHaveText(`b/${LONG_TARGET}`);
+      await expect(view.create).toHaveText(`Create from ${LONG_SOURCE}`, { timeout: 20_000 });
+      await expect(view.line).toHaveText(`Branch "${LONG_TARGET}" does not exist on b.`);
+      const label = view.create.locator("span");
+      await fits(view.rest, view.line, view.create, label);
+      await shoot(page, info, "goal-base-long-create-mobile", view.rest, view.line, view.create);
+
+      await view.create.click();
+      const grantLine = `Will be created from ${LONG_SOURCE} when the goal starts.`;
+      await expect(view.line).toHaveText(grantLine);
+      await fits(view.rest, view.line);
+      await shoot(page, info, "goal-base-long-grant-mobile", view.rest, view.line);
+
+      // Go's read is refused: the line and its Retry keep to the row; a
+      // keyboard Retry reads the grant back, and Go starts.
+      provider.refuse(B_ID, LONG_TARGET);
+      await view.primary.click();
+      await expect(view.retry).toBeVisible({ timeout: 20_000 });
+      await expect(view.line).toContainText("HTTP 401");
+      await fits(view.rest, view.line, view.retry);
+      await shoot(page, info, "goal-base-long-retry-mobile", view.rest, view.line, view.retry);
+      expect(gate.calls).toHaveLength(0);
+      provider.refuse(B_ID, LONG_TARGET, false);
+      await view.retry.focus();
+      await page.keyboard.press("Enter");
+      await expect(view.line).toHaveText(grantLine, { timeout: 20_000 });
+      await fits(view.rest, view.line);
+      await view.primary.click();
+      await expect.poll(() => gate.calls.length).toBe(1);
+      expect(gate.calls[0]?.input).toMatchObject({ projectId, taskId: goalId });
+      await refuseStart(page, gate);
+    } finally {
+      provider.refuse(B_ID, LONG_TARGET, false);
+      await gate.dispose();
+    }
+  });
+
   test("a consented branch vetoed at Go starts only after a Retry reads the rule gone", async ({
     page,
   }) => {
@@ -3839,10 +3933,6 @@ test.describe("task setup: a goal's new base branch through the real router", ()
       permissions: { contents: "write", workflows: "write", metadata: "read" },
       repositories,
     });
-    // The server takes the new permissions in now, as Refresh does. The
-    // reconcile a refused mint queues then finds nothing to change, so it
-    // cannot move the coverage under a branch check in flight.
-    await client.accountGithubApp.refreshCoverage.mutate({ integrationId });
     try {
       provider.answer(B_ID, TYPED, "unrelated_literal_signing");
       const opsBefore = provider.ops.length;
@@ -3862,7 +3952,6 @@ test.describe("task setup: a goal's new base branch through the real router", ()
         permissions: { ...INSTALLATION_PERMISSIONS },
         repositories,
       });
-      await client.accountGithubApp.refreshCoverage.mutate({ integrationId });
     }
   });
 });
