@@ -16,7 +16,7 @@ import {
 } from "./runtime-wait";
 import { routingRuntimeNotHeldSql } from "@/server/runtime/repository-reach";
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
-import { runInBackground } from "@/server/engine/background";
+import { runAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import { describeDbError } from "@/server/db/error";
 import {
   lockFailureRecipientCandidates,
@@ -1332,8 +1332,8 @@ function createRoutingDeliveryJob(
         // Expired-lease completion can exhaust the retry budget. Never make
         // committed leases wait for the sweep's separate watchdog or publication.
         if (claimed.length)
-          runInBackground("routing exhausted sweep", () =>
-            routingWorkerBoundary(() => sweep(owner)),
+          runAfterCommit(owner, "routing exhausted sweep", (root) =>
+            routingWorkerBoundary(() => sweep(root)),
           );
         else await sweep(owner);
         return claimed;
