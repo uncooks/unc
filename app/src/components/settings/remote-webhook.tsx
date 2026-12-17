@@ -122,7 +122,7 @@ export function RemoteWebhook({ target, removal }: { target: Attachment; removal
         </p>
       ) : null}
       {manual && status.canManage ? (
-        <SettingsAttentionCallout>
+        <SettingsAttentionCallout className="text-tone-attention-text">
           <div className="flex min-w-0 flex-col items-start gap-2 wrap-anywhere">
             <p>Manual review required. {reasons[manual.code]}</p>
             <span>
@@ -144,7 +144,12 @@ export function RemoteWebhook({ target, removal }: { target: Attachment; removal
                     : ""}
               </span>
             ) : null}
-            {manual.code === "credential_unavailable" && coordinates ? (
+            {coordinates?.notBefore ? (
+              <p role="status">
+                Recovery pending. Check again after {coordinates.notBefore.toLocaleString()}.
+              </p>
+            ) : null}
+            {coordinates?.canRetry ? (
               <button
                 type="button"
                 className="btn btn-ghost"
@@ -163,10 +168,11 @@ export function RemoteWebhook({ target, removal }: { target: Attachment; removal
                 Retry with original registrar
               </button>
             ) : null}
-            {coordinates && (coordinates.hookId || coordinates.marker) ? (
+            {coordinates?.canAcknowledge ? (
               <Acknowledge
                 key={JSON.stringify([target, status.version, manual])}
-                pending={reviewPending}
+                pending={action.pending}
+                unverified={reviewPending}
                 submit={(evidence) => {
                   void action.run(verify, async () => {
                     await client.acknowledgeHook.mutate({
@@ -179,6 +185,10 @@ export function RemoteWebhook({ target, removal }: { target: Attachment; removal
                   });
                 }}
               />
+            ) : coordinates && (coordinates.hookId || coordinates.marker) ? (
+              coordinates.notBefore ? null : (
+                <p>Recovery unavailable. Check again or contact the instance operator.</p>
+              )
             ) : (
               <p>
                 Blocked. Ask the instance operator to verify this exact attempt against provider
@@ -271,7 +281,15 @@ export function RemoteWebhook({ target, removal }: { target: Attachment; removal
   );
 }
 
-function Acknowledge({ pending, submit }: { pending: boolean; submit: (value: string) => void }) {
+function Acknowledge({
+  pending,
+  unverified,
+  submit,
+}: {
+  pending: boolean;
+  unverified: boolean;
+  submit: (value: string) => void;
+}) {
   const [value, setValue] = useState("");
   const [review, setReview] = useState(false);
   if (!review)
@@ -292,11 +310,11 @@ function Acknowledge({ pending, submit }: { pending: boolean; submit: (value: st
         Confirm the exact hook was removed or creation was definitively rejected. Enter a nonsecret
         audit reference, not a token or callback.
         <input
-          className="mt-2 w-full rounded-8 border bg-transparent p-2"
+          className="mt-2 w-full rounded-8 border bg-transparent p-2 text-tone-attention-text"
           aria-label="Verification evidence"
           maxLength={512}
           value={value}
-          disabled={pending}
+          readOnly={pending}
           onChange={(e) => {
             setValue(e.target.value);
           }}
@@ -305,12 +323,12 @@ function Acknowledge({ pending, submit }: { pending: boolean; submit: (value: st
       <button
         type="button"
         className="btn btn-attention"
-        disabled={pending || !value.trim()}
+        disabled={unverified || !value.trim()}
         onClick={() => {
           submit(value.trim());
         }}
       >
-        Acknowledge cleanup
+        <span className="text-tone-attention-text">Acknowledge cleanup</span>
       </button>
     </>
   );

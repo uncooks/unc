@@ -1018,6 +1018,11 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       switch (signal.type) {
         case "projectListChanged":
           cancelAllHistoricalBranchOpens();
+          void trackResourceRead(
+            observeClientWork(
+              utils.directory.integrationCapabilities.invalidate(undefined, replaceColdRead),
+            ),
+          );
           void markProjectMembershipChanged(queryClient);
           pendingRef.current.projectList = true;
           scheduleFlush();

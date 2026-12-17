@@ -995,7 +995,7 @@ function RetirementStatus({ status }: { status: NonNullable<Retirement> }) {
     );
   const { block, owner } = status;
   return (
-    <SettingsAttentionCallout>
+    <SettingsAttentionCallout className="text-tone-attention-text">
       Manual review required. Ask an administrator to verify the hook on this repository and resolve
       the block before checking again.
       <span className="block wrap-anywhere">

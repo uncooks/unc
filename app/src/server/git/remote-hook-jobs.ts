@@ -1255,15 +1255,14 @@ async function rearmRotatedCleanup(
   }
 }
 
-/** @public Settings-facing retry after authorization. This does not acknowledge provider resolution. */
-export async function retryRemoteHookCleanupWithVerifiedRegistrar(
+async function retryableCleanup(
   tx: Tx,
   ref: RemoteRef,
   input: { cleanupId: string; expectedManualGeneration: string },
   resolve: ResolveRemoteHookCleanupWitness,
-): Promise<boolean> {
-  if (!(await lockCleanupOwner(tx, ref))) return false;
-  const [row] = await tx
+  lock: boolean,
+) {
+  const query = tx
     .select()
     .from(cleanups)
     .where(
@@ -1274,9 +1273,9 @@ export async function retryRemoteHookCleanupWithVerifiedRegistrar(
         sql`${cleanups.manualBlock}->>'generation' = ${input.expectedManualGeneration}`,
         isNull(cleanups.manualResolution),
       ),
-    )
-    .for("update");
-  if (!row) return false;
+    );
+  const [row] = await (lock ? query.for("update") : query);
+  if (!row) return null;
   const target = cleanupTarget(row);
   const credential = await cleanupWitness(tx, row, resolve);
   if (
@@ -1288,7 +1287,30 @@ export async function retryRemoteHookCleanupWithVerifiedRegistrar(
       operation: row.registrationId ? "findWebhookRegistration" : "deleteWebhook",
     }))
   )
-    return false;
+    return null;
+  return row;
+}
+
+/** Read-only projection. Dispatch always rechecks under the owner and cleanup locks. */
+export async function canRetryRemoteHookCleanup(
+  tx: Tx,
+  ref: RemoteRef,
+  input: { cleanupId: string; expectedManualGeneration: string },
+  resolve: ResolveRemoteHookCleanupWitness,
+) {
+  return !!(await retryableCleanup(tx, ref, input, resolve, false));
+}
+
+/** @public Settings-facing retry after authorization. This does not acknowledge provider resolution. */
+export async function retryRemoteHookCleanupWithVerifiedRegistrar(
+  tx: Tx,
+  ref: RemoteRef,
+  input: { cleanupId: string; expectedManualGeneration: string },
+  resolve: ResolveRemoteHookCleanupWitness,
+): Promise<boolean> {
+  if (!(await lockCleanupOwner(tx, ref))) return false;
+  const row = await retryableCleanup(tx, ref, input, resolve, true);
+  if (!row) return false;
   await tx
     .update(cleanups)
     .set({ ...cleanupWorkReset(), manualBlock: null })

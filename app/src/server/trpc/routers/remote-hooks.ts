@@ -2,7 +2,7 @@ import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { protectedProcedure } from "@/server/trpc/init";
 import type { Tx } from "@/server/task-state/tx";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql, type SQL } from "drizzle-orm";
 import {
   projectHookCleanups as cleanups,
   projectWebhookRegistrations as attempts,
@@ -18,10 +18,17 @@ import {
   registrationPending,
   RemoteHookRegistrationPendingError,
 } from "@/server/git/remote-hook-registration";
-import { retryRemoteHookCleanupWithVerifiedRegistrar } from "@/server/git/remote-hook-jobs";
+import {
+  canRetryRemoteHookCleanup,
+  retryRemoteHookCleanupWithVerifiedRegistrar,
+} from "@/server/git/remote-hook-jobs";
 import { resolveRemoteHookCleanupWitness } from "@/server/git/remote-hook-dispatch";
 import { remoteHookManualResolutionSchema } from "@/server/git/remote-hook-contracts";
-import { lockRemoteCoverage, type RemoteRef } from "@/server/git/remote-connection";
+import {
+  frozenRemoteHookSelection,
+  lockRemoteCoverage,
+  type RemoteRef,
+} from "@/server/git/remote-connection";
 import { lockRemoteSettings, stale } from "@/server/git/remote-settings-lock";
 import { lockRemoteActor, canRecover } from "@/server/git/setup-actor";
 import { remoteForgeAutomationRefInput as ref } from "@/server/integrations/forge/automation";
@@ -54,10 +61,21 @@ export async function recoveryCoordinates(
   owner: RemoteHookManualOwner,
   generation: string,
 ) {
+  // Use database time, never the browser clock, to decide whether a lease is live.
+  const future = (until: SQL): SQL<Date | null> =>
+    sql`case when ${until} > clock_timestamp() then ${until} end`.mapWith(
+      cleanups.providerDispatchLeaseUntil,
+    );
+  const cleanupUntil = sql`greatest(${cleanups.claimUntil}, ${cleanups.providerDispatchLeaseUntil})`;
+  const attemptUntil = sql`coalesce(${attempts.providerDispatchLeaseUntil}, ${attempts.createdAt} + interval '180 seconds')`;
   const [row] =
     owner.kind === "registration"
       ? await tx
           .select({
+            notBefore: future(sql`${attempts.providerDispatchLeaseUntil}`),
+            retryAfter: future(attemptUntil),
+            retryable: sql<boolean>`${attempts.purpose} = 'register' and ${attempts.state} <> 'retired'`,
+            resolvable: sql<boolean>`${attempts.state} in ('unknown', 'failed')`,
             provider: attempts.provider,
             repo: attempts.repoUrl,
             id: attempts.forgeRepoId,
@@ -77,6 +95,10 @@ export async function recoveryCoordinates(
           )
       : await tx
           .select({
+            notBefore: future(cleanupUntil),
+            retryAfter: sql<null>`null`,
+            retryable: sql<boolean>`true`,
+            resolvable: sql<boolean>`${cleanups.outcome} is null or ${cleanups.outcome} = 'gave_up'`,
             provider: cleanups.provider,
             repo: cleanups.repoUrl,
             id: cleanups.forgeRepoId,
@@ -96,16 +118,50 @@ export async function recoveryCoordinates(
             ),
           );
   if (!row || row.block?.generation !== generation || row.resolution) return null;
-  const host = URL.parse(row.repo)?.host;
-  if (!row.witness || !row.id || !host) return null;
+  const url = URL.parse(row.repo);
+  if (!row.witness || !row.id || !url?.host) return null;
+  const hookId = owner.kind === "cleanup" && row.marker ? null : row.hook;
+  const marker = row.provider === "gitlab" ? row.marker : null;
+  const hasProofTarget = !!(hookId ?? marker);
+  const retryable = row.block.code === "credential_unavailable" && row.retryable;
+  const canRetry =
+    hasProofTarget &&
+    retryable &&
+    !row.notBefore &&
+    !row.retryAfter &&
+    (owner.kind === "cleanup"
+      ? await canRetryRemoteHookCleanup(
+          tx,
+          ref,
+          { cleanupId: owner.cleanupId, expectedManualGeneration: generation },
+          resolveRemoteHookCleanupWitness,
+        )
+      : !!(await frozenRemoteHookSelection(
+          tx,
+          {
+            accountId: ref.accountId,
+            projectId: ref.projectId,
+            remoteId: ref.remoteId,
+            provider: row.provider,
+            origin: url.origin,
+            repoUrl: row.repo,
+            forgeRepoId: row.id,
+          },
+          row.witness,
+          ref.projectId,
+          false,
+        )));
   return {
+    canRetry,
+    canAcknowledge: hasProofTarget && row.resolvable && !row.notBefore,
+    notBefore: row.notBefore ?? (retryable ? row.retryAfter : null),
     provider: row.provider,
-    host,
+    host: url.host,
     repositoryId: row.id,
     registrar: row.witness.kind,
     integrationId: row.witness.integrationId,
-    hookId: owner.kind === "cleanup" && row.marker ? null : row.hook,
-    marker: row.provider === "gitlab" ? row.marker : null,
+    hookId,
+    marker,
   };
 }
 

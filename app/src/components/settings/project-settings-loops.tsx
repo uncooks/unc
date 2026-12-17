@@ -30,6 +30,7 @@ import {
 } from "@/components/ui/settings";
 import { useSettingsSubview } from "./settings-modal-shell";
 import { LoopEditorView } from "./loop-editor";
+import { RemoteSurfacesRetry } from "@/components/repository-cutover";
 import { useRemoteSurfaces } from "@/hooks/use-remote-surfaces";
 import { ForgeAutomationStatus, RemoteForge } from "./forge-automation";
 import { LoopEventsView } from "./loop-events";
@@ -87,13 +88,25 @@ export function LoopSubscriptionAutomationWarning() {
 }
 export function ProjectSettingsLoops({ projectId }: { projectId: string }) {
   const loops = trpc.loop.list.useQuery({ projectId });
-  const { surfaces } = useRemoteSurfaces();
+  const setup = useRemoteSurfaces();
+  const { surfaces } = setup;
   const project = trpc.project.get.useQuery({ id: projectId }, { enabled: !!surfaces?.remotes });
   const accountId = project.data?.accountId ?? "";
   const remotes = trpc.projectRemotes.get.useQuery(
     { accountId, projectId },
     { enabled: !!surfaces?.remotes && !!accountId },
   );
+  const failedSetup = setup.error
+    ? setup.retry
+    : surfaces?.remotes && project.error
+      ? () => {
+          void project.refetch();
+        }
+      : surfaces?.remotes && remotes.error
+        ? () => {
+            void remotes.refetch();
+          }
+        : null;
   const attached = remotes.data?.remotes.filter((r) => r.state === "attached") ?? [];
   const automation = trpc.project.forgeAutomation.useQuery(
     { projectId },
@@ -235,6 +248,7 @@ export function ProjectSettingsLoops({ projectId }: { projectId: string }) {
       }
     >
       <LoopSubscriptionAutomationWarning />
+      {failedSetup ? <RemoteSurfacesRetry onRetry={failedSetup} /> : null}
       {surfaces?.remotes === false ? (
         <ForgeAutomationStatus projectId={projectId} notice />
       ) : surfaces?.remotes && surfaces.forge ? (

@@ -220,10 +220,6 @@ function remoteProcedure(name: string): RemoteProcedure | null {
   return names.find((candidate) => candidate === name) ?? null;
 }
 
-function owned(path: string): boolean {
-  return path === SURFACES_PATH || path.startsWith(REMOTES_PREFIX);
-}
-
 function errorShape(code: TRPC_ERROR_CODE_KEY, message: string, path: string): ErrorShape {
   return {
     code: TRPC_ERROR_CODES_BY_KEY[code],
@@ -420,6 +416,15 @@ export class RemoteFixtures {
   };
   /** Makes every coverage read fail with a coded internal error. */
   coverageFails = false;
+  memberOnly = false;
+  unavailable: "surfaces" | "get" | null = null;
+  private owned(path: string): boolean {
+    return (
+      path === SURFACES_PATH ||
+      path.startsWith(REMOTES_PREFIX) ||
+      (this.memberOnly && path === "directory.integrationCapabilities")
+    );
+  }
   private seq = 0;
   private remoteSerial = 0;
   private forgeSerial = 0;
@@ -1082,6 +1087,16 @@ export class RemoteFixtures {
         throw new Refusal("CONFLICT", SETUP_CHANGED_MESSAGE);
       row.cleanup = {
         ...block,
+        ...("recovery" in block && block.recovery
+          ? {
+              recovery: {
+                ...block.recovery,
+                canRetry: false,
+                canAcknowledge: false,
+                notBefore: new Date("2099-01-02T03:04:05Z"),
+              },
+            }
+          : {}),
         block: { generation: crypto.randomUUID(), code: "callback_changed" },
       };
       return Promise.resolve({ queued: true });
@@ -1284,6 +1299,27 @@ export class RemoteFixtures {
   }
 
   private async answer(operation: Operation): Promise<Answer> {
+    if (operation.path === "directory.integrationCapabilities") {
+      const data: RouterOutputs["directory"]["integrationCapabilities"] = { canManage: false };
+      return { kind: "result", data };
+    }
+    if (
+      (operation.path === SURFACES_PATH && this.unavailable === "surfaces") ||
+      (operation.path === "projectRemotes.get" && this.unavailable === "get")
+    ) {
+      const shape = errorShape(
+        "INTERNAL_SERVER_ERROR",
+        INTERNAL_SERVER_ERROR_MESSAGE,
+        operation.path,
+      );
+      this.served.push({
+        path: operation.path,
+        code: shape.data.code,
+        message: shape.message,
+        status: shape.data.httpStatus,
+      });
+      return { kind: "error", shape };
+    }
     if (operation.path === SURFACES_PATH) {
       const held = this.surfaceHolds.shift();
       const arrived = { ...this.surfaces };
@@ -1374,7 +1410,7 @@ export class RemoteFixtures {
       seq: this.seq,
       path: operation.path,
       type,
-      owner: owned(operation.path) ? "fixture" : "real",
+      owner: this.owned(operation.path) ? "fixture" : "real",
       input: operation.input,
     };
     this.calls.push(entry);
@@ -1403,7 +1439,7 @@ export class RemoteFixtures {
       const parsed = parseOperations(route.request());
       const entries = parsed.operations.map((operation) => this.record(operation, parsed.type));
       this.byRequest.set(route.request(), { batch: parsed.batch, entries });
-      if (!parsed.operations.some((operation) => owned(operation.path))) {
+      if (!parsed.operations.some((operation) => this.owned(operation.path))) {
         await route.fallback();
         return;
       }
@@ -1427,11 +1463,11 @@ export class RemoteFixtures {
   ): Promise<void> {
     if (!parsed.batch && parsed.operations.length !== 1)
       throw new Error(`unbatched request for ${String(parsed.operations.length)} paths`);
-    const real = parsed.operations.filter((operation) => !owned(operation.path));
+    const real = parsed.operations.filter((operation) => !this.owned(operation.path));
     const [answers, forwarded] = await Promise.all([
       Promise.all(
         parsed.operations.map((operation) =>
-          owned(operation.path) ? this.answer(operation) : Promise.resolve(null),
+          this.owned(operation.path) ? this.answer(operation) : Promise.resolve(null),
         ),
       ),
       real.length > 0 ? this.forward(route, parsed, real) : Promise.resolve(null),

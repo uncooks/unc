@@ -2068,6 +2068,30 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     }
   });
 
+  for (const failed of ["surfaces", "get"] as const) {
+    test(`attachment Loops retries a failed ${failed} read without scalar fallback`, async ({
+      page,
+    }) => {
+      const f = await start(page);
+      f.surfaces.forge = true;
+      const project = await realProject(page, "loops-retry");
+      f.seedRemote(project, { name: "origin", repoUrl: repoUrl("loops") });
+      f.unavailable = failed;
+      await page.goto(`/home?projectId=${project.id}&settings=loops`);
+      const loops = page.getByTestId("project-settings-loops");
+      const retry = loops.getByTestId("remote-surfaces-retry");
+      await expect(retry).toBeVisible({ timeout: UI_TIMEOUT });
+      await loops.getByPlaceholder("Search loops").fill("example");
+      f.unavailable = null;
+      await retry.getByRole("button", { name: "Retry" }).click();
+      await expect(loops.getByRole("button", { name: "Forge events" })).toBeVisible();
+      await expect(loops.getByTestId("forge-automation-notice")).toContainText("acme-rf/loops");
+      await expect(loops.getByPlaceholder("Search loops")).toHaveValue("example");
+      expect(f.callsTo("project.forgeAutomation")).toEqual([]);
+      expect(f.callsTo("projectRemotes.connectForgeAutomation")).toEqual([]);
+    });
+  }
+
   test("attachment notices stream, open only B and clear; missing targets never open A", async ({
     page,
   }) => {
@@ -2203,6 +2227,9 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       host: "github.com",
       hookId: null,
       marker: null,
+      canRetry: false,
+      canAcknowledge: false,
+      notBefore: null,
     };
     await openSettings(page, project.id, "desktop");
     const section = await remotesSection(page);
@@ -2342,6 +2369,24 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       const status = f.automation(project.id, b).status;
       await panel.getByTestId("forge-automation-change").click();
       await expect(editor).toBeVisible();
+      const adminHint = page.getByText("Ask an organization admin to configure automation.");
+      const membership = () =>
+        publishUserSignal(page, { kind: "projectListChanged", accountId: seed.organizationId });
+      f.memberOnly = true;
+      await membership();
+      await expect(adminHint).toBeVisible();
+      await expect(editor).toHaveCount(0);
+      f.memberOnly = false;
+      await membership();
+      await expect(editor).toBeVisible();
+      // Even if the membership signal is delayed, Save must verify write access.
+      f.memberOnly = true;
+      await editor.getByRole("button", { name: "Connect", exact: true }).click();
+      await expect(adminHint).toBeVisible();
+      expect(inputsOf(f, "projectRemotes.connectForgeAutomation")).toHaveLength(1);
+      f.memberOnly = false;
+      await membership();
+      await expect(editor).toBeVisible();
       status.authorityVersion = "b".repeat(64);
       await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
       await expect(editor).toHaveCount(0);
@@ -2414,31 +2459,68 @@ test.describe("Project settings — project remotes on the fixture contract", ()
           integrationId: "original",
           hookId: "987",
           marker: null,
+          canRetry: false,
+          canAcknowledge: false,
+          notBefore: new Date("2099-01-02T03:04:05Z"),
         },
       });
       const secondCheck = f.hold("removalPreflight");
+      const secondSignal = f.mark();
       await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
       await secondCheck.arrived;
       warm.release();
       secondCheck.release();
       await expect(retirement).toContainText("actual-blocker");
       await expect(retirement).not.toContainText("different-owner");
-      await retirement
-        .getByRole("button", { name: "Retry with original registrar" })
-        .press("Enter");
+      async function finishLease(canRetry: boolean) {
+        await expect(retirement).toContainText("Recovery pending. Check again after");
+        await expect(retirement).toContainText("2099");
+        await expect(
+          retirement.getByRole("button", { name: "Retry with original registrar" }),
+        ).toHaveCount(0);
+        await expect(retirement.getByRole("button", { name: "Verify manually" })).toHaveCount(0);
+        const waiting = f.remotesOf(project.id).find((row) => row.id === b)?.cleanup;
+        if (waiting?.kind !== "manual" || !("recovery" in waiting) || !waiting.recovery)
+          throw new Error("Missing recovery lease");
+        f.hookCleanup(project.id, "second", {
+          ...waiting,
+          recovery: { ...waiting.recovery, notBefore: null, canRetry, canAcknowledge: true },
+        });
+        await retirement.getByRole("button", { name: "Check again" }).click();
+      }
+      // Finish the signal's batched refetch before simulating lease expiry.
+      await expect
+        .poll(() => callsFor(f, "projectRemotes.get", project.id, secondSignal)[0]?.outcome?.kind)
+        .toBe("result");
+      await finishLease(true);
+      const retry = retirement.getByRole("button", { name: "Retry with original registrar" });
+      await expect(retry).toBeEnabled();
+      await retry.press("Enter");
       await expect(retirement).toContainText("Callback changed");
+      await finishLease(false);
       await retirement.getByRole("button", { name: "Verify manually" }).press("Enter");
       const evidence = retirement.getByLabel("Verification evidence");
-      await evidence.fill("Audit reference 42");
+      await evidence.click();
+      await page.keyboard.type("Audit reference 42");
+      await expect(evidence).toBeFocused();
+      const background = f.mark();
       const unchanged = f.hold("removalPreflight");
       await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
       await unchanged.arrived;
       const acknowledge = retirement.getByRole("button", { name: "Acknowledge cleanup" });
       await expect(acknowledge).toBeDisabled();
       await expect(evidence).toHaveValue("Audit reference 42");
+      await expect(evidence).toBeFocused();
       unchanged.release();
       await expect(acknowledge).toBeEnabled();
       await expect(evidence).toHaveValue("Audit reference 42");
+      await expect(evidence).toBeFocused();
+      await page.keyboard.press("3");
+      await expect(evidence).toHaveValue("Audit reference 423");
+      await expect
+        .poll(() => callsFor(f, "projectRemotes.get", project.id, background)[0]?.outcome?.kind)
+        .toBe("result");
+      await expect(evidence).toBeFocused();
       const old = f.remotesOf(project.id).find((row) => row.id === b)?.cleanup;
       if (old?.kind !== "manual") throw new Error("Missing manual recovery");
       f.hookCleanup(project.id, "second", {
@@ -2454,7 +2536,8 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       await retirement.evaluate((el) => {
         el.scrollIntoView({ block: "center" });
       });
-      await shot(page, "manual-cleanup", viewport, section);
+      await expect(acknowledge).toBeEnabled();
+      await shot(page, "manual-cleanup", viewport);
       await retirement.getByRole("button", { name: "Acknowledge cleanup" }).press("Enter");
       await retirement.getByRole("button", { name: "Finish removal" }).press("Enter");
       await expect(section).toContainText("Delivered by GitHub App");

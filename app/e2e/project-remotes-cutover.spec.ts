@@ -763,13 +763,16 @@ test("a selected-projects PAT covers its granted project only", async ({ page })
   await removeSubmit.click();
   await expect(dialog).toBeHidden();
   const retirement = section.getByTestId("project-remote-retirement");
-  async function review(code: string) {
+  async function review(code: string, ready?: "canRetry" | "canAcknowledge") {
     await expect
       .poll(
         async () => {
           const { version } = await api.hookStatus.query(target, deadline());
           const result = await api.removalPreflight.query({ ...target, version }, deadline());
-          return result.retirement?.kind === "manual" ? result.retirement.block.code : null;
+          const status = result.retirement;
+          if (status?.kind !== "manual") return null;
+          if (ready && !("recovery" in status && status.recovery?.[ready])) return null;
+          return status.block.code;
         },
         { timeout: CASE_TIMEOUT_MS / 3 },
       )
@@ -779,8 +782,9 @@ test("a selected-projects PAT covers its granted project only", async ({ page })
   await review("credential_unavailable");
   denyCleanup = false;
   await grantTo([projectA, projectB]);
+  await review("credential_unavailable", "canRetry");
   await retirement.getByRole("button", { name: "Retry with original registrar" }).click();
-  await review("callback_changed");
+  await review("callback_changed", "canAcknowledge");
   await expect(retirement).toContainText("fixture-hook-203");
   await retirement.getByRole("button", { name: "Verify manually" }).click();
   await retirement

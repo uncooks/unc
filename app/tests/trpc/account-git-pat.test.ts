@@ -511,6 +511,24 @@ describe("account Git PAT administration", () => {
     expect(await db.select().from(projectHookCleanups)).toEqual(before);
     expect(await db.select().from(remoteHookReconciles)).toEqual([]);
     await db.update(projectHookCleanups).set({ registrationId: null, hookId: "known" });
+    const until = new Date("2099-01-02T03:04:05.000Z");
+    await db.update(projectHookCleanups).set({
+      manualBlock: { generation, code: "callback_changed" },
+      providerDispatchLeaseUntil: until,
+    });
+    expect((await api.hookStatus(ref)).recovery).toMatchObject({
+      hookId: "known",
+      canRetry: false,
+      canAcknowledge: false,
+      notBefore: until,
+    });
+    await expect(api.acknowledgeHook(request)).rejects.toThrow();
+    await db.update(projectHookCleanups).set({ providerDispatchLeaseUntil: new Date(1) });
+    expect((await api.hookStatus(ref)).recovery).toMatchObject({
+      canRetry: false,
+      canAcknowledge: true,
+      notBefore: null,
+    });
     expect((await api.hookStatus(ref)).recovery?.hookId).toBe("known");
     expect(await api.acknowledgeHook(request)).toEqual({ resolved: true });
   });
@@ -734,6 +752,41 @@ describe("account Git PAT administration", () => {
         expect(await api.hookStatus(ref)).toMatchObject({ registrationPending: false });
       if (mode === "tie") await expect(remoteHookDispatch.prepare(db, ref)).rejects.toThrow();
       if (mode === "missing") {
+        const generation = crypto.randomUUID();
+        const claimUntil = new Date("2099-01-02T03:04:05.000Z");
+        const leaseUntil = new Date("2099-01-02T03:04:06.000Z");
+        const { version } = await api.hookStatus(ref);
+        const request = {
+          ...ref,
+          version,
+          generation,
+          owner: { kind: "cleanup" as const, cleanupId: work[0]?.id ?? "" },
+        };
+        await db.update(projectHookCleanups).set({
+          manualBlock: { generation, code: "credential_unavailable" },
+          claimToken: crypto.randomUUID(),
+          claimUntil,
+          providerDispatchLeaseUntil: leaseUntil,
+        });
+        const preflight = async () => (await api.removalPreflight({ ...ref, version })).retirement;
+        const blocked = { canRetry: false, canAcknowledge: false, notBefore: leaseUntil };
+        expect(await preflight()).toMatchObject({
+          kind: "manual",
+          owner: request.owner,
+          recovery: blocked,
+        });
+        expect((await api.hookStatus(ref)).recovery).toMatchObject(blocked);
+        await expect(api.retryHook(request)).rejects.toThrow();
+        await expect(api.acknowledgeHook({ ...request, evidence: "Too early" })).rejects.toThrow();
+        await db.update(projectHookCleanups).set({ providerDispatchLeaseUntil: new Date(1) });
+        expect(await preflight()).toMatchObject({
+          recovery: { ...blocked, notBefore: claimUntil },
+        });
+        await db.update(projectHookCleanups).set({ claimUntil: new Date(1) });
+        expect(await preflight()).toMatchObject({
+          recovery: { canRetry: true, canAcknowledge: true, notBefore: null },
+        });
+        await expect(api.retryHook(request)).resolves.toEqual({ queued: true });
         const { createRemoteAutomation } = await import("@/server/git/remote-automation");
         const { jobs } = createRemoteAutomation(db, {
           pending: () => Promise.resolve(false),

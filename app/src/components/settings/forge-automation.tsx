@@ -1,4 +1,7 @@
 "use client";
+import { useQueryClient } from "@tanstack/react-query";
+import { getQueryKey } from "@trpc/react-query";
+import { readAuthoritative } from "@/lib/authoritative-read";
 import { PendingIcon } from "@/components/ui/pending-icon";
 import { RefreshCw } from "lucide-react";
 
@@ -77,7 +80,7 @@ export function ForgeAutomationStatus({
   notice?: boolean;
 }) {
   const query = trpc.project.forgeAutomation.useQuery({ projectId });
-  const capabilities = trpc.directory.integrationCapabilities.useQuery({ projectId });
+  const permission = useForgePermission(projectId);
   const subview = useSettingsSubview();
   const settings = useSettingsModal();
   const utils = trpc.useUtils();
@@ -119,7 +122,7 @@ export function ForgeAutomationStatus({
     });
   };
   const actionClass = notice ? "btn btn-attention" : "btn btn-ghost";
-  const controls = capabilities.data?.canManage ? (
+  const controls = permission.canManage ? (
     <span className="flex shrink-0 flex-wrap gap-2">
       {!configured || !status.invalid.length ? (
         <button
@@ -139,14 +142,17 @@ export function ForgeAutomationStatus({
                 converseWorkflowId: status.choices.converseWorkflowId,
                 runAsUserId: status.choices.runAsUserId,
               };
-              void fence.ensure(actions.begin()).then(
-                () => {
+              const current = actions.begin();
+              void permission
+                .verify()
+                .then(() => fence.ensure(current))
+                .then(() => {
+                  permission.requireCurrent();
                   connect.mutate(input);
-                },
-                () => {
+                })
+                .catch(() => {
                   setGuardError(true);
-                },
-              );
+                });
             } else openForm();
           }}
         >
@@ -260,8 +266,10 @@ function ForgeAutomationForm({
   );
   const utils = trpc.useUtils();
   const connect = trpc.project.connectForgeAutomation.useMutation();
+  const permission = useForgePermission(projectId);
   if (fence.stale) return <StaleRepositoryForm onClose={onDone} />;
   if (!query.data) return <SettingsLoading />;
+  if (!permission.canManage) return <p>Ask an organization admin to configure automation.</p>;
   const { status, options } = query.data;
   if (!status) return <p>This project has no repository.</p>;
   return (
@@ -284,7 +292,10 @@ function ForgeAutomationForm({
       save={async (values, saved) => {
         if (!status.repositoryId) return false;
         try {
-          await fence.ensure(actions.begin());
+          const current = actions.begin();
+          await permission.verify();
+          await fence.ensure(current);
+          permission.requireCurrent();
         } catch {
           setGuardError(true);
           return false;
@@ -539,6 +550,41 @@ function ChoiceEditor({
 }
 
 type RemoteAutomation = inferRouterOutputs<AppRouter>["projectRemotes"]["forgeAutomation"];
+// Forge status is member-readable; unchanged choices do not establish write access.
+function useForgePermission(projectId: string) {
+  const input = { projectId };
+  const query = trpc.directory.integrationCapabilities.useQuery(input);
+  const utils = trpc.useUtils();
+  const api = utils.directory.integrationCapabilities;
+  const queryClient = useQueryClient();
+  const queryKey = getQueryKey(trpc.directory.integrationCapabilities, input, "query");
+  const requireCurrent = () => {
+    const state = queryClient.getQueryState(queryKey);
+    if (
+      !api.getData(input)?.canManage ||
+      !state ||
+      state.error ||
+      state.isInvalidated ||
+      state.fetchStatus !== "idle"
+    )
+      throw new Error("Forge permission changed");
+  };
+  const verify = async () => {
+    const fresh = await readAuthoritative({
+      queryClient,
+      queryKey,
+      read: () => utils.client.directory.integrationCapabilities.query(input),
+      join: () => api.fetch(input, { staleTime: 0 }),
+      publish: (value) => {
+        api.setData(input, value);
+      },
+      same: sameSnapshot,
+    });
+    if (!fresh.canManage) throw new Error("Forge permission changed");
+  };
+  return { canManage: !!query.data?.canManage && !query.error, verify, requireCurrent };
+}
+
 function useForgeActions(target: Attachment, initial?: RemoteAutomation) {
   const { projectId } = target;
   const utils = trpc.useUtils();
@@ -549,8 +595,7 @@ function useForgeActions(target: Attachment, initial?: RemoteAutomation) {
     refetchOnMount: "always",
   });
   useMissingProcedureRecheck(query.error);
-  const capabilities = trpc.directory.integrationCapabilities.useQuery({ projectId });
-  const canManage = !!capabilities.data?.canManage && !capabilities.error;
+  const { canManage, verify: verifyAdmin, requireCurrent } = useForgePermission(projectId);
   const { forge } = useLifecycleReads(target);
   const action = useLifecycleAction("forge", async () => {
     await Promise.all([
@@ -564,8 +609,12 @@ function useForgeActions(target: Attachment, initial?: RemoteAutomation) {
   const status = (initial ?? query.data)?.status;
   const stale =
     action.stale || !!(initial && query.data && !sameSnapshot(initial.status, query.data.status));
-  const verify = async () =>
-    !!status && canManage && !stale && sameSnapshot(status, (await forge()).status);
+  const verify = async () => {
+    if (!status || !canManage || stale || !sameSnapshot(status, (await forge()).status))
+      return false;
+    await verifyAdmin();
+    return true;
+  };
   const expectedEpoch = status?.epoch ?? "";
   const bound = {
     ...target,
@@ -575,16 +624,19 @@ function useForgeActions(target: Attachment, initial?: RemoteAutomation) {
   const connect = trpc.projectRemotes.connectForgeAutomation.useMutation();
   const save = (values: ForgeAutomationChoices, expectedChoices?: StoredForgeAutomationChoices) =>
     action.run(verify, async () => {
+      requireCurrent();
       await connect.mutateAsync({ ...bound, ...values, expectedChoices });
       return "";
     });
   const disconnect = () =>
     action.run(verify, async () => {
+      requireCurrent();
       await client.disconnectForgeAutomation.mutate({ ...target, expectedEpoch });
       return "";
     });
   const elect = () =>
     action.run(verify, async () => {
+      requireCurrent();
       await client.setForgeRoutingDefault.mutate(bound);
       return "";
     });
