@@ -4139,9 +4139,8 @@ test.describe("task setup: a goal's new base branch through the real router", ()
     await grantAndSettle(page, TYPED);
     await expect(view.line).toHaveText("Will be created from develop when the goal starts.");
 
-    // A locked goal: the same typed missing branch, Create offered while the
-    // goal is editable, offers nothing once it is locked, and no consent is
-    // recorded from a check read after the lock.
+    // Observe Create before locking this open goal. Keep setup mounted
+    // through lock delivery: remounting clears the typed intent itself.
     const locked = await createGoal(client, target);
     await openTask(page, locked);
     await expect(view.rest).toHaveText("develop", { timeout: 20_000 });

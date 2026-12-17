@@ -2379,6 +2379,79 @@ describe("repository pair in a project with remotes", () => {
     },
   );
 
+  it.each(["competing pin", "unchanged", "local Other in flight"])(
+    "keeps the predecessor across a workflow refinement of pending Other (%s)",
+    async (scenario) => {
+      serveRepository({ ...convertedSetup, baseBranch: "develop" });
+      await observeTaskMeta();
+      const ui = pairUi();
+      await ui.settle();
+      expect(ui.pair().value).toEqual({ remoteId: "r-origin", branch: "develop" });
+      const held = Promise.withResolvers<undefined>();
+      const local = scenario === "local Other in flight";
+      if (local) {
+        const save = fakes.setTaskKind.getMockImplementation();
+        fakes.setTaskKind.mockImplementationOnce(async (input: KindWrite) => {
+          await held.promise;
+          await save?.(input);
+        });
+      } else {
+        fakes.setApproval.mockImplementationOnce(() => held.promise);
+        ui.approval().onCheckedChange?.(true);
+        await ui.settle();
+        expect(fakes.setApproval).toHaveBeenCalledOnce();
+      }
+      ui.type().onValueChange?.(["answer"]);
+      await ui.settle();
+      expect(ui.type().value).toEqual(["answer"]);
+      expect(ui.pairNodes()).toEqual([]);
+      if (scenario === "competing pin") {
+        repo.server = {
+          ...repo.server,
+          cardChangeSeq: 6,
+          remoteId: "r-another",
+          baseBranch: "main",
+        };
+        await serveSetup();
+        await ui.settle();
+      }
+      expect(ui.pairNodes()).toEqual([]);
+      ui.workflow().onSelectWorkflow?.("B");
+      await ui.settle();
+      expect(ui.pairNodes()).toEqual([]);
+      expect(fakes.setTaskKind).toHaveBeenCalledTimes(local ? 1 : 0);
+      if (scenario === "competing pin") {
+        ui.go();
+        await ui.settle();
+      }
+      held.resolve(undefined);
+      await ui.settle();
+      if (scenario === "competing pin") {
+        expect(fakes.setTaskKind).not.toHaveBeenCalled();
+        expect(fakes.errorToast).toHaveBeenCalledWith(REPOSITORY_CHANGED);
+        expect(fakes.update).not.toHaveBeenCalled();
+        expect(fakes.enqueue).not.toHaveBeenCalled();
+        expect(repo.server).toMatchObject({
+          remoteId: "r-another",
+          baseBranch: "main",
+          identity: { deliveryCode: "required" },
+        });
+      } else {
+        expect(fakes.setTaskKind).toHaveBeenCalledTimes(local ? 2 : 1);
+        expect(fakes.setTaskKind).toHaveBeenLastCalledWith({
+          ...kindWrite("answer")[0],
+          workflowId: "B",
+          expectedCardChangeSeq: local ? 6 : 5,
+        });
+        expect(repo.server).toMatchObject({
+          remoteId: null,
+          baseBranch: null,
+          identity: { workflowId: "B", deliveryCode: "not_required" },
+        });
+      }
+    },
+  );
+
   it("lets a queued Other clear this editor's acknowledged replacement pin", async () => {
     serveRepository({ ...convertedSetup, baseBranch: "develop" });
     const ui = pairUi();

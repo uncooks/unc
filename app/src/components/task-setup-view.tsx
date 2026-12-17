@@ -1436,7 +1436,14 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   // both enqueue a complete target identity, and one `task.setTaskKind`
   // writes it. Read back from the meta slice alone, so the acknowledged
   // tuple always comes from one server revision.
+  interface IdentityPredecessor {
+    identity: RepositorySetup["identity"];
+    localWrite: RepositorySetup["identity"] | null;
+    pair: RepositoryPair | null | undefined;
+    pairAcks: number;
+  }
   interface IdentityChoice {
+    predecessor?: IdentityPredecessor;
     workflowId: string | null;
     kind: TaskKind;
     deliveryCode: TaskDeliveryCode;
@@ -1463,11 +1470,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     repositoryCodeMode && repositorySetup ? codeUnavailableReason(repositorySetup) : null;
   const codeReady = repositoryCodeMode ? codeUnavailable === null : projectCodeReady;
   const codeUnavailableId = useId();
-  // The queued commit closes over the submitting render. Only successful
-  // writes in this lane may advance its identity and pin, not cache updates.
   const identityWrite = useRef<RepositorySetup["identity"] | null>(null);
-  const identityAtRender = identityWrite.current;
-  const pairAcks = repositoryWrites.current.acks;
   const identityCtl = useAsyncControl<IdentityChoice>({
     key: "identity",
     value: {
@@ -1493,9 +1496,9 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       editGuard();
       if (!id) throw new Error("Pick a workflow");
       const current =
-        identityWrite.current !== identityAtRender && identityWrite.current
+        identityWrite.current !== predecessor.localWrite && identityWrite.current
           ? identityWrite.current
-          : acknowledgedIdentity;
+          : predecessor.identity;
       if (identityEditable && (kind === "regular" || kind === "goal" || kind === "collab")) {
         const toCode = deliveryCode === "required" && current.deliveryCode !== "required";
         const deliverable = deliveryCode === "required" ? "code" : "answer";
@@ -1507,8 +1510,11 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
           if (!sameIdentity(current, setup.identity))
             throw new Error("Task type or workflow changed; reload and retry.");
           if (
-            !converted ||
-            !samePair(pairAfterWrites(savedPair, pairAcks), savedRepositoryPair(setup))
+            predecessor.pair === undefined ||
+            !samePair(
+              pairAfterWrites(predecessor.pair, predecessor.pairAcks),
+              savedRepositoryPair(setup),
+            )
           )
             throw new Error(REPOSITORY_CHANGED);
           if (toCode) {
@@ -1567,7 +1573,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     }
     const afterPendingAnswer = next.deliveryCode === "required" && pendingAnswers.current.size > 0;
     void identityCtl
-      .set({ ...next, intent, preview, afterPendingAnswer })
+      .set({ ...next, intent, preview, afterPendingAnswer, predecessor })
       .then(() => pendingAnswers.current.delete(intent));
   };
 
@@ -1686,6 +1692,14 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       ? unreadWrite.expected
       : savedRepositoryPair(converted)
     : null;
+  // Workflow refinements keep the original choice’s predecessor through the
+  // pending overlay. Acknowledged local writes advance its identity and pin.
+  const predecessor: IdentityPredecessor = identityCtl.value.predecessor ?? {
+    identity: acknowledgedIdentity,
+    localWrite: identityWrite.current,
+    pair: converted ? savedPair : undefined,
+    pairAcks: repositoryWrites.current.acks,
+  };
   const restingPair = enteringCode
     ? identityCtl.value.preview
     : converted
