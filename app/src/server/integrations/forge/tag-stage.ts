@@ -176,6 +176,7 @@ export async function tagEvidence(
     stage.s.state !== "admitted" ||
     stage.s.refusal ||
     stage.s.birth !== ref.birth ||
+    !birth.s.authority ||
     birth.s.birth !== ref.birth ||
     birth.s.repo !== stage.s.repo ||
     birth.s.revision.key !== stage.s.revision.key ||
@@ -273,7 +274,10 @@ export async function reserveTagStage(
         s.head = old.head;
         s.owner = old.owner;
         s.excluded = old.excluded;
-        if (old.refusal && old.refusal !== "not_eligible") s.refusal = old.refusal;
+        // A terminal birth no longer captures changing owner projections.
+        // Another transport cannot reopen its proof interval.
+        if (old.refusal) s.refusal = old.refusal;
+        else if (!old.authority) s.refusal = "not_eligible";
         restrictRoute(s, old);
       }
       if (

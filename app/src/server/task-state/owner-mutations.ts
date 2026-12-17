@@ -1318,11 +1318,19 @@ export async function applyTaskOwnerMutations(
           .returning();
         break;
       case "artifact": {
-        if ("refData" in mutation.changes) await beforeTagOwnerChange(tx, [task.id]);
         const [previousArtifact] = await tx
-          .select({ refData: artifacts.refData })
+          .select({ type: artifacts.type, refData: artifacts.refData, prUrl: artifacts.prUrl })
           .from(artifacts)
           .where(eq(artifacts.id, mutation.ownerId));
+        const { refData, prUrl } = mutation.changes;
+        if (
+          previousArtifact?.type === "pr" &&
+          ((prUrl !== undefined && prUrl !== previousArtifact.prUrl) ||
+            (refData &&
+              (refData.headSha !== previousArtifact.refData.headSha ||
+                refData.headBranch !== previousArtifact.refData.headBranch)))
+        )
+          await beforeTagOwnerChange(tx, [task.id]);
         updated = await tx
           .update(artifacts)
           .set({

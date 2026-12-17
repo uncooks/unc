@@ -245,13 +245,15 @@ async function prove(
   await emit(tx, s, p, result);
 }
 
-const dueTags = dueProofSql(sql`clock_timestamp()`);
+const proofClock = sql`clock_timestamp()`;
+const dueTags = dueProofSql(proofClock);
 
 export function tagJob(
   db: AppDb,
   factory: ForgeRoutingClientFactory = createForgeRoutingRuntimeClient,
 ) {
   async function claim(id: string) {
+    const { tagProofNotHeldSql } = await import("@/server/runtime/repository-reach");
     return machineTransaction(db, async (tx) => {
       if (restarting()) {
         const [sample] = await tx
@@ -267,7 +269,7 @@ export function tagJob(
       const [row] = await tx
         .select()
         .from(inbox)
-        .where(and(eq(inbox.id, id), dueTags))
+        .where(and(eq(inbox.id, id), dueTags, tagProofNotHeldSql(proofClock)))
         .for("update", { skipLocked: true });
       if (!row) return;
       const s = tagStageSchema.parse(row.accessTarget.frozen);

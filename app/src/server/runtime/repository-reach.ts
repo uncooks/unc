@@ -347,6 +347,18 @@ const routingAccount = (table: RoutingOwner) =>
     ? sql`(SELECT d.account_id FROM integration_inbox_deliveries d WHERE d.id = task_input_mailbox.delivery_id)`
     : sql`integration_inbox_deliveries.account_id`;
 
+function tagProofNeedsRuntimeSql(clock: SQL) {
+  return sql`(${tagProofLiveSql}
+    and coalesce((access_target#>>'{frozen,failed}')::numeric+86400000>extract(epoch from ${clock}::timestamptz)*1000,true))`;
+}
+
+export function tagProofNotHeldSql(clock: SQL) {
+  const account = sql`integration_inbox.account_id`;
+  return sql`(not ${tagProofNeedsRuntimeSql(clock)}
+    or not ${repositoryRuntimeWaitableSql(account, clock, TAG_READ)}
+    or ${repositoryRuntimeNotHeldSql(account, clock, true, TAG_READ)})`;
+}
+
 export function routingRuntimeNotHeldSql(table: RoutingOwner, now?: Date | SQL): SQL<boolean> {
   const account = sql`owner.account_id`;
   const bound =
@@ -808,8 +820,7 @@ export function runtimeRepositoryDemandSql(
     }
     OR ${
       pinnedCi
-        ? sql`exists(select from integration_inbox where ${dueProofSql(clock)} and ${tagProofLiveSql}
-     and coalesce((access_target#>>'{frozen,failed}')::numeric+86400000>extract(epoch from ${clock}::timestamptz)*1000,true)
+        ? sql`exists(select from integration_inbox where ${dueProofSql(clock)} and ${tagProofNeedsRuntimeSql(clock)}
      and ${repositoryServingRuntimeSql(sql`integration_inbox.account_id`, null, now, TAG_READ)}=${runtimeId})
      OR exists(select from integration_inbox_deliveries where ${openDelivery} and retry_gave_up_at is null
      and (${sql.join(dueRowRanges("integration_inbox_deliveries", STANDARD_DUE, clock), sql` OR `)})

@@ -3973,6 +3973,69 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
+    it("held tag refuses a covered copy after a credential-less birth and later first witness", async () => {
+      const row = await remote("a", "ra", "shared");
+      await installApp(["a"]);
+      const source = await activate(row);
+      consumer = createForgeRemoteIngress({ stageVerified });
+      await first.query("delete from account_integration_projects where project_id='a'");
+      expect((await signedDirect(source, "original", githubTag(), "push")).status).toBe(200);
+      const stages = () =>
+        first.query(
+          "select access_target#>>'{frozen,state}' state, access_target#>>'{frozen,refusal}' refusal, access_target#>>'{frozen,authority}' is not null covered from integration_inbox where event_type='github.tag.state' order by covered",
+        );
+      const original = { state: "admitted", refusal: "not_eligible", covered: false };
+      expect(await stages()).toEqual([original]);
+      const { b } = await preparePinnedPrOwner("comment.created", headSha);
+      expect((await signedDirect(b, "later", githubTag(), "push")).status).toBe(200);
+      await tagJob(second.db).drain();
+      expect(await stages()).toEqual([original, { ...original, covered: true }]);
+      expect(
+        await first.query(
+          "select id from integration_inbox where connection_key='forge-confirmed-tag:v1'",
+        ),
+      ).toHaveLength(0);
+      expect(await deliveries()).toHaveLength(0);
+    });
+
+    it("held tag rolls back input and winner when the claim expires after the proof check", async () => {
+      const { b } = await preparePinnedPrOwner("comment.created", headSha);
+      await publishPinnedPrFollowup(b, "tag", true);
+      consumer = createForgeRemoteIngress({ stageVerified });
+      expect((await signedDirect(b, "push", githubTag(), "push")).status).toBe(200);
+      await tagJob(second.db).drain();
+      await first.query("create schema expired_proof");
+      await first.query(
+        "create function expired_proof.clock_timestamp() returns timestamptz language sql as $$ select pg_catalog.clock_timestamp() + interval '1 hour' $$",
+      );
+      const adapter = await import("@/server/integrations/forge/tag-delivery");
+      const settle = adapter.settleTagDelivery;
+      const spy = vi.spyOn(adapter, "settleTagDelivery").mockImplementationOnce(async (...args) => {
+        await settle(...args);
+        await args[0].execute(sql`set local search_path to expired_proof, public, pg_catalog`);
+      });
+      try {
+        await expect(processPending()).rejects.toThrow("integration_routing_failed");
+        expect(spy).toHaveBeenCalledOnce();
+      } finally {
+        spy.mockRestore();
+      }
+      expect(await deliveries()).toMatchObject([{ status: "pending", decision: null }]);
+      expect(await first.db.select().from(taskInputMailbox)).toHaveLength(0);
+      expect(await aliases()).toHaveLength(0);
+      await first.query("update integration_inbox_deliveries set claim_until=to_timestamp(1)");
+      await processPending();
+      expect(await deliveries()).toMatchObject([
+        { status: "pending", retryLastError: "lease_expired", decision: null },
+      ]);
+      await first.query(
+        "update integration_inbox_deliveries set due_at=to_timestamp(1),retry_not_before=null",
+      );
+      await processPending();
+      expect(await first.db.select().from(taskInputMailbox)).toHaveLength(1);
+      expect(await aliases()).toHaveLength(1);
+    });
+
     it.each(["unlock", "defer"])(
       "held tag retries only DB settlement on an evidence lock (%s)",
       async (mode) => {
@@ -4711,6 +4774,12 @@ describePostgres("remote webhook transport", () => {
         released_at: revisionTime,
       };
       expect((await signedDirect(b, "pending", release, "Release Hook")).status).toBe(200);
+      await first.query("update runtimes set status='idle' where id=$1", [runtimeId]);
+      const [proof] = await first.query<{ id: string }>(
+        "select id from integration_inbox where event_type='gitlab.release.state'",
+      );
+      expect(await m.tags.claim(must(proof, "proof").id)).toBeUndefined();
+      await m.tags.drain();
       expect(await wake()).toBe(true);
       await first.query("update project_subscriptions set enabled=false");
       expect(await wake()).toBe(false);

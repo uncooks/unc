@@ -570,6 +570,7 @@ export async function commitRoutingOwnerInput(
   });
   if (previousContext) await retainCarrierChannelContext(tx, context.inbox, previousContext);
   await settleRoutingDelivery(tx, live, "followup", null, {
+    requireLiveClaim: !!remoteRoutingEvidence(context.inbox)?.routing.tagProof,
     taskId: profile.task.id,
     appliedRevision: context.inbox.subjectRevision,
     canonicalDeliveryId: context.inbox.subjectKey ? live.id : null,

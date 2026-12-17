@@ -935,6 +935,8 @@ async function processClaimedIntegrationDeliveryInternal(
         });
         return;
       }
+      if (signedProof && caught instanceof RoutingRetry && caught.message === "lost_lease")
+        throw caught;
       if (caught instanceof MessageTextAttachmentRequired) {
         await prepareMessageTextAttachment(db, context.delivery, caught.text);
         continue;
