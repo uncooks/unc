@@ -10,6 +10,7 @@ import { decryptAppSecret } from "@/server/app-secrets";
 import type { AppDb } from "@/server/db/client";
 import {
   accounts,
+  hardDeletionRequests,
   members,
   projectGitRemotes,
   projectHookCleanups,
@@ -1397,6 +1398,37 @@ describe("remote hook registration", () => {
       actorUserId: "owner",
       evidence: "Operator verified unique orphan removal, audit ref GH-711",
     };
+    const parent = eq(hardDeletionRequests.id, ACCOUNT);
+    const child = eq(projectWebhookRegistrations.id, resolve.attemptId);
+    await db
+      .update(hardDeletionRequests)
+      .set({ dueAt: new Date(1), retryNotBefore: null })
+      .where(parent);
+    const worker = createRemoteAutomation(db).jobs.deletion;
+    const crashed = must((await worker.claim(db, { limit: 1 }))[0]);
+    expect(crashed.row.id).toBe(ACCOUNT);
+    expect(crashed.row.claimToken).toBeTruthy();
+    expect(await registration.acknowledgeManualResolution(db, verified)).toBe(false);
+    await db
+      .update(projectWebhookRegistrations)
+      .set({ providerDispatchLeaseUntil: sql`clock_timestamp()+interval '1 minute'` })
+      .where(child);
+    await db
+      .update(hardDeletionRequests)
+      .set({ claimUntil: new Date(1) })
+      .where(parent);
+    expect(await registration.acknowledgeManualResolution(db, verified)).toBe(false);
+    await db
+      .update(projectWebhookRegistrations)
+      .set({ providerDispatchLeaseUntil: new Date(1) })
+      .where(child);
+    await expect(caller.acknowledgeDeletionHook(current)).rejects.toMatchObject({
+      code: "CONFLICT",
+    });
+    expect(await caller.deletionHookStatus(current)).toContainEqual(status);
+    expect((await db.select().from(hardDeletionRequests).where(parent))[0]?.claimToken).toBe(
+      crashed.row.claimToken,
+    );
     expect(
       await registration.acknowledgeManualResolution(db, { ...verified, requestId: PROJECT }),
     ).toBe(false);
@@ -1404,6 +1436,7 @@ describe("remote hook registration", () => {
       await registration.acknowledgeManualResolution(db, { ...verified, generation: randomUUID() }),
     ).toBe(false);
     expect(await registration.acknowledgeManualResolution(db, verified)).toBe(true);
+    expect(await registration.acknowledgeManualResolution(db, verified)).toBe(false);
     expect(await db.select().from(projectWebhookRegistrations)).toMatchObject([
       {
         state: "retired",

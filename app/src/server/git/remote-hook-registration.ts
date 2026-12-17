@@ -1469,7 +1469,13 @@ async function acknowledgeManualResolution(db: AppDb, input: RemoteHookManualRes
     const account = await lockRemoteCoverage(tx, input.accountId, { deletionOwned: true });
     const id = account.deletionStartedAt ? input.accountId : input.projectId;
     const [request] = await tx
-      .select()
+      .select({
+        id: hardDeletionRequests.id,
+        kind: hardDeletionRequests.kind,
+        projectId: hardDeletionRequests.projectId,
+        blockedReason: hardDeletionRequests.blockedReason,
+        live: sql<boolean>`(${hardDeletionRequests.claimUntil} > clock_timestamp()) is true`,
+      })
       .from(hardDeletionRequests)
       .where(
         and(eq(hardDeletionRequests.accountId, input.accountId), eq(hardDeletionRequests.id, id)),
@@ -1479,7 +1485,7 @@ async function acknowledgeManualResolution(db: AppDb, input: RemoteHookManualRes
     if (request) {
       if (
         request.blockedReason ||
-        request.claimToken ||
+        request.live ||
         (account.deletionStartedAt
           ? request.kind !== "account"
           : request.projectId !== input.projectId)
