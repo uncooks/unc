@@ -81,8 +81,11 @@ export function useTaskRepositorySetup(input: {
   taskId: string;
   /** The card revision the page shows; a newer one than the setup's refetches it. */
   cardVersion: number | null | undefined;
+  /** False while there is no task to read (a caller mounted outside a task). */
+  enabled?: boolean;
 }) {
   const { projectId, taskId, cardVersion } = input;
+  const enabled = input.enabled ?? true;
   const utils = trpc.useUtils();
   const client = useQueryClient();
   const witness = repositoryReadWitness(client);
@@ -91,6 +94,7 @@ export function useTaskRepositorySetup(input: {
   const queryKey = useMemo(() => repositoryReadQueryKey("task.repositorySetup", key), [key]);
   const hash = useMemo(() => repositoryReadHash(queryKey), [queryKey]);
   const query = trpc.task.repositorySetup.useQuery(key, {
+    enabled,
     placeholderData: (previous: RepositorySetup | undefined, previousQuery) =>
       previousQuery?.queryHash === hash ? previous : undefined,
   });
@@ -153,15 +157,16 @@ export function useTaskRepositorySetup(input: {
   );
   useEffect(() => {
     // One refetch per query and card revision, by the first consumer to see it.
-    if (!cardBehind || witness.requestedCard(hash) === cardVersion) return;
+    if (!enabled || !cardBehind || witness.requestedCard(hash) === cardVersion) return;
     witness.requestCard(hash, projectId, cardVersion);
     void utils.task.repositorySetup.invalidate(key);
-  }, [cardBehind, cardVersion, hash, key, projectId, utils, witness]);
+  }, [enabled, cardBehind, cardVersion, hash, key, projectId, utils, witness]);
 
   // Read after the last repository signal, without error: the project's mode
   // and remotes are current. Confirmed also needs the task's own revision.
   // A failed refetch keeps the last answer on screen, but not editable.
   const current =
+    enabled &&
     query.data !== undefined &&
     !query.isPlaceholderData &&
     !query.isError &&

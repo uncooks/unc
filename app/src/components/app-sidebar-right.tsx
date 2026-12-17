@@ -54,6 +54,8 @@ import {
 } from "@/components/sidebar-change-row";
 import { SidebarAddColleague } from "@/components/sidebar-add-colleague";
 import { useTaskDetailReadiness } from "@/hooks/use-task-detail-readiness";
+import { useTaskRepositorySetup } from "@/hooks/use-task-repository-setup";
+import { REPOSITORY_UNVERIFIED } from "@/lib/task-repository-pair";
 import { useTaskHeavySlices } from "@/hooks/use-task-heavy-slices";
 import { useNoteTaskSeen } from "@/hooks/use-mark-task-seen";
 import {
@@ -1916,6 +1918,22 @@ function TaskRightSidebar() {
       : SIDEBAR_HEAVY_SLICES,
   });
   const data = heavySlices.data;
+  // The task's repository setup, through the same task-keyed projection the
+  // setup view reads: the goal amendment and the SSH push follow its mode and
+  // selected remote. Unknown until a current answer.
+  const repository = useTaskRepositorySetup({
+    projectId: projectId ?? "",
+    taskId: taskId ?? "",
+    cardVersion: snapshot?.task.version,
+    enabled: isTaskView,
+  });
+  const repositorySetup = repository.current ? repository.data : undefined;
+  const repositoryMode: RepositoryMode =
+    repositorySetup === undefined ? "unknown" : repositorySetup.legacy ? "legacy" : "converted";
+  const selectedRemote =
+    repositoryMode === "converted" && repositorySetup
+      ? (repositorySetup.remotes.find(({ id }) => id === repositorySetup.remoteId) ?? null)
+      : null;
   const runtimeUsage = useRuntimeUsage(data?.runtime?.id, data?.runtime?.lastUsage);
   const readiness = useTaskDetailReadiness(projectId ?? "", taskId ?? "");
   const agentsLoading = snapshotLoading || heavySlices.slices.agent === undefined;
@@ -2997,7 +3015,10 @@ function TaskRightSidebar() {
           progressNote={data.task.progressNote}
           baseBranch={data.task.baseBranch}
           defaultBranch={projectRow?.defaultBranch}
-          hasRepo={hasCodeRepo}
+          mode={repositoryMode}
+          remoteDefault={selectedRemote?.defaultBranch ?? null}
+          repository={repository}
+          hasRepo={repositoryMode === "converted" ? selectedRemote !== null : hasCodeRepo}
           goalChildren={data.taskChildren}
           childrenLoading={heavySlices.slices.taskChildren === undefined}
           planRow={planRow}
@@ -4121,6 +4142,21 @@ function TaskRightSidebar() {
                   return;
                 const trimmed = sshPushKey.trim();
                 if (trimmed.length === 0) return;
+                // With remotes, the key is sealed for the task's selected
+                // remote, read from the current projection now, never fetched;
+                // without, for the project's repository.
+                const bindingUrl =
+                  repositoryMode === "converted"
+                    ? repository.current && !repository.isHeld()
+                      ? (selectedRemote?.webUrl ?? null)
+                      : null
+                    : repositoryMode === "legacy"
+                      ? (projectRow?.repoUrl ?? "")
+                      : null;
+                if (bindingUrl === null) {
+                  toast.error(REPOSITORY_UNVERIFIED);
+                  return;
+                }
                 void (async () => {
                   try {
                     if (!projectRow) return;
@@ -4134,7 +4170,7 @@ function TaskRightSidebar() {
                       key.publicKey,
                       key.kid,
                       trimmed,
-                      sshKeyBinding(projectRow.repoUrl ?? ""),
+                      sshKeyBinding(bindingUrl),
                     );
                     gitPushSsh.mutate({
                       projectId,
@@ -4518,6 +4554,9 @@ export function SidebarTaskProgress({
   );
 }
 
+/** What the task's repository setup says about the project, once current. */
+type RepositoryMode = "unknown" | "legacy" | "converted";
+
 function GoalModeSections({
   projectId,
   taskId,
@@ -4525,6 +4564,9 @@ function GoalModeSections({
   progressNote,
   baseBranch,
   defaultBranch,
+  mode,
+  remoteDefault,
+  repository,
   hasRepo,
   goalChildren,
   planRow,
@@ -4538,6 +4580,15 @@ function GoalModeSections({
   baseBranch: string | null;
   /** Null for a repo-less project — the base-branch row falls back to a placeholder. */
   defaultBranch: string | null | undefined;
+  /**
+   * The task's repository setup: `legacy` keeps the project's default and its
+   * unscoped check; `converted` uses the selected remote's default, and the
+   * amendment decides; `unknown` shows the saved branch and submits nothing.
+   */
+  mode: RepositoryMode;
+  /** The selected remote's default branch, with remotes. */
+  remoteDefault: string | null;
+  repository: { current: boolean; isHeld: () => boolean };
   hasRepo: boolean;
   childrenLoading?: boolean;
   goalChildren: TaskItem[];
@@ -4571,7 +4622,11 @@ function GoalModeSections({
   const [baseInput, setBaseInput] = useState<string | null>(null);
   const baseValue = baseInput ?? baseBranch ?? "";
   const trimmedBase = baseValue.trim();
-  const proposedBase = trimmedBase.length > 0 ? trimmedBase : (defaultBranch ?? "");
+  // A blank branch means the default: the selected remote's with remotes,
+  // the project's without, none while the mode is unknown.
+  const fallbackBase =
+    mode === "converted" ? remoteDefault : mode === "legacy" ? (defaultBranch ?? null) : null;
+  const proposedBase = trimmedBase.length > 0 ? trimmedBase : (fallbackBase ?? "");
   const [debouncedBase, setDebouncedBase] = useState(proposedBase);
   useEffect(() => {
     const t = setTimeout(() => {
@@ -4581,18 +4636,26 @@ function GoalModeSections({
       clearTimeout(t);
     };
   }, [proposedBase]);
+  // Only a project without remotes checks the branch on its origin before
+  // submit; with remotes the amendment decides.
+  const legacyCheck = mode === "legacy";
   const { data: baseCheck, error: baseCheckError } = trpc.project.checkBranchExists.useQuery(
     { projectId, branch: debouncedBase },
-    { enabled: shouldCheckGoalBaseBranch({ hasRepo, branch: debouncedBase }) },
+    { enabled: legacyCheck && shouldCheckGoalBaseBranch({ hasRepo, branch: debouncedBase }) },
   );
-  const baseValidation = baseBranchValidation({
-    branch: proposedBase,
-    checkedBranch: debouncedBase,
-    exists: baseCheck?.exists,
-    error: baseCheckError,
-  });
-  const baseError = baseValidation.message;
+  const baseValidation = legacyCheck
+    ? baseBranchValidation({
+        branch: proposedBase,
+        checkedBranch: debouncedBase,
+        exists: baseCheck?.exists,
+        error: baseCheckError,
+      })
+    : { message: null, blocking: false };
+  const baseError =
+    baseValidation.message ?? (mode === "converted" ? (amend.error?.message ?? null) : null);
   const baseInvalid = baseValidation.blocking;
+  const baseSubmitBlocked =
+    mode === "unknown" || (mode === "converted" && trimmedBase === "" && !remoteDefault);
 
   // Same split the left sidebar's task lists use: done ≡ archived, and the done
   // ones collapse into a group. `isArchivedSidebarTask` is shared so the two
@@ -4670,7 +4733,7 @@ function GoalModeSections({
                 data-testid="goal-base-branch-trigger"
               >
                 <GitBranch className="size-3.5" />
-                <span className="font-mono">{baseBranch ?? defaultBranch ?? "base"}</span>
+                <span className="font-mono">{baseBranch ?? fallbackBase ?? "base"}</span>
               </PopoverTrigger>
               <PopoverContent align="end" className="w-60">
                 <div className="flex flex-col gap-1.5">
@@ -4683,11 +4746,12 @@ function GoalModeSections({
                     data-testid="goal-base-branch-input"
                     {...amendWrite.asyncProps}
                     className="h-7 text-base md:text-xs"
-                    placeholder={defaultBranch ?? "default"}
+                    placeholder={fallbackBase ?? "default"}
                     value={baseValue}
                     aria-invalid={baseInvalid}
                     onChange={(e) => {
                       setBaseInput(e.target.value);
+                      amend.reset();
                     }}
                   />
                   {baseError !== null && (
@@ -4704,13 +4768,19 @@ function GoalModeSections({
                     className="h-7"
                     data-testid="goal-base-branch-save"
                     disabled={
-                      !readiness.canEditSettings || amendWrite.state === "saving" || baseInvalid
+                      !readiness.canEditSettings ||
+                      amendWrite.state === "saving" ||
+                      baseInvalid ||
+                      baseSubmitBlocked
                     }
                     onClick={() => {
                       if (
                         !readiness.canEditSettings ||
                         baseInvalid ||
-                        amendWrite.state === "saving"
+                        baseSubmitBlocked ||
+                        amendWrite.state === "saving" ||
+                        !repository.current ||
+                        repository.isHeld()
                       )
                         return;
                       void amendWrite.submit(trimmedBase);
