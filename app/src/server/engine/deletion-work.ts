@@ -24,7 +24,7 @@ import { cancelDestinationRoutes } from "@/server/git/remote-hook-delivery";
 import { expireRoutingDelivery } from "@/server/integrations/routing/settlement";
 import { retireParkedInput } from "@/server/integrations/routing/owed-input";
 import { refuseMailboxDelivery } from "@/server/integrations/routing/mailbox";
-import { unresolvedDispatchSql } from "./retention/task-retention-gate";
+import { pendingRepositoryPushSql } from "./retention/task-retention-gate";
 import { retireUnsent, transportGuard } from "./input-transport";
 import { failForgeAssignment } from "./pending-input-outbox";
 import {
@@ -325,7 +325,7 @@ export async function repositoryWorkSettled(tx: Tx, { target }: Claim) {
   if (ids.length) {
     const pending = await tx.execute(sql`
     select id from git_push_requests where (project_id in ${ids} or task_id in (select id from tasks where project_id in ${ids}))
-    and (state not in ('succeeded','failed') or link_change_pending or ${unresolvedDispatchSql}) limit 1 for update of git_push_requests nowait`);
+    and ${pendingRepositoryPushSql} limit 1 for update of git_push_requests nowait`);
     if (pending.rows.length) return false;
     const effects =
       await tx.execute(sql`select e.id from task_effects e join tasks t on t.id=e.task_id

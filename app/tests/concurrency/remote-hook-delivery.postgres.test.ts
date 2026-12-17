@@ -1,3 +1,5 @@
+import { repositoryServingRuntimeSql } from "@/server/runtime/repository-reach";
+import { replyDeletionDemand } from "@/server/integrations/forge/deletion-replies";
 import { settleGitPush } from "@/server/engine/git-push-requests";
 import { createRemoteAutomation } from "@/server/git/remote-automation";
 import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
@@ -159,7 +161,7 @@ import {
   stubFakeGithubAppEnv,
 } from "../helpers/fake-github-app";
 import { installTriggerGate } from "../helpers/postgres-lock-probes";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import {
   testSignalContext,
   identifiedRuntimeSignal,
@@ -821,6 +823,7 @@ describePostgres("remote webhook transport", () => {
     let inputFrames: string[];
     let pauseIdentity: ((ack: () => void) => void) | undefined;
     let refusePost = false;
+    let pauseMarker: ((ack: () => void) => void) | undefined;
     let pausePost: ((ack: () => void) => void) | undefined;
     let acknowledgePost = false;
     let markerResult: "found" | "wrong" | "incomplete" | "ambiguous";
@@ -1016,6 +1019,7 @@ describePostgres("remote webhook transport", () => {
             );
           };
           if (op.type === "getPostingIdentity" && pauseIdentity) pauseIdentity(ack);
+          else if (op.type === "findCommentByMarker" && pauseMarker) pauseMarker(ack);
           else if (op.type === "postComment" && pausePost) pausePost(ack);
           else ack();
         });
@@ -3431,10 +3435,19 @@ describePostgres("remote webhook transport", () => {
               );
           } finally {
             const busy = await env.session("reply recipient");
+            const inventory = await env.session("credential writer");
+            await inventory.query("begin");
             await busy.query("begin");
             try {
+              // This credential writer outlives settlement, including the
+              // wait on the recipient. No retry timer can resolve it.
+              const coverage = await inventory.query(
+                "select id from account_integrations where account_id=$1 for update",
+                [accountId],
+              );
               await busy.query("select id from tasks where id=$1 for no key update", [task.id]);
               ack();
+              expect(coverage.length).toBeGreaterThan(0);
               await Promise.race([
                 env.waitUntilBlockedBy([first], busy),
                 running.then(() => {
@@ -3443,7 +3456,11 @@ describePostgres("remote webhook transport", () => {
               ]);
             } finally {
               await busy.query("rollback");
-              await job.complete(claimed, await running);
+              try {
+                await job.complete(claimed, await running);
+              } finally {
+                await inventory.query("rollback");
+              }
             }
           }
           if (mode === "lateMismatch") {
@@ -3600,7 +3617,41 @@ describePostgres("remote webhook transport", () => {
             false,
           );
           await recoveryOwner.reconnect(runtimeId);
-          expect(await remove()).toEqual({ status: "deleting" });
+          const paused = Promise.withResolvers<() => void>();
+          pauseMarker = paused.resolve;
+          const reading = remove();
+          const release = await Promise.race([
+            paused.promise,
+            reading.then(() => {
+              throw new Error("Missing marker read");
+            }),
+          ]);
+          pauseMarker = undefined;
+          try {
+            const preferred = await createTestRuntime(first.db, {
+              accountId,
+              id: "00000000000000000000000001",
+            });
+            await first.query(
+              "update runtimes set capabilities=array['repository-bound-reads-v1'] where id=$1",
+              [preferred.runtimeId],
+            );
+            await connectTestRuntime(first.db, preferred.runtimeId, { localReady: false });
+            const clock = new Date();
+            const choice = await first.db.execute<{ id: string }>(
+              sql`select ${repositoryServingRuntimeSql(sql`${accountId}`, null, clock, "repository-bound-reads-v1")} id`,
+            );
+            expect(choice.rows[0]?.id).toBe(preferred.runtimeId);
+            const demand = (id: string, quiet: boolean) =>
+              first.db.transaction((tx) => replyDeletionDemand(tx, id, clock, quiet));
+            expect(await demand(runtimeId, true)).toBe(true);
+            expect(await demand(incapable.runtimeId, true)).toBe(false);
+            expect(await demand(runtimeId, false)).toBe(false);
+            expect(await recoveryOwner.idle.isRuntimeQuiet(first.db, runtimeId, clock)).toBe(false);
+          } finally {
+            release();
+            expect(await reading).toEqual({ status: "deleting" });
+          }
           expect(await journal(), JSON.stringify(operations.slice(-2))).toMatchObject({
             status: "sent",
             providerMessageId: "851",
@@ -3664,6 +3715,13 @@ describePostgres("remote webhook transport", () => {
           select 'missing-report',id,project_id,$2,$3,$4,$5,'main','work','ssh',60,now(),now(),'failed','runtime_no_report',1 from tasks where id=$1`,
           [task.id, runtimeId, agentId, dest.target.repoUrl, provider],
         );
+        await first.query(
+          "update git_push_requests set link_change_pending=true where id='missing-report'",
+        );
+        const publicationHeld = async () =>
+          (await preflight(first.db, dest.target)).some((reason) =>
+            reason.includes("pending task publication"),
+          );
         await check();
         await holds(false);
         expect(await journal(), JSON.stringify(operations)).toMatchObject({
@@ -3681,6 +3739,12 @@ describePostgres("remote webhook transport", () => {
           },
         ]);
         expect(await collect()).toMatchObject({ retryable: "provider_receipt_work_pending" });
+        // A reopenable subscription is an independent removal blocker.
+        await first.db
+          .update(taskSubscriptions)
+          .set({ status: "closed", closedAt: now() })
+          .where(eq(taskSubscriptions.taskId, task.id));
+        expect(await publicationHeld()).toBe(true);
         expect(
           await settleGitPush(first.db, {
             pushId: "missing-report",
@@ -3689,6 +3753,7 @@ describePostgres("remote webhook transport", () => {
             outcome: { state: "succeeded", headSha: "a".repeat(40) },
           }),
         ).toMatchObject({ settled: true });
+        expect(await publicationHeld()).toBe(false);
         expect(await collect()).toBeNull();
         expect(await first.db.$count(tasks)).toBe(0);
         return;

@@ -70,12 +70,15 @@ const idList = (taskIds: string[]) =>
   );
 
 /** A reporting timeout is not a terminal push receipt, including SSH. */
-export const unresolvedDispatchSql = sql`(send_attempts>0 and failure_cause='runtime_no_report'
+const unresolvedDispatchSql = sql`(send_attempts>0 and failure_cause='runtime_no_report'
  and not exists(select from git_push_requests proof
  where git_push_requests.credential_fence ? 'checkout'
  and proof.id=git_push_requests.credential_fence->>'recoveredByPushId'
  and proof.task_id=git_push_requests.task_id and proof.project_id=git_push_requests.project_id
  and proof.origin in ('manual','ssh') and proof.state='succeeded' and proof.head_sha is not null))`;
+
+/** Link changes keep active pushes waiting; the flag can survive a terminal receipt. */
+export const pendingRepositoryPushSql = sql`(state not in ('succeeded','failed') or ${unresolvedDispatchSql})`;
 
 export function pendingTaskRequestSql(taskIds: string[]) {
   return sql`(exists(select from git_push_requests where task_id in (${idList(taskIds)}) and ${unresolvedDispatchSql}) or exists(select from forge_self_operations op where op.task_id in (${idList(taskIds)}) and ${pinnedWritePendingSql()})

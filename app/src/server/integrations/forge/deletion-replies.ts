@@ -1,3 +1,5 @@
+import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
+import { runtimeInAccountSql } from "@/server/runtime/ownership";
 import { repositoryServingRuntimeSql } from "@/server/runtime/repository-reach";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -119,7 +121,9 @@ async function finish(tx: Tx, row: OutboxRow, result: Found | null) {
 export async function acceptLateReply(tx: Tx, op: OutboxRow, outcome: DispatchOutcome) {
   const c = coordinates(op);
   if (!c || !op.claimToken) return false;
-  const account = await lockRemoteCoverage(tx, op.accountId, { deletionOwned: true });
+  // Serialize deletion ownership, not credential selection: this is evidence
+  // from a completed attempt and requires no new provider authorization.
+  const account = await lockAccountDeletionAuthority(tx, op.accountId, "update");
   const owners = [c.authority.anchor.projectId, c.sourceAuthority.anchor.projectId];
   const [project] = await tx
     .select({ id: projects.id })
@@ -426,11 +430,12 @@ export async function pendingReplies(tx: Tx, target: HardDeletionTarget) {
 
 /** The original author and both grants must still be provable before waking a runtime. */
 export async function replyDeletionDemand(tx: Tx, runtimeId: string, now: Date, quiet: boolean) {
+  const capability = "repository-bound-reads-v1";
+  // A lease does not name its sender. A newly preferred runtime can take
+  // future reads, but cannot take over an already dispatched operation.
+  const busyLease = sql<boolean>`greatest(${journal.providerDispatchLeaseUntil},${journal.reconcileClaimExpiresAt})>${now}`;
   const rows = await tx
-    .select({
-      row: journal,
-      busy: sql<boolean>`greatest(${journal.providerDispatchLeaseUntil},${journal.reconcileClaimExpiresAt})>${now}`,
-    })
+    .select({ row: journal, busy: busyLease })
     .from(journal)
     .innerJoin(
       requests,
@@ -446,9 +451,11 @@ export async function replyDeletionDemand(tx: Tx, runtimeId: string, now: Date, 
       and(
         inArray(journal.status, ["sending", "unconfirmed"]),
         sql`${journal.destination}#>>'{coordinates,authority,mode}'='remote'
-    and ${repositoryServingRuntimeSql(sql`${journal.accountId}`, null, now, "repository-bound-reads-v1")}=${runtimeId}
-    and ((${quiet} and greatest(${journal.providerDispatchLeaseUntil},${journal.reconcileClaimExpiresAt})>${now}) or
-      (greatest(${requests.dueAt},${requests.retryNotBefore},${journal.reconcileRetryAfter},${journal.reconcileDueAt},${journal.claimExpiresAt},${journal.reconcileClaimExpiresAt},${journal.providerDispatchLeaseUntil})<=${now}))`,
+    and ((${quiet} and ${busyLease} and exists(select from runtimes sender
+          where sender.id=${runtimeId} and ${runtimeInAccountSql("sender", sql`${journal.accountId}`)}
+          and ${capability}=any(sender.capabilities)))
+      or (${repositoryServingRuntimeSql(sql`${journal.accountId}`, null, now, capability)}=${runtimeId}
+      and greatest(${requests.dueAt},${requests.retryNotBefore},${journal.reconcileRetryAfter},${journal.reconcileDueAt},${journal.claimExpiresAt},${journal.reconcileClaimExpiresAt},${journal.providerDispatchLeaseUntil})<=${now}))`,
       ),
     );
   for (const { row, busy } of rows) {

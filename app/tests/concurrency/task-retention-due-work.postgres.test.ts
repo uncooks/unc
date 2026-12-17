@@ -691,32 +691,37 @@ describePostgres("task-owned retention concurrency", () => {
       expect(await report("work")).toMatchObject({ settled: false });
     };
   }
-  it("resumes a project cascade only after an exact late SSH report", async () => {
-    const s = await seedArchivedRetentionTask(seed.db);
-    const settle = await latePush(s);
-    const input = {
-      target: { kind: "project" as const, accountId: s.accountId, projectId: s.projectId },
-      actorUserId: s.userId,
-      forceAbandonSlackCanvases: false,
-      forceAbandonSlackTokens: false,
-    };
-    expect(await createRepositoryDeletion(seed.db).remove(input)).toMatchObject({
-      status: "deleting",
-    });
-    expect(
-      await env.readCommitted("select id from git_push_requests where id='late'"),
-    ).toHaveLength(1);
-    await settle();
-    const restarted = createRepositoryDeletion(seed.db).job;
-    await seed.query(
-      "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
-    );
-    const item = must((await restarted.claim(seed.db, { limit: 1 }))[0], "reclaimed deletion");
-    await restarted.complete(item, await restarted.run(item));
-    expect(
-      await env.readCommitted("select id from projects where id=$1", [s.projectId]),
-    ).toHaveLength(0);
-  });
+  it.each(["SSH", "scalar failure", "scalar success"])(
+    "resumes a project cascade only after an exact late %s report",
+    async (mode) => {
+      const s = await seedArchivedRetentionTask(seed.db);
+      const settle = await latePush(s, mode);
+      if (mode !== "SSH")
+        await seed.query("update git_push_requests set link_change_pending=true where id='late'");
+      const input = {
+        target: { kind: "project" as const, accountId: s.accountId, projectId: s.projectId },
+        actorUserId: s.userId,
+        forceAbandonSlackCanvases: false,
+        forceAbandonSlackTokens: false,
+      };
+      expect(await createRepositoryDeletion(seed.db).remove(input)).toMatchObject({
+        status: "deleting",
+      });
+      expect(
+        await env.readCommitted("select id from git_push_requests where id='late'"),
+      ).toHaveLength(1);
+      await settle();
+      const restarted = createRepositoryDeletion(seed.db).job;
+      await seed.query(
+        "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
+      );
+      const item = must((await restarted.claim(seed.db, { limit: 1 }))[0], "reclaimed deletion");
+      await restarted.complete(item, await restarted.run(item));
+      expect(
+        await env.readCommitted("select id from projects where id=$1", [s.projectId]),
+      ).toHaveLength(0);
+    },
+  );
 
   it.each(["SSH", "scalar failure", "scalar success", "pinned failure"])(
     "keeps a timed out %s dispatch until its report even without an effect owner",

@@ -1,4 +1,4 @@
-import { unresolvedDispatchSql } from "@/server/engine/retention/task-retention-gate";
+import { pendingRepositoryPushSql } from "@/server/engine/retention/task-retention-gate";
 import { PINNED_PR_PREFIX, pinnedWritePendingSql } from "@/server/engine/results/pinned-pr-key";
 import { recoveryVersion } from "./repository-conflict";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
@@ -320,7 +320,7 @@ async function taskBlocker(tx: Tx, remote: Remote) {
       archived: tasks.errorArchivedAt,
       codeTarget: tasks.codeTarget,
       outstanding: outstandingTaskWork,
-      pending: sql<boolean>`exists(select from git_push_requests where task_id=${tasks.id} and (state not in ('succeeded','failed') or link_change_pending or ${unresolvedDispatchSql}))
+      pending: sql<boolean>`exists(select from git_push_requests where task_id=${tasks.id} and ${pendingRepositoryPushSql})
       or exists(select from artifacts where task_id=${tasks.id} and
         (ci_next_check_at is not null or ci_claim_token is not null or mergeability_next_check_at is not null or mergeability_claim_token is not null))
       -- Match task-repository-preflight.sql: a root send can outlive its subscription.
