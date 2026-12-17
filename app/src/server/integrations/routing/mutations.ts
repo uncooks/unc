@@ -20,6 +20,7 @@ import {
   canRetractHeldOriginal,
   readMutationOrigin,
   semanticOriginal,
+  saveRetiredOriginal,
   verifiedPendingCopies,
   heldDisposition,
 } from "./mutation-origin";
@@ -1027,26 +1028,30 @@ export async function routeIdentityHeldDeletion(db: AppDb, context: RoutingStage
       )
         throw new RoutingRefusal("subject_changed");
       const live = await lockRoutingDelivery(tx, delivery);
-      const tombstone = {
-        winningRevision: inbox.subjectRevision,
-        winningContent: { ...content(inbox), retractedOriginal: proof },
-        tombstone: true,
-        reopenAuthority: false,
-      };
-      if (slot)
-        await tx
-          .update(integrationSubjects)
-          .set({ ...tombstone, updatedAt: dbNow() })
-          .where(subjectWhere(inbox, slot));
-      else
-        await tx.insert(integrationSubjects).values({
-          ...tombstone,
-          accountId: i.accountId,
-          provider: i.provider,
-          connectionKey: proof.repository,
-          subjectKey: i.subjectKey ?? "",
-          handoff: "awaiting_original",
-        });
+      if (!d.identityKey) {
+        await saveRetiredOriginal(tx, i, d, true);
+      } else {
+        const tombstone = {
+          winningRevision: inbox.subjectRevision,
+          winningContent: { ...content(inbox), retractedOriginal: proof },
+          tombstone: true,
+          reopenAuthority: false,
+        };
+        if (slot)
+          await tx
+            .update(integrationSubjects)
+            .set({ ...tombstone, updatedAt: dbNow() })
+            .where(subjectWhere(inbox, slot));
+        else
+          await tx.insert(integrationSubjects).values({
+            ...tombstone,
+            accountId: i.accountId,
+            provider: i.provider,
+            connectionKey: proof.repository,
+            subjectKey: i.subjectKey ?? "",
+            handoff: "awaiting_original",
+          });
+      }
       if (d.status !== "settled")
         await settleIdentityHeldDelivery(tx, d, "deleted_before_identity");
       await settleRoutingDelivery(tx, live, "ignored", "deleted_before_identity", {

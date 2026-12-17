@@ -41,7 +41,7 @@ import {
   forgeCiPayloadSchema,
 } from "./contracts";
 import { MACHINE_MODE } from "./machine-inbox";
-import { machineReceiptSchema } from "./machine-receipts";
+import { machineReceiptSchema } from "./machine-progress";
 
 function binding(b: UpgradeReceipt) {
   return { version: 1 as const, run: b.run, database: b.database, baseline: hash(b) };
@@ -380,7 +380,6 @@ async function inventory(tx: Tx) {
     .sort((a, b) => a.kind.localeCompare(b.kind) || a.id.localeCompare(b.id));
 }
 
-/** Called only in the transaction settling the final original recipient. */
 export async function sealTransferredDelivery(
   tx: Tx,
   input: Input,

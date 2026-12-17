@@ -1114,7 +1114,7 @@ type OptionalForgeRead<T> =
 interface OptionalForgeReadOptions {
   projectId?: string;
   /** Retain the caller's authority until the independent cause write or clear commits. */
-  lockCurrent?: (tx: Tx) => Promise<void>;
+  lockCurrent?: (tx: Tx) => Promise<undefined | (() => Promise<void>)>;
 }
 
 /**
@@ -1151,14 +1151,19 @@ export async function forgeOptionalReadDetailed<T>(
   const settle = <R>(write: (db: AppDbOrTx) => Promise<R>) =>
     restarting()
       ? settleResponse(db, async (tx) => {
-          await lockCurrent?.(tx);
-          return write(tx);
+          const assertLive = await lockCurrent?.(tx);
+          const result = await write(tx);
+          await assertLive?.();
+          return result;
         })
       : lockCurrent
         ? withDbRetry(() =>
             db.transaction(async (tx) => {
-              await lockCurrent(tx);
-              return write(tx);
+              const assertLive = await lockCurrent(tx);
+              const result = await write(tx);
+              // The cause row can block past the deadline even while the owner is locked.
+              await assertLive?.();
+              return result;
             }),
           )
         : write(db);

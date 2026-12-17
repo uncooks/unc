@@ -151,7 +151,7 @@ export function createForgeMachine(
     await tags.drain();
   }
   async function replay() {
-    await recoverRemoteHookDeliveries(db, consumer, { directOnly: true });
+    await recoverRemoteHookDeliveries(db, consumer);
     await recoverMachineFacts(db);
     await recoverTagReservations(db);
   }
@@ -182,7 +182,6 @@ export function createForgeMachine(
         upgrade: deps.upgrade,
       }),
     installation: createRemoteGithubAppInstallationReceiver({
-      fanout: remoteHookDelivery.fanout,
       consumer,
     }),
     expireRemoteHookDeliveries,

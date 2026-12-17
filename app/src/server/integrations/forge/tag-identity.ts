@@ -82,7 +82,7 @@ export function publishedRelease(
   const github = provider === "github";
   const release = github ? object(raw.release) : raw;
   const at = timestamp(github ? release.published_at : raw.released_at);
-  if (!at || Date.parse(at) > Date.parse(receivedAt)) return false;
+  if (!at || (!github && Date.parse(at) > Date.parse(receivedAt))) return false;
   return github
     ? ["published", "released", "prereleased"].includes(text(raw.action)) &&
         release.draft !== true &&

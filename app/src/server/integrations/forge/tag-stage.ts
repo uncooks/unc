@@ -389,9 +389,9 @@ export async function recoverTagReservations(db: AppDb) {
             reserved,
             eq(inbox.id, row.id),
             sql`not exists(
- select from webhook_deliveries d left join webhook_installation_targets t on d.id=t.receipt_id
- where d.status <> 'done' and d.retry_gave_up_at is null and (
- d.remote_retry#>>'{forgeRouting,machine,binding}'=${row.id} or (t.outcome is null and t.source#>>'{forgeRouting,machine,binding}'=${row.id})))`,
+ select from webhook_deliveries d
+ where d.scope='remote' and d.status <> 'done' and d.retry_gave_up_at is null and
+ d.remote_retry#>>'{forgeRouting,machine,binding}'=${row.id})`,
           ),
         )
         .for("update", { noWait: true });

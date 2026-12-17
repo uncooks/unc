@@ -1033,7 +1033,7 @@ describe("signed-commit readiness", () => {
         { code: "branch_rules_unchecked", message: GITHUB_APP_ADMINISTRATION_READ_MESSAGE },
       ]);
       if (failure !== "issued") {
-        expect(live).toHaveBeenCalledWith(42);
+        expect(live).toHaveBeenCalledWith(42, undefined, expect.any(Function));
         live.mockResolvedValue({
           id: 42,
           targetLogin: "acme",

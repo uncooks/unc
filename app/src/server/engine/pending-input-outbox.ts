@@ -1,3 +1,4 @@
+import { machineGuard, progressMachineInput } from "@/server/integrations/forge/machine-progress";
 import {
   reclaimExpiredFrames,
   scalarRecoveryAllowed,
@@ -254,6 +255,20 @@ async function removePendingInput(
     )[0];
   if (!candidate) return { removed: false };
   const guard = transportGuard(candidate);
+  if (machineGuard(candidate) && input.reason === "consumed") {
+    const observed = input.correlatedConsumption,
+      a = guard?.attempt;
+    if (
+      !input.runtimeCopySettled ||
+      !observed ||
+      a?.phase !== "possible_send" ||
+      observed.deliveryAttemptId !== a.attemptId ||
+      observed.agentId !== a.agentId ||
+      observed.spawnIncarnationId !== a.incarnation ||
+      observed.executionGeneration !== a.executionGeneration
+    )
+      return { removed: false };
+  }
   if (
     guard?.attempt?.phase === "possible_send" &&
     candidate.dispatchClaimedAt &&
@@ -438,6 +453,8 @@ async function removePendingInput(
 
   await settleDecisionRuntimeInput(tx, candidate);
   const removed = deleted[0];
+  if (removed && machineGuard(removed))
+    await progressMachineInput(tx, removed, input.reason === "consumed");
   if (removed && (transportGuard(removed) || removed.integrationDeliveryId))
     await afterDisposition(tx, removed, input.reason === "task_terminal");
   if (removed?.dispatchGuard?.kind === "forge_assignment" && input.reason !== "consumed") {

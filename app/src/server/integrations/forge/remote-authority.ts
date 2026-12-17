@@ -38,7 +38,7 @@ import {
   type ForgeRepository,
 } from "./contracts";
 
-const remoteProjection = {
+export const remoteProjection = {
   accountId: remotes.accountId,
   projectId: remotes.projectId,
   remoteId: remotes.id,
@@ -180,13 +180,13 @@ export async function prepareBackfillForgeAuthority(tx: Tx, ref: RemoteRef, veri
   return anchor && snapshotForgeRemote(tx, ref, anchor);
 }
 
-async function snapshotForgeRemote(
+export async function snapshotForgeRemote(
   db: AppDbOrTx,
   ref: RemoteRef,
   anchor: RemoteAnchor,
-  options?: { branchIndependent: true },
+  options?: { branchIndependent?: true; row?: ForgeRemote },
 ): Promise<ForgeRemoteAuthority | null> {
-  const row = await readForgeRemote(db, ref);
+  const row = options?.row ?? (await readForgeRemote(db, ref));
   if (!row) return null;
   const repository = repositoryOf(row);
   if (
