@@ -1,3 +1,10 @@
+import { RuntimeGitProvider } from "@/server/git/provider";
+import { ExecutionRepoUnavailableError } from "@/server/engine/agent-execution-repo";
+import {
+  FIXTURE_GIT_ROUTE,
+  fixtureGitProbe,
+  seedVerifiedGitCoordinator,
+} from "../helpers/verified-git-execution";
 import { RepoNotReadyError } from "@/server/git/repo-not-ready";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import {
@@ -64,6 +71,7 @@ beforeEach(async () => {
   vi.mocked(authorityForRuntime).mockImplementation((id) => sessionAuthority(id, `test:${id}`, 1));
 });
 afterEach(async () => {
+  vi.restoreAllMocks();
   setGitCredentialResolverForTests(null);
   await flushBackgroundWork();
   await destroyTestDatabase(pglite);
@@ -73,7 +81,7 @@ async function effect(id: string) {
   if (!row) throw new Error("missing first-start effect");
   return row;
 }
-async function fixture(target = false) {
+async function fixture(target = false, proof: "verified" | "missing" | "conflicting" = "verified") {
   const s = await scaffoldTask(db, {
     taskStatus: "created",
     withWorker: false,
@@ -104,8 +112,13 @@ async function fixture(target = false) {
     .where(eq(runtimes.id, runtimeId));
   await setRuntimeStateStream(db, runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
   markRuntimeReady(runtimeId, `test:${runtimeId}`, 1);
+  if (proof !== "missing") await seedVerifiedGitCoordinator(db, s);
+  if (proof === "conflicting")
+    await db.update(projects).set({ forgeRepoId: "456" }).where(eq(projects.id, s.projectId));
+  vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(fixtureGitProbe);
   if (target)
     await installTestCodeTarget(db, s.taskId, {
+      forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
       branch: "feature/trigger-head",
       remoteHeadSha: null,
     });
@@ -190,6 +203,20 @@ async function dispatchRetry(s: Awaited<ReturnType<typeof fixture>>) {
     .where(eq(runtimes.id, s.runtimeId));
   await runEffectSweep(db, { effectIds: [retry.id], now: retry.availableAt });
 }
+
+it.each(["missing", "conflicting"] as const)(
+  "refuses %s frozen Git ownership without retargeting",
+  async (proof) => {
+    await expect(fixture(false, proof)).rejects.toThrow(ExecutionRepoUnavailableError);
+    const [agent] = await db.select().from(agents);
+    if (proof === "missing") expect(agent?.executionRepo).toBeNull();
+    else expect(agent?.executionRepo).toMatchObject(FIXTURE_GIT_ROUTE);
+    expect(
+      await db.select().from(taskEffects).where(eq(taskEffects.effectKind, "runtime_spawn")),
+    ).toEqual([]);
+    expect(sendRuntimeCommand).not.toHaveBeenCalled();
+  },
+);
 
 describe("first-start transient SpawnFailed", () => {
   it.each([false, true])(
@@ -573,6 +600,7 @@ describe("trigger-head launch confirmation", () => {
         .mocked(sendRuntimeCommand)
         .mock.calls.find(([, command]) => command.type === "SpawnAgent")?.[1];
       if (command?.type !== "SpawnAgent") throw new Error("Missing spawn command");
+      expect(command.gitConfig).toMatchObject(FIXTURE_GIT_ROUTE);
       if (target) {
         expect(command.gitConfig?.worktree).toMatchObject({
           type: "Branch",
