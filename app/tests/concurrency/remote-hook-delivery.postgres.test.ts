@@ -108,7 +108,7 @@ import {
   RUNTIME_PROTOCOL_VERSION,
   type ProviderOperation,
 } from "@/server/runtime/protocol";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   accountIntegrationProjects,
   accountIntegrations,
@@ -3690,79 +3690,99 @@ describePostgres("remote webhook transport", () => {
       });
     });
 
-    it.each(["bare", "machine"] as const)(
-      "signed GitLab %s retries the original bind independently of raw history",
-      async (mode) => {
-        const row = await remote("a", "ra", "shared", "gitlab");
-        await installPat(row);
-        await activate(row);
-        const live =
-          mode === "machine"
-            ? createForgeRemoteIngress({ stageVerified })
-            : createForgeRemoteIngress();
-        const firstBind = vi.fn(must(live.firstBind, "first bind"));
-        const id = "shared-id",
-          event = "Tag Push Hook";
-        const payload = {
-          project: { id: 100, web_url: row.target.repoUrl },
-          ref: "refs/tags/v1",
-          after: headSha,
-          checkout_sha: headSha,
-          before: "0".repeat(40),
-        };
-        const raw = {
-          ...direct(row, id),
-          event,
-          payload,
-          bodySha256: createHash("sha256").update(JSON.stringify(payload)).digest("hex"),
-        };
-        expect(await remoteHookDelivery.ingest(first.db, raw, admit)).toBe("admitted");
-        const history = await receipt(id);
-        expect(await recoverRemoteHookDeliveries(first.db, live)).toEqual({
-          retried: 0,
-          failed: 0,
-        });
-        expect(await first.db.$count(integrationInbox)).toBe(0);
-        consumer = Object.assign(() => Promise.reject(Error("stop after bind")), { firstBind });
-        const send = () => signedDirect(row, id, payload, event);
-        expect((await send()).status).toBe(500);
-        const key = "gitlab-local:" + digest([generation, id]);
-        const failed = await receipt(key);
-        expect(failed.status).toBe("failed");
-        expect(failed.remoteRetry).toMatchObject({
-          deliveryId: id,
-          signedGitlabMessage: true,
-          source: raw.source,
-        });
-        expect(failed.remoteRetry?.forgeRouting).toBeDefined();
-        expect((await send()).status).toBe(500);
-        expect(await receipt(key)).toMatchObject({
-          id: failed.id,
-          remoteRetry: failed.remoteRetry,
-          retryAttempts: 2,
-        });
-        consumer = Object.assign(live, { firstBind });
-        await recover(key);
-        expect(await receipt(key)).toMatchObject({
-          id: failed.id,
-          remoteRetry: failed.remoteRetry,
-          remoteOutcome: "admitted",
-        });
-        expect(await (await send()).json()).toEqual({ status: "duplicate" });
-        expect(firstBind).toHaveBeenCalledTimes(1);
-        expect(
-          (await signedDirect(row, id, { ...payload, event_created_at: revisionTime }, event))
-            .status,
-        ).toBe(409);
-        expect(await receipt(id)).toEqual(history);
-        expect(await first.db.$count(webhookDeliveries)).toBe(2);
-        expect(await first.db.$count(integrationInbox)).toBe(1);
-        expect(
-          await expireRemoteHookDeliveries(first.db, { now: new Date(Date.now() + 26 * 3600000) }),
-        ).toBe(1);
-        expect(await receipt(id)).toEqual(history);
-      },
-    );
+    describe.each(["provider", "scheduled"] as const)("%s retry succeeds first", (retry) => {
+      it.each(["bare", "machine"] as const)(
+        "signed GitLab %s retries the original bind independently of raw history",
+        async (mode) => {
+          const row = await remote("a", "ra", "shared", "gitlab");
+          await installPat(row);
+          await activate(row);
+          const live =
+            mode === "machine"
+              ? createForgeRemoteIngress({ stageVerified })
+              : createForgeRemoteIngress();
+          const firstBind = vi.fn(must(live.firstBind, "first bind"));
+          const id = "shared-id",
+            event = "Tag Push Hook";
+          const payload = {
+            project: { id: 100, web_url: row.target.repoUrl },
+            ref: "refs/tags/v1",
+            after: headSha,
+            checkout_sha: headSha,
+            before: "0".repeat(40),
+          };
+          const raw = {
+            ...direct(row, id),
+            event,
+            payload,
+            bodySha256: createHash("sha256").update(JSON.stringify(payload)).digest("hex"),
+          };
+          expect(await remoteHookDelivery.ingest(first.db, raw, admit)).toBe("admitted");
+          const history = await receipt(id);
+          expect(await recoverRemoteHookDeliveries(first.db, live)).toEqual({
+            retried: 0,
+            failed: 0,
+          });
+          expect(await first.db.$count(integrationInbox)).toBe(0);
+          consumer = Object.assign(() => Promise.reject(Error("stop after bind")), { firstBind });
+          const send = () => signedDirect(row, id, payload, event);
+          expect((await send()).status).toBe(500);
+          const key = "gitlab-local:" + digest([generation, id]);
+          const failed = await receipt(key);
+          expect(failed.status).toBe("failed");
+          expect(failed.remoteRetry).toMatchObject({
+            deliveryId: id,
+            signedGitlabMessage: true,
+            source: raw.source,
+          });
+          expect(failed.remoteRetry?.forgeRouting).toBeDefined();
+          expect((await send()).status).toBe(500);
+          const retryable = await receipt(key);
+          expect(retryable).toMatchObject({
+            id: failed.id,
+            remoteRetry: failed.remoteRetry,
+            retryAttempts: 2,
+          });
+          const admission = vi.fn(live);
+          consumer = Object.assign(admission, { firstBind });
+          if (retry === "provider") {
+            expect(await (await send()).json()).toEqual({ status: "admitted" });
+            expect(
+              await recoverRemoteHookDeliveries(first.db, consumer, {
+                now: must(retryable.nextAttemptAt, "scheduled retry time"),
+              }),
+            ).toEqual({ retried: 0, failed: 0 });
+          } else await recover(key);
+          expect(await receipt(key)).toMatchObject({
+            id: failed.id,
+            remoteRetry: failed.remoteRetry,
+            remoteOutcome: "admitted",
+          });
+          expect(await (await send()).json()).toEqual({ status: "duplicate" });
+          expect(firstBind).toHaveBeenCalledTimes(1);
+          expect(admission).toHaveBeenCalledTimes(1);
+          const admitted = must(admission.mock.calls[0], "admission")[1];
+          expect(admitted.input).toEqual(failed.remoteRetry);
+          expect(admitted.automation).toEqual(
+            must(firstBind.mock.calls[0], "binding")[1].automation,
+          );
+          expect(admitted.automation).not.toBeNull();
+          expect(
+            (await signedDirect(row, id, { ...payload, event_created_at: revisionTime }, event))
+              .status,
+          ).toBe(409);
+          expect(await receipt(id)).toEqual(history);
+          expect(await first.db.$count(webhookDeliveries)).toBe(2);
+          expect(await first.db.$count(integrationInbox)).toBe(1);
+          expect(
+            await expireRemoteHookDeliveries(first.db, {
+              now: new Date(Date.now() + 26 * 3600000),
+            }),
+          ).toBe(1);
+          expect(await receipt(id)).toEqual(history);
+        },
+      );
+    });
 
     it.each(["tag", "release"] as const)(
       "signed GitLab %s admits new proof over conflicting raw history",
