@@ -2319,6 +2319,111 @@ describe("repository pair in a project with remotes", () => {
     },
   );
 
+  it.each(["before dispatch", "during refresh", "unchanged"])(
+    "binds workflow to the displayed Code predecessor (%s)",
+    async (when) => {
+      serveRepository({ ...convertedSetup, baseBranch: "develop" });
+      await observeTaskMeta();
+      const ui = pairUi();
+      await ui.settle();
+      const held = Promise.withResolvers<undefined>();
+      if (when === "before dispatch") {
+        fakes.setApproval.mockImplementationOnce(() => held.promise);
+        ui.approval().onCheckedChange?.(true);
+        await ui.settle();
+        expect(fakes.setApproval).toHaveBeenCalledOnce();
+      } else {
+        fakes.fetchSetup.mockImplementationOnce(async () => {
+          await held.promise;
+          return serveSetup();
+        });
+      }
+      ui.workflow().onSelectWorkflow?.("B");
+      await ui.settle();
+      expect(fakes.fetchSetup).toHaveBeenCalledTimes(when === "before dispatch" ? 0 : 1);
+      if (when !== "unchanged") {
+        repo.server = {
+          ...repo.server,
+          cardChangeSeq: 6,
+          remoteId: null,
+          baseBranch: null,
+          identity: { ...taskIdentity(), deliveryCode: "not_required" },
+        };
+        if (when === "before dispatch") {
+          task = { ...task, deliveryCode: "not_required", baseBranch: null };
+          queryClient.setQueryData(metaKey, { task });
+          await serveSetup();
+          await ui.settle();
+        }
+      }
+      held.resolve(undefined);
+      await ui.settle();
+      if (when === "unchanged") {
+        expect(fakes.setTaskKind).toHaveBeenCalledOnce();
+        expect(repo.server).toMatchObject({
+          remoteId: "r-origin",
+          baseBranch: "develop",
+          identity: { workflowId: "B" },
+        });
+      } else {
+        expect(fakes.setTaskKind).not.toHaveBeenCalled();
+        expect(fakes.errorToast).toHaveBeenCalledWith(
+          "Task type or workflow changed; reload and retry.",
+        );
+        expect(repo.server).toMatchObject({
+          remoteId: null,
+          baseBranch: null,
+          identity: { deliveryCode: "not_required" },
+        });
+      }
+    },
+  );
+
+  it("lets a queued Other clear this editor's acknowledged replacement pin", async () => {
+    serveRepository({ ...convertedSetup, baseBranch: "develop" });
+    const ui = pairUi();
+    await ui.settle();
+    const held = Promise.withResolvers<undefined>();
+    const update = fakes.update.getMockImplementation();
+    fakes.update.mockImplementationOnce(async (input: object) => {
+      await held.promise;
+      return update?.(input) as Promise<void> | undefined;
+    });
+    await ui.choose({ remoteId: "r-another", branch: "main" }, false);
+    await ui.commit();
+    expect(fakes.update).toHaveBeenCalledOnce();
+    ui.type().onValueChange?.(["answer"]);
+    await ui.settle();
+    expect(fakes.setTaskKind).not.toHaveBeenCalled();
+    held.resolve(undefined);
+    await ui.settle();
+    expect(fakes.setTaskKind).toHaveBeenCalledExactlyOnceWith({
+      ...kindWrite("answer")[0],
+      expectedCardChangeSeq: 6,
+    });
+    expect(repo.server).toMatchObject({ remoteId: null, baseBranch: null });
+  });
+
+  it("does not clear another tab's replacement pin when choosing Other", async () => {
+    serveRepository({ ...convertedSetup, baseBranch: "develop" });
+    const ui = pairUi();
+    await ui.settle();
+    const held = Promise.withResolvers<undefined>();
+    fakes.fetchSetup.mockImplementationOnce(async () => {
+      await held.promise;
+      return serveSetup();
+    });
+    ui.type().onValueChange?.(["answer"]);
+    await ui.settle();
+    expect(fakes.fetchSetup).toHaveBeenCalledOnce();
+    repo.server = { ...repo.server, cardChangeSeq: 6, remoteId: "r-another", baseBranch: "main" };
+    held.resolve(undefined);
+    await ui.settle();
+    expect(fakes.setTaskKind).not.toHaveBeenCalled();
+    expect(fakes.errorToast).toHaveBeenCalledWith(REPOSITORY_CHANGED);
+    expect(repo.server).toMatchObject({ remoteId: "r-another", baseBranch: "main" });
+  });
+
   it("pins the Type preview even if Make Default overlaps its refresh", async () => {
     task = { ...task, deliveryCode: "not_required", baseBranch: null };
     serveRepository({ ...convertedSetup, remoteId: null, baseBranch: null });
@@ -2379,17 +2484,21 @@ describe("repository pair in a project with remotes", () => {
     expect(() => ui.branch()).toThrow("Expected setup element");
     refresh.resolve(undefined);
     await ui.settle();
+    expect(fakes.setTaskKind).not.toHaveBeenCalled();
+    expect(ui.type().value).toEqual(["answer"]);
+    ui.type().onValueChange?.(["code"]);
+    await ui.settle();
     expect(fakes.setTaskKind).toHaveBeenCalledExactlyOnceWith({
       ...kindWrite("code")[0],
       remoteId: "r-another",
       baseBranch: "trunk",
       expectedCardChangeSeq: 5,
     });
-    // A further refresh while the write is pending cannot supply a preview either.
+    // A further refresh cannot replace the preview of the explicit second choice.
     repo.server = { ...repo.server, remotes: convertedSetup.remotes };
     await signalRepository();
     await ui.settle();
-    expect(ui.pairNodes()).toEqual([]);
+    expect(ui.pair().value).toEqual({ remoteId: "r-another", branch: "trunk" });
     write.resolve(undefined);
     await ui.settle();
     expect(ui.pair().value).toEqual({ remoteId: "r-another", branch: "trunk" });
@@ -2829,8 +2938,9 @@ describe("repository pair in a project with remotes", () => {
 
   it.each([
     ["with remotes", convertedSetup],
+    ["with a competing pin", { ...convertedSetup, baseBranch: "develop" }],
     ["without remotes", legacySetup],
-  ])("fails closed until the setup is read (%s), and Go waits for it", async (_title, setup) => {
+  ])("does not bind Go to an unseen converted selection (%s)", async (title, setup) => {
     repo.server = setup;
     repo.cached = undefined;
     const held = Promise.withResolvers<undefined>();
@@ -2846,8 +2956,19 @@ describe("repository pair in a project with remotes", () => {
     ui.go();
     await ui.settle();
     expect(fakes.enqueue).not.toHaveBeenCalled();
+    expect(fakes.fetchSetup).toHaveBeenCalled();
+    if (title === "with a competing pin")
+      repo.server = { ...repo.server, cardChangeSeq: 6, remoteId: "r-another", baseBranch: "main" };
     held.resolve(undefined);
     await ui.settle();
+    if (!setup.legacy) {
+      expect(fakes.enqueue).not.toHaveBeenCalled();
+      expect(fakes.errorToast).toHaveBeenCalledWith(REPOSITORY_CHANGED);
+      expect(ui.pair().value).toEqual({ remoteId: repo.server.remoteId, branch: "main" });
+      expect(ui.goDisabled()).toBe(false);
+      ui.go();
+      await ui.settle();
+    }
     expectStart(basic);
   });
 
@@ -3055,7 +3176,7 @@ describe("repository pair in a project with remotes", () => {
     expect(ui.goDisabled()).toBe(false);
   });
 
-  it("reads the setup before a Type write, and writes it against the card revision", async () => {
+  it("requires an explicit Code choice after the first converted setup appears", async () => {
     task = { ...task, deliveryCode: "not_required", baseBranch: null };
     serveRepository({ ...convertedSetup, remoteId: null, baseBranch: null });
     repo.cached = undefined;
@@ -3071,6 +3192,10 @@ describe("repository pair in a project with remotes", () => {
     await ui.settle();
     expect(fakes.setTaskKind).not.toHaveBeenCalled();
     held.resolve(undefined);
+    await ui.settle();
+    expect(fakes.setTaskKind).not.toHaveBeenCalled();
+    expect(ui.type().value).toEqual(["answer"]);
+    ui.type().onValueChange?.(["code"]);
     await ui.settle();
     expect(fakes.setTaskKind.mock.calls).toEqual([
       [

@@ -1069,6 +1069,19 @@ describe("connection edge during visibility catch-up", () => {
     await settle();
   });
 
+  it("reads a mounted setup once for a settings batch covering the list and project", async () => {
+    const f = providerHarness();
+    const setup = f.holdRead(getQueryKey(trpc.task.repositorySetup, scope, "query"));
+    f.visible();
+    f.send({ type: "projectListChanged" });
+    f.send({ type: "projectChanged", projectId: scope.projectId, slug: "project" });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(setup.read).toHaveBeenCalledOnce();
+    setup.release();
+    await settle();
+    expect(setup.read).toHaveBeenCalledOnce();
+  });
+
   it("on reconnect, unconfirms every repository read and drops it", async () => {
     const queryClient = new QueryClient();
     const reads = [

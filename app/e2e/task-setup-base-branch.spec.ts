@@ -2706,6 +2706,12 @@ test.describe("task setup: base branch with several remotes", () => {
         expect(
           await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
         ).toBe(true);
+        const preview = page.getByTestId("task-setup-base-pair-caption");
+        await expect(preview).toHaveText("Push and open PR against another/main.");
+        const controls = await pair.boundingBox();
+        const previewBox = await preview.boundingBox();
+        if (!controls || !previewBox) throw new Error("Expected both controls and preview");
+        expect(previewBox.y).toBeGreaterThanOrEqual(controls.y + controls.height);
         const shot = info.outputPath(`base-pair-editing-${viewport.name}.png`);
         await pair.locator("..").screenshot({ path: shot });
         await info.attach(`base-pair-editing-${viewport.name}`, {
@@ -2757,7 +2763,7 @@ test.describe("task setup: base branch with several remotes", () => {
         const error = page.getByTestId("task-setup-base-branch-error");
         await expect(caption).toContainText(long);
         await expect(error).toHaveText(`Branch "${long}" does not exist on another.`);
-        const cell = await pair.locator("..").boundingBox();
+        const cell = await pair.locator("../..").boundingBox();
         for (const line of [caption, error]) {
           const box = await line.boundingBox();
           expect(box && cell && box.x >= cell.x && box.x + box.width <= cell.x + cell.width).toBe(
@@ -4140,19 +4146,19 @@ test.describe("task setup: a goal's new base branch through the real router", ()
     await openTask(page, locked);
     await expect(view.rest).toHaveText("develop", { timeout: 20_000 });
     await view.rest.click();
+    const reply = typedCheckReply(page, TYPED);
     await view.rest.fill(TYPED);
+    expect((await reply).ok()).toBe(true);
     await expect(view.create).toHaveText("Create from develop", { timeout: 20_000 });
+    await expect(view.intent).toBeVisible();
+    await expect(view.rest).toBeEnabled();
     await client.e2e.setSidebarTaskSource.mutate({
       projectId: target.projectId,
       taskId: locked,
       source: "schedule",
     });
-    const reply = typedCheckReply(page, TYPED, false);
-    await openTask(page, locked);
     await expect(view.rest).toBeDisabled({ timeout: 20_000 });
-    await expect(view.rest).toHaveText(TYPED);
-    expect((await reply).ok()).toBe(true);
-    await nextFrame(page);
+    await expect(view.rest).toHaveValue(TYPED);
     await expect(view.line).toHaveText(`Branch "${TYPED}" does not exist on origin.`);
     await expect(view.create).toHaveCount(0);
     expect(

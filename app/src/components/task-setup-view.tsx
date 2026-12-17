@@ -227,8 +227,8 @@ function sameIdentity(a: RepositorySetup["identity"], b: RepositorySetup["identi
 /** Keep the displayed identity and selection across restarts of the same Go press. */
 interface StartAttempt {
   identity: RepositorySetup["identity"];
-  /** Undefined until the first setup; null is a known empty selection. */
-  pair: RepositoryPair | null | undefined;
+  /** Undefined if no converted setup was displayed at press time; null is a known empty selection. */
+  readonly pair: RepositoryPair | null | undefined;
   acks: number;
   rereads: number;
 }
@@ -853,7 +853,7 @@ function RepositoryPairField({
     );
   }
   return (
-    <>
+    <div className="flex min-w-0 max-w-full flex-col items-end gap-1">
       <div
         ref={groupRef}
         data-testid="task-setup-base-pair"
@@ -948,7 +948,7 @@ function RepositoryPairField({
       >
         Push and open PR against {remoteName}/{branch}.
       </span>
-    </>
+    </div>
   );
 }
 
@@ -1463,6 +1463,11 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     repositoryCodeMode && repositorySetup ? codeUnavailableReason(repositorySetup) : null;
   const codeReady = repositoryCodeMode ? codeUnavailable === null : projectCodeReady;
   const codeUnavailableId = useId();
+  // The queued commit closes over the submitting render. Only successful
+  // writes in this lane may advance its identity and pin, not cache updates.
+  const identityWrite = useRef<RepositorySetup["identity"] | null>(null);
+  const identityAtRender = identityWrite.current;
+  const pairAcks = repositoryWrites.current.acks;
   const identityCtl = useAsyncControl<IdentityChoice>({
     key: "identity",
     value: {
@@ -1487,7 +1492,10 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     commit: async ({ workflowId: id, kind, deliveryCode, intent, preview }): Promise<void> => {
       editGuard();
       if (!id) throw new Error("Pick a workflow");
-      const current = identityCtl.getAcknowledged();
+      const current =
+        identityWrite.current !== identityAtRender && identityWrite.current
+          ? identityWrite.current
+          : acknowledgedIdentity;
       if (identityEditable && (kind === "regular" || kind === "goal" || kind === "collab")) {
         const toCode = deliveryCode === "required" && current.deliveryCode !== "required";
         const deliverable = deliveryCode === "required" ? "code" : "answer";
@@ -1495,27 +1503,21 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
         // writes it against the card revision; the mode is read first when
         // it is not known yet.
         const setup = repositoryMode === "legacy" ? null : await readRepositoryForWrite();
-        // Code needs a ready repository: the selected remote's, read just
-        // now, with remotes; the project's connection without.
-        if (toCode && setup && !setup.legacy) {
-          const unavailable = preview ? repositoryAccessProblem(setup, preview.remoteId) : null;
-          if (unavailable) throw new Error(repositoryAccessMessage(unavailable));
-          if (!preview) {
-            const problem = codeUnavailableReason(setup);
-            if (problem) throw new Error(problem);
-          }
-        } else if (toCode && !projectCodeReady)
-          throw new Error(codeBlockedReason ?? "Code tasks need a repository");
         if (setup && !setup.legacy) {
-          const expected =
-            deliverable === "answer"
-              ? null
-              : current.deliveryCode === "required"
-                ? savedRepositoryPair(setup)
-                : (preview ?? defaultRepositoryPair(setup));
-          if (toCode && !expected) throw new Error(REPOSITORY_UNAVAILABLE);
+          if (!sameIdentity(current, setup.identity))
+            throw new Error("Task type or workflow changed; reload and retry.");
+          if (
+            !converted ||
+            !samePair(pairAfterWrites(savedPair, pairAcks), savedRepositoryPair(setup))
+          )
+            throw new Error(REPOSITORY_CHANGED);
+          if (toCode) {
+            if (!preview) throw new Error(REPOSITORY_CHANGED);
+            const unavailable = repositoryAccessProblem(setup, preview.remoteId);
+            if (unavailable) throw new Error(repositoryAccessMessage(unavailable));
+          }
           await setTaskKind.mutateAsync({
-            ...(toCode ? expected : {}),
+            ...(toCode ? preview : {}),
             ...scope,
             kind,
             workflowId: id,
@@ -1523,9 +1525,11 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
             expectedCardChangeSeq: setup.cardChangeSeq,
           });
           if (deliveryCode !== current.deliveryCode)
-            recordRepositoryWrite(expected, setup.cardChangeSeq);
+            recordRepositoryWrite(toCode ? (preview ?? null) : null, setup.cardChangeSeq);
           await observeRepositoryWrite();
         } else {
+          if (toCode && !projectCodeReady)
+            throw new Error(codeBlockedReason ?? "Code tasks need a repository");
           await setTaskKind.mutateAsync({ ...scope, kind, workflowId: id, deliverable });
         }
       } else {
@@ -1533,6 +1537,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
           throw new Error("This task keeps its kind and type");
         await setWorkflowId.mutateAsync({ ...scope, workflowId: id });
       }
+      identityWrite.current = { workflowId: id, kind, deliveryCode };
       if (deliveryCode === "not_required") {
         resetBranchBaseline(intent);
         publishBranchChange();
@@ -2934,8 +2939,10 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       toast.error("Task type or workflow changed; reload and retry.");
       return "stop";
     }
-    if (attempt.pair === undefined) attempt.pair = acknowledgedPair(converted ?? setup);
-    if (!samePair(pairAfterWrites(attempt.pair, attempt.acks), savedRepositoryPair(setup))) {
+    if (
+      attempt.pair === undefined ||
+      !samePair(pairAfterWrites(attempt.pair, attempt.acks), savedRepositoryPair(setup))
+    ) {
       toast.error(REPOSITORY_CHANGED);
       return "stop";
     }

@@ -886,7 +886,8 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       reads.push(observeClientWork(read).then(() => undefined));
     };
     const p = pendingRef.current;
-    if (p.projectList) {
+    const resetAllRepositories = p.projectList;
+    if (resetAllRepositories) {
       p.projectList = false;
       add(refreshProjectMembershipThenDoneReads(queryClient));
       add(resetRepositoryReads(queryClient));
@@ -995,7 +996,8 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       add(utils.projectRemotes.list.invalidate(undefined, replaceColdRead));
       for (const projectId of projectIds) {
         // The signal's receipt already refreshed the default branch checks.
-        add(resetRepositoryReads(queryClient, projectId, { keepDefaultChecks: true }));
+        if (!resetAllRepositories)
+          add(resetRepositoryReads(queryClient, projectId, { keepDefaultChecks: true }));
         add(utils.projectRemotes.get.invalidate({ projectId }, replaceColdRead));
         add(utils.project.getWebhookStatus.invalidate({ id: projectId }));
         add(refreshEligibility(utils, projectId));
