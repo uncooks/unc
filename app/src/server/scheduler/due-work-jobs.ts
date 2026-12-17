@@ -652,7 +652,14 @@ export function createGithubAppInstallationReconcileJob(
     columns: githubAppInstallationReconcileColumns,
     id: (r) => r.installationId,
     token: (r) => r.claimToken,
-    predicate: sql`${githubAppInstallationReconciles.generation} > ${githubAppInstallationReconciles.reconciledGeneration} and not exists (select 1 from account_integrations i join accounts a on a.id=i.account_id where i.provider='github_app' and i.external_id=${githubAppInstallationReconciles.installationId} and a.deletion_started_at is not null)`,
+    // Keep the account PK lookup local to the binding, outside the lease planner's join search.
+    predicate: sql`${githubAppInstallationReconciles.generation} > ${githubAppInstallationReconciles.reconciledGeneration}
+      AND NOT EXISTS (
+        SELECT 1 FROM account_integrations i
+        WHERE i.provider='github_app'
+          AND i.external_id=${githubAppInstallationReconciles.installationId}
+          AND (SELECT a.deletion_started_at FROM accounts a WHERE a.id=i.account_id) IS NOT NULL
+      )`,
     pollMs: 5000,
     concurrency: 2,
     leaseMs: 180_000,
