@@ -1378,7 +1378,7 @@ describe("plan gate", () => {
       });
       expect(receipt.decision).toBe("fixed");
       expect(receipt.guidance).toBe(
-        "Your decision is recorded on the finding. It takes effect when you resubmit; next names where your Plan or Result stands and what to do.",
+        "Your decision is recorded on the finding. A wont_fix on MINOR advice counts when the running round settles; otherwise a rejected Plan or Result stays rejected until you resubmit. next names where your Plan or Result stands and what to do.",
       );
       expect(receipt.next).toMatch(
         /^Plan unc:\/\/\S+ was rejected and stays that way until you resubmit;.* Next: submit_plan a revision with current_plan: unc:\/\/\S+\.$/,
