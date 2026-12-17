@@ -1059,7 +1059,7 @@ type OptionalForgeRead<T> =
 interface OptionalForgeReadOptions {
   projectId?: string;
   /** Retain the caller's authority until the independent cause write or clear commits. */
-  lockCurrent?: (tx: Tx) => Promise<void | (() => Promise<void>)>;
+  lockCurrent?: (tx: Tx) => Promise<undefined | (() => Promise<void>)>;
 }
 
 /**

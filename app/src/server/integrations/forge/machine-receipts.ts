@@ -396,6 +396,7 @@ async function serve(db: AppDb, id: string, taskId: string) {
     } else {
       if (
         grant === "unavailable" ||
+        grant === "paused" ||
         state.phase === "setup" ||
         !pin ||
         pin.projectId !== r.projectId ||

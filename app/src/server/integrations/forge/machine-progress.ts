@@ -1,3 +1,6 @@
+import { githubAppInstallationConfigSchema } from "@/server/db/json-types";
+import { GITHUB_APP_SYNC_FAILED } from "@/server/git/github-app/coverage";
+import { RoutingRetry } from "../routing/settlement-errors";
 import { isDeepStrictEqual } from "node:util";
 import { declareCiHandoffSettled } from "./ci-handoff";
 import {
@@ -185,11 +188,35 @@ export async function machineGrant(
   if (!transfer && !r.grant) return "stale";
   const frozen = r.grant?.authority;
   if (frozen && r.grant && (await credentialEpoch(tx, frozen)) !== r.grant.epoch) return "stale";
+  // Coverage locks keep the original integration stable. A 404 disables the
+  // row without rotating its epoch; only a new bind can revive it.
+  if (frozen?.anchor.kind === "github_app") {
+    const [app] = await tx
+      .select({
+        disabledReason: accountIntegrations.disabledReason,
+        healthError: accountIntegrations.healthError,
+        config: accountIntegrations.config,
+      })
+      .from(accountIntegrations)
+      .where(
+        and(
+          eq(accountIntegrations.accountId, accountId),
+          eq(accountIntegrations.id, frozen.anchor.integrationId),
+          eq(accountIntegrations.provider, "github_app"),
+        ),
+      );
+    if (!app || app.disabledReason === "uninstalled") return "stale";
+    if (
+      app.healthError === GITHUB_APP_SYNC_FAILED ||
+      githubAppInstallationConfigSchema.safeParse(app.config).data?.suspendedAt
+    )
+      return "paused";
+  }
   const live = transfer
     ? await resolveRetainedForgeRemoteAuthority(tx, ref, transfer)
     : await prepareForgeRemoteAuthority(tx, ref);
   if (!live) {
-    if (frozen) {
+    if (frozen && frozen.anchor.kind !== "github_app") {
       const [original] = await tx
         .select({ id: accountIntegrations.id })
         .from(accountIntegrations)
@@ -254,13 +281,17 @@ export async function machineAdmission(tx: Tx, row: Input) {
           eq(projects.accountId, accountId),
         ),
       );
-    return (
-      !!owner &&
-      !owner.deleting &&
-      !account.deletionStartedAt &&
-      current.projectId === r.projectId &&
-      current.remoteId === r.remoteId &&
-      (await machineGrant(writer, accountId, current, m.transfer)) === "live"
-    );
+    if (
+      !owner ||
+      owner.deleting ||
+      account.deletionStartedAt ||
+      current.projectId !== r.projectId ||
+      current.remoteId !== r.remoteId
+    )
+      return false;
+    const grant = await machineGrant(writer, accountId, current, m.transfer);
+    // A false dispatch verdict retires the input. Preserve it across reversible outages.
+    if (grant === "paused") throw new RoutingRetry("installation_temporarily_unavailable");
+    return grant === "live";
   };
 }

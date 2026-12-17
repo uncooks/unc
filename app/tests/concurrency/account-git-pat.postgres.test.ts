@@ -5544,27 +5544,154 @@ describePostgres("account Git PAT authority races", () => {
     expect(socket).not.toHaveBeenCalled();
     return current;
   }
+  function mockAppMint() {
+    vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
+      token: "synthetic-installation",
+      expiresAt: new Date(Date.now() + 3600000),
+      permissions: {
+        metadata: "read",
+        contents: "write",
+        pull_requests: "write",
+        actions: "read",
+        statuses: "read",
+        checks: "read",
+        workflows: "write",
+      },
+      repositoryIds: [41],
+      repositorySelection: "selected",
+    });
+  }
+
+  it.each(["uninstalled", "suspended", "sync_failed"] as const)(
+    "native CI App-only recipient %s before enqueue and at dispatch",
+    async (state) => {
+      const f = await pinnedFixture("github", { appReader: true });
+      await f.activate();
+      mockAppMint();
+      const { ci } = machine();
+      const poll = async (outcome: "failure" | "success") => {
+        await f.demand();
+        const c = await f.claim();
+        f.replies.push(inventory(outcome));
+        await ci.complete(c, await ci.run(c));
+      };
+      await poll("failure");
+      const { db } = f;
+      const inputs = async () =>
+        (await db.select().from(pendingAgentInputs)).filter((i) => i.integrationDeliveryId);
+      const deliveries = () => db.select().from(integrationInboxDeliveries);
+      const [app] = await db
+        .select()
+        .from(accountIntegrations)
+        .where(eq(accountIntegrations.id, "99"));
+      if (!app) throw Error("missing original App");
+      await writer.query(
+        "delete from account_integration_projects where account_integration_id=$1",
+        [f.baseline.integrationId],
+      );
+      const disable = async () => {
+        if (state === "uninstalled") {
+          const { createFakeGithubApp, stubFakeGithubAppEnv } =
+            await import("../helpers/fake-github-app");
+          const { syncInstallation } = await import("@/server/git/github-app/installation-sync");
+          stubFakeGithubAppEnv(vi.stubEnv);
+          const github = createFakeGithubApp();
+          expect(
+            await syncInstallation(db, {
+              installationId: 99,
+              trigger: "lifecycle",
+              github: github.deps,
+            }),
+          ).toMatchObject({ kind: "uninstalled" });
+        } else if (state === "suspended") {
+          await writer.query(
+            "update account_integrations set config=jsonb_set(config,'{suspendedAt}',to_jsonb(now())) where id='99'",
+          );
+        } else
+          await writer.query(
+            "update account_integrations set health_error='sync_failed' where id='99'",
+          );
+        expect(
+          await prepareForgeRemoteAuthority(db, {
+            accountId,
+            remoteId: f.remoteId,
+            projectId: f.projectId,
+          }),
+        ).toBeNull();
+      };
+      const restore = async () => {
+        if (state === "uninstalled") {
+          const { bumpCredentialEpoch } = await import("@/server/external-failure");
+          await db.transaction((tx) => bumpCredentialEpoch(tx, accountId, "app:99"));
+        }
+        await db
+          .update(accountIntegrations)
+          .set({
+            disabledAt: null,
+            disabledReason: null,
+            healthError: null,
+            coverage: app.coverage,
+            config: app.config,
+          })
+          .where(eq(accountIntegrations.id, "99"));
+      };
+      const view = await watchCi(f);
+      expect(view.initial?.ciOutcomeHandoff?.stage).toBe("sending");
+      await disable();
+      await machine().drain();
+      expect(await inputs()).toHaveLength(0);
+      if (state === "uninstalled") {
+        expect(await deliveries()).toMatchObject([{ status: "settled", decision: "ignored" }]);
+        expect(view.frames.at(-1)?.entity).toMatchObject({ ciOutcomeHandoff: null });
+        expect((await db.select().from(integrationInbox))[0]?.accessTarget.frozen).toMatchObject({
+          recipients: [{ disposition: "stale" }],
+        });
+        await restore();
+        await poll("success");
+        await poll("failure");
+      } else {
+        expect(await deliveries()).toMatchObject([{ status: "pending" }]);
+        await restore();
+      }
+      await machine().drain();
+      const [item] = await inputs();
+      if (!item) throw Error("missing live input");
+      await disable();
+      if (state === "uninstalled") {
+        expect(await dispatchMachineInput(f, item)).toBeUndefined();
+        expect(await inputs()).toHaveLength(0);
+        expect(await deliveries()).toContainEqual(
+          expect.objectContaining({
+            id: item.integrationDeliveryId,
+            status: "settled",
+            decision: "ignored",
+          }),
+        );
+        await restore();
+        await poll("success");
+        await poll("failure");
+        await machine().drain();
+        expect((await inputs())[0]?.id).not.toBe(item.id);
+      } else {
+        await expect(dispatchMachineInput(f, item)).rejects.toThrow(
+          "installation_temporarily_unavailable",
+        );
+        expect(await inputs()).toMatchObject([{ id: item.id, dispatchClaimedAt: null }]);
+        await restore();
+      }
+      await consumeMachineInput(f);
+      expect(await inputs()).toHaveLength(0);
+      expect((await deliveries()).filter((d) => d.decision === "followup")).toHaveLength(1);
+    },
+  );
+
   it.each(["refresh", "reconnect", "remove"] as const)(
     "native CI App grant after %s",
     async (change) => {
       const f = await pinnedFixture("github", { appReader: true });
       await f.activate();
       await f.attempt();
-      vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
-        token: "synthetic-installation",
-        expiresAt: new Date(Date.now() + 3600000),
-        permissions: {
-          metadata: "read",
-          contents: "write",
-          pull_requests: "write",
-          actions: "read",
-          statuses: "read",
-          checks: "read",
-          workflows: "write",
-        },
-        repositoryIds: [41],
-        repositorySelection: "selected",
-      });
+      mockAppMint();
       const { ci } = machine();
       const c = await f.claim();
       f.replies.push(inventory("failure"));
