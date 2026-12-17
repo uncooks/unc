@@ -171,7 +171,24 @@ export async function readTaskExecutionRepository(
     return { kind: "legacy" };
   }
   if (!taskRepositoryExecutionEnabled()) throw new TaskRepositoryExecutionHeld();
-  if (!needsGit || !task.baseBranch) throw new TaskRepositoryUnavailable();
+  return readTaskRepositoryIdentity(db, task, project);
+}
+
+/**
+ * A pinned task's repository identity: its attached remote, verified owner
+ * and branch, with the same checks execution makes, but read whatever the
+ * execution flag says. Setup-only consent reads it; launches go through
+ * `readTaskExecutionRepository`.
+ */
+export async function readTaskRepositoryIdentity(
+  db: AppDbOrTx,
+  task: TaskExecutionRepositoryInput,
+  project?: ExecutionProject,
+): Promise<PinnedExecutionRepository> {
+  const target = task.codeTarget;
+  const needsGit = target !== null || task.deliveryCode === "required";
+  if (task.remoteId === null || !needsGit || !task.baseBranch)
+    throw new TaskRepositoryUnavailable();
   const owner = await executionProject(db, task.projectId, project);
   const row = await readProjectRemote(db, {
     accountId: owner.accountId,

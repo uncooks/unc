@@ -589,8 +589,18 @@ describe("first-start durable admission", () => {
         });
         const scope = { projectId: s.projectId, taskId };
         const before = await caller.repositorySetup(scope);
+        // Readiness is credential health only: the signed default does not
+        // make the remote unready for another branch.
         expect(before.remotes).toEqual([
-          { id: remote.id, name: "origin", isDefault: true, defaultBranch: "main", ready: false },
+          {
+            id: remote.id,
+            name: "origin",
+            isDefault: true,
+            defaultBranch: "main",
+            ready: true,
+            problem: null,
+            webUrl: "https://github.com/o/b",
+          },
         ]);
         await caller.update({
           ...scope,

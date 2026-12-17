@@ -452,6 +452,7 @@ const originRemote = {
   defaultBranch: "main",
   isDefault: true,
   ready: true,
+  problem: null,
   webUrl: "https://github.com/org/repo",
 };
 const anotherRemote = {
@@ -460,6 +461,7 @@ const anotherRemote = {
   defaultBranch: "trunk",
   isDefault: false,
   ready: true,
+  problem: null,
   webUrl: "https://github.com/org/another",
 };
 const legacySetup: RepositorySetup = {
@@ -470,6 +472,7 @@ const legacySetup: RepositorySetup = {
   local: false,
   fixed: false,
   remotes: [],
+  baseProvision: null,
 };
 const convertedSetup: RepositorySetup = {
   legacy: false,
@@ -479,6 +482,7 @@ const convertedSetup: RepositorySetup = {
   local: false,
   fixed: false,
   remotes: [originRemote, anotherRemote],
+  baseProvision: null,
 };
 /**
  * The task's repository setup as the server has it and as the query cache

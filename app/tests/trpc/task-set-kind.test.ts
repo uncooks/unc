@@ -891,6 +891,7 @@ describe("task repository editor", () => {
           isDefault: true,
           defaultBranch: "main",
           ready: false,
+          problem: "No eligible credential. Check repository coverage in Integrations.",
           webUrl: "https://github.com/org/origin",
         },
       ]);

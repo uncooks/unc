@@ -452,6 +452,32 @@ it("persists explicit goal consent at setup save, freezes the source, and revoke
       });
       return [a, b] as const;
     });
+    // Consent needs the selected remote's credential to be ready.
+    await db.insert(accountIntegrations).values({
+      id: crypto.randomUUID(),
+      accountId,
+      provider: "github_app",
+      externalId: "4242",
+      displayName: "Consent installation",
+      config: {
+        targetLogin: "o",
+        targetType: "Organization",
+        repositorySelection: "selected",
+        suspendedAt: null,
+        boundByUserId: null,
+        coverageSyncedAt: null,
+        capabilities: {
+          events: null,
+          appPermissions: null,
+          permissions: { metadata: "read", contents: "write", workflows: "write" },
+          checkedAt: new Date().toISOString(),
+        },
+      },
+      coverage: [
+        { repoId: "7", key: "o/a", fullName: "o/a" },
+        { repoId: "19", key: "o/b", fullName: "o/b" },
+      ],
+    });
     const taskId = crypto.randomUUID();
     await createTaskWithLifecycle(db, {
       task: withTaskExecutionPolicy({

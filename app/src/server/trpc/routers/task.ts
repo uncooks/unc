@@ -1248,22 +1248,46 @@ const taskCrudRouter = router({
 
   update: protectedProcedure
     .input(
-      z.object({
-        projectId: z.string().min(1),
-        taskId: z.string().min(1),
-        title: taskTitleSchema.optional(),
-        brief: z.string().max(65535).optional(),
-        // Empty content is a real edit: deleting a field's only pill saves "".
-        content: taskUpdateContentSchema.optional(),
-        deliverable: taskDeliverableSchema.optional(),
-        remoteId: z.string().min(1).optional(),
-        expectedCardChangeSeq: z.number().int().nonnegative().optional(),
-        // Empty string clears the override (falls back to project.defaultBranch).
-        baseBranch: z.string().max(256).optional(),
-        documentRefs: documentRefsInputSchema.optional(),
-        /** Uploads the setup editors created; reconciled against the saved text. */
-        uploadIds: z.array(z.uuid()).max(100).optional(),
-      }),
+      z
+        .object({
+          projectId: z.string().min(1),
+          taskId: z.string().min(1),
+          title: taskTitleSchema.optional(),
+          brief: z.string().max(65535).optional(),
+          // Empty content is a real edit: deleting a field's only pill saves "".
+          content: taskUpdateContentSchema.optional(),
+          deliverable: taskDeliverableSchema.optional(),
+          remoteId: z.string().min(1).optional(),
+          expectedCardChangeSeq: z.number().int().nonnegative().optional(),
+          // Empty string clears the override (falls back to project.defaultBranch).
+          baseBranch: z.string().max(256).optional(),
+          documentRefs: documentRefsInputSchema.optional(),
+          /** Uploads the setup editors created; reconciled against the saved text. */
+          uploadIds: z.array(z.uuid()).max(100).optional(),
+          /**
+           * Consent to create a standalone goal's missing base branch from the
+           * source default, for the pair saved at `expectedCardChangeSeq`.
+           */
+          goalBaseProvision: z
+            .strictObject({
+              remoteId: z.string().min(1),
+              branch: z.string().min(1).max(256),
+              sourceRef: z.string().min(1).max(256),
+            })
+            .optional(),
+        })
+        .refine(
+          (input) =>
+            input.goalBaseProvision === undefined ||
+            (input.expectedCardChangeSeq !== undefined &&
+              input.remoteId === undefined &&
+              input.baseBranch === undefined &&
+              input.deliverable === undefined),
+          {
+            message:
+              "goalBaseProvision needs expectedCardChangeSeq and excludes remoteId, baseBranch and deliverable",
+          },
+        ),
     )
     .mutation(async ({ ctx, input }) => {
       const project = await getProjectForDeliverable(ctx.db, ctx.session.user.id, input.projectId);
@@ -1301,6 +1325,18 @@ const taskCrudRouter = router({
                 supportsTaskDeliverable(project, deliverable),
             },
             {
+              ...(input.goalBaseProvision
+                ? {
+                    goalBaseProvision: {
+                      actor: { userId: ctx.session.user.id },
+                      request: {
+                        kind: "create_if_missing" as const,
+                        expectedCardChangeSeq: input.expectedCardChangeSeq ?? null,
+                        ...input.goalBaseProvision,
+                      },
+                    },
+                  }
+                : {}),
               rootPrelock: async (tx) => {
                 // Read-only: the task lock follows, and a text changed since
                 // fails the revoke guard instead of locking late.
