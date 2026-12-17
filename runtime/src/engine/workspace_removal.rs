@@ -427,10 +427,7 @@ fn checkout_evidence(
                 .filter(|r| !r.installed_checkout && !r.review_reservation)
                 .and_then(|r| r.worktree.zip(r.bare_repo))
             {
-                if workspace.target_inode != 0
-                    && bare.target_inode != 0
-                    && !matches_pins(&workspace, &bare)?
-                {
+                if bare.target_inode != 0 && !matches_pins(&workspace, &bare)? {
                     return Err(review::mismatch());
                 }
             }

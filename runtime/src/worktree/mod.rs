@@ -499,7 +499,7 @@ pub fn checkout_remote_branch(
             Err(e) => return Err(resolve_error(e)),
         }
         let reference = repo.find_reference(&reference).map_err(resolve_error)?;
-        add_branch_worktree(&repo, worktree_path, &reference, worktree_add_detached)?;
+        add_branch_worktree(&repo, worktree_path, &reference, None)?;
     }
     let checked = git2::Repository::open(worktree_path)
         .and_then(|checkout| {
@@ -533,7 +533,7 @@ fn add_branch_worktree(
     repo: &git2::Repository,
     path: &Path,
     reference: &git2::Reference<'_>,
-    add_detached: fn(&Path, &Path, &str) -> Result<(), WorktreeCliError>,
+    pinned_destination: Option<&Path>,
 ) -> Result<(), WorktreeCliError> {
     let branch_ref = reference
         .name()
@@ -548,7 +548,15 @@ fn add_branch_worktree(
         .id();
     // Detached creation avoids Git's short-name/DWIM rules (including a branch named HEAD).
     // Git also canonicalizes the persistent linkage while accessing pinned root descriptors.
-    add_detached(repo.path(), path, &head.to_string())?;
+    // Check branch availability at the published name, not the descriptor
+    // link. Only the held destination may receive the actual Git writes.
+    let path = if let Some(destination) = pinned_destination {
+        add_detached_in_empty_dir(repo.path(), destination, &head.to_string())?;
+        destination
+    } else {
+        worktree_add_detached(repo.path(), path, &head.to_string())?;
+        path
+    };
     let status = crate::sandbox::git_worktree_command(path)
         .arg("-C")
         .arg(path)
@@ -639,7 +647,7 @@ pub fn worktree_add_exact_start_branch(
         Err(_) => return Err(mismatch()),
     };
     require_branch_available(bare_repo, worktree_path, branch)?;
-    add_branch_worktree(&repo, worktree_path, &reference, worktree_add_detached)?;
+    add_branch_worktree(&repo, worktree_path, &reference, None)?;
     let checkout = git2::Repository::open(worktree_path).map_err(|_| mismatch())?;
     let head = checkout
         .head()
@@ -680,25 +688,30 @@ pub fn worktree_add_branch_with_eviction_policy(
         evict_branch_worktree(bare_repo, branch)?;
     }
 
-    add_branch_in_empty_dir(
+    add_branch_at_destination(
         bare_repo,
         worktree_path,
         branch,
         start_point,
         resume || local_start_point,
         refuse_eviction,
+        None,
     )
 }
 
 /// Add without reclaiming a pinned destination or evicting any sibling.
-pub(crate) fn add_branch_in_empty_dir(
+pub(crate) fn add_branch_at_destination(
     bare_repo: &Path,
     worktree_path: &Path,
     branch: &str,
     start_point: &str,
     preserve: bool,
     refuse_eviction: bool,
+    pinned_destination: Option<&Path>,
 ) -> Result<(), WorktreeCliError> {
+    if pinned_destination.is_some() {
+        require_branch_available(bare_repo, worktree_path, branch)?;
+    }
     // Check if branch already exists.
     let branch_exists = branch_ref_exists(bare_repo, branch);
 
@@ -708,8 +721,9 @@ pub(crate) fn add_branch_in_empty_dir(
         let reference = repo
             .find_reference(&format!("refs/heads/{branch}"))
             .map_err(|error| WorktreeCliError::CommandFailed(error.to_string()))?;
-        return add_branch_worktree(&repo, worktree_path, &reference, add_detached_in_empty_dir);
+        return add_branch_worktree(&repo, worktree_path, &reference, pinned_destination);
     }
+    let worktree_path = pinned_destination.unwrap_or(worktree_path);
     let status = if preserve && branch_exists {
         // Resume, or a local-start-point create reusing an already-existing
         // branch: checkout existing branch in place, preserving commits.
@@ -2181,6 +2195,24 @@ mod tests {
             wt.as_path().join("goal.txt").exists(),
             "local_start_point must not -B-reset an existing branch"
         );
+
+        #[cfg(target_os = "linux")]
+        {
+            worktree_remove(bare.path(), &wt).unwrap();
+            let pin = crate::safe_remove::PinnedRoot::admit(&wt, true).unwrap();
+            add_branch_at_destination(
+                &bare.path().join(".git"),
+                &wt,
+                "goal-branch",
+                "HEAD",
+                true,
+                true,
+                Some(&pin.descriptor_path()),
+            )
+            .unwrap();
+            assert!(worktree_is_healthy_on_branch(&wt, "goal-branch"));
+            assert!(wt.join("goal.txt").exists());
+        }
     }
 
     #[test]
