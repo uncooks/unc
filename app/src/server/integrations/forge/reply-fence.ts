@@ -78,7 +78,7 @@ export async function checkReplyFrame(
   const prompt = stagedPrompt(snapshot);
   if (taskless !== prompt) throw new CoverageChangedError();
   const coordinates = prompt
-    ? await authorizePrompt(tx, snapshot, snapshot.status === "unconfirmed")
+    ? await authorizePrompt(tx, snapshot, snapshot.status === "unconfirmed" ? "reconcile" : "send")
     : null;
   if (prompt ? !coordinates : !(await lockReplyOwner(tx, snapshot)))
     throw new CoverageChangedError();

@@ -92,7 +92,12 @@ export async function assertHoldTime(tx: Tx, d: InboxDelivery) {
   )
     throw new RoutingRefusal("identity_expired");
 }
-export async function bindHeldRoute(tx: Tx, i: InboxOccurrence, d: InboxDelivery) {
+export async function bindHeldRoute(
+  tx: Tx,
+  i: InboxOccurrence,
+  d: InboxDelivery,
+  purpose: "poll" | "authorize" = "authorize",
+) {
   const e = remoteRoutingEvidence(i);
   if (
     !e ||
@@ -103,7 +108,7 @@ export async function bindHeldRoute(tx: Tx, i: InboxOccurrence, d: InboxDelivery
     i.actor.uncUserId
   )
     refuse();
-  const { candidate, revision, taskId, claim } = await selectHeldForgeRoute(tx, d, i);
+  const { candidate, revision, taskId, claim } = await selectHeldForgeRoute(tx, d, i, purpose);
   const projectId = revision.projectId;
   const coordinates = heldTarget(i, projectId);
   if (

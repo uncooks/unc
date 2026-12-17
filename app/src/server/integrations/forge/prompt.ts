@@ -9,9 +9,9 @@ import {
 } from "@/server/db/schema";
 import { resolvePublicOrigin } from "@/server/lib/public-origin";
 import { stagedPrompt } from "../outbound/forge-lane";
-import { isAddressed } from "../routing/address";
+import { loadIdentityHoldOrigin } from "../routing/identity-holds";
 import { readSenderLinkingUnavailable } from "../routing/sender-linking";
-import type { OutboxRow } from "../routing/registry";
+import type { InboxOccurrence, OutboxRow } from "../routing/registry";
 import { loadEffectiveInbox } from "../routing/occurrence-preparation";
 import { RoutingRefusal } from "../routing/settlement-errors";
 import {
@@ -33,11 +33,7 @@ export function promptMessage(provider: ForgeProvider) {
   return `Sign in to unc with your ${provider === "github" ? "GitHub" : "GitLab"} account to continue: ${resolvePublicOrigin()}/login`;
 }
 
-export async function promptCoordinates(tx: Tx, id: string, read = false) {
-  const [snapshot] = await tx.select().from(deliveries).where(eq(deliveries.id, id));
-  if (!snapshot || (!isHeldRoute(snapshot) && !read)) return null;
-  const i = await loadEffectiveInbox(tx, snapshot);
-  if (!i) return null;
+async function promptCoordinates(tx: Tx, id: string, i: InboxOccurrence, read: boolean) {
   await lockRemoteRouting(tx, i);
   const [d] = await tx.select().from(deliveries).where(eq(deliveries.id, id)).for("share");
   if (
@@ -45,7 +41,8 @@ export async function promptCoordinates(tx: Tx, id: string, read = false) {
     !d.identityKey ||
     !d.destinationProjectId ||
     !d.receiptId ||
-    !isAddressed(i) ||
+    d.inboxId !== i.id ||
+    (!read && !isHeldRoute(d)) ||
     i.actor.isBot ||
     i.actor.machine
   )
@@ -87,9 +84,13 @@ export async function promptCoordinates(tx: Tx, id: string, read = false) {
     },
   });
 }
-export async function authorizePrompt(tx: Tx, row: OutboxRow, read: boolean) {
+export async function authorizePrompt(
+  tx: Tx,
+  row: OutboxRow,
+  purpose: "send" | "reconcile" | "enqueue",
+  origin?: InboxOccurrence,
+): Promise<ForgePromptCoordinates | null> {
   if (
-    !stagedPrompt(row) ||
     !row.identityHoldId ||
     row.resendCount !== 0 ||
     row.disclosureGrantId ||
@@ -101,10 +102,13 @@ export async function authorizePrompt(tx: Tx, row: OutboxRow, read: boolean) {
   )
     return null;
   try {
-    const c = await promptCoordinates(tx, row.identityHoldId, read);
+    const inbox = origin ?? (await loadIdentityHoldOrigin(tx, row.identityHoldId))?.inbox;
+    if (!inbox) return null;
+    const c = await promptCoordinates(tx, row.identityHoldId, inbox, purpose === "reconcile");
     if (
       !c ||
-      !isDeepStrictEqual(row.destination.coordinates, c) ||
+      !stagedPrompt({ ...row, destination: { ...row.destination, coordinates: c } }) ||
+      !isDeepStrictEqual(row.destination.coordinates, purpose === "enqueue" ? {} : c) ||
       row.accountId !== c.authority.accountId ||
       row.destination.provider !== c.authority.provider ||
       row.destination.connection.connectionKey !== c.connectionKey ||
@@ -117,6 +121,12 @@ export async function authorizePrompt(tx: Tx, row: OutboxRow, read: boolean) {
     throw error;
   }
 }
+export async function promptLinkingUnavailable(db: AppDb, row: OutboxRow) {
+  if (!stagedPrompt(row) || !row.identityHoldId) return false;
+  const hold = await loadIdentityHoldOrigin(db, row.identityHoldId);
+  return hold?.status === "awaiting_identity" && readSenderLinkingUnavailable(db, hold.inbox);
+}
+
 export async function preparePromptWriter(
   db: AppDb,
   c: ForgePromptCoordinates,

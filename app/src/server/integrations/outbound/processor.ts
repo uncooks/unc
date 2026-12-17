@@ -1,5 +1,6 @@
 import { stagedPrompt } from "./forge-lane";
 import {
+  promptLinkingUnavailable,
   sweepInactivePrompts,
   reservePrompt,
   disposeFailedPrompt,
@@ -802,11 +803,11 @@ function reconcileFence(op: OutboxRow) {
     sql`${integrationOutbox.reconcileClaimExpiresAt} > ${dbNow()}`,
   );
 }
-async function defer(tx: Tx, op: OutboxRow): Promise<void> {
+async function defer(tx: Tx, op: OutboxRow, delaySeconds = 1): Promise<void> {
   await tx
     .update(integrationOutbox)
     .set({
-      dueAt: sql`${dbNow()} + interval '1 second'`,
+      dueAt: sql`${dbNow()} + ${delaySeconds} * interval '1 second'`,
       claimToken: null,
       claimExpiresAt: null,
       updatedAt: dbNow(),
@@ -1871,6 +1872,10 @@ function dispatchJob(db: AppDb, staged: boolean): DueWorkJob<OutboxRow> {
         let evidence: PreparedSendEvidence | undefined;
         let noticeEvidence: object | undefined;
         try {
+          if (await promptLinkingUnavailable(db, claimed)) {
+            await db.transaction((tx) => defer(tx, claimed, 60));
+            return { next: null };
+          }
           if (!(await admitOutboxAttempt(db, claimed, "send"))) return { next: null };
           evidence = await prepareOutboxSendEvidence(db, claimed);
           noticeEvidence = await prepareOutboundNoticeEvidence(db, claimed);

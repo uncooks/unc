@@ -1,4 +1,4 @@
-import { promptCoordinates } from "../forge/prompt";
+import { readSendAuthorityProof } from "../routing/registry";
 import { remoteCoordinates } from "./forge-lane";
 import { checkReplyAdmission } from "../forge/reply-authority";
 import { remoteRoutingEvidence } from "../forge/remote-routing";
@@ -644,11 +644,7 @@ async function enqueue(tx: Tx, input: EnqueueOutboxInput, lifecycle: boolean): P
         provider: subject.connection.provider,
         kind: "connection_user",
         connection: subject.connection,
-        coordinates:
-          holdId &&
-          (subject.connection.provider === "github" || subject.connection.provider === "gitlab")
-            ? ((await promptCoordinates(tx, holdId)) ?? {})
-            : {},
+        coordinates: {},
         logicalKey: JSON.stringify(subject.authorization),
       },
       op: input.op,
@@ -708,6 +704,11 @@ async function enqueue(tx: Tx, input: EnqueueOutboxInput, lifecycle: boolean): P
       destination,
     );
     if (!proof || "refused" in proof) throw new OutboxError("destination_unauthorized");
+    // A projectless prompt gets its exact coordinates from the locked authority.
+    op.destination.coordinates = readSendAuthorityProof(
+      tx,
+      proof,
+    ).outboxRow.destination.coordinates;
     assertSendAuthorityProof(tx, destination, proof);
     const [saved] = await insertOutbox(tx)
       .values({ ...op, dueAt: dbNow(), createdAt: dbNow(), updatedAt: dbNow() })

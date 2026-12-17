@@ -58,6 +58,7 @@ import {
   publishHumanTextAttachments,
   type HumanTextAttachments,
 } from "@/server/engine/human-text-attachments";
+import { RoutingIdentityChanged } from "./settlement-errors";
 import { routeIdentityHold, expireStagedIdentities } from "./identity-holds";
 import {
   effectiveInbox,
@@ -861,16 +862,20 @@ async function processClaimedIntegrationDeliveryInternal(
           context.senderLinkingUnavailable,
         );
         if (await settleUnavailable(context.inbox, true)) return;
-        context.witness = await prepareRoutingWitness(db, context.inbox);
-        await prepareHeldPrivacy(db, context);
-        const provider = getIntegrationProvider(inbox.provider);
-        context.senderResolution =
+        const resolveSender = async () =>
           context.inbox.eventClass === "capability_press"
             ? null
             : (context.inbox.actor.uncUserId ??
               (await db.transaction(
-                (tx) => provider.resolveSender?.(tx, context.inbox) ?? Promise.resolve(null),
+                (tx) =>
+                  readinessProvider.resolveSender?.(tx, context.inbox) ?? Promise.resolve(null),
               )));
+        // If a sender links during the permission read, hold arming detects
+        // the change and retries both reads instead of using an unlinked proof.
+        if (lane === "staged-forge") context.senderResolution = await resolveSender();
+        context.witness = await prepareRoutingWitness(db, context.inbox);
+        await prepareHeldPrivacy(db, context);
+        if (lane === "scalar") context.senderResolution = await resolveSender();
         if (delivery.decisionActivation) {
           context.selectionActor = delivery.decisionActivation.actor;
           context.selectionWitness = await prepareRoutingWitness(
@@ -961,7 +966,11 @@ async function processClaimedIntegrationDeliveryInternal(
         if (error instanceof CodeOwnershipObservationChanged) {
           await resetPreparedOccurrence(db, delivery);
           contentPrepared = false;
-        } else if (error instanceof PrivateAccessTargetChanged) contentPrepared = false;
+        } else if (
+          error instanceof PrivateAccessTargetChanged ||
+          (lane === "staged-forge" && error instanceof RoutingIdentityChanged)
+        )
+          contentPrepared = false;
         continue;
       }
       const reason =

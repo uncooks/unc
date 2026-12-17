@@ -1210,12 +1210,15 @@ export async function selectHeldForgeRoute(
   tx: Tx,
   delivery: InboxDelivery,
   inbox: InboxOccurrence,
+  purpose: "poll" | "authorize",
 ) {
   if (!remoteRoutingEvidence(inbox) || inbox.actor.isBot || inbox.actor.machine)
     throw new RoutingRefusal("context_only");
   const plan = await evaluateRoutingDecision(tx, { ...delivery, status: "pending" }, inbox, {
     beforeIdentity: true,
     pendingForgeHuman: true,
+    // Existing holds still verify the frozen route while sign-in is unavailable.
+    senderLinkingUnavailable: purpose === "poll" ? false : undefined,
   });
   if (!plan.revision || (plan.decision !== "created" && plan.decision !== "followup"))
     throw new RoutingRefusal(plan.reason ?? "destination_access_revoked");
@@ -1295,7 +1298,14 @@ export async function evaluateRoutingDecision(
   if (inbox.eventClass === "fresh" || inbox.eventClass === "state_fact") {
     const subject = await readOriginalSubject(tx, inbox);
     if (subject) {
-      const projection = await readOriginalSubjectProjection(tx, inbox, delivery.id, subject);
+      const projection = await readOriginalSubjectProjection(
+        tx,
+        inbox,
+        delivery.id,
+        subject,
+        options.pendingForgeHuman ? (delivery.destinationProjectId ?? undefined) : undefined,
+        options.pendingForgeHuman,
+      );
       if (projection.alreadyRouted) {
         if (options.viewerUserId && subject.taskId) {
           const [settlement] = subject.canonicalDeliveryId
@@ -1365,6 +1375,8 @@ export async function evaluateRoutingDecision(
       tombstone = projection.slot.tombstone;
     }
   }
+  if (options.pendingForgeHuman && !isAddressed(inbox))
+    return emptyPlan("ignored", "identity_required_unaddressed");
   const subject: PreviewSubject = {
     tombstone,
     staged,

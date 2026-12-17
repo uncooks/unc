@@ -464,6 +464,7 @@ export async function readOriginalSubjectProjection(
   deliveryId: string,
   subject: Subject,
   projectId?: string,
+  pendingForgeHuman = false,
 ) {
   const stored = await loadEffectiveInboxByDeliveryId(tx, deliveryId);
   if (stored)
@@ -622,7 +623,16 @@ export async function readOriginalSubjectProjection(
         !(await checkStagedOriginalDestination(tx, original, staged, stagingAuthority, projectId))
       )
         throw new RoutingRefusal("staged_sender_ineligible");
-      await authorizeUnroutedActor(tx, { inbox: staged }, false);
+      // The held writer can withdraw the address before linking. Only the
+      // hold planner sees this projection without a mapped local principal.
+      const pendingAuthor =
+        pendingForgeHuman &&
+        provisional &&
+        subject.handoff === "awaiting_identity" &&
+        !staged.actor.isBot &&
+        !staged.actor.machine &&
+        staged.actor.providerUserId === original.actor.providerUserId;
+      if (!pendingAuthor) await authorizeUnroutedActor(tx, { inbox: staged }, false);
     } catch (error) {
       if (!(error instanceof RoutingRefusal)) throw error;
       slot = {
@@ -928,10 +938,7 @@ export async function routeIdentityHeldDeletion(db: AppDb, context: RoutingStage
   if (!context.inbox.isDelete || context.inbox.eventClass !== "input_mutation") return false;
   if (!context.inbox.subjectKey || context.inbox.subjectRevision === null)
     throw new RoutingRefusal("invalid_subject");
-  const handled = await routeIdentityHeldMutation(db, context);
-  if (!handled && remoteRoutingEvidence(context.inbox)?.routing.retraction)
-    throw new RoutingRefusal("subject_changed");
-  return handled;
+  return routeIdentityHeldMutation(db, context);
 }
 async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext) {
   const { inbox, delivery } = context;
@@ -1110,11 +1117,18 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
   if (!inbox.subjectKey || inbox.subjectRevision === null)
     throw new RoutingRefusal("invalid_subject");
   if (await routeIdentityHeldMutation(db, context)) return true;
-  if (await routePassiveContextMutation(db, context)) return true;
+  const retraction = remoteRoutingEvidence(inbox)?.routing.retraction;
+  if (!retraction && (await routePassiveContextMutation(db, context))) return true;
   const snapshot = await db.transaction(async (tx) => {
     await lockRemoteRouting(tx, inbox);
     return readSubject(tx, inbox);
   });
+  // A delete frozen during a hold can only follow that exact input into correction.
+  if (
+    retraction &&
+    (!inbox.isDelete || !snapshot?.taskId || snapshot.canonicalDeliveryId !== retraction.deliveryId)
+  )
+    throw new RoutingRefusal("subject_changed");
   const [decisionOriginal] = snapshot?.canonicalDeliveryId
     ? await db
         .select()
@@ -1286,6 +1300,26 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
         .orderBy(asc(integrationInboxDeliveries.id))
         .for("update");
       const original = rows.find((row) => row.id === snapshot.canonicalDeliveryId);
+      if (retraction) {
+        if (
+          original?.status !== "settled" ||
+          original.taskId !== owner?.id ||
+          original.receiptId !== retraction.receiptId ||
+          (original.decision !== "created" && original.decision !== "followup")
+        )
+          throw new RoutingRefusal("subject_changed");
+        const [receipt] = await tx
+          .select()
+          .from(integrationReceipts)
+          .where(eq(integrationReceipts.id, retraction.receiptId))
+          .for("share");
+        if (
+          !receipt ||
+          receipt.taskId !== original.taskId ||
+          receipt.decision !== original.decision
+        )
+          throw new RoutingRefusal("subject_changed");
+      }
       if (
         (original?.decisionKey ?? null) !== (decisionOriginal?.decisionKey ?? null) ||
         (original?.decisionGroupId ?? null) !== (decisionOriginal?.decisionGroupId ?? null) ||
@@ -1316,6 +1350,11 @@ export const routeInputMutation: RoutingStageHook = async (db, context) => {
       throw new RoutingRetry("subject_changed");
     }
     if (!sameSlot(slot)) throw new RoutingRetry("subject_changed");
+    // A verified original's deletion is final across attachment-local histories.
+    if (remote && !owner && slot?.tombstone && slot.winningContent?.retractedOriginal) {
+      await settleRoutingDelivery(tx, live, "ignored", "stale_revision");
+      return;
+    }
     const type = getIntegrationProvider(inbox.provider).eventTypes[inbox.eventType];
     if (!type?.compareSubjectRevision) throw new RoutingRefusal("revision_comparator_missing");
     const stagedDestination =

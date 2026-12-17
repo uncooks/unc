@@ -1142,7 +1142,7 @@ describePostgres("remote webhook transport", () => {
     async function activate(
       row: Remote,
       event: "comment.created" | "pr.updated" = "comment.created",
-      options: { reopen?: boolean } = {},
+      options: { reopen?: boolean; anyComment?: boolean } = {},
     ) {
       const { projectId, remoteId } = row.target;
       const ref = { projectId, accountId, remoteId };
@@ -1241,7 +1241,9 @@ describePostgres("remote webhook transport", () => {
                   ...frozen.config,
                   repository: { host: new URL(row.target.origin).host, id: row.target.forgeRepoId },
                 },
-                conditions: [{ path: "event.command.intent", op: "eq", value: "implement" }],
+                conditions: options.anyComment
+                  ? []
+                  : [{ path: "event.command.intent", op: "eq", value: "implement" }],
               },
               config: {
                 title: "{payload.title}",
@@ -1950,7 +1952,10 @@ describePostgres("remote webhook transport", () => {
       }
     }
 
-    async function identityFixture(provider: "github" | "gitlab") {
+    async function identityFixture(
+      provider: "github" | "gitlab",
+      options: { linkBeforeHold?: "arm" | "witness"; anyComment?: boolean } = {},
+    ) {
       const a = await remote("a", "ra", "shared", provider);
       const b = await remote("b", "rb", "shared", provider);
       const c = await remote("c", "rc", "shared", provider);
@@ -1962,7 +1967,7 @@ describePostgres("remote webhook transport", () => {
         await installPat(a, ["a", "b", "c"]);
       }
       const source = await activate(a);
-      const selected = await activate(b);
+      const selected = await activate(b, "comment.created", options);
       await activate(c);
       async function elect(project: string) {
         await first.db.transaction(async (tx) => {
@@ -1976,8 +1981,13 @@ describePostgres("remote webhook transport", () => {
         });
       }
       await elect("b");
-      async function send(id: number, action: "create" | "update" | "deleted" = "create", row = a) {
-        const body = "@unc implement " + (action === "update" ? "changed" : "held command");
+      async function send(
+        id: number,
+        action: "create" | "update" | "deleted" = "create",
+        row = a,
+        text?: string,
+      ) {
+        const body = text ?? "@unc implement " + (action === "update" ? "changed" : "held command");
         const changed = "2026-10-20T10:01:00.000Z";
         const payload: JsonObject =
           provider === "github"
@@ -2017,7 +2027,7 @@ describePostgres("remote webhook transport", () => {
         );
       }
       const link = async (id = actor.id) => {
-        await first.db.insert(credentialAccounts).values({
+        await second.db.insert(credentialAccounts).values({
           id: "link-" + id,
           userId,
           accountId: String(id),
@@ -2026,10 +2036,27 @@ describePostgres("remote webhook transport", () => {
         });
       };
       expect((await send(872)).status).toBe(200);
+      if (options.linkBeforeHold) {
+        const { getIntegrationProvider } = await import("@/server/integrations/routing/registry");
+        const spec = getIntegrationProvider(provider);
+        if (options.linkBeforeHold === "witness") {
+          const prepare = must(spec.permissionWitness?.bind(spec), "permission hook");
+          vi.spyOn(spec, "permissionWitness").mockImplementationOnce(async (db, input) => {
+            await link();
+            return prepare(db, input);
+          });
+        } else {
+          const arm = must(spec.armIdentityPending?.bind(spec), "hold hook");
+          vi.spyOn(spec, "armIdentityPending").mockImplementationOnce(async (tx, input) => {
+            await link();
+            return arm(tx, input);
+          });
+        }
+      }
       await processPending();
       const held = must((await deliveries())[0], "identity hold");
       expect(held, await reportDeliveries()).toMatchObject({
-        status: "awaiting_identity",
+        status: options.linkBeforeHold ? "settled" : "awaiting_identity",
         destinationProjectId: "b",
       });
       async function poll() {
@@ -2228,6 +2255,90 @@ describePostgres("remote webhook transport", () => {
         );
       });
     }
+    it.each([
+      ["github", "arm"],
+      ["gitlab", "arm"],
+      ["github", "witness"],
+      ["gitlab", "witness"],
+    ] as const)("identity journey link before hold %s at %s", async (provider, linkBeforeHold) => {
+      const h = await identityFixture(provider, { linkBeforeHold });
+      const task = await assertCreated(h.selected);
+      expect(
+        operations.filter(
+          (x) =>
+            x.op.type ===
+            (provider === "github" ? "getCollaboratorPermission" : "getMemberAccessLevel"),
+        ).length,
+      ).toBeGreaterThanOrEqual(2);
+      expect(await first.db.$count(integrationOutbox)).toBe(0);
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      await startRoutedTask(second.db, task.id);
+      expect(await first.db.$count(agents)).toBe(1);
+    });
+    it.each(["github", "gitlab"] as const)(
+      "identity journey removes address before dispatch %s",
+      async (provider) => {
+        const h = await identityFixture(provider, { anyComment: true });
+        acknowledgePost = true;
+        expect((await h.send(872, "update", h.a, "withdrawn")).status).toBe(200);
+        await processPending();
+        expect(
+          (await first.db.select().from(integrationSubjects))[0]?.winningContent,
+          await reportDeliveries(),
+        ).toMatchObject({ text: "withdrawn" });
+        const job = createStagedForgeOutboxDispatchJob(second.db);
+        const op = must((await job.claim(second.db, { limit: 1 }))[0], "prompt");
+        await job.complete(op, await job.run(op));
+        expect(operations.some((x) => x.op.type === "postComment")).toBe(false);
+        expect((await h.journal()).status).toBe("superseded");
+        await h.link();
+        await h.poll();
+        await processPending();
+        expect(await first.db.$count(tasks)).toBe(0);
+      },
+    );
+    it("identity journey retries a sign-in outage without renewing the deadline", async () => {
+      const h = await identityFixture("gitlab");
+      vi.stubEnv("GITLAB_COM_OAUTH_CLIENT_ID", "");
+      vi.stubEnv("GITLAB_COM_OAUTH_CLIENT_SECRET", "");
+      await h.poll();
+      expect((await deliveries())[0], await reportDeliveries()).toMatchObject({
+        status: "awaiting_identity",
+        identityKey: h.held.identityKey,
+        identityExpiresAt: h.held.identityExpiresAt,
+      });
+      const job = createStagedForgeOutboxDispatchJob(second.db);
+      const op = must((await job.claim(second.db, { limit: 1 }))[0], "prompt");
+      await job.complete(op, await job.run(op));
+      expect((await h.journal()).status).toBe("pending");
+      expect(operations.some((x) => x.op.type === "postComment")).toBe(false);
+      vi.stubEnv("GITLAB_COM_OAUTH_CLIENT_ID", "fixture-client");
+      vi.stubEnv("GITLAB_COM_OAUTH_CLIENT_SECRET", "fixture-secret");
+      await first.query("update integration_outbox set due_at=now()-interval '1 second'");
+      await h.dispatch();
+      await h.link();
+      await h.poll();
+      await processPending();
+      await assertCreated(h.selected);
+    });
+    it("identity journey accepted before frozen GitHub deletion", async () => {
+      const h = await identityFixture("github");
+      await h.link();
+      await h.poll();
+      expect((await h.send(872, "deleted")).status).toBe(200);
+      const deletion = must(
+        (await deliveries()).find((d) => d.id !== h.held.id),
+        "delete",
+      );
+      await processStagedForgeDelivery(second.db, h.held.id);
+      const task = await assertCreated(h.selected);
+      await processStagedForgeDelivery(first.db, deletion.id);
+      expect(
+        await first.db.select().from(taskInputMailbox),
+        await reportDeliveries(),
+      ).toMatchObject([{ taskId: task.id, deliveryId: deletion.id }]);
+      expect((await first.db.select().from(integrationSubjects))[0]?.tombstone).toBe(true);
+    });
     it("identity journey refuses public to confidential after prompt", async () => {
       const h = await identityFixture("gitlab");
       await h.dispatch();
@@ -2297,6 +2408,14 @@ describePostgres("remote webhook transport", () => {
       await sweep();
       expect(await first.db.$count(integrationSubjects)).toBe(1);
       await h.link();
+      expect((await h.send(872, "update", h.c)).status).toBe(200);
+      await processPending();
+      expect(
+        (await deliveries()).some(
+          (d) => d.createProjectId === "c" && d.reason === "stale_revision",
+        ),
+        await reportDeliveries(),
+      ).toBe(true);
       await recover("late-copy");
       await processPending(second.db);
       expect(await first.db.$count(tasks), await reportDeliveries()).toBe(0);

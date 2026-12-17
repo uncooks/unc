@@ -1,5 +1,5 @@
 import { bindHeldRoute, isHeldRoute } from "../forge/held-route";
-import { RoutingRefusal } from "./settlement-errors";
+import { RoutingIdentityChanged, RoutingRefusal } from "./settlement-errors";
 import { lockRemoteRouting, routingSubjectNamespace } from "../forge/remote-routing";
 import { tryRecordOwnedSourceContext } from "./passive-context";
 import { isAddressed } from "./address";
@@ -334,10 +334,10 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
         await settleIdentityHeldDelivery(tx, live, "identity_required_unaddressed");
         return;
       }
-      if (!isHeldRoute(live) || (await readSenderLinkingUnavailable(tx, inbox)))
-        throw new RoutingRefusal("destination_access_revoked");
-      const binding = await bindHeldRoute(tx, inbox, live);
-      if (!binding.linkedKey) {
+      if (!isHeldRoute(live)) throw new RoutingRefusal("destination_access_revoked");
+      const unavailable = await readSenderLinkingUnavailable(tx, inbox);
+      const binding = await bindHeldRoute(tx, inbox, live, "poll");
+      if (unavailable || !binding.linkedKey) {
         await tx
           .update(integrationInboxDeliveries)
           .set({
@@ -463,7 +463,10 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
     const members = await lockIdentityHoldGroup(tx, key);
     const live = await lockRoutingDelivery(tx, delivery);
     const sender = inbox.actor.uncUserId ?? (await provider.resolveSender?.(tx, inbox));
-    if (!sender || typeof sender === "string") return null;
+    if (!sender || typeof sender === "string") {
+      if (staged) throw new RoutingIdentityChanged("identity_changed");
+      return null;
+    }
     for (const member of members.filter(
       (row) =>
         row.status === "awaiting_identity" && row.identityExpiresAt && row.identityExpiresAt <= now,
