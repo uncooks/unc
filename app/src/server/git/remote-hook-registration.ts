@@ -7,6 +7,7 @@ import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-autho
 import type { AppDb } from "@/server/db/client";
 import {
   accounts,
+  hardDeletionRequests,
   members,
   projectGitRemotes as remotes,
   projectHookCleanups as cleanups,
@@ -27,7 +28,7 @@ import {
   requireRemoteSelection,
   type RemoteRef,
 } from "./remote-connection";
-import { definitiveGitlabHookDenial } from "./remote-hook-cleanup";
+import { definitiveGitlabHookDenial, wakeDeletion } from "./remote-hook-cleanup";
 import { RuntimeRequiredError } from "./runtime-required";
 import {
   remoteHookCallbackSchema,
@@ -1071,7 +1072,6 @@ export function createRemoteHookRegistration(
                 isNull(cleanups.deletionRequestId),
               ),
             );
-          const { wakeDeletion } = await import("./remote-hook-cleanup");
           await wakeDeletion(
             tx,
             account.deletionStartedAt ? ref.accountId : marker.deletionRequestId,
@@ -1465,7 +1465,39 @@ async function rearmAfterResolution(tx: Tx, row: Remote, ref: RemoteRef) {
 }
 
 async function acknowledgeManualResolution(db: AppDb, input: RemoteHookManualResolutionInput) {
-  return db.transaction((tx) => settleManual(tx, input, "operator"));
+  return db.transaction(async (tx) => {
+    const account = await lockRemoteCoverage(tx, input.accountId, { deletionOwned: true });
+    const id = account.deletionStartedAt ? input.accountId : input.projectId;
+    const [request] = await tx
+      .select()
+      .from(hardDeletionRequests)
+      .where(
+        and(eq(hardDeletionRequests.accountId, input.accountId), eq(hardDeletionRequests.id, id)),
+      )
+      .for("no key update");
+    if (request?.id !== input.requestId) return false;
+    if (request) {
+      if (
+        request.blockedReason ||
+        request.claimToken ||
+        (account.deletionStartedAt
+          ? request.kind !== "account"
+          : request.projectId !== input.projectId)
+      )
+        return false;
+      if (!account.deletionStartedAt) {
+        const [project] = await tx
+          .select({ clock: projects.canvasDeletionStartedAt })
+          .from(projects)
+          .where(eq(projects.id, input.projectId))
+          .for("no key update");
+        if (!project?.clock) return false;
+      }
+    }
+    const resolved = await settleManual(tx, input, "operator");
+    if (resolved && request) await wakeDeletion(tx, request.id);
+    return resolved;
+  });
 }
 async function acknowledgeInTransaction(tx: Tx, input: RemoteHookManualResolutionInput) {
   return settleManual(tx, input, "browser");
@@ -1482,7 +1514,8 @@ async function settleManual(
     .from(members)
     .where(and(eq(members.organizationId, input.accountId), eq(members.userId, input.actorUserId)))
     .for("share");
-  if (actor?.role !== "owner" && actor?.role !== "admin") return false;
+  if (actor?.role !== "owner" && (account.deletionStartedAt || actor?.role !== "admin"))
+    return false;
   const row = await lockRemote(tx, input, true);
   if (!row || row.state === "quarantined") return false;
   const audit = remoteHookManualResolutionSchema.parse({
@@ -1511,7 +1544,7 @@ async function settleManual(
         updatedAt: sql`clock_timestamp()`,
       })
       .where(remoteAttempt(input, input.attemptId));
-    if (!account.deletionStartedAt) await rearmAfterResolution(tx, row, input);
+    if (!account.deletionStartedAt && !input.requestId) await rearmAfterResolution(tx, row, input);
     return true;
   }
 
@@ -1534,6 +1567,7 @@ async function settleManual(
   if (
     !current ||
     current.live ||
+    (input.requestId && current.cleanup.deletionRequestId !== input.requestId) ||
     current.cleanup.manualBlock?.generation !== input.generation ||
     (path === "browser" &&
       current.cleanup.provider === "github" &&

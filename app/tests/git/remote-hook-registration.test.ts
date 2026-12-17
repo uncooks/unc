@@ -1307,6 +1307,55 @@ describe("remote hook registration", () => {
     expect(await db.select().from(projectWebhookRegistrations)).toEqual([]);
   });
 
+  it("keeps GitHub cleanup placeholders operator-only through account deletion", async () => {
+    const first = repo("one", "github");
+    await attach(first);
+    const cleanupId = randomUUID(),
+      generation = randomUUID();
+    await db.insert(projectHookCleanups).values({
+      id: cleanupId,
+      accountId: ACCOUNT,
+      projectId: PROJECT,
+      remoteProjectId: PROJECT,
+      remoteId: first.remoteId,
+      repoUrl: first.repoUrl,
+      provider: first.provider,
+      forgeRepoId: first.forgeRepoId,
+      registrationId: cleanupId,
+      hookId: "registration:" + cleanupId,
+      callbackUrl: BASE_URL + "/api/webhooks/project/one",
+      credentialWitness: witness("git_pat"),
+      manualBlock: { code: "registration_unconfirmed", generation },
+    });
+    const ctx = taskActionsContext(db, "owner", ACCOUNT);
+    const api = createRemoteAutomation(db).deletion.procedures;
+    const remove = () => api.account.createCaller(ctx).delete({ accountId: ACCOUNT });
+    expect(await remove()).toMatchObject({ status: "deleting" });
+    const key = {
+      ...first,
+      requestId: ACCOUNT,
+      kind: "cleanup" as const,
+      cleanupId,
+      generation,
+      evidence: "Operator verified rejection before creation, audit ref GH-712",
+    };
+    const caller = api.hooks.createCaller(ctx);
+    const before = await caller.deletionHookStatus(key);
+    expect(before).toMatchObject([{ cleanupId, block: { generation } }]);
+    await expect(caller.acknowledgeDeletionHook(key)).rejects.toMatchObject({ code: "CONFLICT" });
+    expect(await caller.deletionHookStatus(key)).toEqual(before);
+    expect(await remove()).toMatchObject({ status: "deleting" });
+    await db.update(members).set({ role: "admin" }).where(eq(members.userId, "member"));
+    expect(
+      await registration.acknowledgeManualResolution(db, { ...key, actorUserId: "member" }),
+    ).toBe(false);
+    expect(
+      await registration.acknowledgeManualResolution(db, { ...key, actorUserId: "owner" }),
+    ).toBe(true);
+    expect(await remove()).toEqual({ status: "deleted" });
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it("keeps an unconfirmed GitHub CREATE under the current account until authorized resolution", async () => {
     const first = repo("one", "github");
     await attach(first);
@@ -1337,9 +1386,24 @@ describe("remote hook registration", () => {
     await expect(caller.acknowledgeDeletionHook(resolve)).rejects.toMatchObject({
       code: "CONFLICT",
     });
-    expect(await caller.acknowledgeDeletionHook({ ...resolve, requestId: ACCOUNT })).toEqual({
-      resolved: true,
+    const current = { ...resolve, requestId: ACCOUNT };
+    await expect(caller.acknowledgeDeletionHook(current)).rejects.toMatchObject({
+      code: "CONFLICT",
     });
+    expect(await caller.deletionHookStatus(current)).toContainEqual(status);
+    expect(await remove()).toMatchObject({ status: "deleting" });
+    const verified = {
+      ...current,
+      actorUserId: "owner",
+      evidence: "Operator verified unique orphan removal, audit ref GH-711",
+    };
+    expect(
+      await registration.acknowledgeManualResolution(db, { ...verified, requestId: PROJECT }),
+    ).toBe(false);
+    expect(
+      await registration.acknowledgeManualResolution(db, { ...verified, generation: randomUUID() }),
+    ).toBe(false);
+    expect(await registration.acknowledgeManualResolution(db, verified)).toBe(true);
     expect(await db.select().from(projectWebhookRegistrations)).toMatchObject([
       {
         state: "retired",

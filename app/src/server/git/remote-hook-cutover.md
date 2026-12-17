@@ -200,6 +200,10 @@ payloads into tickets, browser responses or attestations.
 
 Only after verification, recheck the same generation and have the authorized
 admin use the server-only registration.acknowledgeManualResolution described
-above with that exact owner and a nonsecret audit reference. If it refuses,
+above with that exact owner and a nonsecret audit reference. During deletion include
+the current requestId and wait until the request and child are not leased.
+Account deletion requires the account owner. Resolution wakes that request.
+This restriction also covers cleanup placeholders without a real hook ID.
+If it refuses,
 review again; do not transfer proof to a different generation. Refresh status
 without registering. The browser does not perform this settlement.
