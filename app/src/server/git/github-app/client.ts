@@ -2,6 +2,7 @@ import { createPrivateKey } from "node:crypto";
 import { SignJWT } from "jose";
 import { z } from "zod";
 import { jsonValueSchema, type JsonValue } from "@/lib/json-value";
+import { forgeE2eAppFetch } from "@/server/e2e/forge-network";
 import { readBoundedRequestBody } from "@/server/api/bounded-body";
 import { forgeOAuthFetchOptions, forgeOAuthTestOrigin } from "@/server/auth/forge-oauth-endpoints";
 import { fencedSend, type SendFence, type PublicFetchOptions } from "@/server/network/public-fetch";
@@ -241,7 +242,8 @@ export class GithubAppClient {
     deps: GithubAppClientDeps = {},
   ) {
     this.fencedFetch = deps.fencedFetch;
-    this.fetchImpl = deps.fetch ?? ((input, init) => fetch(input, init));
+    this.fetchImpl =
+      deps.fetch ?? ((input, init) => forgeE2eAppFetch(input, init) ?? fetch(input, init));
     this.now = deps.now ?? Date.now;
     this.apiOrigin = deps.apiOrigin ?? forgeOAuthTestOrigin() ?? GITHUB_API_ORIGIN;
   }

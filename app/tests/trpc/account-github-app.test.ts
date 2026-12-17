@@ -1,4 +1,5 @@
 import type { JsonValue } from "@/lib/json-value";
+import { registerForgeE2eOrigin } from "@/server/e2e/forge-network";
 import { clearGithubAppMetadataCache, githubAppPublicView } from "@/server/git/github-app/view";
 import { githubAppEventAvailability } from "@/server/git/github-app/capabilities";
 import { remoteConnections } from "@/server/git/remote-connection";
@@ -1421,6 +1422,57 @@ describe("GitHub App capability snapshots across replicas", () => {
     await linkGithub(userId, "gho_owner");
     await setup(await stateFor());
   }
+
+  it("refreshes admin diagnostics from the registered Forge origin instead of the launcher", async () => {
+    await bind();
+    vi.stubEnv("E2E_DB", "pglite");
+    vi.stubEnv("UNC_FORGE_FAKE", "1");
+    vi.stubEnv("UNC_E2E_FORGE_OAUTH_ORIGIN", "https://127.0.0.1:9443");
+    const origin = "http://127.0.0.1:9800";
+    registerForgeE2eOrigin(42, origin);
+    const transport = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(
+        Response.json({
+          id: 1,
+          slug: "registered",
+          owner: { login: "acme", type: "Organization" },
+          name: "Registered Forge",
+          html_url: "https://github.com/apps/registered",
+          events: ["pull_request", "issues", "check_run"],
+          permissions: { checks: "read" },
+        }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          id: 42,
+          account: { login: "acme", type: "Organization" },
+          repository_selection: "selected",
+          suspended_at: null,
+          permissions: { checks: "read" },
+        }),
+      );
+
+    expect(await githubAppPublicView(db)).toMatchObject({
+      name: "Registered Forge",
+      metadataError: null,
+    });
+    expect(
+      transport.mock.calls.map(([url, init]) => [
+        url,
+        new Headers(init?.headers).get("authorization"),
+      ]),
+    ).toEqual([
+      [origin + "/app", null],
+      [origin + "/app/installations/42", null],
+    ]);
+    expect((await installation()).config).toMatchObject({
+      capabilities: {
+        events: ["pull_request", "issues", "check_run"],
+        permissions: { checks: "read" },
+      },
+    });
+  });
 
   it("a fresh sync is not undone by a later view (audit F18)", async () => {
     await bind();
