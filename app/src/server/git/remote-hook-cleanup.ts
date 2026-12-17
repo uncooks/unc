@@ -113,6 +113,11 @@ const remoteOwner = (ref: RemoteRef) =>
     eq(remotes.projectId, ref.projectId),
     eq(remotes.id, ref.remoteId),
   );
+// A released, certified refusal retains the reservation until the next claim.
+// An interrupted reservation still owns its token; an ambiguous reply parks explicitly.
+export const uncertainDelete = sql`(${cleanups.retryLastError} is not distinct from 'deletion_dispatch_unknown'
+  or (${cleanups.claimToken} is not null and ${cleanups.providerDispatchStartedAt} is not null))`;
+
 const cleanupOwner = (ref: RemoteRef) =>
   and(
     eq(cleanups.accountId, ref.accountId),
@@ -521,10 +526,7 @@ async function transferHooks(tx: Tx, remote: Remote, now: Date, deletion?: Delet
             isNull(cleanups.manualBlock),
             expired(cleanups.claimUntil),
             expired(cleanups.providerDispatchLeaseUntil),
-            or(
-              eq(cleanups.retryLastError, "deletion_dispatch_unknown"),
-              and(isNotNull(cleanups.claimToken), isNotNull(cleanups.providerDispatchStartedAt)),
-            ),
+            uncertainDelete,
           ),
         )
         .for("update");
@@ -1083,14 +1085,15 @@ export function createRemoteHookCleanup(deps: {
               manualBlock: null,
               retryLastError: null,
               ...(safeToRetry
-                ? { dueAt: retryAt, retryNotBefore: retryAt, providerDispatchStartedAt: null }
+                ? { dueAt: retryAt, retryNotBefore: retryAt }
                 : { outcome: "deleted" as const, completedAt: clock, dueAt: null }),
               claimToken: null,
               claimUntil: null,
               updatedAt: clock,
             })
             .where(live);
-          if (current.deletionRequestId) await wakeDeletion(tx, current.deletionRequestId);
+          if (deleting)
+            await wakeDeletion(tx, account.deletionStartedAt ? ref.accountId : ref.projectId);
           return;
         }
       }
@@ -1128,7 +1131,7 @@ export function createRemoteHookCleanup(deps: {
               claimToken: null,
               claimUntil: null,
               dueAt: outcome.next,
-              ...(safeToRetry ? { providerDispatchStartedAt: null } : {}),
+
               ...(deletion ? { retryNotBefore: outcome.next } : {}),
               updatedAt: clock,
             })
@@ -1234,7 +1237,7 @@ export function createRemoteHookCleanup(deps: {
         .set({
           claimToken: null,
           claimUntil: null,
-          ...(safeToRetry ? { providerDispatchStartedAt: null } : {}),
+
           retryAttempts: decision.attempts,
           retryFirstFailedAt: decision.firstFailedAt,
           retryLastError: externallyParked ? "external_cause_blocked" : outcome.retryable,

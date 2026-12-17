@@ -11,7 +11,7 @@ import {
 } from "@/server/db/schema";
 import { lockRemoteCoverage, type RemoteRef } from "@/server/git/remote-connection";
 import { registration } from "@/server/git/remote-lifecycle";
-import { wakeDeletion } from "@/server/git/remote-hook-cleanup";
+import { uncertainDelete, wakeDeletion } from "@/server/git/remote-hook-cleanup";
 import { resolveRemoteHookCleanupWitness } from "@/server/git/remote-hook-dispatch";
 import { remoteHookManualResolutionSchema } from "@/server/git/remote-hook-contracts";
 import { protectedProcedure } from "@/server/trpc/init";
@@ -82,7 +82,7 @@ async function lockChild(tx: Tx, input: RemoteRef & z.infer<typeof child>) {
     .for("no key update");
   if (!remote) stale();
   const [row] = await tx
-    .select()
+    .select({ cleanup: cleanups, uncertain: sql<boolean>`${uncertainDelete}` })
     .from(cleanups)
     .where(
       and(
@@ -92,8 +92,8 @@ async function lockChild(tx: Tx, input: RemoteRef & z.infer<typeof child>) {
       ),
     )
     .for("update");
-  if (!row || row.manualBlock?.generation !== input.generation) stale();
-  return row;
+  if (!row || row.cleanup.manualBlock?.generation !== input.generation) stale();
+  return { ...row.cleanup, uncertain: row.uncertain };
 }
 
 export const deletionHooks = {
@@ -132,7 +132,7 @@ export const deletionHooks = {
       if (
         row.manualBlock?.code === "callback_changed" ||
         row.retryLastError === "deletion_dispatch_unknown" ||
-        (row.registrationId ? row.provider !== "gitlab" : row.providerDispatchStartedAt !== null)
+        (row.registrationId ? row.provider !== "gitlab" : row.uncertain)
       )
         stale();
       const witness = await resolveRemoteHookCleanupWitness(tx, row);

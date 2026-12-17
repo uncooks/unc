@@ -1072,7 +1072,10 @@ export function createRemoteHookRegistration(
               ),
             );
           const { wakeDeletion } = await import("./remote-hook-cleanup");
-          await wakeDeletion(tx, marker.deletionRequestId);
+          await wakeDeletion(
+            tx,
+            account.deletionStartedAt ? ref.accountId : marker.deletionRequestId,
+          );
         }
       }
       if (current) await retireAttempt(tx, ref, fence.attemptId, provenDisabled);

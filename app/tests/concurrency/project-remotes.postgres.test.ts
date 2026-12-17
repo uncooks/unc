@@ -1,3 +1,5 @@
+import { taskActionsContext } from "../helpers/action-envelope";
+import { createRemoteAutomation } from "@/server/git/remote-automation";
 import { closeRuntimeSession } from "@/server/runtime/signals";
 import { CommandAckLostError, CommandNotDispatchedError } from "@/server/runtime/command-errors";
 import { installRuntimeReplicaPort } from "@/server/replica/runtime-port";
@@ -5806,6 +5808,10 @@ describePostgres("project remote storage", () => {
     ["gitlab", false],
     ["github", true],
     ["gitlab", true],
+    ["github", "late"],
+    ["gitlab", "late"],
+    ["github", "gap"],
+    ["gitlab", "gap"],
   ] as const)(
     "composes migrated %s ingress, reconciliation, replay and retirement with repository-bound dispatch (ambiguous=%s)",
     async (provider, ambiguous) => {
@@ -5874,7 +5880,7 @@ describePostgres("project remote storage", () => {
         id: "hook-admin",
         organizationId: owner.accountId,
         userId: "admin",
-        role: "admin",
+        role: "owner",
         createdAt: new Date(),
       });
       const actor = { accountId: owner.accountId, actorUserId: "admin" };
@@ -5884,6 +5890,8 @@ describePostgres("project remote storage", () => {
       const server = await startRuntimeWsTestServer();
       const operations: { repoUrl: string; op: ProviderOperation }[] = [];
       let deleteCount = 0;
+      const delay = typeof ambiguous === "string";
+      const paused = Promise.withResolvers<() => void>();
       try {
         const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/runtime`);
         await new Promise<void>((resolve, reject) => {
@@ -5945,7 +5953,7 @@ describePostgres("project remote storage", () => {
               break;
             case "deleteWebhook":
               result =
-                ++deleteCount === 1
+                ++deleteCount === 1 && !delay
                   ? {
                       ok: false,
                       error: {
@@ -5962,16 +5970,19 @@ describePostgres("project remote storage", () => {
                 error: { class: "invalid", message: "unexpected fixture operation" },
               };
           }
-          ws.send(
-            JSON.stringify({
-              v: RUNTIME_PROTOCOL_VERSION,
-              kind: "commandAck",
-              commandId: frame.data.commandId,
-              ...(op.type === "deleteWebhook" && deleteCount === 1 && !ambiguous
-                ? { accepted: false, error: "secret_unavailable" }
-                : { accepted: true, result }),
-            }),
-          );
+          const ack = () =>
+            ws.send(
+              JSON.stringify({
+                v: RUNTIME_PROTOCOL_VERSION,
+                kind: "commandAck",
+                commandId: frame.data.commandId,
+                ...(op.type === "deleteWebhook" && deleteCount === 1 && !ambiguous
+                  ? { accepted: false, error: "secret_unavailable" }
+                  : { accepted: true, result }),
+              }),
+            );
+          if (delay && op.type === "deleteWebhook" && deleteCount === 1) paused.resolve(ack);
+          else ack();
         });
 
         const { integrationId: siblingPat } = await createGitPat(db, {
@@ -6156,20 +6167,33 @@ describePostgres("project remote storage", () => {
           const claim = must(claims[0], "original cleanup");
           await cleanupJob.complete(claim, await cleanupJob.run(claim));
         };
-        await deleteDueHook();
+        const ordinary = deleteDueHook();
+        const sendAck = delay
+          ? await Promise.race([
+              paused.promise,
+              ordinary.then(() => {
+                throw new Error("Missing DELETE");
+              }),
+            ])
+          : undefined;
+        if (!delay) await ordinary;
         const [retry] = await db
           .select()
           .from(projectHookCleanups)
           .where(eq(projectHookCleanups.remoteId, a.id));
         if (ambiguous) {
-          expect(retry).toMatchObject({
-            outcome: null,
-            retryLastError: "deletion_dispatch_unknown",
-            manualBlock: { code: "cleanup_unconfirmed" },
-          });
+          if (!delay)
+            expect(retry).toMatchObject({
+              outcome: null,
+              retryLastError: "deletion_dispatch_unknown",
+              manualBlock: { code: "cleanup_unconfirmed" },
+            });
           await db
             .update(projectHookCleanups)
-            .set({ providerDispatchLeaseUntil: sql`clock_timestamp() - interval '1 second'` })
+            .set({
+              claimUntil: delay ? new Date(1) : null,
+              providerDispatchLeaseUntil: new Date(1),
+            })
             .where(eq(projectHookCleanups.remoteId, a.id));
           const restarted = createRemoteHookCleanupJob(db, cleanup.worker, {
             resolveCleanupWitness: resolveRemoteHookCleanupWitness,
@@ -6179,6 +6203,92 @@ describePostgres("project remote storage", () => {
             await db.transaction((tx) => cleanup.settledForDeletion(tx, [owner.projectId])),
           ).toBe(false);
           expect(deleteCount).toBe(1);
+          await first.query(
+            "update project_webhook_registrations set provider_dispatch_lease_until=to_timestamp(1) where provider_dispatch_lease_until is not null",
+          );
+          const ctx = taskActionsContext(db, "admin", owner.accountId);
+          const project = createRemoteAutomation(db).deletion.procedures;
+          expect(
+            await project.project
+              .createCaller(ctx)
+              .deleteForAccount({ ...owner, id: owner.projectId }),
+          ).toEqual({ status: "deleting" });
+          const scope = { ...owner, requestId: owner.projectId };
+          const [parked] = await project.hooks.createCaller(ctx).deletionHookStatus(scope);
+          if (!parked?.block || !("cleanupId" in parked)) throw new Error("Expected parked DELETE");
+          expect(parked.block.generation).toEqual(
+            delay ? expect.any(String) : retry?.manualBlock?.generation,
+          );
+          if (ambiguous === "gap")
+            await db.update(hardDeletionRequests).set({
+              claimToken: crypto.randomUUID(),
+              claimUntil: sql`clock_timestamp()+interval '1 minute'`,
+            });
+          const api = createRemoteAutomation(remover.db).deletion.procedures;
+          const restartedCtx = taskActionsContext(remover.db, "admin", owner.accountId);
+          const remove = () =>
+            api.account.createCaller(restartedCtx).delete({ accountId: owner.accountId });
+          expect(await remove()).toEqual({ status: "deleting" });
+          const hooks = api.hooks.createCaller(restartedCtx);
+          const accountScope = { ...owner, requestId: owner.accountId };
+          if (ambiguous !== "gap")
+            expect(await hooks.deletionHookStatus(accountScope)).toContainEqual(parked);
+          expect(await db.$count(accounts, eq(accounts.id, owner.accountId))).toBe(1);
+          const targetDeletes = () =>
+            operations.filter((x) => x.repoUrl === a.repoUrl && x.op.type === "deleteWebhook");
+          expect(targetDeletes()).toHaveLength(1);
+          if (sendAck) {
+            const parkedParent = () =>
+              db
+                .select()
+                .from(hardDeletionRequests)
+                .where(eq(hardDeletionRequests.id, owner.projectId));
+            const before = await parkedParent();
+            expect(before[0]?.dueAt).toBeNull();
+            sendAck();
+            await ordinary;
+            expect(await parkedParent()).toEqual(before);
+            const [proof] = await db
+              .select()
+              .from(projectHookCleanups)
+              .where(eq(projectHookCleanups.id, parked.cleanupId));
+            expect(proof).toMatchObject({
+              outcome: "deleted",
+              deletionRequestId: ambiguous === "gap" ? owner.projectId : owner.accountId,
+            });
+            if (ambiguous === "gap")
+              await db
+                .update(hardDeletionRequests)
+                .set({ claimUntil: new Date(1) })
+                .where(eq(hardDeletionRequests.id, owner.projectId));
+          } else {
+            const key = {
+              ...accountScope,
+              remoteId: a.id,
+              cleanupId: parked.cleanupId,
+              generation: parked.block.generation,
+            };
+            await expect(hooks.retryDeletionHook(key)).rejects.toThrow();
+            await hooks.acknowledgeDeletionHook({
+              ...key,
+              kind: "cleanup",
+              evidence: "Verified manual removal",
+            });
+          }
+          // The independent sibling DELETE retains its physical lease through acknowledgement.
+          if (ambiguous === "gap") expect(await remove()).toEqual({ status: "deleting" });
+          expect(
+            operations.filter((x) => x.repoUrl === b.repoUrl && x.op.type === "deleteWebhook"),
+          ).toHaveLength(1);
+          await first.query(
+            "update project_hook_cleanups set provider_dispatch_lease_until=to_timestamp(1) where outcome='deleted'",
+          );
+          await first.query(
+            "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1) where kind='account'",
+          );
+          expect(await remove()).toEqual({ status: "deleted" });
+          expect(await db.$count(accounts, eq(accounts.id, owner.accountId))).toBe(0);
+          expect(targetDeletes()).toHaveLength(1);
           return;
         }
         expect(retry).toMatchObject({

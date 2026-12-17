@@ -6330,7 +6330,7 @@ describePostgres("remote webhook transport", () => {
       });
     }
 
-    async function removeUnhooked({ target: { projectId, remoteId } }: Remote) {
+    async function detachHook(remoteId: string) {
       await first.db
         .update(projectGitRemotes)
         .set({
@@ -6344,6 +6344,40 @@ describePostgres("remote webhook transport", () => {
           webhookEventsVersion: 0,
         })
         .where(eq(projectGitRemotes.id, remoteId));
+    }
+
+    it("holds only frozen machine CI recipients during deletion", async () => {
+      await remote("a", "ra", "alpha");
+      await remote("b", "rb", "beta", "github", "101");
+      await detachHook("ra");
+      await detachHook("rb");
+      const { CI_KEY, insertMachineWork } =
+        await import("@/server/integrations/forge/machine-inbox");
+      const { delivery } = await first.db.transaction((tx) =>
+        insertMachineWork(tx, {
+          accountId,
+          provider: "github",
+          connectionKey: CI_KEY,
+          occurrenceId: "pending-ci",
+          payload: {},
+          evidence: {
+            head: "pending",
+            recipients: [
+              { projectId: "a", remoteId: "ra", taskId: "pending", disposition: "pending" },
+            ],
+          },
+        }),
+      );
+      const caller = createRemoteAutomation(first.db).deletion.procedures.project.createCaller(
+        browserContext(),
+      );
+      expect(await caller.deleteForAccount({ accountId, id: "b" })).toEqual({ status: "deleted" });
+      expect(await caller.deleteForAccount({ accountId, id: "a" })).toEqual({ status: "deleting" });
+      expect(await deliveries()).toEqual([delivery]);
+    });
+
+    async function removeUnhooked({ target: { projectId, remoteId } }: Remote) {
+      await detachHook(remoteId);
       const admin = settingsCaller();
       const { version } = await admin.get({ accountId, projectId });
       expect(

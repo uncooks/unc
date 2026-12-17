@@ -111,7 +111,7 @@ describePostgres("remote hook cleanup and retirement", () => {
         if (
           input.fence.kind === "cleanup" &&
           error instanceof GitProviderError &&
-          error.wireDetail?.httpStatus === 403
+          (error.wireDetail?.httpStatus === 403 || error.mutationUnsent)
         )
           return owner.db
             .update(projectHookCleanups)
@@ -1034,7 +1034,7 @@ describePostgres("remote hook cleanup and retirement", () => {
     ]);
   });
 
-  it.each(["marker", "runtime", "unknown", "denied"])(
+  it.each(["marker", "runtime", "unknown", "denied", "certified"])(
     "parks %s custody without starving compensation and recovers by generation",
     async (mode) => {
       const db = owner.db;
@@ -1053,6 +1053,10 @@ describePostgres("remote hook cleanup and retirement", () => {
         claimUntil: sql`clock_timestamp()+interval '3 minutes'`,
       });
       if (mode === "marker") await seedUnknownGitlabAttempt(a);
+      if (mode === "certified")
+        deleteError = new GitProviderError("secret unavailable", null, "credential_key_retired", {
+          mutationUnsent: true,
+        });
       if (mode === "runtime") deleteError = new RuntimeRequiredError();
       if (mode === "denied")
         deleteError = new GitProviderError("denied", 403, "forbidden", {
@@ -1070,7 +1074,9 @@ describePostgres("remote hook cleanup and retirement", () => {
         });
       }
       await pass();
-      if (mode === "runtime") {
+      if (mode === "certified")
+        expect((await readCleanupForA())?.providerDispatchStartedAt).toEqual(new Date(1));
+      if (mode === "runtime" || mode === "certified") {
         await db.update(projectHookCleanups).set({
           retryFirstFailedAt: dbNowMinus(sql`interval '25 hours'`),
           retryNotBefore: new Date(1),

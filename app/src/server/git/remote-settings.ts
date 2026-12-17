@@ -112,7 +112,7 @@ export async function remoteViews(
 }
 
 // The coverage/account fence makes ownership stable across receipt, inbox and outbox handoffs.
-export function pendingScope(row: Remote) {
+export function pendingScope(row: Remote, deletion = false) {
   const { id, projectId, accountId, origin, forgeRepoId, gitProvider } = row;
   const host = new URL(origin).host;
   const publicationHost = new URL(effectiveGitRepoUrl(row.repoUrl)).host;
@@ -137,6 +137,13 @@ export function pendingScope(row: Remote) {
   const noPin = (taskId: ReturnType<typeof sql>) => sql`not exists (
     select from tasks t where t.id=${taskId} and t.remote_id is not null
   )`;
+  // Taskless CI has no legacy repository key. Only narrow complete frozen recipient sets.
+  const recipients = sql`i.access_target#>'{frozen,recipients}'`;
+  const machine = sql`(${deletion} and i.connection_key='forge_machine:ci:v1'
+    and i.access_target#>>'{frozen,mode}'='pinned_machine'
+    and exists(select from ${array(recipients)})
+    and not exists(select from ${array(recipients)} r where
+      nullif(r->>'projectId','') is null or nullif(r->>'remoteId','') is null))`;
   // Legacy evidence may have no attachment at all. Narrow it by immutable
   // repository fields when available; otherwise keep its actual historical scope.
   const legacyRepo = (repository: ReturnType<typeof sql>) => sql`
@@ -198,7 +205,8 @@ export function pendingScope(row: Remote) {
         or i.access_target#>'{frozen,authority,anchor}' @> ${ref}::jsonb
         or i.access_target#>'{frozen,anchor}' @> ${ref}::jsonb
         or ${pin(sql`d.task_id`)}
-        or (i.access_target#>'{frozen,routing}' is null
+        or (${machine} and ${recipients} @> jsonb_build_array(${ref}::jsonb))
+        or (${machine} is not true and i.access_target#>'{frozen,routing}' is null
           and i.access_target#>'{frozen,authority,anchor}' is null
           and i.access_target#>'{frozen,anchor}' is null
           and ${noPin(sql`d.task_id`)}
@@ -432,19 +440,19 @@ export async function removalBlockers(tx: Tx, settings: Settings, row: Remote) {
   return blockers;
 }
 
-export async function remoteWorkBlockers(tx: Tx, row: Remote) {
+export async function remoteWorkBlockers(tx: Tx, row: Remote, deletion = false) {
   const blockers: string[] = [];
   if (await hasForgeStartDemand(tx, row))
     blockers.push("Finish or cancel the pending Forge assignment before removal.");
   const mail = await forgeMailHolds(tx, row);
   if (mail?.queued) blockers.push("Drain or cancel queued Forge mailbox input before removal.");
   if (mail?.pending) blockers.push("Settle pending Forge agent input before removal.");
-  const [pending] = (await pendingWork(tx, pendingScope(row))).rows;
+  const [pending] = (await pendingWork(tx, pendingScope(row, deletion))).rows;
   if (
     !pending &&
     (
       await tx.execute(
-        sql`${pendingScope(row)} select 1 from forge_self_operations op where ${pinnedWritePendingSql()} limit 1`,
+        sql`${pendingScope(row, deletion)} select 1 from forge_self_operations op where ${pinnedWritePendingSql()} limit 1`,
       )
     ).rows.length
   )
