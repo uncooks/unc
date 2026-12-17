@@ -1018,6 +1018,42 @@ describe("connection edge during visibility catch-up", () => {
     expect(f.queryClient.getQueryData(key)).toEqual({ viewVersion: 4 });
   });
 
+  it("prevents a remounted drawer from joining a warm artifact read from before retirement", async () => {
+    const f = providerHarness();
+    const queryKey = getQueryKey(trpc.task.artifactSlice, scope, "query");
+    const cached = { viewVersion: 3, artifacts: [{ id: "commit" }], commitCandidates: ["commit"] };
+    const old = Promise.withResolvers<typeof cached>();
+    const fresh = Promise.withResolvers<typeof cached>();
+    const queryFn = vi.fn(() => fresh.promise).mockReturnValueOnce(old.promise);
+    const options = { queryKey, queryFn, refetchOnMount: "always" as const };
+    f.queryClient.setQueryData(queryKey, cached);
+    const first = new QueryObserver(f.queryClient, options);
+    const leave = first.subscribe(() => undefined);
+    expect(queryFn).toHaveBeenCalledOnce();
+    leave();
+    expect(f.queryClient.getQueryState(queryKey)?.fetchStatus).toBe("fetching");
+
+    f.send({ type: "projectChanged", projectId: scope.projectId, slug: "project" });
+    const drawer = new QueryObserver(f.queryClient, options);
+    cleanups.push(drawer.subscribe(() => undefined));
+    old.resolve(cached);
+    await settle();
+    expect(drawer.getCurrentResult()).toMatchObject({
+      data: cached,
+      isFetchedAfterMount: false,
+      fetchStatus: "fetching",
+    });
+    expect(queryFn).toHaveBeenCalledTimes(2);
+    const retired = { ...cached, commitCandidates: [] };
+    fresh.resolve(retired);
+    await settle();
+    expect(drawer.getCurrentResult()).toMatchObject({
+      data: retired,
+      isFetchedAfterMount: true,
+      fetchStatus: "idle",
+    });
+  });
+
   it("refreshes the open workflow library only for the changed project", async () => {
     const f = providerHarness();
     const library = f.holdRead(

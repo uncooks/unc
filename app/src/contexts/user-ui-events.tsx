@@ -230,6 +230,13 @@ export async function resetRepositoryReads(
   await queryClient.resetQueries(filters);
 }
 
+// Retirement can change commit eligibility without a task update. Keep cached
+// rows, but don't let a remount join an inactive pre-signal read.
+function refreshProjectArtifacts(queryClient: QueryClient, projectId: string) {
+  const filters = { queryKey: getQueryKey(trpc.task.artifactSlice, { projectId }, "query") };
+  return Promise.all([queryClient.cancelQueries(filters), queryClient.invalidateQueries(filters)]);
+}
+
 /**
  * Result views and the task document sidebar carry refs formatted with the
  * project's slug. After a slug change an already-loaded view would send
@@ -1206,12 +1213,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
                 refreshDefaultChecks(utils, signal.projectId),
                 refreshProjectDefault(utils, signal.projectId),
                 refreshRetirements(queryClient, signal.projectId),
-                // Retirement changes commit eligibility without advancing the task version.
-                // Invalidate rather than reset so mounted drawers keep their rows and Copy.
-                utils.task.artifactSlice.invalidate(
-                  { projectId: signal.projectId },
-                  replaceColdRead,
-                ),
+                refreshProjectArtifacts(queryClient, signal.projectId),
               ]).then(() => undefined),
             ),
           );
