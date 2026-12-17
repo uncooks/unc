@@ -27,11 +27,13 @@ import {
   readFrozenProjectExecutionRepository,
   readProjectDefaultExecutionRepository,
   readTaskExecutionRepository,
+  repositoryFactsSelection,
   taskRepositoryExecutionEnabled,
   TaskRepositoryExecutionHeld,
   TaskRepositoryUnavailable,
   type PinnedExecutionRepository,
   type TaskExecutionRepository,
+  type RepositoryFacts,
   type TaskExecutionRepositoryInput,
 } from "@/server/git/task-repository";
 import {
@@ -626,6 +628,7 @@ export async function resolveAgentSnapshotTarget(
   task: TaskExecutionRepositoryInput,
   snapshot: AgentExecutionRepo,
   projectSnapshot?: RepoProject,
+  freshFacts?: RepositoryFacts,
 ): Promise<AgentExecutionTarget> {
   if (snapshot.readOnly) {
     // A linked checkout cannot substitute for or bypass admission of the host task pin.
@@ -633,11 +636,18 @@ export async function resolveAgentSnapshotTarget(
     return resolveStoredReadOnlyExecutionTarget(db, task.projectId, snapshot);
   }
   if (snapshot.projectId !== task.projectId) throw new ExecutionRepoUnavailableError();
-  const project =
+  const current =
     projectSnapshot?.id === task.projectId
-      ? projectSnapshot
-      : await readExecutionProject(db, task.projectId);
-  const selection = await readTaskExecutionRepository(db, task, project);
+      ? { project: projectSnapshot, facts: freshFacts }
+      : (
+          await db
+            .select({ project: projectRepoSelection(), facts: repositoryFactsSelection() })
+            .from(projects)
+            .where(eq(projects.id, task.projectId))
+        )[0];
+  if (!current) throw new ExecutionRepoUnavailableError("Agent execution project is unavailable");
+  const { project, facts } = current;
+  const selection = await readTaskExecutionRepository(db, task, project, facts);
   return assertStoredSelection(snapshot, project, selection, effectiveDelivery(task));
 }
 
@@ -682,8 +692,14 @@ export async function resolveStoredAgentExecutionTarget(
   projectSnapshot?: RepoProject,
 ): Promise<AgentExecutionTarget> {
   if (agent.errorType === EXECUTION_REPO_INVALIDATED) throw new ExecutionRepoUnavailableError();
-  const [task] = await db.select().from(tasks).where(eq(tasks.id, agent.taskId)).limit(1);
-  if (!task) throw new ExecutionRepoUnavailableError("Agent task not found");
+  const [hostTask] = await db
+    .select({ task: tasks, facts: repositoryFactsSelection() })
+    .from(tasks)
+    .innerJoin(projects, eq(projects.id, tasks.projectId))
+    .where(eq(tasks.id, agent.taskId))
+    .limit(1);
+  if (!hostTask) throw new ExecutionRepoUnavailableError("Agent task not found");
+  const task = hostTask.task;
   const snapshot = agent.executionRepo;
   if (!snapshot) {
     // Defensive compatibility for a row created before the snapshot migration:
@@ -762,7 +778,7 @@ export async function resolveStoredAgentExecutionTarget(
     );
     return { snapshot: hostSnapshot, project: host };
   }
-  return resolveAgentSnapshotTarget(db, task, snapshot, projectSnapshot);
+  return resolveAgentSnapshotTarget(db, task, snapshot, projectSnapshot, hostTask.facts);
 }
 
 export function executionRepoIsReadOnly(
@@ -831,16 +847,22 @@ export async function buildExecutionSpawnGitConfig(
       args.retained ||
       !snapshotMatchesProject(target.snapshot, target.project) ||
       taskRepositoryExecutionEnabled() ||
-      (await projectHasRepositoryRows(db, target.project.id))
+      (!target.project.connectionReady && (await projectHasRepositoryRows(db, target.project.id)))
     )
       throw new ExecutionRepoUnavailableError();
     repo = await requireReadyRepo(db, target.project);
-    const credential = await resolveGitCredential(db, {
-      projectId: target.project.id,
-      op: "fetch",
-      actor: args.actor ?? null,
-      fresh: args.fresh,
-    });
+    const credential = await resolveGitCredential(
+      db,
+      {
+        projectId: target.project.id,
+        op: "fetch",
+        actor: args.actor ?? null,
+        fresh: args.fresh,
+      },
+      () => {
+        throw new ExecutionRepoUnavailableError();
+      },
+    );
     await verifyGitTransportOwner(db, {
       accountId: target.project.accountId,
       provider: verifiedOwner.provider,
@@ -1986,9 +2008,12 @@ export async function verifySpawnExecutionGeneration(
       executionRepo: agents.executionRepo,
       executionProjectId: agents.executionProjectId,
       task: tasks,
+      project: projectRepoSelection(),
+      facts: repositoryFactsSelection(),
     })
     .from(agents)
     .innerJoin(tasks, eq(tasks.id, agents.taskId))
+    .innerJoin(projects, eq(projects.id, tasks.projectId))
     .where(eq(agents.id, input.agentId))
     .limit(1);
   if (
@@ -2006,7 +2031,13 @@ export async function verifySpawnExecutionGeneration(
     snapshotsMatch(current.executionRepo, input.snapshot)
   ) {
     try {
-      await resolveAgentSnapshotTarget(db, current.task, input.snapshot);
+      await resolveAgentSnapshotTarget(
+        db,
+        current.task,
+        input.snapshot,
+        current.project,
+        current.facts,
+      );
       return "valid";
     } catch (error) {
       if (error instanceof TaskRepositoryExecutionHeld) return "stale";

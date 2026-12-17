@@ -26,7 +26,10 @@ export interface ProviderAttemptOptions {
   signal?: AbortSignal;
   beforeAttempt?: () => Promise<void>;
   /** Initiate synchronously under authority; never await provider I/O inside its transaction. */
-  dispatch?: <T>(send: () => Promise<T>) => Promise<T>;
+  dispatch?: <T>(
+    send: () => Promise<T>,
+    checkWrite?: (tx: Tx, deliveryId: string | null) => Promise<void>,
+  ) => Promise<T>;
 }
 
 export interface ProviderResultItemRegistration {

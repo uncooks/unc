@@ -1,3 +1,4 @@
+import { guardReplacement, replacementOpen } from "../routing/decision-group-state";
 import { jsonValueSchema } from "@/lib/json-value";
 import { sameLoopHistory } from "@/server/db/loop-history";
 import { decisionRoutingOutcome } from "../routing/decision-group-state";
@@ -202,8 +203,7 @@ export async function readSlackDmProjection(db: AppDb | Tx, id: string) {
     .where(eq(slackDmChooserProjections.id, id));
   return row ?? null;
 }
-async function projection(tx: Tx, root: InboxDelivery, inbox: InboxOccurrence) {
-  const data = slackRoutingPayloadSchema.parse(inbox.payload);
+async function lockProjection(tx: Tx, root: InboxDelivery) {
   const [saved] = await tx
     .select()
     .from(slackDmChooserProjections)
@@ -214,6 +214,11 @@ async function projection(tx: Tx, root: InboxDelivery, inbox: InboxOccurrence) {
       ),
     )
     .for("no key update");
+  return saved;
+}
+async function projection(tx: Tx, root: InboxDelivery, inbox: InboxOccurrence) {
+  const data = slackRoutingPayloadSchema.parse(inbox.payload);
+  const saved = await lockProjection(tx, root);
   if (saved) return saved;
   if (!data.channelId || !root.createProjectId) throw new RoutingRefusal("decision_missing");
   const [created] = await tx
@@ -303,6 +308,7 @@ export async function notifySlackDmDecision(
   const inbox = await loadEffectiveInboxByDeliveryId(tx, input.root.id);
   if (!root || !inbox) return;
   if (input.reason === "overflow") {
+    await guardReplacement(tx, root);
     const row = await projection(tx, root, inbox);
     await enqueueOutboxOp(tx, {
       subject: { deliveryId: root.id, projectId: row.projectId, destination: destination(row) },
@@ -318,8 +324,14 @@ export async function notifySlackDmDecision(
   }
   const state = root.decisionState;
   if (!state) return;
-  const row = await projection(tx, root, inbox);
-  if (state.phase === "awaiting") await refreshChoices(tx, row, root, inbox);
+  // A replan can reach its deadline before installing a chooser.
+  const row =
+    input.reason === "expired" ? await lockProjection(tx, root) : await projection(tx, root, inbox);
+  if (!row) return;
+  if (state.phase === "awaiting") {
+    await refreshChoices(tx, row, root, inbox);
+    await guardReplacement(tx, root);
+  }
   if (state.phase === "awaiting" || row.createOpId || row.createTs) {
     const initial = !row.createOpId && !row.createTs;
     const op = await enqueueOutboxOp(tx, {
@@ -337,6 +349,7 @@ export async function notifySlackDmDecision(
       .set({ createOpId: initial ? op.id : row.createOpId, lastOpId: op.id })
       .where(eq(slackDmChooserProjections.id, row.id));
   }
+  if (state.phase === "awaiting") await guardReplacement(tx, root);
   if (input.reason === "mutation" || input.reason === "deleted") {
     if ((row.quoteCreateOpId || row.quoteCreateTs) && state.outcome) {
       const inboxes = await currentGroupInboxes(tx, root);
@@ -564,15 +577,19 @@ export function registerSlackDmChooserCapabilities() {
       if (
         root.decisionState?.phase !== "awaiting" ||
         !root.decisionExpiresAt ||
-        root.decisionExpiresAt <= (await dueWorkTime(tx))
+        (root.decisionState.replacementCutoff
+          ? !(await replacementOpen(tx, root, true))
+          : root.decisionExpiresAt <= (await dueWorkTime(tx)))
       )
         return { refused: "target_stale" };
-      return slackDmDecisionPolicy.authorizeSelection(tx, {
+      const permission = await slackDmDecisionPolicy.authorizeSelection(tx, {
         root,
         inbox,
         actor: context.actor,
         outcome: choice.outcome,
       });
+      if (!(await replacementOpen(tx, root, true))) return { refused: "target_stale" };
+      return permission;
     },
     async execute(tx, context) {
       const { root, inbox, choice } = await readChoice(tx, context);

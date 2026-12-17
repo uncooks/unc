@@ -590,7 +590,9 @@ function dispatchFetch<T>(
 }
 
 /** Admission fence invoked immediately before every HTTP attempt. */
-export type SlackAttemptOptions = ProviderAttemptOptions;
+export interface SlackAttemptOptions extends ProviderAttemptOptions {
+  checkWrite?: Parameters<NonNullable<ProviderAttemptOptions["dispatch"]>>[1];
+}
 
 export interface SlackClient {
   authTest(opts?: SlackAttemptOptions): Promise<SlackAuthTest>;

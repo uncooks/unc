@@ -360,9 +360,9 @@ export async function loadAgentMcpPreparation(
 export async function loadAgentMcpConfig(
   db: AppDb,
   agentId: number,
-  options: { refreshExpiring?: boolean } = {},
+  options: { refreshExpiring?: boolean; revision?: number } = {},
 ): Promise<{ mcpConfigRevision: number; servers: Record<string, McpServerEntry> }> {
-  const mcpConfigRevision = await nextMcpConfigRevision(db);
+  const mcpConfigRevision = options.revision ?? (await nextMcpConfigRevision(db));
   if (options.refreshExpiring) {
     // No connection spans provider I/O. The post-refresh snapshot reloads the
     // execution projection, directed grants, credential revisions and envelopes.

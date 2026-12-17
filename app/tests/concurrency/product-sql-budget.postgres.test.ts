@@ -97,7 +97,7 @@ import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import * as effectDispatcher from "@/server/task-state/effects/dispatcher";
 import * as effectClaims from "@/server/task-state/effects/claim";
 import * as effectSettlement from "@/server/task-state/effects/settlement";
-import * as runtimeSpawnSettlement from "@/server/task-state/effects/runtime-spawn-settlement";
+import * as publications from "@/server/scheduler/dispatch-collection";
 import { runResultMemoryApplication } from "@/server/engine/results/memory-application";
 import {
   authorityForRuntime,
@@ -113,6 +113,7 @@ import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { actionCredentials } from "../helpers/action-envelope";
 import { must } from "../helpers/assert";
+import { verifiedGitExecution, FIXTURE_GIT_ROUTE } from "../helpers/verified-git-execution";
 import { buildMcpSession, createValidatorTopology, updateTaskPolicy } from "../helpers/fixtures";
 import { describePostgres } from "../helpers/postgres";
 import { seedSubmittedGoalChildResult, seedSubmittedResultV2 } from "../helpers/result-fixtures";
@@ -466,6 +467,7 @@ describePostgres("product SQL budgets", () => {
   });
   const h = createSqlBudgetHarness({
     label: "product-sql-budget",
+    verifiedGit: true,
     reportPrefix: "PRODUCT_SQL_BUDGET",
     labelEffects: true,
     labelSignals: true,
@@ -606,7 +608,7 @@ describePostgres("product SQL budgets", () => {
     expect(sqlCounts(teardown.queries)).toMatchObject({
       // Exact Exited pause-owner prefix, fresh terminal-owner settlement and repair rechecks.
       // The ordinary exit's loss decision reads are in the same receipt transaction.
-      statements: 125 + extra,
+      statements: 124 + extra,
       transactions: 10,
       rollbacks: 0,
     });
@@ -707,22 +709,23 @@ describePostgres("product SQL budgets", () => {
     );
     // Each validator's exit settles at the closed owner's frozen generation:
     // four fenced statements per validator.
+    // The cleanup owner and socket write share one authority gate per terminal stop.
     const capPins: Record<ProductFlow, number> = {
-      "accept-merge": 21,
-      "accept-merge-memories": 21,
-      "accept-merge-memories-200": 21,
-      "accept-merge-updates-16": 21,
-      "accept-merge-updates-200": 21,
-      accept: 21,
-      "accept-sets-1": 21,
-      "accept-sets-3": 39,
-      "accept-no-round": 4,
+      "accept-merge": 19,
+      "accept-merge-memories": 19,
+      "accept-merge-memories-200": 19,
+      "accept-merge-updates-16": 19,
+      "accept-merge-updates-200": 19,
+      accept: 19,
+      "accept-sets-1": 19,
+      "accept-sets-3": 35,
+      "accept-no-round": 3,
       // The child's closed notice: its admission and the goalie's wake.
       "goalie-accept": 8,
       "approve-plan": 2,
       "answer-question": 2,
-      // The spawned agent's MCP delivery adds one reachability-fenced transaction.
-      "start-task": 11,
+      // One additional send fence for the measured Git ownership probe.
+      "start-task": 12,
       "ask-agent": 2,
       assign: 2,
     };
@@ -831,6 +834,23 @@ describePostgres("product SQL budgets", () => {
     const audit = process.env.UNC_FIRST_START_AUDIT;
     if (audit) writeFileSync(`${audit}.${m.run}.json`, JSON.stringify(m));
     const all = must(m.buckets.toSettled, "first-start settled");
+    // Spawned resolves the new agent's socket lane once. Idle hits that lane
+    // but rediscovers the mutable owner and replacement parent in its receipt.
+    expect(
+      all.queries.filter(
+        (q) =>
+          q.label === "runtime/other" &&
+          q.sql.startsWith('select "agents"."task_id", "tasks"."project_id"'),
+      ),
+      "socket lane lookup",
+    ).toHaveLength(1);
+    const parentDiscovery = all.queries.filter(
+      (q) =>
+        q.label === "signal:AgentStateChanged" && q.sql.includes('"replacement_source_attempt_id"'),
+    );
+    expect(parentDiscovery, "idle replacement discovery").toHaveLength(1);
+    expect(parentDiscovery[0]?.sql).toContain('"agents"."execution_generation"');
+    expect(parentDiscovery[0]?.sql).toContain('"agents"."turn_incarnation_id"');
     const overhead = guardrailQueries(must(m.buckets.total, "total").queries);
     const phaseExtra = (label: string) =>
       all.queries.filter(
@@ -903,7 +923,7 @@ describePostgres("product SQL budgets", () => {
     // Privacy owns one pre-tx checkout; legacy retirement owns one pre-claim checkout.
     const ownedPhasePins = [
       ["pre-tx", 107, 3, 7],
-      ["effect:runtime_spawn", 110, 7, 26],
+      ["effect:runtime_spawn", 112, 7, 26],
       ["delivery:first start spawn and assignment", 44, 5, 17],
       ["delivery:first start integration mailbox wake", 6, 1, 2],
       ["delivery:first start detached upload purge", 4, 1, 2],
@@ -922,15 +942,15 @@ describePostgres("product SQL budgets", () => {
       must(phases["delivery:first start spawn and assignment"], "spawn sweep"),
     ];
     expect(spawnPhases.reduce((n, p) => n + p.statements, 0)).toBeLessThanOrEqual(
-      126 +
+      152 +
         phaseExtra("effect:runtime_spawn") +
         phaseExtra("delivery:first start spawn and assignment"),
     );
-    expect(spawnPhases.reduce((n, p) => n + p.transactions, 0)).toBeLessThanOrEqual(8);
+    expect(spawnPhases.reduce((n, p) => n + p.transactions, 0)).toBeLessThanOrEqual(10);
     // Pre-claim retirement and a separately published red cursor each use one checkout.
     expect(
       spawnPhases.reduce((n, p) => n + must(p.checkouts, "spawn checkouts"), 0),
-    ).toBeLessThanOrEqual(39);
+    ).toBeLessThanOrEqual(40);
     const receipts = sqlCounts(
       all.queries.filter((q) => q.label?.startsWith("signal:")),
       all.checkouts.filter((c) => c.label?.startsWith("signal:")),
@@ -962,8 +982,8 @@ describePostgres("product SQL budgets", () => {
     expect(standalone.statements, "standalone fixed receipt 100/8/25").toBeLessThanOrEqual(
       348 + ownedExtra + actorLockExtra,
     );
-    expect(standalone.transactions).toBeLessThanOrEqual(21);
-    expect(standalone.checkouts).toBeLessThanOrEqual(79);
+    expect(standalone.transactions).toBeLessThanOrEqual(23);
+    expect(standalone.checkouts).toBeLessThanOrEqual(81);
     const integratedWarm = {
       statements: actual.statements - cold.statements,
       transactions: actual.transactions - cold.transactions,
@@ -973,9 +993,9 @@ describePostgres("product SQL budgets", () => {
     // claim; checking first costs it one no-op drain preflight (`select agents`).
     // +2 statements: transaction-local JIT disable at runtime-lock admission.
     expect(integratedWarm.statements, "integrated warm first-start").toBeLessThanOrEqual(
-      281 + extra + actorLockExtra + redRearmExtra,
+      308 + extra + actorLockExtra + redRearmExtra,
     );
-    expect(integratedWarm.checkouts, "integrated warm first-start").toBeLessThanOrEqual(66);
+    expect(integratedWarm.checkouts, "integrated warm first-start").toBeLessThanOrEqual(67);
     console.info(
       "PRODUCT_START_OWNERS",
       JSON.stringify({
@@ -1512,6 +1532,12 @@ describePostgres("product SQL budgets", () => {
           roleNames: [],
         };
     const taskId = fixture.scaffold.taskId;
+    await h.db
+      .update(agents)
+      .set({
+        executionRepo: { kind: "scratch", projectId: fixture.scaffold.projectId, readOnly: false },
+      })
+      .where(eq(agents.taskId, taskId));
     await updateTaskPolicy(h.db, taskId, {
       deliveryCode: "not_required",
       resultRequirement: "required",
@@ -1868,7 +1894,11 @@ describePostgres("product SQL budgets", () => {
       );
       return { queries, checkouts };
     };
-    const { m, response } = await measure({
+    const {
+      m,
+      response,
+      run: measured,
+    } = await measure({
       flow,
       run,
       fixture: f.fixture,
@@ -1890,6 +1920,50 @@ describePostgres("product SQL budgets", () => {
           settled,
         }),
     });
+    // The frame must land inside the exact owner's socket authority transaction.
+    const stops = h
+      .runFrames(measured)
+      .filter((frame) => frame.type === "StopAgent" && frame.command.reason === "task terminal");
+    if (run !== "replay") expect(stops.length).toBeGreaterThan(0);
+    const terminalActions = Map.groupBy(f.fixture.peer.terminalStopActions, (a) => a.commandId);
+    expect(terminalActions.size, "ordered every terminal cleanup stop").toBe(stops.length);
+    for (const actions of terminalActions.values())
+      expect(actions.map((a) => a.stage)).toEqual(
+        terminalStopOrder === "ack-first"
+          ? ["ack", "effect-completed", "exit", "exit-completed"]
+          : ["exit", "exit-completed", "ack"],
+      );
+    const tail = must(m.buckets.teardown, "terminal teardown").queries;
+    for (const frame of stops) {
+      const leases = tail.filter(
+        (q) =>
+          q.sql.includes("AS effect_commit_clock") &&
+          q.label === "effect:worktree_cleanup" &&
+          (q.completedAt ?? Infinity) <= frame.sentAt &&
+          tail.some(
+            (commit) =>
+              commit.transaction === q.transaction &&
+              commit.kind === "commit" &&
+              commit.issuedAt >= frame.sentAt,
+          ),
+      );
+      expect(leases).toHaveLength(1);
+      const tx = must(leases[0], "fenced socket send").transaction;
+      const reads = tail
+        .filter((q) => q.transaction === tx && (q.completedAt ?? Infinity) <= frame.sentAt)
+        .map((q) => q.sql);
+      expect(reads).toEqual(
+        expect.arrayContaining([
+          expect.stringMatching(/from "runtime_authority_gates".*for share/),
+          expect.stringMatching(/from "tasks".*for no key update/),
+          expect.stringContaining('for update of "task_states"'),
+          expect.stringMatching(
+            /from "agents".*"execution_generation".*"turn_incarnation_id".*"worktree_path".*for share/,
+          ),
+          expect.stringMatching(/from "task_effects".*"lease_token".*for update/),
+        ]),
+      );
+    }
     assertClassified(m);
     if (f.merge) {
       // A local provider_merge_unresolved continuation is not an external failure.
@@ -2656,11 +2730,11 @@ describePostgres("product SQL budgets", () => {
         // Status-refresh discovery shares the task-lock checkout.
         // Exact prior-exit, retirement-witness and pass-capture reads: +3 in teardown.
         // The close retires the task's ambiguous runtime inputs: +1 statement.
-        statements: 1175,
-        transactions: 101,
+        statements: 1171,
+        transactions: 97,
         savepoints: 19,
         releases: 19,
-        checkouts: 327,
+        checkouts: 319,
       });
       finals.push(unscopedPublicationFinals(m).length);
     }
@@ -2691,7 +2765,7 @@ describePostgres("product SQL budgets", () => {
       // counted while matching the complete combination of legal stop orders.
       expect(sqlCounts(total.queries, total.checkouts)).toMatchObject({
         // Empty cutover and runtime inventory polls remain in the idle bucket.
-        // 39 gate controls, less two card/due-work statements coalesced by
+        // 35 gate controls, less two card/due-work statements coalesced by
         // root finalization. Each presentation-mutation card cursor publishes
         // its entity frame: a capture in the writer plus a recovery-marker
         // transaction.
@@ -2705,11 +2779,11 @@ describePostgres("product SQL budgets", () => {
         // Status-refresh discovery shares the task-lock checkout in either order.
         // Exact prior-exit, retirement-witness and pass-capture reads: +3 in teardown.
         // The close retires the task's ambiguous runtime inputs: +1 statement.
-        statements: order === "ack-first" ? 1175 : 1179,
-        transactions: 101,
+        statements: order === "ack-first" ? 1171 : 1175,
+        transactions: 97,
         savepoints: 19,
         releases: 19,
-        checkouts: 327,
+        checkouts: 319,
       });
       expect(sqlCounts(due.queries, due.checkouts)).toMatchObject({
         // One required postcommit slot wake adds 4 statements / 1 transaction,
@@ -2728,12 +2802,6 @@ describePostgres("product SQL budgets", () => {
       // generation, every stop in the requested order.
       const stops = Map.groupBy(f.fixture.peer.terminalStopActions, (a) => a.commandId);
       expect(stops.size).toBe(4);
-      for (const actions of stops.values())
-        expect(actions.map((a) => a.stage)).toEqual(
-          order === "ack-first"
-            ? ["ack", "effect-completed", "exit", "exit-completed"]
-            : ["exit", "exit-completed", "ack"],
-        );
       console.log(
         `TERMINAL_ORDER_PROOF ${JSON.stringify({ order, signalConfirmations, total: sqlCounts(total.queries, total.checkouts), actions: f.fixture.peer.terminalStopActions })}`,
       );
@@ -2813,9 +2881,9 @@ describePostgres("product SQL budgets", () => {
           // The close retires the task's ambiguous runtime inputs: +1 statement.
           // The merge's memory graph refresh scans the project for short chunks
           // in its own statement: +1 statement and checkout.
-          statements: merging ? (cold ? 1356 : 1349) : cold ? 886 : 879,
-          transactions: merging ? (cold ? 114 : 113) : cold ? 76 : 75,
-          checkouts: merging ? (cold ? 347 : 345) : cold ? 249 : 247,
+          statements: merging ? (cold ? 1354 : 1347) : cold ? 884 : 877,
+          transactions: merging ? (cold ? 112 : 111) : cold ? 74 : 73,
+          checkouts: merging ? (cold ? 344 : 342) : cold ? 245 : 243,
           savepoints: merging ? 12 : 11,
           releases: merging ? 12 : 11,
           rollbacks: 0,
@@ -3082,6 +3150,7 @@ describePostgres("product SQL budgets", () => {
           .insert(agents)
           .values({
             taskId: childId,
+            ...verifiedGitExecution(scaffold.projectId),
             runtimeId,
             roleId: scaffold.coordinatorRoleId,
             state: "unknown",
@@ -3687,6 +3756,23 @@ describePostgres("product SQL budgets", () => {
   /** A second, never-started task in a live fixture's project: its first start spawns the coordinator. */
   async function startTaskFixture(unrelatedOwners = 0): Promise<MutationFixture> {
     const fixture = await h.createLiveTask(await freshAccount());
+    fixture.peer.responders.set("ProviderOp", {
+      ackResult: (command) => {
+        expect(command).toMatchObject({
+          repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+          provider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+          op: { type: "probe" },
+        });
+        return {
+          ok: true,
+          value: {
+            gitProvider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+            repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+            defaultBranch: "main",
+          },
+        };
+      },
+    });
     const s = fixture.scaffold;
     const unrelatedTaskIds: string[] = [];
     for (let index = 0; index < unrelatedOwners; index++) {
@@ -3802,6 +3888,67 @@ describePostgres("product SQL budgets", () => {
     return must(row, "task state");
   }
 
+  /** Charge the ownership probe only on a fresh Start, inside the spawn owner.
+   * Keep the physical write between the locked authority read and its commit. */
+  function assertGitOwnershipProbe(m: Measurement, sentAt: number) {
+    const settled = must(m.buckets.toSettled, "first-start settlement");
+    const owner = "effect:runtime_spawn";
+    const queries = settled.queries.filter((q) => q.label === owner);
+    const writes = queries.filter((q) =>
+      q.sql.startsWith('update "task_effects" set "provider_dispatch_started_at"'),
+    );
+    expect(writes).toHaveLength(1);
+    const leaseId = must(writes[0], "provider lease").transaction;
+    expect(leaseId).not.toBeNull();
+    const lease = queries.filter((q) => q.transaction === leaseId);
+    expect(lease.some((q) => q.sql.includes("WITH dispatch_clock"))).toBe(true);
+    const gate = queries.filter(
+      (q) =>
+        q.sql.includes('from "runtime_authority_gates"') &&
+        (q.completedAt ?? Infinity) <= sentAt &&
+        queries.some(
+          (c) => c.kind === "commit" && c.transaction === q.transaction && c.issuedAt >= sentAt,
+        ),
+    );
+    expect(gate).toHaveLength(1);
+    const authority = must(gate[0], "provider send authority");
+    expect(authority.sql).toMatch(/for share/i);
+    const fence = queries.filter((q) => q.transaction === authority.transaction);
+    const start = queries.indexOf(must(lease[0], "lease begin"));
+    const end = queries.indexOf(must(fence.at(-1), "socket commit"));
+    const reads = queries.slice(start + lease.length, end + 1 - fence.length);
+    expect(reads.map((q) => q.sql)).toEqual([
+      expect.stringContaining("EXTRACT(EPOCH"),
+      expect.stringContaining('from "runtimes"'),
+      expect.stringContaining('from "account_keys"'),
+    ]);
+    const checkouts = settled.checkouts.filter((c) => c.label === owner);
+    const costs = [lease, reads, fence].map((part) => {
+      const before = must(
+        queries[queries.indexOf(must(part[0], "probe start")) - 1],
+        "preceding query",
+      );
+      const last = must(part.at(-1), "probe end");
+      const pool = checkouts.filter(
+        (c) => c.issuedAt > before.issuedAt && c.issuedAt <= last.issuedAt,
+      );
+      const counts = sqlCounts(part, pool);
+      return [
+        counts.statements,
+        counts.transactions,
+        guardrailQueries(part).size,
+        counts.checkouts,
+      ];
+    });
+    expect(costs).toEqual([
+      [14, 1, 0, 1],
+      [3, 0, 0, 3],
+      [12, 1, 1, 1],
+    ]);
+    expect(queries.slice(start, end + 1)).toEqual([...lease, ...reads, ...fence]);
+    console.info("PRODUCT_START_GIT_PROBE", m.run, JSON.stringify(costs));
+  }
+
   async function mutationRun(
     flow: MutationFlow,
     run: ProductRun,
@@ -3830,6 +3977,11 @@ describePostgres("product SQL budgets", () => {
         };
       },
     });
+    if (flow === "start-task" && run !== "replay") {
+      const probes = h.runFrames(measured.run).filter((frame) => frame.type === "ProviderOp");
+      expect(probes).toHaveLength(1);
+      assertGitOwnershipProbe(measured.m, must(probes[0], "Git ownership check").sentAt);
+    }
     assertClassified(measured.m);
     return measured;
   }
@@ -3840,14 +3992,34 @@ describePostgres("product SQL budgets", () => {
     ["start-task", startTaskFixture],
   ];
 
-  it("start-task: unrelated owner scaling stays flat", async () => {
+  async function checkStartScaling(signalFirst: boolean) {
     const counts = [];
     const activePasses = new Map<number, number>();
     const starts = new Set<number>();
+    // Compare cardinalities with the same assignment claimant. Both passes run
+    // inside the measurement; the independent eager runs retain both orders.
+    const delivery = await import("@/server/engine/delivery");
+    const dispatch = delivery.dispatchPendingInputsForAgent;
+    const direct = delivery.deliverOrQueueToAgent;
+    const firstOwner = signalFirst ? "signal:AgentSpawned" : FIRST_START_DELIVERY;
+    let assignment = Promise.withResolvers<undefined>();
+    const dispatchSpy = vi
+      .spyOn(delivery, "dispatchPendingInputsForAgent")
+      .mockImplementation(async (...args) => {
+        if (!signalFirst && sqlPhaseLabel() === "signal:AgentSpawned") await assignment.promise;
+        return dispatch(...args);
+      });
+    const directSpy = vi
+      .spyOn(delivery, "deliverOrQueueToAgent")
+      .mockImplementation(async (...args) => {
+        if (signalFirst && sqlPhaseLabel() === FIRST_START_DELIVERY) await assignment.promise;
+        return direct(...args);
+      });
     const priorStart = drainLaneTestHooks.onPassStart;
     const priorExit = drainLaneTestHooks.beforeLaneExit;
     drainLaneTestHooks.onPassStart = (agentId, kind) => {
       priorStart?.(agentId, kind);
+      if (sqlPhaseLabel() === firstOwner) assignment.resolve(undefined);
       starts.add(agentId);
       activePasses.set(agentId, (activePasses.get(agentId) ?? 0) + 1);
     };
@@ -3855,19 +4027,32 @@ describePostgres("product SQL budgets", () => {
       await priorExit?.(agentId);
       activePasses.set(agentId, (activePasses.get(agentId) ?? 0) - 1);
     };
-    // The accepted spawn ACK leaves the effect to Spawned evidence. Pin the
-    // measured order: the Spawned receipt settles the effect under its task lock
-    // before the sweep's ambiguous fallback opens, so that fallback waits for
-    // the receipt commit and then loses its lease without a write.
-    let spawnReceipt: { agentId: string; settled: PromiseWithResolvers<undefined> } | undefined;
-    const settleFromEvidence = runtimeSpawnSettlement.settleRuntimeSpawnEffectsFromEvidence;
-    const evidenceSpy = vi
-      .spyOn(runtimeSpawnSettlement, "settleRuntimeSpawnEffectsFromEvidence")
-      .mockImplementation(async (tx, evidence, owners) => {
-        const settled = await settleFromEvidence(tx, evidence, owners);
-        if (String(evidence.agentId) === spawnReceipt?.agentId)
-          spawnReceipt.settled.resolve(undefined);
-        return settled;
+    // Hold the committed Spawned frame until the sweep loses its lease.
+    // The fallback then sees the new locked cursor before the local entity
+    // install, independently of which caller wins the assignment drain.
+    let spawnReceipt:
+      | {
+          agentId: string;
+          committed: PromiseWithResolvers<undefined>;
+          fallback: PromiseWithResolvers<undefined>;
+        }
+      | undefined;
+    const collect = publications.collectPostcommitPublication;
+    const publicationSpy = vi
+      .spyOn(publications, "collectPostcommitPublication")
+      .mockImplementation((tx, key, publish) => {
+        const receipt = spawnReceipt;
+        if (
+          !receipt ||
+          sqlPhaseLabel() !== "signal:AgentSpawned" ||
+          !key.startsWith("task-entity:")
+        )
+          return collect(tx, key, publish);
+        return collect(tx, key, async (...args) => {
+          receipt.committed.resolve(undefined);
+          await receipt.fallback.promise;
+          return publish(...args);
+        });
       });
     const settle = effectSettlement.settleEffectOwnerMutation;
     const settlementSpy = vi
@@ -3876,12 +4061,20 @@ describePostgres("product SQL budgets", () => {
         if (
           effect.effectKind === "runtime_spawn" &&
           String(effect.agentId) === spawnReceipt?.agentId
-        )
-          await spawnReceipt.settled.promise;
+        ) {
+          const receipt = spawnReceipt;
+          await receipt.committed.promise;
+          try {
+            return await settle(root, effect, mutate);
+          } finally {
+            receipt.fallback.resolve(undefined);
+          }
+        }
         return settle(root, effect, mutate);
       });
     try {
       for (const unrelatedOwners of [0, 100]) {
+        assignment = Promise.withResolvers<undefined>();
         const fixture = await startTaskFixture(unrelatedOwners);
         // Compare owner cardinality at a fixed runtime ordering. The independent
         // cold/warm case exercises the eager startup signals and drain races.
@@ -3907,7 +4100,8 @@ describePostgres("product SQL budgets", () => {
             ).length;
             spawnReceipt = {
               agentId: String(command.agentId),
-              settled: Promise.withResolvers<undefined>(),
+              committed: Promise.withResolvers<undefined>(),
+              fallback: Promise.withResolvers<undefined>(),
             };
             peer.ordered({ type: "AgentSpawned", ...identity, turnEpoch: 0, pid: 4242 });
           },
@@ -3935,20 +4129,34 @@ describePostgres("product SQL budgets", () => {
         assertBudgets(m);
         expect(await mutationState(fixture)).toMatchObject(fixture.expected);
         const all = must(m.buckets.toSettled, "scaled first-start");
+        expect(firstStartOrder(m, all.queries).signalDispatch).toBe(signalFirst);
         counts.push(sqlCounts(all.queries, all.checkouts));
         const audit = process.env.UNC_FIRST_START_AUDIT;
         if (audit)
-          writeFileSync(`${audit}.owners-${String(unrelatedOwners)}.json`, JSON.stringify(m));
+          writeFileSync(
+            `${audit}.${signalFirst ? "signal-" : ""}owners-${String(unrelatedOwners)}.json`,
+            JSON.stringify(m),
+          );
       }
       expect(counts[1]).toEqual(counts[0]);
     } finally {
+      assignment.resolve(undefined);
+      directSpy.mockRestore();
+      dispatchSpy.mockRestore();
       settlementSpy.mockRestore();
-      evidenceSpy.mockRestore();
+      publicationSpy.mockRestore();
       afterRuntimeSignal = undefined;
       drainLaneTestHooks.onPassStart = priorStart;
       drainLaneTestHooks.beforeLaneExit = priorExit;
     }
-  }, 300_000);
+  }
+
+  it("start-task: unrelated owner scaling stays flat", () => checkStartScaling(false), 300_000);
+  it(
+    "start-task: unrelated owner scaling stays flat with signal dispatch",
+    () => checkStartScaling(true),
+    300_000,
+  );
 
   it.each(MUTATIONS)(
     "%s: cold, warm and replay",

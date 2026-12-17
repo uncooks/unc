@@ -92,6 +92,7 @@ import {
   pinnedRepositoryMatchesSnapshot,
   readPinnedRepositoryReadiness,
   readTaskExecutionRepository,
+  repositoryFactsSelection,
   taskRepositoryExecutionEnabled,
   TaskRepositoryUnavailable,
 } from "@/server/git/task-repository";
@@ -1069,6 +1070,7 @@ async function prepareFirstStart(
       },
       memoryRepairOnly: terminalMemoryRepairOnlySql(db, input.task.id),
       project: projectRepoSelection(),
+      repositoryFacts: repositoryFactsSelection(),
       runtime: runtimes,
       runtimeEligible: runtimeTaskEligibilitySql(),
       recordedAgent: agents,
@@ -1132,7 +1134,7 @@ async function prepareFirstStart(
   // required for new admission and again by every dispatch of a pending receipt.
   const taskRepository = recordedLaunchOwner
     ? null
-    : await readTaskExecutionRepository(db, input.task, project);
+    : await readTaskExecutionRepository(db, input.task, project, preparation?.repositoryFacts);
   const managerAuthority = hasManagerAuthority({
     source: "runtime",
     role: "coordinator",
@@ -1696,7 +1698,22 @@ async function executeCanonicalFirstStartInOutboxBoundary(
               )
               .limit(1)
           )[0];
-      const writerChannels = await loadTaskChannelInventory(tx, task.id);
+      // After the owner waits, read legacy repository facts and the assignment
+      // channel section from the same statement snapshot. Pinned launches
+      // still resolve the selected remote independently.
+      const [writer] =
+        !recorded && task.remoteId === null
+          ? await tx
+              .select({
+                repository: repositoryFactsSelection(),
+                channels: taskPromptChannelRowsSql(sql`${task.id}`),
+              })
+              .from(projects)
+              .where(eq(projects.id, task.projectId))
+          : [];
+      const writerChannels = writer
+        ? taskPromptChannelsFromRows(task.id, task.integrationOriginChannelKey, writer.channels)
+        : await loadTaskChannelInventory(tx, task.id);
       const channelSection = renderChannelSection(
         writerChannels.descriptions,
         firstStartForgeAvailable,
@@ -1861,7 +1878,12 @@ async function executeCanonicalFirstStartInOutboxBoundary(
         });
       }
       if (taskRepository === null) throw new TaskRepositoryUnavailable();
-      const lockedRepository = await readTaskExecutionRepository(tx, task);
+      const lockedRepository = await readTaskExecutionRepository(
+        tx,
+        task,
+        undefined,
+        writer?.repository,
+      );
       if (
         !isDeepStrictEqual(
           taskRepositoryIdentity(lockedRepository),
@@ -2274,6 +2296,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       await preCreateWorkflowAgents(tx as AppDb & Tx, task.id, tx, lockedTaskPrefix, {
         task,
         workflow: workerWorkflow,
+        repository: lockedRepository,
       });
       await armTaskInputMailbox(tx, task.id);
       await markChannelStatusDirty(tx, task.id);

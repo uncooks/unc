@@ -124,6 +124,7 @@ async function lockRuntimeLifecycleTask(
   if (usableRuntimeSignalOwners(tx, taskCard?.owners) && taskCard.owners.task.id === taskId)
     return {
       task: taskCard.owners.task,
+      state: taskCard.owners.state,
       target: taskCard.reservation,
       prefix: lifecycleTaskPrefixFromLockedRows(tx, taskCard.owners.task, taskCard.owners.state),
     };
@@ -147,7 +148,12 @@ async function lockRuntimeLifecycleTask(
     .for("update")
     .limit(1);
   if (!state) throw new Error(`Task ${taskId} has no lifecycle projection`);
-  return { task, target: reservation, prefix: lifecycleTaskPrefixFromLockedRows(tx, task, state) };
+  return {
+    task,
+    state,
+    target: reservation,
+    prefix: lifecycleTaskPrefixFromLockedRows(tx, task, state),
+  };
 }
 
 async function appendRuntimeAgentLifecycleAfterTaskLocks<TApplied>(
@@ -285,16 +291,12 @@ export async function appendRuntimeAgentLifecycleWithMutations(
   if (!("runtimeId" in processPayload)) {
     throw new TypeError("runtime agent lifecycle mutation requires process identity");
   }
-  const { task, target, prefix } = await lockRuntimeLifecycleTask(
+  const { task, state, target, prefix } = await lockRuntimeLifecycleTask(
     tx,
     input.taskId,
     "agent",
     input.taskCard,
   );
-  const [state] = usableRuntimeSignalOwners(tx, input.taskCard?.owners)
-    ? [input.taskCard.owners.state]
-    : await tx.select().from(taskStates).where(eq(taskStates.taskId, input.taskId)).limit(1);
-  if (!state) throw new Error(`Task ${input.taskId} has no lifecycle projection`);
   if (!input.lockedOwnerProjection && !usableRuntimeSignalOwners(tx, input.taskCard?.owners)) {
     await lockLifecycleOwnerProjection(tx, task, state, input.ownerMutations);
   }

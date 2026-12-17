@@ -183,6 +183,7 @@ import { projectRepoSelection } from "@/server/engine/repo";
 import {
   readProjectDefaultExecutionRepository,
   readTaskExecutionRepository,
+  type TaskExecutionRepository,
 } from "@/server/git/task-repository";
 import { insertValidationCancelledEvents } from "@/server/engine/validation-cancellation-events";
 import {
@@ -720,6 +721,7 @@ export async function mcpSubmitPlan(
   return { ok: true, approval_status: "pending", planId: id };
 }
 interface WorkflowAgentConfiguration {
+  repository?: TaskExecutionRepository;
   task: typeof tasks.$inferSelect;
   workflow: typeof workflows.$inferSelect | null;
 }
@@ -816,14 +818,22 @@ export async function preCreateWorkflowAgents(
         if (existingAfterLock[0]) return { value: false, sources: [] };
       }
 
-      const [currentTask] = await tx.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
+      // First start holds the project and task and supplies the rechecked selection.
+      const retained =
+        transaction && retainedConfiguration?.repository?.kind === "legacy"
+          ? retainedConfiguration
+          : undefined;
+      const currentTask =
+        retained?.task ?? (await tx.select().from(tasks).where(eq(tasks.id, taskId)).limit(1))[0];
       if (!currentTask || currentTask.workflowId !== wf.id)
         throw new McpToolError("Worker task configuration changed");
-      const hostSelection = await readTaskExecutionRepository(
-        tx,
-        currentTask,
-        wr.project?.id === currentTask.projectId ? wr.project : undefined,
-      );
+      const hostSelection =
+        retained?.repository ??
+        (await readTaskExecutionRepository(
+          tx,
+          currentTask,
+          wr.project?.id === currentTask.projectId ? wr.project : undefined,
+        ));
       const selection =
         role.scopeProjectId !== null && wr.project && wr.linkId
           ? await readProjectDefaultExecutionRepository(tx, wr.project)
