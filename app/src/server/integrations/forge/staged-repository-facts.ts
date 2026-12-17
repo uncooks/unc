@@ -24,6 +24,7 @@ import {
   tasks,
 } from "@/server/db/schema";
 import { assertAccountDeletionAuthorityHeld } from "@/server/db/account-deletion-authority";
+import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import {
   assertRemoteCoverageHeld,
   lockLiveRemoteCoverage,
@@ -698,7 +699,13 @@ export async function recoverMachineFacts(db: AppDb) {
     await db.transaction(async (tx) => {
       const ref = legacyFrozenSchema.parse(row.access.frozen).target;
       if (!(await lockLiveRemoteCoverage(tx, ref.accountId))) return;
-      await lockForgeRemoteTargets(tx, [ref]);
+      try {
+        await lockForgeRemoteTargets(tx, [ref]);
+      } catch (error) {
+        // Project deletion fences the target before it cancels the frozen fact.
+        if (error instanceof CoverageChangedError) return;
+        throw error;
+      }
       const [current] = await tx
         .select()
         .from(inbox)

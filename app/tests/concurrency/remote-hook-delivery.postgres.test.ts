@@ -4833,7 +4833,6 @@ describePostgres("remote webhook transport", () => {
     async function checkDeletionIsolation(mode: "drain" | "restart") {
       vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const { createForgeMachine } = await import("@/server/integrations/forge/machine");
-      const { reconcilePinnedCiDemand } = await import("@/server/integrations/forge/ci-demand");
       const { AccountDeletionStartedError } =
         await import("@/server/db/account-deletion-authority");
       const machine = createForgeMachine(second.db, { upgrade: () => Promise.resolve() });
@@ -4873,33 +4872,12 @@ describePostgres("remote webhook transport", () => {
         .set({ deletionStartedAt: now() })
         .where(eq(accounts.id, owner));
 
-      const { b, taskId } = await gitlabReleaseOwner();
-      await reconcilePinnedCiDemand(first.db, taskId);
-      expect(
-        (
-          await signedDirect(
-            b,
-            "second",
-            {
-              ...tag,
-              project: { id: 100, web_url: b.target.repoUrl },
-              checkout_sha: headSha,
-            },
-            "Tag Push Hook",
-          )
-        ).status,
-      ).toBe(200);
+      const healthy = await stageHealthyTagAndCi();
       expect(
         await first.query(
           "select account_id from integration_inbox where event_type like '%.tag.state' and access_target#>>'{frozen,completion}' is null order by received_at,id",
         ),
       ).toEqual([{ account_id: owner }, { account_id: accountId }]);
-      expect(
-        await first.query(
-          "update forge_ci_head_states set due_at=to_timestamp(1) where due_at is not null returning account_id",
-        ),
-      ).toEqual([{ account_id: accountId }]);
-
       if (mode === "restart") {
         const journal = await receipt("first");
         expect(journal.status).toBe("failed");
@@ -4922,6 +4900,80 @@ describePostgres("remote webhook transport", () => {
         await expect(machine.drain()).rejects.toMatchObject({
           errors: [{ errors: [expect.any(AccountDeletionStartedError)] }],
         });
+      await expectHealthyTagAndCi(healthy);
+    }
+
+    it("held tag restart skips an admitted pipeline on a deleting project in the same live account", async () => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const { createForgeMachine } = await import("@/server/integrations/forge/machine");
+      const machine = createForgeMachine(second.db, { upgrade: () => Promise.resolve() });
+      const healthy = await stageHealthyTagAndCi();
+      const row = await remote("departing", "depart", "shared", "gitlab");
+      const { anchor } = await requireRemoteSelection(first.db, healthy.b.target);
+      await grantApp(["departing"], anchor.integrationId);
+      await activate(row);
+      consumer = machine.consumer;
+      const pipeline = {
+        project_id: 100,
+        project: { id: 100, web_url: row.target.repoUrl },
+        object_kind: "pipeline",
+        object_attributes: { id: 99, sha: headSha, status: "failed", ref: headBranch },
+      };
+      expect((await signedDirect(row, "pending-pipeline", pipeline, "Pipeline Hook")).status).toBe(
+        200,
+      );
+      const pending = () =>
+        first.query(
+          "select id,access_target from integration_inbox where account_id=$1 and access_target#>>'{frozen,target,remoteId}'='depart'",
+          [accountId],
+        );
+      const before = await pending();
+      expect(before).toMatchObject([
+        {
+          access_target: { frozen: { machine: { state: "admitted" }, completion: null } },
+        },
+      ]);
+      await first.db
+        .update(projects)
+        .set({ canvasDeletionStartedAt: now() })
+        .where(eq(projects.id, row.target.projectId));
+      await machine.restart();
+      expect(await pending()).toEqual(before);
+      await expectHealthyTagAndCi(healthy);
+    });
+
+    async function stageHealthyTagAndCi() {
+      const { reconcilePinnedCiDemand } = await import("@/server/integrations/forge/ci-demand");
+      const { b, taskId } = await gitlabReleaseOwner();
+      await reconcilePinnedCiDemand(first.db, taskId);
+      expect(
+        (
+          await signedDirect(
+            b,
+            "second",
+            {
+              ref: "refs/tags/v1",
+              after: headSha,
+              project: { id: 100, web_url: b.target.repoUrl },
+              checkout_sha: headSha,
+            },
+            "Tag Push Hook",
+          )
+        ).status,
+      ).toBe(200);
+      expect(
+        await first.query(
+          "update forge_ci_head_states set due_at=to_timestamp(1) where due_at is not null returning account_id",
+        ),
+      ).toEqual([{ account_id: accountId }]);
+
+      return { b, taskId };
+    }
+
+    async function expectHealthyTagAndCi({
+      b,
+      taskId,
+    }: Awaited<ReturnType<typeof stageHealthyTagAndCi>>) {
       expect(
         await first.query(
           "select task_id from integration_inbox where connection_key='forge-confirmed-tag:v1'",
