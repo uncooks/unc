@@ -239,9 +239,23 @@ export const loopRouter = router({
       const current = await currentForgeConnection(ctx.db, project.id);
       // Selected mutations belong to their origin, not every project sharing its repo.
       const mutationProject = sql`coalesce(${integrationInboxDeliveries.destinationProjectId}, ${integrationInboxDeliveries.createProjectId})`;
+      // An unconfigured attachment can refuse before any destination or loop is selected.
+      const frozen = sql`${integrationInbox.accessTarget}->'frozen'`;
+      const anchor = sql`${frozen}->'authority'->'anchor'`;
+      const sourceRefusal = sql`(${integrationInboxDeliveries.destinationProjectId} is null
+        AND ${integrationInboxDeliveries.createProjectId} is null
+        AND ${integrationInboxDeliveries.candidates} = '[]'::jsonb
+        AND ${integrationInboxDeliveries.reason} = 'forge_automation_not_configured'
+        AND ${frozen}->>'mode' = 'remote_ingress'
+        AND ${frozen}->'authority'->>'accountId' = ${project.accountId}
+        AND ${anchor}->>'accountId' = ${project.accountId}
+        AND ${anchor}->>'projectId' = ${project.id}
+        AND ${anchor}->>'remoteId' <> ''
+        AND ${frozen}->'routing'->>'createProjectId' IS NULL
+        AND ${frozen}->'routing'->'owner'->>'projectId' IS NULL)`;
       const scope = sql`CASE WHEN ${integrationInbox.eventClass} = 'input_mutation' AND ${mutationProject} IS NOT NULL
         THEN ${mutationProject} = ${project.id}
-        ELSE (${integrationInboxDeliveries.createProjectId} = ${project.id} OR ${integrationInboxDeliveries.destinationProjectId} = ${project.id} OR ${integrationInboxDeliveries.candidates} @> ${JSON.stringify([{ projectId: project.id }])}::jsonb OR (${integrationInbox.provider} = ${current?.provider ?? ""} AND ${integrationInbox.connectionKey} = ${current?.connectionKey ?? ""} AND ${integrationInbox.accessTarget}->'frozen'->'repository'->>'host' = ${current?.host ?? ""} AND ${integrationInbox.accessTarget}->'frozen'->'repository'->>'id' = ${current?.repositoryId ?? ""})) END`;
+        ELSE (${sourceRefusal} OR ${integrationInboxDeliveries.createProjectId} = ${project.id} OR ${integrationInboxDeliveries.destinationProjectId} = ${project.id} OR ${integrationInboxDeliveries.candidates} @> ${JSON.stringify([{ projectId: project.id }])}::jsonb OR (${integrationInbox.provider} = ${current?.provider ?? ""} AND ${integrationInbox.connectionKey} = ${current?.connectionKey ?? ""} AND ${integrationInbox.accessTarget}->'frozen'->'repository'->>'host' = ${current?.host ?? ""} AND ${integrationInbox.accessTarget}->'frozen'->'repository'->>'id' = ${current?.repositoryId ?? ""})) END`;
       const cursor = input.cursor;
       const rows = await ctx.db
         .select({

@@ -51,7 +51,7 @@ import {
 } from "@/server/git/remote-hook-cleanup";
 import { cleanup as remoteRemovalCleanup } from "@/server/git/remote-lifecycle";
 import { armRemoteHookReconcile } from "@/server/git/remote-hook-jobs";
-import { hookProcedures } from "./remote-hooks";
+import { hookProcedures, recoveryCoordinates } from "./remote-hooks";
 import type { RemoteRef } from "@/server/git/remote-connection";
 import { remoteHookDelivery } from "@/server/git/remote-hook-delivery";
 import { eq, and } from "drizzle-orm";
@@ -468,7 +468,21 @@ async function change(
           row.state === "retiring"
             ? await remoteRemovalCleanup.retirementStatus(tx, input, { resume: false })
             : null;
-        return { blockers: reasons, retirement: status };
+        return {
+          blockers: reasons,
+          retirement:
+            status?.kind === "manual"
+              ? {
+                  ...status,
+                  recovery: await recoveryCoordinates(
+                    tx,
+                    input,
+                    status.owner,
+                    status.block.generation,
+                  ),
+                }
+              : status,
+        };
       }
       if (reasons.length)
         throw new TRPCError({ code: "PRECONDITION_FAILED", message: reasons.join(" ") });
@@ -481,7 +495,10 @@ async function change(
     }
     return { blockers: [], retirement };
   });
-  if (action.kind === "remove") await publishRoutingPeers(db, input);
+  if (action.kind === "remove") {
+    await publishRoutingPeers(db, input);
+    await publishNoticesToConnectedMembers(db, accountId);
+  }
   if (action.kind === "default") await publishProjectChanged(db, projectId);
   return result;
 }

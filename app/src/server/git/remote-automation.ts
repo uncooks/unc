@@ -1,7 +1,11 @@
-import { sql } from "drizzle-orm";
+import { projects } from "@/server/db/schema";
+import { eq, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { createRemoteDeletion, type RemoteDeletionOwner } from "@/server/engine/remote-deletion";
-import { publishProjectChanged } from "@/server/engine/user-signals";
+import {
+  publishNoticesToConnectedMembers,
+  publishProjectChanged,
+} from "@/server/engine/user-signals";
 import {
   createIntegrationLoopSeedJob,
   createSeedCatchUp,
@@ -125,6 +129,11 @@ export function createRemoteAutomation<W, P>(db: AppDb, owner: RemoteDeletionOwn
         ...reconcile,
         async complete(...args: Parameters<typeof reconcile.complete>) {
           await reconcile.complete(...args);
+          const [project] = await db
+            .select({ accountId: projects.accountId })
+            .from(projects)
+            .where(eq(projects.id, args[0].row.projectId));
+          if (project) await publishNoticesToConnectedMembers(db, project.accountId);
           await publishProjectChanged(db, args[0].row.projectId);
         },
       },
@@ -132,6 +141,7 @@ export function createRemoteAutomation<W, P>(db: AppDb, owner: RemoteDeletionOwn
         ...remove,
         async complete(...args: Parameters<typeof remove.complete>) {
           await remove.complete(...args);
+          await publishNoticesToConnectedMembers(db, args[0].row.accountId);
           if (args[0].row.remoteProjectId)
             await publishProjectChanged(db, args[0].row.remoteProjectId);
         },
