@@ -1,6 +1,8 @@
 import {
   type Recipient,
   recipientSchema,
+  freezeMachineGrant,
+  machineGrant,
   machineReceiptSchema,
   saveMachineReceipt,
 } from "./machine-progress";
@@ -158,6 +160,7 @@ async function route(
       revisionId: revision.id,
       runAs: user,
       activation: authority.activationEpoch,
+      authority,
       message: render(template, { payload, event, task }, { mode: "markdown" }),
     };
   }
@@ -176,6 +179,7 @@ async function ciRecipients(tx: Tx, receipt: Receipt, receivedAt: Date) {
     recipients.push(
       recipientSchema.parse({
         ...candidate,
+        grant: await freezeMachineGrant(tx, candidate.authority),
         attemptId: attempt?.attemptId ?? null,
         disposition: "pending",
       }),
@@ -369,7 +373,9 @@ async function serve(db: AppDb, id: string, taskId: string) {
             and(eq(projectLoopRevisions.id, r.revisionId), eq(projectLoops.projectId, r.projectId)),
           )
           .for("share", { noWait: true });
+    const grant = evidence.transfer ? null : await machineGrant(tx, input.accountId, r, undefined);
     const stale =
+      grant === "stale" ||
       (!r.mailboxId && (!policy || !!policy.deleted || policy.current !== r.revisionId)) ||
       (!!remote && remote.activationEpoch !== r.activation) ||
       !!mail?.drainedAt ||
@@ -389,6 +395,7 @@ async function serve(db: AppDb, id: string, taskId: string) {
       r.disposition = "stale";
     } else {
       if (
+        grant === "unavailable" ||
         state.phase === "setup" ||
         !pin ||
         pin.projectId !== r.projectId ||

@@ -1,10 +1,9 @@
-import { sql } from "drizzle-orm";
 import type { Tx } from "@/server/task-state/tx";
 import { lockCurrentBinding, type InstallationBinding } from "./installation-binding";
 import { isRetryableDbError } from "@/server/db/error";
 import { withDbRetry } from "@/server/db/retry";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
-import { lockInstallationReconcile } from "./reconcile-pending";
+import { liveDeadline, lockInstallationReconcile } from "./reconcile-pending";
 import {
   recordExternalFailure,
   type ExternalFailureReport,
@@ -49,11 +48,7 @@ export type DeliveryOutcome = "done" | "failed" | "lost_claim";
 type Claimed = Extract<WebhookClaim, { kind: "claimed" }>;
 
 async function checkDeadline(tx: Tx, deadline: Date | null) {
-  if (
-    !deadline ||
-    !(await tx.execute(sql`select 1 where clock_timestamp()<${deadline}::timestamptz`)).rows.length
-  )
-    throw new LostInlineReceipt();
+  if (!deadline || !(await liveDeadline(tx, deadline))) throw new LostInlineReceipt();
 }
 
 export async function failUnexpectedInlineDelivery(db: AppDb, id: string, claim: Claimed) {
@@ -159,19 +154,22 @@ async function runInstallationDelivery(
     if (outcome && ["synced", "uninstalled"].includes(outcome.kind)) {
       const selected = authority;
       const successes = successfulReads.filter((success) => success.observedFailure);
-      if (selected && successes.length)
-        await withDbRetry(() =>
-          db.transaction(async (tx) => {
-            if (!(await lockInstallationEvidence(tx, input.installationId, selected))) return;
-            await lockInstallationReconcile(tx, String(input.installationId));
-            await checkDeadline(tx, completedDeadline);
-            for (const success of successes) await clearExternalFailureCause(tx, success);
-            await checkDeadline(tx, completedDeadline);
-          }),
-        ).catch((error: unknown) => {
+      if (selected && successes.length) {
+        try {
+          await withDbRetry(() =>
+            db.transaction(async (tx) => {
+              if (!(await lockInstallationEvidence(tx, input.installationId, selected))) return;
+              await lockInstallationReconcile(tx, String(input.installationId));
+              await checkDeadline(tx, completedDeadline);
+              for (const success of successes) await clearExternalFailureCause(tx, success);
+              await checkDeadline(tx, completedDeadline);
+            }),
+          );
+        } catch (error) {
           // Coverage and receipt already committed. Leave the observed cause for a live retry.
           if (!(error instanceof LostInlineReceipt)) throw error;
-        });
+        }
+      }
     }
     return outcome?.kind === "lost_claim" ? "lost_claim" : "done";
   } catch (error) {

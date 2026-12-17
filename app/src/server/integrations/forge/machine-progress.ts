@@ -1,7 +1,17 @@
+import { isDeepStrictEqual } from "node:util";
+import { declareCiHandoffSettled } from "./ci-handoff";
+import {
+  prepareForgeRemoteAuthority,
+  resolveRetainedForgeRemoteAuthority,
+  isForgeRemoteActivated,
+  readForgeRemote,
+} from "./remote-authority";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import type { Tx } from "@/server/task-state/tx";
 import {
+  accountIntegrations,
+  externalFailureCredentialEpochs as epochs,
   integrationInbox as inbox,
   integrationInboxDeliveries as work,
   integrationReceipts,
@@ -10,7 +20,11 @@ import {
   tasks,
 } from "@/server/db/schema";
 import { lockRemoteCoverage, lockRemoteFenceTarget } from "@/server/git/remote-connection";
-import { forgeFrozenAuthoritySchema } from "./contracts";
+import {
+  forgeFrozenAuthoritySchema,
+  forgeRemoteAuthoritySchema,
+  type ForgeRemoteAuthority,
+} from "./contracts";
 import { MACHINE_MODE } from "./machine-inbox";
 export const recipientSchema = z.object({
   taskId: z.string(),
@@ -21,6 +35,7 @@ export const recipientSchema = z.object({
   revisionId: z.uuid(),
   runAs: z.string(),
   activation: z.string(),
+  grant: z.object({ authority: forgeRemoteAuthoritySchema, epoch: z.number().int() }).optional(),
   disposition: z.enum(["pending", "served", "stale"]),
   inputId: z.string().optional(),
   mailboxId: z.string().optional(),
@@ -97,8 +112,6 @@ export async function saveMachineReceipt(
       )
       .returning();
     if (!receipt) throw Error("Lost transfer receipt");
-    const { sealTransferredDelivery } = await import("./machine-transfer");
-    await sealTransferredDelivery(tx, { ...i, accessTarget }, d, decision);
   }
   await tx
     .update(work)
@@ -111,6 +124,7 @@ export async function saveMachineReceipt(
       claimUntil: null,
     })
     .where(eq(work.id, d.id));
+  await declareCiHandoffSettled(tx, d.id);
 }
 async function receipt(tx: Tx, id: string) {
   const [row] = await tx
@@ -145,6 +159,65 @@ export async function progressMachineInput(tx: Tx, row: Input, served: boolean) 
   delete r.inputId;
   await saveMachineReceipt(tx, i, d, m);
 }
+async function credentialEpoch(tx: Tx, { accountId, anchor }: ForgeRemoteAuthority) {
+  if (anchor.kind === "pat") return 0; // The precise secret slot identifies a PAT.
+  const key = (anchor.kind === "github_app" ? "app:" : "gitlab_bot:") + anchor.integrationId;
+  const [row] = await tx
+    .select({ epoch: epochs.epoch })
+    .from(epochs)
+    .where(and(eq(epochs.accountId, accountId), eq(epochs.credentialKey, key)));
+  return row?.epoch ?? 0;
+}
+
+export async function freezeMachineGrant(tx: Tx, authority: ForgeRemoteAuthority) {
+  return { authority, epoch: await credentialEpoch(tx, authority) };
+}
+
+/** Coverage and attachment locks held. A refresh can change broad revision counters
+ * without changing the recipient's credential incarnation or repository grant. */
+export async function machineGrant(
+  tx: Tx,
+  accountId: string,
+  r: Recipient,
+  transfer: Receipt["transfer"],
+) {
+  const ref = { accountId, projectId: r.projectId, remoteId: r.remoteId };
+  if (!transfer && !r.grant) return "stale";
+  const frozen = r.grant?.authority;
+  if (frozen && r.grant && (await credentialEpoch(tx, frozen)) !== r.grant.epoch) return "stale";
+  const live = transfer
+    ? await resolveRetainedForgeRemoteAuthority(tx, ref, transfer)
+    : await prepareForgeRemoteAuthority(tx, ref);
+  if (!live) {
+    if (frozen) {
+      const [original] = await tx
+        .select({ id: accountIntegrations.id })
+        .from(accountIntegrations)
+        .where(
+          and(
+            eq(accountIntegrations.accountId, accountId),
+            eq(accountIntegrations.id, frozen.anchor.integrationId),
+          ),
+        );
+      if (!original) return "stale";
+    }
+    return "unavailable";
+  }
+  if (live.activationEpoch !== r.activation) return "stale";
+  if (frozen) {
+    const { defaultBranch, lifecycleRevision, accessRevision } = live.anchor;
+    if (
+      !isDeepStrictEqual(live, {
+        ...frozen,
+        anchor: { ...frozen.anchor, defaultBranch, lifecycleRevision, accessRevision },
+      })
+    )
+      return "stale";
+  }
+  const remote = await readForgeRemote(tx, ref);
+  return remote && isForgeRemoteActivated(remote, live) ? "live" : "unavailable";
+}
+
 export async function machineAdmission(tx: Tx, row: Input) {
   const g = machineGuard(row);
   if (!g) throw Error("Missing machine guard");
@@ -181,6 +254,13 @@ export async function machineAdmission(tx: Tx, row: Input) {
           eq(projects.accountId, accountId),
         ),
       );
-    return !!owner && !owner.deleting && !account.deletionStartedAt;
+    return (
+      !!owner &&
+      !owner.deleting &&
+      !account.deletionStartedAt &&
+      current.projectId === r.projectId &&
+      current.remoteId === r.remoteId &&
+      (await machineGrant(writer, accountId, current, m.transfer)) === "live"
+    );
   };
 }

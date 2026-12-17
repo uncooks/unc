@@ -5492,6 +5492,18 @@ describePostgres("account Git PAT authority races", () => {
     f: Awaited<ReturnType<typeof pinnedFixture>>,
     item: typeof pendingAgentInputs.$inferSelect,
   ) {
+    const current = await dispatchMachineInput(f, item);
+    const guard = current?.dispatchGuard;
+    if (guard?.kind !== "integration_input" || guard.attempt?.phase !== "possible_send")
+      throw Error("Missing guarded send: " + JSON.stringify(guard));
+    return guard.attempt;
+  }
+  async function dispatchMachineInput(
+    f: Fixture,
+    item: typeof pendingAgentInputs.$inferSelect,
+    beforeFence?: () => Promise<void>,
+    expectClaim = false,
+  ) {
     const { deferredPostCommitWork } =
       await import("@/server/task-state/effects/deferred-dispatch");
     const { dispatchPendingInputsForAgent } = await import("@/server/engine/delivery");
@@ -5504,19 +5516,211 @@ describePostgres("account Git PAT authority races", () => {
       .update(taskEffects)
       .set({ state: "succeeded" })
       .where(eq(taskEffects.taskId, f.taskId));
-    vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
-    await deferredPostCommitWork.run([], () =>
-      dispatchPendingInputsForAgent(reader.db, item.targetAgentId, { throwOnDirectFailure: true }),
+    const original = vi.mocked(sendRuntimeCommand).getMockImplementation();
+    const socket = vi.fn();
+    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      if (args[1].type === "ProviderOp" && original) return original(...args);
+      if (beforeFence && args[1].type === "SendInput") {
+        const fence = args[6];
+        if (!fence) throw Error("missing send fence");
+        args[6] = () => fence(socket);
+      }
+      return acceptRuntimeCommand(...args);
+    });
+    const dispatch = deferredPostCommitWork.run([], () =>
+      dispatchPendingInputsForAgent(reader.db, item.targetAgentId, {
+        throwOnDirectFailure: true,
+        onClaimCommitted: beforeFence,
+      }),
     );
+    if (beforeFence && expectClaim) {
+      const { PendingInputPreDispatchStaleError } = await import("@/server/engine/delivery");
+      await expect(dispatch).rejects.toBeInstanceOf(PendingInputPreDispatchStaleError);
+    } else await dispatch;
     const [current] = await f.db
       .select()
       .from(pendingAgentInputs)
       .where(eq(pendingAgentInputs.id, item.id));
-    const guard = current?.dispatchGuard;
-    if (guard?.kind !== "integration_input" || guard.attempt?.phase !== "possible_send")
-      throw Error("Missing guarded send: " + JSON.stringify(guard));
-    return guard.attempt;
+    expect(socket).not.toHaveBeenCalled();
+    return current;
   }
+  it.each(["refresh", "reconnect", "remove"] as const)(
+    "native CI App grant after %s",
+    async (change) => {
+      const f = await pinnedFixture("github", { appReader: true });
+      await f.activate();
+      await f.attempt();
+      vi.spyOn(getForgeTokenMinter(), "mintInstallationToken").mockResolvedValue({
+        token: "synthetic-installation",
+        expiresAt: new Date(Date.now() + 3600000),
+        permissions: {
+          metadata: "read",
+          contents: "write",
+          pull_requests: "write",
+          actions: "read",
+          statuses: "read",
+          checks: "read",
+          workflows: "write",
+        },
+        repositoryIds: [41],
+        repositorySelection: "selected",
+      });
+      const { ci } = machine();
+      const c = await f.claim();
+      f.replies.push(inventory("failure"));
+      await ci.complete(c, await ci.run(c));
+      await machine().drain();
+      const [item] = (await f.db.select().from(pendingAgentInputs)).filter(
+        (r) => r.integrationDeliveryId,
+      );
+      if (!item) throw Error("missing queued App recipient");
+      const [source] = await f.db.select().from(integrationInbox);
+      expect(source?.accessTarget.frozen).toMatchObject({
+        recipients: [
+          { grant: { authority: { anchor: { kind: "github_app", integrationId: "99" } } } },
+        ],
+      });
+      await writer.query(
+        `update account_integrations set lifecycle_revision=lifecycle_revision+1, coverage=coverage||'[{"repoId":"199","key":"team/else","fullName":"team/else"}]'::jsonb where id='99'`,
+      );
+      if (change === "refresh") await consumeMachineInput(f);
+      else {
+        if (change === "remove")
+          await writer.query("delete from account_integrations where id='99'");
+        else {
+          const { bumpCredentialEpoch } = await import("@/server/external-failure");
+          await f.db.transaction((tx) => bumpCredentialEpoch(tx, accountId, "app:99"));
+        }
+        expect(await dispatchMachineInput(f, item)).toBeUndefined();
+      }
+      expect(await f.db.select().from(integrationInboxDeliveries)).toMatchObject([
+        { status: "settled", decision: change === "refresh" ? "followup" : "ignored" },
+      ]);
+    },
+  );
+  it.each(["before claim", "before socket", "after send"] as const)(
+    "native CI replacement %s cannot adopt a queued grant",
+    async (timing) => {
+      const f = await pinnedFixture();
+      await f.activate();
+      await f.attempt();
+      const { ci } = machine();
+      const claim = await f.claim();
+      f.replies.push(inventory("failure"));
+      await ci.complete(claim, await ci.run(claim));
+      await machine().drain();
+      const [item] = (await f.db.select().from(pendingAgentInputs)).filter(
+        (i) => i.integrationDeliveryId,
+      );
+      if (!item) throw Error("missing queued recipient");
+      const replace = vi.fn(async () => {
+        await replaceGitPat(f.db, { ...f.baseline, token: await sign(REPLACEMENT) });
+        expect(
+          await prepareForgeRemoteAuthority(f.db, {
+            accountId,
+            remoteId: f.remoteId,
+            projectId: f.projectId,
+          }),
+        ).not.toBeNull();
+      });
+      const read = () => f.db.select().from(integrationInboxDeliveries);
+      if (timing === "after send") {
+        const attempt = await sendMachineInput(f, item);
+        await replace();
+        await machine().drain();
+        expect(await read()).toMatchObject([{ status: "pending" }]);
+        const { settleTransportReceipt } = await import("@/server/engine/input-transport");
+        await f.db.transaction((tx) =>
+          settleTransportReceipt(tx, { ...attempt, verdict: "started" }),
+        );
+      } else {
+        if (timing === "before claim") await replace();
+        const gate = vi.fn(async () => {
+          expect(
+            (
+              await f.db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.id, item.id))
+            )[0]?.dispatchGuard,
+          ).toMatchObject({ attempt: { phase: "pre_frame" } });
+          if (timing === "before socket") await replace();
+        });
+        expect(
+          await dispatchMachineInput(f, item, gate, timing === "before socket"),
+        ).toBeUndefined();
+        expect(gate).toHaveBeenCalledTimes(timing === "before socket" ? 1 : 0);
+      }
+      expect(replace).toHaveBeenCalledOnce();
+      expect(await read()).toMatchObject([
+        { status: "settled", decision: timing === "after send" ? "followup" : "ignored" },
+      ]);
+      expect((await f.db.select().from(integrationInbox))[0]?.accessTarget.frozen).toMatchObject({
+        recipients: [{ disposition: timing === "after send" ? "served" : "stale" }],
+      });
+    },
+  );
+  it.each([false, true])(
+    "native shared CI clears resident sending only on committed final verdict (replace before drain: %s)",
+    async (replace) => {
+      const a = await pinnedFixture(),
+        b = await pinnedFixture("github", { otherToken: true });
+      await a.activate();
+      await b.activate();
+      await a.attempt();
+      await b.attempt();
+      const { ci } = machine();
+      const c = await b.claim();
+      b.replies.push(inventory("failure"));
+      await ci.complete(c, await ci.run(c));
+      if (replace)
+        await replaceGitPat(a.db, { ...a.baseline, token: await sign("fresh-pat", ORIGIN) });
+      await machine().drain();
+      const inputs = (await a.db.select().from(pendingAgentInputs)).filter(
+        (i) => i.integrationDeliveryId,
+      );
+      expect(inputs).toHaveLength(replace ? 1 : 2);
+      const { settleTransportReceipt } = await import("@/server/engine/input-transport");
+      const attempts = [];
+      for (const f of replace ? [b] : [b, a]) {
+        const item = inputs.find((i) => i.taskId === f.taskId);
+        if (!item) throw Error("missing live input");
+        attempts.push(await sendMachineInput(f, item));
+      }
+      await writer.query(
+        "update account_integrations set config=jsonb_set(config,'{expiresAt}',to_jsonb('2000-01-01T00:00:00.000Z'::text)) where id=$1",
+        [a.baseline.integrationId],
+      );
+      expect(
+        await prepareForgeRemoteAuthority(a.db, {
+          accountId,
+          projectId: a.projectId,
+          remoteId: a.remoteId,
+        }),
+      ).toBeNull();
+      const views = [await watchCi(a), await watchCi(b)];
+      for (const v of views) expect(v.initial?.ciOutcomeHandoff?.stage).toBe("sending");
+      const last = attempts.pop();
+      if (!last) throw Error("no verdict");
+      for (const attempt of attempts)
+        await b.db.transaction((tx) =>
+          settleTransportReceipt(tx, { ...attempt, verdict: "started" }),
+        );
+      const finish = (rollback: boolean) =>
+        a.db.transaction(async (tx) => {
+          await settleTransportReceipt(tx, { ...last, verdict: "started" });
+          if (rollback) throw Error("rollback final verdict");
+        });
+      await expect(finish(true)).rejects.toThrow("rollback final verdict");
+      for (const v of views) {
+        expect(v.frames.some((frame) => frame.entity?.ciOutcomeHandoff === null)).toBe(false);
+        expect((await v.fresh())?.ciOutcomeHandoff?.stage).toBe("sending");
+      }
+      await finish(false);
+      for (const v of views)
+        expect(v.frames.at(-1)?.entity).toMatchObject({ ciOutcomeHandoff: null });
+      expect(await a.db.select().from(integrationInboxDeliveries)).toMatchObject([
+        { status: "settled", decision: "followup" },
+      ]);
+    },
+  );
   it.each(["unsent", "started", "dropped", "served-first"] as const)(
     "shared machine dispatch and project deletion: %s",
     async (mode) => {
@@ -5706,6 +5910,7 @@ describePostgres("account Git PAT authority races", () => {
     "mailbox",
     "mailbox-after-pass",
     "mailbox-project-delete",
+    "mailbox-no-release",
     "mailbox-revised",
     "mailbox-reconnected",
     "mailbox-working",
@@ -5731,6 +5936,7 @@ describePostgres("account Git PAT authority races", () => {
       const attemptId =
         scenario === "mailbox-working" ||
         scenario === "mailbox-project-delete" ||
+        scenario === "mailbox-no-release" ||
         scenario === "mailbox-deleted-pending"
           ? null
           : (await f.attempt()).attemptId;
@@ -5961,9 +6167,30 @@ describePostgres("account Git PAT authority races", () => {
       if (box) {
         expect(inputs[0]?.payload).toContain("accepted original body");
         expect(inputs[0]?.notificationId).toBe("integration:" + delivery.id);
+        const noRelease = scenario === "mailbox-no-release";
+        if (noRelease)
+          await writer.query(
+            "delete from instance_settings where key in ('git_machine','git_release')",
+          );
         await consumeMachineInput(f);
-        await release();
-        if (scenario === "mailbox-project-delete") {
+        const [completed] = await db
+          .select()
+          .from(integrationInboxDeliveries)
+          .where(eq(integrationInboxDeliveries.id, delivery.id));
+        const [source] = await db
+          .select()
+          .from(integrationInbox)
+          .where(eq(integrationInbox.id, input.id));
+        if (!source || completed?.status !== "settled" || completed.decision !== "followup")
+          throw Error("missing completed delivery");
+        if (!noRelease) {
+          // Archive replay is a stopped-conversion fixture, outside live verdict handling.
+          const { sealTransferredDelivery } =
+            await import("@/server/integrations/forge/machine-transfer");
+          await db.transaction((tx) => sealTransferredDelivery(tx, source, completed, "followup"));
+          await release();
+        }
+        if (scenario === "mailbox-project-delete" || noRelease) {
           const { createRemoteAutomation } = await import("@/server/git/remote-automation");
           await noWorkspace(taskId);
           const remove = createRemoteAutomation(db).deletion.procedures.project.createCaller(
@@ -5972,6 +6199,7 @@ describePostgres("account Git PAT authority races", () => {
           expect(await remove.deleteForAccount({ accountId, id: projectId })).toEqual({
             status: "deleted",
           });
+          if (noRelease) return;
           await migrate();
           await release();
           return;
@@ -6205,6 +6433,7 @@ describePostgres("account Git PAT authority races", () => {
     provider: "github" | "gitlab" = "github",
     opts: {
       legacy?: boolean;
+      appReader?: boolean;
       pushOnly?: boolean;
       unsupported?: boolean;
       otherToken?: boolean;
@@ -6260,7 +6489,7 @@ describePostgres("account Git PAT authority races", () => {
         .where(eq(projectGitRemotes.id, b.id));
       b.id = original;
     }
-    if (opts.legacy && github) {
+    if ((opts.legacy || opts.appReader) && github) {
       await app("99");
       await writer.query(
         'update account_integrations set config=jsonb_set(config,\'{capabilities,permissions}\',(config#>\'{capabilities,permissions}\') || \'{"pull_requests":"write","statuses":"read","checks":"read","actions":"read"}\'::jsonb) where id=\'99\'',
@@ -6597,7 +6826,10 @@ describePostgres("account Git PAT authority races", () => {
               provider,
               host: data.repository.host,
               repositoryId: "41",
-              connectionKey: opts.legacy && github ? "github_app:99" : "git_pat:" + integrationId,
+              connectionKey:
+                (opts.legacy || opts.appReader) && github
+                  ? "github_app:99"
+                  : "git_pat:" + integrationId,
               runtimeId: "r",
               runAsUserId: actorUserId,
               implementWorkflowId: "implement",

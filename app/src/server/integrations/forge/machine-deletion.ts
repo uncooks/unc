@@ -114,8 +114,7 @@ export async function drainMachine(tx: Tx, account: string, ids: string[]) {
     if (!m || !payload?.settlement || payload.settlement.headStateId !== m.head) continue;
     if (m.transfer) {
       if (m.recipients.some((r) => r.disposition === "pending" || r.inputId)) continue;
-      const { sealedTransfer } = await import("./machine-transfer");
-      if (!(await sealedTransfer(tx, i, d))) continue;
+      if (d.status !== "settled" || !d.decision) continue;
       delete m.transfer;
     }
     const removed = m.recipients.filter((r) => ids.includes(r.projectId));
