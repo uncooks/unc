@@ -969,19 +969,29 @@ async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext
         });
         const group = await lockIdentityHoldGroup(tx, originalSnapshot.identityKey ?? "");
         const original = group.find((row) => row.id === originalId);
+        if (!original) throw new RoutingRetry("subject_changed");
         const retired =
-          original?.status === "settled" && original.reason === "deleted_before_identity";
+          original.status === "settled" && original.reason === "deleted_before_identity";
         const retained = remoteRoutingEvidence(inbox)?.routing.retraction;
         if (
           retained &&
-          (retained.deliveryId !== originalId || retained.receiptId !== original?.receiptId)
+          (retained.deliveryId !== originalId || retained.receiptId !== original.receiptId)
         )
           throw new RoutingRefusal("subject_changed");
+        // A deletion frozen before taskless refusal still owns the retraction
+        // of this occurrence, not the disposition of the original receipt.
+        const settledRetraction =
+          retained &&
+          inbox.isDelete &&
+          isHeldRoute(original) &&
+          !original.taskId &&
+          original.status === "settled" &&
+          (original.decision === "refused" || original.decision === "ignored");
         if (
-          !original ||
-          (original.status !== "awaiting_identity" &&
-            !retired &&
-            !(isHeldRoute(original) && original.status === "pending" && !original.taskId))
+          original.status !== "awaiting_identity" &&
+          !retired &&
+          !settledRetraction &&
+          !(isHeldRoute(original) && original.status === "pending" && !original.taskId)
         )
           throw new RoutingRetry("subject_changed");
         const origin = original.destinationProjectId ?? original.createProjectId;
@@ -1001,7 +1011,11 @@ async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext
         const live = await lockRoutingDelivery(tx, delivery);
         await subjectLock(tx, inbox);
         const slot = await readSubject(tx, inbox);
-        if (slot?.canonicalDeliveryId !== originalId || slot.handoff !== "awaiting_identity")
+        if (
+          slot?.canonicalDeliveryId !== originalId ||
+          slot.handoff !== "awaiting_identity" ||
+          (settledRetraction && slot.taskId)
+        )
           throw new RoutingRetry("subject_changed");
         const heldDestination =
           origin && remoteRoutingEvidence(inbox)
@@ -1065,7 +1079,8 @@ async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext
           })
           .where(subjectWhere(inbox, slot));
         if (inbox.isDelete) {
-          await settleIdentityHeldDelivery(tx, original, "deleted_before_identity");
+          if (!settledRetraction)
+            await settleIdentityHeldDelivery(tx, original, "deleted_before_identity");
           const proof = semanticOriginal(source);
           if (proof && isHeldRoute(original)) {
             const copies = await tx

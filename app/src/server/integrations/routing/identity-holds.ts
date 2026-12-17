@@ -320,7 +320,9 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
   const { inbox, delivery } = context;
   const provider = getIntegrationProvider(inbox.provider);
   const staged = isStagedForgeDelivery(inbox);
-  if (staged && delivery.status === "awaiting_identity") {
+  const linkedWait =
+    delivery.status === "pending" && isHeldRoute(delivery) && context.senderLinkingUnavailable;
+  if (staged && (delivery.status === "awaiting_identity" || linkedWait)) {
     // A staged hold is per occurrence; scalar cohorts never acquire its delivery.
     await db.transaction(async (tx) => {
       await lockRemoteRouting(tx, inbox);
@@ -335,9 +337,10 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
         return;
       }
       if (!isHeldRoute(live)) throw new RoutingRefusal("destination_access_revoked");
-      const unavailable = await readSenderLinkingUnavailable(tx, inbox);
       const binding = await bindHeldRoute(tx, inbox, live, "poll");
-      if (unavailable || !binding.linkedKey) {
+      if (linkedWait && binding.linkedKey !== live.identityKey)
+        throw new RoutingRefusal("destination_access_revoked");
+      if (linkedWait || !binding.linkedKey || (await readSenderLinkingUnavailable(tx, inbox))) {
         await tx
           .update(integrationInboxDeliveries)
           .set({
@@ -365,12 +368,11 @@ export const routeIdentityHold: RoutingStageHook = async (db, context) => {
           .set({ decision: null, reason: null, updatedAt: dbNow() })
           .where(eq(integrationReceipts.id, live.receiptId));
     });
-    await enqueueIdentityPrompt(db, delivery.id);
+    if (!linkedWait) await enqueueIdentityPrompt(db, delivery.id);
     return true;
   }
   if (staged && isHeldRoute(delivery)) {
-    if (typeof context.senderResolution !== "string" || context.senderLinkingUnavailable)
-      throw new RoutingRefusal("context_only");
+    if (typeof context.senderResolution !== "string") throw new RoutingRefusal("context_only");
     return false;
   }
   if (delivery.status === "awaiting_identity" && !isAddressed(inbox)) {

@@ -848,6 +848,13 @@ async function processClaimedIntegrationDeliveryInternal(
         if (await routeIdentityHeldDeletion(db, context)) return;
       }
       context.senderLinkingUnavailable = await readSenderLinkingUnavailable(db, inbox);
+      // A linked hold is still unconsumed. Poll before the ordinary loop gate
+      // can mistake a temporary sign-in outage for a lack of routing demand.
+      if (lane === "staged-forge" && isHeldRoute(delivery) && context.senderLinkingUnavailable) {
+        context.inbox = effectiveInbox(inbox, delivery);
+        await routeIdentityHold(db, context);
+        return;
+      }
       if (await settleUnavailable(contentPrepared ? context.inbox : inbox, contentPrepared)) return;
       if (!contentPrepared) {
         if (inbox.eventClass === "input_mutation")

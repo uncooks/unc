@@ -136,6 +136,21 @@ function cohortRootId(row: InboxDelivery) {
   return row.decisionGroupId ?? row.identityGroupId ?? row.id;
 }
 
+// Under the account fence, preserve both sides of the canonical handoff
+// until a frozen deletion can install its own semantic tombstone.
+async function pendingRetraction(tx: Tx, account: string, subject: string, deliveryId: string) {
+  const pending = await tx.execute(sql`
+    select 1 from integration_inbox i join integration_inbox_deliveries d on d.inbox_id = i.id
+    where i.account_id = ${account} and i.provider = 'github' and i.subject_key = ${subject}
+      and i.is_delete and d.status <> 'settled'
+      and i.access_target#>>'{frozen,routing,retraction,deliveryId}' = ${deliveryId}
+    limit 1`);
+  return (
+    pending.rows.length > 0 ||
+    replayable(tx, account, sql`occurrence#>>'{routing,retraction,deliveryId}' = ${deliveryId}`)
+  );
+}
+
 async function expireInbox(
   tx: Tx,
   candidate: TasklessExpiryCandidate,
@@ -269,6 +284,14 @@ async function expireInbox(
     return false;
   }
   if (!(await guards.lock())) return false;
+  if (
+    staged &&
+    snapshot.provider === "github" &&
+    snapshot.subjectKey &&
+    live.identityKey &&
+    (await pendingRetraction(tx, snapshot.accountId, snapshot.subjectKey, live.id))
+  )
+    return false;
   const root = members.find((row) => row.id === rootId);
   // Decision leases are rooted and protect every member; expiry must not invalidate a live drain.
   const [leased] = await tx
@@ -387,6 +410,13 @@ async function expireSubject(
           eq(integrationSubjects.subjectKey, subject ?? ""),
         ),
       );
+    if (
+      row?.provider === "github" &&
+      row.handoff === "awaiting_identity" &&
+      row.canonicalDeliveryId &&
+      (await pendingRetraction(tx, accountId, row.subjectKey, row.canonicalDeliveryId))
+    )
+      return false;
     const proof = z
       .object({ semanticId: z.string(), semanticHash: z.string(), sender: z.string() })
       .safeParse(row?.winningContent?.retractedOriginal).data;
