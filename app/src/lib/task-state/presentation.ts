@@ -259,7 +259,7 @@ const NON_PINGING_ATTENTION = "deliverable_review";
  *   `dreaming` all land on `green-pulse` deliberately: all three mean the
  *   machine is busy and nothing is wanted, and the badge row separates them.
  * - **A working agent outranks `deliverable_review`.** A parked Result whose
- *   coordinator is working (woken with a passing report's minor findings, or
+ *   coordinator is working (woken with a passing settlement notice, or
  *   booting into that turn) is not yet the user's turn. The dot shows the live
  *   work and goes solid amber once no agent is working. Dreaming alone does
  *   not hold it back: a memory pass is background work and does not change

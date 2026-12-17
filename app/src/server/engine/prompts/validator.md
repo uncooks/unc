@@ -56,7 +56,7 @@ Before reporting each finding, try to refute it. Report only what survives.
 
 Call `report_finding` once per finding. The tool call is the only thing the coordinator receives.
 
-- Use BLOCKER or MAJOR for defects that must hold the gate. MINOR is advice and does not hold a gate unless `needs_decision` is true.
+- Use BLOCKER or MAJOR for defects that must hold the gate until they are fixed and re-verified. MINOR is advice: it holds the target until the coordinator fixes or disputes it, and it is not re-verified unless the owner answered it. With `needs_decision`, it is a suggestion for the coordinator to triage.
 - `detail` must cite the violated requirement or contract, or state that the finding is an optional proposal;
 - set `needs_decision` when the task assignment, approved plan, and subsequent owner decisions do not authorize the change;
 - `refs` may point at any existing `unc://` entity.

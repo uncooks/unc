@@ -140,6 +140,8 @@ export interface FindingWithDecision extends FindingRow {
   lineageDecisionStatus: FindingRow["decisionStatus"];
   lineageProposal: string | null;
   lineageAuthorizedChange: string | null;
+  /** Who requested the pass that reported the lineage root; null reads as ordinary. */
+  lineageRequesterKind: (typeof validations.$inferSelect)["requesterKind"];
 }
 
 type FindingDecisionRow = typeof findingDecisions.$inferSelect;
@@ -1138,6 +1140,30 @@ const lineageRoot = alias(validationFindings, "validation_finding_lineage_root")
 const ownerDecision = alias(findingDecisions, "owner_finding_decision");
 const lineageRootValidation = alias(validations, "validation_finding_lineage_root_validation");
 
+/** A finding row with its lineage root's decision and requester, joined as above. */
+const findingWithDecisionColumns = {
+  finding: validationFindings,
+  lineageDecision: lineageRoot.decision,
+  lineageDecisionStatus: lineageRoot.decisionStatus,
+  lineageProposal: lineageRoot.proposal,
+  lineageAuthorizedChange: lineageRoot.authorizedChange,
+  lineageRequesterKind: lineageRootValidation.requesterKind,
+};
+
+function toFindingWithDecision({
+  finding,
+  ...lineage
+}: {
+  finding: FindingRow;
+  lineageDecision: FindingRow["decision"];
+  lineageDecisionStatus: FindingRow["decisionStatus"];
+  lineageProposal: string | null;
+  lineageAuthorizedChange: string | null;
+  lineageRequesterKind: FindingWithDecision["lineageRequesterKind"];
+}): FindingWithDecision {
+  return { ...finding, ...lineage };
+}
+
 interface OwnerAnswerInput {
   option?: number;
   answer?: string;
@@ -1333,16 +1359,11 @@ async function findingsForTask(
   },
 ): Promise<FindingWithDecision[]> {
   const rows = await db
-    .select({
-      finding: validationFindings,
-      lineageDecision: lineageRoot.decision,
-      lineageDecisionStatus: lineageRoot.decisionStatus,
-      lineageProposal: lineageRoot.proposal,
-      lineageAuthorizedChange: lineageRoot.authorizedChange,
-    })
+    .select(findingWithDecisionColumns)
     .from(validationFindings)
     .innerJoin(validations, eq(validations.id, validationFindings.validationId))
     .innerJoin(lineageRoot, eq(lineageRoot.id, validationFindings.lineageRootFindingId))
+    .innerJoin(lineageRootValidation, eq(lineageRootValidation.id, lineageRoot.validationId))
     .where(
       and(
         input.includeCarried
@@ -1361,13 +1382,7 @@ async function findingsForTask(
       ),
     )
     .orderBy(asc(validationFindings.createdAt), asc(validationFindings.id));
-  return rows.map((row) => ({
-    ...row.finding,
-    lineageDecision: row.lineageDecision,
-    lineageDecisionStatus: row.lineageDecisionStatus,
-    lineageProposal: row.lineageProposal,
-    lineageAuthorizedChange: row.lineageAuthorizedChange,
-  }));
+  return rows.map(toFindingWithDecision);
 }
 
 export function openFindingsForTask(
@@ -1396,16 +1411,11 @@ export async function findingsAwaitingCoordinatorDecision(
   const ownerComment = alias(findingDecisions, "owner_finding_comment");
   const decidingAgent = alias(agents, "deciding_agent");
   const rows = await db
-    .select({
-      finding: validationFindings,
-      lineageDecision: lineageRoot.decision,
-      lineageDecisionStatus: lineageRoot.decisionStatus,
-      lineageProposal: lineageRoot.proposal,
-      lineageAuthorizedChange: lineageRoot.authorizedChange,
-    })
+    .select(findingWithDecisionColumns)
     .from(validationFindings)
     .innerJoin(validations, eq(validations.id, validationFindings.validationId))
     .innerJoin(lineageRoot, eq(lineageRoot.id, validationFindings.lineageRootFindingId))
+    .innerJoin(lineageRootValidation, eq(lineageRootValidation.id, lineageRoot.validationId))
     .where(
       and(
         or(
@@ -1444,13 +1454,7 @@ export async function findingsAwaitingCoordinatorDecision(
       ),
     )
     .orderBy(asc(validationFindings.createdAt), asc(validationFindings.id));
-  return rows.map((row) => ({
-    ...row.finding,
-    lineageDecision: row.lineageDecision,
-    lineageDecisionStatus: row.lineageDecisionStatus,
-    lineageProposal: row.lineageProposal,
-    lineageAuthorizedChange: row.lineageAuthorizedChange,
-  }));
+  return rows.map(toFindingWithDecision);
 }
 
 /**
@@ -1543,13 +1547,36 @@ export function pendingDecisionsForTask(
 }
 
 /**
- * Open findings on one target that round settlement must not approve past,
+ * Open findings of one kind the coordinator still owes a decision on, the
+ * submission gate's `findingsAwaitingCoordinatorDecision`, minus goalie-requested
+ * lineages: the goalie triages those itself and forwards what it authorizes
+ * through `request_changes`. Any severity, any target, carried ones included.
+ */
+export async function owedOrdinaryFindings(
+  db: AppDb | Tx,
+  input: { taskId: string; kind: ValidationKind },
+): Promise<FindingWithDecision[]> {
+  return (await findingsAwaitingCoordinatorDecision(db, input)).filter(
+    (finding) => finding.lineageRequesterKind !== "goalie",
+  );
+}
+
+/**
+ * Open findings that round settlement must not release a target past,
  * whatever their severity:
  * - a validator suggested an owner decision and the coordinator has not
  *   triaged it, so a MINOR suggestion reaches the coordinator;
  * - the owner answered the lineage and re-verification still found it, so the
- *   chosen answer is not closed as accepted advice.
- * The owner's own approval does not wait on them.
+ *   chosen answer is not closed as accepted advice;
+ * - an ordinary MINOR on the target the coordinator has not disputed: advice
+ *   is the coordinator's to fix and resubmit, or to dispute with `wont_fix`,
+ *   before the owner hears of the target;
+ * - any ordinary finding of the target's kind the coordinator still owes a
+ *   decision on, on this target or an earlier one (an owner comment reopens a
+ *   decided finding), so nothing releases, auto-approves or auto-accepts the
+ *   target ahead of that answer.
+ * Goalie-requested lineages stay with the goalie. The owner's own approval
+ * does not wait on any of them.
  */
 export async function settlementHeldFindingsForTarget(
   db: AppDb | Tx,
@@ -1560,10 +1587,23 @@ export async function settlementHeldFindingsForTarget(
     target: input.target,
     openOnly: true,
   });
-  return open.filter(
-    (finding) =>
-      finding.lineageDecisionStatus === "suggested" || finding.lineageDecision === "answer",
-  );
+  const held = new Map<string, FindingWithDecision>();
+  for (const finding of open) {
+    if (
+      finding.lineageDecisionStatus === "suggested" ||
+      finding.lineageDecision === "answer" ||
+      (finding.severity === "MINOR" &&
+        finding.lineageDecision !== "wont_fix" &&
+        finding.lineageRequesterKind !== "goalie")
+    )
+      held.set(finding.id, finding);
+  }
+  for (const finding of await owedOrdinaryFindings(db, {
+    taskId: input.taskId,
+    kind: input.target.targetKind,
+  }))
+    if (!held.has(finding.id)) held.set(finding.id, finding);
+  return [...held.values()];
 }
 
 export function undecidedFindingsForTarget(

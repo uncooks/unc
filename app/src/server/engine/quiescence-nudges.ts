@@ -65,6 +65,7 @@ import { devServerNudgeTaskAllows } from "@/server/engine/review-readiness";
 import { loadWorkerIntegrationGap } from "@/server/engine/results/assessment-safety";
 import {
   findingsAwaitingCoordinatorDecision,
+  owedOrdinaryFindings,
   partitionFindingsByOwnerWait,
 } from "@/server/engine/findings";
 import {
@@ -468,7 +469,8 @@ async function fireRoundFindingsNudge(
   // coordinator never received this round's findings, so it has nothing to act on.
   if (passIds.some((pass) => pass.requesterKind === "goalie")) return false;
   const validationIds = passIds.map((pass) => pass.id);
-  // Cheap pre-check: skip the transaction for a round with nothing open. The
+  // Cheap pre-check: skip the transaction for a round with nothing open and no
+  // earlier finding still owed a decision that could have held it. The
   // decisive reads happen again under the task row lock below.
   const [anyOpen] = await db
     .select({ id: validationFindings.id })
@@ -480,7 +482,13 @@ async function fireRoundFindingsNudge(
       ),
     )
     .limit(1);
-  if (!anyOpen) return false;
+  if (
+    !anyOpen &&
+    !(await owedOrdinaryFindings(db, { taskId, kind: round.targetKind })).some(
+      (finding) => finding.carriedToTaskId !== taskId,
+    )
+  )
+    return false;
 
   const dedupeKey = `validation-findings-nudge:${round.id}`;
   const fenceKind =

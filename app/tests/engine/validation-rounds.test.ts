@@ -3,6 +3,7 @@ import { maybeRecycleValidator } from "@/server/engine/validator-session-lifecyc
 import { updateTaskPolicy } from "../helpers/fixtures";
 import {
   blockingFindingsForTarget,
+  decideFinding,
   reportFinding,
   validationTargetGateState,
 } from "@/server/engine/findings";
@@ -82,7 +83,12 @@ import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { repairReleasedResultPublications } from "@/server/engine/results/publication-request";
 import { withNotificationPublicationTransaction } from "@/server/notifications/notifications";
-import { seedValidationFinding, seedValidationRound } from "../helpers/validation-v2-schema";
+import {
+  reopenFindingWithOwnerComment,
+  seedSettledRoundFinding,
+  seedValidationFinding,
+  seedValidationRound,
+} from "../helpers/validation-v2-schema";
 
 const manifestHooks = vi.hoisted(() => ({
   beforeMaterialize: null as (() => Promise<void>) | null,
@@ -513,67 +519,286 @@ describe("validation rounds", () => {
     },
   );
 
+  /** A live system round on a Plan or Result target with one pass and one seeded MINOR. */
+  async function minorAdviceRound(
+    db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
+    kind: "plan" | "result",
+  ) {
+    const s = await scaffoldTask(db, {
+      taskStatus: kind === "plan" ? "planning" : "running",
+      requirePlanApproval: true,
+      coordinatorState: "idle",
+      withWorker: false,
+    });
+    const topology = await createValidatorTopology(db, s, { count: 1 });
+    const validator = topology.validators[0];
+    if (!validator) throw new Error("validator missing");
+    let attemptId: string | undefined;
+    let planId: string | undefined;
+    let opened;
+    if (kind === "plan") {
+      planId = ulid();
+      await installExactCurrentPlanSnapshot(db, {
+        taskId: s.taskId,
+        planId,
+        content: "Implement the task",
+      });
+      opened = await openRound(db, {
+        target: { kind: "plan", taskId: s.taskId, planId },
+        requester: { kind: "system", validatorOwnerTaskId: s.taskId },
+        passes: [{ roleSlug: slug(validator.roleName), assignment: "Review Plan" }],
+      });
+    } else {
+      const result = await seedSubmittedResultV2(db, s.taskId);
+      attemptId = result.attemptId;
+      opened = await openRound(db, {
+        target: {
+          kind: "result",
+          taskId: s.taskId,
+          resultId: result.resultId,
+          attemptId: result.attemptId,
+        },
+        requester: { kind: "system", validatorOwnerTaskId: s.taskId },
+        passes: [{ roleSlug: slug(validator.roleName), assignment: "Review Result" }],
+      });
+    }
+    const pass = opened.validations[0];
+    if (!pass) throw new Error("pass missing");
+    const finding = await seedValidationFinding(db, s, {
+      validationId: pass.validationId,
+      severity: "MINOR",
+      decision: "fix",
+      title: "Optional clarification",
+      decisionStatus: "none",
+      ...(kind === "result" ? { attemptId } : {}),
+    });
+    const settle = () =>
+      settleRoundIfTerminal(db, {
+        validationId: pass.validationId,
+        status: "completed",
+        summary: "Advisory only",
+      });
+    return { s, opened, finding, planId, attemptId, settle };
+  }
+
   it.each(["plan", "result"] as const)(
-    "reports passing MINOR-only %s advice as accepted without requesting decisions",
+    "holds a %s on undecided MINOR advice until the coordinator decides it",
     async (kind) => {
       const { db, pglite } = await createTestDatabase();
+      try {
+        const { s, opened, finding, planId, attemptId, settle } = await minorAdviceRound(db, kind);
+        await settle();
+        expect(
+          await db
+            .select()
+            .from(validationFindings)
+            .where(eq(validationFindings.id, finding.findingId)),
+        ).toEqual([expect.objectContaining({ status: "open", closedReason: null })]);
+        const notice = await pendingRow(db, `validation-round:${opened.roundId}:settlement`);
+        expect(notice?.payload).not.toContain("Advisory findings were accepted and closed");
+        expect(notice?.payload).toMatch(
+          /Record a finding_decision on unc:\/\/\S+\/validation\/\d+\/1, then submit_/,
+        );
+        expect(notice?.payload).toContain("Every open validation finding");
+        if (kind === "plan") {
+          const [plan] = await db
+            .select()
+            .from(plans)
+            .where(eq(plans.id, planId ?? ""));
+          expect(plan?.approvalStatus).toBe("rejected");
+          const [state] = await db
+            .select({ planGate: taskStates.planGate })
+            .from(taskStates)
+            .where(eq(taskStates.taskId, s.taskId));
+          expect(state?.planGate).toBe("authoring");
+        } else {
+          const [attempt] = await db
+            .select()
+            .from(resultAttempts)
+            .where(eq(resultAttempts.id, attemptId ?? ""));
+          expect(attempt).toMatchObject({
+            state: "changes_requested",
+            validationStanding: "failed",
+          });
+        }
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it("holds a clean replacement Result while an earlier attempt's finding owes a decision", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
       const s = await scaffoldTask(db, {
-        taskStatus: kind === "plan" ? "planning" : "running",
-        requirePlanApproval: true,
+        taskStatus: "running",
         coordinatorState: "idle",
         withWorker: false,
       });
+      const result = await seedSubmittedResultV2(db, s.taskId, { attemptNumber: 2 });
+      const attemptOne = result.attemptIds[0];
+      if (!attemptOne || attemptOne === result.attemptId) throw new Error("attempt 1 missing");
+      const earlier = await seedSettledRoundFinding(db, s, {
+        target: { targetKind: "result", resultId: result.resultId, attemptId: attemptOne },
+        severity: "MINOR",
+      });
+      await reopenFindingWithOwnerComment(db, s, earlier.findingId, "fixed");
+      const opened = await openRound(db, {
+        target: {
+          kind: "result",
+          taskId: s.taskId,
+          resultId: result.resultId,
+          attemptId: result.attemptId,
+        },
+        requester: { kind: "system", validatorOwnerTaskId: s.taskId },
+        passes: [{ roleSlug: slug(earlier.validator.roleName), assignment: "Review Result" }],
+      });
+      const pass = opened.validations[0];
+      if (!pass) throw new Error("pass missing");
+      await settleRoundIfTerminal(db, {
+        validationId: pass.validationId,
+        status: "completed",
+        summary: "Clean",
+      });
+      const [attempt] = await db
+        .select()
+        .from(resultAttempts)
+        .where(eq(resultAttempts.id, result.attemptId));
+      expect(attempt).toMatchObject({ state: "changes_requested", validationStanding: "failed" });
+      const [finding] = await db
+        .select()
+        .from(validationFindings)
+        .where(eq(validationFindings.id, earlier.findingId));
+      expect(finding).toMatchObject({ status: "open", closedReason: null });
+      const notice = await pendingRow(db, `validation-round:${opened.roundId}:settlement`);
+      expect(notice?.payload).toContain(`Record a finding_decision on ${earlier.ref}`);
+      expect(notice?.payload).toContain("Every open validation finding");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("rejects a clean auto-approved Plan revision while an older MAJOR owes a decision", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, {
+        taskStatus: "planning",
+        requirePlanApproval: false,
+        coordinatorState: "idle",
+        withWorker: false,
+      });
+      const planOne = ulid();
+      await installExactCurrentPlanSnapshot(db, {
+        taskId: s.taskId,
+        planId: planOne,
+        content: "Plan one",
+      });
+      const earlier = await seedSettledRoundFinding(db, s, {
+        target: { targetKind: "plan", planId: planOne },
+        severity: "MAJOR",
+      });
+      await db
+        .update(plans)
+        .set({ isCurrent: false, approvalStatus: "rejected" })
+        .where(eq(plans.id, planOne));
+      const planTwo = ulid();
+      await installExactCurrentPlanSnapshot(db, {
+        taskId: s.taskId,
+        planId: planTwo,
+        content: "Plan two",
+      });
+      await reopenFindingWithOwnerComment(db, s, earlier.findingId, "wont_fix");
+      const opened = await openRound(db, {
+        target: { kind: "plan", taskId: s.taskId, planId: planTwo },
+        requester: { kind: "system", validatorOwnerTaskId: s.taskId },
+        passes: [{ roleSlug: slug(earlier.validator.roleName), assignment: "Review Plan" }],
+      });
+      const pass = opened.validations[0];
+      if (!pass) throw new Error("pass missing");
+      await settleRoundIfTerminal(db, {
+        validationId: pass.validationId,
+        status: "completed",
+        summary: "Clean",
+      });
+      const [plan] = await db.select().from(plans).where(eq(plans.id, planTwo));
+      expect(plan?.approvalStatus).toBe("rejected");
+      const [finding] = await db
+        .select()
+        .from(validationFindings)
+        .where(eq(validationFindings.id, earlier.findingId));
+      expect(finding).toMatchObject({ status: "open", closedReason: null });
+      const notice = await pendingRow(db, `validation-round:${opened.roundId}:settlement`);
+      expect(notice?.payload).toContain(`Record a finding_decision on ${earlier.ref}`);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("releases a clean system round past a goalie-requested MINOR on the same attempt", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await scaffoldTask(db, {
+        taskStatus: "running",
+        coordinatorState: "idle",
+        withWorker: false,
+      });
+      const result = await seedSubmittedResultV2(db, s.taskId);
+      const goalie = await seedSettledRoundFinding(db, s, {
+        target: { targetKind: "result", resultId: result.resultId, attemptId: result.attemptId },
+        severity: "MINOR",
+        requesterKind: "goalie",
+      });
+      const opened = await openRound(db, {
+        target: {
+          kind: "result",
+          taskId: s.taskId,
+          resultId: result.resultId,
+          attemptId: result.attemptId,
+        },
+        requester: { kind: "system", validatorOwnerTaskId: s.taskId },
+        passes: [{ roleSlug: slug(goalie.validator.roleName), assignment: "Review memory" }],
+      });
+      const pass = opened.validations[0];
+      if (!pass) throw new Error("pass missing");
+      await settleRoundIfTerminal(db, {
+        validationId: pass.validationId,
+        status: "completed",
+        summary: "Clean",
+      });
+      const [attempt] = await db
+        .select()
+        .from(resultAttempts)
+        .where(eq(resultAttempts.id, result.attemptId));
+      expect(attempt).toMatchObject({ state: "submitted", validationStanding: null });
+      // The goalie's advice stays the goalie's: neither held on nor closed,
+      // and the passing notice asks the coordinator nothing about it.
+      const [finding] = await db
+        .select()
+        .from(validationFindings)
+        .where(eq(validationFindings.id, goalie.findingId));
+      expect(finding).toMatchObject({ status: "open", closedReason: null });
+      const notice = await pendingRow(db, `validation-round:${opened.roundId}:settlement`);
+      expect(notice?.payload).toContain("awaits review");
+      expect(notice?.payload).not.toContain("Every open validation finding");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.each(["plan", "result"] as const)(
+    "accepts %s MINOR advice the coordinator disputed before the round settled",
+    async (kind) => {
+      const { db, pglite } = await createTestDatabase();
       try {
-        const topology = await createValidatorTopology(db, s, { count: 1 });
-        const validator = topology.validators[0];
-        if (!validator) throw new Error("validator missing");
-        let attemptId: string | undefined;
-        let opened;
-        if (kind === "plan") {
-          const planId = ulid();
-          await installExactCurrentPlanSnapshot(db, {
-            taskId: s.taskId,
-            planId,
-            content: "Implement the task",
-          });
-          opened = await openRound(db, {
-            target: { kind: "plan", taskId: s.taskId, planId },
-            requester: { kind: "system", validatorOwnerTaskId: s.taskId },
-            passes: [{ roleSlug: slug(validator.roleName), assignment: "Review Plan" }],
-          });
-        } else {
-          const result = await seedSubmittedResultV2(db, s.taskId);
-          attemptId = result.attemptId;
-          opened = await openRound(db, {
-            target: {
-              kind: "result",
-              taskId: s.taskId,
-              resultId: result.resultId,
-              attemptId: result.attemptId,
-            },
-            requester: { kind: "system", validatorOwnerTaskId: s.taskId },
-            passes: [{ roleSlug: slug(validator.roleName), assignment: "Review Result" }],
-          });
-        }
-        const pass = opened.validations[0];
-        if (!pass) throw new Error("pass missing");
-        const finding = await seedValidationFinding(db, s, {
-          validationId: pass.validationId,
-          severity: "MINOR",
-          decision: "fix",
-          title: "Optional clarification",
-          decisionStatus: "none",
-          ...(kind === "result"
-            ? {
-                attemptId,
-              }
-            : {}),
+        const { s, opened, finding, attemptId, settle } = await minorAdviceRound(db, kind);
+        await decideFinding(db, {
+          findingId: finding.findingId,
+          commandId: "dispute-advice",
+          actor: { kind: "coordinator", agentId: s.coordinator.id },
+          decision: "wont_fix",
+          comment: "Out of scope for this task.",
         });
-        await settleRoundIfTerminal(db, {
-          validationId: pass.validationId,
-          status: "completed",
-          summary: "Advisory only",
-        });
+        await settle();
         expect(
           await db
             .select()
@@ -583,15 +808,16 @@ describe("validation rounds", () => {
         const notice = await pendingRow(db, `validation-round:${opened.roundId}:settlement`);
         expect(notice?.payload).toContain("(closed: accepted)");
         expect(notice?.payload).toContain("Advisory findings were accepted and closed");
-        expect(notice?.payload).toContain(
-          "No finding_decision or resubmission is needed for that advice",
-        );
         expect(notice?.payload).not.toContain("Every open validation finding");
-        expect(notice?.payload).not.toContain("next submission");
         if (kind === "plan") {
           expect(notice?.payload).toContain("awaits the owner's approval");
         } else {
           expect(notice?.payload).toContain("awaits review");
+          const [attempt] = await db
+            .select()
+            .from(resultAttempts)
+            .where(eq(resultAttempts.id, attemptId ?? ""));
+          expect(attempt).toMatchObject({ state: "submitted", validationStanding: null });
         }
       } finally {
         await destroyTestDatabase(pglite);
@@ -826,6 +1052,14 @@ describe("validation rounds", () => {
         refs: [linked.ref, local.ref],
       });
       expect(finding.refs?.map((ref) => ref.ref)).toEqual([linked.ref, local.ref]);
+      // Disputed advice closes as accepted, so the Plan settles clean.
+      await decideFinding(db, {
+        findingId: finding.id,
+        commandId: "dispute-advice",
+        actor: { kind: "coordinator", agentId: child.coordinator.id },
+        decision: "wont_fix",
+        comment: "The pending state is already described.",
+      });
       await db.delete(projectLinks).where(eq(projectLinks.id, linkId));
       const attachments = () => db.select().from(taskAttachments).orderBy(taskAttachments.id);
       const before = await attachments();
@@ -1463,6 +1697,137 @@ describe("validation rounds", () => {
         await destroyTestDatabase(f.pglite);
       }
     });
+
+    it.each([
+      ["undecided", false],
+      ["disputed", true],
+    ] as const)(
+      "publishes past %s MINOR advice only once the coordinator disputed it",
+      async (_label, disputed) => {
+        const f = await releasedRepositoryResult();
+        try {
+          const [pass] = await f.db
+            .select()
+            .from(validations)
+            .where(eq(validations.roundId, f.round?.id ?? ""));
+          if (!pass) throw new Error("Result pass missing");
+          await f.db
+            .update(validations)
+            .set({ status: "running" })
+            .where(eq(validations.id, pass.id));
+          const finding = await seedValidationFinding(f.db, f.s, {
+            validationId: pass.id,
+            attemptId: f.submitted.attemptId,
+            severity: "MINOR",
+            decision: "fix",
+            title: "Optional clarification",
+            decisionStatus: "none",
+          });
+          if (disputed)
+            await decideFinding(f.db, {
+              findingId: finding.findingId,
+              commandId: "dispute-advice",
+              actor: { kind: "coordinator", agentId: f.s.coordinator.id },
+              decision: "wont_fix",
+              comment: "Out of scope.",
+            });
+          await settleRoundIfTerminal(f.db, {
+            validationId: pass.id,
+            status: "completed",
+            summary: "Advisory only",
+          });
+          const [attempt] = await f.db
+            .select()
+            .from(resultAttempts)
+            .where(eq(resultAttempts.id, f.submitted.attemptId));
+          const after = await f.publication();
+          if (disputed) {
+            expect(attempt).toMatchObject({ state: "submitted", validationStanding: null });
+            expect(after.requested).toHaveLength(1);
+            expect(after.effects).toHaveLength(1);
+          } else {
+            expect(attempt).toMatchObject({
+              state: "changes_requested",
+              validationStanding: "failed",
+            });
+            expect(after).toEqual({ requested: [], effects: [] });
+            await expect(repairReleasedResultPublications(f.db)).resolves.toBe(0);
+          }
+        } finally {
+          await destroyTestDatabase(f.pglite);
+        }
+      },
+    );
+
+    it.each([
+      ["disputed", false],
+      ["reopened by an owner comment", true],
+    ] as const)(
+      "publishes past an earlier round's %s finding only once nothing is owed",
+      async (_label, reopened) => {
+        const f = await releasedRepositoryResult();
+        try {
+          const [pass] = await f.db
+            .select()
+            .from(validations)
+            .where(eq(validations.roundId, f.round?.id ?? ""));
+          if (!pass) throw new Error("Result pass missing");
+          await f.db
+            .update(validations)
+            .set({ status: "running" })
+            .where(eq(validations.id, pass.id));
+          const earlier = await seedSettledRoundFinding(f.db, f.s, {
+            target: {
+              targetKind: "result",
+              resultId: f.submitted.resultId,
+              attemptId: f.submitted.attemptId,
+            },
+            severity: "MINOR",
+          });
+          if (reopened) {
+            await reopenFindingWithOwnerComment(f.db, f.s, earlier.findingId, "wont_fix");
+          } else {
+            await decideFinding(f.db, {
+              findingId: earlier.findingId,
+              commandId: "dispute-earlier",
+              actor: { kind: "coordinator", agentId: f.s.coordinator.id },
+              decision: "wont_fix",
+              comment: "Out of scope.",
+            });
+          }
+          await settleRoundIfTerminal(f.db, {
+            validationId: pass.id,
+            status: "completed",
+            summary: "Clean",
+          });
+          const [attempt] = await f.db
+            .select()
+            .from(resultAttempts)
+            .where(eq(resultAttempts.id, f.submitted.attemptId));
+          const [finding] = await f.db
+            .select()
+            .from(validationFindings)
+            .where(eq(validationFindings.id, earlier.findingId));
+          const after = await f.publication();
+          if (reopened) {
+            expect(attempt).toMatchObject({
+              state: "changes_requested",
+              validationStanding: "failed",
+            });
+            expect(finding).toMatchObject({ status: "open", closedReason: null });
+            expect(after).toEqual({ requested: [], effects: [] });
+            await expect(repairReleasedResultPublications(f.db)).resolves.toBe(0);
+          } else {
+            expect(attempt).toMatchObject({ state: "submitted", validationStanding: null });
+            expect(finding).toMatchObject({ status: "closed", closedReason: "accepted" });
+            expect(after.requested).toHaveLength(1);
+            expect(after.effects).toHaveLength(1);
+          }
+        } finally {
+          await destroyTestDatabase(f.pglite);
+        }
+      },
+    );
 
     it("requests publication on a target-level unavailable fact, not on a single lost pass", async () => {
       const f = await releasedRepositoryResult({ deferred: true });

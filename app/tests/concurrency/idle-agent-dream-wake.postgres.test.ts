@@ -28,7 +28,7 @@ import {
   validations,
 } from "@/server/db/schema";
 import { validatedPendingAgentInput } from "@/lib/pending-agent-input";
-import { reportFinding } from "@/server/engine/findings";
+import { decideFinding, reportFinding } from "@/server/engine/findings";
 import { submitResult } from "@/server/engine/results/service";
 import { completeValidationPass } from "@/server/engine/validation";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
@@ -1083,12 +1083,21 @@ describePostgres("settlement notice reaches a resting coordinator before its rev
     );
     await db.insert(pendingAgentInputs).values(held);
 
-    await reportFinding(db, {
+    const advice = await reportFinding(db, {
       validationId: pass.id,
       callerAgentId: s.worker.id,
       commandId: "settlement-dream:minor",
       severity: "MINOR",
       title: "Small follow-up",
+    });
+    // Disputed before settlement, the advice closes accepted and the Result
+    // releases; undisputed, it would hold the Result back.
+    await decideFinding(db, {
+      findingId: advice.id,
+      commandId: "settlement-dream:dispute",
+      actor: { kind: "coordinator", agentId: s.coordinator.id },
+      decision: "wont_fix",
+      comment: "Out of scope for this deliverable.",
     });
     const completion = await completeValidationPass(settler, {
       validationId: pass.id,
