@@ -203,6 +203,26 @@ describe("composeChildValidationSettlementNotice", () => {
     expect(notice).not.toContain("Resolve authorized findings in the next submission.");
   });
 
+  it("asks for a decision on an earlier finding when the round itself reported none", () => {
+    const clean = payload({
+      targetKind: "plan",
+      planId: "plan-1",
+      resultId: null,
+      attemptId: null,
+    });
+    const pass = clean.passes[0];
+    if (!pass) throw new Error("fixture pass missing");
+    pass.findings = [];
+    const earlier = "unc://unc/validation/301/2";
+    const notice = composeChildValidationSettlementNotice(
+      clean,
+      outlook({ undecidedRefs: [earlier] }),
+    );
+    expect(notice).toContain(
+      `\nPlan ${PLAN} was rejected. Record a finding_decision on ${earlier}, then submit_plan a revision with current_plan: ${PLAN}.\n${copy.coordinator}`,
+    );
+  });
+
   it("renders the report line, the summary, the findings and the action tail — no labels, no rules", () => {
     const notice = composeChildValidationSettlementNotice(payload());
     expect(notice).toBe(

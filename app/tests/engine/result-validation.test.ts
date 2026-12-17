@@ -40,6 +40,7 @@ import { formatValidationRef } from "@/lib/unc-ref";
 import { ensureTaskPlanCycleClaimTx } from "@/server/engine/plan-serial";
 import { buildFrozenResultValidationContent } from "@/server/engine/results/validation-content";
 import { openSoloMemoryReverificationRound } from "@/server/engine/results/validation";
+import { loadPendingValidationMemoryChanges } from "@/server/engine/memory/changelog-lines";
 import { validationAssignment } from "@/server/engine/validation-assignment";
 import type { AppDb } from "@/server/db/client";
 
@@ -554,6 +555,7 @@ describe("result-validation-content", () => {
       db: AppDb,
       taskNumber: number,
       reviewedKind: "plan" | "result" = "result",
+      requesterKind: "system" | "goalie" = "system",
     ) {
       const scaffold = await scaffoldTask(db, {
         taskStatus: "running",
@@ -600,7 +602,7 @@ describe("result-validation-content", () => {
             requestedRoleSlug: reviewer.roleName,
             purpose: "fresh",
             isReverification: false,
-            requesterKind: "system",
+            requesterKind,
           },
         ],
       });
@@ -966,6 +968,47 @@ describe("result-validation-content", () => {
           branchName: "dev",
         });
         expect(await planPassesForTarget(db, target)).toEqual([]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    });
+
+    it("counts a goalie-requested pass on the task's own validator as reviewed memory", async () => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { scaffold, target, change, reviewer, reviewedId } = await soloMemoryTask(
+          db,
+          2150,
+          "result",
+          "goalie",
+        );
+        const open = () =>
+          openSoloMemoryReverificationRound(db, {
+            taskId: scaffold.taskId,
+            attemptId: target.attemptId,
+          });
+        // Listed to the goalie-requested pass: it reviewed this change.
+        await change({ description: "Reviewed fact", offsetMs: -1_000 });
+        expect(await loadPendingValidationMemoryChanges(db, scaffold.taskId)).toMatchObject({
+          lines: [],
+          cutoff: { validationId: reviewedId },
+          reviewer: { validationId: reviewedId },
+        });
+        expect(await open()).toBe(false);
+
+        await change({ description: "Later fact", offsetMs: 1_000 });
+        const pending = await loadPendingValidationMemoryChanges(db, scaffold.taskId);
+        expect(pending.lines.join("\n")).toContain("Later fact");
+        expect(pending.lines.join("\n")).not.toContain("Reviewed fact");
+        expect(await open()).toBe(true);
+        const [pass] = await db
+          .select()
+          .from(validations)
+          .where(eq(validations.attemptId, target.attemptId));
+        expect(pass).toMatchObject({
+          purpose: "reverify",
+          validatorAgentId: reviewer.agent.id,
+        });
       } finally {
         await destroyTestDatabase(pglite);
       }

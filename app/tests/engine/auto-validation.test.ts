@@ -290,14 +290,15 @@ async function submitExactResult(
   db: TestDb,
   s: ScaffoldResult,
   commandId: string,
-  options: { reviewDreamOwed?: boolean } = {},
+  options: { reviewDreamOwed?: boolean; leaveFindingsUndecided?: boolean } = {},
 ) {
   await connectResultProbeRuntime(db, s.coordinator.id);
-  await decideOpenFindingsAsCoordinator(db, {
-    taskId: s.taskId,
-    kind: "result",
-    coordinatorAgentId: s.coordinator.id,
-  });
+  if (!options.leaveFindingsUndecided)
+    await decideOpenFindingsAsCoordinator(db, {
+      taskId: s.taskId,
+      kind: "result",
+      coordinatorAgentId: s.coordinator.id,
+    });
   await db.insert(artifacts).values({
     id: ulid(),
     projectId: s.projectId,
@@ -833,7 +834,7 @@ describe("plan gate", () => {
         ).some((n) => n.category === "planApproval"),
       ).toBe(false);
 
-      await reportValidation(db, s, "plan", [{ severity: "MINOR", title: "nit" }]);
+      await reportValidation(db, s, "plan", []);
 
       // Not auto-approved (the user still owns approval) — but now approvable,
       // and the completion is what fires the "ready for approval" push.
@@ -1250,6 +1251,93 @@ describe("plan gate", () => {
       await destroyTestDatabase(pglite);
     }
   });
+
+  it.each(["plan", "result"] as const)(
+    "holds a %s on MINOR advice until the coordinator decides it and resubmits",
+    async (kind) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s = await setup(db, {
+          taskStatus: kind === "plan" ? "planning" : "running",
+          requirePlanApproval: true,
+          coordinatorState: "idle",
+          workerState: "idle",
+        });
+        await makeWorkerValidator(db, s.workerRoleId);
+        await setEffort(db, s.taskId, "medium");
+        const session = buildMcpSession(s, "coordinator");
+        const attemptState = async (attemptId: string) =>
+          (
+            await db
+              .select({
+                state: resultAttempts.state,
+                standing: resultAttempts.validationStanding,
+              })
+              .from(resultAttempts)
+              .where(eq(resultAttempts.id, attemptId))
+          )[0];
+
+        const first =
+          kind === "plan"
+            ? (await mcpSubmitPlan(db, session, "Plan A")).planId
+            : (await submitExactResult(db, s, "minor-advice-first")).attemptId;
+        await reportValidation(db, s, kind, [{ severity: "MINOR", title: "naming" }]);
+        const [advice] = await openFindingsForTask(db, s.taskId);
+        if (!advice) throw new Error("advice missing");
+        const rejected = async () => {
+          if (kind === "plan") {
+            expect(await latestPlan(db, s.taskId)).toMatchObject({
+              id: first,
+              approvalStatus: "rejected",
+            });
+          } else {
+            expect(await attemptState(first)).toEqual({
+              state: "changes_requested",
+              standing: "failed",
+            });
+          }
+        };
+        await rejected();
+        expect(advice).toMatchObject({ severity: "MINOR", status: "open" });
+
+        // Undecided advice refuses the resubmission like any finding.
+        await expect(
+          kind === "plan"
+            ? mcpSubmitPlanRaw(db, session, "Plan B")
+            : submitExactResult(db, s, "minor-advice-refused", { leaveFindingsUndecided: true }),
+        ).rejects.toThrow(`submit_${kind}_undecided_findings:`);
+
+        // The decision alone does not release the rejected target.
+        await decideFinding(db, {
+          findingId: advice.id,
+          commandId: "fix-advice",
+          actor: { kind: "coordinator", agentId: s.coordinator.id },
+          decision: "fixed",
+        });
+        await rejected();
+
+        // The resubmission's clean round releases it.
+        if (kind === "plan") {
+          const next = await mcpSubmitPlan(db, session, "Plan B");
+          await reportValidation(db, s, kind, []);
+          expect(await latestPlan(db, s.taskId)).toMatchObject({
+            id: next.planId,
+            approvalStatus: "pending",
+          });
+          await expectProducedNotification(db, s, "planApproval", `plan:${next.planId}`);
+        } else {
+          const next = await submitExactResult(db, s, "minor-advice-second");
+          await reportValidation(db, s, kind, []);
+          expect(await attemptState(next.attemptId)).toEqual({
+            state: "submitted",
+            standing: null,
+          });
+        }
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it("a disputed MINOR suggestion never asks the owner, and approval retires the old revision's findings", async () => {
     const { db, pglite } = await createTestDatabase();

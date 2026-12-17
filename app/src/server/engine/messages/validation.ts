@@ -453,8 +453,11 @@ export function formatChildValidationSettlementNotice(
         ? "The owner owes the pending finding decisions; wait for the recorded answers."
         : "Resolve authorized findings in the next submission.",
     );
+  // The outlook's undecided refs are what the submission gate refuses on, and
+  // they may lie outside this round: an earlier finding an owner comment
+  // reopened holds the target as surely as a fresh one.
   const needsCoordinatorDecision = outlook
-    ? openFindings.some((finding) => outlook.undecidedRefs.includes(finding.ref))
+    ? outlook.undecidedRefs.length > 0
     : openFindings.some((finding) => finding.decisionStatus !== "pending");
   if (needsCoordinatorDecision) lines.push(COORDINATOR_FINDING_DECISION_GUIDANCE);
   return lines.join("\n");

@@ -1542,14 +1542,60 @@ export function pendingDecisionsForTask(
   });
 }
 
+/** Lineage roots among `rootIds` whose reporting pass the goalie requested. */
+async function goalieRequestedRootIds(
+  db: AppDb | Tx,
+  rootIds: readonly string[],
+): Promise<Set<string>> {
+  if (rootIds.length === 0) return new Set();
+  const rows = await db
+    .select({ id: lineageRoot.id })
+    .from(lineageRoot)
+    .innerJoin(lineageRootValidation, eq(lineageRootValidation.id, lineageRoot.validationId))
+    .where(
+      and(
+        inArray(lineageRoot.id, [...new Set(rootIds)]),
+        eq(lineageRootValidation.requesterKind, "goalie"),
+      ),
+    );
+  return new Set(rows.map((row) => row.id));
+}
+
 /**
- * Open findings on one target that round settlement must not approve past,
+ * Open findings of one kind the coordinator still owes a decision on, the
+ * submission gate's `findingsAwaitingCoordinatorDecision`, minus goalie-requested
+ * lineages: the goalie triages those itself and forwards what it authorizes
+ * through `request_changes`. Any severity, any target, carried ones included.
+ */
+export async function owedOrdinaryFindings(
+  db: AppDb | Tx,
+  input: { taskId: string; kind: ValidationKind },
+): Promise<FindingWithDecision[]> {
+  const owed = await findingsAwaitingCoordinatorDecision(db, input);
+  if (owed.length === 0) return [];
+  const goalieRoots = await goalieRequestedRootIds(
+    db,
+    owed.map((finding) => finding.lineageRootFindingId),
+  );
+  return owed.filter((finding) => !goalieRoots.has(finding.lineageRootFindingId));
+}
+
+/**
+ * Open findings that round settlement must not release a target past,
  * whatever their severity:
  * - a validator suggested an owner decision and the coordinator has not
  *   triaged it, so a MINOR suggestion reaches the coordinator;
  * - the owner answered the lineage and re-verification still found it, so the
- *   chosen answer is not closed as accepted advice.
- * The owner's own approval does not wait on them.
+ *   chosen answer is not closed as accepted advice;
+ * - an ordinary MINOR on the target the coordinator has not disputed: advice
+ *   is the coordinator's to fix and resubmit, or to dispute with `wont_fix`,
+ *   before the owner hears of the target;
+ * - any ordinary finding of the target's kind the coordinator still owes a
+ *   decision on, on this target or an earlier one (an owner comment reopens a
+ *   decided finding), so nothing releases, auto-approves or auto-accepts the
+ *   target ahead of that answer.
+ * Goalie-requested lineages stay with the goalie. The owner's own approval
+ * does not wait on any of them.
  */
 export async function settlementHeldFindingsForTarget(
   db: AppDb | Tx,
@@ -1560,10 +1606,29 @@ export async function settlementHeldFindingsForTarget(
     target: input.target,
     openOnly: true,
   });
-  return open.filter(
-    (finding) =>
-      finding.lineageDecisionStatus === "suggested" || finding.lineageDecision === "answer",
+  const goalieRoots = await goalieRequestedRootIds(
+    db,
+    open
+      .filter((finding) => finding.severity === "MINOR")
+      .map((finding) => finding.lineageRootFindingId),
   );
+  const held = new Map<string, FindingWithDecision>();
+  for (const finding of open) {
+    if (
+      finding.lineageDecisionStatus === "suggested" ||
+      finding.lineageDecision === "answer" ||
+      (finding.severity === "MINOR" &&
+        finding.lineageDecision !== "wont_fix" &&
+        !goalieRoots.has(finding.lineageRootFindingId))
+    )
+      held.set(finding.id, finding);
+  }
+  for (const finding of await owedOrdinaryFindings(db, {
+    taskId: input.taskId,
+    kind: input.target.targetKind,
+  }))
+    if (!held.has(finding.id)) held.set(finding.id, finding);
+  return [...held.values()];
 }
 
 export function undecidedFindingsForTarget(
