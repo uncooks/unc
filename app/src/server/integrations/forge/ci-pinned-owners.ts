@@ -32,7 +32,7 @@ import { frozenForgeSource, sameForgeSource } from "@/server/git/source-authorit
 import { artifactHeadShaSql } from "@/server/scheduler/due-owner-liveness";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import type { Tx } from "@/server/task-state/tx";
-import { submittedHeadAttempts } from "./ci-attempt-liveness";
+import { liveCiAttemptSql, submittedHeadAttempts } from "./ci-attempt-liveness";
 import type { ForgeFrozenAuthority } from "./contracts";
 
 type Head = Pick<
@@ -335,7 +335,11 @@ export async function lockedCiOwners(
                     AND a.type='pr' AND ${artifactHeadShaSql(sql`a`)}=${sha}))`
                 : inArray(tasks.projectId, scope.projectIds),
               sql`(EXISTS (SELECT 1 FROM artifacts a WHERE a.task_id=${tasks.id} AND a.type IN ('pr','branch-pushed') AND ${artifactHeadShaSql(sql`a`)}=${sha})
-      OR EXISTS (SELECT 1 FROM result_attempt_publications rp WHERE rp.task_id=${tasks.id} AND rp.submitted_head_sha=${sha})
+      OR EXISTS (SELECT 1 FROM result_attempt_publications rp WHERE rp.task_id=${tasks.id} AND rp.submitted_head_sha=${sha}
+        AND ${liveCiAttemptSql(
+          { attemptId: sql`rp.attempt_id`, taskId: sql`rp.task_id`, projectId: sql`rp.project_id` },
+          sql`${sha}`,
+        )})
       OR EXISTS (SELECT 1 FROM git_push_requests p WHERE p.task_id=${tasks.id} AND p.state='succeeded' AND lower(p.head_sha)=${sha}))`,
             ),
       ),

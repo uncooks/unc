@@ -6892,15 +6892,23 @@ describePostgres("account Git PAT authority races", () => {
   it("pinned Retry ignores an obsolete designation under a held sibling task", async () => {
     const { f, api, cause, links } = await blockedFixture();
     const peer = await pinnedFixture("github", { otherToken: true, skipDemand: true });
+    await peer.db.delete(artifacts).where(eq(artifacts.id, peer.sibling));
+    const { publication } = await peer.attempt();
     const id = await armFixtureRequest(peer);
-    await writer.query(
-      "update integration_inbox set payload=jsonb_set(payload,'{designationId}',to_jsonb('obsolete'::text)) where id=(select inbox_id from integration_inbox_deliveries where id=$1)",
+    const [request] = await writer.query<{ designation: string }>(
+      "select payload->>'designationId' as designation from integration_inbox where id=(select inbox_id from integration_inbox_deliveries where id=$1)",
       [id],
     );
+    expect(request?.designation).toBe(publication.id);
+    expect((await f.read()).projectIds).toContain(peer.projectId);
+    await writer.query("update task_results set current_attempt_id=null where task_id=$1", [
+      peer.taskId,
+    ]);
     await peer.db
       .update(artifacts)
       .set({ refData: { ...peer.data, headSha: later } })
       .where(eq(artifacts.id, peer.artifactId));
+    expect((await f.read()).dueAt).toBeNull();
     await holder.query("begin");
     try {
       await holder.query("select id from tasks where id=$1 for update", [peer.taskId]);
