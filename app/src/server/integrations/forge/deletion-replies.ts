@@ -292,7 +292,8 @@ async function originalGrantsAvailable(tx: Tx, c: NonNullable<ReturnType<typeof 
   }
 }
 
-const available = sql`(greatest(${journal.claimExpiresAt},${journal.reconcileClaimExpiresAt},${journal.providerDispatchLeaseUntil},${journal.reconcileRetryAfter},${journal.reconcileDueAt})>clock_timestamp()) is not true`;
+const readGate = sql`greatest(${journal.claimExpiresAt},${journal.reconcileClaimExpiresAt},${journal.providerDispatchLeaseUntil},${journal.reconcileRetryAfter},${journal.reconcileDueAt})`;
+const available = sql`(${readGate}>clock_timestamp()) is not true`;
 export async function claimReplies(tx: Tx, { target, requestId }: Claim) {
   const rows = await tx
     .select()
@@ -444,6 +445,28 @@ export async function settleReplies(
       })
       .where(eq(journal.id, row.id));
   }
+  // Keep the earliest future read on the parent even when a different
+  // cleanup parks. A deadline only schedules a pass; claim rechecks proof.
+  const window = sql`${journal.providerCheckpoint}->>'reconcileAfter'`;
+  const nextRead = sql`greatest(${readGate},case when ${window} ~ '^[0-9]{1,14}$'
+    then to_timestamp((${window})::double precision / 1000) end)`;
+  const [wake] = await tx
+    .select({ at: sql<string | null>`min(${nextRead})` })
+    .from(journal)
+    .where(
+      and(
+        owned(claim.target),
+        inArray(journal.status, ["sending", "unconfirmed"]),
+        sql`${journal.destination}#>>'{coordinates,authority,mode}'='remote' and ${journal.op}='post'
+    and ${journal.actor}->>'kind'='agent' and ${journal.providerCheckpoint}->>'opId'=${journal.id}::text
+    and ${nextRead}>statement_timestamp()`,
+      ),
+    );
+  if (wake?.at)
+    await tx
+      .update(requests)
+      .set({ dueAt: sql`least(${requests.dueAt},${wake.at}::timestamptz)` })
+      .where(and(eq(requests.id, claim.requestId), eq(requests.claimToken, claim.token)));
 }
 export async function pendingReplies(tx: Tx, target: HardDeletionTarget) {
   const [row] = await tx
@@ -491,7 +514,7 @@ export async function replyDeletionDemand(tx: Tx, runtimeId: string, now: Date, 
           where sender.id=${runtimeId} and ${runtimeInAccountSql("sender", sql`${journal.accountId}`)}
           and ${capability}=any(sender.capabilities)))
       or (${repositoryServingRuntimeSql(sql`${journal.accountId}`, null, now, capability)}=${runtimeId}
-      and greatest(${requests.dueAt},${requests.retryNotBefore},${journal.reconcileRetryAfter},${journal.reconcileDueAt},${journal.claimExpiresAt},${journal.reconcileClaimExpiresAt},${journal.providerDispatchLeaseUntil})<=${now}))`,
+      and greatest(${requests.dueAt},${requests.retryNotBefore},${readGate})<=${now}))`,
       ),
     );
   for (const { row, busy } of rows) {

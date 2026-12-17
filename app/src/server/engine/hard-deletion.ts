@@ -266,7 +266,10 @@ export async function requestHardDeletion(
       .for("update");
     if (existing?.blockedReason === null) {
       if (immediateToken && !existing.live && !existing.waitingUntil)
-        await tx.update(hardDeletionRequests).set(lease).where(eq(hardDeletionRequests.id, id));
+        await tx
+          .update(hardDeletionRequests)
+          .set({ ...lease, dueAt: null })
+          .where(eq(hardDeletionRequests.id, id));
       return {
         target,
         actorUserId: existing.requestedByUserId ?? input.actorUserId,
@@ -296,7 +299,11 @@ export async function requestHardDeletion(
       ...consent,
       blockedReason: null,
       audienceUserIds: audience,
-      dueAt: sql`clock_timestamp() + make_interval(secs => ${REQUEST_RECOVERY_MS / 1000})`,
+      // Like a scheduled claim, a fenced immediate claim consumes demand.
+      // Lease expiry recovers a crash; new demand belongs to its children.
+      dueAt: immediateToken
+        ? null
+        : sql`clock_timestamp() + make_interval(secs => ${REQUEST_RECOVERY_MS / 1000})`,
       retryAttempts: 0,
       retryNotBefore: null,
       retryLastError: null,
@@ -324,6 +331,13 @@ async function markRequest(
 ): Promise<void> {
   const token = claim?.token;
   const release = token ? { claimToken: null, claimUntil: null } : {};
+  // Each child enforces its own retry gate. A parked hook must not move
+  // a sibling's wake later, on either the scheduled or direct entry path.
+  const gate = disposition.kind === "deferred" ? disposition.notBefore : null;
+  const next =
+    token && gate
+      ? sql`least(${hardDeletionRequests.dueAt},${gate.toISOString()}::timestamptz)`
+      : gate;
   const settle = (connection: Tx | AppDb) =>
     connection
       .update(hardDeletionRequests)
@@ -332,9 +346,8 @@ async function markRequest(
           ? {
               ...release,
               blockedReason: null,
-              // A teardown backoff holds every caller's next attempt, the job's and a replay's.
-              ...(disposition.notBefore
-                ? { dueAt: disposition.notBefore, retryNotBefore: disposition.notBefore }
+              ...(next
+                ? { dueAt: next, retryNotBefore: next }
                 : {
                     dueAt: sql`least(${hardDeletionRequests.dueAt}, clock_timestamp() + interval '1 second')`,
                   }),

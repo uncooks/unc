@@ -1066,6 +1066,27 @@ describePostgres("remote webhook transport", () => {
       }
     });
 
+    async function interruptHook(c: Remote) {
+      const { cleanup } = await import("@/server/git/remote-lifecycle");
+      const [installed] = await first.db
+        .select()
+        .from(projectGitRemotes)
+        .where(eq(projectGitRemotes.id, c.target.remoteId));
+      await first.db.transaction((tx) =>
+        cleanup.recordTarget(tx, {
+          target: c.target,
+          hookId: "1",
+          callback: { route: "remote", url: c.url },
+          installedGeneration: generation,
+          credentialWitness: must(installed?.webhookCredentialWitness, "registrar"),
+        }),
+      );
+      await first.query(
+        "update project_hook_cleanups set claim_token=$1,claim_until=to_timestamp(1),provider_dispatch_started_at=to_timestamp(1),provider_dispatch_lease_until=to_timestamp(2) where remote_id=$2",
+        [randomUUID(), c.target.remoteId],
+      );
+    }
+
     async function installApp(projectIds: string[], id = "installation", externalId = "42") {
       await app(id, externalId);
       await first.query(
@@ -2884,6 +2905,7 @@ describePostgres("remote webhook transport", () => {
     }
     for (const mode of [
       "deleteReply",
+      "deleteReplyParked",
       "lateReply",
       "lateUnsent",
       "lateMismatch",
@@ -3022,6 +3044,7 @@ describePostgres("remote webhook transport", () => {
         | "clearFirst"
         | "reply"
         | "deleteReply"
+        | "deleteReplyParked"
         | "lateReply"
         | "lateUnsent"
         | "lateMismatch"
@@ -3046,6 +3069,7 @@ describePostgres("remote webhook transport", () => {
       const row = await remote("a", "ra", "shared", provider);
       const replying =
         mode === "deleteReply" ||
+        mode === "deleteReplyParked" ||
         mode === "lateReply" ||
         mode === "lateUnsent" ||
         mode === "lateMismatch" ||
@@ -3160,25 +3184,7 @@ describePostgres("remote webhook transport", () => {
           const caller = createRemoteAutomation(first.db).deletion.procedures.project.createCaller(
             browserContext(),
           );
-          const { cleanup } = await import("@/server/git/remote-lifecycle");
-          const c = must(sibling, "editor hook");
-          const [installed] = await first.db
-            .select()
-            .from(projectGitRemotes)
-            .where(eq(projectGitRemotes.id, "rc"));
-          await first.db.transaction((tx) =>
-            cleanup.recordTarget(tx, {
-              target: c.target,
-              hookId: "1",
-              callback: { route: "remote", url: c.url },
-              installedGeneration: generation,
-              credentialWitness: must(installed?.webhookCredentialWitness, "registrar"),
-            }),
-          );
-          await first.query(
-            "update project_hook_cleanups set claim_token=$1,claim_until=to_timestamp(1),provider_dispatch_started_at=to_timestamp(1),provider_dispatch_lease_until=to_timestamp(2) where remote_id='rc'",
-            [randomUUID()],
-          );
+          await interruptHook(must(sibling, "editor hook"));
           const busy = await env.session("downstream");
           await busy.query("begin");
           try {
@@ -3576,15 +3582,32 @@ describePostgres("remote webhook transport", () => {
           await holds(true);
           if (result !== "wrong") await admin.checkIfSent(ref);
         }
-        if (mode === "deleteReply") {
-          await first.query(
-            "update project_git_remotes set webhook_id=null,webhook_secret_ciphertext=null,webhook_installed_generation=null,webhook_credential_witness=null,webhook_integration_id=null,webhook_registrar_kind=null,webhook_callback_url=null where project_id='a'",
-          );
+        if (mode === "deleteReply" || mode === "deleteReplyParked") {
+          const parked = mode === "deleteReplyParked";
+          if (parked) await interruptHook(row);
+          else
+            await first.query(
+              "update project_git_remotes set webhook_id=null,webhook_secret_ciphertext=null,webhook_installed_generation=null,webhook_credential_witness=null,webhook_integration_id=null,webhook_registrar_kind=null,webhook_callback_url=null where project_id='a'",
+            );
           expect(await remove()).toEqual({ status: "deleting" });
           expect(await journal()).toMatchObject({
             status: "unconfirmed",
             reconcileRetryAfter: expect.any(Date) as Date,
           });
+          const scope = { accountId, projectId: "a", requestId: "a" };
+          const hooks = createRemoteAutomation(first.db).deletion.procedures.hooks.createCaller(
+            browserContext(),
+          );
+          const manual = parked ? await hooks.deletionHookStatus(scope) : [];
+          if (parked) {
+            expect(manual).toMatchObject([
+              { remoteId: "ra", block: { code: "cleanup_unconfirmed" } },
+            ]);
+            expect(
+              await second.query(`select due_at=retry_not_before and due_at=greatest(o.reconcile_retry_after,o.provider_dispatch_lease_until) as first
+            from hard_deletion_requests d cross join (select reconcile_retry_after, provider_dispatch_lease_until from integration_outbox) o where d.id='a'`),
+            ).toEqual([{ first: true }]);
+          }
           markerResult = "found";
           await first.query(
             "update integration_outbox set provider_dispatch_lease_until=null,reconcile_retry_after=null",
@@ -3695,9 +3718,29 @@ describePostgres("remote webhook transport", () => {
             providerMessageId: "851",
           });
           await first.query("update integration_outbox set provider_dispatch_lease_until=null");
-          await first.query(
-            "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
-          );
+          if (parked) {
+            expect(await hooks.deletionHookStatus(scope)).toEqual(manual);
+            expect(
+              await second.query(
+                "select due_at=retry_not_before and due_at>clock_timestamp()+interval '50 minutes' as parked from hard_deletion_requests where id='a'",
+              ),
+            ).toEqual([{ parked: true }]);
+            const child = manual[0];
+            if (!child?.block || !("cleanupId" in child))
+              throw new Error("Missing parked generation");
+            await hooks.acknowledgeDeletionHook({
+              ...scope,
+              kind: "cleanup",
+              remoteId: "ra",
+              cleanupId: child.cleanupId,
+              generation: child.block.generation,
+              evidence: "Verified manual removal",
+            });
+            expect(operations.some((x) => x.op.type === "deleteWebhook")).toBe(false);
+          } else
+            await first.query(
+              "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
+            );
           expect(await remove()).toEqual({ status: "deleted" });
           expect(operations.filter((x) => x.op.type === "postComment")).toHaveLength(1);
           expect(await first.db.$count(tasks, eq(tasks.id, task.id))).toBe(1);
