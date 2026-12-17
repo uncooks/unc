@@ -1,13 +1,9 @@
+import { revisionSchema } from "./remote-ingress-contracts";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { integrationReceipts as receipts, integrationInbox as inbox } from "@/server/db/schema";
 import type { Tx } from "@/server/task-state/tx";
-import {
-  guardedReplay,
-  revisionSchema,
-  samePossibleUpdate,
-  type TagRevision,
-} from "./tag-identity";
+import { guardedReplay, samePossibleUpdate, type TagRevision } from "./tag-identity";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "./staged-fact-namespace";
 
 export const SCALAR_GUARD = "forge-scalar-tag-guard:v1";

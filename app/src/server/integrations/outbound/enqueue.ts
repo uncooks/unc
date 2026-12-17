@@ -1,3 +1,4 @@
+import { readSendAuthorityProof } from "../routing/registry";
 import { remoteCoordinates } from "./forge-lane";
 import { checkReplyAdmission } from "../forge/reply-authority";
 import { remoteRoutingEvidence } from "../forge/remote-routing";
@@ -703,6 +704,11 @@ async function enqueue(tx: Tx, input: EnqueueOutboxInput, lifecycle: boolean): P
       destination,
     );
     if (!proof || "refused" in proof) throw new OutboxError("destination_unauthorized");
+    // A projectless prompt gets its exact coordinates from the locked authority.
+    op.destination.coordinates = readSendAuthorityProof(
+      tx,
+      proof,
+    ).outboxRow.destination.coordinates;
     assertSendAuthorityProof(tx, destination, proof);
     const [saved] = await insertOutbox(tx)
       .values({ ...op, dueAt: dbNow(), createdAt: dbNow(), updatedAt: dbNow() })

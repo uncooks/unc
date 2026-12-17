@@ -5,6 +5,7 @@ import {
   tagDeliverySql,
   tagDeliveryLiveSql,
 } from "@/server/integrations/forge/tag-work";
+import { replyOwnersOpen, outboundLaneSql } from "@/server/integrations/outbound/forge-lane";
 import { mcpReplayCandidateSql, mcpReplayDemandSql } from "@/server/engine/mcp-refresh-predicates";
 import {
   routingWaitCandidateSql,
@@ -551,6 +552,8 @@ export function deletionHookCleanupReadySql(now?: Date | SQL): SQL {
     AND (project_hook_cleanups.claim_token IS NULL OR project_hook_cleanups.claim_until < ${clock}))`;
 }
 
+const ordinaryForgeOutbox = sql`${forgeOutboxRowSql()} AND (NOT ${outboundLaneSql(true)} OR (${replyOwnersOpen}))`;
+
 /**
  * Repository work running now on any account this runtime serves: a leased
  * socket-free repository effect or a live claim on a repository due row. The
@@ -608,7 +611,7 @@ export function runtimeRepositoryInFlightSql(
       AND EXISTS (SELECT 1 FROM task_input_mailbox origin JOIN integration_inbox_deliveries d ON d.id = origin.delivery_id
         JOIN integration_inbox i ON i.id = d.inbox_id WHERE origin.task_id = m.task_id AND origin.drained_at IS NULL
           AND i.provider IN ('github','gitlab') AND ${serves(sql`d.account_id`)}))
-    OR EXISTS (SELECT 1 FROM integration_outbox WHERE ${forgeOutboxRowSql()}
+    OR EXISTS (SELECT 1 FROM integration_outbox WHERE ${ordinaryForgeOutbox}
       AND ((integration_outbox.claim_expires_at > ${clock}
           AND integration_outbox.claim_token IS NOT NULL)
         OR (integration_outbox.reconcile_claim_expires_at > ${clock}
@@ -706,11 +709,11 @@ export function runtimeRepositoryDemandSql(
     OFFSET 0) project_hook_cleanups`;
   const outboxArm = (dispatch: SQL, ...reconcile: SQL[]) => {
     const source = readyRowsSql("integration_outbox", [
-      sql`${forgeOutboxRowSql()} AND status = 'pending' AND ${dispatch}`,
+      sql`${ordinaryForgeOutbox} AND integration_outbox.status = 'pending' AND ${dispatch}`,
       ...reconcile.map(
-        (range) => sql`${forgeOutboxRowSql()}
-        AND status = 'unconfirmed'
-        AND resolution IS DISTINCT FROM 'dismissed' AND ${range}`,
+        (range) => sql`${ordinaryForgeOutbox}
+        AND integration_outbox.status = 'unconfirmed'
+        AND integration_outbox.resolution IS DISTINCT FROM 'dismissed' AND ${range}`,
       ),
     ]);
     return sql`EXISTS (SELECT 1 FROM ${source}

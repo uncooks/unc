@@ -26,12 +26,15 @@ import {
 import { normalizeCredentiallessForgeFacts } from "./core-facts";
 import { forgeOccurrenceContent } from "./normalize";
 import type { VerifiedStage } from "./remote-ingress";
-import { frozenOccurrenceSchema, type ForgeRoutingSnapshot } from "./remote-ingress-contracts";
+import {
+  revisionSchema,
+  frozenOccurrenceSchema,
+  type ForgeRoutingSnapshot,
+} from "./remote-ingress-contracts";
 import { FORGE_STAGED_FACT_CONNECTION_KEY as key } from "./staged-fact-namespace";
 import {
   publishedRelease,
   releasePayload,
-  revisionSchema,
   samePossibleUpdate,
   tagRepoKey,
   tagRevision,

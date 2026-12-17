@@ -255,6 +255,7 @@ export type EffectHandlerResult =
   | { outcome: "not_implemented_in_wave_1" };
 
 export interface EffectHandlerContext {
+  workspaceDeletion?: import("@/server/engine/workspace-deletion").InvalidationOwner;
   sendWitness?: SendWitness;
   db: AppDb;
   now?: Date;

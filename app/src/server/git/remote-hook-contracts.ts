@@ -175,6 +175,7 @@ export type RemoteHookManualResolutionInput = RemoteRef & {
   actorUserId: string;
   generation: string;
   evidence: string;
+  requestId?: string;
 } & RemoteHookManualOwner;
 
 /** Frozen cleanup coordinates are independent of a live remote/project FK. */

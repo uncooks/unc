@@ -7,6 +7,7 @@ import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-autho
 import type { AppDb } from "@/server/db/client";
 import {
   accounts,
+  hardDeletionRequests,
   members,
   projectGitRemotes as remotes,
   projectHookCleanups as cleanups,
@@ -27,7 +28,7 @@ import {
   requireRemoteSelection,
   type RemoteRef,
 } from "./remote-connection";
-import { definitiveGitlabHookDenial } from "./remote-hook-cleanup";
+import { definitiveGitlabHookDenial, wakeDeletion } from "./remote-hook-cleanup";
 import { RuntimeRequiredError } from "./runtime-required";
 import {
   remoteHookCallbackSchema,
@@ -1025,6 +1026,58 @@ export function createRemoteHookRegistration(
         hookId,
         ...(provenDisabled ? { disabledCandidateAttemptId: fence.attemptId } : {}),
       });
+      // Exact late CREATE evidence converts the original marker debt to
+      // known-ID cleanup in this transaction. A concurrent lookup loses its token.
+      if (
+        current &&
+        ref.provider === "gitlab" &&
+        current.attempt.callbackUrl === fence.callback.url &&
+        current.attempt.repoUrl === ref.repoUrl &&
+        current.attempt.forgeRepoId === ref.forgeRepoId &&
+        isDeepStrictEqual(witnessOf(current.attempt).credentialWitness, fence.credentialWitness)
+      ) {
+        const [marker] = await tx
+          .update(cleanups)
+          .set({
+            outcome: "cancelled",
+            completedAt: sql`clock_timestamp()`,
+            dueAt: null,
+            claimToken: null,
+            claimUntil: null,
+            manualBlock: null,
+          })
+          .where(
+            and(
+              eq(cleanups.remoteId, ref.remoteId),
+              eq(cleanups.remoteProjectId, ref.projectId),
+              eq(cleanups.accountId, ref.accountId),
+              eq(cleanups.registrationId, fence.attemptId),
+              eq(cleanups.callbackUrl, fence.callback.url),
+              eq(cleanups.repoUrl, ref.repoUrl),
+              eq(cleanups.forgeRepoId, ref.forgeRepoId),
+              isNull(cleanups.completedAt),
+              sql`${cleanups.credentialWitness}->>'integrationId'=${fence.credentialWitness.integrationId} and ${cleanups.credentialWitness}->>'kind'=${fence.credentialWitness.kind}`,
+            ),
+          )
+          .returning();
+        if (marker?.deletionRequestId) {
+          await tx
+            .update(cleanups)
+            .set({ deletionRequestId: marker.deletionRequestId })
+            .where(
+              and(
+                eq(cleanups.remoteId, ref.remoteId),
+                eq(cleanups.hookId, hookId),
+                isNull(cleanups.completedAt),
+                isNull(cleanups.deletionRequestId),
+              ),
+            );
+          await wakeDeletion(
+            tx,
+            account.deletionStartedAt ? ref.accountId : marker.deletionRequestId,
+          );
+        }
+      }
       if (current) await retireAttempt(tx, ref, fence.attemptId, provenDisabled);
       if (denied) {
         const { integrationId, lifecycleRevision } = fence.credentialWitness;
@@ -1412,7 +1465,45 @@ async function rearmAfterResolution(tx: Tx, row: Remote, ref: RemoteRef) {
 }
 
 async function acknowledgeManualResolution(db: AppDb, input: RemoteHookManualResolutionInput) {
-  return db.transaction((tx) => settleManual(tx, input, "operator"));
+  return db.transaction(async (tx) => {
+    const account = await lockRemoteCoverage(tx, input.accountId, { deletionOwned: true });
+    const id = account.deletionStartedAt ? input.accountId : input.projectId;
+    const [request] = await tx
+      .select({
+        id: hardDeletionRequests.id,
+        kind: hardDeletionRequests.kind,
+        projectId: hardDeletionRequests.projectId,
+        blockedReason: hardDeletionRequests.blockedReason,
+        live: sql<boolean>`(${hardDeletionRequests.claimUntil} > clock_timestamp()) is true`,
+      })
+      .from(hardDeletionRequests)
+      .where(
+        and(eq(hardDeletionRequests.accountId, input.accountId), eq(hardDeletionRequests.id, id)),
+      )
+      .for("no key update");
+    if (request?.id !== input.requestId) return false;
+    if (request) {
+      if (
+        request.blockedReason ||
+        request.live ||
+        (account.deletionStartedAt
+          ? request.kind !== "account"
+          : request.projectId !== input.projectId)
+      )
+        return false;
+      if (!account.deletionStartedAt) {
+        const [project] = await tx
+          .select({ clock: projects.canvasDeletionStartedAt })
+          .from(projects)
+          .where(eq(projects.id, input.projectId))
+          .for("no key update");
+        if (!project?.clock) return false;
+      }
+    }
+    const resolved = await settleManual(tx, input, "operator");
+    if (resolved && request) await wakeDeletion(tx, request.id);
+    return resolved;
+  });
 }
 async function acknowledgeInTransaction(tx: Tx, input: RemoteHookManualResolutionInput) {
   return settleManual(tx, input, "browser");
@@ -1429,7 +1520,8 @@ async function settleManual(
     .from(members)
     .where(and(eq(members.organizationId, input.accountId), eq(members.userId, input.actorUserId)))
     .for("share");
-  if (actor?.role !== "owner" && actor?.role !== "admin") return false;
+  if (actor?.role !== "owner" && (account.deletionStartedAt || actor?.role !== "admin"))
+    return false;
   const row = await lockRemote(tx, input, true);
   if (!row || row.state === "quarantined") return false;
   const audit = remoteHookManualResolutionSchema.parse({
@@ -1458,7 +1550,7 @@ async function settleManual(
         updatedAt: sql`clock_timestamp()`,
       })
       .where(remoteAttempt(input, input.attemptId));
-    if (!account.deletionStartedAt) await rearmAfterResolution(tx, row, input);
+    if (!account.deletionStartedAt && !input.requestId) await rearmAfterResolution(tx, row, input);
     return true;
   }
 
@@ -1481,6 +1573,7 @@ async function settleManual(
   if (
     !current ||
     current.live ||
+    (input.requestId && current.cleanup.deletionRequestId !== input.requestId) ||
     current.cleanup.manualBlock?.generation !== input.generation ||
     (path === "browser" &&
       current.cleanup.provider === "github" &&

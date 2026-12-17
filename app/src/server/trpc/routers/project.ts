@@ -711,6 +711,34 @@ async function storedPatFor(
 
 import { setProjectWakeBots } from "@/server/integrations/wake-bot-settings";
 
+export function projectDeletionProcedure(remove: typeof deleteOrAcceptHardDeletion) {
+  return protectedProcedure
+    .input(
+      z.object({
+        accountId: z.string().min(1),
+        id: z.string().min(1),
+        forceAbandonSlackCanvases: z.literal(true).optional(),
+        forceAbandonSlackTokens: z.literal(true).optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      await assertAdminOfAccount(ctx.db, ctx.session.user.id, input.accountId);
+      if (input.forceAbandonSlackCanvases === true) {
+        await assertOwnerOfAccount(ctx.db, ctx.session.user.id, input.accountId);
+      }
+      if (input.forceAbandonSlackTokens === true) {
+        await assertOwnerOfAccount(ctx.db, ctx.session.user.id, input.accountId);
+      }
+      await getProjectForAccountDeletion(ctx.db, ctx.session.user.id, input.id, input.accountId);
+      return await remove(ctx.db, {
+        target: { kind: "project", accountId: input.accountId, projectId: input.id },
+        actorUserId: ctx.session.user.id,
+        forceAbandonSlackCanvases: input.forceAbandonSlackCanvases === true,
+        forceAbandonSlackTokens: input.forceAbandonSlackTokens === true,
+      });
+    });
+}
+
 export const projectRouter = router({
   setWakeBots: protectedProcedure
     .input(
@@ -1854,31 +1882,7 @@ export const projectRouter = router({
     }),
 
   /** Delete a project in a specific org — used by /orgs/[slug] Projects tab. Admin or owner required. */
-  deleteForAccount: protectedProcedure
-    .input(
-      z.object({
-        accountId: z.string().min(1),
-        id: z.string().min(1),
-        forceAbandonSlackCanvases: z.literal(true).optional(),
-        forceAbandonSlackTokens: z.literal(true).optional(),
-      }),
-    )
-    .mutation(async ({ ctx, input }) => {
-      await assertAdminOfAccount(ctx.db, ctx.session.user.id, input.accountId);
-      if (input.forceAbandonSlackCanvases === true) {
-        await assertOwnerOfAccount(ctx.db, ctx.session.user.id, input.accountId);
-      }
-      if (input.forceAbandonSlackTokens === true) {
-        await assertOwnerOfAccount(ctx.db, ctx.session.user.id, input.accountId);
-      }
-      await getProjectForAccountDeletion(ctx.db, ctx.session.user.id, input.id, input.accountId);
-      return await deleteOrAcceptHardDeletion(ctx.db, {
-        target: { kind: "project", accountId: input.accountId, projectId: input.id },
-        actorUserId: ctx.session.user.id,
-        forceAbandonSlackCanvases: input.forceAbandonSlackCanvases === true,
-        forceAbandonSlackTokens: input.forceAbandonSlackTokens === true,
-      });
-    }),
+  deleteForAccount: projectDeletionProcedure(deleteOrAcceptHardDeletion),
 
   /** Preview the project's Slack binding teardown, including deletion continuations. */
   previewSlackTeardown: protectedProcedure

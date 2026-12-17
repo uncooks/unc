@@ -1,3 +1,4 @@
+import { stagedPrompt } from "./forge-lane";
 import { asc, eq, getColumns, inArray, or, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { integrationOutbox, slackDmChooserProjections } from "@/server/db/schema";
 import { dbNow } from "@/server/db/sql-clock";
@@ -38,7 +39,15 @@ export async function expireOutboxOps(
     .where(inArray(row.id, ids))
     .orderBy(asc(row.id))
     .for("update", { skipLocked: true });
-  if (roots.length !== ids.length || roots.some((root) => root.leased)) return false;
+  if (
+    roots.length !== ids.length ||
+    roots.some(
+      (root) =>
+        root.leased ||
+        (stagedPrompt(root) && root.status !== "sent" && root.status !== "superseded"),
+    )
+  )
+    return false;
   // The root locks fence the FK key-share checks for new dependent rows.
   const dependentQuery = () => readOp().where(inArray(row.dependsOnOpId, ids)).orderBy(asc(row.id));
   const expectedChildren = await dependentQuery();

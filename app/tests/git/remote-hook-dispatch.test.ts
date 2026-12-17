@@ -1012,6 +1012,51 @@ describe("remote hook dispatch", () => {
             .where(eq(projectHookCleanups.id, cleanupId));
           expect(drained?.outcome).toBe("deleted");
           expect(drained?.providerDispatchStartedAt).toBeInstanceOf(Date);
+
+          // Expire the original claim after reservation but before socket policy replay.
+          await db.transaction(async (tx) => {
+            await lockAccountDeletionAuthority(tx, accountId);
+            await service.recordTarget(tx, {
+              target: pb.target,
+              hookId: "18",
+              callback: cleanup.callback,
+              installedGeneration: null,
+              credentialWitness: cleanup.credentialWitness,
+            });
+          });
+          const [attempt] = await jobs.claim(db, { limit: 1 });
+          if (!attempt) throw Error("Missing retirement reservation");
+          const target = eq(projectHookCleanups.id, attempt.row.id);
+          const expired = sql`clock_timestamp()-interval '1 second'`;
+          const before = [...received];
+          transport.mockImplementationOnce(async (...args) => {
+            await db.update(projectHookCleanups).set({ claimUntil: expired }).where(target);
+            return originalTransport(...args);
+          });
+          const refusal = await jobs.run(attempt);
+          expect(refusal).toMatchObject({ deleteUnsent: true });
+          await jobs.complete(attempt, refusal);
+          await socketCheckpoint(ws);
+          expect(received).toEqual(before);
+          const [history] = await db.select().from(projectHookCleanups).where(target);
+          expect(history?.providerDispatchStartedAt).toBeInstanceOf(Date);
+          expect(history?.retryNotBefore).toBeInstanceOf(Date);
+          expect(history?.claimToken).toBeNull();
+          await db
+            .update(projectHookCleanups)
+            .set({ providerDispatchLeaseUntil: expired, dueAt: expired, retryNotBefore: expired })
+            .where(target);
+          const [retry] = await jobs.claim(db, { limit: 1 });
+          if (!retry) throw Error("Missing certified retry");
+          expect(retry.row).toMatchObject({ id: attempt.row.id, providerDispatchStartedAt: null });
+          await jobs.complete(retry, await jobs.run(retry));
+          expect(received).toEqual([
+            ...before,
+            expect.objectContaining({ type: "deleteWebhook", webhookId: "18" }),
+          ]);
+          expect((await db.select().from(projectHookCleanups).where(target))[0]?.outcome).toBe(
+            "deleted",
+          );
         }
       } finally {
         transport.mockRestore();

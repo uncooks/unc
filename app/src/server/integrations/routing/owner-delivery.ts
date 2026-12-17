@@ -1,3 +1,5 @@
+import { z as proofSchema } from "zod";
+import { checkHeldWriter, claimProof } from "../forge/held-route";
 import { bindRetainedReply } from "../forge/reply-authority";
 import { checkMailPosition, deferUnresolvedScalarPrefix } from "./owed-input";
 import {
@@ -175,6 +177,9 @@ async function prepareRoutingOwner(
   await lockRemoteRouting(tx, context.inbox);
   if (profile.candidate && !matchesFrozenForgeCandidate(context.inbox, profile.candidate))
     throw new RoutingRefusal("destination_access_revoked");
+  if (remoteRoutingEvidence(context.inbox)) {
+    await checkHeldWriter(tx, context, profile);
+  }
   await prepareForgeRoutingWinner(tx, context.inbox, context.delivery);
   const canonicalOwner = await readFrozenForgeOwner(tx, context.inbox, {
     requirePreparedHead: true,
@@ -647,6 +652,24 @@ export async function applyRoutingOwnerInTransaction(
   const key = channel ? channelRoutingKey(context.inbox.accountId, channel) : null;
   await lockTaskRoutingKeys(tx, profile.task.id, key ? [key] : []);
   const claim = await lockProfileClaim(tx, profile);
+  if (remoteRoutingEvidence(context.inbox)) {
+    const confirmation = delivery.routingTrace.find((t) => t.step === "pending_root_confirmed");
+    if (confirmation) {
+      const proof =
+        confirmation.reason &&
+        proofSchema
+          .object({ claim: proofSchema.string() })
+          .safeParse(JSON.parse(confirmation.reason)).data;
+      if (!claim || !proof || proof.claim !== claimProof(claim))
+        throw new RoutingRefusal("owner_changed");
+    }
+    if (
+      context.delivery.identityKey &&
+      profile.claim &&
+      (!claim || claimProof(profile.claim) !== claimProof(claim))
+    )
+      throw new RoutingRefusal("owner_changed");
+  }
   const sourceAuthorization = await authorizeRoutingOwnerChannel(tx, context, profile, claim);
   if (claim?.hardExpiresAt && claim.hardExpiresAt <= (await dueWorkTime(tx))) {
     await releaseRoutingClaim(tx, claim.id, "hard_expired");

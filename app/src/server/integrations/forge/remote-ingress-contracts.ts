@@ -1,4 +1,3 @@
-import { revisionSchema } from "./tag-identity";
 import { z } from "zod";
 import { jsonValueSchema } from "@/lib/json-value";
 import { integrationActorSchema } from "../routing/actor-schema";
@@ -30,6 +29,18 @@ const designationSchema = z.union([
   z.strictObject({ status: z.enum(["invalid", "ambiguous"]), slug: id }),
 ]);
 
+const hash = z.string().length(64);
+export const revisionSchema = z.strictObject({
+  base: hash,
+  pushedAt: z.string().nullable(),
+  semanticId: z.string(),
+  legacyId: z.string(),
+  key: hash,
+  scope: hash.nullable(),
+  message: hash.nullable(),
+  fields: z.record(z.string(), hash),
+});
+
 const frozenRoutingSchema = z.strictObject({
   tagProof: z
     .strictObject({
@@ -44,6 +55,8 @@ const frozenRoutingSchema = z.strictObject({
     })
     .optional(),
   semanticId: id,
+  pendingOriginal: z.strictObject({ deliveryId: id, receiptId: id }).optional(),
+  retraction: z.strictObject({ deliveryId: id, receiptId: id }).optional(),
   // Optional for retained version-one snapshots and inbox evidence.
   semanticHash: digest.optional(),
   designation: designationSchema.nullable(),

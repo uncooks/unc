@@ -1536,6 +1536,7 @@ async function armExecutionInvalidationStop(
   db: AppDb,
   agent: typeof agents.$inferSelect,
   authority?: SessionAuthority,
+  admission?: (tx: Tx) => Promise<void>,
 ): Promise<string | null> {
   if (agent.errorType === EXECUTION_REPO_INVALIDATED) {
     const existing = await latestInvalidationStopEffect(db, agent);
@@ -1691,8 +1692,10 @@ async function armExecutionInvalidationStop(
       // agent and returns the invalidation stop effect the winner recorded.
       transition = await withDbRetry(() =>
         db.transaction(async (tx) => {
+          await admission?.(tx);
           const result = await mutateTaskPresentationInTransaction(tx, command, serialized);
           await armErrorNotice(tx, result.replayed);
+          await admission?.(tx);
           return result;
         }),
       );
@@ -1765,6 +1768,8 @@ export async function ensureExecutionInvalidationTeardown(
     witness: ExecutionInvalidationLiveWitness;
     authority: SessionAuthority;
   },
+  admission?: (tx: Tx) => Promise<void>,
+  workspaceDeletion?: import("./workspace-deletion").InvalidationOwner,
 ): Promise<ExecutionInvalidationTeardownStatus> {
   let effect;
   if (reconciliation) {
@@ -1791,7 +1796,7 @@ export async function ensureExecutionInvalidationTeardown(
   }
   if (!effect) {
     if (reconciliation) return "manual";
-    const armedId = await armExecutionInvalidationStop(db, agent);
+    const armedId = await armExecutionInvalidationStop(db, agent, undefined, admission);
     if (armedId !== null) {
       [effect] = await db.select().from(taskEffects).where(eq(taskEffects.id, armedId)).limit(1);
     }
@@ -1800,7 +1805,7 @@ export async function ensureExecutionInvalidationTeardown(
   if (effect.state === "succeeded") return "succeeded";
   if (effect.state === "ambiguous" || effect.state === "dead") return "manual";
   if (effect.state === "leased") return "retryable";
-  await retryInvalidationStop(db, agent.taskId, effect.id);
+  await retryInvalidationStop(db, agent.taskId, effect.id, admission, workspaceDeletion);
   const [settled] = await db
     .select({ state: taskEffects.state })
     .from(taskEffects)
@@ -1832,7 +1837,13 @@ export async function ensureExecutionInvalidationTeardown(
   return "manual";
 }
 
-async function retryInvalidationStop(db: AppDb, taskId: string, effectId: string) {
+async function retryInvalidationStop(
+  db: AppDb,
+  taskId: string,
+  effectId: string,
+  admission?: (tx: Tx) => Promise<void>,
+  workspaceDeletion?: import("./workspace-deletion").InvalidationOwner,
+) {
   // An explicit Start or ActiveAgents reconnect is fresh evidence that the
   // runtime may now accept the exact persisted effect. Do not leave that
   // recovery behind the backoff written by an earlier disconnected attempt.
@@ -1840,19 +1851,21 @@ async function retryInvalidationStop(db: AppDb, taskId: string, effectId: string
   // active lease; the outbox lease remains the sole dispatch owner.
   const rearmBoundary = productionTaskEntityMutationBoundary(db);
   await rearmBoundary.settle(
-    db.transaction((tx) =>
-      rearmBoundary.mutateInTransaction(tx, taskId, async (ownerTx) => {
+    db.transaction(async (tx) => {
+      await admission?.(tx);
+      return rearmBoundary.mutateInTransaction(tx, taskId, async (ownerTx) => {
         await rearmEffect(ownerTx, effectId, {
           clearRetryGate: true,
           predicate: eq(taskEffects.state, "pending"),
         });
         // Only the backoff clock moves; no entity field or slice reads it.
         return { value: undefined, sources: [] };
-      }),
-    ),
+      });
+    }),
     [taskId],
   );
   await runEffectSweep(db, {
+    workspaceDeletion,
     kinds: NORMAL_RUNTIME_EFFECT_KINDS,
     effectIds: [effectId],
     limit: 1,
@@ -1922,7 +1935,7 @@ export async function requireExecutionInvalidationTeardown(
 /** Stop and fence every agent whose immutable target matches the invalidated identity. */
 export async function invalidateAgentExecutionTargets(
   db: AppDb,
-  input: { executionProjectId: string; hostProjectId?: string },
+  input: { executionProjectId: string; hostProjectId?: string; scalarDeletion?: true },
 ): Promise<void> {
   const conditions = [
     eq(agents.executionProjectId, input.executionProjectId),
@@ -1939,7 +1952,14 @@ export async function invalidateAgentExecutionTargets(
     const effectId = await armExecutionInvalidationStop(db, agent);
     if (effectId !== null && agent.runtimeId !== null && authorityForRuntime(agent.runtimeId)) {
       const [current] = await db.select().from(agents).where(eq(agents.id, agent.id)).limit(1);
-      if (current) await ensureExecutionInvalidationTeardown(db, current);
+      if (current)
+        await ensureExecutionInvalidationTeardown(
+          db,
+          current,
+          undefined,
+          undefined,
+          input.scalarDeletion ? { scalarProjectId: input.executionProjectId } : undefined,
+        );
     }
   }
 }

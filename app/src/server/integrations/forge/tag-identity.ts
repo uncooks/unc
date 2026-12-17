@@ -1,4 +1,5 @@
-import { z } from "zod";
+import type { z } from "zod";
+import type { revisionSchema } from "./remote-ingress-contracts";
 import type { JsonObject } from "@/lib/json-value";
 import { digest } from "@/server/git/legacy-authority";
 import type { RemoteHookRetryEnvelope } from "@/server/git/remote-hook-contracts";
@@ -21,17 +22,6 @@ export function unboundTagKey(repo: Omit<TagRepository, "accountId">) {
   return digest([repo.provider, repo.origin, repo.forgeRepoId]);
 }
 
-const hash = z.string().length(64);
-export const revisionSchema = z.strictObject({
-  base: hash,
-  pushedAt: z.string().nullable(),
-  semanticId: z.string(),
-  legacyId: z.string(),
-  key: hash,
-  scope: hash.nullable(),
-  message: hash.nullable(),
-  fields: z.record(z.string(), hash),
-});
 export type TagRevision = z.infer<typeof revisionSchema>;
 
 export function tagRevision(

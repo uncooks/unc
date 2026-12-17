@@ -1,3 +1,6 @@
+import { stagedPrompt } from "../outbound/forge-lane";
+import { forgePromptCoordinatesSchema } from "./contracts";
+import { preparePromptWriter } from "./prompt";
 import { ExternalAdmissionSupersededError } from "@/server/external-failure/types";
 import { classifyExternalFailure, externalFailureFromError } from "@/server/external-failure";
 import {
@@ -47,6 +50,10 @@ export async function forgeSendCoordinates(
 ): Promise<ForgeSendCoordinates | null> {
   if (input.subject === "connection_user") {
     if (!("identity_hold" in input.authorization)) return null;
+    if (stagedPrompt(input.outboxRow))
+      return (
+        forgePromptCoordinatesSchema.safeParse(input.outboxRow.destination.coordinates).data ?? null
+      );
     const origin = await resolveForgeIdentityPromptOrigin(db, input.authorization.identity_hold);
     return origin?.coordinates ?? null;
   }
@@ -68,6 +75,29 @@ export async function remoteForgeSendRefusal(
       : input.subject === "pre_task" || input.subject === "provider_projection"
         ? input.destination.coordinates
         : destination.coordinates;
+  if (stagedPrompt(input.outboxRow)) {
+    const c = forgePromptCoordinatesSchema.safeParse(destination.coordinates).data;
+    if (
+      !c ||
+      input.subject !== "connection_user" ||
+      c.prompt.holdId !== input.outboxRow.identityHoldId ||
+      c.prompt.sender !== input.recipientProviderUserId
+    )
+      return "destination_unauthorized";
+    const read = input.purpose === "reconcile";
+    return (await revalidateForgeRemoteAuthority(
+      db,
+      c.authority,
+      read ? {} : { activation: "enabled" },
+    )) &&
+      (await revalidateForgeRemoteAuthority(
+        db,
+        c.sourceAuthority,
+        read ? {} : { activation: "epoch" },
+      ))
+      ? null
+      : "destination_access_revoked";
+  }
   const saved = forgeRemoteCoordinatesSchema.safeParse(destination.coordinates);
   const current = forgeRemoteCoordinatesSchema.safeParse(liveCoordinates);
   if (!saved.success && !current.success) return null;
@@ -178,13 +208,18 @@ export function createForgeSendPreparer(
         ))
       )
         return { refused: "destination_access_revoked" };
+      if ("prompt" in coordinates && !(await preparePromptWriter(db, coordinates, signal)))
+        return { refused: "destination_access_revoked", providerContacted: true };
       const preparedAt = Date.now();
       const client = externalOutboxClient(
         db,
         input.outboxRow,
         await prepareExternalOutboxClient(db, input.outboxRow, "getCommentTarget", () =>
           factory(db, coordinates.authority, {
-            projectId: input.projectId ?? undefined,
+            projectId:
+              "prompt" in coordinates
+                ? coordinates.authority.anchor.projectId
+                : (input.projectId ?? undefined),
             signal,
             dispatchLease,
           }),
@@ -196,7 +231,10 @@ export function createForgeSendPreparer(
       const target = await client.getCommentTarget({
         target: { kind: coordinates.targetKind, number: coordinates.number },
       });
-      if (target.confidential !== coordinates.confidential)
+      if (
+        target.confidential !== coordinates.confidential ||
+        ("prompt" in coordinates && (target.state !== "open" || target.locked))
+      )
         return { refused: "destination_access_revoked", providerContacted };
       if (!(await automaticDestinationAllowed(db, input)))
         return { refused: "origin_channel_only", providerContacted: false };

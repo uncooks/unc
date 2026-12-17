@@ -1,3 +1,5 @@
+import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import * as canvasCleanup from "@/server/integrations/slack/canvas-mirror";
 import { lockCanvasTaskInTransaction } from "@/server/integrations/slack/canvas-lock";
 import { lockRemoteCoverage } from "@/server/git/remote-connection";
 import { prepareHardDelete } from "@/server/engine/hard-delete";
@@ -183,9 +185,14 @@ describePostgres("entity serial writers against project deletion", () => {
     },
   );
 
-  it.each(["account", "project"] as const)(
-    "reconciles an unknown receipt before %s readiness and rechecks at cascade",
-    async (kind) => {
+  it.each([
+    ["account", false],
+    ["project", false],
+    ["account", true],
+    ["project", true],
+  ] as const)(
+    "reconciles an unknown receipt before %s readiness and rechecks at cascade (production=%s)",
+    async (kind, production) => {
       const db = seeder.db;
       using revoke = vi
         .spyOn(slackTeardown, "revokeSlackAccountInstallationsForDeletion")
@@ -237,6 +244,27 @@ describePostgres("entity serial writers against project deletion", () => {
         providerDispatchStartedAt: new Date(1),
         providerDispatchLeaseUntil: new Date(2),
       });
+      if (production) {
+        await db.update(members).set({ role: "owner" }).where(eq(members.userId, userId));
+        using recovery = vi.spyOn(canvasCleanup, "cleanupProjectCanvasMirrors");
+        expect(await createRepositoryDeletion(db).remove(input)).toMatchObject({
+          status: "deleting",
+        });
+        expect(recovery).toHaveBeenCalled();
+        expect(
+          await db.$count(integrationActionReceiptSteps, eq(integrationActionReceiptSteps.id, id)),
+        ).toBe(1);
+        await db
+          .update(integrationActionReceiptSteps)
+          .set({ state: "confirmed", confirmedAt: new Date() })
+          .where(eq(integrationActionReceiptSteps.id, id));
+        await db
+          .update(hardDeletionRequests)
+          .set({ retryNotBefore: null, dueAt: new Date(1) })
+          .where(eq(hardDeletionRequests.id, requestId));
+        expect(await createRepositoryDeletion(db).remove(input)).toEqual({ status: "deleted" });
+        return;
+      }
       let blocked = true;
       let proof = false,
         ready = false;

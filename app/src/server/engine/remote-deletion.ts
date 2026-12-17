@@ -1,12 +1,7 @@
-import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import {
-  hardDeletionRequests as requests,
-  projects,
-  projectHookCleanups as cleanups,
-} from "@/server/db/schema";
+import { hardDeletionRequests as requests, projects } from "@/server/db/schema";
 import { lockRemoteCoverage, type RemoteRef } from "@/server/git/remote-connection";
 import {
   cleanup,
@@ -26,7 +21,7 @@ import {
 } from "./hard-deletion";
 
 type Row = typeof requests.$inferSelect;
-interface Claim {
+export interface Claim {
   target: HardDeletionTarget;
   requestId: string;
   token: string;
@@ -42,6 +37,7 @@ type Drain =
  * compares them again on settle, including any unresolved hook dispatch. */
 export interface RemoteDeletionOwner<Work, Proof> {
   pending(tx: Tx, ref: RemoteRef): Promise<boolean>;
+  adopt?(tx: Tx, claim: Claim): Promise<void>;
   claim(tx: Tx, claim: Claim): Promise<Work>;
   reconcile(claim: Claim, work: Work): Promise<Proof>;
   settle(tx: Tx, claim: Claim, work: Work, proof: Proof): Promise<Drain>;
@@ -79,7 +75,7 @@ async function checkProject(tx: Tx, target: Extract<HardDeletionTarget, { kind: 
   if (!p?.clock) throw new HardDeleteCleanupPending();
 }
 
-async function prefix(tx: Tx, claim: Claim, final = false) {
+export async function prefix(tx: Tx, claim: Claim, final = false) {
   const { target } = claim;
   const account = await lockRemoteCoverage(tx, target.accountId, { deletionOwned: true });
   if (target.kind === "project") {
@@ -104,56 +100,6 @@ async function prefix(tx: Tx, claim: Claim, final = false) {
   await current(tx, claim);
 }
 
-/** @public Only from owner.settle after positive original-authority readback.
- * Absence, an expired lease or an unconfirmed reply is not proof of deletion. */
-export async function settleVerifiedHookDeletion(
-  tx: Tx,
-  claim: Claim,
-  snapshot: typeof cleanups.$inferSelect,
-) {
-  if (
-    snapshot.deletionRequestId !== claim.requestId ||
-    snapshot.accountId !== claim.target.accountId ||
-    !snapshot.remoteId ||
-    !snapshot.remoteProjectId ||
-    snapshot.remoteProjectId !== snapshot.projectId ||
-    (claim.target.kind === "project" && snapshot.projectId !== claim.target.projectId) ||
-    snapshot.registrationId ||
-    !snapshot.providerDispatchStartedAt ||
-    !snapshot.credentialWitness ||
-    snapshot.completedAt ||
-    (!snapshot.claimToken && snapshot.retryLastError !== "deletion_dispatch_unknown")
-  )
-    return false;
-  await current(tx, claim);
-  const [locked] = await tx
-    .select()
-    .from(cleanups)
-    .where(
-      and(
-        eq(cleanups.id, snapshot.id),
-        sql`(greatest(${cleanups.claimUntil}, ${cleanups.providerDispatchLeaseUntil}) > clock_timestamp()) IS NOT TRUE`,
-      ),
-    )
-    .for("update");
-  if (!locked || !isDeepStrictEqual(snapshot, locked)) return false;
-  await tx
-    .update(cleanups)
-    .set({
-      outcome: "deleted",
-      completedAt: sql`clock_timestamp()`,
-      updatedAt: sql`clock_timestamp()`,
-      claimToken: null,
-      claimUntil: null,
-      manualBlock: null,
-      retryLastError: null,
-      dueAt: null,
-    })
-    .where(eq(cleanups.id, locked.id));
-  await current(tx, claim);
-  return true;
-}
-
 /** @public Isolated admission and completion. No scalar fallback. */
 export function createRemoteDeletion<Work, Proof>(
   db: AppDb,
@@ -172,9 +118,18 @@ export function createRemoteDeletion<Work, Proof>(
       deletionClaim: token,
       prefix: (tx) => prefix(tx, claim, true),
       async drain() {
+        // Custody and recovery generations must survive downstream lock deferral.
+        if (owner.adopt)
+          await db.transaction(async (tx) => {
+            await prefix(tx, claim);
+            await owner.adopt?.(tx, claim);
+            await current(tx, claim);
+          });
         const work = await db.transaction(async (tx) => {
           await prefix(tx, claim);
-          return owner.claim(tx, claim);
+          const work = await owner.claim(tx, claim);
+          await current(tx, claim);
+          return work;
         });
         const proof = await owner.reconcile(claim, work);
         const result = await db.transaction(async (tx) => {

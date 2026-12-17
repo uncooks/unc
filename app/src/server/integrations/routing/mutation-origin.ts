@@ -1,13 +1,21 @@
+import { replayable } from "../forge/prompt-expiry";
+import { resolveForgeIdentity } from "../forge/sender";
 import { forgeFrozenAuthoritySchema, type ForgeRemoteAuthority } from "../forge/contracts";
 import { forgeRoutingEvidenceSchema } from "../forge/remote-ingress-contracts";
-import { checkFrozenForgeDestination } from "../forge/remote-routing";
+import { isDeepStrictEqual } from "node:util";
+import {
+  checkFrozenForgeDestination,
+  frozenForgeDestination,
+  remoteRoutingEvidence,
+  routingSubjectNamespace,
+} from "../forge/remote-routing";
 import {
   readForgeRoutingSubject,
   sameForgeRoutingRepository,
   verifyRetainedForgeRoutingOrigin,
 } from "../forge/remote-routing-owner";
 import { RoutingRefusal } from "./settlement-errors";
-import { and, asc, eq, inArray, isNotNull, or } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import {
   integrationInbox,
   integrationInboxDeliveries,
@@ -15,7 +23,8 @@ import {
   tasks,
 } from "@/server/db/schema";
 import type { Tx } from "@/server/task-state/tx";
-import type { NormalizedOccurrence } from "./registry";
+import { isHeldRoute } from "../forge/held-route";
+import type { InboxDelivery, InboxOccurrence, NormalizedOccurrence } from "./registry";
 
 type Mutation = Pick<
   NormalizedOccurrence,
@@ -165,4 +174,230 @@ export async function readMutationOrigin(tx: Tx, inbox: Mutation): Promise<strin
   const selected = admittedOriginal?.destination ?? admittedOriginal?.selected;
   if (selected) return selected;
   return scalarStagingProject(subject);
+}
+
+export function semanticOriginal(i: InboxOccurrence) {
+  const e = remoteRoutingEvidence(i);
+  if (!e?.routing.semanticHash) return null;
+  return {
+    repository: routingSubjectNamespace(i),
+    sender: i.actor.providerUserId,
+    subject: i.subjectKey,
+    semanticId: e.routing.semanticId,
+    semanticHash: e.routing.semanticHash,
+  };
+}
+
+export async function verifiedPendingCopies(tx: Tx, source: InboxOccurrence, lock: boolean) {
+  const proof = semanticOriginal(source);
+  if (!proof || !source.subjectKey) return [];
+  const query = tx
+    .select({ d: integrationInboxDeliveries, i: integrationInbox })
+    .from(integrationInbox)
+    .innerJoin(
+      integrationInboxDeliveries,
+      eq(integrationInbox.id, integrationInboxDeliveries.inboxId),
+    )
+    .where(
+      and(
+        eq(integrationInbox.accountId, source.accountId),
+        eq(integrationInbox.provider, source.provider),
+        eq(integrationInbox.subjectKey, source.subjectKey),
+        eq(integrationInbox.eventClass, source.eventClass),
+        isNull(integrationInboxDeliveries.taskId),
+        isNull(integrationInboxDeliveries.settledAt),
+      ),
+    )
+    .orderBy(asc(integrationInboxDeliveries.id));
+  const rows = await (lock ? query.for("update", { of: integrationInboxDeliveries }) : query);
+  return rows.filter(({ i }) => isDeepStrictEqual(proof, semanticOriginal(i))).map(({ d }) => d);
+}
+
+/** A retained original remains eligible for author retraction after its work authorization expires. */
+export function canRetractHeldOriginal(d: InboxDelivery) {
+  return (
+    isHeldRoute(d) &&
+    !d.taskId &&
+    (d.status === "awaiting_identity" ||
+      d.status === "pending" ||
+      (d.status === "settled" && (d.decision === "refused" || d.decision === "ignored")))
+  );
+}
+
+export async function readHeldOriginal(tx: Tx, deliveryId: string) {
+  const [row] = await tx
+    .select({ d: integrationInboxDeliveries, i: integrationInbox })
+    .from(integrationInboxDeliveries)
+    .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
+    .where(eq(integrationInboxDeliveries.id, deliveryId));
+  return row && canRetractHeldOriginal(row.d) ? row : null;
+}
+
+/** Bind only after ordinary destination authorization. No authority to choose a project. */
+export async function pendingRetraction(
+  tx: Tx,
+  item: NormalizedOccurrence,
+  source: ForgeRemoteAuthority,
+  projectId: string,
+) {
+  const actor = item.envelope.actor;
+  if (
+    source.provider !== "github" ||
+    item.envelope.text === undefined ||
+    !item.isDelete ||
+    item.eventClass !== "input_mutation" ||
+    !item.subjectKey ||
+    !item.conversationKey ||
+    !actor.providerUserId ||
+    actor.machine ||
+    actor.isBot ||
+    (await resolveForgeIdentity(tx, source, actor.providerUserId))
+  )
+    return;
+  const rows = await originalRows(tx, item.accountId, item.subjectKey);
+  const matches = rows.filter(({ i, d }) => {
+    const e = remoteRoutingEvidence(i);
+    return (
+      d.status === "pending" &&
+      !d.identityKey &&
+      d.createProjectId === projectId &&
+      i.connectionKey === item.connectionKey &&
+      i.conversationKey === item.conversationKey &&
+      !i.actor.machine &&
+      !i.actor.isBot &&
+      i.actor.providerUserId === actor.providerUserId &&
+      semanticOriginal(i) &&
+      e &&
+      sameForgeRoutingRepository(e.authority, source)
+    );
+  });
+  const origin = matches[0];
+  if (matches.length !== 1 || !origin?.d.receiptId) return;
+  const evidence = remoteRoutingEvidence(origin.i);
+  if (!evidence || "refused" in (await checkFrozenForgeDestination(tx, evidence, { projectId })))
+    return;
+  return { deliveryId: origin.d.id, receiptId: origin.d.receiptId };
+}
+
+function originalRows(tx: Tx, account: string, subject: string) {
+  return tx
+    .select({ i: integrationInbox, d: integrationInboxDeliveries })
+    .from(integrationInbox)
+    .innerJoin(
+      integrationInboxDeliveries,
+      eq(integrationInbox.id, integrationInboxDeliveries.inboxId),
+    )
+    .where(
+      and(
+        eq(integrationInbox.accountId, account),
+        eq(integrationInbox.provider, "github"),
+        eq(integrationInbox.subjectKey, subject),
+        eq(integrationInbox.eventClass, "fresh"),
+        isNull(integrationInboxDeliveries.taskId),
+      ),
+    );
+}
+
+/** Both markers are minted only by signed ingress under the canonical routing fence. */
+export async function hasRetraction(tx: Tx, { i, d }: { i: InboxOccurrence; d: InboxDelivery }) {
+  if (
+    i.provider !== "github" ||
+    !i.subjectKey ||
+    !i.conversationKey ||
+    !d.receiptId ||
+    !i.actor.providerUserId ||
+    i.eventClass !== "fresh"
+  )
+    return false;
+  const pair = JSON.stringify({ deliveryId: d.id, receiptId: d.receiptId });
+  const pending = await tx.execute(sql`
+ select 1 from integration_inbox i join integration_inbox_deliveries d on d.inbox_id = i.id
+ where i.account_id = ${i.accountId} and i.provider = 'github' and i.subject_key = ${i.subjectKey}
+ and i.connection_key = ${i.connectionKey} and i.conversation_key=${i.conversationKey} and i.actor->>'providerUserId' = ${i.actor.providerUserId}
+ and i.is_delete and i.event_class='input_mutation' and d.status <> 'settled'
+ and coalesce(i.access_target#>'{frozen,routing,retraction}', i.access_target#>'{frozen,routing,pendingOriginal}')=${pair}::jsonb limit 1`);
+  return (
+    pending.rows.length > 0 ||
+    replayable(
+      tx,
+      i.accountId,
+      sql`
+ frozen#>>'{authority,provider}'='github' and occurrence->>'eventClass'='input_mutation'
+ and occurrence->'isDelete'='true'::jsonb and occurrence->>'subjectKey'=${i.subjectKey}
+ and occurrence->>'conversationKey'=${i.conversationKey}
+ and occurrence#>>'{envelope,actor,providerUserId}'=${i.actor.providerUserId}
+ and coalesce(occurrence#>'{routing,retraction}', occurrence#>'{routing,pendingOriginal}')=${pair}::jsonb`,
+    )
+  );
+}
+
+export async function heldDisposition(
+  tx: Tx,
+  i: InboxOccurrence,
+  deliveryId: string,
+  canonical: string | null,
+) {
+  const proof = semanticOriginal(i);
+  if (!proof || !i.subjectKey || i.eventClass !== "fresh") return;
+  if (canonical) {
+    const held = await readHeldOriginal(tx, canonical);
+    if (held && isDeepStrictEqual(semanticOriginal(held.i), proof)) {
+      if (await hasRetraction(tx, held)) return "deleted";
+      if (deliveryId !== canonical) return "duplicate";
+      return;
+    }
+  }
+  if (i.provider === "github") {
+    for (const row of await originalRows(tx, i.accountId, i.subjectKey)) {
+      if (isDeepStrictEqual(semanticOriginal(row.i), proof) && (await hasRetraction(tx, row)))
+        return "deleted";
+    }
+  }
+  return;
+}
+
+/** Signed retraction conveys no permission to create or deliver input. */
+export async function heldRetraction(
+  tx: Tx,
+  item: NormalizedOccurrence,
+  source: ForgeRemoteAuthority,
+) {
+  if (
+    source.provider !== "github" ||
+    item.envelope.text === undefined ||
+    item.envelope.actor.machine ||
+    item.envelope.actor.isBot ||
+    !item.envelope.actor.providerUserId ||
+    !item.conversationKey ||
+    !item.isDelete ||
+    !item.subjectKey ||
+    item.eventClass !== "input_mutation"
+  )
+    return null;
+  const found = await readForgeRoutingSubject(tx, source, item.subjectKey);
+  if (
+    !found ||
+    !("subject" in found) ||
+    found.legacy ||
+    found.subject.taskId ||
+    found.subject.handoff !== "awaiting_identity" ||
+    !found.subject.canonicalDeliveryId
+  )
+    return null;
+  const row = await readHeldOriginal(tx, found.subject.canonicalDeliveryId);
+  if (!row) return null;
+  const { d, i } = row;
+  const e = forgeRoutingEvidenceSchema.safeParse(i.accessTarget.frozen).data;
+  if (
+    !e ||
+    !sameForgeRoutingRepository(e.authority, source) ||
+    i.connectionKey !== item.connectionKey ||
+    i.actor.providerUserId !== item.envelope.actor.providerUserId ||
+    i.conversationKey !== item.conversationKey ||
+    !d.receiptId ||
+    !d.destinationProjectId
+  )
+    return null;
+  const target = frozenForgeDestination(e, d.destinationProjectId);
+  return target ? { target, retraction: { deliveryId: d.id, receiptId: d.receiptId } } : null;
 }

@@ -214,6 +214,7 @@ export interface HookCleanupLeaseOwner {
 }
 interface ProviderSnapshot {
   reply?: boolean;
+  replyDeletion?: { requestId: string; token: string };
   ciRead?: CiReadFence | RequestFence;
   remote?: RemoteAnchor;
   publication?: PinnedCall;
@@ -582,7 +583,11 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         const provision = this.snapshot.baseProvision;
         const replyAttempt =
           this.snapshot.reply && options.dispatchLease
-            ? { lease: options.dispatchLease, callBudgetMs: deadlineMs }
+            ? {
+                lease: options.dispatchLease,
+                callBudgetMs: deadlineMs,
+                deletion: this.snapshot.replyDeletion,
+              }
             : undefined;
         const permissionAttempt =
           op.type === "checkUserPushAccess" && options.dispatchLease
@@ -2170,6 +2175,7 @@ function checkRemoteOperation(
     return;
   else if (
     (op.type === "resolveTagCommit" ||
+      op.type === "getCommentTarget" ||
       op.type === "getPullRequestTarget" ||
       op.type === "listOpenPullRequestsByHead" ||
       (op.type === "getCollaboratorPermission" && anchor.provider === "github") ||
@@ -2194,6 +2200,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     historicalRead: historicalReadSchema.optional(),
     replyAttempt: z
       .strictObject({
+        deletion: z.strictObject({ requestId: z.string(), token: z.string() }).optional(),
         lease: providerDispatchLeaseSchema,
         callBudgetMs: z.number().int().positive(),
       })
@@ -2235,6 +2242,8 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     dispatch,
   ) => {
     if (!dispatch) return;
+    const deletion = replyAttempt?.deletion;
+    if (deletion && op.type !== "findCommentByMarker") throw new CoverageChangedError();
     checkRemoteOperation(anchor, op, setupActor, ciRead, maintenance, !!replyAttempt);
     if (runtime.id !== authority.runtimeId || (anchor.slot && anchor.slot.kid !== kid))
       throw new CoverageChangedError();
@@ -2260,6 +2269,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
         withLockSite("remote provider dispatch", () =>
           db.transaction(async (tx) => {
             await lockRemoteCoverage(tx, anchor.accountId, {
+              deletionOwned: !!deletion,
               sessionGate: async () => {
                 if (historicalRead) await lockHistoricalRead(tx, anchor, historicalRead);
                 if (setupActor) await lockRemoteSetupDispatch(tx, anchor, setupActor);
@@ -2293,12 +2303,25 @@ const remoteDispatchPolicy = defineDispatchPolicy(
                 permissionAttempt
               )
                 throw new CoverageChangedError();
-              const { checkReplyFrame } = await import("@/server/integrations/forge/reply-fence");
-              await checkReplyFrame(tx, anchor, op, lease.owner.id, lease.owner.claimToken);
-              await assertNormalProviderDispatch(tx, anchor.accountId, anchor.projectId);
+              if (deletion) {
+                const { checkDeletionReplyFrame } =
+                  await import("@/server/integrations/forge/deletion-replies");
+                await checkDeletionReplyFrame(tx, anchor, op, lease.owner, deletion, callBudgetMs);
+              } else {
+                const { checkReplyFrame } = await import("@/server/integrations/forge/reply-fence");
+                await checkReplyFrame(
+                  tx,
+                  anchor,
+                  op,
+                  lease.owner.id,
+                  lease.owner.claimToken,
+                  lease.projectId === null,
+                );
+                await assertNormalProviderDispatch(tx, anchor.accountId, anchor.projectId);
+              }
               const attempt = await assertProviderDispatchLease(tx, lease, {
                 accountId: anchor.accountId,
-                projectId: anchor.projectId,
+                projectId: lease.projectId === null ? undefined : anchor.projectId,
               });
               if (attempt.remainingMs + PROVIDER_DISPATCH_MARGIN_MS < callBudgetMs)
                 throw new ProviderDispatchLeaseExpired();
@@ -2325,25 +2348,30 @@ const remoteDispatchPolicy = defineDispatchPolicy(
               );
             if (setupActor?.branchEdit)
               await lockBranchTarget(tx, anchor, setupActor.branchEdit.version, true);
-            const now = await finishRemoteFence(
-              tx,
-              anchor,
-              !setupActor?.recovery && op.type === "verifyGitPatRepository"
-                ? op.expectedRepositoryId
-                : undefined,
-              "read",
-              {
-                branchIndependent:
-                  forgeCommand !== null ||
-                  op.type === "resolveTagCommit" ||
-                  (op.type === "checkBranch" && !setupActor?.branchEdit) ||
-                  op.type === "checkUserPushAccess" ||
-                  (anchor.remoteId !== null && op.type === "branch_rules")
-                    ? true
-                    : undefined,
-                expectedRecoveryVersion: setupActor?.recovery?.version,
-              },
-            );
+            const selection = deletion
+              ? await (await import("./remote-connection")).originalReplySelection(tx, anchor)
+              : null;
+            const now =
+              selection?.nowMs ??
+              (await finishRemoteFence(
+                tx,
+                anchor,
+                !setupActor?.recovery && op.type === "verifyGitPatRepository"
+                  ? op.expectedRepositoryId
+                  : undefined,
+                "read",
+                {
+                  branchIndependent:
+                    forgeCommand !== null ||
+                    op.type === "resolveTagCommit" ||
+                    (op.type === "checkBranch" && !setupActor?.branchEdit) ||
+                    op.type === "checkUserPushAccess" ||
+                    (anchor.remoteId !== null && op.type === "branch_rules")
+                      ? true
+                      : undefined,
+                  expectedRecoveryVersion: setupActor?.recovery?.version,
+                },
+              ));
             if (permissionAttempt) {
               if (
                 op.type !== "checkUserPushAccess" ||
@@ -2365,9 +2393,11 @@ const remoteDispatchPolicy = defineDispatchPolicy(
                 throw new ProviderDispatchLeaseExpired();
             }
             if (forgeCommand && anchor.kind !== "github_app") {
-              const { envelope } = await currentRemoteSelection(tx, anchor, {
-                branchIndependent: true,
-              });
+              const { envelope } =
+                selection ??
+                (await currentRemoteSelection(tx, anchor, {
+                  branchIndependent: true,
+                }));
               if (!isDeepStrictEqual(forgeCommand.token, envelope))
                 throw new CoverageChangedError();
             }
