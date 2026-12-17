@@ -1,4 +1,3 @@
-import { integrationInbox as copyInbox } from "@/server/db/schema";
 import { isHeldRoute } from "../forge/held-route";
 import { isDeepStrictEqual } from "node:util";
 import { forgeConnectionKey } from "../forge/contracts";
@@ -16,7 +15,14 @@ import { recordHumanTaskActionInEntityMutation } from "@/server/engine/human-tas
 import { readWakeBotPrincipal, withWakeBotDelivery, claimWakeBotDelivery } from "./wake-bots";
 import { integrationActorSchema } from "./actor-schema";
 import { routePassiveContextMutation } from "./passive-context";
-import { canRetractHeldOriginal, readMutationOrigin } from "./mutation-origin";
+import {
+  canRetractHeldOriginal,
+  readMutationOrigin,
+  semanticOriginal,
+  verifiedPendingCopies,
+  readHeldOriginal,
+  hasAdmittedRetraction,
+} from "./mutation-origin";
 import { readForgeRoutingSubject } from "../forge/remote-routing-owner";
 import {
   forgeMutationDestinationSchema,
@@ -445,18 +451,6 @@ function provisionalForgeSubject(inbox: InboxOccurrence, subject: Subject) {
   );
 }
 
-function semanticOriginal(i: InboxOccurrence) {
-  const e = remoteRoutingEvidence(i);
-  if (!e?.routing.semanticHash) return null;
-  return {
-    repository: routingSubjectNamespace(i),
-    sender: i.actor.providerUserId,
-    subject: i.subjectKey,
-    semanticId: e.routing.semanticId,
-    semanticHash: e.routing.semanticHash,
-  };
-}
-
 /** Local original/subject arbitration shared by preview and the locked writer. */
 export async function readOriginalSubjectProjection(
   tx: Tx,
@@ -489,6 +483,30 @@ export async function readOriginalSubjectProjection(
       isDeepStrictEqual(subject.winningContent.retractedOriginal, semanticOriginal(original))
     )
       return { slot, inbox: original, staged: null, discardedStaged: false, alreadyRouted: false };
+    // Give an admitted author deletion priority over another verified copy.
+    // The deletion worker owns the durable tombstone and receipt disposition.
+    if (
+      original.provider === "github" &&
+      subject.handoff === "awaiting_identity" &&
+      subject.canonicalDeliveryId &&
+      subject.canonicalDeliveryId !== deliveryId
+    ) {
+      const held = await readHeldOriginal(tx, subject.canonicalDeliveryId);
+      const proof = semanticOriginal(original);
+      if (
+        held &&
+        proof &&
+        isDeepStrictEqual(proof, semanticOriginal(held.i)) &&
+        (await hasAdmittedRetraction(tx, held))
+      )
+        return {
+          slot: { ...slot, tombstone: true },
+          inbox: original,
+          staged: null,
+          discardedStaged: false,
+          alreadyRouted: false,
+        };
+    }
     const candidates = provisionalMutations(subject);
     const destination = candidates.length
       ? await readOriginalForgeDestination(tx, original, projectId)
@@ -1074,30 +1092,9 @@ async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext
         if (inbox.isDelete) {
           if (original.status !== "settled")
             await settleIdentityHeldDelivery(tx, original, "deleted_before_identity");
-          const proof = semanticOriginal(source);
-          if (proof && isHeldRoute(original)) {
-            const copies = await tx
-              .select({ d: integrationInboxDeliveries, i: copyInbox })
-              .from(copyInbox)
-              .innerJoin(
-                integrationInboxDeliveries,
-                eq(copyInbox.id, integrationInboxDeliveries.inboxId),
-              )
-              .where(
-                and(
-                  eq(copyInbox.accountId, source.accountId),
-                  eq(copyInbox.provider, source.provider),
-                  eq(copyInbox.subjectKey, inbox.subjectKey ?? ""),
-                  eq(copyInbox.eventClass, source.eventClass),
-                  isNull(integrationInboxDeliveries.taskId),
-                  isNull(integrationInboxDeliveries.settledAt),
-                ),
-              )
-              .orderBy(asc(integrationInboxDeliveries.id))
-              .for("update", { of: integrationInboxDeliveries });
-            for (const { d, i } of copies)
-              if (isDeepStrictEqual(proof, semanticOriginal(i)))
-                await settleIdentityHeldDelivery(tx, d, "deleted_before_identity");
+          if (isHeldRoute(original)) {
+            for (const copy of await verifiedPendingCopies(tx, source, true))
+              await settleIdentityHeldDelivery(tx, copy, "deleted_before_identity");
           }
         }
         await settleRoutingDelivery(

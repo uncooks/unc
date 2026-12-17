@@ -1,13 +1,19 @@
 import { forgeFrozenAuthoritySchema, type ForgeRemoteAuthority } from "../forge/contracts";
 import { forgeRoutingEvidenceSchema } from "../forge/remote-ingress-contracts";
-import { checkFrozenForgeDestination, frozenForgeDestination } from "../forge/remote-routing";
+import { isDeepStrictEqual } from "node:util";
+import {
+  checkFrozenForgeDestination,
+  frozenForgeDestination,
+  remoteRoutingEvidence,
+  routingSubjectNamespace,
+} from "../forge/remote-routing";
 import {
   readForgeRoutingSubject,
   sameForgeRoutingRepository,
   verifyRetainedForgeRoutingOrigin,
 } from "../forge/remote-routing-owner";
 import { RoutingRefusal } from "./settlement-errors";
-import { and, asc, eq, inArray, isNotNull, or } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, or, sql } from "drizzle-orm";
 import {
   integrationInbox,
   integrationInboxDeliveries,
@@ -16,7 +22,7 @@ import {
 } from "@/server/db/schema";
 import type { Tx } from "@/server/task-state/tx";
 import { isHeldRoute } from "../forge/held-route";
-import type { InboxDelivery, NormalizedOccurrence } from "./registry";
+import type { InboxDelivery, InboxOccurrence, NormalizedOccurrence } from "./registry";
 
 type Mutation = Pick<
   NormalizedOccurrence,
@@ -168,7 +174,44 @@ export async function readMutationOrigin(tx: Tx, inbox: Mutation): Promise<strin
   return scalarStagingProject(subject);
 }
 
-/** Expiry ends work authorization, not the retained author's right to retract. */
+export function semanticOriginal(i: InboxOccurrence) {
+  const e = remoteRoutingEvidence(i);
+  if (!e?.routing.semanticHash) return null;
+  return {
+    repository: routingSubjectNamespace(i),
+    sender: i.actor.providerUserId,
+    subject: i.subjectKey,
+    semanticId: e.routing.semanticId,
+    semanticHash: e.routing.semanticHash,
+  };
+}
+
+export async function verifiedPendingCopies(tx: Tx, source: InboxOccurrence, lock: boolean) {
+  const proof = semanticOriginal(source);
+  if (!proof || !source.subjectKey) return [];
+  const query = tx
+    .select({ d: integrationInboxDeliveries, i: integrationInbox })
+    .from(integrationInbox)
+    .innerJoin(
+      integrationInboxDeliveries,
+      eq(integrationInbox.id, integrationInboxDeliveries.inboxId),
+    )
+    .where(
+      and(
+        eq(integrationInbox.accountId, source.accountId),
+        eq(integrationInbox.provider, source.provider),
+        eq(integrationInbox.subjectKey, source.subjectKey),
+        eq(integrationInbox.eventClass, source.eventClass),
+        isNull(integrationInboxDeliveries.taskId),
+        isNull(integrationInboxDeliveries.settledAt),
+      ),
+    )
+    .orderBy(asc(integrationInboxDeliveries.id));
+  const rows = await (lock ? query.for("update", { of: integrationInboxDeliveries }) : query);
+  return rows.filter(({ i }) => isDeepStrictEqual(proof, semanticOriginal(i))).map(({ d }) => d);
+}
+
+/** A retained original remains eligible for author retraction after its work authorization expires. */
 export function canRetractHeldOriginal(d: InboxDelivery) {
   return (
     isHeldRoute(d) &&
@@ -177,6 +220,32 @@ export function canRetractHeldOriginal(d: InboxDelivery) {
       d.status === "pending" ||
       (d.status === "settled" && (d.decision === "refused" || d.decision === "ignored")))
   );
+}
+
+export async function readHeldOriginal(tx: Tx, deliveryId: string) {
+  const [row] = await tx
+    .select({ d: integrationInboxDeliveries, i: integrationInbox })
+    .from(integrationInboxDeliveries)
+    .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
+    .where(eq(integrationInboxDeliveries.id, deliveryId));
+  return row && canRetractHeldOriginal(row.d) ? row : null;
+}
+
+export async function hasAdmittedRetraction(
+  tx: Tx,
+  original: { i: InboxOccurrence; d: InboxDelivery },
+) {
+  const { i, d } = original;
+  if (!d.receiptId || !i.subjectKey) return false;
+  const pending = await tx.execute(sql`
+    select 1 from integration_inbox i join integration_inbox_deliveries d on d.inbox_id = i.id
+    where i.account_id = ${i.accountId} and i.provider = 'github' and i.subject_key = ${i.subjectKey}
+      and i.connection_key = ${i.connectionKey} and i.actor->>'providerUserId' = ${i.actor.providerUserId}
+      and i.is_delete and d.status <> 'settled'
+      and i.access_target#>>'{frozen,routing,retraction,deliveryId}' = ${d.id}
+      and i.access_target#>>'{frozen,routing,retraction,receiptId}' = ${d.receiptId}
+    limit 1`);
+  return pending.rows.length > 0;
 }
 
 /** Signed retraction conveys no permission to create or deliver input. */
@@ -202,11 +271,7 @@ export async function heldRetraction(
     !found.subject.canonicalDeliveryId
   )
     return null;
-  const [row] = await tx
-    .select({ d: integrationInboxDeliveries, i: integrationInbox })
-    .from(integrationInboxDeliveries)
-    .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
-    .where(eq(integrationInboxDeliveries.id, found.subject.canonicalDeliveryId));
+  const row = await readHeldOriginal(tx, found.subject.canonicalDeliveryId);
   if (!row) return null;
   const { d, i } = row;
   const e = forgeRoutingEvidenceSchema.safeParse(i.accessTarget.frozen).data;
@@ -217,8 +282,7 @@ export async function heldRetraction(
     i.actor.providerUserId !== item.envelope.actor.providerUserId ||
     i.conversationKey !== item.conversationKey ||
     !d.receiptId ||
-    !d.destinationProjectId ||
-    !canRetractHeldOriginal(d)
+    !d.destinationProjectId
   )
     return null;
   const target = frozenForgeDestination(e, d.destinationProjectId);

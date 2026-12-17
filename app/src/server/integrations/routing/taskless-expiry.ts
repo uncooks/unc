@@ -1,6 +1,13 @@
+import { isDeepStrictEqual } from "node:util";
+import {
+  hasAdmittedRetraction,
+  readHeldOriginal,
+  semanticOriginal,
+  verifiedPendingCopies,
+} from "./mutation-origin";
 import { replayable } from "../forge/prompt-expiry";
 import { z } from "zod";
-import { and, asc, eq, inArray, isNotNull, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
 import {
   accounts,
   forgeCiHeadStates,
@@ -138,16 +145,69 @@ function cohortRootId(row: InboxDelivery) {
 
 // Under the account fence, preserve both sides of the canonical handoff
 // until a frozen deletion can install its own semantic tombstone.
-async function pendingRetraction(tx: Tx, account: string, subject: string, deliveryId: string) {
-  const pending = await tx.execute(sql`
-    select 1 from integration_inbox i join integration_inbox_deliveries d on d.inbox_id = i.id
-    where i.account_id = ${account} and i.provider = 'github' and i.subject_key = ${subject}
-      and i.is_delete and d.status <> 'settled'
-      and i.access_target#>>'{frozen,routing,retraction,deliveryId}' = ${deliveryId}
-    limit 1`);
-  return (
-    pending.rows.length > 0 ||
-    replayable(tx, account, sql`occurrence#>>'{routing,retraction,deliveryId}' = ${deliveryId}`)
+async function retainRetractionOrigin(
+  tx: Tx,
+  account: string,
+  subject: string,
+  deliveryId: string,
+) {
+  const held = await readHeldOriginal(tx, deliveryId);
+  if (!held) return false;
+  if (
+    (await hasAdmittedRetraction(tx, held)) ||
+    (await replayable(
+      tx,
+      account,
+      sql`occurrence#>>'{routing,retraction,deliveryId}' = ${deliveryId}`,
+    ))
+  )
+    return true;
+
+  // Preserve the canonical delivery and its receipt until the last verified
+  // copy loses the ability to start work or a tombstone carries the proof.
+  const proof = semanticOriginal(held.i);
+  if (!proof) return false;
+  const [slot] = await tx
+    .select({
+      tombstone: integrationSubjects.tombstone,
+      content: integrationSubjects.winningContent,
+    })
+    .from(integrationSubjects)
+    .where(
+      and(
+        eq(integrationSubjects.accountId, account),
+        eq(integrationSubjects.provider, "github"),
+        eq(integrationSubjects.connectionKey, proof.repository),
+        eq(integrationSubjects.subjectKey, subject),
+        eq(integrationSubjects.canonicalDeliveryId, deliveryId),
+        eq(integrationSubjects.handoff, "awaiting_identity"),
+        isNull(integrationSubjects.taskId),
+      ),
+    );
+  if (!slot || (slot.tombstone && isDeepStrictEqual(slot.content?.retractedOriginal, proof)))
+    return false;
+  if ((await verifiedPendingCopies(tx, held.i, false)).length) return true;
+  return replayableOriginal(tx, account, subject, proof.repository, proof);
+}
+
+function replayableOriginal(
+  tx: Tx,
+  account: string,
+  subject: string,
+  repository: string,
+  proof: { sender: string; semanticId: string; semanticHash: string },
+) {
+  const namespace = repository.slice(FORGE_ROUTING_REPOSITORY_PREFIX.length);
+  return replayable(
+    tx,
+    account,
+    sql`
+    frozen#>>'{authority,provider}'='github'
+    and frozen#>>'{authority,repository,id}'=(${namespace}::jsonb->>3)
+    and regexp_replace(substring(frozen#>>'{authority,repository,url}', '^(https?://[^/]+)'), '^(http://.*):80$', '\\1')=(${namespace}::jsonb->>2)
+    and occurrence->>'subjectKey'=${subject} and occurrence#>>'{envelope,actor,providerUserId}'=${proof.sender}
+    and occurrence#>>'{routing,semanticId}'=${proof.semanticId} and occurrence#>>'{routing,semanticHash}'=${proof.semanticHash}
+  `,
   );
 }
 
@@ -289,7 +349,7 @@ async function expireInbox(
     snapshot.provider === "github" &&
     snapshot.subjectKey &&
     live.identityKey &&
-    (await pendingRetraction(tx, snapshot.accountId, snapshot.subjectKey, live.id))
+    (await retainRetractionOrigin(tx, snapshot.accountId, snapshot.subjectKey, live.id))
   )
     return false;
   const root = members.find((row) => row.id === rootId);
@@ -414,24 +474,17 @@ async function expireSubject(
       row?.provider === "github" &&
       row.handoff === "awaiting_identity" &&
       row.canonicalDeliveryId &&
-      (await pendingRetraction(tx, accountId, row.subjectKey, row.canonicalDeliveryId))
+      (await retainRetractionOrigin(tx, accountId, row.subjectKey, row.canonicalDeliveryId))
     )
       return false;
     const proof = z
       .object({ semanticId: z.string(), semanticHash: z.string(), sender: z.string() })
       .safeParse(row?.winningContent?.retractedOriginal).data;
     if (
-      row?.tombstone &&
+      row?.provider === "github" &&
+      row.tombstone &&
       proof &&
-      (await replayable(
-        tx,
-        accountId,
-        sql`
-     frozen#>>'{authority,provider}'=${provider} and frozen#>>'{authority,repository,id}'=(${connectionKey.slice(FORGE_ROUTING_REPOSITORY_PREFIX.length)}::jsonb->>3)
-     and occurrence->>'subjectKey'=${subject} and occurrence#>>'{envelope,actor,providerUserId}'=${proof.sender}
-     and occurrence#>>'{routing,semanticId}'=${proof.semanticId} and occurrence#>>'{routing,semanticHash}'=${proof.semanticHash}
-    `,
-      ))
+      (await replayableOriginal(tx, accountId, row.subjectKey, connectionKey, proof))
     )
       return false;
   }
