@@ -1,3 +1,5 @@
+import { defaultAgentBranchName } from "@/lib/branch-name-template";
+import { COORDINATOR_WIRE_NAME } from "@/lib/task-status-agent";
 import { createStagedForgeMailboxJob } from "@/server/integrations/routing/mailbox";
 import { runtimeSpawnAttemptFromEffect } from "@/server/task-state/effects/runtime-spawn";
 import {
@@ -2040,6 +2042,7 @@ describePostgres("project remote storage", () => {
     [root.forgeRepoId, "a".repeat(40)],
     [prSibling.forgeRepoId, "b".repeat(40)],
   ]);
+  const commentAuthor = { id: 78, login: "forge-reviewer", type: "User" };
   const forgeActor = { id: 77, login: "forge-owner", type: "User" };
   const nativeIntegrationId = "legacy-native-app";
   const nativeInstallationId = 99;
@@ -3162,7 +3165,11 @@ describePostgres("project remote storage", () => {
                 ? { exists: true }
                 : { requiresSignedCommits: false };
             case "getCollaboratorPermission":
-              return { permission: "write", userId: String(forgeActor.id) };
+              return [forgeActor, commentAuthor].some(
+                ({ login, id }) => login === op.login && String(id) === op.userId,
+              )
+                ? { permission: "write", userId: op.userId }
+                : undefined;
             case "updateWebhookEvents":
               return null;
             case "verifyGitPatRepository":
@@ -3686,10 +3693,13 @@ describePostgres("project remote storage", () => {
                       repositoryId: repository.forgeRepoId,
                     },
                     worktree: {
+                      type: "Branch",
+                      branch: task.codeTarget
+                        ? prHead
+                        : defaultAgentBranchName(task, COORDINATOR_WIRE_NAME),
                       parentBranch: task.baseBranch,
                       ...(task.codeTarget
                         ? {
-                            branch: prHead,
                             expectedRemoteHeadSha: prHeads.get(repository.forgeRepoId),
                           }
                         : {}),
@@ -4029,12 +4039,33 @@ describePostgres("project remote storage", () => {
       expect(launches).toHaveLength(beforeMismatchLaunches);
 
       // Admit a new signed comment to the same issue and keep its author through replacement.
+      const authorId = "reviewer-member";
+      expect(authorId).not.toBe(patBinding.runAsUserId);
+      await db
+        .insert(users)
+        .values({ id: authorId, name: "Forge reviewer", email: "reviewer@example.test" });
+      await db.insert(members).values({
+        id: "reviewer-membership",
+        organizationId: owner.accountId,
+        userId: authorId,
+        role: "member",
+        createdAt: new Date(),
+      });
+      await db.insert(credentialAccounts).values({
+        id: "linked-forge-reviewer",
+        providerId: "github",
+        accountId: String(commentAuthor.id),
+        userId: authorId,
+        forgeLogin: commentAuthor.login,
+      });
       for (const drain of [false, true]) {
         const commentId = drain ? 1703 : 1702;
         const currentComment = {
           ...fixture.legacyComment,
+          sender: commentAuthor,
           comment: {
             ...fixture.legacyComment.comment,
+            user: commentAuthor,
             id: commentId,
             html_url: fixture.legacyComment.comment.html_url.replace("1701", String(commentId)),
           },
@@ -4069,7 +4100,7 @@ describePostgres("project remote storage", () => {
           taskId: fixture.prior.taskId,
           winningRevision: verifiedAt,
           winningContent: {
-            routingBasis: { originalId: canonicalId, originalUserId: patBinding.runAsUserId },
+            routingBasis: { originalId: canonicalId, originalUserId: authorId },
           },
         });
         const originalMail = () =>
@@ -4141,7 +4172,7 @@ describePostgres("project remote storage", () => {
                 dueAt: must(settled.settledAt, "edit transaction clock"),
                 drainedAt: null,
                 presentation: {
-                  obligation: { originalId: canonicalId, originalUserId: patBinding.runAsUserId },
+                  obligation: { originalId: canonicalId, originalUserId: authorId },
                 },
               },
             ]);
