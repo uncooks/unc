@@ -172,7 +172,7 @@ async function cancelIntake(tx: Tx, claim: Claim) {
       and(
         eq(deliveries.accountId, target.accountId),
         inArray(inbox.provider, ["github", "gitlab"]),
-        inArray(deliveries.status, ["pending", "awaiting_identity"]),
+        inArray(deliveries.status, ["pending", "held", "awaiting_identity"]),
         sql`${inbox.accessTarget}#>>'{frozen,mode}'='remote_ingress'`,
         project
           ? sql`(${inbox.accessTarget}#>>'{frozen,authority,anchor,projectId}'=${project} or
@@ -314,7 +314,13 @@ async function cancelInputs(tx: Tx, ids: string[]) {
 
 export async function claimRepositoryWork(tx: Tx, claim: Claim) {
   const ids = await projectsForDeletion(tx, claim);
+  if (claim.target.kind === "project") {
+    const { preserveRetiredOriginals } = await import("../integrations/routing/mutation-origin");
+    await preserveRetiredOriginals(tx, claim.target.accountId, claim.target.projectId);
+  }
   await cancelInputs(tx, ids);
+  const { drainMachine } = await import("../integrations/forge/machine-deletion");
+  await drainMachine(tx, claim.target.accountId, ids);
   await cancelIntake(tx, claim);
   return linkedOwners(tx, ids);
 }
@@ -348,7 +354,15 @@ export async function repositoryWorkSettled(tx: Tx, { target }: Claim) {
     await tx.execute(sql`select d.id from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id
   where d.account_id=${target.accountId} and i.provider in ('github','gitlab') and d.status<>'settled'
   and ${target.kind === "account" ? sql`true` : sql`(coalesce(d.destination_project_id,i.access_target#>>'{frozen,routing,owner,projectId}',d.create_project_id)=${target.projectId} or i.access_target#>>'{frozen,authority,anchor,projectId}'=${target.projectId})`} limit 1`);
-  return !unsupported.rows.length;
+  if (unsupported.rows.length) return false;
+  const { machineSettled } = await import("../integrations/forge/machine-deletion");
+  if (!(await machineSettled(tx, target.accountId, ids))) return false;
+  if (target.kind === "project") {
+    await tx.execute(
+      sql`update forge_identity_prompts set coordinates=jsonb_build_object('retired',coordinates#>>'{authority,provider}','expiresAt',coordinates#>>'{prompt,expiresAt}'),outbox_op_id=null where state='sent' and account_id=${target.accountId} and coordinates->'prompt' is not null and ${target.projectId} in (coordinates#>>'{authority,anchor,projectId}',coordinates#>>'{sourceAuthority,anchor,projectId}')`,
+    );
+  }
+  return true;
 }
 
 async function projectsForDeletion(tx: Tx, { target }: Pick<Claim, "target">) {

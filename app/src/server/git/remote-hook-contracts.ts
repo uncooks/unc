@@ -242,7 +242,7 @@ export const remoteHookDeliverySourceSchema = z.discriminatedUnion("kind", [
   }),
   remoteHookInstallationSourceSchema,
 ]);
-const fanoutInput = z.strictObject({
+const signedEvent = z.strictObject({
   version: z.literal(1),
   event: z.string().min(1).max(128),
   action: z.string().max(128).nullable(),
@@ -251,11 +251,11 @@ const fanoutInput = z.strictObject({
   payload: z.record(z.string(), jsonValueSchema),
   appSlug: z.string().min(1).max(256).optional(),
 });
-export const remoteHookInstallationEnvelopeSchema = fanoutInput.extend({
+export const remoteHookInstallationEnvelopeSchema = signedEvent.extend({
   installationId: repositoryId,
 });
 export type RemoteHookInstallationEnvelope = z.infer<typeof remoteHookInstallationEnvelopeSchema>;
-export const remoteHookRetryEnvelopeSchema = fanoutInput.extend({
+export const remoteHookRetryEnvelopeSchema = signedEvent.extend({
   deliveryId: z.string().min(1).max(1024),
   /** Standard Webhooks authenticates the GitLab message ID together with the body. */
   signedGitlabMessage: z.literal(true).optional(),
@@ -288,12 +288,22 @@ export const remoteHookTerminalOutcomeSchema = z.enum([
 export type RemoteHookTerminalOutcome = z.infer<typeof remoteHookTerminalOutcomeSchema>;
 
 export interface RemoteHookAdmittedDelivery {
+  selected?: NonNullable<
+    Awaited<
+      ReturnType<typeof import("@/server/integrations/forge/remote-authority").readForgeRemote>
+    >
+  > & { slug: string };
   input: RemoteHookRetryEnvelope;
   /** Ingress revalidates this authority independently of the authenticated source. */
   automation: RemoteAnchor | null;
 }
 
 export interface RemoteHookConsumer {
+  installation?: (
+    tx: Tx,
+    deliveries: readonly RemoteHookAdmittedDelivery[],
+    overflow: boolean,
+  ) => Promise<void>;
   (tx: Tx, delivery: RemoteHookAdmittedDelivery): Promise<"admitted" | "duplicate" | "rejected">;
   /** DB-only, after transport authentication and once per initially bound target. */
   firstBind?: (tx: Tx, delivery: RemoteHookAdmittedDelivery) => Promise<ForgeRoutingSnapshot>;

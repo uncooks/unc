@@ -463,6 +463,26 @@ async function expireSubject(
       (await retainHeldOrigin(tx, accountId, row.subjectKey, row.canonicalDeliveryId))
     )
       return false;
+    const disposed = z
+      .object({
+        semanticId: z.string(),
+        semanticHash: z.string(),
+        sender: z.string(),
+        subject: z.string(),
+      })
+      .safeParse(row?.winningContent?.retiredOriginal).data;
+    if (disposed) {
+      if (await replayableOriginal(tx, accountId, disposed.subject, connectionKey, disposed))
+        return false;
+      if (
+        (
+          await tx.execute(
+            sql`select 1 from integration_inbox i join integration_inbox_deliveries d on d.inbox_id=i.id where i.account_id=${accountId} and i.provider=${provider} and i.subject_key=${disposed.subject} and i.access_target#>>'{frozen,routing,semanticHash}'=${disposed.semanticHash} and d.status<>'settled' limit 1`,
+          )
+        ).rows.length
+      )
+        return false;
+    }
     const proof = z
       .object({ semanticId: z.string(), semanticHash: z.string(), sender: z.string() })
       .safeParse(row?.winningContent?.retractedOriginal).data;

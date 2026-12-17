@@ -86,7 +86,10 @@ export class ForgeOAuthTokenError extends Error {
  */
 export interface ForgeTokenMinter {
   /** Live diagnostic App capabilities; optional for remote minters without metadata support. */
-  getApp?(signal?: AbortSignal): Promise<GithubAppMetadata>;
+  getApp?(
+    signal?: AbortSignal,
+    fence?: InstallationTokenOptions["mintFence"],
+  ): Promise<GithubAppMetadata>;
   /**
    * Installation token for one GitHub App installation, optionally narrowed.
    * `signal` bounds this caller's wait only; issuance shared with other
@@ -107,9 +110,14 @@ export interface ForgeTokenMinter {
   listAppHookDeliveries(
     cursor: string | null,
     signal?: AbortSignal,
+    fence?: InstallationTokenOptions["mintFence"],
   ): Promise<GithubAppHookDeliveryPage>;
   /** Ask GitHub to redeliver one App webhook delivery. */
-  redeliverAppHookDelivery(deliveryId: number, signal?: AbortSignal): Promise<void>;
+  redeliverAppHookDelivery(
+    deliveryId: number,
+    signal?: AbortSignal,
+    fence?: InstallationTokenOptions["mintFence"],
+  ): Promise<void>;
   /** Resolve config before acquiring a credential-account lock. The handle contains no serializable secrets. */
   resolveOAuthClient(
     provider: ForgeOAuthProvider,
@@ -259,8 +267,11 @@ export class InAppForgeTokenMinter implements ForgeTokenMinter {
     );
   }
 
-  async getApp(signal?: AbortSignal): Promise<GithubAppMetadata> {
-    return (await this.githubApp()).client.getApp(signal);
+  async getApp(
+    signal?: AbortSignal,
+    fence?: InstallationTokenOptions["mintFence"],
+  ): Promise<GithubAppMetadata> {
+    return (await this.githubApp()).client.getApp(signal, fence);
   }
 
   async getInstallation(
@@ -274,12 +285,17 @@ export class InAppForgeTokenMinter implements ForgeTokenMinter {
   async listAppHookDeliveries(
     cursor: string | null,
     signal?: AbortSignal,
+    fence?: InstallationTokenOptions["mintFence"],
   ): Promise<GithubAppHookDeliveryPage> {
-    return (await this.githubApp()).client.listHookDeliveries(cursor, signal);
+    return (await this.githubApp()).client.listHookDeliveries(cursor, signal, fence);
   }
 
-  async redeliverAppHookDelivery(deliveryId: number, signal?: AbortSignal): Promise<void> {
-    await (await this.githubApp()).client.redeliverHookDelivery(deliveryId, signal);
+  async redeliverAppHookDelivery(
+    deliveryId: number,
+    signal?: AbortSignal,
+    fence?: InstallationTokenOptions["mintFence"],
+  ): Promise<void> {
+    await (await this.githubApp()).client.redeliverHookDelivery(deliveryId, signal, fence);
   }
 
   async resolveOAuthClient(

@@ -50,8 +50,6 @@ export function pendingWork(tx: Tx, scope = sql.empty(), all = false) {
  or (manual_block is not null and (manual_block->>'generation') is distinct from (manual_resolution->>'generation'))
  union all select 'delivery recovery',id,array[project_id] from webhook_deliveries
  where status<>'done' or recovery_claim_token is not null or lease_until>now() or recovery_claim_until>now()
- union all select 'installation target admission',jsonb_build_array(receipt_id,remote_id)::text,null from webhook_installation_targets
- where outcome is null or claim_token is not null or claim_until is not null
  union all select 'forge delivery',d.id::text,array[d.destination_project_id,d.create_project_id,(select t.project_id from tasks t where t.id=d.task_id),(select t.project_id from tasks t where t.id=i.task_id)] from integration_inbox_deliveries d
  join integration_inbox i on i.id=d.inbox_id where i.provider in ('github','gitlab') and d.status<>'settled'
  union all select 'forge send',id::text,array[project_id,(select t.project_id from tasks t where t.id=integration_outbox.task_id)] from integration_outbox
