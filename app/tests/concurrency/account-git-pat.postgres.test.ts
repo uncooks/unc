@@ -2970,6 +2970,12 @@ describePostgres("account Git PAT authority races", () => {
     ["project", false, "expired"],
     ["project", false, "replaced"],
     ["project", false, "deleting"],
+    ["account", false, "account deletion"],
+    ["project", false, "survivor"],
+    ["project", true, "survivor"],
+    ["project", false, "rollback"],
+    ["project", true, "rollback"],
+    ["project", false, "shared retry"],
   ] as const)(
     "pinned CI ordinary drain fences green release after a short %s lock (new demand: %s, %s)",
     async (lock, renew, state) => {
@@ -2981,6 +2987,31 @@ describePostgres("account Git PAT authority races", () => {
           : null;
       const request = peer && (await armFixtureRequest(peer));
       const sends = (peer ?? f).sends;
+      const survivor = state === "survivor" || state === "shared retry";
+      const shared = survivor || state === "rollback";
+      const deleting = survivor || state === "deleting";
+      const priorFailure = state === "shared retry";
+      if (shared && peer) {
+        if (priorFailure)
+          await writer.query(
+            "update account_integration_projects set account_integration_id=$1 where account_integration_id=$2 and project_id=$3",
+            [f.baseline.integrationId, peer.baseline.integrationId, peer.projectId],
+          );
+        expect(await peer.demand()).toBe(true);
+        expect(await f.demand()).toBe(true);
+        if (priorFailure) {
+          peer.replies.push({
+            ok: false,
+            error: { class: "transient", httpStatus: 503, message: "unavailable" },
+          });
+          expect(await f.run()).toMatchObject({ retryAttempts: 1 });
+          await writer.query("update forge_ci_head_states set retry_not_before=to_timestamp(1)");
+        }
+      }
+      const causes = () => f.db.select().from(externalFailureCauses);
+      const evidence = await causes();
+      if (priorFailure) expect(evidence).toMatchObject([{ failureCount: 1, episode: 0 }]);
+      const initialSends = sends.length;
       await writer.query("update forge_ci_head_states set due_at=to_timestamp(1)");
       const m = machine();
       const committed = makeGate(),
@@ -2988,6 +3019,8 @@ describePostgres("account Git PAT authority races", () => {
         independent = makeGate();
       const complete = m.ci.complete.bind(m.ci);
       vi.spyOn(m.ci, "complete").mockImplementationOnce(async (...args) => {
+        expect(args[0].reader.projectId).toBe(f.projectId);
+        expect(args[0].owners).toHaveLength(shared ? 2 : 1);
         committed.arrive();
         await committed.released;
         await complete(...args);
@@ -3009,7 +3042,7 @@ describePostgres("account Git PAT authority races", () => {
         await awaitGateBeforeSettle(committed, pass, "green committed");
         const green = await f.read();
         expect(green.inventoryStatus).toBe("passed");
-        if (renew) expect(await f.demand()).toBe(true);
+        if (renew) expect(await (shared && peer ? peer : f).demand()).toBe(true);
         before = await f.read();
         if (renew) {
           expect(before.demandRevision).toBeGreaterThan(green.demandRevision);
@@ -3029,14 +3062,19 @@ describePostgres("account Git PAT authority races", () => {
         committed.release();
         if (request) {
           await awaitGateBeforeSettle(independent, pass, "independent PR poll committed");
-          expect(sends).toEqual(["readCommitChecks", "getPullRequest"]);
+          expect(sends.slice(initialSends)).toEqual(["readCommitChecks", "getPullRequest"]);
         }
         await awaitGateBeforeSettle(retry, pass, "release yielded");
         expect(await f.read()).toEqual(before);
-        if (state === "deleting") {
+        if (deleting || state === "rollback") {
           await holder.query(
             "update projects set canvas_deletion_started_at=clock_timestamp() where id=$1",
             [f.projectId],
+          );
+        } else if (state === "account deletion") {
+          await holder.query(
+            "update accounts set deletion_started_at=clock_timestamp() where id=$1",
+            [accountId],
           );
         } else if (state !== "live") {
           await writer.query(
@@ -3048,7 +3086,7 @@ describePostgres("account Git PAT authority races", () => {
           before = await f.read();
         }
       } finally {
-        await holder.query(state === "deleting" ? "commit" : "rollback");
+        await holder.query(deleting || state === "account deletion" ? "commit" : "rollback");
         committed.release();
         retry.release();
         await pass.finally(() => {
@@ -3058,7 +3096,7 @@ describePostgres("account Git PAT authority races", () => {
       }
       if (!before.claimUntil) throw Error("missing green lease");
       const released = await f.read();
-      if (state !== "live") {
+      if (!shared && state !== "live") {
         expect(released).toEqual(before);
         expect(sends.filter((op) => op === "readCommitChecks")).toHaveLength(1);
         return;
@@ -3068,17 +3106,31 @@ describePostgres("account Git PAT authority races", () => {
       );
       const next = await m.ci.claim(f.id, pastLease);
       expect(await f.read()).toMatchObject({
-        retryAttempts: 0,
-        retryLastError: null,
-        retryNotBefore: null,
+        retryAttempts: before.retryAttempts,
+        retryLastError: before.retryLastError,
+        retryNotBefore: before.retryNotBefore,
       });
-      expect(released).toEqual({ ...before, claimToken: null, claimUntil: null });
-      if (renew) {
+      expect(released).toEqual({
+        ...before,
+        claimToken: null,
+        claimUntil: null,
+        dueAt: survivor && !renew ? (expect.any(Date) as Date) : before.dueAt,
+      });
+      if (priorFailure) expect(await causes()).toEqual(evidence);
+      if (renew || survivor) {
         if (!next) throw Error("lost fresh demand");
+        if (shared) expect(next.reader.projectId).toBe(peer?.projectId);
+        if (survivor) expect(next.owners.map((o) => o.taskId)).toEqual([peer?.taskId]);
         await m.ci.complete(next, await m.ci.run(next));
         expect(await m.ci.claim(f.id, pastLease)).toBeNull();
       } else expect(next).toBeNull();
-      expect(sends.filter((op) => op === "readCommitChecks")).toHaveLength(renew ? 2 : 1);
+      if (priorFailure)
+        expect(await causes()).toMatchObject([
+          { id: evidence[0]?.id, failureCount: 0, episode: 1 },
+        ]);
+      expect(sends.slice(initialSends).filter((op) => op === "readCommitChecks")).toHaveLength(
+        renew || survivor ? 2 : 1,
+      );
       expect(await f.read()).toMatchObject({
         inventoryStatus: "passed",
         coveredDemandRevision: before.demandRevision,
