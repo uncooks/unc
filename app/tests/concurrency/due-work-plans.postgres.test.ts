@@ -1668,6 +1668,9 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
   it("seeks the first and resumed expired and blocked exhaustion pages with the default planner", async () => {
     if (!observer) throw new Error("Missing observer");
     const { accountId } = await scaffoldTask(db, { withWorker: false });
+    // The suppression-ledger control rolls back thousands of blocked links.
+    // Isolate those dead index entries before inserting the live seek fixture.
+    await observer.query("VACUUM (ANALYZE, INDEX_CLEANUP ON) external_failure_blocked_work");
     let committed = false;
     await observer.query("BEGIN");
     try {
