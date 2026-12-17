@@ -876,6 +876,7 @@ function expectStart(config: AgentConfig) {
       model: config.model,
       ...(config.effort ? { effort: config.effort } : {}),
       action: startAction,
+      ...(repo.server.legacy ? {} : { expectedCardChangeSeq: repo.server.cardChangeSeq }),
     },
     "Starting…",
   );
@@ -1909,7 +1910,13 @@ describe("repository pair in a project with remotes", () => {
       },
     );
     fakes.setTaskKind.mockImplementation(
-      (input: KindWrite & { expectedCardChangeSeq?: number }) => {
+      (
+        input: KindWrite & {
+          expectedCardChangeSeq?: number;
+          remoteId?: string;
+          baseBranch?: string;
+        },
+      ) => {
         if (input.expectedCardChangeSeq !== undefined) {
           const server = repo.server;
           if (input.expectedCardChangeSeq !== server.cardChangeSeq)
@@ -1924,13 +1931,13 @@ describe("repository pair in a project with remotes", () => {
                 ? null
                 : keeps
                   ? server.remoteId
-                  : (remote?.id ?? null),
+                  : (input.remoteId ?? remote?.id ?? null),
             baseBranch:
               input.deliverable === "answer"
                 ? null
                 : keeps
                   ? server.baseBranch
-                  : (remote?.defaultBranch ?? null),
+                  : (input.baseBranch ?? remote?.defaultBranch ?? null),
           };
         }
         applyKindWrite(input);
@@ -2024,7 +2031,7 @@ describe("repository pair in a project with remotes", () => {
   }
 
   const pairWrite = (baseBranch: string, expectedCardChangeSeq: number, remoteId?: string) => [
-    { ...scope, baseBranch, expectedCardChangeSeq, ...(remoteId ? { remoteId } : {}) },
+    { ...scope, baseBranch, expectedCardChangeSeq, remoteId: remoteId ?? "r-origin" },
   ];
   const checkedPairs = () =>
     fakes.checkBranch.mock.calls.map(([input]) => {
@@ -2214,7 +2221,14 @@ describe("repository pair in a project with remotes", () => {
     ui.type().onValueChange?.(["code"]);
     await ui.settle();
     expect(fakes.setTaskKind.mock.calls).toEqual([
-      [{ ...kindWrite("code")[0], expectedCardChangeSeq: 5 }],
+      [
+        {
+          ...kindWrite("code")[0],
+          remoteId: "r-origin",
+          baseBranch: "main",
+          expectedCardChangeSeq: 5,
+        },
+      ],
     ]);
     // The Type change is not done until the setup shows it: no pair edit yet.
     expect(ui.pair()).toMatchObject({
@@ -2263,6 +2277,60 @@ describe("repository pair in a project with remotes", () => {
     expect(ui.pair().value).toEqual({ remoteId: "r-another", branch: "release/next" });
   });
 
+  it("pins the Type preview even if Make Default overlaps its refresh", async () => {
+    task = { ...task, deliveryCode: "not_required", baseBranch: null };
+    serveRepository({ ...convertedSetup, remoteId: null, baseBranch: null });
+    await observeTaskMeta();
+    const ui = pairUi();
+    await ui.settle();
+    const held = Promise.withResolvers<undefined>();
+    fakes.fetchSetup.mockImplementationOnce(async () => {
+      await held.promise;
+      return serveSetup();
+    });
+    ui.type().onValueChange?.(["code"]);
+    await ui.settle();
+    expect(ui.pair().value).toEqual({ remoteId: "r-origin", branch: "main" });
+    repo.server = {
+      ...repo.server,
+      remotes: repo.server.remotes.map((r) => ({ ...r, isDefault: !r.isDefault })),
+    };
+    held.resolve(undefined);
+    await ui.settle();
+    expect(fakes.setTaskKind).toHaveBeenCalledExactlyOnceWith({
+      ...kindWrite("code")[0],
+      remoteId: "r-origin",
+      baseBranch: "main",
+      expectedCardChangeSeq: 5,
+    });
+    expect(ui.pair().value).toEqual({ remoteId: "r-origin", branch: "main" });
+  });
+
+  it("pins a cleared branch to the displayed default across a refresh", async () => {
+    serveRepository({ ...convertedSetup, baseBranch: "develop" });
+    const ui = pairUi();
+    await ui.settle();
+    await ui.choose({ remoteId: "r-origin", branch: "" });
+    repo.server = {
+      ...repo.server,
+      remotes: repo.server.remotes.map((r) => ({ ...r, defaultBranch: "changed" })),
+    };
+    await ui.commit();
+    expect(fakes.update.mock.calls).toEqual([pairWrite("main", 5, "r-origin")]);
+    expect(ui.pair().value).toEqual({ remoteId: "r-origin", branch: "main" });
+  });
+
+  it("refuses Code when the last remote is retired", async () => {
+    task = { ...task, deliveryCode: "not_required", baseBranch: null };
+    serveRepository({ ...convertedSetup, remoteId: null, baseBranch: null, remotes: [] });
+    const ui = pairUi();
+    await ui.settle();
+    expect(ui.pick("task-setup-deliverable-code").disabled).toBe(true);
+    ui.type().onValueChange?.(["code"]);
+    await ui.settle();
+    expect(fakes.setTaskKind).not.toHaveBeenCalled();
+  });
+
   it("previews the default pair while Other → Code is written, and hides it when refused", async () => {
     task = { ...task, deliveryCode: "not_required", baseBranch: null };
     serveRepository({ ...convertedSetup, remoteId: null, baseBranch: null });
@@ -2294,7 +2362,12 @@ describe("repository pair in a project with remotes", () => {
     await ui.settle();
     expect(fakes.setTaskKind.mock.calls.map(([input]) => input as object)).toEqual([
       { ...kindWrite("answer")[0], expectedCardChangeSeq: 5 },
-      { ...kindWrite("code")[0], expectedCardChangeSeq: 6 },
+      {
+        ...kindWrite("code")[0],
+        remoteId: "r-origin",
+        baseBranch: "main",
+        expectedCardChangeSeq: 6,
+      },
     ]);
     expect(ui.pair()).toMatchObject({
       value: { remoteId: "r-origin", branch: "main" },
@@ -2753,7 +2826,13 @@ describe("repository pair in a project with remotes", () => {
     expect(fakes.enqueue).not.toHaveBeenCalled();
     setupRead.resolve(undefined);
     await ui.settle();
-    expect(fakes.errorToast).not.toHaveBeenCalled();
+    expect(fakes.errorToast).toHaveBeenCalledWith(
+      "Repository selection changed; reload and retry.",
+    );
+    expect(fakes.enqueue).not.toHaveBeenCalled();
+    expect(ui.pair().value).toEqual({ remoteId: "r-another", branch: "main" });
+    ui.go();
+    await ui.advance();
     expect(checkedPairs()).toEqual(["r-origin:main", "r-another:main"]);
     expectStart(basic);
   });
@@ -2851,7 +2930,14 @@ describe("repository pair in a project with remotes", () => {
     held.resolve(undefined);
     await ui.settle();
     expect(fakes.setTaskKind.mock.calls).toEqual([
-      [{ ...kindWrite("code")[0], expectedCardChangeSeq: 5 }],
+      [
+        {
+          ...kindWrite("code")[0],
+          remoteId: "r-origin",
+          baseBranch: "main",
+          expectedCardChangeSeq: 5,
+        },
+      ],
     ]);
     expect(ui.pair()).toMatchObject({
       value: { remoteId: "r-origin", branch: "main" },
@@ -2875,7 +2961,14 @@ describe("repository pair in a project with remotes", () => {
     ui.type().onValueChange?.(["code"]);
     await ui.settle();
     expect(fakes.setTaskKind.mock.calls).toEqual([
-      [{ ...kindWrite("code")[0], expectedCardChangeSeq: 5 }],
+      [
+        {
+          ...kindWrite("code")[0],
+          remoteId: "r-origin",
+          baseBranch: "main",
+          expectedCardChangeSeq: 5,
+        },
+      ],
     ]);
   });
 
@@ -4990,7 +5083,7 @@ describe("repository pair in a project with remotes", () => {
         async (action) => {
           task = { ...task, deliveryCode: "required" };
           serveRepository(pinnedToB);
-          const held = Promise.withResolvers<void>();
+          const held = Promise.withResolvers<undefined>();
           if (action === "double")
             fakes.publicKey.mockReturnValueOnce(held.promise.then(() => ({})));
           else fakes.seal.mockReturnValueOnce(held.promise);
@@ -5007,7 +5100,7 @@ describe("repository pair in a project with remotes", () => {
               break;
             case "navigate":
               Object.assign(route, { taskId: "task-2" });
-              ui.render();
+              void ui.render();
               break;
             case "unmount":
               ui.unmount();
@@ -5023,10 +5116,10 @@ describe("repository pair in a project with remotes", () => {
                   { ...gitlabRemote, webUrl: "https://gitlab.com/group/other" },
                 ],
               });
-              ui.render();
+              void ui.render();
               break;
           }
-          held.resolve();
+          held.resolve(undefined);
           await vi.advanceTimersByTimeAsync(0);
           expect(fakes.publicKey).toHaveBeenCalledOnce();
           expect(fakes.seal).toHaveBeenCalledOnce();

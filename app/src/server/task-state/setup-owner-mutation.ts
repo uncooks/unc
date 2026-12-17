@@ -326,7 +326,11 @@ export async function commitSetupTaskEditReport(
         if (Object.keys(patch).length === 0) {
           await saveProvision(task);
           await hooks.beforeCommit?.(ownerTx, task, task);
-          return { value: { task, changed: false, pairChanged: false }, sources: [] };
+          const changed = !!hooks.goalBaseProvision;
+          return {
+            value: { task, changed, pairChanged: false },
+            sources: changed ? ["tasks"] : [],
+          };
         }
         const updated = await writeExactTaskPatch(ownerTx, task, patch);
         await saveProvision(updated);

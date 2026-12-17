@@ -1442,6 +1442,15 @@ async function pinnedProject(db: TestDb, { withB = true } = {}) {
   const b = withB ? await addB() : null;
   const session = { db, session: { user: { id: s.userId }, session: {} } } as never;
   const tasksApi = taskRouter.createCaller(session);
+  const browser = taskOrchestrationRouter.createCaller(session);
+  const command = async (task: { id: string }) => ({
+    projectId: s.projectId,
+    taskId: task.id,
+    runtimeId: input.runtimeId,
+    adapterType: "claude" as const,
+    model: "opus",
+    ...(await actionCredentials(db, task.id, "start_task")),
+  });
   const projectApi = projectRouter.createCaller(session);
   let number = 10;
   async function read(id: string) {
@@ -1532,6 +1541,8 @@ async function pinnedProject(db: TestDb, { withB = true } = {}) {
     credentialId,
     coverage,
     tasksApi,
+    browser,
+    command,
     projectApi,
     read,
     create,
@@ -1777,6 +1788,60 @@ describe("goal base consent and branch policy", () => {
     }
   });
 
+  it("rejects stale and cursorless editor starts across competing pair and Type saves", async () => {
+    const { db, pglite } = await createTestDatabase();
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    try {
+      const p = await pinnedProject(db);
+      vi.mocked(checkSelectedBaseBranch).mockResolvedValue({ exists: true });
+      const target = await p.create("regular", "main");
+      const queue = async () => ({
+        ...(await p.command(target)),
+        expectedCardChangeSeq: (await p.setup(target)).cardChangeSeq,
+      });
+      const before = await queue();
+      await p.tasksApi.update({
+        ...p.scope(target),
+        remoteId: p.a.id,
+        baseBranch: "main",
+        expectedCardChangeSeq: before.expectedCardChangeSeq,
+      });
+      const after = await queue();
+      expect(after.expectedCardChangeSeq).toBeGreaterThan(before.expectedCardChangeSeq);
+      const start = (command: Awaited<ReturnType<typeof p.command>>) =>
+        deferredPostCommitWork.run([], () => p.browser.startTask(command));
+      await expect(start(before)).rejects.toMatchObject({ code: "CONFLICT" });
+      await expect(start(await p.command(target))).rejects.toMatchObject({ code: "CONFLICT" });
+      await p.tasksApi.setTaskKind({
+        ...p.scope(target),
+        kind: "regular",
+        deliverable: "answer",
+        expectedCardChangeSeq: after.expectedCardChangeSeq,
+      });
+      await expect(start(after)).rejects.toMatchObject({ code: "CONFLICT" });
+      await expect(start(await p.command(target))).rejects.toMatchObject({ code: "CONFLICT" });
+      expect(await p.effectsOf(target)).toEqual([]);
+      const now = await queue();
+      await expect(start(now)).resolves.toMatchObject({ commandOutcome: { state: "accepted" } });
+      const manager = await p.create("regular", "main", {
+        kind: "manager",
+        remoteId: null,
+        baseBranch: null,
+        deliveryCode: "not_required",
+      });
+      const immediate = await p.command(manager);
+      await expect(start(immediate)).resolves.toMatchObject({
+        commandOutcome: { state: "accepted" },
+      });
+      await expect(start(immediate)).resolves.toMatchObject({
+        commandOutcome: { commandId: immediate.commandId },
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("provisions a consented missing base only after its own fresh clear, from the consented source", async () => {
     const { db, pglite } = await createTestDatabase();
     vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
@@ -1868,10 +1933,14 @@ describe("goal base consent and branch policy", () => {
       // Consent, then B's default moves: creation keeps the consented source.
       await p.consent(unconsented);
       await p.setRemoteDefault(b.id, "develop");
-      const commandId = ulid();
-      const first = await deferredPostCommitWork.run([], async () =>
-        executeCanonicalFirstStart(db, p.startInput(await p.read(unconsented.id), commandId)),
-      );
+      const checked = await p.setup(unconsented);
+      const go = {
+        ...(await p.command(unconsented)),
+        expectedCardChangeSeq: checked.cardChangeSeq,
+      };
+      const submit = () => deferredPostCommitWork.run([], () => p.browser.startTask(go));
+      const first = await submit();
+      expect(first.commandOutcome).toMatchObject({ state: "accepted", commandId: go.commandId });
       const [provision] = (await p.effectsOf(unconsented)).filter(
         ({ effectKind }) => effectKind === "base_branch_provision",
       );
@@ -1887,11 +1956,7 @@ describe("goal base consent and branch policy", () => {
       expect(push.mock.contexts[0]).toMatchObject({ repository: { forgeRepoId: "19" } });
       expect(await storedRule("feat/x-y")).toBe(false);
       const effectIds = (await p.effectsOf(unconsented)).map(({ id }) => id);
-      await expect(
-        deferredPostCommitWork.run([], async () =>
-          executeCanonicalFirstStart(db, p.startInput(await p.read(unconsented.id), commandId)),
-        ),
-      ).resolves.toMatchObject({ agentId: first.agentId, replayed: true });
+      await expect(submit()).resolves.toMatchObject({ agentId: first.agentId });
       expect((await p.effectsOf(unconsented)).map(({ id }) => id)).toEqual(effectIds);
       expect(push).toHaveBeenCalledOnce();
       await p.setRemoteDefault(b.id, "main");

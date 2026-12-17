@@ -192,7 +192,7 @@ interface BranchDraft {
    * acknowledged then. A later acknowledgement moves the basis to that
    * write's expected pair.
    */
-  repository?: { remoteId: string; basis: RepositoryPair | null; acks: number };
+  repository?: { remoteId: string; fallback: string; basis: RepositoryPair | null; acks: number };
 }
 
 interface BranchSubmission extends BranchDraft {
@@ -214,7 +214,11 @@ function sameBranchDraft(a: BranchDraft | undefined, b: BranchDraft): boolean {
  * Go cannot start. A checked pair carries `admit`, which says at the last
  * moment before the start is queued whether the verdict still holds.
  */
-type RepositoryGate = "scalar" | "verified" | "restart" | "stop" | { admit: () => boolean };
+type RepositoryGate =
+  | "scalar"
+  | "restart"
+  | "stop"
+  | { expectedCardChangeSeq: number; admit: () => boolean };
 
 /** One Go press: how often its branch check was read again for an outdated answer. */
 interface StartAttempt {
@@ -1427,6 +1431,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     kind: TaskKind;
     deliveryCode: TaskDeliveryCode;
     intent: number;
+    preview?: RepositoryPair;
   }
   const identityEditable =
     task != null &&
@@ -1469,7 +1474,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
           }
         : undefined;
     }),
-    commit: async ({ workflowId: id, kind, deliveryCode, intent }): Promise<void> => {
+    commit: async ({ workflowId: id, kind, deliveryCode, intent, preview }): Promise<void> => {
       editGuard();
       if (!id) throw new Error("Pick a workflow");
       const current = identityCtl.getAcknowledged();
@@ -1483,8 +1488,12 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
         // Code needs a ready repository: the selected remote's, read just
         // now, with remotes; the project's connection without.
         if (toCode && setup && !setup.legacy) {
-          const unavailable = codeUnavailableReason(setup);
-          if (unavailable !== null) throw new Error(unavailable);
+          const unavailable = preview ? repositoryAccessProblem(setup, preview.remoteId) : null;
+          if (unavailable) throw new Error(repositoryAccessMessage(unavailable));
+          if (!preview) {
+            const problem = codeUnavailableReason(setup);
+            if (problem) throw new Error(problem);
+          }
         } else if (toCode && !projectCodeReady)
           throw new Error(codeBlockedReason ?? "Code tasks need a repository");
         if (setup && !setup.legacy) {
@@ -1493,8 +1502,10 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
               ? null
               : current.deliveryCode === "required"
                 ? savedRepositoryPair(setup)
-                : defaultRepositoryPair(setup);
+                : (preview ?? defaultRepositoryPair(setup));
+          if (toCode && !expected) throw new Error(REPOSITORY_UNAVAILABLE);
           await setTaskKind.mutateAsync({
+            ...(toCode ? expected : {}),
             ...scope,
             kind,
             workflowId: id,
@@ -1530,7 +1541,13 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     // typed before that must not be retired as unchanged meanwhile.
     if (next.deliveryCode === "not_required") pendingAnswers.current.add(intent);
     setIntent(null);
-    void identityCtl.set({ ...next, intent }).then(() => pendingAnswers.current.delete(intent));
+    const preview =
+      next.deliveryCode === "required" && converted && repository.confirmed
+        ? (identityCtl.value.preview ?? defaultRepositoryPair(converted) ?? undefined)
+        : undefined;
+    void identityCtl
+      .set({ ...next, intent, preview })
+      .then(() => pendingAnswers.current.delete(intent));
   };
 
   if (observedType !== serverType) {
@@ -1637,7 +1654,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     : null;
   const typePreview =
     converted && identityPending && identityCtl.getAcknowledged().deliveryCode !== "required"
-      ? defaultRepositoryPair(converted)
+      ? (identityCtl.value.preview ?? defaultRepositoryPair(converted))
       : null;
   const restingPair = converted
     ? (typePreview ?? savedPair ?? defaultRepositoryPair(converted))
@@ -1647,8 +1664,14 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     : restingPair
       ? { remoteId: restingPair.remoteId, branch: restingPair.baseBranch }
       : null;
+  const fallback = editBaseBranch?.repository?.fallback;
   const shownPair =
-    converted && shownPairDraft ? resolveRepositoryPair(converted, shownPairDraft) : null;
+    converted && shownPairDraft
+      ? resolveRepositoryPair(converted, {
+          ...shownPairDraft,
+          branch: shownPairDraft.branch.trim() || (fallback ?? ""),
+        })
+      : null;
   const repositoryProblem =
     converted && shownPairDraft && !converted.local
       ? repositoryAccessProblem(converted, shownPairDraft.remoteId)
@@ -1916,7 +1939,10 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       const setup = repository.readCached() ?? repositorySetup;
       if (!setup || setup.legacy) return false;
       return samePair(
-        resolveRepositoryPair(setup, { remoteId: draft.repository.remoteId, branch: draft.value }),
+        resolveRepositoryPair(setup, {
+          remoteId: draft.repository.remoteId,
+          branch: draft.value.trim() || draft.repository.fallback,
+        }),
         acknowledgedPair(setup),
       );
     }
@@ -1964,7 +1990,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     }
     const pair = resolveRepositoryPair(setup, {
       remoteId: draft.remoteId,
-      branch: submission.value,
+      branch: submission.value || draft.fallback,
     });
     if (!pair) throw new Error(REPOSITORY_UNAVAILABLE);
     if (samePair(pair, saved)) {
@@ -1975,10 +2001,8 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     try {
       ({ repositoryPairRevision: revision } = await updateBaseBranchMut.mutateAsync({
         ...scope,
-        baseBranch: submission.value,
+        ...pair,
         expectedCardChangeSeq: setup.cardChangeSeq,
-        // One remote is implied; several need the choice.
-        ...(repositoryRowLayout(setup) === "multi" ? { remoteId: pair.remoteId } : {}),
       }));
     } catch (error) {
       // The draft stays for the next commit or Go, against a fresh revision.
@@ -2125,12 +2149,12 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       ...(intent ? { intentId: intent.id } : {}),
       repository: {
         remoteId: next.remoteId,
+        fallback: remote?.defaultBranch ?? "",
         basis: current ? current.basis : acknowledgedPair(converted),
         acks: current ? current.acks : repositoryWrites.current.acks,
       },
     };
-    // The typed text stays until the commit: a cleared field resolves to the
-    // default only when it is written, so the user can type into it.
+    // Keep the text editable but freeze the default shown for a blank field.
     if (
       saved?.remoteId === next.remoteId &&
       saved.baseBranch === next.branch &&
@@ -2867,15 +2891,28 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       return "stop";
     }
     if (!holds() || repository.cardAhead(setup.cardChangeSeq)) return "restart";
-    if (setup.legacy || setup.local) return setup.legacy ? "scalar" : "verified";
+    if (setup.legacy) return "scalar";
+    const expectedCardChangeSeq = setup.cardChangeSeq;
+    const verified = {
+      expectedCardChangeSeq,
+      admit: () =>
+        holds() &&
+        !repository.cardAhead(expectedCardChangeSeq) &&
+        repository.readCached()?.cardChangeSeq === expectedCardChangeSeq,
+    };
+    if (converted && !samePair(acknowledgedPair(converted), savedRepositoryPair(setup))) {
+      toast.error(REPOSITORY_CHANGED);
+      return "stop";
+    }
+    if (setup.local || identityCtl.getAcknowledged().deliveryCode !== "required") return verified;
     const layout = repositoryRowLayout(setup);
-    if (layout === "none") return "verified";
+    if (layout === "none") return verified;
     if (layout === "unavailable") {
       toast.error(REPOSITORY_UNAVAILABLE);
       return "stop";
     }
     const pair = savedRepositoryPair(setup) ?? defaultRepositoryPair(setup);
-    if (!pair) return "verified";
+    if (!pair) return verified;
     const problem = repositoryAccessProblem(setup, pair.remoteId);
     if (problem) {
       toast.error(repositoryAccessMessage(problem));
@@ -2943,6 +2980,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       return "stop";
     };
     const admitAnswer = {
+      expectedCardChangeSeq,
       admit: () => allowed() && answered() && verdictStop(true) === null,
     };
     /**
@@ -2968,7 +3006,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
         if (access.state === "denied") return stopWith(access.message ?? REPOSITORY_UNVERIFIED);
         const stop = verdictStop(false);
         if (stop !== null) return stopWith(stop);
-        return { admit: () => allowed() && verdictStop(false) === null };
+        return { expectedCardChangeSeq, admit: () => allowed() && verdictStop(false) === null };
       }
       // The signed-commit policy is the pair's answer: it blocks only while
       // it counts.
@@ -3002,10 +3040,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     flushEdits,
     // A project without remotes keeps today's start, decided by the render.
     // Otherwise the task's setup decides, whatever the project summary says.
-    repositoryGate:
-      repositoryMode !== "legacy" && identityCtl.value.deliveryCode === "required"
-        ? repositoryGate
-        : null,
+    repositoryGate: repositoryMode !== "legacy" ? repositoryGate : null,
     /** A held setup is read again before anything is flushed. */
     setupHeld: () => repositoryMode !== "legacy" && repository.isHeld(),
     verifySetup: repository.fetchFresh,
@@ -3033,6 +3068,9 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
         "startTask",
         {
           ...scope,
+          ...(typeof gate === "object"
+            ? { expectedCardChangeSeq: gate.expectedCardChangeSeq }
+            : {}),
           adapterType: prefs.adapterId,
           model: prefs.model,
           ...(prefs.effort ? { effort: prefs.effort } : {}),
@@ -3650,7 +3688,15 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                   !converted.local &&
                   shownPairDraft ? (
                     <RepositoryPairField
-                      remotes={converted.remotes}
+                      remotes={
+                        fallback && !shownPairDraft.branch.trim()
+                          ? converted.remotes.map((r) =>
+                              r.id === shownPairDraft.remoteId
+                                ? { ...r, defaultBranch: fallback }
+                                : r,
+                            )
+                          : converted.remotes
+                      }
                       value={shownPairDraft}
                       disabled={pairDisabled}
                       held={!pairDisabled && pairHeld}
@@ -3673,7 +3719,8 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                       }
                       defaultBranch={
                         converted
-                          ? ((shownPairDraft &&
+                          ? (fallback ??
+                            (shownPairDraft &&
                               repositoryRemote(converted, shownPairDraft.remoteId)
                                 ?.defaultBranch) ??
                             null)

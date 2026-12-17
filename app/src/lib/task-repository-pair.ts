@@ -242,7 +242,8 @@ export function grantLineMessage(setup: RepositorySetup): string | null {
 export function codeUnavailableReason(setup: RepositorySetup): string | null {
   if (setup.legacy || setup.remoteId !== null) return null;
   const remote = setup.remotes.find(({ isDefault }) => isDefault);
-  if (!remote || remote.ready) return null;
+  if (!remote) return REPOSITORY_UNAVAILABLE;
+  if (remote.ready) return null;
   return `Code needs ${remote.name}: ${remote.problem ?? REPOSITORY_NOT_READY}`;
 }
 

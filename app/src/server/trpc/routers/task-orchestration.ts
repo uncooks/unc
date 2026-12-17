@@ -5365,6 +5365,7 @@ export const taskOrchestrationRouter = router({
     .input(
       z
         .object({
+          expectedCardChangeSeq: z.number().int().nonnegative().optional(),
           projectId: z.string().min(1),
           taskId: z.string().min(1),
           adapterType: runtimeAdapterTypeSchema,
@@ -5477,6 +5478,7 @@ export const taskOrchestrationRouter = router({
             autoResumeOnQuota: project.autoResumeOnQuota,
             action: {
               commandId: input.commandId,
+              editorCardChangeSeq: input.expectedCardChangeSeq ?? null,
             },
             ingress: "browser",
             onCommittedFirstStart: ({ eventId, effectId }) => {
