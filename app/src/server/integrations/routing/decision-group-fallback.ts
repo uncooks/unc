@@ -1,4 +1,10 @@
-import { and, asc, eq, inArray, or } from "drizzle-orm";
+import { lockRoutingAccountPrefix } from "./access-fence";
+import { effectiveInbox } from "./occurrence-preparation";
+import type { Tx } from "@/server/task-state/tx";
+import type { IntegrationDecisionGroup } from "@/server/db/json-types";
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
+import { routingDeliveryLaneSql } from "./delivery-lane";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
 import {
@@ -17,22 +23,29 @@ import { lockDecisionGroup } from "./decision-lock";
 import {
   assertDecisionGroupLease,
   initialDecisionGroup,
+  guardReplacement,
+  replacementOpen,
   decisionRoutingOutcome,
   finishedDecisionGroupDemand,
   decisionGroupDeadline,
-  lockDecisionMembers,
-  contiguousDecisionFrontier,
+  lockLiveDecisionMembers,
+  decisionProgress,
+  decisionProofPage,
+  decisionSkips,
+  liveDecisionMembers,
+  skipExpiredDecisionSequences,
 } from "./decision-group-state";
 import { lockRoutingKeys, releaseRoutingClaim } from "./claims";
 import { lockOriginalDestination } from "./mutations";
 import { planRouting } from "./processor";
-import { RoutingRetry, settleRoutingDelivery } from "./settlement";
+import { RoutingRetry, RoutingDeferred, settleRoutingDelivery } from "./settlement";
 
 /** A terminally failed outcome is retained; only the first unsettled member fails with it. */
 export async function failDecisionGroup(
-  db: AppDb,
+  db: AppDbOrTx,
   root: InboxDelivery,
   reason: string,
+  exhausted = false,
 ): Promise<void> {
   if (!root.decisionKey) return;
   const key = root.decisionKey;
@@ -62,10 +75,28 @@ export async function failDecisionGroup(
     await lockDecisionGroup(tx, key);
     if (outcome)
       await tx.select().from(tasks).where(eq(tasks.id, outcome.taskId)).for(TASK_ROW_LOCK);
-    const members = await lockDecisionMembers(tx, root);
+    const members = await lockLiveDecisionMembers(tx, root);
     const live = members.find((row) => row.id === root.id);
     if (!live?.decisionState) throw new RoutingRetry("decision_missing");
-    assertDecisionGroupLease(live, root.decisionClaimToken ?? "", await dueWorkTime(tx));
+    if (exhausted) {
+      if (
+        !live.decisionRetryGaveUpAt ||
+        live.decisionClaimToken ||
+        live.decisionRetryGaveUpAt.getTime() !== root.decisionRetryGaveUpAt?.getTime()
+      )
+        return;
+      const d = integrationInboxDeliveries;
+      const [reserved] = await tx
+        .update(d)
+        .set({
+          ...finishedDecisionGroupDemand,
+          decisionClaimToken: ulid(),
+          decisionClaimUntil: new Date((await dueWorkTime(tx)).getTime() + 60000),
+        })
+        .where(and(eq(d.id, root.id), routingDeliveryLaneSql("scalar")))
+        .returning({ id: d.id });
+      if (!reserved) return;
+    } else assertDecisionGroupLease(live, root.decisionClaimToken ?? "", await dueWorkTime(tx));
     const leader = members
       .filter((row) => row.status !== "settled" && row.reason !== "deleted_before_decision")
       .sort((a, b) => (a.decisionSequence ?? 0) - (b.decisionSequence ?? 0))[0];
@@ -91,21 +122,13 @@ export async function failDecisionGroup(
         .update(integrationInboxDeliveries)
         .set({ status: "settled" })
         .where(eq(integrationInboxDeliveries.id, deleted.id));
-    const settled = await tx
-      .select()
-      .from(integrationInboxDeliveries)
-      .where(
-        or(
-          eq(integrationInboxDeliveries.id, root.id),
-          eq(integrationInboxDeliveries.decisionGroupId, root.id),
-        ),
-      );
-    const through = contiguousDecisionFrontier(
-      settled,
-      live.decisionState.drainedThrough,
-      "drained",
-      0,
-      live.decisionState.expiredSequences,
+    const drained = await decisionProgress(tx, live, live.decisionState, "drained");
+    const through = drained.through;
+    const runtime = await decisionProgress(
+      tx,
+      live,
+      { ...live.decisionState, drainedThrough: through },
+      "runtime",
     );
     const remaining = members.some(
       (row) =>
@@ -131,19 +154,15 @@ export async function failDecisionGroup(
         status: "settled",
         settledAt: live.settledAt ?? dbNow(),
         decisionReserved: remaining,
-        ...(remaining ? { decisionDueAt: dbNow() } : finishedDecisionGroupDemand),
+        ...(exhausted || !remaining ? finishedDecisionGroupDemand : {}),
+        ...(remaining || runtime.more || drained.more ? { decisionDueAt: dbNow() } : {}),
         decisionState: {
           ...live.decisionState,
           phase: "failed",
           failure: reason,
           drainedThrough: through,
           fallbackThrough: through,
-          runtimeThrough: contiguousDecisionFrontier(
-            settled,
-            live.decisionState.runtimeThrough,
-            "runtime",
-            through,
-          ),
+          runtimeThrough: runtime.through,
         },
         routingTrace: [...live.routingTrace.slice(-63), { step: "decision_activation", reason }],
       })
@@ -163,6 +182,74 @@ export async function failDecisionGroup(
   });
 }
 
+const d = integrationInboxDeliveries;
+
+async function lockedRecovery(tx: Tx, root: InboxDelivery) {
+  if (!root.decisionKey) throw new RoutingRetry("decision_missing");
+  await lockDecisionGroup(tx, root.decisionKey);
+  const owner = decisionRoutingOutcome(root.decisionState);
+  if (owner)
+    await tx
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(eq(tasks.id, owner.taskId))
+      .for(TASK_ROW_LOCK);
+  const members = await lockLiveDecisionMembers(tx, root);
+  const live = members.find((row) => row.id === root.id);
+  if (
+    live?.decisionState?.phase !== "failed" ||
+    live.decisionReserved !== root.decisionReserved ||
+    live.decisionState.fallbackRootId !== root.decisionState?.fallbackRootId ||
+    live.destinationProjectId !== root.destinationProjectId ||
+    live.inboxId !== root.inboxId ||
+    decisionRoutingOutcome(live.decisionState)?.taskId !== owner?.taskId
+  )
+    throw new RoutingRetry("decision_group_changed");
+  assertDecisionGroupLease(live, root.decisionClaimToken ?? "", await dueWorkTime(tx));
+  const drained = await decisionProgress(tx, live, live.decisionState, "drained");
+  const state = {
+    ...live.decisionState,
+    drainedThrough: drained.through,
+    fallbackThrough: Math.max(live.decisionState.fallbackThrough, drained.through),
+  };
+  const runtime = await decisionProgress(tx, live, state, "runtime");
+  state.runtimeThrough = runtime.through;
+  const suffix = members
+    .filter((row) => row.status !== "settled")
+    .sort((a, b) => (a.decisionSequence ?? 0) - (b.decisionSequence ?? 0));
+  return { live, state, suffix, more: runtime.more || drained.more };
+}
+
+/** Prove the non-live runs, independently of the first waiting sequence.
+ * A full evidence page never proves anything past its last position. */
+async function proveSuffix(
+  tx: Tx,
+  root: InboxDelivery,
+  state: IntegrationDecisionGroup,
+  suffix: InboxDelivery[],
+) {
+  let through = state.drainedThrough;
+  for (const member of [...suffix, undefined]) {
+    const next = member?.decisionSequence ?? state.nextSequence;
+    through = skipExpiredDecisionSequences(state, through);
+    if (through >= next) throw new RoutingRetry("decision_group_changed");
+    if (next > through + 1) {
+      const rows = await decisionProofPage(tx, root, through, next);
+      if (rows.some((row) => row.status !== "settled"))
+        throw new RoutingRetry("decision_group_changed");
+      const end = rows.length === 64 ? rows.at(-1)?.decisionSequence : next - 1;
+      if (!end) throw new RoutingRetry("decision_group_changed");
+      state.expiredSequences = decisionSkips([
+        ...(state.expiredSequences ?? []),
+        [through + 1, end],
+      ]);
+      if (end < next - 1 || next !== state.nextSequence) return false;
+    }
+    through = next;
+  }
+  return true;
+}
+
 /** Transfer the remaining ordered suffix to fresh routing atomically with reservation ownership. */
 export async function recoverFailedDecisionGroup(
   db: AppDb,
@@ -173,70 +260,66 @@ export async function recoverFailedDecisionGroup(
   const spec = getIntegrationProvider(inbox.provider).eventTypes[inbox.eventType]?.decisionGroup;
   if (!state || !root.decisionKey || !spec) throw new RoutingRetry("decision_missing");
   const key = root.decisionKey;
-  if (state.fallbackRootId) {
-    await db.transaction(async (tx) => {
-      await lockDecisionGroup(tx, key);
-      const members = await lockDecisionMembers(tx, root);
-      const live = members.find((row) => row.id === root.id);
-      if (!live?.decisionState) throw new RoutingRetry("decision_missing");
-      assertDecisionGroupLease(live, root.decisionClaimToken ?? "", await dueWorkTime(tx));
-      const [successor] = await tx
-        .select()
-        .from(integrationInboxDeliveries)
-        .where(eq(integrationInboxDeliveries.id, state.fallbackRootId ?? ""));
-      const through = Math.min(
-        state.nextSequence - 1,
-        successor?.decisionState?.drainedThrough ?? state.fallbackThrough,
-      );
-      await tx
-        .update(integrationInboxDeliveries)
-        .set({
-          decisionState: { ...live.decisionState, fallbackThrough: through },
-          ...(through === state.nextSequence - 1
-            ? finishedDecisionGroupDemand
-            : { decisionDueAt: new Date((await dueWorkTime(tx)).getTime() + 1000) }),
-        })
-        .where(eq(integrationInboxDeliveries.id, root.id));
-    });
-    return;
-  }
-  const pending = await db
+  const [first] = await db
     .select()
-    .from(integrationInboxDeliveries)
-    .where(
-      and(
-        eq(integrationInboxDeliveries.decisionGroupId, root.id),
-        eq(integrationInboxDeliveries.status, "awaiting_decision"),
-      ),
-    )
-    .orderBy(asc(integrationInboxDeliveries.decisionSequence));
-  const first = pending[0];
-  if (!first) {
+    .from(d)
+    .where(liveDecisionMembers(root.id))
+    .orderBy(asc(d.decisionSequence))
+    .limit(1);
+  if (
+    state.fallbackRootId ||
+    !first ||
+    first.inputRearmedAt ||
+    first.status !== "awaiting_decision"
+  ) {
     await db.transaction(async (tx) => {
-      await lockDecisionGroup(tx, key);
-      const members = await lockDecisionMembers(tx, root);
-      const live = members.find((row) => row.id === root.id);
-      if (!live?.decisionState) throw new RoutingRetry("decision_missing");
-      assertDecisionGroupLease(live, root.decisionClaimToken ?? "", await dueWorkTime(tx));
+      const { state: current, more, suffix } = await lockedRecovery(tx, root);
+      if (suffix[0]?.id !== first?.id) throw new RoutingRetry("decision_group_changed");
+      const end = current.nextSequence - 1;
+      if (current.fallbackRootId && !current.missingFallback && current.fallbackThrough < end) {
+        const [child] = await tx.select().from(d).where(eq(d.id, current.fallbackRootId));
+        const link = child?.decisionState?.fallbackParent;
+        if (
+          !child?.decisionState ||
+          child.accountId !== root.accountId ||
+          child.decisionKey !== key ||
+          child.decisionGeneration !== current.fallbackGeneration ||
+          link?.id !== root.id ||
+          link.generation !== root.decisionGeneration ||
+          link.boundary !== current.nextSequence
+        )
+          throw new RoutingRetry("decision_group_changed");
+        current.fallbackThrough = Math.max(
+          current.fallbackThrough,
+          Math.min(
+            end,
+            Math.max(child.decisionState.drainedThrough, child.decisionState.fallbackThrough),
+          ),
+        );
+      }
+      const waiting = current.fallbackThrough < end && !current.missingFallback;
       await tx
-        .update(integrationInboxDeliveries)
+        .update(d)
         .set({
-          decisionReserved: false,
-          ...finishedDecisionGroupDemand,
-          decisionState: {
-            ...live.decisionState,
-            fallbackThrough: live.decisionState.nextSequence - 1,
-          },
+          decisionState: current,
+          decisionReserved: root.decisionReserved && !!suffix.length,
+          ...(more
+            ? { decisionDueAt: dbNow() }
+            : waiting || suffix.length
+              ? { decisionDueAt: new Date((await dueWorkTime(tx)).getTime() + 1000) }
+              : finishedDecisionGroupDemand),
         })
-        .where(eq(integrationInboxDeliveries.id, root.id));
+        .where(eq(d.id, root.id));
     });
     return;
   }
-  const [source] = await db
+  const [original] = await db
     .select()
     .from(integrationInbox)
     .where(eq(integrationInbox.id, first.inboxId));
-  if (!source) throw new RoutingRetry("decision_fallback_missing");
+  if (!original || original.accountId !== root.accountId)
+    throw new RoutingRetry("decision_fallback_missing");
+  const source = effectiveInbox(original, first);
   const plan = await db.transaction((tx) =>
     planRouting(tx, first, { dryRun: false, inbox: source }),
   );
@@ -247,18 +330,143 @@ export async function recoverFailedDecisionGroup(
       machineUserId: plan.revision?.runAsUserId ?? "",
       stage: "decision_fallback",
     });
-    if ("refused" in access) throw new RoutingRetry("decision_fallback_authority");
-    await lockDecisionGroup(tx, key);
-    const members = await lockDecisionMembers(tx, root);
-    const live = members.find((row) => row.id === root.id);
-    if (!live?.decisionState) throw new RoutingRetry("decision_missing");
-    assertDecisionGroupLease(live, root.decisionClaimToken ?? "", await dueWorkTime(tx));
-    if (live.decisionState.fallbackRootId) throw new RoutingRetry("decision_group_changed");
-    const suffix = members
-      .filter((row) => row.status !== "settled")
-      .sort((a, b) => (a.decisionSequence ?? 0) - (b.decisionSequence ?? 0));
+    if ("refused" in access && !state.replacementCutoff)
+      throw new RoutingRetry("decision_fallback_authority");
+    const { live, state: current, suffix } = await lockedRecovery(tx, root);
     const sequence = first.decisionSequence;
-    if (suffix[0]?.id !== first.id || !sequence) throw new RoutingRetry("decision_group_changed");
+    if (
+      !sequence ||
+      suffix[0]?.id !== first.id ||
+      !live.decisionReserved ||
+      current.fallbackRootId ||
+      suffix[0].inboxId !== first.inboxId
+    )
+      throw new RoutingRetry("decision_group_changed");
+    if (current.replacementCutoff) {
+      if (
+        first.id !== live.id ||
+        suffix.some((member) => member.taskId !== null || member.status !== "awaiting_decision")
+      )
+        throw new RoutingRetry("decision_group_changed");
+      // A replacement reuses the already reserved head. A late notification
+      // rolls the entire provisional choice back before cohort expiry.
+      let reason = "decision_expired";
+      if (await replacementOpen(tx, live)) {
+        if ("refused" in access) reason = access.refused;
+        else {
+          const fresh = await planRouting(tx, live, { dryRun: false, inbox: source });
+          if (fresh.decision === "created" && fresh.candidate && fresh.revision) {
+            const candidate = fresh.candidate;
+            const revision = fresh.revision;
+            if (
+              candidate.projectId !== plan.candidate?.projectId ||
+              revision.runAsUserId !== plan.revision?.runAsUserId
+            )
+              throw new RoutingRetry("decision_fallback_authority");
+            const choices = await spec.candidates(tx, source, candidate.projectId);
+            const next: IntegrationDecisionGroup = {
+              ...current,
+              phase: "awaiting",
+              failure: null,
+              outcome: null,
+              actor: null,
+              renderRevision: current.renderRevision + 1,
+            };
+            const outcome = {
+              kind: "new" as const,
+              taskId: ulid(),
+              loopId: candidate.loopId,
+              revisionId: revision.id,
+              subscriptionId: candidate.subscriptionId,
+            };
+            const permission = await spec.authorizeSelection(tx, {
+              root: live,
+              inbox: source,
+              actor: source.actor,
+              outcome,
+            });
+            if ("refused" in permission) reason = permission.refused;
+            else {
+              if (!choices.length) {
+                next.phase = "selected";
+                next.outcome = outcome;
+                next.actor = source.actor;
+                delete next.replacementCutoff;
+              }
+              try {
+                await tx.transaction(async (choice) => {
+                  await lockRoutingAccountPrefix(choice, [live.accountId]);
+                  await lockDecisionGroup(choice, key);
+                  await guardReplacement(choice, live);
+                  const [installed] = await choice
+                    .update(d)
+                    .set({
+                      decisionState: next,
+                      decisionDueAt: choices.length ? live.decisionExpiresAt : dbNow(),
+                    })
+                    .where(and(eq(d.id, live.id), sql`${d.decisionExpiresAt}>clock_timestamp()`))
+                    .returning();
+                  if (!installed) throw new RoutingDeferred("decision_expiry_pending");
+                  await spec.notify?.(choice, {
+                    root: installed,
+                    inbox: source,
+                    reason: choices.length ? "held" : "selected",
+                  });
+                  await guardReplacement(choice, live);
+                });
+                return;
+              } catch (error) {
+                if (
+                  !(error instanceof RoutingDeferred) ||
+                  error.reason !== "decision_expiry_pending"
+                )
+                  throw error;
+              }
+            }
+          } else reason = fresh.reason ?? "decision_selection_invalid";
+        }
+      }
+      if (!(await replacementOpen(tx, live))) reason = "decision_expired";
+      for (const row of suffix) {
+        const token = ulid();
+        await tx
+          .update(d)
+          .set({
+            claimToken: token,
+            claimUntil: new Date((await dueWorkTime(tx)).getTime() + 60000),
+          })
+          .where(eq(d.id, row.id));
+        await settleRoutingDelivery(tx, { ...row, claimToken: token }, "refused", reason);
+        await tx.update(d).set({ claimToken: null, claimUntil: null }).where(eq(d.id, row.id));
+      }
+      await tx
+        .update(d)
+        .set({
+          decisionReserved: false,
+          ...finishedDecisionGroupDemand,
+          decisionState: {
+            ...current,
+            phase: "settled",
+            failure: reason,
+            replacementCutoff: undefined,
+            drainedThrough: current.nextSequence - 1,
+            runtimeThrough: current.nextSequence - 1,
+          },
+        })
+        .where(eq(d.id, live.id));
+      return;
+    }
+    if (
+      suffix.some((row) => row.inputRearmedAt !== null || row.status !== "awaiting_decision") ||
+      current.drainedThrough < sequence - 1 ||
+      !(await proveSuffix(tx, live, current, suffix))
+    ) {
+      await tx
+        .update(d)
+        .set({ decisionState: current, decisionDueAt: dbNow() })
+        .where(eq(d.id, root.id));
+      return;
+    }
     if (plan.decision !== "created" || !plan.candidate || !plan.revision) {
       const token = ulid();
       await tx
@@ -283,7 +491,7 @@ export async function recoverFailedDecisionGroup(
         .set({
           decisionDueAt: dbNow(),
           decisionState: {
-            ...live.decisionState,
+            ...current,
             drainedThrough: sequence,
             fallbackThrough: sequence,
           },
@@ -297,15 +505,24 @@ export async function recoverFailedDecisionGroup(
       .set({
         decisionReserved: false,
         decisionDueAt: dbNow(),
-        decisionState: { ...live.decisionState, fallbackRootId: first.id },
+        decisionState: {
+          ...current,
+          fallbackRootId: first.id,
+          fallbackGeneration: live.decisionGeneration + 1,
+        },
       })
       .where(eq(integrationInboxDeliveries.id, root.id));
     const next = initialDecisionGroup(spec.policy);
-    next.nextSequence = live.decisionState.nextSequence;
+    next.fallbackParent = {
+      id: live.id,
+      generation: live.decisionGeneration,
+      boundary: current.nextSequence,
+    };
+    next.nextSequence = current.nextSequence;
     next.drainedThrough = sequence - 1;
     next.runtimeThrough = sequence - 1;
     next.fallbackThrough = sequence - 1;
-    next.expiredSequences = live.decisionState.expiredSequences?.filter((seq) => seq >= sequence);
+    next.expiredSequences = decisionSkips(current.expiredSequences, sequence);
     const choices = await spec.candidates(tx, source, plan.candidate.projectId);
     if (!choices.length) {
       next.phase = "selected";

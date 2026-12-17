@@ -318,8 +318,9 @@ export async function readSpawnCredentialUse(
   db: AppDb,
   attempt: RuntimeSpawnAttempt,
 ): Promise<SpawnCredentialUse | null> {
-  const [effect] = await db
+  const rows = await db
     .select({
+      current: spawnCredentialWitnesses,
       kind: taskEffects.effectKind,
       state: taskEffects.state,
       attemptState: taskEffects.attemptState,
@@ -328,6 +329,17 @@ export async function readSpawnCredentialUse(
       instanceId: taskEffects.dispatchInstanceId,
     })
     .from(taskEffects)
+    .leftJoin(
+      spawnCredentialWitnesses,
+      or(
+        eq(spawnCredentialWitnesses.commandId, attempt.commandId),
+        and(
+          eq(spawnCredentialWitnesses.agentId, attempt.agentId),
+          eq(spawnCredentialWitnesses.generation, attempt.executionGeneration),
+          eq(spawnCredentialWitnesses.incarnation, attempt.spawnIncarnationId),
+        ),
+      ),
+    )
     .where(
       and(
         eq(taskEffects.id, attempt.effectId),
@@ -340,7 +352,9 @@ export async function readSpawnCredentialUse(
         eq(taskEffects.originCycle, attempt.originCycle),
         inArray(taskEffects.effectKind, ["runtime_spawn", "runtime_wake"]),
       ),
-    );
+    )
+    .limit(2);
+  const effect = rows[0];
   if (
     effect?.state !== "leased" ||
     effect.attemptState === "dispatched" ||
@@ -351,20 +365,7 @@ export async function readSpawnCredentialUse(
     throw new SessionSupersededError("Spawn credential owner is missing or still dispatched");
 
   const kind = effect.kind === "runtime_wake" ? "wake" : "start";
-  const rows = await db
-    .select()
-    .from(spawnCredentialWitnesses)
-    .where(
-      or(
-        eq(spawnCredentialWitnesses.commandId, attempt.commandId),
-        and(
-          eq(spawnCredentialWitnesses.agentId, attempt.agentId),
-          eq(spawnCredentialWitnesses.generation, attempt.executionGeneration),
-          eq(spawnCredentialWitnesses.incarnation, attempt.spawnIncarnationId),
-        ),
-      ),
-    );
-  const [current] = rows;
+  const current = effect.current;
   const root = attempt.credentialReissueRoot;
   if (current) {
     if (

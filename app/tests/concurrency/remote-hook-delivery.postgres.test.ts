@@ -3178,6 +3178,67 @@ describePostgres("remote webhook transport", () => {
           expect(await first.db.$count(taskInputMailbox)).toBe(replace ? 0 : 1);
         },
       );
+    it.each(["runner", "batch"])(
+      "does not claim after watchdog abort during staged expiry (%s)",
+      async (mode) => {
+        const h = await identityFixture("github");
+        await first.query(
+          "update integration_inbox_deliveries set identity_expires_at=now()-interval '1 minute'",
+        );
+        expect((await h.send(873)).status).toBe(200);
+        const ready = must(
+          (await deliveries()).find((row) => row.id !== h.held.id),
+          "pending delivery",
+        );
+        const { loadEffectiveInbox } =
+          await import("@/server/integrations/routing/occurrence-preparation");
+        const { lockRemoteRouting } = await import("@/server/integrations/forge/remote-routing");
+        const { createStagedForgeDeliveryJob } =
+          await import("@/server/integrations/routing/processor");
+        const { registerDueWorkJob, runDueWorkJobBatch, startDueWorkRunner } =
+          await import("@/server/scheduler/due-work");
+        const watchdog = await import("@/server/lib/tick-watchdog");
+        const controller = new AbortController();
+        const job = createStagedForgeDeliveryJob(second.db);
+        const run = vi.spyOn(job, "run");
+        const claim = vi.spyOn(job, "claim");
+        const unregister = registerDueWorkJob({ ...job, pollMs: 60000 });
+        const tick = vi
+          .spyOn(watchdog, "runWithTickWatchdog")
+          .mockImplementation(async (options, fn) => {
+            if (options.name !== "due-work claim " + job.name) throw new Error("unrelated poll");
+            return fn(controller.signal);
+          });
+        const stopped = new Error("claim expired");
+        let pending: Promise<unknown> | undefined;
+        try {
+          await first.db.transaction(async (tx) => {
+            await lockRemoteRouting(tx, must(await loadEffectiveInbox(tx, h.held), "inbox"));
+            pending =
+              mode === "batch"
+                ? runDueWorkJobBatch(second.db, job.name)
+                : startDueWorkRunner(second.db, { onError: () => {} }).stop();
+            void Promise.allSettled([pending]);
+            expect(await env.waitUntilBlocked(second, { operation: pending })).toContain(first.pid);
+            controller.abort(stopped);
+          });
+          await expect(claim.mock.results[0]?.value).rejects.toBe(stopped);
+          expect(run).not.toHaveBeenCalled();
+          expect((await deliveries()).find((row) => row.id === ready.id)).toMatchObject({
+            claimToken: null,
+            claimUntil: null,
+          });
+        } finally {
+          if (pending) await Promise.allSettled([pending]);
+          tick.mockRestore();
+          unregister();
+        }
+        expect(await job.claim(second.db, { limit: 4 })).toEqual(
+          expect.arrayContaining([expect.objectContaining({ id: ready.id })]),
+        );
+      },
+    );
+
     it("identity journey rolls back the canonical writer waiting past cutoff", async () => {
       const h = await identityFixture("github");
       await h.link();

@@ -54,7 +54,20 @@ export async function loadDispatchEffect(
       ),
     )
     .limit(1);
-  if (!effect || identity(effect) !== witness.identity)
+  return assertDispatchEffect(effect, witness);
+}
+
+export function assertDispatchEffect(
+  effect: TaskEffectRow | undefined,
+  witness: z.infer<typeof effectDispatchWitnessSchema>,
+) {
+  if (
+    !effect ||
+    effect.id !== witness.effectId ||
+    effect.state !== "leased" ||
+    effect.leaseToken !== witness.leaseToken ||
+    identity(effect) !== witness.identity
+  )
     throw new CommandNotDispatchedError("Runtime effect dispatch owner changed");
   return effect;
 }

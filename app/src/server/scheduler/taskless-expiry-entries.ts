@@ -119,7 +119,7 @@ export const REMAINING_TASKLESS_EXPIRY_ENTRIES: readonly TasklessExpiryEntry[] =
     table: projectHookCleanups,
     keyColumns: [projectHookCleanups.id],
     createdColumn: projectHookCleanups.createdAt,
-    ownerFree: sql`${projectHookCleanups.remoteId} IS NULL`,
+    ownerFree: sql`CASE WHEN ${projectHookCleanups.remoteId} IS NULL THEN true ELSE false END`,
     leaseColumns: [projectHookCleanups.claimUntil, projectHookCleanups.providerDispatchLeaseUntil],
     handler: expireProjectHookCleanup,
   },

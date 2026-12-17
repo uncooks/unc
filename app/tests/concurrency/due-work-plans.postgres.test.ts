@@ -1,3 +1,17 @@
+import { ReplicaTransport } from "@/server/replica/transport";
+import {
+  BrowserPublications,
+  browserPublications,
+  installBrowserPublications,
+} from "@/server/replica/browser";
+import { replicaTestNetwork } from "../helpers/replica";
+import { barrier } from "../helpers/postgres";
+import { flushBackgroundWork } from "@/server/engine/background";
+import { createIntegrationDeliveryJob } from "@/server/integrations/routing/processor";
+import { createDecisionGroupJob } from "@/server/integrations/routing/decision-groups";
+import { createIntegrationMailboxJob } from "@/server/integrations/routing/mailbox";
+import { registerFixtureProvider } from "../helpers/fixture-provider";
+import type { ObservedPostgresQuery } from "../helpers/postgres";
 import { randomBytes } from "node:crypto";
 import { sql, type Query } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
@@ -163,9 +177,24 @@ function guardRulesFor(
   return {
     ...item,
     relations,
-    ...(item?.key === "integration-inbox-delivery:exhausted-resume-candidate"
-      ? { exactCursorSeek: { column: "id", bind: 1 } }
-      : {}),
+    ...(item?.key === "integration-inbox-delivery:exhausted-resume-candidate" ||
+    item?.key === "integration-decision-group:exhausted-resume"
+      ? {
+          exactCursorSeek: {
+            column: "id",
+            bind: 1,
+            value: typeof victimId === "string" ? victimId : undefined,
+          },
+        }
+      : item?.key === "integration-mailbox-drain:exhausted-resume"
+        ? {
+            exactCursorSeek: {
+              column: "sequence",
+              bind: 1,
+              value: typeof victimId === "string" ? victimId : undefined,
+            },
+          }
+        : {}),
     ...(item && OUTBOX_VICTIM_VARIANTS.has(item.key)
       ? {
           scalarVictimProbe: {
@@ -633,6 +662,271 @@ async function seedInboxBacklog(
   `,
     [accountId, prefix, backlog, root ?? null, BATCH, fixedDecisionFixture],
   );
+}
+
+/** Exercise publication reads with independent live owners, not empty-table estimates. */
+async function seedPublicationBacklog(
+  client: Client,
+  fixture: Awaited<ReturnType<typeof scaffoldTask>>,
+) {
+  await client.query(`INSERT INTO task_input_mailbox(task_id,delivery_id,payload,sender,drained_at,retry_gave_up_at)
+    SELECT id,md5(id)::uuid,'guard','{}',case when number%2=0 then now() end,
+      case when number%5=0 then now() end FROM tasks WHERE id like 'guard-struct-task-%'`);
+  await client.query(
+    `INSERT INTO user_notifications(id,user_id,account_id,task_id,severity,category,subject_ref,title,body,url,state)
+    SELECT 'pending-'||id,$1,$2,id,'amber','task','episode-'||id,'guard','guard','/','pending'
+    FROM tasks WHERE id like 'guard-struct-task-%'`,
+    [fixture.userId, fixture.accountId],
+  );
+  await client.query(`INSERT INTO task_results(id,project_id,task_id,cycle,number)
+    SELECT 'result-'||id,project_id,id,1,number+50000 FROM tasks WHERE id like 'guard-struct-task-%';
+    INSERT INTO result_attempts(id,project_id,task_id,result_id,cycle,attempt_number,command_id,summary,request_hash,validation_required)
+    SELECT 'attempt-'||id,project_id,id,'result-'||id,1,1,'cmd-'||id,'guard',repeat('a',64),true
+    FROM tasks WHERE id like 'guard-struct-task-%';
+    INSERT INTO validation_rounds(id,project_id,task_id,target_kind,result_id,attempt_id,status)
+    SELECT 'round-'||id,project_id,id,'result','result-'||id,'attempt-'||id,'running'
+    FROM tasks WHERE id like 'guard-struct-task-%';
+    INSERT INTO artifacts(id,task_id,type,ref_data)
+    SELECT 'pr-'||id,id,'pr',jsonb_build_object('number',number) FROM tasks WHERE id like 'guard-struct-task-%';
+    ANALYZE task_input_mailbox; ANALYZE user_notifications; ANALYZE task_results;
+    ANALYZE result_attempts; ANALYZE artifacts; ANALYZE validation_rounds`);
+}
+/** The pool under test sees only production claims and committed effects. */
+async function holdFailurePublication(db: PlanDatabase, taskId: string) {
+  const previous = browserPublications();
+  const transport = new ReplicaTransport(replicaTestNetwork().endpoint().io);
+  await transport.start();
+  const send = transport.broadcast.bind(transport);
+  const entered = barrier(),
+    release = barrier();
+  const events: string[] = [];
+  transport.broadcast = async (...args) => {
+    const [topic, message] = args;
+    if (
+      topic === "browser" &&
+      message &&
+      typeof message === "object" &&
+      "type" in message &&
+      message.type === "task-event" &&
+      message.taskId === taskId
+    ) {
+      if (typeof message.eventId !== "string") throw new Error("Missing failed event id");
+      events.push(message.eventId);
+      if (events.length === 1) {
+        entered.release();
+        await release.wait;
+      }
+    }
+    await send(...args);
+  };
+  const port = new BrowserPublications(db, transport, {
+    deliver: () => Promise.resolve(),
+    pty: () => undefined,
+    reconnect: () => undefined,
+    localPtyViewers: () => [],
+  });
+  installBrowserPublications(port);
+  return {
+    events,
+    paused: async () => {
+      expect(
+        await Promise.race([
+          entered.wait.then(() => true),
+          flushBackgroundWork().then(() => false),
+        ]),
+      ).toBe(true);
+    },
+    resume: async () => {
+      release.release();
+      await flushBackgroundWork();
+    },
+    close: async () => {
+      release.release();
+      await flushBackgroundWork();
+      installBrowserPublications(previous);
+      await port.close();
+      await transport.close();
+    },
+  };
+}
+
+async function recordExhaustion(
+  db: PlanDatabase,
+  observer: Client,
+  fixture: Awaited<ReturnType<typeof scaffoldTask>>,
+  job: string,
+  queries: ObservedPostgresQuery[],
+  cases: PlanCase[],
+) {
+  const decision = job === "integration-decision-group";
+  const mailbox = job === "integration-mailbox-drain";
+  if (!decision && !mailbox && job !== "integration-inbox-delivery") return;
+  registerFixtureProvider();
+  let tick = 0;
+  const worker = decision
+    ? createDecisionGroupJob(db)
+    : mailbox
+      ? createIntegrationMailboxJob(db)
+      : createIntegrationDeliveryJob(db, { clock: () => tick });
+  const poll = async () => {
+    tick += 1000;
+    const items = await worker.claim(db, { limit: BATCH });
+    expect(items).toHaveLength(0);
+    if (!mailbox) await flushBackgroundWork();
+  };
+  const page = decision ? 16 : mailbox ? 32 : 100;
+  const account = fixture.accountId;
+  for (const arm of decision || mailbox ? ["exhausted"] : ["page", "expired", "blocked"]) {
+    const prefix = job + "-" + arm;
+    const length = 2 * page + 2;
+    await seedInboxBacklog(observer, account, prefix, length - BATCH);
+    const rows = (
+      await observer.query<{ id: string }>(
+        `select d.id from integration_inbox_deliveries d
+      join integration_inbox i on i.id=d.inbox_id where i.connection_key=$1 order by d.id`,
+        [prefix],
+      )
+    ).rows;
+    const victim = rows.at(-2)?.id;
+    const next = rows.at(-1)?.id;
+    if (!victim || !next) throw new Error("Missing live exhaustion fixture");
+    await observer.query(
+      `update integration_inbox i set
+      access_target=case when d.id >= $2 then '{"kind":"fixture_schedule","frozen":{"id":"00000000-0000-4000-8000-000000000001"}}'::jsonb
+      else '{"frozen":{"mode":"remote_ingress"}}'::jsonb end,
+      provider=case when $3 then 'slack' else 'fixture' end
+      from integration_inbox_deliveries d where i.id=d.inbox_id and i.connection_key=$1`,
+      [prefix, victim, arm === "blocked"],
+    );
+    await observer.query(
+      `update integration_inbox_deliveries d set
+      decision_due_at=null,decision_retry_not_before=null,due_at=null,
+      decision_state=case when $2 then decision_state||'{"nextSequence":2}'::jsonb end,
+      decision_key=case when $2 then id::text end,decision_sequence=case when $2 then 1 end,
+      decision_reserved=$2,decision_retry_gave_up_at=case when $2 then now() end,
+      status=case when $2 then 'awaiting_decision' when $3 then 'settled' else 'pending' end::integration_delivery_status,
+      claim_token=case when $4 then 'expired' end,claim_until=case when $4 then timestamp '2001-01-01' end,
+      retry_gave_up_at=case when $5 then now() end,
+      create_project_id=$6
+      where inbox_id in(select id from integration_inbox where connection_key=$1)`,
+      [
+        prefix,
+        decision,
+        mailbox,
+        arm === "expired",
+        arm === "page" || arm === "expired",
+        fixture.projectId,
+      ],
+    );
+    if (mailbox)
+      await observer.query(
+        `insert into task_input_mailbox(id,task_id,delivery_id,payload,sender,retry_gave_up_at)
+      select id,$1,id,'test','{}',now() from integration_inbox_deliveries
+      where inbox_id in(select id from integration_inbox where connection_key=$2) order by id`,
+        [fixture.taskId, prefix],
+      );
+    if (arm === "blocked") {
+      await observer.query(
+        `insert into external_failure_causes(id,account_id,system,scope_key,credential_key,work_kind,blocked_at)
+        values($1,$2,'slack','integration:'||$1,'slack:'||$1,'slack_inbound_enrichment:conversations.replies',now())`,
+        [prefix, account],
+      );
+      await observer.query(
+        `insert into external_failure_blocked_work(cause_id,work_kind,work_id,blocked_at)
+        select $1,'integration_inbox_deliveries',id::text,now() from integration_inbox_deliveries
+        where inbox_id in(select id from integration_inbox where connection_key=$1)`,
+        [prefix],
+      );
+    }
+    const publisher = mailbox ? await holdFailurePublication(db, fixture.taskId) : null;
+    const start = queries.length;
+    const result = async () =>
+      (
+        await observer.query<{ decision: string | null }>(
+          `select decision from integration_inbox_deliveries where id in ($1,$2) order by id`,
+          [victim, next],
+        )
+      ).rows.map((r) => r.decision);
+    try {
+      await poll();
+      await poll();
+      expect(await result(), prefix).toEqual([null, null]);
+      await observer.query("BEGIN");
+      try {
+        await observer.query(
+          mailbox
+            ? "SELECT FROM task_input_mailbox WHERE id=$1 FOR UPDATE"
+            : "SELECT FROM integration_inbox_deliveries WHERE id=$1 FOR UPDATE",
+          [victim],
+        );
+        await poll();
+        expect(await result(), prefix).toEqual([null, "refused"]);
+        await publisher?.paused();
+      } finally {
+        await observer.query("ROLLBACK");
+      }
+      const retry = queries.length;
+      await poll();
+      expect(await result(), prefix).toEqual(["refused", "refused"]);
+      if (publisher) {
+        const markers = queries
+          .slice(start)
+          .filter((q) => /^insert into "replica_publication_recoveries"/i.test(q.sql))
+          .map((q) => q.parameters?.[0]);
+        expect(markers).toHaveLength(2);
+        await publisher.resume();
+        const fanout = (
+          await observer.query<{ id: string }>(
+            "select id from events where task_id=$1 and dedupe_key=any($2)",
+            [fixture.taskId, [victim, next].map((id) => "integration-delivery-failed:" + id)],
+          )
+        ).rows;
+        expect(fanout).toHaveLength(2);
+        expect(publisher.events.sort()).toEqual(fanout.map((row) => row.id).sort());
+        for (const marker of markers)
+          expect(
+            queries
+              .slice(start)
+              .some(
+                (q) =>
+                  /^delete from "replica_publication_recoveries"/i.test(q.sql) &&
+                  typeof marker === "string" &&
+                  q.parameters?.includes(marker),
+              ),
+          ).toBe(true);
+      }
+      const first = arm === "exhausted" ? "exhausted" : "exhausted-" + arm;
+      const resume = arm === "page" ? "exhausted-resume-candidate" : first + "-resume";
+      for (const shape of [first, resume]) {
+        const source = cases.find((item) => item.key === job + ":" + shape);
+        if (!source) throw new Error("Missing registered sweep: " + shape);
+        const statement = dialectOf(db).sqlToQuery(source.build(db)).sql;
+        expect(
+          queries.slice(start).some((q) => q.sql === statement && q.parameters?.length),
+          prefix + ":" + shape,
+        ).toBe(true);
+      }
+      const exact = queries.slice(retry).filter((q) => q.parameters?.includes(victim));
+      expect(
+        exact.some((q) => /for update/i.test(q.sql)),
+        prefix,
+      ).toBe(true);
+      expect(
+        exact.some((q) => /^update .*integration_inbox_deliveries/i.test(q.sql)),
+        prefix,
+      ).toBe(true);
+      if (decision)
+        expect(exact.some((q) => /^update .*decision_claim_token/i.test(q.sql))).toBe(true);
+    } finally {
+      await publisher?.close();
+      if (mailbox)
+        await observer.query("DELETE FROM task_input_mailbox WHERE task_id=$1", [fixture.taskId]);
+      if (arm === "blocked")
+        await observer.query("DELETE FROM external_failure_causes WHERE id=$1", [prefix]);
+      await observer.query("DELETE FROM integration_inbox WHERE connection_key=$1", [prefix]);
+      await observer.query("DELETE FROM integration_receipts WHERE connection_key=$1", [prefix]);
+    }
+  }
 }
 
 type PlanDatabase = ReturnType<typeof drizzle<typeof appRelations>>;
@@ -1191,7 +1485,10 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
   it("checks reached reads and writes in a recorded batch per registered job", async () => {
     if (!observer || !pool) throw new Error("missing recorded-batch clients");
     const fixture = await scaffoldTask(db, { withWorker: false });
-    const recorder = instrumentPostgresPool(pool, { captureParameters: catchableSql });
+    const recorder = instrumentPostgresPool(pool, {
+      captureParameters: (statement) =>
+        catchableSql(statement) || /^insert into "replica_publication_recoveries"/i.test(statement),
+    });
     const problems = new Set<string>();
     const captured = [];
     const bySql = new Map<string, PlanSource>();
@@ -1200,13 +1497,21 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
     try {
       for (const job of jobs) {
         if (PENDING_PLAN_CASES.has(job)) continue;
+        await flushBackgroundWork();
         recorder.start();
         try {
           await runDueWorkJobBatch(db, job, { limit: BATCH });
+          await recordExhaustion(db, observer, fixture, job, recorder.queries, cases);
         } catch (error) {
-          problems.add(`${job}: batch failed: ${String(error)}`);
+          problems.add(
+            `${job}: batch failed: ${error instanceof Error ? error.stack : String(error)}`,
+          );
         } finally {
-          recorder.stop();
+          try {
+            await flushBackgroundWork();
+          } finally {
+            recorder.stop();
+          }
         }
         const seen = new Set<string>();
         for (const entry of recorder.queries) {
@@ -1228,6 +1533,7 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
     await observer.query("BEGIN");
     try {
       await seedStructuralBacklog(observer, fixture);
+      await seedPublicationBacklog(observer, fixture);
       for (const entry of captured) {
         try {
           const item = bySql.get(entry.sql);
@@ -1355,6 +1661,84 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
       ).toEqual(ledgerTables);
     } finally {
       await observer.query("ROLLBACK");
+      await reclaimStructuralBacklog(observer);
+    }
+  }, 120_000);
+
+  it("seeks the first and resumed expired and blocked exhaustion pages with the default planner", async () => {
+    if (!observer) throw new Error("Missing observer");
+    const { accountId } = await scaffoldTask(db, { withWorker: false });
+    // The suppression-ledger control rolls back thousands of blocked links.
+    // Isolate those dead index entries before inserting the live seek fixture.
+    await observer.query("VACUUM (ANALYZE, INDEX_CLEANUP ON) external_failure_blocked_work");
+    let committed = false;
+    await observer.query("BEGIN");
+    try {
+      await seedInboxBacklog(observer, accountId, "sweep-seek", 20000);
+      await observer.query(
+        `UPDATE integration_inbox_deliveries
+        SET claim_token='expired',claim_until='2026-01-01T00:00:00Z',retry_gave_up_at=now()
+        WHERE account_id=$1`,
+        [accountId],
+      );
+      await observer.query(
+        `INSERT INTO external_failure_causes
+        (id,account_id,system,scope_key,credential_key,work_kind,blocked_at)
+        VALUES ('sweep-seek',$1,'slack','integration:sweep-seek','slack:sweep-seek',
+        'slack_inbound_enrichment:conversations.replies',now())`,
+        [accountId],
+      );
+      await observer.query(
+        `INSERT INTO external_failure_blocked_work(cause_id,work_kind,work_id,blocked_at)
+         SELECT 'sweep-seek','integration_inbox_deliveries',id::text,now()
+         FROM integration_inbox_deliveries WHERE account_id=$1`,
+        [accountId],
+      );
+      await observer.query(
+        "ANALYZE integration_inbox_deliveries; ANALYZE external_failure_blocked_work",
+      );
+      for (const stable of [false, true]) {
+        if (stable) {
+          await observer.query("COMMIT");
+          committed = true;
+          await observer.query(
+            "VACUUM (ANALYZE) integration_inbox_deliveries, external_failure_blocked_work",
+          );
+        }
+        for (const [arm, relation, index] of [
+          [
+            "expired",
+            "integration_inbox_deliveries",
+            "integration_inbox_deliveries_exhausted_lease_idx",
+          ],
+          ["blocked", "external_failure_blocked_work", "external_failure_blocked_work_owner_idx"],
+        ] as const) {
+          for (const suffix of ["", "-resume"]) {
+            const key = "integration-inbox-delivery:exhausted-" + arm + suffix;
+            const item = cases.find((c) => c.key === key);
+            if (!item) throw new Error("Missing production page " + key);
+            const root = await analyzeCase(item, !stable);
+            expect(root["Actual Rows"], key).toBe(100);
+            // A just-written page can require a heap visibility check for every
+            // returned row. Also measure the same index with stable visibility.
+            const scan = nodes(root).find((node) => node["Index Name"] === index);
+            if (stable) expectWorkBound(root, [relation], 100);
+            else {
+              expect(scan?.["Heap Fetches"], key).toBeLessThanOrEqual(100);
+              expect(planBlocks(root), key).toBeLessThanOrEqual((scan?.["Heap Fetches"] ?? 0) + 16);
+            }
+            expect(scan?.["Actual Rows"], key).toBe(100);
+            expect(scan?.["Rows Removed by Filter"] ?? 0, key).toBe(0);
+            if (suffix)
+              expect(scan?.["Index Cond"], key).toContain("80000000-0000-0000-0000-000000000000");
+          }
+        }
+      }
+    } finally {
+      if (!committed) await observer.query("ROLLBACK");
+      await observer.query("DELETE FROM external_failure_causes WHERE id='sweep-seek'");
+      await observer.query("DELETE FROM integration_inbox WHERE connection_key='sweep-seek'");
+      await observer.query("DELETE FROM integration_receipts WHERE connection_key='sweep-seek'");
       await reclaimStructuralBacklog(observer);
     }
   }, 120_000);

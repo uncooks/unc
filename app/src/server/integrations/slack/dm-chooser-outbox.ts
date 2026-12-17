@@ -1,3 +1,4 @@
+import { replacementOpen } from "../routing/decision-group-state";
 import { escapeSlackEntities } from "./entities";
 import { asc, eq, or } from "drizzle-orm";
 import type { JsonValue } from "@/lib/json-value";
@@ -78,7 +79,9 @@ async function chooserRender(
     !inbox ||
     phase !== "awaiting" ||
     !root.decisionExpiresAt ||
-    root.decisionExpiresAt <= (await dueWorkTime(db))
+    (root.decisionState?.replacementCutoff
+      ? !(await replacementOpen(db, root, true))
+      : root.decisionExpiresAt <= (await dueWorkTime(db)))
   ) {
     const members =
       phase === "active"
@@ -175,6 +178,11 @@ async function chooserRender(
         },
       ],
     });
+  if (
+    root.decisionState?.replacementCutoff &&
+    (root.decisionGeneration !== row.generation || !(await replacementOpen(db, root, true)))
+  )
+    return { text: "This chooser is closed. Send a new message to start again.", blocks: [] };
   return { text, blocks };
 }
 export async function dispatchSlackDmChooserOutbox(input: {

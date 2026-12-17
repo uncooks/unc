@@ -1141,7 +1141,7 @@ export interface DueWorkJob<T> {
   drainBacklog?: boolean;
   /** Reset a poll's local budget on the interval, not on backlog refills. */
   onScheduledPoll?: () => void;
-  claim: (db: AppDb, options: { limit: number; now?: Date }) => Promise<T[]>;
+  claim: (db: AppDb, options: { limit: number; now?: Date; signal?: AbortSignal }) => Promise<T[]>;
   runWatchdogMs?: number;
   run: (item: T, signal?: AbortSignal) => Promise<DueWorkOutcome>;
   complete: (item: T, outcome: DueWorkOutcome) => Promise<void>;
@@ -1203,7 +1203,7 @@ interface ClaimedDueWork<T> {
 function claimDueWork<T>(
   db: AppDb,
   job: DueWorkJob<T> | DueWorkPassJob,
-  options: { limit: number; now?: Date },
+  options: { limit: number; now?: Date; signal?: AbortSignal },
   trigger: ClaimTrigger,
   idleStreak = 0,
   previousEmpty = idleStreak > 0,
@@ -1260,11 +1260,11 @@ function registerJob<T>(job: DueWorkJob<T> | DueWorkPassJob): () => void {
     batch: async (db, options) => {
       const { items } = await runWithTickWatchdog(
         { name: `due-work claim ${job.name}`, deadlineMs: DUE_WORK_CLAIM_WATCHDOG_MS },
-        () =>
+        (signal) =>
           claimDueWork(
             db,
             job,
-            { limit: options.limit ?? job.concurrency, now: options.now },
+            { limit: options.limit ?? job.concurrency, now: options.now, signal },
             "batch",
           ),
       );
@@ -1390,7 +1390,7 @@ function startJob<T>(
         const { items, worked, nextDueInMs } = await claimDueWork(
           db,
           job,
-          { limit, now: options.now?.() },
+          { limit, now: options.now?.(), signal },
           trigger,
           idleStreak,
           previousEmpty,

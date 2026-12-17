@@ -25,6 +25,7 @@ import {
   effectDispatchWitnessSchema,
   effectDispatchWitness,
   loadDispatchEffect,
+  assertDispatchEffect,
 } from "@/server/task-state/effects/dispatch-policy";
 import { deleteUploads } from "@/server/storage/uploads";
 import { noDurableUploadReference } from "@/server/engine/upload-detach";
@@ -143,18 +144,33 @@ const worktreeStopPolicy = defineDispatchPolicy(
   }),
   async ({ db, authority }, input, dispatch) => {
     if (authority.runtimeId !== input.runtimeId) throw new CleanupAuthorityLostError();
-    const effect = input.lease ? await loadDispatchEffect(db, input.lease) : undefined;
     const stillOwned = await authority.runFenced(db, async (tx) => {
       if (input.cleanupScope) await assertCleanupScope(tx, input.taskId, input.cleanupScope);
-      if (effect) {
+      if (input.lease) {
+        // Acquire task and state in order. Read the witness with the state, but
+        // lock the lease only after the agent so expiry covers all owner waits.
+        const [task] = await tx
+          .select({ id: tasks.id })
+          .from(tasks)
+          .where(eq(tasks.id, input.taskId))
+          .for(TASK_ROW_LOCK);
+        if (!task) throw new CleanupAuthorityLostError();
+        const [origin] = await tx
+          .select({ state: taskStates, effect: taskEffects })
+          .from(taskStates)
+          .innerJoin(taskEffects, eq(taskEffects.id, input.lease.effectId))
+          .where(eq(taskStates.taskId, input.taskId))
+          .for("update", { of: taskStates });
+        const effect = assertDispatchEffect(origin?.effect, input.lease);
         if (
+          !origin ||
+          origin.state.cycle !== effect.originCycle ||
           effect.taskId !== input.taskId ||
           effect.target !== String(input.agentId) ||
           effect.effectKind !== "worktree_cleanup"
         )
           throw new CleanupAuthorityLostError();
-        await assertCleanupScope(tx, input.taskId, { cycle: effect.originCycle });
-        if ((await recheckEffectExecution(tx, effect)).outcome !== "approved")
+        if ((await recheckEffectExecution(tx, effect, origin.state)).outcome !== "approved")
           throw new CleanupAuthorityLostError();
       }
       const [owner] = await tx
@@ -179,17 +195,14 @@ const worktreeStopPolicy = defineDispatchPolicy(
         !sameCleanupRepository(input.repository, executionCleanupRepository(owner.executionRepo))
       )
         throw new CleanupAuthorityLostError();
-      if (
-        effect &&
-        input.lease &&
-        (
-          await lockActiveEffectLeaseForCommit(tx as Tx, {
-            id: effect.id,
-            leaseToken: input.lease.leaseToken,
-          })
-        ).outcome === "lost_lease"
-      )
-        throw new CleanupAuthorityLostError();
+      if (input.lease) {
+        const lease = await lockActiveEffectLeaseForCommit(tx as Tx, {
+          id: input.lease.effectId,
+          leaseToken: input.lease.leaseToken,
+        });
+        if (lease.outcome === "lost_lease") throw new CleanupAuthorityLostError();
+        assertDispatchEffect(lease.effect, input.lease);
+      }
       if (
         input.cleanupScope?.deletion &&
         !(await deletionLeaseLive(tx, input.cleanupScope.deletion))

@@ -135,6 +135,11 @@ export async function prepareAgentLaunch(
   db: AppDb,
   opts: {
     agentId: number;
+    checkHost?: (host: {
+      taskId: string;
+      kind: typeof tasks.$inferSelect.kind;
+      workflowId: string | null;
+    }) => void;
     /**
      * The execution generation the caller CLAIMED before dispatching this
      * spawn. Every durable write below CASes on it as well as on session
@@ -232,6 +237,7 @@ export async function prepareAgentLaunch(
           "Cannot prepare launch: agent is missing or its execution generation has advanced",
         );
       }
+      opts.checkHost?.({ taskId: row.taskId, kind: row.taskKind, workflowId: row.workflowId });
       const expected = promptSnapshotFingerprint(
         classifyAgentAudience({
           isManager: hasManagerAuthority({
