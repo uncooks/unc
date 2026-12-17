@@ -5,7 +5,7 @@ import { runForgeDueUnit, forgeDueCall } from "@/server/git/forge-retry";
 import { reportPublicFailure } from "@/server/public-error";
 import { projectRepoSelection } from "@/server/engine/repo";
 import { createHash } from "node:crypto";
-import { and, eq, inArray, ne, not, notExists, or, sql } from "drizzle-orm";
+import { and, eq, inArray, ne, notExists, or, sql } from "drizzle-orm";
 import { pinnedArchiveReceiptSql } from "@/server/git/pinned-archive-provenance";
 import { alias } from "drizzle-orm/pg-core";
 import { ulid } from "ulid";
@@ -34,14 +34,12 @@ import { effectRetryReset } from "@/server/task-state/effects/retry-state";
 import { closedTaskReceiptFenced } from "@/server/scheduler/due-owner-liveness";
 import {
   loadCurrentPublicationIntent,
+  originalPollPin,
+  repairDeliveryId,
   resultBindingRepairOriginKey,
 } from "./provider-merge-reconciliation";
 
 const PROVIDER_READ_TIMEOUT_MS = 20_000;
-
-function repairDeliveryId(taskId: string, attemptId: string): string {
-  return `provider-status:result-binding-repair:${taskId}:${attemptId}`;
-}
 
 async function readRepairCandidate(db: AppDb, receiptId: string) {
   const repairReceipt = alias(providerEventReceipts, "result_binding_repair_receipt");
@@ -50,6 +48,10 @@ async function readRepairCandidate(db: AppDb, receiptId: string) {
       receipt: providerMergeReceiptSelection(),
       project: projectRepoSelection(),
       currentAttemptId: resultAttempts.id,
+      pinned: pinnedArchiveReceiptSql(
+        sql`${providerEventReceipts.id}`,
+        sql`${providerEventReceipts.taskId}`,
+      ),
       sourceReviewId: resultReviews.id,
       sourceReviewActionEventId: resultReviews.actionEventId,
     })
@@ -89,12 +91,6 @@ async function readRepairCandidate(db: AppDb, receiptId: string) {
           ),
         ),
         eq(providerEventReceipts.id, receiptId),
-        not(
-          pinnedArchiveReceiptSql(
-            sql`${providerEventReceipts.id}`,
-            sql`${providerEventReceipts.taskId}`,
-          ),
-        ),
         notExists(
           db
             .select({ id: repairReceipt.id })
@@ -136,7 +132,7 @@ async function repairProviderMergeBinding(db: AppDb, receiptId: string): Promise
     !sourcePublicationId ||
     !taskId ||
     !ingressLifecycleEventId ||
-    candidate.project.gitProvider !== candidate.receipt.provider
+    (!candidate.pinned && candidate.project.gitProvider !== candidate.receipt.provider)
   ) {
     return;
   }
@@ -166,53 +162,65 @@ async function repairProviderMergeBinding(db: AppDb, receiptId: string): Promise
     .limit(1);
   if (existing) return;
 
-  const provider = await forgeDueCall(
-    () =>
-      createGitProviderForProject(db, {
-        projectId: candidate.project.id,
-        taskId: candidate.receipt.taskId ?? undefined,
-        actor: null,
-      }),
-    () => false,
-  );
-  const controller = new AbortController();
-  const timeout = setTimeout(() => {
-    controller.abort();
-  }, PROVIDER_READ_TIMEOUT_MS);
-  let status: Awaited<ReturnType<typeof provider.getPullRequestStatus>>;
-  try {
-    status = await forgeDueCall(
-      () =>
-        provider.getPullRequestStatus({
-          number: sourcePublication.providerPullRequestNumber,
-          deadlineAt: Date.now() + PROVIDER_READ_TIMEOUT_MS,
-          signal: controller.signal,
-        }),
-      () => true,
-      () => provider.probe(),
-    );
-  } finally {
-    clearTimeout(timeout);
-  }
+  const pinnedArchive = candidate.pinned ? await originalPollPin(db, candidate.receipt) : undefined;
   if (
-    status.state !== "merged" ||
-    status.id !== sourcePublication.providerPullRequestId ||
-    status.number !== sourcePublication.providerPullRequestNumber ||
-    status.headBranch !== intent.payload.headBranch ||
-    status.headSha.toLowerCase() !== intent.payload.submittedHeadSha.toLowerCase() ||
-    !status.mergeCommitSha ||
-    !status.mergedAt
-  ) {
+    !pinnedArchive &&
+    (candidate.pinned || candidate.receipt.deliveryId.startsWith("provider-status:poll:"))
+  )
     return;
-  }
-  const eventPayload = parseProviderEventPayload("pull_request_merged", {
-    providerPullRequestId: status.id,
-    number: status.number,
-    headBranch: status.headBranch,
-    terminalHeadSha: status.headSha,
-    mergeCommitSha: status.mergeCommitSha,
-    occurredAt: new Date(status.mergedAt).toISOString(),
-  });
+  const readScalar = async () => {
+    const provider = await forgeDueCall(
+      () =>
+        createGitProviderForProject(db, {
+          projectId: candidate.project.id,
+          taskId: candidate.receipt.taskId ?? undefined,
+          actor: null,
+        }),
+      () => false,
+    );
+    const controller = new AbortController();
+    const timeout = setTimeout(() => {
+      controller.abort();
+    }, PROVIDER_READ_TIMEOUT_MS);
+    let status: Awaited<ReturnType<typeof provider.getPullRequestStatus>>;
+    try {
+      status = await forgeDueCall(
+        () =>
+          provider.getPullRequestStatus({
+            number: sourcePublication.providerPullRequestNumber,
+            deadlineAt: Date.now() + PROVIDER_READ_TIMEOUT_MS,
+            signal: controller.signal,
+          }),
+        () => true,
+        () => provider.probe(),
+      );
+    } finally {
+      clearTimeout(timeout);
+    }
+    if (
+      status.state !== "merged" ||
+      status.id !== sourcePublication.providerPullRequestId ||
+      status.number !== sourcePublication.providerPullRequestNumber ||
+      status.headBranch !== intent.payload.headBranch ||
+      status.headSha.toLowerCase() !== intent.payload.submittedHeadSha.toLowerCase() ||
+      !status.mergeCommitSha ||
+      !status.mergedAt
+    ) {
+      return;
+    }
+    return parseProviderEventPayload("pull_request_merged", {
+      providerPullRequestId: status.id,
+      number: status.number,
+      headBranch: status.headBranch,
+      terminalHeadSha: status.headSha,
+      mergeCommitSha: status.mergeCommitSha,
+      occurredAt: new Date(status.mergedAt).toISOString(),
+    });
+  };
+  const eventPayload = pinnedArchive
+    ? parseProviderEventPayload("pull_request_merged", candidate.receipt.eventPayload)
+    : await readScalar();
+  if (!eventPayload) return;
   const payloadHash = createHash("sha256").update(JSON.stringify(eventPayload)).digest("hex");
   const armed = await db.transaction(async (tx) => {
     await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, taskId)).for("no key update");
@@ -251,8 +259,8 @@ async function repairProviderMergeBinding(db: AppDb, receiptId: string): Promise
         payloadHash,
         eventKind: "pull_request_merged",
         subjectKind: "pull_request",
-        providerSubjectId: status.id,
-        providerSubjectNumber: status.number,
+        providerSubjectId: eventPayload.providerPullRequestId,
+        providerSubjectNumber: eventPayload.number,
         taskId,
         eventPayload,
         ingressLifecycleSubjectKind: "task",
@@ -274,6 +282,7 @@ async function repairProviderMergeBinding(db: AppDb, receiptId: string): Promise
         target: receiptId,
         payload: {
           mode: "binding_repair",
+          ...(pinnedArchive ? { pinnedArchive } : {}),
           receiptId,
           sourceReceiptId: candidate.receipt.id,
           attemptId: exactIntent.attempt.id,

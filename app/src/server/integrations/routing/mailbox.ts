@@ -278,61 +278,20 @@ async function insertIntegrationPendingInput(
         notices.exactTarget,
       )
     : [];
-  // Admission pins consumed revisions; draining never grants again or reads a newer revision.
-  const frozen = await freezeDocumentAwareInput(tx, {
-    taskId: input.taskId,
-    agentId: recipientId,
-    agentWireName: recipient.wireName,
-    payload: input.payload,
-  });
-  const [tailRow] = await tx
-    .select({ tail: sql<Date | null>`max(${pendingAgentInputs.createdAt})` })
-    .from(pendingAgentInputs)
-    .where(
-      and(
-        eq(pendingAgentInputs.taskId, input.taskId),
-        eq(pendingAgentInputs.targetAgentId, recipientId),
-      ),
-    );
-  const now = await dueWorkTime(tx);
-  const tail = tailRow?.tail;
-  const createdAt = new Date(
-    Math.max(
-      now.getTime(),
-      input.createdAt?.getTime() ?? 0,
-      tail ? new Date(tail).getTime() + 1 : 0,
-    ),
-  );
-  const inserted = await insertPendingAgentInput(
+  const inserted = await appendIntegrationInput(
     tx,
+    input,
+    recipientId,
+    recipient.wireName,
+    `integration:${input.deliveryId}`,
+    coveredAttachmentNotices,
     {
-      kind: "integration_delivery",
-      id: ulid(),
-      taskId: input.taskId,
-      targetAgentId: recipientId,
-      ...frozen,
-      notificationId: `integration:${input.deliveryId}`,
-      integrationDeliveryId: input.deliveryId,
-      dispatchGuard: {
-        kind: "integration_input",
-        slotId: input.slotId ?? null,
-        deliveryId: input.deliveryId,
-        staged: !!input.presentation?.obligation,
-        ...(input.scalarRequeue ? { scalarRequeue: true } : {}),
-      },
-      createdAt,
-      coveredAttachmentNotices,
+      kind: "integration_input",
+      slotId: input.slotId ?? null,
+      deliveryId: input.deliveryId,
+      staged: !!input.presentation?.obligation,
+      ...(input.scalarRequeue ? { scalarRequeue: true } : {}),
     },
-    {
-      emit: {
-        kind: "integration_delivery",
-        sender: input.sender,
-        ...(input.presentation
-          ? { body: input.presentation.body, integration: input.presentation.integration }
-          : {}),
-      },
-    },
-    { ignoreConflict: true },
   );
   if (inserted.row)
     await linkDeliveryAttachments(tx, input.deliveryId, { pendingInputId: inserted.row.id });
@@ -1151,4 +1110,110 @@ async function drainTaskInputMailboxInternal(taskId: string, db: AppDb): Promise
     });
     throw error;
   }
+}
+
+async function appendIntegrationInput(
+  tx: Tx,
+  input: Omit<IntegrationInput, "sourceAuthorization">,
+  recipientId: number,
+  wireName: string,
+  notificationId: string,
+  coveredAttachmentNotices: Awaited<
+    ReturnType<typeof reserveUncitedDocumentAttachmentNoticesInTransaction>
+  > = [],
+  dispatchGuard?: import("@/server/db/schema").PendingInputDispatchGuard,
+) {
+  // Admission pins consumed revisions; draining never grants again or reads a newer revision.
+  const frozen = await freezeDocumentAwareInput(tx, {
+    taskId: input.taskId,
+    agentId: recipientId,
+    agentWireName: wireName,
+    payload: input.payload,
+  });
+  const [tailRow] = await tx
+    .select({ tail: sql<Date | null>`max(${pendingAgentInputs.createdAt})` })
+    .from(pendingAgentInputs)
+    .where(
+      and(
+        eq(pendingAgentInputs.taskId, input.taskId),
+        eq(pendingAgentInputs.targetAgentId, recipientId),
+      ),
+    );
+  const now = await dueWorkTime(tx);
+  const tail = tailRow?.tail;
+  const createdAt = new Date(
+    Math.max(
+      now.getTime(),
+      input.createdAt?.getTime() ?? 0,
+      tail ? new Date(tail).getTime() + 1 : 0,
+    ),
+  );
+  const inserted = await insertPendingAgentInput(
+    tx,
+    {
+      kind: "integration_delivery",
+      id: ulid(),
+      taskId: input.taskId,
+      targetAgentId: recipientId,
+      ...frozen,
+      notificationId,
+      integrationDeliveryId: input.deliveryId,
+      dispatchGuard,
+      createdAt,
+      coveredAttachmentNotices,
+    },
+    {
+      emit: {
+        kind: "integration_delivery",
+        sender: input.sender,
+        ...(input.presentation
+          ? { body: input.presentation.body, integration: input.presentation.integration }
+          : {}),
+      },
+    },
+    { ignoreConflict: true },
+  );
+  return inserted;
+}
+
+/** Machine consumer holds the current task, head and delivery and checks the frozen recipient. */
+export async function appendMachineInput(
+  tx: Tx,
+  input:
+    | Omit<IntegrationInput, "sourceAuthorization">
+    | { taskId: string; deliveryId: string; mailboxId: string | undefined },
+  notificationId: string,
+) {
+  const [first] = await tx
+    .select()
+    .from(taskInputMailbox)
+    .where(and(eq(taskInputMailbox.taskId, input.taskId), isNull(taskInputMailbox.drainedAt)))
+    .orderBy(taskInputMailbox.sequence)
+    .limit(1)
+    .for("update");
+  let message: Omit<IntegrationInput, "sourceAuthorization">;
+  if ("mailboxId" in input) {
+    if (!first || first.id !== input.mailboxId || first.deliveryId !== input.deliveryId)
+      return null;
+    message = { ...first, presentation: first.presentation ?? undefined };
+  } else {
+    if (first) return null;
+    message = input;
+  }
+  const coordinator = await getCoordinatorAgentForTask(tx, input.taskId);
+  if (!coordinator) return null;
+  const inserted = await appendIntegrationInput(
+    tx,
+    message,
+    coordinator.id,
+    coordinator.wireName,
+    notificationId,
+  );
+  if (!inserted.row) throw new RoutingRetry("mailbox_input_conflict");
+  if (first)
+    await tx
+      .update(taskInputMailbox)
+      .set({ drainedAt: await dueWorkTime(tx), dueAt: null })
+      .where(eq(taskInputMailbox.id, first.id));
+  return { id: inserted.row.id, event: inserted.event };
 }

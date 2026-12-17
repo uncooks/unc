@@ -1,0 +1,418 @@
+import { randomUUID } from "node:crypto";
+import { and, eq, inArray, sql } from "drizzle-orm";
+import { isCiRefDataKey } from "@/lib/ci-status";
+import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import type { AppDb } from "@/server/db/client";
+import {
+  integrationInbox as inbox,
+  integrationInboxDeliveries as work,
+  projects,
+  taskStates,
+  tasks,
+} from "@/server/db/schema";
+import { mergeabilityEpisode } from "@/server/engine/mergeability-state";
+import {
+  ingestInTransaction,
+  providerStatusTerminalInput,
+  publishProviderTerminalResult,
+} from "@/server/engine/results/provider-terminal";
+import { CoverageChangedError } from "@/server/git/coverage-changed-error";
+import { pinnedCiProvider } from "@/server/git/remote-credentials";
+import { finishRemoteFence } from "@/server/git/remote-connection";
+import { readTaskExecutionRepository } from "@/server/git/task-repository";
+import { publishProjectWebhookResult } from "@/server/git/webhook-ingest";
+import { armTaskDueWork } from "@/server/scheduler/due-work-producers";
+import { dueWorkTime } from "@/server/scheduler/due-work-time";
+import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
+import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
+import type { Tx } from "@/server/task-state/tx";
+import {
+  applyMergeabilityStatusInTransaction,
+  updateWebhookArtifactInTransaction,
+} from "./artifact-state";
+import { lockedCiTask, pinnedSource } from "./ci-pinned-owners";
+import { insertMachineWork, MACHINE_MODE, REQUEST_KEY } from "./machine-inbox";
+import { assertRequest, requestSchema, requestsFor, type RequestProof } from "./request-fence";
+
+/** Invalidate even a leased read if its immutable owner has been displaced.
+ * A missing reader alone is never evidence of displacement. */
+export async function retireSupersededRequests(tx: Tx, taskId: string) {
+  await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, taskId)).for(TASK_ROW_LOCK);
+  const retired = await tx
+    .update(work)
+    .set({
+      status: "settled",
+      decision: "ignored",
+      settledAt: await dueWorkTime(tx),
+      claimToken: null,
+      claimUntil: null,
+      dueAt: null,
+    })
+    .where(
+      and(
+        eq(work.taskId, taskId),
+        eq(work.status, "pending"),
+        sql`EXISTS (SELECT 1 FROM integration_inbox i
+      WHERE i.id = ${work.inboxId} AND i.task_id = ${taskId} AND i.connection_key = ${REQUEST_KEY}
+        AND i.access_target#>>'{frozen,mode}' = ${MACHINE_MODE} AND NOT ${liveRequestOwnerSql(sql`i`)})`,
+      ),
+    )
+    .returning({ id: work.inboxId });
+  if (!retired.length) return;
+  await tx
+    .update(inbox)
+    .set({
+      accessTarget: { kind: REQUEST_KEY, frozen: { mode: MACHINE_MODE, status: "checking" } },
+    })
+    .where(
+      inArray(
+        inbox.id,
+        retired.map((r) => r.id),
+      ),
+    );
+  await declareTaskEntitySources(tx, taskId, ["integration_inbox_deliveries"]);
+}
+
+export async function armRequest(tx: Tx, r: RequestProof, urgent = false) {
+  const owner = await lockedCiTask(tx, r.taskId, r.sha);
+  const [task] = await tx.select().from(tasks).where(eq(tasks.id, r.taskId));
+  if (
+    !owner ||
+    !task ||
+    !requestsFor(owner, r.sha, task.baseBranch).some(
+      (v) => hashTaskStatePayload(v) === hashTaskStatePayload(r),
+    )
+  )
+    return false;
+  const proof =
+    await tx.execute(sql`select 1 from (select ${r.taskId}::text task_id, ${owner.pin.accountId}::text account_id,
+    ${owner.pin.provider}::text provider, ${JSON.stringify(r)}::jsonb payload) candidate where ${liveRequestOwnerSql(sql`candidate`)}`);
+  if (!proof.rows.length) return false;
+  const { delivery, created } = await insertMachineWork(tx, {
+    connectionKey: REQUEST_KEY,
+    taskId: r.taskId,
+    accountId: owner.pin.accountId,
+    provider: owner.pin.provider,
+    occurrenceId: hashTaskStatePayload(r),
+    payload: r,
+    evidence: { status: "checking" },
+  });
+  // A linked provider retarget invalidates the immutable designation. Only
+  // a new designation can attest its target again.
+  if (!created && !r.artifactId && delivery.status === "settled") {
+    const [retargeted] = await tx
+      .select({ id: inbox.id })
+      .from(inbox)
+      .where(
+        and(
+          eq(inbox.id, delivery.inboxId),
+          sql`${inbox.accessTarget}#>>'{frozen,status}'='retargeted'`,
+        ),
+      );
+    if (retargeted) return false;
+  }
+  // Exact live ownership above permits the same request to return after
+  // either a head change or a task reopen.
+  if (!created && ((urgent && delivery.status === "pending") || delivery.status === "settled")) {
+    await tx
+      .update(work)
+      .set({ status: "pending", settledAt: null, decision: null, dueAt: await dueWorkTime(tx) })
+      .where(eq(work.id, delivery.id));
+    await tx
+      .update(inbox)
+      .set({
+        accessTarget: { kind: REQUEST_KEY, frozen: { mode: MACHINE_MODE, status: "checking" } },
+      })
+      .where(eq(inbox.id, delivery.inboxId));
+    await declareTaskEntitySources(tx, r.taskId, ["integration_inbox_deliveries"]);
+  }
+  return delivery.id;
+}
+
+export async function requestReady(tx: Tx, r: RequestProof) {
+  const [row] = await tx
+    .select({ id: inbox.id })
+    .from(inbox)
+    .where(
+      and(
+        eq(inbox.taskId, r.taskId),
+        eq(inbox.connectionKey, REQUEST_KEY),
+        eq(inbox.occurrenceId, hashTaskStatePayload(r)),
+        liveRequestOwnerSql(sql`${inbox}`),
+        sql`${inbox.accessTarget}#>>'{frozen,status}'='mergeable'`,
+      ),
+    )
+    .for("share");
+  return !!row;
+}
+
+export async function pollRequest(db: AppDb, id: string) {
+  const claim = await db.transaction(async (tx) => {
+    const now = await dueWorkTime(tx);
+    const [item] = await tx
+      .select({ payload: inbox.payload })
+      .from(work)
+      .innerJoin(inbox, eq(inbox.id, work.inboxId))
+      .where(
+        and(
+          eq(work.id, id),
+          eq(work.status, "pending"),
+          eq(inbox.connectionKey, REQUEST_KEY),
+          liveRequestOwnerSql(sql`${inbox}`),
+          sql`(${work.claimUntil} <= ${now} OR (${work.claimToken} IS NULL AND ${work.dueAt} <= ${now}))`,
+        ),
+      )
+      .for("update", { of: work, skipLocked: true });
+    if (!item) {
+      const [obsolete] = await tx
+        .select({ taskId: inbox.taskId })
+        .from(work)
+        .innerJoin(inbox, eq(inbox.id, work.inboxId))
+        .where(
+          and(
+            eq(work.id, id),
+            eq(work.status, "pending"),
+            eq(inbox.connectionKey, REQUEST_KEY),
+            sql`NOT ${liveRequestOwnerSql(sql`${inbox}`)}`,
+          ),
+        );
+      if (obsolete?.taskId) await retireSupersededRequests(tx, obsolete.taskId);
+      return null;
+    }
+    const token = randomUUID();
+    await tx
+      .update(work)
+      .set({ claimToken: token, claimUntil: new Date(now.getTime() + 60000), dueAt: null })
+      .where(eq(work.id, id));
+    return { request: requestSchema.parse(item.payload), deliveryId: id, token };
+  });
+  if (!claim) return false;
+  const r = claim.request;
+  try {
+    const { owner, row } = await db.transaction((tx) => assertRequest(tx, undefined, claim));
+    const provider = await pinnedCiProvider(db, owner.pin, claim);
+    const status = await provider.getPullRequestStatus({ number: r.number });
+    if (
+      status.number !== r.number ||
+      status.id !== r.requestId ||
+      status.webUrl !== r.url ||
+      !status.targetBranch ||
+      status.headBranch !== r.branch ||
+      status.sourceRepositoryId !== r.repoId ||
+      status.targetRepositoryId !== r.repoId ||
+      !/^[a-f0-9]{40}$/i.test(status.headSha)
+    )
+      throw new CoverageChangedError();
+    const retargeted = status.targetBranch !== r.base;
+    const advanced = !retargeted && status.headSha.toLowerCase() !== r.sha;
+    const result = await db.transaction(async (tx) => {
+      const current = await assertRequest(tx, owner.pin, claim);
+      const artifact = current.owner.prs.find((a) => a.id === r.artifactId);
+      const now = await dueWorkTime(tx);
+      const source = pinnedSource(owner.pin);
+      const state = retargeted
+        ? "retargeted"
+        : advanced
+          ? "advanced"
+          : status.state !== "open"
+            ? status.state
+            : status.mergeabilityState === "checking" || status.mergeable === null
+              ? "checking"
+              : status.mergeable
+                ? "mergeable"
+                : "conflict";
+      if (advanced && artifact && !owner.linked) {
+        await updateWebhookArtifactInTransaction(
+          tx,
+          artifact,
+          "poll:" + id,
+          (data) => ({
+            ...Object.fromEntries(Object.entries(data).filter(([k]) => !isCiRefDataKey(k))),
+            headSha: status.headSha.toLowerCase(),
+            providerTargetBranch: status.targetBranch,
+          }),
+          undefined,
+          source,
+        );
+        // Retire this head only with durable work for the adopted head. A merge
+        // between polls needs a new exact request fence, never S's designation.
+        const sha = status.headSha.toLowerCase();
+        const moved = await lockedCiTask(tx, r.taskId, sha);
+        const next =
+          moved && requestsFor(moved, sha, r.base).find((v) => v.artifactId === artifact.id);
+        if (!next || !(await armRequest(tx, next, true))) throw new CoverageChangedError();
+      }
+      let core, terminal;
+      if (retargeted) {
+        if (artifact)
+          await updateWebhookArtifactInTransaction(
+            tx,
+            artifact,
+            // Readoption can repeat the same base transition on this delivery.
+            "poll-base:" + id + ":" + claim.token,
+            (data) => ({ ...data, providerTargetBranch: status.targetBranch }),
+            undefined,
+            source,
+          );
+      } else if (!advanced && status.state !== "open") {
+        const at = status.state === "merged" ? status.mergedAt : status.closedAt;
+        const repo = await readTaskExecutionRepository(tx, current.task);
+        if (!at || repo.kind !== "pinned") throw new CoverageChangedError();
+        const deliveryId =
+          "provider-status:poll:" +
+          hashTaskStatePayload({
+            taskId: r.taskId,
+            repo: r.repoId,
+            request: r.requestId,
+            sha: r.sha,
+            state,
+            at,
+          });
+        const input = providerStatusTerminalInput({
+          deliveryId,
+          commandRowId: id,
+          taskId: r.taskId,
+          projectId: r.projectId,
+          provider: source.provider,
+          repository: source,
+          providerPullRequestId: status.id,
+          number: r.number,
+          headBranch: r.branch,
+          terminalHeadSha: r.sha,
+          mergeCommitSha: status.mergeCommitSha,
+          state: status.state,
+          occurredAt: new Date(at),
+        });
+        const applied = await ingestInTransaction(tx, input, {
+          pollTaskPin: {
+            repository: repo,
+            request: { url: r.url, baseBranch: r.base, journalId: null },
+            poll: { deliveryId, artifactId: r.artifactId, designationId: r.designationId },
+            assertRequestEvidence: async () => {
+              await assertRequest(tx, owner.pin, claim);
+            },
+          },
+        });
+        terminal = { input, applied };
+      } else if (
+        !advanced &&
+        artifact &&
+        (state === "checking" || state === "conflict" || state === "mergeable")
+      ) {
+        const [p] = await tx.select().from(projects).where(eq(projects.id, r.projectId));
+        if (!p) throw new CoverageChangedError();
+        const original = owner.prs.find((a) => a.id === artifact.id);
+        if (
+          mergeabilityEpisode(original?.refData ?? {})?.observation !==
+          mergeabilityEpisode(artifact.refData)?.observation
+        )
+          throw new CoverageChangedError();
+        if (state !== "mergeable" || artifact.refData.merge_conflict !== "false")
+          core = await applyMergeabilityStatusInTransaction(
+            tx,
+            {
+              ...p,
+              repoUrl: source.repoUrl,
+              gitProvider: source.provider,
+              forgeRepoId: r.repoId,
+              hasGitToken: false,
+              connectionReady: true,
+              effectiveForgeRepoId: r.repoId,
+            },
+            artifact,
+            state,
+            {
+              prNumber: r.number,
+              headSha: r.sha,
+              targetBranch: r.base,
+              evidence: "provider",
+              mergeabilityState: status.mergeabilityState,
+              repository: { ...source, pullRequestId: r.requestId },
+              verifiedPr: status,
+            },
+          );
+      }
+      await tx
+        .update(inbox)
+        .set({
+          accessTarget: {
+            kind: REQUEST_KEY,
+            frozen: { mode: MACHINE_MODE, status: state, observedAt: now.toISOString() },
+          },
+        })
+        .where(eq(inbox.id, row.inbox.id));
+      await armTaskDueWork(tx, r.taskId);
+      await declareTaskEntitySources(tx, r.taskId, ["integration_inbox_deliveries"]);
+      await finishRemoteFence(tx, owner.pin);
+      // Terminal ingress can ignore a close while Result settlement is active.
+      // Keep the recurring poll until the locked task actually closes.
+      const [after] = terminal
+        ? await tx
+            .select({ phase: taskStates.phase })
+            .from(taskStates)
+            .where(eq(taskStates.taskId, r.taskId))
+        : [];
+      const done =
+        retargeted || (advanced && !!artifact && !owner.linked) || after?.phase === "closed";
+      const [released] = await tx
+        .update(work)
+        .set({
+          claimToken: null,
+          claimUntil: null,
+          dueAt: done ? null : sql`coalesce(${work.dueAt},clock_timestamp()+interval '30 seconds')`,
+          ...(done
+            ? { status: "settled" as const, settledAt: now, decision: "ignored" as const }
+            : {}),
+        })
+        .where(
+          and(
+            eq(work.id, id),
+            eq(work.claimToken, claim.token),
+            sql`${work.claimUntil}>clock_timestamp()`,
+          ),
+        )
+        .returning();
+      if (!released) throw new CoverageChangedError();
+      return { core, terminal };
+    });
+    if (result.core) await publishProjectWebhookResult(db, result.core);
+    if (result.terminal)
+      await publishProviderTerminalResult(db, result.terminal.input, result.terminal.applied);
+    if (advanced && r.artifactId && !owner.linked) {
+      const { demandPinnedCi } = await import("./ci-demand");
+      await db.transaction((tx) =>
+        demandPinnedCi(tx, {
+          taskId: r.taskId,
+          artifactId: r.artifactId ?? undefined,
+          sha: status.headSha,
+        }),
+      );
+    }
+    return true;
+  } catch (error) {
+    await db.transaction(async (tx) => {
+      await retireSupersededRequests(tx, r.taskId);
+      const [item] = await tx
+        .update(work)
+        .set({
+          claimToken: null,
+          claimUntil: null,
+          dueAt: sql`clock_timestamp()+interval '30 seconds'`,
+        })
+        .where(and(eq(work.id, id), eq(work.claimToken, claim.token)))
+        .returning();
+      if (item) {
+        await tx
+          .update(inbox)
+          .set({
+            accessTarget: { kind: REQUEST_KEY, frozen: { mode: MACHINE_MODE, status: "checking" } },
+          })
+          .where(eq(inbox.id, item.inboxId));
+        await declareTaskEntitySources(tx, r.taskId, ["integration_inbox_deliveries"]);
+      }
+    });
+    if (error instanceof CoverageChangedError) return false;
+    throw error;
+  }
+}

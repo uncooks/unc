@@ -195,7 +195,9 @@ async function issue(
 export async function pinnedCiProvider(
   db: AppDb,
   anchor: RemoteAnchor,
-  fence: import("@/server/integrations/forge/ci-pinned-fence").CiReadFence,
+  fence:
+    | import("@/server/integrations/forge/ci-pinned-fence").CiReadFence
+    | import("@/server/integrations/forge/request-fence").RequestFence,
 ) {
   await currentRemoteSelection(db, anchor);
   return provider(db, anchor, undefined, { kind: "ci", fence });
@@ -218,7 +220,12 @@ function provider(
         branchIndependent?: true;
         readOptions: Pick<ForgeOperationOptions, "deadlineAt" | "signal"> | undefined;
       }
-    | { kind: "ci"; fence: import("@/server/integrations/forge/ci-pinned-fence").CiReadFence }
+    | {
+        kind: "ci";
+        fence:
+          | import("@/server/integrations/forge/ci-pinned-fence").CiReadFence
+          | import("@/server/integrations/forge/request-fence").RequestFence;
+      }
     | { kind: "execution"; taskId?: string; recipe?: BaseBranchProvisionPayload }
     | { kind: "setup"; actor?: SetupActor; historicalRead?: HistoricalRead },
 ) {

@@ -8,6 +8,7 @@ import {
   integrationChangeEvents,
   projectGitRemotes,
   projectHookCleanups,
+  projectHookReconciles,
   projects,
   projectWebhookRegistrations,
   remoteHookReconciles,
@@ -1015,6 +1016,7 @@ describe("remote hook jobs", () => {
         status: "idle",
         capabilities: id === "old" ? [] : [REPOSITORY_BOUND_HOOKS_CAPABILITY],
       });
+    await db.insert(projectHookReconciles).values({ projectId, dueAt: past });
     expect(await idle.hasRuntimeDueWork(db, "ready", now)).toBe(false);
     await db.update(projects).set({ canvasDeletionStartedAt: now });
     await db

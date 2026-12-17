@@ -273,7 +273,7 @@ export const instanceSettings = pgTable(
   (t) => [
     check(
       "instance_settings_key_check",
-      sql`${t.key} IN ('github_app', 'auth_config', 'telemetry', 'unc_cloud', 'private_forge_hosts', 'git_upgrade', 'git_upgrade_clearance')`,
+      sql`${t.key} IN ('github_app', 'auth_config', 'telemetry', 'unc_cloud', 'private_forge_hosts', 'git_upgrade', 'git_upgrade_clearance', 'git_machine', 'git_release')`,
     ),
     check(
       "instance_settings_private_forge_hosts_shape",
@@ -11696,7 +11696,26 @@ export const forgeCiHeadStates = pgTable(
       .default([]),
     projectIds: text("project_ids").array().notNull(),
     prWitnesses: jsonb("pr_witnesses")
-      .$type<{ prNumber: number; pipelineSha: string | null }[]>()
+      .$type<
+        {
+          prNumber: number;
+          pipelineSha: string | null;
+          coveredMrId?: string;
+          /** Exact pinned demand on a shared GitLab SHA. Only valid at this revision. */
+          scope?: {
+            revision: number;
+            requestId: string;
+            state: "covered" | "outstanding" | "displaced";
+          };
+          /** Exact GitLab MR-only pipeline and proven clocks on live artifacts. */
+          provenMrPipelineIds?: string[];
+          terminalHints?: { id: string | null; mr?: number; mrPipelineRequestId?: string }[];
+          pipelineId?: string | null;
+          status?: "empty" | "passed" | "failed" | "cancelled" | "unknown" | "pending";
+          episodeStart?: number;
+          fingerprint?: string;
+        }[]
+      >()
       .notNull()
       .default([]),
     observedBranches: jsonb("observed_branches").$type<string[]>().notNull().default([]),

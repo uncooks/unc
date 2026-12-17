@@ -726,7 +726,7 @@ The client is built on the projectRemotes contract but switches on what the serv
 
 ### Verification at cutover
 
-Fixture lanes run on every build. They stub the projectRemotes contract in the browser and prove client behaviour only:
+The browser CI job is disabled. These targeted local fixtures stub the projectRemotes contract and prove client behaviour only; they are not required CI checks:
 
 - e2e/project-settings.spec.ts, its remotes describe block;
 - e2e/onboarding-remote-fixtures.spec.ts.

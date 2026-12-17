@@ -484,6 +484,7 @@ export const EFFECT_INTENT_SPECS = {
       z
         .object({
           mode: z.literal("binding_repair"),
+          pinnedArchive: pinnedArchiveProvenanceSchema.optional(),
           receiptId: z.string().min(1),
           sourceReceiptId: z.string().min(1),
           attemptId: z.string().min(1),

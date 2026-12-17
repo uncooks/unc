@@ -1,4 +1,10 @@
-import { coversPinnedMr, lockedCiTask, pinnedSource, type PinnedOwner } from "./ci-pinned-owners";
+import {
+  currentMrCoverage,
+  coversPinnedMr,
+  lockedCiTask,
+  pinnedSource,
+  type PinnedOwner,
+} from "./ci-pinned-owners";
 import { deriveCiState, isCiAllGreen } from "@/lib/ci-status";
 import { and, eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
@@ -44,7 +50,7 @@ async function coveredCi(
   sha: string,
   anchor: Date,
   now: Date,
-  mr?: PinnedOwner["prs"][number],
+  mr?: Parameters<typeof coversPinnedMr>[1],
 ) {
   const [head] = await db
     .select()
@@ -59,12 +65,18 @@ async function coveredCi(
       ),
     )
     .for("share");
-  if (!head || head.coveredDemandRevision !== head.demandRevision) return false;
+  if (!head) return false;
   if (mr && !coversPinnedMr(head, mr)) return false;
+  const witness = mr
+    ? head.prWitnesses.find(
+        (w) => w.prNumber === mr.prNumber && w.coveredMrId === mr.refData.providerId,
+      )
+    : undefined;
+  if (!currentMrCoverage(head, witness)) return false;
+  const status = mr ? witness?.status : head.inventoryStatus;
   return (
-    head.inventoryStatus === "passed" ||
-    (head.inventoryStatus === "empty" &&
-      now.getTime() - anchor.getTime() >= REVIEW_RELEASE_GRACE_MS)
+    status === "passed" ||
+    (status === "empty" && now.getTime() - anchor.getTime() >= REVIEW_RELEASE_GRACE_MS)
   );
 }
 
@@ -149,12 +161,15 @@ export async function readRemoteAuthoritativeCiReadiness(
       ),
     )
     .for("share");
+  const status =
+    remote.provider === "gitlab"
+      ? head?.prWitnesses.find((w) => w.prNumber === 0)?.status
+      : head?.inventoryStatus;
   return (
     !!head &&
     head.coveredDemandRevision === head.demandRevision &&
-    (head.inventoryStatus === "passed" ||
-      (head.inventoryStatus === "empty" &&
-        now.getTime() - anchor.getTime() >= REVIEW_RELEASE_GRACE_MS))
+    (status === "passed" ||
+      (status === "empty" && now.getTime() - anchor.getTime() >= REVIEW_RELEASE_GRACE_MS))
   );
 }
 
@@ -172,7 +187,7 @@ export async function readPinnedArtifactCi(
 export function pinnedPrCovered(
   tx: Tx,
   pin: PinnedOwner["pin"],
-  artifact: PinnedOwner["prs"][number],
+  artifact: { prNumber: number | null; refData: import("@/server/db/json-types").ArtifactRefData },
   sha: string,
   anchor: Date,
   now: Date,

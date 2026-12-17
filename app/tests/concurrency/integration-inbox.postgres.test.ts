@@ -103,6 +103,7 @@ import {
   registerFixtureProvider,
   setFixtureChannelDestination,
 } from "../helpers/fixture-provider";
+import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { scaffoldTask, createValidatorTopology, updateTaskPolicy } from "../helpers/fixtures";
 import { seedCiOutcomeDelivery, seedVerifiedCi } from "../helpers/task-review-state";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
@@ -2323,6 +2324,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
   type Owner = Awaited<ReturnType<typeof runningOwner>>;
   async function runningOwner(afterClose: "reopen" | "stop" = "reopen") {
     const f = await fixture("race-key");
+    await seedVerifiedGitCoordinator(seed.db, f);
     await installLegacyTaskStatusPreset(seed.db, f.taskId, "running");
     await connectTestRuntime(seed.db, f.runtimeId);
     await seed.db

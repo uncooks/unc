@@ -26,7 +26,7 @@ import { commitResultSubmission } from "@/server/engine/results/submission";
 import { reopenCompletedTaskForAgent } from "@/server/engine/review";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
-import { scaffoldTask } from "../helpers/fixtures";
+import { scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 import {
   createPostgresTestEnv,
   describePostgres,
@@ -95,7 +95,7 @@ describePostgres("provider merge settles the open Result against a change reques
   async function publishedResult() {
     taskNumber += 1;
     const n = taskNumber;
-    const seeded = await scaffoldTask(seed.db, {
+    const seeded = await scaffoldVerifiedGitTask(seed.db, {
       withWorker: false,
       taskNumber: n,
       taskSlug: `merge-open-result-${String(n)}`,

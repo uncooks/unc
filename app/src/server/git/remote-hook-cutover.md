@@ -180,3 +180,26 @@ GitLab bot: use the integration recorded on the project, the exact account slot 
 ### Rollback
 
 A rollback after any checkpoint that moves PATs or changes execution stores is a restore, not a flag flip. Re-fence ingress, app and runtimes; restore the compatible database, volumes and key material as one set; resume only compatible binaries. Do not restart the scalar stack over moved PAT slots, remote-only hook receipts or staged Forge routing and facts. Provider-side changes and lost deliveries do not roll back with the database: inventory affected hook IDs and callbacks against the restored immutable repository, reconcile only proven ownership and request replay where supported before resuming. Keep the frozen callback, registrar and audit evidence for any unresolved orphan.
+
+### Exceptional recovery: unknown GitHub create
+
+This is not a migration step. When GitHub did not return a hook ID there is
+no registration marker. Browser acknowledgment is blocked. Send the instance
+operator the account, project, attachment, attempt or cleanup ID, generation,
+original integration ID, repository host and immutable repository ID only.
+
+The operator and repository admin must check that the stored owner and
+generation are still unresolved and all dispatch and claim leases have
+ended. Privately correlate the frozen journal target and dispatch window
+with provider request/audit evidence for that exact original registrar and
+repository. Require positive, unique proof of rejection before creation, or
+identify the exact created orphan and confirm its removal. An empty list,
+similar callback, or ambiguous evidence is not proof. Leave this operation
+blocked if proof is incomplete. Never copy callbacks, credentials or provider
+payloads into tickets, browser responses or attestations.
+
+Only after verification, recheck the same generation and have the authorized
+admin use the server-only registration.acknowledgeManualResolution described
+above with that exact owner and a nonsecret audit reference. If it refuses,
+review again; do not transfer proof to a different generation. Refresh status
+without registering. The browser does not perform this settlement.

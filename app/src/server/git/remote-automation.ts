@@ -5,10 +5,14 @@ import { projectDeletionProcedure } from "@/server/trpc/routers/project";
 import { deletionHooks } from "@/server/trpc/routers/deletion-hooks";
 import { router } from "@/server/trpc/init";
 import type { HardDeletionInput } from "@/server/engine/hard-deletion";
-import { sql } from "drizzle-orm";
+import { projects } from "@/server/db/schema";
+import { eq, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { createRemoteDeletion, type RemoteDeletionOwner } from "@/server/engine/remote-deletion";
-import { publishProjectChanged } from "@/server/engine/user-signals";
+import {
+  publishNoticesToConnectedMembers,
+  publishProjectChanged,
+} from "@/server/engine/user-signals";
 import {
   createIntegrationLoopSeedJob,
   createSeedCatchUp,
@@ -146,6 +150,11 @@ function composeAutomation<W, P>(db: AppDb, owner: RemoteDeletionOwner<W, P>) {
         ...reconcile,
         async complete(...args: Parameters<typeof reconcile.complete>) {
           await reconcile.complete(...args);
+          const [project] = await db
+            .select({ accountId: projects.accountId })
+            .from(projects)
+            .where(eq(projects.id, args[0].row.projectId));
+          if (project) await publishNoticesToConnectedMembers(db, project.accountId);
           await publishProjectChanged(db, args[0].row.projectId);
         },
       },
@@ -153,6 +162,7 @@ function composeAutomation<W, P>(db: AppDb, owner: RemoteDeletionOwner<W, P>) {
         ...remove,
         async complete(...args: Parameters<typeof remove.complete>) {
           await remove.complete(...args);
+          await publishNoticesToConnectedMembers(db, args[0].row.accountId);
           if (args[0].row.remoteProjectId)
             await publishProjectChanged(db, args[0].row.remoteProjectId);
         },

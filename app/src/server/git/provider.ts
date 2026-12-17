@@ -40,6 +40,11 @@ import { acquireRowLocks } from "@/server/db/row-lock-busy";
 import { currentProviderSendBinder, runProviderSend } from "./provider-send-binder";
 import { ensureProjectRepositoryId } from "./probe-repository";
 import { ProjectRepositoryMismatchError, ProviderCredentialBindingError } from "./errors";
+import {
+  assertRequest,
+  requestFenceSchema,
+  type RequestFence,
+} from "@/server/integrations/forge/request-fence";
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import { forgeCheckpointSchema } from "@/server/integrations/forge/outbox-reconcile";
@@ -105,7 +110,8 @@ import {
   providerOperationSchema,
   runtimeCommandBodySchema,
   type RuntimeCommandBody,
-  GITLAB_CI_PROOF,
+  PINNED_GITLAB_CI,
+  SCOPED_GITLAB_CI,
   providerOperationCapability,
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
 } from "@/server/runtime/protocol";
@@ -209,7 +215,7 @@ export interface HookCleanupLeaseOwner {
 interface ProviderSnapshot {
   reply?: boolean;
   replyDeletion?: { requestId: string; token: string };
-  ciRead?: CiReadFence;
+  ciRead?: CiReadFence | RequestFence;
   remote?: RemoteAnchor;
   publication?: PinnedCall;
   baseProvision?: { taskId: string; recipe: BaseBranchProvisionPayload };
@@ -485,13 +491,14 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         : leaseSignal;
     }
     const pinnedCapability =
-      this.snapshot.ciRead && this.snapshot.provider === "gitlab" ? GITLAB_CI_PROOF : undefined;
+      this.snapshot.ciRead && this.snapshot.provider === "gitlab" ? SCOPED_GITLAB_CI : undefined;
     const deadlineAt = Math.min(options.deadlineAt ?? Infinity, Date.now() + budgetMs);
     const forgeCapability =
       this.snapshot.remote && !this.snapshot.ciRead ? remoteForgeReadCapability(op) : undefined;
     const operationCapability = forgeCapability ?? providerOperationCapability(op);
-    const requiredCapabilities =
-      this.snapshot.publication && op.type === "mergePullRequest"
+    const requiredCapabilities = pinnedCapability
+      ? PINNED_GITLAB_CI
+      : this.snapshot.publication && op.type === "mergePullRequest"
         ? [PINNED_PUBLICATION_CAPABILITY, "pinned-merge-v1"]
         : this.snapshot.baseProvision
           ? REPOSITORY_BOUND_PROVISION_CAPABILITIES
@@ -1242,6 +1249,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
     sha: string;
     pullRequestNumber?: number;
     expectedPullRequestId?: string;
+    retainedPipelineIds?: string[];
   }) {
     return this.run(
       {
@@ -1249,7 +1257,11 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         expectedRepositoryId: this.expectedRepositoryId(),
         ...input,
         ...(this.snapshot.ciRead && this.snapshot.provider === "gitlab"
-          ? { verifyEmptyCommit: true as const }
+          ? {
+              verifyEmptyCommit: true as const,
+              separatePipelines: true as const,
+              proveTagExclusions: true as const,
+            }
           : {}),
       },
       providerOpResultSchemas.readCommitChecks,
@@ -2044,7 +2056,7 @@ function checkRemoteOperation(
   anchor: RemoteAnchor,
   op: ProviderOperation,
   actor?: SetupActor,
-  ci?: CiReadFence,
+  ci?: CiReadFence | RequestFence,
   maintenance?: ReturnType<typeof maintenanceRead>,
   reply = false,
 ) {
@@ -2096,6 +2108,16 @@ function checkRemoteOperation(
     throw new CoverageChangedError();
   if (ci) {
     if (actor) throw new CoverageChangedError();
+    if ("request" in ci) {
+      if (
+        op.type === "getPullRequest" &&
+        op.number === ci.request.number &&
+        op.expectedRepositoryId === anchor.forgeRepoId &&
+        anchor.remoteId === ci.request.remoteId
+      )
+        return;
+      throw new CoverageChangedError();
+    }
     if (
       anchor.remoteId &&
       anchor.forgeRepoId &&
@@ -2103,6 +2125,8 @@ function checkRemoteOperation(
         op.sha === ci.sha &&
         (anchor.provider !== "gitlab" ||
           (op.verifyEmptyCommit &&
+            op.separatePipelines &&
+            op.proveTagExclusions &&
             (op.pullRequestNumber === undefined) === (op.expectedPullRequestId === undefined)))) ||
         (op.type === "getPullRequestTarget" && anchor.provider === "gitlab") ||
         op.type === "readFailedJobDetails" ||
@@ -2168,7 +2192,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     maintenance: maintenanceReadSchema.optional(),
     runtime: z.strictObject({ id: z.string() }),
     anchor: z.lazy(() => remoteAnchorSchema),
-    ciRead: z.lazy(() => ciReadFenceSchema).optional(),
+    ciRead: z.lazy(() => z.union([ciReadFenceSchema, requestFenceSchema])).optional(),
     setupActor: setupActorSchema.optional(),
     historicalRead: historicalReadSchema.optional(),
     replyAttempt: z
@@ -2255,7 +2279,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
             if (
               ciRead &&
               anchor.provider === "gitlab" &&
-              !runtimeHasCapability(runtime.id, GITLAB_CI_PROOF)
+              !PINNED_GITLAB_CI.every((c) => runtimeHasCapability(runtime.id, c))
             )
               throw new RuntimeRequiredError();
             const [key] = await tx
@@ -2292,7 +2316,15 @@ const remoteDispatchPolicy = defineDispatchPolicy(
               if (attempt.remainingMs + PROVIDER_DISPATCH_MARGIN_MS < callBudgetMs)
                 throw new ProviderDispatchLeaseExpired();
             }
-            if (ciRead)
+            if (ciRead && "request" in ciRead) {
+              if (
+                command?.type !== "ProviderOp" ||
+                !isDeepStrictEqual(command.op, op) ||
+                command.provider !== anchor.provider
+              )
+                throw new CoverageChangedError();
+              await assertRequest(tx, anchor, ciRead);
+            } else if (ciRead)
               await assertCiRead(
                 tx,
                 anchor,

@@ -1,3 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
+import { lockTaskBatch } from "@/server/task-state/task-batch-locks";
+import { recomputeTaskEntityFieldsBatch } from "@/server/task-state/entity-recompute";
 import { and, asc, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import { getDb, type AppDb } from "@/server/db/client";
 import { artifacts, forgeCiHeadStates, projects, tasks, taskStates } from "@/server/db/schema";
@@ -144,4 +147,60 @@ export async function recaptureCiHeadTasks(
     tx,
     staged.map((taskId) => ({ taskId, sources: ["forge_ci_head_states"] as const })),
   );
+}
+
+/** Projection readers need no provider credential. Hold their task prefix before
+ * the head lock; only changed projections consume a cursor on this commit. */
+export async function lockPinnedCiProjection(tx: Tx, heads: CiHandoffHead[]) {
+  const ids = new Set<string>();
+  for (const head of heads) {
+    for (const id of await ciHandoffTaskIds(tx, head)) ids.add(id);
+    const linked = await tx.execute<{ task_id: string }>(sql`
+      SELECT DISTINCT i.task_id FROM integration_inbox i
+      JOIN tasks t ON t.id=i.task_id
+      JOIN task_states s ON s.task_id=t.id AND s.phase<>'closed'
+      JOIN project_git_remotes r ON r.id=t.remote_id AND r.project_id=t.project_id
+      WHERE i.connection_key='forge_machine:request:v1' AND i.account_id=${head.accountId}
+        AND i.payload->>'remoteId'=r.id AND r.git_provider=${head.provider}
+        AND split_part(r.origin,'://',2)=${head.host} AND r.forge_repo_id=${head.forgeRepoId}
+        AND lower(i.payload->>'sha')=${head.headSha.toLowerCase()}
+        AND i.payload->>'designationId' IS NOT NULL`);
+    for (const row of linked.rows) ids.add(row.task_id);
+  }
+  const locked = await lockTaskBatch(tx, ids, { noWait: true });
+  const read = () =>
+    recomputeTaskEntityFieldsBatch(
+      tx,
+      locked.map(({ id: taskId }) => ({
+        taskId,
+        selection: {
+          entityFields: ["ciOutcomeHandoff", "reviewChecksPending", "ciReportDueBy"],
+          internalFields: [],
+        },
+      })),
+    );
+  const before = await read();
+  return async (
+    source: "forge_ci_head_states" | "integration_inbox_deliveries" = "forge_ci_head_states",
+  ) => {
+    const after = await read();
+    const changed = locked.filter(
+      ({ id }) => !isDeepStrictEqual(before.get(id)?.entity, after.get(id)?.entity),
+    );
+    const boundary = productionTaskEntityMutationBoundary();
+    const targets = changed.map(({ id: taskId }) => ({
+      taskId,
+      sources: [source],
+      committed: true,
+    }));
+    const staged = targets.filter((t) => latestTaskCardCursor(tx, t.taskId) !== undefined);
+    const fresh = targets.filter((t) => latestTaskCardCursor(tx, t.taskId) === undefined);
+    if (fresh.length)
+      await boundary.mutateBatchInTransaction(
+        tx,
+        fresh.map((t) => t.taskId),
+        () => Promise.resolve({ value: null, targets: fresh }),
+      );
+    if (staged.length) await boundary.captureCommittedBatchInTransaction(tx, staged);
+  };
 }

@@ -238,7 +238,7 @@ export async function clearRuntimeQueued(
   return true;
 }
 
-/** Isolated hosted poll: replace only the hook arms of repository reach. */
+/** Isolated hosted poll: use remote hook recovery and pinned CI demand. */
 export function repositoryIdlePoll(
   hookDemand: (tx: Tx, id: string, now: Date, quiet: boolean) => Promise<boolean>,
 ) {
@@ -249,14 +249,14 @@ export function repositoryIdlePoll(
         : sql`false`;
       const screen = await tx.execute<{ busy: boolean; candidate: boolean }>(sql`select
         (${base} OR ${runtimeDueWorkArmsSql(id, now)}) busy,
-        ${runtimeRepositoryDemandSql(id, now, "candidate", "external")} candidate
+        ${runtimeRepositoryDemandSql(id, now, "candidate", { hooks: "external", pinnedCi: true })} candidate
         from runtimes where id=${id}`);
       const row = screen.rows[0];
       if (!row) return quiet;
       if (row.busy || (await hookDemand(tx, id, now, quiet))) return true;
       if (!row.candidate) return false;
       const check = await tx.execute(
-        sql`select 1 where ${runtimeRepositoryDemandSql(id, now, "exact", "external")}`,
+        sql`select 1 where ${runtimeRepositoryDemandSql(id, now, "exact", { hooks: "external", pinnedCi: true })}`,
       );
       return check.rows.length > 0;
     });

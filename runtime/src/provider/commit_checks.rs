@@ -124,6 +124,9 @@ struct Inventory<'a> {
     failed_jobs: Vec<Value>,
     // Only bound MR reads emit evidence. JSON null proves an explicit absence.
     mr_pipeline_id: Option<Value>,
+    common_pipeline_ids: Option<Vec<String>>,
+    common_replacements: Vec<Value>,
+    excluded_tags: Option<Vec<String>>,
 }
 impl<'a> Inventory<'a> {
     fn new(t: &'a Transport) -> Self {
@@ -136,6 +139,9 @@ impl<'a> Inventory<'a> {
             settlements: vec![],
             failed_jobs: vec![],
             mr_pipeline_id: None,
+            common_pipeline_ids: None,
+            common_replacements: vec![],
+            excluded_tags: None,
         }
     }
     async fn request(&mut self, path: &str, query: &[(&str, &str)]) -> Result<Reply> {
@@ -212,6 +218,15 @@ impl<'a> Inventory<'a> {
             return json!({"status":"unknown"});
         }
         let mut result = json!({"status":"ok","items":self.items,"settlements":self.settlements,"failedJobs":self.failed_jobs});
+        if let Some(ids) = self.common_pipeline_ids {
+            result["commonPipelineIds"] = json!(ids);
+            if !self.common_replacements.is_empty() {
+                result["commonReplacements"] = json!(self.common_replacements);
+            }
+        }
+        if let Some(tags) = self.excluded_tags {
+            result["excludedTagPipelineIds"] = json!(tags);
+        }
         if let Some(id) = self.mr_pipeline_id {
             result["mrPipelineId"] = id;
         }
@@ -225,14 +240,28 @@ pub(super) async fn read(
     pr: Option<u64>,
     verify_empty: bool,
     expected_mr_id: Option<&str>,
+    scoped_tag_proof: Option<bool>,
+    retained: &[String],
 ) -> Result<Value> {
     validate_sha(sha)?;
     let sha = sha.to_ascii_lowercase();
     let mut inventory = Inventory::new(t);
+    if let Some(prove_tags) = scoped_tag_proof {
+        inventory.excluded_tags = prove_tags.then(Vec::new);
+        inventory.common_pipeline_ids = Some(vec![]);
+    }
     let result = match t.provider {
         GitProviderKind::Github => read_github(&mut inventory, &sha).await,
         GitProviderKind::Gitlab => {
-            read_gitlab(&mut inventory, &sha, pr, verify_empty, expected_mr_id).await
+            read_gitlab(
+                &mut inventory,
+                &sha,
+                pr,
+                verify_empty,
+                expected_mr_id,
+                retained,
+            )
+            .await
         }
     };
     match result {
@@ -503,6 +532,7 @@ async fn read_gitlab(
     pr: Option<u64>,
     verify_empty: bool,
     expected_mr_id: Option<&str>,
+    retained: &[String],
 ) -> Result<()> {
     let pipelines = i
         .pages(
@@ -513,12 +543,67 @@ async fn read_gitlab(
         .await?;
     let mut latest = BTreeMap::new();
     let mut pipeline_sources = BTreeMap::new();
+    let mut retained_branches = vec![];
+    let mut optional = vec![];
+    let scoped = i.common_pipeline_ids.is_some();
+    let mut bound = None;
     for pipeline in pipelines {
         if pipeline["sha"] != sha {
             return Err(incomplete());
         }
         pipeline_sources.insert(numeric_id(&pipeline)?, string(&pipeline, "source")?);
+        // Detached MR pipelines can share a ref and SHA with other requests.
+        // Partition before applying latest-per-source selection.
+        if scoped {
+            if pipeline["source"] == "merge_request_event" {
+                continue;
+            }
+            // A tag and branch can share ref, source and SHA. Check the
+            // immutable pipeline's ref kind before reducing by (ref, source);
+            // scope=branches alone collapses different sources on that ref.
+            let id = numeric_id(&pipeline)?;
+            let key = (string(&pipeline, "ref")?, string(&pipeline, "source")?);
+            // Verify retained clocks even when they lose the reduction. A
+            // higher id alone cannot distinguish a different lane or a tag.
+            let requested = retained.contains(&id.to_string());
+            if (!requested || i.excluded_tags.is_some())
+                && latest
+                    .get(&key)
+                    .is_some_and(|p| numeric_id(p).is_ok_and(|newer| newer > id))
+            {
+                if requested {
+                    optional.push((key, id));
+                }
+                continue;
+            }
+            let detail = i.get(&format!("/pipelines/{id}"), &[]).await?;
+            if numeric_id(&detail)? != id
+                || detail["sha"] != sha
+                || detail["ref"] != pipeline["ref"]
+                || detail["source"] != pipeline["source"]
+            {
+                return Err(incomplete());
+            }
+            if detail["tag"].as_bool().ok_or_else(incomplete)? {
+                if requested {
+                    if let Some(tags) = &mut i.excluded_tags {
+                        tags.push(id.to_string());
+                    }
+                }
+                continue;
+            }
+            if requested {
+                retained_branches.push((key, id));
+            }
+        }
         select_pipeline(&mut latest, pipeline)?;
+    }
+    for (key, previous) in retained_branches {
+        let current = numeric_id(latest.get(&key).ok_or_else(incomplete)?)?;
+        if current > previous {
+            i.common_replacements
+                .push(json!({"previous":previous.to_string(),"current":current.to_string()}));
+        }
     }
     if let Some(number) = pr {
         let mr = i.get(&format!("/merge_requests/{number}"), &[]).await?;
@@ -579,7 +664,27 @@ async fn read_gitlab(
                         pipeline = detail;
                     }
                 }
-                select_pipeline(&mut latest, pipeline)?;
+                if scoped {
+                    if pipeline["source"] != "merge_request_event"
+                        && !latest.values().any(|p| p["id"] == pipeline["id"])
+                    {
+                        return Err(incomplete());
+                    }
+                    bound = Some(pipeline);
+                } else {
+                    select_pipeline(&mut latest, pipeline)?;
+                }
+            }
+        }
+    }
+    if let Some(ids) = i.common_pipeline_ids.as_mut() {
+        for p in latest.values() {
+            ids.push(numeric_id(p)?.to_string());
+        }
+        if let Some(p) = bound {
+            let id = numeric_id(&p)?.to_string();
+            if !ids.contains(&id) {
+                latest.insert((String::new(), id), p);
             }
         }
     }
@@ -595,6 +700,7 @@ async fn read_gitlab(
     }
     for pipeline in latest.values() {
         let pipeline_id = numeric_id(pipeline)?.to_string();
+        let start = i.items.len();
         let mut jobs = i
             .pages(
                 &format!("/pipelines/{pipeline_id}/jobs"),
@@ -665,6 +771,11 @@ async fn read_gitlab(
                 });
             }
         }
+        if scoped {
+            for entry in &mut i.items[start..] {
+                entry["pipelineId"] = json!(pipeline_id);
+            }
+        }
         if let Some(settlement) = settlement {
             i.settlements.push(settlement);
         }
@@ -692,6 +803,33 @@ async fn read_gitlab(
         }
         if reply.json()?["id"] != sha {
             return Err(incomplete());
+        }
+    }
+    // Spend remaining budget only after every required inventory read.
+    // Unavailable historical detail proves neither replacement nor exclusion.
+    for (key, previous) in optional {
+        let Ok(detail) = i.get(&format!("/pipelines/{previous}"), &[]).await else {
+            continue;
+        };
+        if numeric_id(&detail).ok() != Some(previous)
+            || detail["sha"] != sha
+            || detail["ref"] != key.0
+            || detail["source"] != key.1
+        {
+            continue;
+        }
+        match detail["tag"].as_bool() {
+            Some(true) => {
+                if let Some(tags) = &mut i.excluded_tags {
+                    tags.push(previous.to_string());
+                }
+            }
+            Some(false) => {
+                let current = numeric_id(latest.get(&key).ok_or_else(incomplete)?)?;
+                i.common_replacements
+                    .push(json!({"previous":previous.to_string(),"current":current.to_string()}));
+            }
+            None => {}
         }
     }
     Ok(())

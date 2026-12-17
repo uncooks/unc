@@ -81,7 +81,18 @@ export function useRemoteSurfaces({ enabled = true }: { enabled?: boolean } = {}
  * (first-run onboarding does not mount it). `stale` also follows the live read,
  * so a subview kept open across the switch stops offering its form.
  */
-export function useCutoverFence(group: RemoteSurfaceGroup, opened: boolean | undefined) {
+export function useCutoverFence(
+  group: RemoteSurfaceGroup,
+  opened: boolean | undefined,
+  retiring = false,
+) {
+  const served = useCallback(
+    (s: RemoteSurfaces) =>
+      s[group] &&
+      (!(group === "hooks" || group === "forge" || group === "removal") ||
+        (s.remotes && (!retiring || s.removal))),
+    [group, retiring],
+  );
   const utils = trpc.useUtils();
   const queryClient = useQueryClient();
   const { surfaces } = useRemoteSurfaces();
@@ -115,22 +126,22 @@ export function useCutoverFence(group: RemoteSurfaceGroup, opened: boolean | und
           publish: (surfaces) => {
             utils.remoteCutover.surfaces.setData(undefined, surfaces);
           },
-          same: (a, b) => a[group] === b[group],
+          same: (a, b) => served(a) === served(b),
         });
       } catch (error) {
         // Reads kept disagreeing about the served path: nothing is sent.
         if (error instanceof ReadConflictError) throw new StaleRepositoryFormError();
         throw error;
       }
-      if (fresh[group] !== opened) {
+      if (served(fresh) !== opened) {
         setRefused(opened);
         throw new StaleRepositoryFormError();
       }
       if (current && !current()) throw new SupersededActionError();
     },
-    [utils, queryClient, group, opened],
+    [utils, queryClient, served, opened],
   );
-  const live = surfaces?.[group];
+  const live = surfaces && served(surfaces);
   const stale =
     opened !== undefined && (refused === opened || (live !== undefined && live !== opened));
   return { ensure, stale, live };
