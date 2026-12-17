@@ -151,7 +151,7 @@ export function createForgeMachine(
     await tags.drain();
   }
   async function replay() {
-    await recoverRemoteHookDeliveries(db, consumer);
+    await recoverRemoteHookDeliveries(db, consumer, { directOnly: true });
     await recoverMachineFacts(db);
     await recoverTagReservations(db);
   }

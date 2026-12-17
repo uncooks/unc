@@ -3973,6 +3973,79 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
+    it.each(["unlock", "defer"])(
+      "held tag retries only DB settlement on an evidence lock (%s)",
+      async (mode) => {
+        const { b, taskId } = await preparePinnedPrOwner("comment.created", headSha);
+        await publishPinnedPrFollowup(b, "tag", true);
+        consumer = createForgeRemoteIngress({ stageVerified });
+        expect((await signedDirect(b, "push", githubTag(), "push")).status).toBe(200);
+        await tagJob(second.db).drain();
+        const adapter = await import("@/server/integrations/forge/tag-delivery");
+        const prepare = adapter.prepareTagDelivery;
+        const settle = adapter.settleTagDelivery;
+        const locker = await env.session("locked proof");
+        const tokens: (string | null)[] = [];
+        const before = operations.length;
+        const reads = () =>
+          operations.slice(before).filter((o) => o.op.type === "resolveTagCommit" && "tag" in o.op);
+        await locker.query("begin");
+        const prepared = vi
+          .spyOn(adapter, "prepareTagDelivery")
+          .mockImplementationOnce(async (...args) => {
+            const ready = await prepare(...args);
+            expect(
+              await locker.query(
+                "select id from integration_inbox where event_type='github.tag.state' for update",
+              ),
+            ).toHaveLength(1);
+            return ready;
+          });
+        const settled = vi
+          .spyOn(adapter, "settleTagDelivery")
+          .mockImplementation(async (...args) => {
+            tokens.push(args[2].claimToken);
+            if (mode === "unlock" && tokens.length === 2) {
+              expect(await second.db.select().from(taskInputMailbox)).toHaveLength(0);
+              await locker.query("rollback");
+            }
+            await settle(...args);
+          });
+        try {
+          await processPending();
+          expect(prepared).toHaveBeenCalledOnce();
+          expect(reads()).toHaveLength(1);
+          expect(tokens).toHaveLength(mode === "unlock" ? 2 : 3);
+          expect(tokens[0]).toBeTruthy();
+          expect(new Set(tokens).size).toBe(1);
+          if (mode === "defer") {
+            expect(await deliveries()).toMatchObject([
+              {
+                status: "pending",
+                decision: null,
+                claimToken: null,
+                retryLastError: "deferred:delivery_deferred",
+              },
+            ]);
+            expect(await first.db.select().from(taskInputMailbox)).toHaveLength(0);
+            await locker.query("rollback");
+            await first.query(
+              "update integration_inbox_deliveries set due_at=to_timestamp(1), retry_not_before=null where status='pending'",
+            );
+            await processPending();
+            expect(tokens.at(-1)).not.toBe(tokens[0]);
+            expect(reads()).toHaveLength(2);
+          }
+          expect(await deliveries()).toMatchObject([{ decision: "followup", taskId }]);
+          expect(await first.db.select().from(taskInputMailbox)).toMatchObject([{ taskId }]);
+        } finally {
+          prepared.mockRestore();
+          settled.mockRestore();
+          await locker.query("rollback");
+        }
+      },
+    );
+
     it.each(["before", "during", "delivery", "birth"] as const)(
       "held tag locks and checks the signed hash (%s)",
       async (mode) => {
@@ -4247,8 +4320,8 @@ describePostgres("remote webhook transport", () => {
       }
       const healthy = await stageHealthyTagAndCi(mode === "page");
       await first.query(
-        "update webhook_deliveries set next_attempt_at=case when $1='reservation' then clock_timestamp()+interval '1 hour' else to_timestamp(1) end, updated_at=case when delivery_id='second' then to_timestamp(2) else to_timestamp(1) end where status='failed'",
-        [mode],
+        "update webhook_deliveries set next_attempt_at=case when $1='reservation' then clock_timestamp()+interval '1 hour' else to_timestamp(1) end, updated_at=case when remote_id=$2 then to_timestamp(2) else to_timestamp(1) end where status='failed'",
+        [mode, healthy.b.target.remoteId],
       );
       const taskId = ulid();
       if (["reservation", "credential", "task"].includes(mode)) {
@@ -4334,6 +4407,44 @@ describePostgres("remote webhook transport", () => {
       expect((await receipt("busy0")).status).toBe(mode === "commit" ? "failed" : "done");
       if (mode === "commit") expect(await snapshot()).toEqual(original);
       else expect((await snapshot()).length).toBe(original.length);
+    });
+
+    it("held tag restart passes a locked legacy installation parent before due direct work", async () => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const { createForgeMachine } = await import("@/server/integrations/forge/machine");
+      const healthy = await stageHealthyTagAndCi(true);
+      const direct = await first.query<{ delivery_id: string }>(
+        "update webhook_deliveries set next_attempt_at=to_timestamp(1) where remote_id=$1 and status='failed' returning delivery_id",
+        [healthy.b.target.remoteId],
+      );
+      expect(direct).toHaveLength(1);
+      const directId = must(direct[0], "direct receipt").delivery_id;
+      const { deliveryId, ...envelope } = installation("legacy");
+      await first.db.insert(webhookDeliveries).values({
+        id: "legacy-parent",
+        scope: "installation",
+        installationId: envelope.installationId,
+        event: envelope.event,
+        deliveryId,
+        bodySha256: envelope.bodySha256,
+        installationFanout: envelope,
+        status: "claimed",
+        claimToken: "abandoned",
+        leaseUntil: new Date(0),
+        updatedAt: new Date(0),
+      });
+      const original = await receipt(deliveryId);
+      const locker = await env.session("legacy parent");
+      await locker.query("begin");
+      try {
+        await locker.query("select id from webhook_deliveries where id='legacy-parent' for update");
+        await createForgeMachine(second.db, { upgrade: () => Promise.resolve() }).restart();
+        expect((await receipt(directId)).status).toBe("done");
+        await expectHealthyTagAndCi(healthy);
+        expect(await receipt(deliveryId)).toEqual(original);
+      } finally {
+        await locker.query("rollback");
+      }
     });
 
     async function checkDeletionIsolation(mode: "drain" | "restart") {
@@ -4815,11 +4926,11 @@ describePostgres("remote webhook transport", () => {
       expect(await aliases()).toHaveLength(0);
     });
 
-    it.each(["survivor", "departing", "cancelled"])(
+    it.each(["survivor", "departing", "cancelled", "retention"])(
       "held tag preserves a disappearing competing project at the first-bind boundary (%s)",
       async (mode) => {
         consumer = createForgeRemoteIngress({ stageVerified });
-        const { b } = await preparePinnedPrOwner("comment.created", headSha);
+        const { b, taskId: survivor } = await preparePinnedPrOwner("comment.created", headSha);
         const c = await remote("departing", "depart", "shared");
         if (mode === "survivor") await installApp(["departing"]);
         else {
@@ -4859,9 +4970,48 @@ describePostgres("remote webhook transport", () => {
           ref: "refs/tags/build/v1",
           after: "d".repeat(40),
         };
-        if (mode !== "survivor")
+        if (mode !== "survivor" && mode !== "retention")
           expect((await signedDirect(c, "first-before-delete", raw, "push")).status).toBe(200);
         expect((await signedDirect(b, "held-before-delete", raw, "push")).status).toBe(200);
+        if (mode === "retention") {
+          const { retainArchivedTask, shifted, DAY_MS } =
+            await import("../helpers/task-retention-due-work");
+          await installLegacyTaskStatusPreset(first.db, taskId, "completed");
+          await first.db
+            .update(taskStates)
+            .set({ finishedAt: shifted(-30 * DAY_MS) })
+            .where(eq(taskStates.taskId, taskId));
+          const worktree = await import("@/server/engine/worktree-cleanup");
+          const cleanup = vi
+            .spyOn(worktree, "cleanupTaskWorktrees")
+            .mockImplementation(async (_db, _id, _repo, options) => {
+              await options?.beforeCleanup?.();
+            });
+          try {
+            await retainArchivedTask(first.db, taskId);
+          } finally {
+            cleanup.mockRestore();
+          }
+          expect(await first.query("select id from tasks where id=$1", [survivor])).toHaveLength(1);
+          expect(
+            await first.query(
+              "select task_id from integration_inbox where connection_key='forge-tag-prior:v1' and payload->>'taskId'=$1 and jsonb_array_length(payload->'heads')>0",
+              [taskId],
+            ),
+          ).toEqual([{ task_id: null }]);
+          await tagJob(second.db).drain();
+          expect((await signedDirect(b, "held-before-delete", raw, "push")).status).toBe(200);
+          await tagJob(second.db).drain();
+          await processPending();
+          expect(
+            await first.query(
+              "select id from integration_inbox where connection_key='forge-confirmed-tag:v1'",
+            ),
+          ).toHaveLength(0);
+          expect(await deliveries()).toHaveLength(0);
+          expect(await first.db.select().from(taskInputMailbox)).toHaveLength(0);
+          return;
+        }
         const { guardTagBirthsBeforeProjectCascade, cancelStagedForgeRepositoryFactsForDeletion } =
           await import("@/server/integrations/forge/staged-repository-facts");
         const claim = {

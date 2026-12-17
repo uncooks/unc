@@ -20,7 +20,7 @@ function liveAuthority(authority: SQL, condition: SQL) {
     select from (select ${authority} as auth) a
     cross join lateral (select auth->'anchor' as pin) frozen_pin
     join project_git_remotes r on r.id=pin->>'remoteId' and r.project_id=pin->>'projectId'
-    join projects p on p.id=r.project_id and p.canvas_deletion_started_at is null and p.git_upgrade is null
+    join projects p on p.id=r.project_id and p.canvas_deletion_started_at is null
     join accounts owner on owner.id=r.account_id and owner.deletion_started_at is null
     cross join lateral (select r.id remote_id, r.project_id, r.account_id, r.git_provider provider,
       r.repo_url,r.repo_url_key url_key,r.origin,r.forge_repo_id) t

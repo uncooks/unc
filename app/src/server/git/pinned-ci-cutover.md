@@ -6,7 +6,7 @@ The machine shares the inbox, receipts, head leases and external causes with oth
 
 Construct `createForgeMachine(db, { upgrade: registration.upgrade })`. **Omit stageVerified**. The built-in writer stages signed tags and releases at first bind. Injected writers are for tests only; even a forwarding wrapper fails the writer identity check. Keep the same consumer, including its firstBind, for direct admission and recovery. Rejecting transport does not authorize refresh.
 
-App admission is a separate integration handoff: the App owner must atomically admit authenticated work into the existing inbox with its original installation, repository and destination evidence. Do not enable a parallel per-target transport. Hook administration, human delivery and integration cursor jobs remain separate dependencies.
+Machine restart and replay scan direct receipts only. Legacy installation parents belong to standalone recovery, not the signed restart queue. App admission is a separate integration handoff: the App owner must atomically admit authenticated work into the existing inbox with its original installation, repository and destination evidence. Do not enable a parallel per-target transport. Hook administration, human delivery and integration cursor jobs remain separate dependencies.
 
 ## Live proof
 

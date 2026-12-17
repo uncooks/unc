@@ -749,11 +749,11 @@ async function fanout(
 export async function recoverRemoteHookDeliveries(
   db: AppDb,
   consumer: RemoteHookConsumer,
-  options: { limit?: number; now?: Date } = {},
+  options: { limit?: number; now?: Date; directOnly?: boolean } = {},
 ) {
   const now = await receiptClock(db, options.now);
   const predicate = and(
-    ownedReceipt,
+    options.directOnly ? eq(receipts.scope, "remote") : ownedReceipt,
     ne(receipts.status, "done"),
     or(isNull(receipts.nextAttemptAt), sql`${receipts.nextAttemptAt} <= ${now}`),
     or(isNull(receipts.leaseUntil), sql`${receipts.leaseUntil} <= ${now}`),

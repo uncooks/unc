@@ -765,8 +765,10 @@ async function processClaimedIntegrationDeliveryInternal(
       return true;
     });
   }
+  // Signed preparation belongs to this claim. Retrying a rolled-back settlement
+  // rechecks the proof under lock without spending another provider read.
+  const signedProof = lane === "staged-forge" && remoteRoutingEvidence(inbox)?.routing.tagProof;
   for (let attempt = 0; attempt < 3; attempt++) {
-    if (remoteRoutingEvidence(inbox)?.routing.tagProof) contentPrepared = false;
     try {
       if (lane === "staged-forge") {
         if (!remoteRoutingEvidence(inbox)) throw new RoutingRefusal("destination_access_revoked");
@@ -938,11 +940,13 @@ async function processClaimedIntegrationDeliveryInternal(
         continue;
       }
       const error =
-        caught instanceof LifecyclePolicyBusyError
-          ? new RoutingDeferred("lifecycle_policy_busy")
-          : caught instanceof ExternalCauseBusyError
-            ? new RoutingDeferred("external_cause_busy")
-            : caught;
+        signedProof && contentPrepared && attempt === 2 && describeDbError(caught)?.code === "55P03"
+          ? new RoutingDeferred("tag_evidence_busy")
+          : caught instanceof LifecyclePolicyBusyError
+            ? new RoutingDeferred("lifecycle_policy_busy")
+            : caught instanceof ExternalCauseBusyError
+              ? new RoutingDeferred("external_cause_busy")
+              : caught;
       const [committed] = await db
         .select({ status: integrationInboxDeliveries.status })
         .from(integrationInboxDeliveries)
