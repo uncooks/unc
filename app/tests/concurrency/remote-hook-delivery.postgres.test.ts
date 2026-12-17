@@ -828,6 +828,7 @@ describePostgres("remote webhook transport", () => {
     let acknowledgePost = false;
     let markerResult: "found" | "wrong" | "incomplete" | "ambiguous";
     let socketClosed: Promise<void>;
+    let disconnectRuntime: () => Promise<void>;
     let reconnect: () => Promise<void>;
     let operations: { repoUrl: string; op: ProviderOperation }[];
 
@@ -879,8 +880,7 @@ describePostgres("remote webhook transport", () => {
             repositoryIds: [...(options?.repositoryIds ?? [Number(repoId)])],
           }),
       );
-      const closed = Promise.withResolvers<undefined>();
-      socketClosed = closed.promise;
+      let closed: PromiseWithResolvers<undefined>;
       const server = await startRuntimeWsTestServer({
         afterSocketClosed: () => {
           closed.resolve(undefined);
@@ -888,6 +888,8 @@ describePostgres("remote webhook transport", () => {
       });
       closeRuntime = server.close;
       reconnect = async () => {
+        closed = Promise.withResolvers<undefined>();
+        socketClosed = closed.promise;
         const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/runtime`);
         await new Promise<void>((resolve, reject) => {
           ws.once("open", resolve);
@@ -1043,6 +1045,10 @@ describePostgres("remote webhook transport", () => {
           ),
         );
         await ws.waitForAdmission();
+        disconnectRuntime = async () => {
+          ws.close();
+          await socketClosed;
+        };
         const session = must(authorityForRuntime(runtimeId), "ready owning runtime");
         markRuntimeReady(runtimeId, session.connectionId, session.activeConnectionSeq);
       };
@@ -3587,6 +3593,29 @@ describePostgres("remote webhook transport", () => {
             "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
           );
           const recoveryOwner = createRemoteAutomation(second.db);
+          const runDeletion = async () => {
+            const worker = recoveryOwner.jobs.deletion;
+            const item = must((await worker.claim(second.db, { limit: 1 }))[0], "due deletion");
+            await worker.complete(item, await worker.run(item));
+            expect(
+              await second.query("select blocked_reason from hard_deletion_requests where id='a'"),
+            ).toEqual([{ blocked_reason: null }]);
+          };
+          await disconnectRuntime();
+          expect(authorityForRuntime(runtimeId)).toBeNull();
+          // No hosted target to wake: preserve normal read-failure backoff.
+          await runDeletion();
+          expect(await journal()).toMatchObject({
+            status: "unconfirmed",
+            reconcileRetryAfter: expect.any(Date) as Date,
+          });
+          await first.query(
+            "update integration_outbox set provider_dispatch_lease_until=null,reconcile_retry_after=null",
+          );
+          await first.query(
+            "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
+          );
+          await first.query("update runtimes set status='idle' where id=$1", [runtimeId]);
           const grants = await first.db
             .delete(accountIntegrationProjects)
             .where(eq(accountIntegrationProjects.projectId, "a"))
@@ -3602,6 +3631,7 @@ describePostgres("remote webhook transport", () => {
           expect(await journal()).toMatchObject({
             status: "unconfirmed",
             reconcileDueAt: null,
+            reconcileRetryAfter: expect.any(Date) as Date,
             resendCount: 0,
           });
           await first.db.insert(accountIntegrationProjects).values(grants);
@@ -3611,15 +3641,23 @@ describePostgres("remote webhook transport", () => {
             "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
           );
 
+          // Even if the worker wins every due boundary, a recoverable read
+          // remains available for the hosted poll to wake the sleeping sender.
           const incapable = await createTestRuntime(first.db, { accountId });
+          await connectTestRuntime(first.db, incapable.runtimeId, { localReady: false });
+          const waiting = await journal();
+          await runDeletion();
+          expect(await journal()).toEqual(waiting);
+          expect(operations).toHaveLength(frames);
           expect(await recoveryOwner.idle.hasRuntimeDueWork(second.db, runtimeId)).toBe(true);
           expect(await recoveryOwner.idle.hasRuntimeDueWork(second.db, incapable.runtimeId)).toBe(
             false,
           );
+          await reconnect();
           await recoveryOwner.reconnect(runtimeId);
           const paused = Promise.withResolvers<() => void>();
           pauseMarker = paused.resolve;
-          const reading = remove();
+          const reading = runDeletion();
           const release = await Promise.race([
             paused.promise,
             reading.then(() => {
@@ -3650,7 +3688,7 @@ describePostgres("remote webhook transport", () => {
             expect(await recoveryOwner.idle.isRuntimeQuiet(first.db, runtimeId, clock)).toBe(false);
           } finally {
             release();
-            expect(await reading).toEqual({ status: "deleting" });
+            await reading;
           }
           expect(await journal(), JSON.stringify(operations.slice(-2))).toMatchObject({
             status: "sent",

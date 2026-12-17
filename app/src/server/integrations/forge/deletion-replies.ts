@@ -1,3 +1,4 @@
+import { runtimeAsleepSql } from "@/server/runtime/presence";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
 import { runtimeInAccountSql } from "@/server/runtime/ownership";
 import { repositoryServingRuntimeSql } from "@/server/runtime/repository-reach";
@@ -279,8 +280,20 @@ export async function checkDeletionReplyFrame(
   if (!request || !isDeepStrictEqual(row, snapshot)) throw new CoverageChangedError();
 }
 
+const capability = "repository-bound-reads-v1";
+async function originalGrantsAvailable(tx: Tx, c: NonNullable<ReturnType<typeof coordinates>>) {
+  try {
+    await originalReplySelection(tx, c.sourceAuthority.anchor);
+    await originalReplySelection(tx, c.authority.anchor);
+    return true;
+  } catch (error) {
+    if (!(error instanceof CoverageChangedError)) throw error;
+    return false;
+  }
+}
+
 const available = sql`(greatest(${journal.claimExpiresAt},${journal.reconcileClaimExpiresAt},${journal.providerDispatchLeaseUntil},${journal.reconcileRetryAfter},${journal.reconcileDueAt})>clock_timestamp()) is not true`;
-export async function claimReplies(tx: Tx, { target }: Claim) {
+export async function claimReplies(tx: Tx, { target, requestId }: Claim) {
   const rows = await tx
     .select()
     .from(journal)
@@ -296,8 +309,11 @@ export async function claimReplies(tx: Tx, { target }: Claim) {
     .limit(32)
     .for("update", { noWait: true });
   const selected: OutboxRow[] = [];
+  let asleep: boolean | undefined;
+  let waiting = false;
   for (const row of rows) {
-    if (!coordinates(row)) continue;
+    const c = coordinates(row);
+    if (!c) continue;
     const cp = checkpoint(row);
     if (
       row.status === "pending" ||
@@ -315,6 +331,24 @@ export async function claimReplies(tx: Tx, { target }: Claim) {
       continue;
     }
     if (!cp || cp.reconcileAfter > Date.now()) continue;
+    if (asleep === undefined) {
+      // A fresh compatible session ranks ahead of sleeping ones. No candidate
+      // or a lost grant still takes the normal failure path.
+      const reader = repositoryServingRuntimeSql(
+        sql`${target.accountId}`,
+        null,
+        undefined,
+        capability,
+      );
+      const sleeping = await tx.execute(
+        sql`select 1 from runtimes where id=${reader} and ${runtimeAsleepSql()}`,
+      );
+      asleep = sleeping.rows.length > 0;
+    }
+    if (asleep && (await originalGrantsAvailable(tx, c))) {
+      waiting = true;
+      continue;
+    }
     const [claimed] = await tx
       .update(journal)
       .set({
@@ -330,6 +364,9 @@ export async function claimReplies(tx: Tx, { target }: Claim) {
     if (claimed) selected.push(claimed);
     if (selected.length === 4) break;
   }
+  // Claiming the parent clears its due time. Keep demand visible to a hosted
+  // poll that runs after this worker, without leasing or backing off the child.
+  if (waiting) await wakeDeletion(tx, requestId);
   return selected;
 }
 
@@ -430,7 +467,6 @@ export async function pendingReplies(tx: Tx, target: HardDeletionTarget) {
 
 /** The original author and both grants must still be provable before waking a runtime. */
 export async function replyDeletionDemand(tx: Tx, runtimeId: string, now: Date, quiet: boolean) {
-  const capability = "repository-bound-reads-v1";
   // A lease does not name its sender. A newly preferred runtime can take
   // future reads, but cannot take over an already dispatched operation.
   const busyLease = sql<boolean>`greatest(${journal.providerDispatchLeaseUntil},${journal.reconcileClaimExpiresAt})>${now}`;
@@ -464,13 +500,7 @@ export async function replyDeletionDemand(tx: Tx, runtimeId: string, now: Date, 
     if (!cp || !c) continue;
     if (quiet && busy) return true;
     if (cp.reconcileAfter > now.getTime()) continue;
-    try {
-      await originalReplySelection(tx, c.sourceAuthority.anchor);
-      await originalReplySelection(tx, c.authority.anchor);
-      return true;
-    } catch (error) {
-      if (!(error instanceof CoverageChangedError)) throw error;
-    }
+    if (await originalGrantsAvailable(tx, c)) return true;
   }
   return false;
 }
