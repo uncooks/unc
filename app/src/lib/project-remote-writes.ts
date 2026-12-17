@@ -149,6 +149,34 @@ export function refreshEligibility(utils: TrpcUtils, projectId: string) {
   ]);
 }
 
+// Dialog preflights are direct reads, not cache observers. Signal each open
+// retirement even when a previous invalidation still has a remotes read out.
+const retirements = new Set<{
+  client: QueryClient;
+  projectId: string;
+  refresh: () => Promise<void>;
+}>();
+
+export function watchRetirement(
+  client: QueryClient,
+  projectId: string,
+  refresh: () => Promise<void>,
+) {
+  const entry = { client, projectId, refresh };
+  retirements.add(entry);
+  return () => {
+    retirements.delete(entry);
+  };
+}
+
+export async function refreshRetirements(client: QueryClient, projectId?: string) {
+  await Promise.all(
+    [...retirements]
+      .filter((r) => r.client === client && (projectId === undefined || r.projectId === projectId))
+      .map((r) => r.refresh()),
+  );
+}
+
 /** Partial query keys match every branch but exclude task/remote-pinned checks. */
 export async function refreshDefaultChecks(utils: TrpcUtils, projectId: string) {
   const key = { projectId, scope: undefined };

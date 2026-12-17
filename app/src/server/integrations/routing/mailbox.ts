@@ -451,7 +451,11 @@ const snapshotKey = (entries: MailboxEntry[]) =>
     ),
   );
 
-async function refuseMailboxDelivery(tx: Tx, entry: MailboxEntry, reason: string): Promise<void> {
+export async function refuseMailboxDelivery(
+  tx: Tx,
+  entry: MailboxEntry,
+  reason: string,
+): Promise<void> {
   const [delivery] = await tx
     .update(integrationInboxDeliveries)
     .set({

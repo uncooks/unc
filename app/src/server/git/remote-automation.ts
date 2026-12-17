@@ -1,7 +1,18 @@
-import { sql } from "drizzle-orm";
+import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
+import { replyDeletionDemand } from "@/server/integrations/forge/deletion-replies";
+import { accountDeletionProcedure } from "@/server/trpc/routers/account";
+import { projectDeletionProcedure } from "@/server/trpc/routers/project";
+import { deletionHooks } from "@/server/trpc/routers/deletion-hooks";
+import { router } from "@/server/trpc/init";
+import type { HardDeletionInput } from "@/server/engine/hard-deletion";
+import { projects } from "@/server/db/schema";
+import { eq, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { createRemoteDeletion, type RemoteDeletionOwner } from "@/server/engine/remote-deletion";
-import { publishProjectChanged } from "@/server/engine/user-signals";
+import {
+  publishNoticesToConnectedMembers,
+  publishProjectChanged,
+} from "@/server/engine/user-signals";
 import {
   createIntegrationLoopSeedJob,
   createSeedCatchUp,
@@ -64,7 +75,7 @@ async function hookDemand(tx: Tx, runtimeId: string, now: Date, quiet: boolean) 
     )
       return true;
   }
-  return false;
+  return replyDeletionDemand(tx, runtimeId, now, quiet);
 }
 
 const journal: DueWorkPassJob = {
@@ -98,14 +109,28 @@ const permissions: DueWorkPassJob = {
 };
 
 /** @public Construct after stopped-writer verification. Does not install any job or route. */
-export function createRemoteAutomation<W, P>(db: AppDb, owner: RemoteDeletionOwner<W, P>) {
+export function createRemoteAutomation<W, P>(db: AppDb, owner?: RemoteDeletionOwner<W, P>) {
+  return owner === undefined
+    ? composeAutomation(db, repositoryDeletionOwner(db))
+    : composeAutomation(db, owner);
+}
+function composeAutomation<W, P>(db: AppDb, owner: RemoteDeletionOwner<W, P>) {
   const deletion = createRemoteDeletion(db, owner);
+  const removeTenant = (connection: AppDb, input: HardDeletionInput) => {
+    if (connection !== db) throw new Error("Deletion database mismatch");
+    return deletion.remove(input);
+  };
+  const procedures = {
+    project: router({ deleteForAccount: projectDeletionProcedure(removeTenant) }),
+    account: router({ delete: accountDeletionProcedure(removeTenant) }),
+    hooks: router(deletionHooks),
+  };
   const reconcile = createRemoteHookReconcileJob(db, { cleanup, registration });
   const remove = createRemoteHookCleanupJob(db, cleanup.worker, witness);
   const idle = repositoryIdlePoll(hookDemand);
   return {
     router: createProjectRemotesRouter((tx, ref) => owner.pending(tx, ref)),
-    deletion,
+    deletion: { ...deletion, procedures },
     registration,
     cleanup,
     idle,
@@ -125,6 +150,11 @@ export function createRemoteAutomation<W, P>(db: AppDb, owner: RemoteDeletionOwn
         ...reconcile,
         async complete(...args: Parameters<typeof reconcile.complete>) {
           await reconcile.complete(...args);
+          const [project] = await db
+            .select({ accountId: projects.accountId })
+            .from(projects)
+            .where(eq(projects.id, args[0].row.projectId));
+          if (project) await publishNoticesToConnectedMembers(db, project.accountId);
           await publishProjectChanged(db, args[0].row.projectId);
         },
       },
@@ -132,6 +162,7 @@ export function createRemoteAutomation<W, P>(db: AppDb, owner: RemoteDeletionOwn
         ...remove,
         async complete(...args: Parameters<typeof remove.complete>) {
           await remove.complete(...args);
+          await publishNoticesToConnectedMembers(db, args[0].row.accountId);
           if (args[0].row.remoteProjectId)
             await publishProjectChanged(db, args[0].row.remoteProjectId);
         },

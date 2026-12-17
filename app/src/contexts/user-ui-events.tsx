@@ -19,6 +19,7 @@ import {
   refreshEligibility,
   refreshDefaultChecks,
   refreshProjectDefault,
+  refreshRetirements,
   refreshWorkflowList,
 } from "@/lib/project-remote-writes";
 import { getQueryKey } from "@trpc/react-query";
@@ -860,6 +861,8 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       add(utils.account.listDeletionOutcomes.invalidate());
       // Membership and credential coverage affect every derived validity projection.
       add(utils.project.forgeAutomation.invalidate());
+      add(utils.projectRemotes.hookStatus.invalidate(undefined, replaceColdRead));
+      add(utils.projectRemotes.forgeAutomation.invalidate(undefined, replaceColdRead));
       add(utils.loop.list.invalidate());
       add(utils.loop.get.invalidate());
       // A deleted link target leaves every source's link list.
@@ -867,6 +870,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       // Project creation and membership change which remotes, and which grants, apply.
       add(utils.projectRemotes.list.invalidate());
       add(utils.projectRemotes.get.invalidate());
+      add(refreshRetirements(queryClient));
       add(utils.projectRemotes.coverage.invalidate());
     }
     if (p.runtime) {
@@ -882,6 +886,8 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       add(utils.directory.listProjectIntegrations.invalidate());
       add(utils.directory.getAccountIntegration.invalidate());
       add(utils.project.forgeAutomation.invalidate());
+      add(utils.projectRemotes.hookStatus.invalidate(undefined, replaceColdRead));
+      add(utils.projectRemotes.forgeAutomation.invalidate(undefined, replaceColdRead));
       add(utils.loop.list.invalidate());
       add(utils.loop.get.invalidate());
     }
@@ -927,6 +933,8 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       for (const projectId of workflowProjects) {
         add(utils.loop.list.invalidate({ projectId }));
         add(utils.project.forgeAutomation.invalidate({ projectId }));
+        add(utils.projectRemotes.hookStatus.invalidate({ projectId }, replaceColdRead));
+        add(utils.projectRemotes.forgeAutomation.invalidate({ projectId }, replaceColdRead));
         add(utils.workflow.matrix.invalidate({ projectId }));
         add(utils.workflow.get.invalidate({ projectId }));
         add(utils.workflow.childConfigs.invalidate({ projectId }, replaceColdRead));
@@ -955,6 +963,8 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
         add(utils.project.getWebhookStatus.invalidate({ id: projectId }));
         add(refreshEligibility(utils, projectId));
         add(utils.project.forgeAutomation.invalidate({ projectId }));
+        add(utils.projectRemotes.hookStatus.invalidate({ projectId }, replaceColdRead));
+        add(utils.projectRemotes.forgeAutomation.invalidate({ projectId }, replaceColdRead));
         add(utils.loop.list.invalidate({ projectId }));
         add(utils.task.agentSlice.invalidate({ projectId }));
         add(utils.task.joinableRolesSlice.invalidate({ projectId }));
@@ -1008,6 +1018,11 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       switch (signal.type) {
         case "projectListChanged":
           cancelAllHistoricalBranchOpens();
+          void trackResourceRead(
+            observeClientWork(
+              utils.directory.integrationCapabilities.invalidate(undefined, replaceColdRead),
+            ),
+          );
           void markProjectMembershipChanged(queryClient);
           pendingRef.current.projectList = true;
           scheduleFlush();
@@ -1144,6 +1159,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
               Promise.allSettled([
                 refreshDefaultChecks(utils, signal.projectId),
                 refreshProjectDefault(utils, signal.projectId),
+                refreshRetirements(queryClient, signal.projectId),
               ]).then(() => undefined),
             ),
           );

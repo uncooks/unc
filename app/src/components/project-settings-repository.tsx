@@ -1093,6 +1093,9 @@ function GitTokenForm({ project, onDone }: { project: ProjectFormData; onDone: (
 
 export function WebhookRow({ projectId, focus }: { projectId: string; focus?: boolean }) {
   const button = useRef<HTMLButtonElement>(null);
+  const fence = useCutoverFence("remotes", false);
+  const actions = useFormActions();
+  const [checking, setChecking] = useState(false);
   const clearFocus = useSettingsModalOptional()?.clearProjectFocus;
   const utils = trpc.useUtils();
   const { data, isLoading } = trpc.project.getWebhookStatus.useQuery({ id: projectId });
@@ -1151,9 +1154,22 @@ export function WebhookRow({ projectId, focus }: { projectId: string; focus?: bo
             // Amber overwrites an existing registration, green creates the first.
             className={cn("btn", isSet ? "btn-attention" : "btn-success")}
             data-testid="settings-webhook-setup"
-            disabled={isLoading || setupWebhook.isPending}
+            disabled={checking || isLoading || setupWebhook.isPending || fence.stale}
             onClick={() => {
-              setupWebhook.mutate({ id: projectId });
+              setChecking(true);
+              void fence
+                .ensure(actions.begin())
+                .then(
+                  () => {
+                    setupWebhook.mutate({ id: projectId });
+                  },
+                  () => {
+                    toast.error("Repository setup changed. Check settings again.");
+                  },
+                )
+                .finally(() => {
+                  setChecking(false);
+                });
             }}
           >
             <PendingIcon

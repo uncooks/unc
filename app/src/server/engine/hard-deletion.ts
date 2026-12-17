@@ -154,7 +154,7 @@ const REQUEST_RECOVERY_MS = 5 * 60_000;
 const COMPLETION_LEASE_MS = 300_000;
 
 type Disposition =
-  | { kind: "deferred"; message: string; notBefore?: Date | null }
+  | { kind: "deferred"; message: string; notBefore?: Date | null; preferChildDeadline?: boolean }
   | { kind: "blocked"; reason: HardDeletionBlockedReason; message: string };
 
 /**
@@ -165,6 +165,8 @@ export function classifyHardDeletionError(error: Error, fenced = false): Disposi
   if (fenced && describeDbError(error)?.code === "55P03")
     return { kind: "deferred", message: "Deletion is waiting for a database lock" };
   const message = publicErrorMessage(error);
+  if (fenced && error instanceof HardDeleteCleanupPending)
+    return { kind: "deferred", message, preferChildDeadline: true };
   if (error instanceof HookTeardownPending)
     return { kind: "deferred", message, notBefore: error.notBefore };
   if (
@@ -266,7 +268,10 @@ export async function requestHardDeletion(
       .for("update");
     if (existing?.blockedReason === null) {
       if (immediateToken && !existing.live && !existing.waitingUntil)
-        await tx.update(hardDeletionRequests).set(lease).where(eq(hardDeletionRequests.id, id));
+        await tx
+          .update(hardDeletionRequests)
+          .set({ ...lease, dueAt: null })
+          .where(eq(hardDeletionRequests.id, id));
       return {
         target,
         actorUserId: existing.requestedByUserId ?? input.actorUserId,
@@ -296,7 +301,11 @@ export async function requestHardDeletion(
       ...consent,
       blockedReason: null,
       audienceUserIds: audience,
-      dueAt: sql`clock_timestamp() + make_interval(secs => ${REQUEST_RECOVERY_MS / 1000})`,
+      // Like a scheduled claim, a fenced immediate claim consumes demand.
+      // Lease expiry recovers a crash; new demand belongs to its children.
+      dueAt: immediateToken
+        ? null
+        : sql`clock_timestamp() + make_interval(secs => ${REQUEST_RECOVERY_MS / 1000})`,
       retryAttempts: 0,
       retryNotBefore: null,
       retryLastError: null,
@@ -321,9 +330,16 @@ async function markRequest(
   id: string,
   disposition: Disposition,
   claim?: { token: string; target: HardDeletionTarget },
-): Promise<void> {
+) {
   const token = claim?.token;
   const release = token ? { claimToken: null, claimUntil: null } : {};
+  // Each child enforces its own retry gate. A parked hook must not move
+  // a sibling's wake later, on either the scheduled or direct entry path.
+  const gate = disposition.kind === "deferred" ? disposition.notBefore : null;
+  const next =
+    token && gate
+      ? sql`least(${hardDeletionRequests.dueAt},${gate.toISOString()}::timestamptz)`
+      : gate;
   const settle = (connection: Tx | AppDb) =>
     connection
       .update(hardDeletionRequests)
@@ -332,11 +348,15 @@ async function markRequest(
           ? {
               ...release,
               blockedReason: null,
-              // A teardown backoff holds every caller's next attempt, the job's and a replay's.
-              ...(disposition.notBefore
-                ? { dueAt: disposition.notBefore, retryNotBefore: disposition.notBefore }
+              ...(next
+                ? { dueAt: next, retryNotBefore: next }
                 : {
-                    dueAt: sql`least(${hardDeletionRequests.dueAt}, clock_timestamp() + interval '1 second')`,
+                    dueAt: disposition.preferChildDeadline
+                      ? sql`coalesce(${hardDeletionRequests.dueAt},clock_timestamp()+interval '1 second')`
+                      : sql`least(${hardDeletionRequests.dueAt}, clock_timestamp() + interval '1 second')`,
+                    ...(disposition.preferChildDeadline
+                      ? { retryNotBefore: sql`${hardDeletionRequests.dueAt}` }
+                      : {}),
                   }),
               retryLastError: disposition.message,
               updatedAt: sql`clock_timestamp()`,
@@ -360,12 +380,13 @@ async function markRequest(
               )
             : undefined,
         ),
-      );
+      )
+      .returning({ id: hardDeletionRequests.id });
   if (!claim) {
     await settle(db);
-    return;
+    return true;
   }
-  await db.transaction(async (tx) => {
+  return db.transaction(async (tx) => {
     // Order against takeover before taking the request lock. A statement
     // snapshot alone can predate a concurrent account acceptance.
     const [account] = await tx
@@ -373,8 +394,9 @@ async function markRequest(
       .from(accounts)
       .where(eq(accounts.id, claim.target.accountId))
       .for("share");
-    if (!account || (claim.target.kind === "project" ? account.clock : !account.clock)) return;
-    await settle(tx);
+    if (!account || (claim.target.kind === "project" ? account.clock : !account.clock))
+      return false;
+    return (await settle(tx)).length > 0;
   });
 }
 
@@ -440,10 +462,12 @@ export async function deleteOrAcceptHardDeletion(
     return { status: "deleting" };
   }
   try {
+    if (remoteHooks?.deletionClaim && input.target.kind === "project")
+      await publishProjectListChanged(db, input.target.accountId);
     await runPipeline(db, accepted, false, remoteHooks);
   } catch (error) {
     const disposition = classifyHardDeletionError(asError(error), !!remoteHooks?.deletionClaim);
-    await markRequest(
+    const applied = await markRequest(
       db,
       requestId(input.target),
       disposition,
@@ -452,7 +476,7 @@ export async function deleteOrAcceptHardDeletion(
         : undefined,
     );
     await publishDeletionListChanged(db, input.target);
-    if (disposition.kind === "deferred") return { status: "deleting" };
+    if (!applied || disposition.kind === "deferred") return { status: "deleting" };
     if (disposition.reason !== "failed")
       return { status: "blocked", reason: disposition.reason, ownerForceAvailable: true };
     throw error;
@@ -923,7 +947,8 @@ async function runProjectDeletion(
     await startProjectHardDeletion(db, [input.projectId]);
     // The committed access fence already drops the project from `project.list`;
     // clients must hear it before cleanup, or a mounted sidebar keeps reading it.
-    await publishProjectListChanged(db, input.accountId);
+    if (!input.remoteHooks?.deletionClaim || input.claimed)
+      await publishProjectListChanged(db, input.accountId);
     cardDeletionToken = await beginResultCardDeletion(db, [input.projectId], {
       takeOver: input.claimed,
     });
@@ -958,10 +983,21 @@ async function runProjectDeletion(
     // cannot be drained is a defect, and deletion fails closed rather
     // than inventing a failure mode that cannot occur.
     await drainSlackProjectBindingsForDeletion(db, input.projectId, new Date());
-    await invalidateAgentExecutionTargets(db, { executionProjectId: input.projectId });
+    if (!input.remoteHooks?.deletionClaim)
+      await invalidateAgentExecutionTargets(db, {
+        executionProjectId: input.projectId,
+        scalarDeletion: true,
+      });
     // Keep the owning rows until runtime cleanup has settled; an unavailable
     // runtime does not authorize the tenant cascade.
-    await cleanupProjectWorktrees(db, input.projectId, project.repoUrl);
+    await cleanupProjectWorktrees(
+      db,
+      input.projectId,
+      project.repoUrl,
+      input.remoteHooks?.deletionClaim
+        ? { requestId: input.projectId, token: input.remoteHooks.deletionClaim }
+        : undefined,
+    );
     await deleteProjectRows(
       db,
       { accountId: input.accountId, projectId: input.projectId },
@@ -1045,7 +1081,14 @@ async function runAccountDeletion(
     for (const project of projectsToReclaim) {
       await drainSlackProjectBindingsForDeletion(db, project.id, new Date());
       try {
-        await cleanupProjectWorktrees(db, project.id, project.repoUrl);
+        await cleanupProjectWorktrees(
+          db,
+          project.id,
+          project.repoUrl,
+          input.remoteHooks?.deletionClaim
+            ? { requestId: input.accountId, token: input.remoteHooks.deletionClaim }
+            : undefined,
+        );
       } catch (error) {
         if (
           !(error instanceof WorktreeCleanupPendingError) ||

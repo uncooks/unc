@@ -443,12 +443,15 @@ export function createForgeOutbound(
       )
         return { ambiguous: true, providerContacted };
       const outcome = classifyForgeWriteFailure(error instanceof Error ? error : null);
-      if (
-        mutationStarted &&
-        "ambiguous" in outcome &&
-        op.op === "identity_prompt" &&
-        !stagedOperation(op)
-      )
+      // After a staged checkpoint the guard above admits only certified non-sends.
+      if (mutationStarted && stagedOperation(op) && !("not_sent" in outcome))
+        return {
+          not_sent: true,
+          retryable: true,
+          providerContacted: false,
+          external: outcome.external,
+        };
+      if (mutationStarted && "ambiguous" in outcome && op.op === "identity_prompt")
         await ctx.db
           .update(forgeIdentityPrompts)
           .set({ state: "unconfirmed" })

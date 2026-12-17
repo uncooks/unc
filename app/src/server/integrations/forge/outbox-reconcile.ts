@@ -35,7 +35,7 @@ export function forgeOutboxReceipt(
 
 /** Absence never authorizes a resend. The original command's admission window must elapse. */
 export async function reconcileForgeComment(
-  client: ForgeRuntimeProvider,
+  client: Pick<ForgeRuntimeProvider, "findCommentByMarker">,
   op: OutboxRow,
   checkpoint: ForgeCheckpoint,
   onProviderContact?: () => void,

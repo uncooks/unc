@@ -54,7 +54,7 @@ export async function lockReplyOwner(tx: Tx, row: OutboxRow) {
   await assertDisclosureSend(tx, row);
   return true;
 }
-function checkpoint(row: OutboxRow) {
+export function checkpoint(row: OutboxRow) {
   const cp = forgeCheckpointSchema.safeParse(row.providerCheckpoint).data;
   return cp &&
     cp.opId === row.id &&

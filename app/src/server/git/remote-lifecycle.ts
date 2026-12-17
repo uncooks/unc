@@ -144,7 +144,7 @@ export async function pendingRemoteDependencies(
   for (const row of rows) {
     if (
       (await pending(tx, { accountId, projectId: row.projectId, remoteId: row.id })) ||
-      (await remoteWorkBlockers(tx, row)).length
+      (await remoteWorkBlockers(tx, row, true)).length
     )
       return true;
   }
