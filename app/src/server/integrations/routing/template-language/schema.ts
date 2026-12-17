@@ -24,7 +24,10 @@ export const TASK_SNAPSHOT_SCHEMA: PayloadSchema = {
       type: "string",
       description: "Allocated coordinator working branch for a code-backed task, if available",
     },
-    baseBranch: { type: "string", description: "Explicit task base-branch override, if set" },
+    baseBranch: {
+      type: "string",
+      description: "Task base branch: its override, else the project default branch",
+    },
     user: {
       type: "string",
       description:

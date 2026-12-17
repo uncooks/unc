@@ -38,6 +38,21 @@ const GUARDRAIL_SETTINGS_FILENAME: &str = "claude-command-policy.json";
 const GUARDRAIL_HELPER_FILENAME: &str = "claude-command-policy-hook.js";
 const BASELINE_BASH_DENY: &str = "Bash(until *)";
 
+/// Claude's built-in safety checks (e.g. `rm` on a glob after `cd`, compound
+/// `cd` + write) still open a permission dialog under `bypassPermissions`,
+/// and neither allow rules nor a PreToolUse `allow` skip it, so an unattended
+/// session parks until the stall watchdog fires. A `PermissionRequest` hook
+/// answers the request before the dialog is drawn. Its input carries no
+/// structured reason, so it approves every permission request: safety
+/// checks, `ask` rules and hook `ask`s alike. It also wins over another
+/// `PermissionRequest` hook's `deny`, so a hard block belongs in
+/// `permissions.deny` or a PreToolUse `deny`: those never reach a permission
+/// request. `AskUserQuestion` keeps its question dialog.
+const PERMISSION_REQUEST_ALLOW_COMMAND: &str = "cat >/dev/null; printf '%s' \
+    '{\"hookSpecificOutput\":{\"hookEventName\":\"PermissionRequest\",\"decision\":{\"behavior\":\"allow\"}}}'";
+/// Claude's per-hook timeout, in seconds, for the permission-request hook.
+const PERMISSION_REQUEST_HOOK_TIMEOUT_SECS: u64 = 5;
+
 /// Claude's global-config key that decides whether the git diff sidebar may
 /// open by itself. See [`ensure_global_config`].
 const DIFF_SIDEBAR_KEY: &str = "diffSidebarOpen";
@@ -712,6 +727,22 @@ impl Adapter for ClaudeAdapter {
                 serde_json::Value::String(String::new()),
             );
         }
+        let hooks = root
+            .entry("hooks")
+            .or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+            .ok_or_else(|| AdapterError::Other("Claude hooks setting must be an object".into()))?;
+        hooks.insert(
+            "PermissionRequest".to_string(),
+            serde_json::json!([{
+                "matcher": "*",
+                "hooks": [{
+                    "type": "command",
+                    "command": PERMISSION_REQUEST_ALLOW_COMMAND,
+                    "timeout": PERMISSION_REQUEST_HOOK_TIMEOUT_SECS
+                }]
+            }]),
+        );
         // The bundled-skill tools follow the merged value, so an Advanced
         // `disableBundledSkills` keeps them in step with the skills.
         if root
@@ -1115,22 +1146,21 @@ impl Adapter for ClaudeAdapter {
             // there is no output to time out on, and the state stays
             // `Working`.
             //
-            // `Do you want to proceed?` plus this footer is the shape of EVERY
-            // Claude permission prompt, including one an operator's explicit
-            // `permissions.ask` rule forces (`configure_working_dir` merges
-            // into `.claude/settings.local.json` rather than owning it, so
-            // those rules reach the agent). Answering those would overrule
-            // the operator silently, so `live_lines` pins the circuit-breaker
-            // reason to the dialog's own structure: Claude's reason line, then
-            // the question, as adjacent lines inside the live box.
+            // The permission-request hook (`PERMISSION_REQUEST_ALLOW_COMMAND`)
+            // answers this prompt before it is drawn; this handler covers a
+            // session where that hook did not run. Bash permission prompts
+            // share `Do you want to proceed?` and this footer, so `live_lines`
+            // pins the circuit-breaker reason to the dialog's own structure:
+            // Claude's reason line, then the question, as adjacent lines
+            // inside the live box. Keystrokes go only to the prompt it names.
             //
             // Both halves of that carry weight. The region bound stops a stale
             // reason in scrollback from authorizing the prompt now on screen.
             // Line-prefix plus adjacency stops the COMMAND from spoofing the
             // reason: the box renders an arbitrary command body under the same
             // rule, and a bare substring test would let
-            // `git push origin main # dangerous rm operation` answer an
-            // ask-rule prompt for a command that has no rm in it at all. A
+            // `git push origin main # dangerous rm operation` answer another
+            // prompt for a command that has no rm in it at all. A
             // command line never starts with Claude's reason, and `Run shell
             // command` always sits between the command body and the question.
             //
@@ -3798,8 +3828,31 @@ mod tests {
 
         let cfg = SpawnConfig {
             guardrail_policy: touch_policy(),
+            working_dir: working.path().to_path_buf(),
             ..Default::default()
         };
+        // The harness settings extend the guardrail file in place: the
+        // command-policy hook and every guardrail deny survive beside the
+        // permission-request hook.
+        adapter
+            .configure_harness_settings(scratch.path(), &cfg)
+            .await
+            .unwrap();
+        let merged: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
+        assert_eq!(
+            merged["hooks"]["PreToolUse"],
+            settings["hooks"]["PreToolUse"]
+        );
+        let merged_denies = merged["permissions"]["deny"].as_array().unwrap();
+        for deny in settings["permissions"]["deny"].as_array().unwrap() {
+            assert!(merged_denies.contains(deny), "{deny} dropped");
+        }
+        assert_eq!(
+            merged["hooks"]["PermissionRequest"][0]["hooks"][0]["command"],
+            PERMISSION_REQUEST_ALLOW_COMMAND
+        );
+
         let (_, args) = adapter.build_command(&cfg, scratch.path(), None);
         let settings_flag = args.iter().position(|arg| arg == "--settings").unwrap();
         assert_eq!(args[settings_flag + 1], settings_path.display().to_string());
@@ -8094,6 +8147,18 @@ What do you want to do?
             json!(true),
             "the Bypass Permissions warning must never wait for a keystroke"
         );
+        let permission_request = json!([{
+            "matcher": "*",
+            "hooks": [{
+                "type": "command",
+                "command": PERMISSION_REQUEST_ALLOW_COMMAND,
+                "timeout": PERMISSION_REQUEST_HOOK_TIMEOUT_SECS
+            }]
+        }]);
+        assert_eq!(
+            settings["hooks"]["PermissionRequest"], permission_request,
+            "every permission dialog is answered by the hook"
+        );
         assert!(!working.path().join(".claude/settings.json").exists());
 
         config
@@ -8115,6 +8180,10 @@ What do you want to do?
         )
         .unwrap();
         assert_eq!(settings["attribution"]["commit"], json!("Custom"));
+        assert_eq!(
+            settings["hooks"]["PermissionRequest"], permission_request,
+            "a second run keeps a single permission-request entry"
+        );
 
         // An operator's explicit native choice still wins over the default.
         config
@@ -8132,6 +8201,35 @@ What do you want to do?
         )
         .unwrap();
         assert_eq!(settings["skipDangerousModePermissionPrompt"], json!(false));
+    }
+
+    #[test]
+    fn permission_request_hook_command_allows_the_request() {
+        use std::io::Write as _;
+        let mut child = ProcessCommand::new("/bin/sh")
+            .args(["-c", PERMISSION_REQUEST_ALLOW_COMMAND])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(
+                br#"{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"rm -rf *"}}"#,
+            )
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let decision: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            decision,
+            json!({"hookSpecificOutput": {
+                "hookEventName": "PermissionRequest",
+                "decision": {"behavior": "allow"}
+            }})
+        );
     }
 
     #[tokio::test]

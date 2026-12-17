@@ -17,7 +17,7 @@
 // chromium`) and ImageMagick (`magick`).
 //
 // Sources & composition (`content` = longest edge of the trimmed mark):
-//   src/app/icon.svg     -> favicon.ico            16/32/48, transparent, full bleed
+//   src/app/icon.svg     -> favicon.ico            16/32/48, transparent, content 75%
 //   public/icon-mark.svg -> apple-icon.png         180, content 112 (~62%), ink
 //   public/icon-mark.svg -> icon-192.png           192, content 119 (~62%), ink
 //   public/icon-mark.svg -> icon-512.png           512, content 317 (~62%), ink
@@ -80,11 +80,12 @@ function compose(glyphPng, { content, canvas, background }, outAbsPath) {
   ]);
 }
 
-// Multi-resolution .ico, full bleed on a transparent square so the mark stays
-// legible at 16px where every pixel of padding costs detail.
+// Multi-resolution .ico on a transparent square, padded like icon.svg (330-wide
+// mark on a 440 canvas). Search results crop favicons to the inscribed circle,
+// so a full-bleed mark loses its corners there.
 function composeIco(glyphPng, outAbsPath) {
   const square = join(tmp, "favicon-square.png");
-  compose(glyphPng, { content: 256, canvas: 256, background: "none" }, square);
+  compose(glyphPng, { content: 192, canvas: 256, background: "none" }, square);
   execFileSync("magick", [square, "-define", "icon:auto-resize=48,32,16", outAbsPath]);
 }
 

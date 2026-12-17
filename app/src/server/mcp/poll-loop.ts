@@ -17,13 +17,14 @@ import { requestDispatch } from "@/server/scheduler/wakeups";
  *      `deliverOrQueueToAgent` only when the target is `idle`, but polling keeps
  *      it `working`, so the queued reply never drains. Observed as
  *      runs of 8–16 identical `get_agent` calls.
- *   2. Awaiting human plan approval — a coordinator gated by
- *      composite `plan` phase plus `attention: plan_approval` (mutating tools are
- *      blocked by `PLAN_GATED_TOOLS` in `register-tools.ts`) repeatedly reads
- *      the task or current Plan revision instead of yielding for approval.
- *      During planning a coordinator legitimately reads *other* tasks and
- *      validation feedback, so those content reads are productive actions,
- *      not polls (see `isPollCall`).
+ *   2. Awaiting human plan approval or plan validation — the coordinator, the
+ *      only agent waiting on those task-state gates, repeatedly reads the task
+ *      or current Plan revision instead of yielding (mutating tools are blocked
+ *      by `PLAN_GATED_TOOLS` in `register-tools.ts`). Validators running the
+ *      round and workers doing their todos are working, not waiting, so these
+ *      gates never apply to them. During planning a coordinator legitimately
+ *      reads *other* tasks and validation feedback, so those content reads are
+ *      productive actions, not polls (see `isPollCall`).
  *
  * This breaker detects the run at the MCP boundary and, in-band, tells the
  * agent to stop polling and end its turn. It is:
@@ -194,7 +195,7 @@ async function isPollCall(
 /**
  * Returns `POLL_LOOP_MESSAGE` when the current call is the Nth consecutive
  * poll-tool call while the agent is awaiting an outside resolution (its own
- * reply, or human plan approval), else `null`.
+ * reply, or — for the coordinator — human plan approval), else `null`.
  *
  * Order of checks is cost-ascending: the cheap in-memory `isPollCall` first,
  * then the "awaiting" gate — the plan-approval condition is pure session state,
@@ -220,6 +221,7 @@ export async function maybePollLoopNudge(
     return null;
 
   const awaitingPlanApproval =
+    session.role === "coordinator" &&
     session.requirePlanApproval &&
     session.taskState.phase === "plan" &&
     session.taskState.planGate === "awaiting_user";
@@ -287,7 +289,13 @@ function audienceForPollSession(session: PersistedPollSession): AgentAudience {
   return session.isValidator === true ? "validator" : "worker";
 }
 
+/**
+ * The task-state gates: plan approval and plan validation. Only the plan
+ * author — the coordinator — waits on them; any other agent is gated only by
+ * its own pending input or open question/blocker (`loadWaitingReason`).
+ */
 function pollPolicyWaitingReason(session: PersistedPollSession): PollGuardrailWaitingReason | null {
+  if (session.role !== "coordinator") return null;
   if (
     session.requirePlanApproval &&
     session.taskState.phase === "plan" &&

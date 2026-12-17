@@ -1,3 +1,4 @@
+import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { and, eq, inArray, isNull, ne, notInArray, or } from "drizzle-orm";
 import {
   canvasSyncRequests,
@@ -5,7 +6,7 @@ import {
   documentBindings,
   documents,
   projectIntegrations,
-  taskDocumentAttachments,
+  taskAttachments,
   taskChannels,
   projects,
   tasks,
@@ -124,10 +125,10 @@ export async function requestCanvasSyncForTasks(
   }
   const ids = [...new Set(taskIds)];
   const attached = db
-    .select({ documentId: taskDocumentAttachments.documentId })
-    .from(taskDocumentAttachments)
+    .select({ documentId: taskAttachments.documentId })
+    .from(taskAttachments)
     .where(
-      and(inArray(taskDocumentAttachments.taskId, ids), isNull(taskDocumentAttachments.revokedAt)),
+      and(inArray(taskAttachments.taskId, ids), activeDocumentTaskAttachmentSql(taskAttachments)),
     );
   const rows = await db
     .selectDistinct({ documentId: documents.id, projectId: documents.projectId })
@@ -187,12 +188,12 @@ export async function requestCanvasSyncForProjects(
   const ids = [...new Set(projectIds)];
   const projectTasks = db.select({ id: tasks.id }).from(tasks).where(inArray(tasks.projectId, ids));
   const attached = db
-    .select({ documentId: taskDocumentAttachments.documentId })
-    .from(taskDocumentAttachments)
+    .select({ documentId: taskAttachments.documentId })
+    .from(taskAttachments)
     .where(
       and(
-        inArray(taskDocumentAttachments.taskId, projectTasks),
-        isNull(taskDocumentAttachments.revokedAt),
+        inArray(taskAttachments.taskId, projectTasks),
+        activeDocumentTaskAttachmentSql(taskAttachments),
       ),
     );
   const rows = await db

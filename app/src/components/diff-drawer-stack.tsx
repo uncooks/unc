@@ -1,16 +1,13 @@
 "use client";
 
-import { useCallback, useState } from "react";
-import { Download, ExternalLink } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { Download } from "lucide-react";
 
 import { trpc } from "@/components/providers";
-import {
-  Drawer,
-  DrawerContent,
-  DrawerDescription,
-  DrawerHeader,
-  DrawerTitle,
-} from "@/components/ui/drawer";
+import { CopyableRef } from "@/components/copyable-ref";
+import { Drawer } from "@/components/ui/drawer";
+import { RefDrawerContent } from "@/components/ref-header/ref-drawer-content";
+import { RefHeader, RefHeaderAction } from "@/components/ref-header/ref-header";
 import { DiffSkeleton } from "@/components/diff-review/diff-skeleton";
 import { CommitArtifactDrawerBody } from "@/components/commit-artifact-drawer-body";
 import {
@@ -20,6 +17,7 @@ import {
   useDiffReviewDraft,
   useScopeDiff,
   type DiffScope,
+  type DiffReviewDraft,
 } from "@/components/diff-review/diff-review";
 import {
   useDiffDrawerContext,
@@ -30,7 +28,72 @@ import { useIsNarrow } from "@/hooks/use-mobile";
 import { parseCommitRefData } from "@/lib/commit-artifact";
 import { snapshotPatchUrl, SnapshotEmpty } from "@/components/diff-review/snapshot-presentation";
 import { branchUrlFor, commitUrlFor } from "@/lib/git-urls";
-import { cn } from "@/lib/utils";
+
+import { useCommandDraftStore } from "@/components/command-draft-provider";
+import { useCommandOutbox } from "@/components/command-outbox-provider";
+import { commandOverlay } from "@/lib/command-overlay";
+import { useEventCallback } from "@/hooks/use-event-callback";
+import { useTaskCommand } from "@/hooks/use-task-command";
+import { isBlankMarkdown } from "@/lib/blank-markdown";
+
+function useDiffReviewSettlement(
+  draft: DiffReviewDraft,
+  scopeKey: string | null,
+  onClose: () => void,
+) {
+  const drafts = useCommandDraftStore();
+  const outbox = useCommandOutbox();
+  const { owner, sent, readComments, setComments, setEditing, uploadOwnership } = draft;
+  const closeIfEmpty = useEventCallback((settledScope: string, hasRemaining: boolean) => {
+    if (
+      settledScope === scopeKey &&
+      !hasRemaining &&
+      isBlankMarkdown(drafts.trayNotes.readLive(owner, "feedback")) &&
+      !drafts.trayNotes.isUploading(owner)
+    )
+      onClose();
+  });
+  useEffect(
+    () =>
+      commandOverlay.onSettled((entry, failure) => {
+        const batch = sent.current.get(entry.commandId);
+        if (!batch) return;
+        sent.current.delete(entry.commandId);
+        if (failure) return;
+        const sentBodies = new Map(batch.comments.map(({ id, body }) => [id, body]));
+        const shouldKeep = (comment: DiffReviewDraft["comments"][number]) =>
+          comment.scopeKey !== batch.scopeKey || sentBodies.get(comment.id) !== comment.body;
+        const remaining = readComments().filter(shouldKeep);
+        drafts.settle(entry.commandId, batch.noteSnapshot);
+        setComments((current) => current.filter(shouldKeep));
+        setEditing((current) =>
+          current && sentBodies.has(current.id) && !remaining.some(({ id }) => id === current.id)
+            ? null
+            : current,
+        );
+        closeIfEmpty(batch.scopeKey, remaining.length > 0);
+      }),
+    [sent, drafts, readComments, setComments, setEditing, closeIfEmpty],
+  );
+  useEffect(
+    () =>
+      outbox.onRefused((entry) => {
+        const batch = sent.current.get(entry.commandId);
+        if (!batch) return;
+        sent.current.delete(entry.commandId);
+        drafts.restore(batch.noteSnapshot);
+      }),
+    [outbox, drafts, sent],
+  );
+  useEffect(
+    () => () => {
+      drafts.discard(owner);
+      sent.current.clear();
+      queueMicrotask(() => void uploadOwnership?.discardAll());
+    },
+    [drafts, owner, sent, uploadOwnership],
+  );
+}
 
 const drawerContentClass =
   "flex h-[100dvh] max-h-[100dvh] min-h-0 flex-col gap-0 rounded-none border-0 border-l border-[var(--line)] bg-[var(--content)] p-0 shadow-lg outline-none";
@@ -108,17 +171,15 @@ function useRepoLinks(projectId: string): RepoLinks {
     : null;
 }
 
-function DownloadPatchButton({ snapshotId }: { snapshotId: string | null | undefined }) {
+function DownloadPatchAction({ snapshotId }: { snapshotId: string | null | undefined }) {
   return snapshotId ? (
-    <a
+    <RefHeaderAction
+      label="Download patch"
+      icon={<Download className="size-3.5" aria-hidden="true" />}
       href={snapshotPatchUrl(snapshotId)}
-      className="iconbtn size-7"
-      aria-label="Download patch"
-      title="Download patch"
+      download
       data-testid="diff-drawer-download-patch"
-    >
-      <Download className="size-4" />
-    </a>
+    />
   ) : null;
 }
 
@@ -163,14 +224,20 @@ function CommitDrawerEntryRenderer({
   // Collapsing the drawer swaps the review surface for the manifest, which
   // unmounts `DiffReview` — and with it, every half-written comment. This
   // component stays mounted across both modes, so the draft does too. Same
-  // reason `PlanApprovalView` lifts its own draft to the chat panel.
-  // The upload gate, the feedback text, the last Send's command identity and
-  // the draft's upload ownership live here too: a file still uploading when
-  // Collapse or a scope tab unmounts its field lands in the draft later, and
-  // Send waits for it after the review comes back. See `DiffReviewDraft`.
+  // The drawer keeps the draft lifetime and confirms sends even while its
+  // review body is collapsed. Its note and uploads use the same owner key.
   const draft = useDiffReviewDraft(entry.taskId);
 
   const commit = identity ? { ...identity, changedFiles: commitSnapshot.data?.files ?? [] } : null;
+  const scopeKey = `${entry.scope}:${commit?.sha ?? ""}`;
+  // Keep the command evidence reader mounted when the expanded review closes.
+  const command = useTaskCommand(
+    entry.projectId,
+    entry.taskId,
+    "result",
+    `diff:${entry.taskId}:${scopeKey}`,
+  );
+  useDiffReviewSettlement(draft, entry.expanded && commit ? scopeKey : null, onClose);
 
   // Hoisted out of `DiffReview` so the header can name what is on screen —
   // the range, the branch, any quality warning — on the same line as the
@@ -205,79 +272,53 @@ function CommitDrawerEntryRenderer({
         if (!o) onClose();
       }}
     >
-      <DrawerContent
+      <RefDrawerContent
         className={drawerContentClass}
         expanded={entry.expanded}
         onExpandedChange={(expanded) => {
           if (expanded && peekedPath) onScopeChange("commit");
           onExpandedChange(expanded);
         }}
-        // The one expand control, labelled so it reads as the way into the
-        // review rather than as a corner glyph.
-        expandLabel={entry.expanded ? "Collapse" : "Review"}
-        // The scope switcher rides with it: both change WHAT the drawer is
-        // showing, so they belong in one cluster rather than on separate rows.
-        expandControls={
-          commit ? (
-            <>
-              {entry.expanded && (
-                <DiffScopeSwitcher
-                  scope={entry.scope}
-                  available={diff.data?.scopes}
-                  onScopeChange={onScopeChange}
-                />
-              )}
-              <DownloadPatchButton
-                snapshotId={(entry.expanded ? diff : commitSnapshot).data?.snapshotId}
-              />
-            </>
-          ) : undefined
-        }
         // Full-screen on a phone: a split diff wants ~160 columns, and there is
         // no width left to give a tree beside it.
         style={entry.expanded ? { maxWidth: isNarrow ? "100vw" : REVIEW_MAX_WIDTH } : undefined}
       >
         {isLoading ? (
           <>
-            <DrawerHeader>
-              <DrawerTitle>Loading commit…</DrawerTitle>
-              <DrawerDescription />
-            </DrawerHeader>
+            <RefHeader
+              surface="drawer"
+              kind="commit"
+              kindLabel="Commit"
+              refValue={null}
+              description="Loading commit…"
+            />
             <DiffSkeleton />
           </>
         ) : !artifact || !commit ? (
-          <DrawerHeader>
-            <DrawerTitle>Commit not found</DrawerTitle>
-            <DrawerDescription>
-              This commit artifact is no longer available or is malformed.
-            </DrawerDescription>
-          </DrawerHeader>
+          <RefHeader
+            surface="drawer"
+            kind="commit"
+            kindLabel="Commit"
+            refValue={null}
+            description="Commit not found. This commit artifact is no longer available or is malformed."
+          />
         ) : (
           <>
-            {/* Right padding reserves the overlaid control cluster's width:
-                download plus `Review` when collapsed, download plus the scope
-                switcher plus `Collapse` when expanded. The title truncates into
-                it rather than sliding underneath.
-
-                Only where the cluster is actually overlaid. Below `@2xl` it is
-                a row of its own (see `DrawerContent`), and reserving 24rem of a
-                390px drawer for chrome that is not there left the title and
-                both branch refs at zero width — a header of two link glyphs and
-                an ellipsis. */}
-            <DrawerHeader
-              className={cn(
-                "gap-1.5",
-                entry.expanded ? "@2xl/drawer:pr-[24rem]" : "@2xl/drawer:pr-40",
-              )}
-            >
-              <DrawerTitle className="min-w-0 truncate text-14 font-medium text-t1">
-                {commit.message}
-              </DrawerTitle>
-              <DrawerDescription asChild>
-                <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 font-mono text-12 text-t3">
-                  <ScopeSubtitle
-                    scope={shownScope}
+            <RefHeader
+              surface="drawer"
+              kind="commit"
+              kindLabel="Commit"
+              title={commit.message}
+              refValue={null}
+              facts={
+                <>
+                  <ShaRef
                     sha={commit.sha}
+                    links={links}
+                    withdrawn={commit.rewriteRetired === true}
+                  />
+                  <ScopeFacts
+                    scope={shownScope}
                     branch={shownBranch}
                     baseLabel={diff.data?.baseLabel ?? null}
                     links={links}
@@ -285,9 +326,23 @@ function CommitDrawerEntryRenderer({
                     withdrawn={commit.rewriteRetired === true}
                   />
                   <DiffQualityChips diff={entry.expanded ? diff : commitSnapshot} />
-                </div>
-              </DrawerDescription>
-            </DrawerHeader>
+                </>
+              }
+              viewControls={
+                entry.expanded ? (
+                  <DiffScopeSwitcher
+                    scope={entry.scope}
+                    available={diff.data?.scopes}
+                    onScopeChange={onScopeChange}
+                  />
+                ) : undefined
+              }
+              actions={
+                <DownloadPatchAction
+                  snapshotId={(entry.expanded ? diff : commitSnapshot).data?.snapshotId}
+                />
+              }
+            />
 
             {entry.expanded ? (
               <DiffReview
@@ -298,7 +353,7 @@ function CommitDrawerEntryRenderer({
                 sha={commit.sha}
                 diff={diff}
                 draft={draft}
-                onSubmitted={onClose}
+                command={command}
               />
             ) : commitSnapshot.isPending ? (
               <DiffSkeleton />
@@ -326,7 +381,7 @@ function CommitDrawerEntryRenderer({
             )}
           </>
         )}
-      </DrawerContent>
+      </RefDrawerContent>
     </Drawer>
   );
 }
@@ -360,6 +415,14 @@ function ScopeDrawerEntryRenderer({
   const isNarrow = useIsNarrow();
   // Outlives a scope change. See `CommitDrawerEntryRenderer`.
   const draft = useDiffReviewDraft(entry.taskId);
+  const scopeKey = `${entry.scope}:`;
+  const command = useTaskCommand(
+    entry.projectId,
+    entry.taskId,
+    "result",
+    `diff:${entry.taskId}:${scopeKey}`,
+  );
+  useDiffReviewSettlement(draft, scopeKey, onClose);
 
   // The agent identity belongs to `uncommitted` and to nothing else: scope
   // `task` diffs the COORDINATOR's branch, so carrying a worker id into it
@@ -389,41 +452,38 @@ function ScopeDrawerEntryRenderer({
         if (!o) onClose();
       }}
     >
-      <DrawerContent
+      <RefDrawerContent
         className={drawerContentClass}
         expanded={entry.expanded}
         onExpandedChange={onExpandedChange}
-        expandControls={
-          <>
-            <DiffScopeSwitcher
-              scope={entry.scope}
-              available={diff.data?.scopes}
-              onScopeChange={onScopeChange}
-            />
-            <DownloadPatchButton snapshotId={diff.data?.snapshotId} />
-          </>
-        }
         style={entry.expanded ? { maxWidth: isNarrow ? "100vw" : REVIEW_MAX_WIDTH } : undefined}
       >
-        <DrawerHeader
-          className={cn("gap-1.5", entry.expanded ? "@2xl/drawer:pr-[24rem]" : "@2xl/drawer:pr-40")}
-        >
-          <DrawerTitle className="min-w-0 truncate text-14 font-medium text-t1">
-            {scopeTitle(entry.scope)}
-          </DrawerTitle>
-          <DrawerDescription asChild>
-            <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 font-mono text-12 text-t3">
-              <ScopeSubtitle
+        <RefHeader
+          surface="drawer"
+          kind="branch"
+          kindLabel="Changes"
+          title={scopeTitle(entry.scope)}
+          refValue={null}
+          facts={
+            <>
+              <ScopeFacts
                 scope={entry.scope}
-                sha={null}
                 branch={shownBranch}
                 baseLabel={diff.data?.baseLabel ?? null}
                 links={links}
               />
               <DiffQualityChips diff={diff} />
-            </div>
-          </DrawerDescription>
-        </DrawerHeader>
+            </>
+          }
+          viewControls={
+            <DiffScopeSwitcher
+              scope={entry.scope}
+              available={diff.data?.scopes}
+              onScopeChange={onScopeChange}
+            />
+          }
+          actions={<DownloadPatchAction snapshotId={diff.data?.snapshotId} />}
+        />
 
         <DiffReview
           projectId={entry.projectId}
@@ -433,29 +493,29 @@ function ScopeDrawerEntryRenderer({
           {...(entry.path ? { initialPath: entry.path } : {})}
           diff={diff}
           draft={draft}
-          onSubmitted={onClose}
+          command={command}
         />
-      </DrawerContent>
+      </RefDrawerContent>
     </Drawer>
   );
 }
 
 /**
- * What the drawer is showing, in one line, said the way a person would say it.
+ * What the drawer is showing, said the way a person would say it. A commit
+ * drawer puts its sha first; this follows it.
  *
  * One shape per scope, because the three are not variations on a comparison —
  * they are three different things to look at:
  *
- * - `commit` — the sha and the branch it landed on. Nothing else: a commit is
- *   always against its parent, so saying so adds a word and no information.
+ * - `commit` — the branch it landed on. Nothing else: a commit is always
+ *   against its parent, so saying so adds a word and no information.
  * - `uncommitted` — work sitting on top of a branch. HEAD is implied by the
  *   word "uncommitted".
  * - `task` — a range, written as one: `main … unc/…/coordinator`. The ellipsis
  *   does the work "vs" was doing badly.
  */
-function ScopeSubtitle({
+function ScopeFacts({
   scope,
-  sha,
   branch,
   baseLabel,
   links,
@@ -463,8 +523,6 @@ function ScopeSubtitle({
   withdrawn = false,
 }: {
   scope: DiffScope;
-  /** Null for a scope with no commit behind it. */
-  sha: string | null;
   branch: string;
   baseLabel: string | null;
   links: RepoLinks;
@@ -500,11 +558,9 @@ function ScopeSubtitle({
   }
   return (
     <>
-      {sha ? <ShaRef sha={sha} links={links} withdrawn={withdrawn} /> : null}
-      <span aria-hidden>·</span>
       {branchRef}
       {withdrawn ? (
-        <span className="shrink-0 text-t3" data-testid="commit-drawer-withdrawn">
+        <span className="shrink-0" data-testid="commit-drawer-withdrawn">
           no longer on the branch
         </span>
       ) : null}
@@ -512,6 +568,10 @@ function ScopeSubtitle({
   );
 }
 
+/**
+ * The short sha on screen; the full one is what gets copied. No `·` before
+ * what follows: on a phone the line wraps there, and the dot would dangle.
+ */
 function ShaRef({
   sha,
   links,
@@ -521,58 +581,40 @@ function ShaRef({
   links: RepoLinks;
   withdrawn?: boolean;
 }) {
-  const short = sha.slice(0, 7);
-  // A rewritten branch dropped this commit. The provider would answer 404, so
-  // the sha is shown as plain text rather than as a link that goes nowhere.
-  if (!links || withdrawn)
-    return <span className={withdrawn ? "line-through" : undefined}>{short}</span>;
   return (
-    <a
-      href={commitUrlFor(links.gitProvider, links.repoUrl, sha)}
-      target="_blank"
-      rel="noopener noreferrer"
-      className="inline-flex shrink-0 items-center gap-1 transition-colors hover:text-t1"
-      data-testid="commit-drawer-sha-link"
-    >
-      {short}
-      <ExternalLink className="size-3" />
-    </a>
+    <CopyableRef
+      value={sha}
+      display={sha.slice(0, 7)}
+      // A rewritten branch dropped this commit. The provider would answer
+      // 404, so the sha is plain text rather than a link that goes nowhere.
+      href={links && !withdrawn ? commitUrlFor(links.gitProvider, links.repoUrl, sha) : undefined}
+      linkProps={{ "data-testid": "commit-drawer-sha-link" }}
+      copyLabel="Copy commit sha"
+      className={withdrawn ? "shrink-0 line-through" : "shrink-0"}
+    />
   );
 }
 
 /**
  * `shrink-0 max-w-full`, not `min-w-0` alone.
  *
- * The subtitle is a wrapping flex row, and a shrinkable ref in it competes with
+ * The ref line is a wrapping flex row, and a shrinkable ref in it competes with
  * its siblings for the line: on a phone `main … unc/some-slug-574/coordinator`
  * crushed both sides to nothing and left a row of two link glyphs and an
  * ellipsis. Refusing to shrink makes an over-long ref take a LINE of its own
  * instead, where `max-w-full` caps it at the drawer's width and the truncation
- * finally costs only the head of one long branch name. `title` carries the
- * whole thing for anyone who needs the rest.
+ * finally costs only the head of one long branch name. The ref's `title`
+ * carries the whole thing for anyone who needs the rest.
  */
 function BranchRef({ branch, links }: { branch: string; links: RepoLinks }) {
-  if (!links)
-    return (
-      <span
-        className="max-w-full shrink-0 truncate"
-        title={branch}
-        data-testid="commit-drawer-branch"
-      >
-        {branch}
-      </span>
-    );
   return (
-    <a
-      href={branchUrlFor(links.gitProvider, links.repoUrl, branch)}
-      target="_blank"
-      rel="noopener noreferrer"
-      className="inline-flex max-w-full shrink-0 items-center gap-1 transition-colors hover:text-t1"
-      title={branch}
-      data-testid="commit-drawer-branch-link"
-    >
-      <span className="truncate">{branch}</span>
-      <ExternalLink className="size-3 shrink-0" />
-    </a>
+    <CopyableRef
+      value={branch}
+      href={links ? branchUrlFor(links.gitProvider, links.repoUrl, branch) : undefined}
+      linkProps={{ title: branch, "data-testid": "commit-drawer-branch-link" }}
+      textProps={{ title: branch, "data-testid": "commit-drawer-branch" }}
+      copyLabel="Copy branch name"
+      className="max-w-full shrink-0"
+    />
   );
 }

@@ -3,15 +3,20 @@
 import { createContext, useCallback, useContext, useState, type ReactNode } from "react";
 import { usePageScopedStack } from "@/hooks/use-page-scoped-stack";
 
-export interface RoleLinkTarget {
-  roleId: string;
+export interface RoleLinkScope {
   projectId?: string;
   taskId?: string;
+  /** The wire name of the agent the role was opened from; the drawer names that agent. */
+  wireName?: string;
+}
+
+export interface RoleLinkTarget extends RoleLinkScope {
+  roleId: string;
 }
 
 interface RoleLinkContextValue {
   stack: RoleLinkTarget[];
-  openRoleLink: (roleId: string, scope?: { projectId?: string; taskId?: string }) => void;
+  openRoleLink: (roleId: string, scope?: RoleLinkScope) => void;
   closeTop: () => void;
 }
 
@@ -27,12 +32,12 @@ export function RoleLinkProvider({ children }: { children: ReactNode }) {
     setStack([]);
   });
 
-  const openRoleLink = useCallback(
-    (roleId: string, scope?: { projectId?: string; taskId?: string }) => {
-      setStack((s) => [...s, { roleId, projectId: scope?.projectId, taskId: scope?.taskId }]);
-    },
-    [],
-  );
+  const openRoleLink = useCallback((roleId: string, scope?: RoleLinkScope) => {
+    setStack((s) => [
+      ...s,
+      { roleId, projectId: scope?.projectId, taskId: scope?.taskId, wireName: scope?.wireName },
+    ]);
+  }, []);
 
   const closeTop = useCallback(() => {
     setStack((s) => s.slice(0, -1));

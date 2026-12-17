@@ -1,10 +1,10 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { X } from "lucide-react";
 import { trpc } from "@/components/providers";
-import { DrawerContent, DrawerDescription, DrawerTitle } from "@/components/ui/drawer";
-import { CornerIcon, RankDots } from "@/components/unc-ref/uncover-body";
+import { RefDrawerContent } from "@/components/ref-header/ref-drawer-content";
+import { RefHeader } from "@/components/ref-header/ref-header";
+import { RankDots } from "@/components/unc-ref/uncover-body";
 import { RefDrawerState, UNC_REF_DRAWER_CONTENT_CLASS } from "@/components/unc-ref-state";
 import {
   retryUncoverQuery,
@@ -31,11 +31,9 @@ const PAGE_SIZE = 20;
 export function UncoverSearchBody({
   search,
   taskScope,
-  onClose,
 }: {
   search: UncoverSearchScope;
   taskScope?: UncoverTaskScope;
-  onClose: () => void;
 }) {
   const link = useUncLink();
   const [skip, setSkip] = useState(0);
@@ -55,33 +53,22 @@ export function UncoverSearchBody({
   };
 
   return (
-    <DrawerContent
+    <RefDrawerContent
       className={UNC_REF_DRAWER_CONTENT_CLASS}
       expandable={false}
-      expandControls={
-        <CornerIcon label="Close">
-          <button
-            type="button"
-            aria-label="Close"
-            className="iconbtn size-7 shrink-0"
-            onClick={onClose}
-            data-testid="uncover-search-close"
-          >
-            <X className="size-3.5" aria-hidden="true" />
-          </button>
-        </CornerIcon>
-      }
       data-testid="uncover-search-drawer"
+      header={
+        <RefHeader
+          surface="drawer"
+          kind="search"
+          kindLabel="Uncover search"
+          title={query ? `“${query}”` : "Top results"}
+          refValue={ref ?? null}
+        />
+      }
     >
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="uncover-page">
-          <div className="u-title">
-            <p className="u-eyebrow">{ref ?? "uncover"}</p>
-            <DrawerTitle className="u-heading text-[26px]/[1.2] font-bold">
-              {query ? `“${query}”` : "Top results"}
-            </DrawerTitle>
-            <DrawerDescription className="sr-only">Uncover search</DrawerDescription>
-          </div>
           {status === undefined ? (
             <RefDrawerState state="loading" label={query ?? ref ?? "uncover"} />
           ) : !page ? (
@@ -183,6 +170,6 @@ export function UncoverSearchBody({
           )}
         </div>
       </div>
-    </DrawerContent>
+    </RefDrawerContent>
   );
 }

@@ -1,11 +1,20 @@
 "use client";
 
-import { useCallback, useEffect, useImperativeHandle, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { toast } from "sonner";
 
 import { FileDropOverlay } from "@/components/file-drop-overlay";
 import {
   useCommentCommit,
+  useBeginCommentUpload,
   useTrackCommentUpload,
   type CommentEditorProps,
   type CommentFeedbackFieldProps,
@@ -38,6 +47,7 @@ export function ProseCommentEditor({
   saveBlocked = false,
   editorRef,
   onDraftChange,
+  onAppendUpload,
   onUploadPendingChange,
   className,
 }: CommentEditorProps & { prose: CommentProse }) {
@@ -55,17 +65,49 @@ export function ProseCommentEditor({
   });
   const taskId = prose.taskId;
   const uploadScope = useMemo(() => (taskId ? { type: "task" as const, taskId } : null), [taskId]);
+  const beginBatch = useBeginCommentUpload();
+  const trackedBatches = useRef(0);
+  useLayoutEffect(() => {
+    return () => {
+      insertRef.current = null;
+    };
+  }, []);
+  const hold = useCallback(() => {
+    toast("Wait for the upload to finish", { id: "comment-upload-hold" });
+    handle.current?.focus();
+  }, []);
+  // No editor to insert into: it unmounted mid-upload and saved on the way out.
+  const append = useCallback(
+    (markdown: string) => {
+      const next = appendCommittedUpload(committedRef.current, markdown);
+      if (next === null) return;
+      if (onAppendUpload) {
+        onAppendUpload(markdown);
+        return;
+      }
+      committedRef.current = next;
+      onSaveRef.current(next);
+    },
+    [onAppendUpload],
+  );
   const uploads = useProseUploads({
     projectId: prose.projectId,
     uploadScope,
     insertRef,
-    // No editor to insert into: it unmounted mid-upload and saved on the way out.
-    onFallback: (markdown) => {
-      const next = appendCommittedUpload(committedRef.current, markdown);
-      if (next === null) return;
-      committedRef.current = next;
-      onSaveRef.current(next);
-    },
+    onFallback: append,
+    captureDestination: beginBatch
+      ? () => ({
+          insertRef,
+          onFallback: append,
+          batch: beginBatch(hold),
+          beforeFinish: onAppendUpload
+            ? () => {
+                const markdown = handle.current?.getMarkdown();
+                if (insertRef.current && markdown !== undefined) onSaveRef.current(markdown);
+              }
+            : undefined,
+        })
+      : undefined,
     onUploaded: prose.onUploaded,
   });
   const pendingRef = useRef(uploads.pending);
@@ -84,8 +126,9 @@ export function ProseCommentEditor({
     },
     onClose,
     current: () => handle.current?.getMarkdown() ?? draft,
-    holdBlur: () => disabled || pickerOpenRef.current || uploads.pending,
-    uploading: () => pendingRef.current,
+    holdBlur: () =>
+      disabled || pickerOpenRef.current || uploads.pending || trackedBatches.current > 0,
+    uploading: () => pendingRef.current || trackedBatches.current > 0,
   });
   useImperativeHandle(
     editorRef,
@@ -101,14 +144,19 @@ export function ProseCommentEditor({
   // editor before it saves; the host refuses and the reviewer stays here. The
   // host keeps counting the upload after this editor unmounts, until its file
   // is in the saved comment.
-  const track = useTrackCommentUpload(() => {
-    toast("Wait for the upload to finish", { id: "comment-upload-hold" });
-    handle.current?.focus();
-  });
+  const track = useTrackCommentUpload(hold);
   const { onFiles: uploadFiles } = uploads;
   const onFiles = useMemo(
-    () => (files: File[]) => track(() => uploadFiles(files)),
-    [track, uploadFiles],
+    () => async (files: File[]) => {
+      if (!beginBatch) return track(() => uploadFiles(files));
+      trackedBatches.current += 1;
+      try {
+        await uploadFiles(files);
+      } finally {
+        trackedBatches.current -= 1;
+      }
+    },
+    [beginBatch, track, uploadFiles],
   );
   const trackedUploads = { ...uploads, onFiles };
   // The row's one drop target. ProseInput draws none of its own under shared uploads.
@@ -189,6 +237,9 @@ export function ProseCommentFeedbackField({
   onChange,
   placeholder,
   ariaLabel,
+  id,
+  ariaLabelledBy,
+  editorClassName,
   onSubmit,
   composerRef,
   disabled = false,
@@ -196,6 +247,9 @@ export function ProseCommentFeedbackField({
   autoFocus,
   onEscape,
   onBlur,
+  onFocusChange,
+  onEmptyChange,
+  noteBinding,
   onUploadPendingChange,
   offerJoinableRoles,
   className,
@@ -203,6 +257,14 @@ export function ProseCommentFeedbackField({
   const ownHandle = useRef<MilkdownComposerHandle | null>(null);
   const handle = composerRef ?? ownHandle;
   const insertRef = useRef<InsertRef | null>(null);
+  useLayoutEffect(
+    () =>
+      noteBinding?.mount({
+        read: () => handle.current?.getMarkdown(),
+        refresh: (markdown) => handle.current?.setMarkdown?.(markdown),
+      }),
+    [handle, noteBinding],
+  );
   const onChangeRef = useRef(onChange);
   useEffect(() => {
     onChangeRef.current = onChange;
@@ -220,19 +282,32 @@ export function ProseCommentFeedbackField({
       });
     },
     onUploaded: prose.onUploaded,
+    captureDestination: noteBinding
+      ? () => {
+          const batch = noteBinding.captureUpload();
+          return { insertRef, onFallback: batch.append, batch, canInsert: batch.canInsert };
+        }
+      : undefined,
   });
   const track = useTrackCommentUpload();
   const { onFiles: uploadFiles } = uploads;
   const onFiles = useMemo(
-    () => (files: File[]) => track(() => uploadFiles(files)),
-    [track, uploadFiles],
+    () => (noteBinding ? uploadFiles : (files: File[]) => track(() => uploadFiles(files))),
+    [noteBinding, track, uploadFiles],
   );
   const trackedUploads = { ...uploads, onFiles };
   // The field's one drop target and upload control: ProseInput draws neither
   // under shared uploads.
   const { isDragging, dropRef } = useFileDrop({ enabled: uploads.enabled, onFiles });
   return (
-    <div ref={dropRef} className={cn("comment-surface-note relative min-w-0 flex-1", className)}>
+    <div
+      ref={dropRef}
+      className={cn("comment-surface-note relative min-w-0 flex-1", className)}
+      onPointerDownCapture={(event) => {
+        if (event.target instanceof Node && event.currentTarget.contains(event.target))
+          noteBinding?.takeLease();
+      }}
+    >
       {uploads.enabled && <FileDropOverlay isDragging={isDragging} />}
       <ProseInput
         projectId={prose.projectId}
@@ -245,15 +320,32 @@ export function ProseCommentFeedbackField({
         composerRef={handle}
         value={value}
         onChange={onChange}
-        onSubmit={onSubmit}
+        captureChange={noteBinding?.captureChange}
+        // Tray submit commits the leased reader once, even when a sibling
+        // host owns that lease. The field need not serialize its own editor.
+        onSubmit={noteBinding ? undefined : onSubmit}
+        onSubmitLive={
+          noteBinding && onSubmit
+            ? () => {
+                onSubmit("");
+              }
+            : undefined
+        }
         onEscape={onEscape}
         onBlur={onBlur}
+        onFocusChange={(focused) => {
+          if (focused) noteBinding?.takeLease();
+          onFocusChange?.(focused);
+        }}
+        onEmptyChange={onEmptyChange}
         onUploadPendingChange={onUploadPendingChange}
         disabled={disabled}
         required={required}
         autoFocus={autoFocus}
         offerJoinableRoles={offerJoinableRoles}
         placeholder={placeholder}
+        id={id}
+        ariaLabelledBy={ariaLabelledBy}
         ariaLabel={ariaLabel ?? placeholder}
         trailing={
           uploads.enabled ? (
@@ -269,7 +361,10 @@ export function ProseCommentFeedbackField({
         // One row: the paperclip sits at the field's end and stays on the last
         // line as the text grows.
         className="comment-surface-note-field min-w-0 flex-row items-end"
-        editorClassName="comment-surface-note-input min-w-0 flex-1 text-base md:text-14"
+        editorClassName={cn(
+          "comment-surface-note-input min-w-0 flex-1 text-base md:text-14",
+          editorClassName,
+        )}
       />
     </div>
   );

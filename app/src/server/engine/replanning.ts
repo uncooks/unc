@@ -44,7 +44,9 @@ import {
   applyLockedValidationCancellation,
   cancelRound,
   discoverAndLockValidationCancellation,
-  prelockCancelRoundOwnerTasks,
+  lockCancelRoundOwnerTasks,
+  readCancelRoundOwnerTaskIds,
+  readValidationCancellationOwnerHints,
   prelockValidationCancellationOwners,
   readCurrentResultValidationCancellationRequest,
   type LockedValidationCancellation,
@@ -107,12 +109,45 @@ export async function requestTaskReplanning(db: AppDb, input: ReplanningRequest)
     boundary.settleForPublication(
       withNotificationPublicationTransaction(db, async (rawTx) => {
         validationOwnerTaskIds = [];
+        const cancellationRequest = await readCurrentResultValidationCancellationRequest(rawTx, {
+          taskId: input.taskId,
+          reason: "The user requested a replacement Plan.",
+          replanning: true,
+        });
+        const hints = cancellationRequest
+          ? {
+              request: cancellationRequest,
+              owners: await readValidationCancellationOwnerHints(rawTx, cancellationRequest),
+            }
+          : undefined;
+        const roundOwners = await readCancelRoundOwnerTaskIds(rawTx, input.taskId);
+        const [recordedHint] = await rawTx
+          .select({ id: events.id })
+          .from(events)
+          .where(
+            and(
+              eq(events.taskId, input.taskId),
+              eq(events.dedupeKey, `task-replanning:${input.commandId}`),
+            ),
+          )
+          .limit(1);
         try {
-          await prepareHumanTextReferencesInTransaction(rawTx, {
-            userId: input.userId,
-            taskId: input.taskId,
-            markdown: input.instructions,
-          });
+          if (!recordedHint)
+            await prepareHumanTextReferencesInTransaction(
+              rawTx,
+              {
+                userId: input.userId,
+                taskId: input.taskId,
+                markdown: input.instructions,
+              },
+              {
+                extraTaskIds: [
+                  input.taskId,
+                  ...roundOwners,
+                  ...(hints?.owners.prefixTaskIds ?? []),
+                ],
+              },
+            );
         } catch (error) {
           if (
             error instanceof Error &&
@@ -124,16 +159,14 @@ export async function requestTaskReplanning(db: AppDb, input: ReplanningRequest)
           throw error;
         }
         attachments = emptyHumanTextAttachments();
-        // The body cancels a running Plan round, arming a goal reviewer's stop on
-        // the goal, so the goal owner locks before the task.
-        await prelockCancelRoundOwnerTasks(rawTx, input.taskId);
-        const cancellationRequest = await readCurrentResultValidationCancellationRequest(rawTx, {
-          taskId: input.taskId,
-          reason: "The user requested a replacement Plan.",
-          replanning: true,
-        });
+        const currentRoundOwners = await readCancelRoundOwnerTaskIds(rawTx, input.taskId);
+        if (currentRoundOwners.some((id) => !roundOwners.includes(id)))
+          throw new ValidationCancellationConflictError(
+            "Validation owner set grew during replanning",
+          );
+        await lockCancelRoundOwnerTasks(rawTx, roundOwners);
         const cancellationPrelock = cancellationRequest
-          ? await prelockValidationCancellationOwners(rawTx, cancellationRequest)
+          ? await prelockValidationCancellationOwners(rawTx, cancellationRequest, { hints })
           : null;
         return boundary.mutateInTransaction(rawTx, input.taskId, async (tx) => {
           attachments = emptyHumanTextAttachments();

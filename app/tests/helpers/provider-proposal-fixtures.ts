@@ -15,7 +15,7 @@ import {
   documentObservations,
   documentProposals,
   integrationEntities,
-  taskDocumentAttachments,
+  taskAttachments,
 } from "@/server/db/schema";
 import {
   documentProposalMutationCommand,
@@ -71,10 +71,12 @@ async function seedProviderProposalImpl(
     },
   );
   if (owner.projectId !== task.projectId || input.promote) {
-    await db.insert(taskDocumentAttachments).values({
+    await db.insert(taskAttachments).values({
+      kind: "document",
+      independent: true,
       id: ulid(),
       accountId: task.accountId,
-      documentProjectId: owner.projectId,
+      sourceProjectId: owner.projectId,
       documentId: document.id,
       taskProjectId: task.projectId,
       taskId: task.taskId,

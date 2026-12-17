@@ -411,7 +411,7 @@ export function registerCoordinatorTools(
       "finding_decision",
       {
         description:
-          "Record your decision on a validation finding: fixed when you repaired it, wont_fix when you disagree, needs_decision when the owner must answer. Every open finding needs one before you submit again, and a newer owner comment asks for a fresh one. fixed and wont_fix take effect when you next submit_plan or submit_result; until then a rejected Plan or Result stays rejected, and the response names its state and your next step. Only needs_decision reaches the owner: put the question in comment and 2-4 options, each a complete instruction the owner can pick as written. A pending finding is the owner's until they answer; do not duplicate it through ask_user.",
+          "Record your decision on a validation finding: fixed when you repaired it, wont_fix when you disagree, needs_decision when the owner must answer. Every open finding needs one before you submit again, and a newer owner comment asks for a fresh one. A wont_fix on MINOR advice counts when the running round settles; otherwise fixed and wont_fix take effect when you next submit_plan or submit_result, and a rejected Plan or Result stays rejected until then. The response names its state and your next step. Only needs_decision reaches the owner: put the question in comment and 2-4 options, each a complete instruction the owner can pick as written. A pending finding is the owner's until they answer; do not duplicate it through ask_user.",
         inputSchema: {
           ref: z.string().min(1).max(256),
           decision:
@@ -507,11 +507,14 @@ export function registerCoordinatorTools(
           {
             ...(decision === "answer" || decision === "reject"
               ? collabChildToolPrelock(session, ref, "accept", {
-                  kind: "finding_decision",
-                  decision,
-                  ...(option === undefined ? {} : { option }),
-                  ...(answer === undefined ? {} : { answer }),
-                  ...(comment === undefined ? {} : { comment }),
+                  commandId: mcpToolCommandId(session, "finding_decision", extra.requestId),
+                  text: {
+                    kind: "finding_decision",
+                    decision,
+                    ...(option === undefined ? {} : { option }),
+                    ...(answer === undefined ? {} : { answer }),
+                    ...(comment === undefined ? {} : { comment }),
+                  },
                 })
               : {}),
             postCommit: (rootDb) =>

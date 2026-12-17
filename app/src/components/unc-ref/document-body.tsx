@@ -17,11 +17,11 @@ import {
   type ProjectSlugMap,
 } from "@/contexts/project-slugs";
 import {
-  DrawerContent,
-  DrawerDescription,
-  DrawerHeader,
-  DrawerTitle,
-} from "@/components/ui/drawer";
+  DocumentFallbackHeader,
+  DocumentHeaderSlotContext,
+  type DocumentHeaderSlot,
+} from "@/components/document-header-slot";
+import { RefDrawerContent } from "@/components/ref-header/ref-drawer-content";
 import { DocumentSkeleton } from "@/components/document-skeleton";
 import { DocumentEditor } from "@/components/document-editor";
 import { DocumentMetaPanel } from "@/components/document-meta-panel";
@@ -41,6 +41,10 @@ export interface DocumentBodyTarget {
   actingTaskId?: string;
   projectId?: string;
 }
+
+/** An exact revision's drawer has no Details panel, and names that revision even while current. */
+const EXACT_REVISION_SLOT: DocumentHeaderSlot = { exactRevision: true };
+const NO_SLOT: DocumentHeaderSlot = {};
 
 /**
  * An exact revision in the drawer: the drawer's load, retry and absence states
@@ -91,12 +95,15 @@ function ExactRevisionView({
   );
   if (state !== "ready" || !revision.data) {
     return (
-      <RefDrawerState
-        state={state === "ready" ? "missing" : state}
-        label={`Revision of document ${documentId}`}
-        missingText="Document not found"
-        onRetry={retry}
-      />
+      <>
+        <DocumentFallbackHeader slot={EXACT_REVISION_SLOT} />
+        <RefDrawerState
+          state={state === "ready" ? "missing" : state}
+          label={`Revision of document ${documentId}`}
+          missingText="Document not found"
+          onRetry={retry}
+        />
+      </>
     );
   }
   return (
@@ -233,11 +240,11 @@ export function DocumentBody({
 
   if (resolved.state !== "ready" && resolved.state !== "revision") {
     return (
-      <DrawerContent className={UNC_REF_DRAWER_CONTENT_CLASS} data-testid="document-drawer">
-        <DrawerHeader className="sr-only">
-          <DrawerTitle>Document</DrawerTitle>
-          <DrawerDescription>This document could not be opened.</DrawerDescription>
-        </DrawerHeader>
+      <RefDrawerContent
+        className={UNC_REF_DRAWER_CONTENT_CLASS}
+        data-testid="document-drawer"
+        header={<DocumentFallbackHeader slot={NO_SLOT} />}
+      >
         {/* Pending loads as the document it will be, top-aligned where the
             editor will land; the other states are centred messages. */}
         {resolved.state === "pending" ? (
@@ -258,7 +265,7 @@ export function DocumentBody({
             {resolved.state === "unavailable" ? <p>{DOCUMENT_DRAWER_COPY.unavailable}</p> : null}
           </div>
         )}
-      </DrawerContent>
+      </RefDrawerContent>
     );
   }
 
@@ -269,48 +276,46 @@ export function DocumentBody({
     routeTaskId,
   );
 
+  // The drawer has no rail to put facts in, so the panel it shares with the
+  // document page rides under the header as a collapsed disclosure. Same
+  // component, so the two never drift.
+  const liveSlot: DocumentHeaderSlot = {
+    belowHeader: <DocumentMetaPanel viewId={viewId} variant="drawer" />,
+  };
   const body = (
-    <DrawerContent className={UNC_REF_DRAWER_CONTENT_CLASS} data-testid="document-drawer">
-      <DrawerHeader className="sr-only">
-        <DrawerTitle>Document</DrawerTitle>
-        <DrawerDescription>
-          {contextual.revisionId
-            ? "View this exact submitted document revision."
-            : "View and edit this project document."}
-        </DrawerDescription>
-      </DrawerHeader>
+    <RefDrawerContent className={UNC_REF_DRAWER_CONTENT_CLASS} data-testid="document-drawer">
       {contextual.revisionId && contextual.documentId ? (
         // The view's body owns scrolling, so its header and comment bar stay in view.
-        <div className="flex min-h-0 flex-1 flex-col">
-          <ExactRevisionView
-            projectId={resolved.projectId}
-            actingTaskId={contextual.actingTaskId}
-            documentId={contextual.documentId}
-            revisionId={contextual.revisionId}
-          />
-        </div>
+        <DocumentHeaderSlotContext.Provider value={EXACT_REVISION_SLOT}>
+          <div className="flex min-h-0 flex-1 flex-col">
+            <ExactRevisionView
+              projectId={resolved.projectId}
+              actingTaskId={contextual.actingTaskId}
+              documentId={contextual.documentId}
+              revisionId={contextual.revisionId}
+            />
+          </div>
+        </DocumentHeaderSlotContext.Provider>
       ) : resolved.state === "ready" ? (
         // A flex column, not a scroller: the editor's own body scrolls, so its
         // header and its bottom row (comment bar or Save row) stay in view.
-        <div className="flex min-h-0 flex-1 flex-col">
-          {/* The drawer has no rail to put facts in, so the panel it shares
-              with the document page rides above the content as a collapsed
-              disclosure. Same component, so the two never drift. */}
-          <DocumentMetaPanel viewId={viewId} variant="drawer" />
-          <DocumentEditor
-            viewId={viewId}
-            projectId={resolved.projectId}
-            accountSlug={resolved.accountSlug}
-            projectSlug={resolved.projectSlug}
-            documentId={contextual.documentId}
-            seq={contextual.seq}
-            actingTaskId={contextual.actingTaskId}
-            onDeleted={onClose}
-            onSaved={onClose}
-          />
-        </div>
+        <DocumentHeaderSlotContext.Provider value={liveSlot}>
+          <div className="flex min-h-0 flex-1 flex-col">
+            <DocumentEditor
+              viewId={viewId}
+              projectId={resolved.projectId}
+              accountSlug={resolved.accountSlug}
+              projectSlug={resolved.projectSlug}
+              documentId={contextual.documentId}
+              seq={contextual.seq}
+              actingTaskId={contextual.actingTaskId}
+              onDeleted={onClose}
+              onSaved={onClose}
+            />
+          </div>
+        </DocumentHeaderSlotContext.Provider>
       ) : null}
-    </DrawerContent>
+    </RefDrawerContent>
   );
   if (review && contextual.revisionId && contextual.documentId) {
     return (

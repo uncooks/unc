@@ -1,0 +1,2 @@
+CREATE INDEX "task_attachments_active_document_pin_idx" ON "task_attachments" ("document_id") WHERE "kind" = 'document' AND "revoked_at" IS NULL AND NOT "origin_pending";--> statement-breakpoint
+CREATE INDEX "task_attachments_active_observation_pin_idx" ON "task_attachments" ("observation_document_id") WHERE "kind" = 'observation' AND "revoked_at" IS NULL AND NOT "origin_pending";

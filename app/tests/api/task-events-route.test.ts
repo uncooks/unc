@@ -372,18 +372,14 @@ describe("GET /api/task-events/[taskId]", () => {
             projectId: f.target.projectId,
             taskId: f.devTask.taskId,
           });
-          const reverse = slice.artifacts.find((row) => row.refData.handoff_direction === "source");
-          expect(Boolean(reverse)).toBe(true);
-          {
-            expect(reverse?.refData.target_task_id).toBe(f.source.taskId);
-            expect(
-              await taskRouter.createCaller(ctx).resolveHandoffArtifact({
-                projectId: f.target.projectId,
-                taskId: f.devTask.taskId,
-                handoffId: f.handoff.id,
-              }),
-            ).toMatchObject({ taskId: f.source.taskId, projectId: f.source.projectId });
-          }
+          const reverse = slice.artifacts.find(
+            (row) =>
+              row.refData.handoff_id === f.handoff.id && row.refData.handoff_direction === "source",
+          );
+          expect(reverse?.refData).toMatchObject({
+            target_task_id: f.source.taskId,
+            target_project_id: f.source.projectId,
+          });
           const messages: string[] = [];
           const ws = new WebSocket(
             `ws://127.0.0.1:${String(server.port)}/ws/ui?taskId=${f.source.taskId}&verbose=1`,

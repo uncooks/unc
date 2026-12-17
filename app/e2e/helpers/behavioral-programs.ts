@@ -7,7 +7,7 @@ export const CANCELLATION_NOTICE =
 export const AUTOMATIC_VALIDATION_OFF =
   "Automatic validation is off, the automatic re-verification cutoff advanced, and findings owned by the cancelled round were closed.";
 export const WORK_IN_PROGRESS_NUDGE =
-  /^(?:You have \d+ incomplete todo\(s\) and appear idle\.|You have gone idle without submitting a Result\.|Your last Result attempt came back with changes requested, and you have gone idle without resubmitting\.|Your last Result attempt was invalidated after you submitted it, and you have gone idle without resubmitting\.|Your last goal Result attempt came back with changes requested, which returned the goal to execution, and you have gone idle there\.|Your last goal Result attempt was invalidated after you submitted it, which returned the goal to execution, and you have gone idle there\.|Validation findings are still open\.)/;
+  /^(?:You have incomplete todos and appear idle\.|You have gone idle without submitting a Result\.|Your last Result attempt came back with changes requested, and you have gone idle without resubmitting\.|Your last Result attempt was invalidated after you submitted it, and you have gone idle without resubmitting\.|Your last goal Result attempt came back with changes requested, which returned the goal to execution, and you have gone idle there\.|Your last goal Result attempt was invalidated after you submitted it, which returned the goal to execution, and you have gone idle there\.|Validation findings are still open\.)/;
 export const MEMORY_REVIEW = /Session ending\. Review memories relevant to this task/;
 export const memoryReviewReply = (): ScriptStep =>
   responds("Memory review complete. No memory changes needed.");

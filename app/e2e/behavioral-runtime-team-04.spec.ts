@@ -150,7 +150,7 @@ test("TEAM-04 Solo task", async ({ page }, info) => {
             await readAgentAudit(fixture.fakeAgentDir, fixture.branch("coordinator"))
           ).find((row) => row.path === "/process/start");
           expect(startup?.promptText).toContain(
-            "While solo, explore the code directly, implement, test and commit the work yourself.",
+            "While solo, explore the code directly, implement and test the work yourself, and commit it.",
           );
           await page.getByTestId("sidebar-agents-add").click();
           await page.getByTestId(`sidebar-agents-add-${devId}`).click();

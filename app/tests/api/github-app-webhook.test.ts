@@ -104,6 +104,7 @@ import { scaffoldTask, signUpAndCreateOrganization } from "../helpers/fixtures";
 import { FAKE_GITHUB_SHA, createFakeGithubProvider } from "../helpers/fake-github-provider";
 import { githubWebhookPayload, signGithubWebhook } from "../helpers/fake-forge-webhooks";
 import { openTestSecret, sealTestSecret, seedProjectGitToken } from "../helpers/secrets";
+import * as runtimeConnections from "@/server/runtime/connection";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { getForgeTokenMinter, InAppForgeTokenMinter } from "@/server/git/forge-token-minter";
 import * as publicNetwork from "@/server/network/public-fetch";
@@ -3041,8 +3042,17 @@ describe("GitHub App project fan-out", () => {
         .where(eq(agents.id, f.coordinator.id));
       const [task] = await db.select().from(tasks).where(eq(tasks.id, f.taskId));
       if (!task) throw new Error("fetch task missing");
+      // Resolve against an actual registered socket, with the same session in PostgreSQL.
+      const session = runtimeConnections.registerStubRuntimeSocket("fanout-runtime");
+      await connectTestRuntime(db, "fanout-runtime", { session });
+      const authority = vi.mocked(runtimeConnections.authorityForRuntime);
+      const testAuthority = authority.getMockImplementation();
+      vi.spyOn(runtimeConnections, "authorityForRuntime").mockImplementation((runtimeId) =>
+        runtimeId === session.runtimeId ? session : (testAuthority?.(runtimeId) ?? null),
+      );
       const host = await resolveRepoRuntimeTarget(db, task);
-      if (host.outcome !== "available") throw new Error("fetch runtime unavailable");
+      if (host.outcome !== "available")
+        throw new Error(`Fetch runtime unavailable: ${host.reason}`);
       github.setTokenLifetimeMs(1000);
       const credential = await resolveGitCredential(db, {
         projectId: target.id,

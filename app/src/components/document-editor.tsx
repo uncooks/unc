@@ -4,7 +4,7 @@ import { errorDetail, errorText } from "@/lib/error-text";
 import type { inferRouterOutputs } from "@trpc/server";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Check, Plus, X } from "lucide-react";
+import { Check, Pencil, Plus, X } from "lucide-react";
 import { PendingIcon } from "@/components/ui/pending-icon";
 import { useAsyncWrite } from "@/hooks/use-async-control";
 import type { AsyncWriteResult } from "@/lib/async-write-queue";
@@ -20,6 +20,12 @@ import { Button } from "@/components/ui/button";
 import { DocumentActionsMenu } from "@/components/document-actions-menu";
 import { DocumentRevisionView } from "@/components/document-revision-view";
 import { DocumentSectionStrip } from "@/components/document-section-strip";
+import {
+  DocumentFallbackHeader,
+  documentRefOfRevision,
+  useDocumentHeaderSlot,
+} from "@/components/document-header-slot";
+import { RefHeader, RefHeaderAction } from "@/components/ref-header/ref-header";
 import {
   DOCUMENT_PAGE_VIEW_ID,
   useDocumentViewContext,
@@ -371,6 +377,7 @@ function LoadedDocumentEditor({
   const creatingDocument = unsaved && !createdDocument;
   const documentId = createdDocument?.id ?? document.id;
   const [base, setBase] = useState<EditorBase>(() => baseFromView(document));
+  const headerSlot = useDocumentHeaderSlot();
   const [title, setTitle] = useState(document.title);
   const [kind, setKind] = useState<DocumentKind>(document.kind);
   const { data: kinds } = trpc.document.kinds.useQuery({ projectId: document.projectId });
@@ -1086,6 +1093,15 @@ function LoadedDocumentEditor({
   // Outside edit mode the column reads a revision: the one held in the panel,
   // or the current one. The editor component stays mounted, so the draft and
   // the Canvas poll survive a trip through the revisions and back to Edit.
+  const startEditing = () => {
+    // A clean native draft follows the live document, so Edit opens on the
+    // revision the reader just saw. A dirty one is kept; a stale base then
+    // surfaces as the conflict on Save.
+    if (nativeEditable && draftRef.current.title === base.title && draftBody() === base.body) {
+      resetDraft(document);
+    }
+    setEditing(true);
+  };
   if (!editMode) {
     const shownRevisionId = selectedRevisionId ?? document.revision.id;
     const current = shownRevisionId === document.revision.id;
@@ -1115,26 +1131,24 @@ function LoadedDocumentEditor({
         action={
           <>
             {contentEditable ? (
-              <button
-                type="button"
-                className="btn btn-ghost shrink-0"
-                data-testid="document-edit"
-                onClick={() => {
-                  // A clean native draft follows the live document, so Edit
-                  // opens on the revision the reader just saw. A dirty one is
-                  // kept; a stale base then surfaces as the conflict on Save.
-                  if (
-                    nativeEditable &&
-                    draftRef.current.title === base.title &&
-                    draftBody() === base.body
-                  ) {
-                    resetDraft(document);
-                  }
-                  setEditing(true);
-                }}
-              >
-                Edit
-              </button>
+              headerSlot ? (
+                <RefHeaderAction
+                  label="Edit"
+                  icon={<Pencil className="size-3.5" aria-hidden="true" />}
+                  labelled
+                  data-testid="document-edit"
+                  onClick={startEditing}
+                />
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-ghost shrink-0"
+                  data-testid="document-edit"
+                  onClick={startEditing}
+                >
+                  Edit
+                </button>
+              )
             ) : null}
             <DocumentActionsMenu viewId={viewId} />
           </>
@@ -1143,6 +1157,47 @@ function LoadedDocumentEditor({
     );
   }
 
+  // The title field and kind select, shared by the page header and the drawer's.
+  const titleField = (
+    <input
+      type="text"
+      aria-label="Document title"
+      placeholder="Untitled document"
+      className="w-full min-w-0 flex-1 border-0 bg-transparent p-0 text-16 font-semibold text-t1 outline-none placeholder:font-normal placeholder:text-t3"
+      value={title}
+      {...editorAsync}
+      disabled={!contentEditable}
+      onChange={(event) => {
+        setTitle(event.target.value);
+      }}
+    />
+  );
+  // The option set is the project's own vocabulary, so it arrives after the
+  // first render. Until it does the select still offers the kind it is
+  // currently showing — a controlled `<select>` whose value matches no option
+  // renders blank, and its DOM value diverges from React's. Its ENABLED state
+  // deliberately does not wait on that query: flipping `disabled` when the
+  // list lands is a second, asynchronous repaint of the header, and the only
+  // thing it would prevent is choosing the value already selected.
+  const kindSelect = (
+    <select
+      aria-label="Document kind"
+      className="field async-border w-36 shrink-0"
+      value={kind}
+      {...editorAsync}
+      disabled={!nativeEditable}
+      onChange={(event) => {
+        setKind(event.target.value);
+      }}
+    >
+      {(kinds ?? [{ id: kind, name: kind }]).map((value) => (
+        <option key={value.id} value={value.name}>
+          {value.name}
+        </option>
+      ))}
+    </select>
+  );
+
   return (
     <article className="flex min-h-0 min-w-0 flex-1 flex-col" data-testid="document-editor">
       {/* The heading IS the title field, the way the task header's is: one
@@ -1150,52 +1205,38 @@ function LoadedDocumentEditor({
           kind beside it. Every identity, revision, access, retention and
           provider fact lives in `DocumentMetaPanel`, so the reading column
           holds the document rather than a record of it. */}
-      <header className="relative flex items-center gap-2 border-b border-line px-5 py-4">
-        <h1 className="flex min-w-0 flex-1 items-center text-16 font-semibold text-t1">
-          {/* `min-w-0` is load-bearing: an `<input>`'s intrinsic size floors
-              its flex basis, so a long title would push the controls out of
-              the column instead of scrolling inside the field. */}
-          <input
-            type="text"
-            aria-label="Document title"
-            placeholder="Untitled document"
-            className="min-w-0 flex-1 border-0 bg-transparent p-0 text-16 font-semibold text-t1 outline-none placeholder:font-normal placeholder:text-t3"
-            value={title}
-            {...editorAsync}
-            disabled={!contentEditable}
-            onChange={(event) => {
-              setTitle(event.target.value);
-            }}
-          />
-        </h1>
-        {/* The option set is the project's own vocabulary, so it arrives after
-            the first render. Until it does the select still offers the kind it
-            is currently showing — a controlled `<select>` whose value matches no
-            option renders blank, and its DOM value diverges from React's.
-            Its ENABLED state deliberately does not wait on that query: flipping
-            `disabled` when the list lands is a second, asynchronous repaint of
-            the header, and the only thing it would prevent is choosing the value
-            already selected. */}
-        <select
-          aria-label="Document kind"
-          className="field async-border w-36 shrink-0"
-          value={kind}
-          {...editorAsync}
-          disabled={!nativeEditable}
-          onChange={(event) => {
-            setKind(event.target.value);
-          }}
-        >
-          {(kinds ?? [{ id: kind, name: kind }]).map((value) => (
-            <option key={value.id} value={value.name}>
-              {value.name}
-            </option>
-          ))}
-        </select>
-        <DocumentActionsMenu viewId={viewId} />
-        {/* The draft's sections, standing on the divider under the title. */}
-        <DocumentSectionStrip content={bodyRoot} className="absolute bottom-0 left-4" />
-      </header>
+      {headerSlot ? (
+        <>
+          <RefHeader
+            surface="drawer"
+            kind="document"
+            kindLabel="Document"
+            // The field is the visible title; the saved name is the drawer's.
+            accessibleTitle={document.title || "Document"}
+            title={titleField}
+            badges={kindSelect}
+            refValue={documentRefOfRevision(document.resultRef)}
+            actions={<DocumentActionsMenu viewId={viewId} />}
+          >
+            {/* The draft's sections, standing on the header's bottom rule. */}
+            <DocumentSectionStrip content={bodyRoot} className="absolute bottom-0 left-4" />
+          </RefHeader>
+          {headerSlot.belowHeader}
+        </>
+      ) : (
+        <header className="relative flex items-center gap-2 border-b border-line px-5 py-4">
+          <h1 className="flex min-w-0 flex-1 items-center text-16 font-semibold text-t1">
+            {/* `min-w-0` is load-bearing: an `<input>`'s intrinsic size floors
+                its flex basis, so a long title would push the controls out of
+                the column instead of scrolling inside the field. */}
+            {titleField}
+          </h1>
+          {kindSelect}
+          <DocumentActionsMenu viewId={viewId} />
+          {/* The draft's sections, standing on the divider under the title. */}
+          <DocumentSectionStrip content={bodyRoot} className="absolute bottom-0 left-4" />
+        </header>
+      )}
 
       {document.released ? <DocumentReleasedNotice /> : null}
 
@@ -1422,6 +1463,7 @@ function LoadedDocumentEditor({
 }
 
 export function DocumentEditor(props: DocumentEditorProps) {
+  const headerSlot = useDocumentHeaderSlot();
   const selector =
     props.documentId !== undefined
       ? {
@@ -1480,19 +1522,48 @@ export function DocumentEditor(props: DocumentEditorProps) {
   // behind it is already up; the drawer's body loads as a skeleton of itself.
   const loading =
     props.viewId === DOCUMENT_PAGE_VIEW_ID ? <AppLoadingMark /> : <DocumentSkeleton />;
+  // In a drawer every state keeps the drawer's header, until the loaded editor
+  // renders the document's own.
+  const fallbackHeader = headerSlot ? <DocumentFallbackHeader slot={headerSlot} /> : null;
   if (!unsaved && (loadState !== "ready" || !view)) {
-    if (loadState === "loading") return loading;
+    if (loadState === "loading") {
+      return (
+        <>
+          {fallbackHeader}
+          {loading}
+        </>
+      );
+    }
     return (
-      <RefDrawerState
-        state={loadState === "ready" ? "missing" : loadState}
-        label={props.documentId ?? (props.seq !== undefined ? `Document ${String(props.seq)}` : "")}
-        missingText="Document not found"
-        onRetry={retry}
-      />
+      <>
+        {fallbackHeader}
+        <RefDrawerState
+          state={loadState === "ready" ? "missing" : loadState}
+          label={
+            props.documentId ?? (props.seq !== undefined ? `Document ${String(props.seq)}` : "")
+          }
+          missingText="Document not found"
+          onRetry={retry}
+        />
+      </>
     );
   }
-  if (isLoading) return loading;
-  if (!view) return <p className="p-5 text-sm text-t3">{error?.message ?? "Document not found"}</p>;
+  if (isLoading) {
+    return (
+      <>
+        {fallbackHeader}
+        {loading}
+      </>
+    );
+  }
+  if (!view) {
+    return (
+      <>
+        {fallbackHeader}
+        <p className="p-5 text-sm text-t3">{error?.message ?? "Document not found"}</p>
+      </>
+    );
+  }
   return (
     <LoadedDocumentEditor
       key={view.id}

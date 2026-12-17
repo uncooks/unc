@@ -1,5 +1,5 @@
-import { recordHumanTaskAction } from "@/server/engine/task-participants";
 import { lockTaskBatch } from "@/server/task-state/task-batch-locks";
+import { recordHumanTaskAction } from "@/server/engine/task-participants";
 import { and, eq, inArray } from "drizzle-orm";
 import { ulid } from "ulid";
 
@@ -28,6 +28,7 @@ import { formatValidationFindingIds } from "@/server/engine/validation-artifacts
 import type { Tx } from "@/server/task-state/tx";
 import {
   attachHumanTextReferencesInTransaction,
+  prepareHumanTextReferencesInTransaction,
   reserveHumanTextAttachmentNoticesInTransaction,
   emptyHumanTextAttachments,
   type HumanTextAttachments,
@@ -179,7 +180,27 @@ export async function prelockFindingOwnerActionRecipients(
   const taskIds = [...new Set([input.taskId, ...hintedAgents.map((agent) => agent.taskId)])].sort(
     (left, right) => left.localeCompare(right),
   );
-  await lockTaskBatch(tx, taskIds);
+  const [replayHint] = await tx
+    .select({ id: findingDecisions.id })
+    .from(findingDecisions)
+    .where(
+      and(
+        eq(findingDecisions.commandScopeTaskId, input.taskId),
+        eq(findingDecisions.commandId, input.commandId),
+      ),
+    )
+    .limit(1);
+  if (replayHint) await lockTaskBatch(tx, taskIds);
+  else
+    await prepareHumanTextReferencesInTransaction(
+      tx,
+      {
+        userId: input.userId,
+        taskId: input.taskId,
+        markdown: input.text.trim(),
+      },
+      { extraTaskIds: taskIds },
+    );
   const lockedAgents =
     validatorAgentIds.length === 0
       ? []

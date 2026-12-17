@@ -1,13 +1,7 @@
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { eq } from "drizzle-orm";
-import {
-  agents,
-  documents,
-  documentRevisions,
-  taskDocumentAttachments,
-  tasks,
-} from "@/server/db/schema";
+import { agents, documents, documentRevisions, taskAttachments, tasks } from "@/server/db/schema";
 import { authorizeRuntimeExactDocumentSource } from "@/server/engine/document-snapshots";
 import { resolveAuthorizedDocumentReadTarget } from "@/server/engine/document-attachments";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
@@ -286,9 +280,9 @@ it("reauthorizes cross-project inherited grants for exact runtime fetches", asyn
     };
     expect(await authorizeRuntimeExactDocumentSource(db, input)).toMatchObject({ body: "exact" });
     await db
-      .update(taskDocumentAttachments)
+      .update(taskAttachments)
       .set({ revokedAt: new Date(), revokedByUserId: child.userId })
-      .where(eq(taskDocumentAttachments.id, "inherited-runtime-grant"));
+      .where(eq(taskAttachments.id, "inherited-runtime-grant"));
     expect(await authorizeRuntimeExactDocumentSource(db, input)).toBeNull();
     await expect(resolveAuthorizedDocumentReadTarget(db, session, ref)).rejects.toThrow(
       "not found",

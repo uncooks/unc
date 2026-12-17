@@ -610,6 +610,7 @@ export interface LiveTaskFixture {
 }
 
 export interface LiveTaskOptions {
+  verifiedGit?: boolean;
   scaffold?: Omit<ScaffoldOpts, "accountId" | "userId" | "withRuntime">;
   /** Agents (beyond the coordinator) to report running on the runtime. */
   liveWorker?: boolean;
@@ -2459,7 +2460,9 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
       ...(opts.liveWorker ? [must(scaffold.worker, "worker").id] : []),
       ...extra,
     ];
-    if (options.verifiedGit) await seedVerifiedGitAgents(db, scaffold, live, FIXTURE_GIT_ROUTE);
+    if (opts.verifiedGit ?? options.verifiedGit) {
+      await seedVerifiedGitAgents(db, scaffold, live, FIXTURE_GIT_ROUTE);
+    }
     for (const id of live) {
       await db
         .update(agents)

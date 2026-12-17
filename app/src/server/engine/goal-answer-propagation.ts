@@ -61,7 +61,7 @@ export async function reportGoalAnswerPropagation(
     });
     return;
   }
-  await propagateGoalieAnswerToChild(db, source, answer.answers, preflight);
+  await propagateGoalieAnswerToChild(db, source, answer.answers, preflight, answer.collab);
 }
 
 export async function dispatchGoalAnswerPropagation(

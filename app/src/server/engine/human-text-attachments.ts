@@ -2,7 +2,7 @@ import {
   lockNormalWorkAccounts,
   lockNormalWorkProjects,
   prepareNormalWorkProjectParticipants,
-  recheckNormalWorkProjectParticipants,
+  withNormalWorkProviderPrefix,
 } from "@/server/db/normal-work-authority";
 import type { AppDb } from "@/server/db/client";
 import {
@@ -13,13 +13,22 @@ import {
 } from "@/server/engine/document-attachments";
 import type { CoveredAttachmentNotice } from "@/server/db/schema";
 import {
-  attachDirectHumanDocumentRefsInTransaction,
-  prepareDirectHumanDocumentRefsInTransaction,
-  revalidateDirectHumanDocumentRefsInTransaction,
-  type PreparedDirectHumanDocumentRefs,
+  applyDirectHumanTaskRefsInTransaction,
+  discoverDirectHumanTaskRefsInTransaction,
+  validateDirectHumanTaskRefsInTransaction,
+  type PreparedDirectHumanTaskRefs,
 } from "@/server/engine/document-ref-ingress";
+import {
+  lockTaskRefAttachmentAuthorityInTransaction,
+  lockTaskRefAttachmentOwnersInTransaction,
+  lockTaskRefAttachmentResourcesInTransaction,
+} from "@/server/engine/task-ref-attachments";
+import { getTransactionParent } from "@/server/db/transaction-scope";
+import { projects, tasks } from "@/server/db/schema";
+import { eq } from "drizzle-orm";
+import { McpToolError } from "@/server/engine/mcp-tool-error";
 import { EmittedSystemInputs } from "@/server/engine/pending-input-insert";
-import { associateWireframeReferencesInTransaction } from "@/server/engine/wireframe-ref-ingress";
+import { validateWireframeReferencesInTransaction } from "@/server/engine/wireframe-ref-ingress";
 import { getExternalDocumentUrlPolicy } from "@/server/routing/document-url-policy";
 import { runAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import type { Tx } from "@/server/task-state/tx";
@@ -54,91 +63,187 @@ export async function reserveHumanTextAttachmentNoticesInTransaction(
   );
 }
 
-interface HumanTextReferenceInput {
+export interface HumanTextReferenceInput {
   userId: string;
   taskId: string;
   markdown: string;
+  externalBestEffort?: true;
 }
-const preparedReferences = new WeakMap<Tx, Map<string, PreparedDirectHumanDocumentRefs>>();
-const referenceKey = (input: HumanTextReferenceInput) =>
-  JSON.stringify([input.userId, input.taskId, input.markdown]);
+interface PreparedHumanTextReference {
+  input: HumanTextReferenceInput;
+  prepared: PreparedDirectHumanTaskRefs;
+}
+export type PreparedHumanTextReferences = readonly PreparedHumanTextReference[];
 
-/** Root-only batch discovery keeps all account/project authority ahead of native owners. */
-async function discoverHumanTextReferences(
+const preparedReferences = new WeakMap<Tx, Map<string, PreparedDirectHumanTaskRefs>>();
+const referenceKey = (input: HumanTextReferenceInput) =>
+  JSON.stringify([input.userId, input.taskId, input.markdown, input.externalBestEffort]);
+
+/** Discover only verified human text at the writer root, before any task owner. */
+export async function discoverHumanTextReferencesInTransaction(
   tx: Tx,
   input: HumanTextReferenceInput | readonly HumanTextReferenceInput[],
-) {
-  const inputs: readonly HumanTextReferenceInput[] = "taskId" in input ? [input] : input;
-  const discovered = [];
+): Promise<PreparedHumanTextReferences> {
+  const inputs = "taskId" in input ? [input] : input;
+  const discovered: PreparedHumanTextReference[] = [];
   for (const each of inputs) {
-    const refsInput = {
-      kind: "direct_human_message" as const,
-      taskId: each.taskId,
-      userId: each.userId,
-      normalizedText: each.markdown,
-      urlPolicy: getExternalDocumentUrlPolicy(),
-      unresolvable: "throw" as const,
-    };
+    if (!each.markdown.trim()) continue;
+    const [host] = await tx
+      .select({ projectId: projects.id, accountId: projects.accountId, projectSlug: projects.slug })
+      .from(tasks)
+      .innerJoin(projects, eq(projects.id, tasks.projectId))
+      .where(eq(tasks.id, each.taskId))
+      .limit(1);
+    if (!host) throw new McpToolError("attachment task not found");
     discovered.push({
       input: each,
-      refsInput,
-      refs: await prepareDirectHumanDocumentRefsInTransaction(tx, refsInput),
+      prepared: await discoverDirectHumanTaskRefsInTransaction(tx, {
+        kind: "direct_human_message",
+        host,
+        taskId: each.taskId,
+        userId: each.userId,
+        normalizedText: each.markdown,
+        urlPolicy: getExternalDocumentUrlPolicy(),
+        unresolvable: each.externalBestEffort ? "ignore" : "throw",
+        bestEffortLocalWireframes: each.externalBestEffort,
+      }),
     });
   }
   return discovered;
 }
 
-function retainHumanTextReferences(
+function humanTextReferenceProjectIds(discovered: PreparedHumanTextReferences): string[] {
+  return discovered.flatMap(({ prepared }) => [...prepared.projectIds]);
+}
+
+export async function lockHumanTextReferenceAuthorityInTransaction(
   tx: Tx,
-  discovered: Awaited<ReturnType<typeof discoverHumanTextReferences>>,
-) {
-  const held = preparedReferences.get(tx) ?? new Map<string, PreparedDirectHumanDocumentRefs>();
-  for (const each of discovered) held.set(referenceKey(each.input), each.refs);
+  discovered: PreparedHumanTextReferences,
+): Promise<void> {
+  for (const { prepared } of discovered)
+    if (prepared.refs) await lockTaskRefAttachmentAuthorityInTransaction(tx, prepared.refs);
+}
+
+export async function lockHumanTextReferenceOwnersInTransaction(
+  tx: Tx,
+  discovered: PreparedHumanTextReferences,
+  extraTaskIds: readonly string[] = [],
+): Promise<void> {
+  await lockTaskRefAttachmentOwnersInTransaction(
+    tx,
+    discovered.flatMap(({ prepared }) => (prepared.refs ? [prepared.refs] : [])),
+    [...extraTaskIds, ...discovered.flatMap(({ prepared }) => [...prepared.taskIds])],
+  );
+  const held = preparedReferences.get(tx) ?? new Map<string, PreparedDirectHumanTaskRefs>();
+  for (const { input, prepared } of discovered) held.set(referenceKey(input), prepared);
   preparedReferences.set(tx, held);
+}
+
+/** For writers with a provider prefix, add all ref projects before it starts. */
+export async function registerHumanTextReferenceParticipantsInTransaction(
+  tx: Tx,
+  discovered: PreparedHumanTextReferences,
+  extraProjectIds: readonly string[] = [],
+): Promise<void> {
+  const projectIds = [...extraProjectIds, ...humanTextReferenceProjectIds(discovered)];
+  if (projectIds.length) await prepareNormalWorkProjectParticipants(tx, projectIds);
+}
+
+async function prelockHumanTextReferenceProjectsInTransaction(
+  tx: Tx,
+  discovered: PreparedHumanTextReferences,
+  extraProjectIds: readonly string[] = [],
+): Promise<void> {
+  const projectIds = [...extraProjectIds, ...humanTextReferenceProjectIds(discovered)];
+  await lockNormalWorkAccounts(tx, { projectIds });
+  await lockHumanTextReferenceAuthorityInTransaction(tx, discovered);
+  await lockNormalWorkProjects(tx, projectIds);
 }
 
 export async function prepareHumanTextReferencesInTransaction(
   tx: Tx,
   input: HumanTextReferenceInput | readonly HumanTextReferenceInput[],
+  options: {
+    extraTaskIds?: readonly string[];
+    extraProjectIds?: readonly string[];
+    acquireProviderAuthority?: () => Promise<void>;
+    /** Enter the domain parent prefix after authority and before the retention owner batch. */
+    beforeTaskOwners?: (taskIds: readonly string[]) => Promise<void>;
+  } = {},
 ): Promise<void> {
-  const discovered = await discoverHumanTextReferences(tx, input);
-  const projectIds = discovered.flatMap(({ refs }) => [
-    refs.projectId,
-    ...refs.documents.map((document) => document.documentProjectId),
-  ]);
-  await lockNormalWorkAccounts(tx, { projectIds });
-  await lockNormalWorkProjects(tx, projectIds);
-  for (const each of discovered)
-    await revalidateDirectHumanDocumentRefsInTransaction(tx, each.refsInput, each.refs);
-  retainHumanTextReferences(tx, discovered);
-}
-
-/** Root-only variant for roots that subsequently acquire a complete provider prefix. */
-export async function prepareHumanTextReferenceParticipantsInTransaction(
-  tx: Tx,
-  input: HumanTextReferenceInput | readonly HumanTextReferenceInput[],
-): Promise<void> {
-  const discovered = await discoverHumanTextReferences(tx, input);
-  await prepareNormalWorkProjectParticipants(
-    tx,
-    discovered.flatMap(({ refs }) => [
-      refs.projectId,
-      ...refs.documents.map((document) => document.documentProjectId),
-    ]),
-  );
-  for (const each of discovered)
-    recheckNormalWorkProjectParticipants(tx, () =>
-      revalidateDirectHumanDocumentRefsInTransaction(tx, each.refsInput, each.refs),
+  const discovered = await discoverHumanTextReferencesInTransaction(tx, input);
+  if (options.acquireProviderAuthority) {
+    await registerHumanTextReferenceParticipantsInTransaction(
+      tx,
+      discovered,
+      options.extraProjectIds,
     );
-  retainHumanTextReferences(tx, discovered);
+    await withNormalWorkProviderPrefix(tx, async () => {
+      await options.acquireProviderAuthority?.();
+      await lockHumanTextReferenceAuthorityInTransaction(tx, discovered);
+    });
+  } else {
+    await prelockHumanTextReferenceProjectsInTransaction(tx, discovered, options.extraProjectIds);
+  }
+  if (options.beforeTaskOwners)
+    await options.beforeTaskOwners([
+      ...(options.extraTaskIds ?? []),
+      ...discovered.flatMap(({ prepared }) => [...prepared.taskIds]),
+    ]);
+  await lockHumanTextReferenceOwnersInTransaction(tx, discovered, options.extraTaskIds);
 }
 
-/**
- * Text a browser user sent to a task: associates the wireframes it cites and
- * grants the task the documents it cites, as chat does. An unresolvable
- * document ref throws. Each call returns a fresh value, so a caller assigns
- * it per transaction attempt and a retried attempt publishes nothing twice.
- */
+function requireHumanTextReferencePreparation(tx: Tx, input: HumanTextReferenceInput) {
+  const key = referenceKey(input);
+  for (let ancestor: Tx | undefined = tx; ancestor; ancestor = getTransactionParent(ancestor)) {
+    const prepared = preparedReferences.get(ancestor)?.get(key);
+    if (prepared) return prepared;
+  }
+  throw new Error("Authored text requires attachment preparation before task owners");
+}
+
+/** Lock shared source identities once before applying text to several recipients. */
+export async function lockPreparedHumanTextReferenceResourcesInTransaction(
+  tx: Tx,
+  inputs: readonly HumanTextReferenceInput[],
+  relatedResources?: Parameters<typeof lockTaskRefAttachmentResourcesInTransaction>[2],
+): Promise<void> {
+  const proofs = inputs.flatMap((input) => {
+    if (!input.markdown.trim()) return [];
+    const { refs } = requireHumanTextReferencePreparation(tx, input);
+    return refs ? [refs] : [];
+  });
+  if (proofs.length)
+    await lockTaskRefAttachmentResourcesInTransaction(tx, proofs, relatedResources);
+}
+
+export async function prevalidateHumanTextReferencesInTransaction(
+  tx: Tx,
+  input: HumanTextReferenceInput,
+): Promise<void> {
+  if (!input.markdown.trim()) return;
+  await prepareHumanTextReferencesInTransaction(tx, input);
+  await validatePreparedHumanTextReferencesInTransaction(tx, input);
+}
+
+async function validatePreparedHumanTextReferencesInTransaction(
+  tx: Tx,
+  input: HumanTextReferenceInput,
+): Promise<void> {
+  if (!input.markdown.trim()) return;
+  const prepared = requireHumanTextReferencePreparation(tx, input);
+  const admission = await validateDirectHumanTaskRefsInTransaction(tx, prepared, input.taskId);
+  await validateWireframeReferencesInTransaction(tx, {
+    kind: "author_controlled_wireframe_text",
+    markdown: input.markdown,
+    taskId: input.taskId,
+    actor: { kind: "human", userId: input.userId },
+    preparedWireframeCitations: admission?.preparedWireframeCitations,
+    preparedWireframeCitationsOnly: input.externalBestEffort,
+  });
+}
+
+/** Apply only the text prepared at this transaction's root. Publish after commit. */
 export async function attachHumanTextReferencesInTransaction(
   tx: Tx,
   input: HumanTextReferenceInput,
@@ -148,23 +253,14 @@ export async function attachHumanTextReferencesInTransaction(
     deferNotices?: boolean;
   } = {},
 ): Promise<HumanTextAttachments> {
-  await associateWireframeReferencesInTransaction(tx, {
-    kind: "author_controlled_wireframe_text",
-    markdown: input.markdown,
-    taskId: input.taskId,
-    actor: { kind: "human", userId: input.userId },
-  });
+  if (!input.markdown.trim()) return emptyHumanTextAttachments();
+  const prepared = requireHumanTextReferencePreparation(tx, input);
   const emitted = new EmittedSystemInputs();
-  const notices = await attachDirectHumanDocumentRefsInTransaction(tx, {
-    prepared: preparedReferences.get(tx)?.get(referenceKey(input)),
-    emitted,
-    kind: "direct_human_message",
-    normalizedText: input.markdown,
-    urlPolicy: getExternalDocumentUrlPolicy(),
-    userId: input.userId,
+  const notices = await applyDirectHumanTaskRefsInTransaction(tx, {
     taskId: input.taskId,
-    upgradeReadToEditDocumentIds: options.upgradeReadToEditDocumentIds,
-    deferNotices: options.deferNotices,
+    prepared,
+    emitted,
+    ...options,
   });
   return { emitted, notices, authoredText: input.markdown };
 }

@@ -34,7 +34,7 @@ import {
   members,
   projectIntegrations,
   integrationOutbox,
-  taskDocumentAttachments,
+  taskAttachments,
   taskStates,
   tasks,
 } from "@/server/db/schema";
@@ -1348,10 +1348,7 @@ describe("a Canvas that already backs a document", () => {
   }
 
   async function attachmentsFor(db: TestDb, taskId: string) {
-    return db
-      .select()
-      .from(taskDocumentAttachments)
-      .where(eq(taskDocumentAttachments.taskId, taskId));
+    return db.select().from(taskAttachments).where(eq(taskAttachments.taskId, taskId));
   }
 
   it("a second task's link attaches the first task's import, with no second binding or document", async () => {

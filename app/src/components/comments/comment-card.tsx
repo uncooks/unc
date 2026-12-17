@@ -22,6 +22,7 @@ export interface CommentCardProps {
   uploading?: boolean;
   editorRef?: RefObject<CommentEditorHandle | null>;
   onDraftChange?: (body: string) => void;
+  onAppendUpload?: (markdown: string) => void;
   className?: string;
 }
 
@@ -36,6 +37,7 @@ export function CommentCard({
   uploading = false,
   editorRef,
   onDraftChange,
+  onAppendUpload,
   className,
 }: CommentCardProps) {
   const ownRef = useRef<CommentEditorHandle | null>(null);
@@ -58,6 +60,7 @@ export function CommentCard({
           setHasText(!isBlankMarkdown(draft));
           onDraftChange?.(draft);
         }}
+        onAppendUpload={onAppendUpload}
         onUploadPendingChange={setPendingUpload}
         onSave={(text, options) => {
           if (isBlankMarkdown(text) && !options?.uploading) onRemove();

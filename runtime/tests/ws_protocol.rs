@@ -1329,11 +1329,11 @@ async fn ordered_worker_delivers_accepted_result_ack() {
 
 #[tokio::test]
 async fn the_opencode_auth_capability_follows_what_the_host_can_actually_do() {
-    async fn capabilities_of(supports_opencode_auth: bool) -> Vec<String> {
+    async fn capabilities_of(supports_opencode_auth: bool, with_repos_dir: bool) -> Vec<String> {
         let mut mock = MockControlPlane::start().await;
-        let engine = Arc::new(
-            RuntimeEngine::new().with_repos_dir(Some(tempfile::tempdir().unwrap().keep())),
-        );
+        let repos = tempfile::tempdir().unwrap();
+        let repos_dir = with_repos_dir.then(|| repos.path().to_path_buf());
+        let engine = Arc::new(RuntimeEngine::new().with_repos_dir(repos_dir.clone()));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let guard = fixture_workdir();
         let workdir = guard.path().to_path_buf();
@@ -1357,7 +1357,7 @@ async fn the_opencode_auth_capability_follows_what_the_host_can_actually_do() {
                     upstream_transport: Default::default(),
                     codex_home: workdir.join("codex-home"),
                     workdir,
-                    repos_dir: None,
+                    repos_dir,
                     ping_interval: DEFAULT_PING_INTERVAL,
                     connect_timeout: DEFAULT_CONNECT_TIMEOUT,
                 },
@@ -1379,8 +1379,18 @@ async fn the_opencode_auth_capability_follows_what_the_host_can_actually_do() {
 
     let mut expected = BASE_CAPABILITIES.to_vec();
     expected.push("opencode-auth-v1");
-    assert_eq!(capabilities_of(true).await, expected);
-    assert_eq!(capabilities_of(false).await, BASE_CAPABILITIES);
+    assert_eq!(capabilities_of(true, false).await, expected);
+    assert_eq!(capabilities_of(false, false).await, BASE_CAPABILITIES);
+
+    let with_repo_capabilities = ["retained_metadata_v1", "prune_branches_v1"];
+    assert_eq!(
+        capabilities_of(false, true).await,
+        [with_repo_capabilities.as_slice(), BASE_CAPABILITIES].concat(),
+    );
+    assert_eq!(
+        capabilities_of(true, true).await,
+        [with_repo_capabilities.as_slice(), expected.as_slice()].concat(),
+    );
 }
 
 #[cfg(feature = "test-support")]

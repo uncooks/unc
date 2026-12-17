@@ -1,5 +1,9 @@
 import { insertTaskEventRowIfAbsent } from "@/server/engine/events";
-import { lockNormalWorkAccounts, lockNormalWorkProjects } from "@/server/db/normal-work-authority";
+import {
+  isNormalWorkProjectAuthorityHeld,
+  lockNormalWorkAccounts,
+  lockNormalWorkProjects,
+} from "@/server/db/normal-work-authority";
 import { GOAL_DOCUMENT_STAGING_CLOSED_MESSAGE } from "@/server/engine/messages/results";
 import { formatDocumentProposalRef } from "@/lib/unc-ref";
 import { and, asc, eq, inArray, sql } from "drizzle-orm";
@@ -32,6 +36,10 @@ export interface GoalDocumentTip {
   proposal: GoalDocumentProposal;
 }
 
+// These receipts certify the SHARE locks of this helper, not arbitrary task or
+// project reads. They are never carried between a savepoint and its parent.
+const documentMemberShares = new WeakMap<Tx, Map<string, Map<string, string>>>();
+
 /** Actor authority precedes every task row in member document/Result mutations. */
 export async function lockDocumentMemberProjects(
   tx: Tx,
@@ -41,12 +49,28 @@ export async function lockDocumentMemberProjects(
   preparedAccountIds?: readonly string[],
 ): Promise<void> {
   const ids = [...new Set(projectIds)].sort();
+  const byUser = documentMemberShares.get(tx) ?? new Map<string, Map<string, string>>();
+  const held = byUser.get(userId) ?? new Map<string, string>();
+  const accounts = new Set(
+    ids.flatMap((id) => {
+      const accountId = held.get(id);
+      return accountId === undefined ? [] : [accountId];
+    }),
+  );
+  if (
+    ids.length &&
+    ids.every((id) => held.has(id) && isNormalWorkProjectAuthorityHeld(tx, id)) &&
+    (preparedAccountIds === undefined ||
+      (accounts.size === new Set(preparedAccountIds).size &&
+        preparedAccountIds.every((id) => accounts.has(id))))
+  )
+    return;
   await lockNormalWorkAccounts(
     tx,
     preparedAccountIds ? { accountIds: preparedAccountIds } : { projectIds: ids },
   );
   const memberships = await tx
-    .select({ projectId: projects.id })
+    .select({ projectId: projects.id, accountId: projects.accountId })
     .from(projects)
     .innerJoin(
       members,
@@ -57,6 +81,11 @@ export async function lockDocumentMemberProjects(
     .for("share", { of: members });
   if (memberships.length !== ids.length) throw new McpToolError(missingMembershipMessage);
   await lockNormalWorkProjects(tx, ids);
+  // A provider prefix may defer the project lock. Only record acquired shares.
+  for (const { projectId, accountId } of memberships)
+    if (isNormalWorkProjectAuthorityHeld(tx, projectId)) held.set(projectId, accountId);
+  byUser.set(userId, held);
+  documentMemberShares.set(tx, byUser);
 }
 
 export class GoalDocumentStagingClosedError extends McpToolError {

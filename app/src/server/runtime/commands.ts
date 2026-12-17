@@ -36,6 +36,7 @@ import {
   OPENCODE_AUTH_CAPABILITY,
   TOOLCHAINS_CAPABILITY,
   LIST_WORKTREES_MAX_PAGE_SIZE,
+  PRUNE_BRANCHES_CAPABILITY,
   RETAINED_METADATA_CAPABILITY,
   SPAWN_CONTINUE_INPUT_CAPABILITY,
   pinnedPushCapability,
@@ -135,6 +136,7 @@ export async function sendRuntimeCommand(
         command.type === "ListRetainedMetadata" || command.type === "ReconcileRetainedMetadata"
           ? RETAINED_METADATA_CAPABILITY
           : undefined,
+        command.type === "PruneBranches" ? PRUNE_BRANCHES_CAPABILITY : undefined,
         command.type === "SpawnAgent" && command.continueInput !== undefined
           ? SPAWN_CONTINUE_INPUT_CAPABILITY
           : undefined,
@@ -660,6 +662,28 @@ export function listWorktreesCommand(
     pageSize: opts.pageSize ?? LIST_WORKTREES_MAX_PAGE_SIZE,
     ...(opts.cursor !== undefined && { cursor: opts.cursor }),
     ...(opts.checkPaths !== undefined && { checkPaths: opts.checkPaths }),
+  };
+}
+
+/**
+ * ACK budget for `PruneBranches`. The runtime walks every bare clone it holds
+ * and can take about two minutes on a host with thousands of stale branches.
+ */
+export const PRUNE_BRANCHES_ACK_TIMEOUT_MS = 150_000;
+
+/**
+ * Ask the runtime to delete the local branches of its bare clones that `repos`
+ * does not name. `repos` is the KEEP set per repo URL, never a delete list: a
+ * clone without an entry keeps nothing the runtime's own safety rules do not
+ * protect. `sendRuntimeCommand` refuses to send it to a runtime without
+ * `prune_branches_v1`. Parse the ack's `result` with `pruneBranchesResultSchema`.
+ */
+export function pruneBranchesCommand(
+  repos: readonly { repoUrl: string; keepBranches: readonly string[] }[],
+): RuntimeCommandBody {
+  return {
+    type: "PruneBranches",
+    repos: repos.map((repo) => ({ repoUrl: repo.repoUrl, keepBranches: [...repo.keepBranches] })),
   };
 }
 

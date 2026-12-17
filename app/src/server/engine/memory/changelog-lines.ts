@@ -1,4 +1,4 @@
-import { and, desc, eq, gt, isNull, ne, or, sql, type SQL } from "drizzle-orm";
+import { and, desc, eq, gt, sql, type SQL } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
 import {
@@ -145,10 +145,10 @@ const NONE: PendingValidationMemoryChanges = {
 /**
  * Memory changes a solo task's validator has not reviewed yet: the task's
  * changes by non-validator agents newer than the start of the last completed
- * Result pass a task-owned validator finished in a settled round, or all of
- * them before any. A solo task has no coordinator reviewing another agent's
- * memory, so its validator takes that role on Result passes. Empty outside
- * solo tasks and memory-enabled projects.
+ * Result pass a task-owned validator finished in a settled round, whoever
+ * requested it, or all of them before any. A solo task has no coordinator
+ * reviewing another agent's memory, so its validator takes that role on
+ * Result passes. Empty outside solo tasks and memory-enabled projects.
  */
 export async function loadPendingValidationMemoryChanges(
   db: AppDb | Tx,
@@ -176,7 +176,9 @@ export async function loadPendingValidationMemoryChanges(
       })
       .from(validations)
       .innerJoin(validationRounds, eq(validationRounds.id, validations.roundId))
-      // Only the task's own validators review its memory; a goal-owned pass does not.
+      // Only the task's own validators review its memory, whoever requested the
+      // pass: a goalie-requested pass on that validator lists the changes too.
+      // A goal-owned pass does not.
       .innerJoin(
         agents,
         and(eq(agents.id, validations.validatorAgentId), eq(agents.taskId, validations.taskId)),
@@ -186,7 +188,6 @@ export async function loadPendingValidationMemoryChanges(
           eq(validations.taskId, taskId),
           eq(validations.status, "completed"),
           eq(validationRounds.status, "settled"),
-          or(isNull(validations.requesterKind), ne(validations.requesterKind, "goalie")),
           resultOnly ? eq(validations.kind, "result") : undefined,
         ),
       )

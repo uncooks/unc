@@ -17,7 +17,7 @@ import {
   completeWireframePresentation,
   waitForWireframePresentation,
 } from "@/server/runtime/wireframe-waiter";
-import { wireframeRevisions, agents, taskWireframeAttachments } from "@/server/db/schema";
+import { wireframeRevisions, agents, taskAttachments } from "@/server/db/schema";
 import { eq } from "drizzle-orm";
 import {
   associateWireframeWithTask,
@@ -139,8 +139,12 @@ describe("wireframe source capabilities", () => {
         rationale: "Advance",
       });
       expect(advanced.id).not.toBe(frozen.id);
+      await expect(
+        resolveMcpWireframeReadAuthority(db, session, base.wire, frozenAuthority.readAuthority),
+      ).rejects.toThrow();
 
       const pair = await mintRuntimeWireframeSourcePair({
+        readScope: frozenAuthority.readScope,
         accountId: scaffold.accountId,
         hostProjectId: scaffold.projectId,
         targetProjectId: scaffold.projectId,
@@ -314,9 +318,7 @@ describe("transient wireframe presentation", () => {
         expect(await db.select().from(wireframeRevisions)).toHaveLength(
           outcome === "success" ? 1 : 0,
         );
-        expect(await db.select().from(taskWireframeAttachments)).toHaveLength(
-          outcome === "success" ? 1 : 0,
-        );
+        expect(await db.select().from(taskAttachments)).toHaveLength(outcome === "success" ? 1 : 0);
         hint.release();
         expect(a.count()).toBe(0);
       } finally {

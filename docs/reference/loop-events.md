@@ -38,7 +38,7 @@ Use these read-only fields only in follow-up loop conditions and per-event messa
 | `task.kind`       | string | Task kind                                                                           |
 | `task.source`     | string | Task creation source                                                                |
 | `task.branch`     | string | Allocated coordinator working branch for a code-backed task, if available           |
-| `task.baseBranch` | string | Explicit task base-branch override, if set                                          |
+| `task.baseBranch` | string | Task base branch: its override, else the project default branch                     |
 | `task.user`       | string | Task creator's current handle (e.g. user_alice), not the event actor or Run-as user |
 | `task.workflow`   | string | Current assigned workflow name, if assigned                                         |
 

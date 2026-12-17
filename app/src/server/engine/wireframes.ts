@@ -1,3 +1,8 @@
+import {
+  upsertWireframeParticipation,
+  wireframeAttachmentPinSql,
+  wireframeParticipationSql,
+} from "@/server/engine/wireframe-attachments";
 import { recordHumanTaskActionInEntityMutation } from "@/server/engine/human-task-action-boundary";
 import { lockTaskBatch } from "@/server/task-state/task-batch-locks";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -18,7 +23,7 @@ import { describeDbError } from "@/server/db/error";
 import {
   projects,
   tasks,
-  taskWireframeAttachments,
+  taskAttachments,
   wireframeRevisions,
   wireframes,
   type WireframeAppearanceState,
@@ -506,9 +511,9 @@ async function loadRevision(
 async function humanWireframeTaskIds(db: Db, identity: WireframeRow): Promise<string[]> {
   if (identity.sourceTaskId !== null) return [identity.sourceTaskId];
   const attachments = await db
-    .select({ taskId: taskWireframeAttachments.taskId })
-    .from(taskWireframeAttachments)
-    .where(eq(taskWireframeAttachments.wireframeId, identity.id));
+    .select({ taskId: taskAttachments.taskId })
+    .from(taskAttachments)
+    .where(and(eq(taskAttachments.wireframeId, identity.id), wireframeParticipationSql()));
   return attachments.map((row) => row.taskId).sort();
 }
 
@@ -545,12 +550,13 @@ async function reviseOnce(input: {
     }
     if (input.actor.kind === "agent") {
       const [attachment] = await tx
-        .select({ taskId: taskWireframeAttachments.taskId })
-        .from(taskWireframeAttachments)
+        .select({ taskId: taskAttachments.taskId })
+        .from(taskAttachments)
         .where(
           and(
-            eq(taskWireframeAttachments.projectId, input.actor.projectId),
-            eq(taskWireframeAttachments.wireframeId, resolved.identity.id),
+            eq(taskAttachments.taskProjectId, input.actor.projectId),
+            eq(taskAttachments.wireframeId, resolved.identity.id),
+            wireframeParticipationSql(),
           ),
         )
         .limit(1);
@@ -646,7 +652,7 @@ export async function reviseWireframe(input: {
 }
 
 export async function getWireframeRevision(
-  db: AppDb,
+  db: Db,
   input: { projectId: string; ref: string },
 ): Promise<WireframeRevisionView> {
   const resolved = await resolveIdentity(db, input.projectId, input.ref, false);
@@ -696,9 +702,9 @@ export async function listUnattachedWireframes(
   if (!project) throw new WireframeNotFoundError("Project not found");
   const unattached = notExists(
     db
-      .select({ one: taskWireframeAttachments.taskId })
-      .from(taskWireframeAttachments)
-      .where(eq(taskWireframeAttachments.wireframeId, wireframes.id)),
+      .select({ one: taskAttachments.taskId })
+      .from(taskAttachments)
+      .where(and(eq(taskAttachments.wireframeId, wireframes.id), wireframeParticipationSql())),
   );
   const cursor = input.cursor
     ? or(
@@ -746,9 +752,11 @@ export async function discardUnattachedWireframe(
       throw new WireframeConflictError("Discard requires the exact current wireframe ref");
     }
     const [attachment] = await tx
-      .select({ taskId: taskWireframeAttachments.taskId })
-      .from(taskWireframeAttachments)
-      .where(eq(taskWireframeAttachments.wireframeId, resolved.identity.id))
+      .select({ taskId: taskAttachments.taskId })
+      .from(taskAttachments)
+      .where(
+        and(eq(taskAttachments.wireframeId, resolved.identity.id), wireframeAttachmentPinSql()),
+      )
       .limit(1);
     if (attachment) throw new WireframeConflictError("Attached wireframes cannot be discarded");
     await tx.delete(wireframes).where(eq(wireframes.id, resolved.identity.id));
@@ -762,24 +770,22 @@ export async function associateWireframeWithTask(
   input: { projectId: string; taskId: string; ref: string },
 ): Promise<{ wireframeId: string; revisionId: string }> {
   const [task] = await tx
-    .select({ id: tasks.id })
+    .select({ accountId: projects.accountId })
     .from(tasks)
+    .innerJoin(projects, eq(projects.id, tasks.projectId))
     .where(and(eq(tasks.projectId, input.projectId), eq(tasks.id, input.taskId)))
-    .for(TASK_ROW_LOCK)
+    .for(TASK_ROW_LOCK, { of: tasks })
     .limit(1);
   if (!task) throw new WireframeNotFoundError("Task not found");
   const resolved = await resolveIdentity(tx, input.projectId, input.ref, true);
   const revision = await loadRevision(tx, resolved.identity, resolved.requestedVersion);
-  await tx
-    .insert(taskWireframeAttachments)
-    .values({
-      projectId: input.projectId,
-      taskId: input.taskId,
-      wireframeId: resolved.identity.id,
-    })
-    .onConflictDoNothing({
-      target: [taskWireframeAttachments.taskId, taskWireframeAttachments.wireframeId],
-    });
+  await upsertWireframeParticipation(tx, {
+    accountId: task.accountId,
+    projectId: input.projectId,
+    taskId: input.taskId,
+    wireframeId: resolved.identity.id,
+    origin: "independent",
+  });
   return { wireframeId: resolved.identity.id, revisionId: revision.id };
 }
 

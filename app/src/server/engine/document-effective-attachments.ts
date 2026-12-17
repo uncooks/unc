@@ -1,9 +1,14 @@
-import { and, asc, eq, inArray, isNull } from "drizzle-orm";
+import {
+  activeDocumentTaskAttachmentSql,
+  type DocumentTaskAttachmentRow,
+  asDocumentTaskAttachment,
+} from "@/server/db/task-attachment-rows";
+import { and, asc, eq, inArray } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import {
   documents,
   projects,
-  taskDocumentAttachments,
+  taskAttachments,
   tasks,
   type TaskDocumentAgentAccess,
 } from "@/server/db/schema";
@@ -13,7 +18,7 @@ import {
 } from "@/server/engine/goal-document-staging";
 
 type Tx = Parameters<Parameters<AppDb["transaction"]>[0]>[0];
-export type DocumentAttachmentGrant = typeof taskDocumentAttachments.$inferSelect;
+export type DocumentAttachmentGrant = DocumentTaskAttachmentRow;
 export interface EffectiveDocumentAttachment {
   documentId: string;
   own: DocumentAttachmentGrant | null;
@@ -41,13 +46,13 @@ export async function resolveEffectiveDocumentAttachments(
       ? [context.goalTaskId, input.taskId]
       : [input.taskId];
   const query = db
-    .select({ grant: taskDocumentAttachments })
-    .from(taskDocumentAttachments)
+    .select({ grant: taskAttachments })
+    .from(taskAttachments)
     .innerJoin(
       documents,
       and(
-        eq(documents.id, taskDocumentAttachments.documentId),
-        eq(documents.projectId, taskDocumentAttachments.documentProjectId),
+        eq(documents.id, taskAttachments.documentId),
+        eq(documents.projectId, taskAttachments.sourceProjectId),
       ),
     )
     .innerJoin(
@@ -56,20 +61,19 @@ export async function resolveEffectiveDocumentAttachments(
     )
     .where(
       and(
-        eq(taskDocumentAttachments.accountId, host.accountId),
-        eq(taskDocumentAttachments.taskProjectId, host.task.projectId),
-        inArray(taskDocumentAttachments.taskId, owners),
-        input.documentIds
-          ? inArray(taskDocumentAttachments.documentId, [...input.documentIds])
-          : undefined,
-        isNull(taskDocumentAttachments.revokedAt),
+        eq(taskAttachments.accountId, host.accountId),
+        eq(taskAttachments.taskProjectId, host.task.projectId),
+        inArray(taskAttachments.taskId, owners),
+        input.documentIds ? inArray(taskAttachments.documentId, [...input.documentIds]) : undefined,
+        activeDocumentTaskAttachmentSql(taskAttachments),
       ),
     )
-    .orderBy(asc(taskDocumentAttachments.id));
-  const rows = input.lock ? await query.for("share", { of: taskDocumentAttachments }) : await query;
+    .orderBy(asc(taskAttachments.id));
+  const rows = input.lock ? await query.for("share", { of: taskAttachments }) : await query;
   if (input.lock) await revalidateDocumentGoalContext(db, input.taskId, context);
   const result = new Map<string, EffectiveDocumentAttachment>();
-  for (const { grant } of rows) {
+  for (const row of rows) {
+    const grant = asDocumentTaskAttachment(row.grant);
     let entry = result.get(grant.documentId);
     if (!entry) {
       entry = {

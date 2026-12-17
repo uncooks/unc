@@ -85,6 +85,7 @@ vi.mock("@/contexts/document-diff-drawer", () => ({
 }));
 
 import {
+  artifactDrawerTarget,
   SidebarDocumentsSection,
   SidebarFileArtifactsSection,
   SidebarSubtaskArtifactRows,
@@ -528,6 +529,44 @@ describe("right sidebar folds", () => {
       ),
     );
     expectFoldedSection(tree, "sidebar-documents-more", refs);
+  });
+});
+
+describe("right sidebar task rows", () => {
+  it("open the shared drawer for what the row points at", () => {
+    expect(artifactDrawerTarget({ type: "task", refData: { child_task_id: "c-1" } })).toEqual({
+      kind: "task",
+      taskId: "c-1",
+    });
+    expect(
+      artifactDrawerTarget({
+        type: "task",
+        refData: { child_admission_id: "a-1", target_task_id: "t-2", target_project_id: "p-2" },
+      }),
+    ).toEqual({ kind: "task", taskId: "t-2", projectId: "p-2" });
+    // The handoff drawer reads the target live, so even an unavailable row opens it.
+    for (const refData of [
+      { handoff_id: "h-1", target_task_id: "t-3", target_project_id: "p-3" } as Record<
+        string,
+        string
+      >,
+      { handoff_id: "h-1" },
+    ]) {
+      expect(artifactDrawerTarget({ type: "task", refData })).toEqual({
+        kind: "handoff",
+        handoffId: "h-1",
+      });
+    }
+  });
+
+  it("open nothing for a linked child missing either projected id", () => {
+    for (const refData of [
+      { child_admission_id: "a-1" } as Record<string, string>,
+      { target_task_id: "t-2" },
+      { target_project_id: "p-2" },
+    ]) {
+      expect(artifactDrawerTarget({ type: "task", refData })).toBeNull();
+    }
   });
 });
 

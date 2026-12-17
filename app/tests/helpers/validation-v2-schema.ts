@@ -25,6 +25,7 @@ import {
   type ValidationStatus,
 } from "@/server/db/schema";
 import { allocateTaskOwnedProjectSerial } from "@/server/engine/serials";
+import { formatValidationFindingRef } from "@/lib/unc-ref";
 import { createValidatorTopology, scaffoldTask, type ScaffoldResult } from "./fixtures";
 import { connectTestRuntime, createTestRuntime } from "./runtime-fixtures";
 import { seedSubmittedResultV2 } from "./result-fixtures";
@@ -550,4 +551,76 @@ export async function decideOpenFindingsAsCoordinator(
       commandId: `test:coordinator-fixed:${finding.id}`,
     });
   }
+}
+
+export interface SeedSettledRoundFindingInput {
+  target: SeedValidationRoundTarget;
+  severity: "MAJOR" | "MINOR";
+  requesterKind?: "system" | "goalie";
+}
+
+/**
+ * A settled round on an earlier target holding one open finding, reported by
+ * a fresh validator whose role the caller can request for the next round.
+ */
+export async function seedSettledRoundFinding(
+  db: AppDb,
+  scaffold: ScaffoldResult,
+  input: SeedSettledRoundFindingInput,
+) {
+  const validator = (await createValidatorTopology(db, scaffold, { count: 1 })).validators[0];
+  if (!validator) throw new Error("validator missing");
+  const round = await seedValidationRound(db, scaffold, {
+    target: input.target,
+    status: "settled",
+    passes: [
+      {
+        kind: input.target.targetKind,
+        status: "completed",
+        requestedRoleId: validator.roleId,
+        requestedRoleSlug: validator.roleName,
+        requesterKind: input.requesterKind ?? "system",
+        purpose: "fresh",
+        isReverification: false,
+      },
+    ],
+  });
+  const pass = round.passes[0];
+  if (!pass) throw new Error("earlier pass missing");
+  const finding = await seedValidationFinding(db, scaffold, {
+    validationId: pass.id,
+    severity: input.severity,
+    decision: "fix",
+    title: "Earlier finding",
+    decisionStatus: "none",
+    ...(input.target.targetKind === "result" ? { attemptId: input.target.attemptId } : {}),
+  });
+  return {
+    validator,
+    findingId: finding.findingId,
+    ref: formatValidationFindingRef(scaffold.projectSlug, pass.number, 1),
+  };
+}
+
+/** The coordinator decides the finding, then an owner comment asks it to decide again. */
+export async function reopenFindingWithOwnerComment(
+  db: AppDb,
+  scaffold: ScaffoldResult,
+  findingId: string,
+  decision: "fixed" | "wont_fix",
+): Promise<void> {
+  await decideFinding(db, {
+    findingId,
+    commandId: `test:coordinator-${decision}:${findingId}`,
+    actor: { kind: "coordinator", agentId: scaffold.coordinator.id },
+    decision,
+    comment: "Handled in the replacement.",
+  });
+  await decideFinding(db, {
+    findingId,
+    commandId: `test:owner-comment:${findingId}`,
+    actor: { kind: "user", userId: scaffold.userId },
+    decision: "comment",
+    comment: "Please look at this again.",
+  });
 }

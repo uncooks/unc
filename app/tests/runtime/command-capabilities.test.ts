@@ -16,6 +16,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "../helpers/runtime-test-websocket";
 import {
   cleanWorktreeCommand,
+  pruneBranchesCommand,
   sendRuntimeCommand,
   spawnAgentCommand,
   opencodeAuthCommand,
@@ -44,6 +45,8 @@ import {
   OPENCODE_AUTH_CAPABILITY,
   opencodeAuthListResultSchema,
   REPOSITORY_BOUND_HOOKS_CAPABILITY,
+  PRUNE_BRANCHES_CAPABILITY,
+  pruneBranchesResultSchema,
 } from "@/server/runtime/protocol";
 import { TEST_SEALED_ENVELOPE } from "../fixtures/sealed-envelope";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
@@ -1339,6 +1342,125 @@ describe("runtime command dispatch", () => {
         await close();
         await destroyTestDatabase(pglite);
       }
+    });
+  });
+
+  describe("branch prune", () => {
+    const PRUNE = pruneBranchesCommand([
+      { repoUrl: "https://github.com/o/r", keepBranches: ["unc/live-1/coordinator"] },
+    ]);
+
+    it("dispatches PruneBranches only to a socket advertising prune_branches_v1", async () => {
+      const { db, pglite } = await createTestDatabase();
+      const { port, close } = await startRuntimeWsTestServer();
+      let capable: WebSocket | undefined;
+      let replacement: WebSocket | undefined;
+      try {
+        const { runtimeId, apiKey } = await createTestRuntime(db, {
+          accountId: crypto.randomUUID(),
+        });
+        const answer = (ws: WebSocket, received: ControlPlaneToRuntimeMessage["command"][]) => {
+          ws.on("message", (raw) => {
+            const envelope = controlPlaneToRuntimeMessageSchema.safeParse(
+              JSON.parse(wsRawToUtf8(raw)),
+            );
+            if (!envelope.success) return;
+            received.push(envelope.data.command);
+            ws.send(
+              JSON.stringify({
+                v: RUNTIME_PROTOCOL_VERSION,
+                kind: "commandAck",
+                commandId: envelope.data.commandId,
+                accepted: true,
+                result: { deleted: 3, failed: 1, reposSkipped: 0 },
+              }),
+            );
+          });
+        };
+        capable = await connect(port, runtimeId, apiKey, [PRUNE_BRANCHES_CAPABILITY]);
+        const capableReceived: ControlPlaneToRuntimeMessage["command"][] = [];
+        answer(capable, capableReceived);
+
+        const ack = await sendRuntimeCommand(runtimeId, PRUNE, 5_000);
+        expect(pruneBranchesResultSchema.parse(ack.result)).toEqual({
+          deleted: 3,
+          failed: 1,
+          reposSkipped: 0,
+        });
+        expect(capableReceived).toEqual([PRUNE]);
+
+        // The gate reads the selected socket: a replacement without the
+        // capability receives nothing, whatever the caller passes.
+        replacement = await connect(port, runtimeId, apiKey, []);
+        const replacementReceived: ControlPlaneToRuntimeMessage["command"][] = [];
+        answer(replacement, replacementReceived);
+        for (const additional of [undefined, PRUNE_BRANCHES_CAPABILITY]) {
+          await expect(
+            sendRuntimeCommand(
+              runtimeId,
+              PRUNE,
+              5_000,
+              undefined,
+              undefined,
+              undefined,
+              undefined,
+              additional,
+            ),
+          ).rejects.toMatchObject({
+            name: "CommandNotDispatchedError",
+            missingCapabilities: [PRUNE_BRANCHES_CAPABILITY],
+          });
+        }
+        expect(replacementReceived).toEqual([]);
+        expect(capableReceived).toHaveLength(1);
+      } finally {
+        capable?.close();
+        replacement?.close();
+        await close();
+        await destroyTestDatabase(pglite);
+      }
+    });
+
+    it("keeps the wire literal and rejects an oversized or ambiguous keep set", () => {
+      expect(PRUNE_BRANCHES_CAPABILITY).toBe("prune_branches_v1");
+      const envelope = (command: ControlPlaneToRuntimeMessage["command"]) =>
+        controlPlaneToRuntimeMessageSchema.safeParse({
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "command",
+          commandId: newWireCommandId(),
+          command,
+        }).success;
+      expect(envelope(PRUNE)).toBe(true);
+      const half = Array.from({ length: 25_000 }, (_, i) => `b/${String(i)}`);
+      expect(
+        envelope(
+          pruneBranchesCommand([
+            { repoUrl: "https://github.com/o/a", keepBranches: half },
+            { repoUrl: "https://github.com/o/b", keepBranches: half },
+          ]),
+        ),
+      ).toBe(true);
+      expect(
+        envelope(
+          pruneBranchesCommand([
+            { repoUrl: "https://github.com/o/a", keepBranches: half },
+            { repoUrl: "https://github.com/o/b", keepBranches: [...half, "one-more"] },
+          ]),
+        ),
+      ).toBe(false);
+      expect(
+        envelope(
+          pruneBranchesCommand([
+            { repoUrl: "https://github.com/o/a", keepBranches: ["x"] },
+            { repoUrl: "https://github.com/o/a", keepBranches: ["y"] },
+          ]),
+        ),
+      ).toBe(false);
+      expect(pruneBranchesResultSchema.safeParse({ deleted: 1, failed: 0 }).success).toBe(false);
+      expect(
+        pruneBranchesResultSchema.safeParse({ deleted: 1, failed: 0, reposSkipped: 0, extra: 1 })
+          .success,
+      ).toBe(false);
     });
   });
 });

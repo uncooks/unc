@@ -49,7 +49,7 @@ export async function reopenRoutingOwner(
   >();
   const documentRefs = createReopenDocumentRefs({
     inbox: context.inbox,
-    deliveryId: context.delivery.id,
+    delivery: context.delivery,
     taskId: profile.task.id,
     userId: () => principal,
     fence: async (tx) => {

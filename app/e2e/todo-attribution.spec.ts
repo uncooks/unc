@@ -56,6 +56,14 @@ test.describe("Todo drawer attribution", () => {
   let userTodoSeq = 0;
   let backgroundErrors: ReturnType<typeof captureBackgroundErrors>;
 
+  /** A todo drawer, found by the exact ref its header names. */
+  const todoDrawer = (page: Page, seq: number) =>
+    page.locator('[data-slot="drawer-content"]').filter({
+      has: page.locator(
+        `[data-slot="ref-header"] [data-copy-ref="unc://${projectSlug}/task/4/${String(seq)}"]`,
+      ),
+    });
+
   test.beforeEach(({ page }) => {
     backgroundErrors = captureBackgroundErrors(page);
   });
@@ -220,9 +228,7 @@ test.describe("Todo drawer attribution", () => {
 
     await page.getByRole("link", { name: "agent todo" }).click();
 
-    const drawer = page
-      .locator('[data-slot="drawer-content"]')
-      .filter({ hasText: `Todo #${String(agentTodoSeq)}` });
+    const drawer = todoDrawer(page, agentTodoSeq);
     await expect(drawer).toBeVisible({ timeout: 3_000 });
     await expect(drawer.getByText("Created by")).toBeVisible();
     await expect(drawer.getByText(authorWireName)).toBeVisible();
@@ -241,9 +247,7 @@ test.describe("Todo drawer attribution", () => {
 
     await page.getByRole("link", { name: "user todo" }).click();
 
-    const drawer = page
-      .locator('[data-slot="drawer-content"]')
-      .filter({ hasText: `Todo #${String(userTodoSeq)}` });
+    const drawer = todoDrawer(page, userTodoSeq);
     await expect(drawer).toBeVisible({ timeout: 3_000 });
     await expect(drawer.getByText("Created by")).toBeVisible();
     await expect(drawer.getByText(authorWireName)).toBeVisible();
@@ -261,15 +265,11 @@ test.describe("Todo drawer attribution", () => {
     await revealTaskDescription(page);
 
     await page.getByRole("link", { name: "agent todo" }).click();
-    const agentDrawer = page
-      .locator('[data-slot="drawer-content"]')
-      .filter({ hasText: `Todo #${String(agentTodoSeq)}` });
+    const agentDrawer = todoDrawer(page, agentTodoSeq);
     await expect(agentDrawer).toBeVisible({ timeout: 3_000 });
 
     await agentDrawer.getByRole("link", { name: "user todo" }).click();
-    const userDrawer = page
-      .locator('[data-slot="drawer-content"]')
-      .filter({ hasText: `Todo #${String(userTodoSeq)}` });
+    const userDrawer = todoDrawer(page, userTodoSeq);
     await expect(userDrawer).toBeVisible({ timeout: 3_000 });
     await expect(userDrawer.getByText(seed.handle)).toBeVisible();
   });
@@ -307,9 +307,7 @@ test.describe("Todo drawer attribution", () => {
     await page.getByRole("link", { name: "agent todo" }).click();
 
     // Drawer still opens exactly once (no double-open regression).
-    const drawer = page
-      .locator('[data-slot="drawer-content"]')
-      .filter({ hasText: `Todo #${String(agentTodoSeq)}` });
+    const drawer = todoDrawer(page, agentTodoSeq);
     await expect(drawer).toBeVisible({ timeout: 3_000 });
 
     const prevented = await page.evaluate(

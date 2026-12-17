@@ -1,12 +1,13 @@
+import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { goalOwnedDescendantsSql } from "@/server/engine/goal-ownership";
-import { and, eq, inArray, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import {
   documentChangelog,
   documentProposals,
   goalDocumentHeads,
   documents,
-  taskDocumentAttachments,
+  taskAttachments,
   taskStates,
   tasks,
 } from "@/server/db/schema";
@@ -46,12 +47,12 @@ export async function publishDocumentTaskChanges(
         .from(documents)
         .where(and(inArray(documents.id, documentIds), isNotNull(documents.taskId)));
       const attachmentRows = await tx
-        .select({ taskId: taskDocumentAttachments.taskId })
-        .from(taskDocumentAttachments)
+        .select({ taskId: taskAttachments.taskId })
+        .from(taskAttachments)
         .where(
           and(
-            inArray(taskDocumentAttachments.documentId, documentIds),
-            isNull(taskDocumentAttachments.revokedAt),
+            inArray(taskAttachments.documentId, documentIds),
+            activeDocumentTaskAttachmentSql(taskAttachments),
           ),
         );
       const proposalRows = await tx

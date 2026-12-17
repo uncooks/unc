@@ -70,7 +70,7 @@ import {
   taskResults,
   taskPlanCycleClaims,
   tasks,
-  taskDocumentAttachments,
+  taskAttachments,
   todos,
   uploads,
   validationFindings,
@@ -91,6 +91,7 @@ import { grantDocumentAttachmentAsHuman } from "@/server/engine/document-attachm
 import { ensureTaskPlanCycleClaimTx } from "@/server/engine/plan-serial";
 import { associateWireframeWithTask, createWireframe } from "@/server/engine/wireframes";
 import { verifyWireframeSourceToken } from "@/server/engine/wireframe-source";
+import { verifyArtifactReadToken } from "@/server/engine/artifact-file";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { CommandNotDispatchedError } from "@/server/runtime/connection";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
@@ -116,6 +117,23 @@ import { seedSlackIntegration } from "../helpers/slack";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 
 const journalMetaHook = vi.hoisted(() => ({ enabled: false }));
+const wireframePreflight = vi.hoisted(() => ({
+  after: undefined as (() => Promise<void>) | undefined,
+}));
+
+vi.mock("@/server/engine/wireframe-ref-ingress", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/server/engine/wireframe-ref-ingress")>();
+  const resolveMcpWireframeReadAuthority: typeof actual.resolveMcpWireframeReadAuthority = async (
+    ...args
+  ) => {
+    const authority = await actual.resolveMcpWireframeReadAuthority(...args);
+    if (args[1].source === "client_mcp" && args[3] === undefined) {
+      await wireframePreflight.after?.();
+    }
+    return authority;
+  };
+  return { ...actual, resolveMcpWireframeReadAuthority };
+});
 
 vi.mock("@/server/mcp/tools/read", async () => {
   const actual =
@@ -885,7 +903,55 @@ describe("read(ref)", () => {
       await db.delete(projectLinks).where(eq(projectLinks.id, linkId));
       expect(error(await callRead(token, linked.ref))).toMatch(/not found|unavailable/i);
       expect(deliveredCommands).toHaveLength(2);
+
+      await db.insert(taskAttachments).values({
+        id: "wireframe-citation",
+        kind: "wireframe",
+        wireframeRole: "citation",
+        independent: true,
+        accountId: host.accountId,
+        taskProjectId: host.projectId,
+        taskId: host.taskId,
+        sourceProjectId: target.projectId,
+        wireframeId: linked.wireframeId,
+      });
+      // The capability is for the frozen revision, but the live proof is for the original bare ref.
+      expect(json(await callRead(token, linked.wire))).toMatchObject({ ref: linked.ref });
+      expect(deliveredCommands).toHaveLength(3);
+      const command = deliveredCommands[2];
+      if (!command) throw new Error("Missing attached wireframe command");
+      expect(
+        await verifyWireframeSourceToken(new URL(command.jsonUrl).searchParams.get("token") ?? ""),
+      ).toMatchObject({
+        family: "runtime",
+        revisionId: linked.id,
+        readScope: { branch: "attachment", attachmentId: "wireframe-citation" },
+      });
+      const manager = buildMcpSession(host, "coordinator", {
+        source: "client_mcp",
+        userId: host.userId,
+      });
+      const preview = json(await directRead(db, manager, linked.wire));
+      expect(preview.ref).toBe(linked.ref);
+      if (typeof preview.preview_url !== "string") throw new Error("Missing client preview URL");
+      const previewToken = new URL(preview.preview_url).searchParams.get("token") ?? "";
+      expect(await verifyWireframeSourceToken(previewToken)).toMatchObject({
+        family: "client",
+        revisionId: linked.id,
+        readScope: {
+          branch: "attachment",
+          attachmentId: "wireframe-citation",
+          managerAuthority: true,
+        },
+      });
+
+      // Remove the exact citation after preflight succeeds, before the inline body is served.
+      wireframePreflight.after = async () => {
+        await db.delete(taskAttachments).where(eq(taskAttachments.id, "wireframe-citation"));
+      };
+      await expect(directRead(db, manager, linked.wire)).rejects.toThrow("Ref not found");
     } finally {
+      wireframePreflight.after = undefined;
       await destroyTestDatabase(pglite);
     }
   });
@@ -1806,6 +1872,256 @@ describe("read(ref)", () => {
     }
   });
 
+  it("reads a nested todo through an unlinked task attachment without granting upload bytes", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const host = await scaffoldTask(db, { withWorker: false });
+      const source = await scaffoldTask(db, {
+        accountId: host.accountId,
+        userId: host.userId,
+        taskNumber: 53,
+        withWorker: false,
+      });
+      const uploadId = crypto.randomUUID();
+      const content = `Read [the note](upload://${uploadId}).`;
+      await db.insert(uploads).values({
+        id: uploadId,
+        projectId: source.projectId,
+        taskId: source.taskId,
+        uploadedBy: host.userId,
+        filename: "note.txt",
+        blobId: await storeTestBlob(db),
+        sizeBytes: 4,
+        mimeType: "text/plain",
+      });
+      await db.insert(todos).values({
+        id: ulid(),
+        taskId: source.taskId,
+        seq: 2,
+        content,
+        kind: "assignment",
+        targetType: "agent",
+        targetAgentId: source.coordinator.id,
+      });
+      await db.insert(taskAttachments).values({
+        id: "attached-todo-owner",
+        kind: "task",
+        independent: true,
+        accountId: host.accountId,
+        taskProjectId: host.projectId,
+        taskId: host.taskId,
+        sourceProjectId: source.projectId,
+        retentionSourceTaskId: source.taskId,
+      });
+      await connectRuntime(db, host);
+      const token = await tokenFor(host, host.coordinator);
+      const ref = formatTodoRef(source.projectSlug, source.taskNumber, 2);
+      const response = await callRead(token, ref);
+      expect(files(response)).toEqual([
+        { path: `${source.projectSlug}/todo/${String(source.taskNumber)}/2.md`, content },
+      ]);
+      expect(descriptor(response).uploads).toEqual([]);
+
+      await db.insert(projectLinks).values({
+        id: ulid(),
+        accountId: host.accountId,
+        sourceProjectId: host.projectId,
+        targetProjectId: source.projectId,
+      });
+      expect(
+        descriptor(await callRead(token, ref)).uploads.map((upload) => upload.uploadId),
+      ).toEqual([uploadId]);
+
+      const foreignManager = buildMcpSession(host, "coordinator", { source: "client_mcp" });
+      expect(text(await directRead(db, foreignManager, ref))).toContain(content);
+      await db
+        .update(taskAttachments)
+        .set({ revokedAt: new Date() })
+        .where(eq(taskAttachments.id, "attached-todo-owner"));
+      await expect(directRead(db, foreignManager, ref)).rejects.toThrow("Ref not found");
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("redacts the root-owned decision audit of a carried finding unless the exact root is readable", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const host = await scaffoldTask(db, { withWorker: false });
+      const source = await scaffoldTask(db, {
+        accountId: host.accountId,
+        userId: host.userId,
+        taskNumber: 61,
+        withWorker: false,
+      });
+      const rootTaskId = ulid();
+      await createTaskWithLifecycle(db, {
+        task: withTaskExecutionPolicy({
+          id: rootTaskId,
+          projectId: source.projectId,
+          number: 62,
+          workflowId: source.workflowId,
+          slug: "finding-decision-owner",
+          title: "Finding decision owner",
+          content: "",
+          deliveryCode: "required",
+          resultRequirement: "required",
+          createdBy: source.userId,
+        }),
+        commandId: `read-test-finding-root:${rootTaskId}`,
+        ingress: "mcp_agent",
+        receipt: { scope: "project", scopeId: source.projectId },
+      });
+      await db.insert(validations).values([
+        {
+          id: "carried-validation",
+          projectId: source.projectId,
+          number: 5,
+          taskId: source.taskId,
+          kind: "plan",
+          status: "completed",
+          result: "Carried verdict",
+        },
+        {
+          id: "root-validation",
+          projectId: source.projectId,
+          number: 6,
+          taskId: rootTaskId,
+          kind: "plan",
+          status: "completed",
+          result: "Root verdict",
+        },
+      ]);
+      const answer = "A stored owner answer that is not copied into the carried finding.";
+      await db.insert(validationFindings).values({
+        id: "lineage-root",
+        lineageRootFindingId: "lineage-root",
+        projectId: source.projectId,
+        validationId: "root-validation",
+        position: 0,
+        severity: "MAJOR",
+        title: "Original finding",
+        detail: "Root details",
+        decision: "answer",
+        decisionStatus: "resolved",
+        authorizedChange: answer,
+        proposal: "Private proposal",
+        decisionOptions: ["Private choice"],
+      });
+      await db.insert(validationFindings).values({
+        id: "carried-finding",
+        lineageRootFindingId: "lineage-root",
+        projectId: source.projectId,
+        validationId: "carried-validation",
+        position: 0,
+        severity: "MAJOR",
+        title: "Carried finding",
+        detail: "Carried details",
+      });
+      const recipientFields = {
+        accountId: host.accountId,
+        taskProjectId: host.projectId,
+        taskId: host.taskId,
+        sourceProjectId: source.projectId,
+        independent: true,
+      };
+      await db.insert(taskAttachments).values({
+        ...recipientFields,
+        id: "carried-task-grant",
+        kind: "task",
+        retentionSourceTaskId: source.taskId,
+      });
+      const client = buildMcpSession(host, "coordinator", { source: "client_mcp" });
+      const carriedFinding = formatValidationFindingRef(source.projectSlug, 5, 1);
+      const carriedValidation = formatValidationRef(source.projectSlug, 5);
+      const rootRef = formatValidationFindingRef(source.projectSlug, 6, 1);
+      const readText = async (ref: string) => text(await directRead(db, client, ref));
+
+      const findingWithoutRoot = await readText(carriedFinding);
+      expect(findingWithoutRoot).toContain("Carried details");
+      for (const hidden of [answer, rootRef, "Private proposal", "Private choice"]) {
+        expect(findingWithoutRoot).not.toContain(hidden);
+      }
+      const validationWithoutRoot = await readText(carriedValidation);
+      expect(validationWithoutRoot).toContain("Carried verdict");
+      expect(validationWithoutRoot).not.toContain(rootRef);
+      expect(validationWithoutRoot).not.toContain(answer);
+
+      await db.insert(taskAttachments).values({
+        ...recipientFields,
+        id: "exact-root-grant",
+        kind: "validationFinding",
+        retentionSourceTaskId: rootTaskId,
+        validationId: "root-validation",
+        validationFindingId: "lineage-root",
+      });
+      expect(await readText(carriedFinding)).toContain(answer);
+      const validationWithRoot = await readText(carriedValidation);
+      expect(validationWithRoot).toContain(rootRef);
+      expect(validationWithRoot).toContain("decision_status=resolved");
+      expect(validationWithRoot).not.toContain(answer);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("sends a scoped capability when a runtime reads an attached artifact", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const host = await scaffoldTask(db, { withWorker: false });
+      const source = await scaffoldTask(db, {
+        accountId: host.accountId,
+        userId: host.userId,
+        withWorker: false,
+      });
+      await connectRuntime(db, host);
+      await db.insert(artifacts).values({
+        id: "attached-artifact",
+        projectId: source.projectId,
+        taskId: source.taskId,
+        agentId: source.coordinator.id,
+        seq: 5,
+        title: "Attached file",
+        type: "file",
+        blobId: await storeTestBlob(db, "artifact bytes", "artifact"),
+        refData: { filename: "note.txt" },
+      });
+      await db.insert(taskAttachments).values({
+        id: "artifact-ref-grant",
+        kind: "artifact",
+        independent: true,
+        accountId: host.accountId,
+        taskProjectId: host.projectId,
+        taskId: host.taskId,
+        sourceProjectId: source.projectId,
+        retentionSourceTaskId: source.taskId,
+        artifactId: "attached-artifact",
+      });
+      const path = `/repos/agents/${String(host.coordinator.id)}/${source.projectSlug}/artifact/5/note.txt`;
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (_runtimeId, command) => {
+        if (command.type !== "AttachTaskRef") throw new Error("Unexpected command");
+        const signed = new URL(command.url).searchParams.get("token") ?? "";
+        expect(await verifyArtifactReadToken(signed)).toMatchObject({
+          artifactId: "attached-artifact",
+          scope: { attachmentId: "artifact-ref-grant", taskId: host.taskId },
+        });
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: "artifact-read-ack",
+          accepted: true,
+          result: { path },
+        };
+      });
+      const token = await tokenFor(host, host.coordinator);
+      const ref = formatArtifactRef(source.projectSlug, 5);
+      expect(json(await callRead(token, ref))).toMatchObject({ ref, path });
+      expect(sendRuntimeCommand).toHaveBeenCalledTimes(1);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("rejects swept files and missing runtime capability, and gives non-file artifacts no path", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
@@ -1943,9 +2259,9 @@ describe("read(ref)", () => {
       expect(JSON.stringify(readToolRow?.payload)).not.toContain(RUNTIME_MATERIALIZATION_KEY);
       expect(
         await db
-          .select({ consumedRevisionId: taskDocumentAttachments.consumedRevisionId })
-          .from(taskDocumentAttachments)
-          .where(eq(taskDocumentAttachments.id, grant.attachment.id)),
+          .select({ consumedRevisionId: taskAttachments.consumedRevisionId })
+          .from(taskAttachments)
+          .where(eq(taskAttachments.id, grant.attachment.id)),
       ).toEqual([{ consumedRevisionId: current.revision.id }]);
       const [notice] = await db
         .select({
@@ -2086,6 +2402,26 @@ describe("read(ref)", () => {
       expect(
         text(await callRead(childToken, formatValidationFindingRef(goal.projectSlug, 20, 1))),
       ).toContain("Do not leak");
+
+      const foreign = await scaffoldTask(db, {
+        accountId: goal.accountId,
+        userId: goal.userId,
+        taskNumber: 20,
+        withWorker: false,
+      });
+      const foreignRef = formatTaskRef(foreign.projectSlug, foreign.taskNumber);
+      expect(error(await callRead(childToken, foreignRef))).toContain("Ref not found");
+      await db.insert(taskAttachments).values({
+        id: "inherited-goal-ref",
+        kind: "task",
+        independent: true,
+        accountId: goal.accountId,
+        taskProjectId: goal.projectId,
+        taskId: goal.taskId,
+        sourceProjectId: foreign.projectId,
+        retentionSourceTaskId: foreign.taskId,
+      });
+      expect(text(await callRead(childToken, foreignRef))).toContain(`id: ${foreignRef}`);
 
       const goalieToken = await tokenFor(goal, goal.coordinator);
       expect(

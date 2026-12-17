@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 -38 330 330" role="img" aria-label="unc">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 440 440" role="img" aria-label="unc">
   <style>
     path {
       fill: none;
@@ -10,6 +10,6 @@
       path { stroke: #f2f1ec; }
     }
   </style>
-  <path d="M30 44V134C30 183.706 70.2944 224 120 224C169.706 224 210 183.706 210 134V116" />
-  <path d="M300 210V120C300 70.2944 259.706 30 210 30C160.294 30 120 70.2944 120 120V138" />
+  <path d="M85 137V227C85 276.706 125.294 317 175 317C224.706 317 265 276.706 265 227V209" />
+  <path d="M355 303V213C355 163.294 314.706 123 265 123C215.294 123 175 163.294 175 213V231" />
 </svg>

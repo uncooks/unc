@@ -64,17 +64,14 @@ import {
   SIDEBAR_HEAVY_SLICES,
   taskHasChildrenSlice,
 } from "@/lib/task-page-slices";
-import { useCanonicalTaskHref, useEntityUrls } from "@/contexts/tenant-host";
+import { useEntityUrls } from "@/contexts/tenant-host";
 import { useRouteEntities } from "@/contexts/route-entities";
 import { useRightSidebar } from "@/components/ui/sidebar";
 import type { SubagentTranscriptEvent } from "@/components/chat-transcript";
-import {
-  Drawer,
-  DrawerContent,
-  DrawerHeader,
-  DrawerTitle,
-  DrawerDescription,
-} from "@/components/ui/drawer";
+import { Drawer } from "@/components/ui/drawer";
+import { RefDrawerContent } from "@/components/ref-header/ref-drawer-content";
+import { RefHeader } from "@/components/ref-header/ref-header";
+import { UNC_REF_DRAWER_CONTENT_CLASS } from "@/components/unc-ref-state";
 import { RightSidebarShell } from "@/components/right-sidebar-shell";
 import {
   FoldedRows,
@@ -143,7 +140,6 @@ import {
 } from "@/components/ui/dialog";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "sonner";
-import { MarkdownView } from "@/components/markdown-view";
 import type { ResolvedArtifact } from "@/components/artifact-renderer";
 import { ArtifactTypeIcon } from "@/components/artifact-type-icon";
 import { AgentActionsMenu } from "@/components/agent-actions-menu";
@@ -480,12 +476,7 @@ import type { DiffFileKind } from "@/lib/diff-tokenize";
 import { sortCommitsChronologically } from "@/lib/commit-order";
 import { DocumentLink } from "@/components/document-link";
 import { TaskChannelsSection } from "@/components/task-channels-section";
-import { TaskAttachedDocuments } from "@/components/task-attached-documents";
-import {
-  RelatedTaskChain,
-  TaskRowTooltipContent,
-  TreeGlyph,
-} from "@/components/related-task-chain";
+import { TaskRowTooltipContent, TreeGlyph } from "@/components/related-task-chain";
 import { useDocumentDiffDrawer } from "@/contexts/document-diff-drawer";
 import { parseUncRef } from "@/lib/unc-ref";
 import { agentPreviewControls, isLiveAgentProcess } from "@/lib/task-status-agent";
@@ -2014,12 +2005,28 @@ function TaskRightSidebar() {
     [uncLink, projectId, taskId],
   );
 
-  const [selectedArtifact, setSelectedArtifact] = useState<{
-    id: string;
-    type: ArtifactType;
-    title: string;
-    refData: ArtifactRefData;
-  } | null>(null);
+  /** A task row's click: the shared drawer for what the row points at. */
+  const openArtifact = useCallback(
+    (artifact: { type: ArtifactType; refData: ArtifactRefData }) => {
+      const opens = artifactDrawerTarget(artifact);
+      if (!opens || !projectId) return;
+      switch (opens.kind) {
+        case "handoff":
+          // The handoff is read off this task's own artifacts, live.
+          if (taskId) {
+            uncLink?.open({ kind: "handoff", taskId, handoffId: opens.handoffId }, { projectId });
+          }
+          return;
+        case "task":
+          uncLink?.open(
+            { kind: "task", taskId: opens.taskId },
+            { projectId: opens.projectId ?? projectId },
+          );
+          return;
+      }
+    },
+    [uncLink, projectId, taskId],
+  );
   // Viewable file artifacts (screenshot / html-snippet / file) open the shared,
   // responsive `ArtifactDialog` in-page — same viewer as the chat transcript.
   const [viewerArtifact, setViewerArtifact] = useState<ResolvedArtifact | null>(null);
@@ -2708,15 +2715,6 @@ function TaskRightSidebar() {
           (a) => a.agentId === filterAgentId || a.refData.handoff_direction === "source",
         )
       : artifactList;
-  // A saved selection identifies the row, not its continuing authorization.
-  const currentSelectedArtifact =
-    selectedArtifact && typeof selectedArtifact.refData.handoff_id === "string"
-      ? (artifactList.find((artifact) => artifact.id === selectedArtifact.id) ?? {
-          ...selectedArtifact,
-          title: "Development task unavailable",
-          refData: { handoff_id: selectedArtifact.refData.handoff_id },
-        })
-      : selectedArtifact;
   const visibleArtifacts = visibleSidebarArtifacts(filteredArtifacts);
 
   const partitioned = partitionArtifacts(visibleArtifacts);
@@ -3127,12 +3125,9 @@ function TaskRightSidebar() {
                     type="button"
                     data-testid="task-section-heading"
                     onClick={() => {
-                      setSelectedArtifact({
-                        id: `current-task:${data.task.id}`,
-                        type: "task",
-                        title: data.task.title,
-                        refData: { child_task_id: data.task.id },
-                      });
+                      if (projectId) {
+                        uncLink?.open({ kind: "task", taskId: data.task.id }, { projectId });
+                      }
                     }}
                     className="sect min-w-0 cursor-pointer truncate text-left transition-colors hover:text-[var(--t1)]"
                   />
@@ -3177,7 +3172,7 @@ function TaskRightSidebar() {
             <SidebarSubtaskArtifactRows
               projectId={projectId ?? ""}
               artifacts={childTaskArtifacts}
-              onSelect={setSelectedArtifact}
+              onSelect={openArtifact}
               gitProvider={projectGit?.gitProvider ?? null}
               repoUrl={projectGit?.repoUrl ?? null}
             />
@@ -3791,7 +3786,7 @@ function TaskRightSidebar() {
             {partitioned.git.pr && (
               <ArtifactRow
                 artifact={partitioned.git.pr}
-                onSelect={setSelectedArtifact}
+                onSelect={openArtifact}
                 gitProvider={projectGit?.gitProvider ?? null}
                 repoUrl={projectGit?.repoUrl ?? null}
                 prStatus={
@@ -3815,7 +3810,7 @@ function TaskRightSidebar() {
             {!partitioned.git.pr && partitioned.git.branch && (
               <ArtifactRow
                 artifact={partitioned.git.branch}
-                onSelect={setSelectedArtifact}
+                onSelect={openArtifact}
                 gitProvider={projectGit?.gitProvider ?? null}
                 repoUrl={projectGit?.repoUrl ?? null}
                 historicalBranchOwner={projectId && taskId ? { projectId, taskId } : null}
@@ -3825,7 +3820,7 @@ function TaskRightSidebar() {
               <ArtifactRow
                 key={a.id}
                 artifact={a}
-                onSelect={setSelectedArtifact}
+                onSelect={openArtifact}
                 onCommitClick={(artifactId) => {
                   if (diffDrawerCtx && projectId && taskId) {
                     diffDrawerCtx.openCommit({ projectId, taskId, artifactId });
@@ -3851,7 +3846,7 @@ function TaskRightSidebar() {
                 <ArtifactRow
                   key={a.id}
                   artifact={a}
-                  onSelect={setSelectedArtifact}
+                  onSelect={openArtifact}
                   onCommitClick={(artifactId) => {
                     if (diffDrawerCtx && projectId && taskId) {
                       diffDrawerCtx.openCommit({ projectId, taskId, artifactId });
@@ -3875,7 +3870,7 @@ function TaskRightSidebar() {
           <div className="flex flex-col gap-0.5">
             <ArtifactRow
               artifact={gitSection.branch}
-              onSelect={setSelectedArtifact}
+              onSelect={openArtifact}
               gitProvider={null}
               repoUrl={null}
               historicalBranchOwner={projectId && taskId ? { projectId, taskId } : null}
@@ -3900,7 +3895,7 @@ function TaskRightSidebar() {
             title="Screenshots"
             foldTestId="sidebar-screenshots-more"
             artifacts={partitioned.screenshots}
-            onSelect={setSelectedArtifact}
+            onSelect={openArtifact}
             onOpenViewer={setViewerArtifact}
             gitProvider={projectGit?.gitProvider ?? null}
             repoUrl={projectGit?.repoUrl ?? null}
@@ -3909,7 +3904,7 @@ function TaskRightSidebar() {
             title="Files"
             foldTestId="sidebar-files-more"
             artifacts={partitioned.files}
-            onSelect={setSelectedArtifact}
+            onSelect={openArtifact}
             onOpenViewer={setViewerArtifact}
             gitProvider={projectGit?.gitProvider ?? null}
             repoUrl={projectGit?.repoUrl ?? null}
@@ -4131,24 +4126,6 @@ function TaskRightSidebar() {
         </AlertDialogContent>
       </AlertDialog>
 
-      <Drawer
-        open={selectedArtifact !== null}
-        onOpenChange={(open) => {
-          if (!open) setSelectedArtifact(null);
-        }}
-        direction="right"
-      >
-        <DrawerContent className="h-[100dvh] min-h-0">
-          {currentSelectedArtifact && projectId && (
-            <ArtifactDrawerBody
-              projectId={projectId}
-              taskId={taskId}
-              artifact={currentSelectedArtifact}
-            />
-          )}
-        </DrawerContent>
-      </Drawer>
-
       {artifactViewerUsed ? (
         <ArtifactDialog
           artifact={viewerArtifact}
@@ -4166,15 +4143,29 @@ function TaskRightSidebar() {
         }}
         direction="right"
       >
-        <DrawerContent className="h-[100dvh] min-h-0">
-          <DrawerHeader>
-            <DrawerTitle>subagent · {selectedSubagent?.agentType ?? ""}</DrawerTitle>
-            <DrawerDescription>{selectedSubagent?.description ?? ""}</DrawerDescription>
-          </DrawerHeader>
-          <ScrollArea className="min-h-0 flex-1 px-4 pb-4">
+        <RefDrawerContent
+          className={UNC_REF_DRAWER_CONTENT_CLASS}
+          header={
+            <RefHeader
+              surface="drawer"
+              kind="subagent"
+              kindLabel="Subagent"
+              title={
+                selectedSubagent?.description === "" ? undefined : selectedSubagent?.description
+              }
+              refValue={null}
+              facts={
+                selectedSubagent?.agentType ? (
+                  <span className="font-mono">{selectedSubagent.agentType}</span>
+                ) : undefined
+              }
+            />
+          }
+        >
+          <ScrollArea className="min-h-0 flex-1 px-4 py-4">
             {selectedSubagent && <SubagentDrawerBody subagent={selectedSubagent} />}
           </ScrollArea>
-        </DrawerContent>
+        </RefDrawerContent>
       </Drawer>
 
       {/*
@@ -4596,6 +4587,30 @@ export function CollabChildrenSection({
       </div>
     </section>
   );
+}
+
+/** What a task row opens, or null when the row names nothing it can open. */
+export type ArtifactDrawerTarget =
+  /** `projectId` is a linked child's own project; otherwise the task's. */
+  | { kind: "task"; taskId: string; projectId?: string }
+  /** Resolved from the owner task's live artifacts by the drawer itself. */
+  | { kind: "handoff"; handoffId: string };
+
+export function artifactDrawerTarget(artifact: {
+  type: ArtifactType;
+  refData: ArtifactRefData;
+}): ArtifactDrawerTarget | null {
+  if (artifact.type !== "task") return null;
+  const ref = artifact.refData;
+  if (typeof ref.handoff_id === "string") return { kind: "handoff", handoffId: ref.handoff_id };
+  if (typeof ref.child_task_id === "string" && ref.child_task_id.length > 0) {
+    return { kind: "task", taskId: ref.child_task_id };
+  }
+  // A linked child names its task only while the link projects both ids.
+  if (typeof ref.target_task_id === "string" && typeof ref.target_project_id === "string") {
+    return { kind: "task", taskId: ref.target_task_id, projectId: ref.target_project_id };
+  }
+  return null;
 }
 
 /** Task ids a child-task artifact points at (`child_task_id` or a linked `target_task_id`). */
@@ -5184,7 +5199,7 @@ export function ArtifactRow({
   });
   const isCommitWithDispatcher = rowAction === "commit";
   const isViewerArtifact = rowAction === "viewer";
-  const hasDrawer = rowAction === "drawer";
+  const hasDrawer = rowAction === "drawer" && artifactDrawerTarget(artifact) !== null;
 
   const href =
     rowAction === "link" && gitProvider && repoUrl
@@ -5490,211 +5505,6 @@ function HistoricalBranchArtifactRow({
       </TooltipTrigger>
       {tooltip}
     </Tooltip>
-  );
-}
-
-function ArtifactDrawerBody({
-  projectId,
-  taskId,
-  artifact,
-}: {
-  projectId: string;
-  taskId?: string;
-  artifact: { id: string; type: ArtifactType; title: string; refData: ArtifactRefData };
-}) {
-  const ref = artifact.refData;
-
-  if (artifact.type === "task") {
-    if (typeof ref.handoff_id === "string" && taskId) {
-      return (
-        <HandoffArtifactDrawer
-          projectId={projectId}
-          taskId={taskId}
-          handoffId={ref.handoff_id}
-          projectionAvailable={typeof ref.target_task_id === "string"}
-        />
-      );
-    }
-    const artifactTaskId = ref.child_task_id;
-    const artifactProjectId = projectId;
-    if (
-      typeof artifactTaskId === "string" &&
-      artifactTaskId.trim().length > 0 &&
-      typeof artifactProjectId === "string" &&
-      artifactProjectId.trim().length > 0
-    ) {
-      return (
-        <TaskArtifactDrawer
-          projectId={artifactProjectId}
-          taskId={artifactTaskId}
-          title={artifact.title}
-        />
-      );
-    }
-  }
-
-  if (
-    (artifact.type === "memory-created" || artifact.type === "memory-updated") &&
-    typeof ref.memory_seq === "number"
-  ) {
-    return (
-      <MemoryArtifactDrawer
-        projectId={projectId}
-        taskId={taskId}
-        seq={ref.memory_seq}
-        type={artifact.type}
-        title={artifact.title}
-      />
-    );
-  }
-
-  // screenshot / html-snippet / file artifacts are rendered by the shared,
-  // responsive `ArtifactDialog` (see `viewerArtifact`) — not this drawer.
-
-  // Commit drawers are rendered by `DiffDrawerStack` via the global
-  // `DiffDrawerContext` — this branch is unreachable for commit artifacts
-  // because the row click is dispatched to the context instead of `onSelect`.
-
-  return null;
-}
-
-function HandoffArtifactDrawer({
-  projectId,
-  taskId,
-  handoffId,
-  projectionAvailable,
-}: {
-  projectId: string;
-  taskId: string;
-  handoffId: string;
-  projectionAvailable: boolean;
-}) {
-  const { data, isLoading } = trpc.task.resolveHandoffArtifact.useQuery(
-    { projectId, taskId, handoffId },
-    { staleTime: 0, enabled: projectionAvailable },
-  );
-  const href = useCanonicalTaskHref(data?.href);
-  if (projectionAvailable && isLoading)
-    return <SkeletonRows className="gap-3" rowClassName="h-4" />;
-  if (!projectionAvailable || !data)
-    return (
-      <>
-        <DrawerHeader>
-          <DrawerTitle>Development task unavailable</DrawerTitle>
-        </DrawerHeader>
-        <p className="px-4 text-xs text-t3">Current project access is required.</p>
-      </>
-    );
-  return (
-    <TaskArtifactDrawer
-      projectId={data.projectId}
-      taskId={data.taskId}
-      title={data.title}
-      href={href}
-    />
-  );
-}
-
-function TaskArtifactDrawer({
-  projectId,
-  taskId,
-  title,
-  href,
-}: {
-  projectId: string;
-  taskId: string;
-  title: string;
-  href?: string | null;
-}) {
-  const { data: taskEntity, isLoading: entityLoading } = useTaskEntity({ projectId, id: taskId });
-  const { data: taskMeta, isLoading: taskMetaLoading } = trpc.task.taskMetaSlice.useQuery({
-    projectId,
-    taskId,
-  });
-  const { data: project } = trpc.project.get.useQuery({ id: projectId });
-  const isLoading = entityLoading || taskMetaLoading;
-  const task = taskMeta?.task;
-
-  return (
-    <>
-      <DrawerHeader>
-        <DrawerTitle>{taskEntity ? `Task #${String(taskEntity.number)}` : "Task"}</DrawerTitle>
-        <DrawerDescription>{title}</DrawerDescription>
-        {href ? (
-          <TaskLink href={href} prefetch={false} className="text-xs text-t2 underline">
-            Open task
-          </TaskLink>
-        ) : null}
-        {taskEntity ? (
-          <RelatedTaskChain projectId={projectId} task={taskEntity} current={taskEntity} />
-        ) : null}
-      </DrawerHeader>
-      <ScrollArea className="min-h-0 flex-1 px-4 pb-4">
-        {isLoading ? (
-          <SkeletonRows className="gap-3" rowClassName="h-4" />
-        ) : taskEntity && task ? (
-          <div className="flex flex-col gap-4 text-sm">
-            <div>
-              <div className="text-xs font-medium text-t3 mb-1">Content</div>
-              <MarkdownView
-                value={task.content}
-                projectId={projectId}
-                taskId={taskId}
-                repoUrl={project?.repoUrl}
-                defaultBranch={task.baseBranch ?? project?.defaultBranch}
-              />
-            </div>
-            <TaskAttachedDocuments projectId={projectId} taskId={taskId} />
-          </div>
-        ) : (
-          <p className="text-xs text-t3">Task not found</p>
-        )}
-      </ScrollArea>
-    </>
-  );
-}
-
-function MemoryArtifactDrawer({
-  projectId,
-  taskId,
-  seq,
-  type,
-  title,
-}: {
-  projectId: string;
-  taskId?: string;
-  seq: number;
-  type: "memory-created" | "memory-updated";
-  title: string;
-}) {
-  const { data: memory, isLoading } = trpc.memory.getBySeq.useQuery({ projectId, seq });
-  const { data: project } = trpc.project.get.useQuery({ id: projectId });
-
-  return (
-    <>
-      <DrawerHeader>
-        <DrawerTitle>{type === "memory-created" ? "Memory created" : "Memory updated"}</DrawerTitle>
-        <DrawerDescription>{title}</DrawerDescription>
-      </DrawerHeader>
-      <ScrollArea className="min-h-0 flex-1 px-4 pb-4">
-        {isLoading ? (
-          <SkeletonRows className="gap-3" rowClassName="h-4" />
-        ) : memory ? (
-          <div className="flex flex-col gap-3 text-sm">
-            <div className="text-xs text-t3">{memory.description}</div>
-            <MarkdownView
-              value={memory.content}
-              projectId={projectId}
-              taskId={taskId}
-              repoUrl={project?.repoUrl}
-              defaultBranch={project?.defaultBranch}
-            />
-          </div>
-        ) : (
-          <p className="text-xs text-t3">Memory not found</p>
-        )}
-      </ScrollArea>
-    </>
   );
 }
 

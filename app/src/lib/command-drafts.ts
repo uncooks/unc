@@ -1,4 +1,6 @@
 import type { JsonObject, JsonValue } from "@/lib/json-value";
+import { TrayNoteRuntime } from "@/lib/tray-note-runtime";
+import { PlanApprovalController } from "@/lib/plan-approval-controller";
 import { mergeRestoredDraft } from "@/lib/composer-draft";
 
 const EMPTY: JsonObject = {};
@@ -9,6 +11,39 @@ export class CommandDraftStore {
   private snapshots = new Map<string, JsonObject>();
   private listeners = new Set<() => void>();
   private hosts = new Map<string, Set<() => void>>();
+
+  private plans = new Map<string, PlanApprovalController>();
+
+  planApproval(planId: string): PlanApprovalController {
+    const saved = this.plans.get(planId);
+    if (saved) return saved;
+    const controller = new PlanApprovalController(this, planId);
+    this.plans.set(planId, controller);
+    return controller;
+  }
+
+  settlePlanApproval(planId: string, commandId: string): void {
+    this.plans.get(planId)?.settle(commandId);
+  }
+
+  readonly trayNotes = new TrayNoteRuntime(
+    (owner, field) => {
+      const text = this.get(owner)[field];
+      return typeof text === "string" ? text : "";
+    },
+    (owner, field, text) => {
+      this.set(owner, field, text);
+    },
+    () => {
+      this.publish();
+    },
+  );
+
+  discard(owner: string): void {
+    this.trayNotes.discard(owner);
+    this.owners.delete(owner);
+    this.publish();
+  }
 
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
@@ -23,8 +58,18 @@ export class CommandDraftStore {
     this.owners.set(owner, { ...this.get(owner), [field]: value });
     this.publish();
   }
-  capture(owner: string, commandId: string, extra: JsonObject = {}): JsonObject {
-    const snapshot = structuredClone({ ownerRef: owner, values: { ...this.get(owner), ...extra } });
+  capture(
+    owner: string,
+    commandId: string,
+    extra: JsonObject = {},
+    fields?: readonly string[],
+  ): JsonObject {
+    const current = this.get(owner);
+    const source =
+      fields === undefined
+        ? current
+        : Object.fromEntries(Object.entries(current).filter(([field]) => fields.includes(field)));
+    const snapshot = structuredClone({ ownerRef: owner, values: { ...source, ...extra } });
     this.snapshots.set(commandId, snapshot);
     return snapshot;
   }
@@ -42,14 +87,18 @@ export class CommandDraftStore {
       Array.isArray(captured.values)
     )
       return;
-    const current = this.get(captured.ownerRef);
+    const owner = captured.ownerRef;
     const values = captured.values;
+    for (const field of Object.keys(values)) this.trayNotes.flush(owner, field);
+    const current = this.get(owner);
     const remaining = Object.fromEntries(
       Object.entries(current).filter(
         ([field, value]) => JSON.stringify(values[field]) !== JSON.stringify(value),
       ),
     );
-    this.owners.set(captured.ownerRef, remaining);
+    this.owners.set(owner, remaining);
+    for (const field of Object.keys(current))
+      if (!(field in remaining)) this.trayNotes.sync(owner, field);
     this.publish();
   }
   restore(snapshot?: JsonObject): void {
@@ -61,14 +110,18 @@ export class CommandDraftStore {
       Array.isArray(snapshot.values)
     )
       return;
-    const current = this.get(snapshot.ownerRef);
+    const owner = snapshot.ownerRef;
+    for (const field of Object.keys(snapshot.values)) this.trayNotes.flush(owner, field);
+    const current = this.get(owner);
     const restored = { ...snapshot.values, ...current };
     for (const [field, value] of Object.entries(snapshot.values)) {
       if (typeof value === "string" && typeof current[field] === "string")
         restored[field] = mergeRestoredDraft(value, current[field]);
       else if (current[field] === undefined) restored[field] = value;
     }
-    this.owners.set(snapshot.ownerRef, restored);
+    this.owners.set(owner, restored);
+    for (const field of Object.keys(snapshot.values))
+      if (restored[field] !== current[field]) this.trayNotes.sync(owner, field);
     this.publish();
     // Drawer-origin commands reopen their drawer through the provider.
     if (snapshot.reopen === undefined)
@@ -84,11 +137,13 @@ export class CommandDraftStore {
     };
   }
   reset(): void {
+    this.trayNotes.reset();
     this.owners.clear();
     this.snapshots.clear();
+    this.plans.clear();
     this.publish();
   }
-  private publish(): void {
+  publish(): void {
     for (const listener of this.listeners) listener();
   }
 }

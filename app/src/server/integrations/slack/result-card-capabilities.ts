@@ -32,6 +32,8 @@ import {
 import {
   prepareResultReviewTransaction,
   prelockResultReviewTransaction,
+  prelockResultReviewReferenceParticipants,
+  resultReviewTransactionAuthorityFences,
 } from "@/server/engine/results/review-locks";
 import { isMcpToolError } from "@/server/engine/mcp-tool-error";
 import { assertCapabilityReviewAuthority } from "../routing/capability-preparation";
@@ -44,6 +46,7 @@ import {
   type AuthorityCheck,
 } from "../routing/registry";
 import { RoutingRefusal } from "../routing/settlement";
+import { normalizeSlackWireframeRefText } from "@/lib/wireframe-ref-ingress";
 import { parseSlackCapabilityValue, slackCapabilityValue } from "./press-normalize";
 
 export const resultEmbedDecisionSchema = z.strictObject({
@@ -88,16 +91,49 @@ export async function resultProjectionForCapability(
   return row ?? null;
 }
 
+function changesFeedback(context: CapabilityAuthorizationContext) {
+  const embed = resultEmbedDecision(context);
+  const state = isJsonObject(context.occurrence.payload)
+    ? (context.occurrence.payload.state ?? null)
+    : null;
+  const block = isJsonObject(state) ? (state.feedback ?? null) : null;
+  const control = isJsonObject(block) ? (block.feedback ?? null) : null;
+  const modalText = isJsonObject(control) ? jsonStringField(control, "value") : null;
+  return {
+    feedback: embed?.feedback ?? modalText,
+    // Embed feedback can carry a generated Result prefix; only the typed note names refs.
+    authored: embed ? (embed.authorControlledFeedback ?? null) : modalText,
+  };
+}
+
+function authoredFeedbackMarkdown(authored: string | null) {
+  return authored === null ? undefined : normalizeSlackWireframeRefText(authored);
+}
+
 async function prepare(
   tx: Tx,
   context: CapabilityAuthorizationContext,
 ): Promise<CapabilityPreparation> {
   const row = await resultProjectionForCapability(tx, context);
   if (!row) return {};
+  const markdown =
+    context.target.kind === "result.request_changes" &&
+    row.attempt.state === "submitted" &&
+    row.result.state === "open" &&
+    row.result.currentAttemptId === row.attempt.id &&
+    context.actor.uncUserId &&
+    !context.actor.machine &&
+    !context.actor.isBot
+      ? authoredFeedbackMarkdown(changesFeedback(context).authored)
+      : undefined;
   const prepared = await prepareResultReviewTransaction(tx, {
     taskId: row.projection.taskId,
     resultId: row.attempt.resultId,
     attemptId: row.attempt.id,
+    humanFeedback:
+      markdown === undefined || !context.actor.uncUserId
+        ? undefined
+        : { userId: context.actor.uncUserId, markdown, externalBestEffort: true },
     decision:
       context.target.kind === "result.accept" || context.target.kind === "result.approve"
         ? "accept"
@@ -105,6 +141,11 @@ async function prepare(
   });
   return {
     review: true,
+    beforeAuthority: (ownerTx) => prelockResultReviewReferenceParticipants(ownerTx, prepared),
+    fences: await resultReviewTransactionAuthorityFences(tx, prepared, {
+      updateInstallationIds:
+        context.target.kind === "result.request_changes" ? [context.occurrence.connectionKey] : [],
+    }),
     async prelock(ownerTx: Tx) {
       try {
         await prelockResultReviewTransaction(ownerTx, prepared);
@@ -274,7 +315,6 @@ async function execute(tx: Tx, context: CapabilityContext): Promise<JsonValue> {
     generation: context.target.generation,
     userId,
   });
-  const embed = resultEmbedDecision(context);
   const commandId = resultReviewCommandId(context);
   const base = {
     taskId: row.projection.taskId,
@@ -307,19 +347,16 @@ async function execute(tx: Tx, context: CapabilityContext): Promise<JsonValue> {
       replayed: "replayed" in committed.outcome ? committed.outcome.replayed : false,
     };
   }
-  const state = isJsonObject(context.occurrence.payload)
-    ? (context.occurrence.payload.state ?? null)
-    : null;
-  const block = isJsonObject(state) ? (state.feedback ?? null) : null;
-  const control = isJsonObject(block) ? (block.feedback ?? null) : null;
-  const feedback =
-    embed?.feedback ?? (isJsonObject(control) ? jsonStringField(control, "value") : null);
+  const { feedback, authored } = changesFeedback(context);
   if (!feedback?.trim() || feedback.length > 100_000) throw new RoutingRefusal("invalid_request");
+  const markdown = authoredFeedbackMarkdown(authored);
   const committed = await requestResultChangesAsMemberInTransaction(tx, {
     ...base,
     action: { kind: "reject_deliverable", ownerKind: "result", ownerId: row.attempt.id },
     feedback,
-    authorControlledFeedback: embed?.authorControlledFeedback ?? feedback,
+    authorControlledFeedback: markdown,
+    grantsDocuments: markdown !== undefined,
+    externalBestEffort: true,
   });
   context.afterCommit((db) => publishResultReviewPostcommit(db, committed.postcommit));
   return { outcome: "changes_requested", replayed: committed.outcome.replayed };
@@ -332,14 +369,9 @@ const handler: CapabilityHandler = {
     const userId = context.actor.uncUserId;
     if (!row || !userId) return { refused: "target_unauthorized" };
     const embed = resultEmbedDecision(context);
-    const state = isJsonObject(context.occurrence.payload)
-      ? (context.occurrence.payload.state ?? null)
-      : null;
-    const block = isJsonObject(state) ? (state.feedback ?? null) : null;
-    const control = isJsonObject(block) ? (block.feedback ?? null) : null;
-    const feedback =
-      embed?.feedback ?? (isJsonObject(control) ? jsonStringField(control, "value") : null);
+    const { feedback, authored } = changesFeedback(context);
     if (!feedback?.trim() || feedback.length > 100_000) return { refused: "invalid_request" };
+    const markdown = authoredFeedbackMarkdown(authored);
     await prevalidateMemberResultChanges(db, {
       taskId: row.projection.taskId,
       resultId: row.attempt.resultId,
@@ -348,7 +380,9 @@ const handler: CapabilityHandler = {
       commandId: embed?.commandId ?? `slack-prevalidate:${context.target.targetId}`,
       action: { kind: "reject_deliverable", ownerKind: "result", ownerId: row.attempt.id },
       feedback,
-      authorControlledFeedback: embed?.authorControlledFeedback ?? feedback,
+      authorControlledFeedback: markdown,
+      grantsDocuments: markdown !== undefined,
+      externalBestEffort: true,
     });
     return undefined;
   },

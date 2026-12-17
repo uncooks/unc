@@ -87,8 +87,17 @@ fn token() -> Credential {
 /// Hostile global git config (what an agent can write to `~/.gitconfig`),
 /// installed once per test binary through libgit2's global search path.
 fn hostile_global_config() -> &'static Path {
-    static DIR: OnceLock<tempfile::TempDir> = OnceLock::new();
-    DIR.get_or_init(|| {
+    hostile_global().0.path()
+}
+
+/// The listener the hostile global config names as `http.proxy`.
+fn hostile_global_proxy() -> &'static CaptureListener {
+    &hostile_global().1
+}
+
+fn hostile_global() -> &'static (tempfile::TempDir, CaptureListener) {
+    static GLOBAL: OnceLock<(tempfile::TempDir, CaptureListener)> = OnceLock::new();
+    GLOBAL.get_or_init(|| {
         let dir = tempfile::tempdir().unwrap();
         let capture = CaptureListener::start();
         let marker = dir.path().join("global-helper-ran");
@@ -96,6 +105,7 @@ fn hostile_global_config() -> &'static Path {
             dir.path().join(".gitconfig"),
             format!(
                 "[http]\n\tproxy = http://127.0.0.1:{}\n\tsslVerify = false\n\
+                 \tfollowRedirects = true\n\
                  [credential]\n\thelper = \"!touch {}\"\n\
                  [core]\n\thooksPath = {}\n",
                 capture.port,
@@ -104,14 +114,12 @@ fn hostile_global_config() -> &'static Path {
             ),
         )
         .unwrap();
-        std::mem::forget(capture);
         // SAFETY: test-only global option, set once.
         unsafe {
             git2::opts::set_search_path(git2::ConfigLevel::Global, dir.path()).unwrap();
         }
-        dir
+        (dir, capture)
     })
-    .path()
 }
 
 /// A runtime bare clone of `forge`'s `name` repo.
@@ -2362,6 +2370,7 @@ fn preparation_cancellation_stops_retry_and_backoff() {
         },
         None,
         Some(&control),
+        LateSuccess::Refuse,
         || {
             calls += 1;
             cancel.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -2725,6 +2734,335 @@ fn default_budget_only_without_caller_bounds() {
     );
 }
 
+/// Clears the fetch seams when a test ends, panics included.
+struct ResetSeams;
+
+impl Drop for ResetSeams {
+    fn drop(&mut self) {
+        seams::DEADLINE_EXPIRED.with(|expired| expired.set(false));
+        let hook = seams::TRANSFER_PROGRESS.with(|hook| hook.borrow_mut().take());
+        drop(hook);
+        seams::ENV.with(|env| env.borrow_mut().clear());
+    }
+}
+
+fn force_deadline_expired(expired: bool) {
+    seams::DEADLINE_EXPIRED.with(|flag| flag.set(expired));
+}
+
+fn on_transfer_progress(hook: impl FnMut(&git2::Progress<'_>) + 'static) {
+    seams::TRANSFER_PROGRESS.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
+}
+
+fn test_control(deadline: Instant, cancelled: bool) -> OperationControl {
+    OperationControl {
+        deadline,
+        cancelled: vec![std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            cancelled,
+        ))],
+        progress: None,
+    }
+}
+
+#[test]
+fn only_cancellation_stops_a_fetch_that_resolves_deltas() {
+    let _reset = ResetSeams;
+    let later = Instant::now() + Duration::from_secs(60);
+    let live = FetchDeadline(later);
+    let elapsed = FetchDeadline(Instant::now());
+    let open = test_control(later, false);
+    let expired = test_control(Instant::now(), false);
+    let cancelled = test_control(later, true);
+    let cases = [
+        (false, None, None, true),
+        (false, Some(live), Some(&open), true),
+        (false, Some(elapsed), None, false),
+        (false, Some(elapsed), Some(&open), false),
+        (false, None, Some(&expired), false),
+        (false, Some(live), Some(&cancelled), false),
+        (true, None, None, true),
+        (true, Some(live), Some(&open), true),
+        (true, Some(elapsed), None, true),
+        (true, Some(elapsed), Some(&expired), true),
+        (true, None, Some(&cancelled), false),
+        (true, Some(live), Some(&cancelled), false),
+    ];
+    for (case, (indexing, deadline, control, expected)) in cases.into_iter().enumerate() {
+        assert_eq!(
+            may_continue(indexing, deadline, control),
+            expected,
+            "case {case}: indexing={indexing}"
+        );
+    }
+
+    // The seam elapses every deadline and leaves cancellation alone.
+    force_deadline_expired(true);
+    assert!(!live.active());
+    assert!(live.check().is_err());
+    assert!(live.check_git().is_err());
+    assert!(!open.active());
+    assert!(!open.cancelled());
+    assert!(cancelled.cancelled());
+    assert!(!may_continue(false, Some(live), Some(&open)));
+    assert!(may_continue(true, Some(live), Some(&open)));
+    assert!(!may_continue(true, Some(live), Some(&cancelled)));
+}
+
+#[test]
+fn late_success_is_kept_only_when_accepted() {
+    let _reset = ResetSeams;
+    let later = || Instant::now() + Duration::from_secs(60);
+    for late_success in [LateSuccess::Accept, LateSuccess::Refuse] {
+        // The deadline elapses, the control's deadline elapses, or a
+        // cancellation flag is set while the attempt runs.
+        for stop in ["deadline", "control deadline", "cancel"] {
+            let operation = test_control(later(), false);
+            let (deadline, control) = match stop {
+                "deadline" => (Some(FetchDeadline(later())), None),
+                _ => (None, Some(&operation)),
+            };
+            let mut calls = 0;
+            let result = with_retry_control("fetch", FAST, deadline, control, late_success, || {
+                calls += 1;
+                match stop {
+                    "cancel" => control.unwrap().cancelled[0]
+                        .store(true, std::sync::atomic::Ordering::SeqCst),
+                    _ => force_deadline_expired(true),
+                }
+                Ok(7)
+            });
+            force_deadline_expired(false);
+            assert_eq!((calls, result.attempts), (1, 1), "{late_success:?} {stop}");
+            match (late_success, stop) {
+                (LateSuccess::Accept, "deadline" | "control deadline") => {
+                    assert_eq!(result.result.unwrap(), 7, "{stop}")
+                }
+                (LateSuccess::Accept | LateSuccess::Refuse, _) => {
+                    let error = result.result.unwrap_err();
+                    assert!(
+                        error.to_string().contains("deadline elapsed"),
+                        "{stop}: {error}"
+                    );
+                    assert_eq!(error.error_class(), crate::types::ErrorClass::Transient);
+                }
+            }
+        }
+
+        // A failed attempt reports the deadline and starts no retry.
+        let mut calls = 0;
+        let result = with_retry_control(
+            "fetch",
+            FAST,
+            Some(FetchDeadline(later())),
+            None,
+            late_success,
+            || {
+                calls += 1;
+                force_deadline_expired(true);
+                Err::<(), _>(git2::Error::new(
+                    ErrorCode::GenericError,
+                    ErrorClass::Net,
+                    "connection reset",
+                ))
+            },
+        );
+        force_deadline_expired(false);
+        assert_eq!((calls, result.attempts), (1, 1), "{late_success:?}");
+        let error = result.result.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("fetch: FetchRepo execution deadline elapsed"),
+            "{late_success:?}: {error}"
+        );
+
+        // No attempt starts after the deadline.
+        let result = with_retry_control(
+            "fetch",
+            FAST,
+            Some(FetchDeadline(Instant::now())),
+            None,
+            late_success,
+            || -> Result<(), git2::Error> { panic!("an attempt started after the deadline") },
+        );
+        assert_eq!(result.attempts, 0);
+        assert!(result.result.is_err());
+    }
+}
+
+/// A forge repo, `clones` runtime clones with fresh tracking refs, then two
+/// origin commits on `main` that each rewrite a ~64 KiB text file, so the
+/// pack a fetch of `main` receives holds deltas. Returns the forge, the
+/// clones, and origin's `main` before and after the commits.
+fn forge_with_delta_pack(
+    clones: usize,
+) -> (
+    TestForge,
+    Vec<(tempfile::TempDir, std::path::PathBuf)>,
+    String,
+    String,
+) {
+    let forge = TestForge::start(ForgeOptions::default());
+    seed_repo(&forge, "repo");
+    let clones: Vec<_> = (0..clones)
+        .map(|_| {
+            let (dir, bare) = runtime_clone(&forge, "repo");
+            fetch(&bare, &forge.url("repo"), &token(), FAST)
+                .result
+                .unwrap();
+            (dir, bare)
+        })
+        .collect();
+    let origin = forge.repo_path("repo");
+    let before = ref_id(&origin, "refs/heads/main");
+    let text = |revision: usize| -> String {
+        (0..2048)
+            .map(|line| {
+                if line % 512 == 0 {
+                    format!("line {line:05} at revision {revision}\n")
+                } else {
+                    format!("line {line:05} of the delta fixture\n")
+                }
+            })
+            .collect()
+    };
+    commit_file(&origin, "main", "large.txt", &text(1));
+    let after = commit_file(&origin, "main", "large.txt", &text(2));
+    (forge, clones, before, after)
+}
+
+/// How a test bounds a bare-clone fetch: a `FetchDeadline` or an
+/// `OperationControl`.
+#[derive(Clone, Copy, Debug)]
+enum FetchBound {
+    Deadline,
+    Control,
+}
+
+fn bounded_fetch(
+    forge: &TestForge,
+    bare: &Path,
+    bound: FetchBound,
+    control: &OperationControl,
+) -> Attempted<()> {
+    match bound {
+        FetchBound::Deadline => fetch_bounded(
+            bare,
+            &forge.url("repo"),
+            &token(),
+            None,
+            FAST,
+            FetchDeadline(Instant::now() + Duration::from_secs(60)),
+        ),
+        FetchBound::Control => {
+            fetch_controlled(bare, &forge.url("repo"), &token(), FAST, Some(control))
+        }
+    }
+}
+
+#[test]
+fn a_deadline_at_the_end_of_pack_receipt_fails_the_fetch_and_keeps_tracking_refs() {
+    let (forge, clones, before, _) = forge_with_delta_pack(2);
+    for (bound, (_dir, bare)) in [FetchBound::Deadline, FetchBound::Control]
+        .into_iter()
+        .zip(&clones)
+    {
+        let _reset = ResetSeams;
+        let received = std::rc::Rc::new(Cell::new(false));
+        let resolving = std::rc::Rc::new(Cell::new(false));
+        on_transfer_progress({
+            let (received, resolving) = (received.clone(), resolving.clone());
+            move |stats| {
+                if stats.total_deltas() > 0 {
+                    resolving.set(true);
+                } else if stats.total_objects() > 0
+                    && stats.received_objects() == stats.total_objects()
+                {
+                    received.set(true);
+                    force_deadline_expired(true);
+                }
+            }
+        });
+        let control = test_control(Instant::now() + Duration::from_secs(60), false);
+        let result = bounded_fetch(&forge, bare, bound, &control);
+        assert!(received.get(), "{bound:?}: the whole pack arrived");
+        assert!(
+            !resolving.get(),
+            "{bound:?}: aborted before delta resolution"
+        );
+        let error = result.result.unwrap_err();
+        assert!(
+            error.to_string().contains("deadline elapsed"),
+            "{bound:?}: {error}"
+        );
+        assert_eq!(error.error_class(), crate::types::ErrorClass::Transient);
+        assert_eq!(
+            result.attempts, 1,
+            "{bound:?}: no attempt after the deadline"
+        );
+        assert_eq!(
+            ref_id(bare, "refs/remotes/origin/main"),
+            before,
+            "{bound:?}"
+        );
+    }
+}
+
+#[test]
+fn a_deadline_during_delta_resolution_lets_the_fetch_finish() {
+    let (forge, clones, before, after) = forge_with_delta_pack(2);
+    for (bound, (_dir, bare)) in [FetchBound::Deadline, FetchBound::Control]
+        .into_iter()
+        .zip(&clones)
+    {
+        let _reset = ResetSeams;
+        let resolving = std::rc::Rc::new(Cell::new(false));
+        on_transfer_progress({
+            let resolving = resolving.clone();
+            move |stats| {
+                if stats.total_deltas() > 0 && !resolving.get() {
+                    resolving.set(true);
+                    force_deadline_expired(true);
+                }
+            }
+        });
+        let control = test_control(Instant::now() + Duration::from_secs(60), false);
+        assert_eq!(ref_id(bare, "refs/remotes/origin/main"), before);
+        let result = bounded_fetch(&forge, bare, bound, &control);
+        assert!(resolving.get(), "{bound:?}: the pack must hold deltas");
+        result
+            .result
+            .unwrap_or_else(|error| panic!("{bound:?}: {error}"));
+        assert_eq!(result.attempts, 1, "{bound:?}");
+        assert_eq!(ref_id(bare, "refs/remotes/origin/main"), after, "{bound:?}");
+    }
+}
+
+#[test]
+fn a_cancel_during_delta_resolution_fails_the_fetch() {
+    let _reset = ResetSeams;
+    let (forge, clones, before, _) = forge_with_delta_pack(1);
+    let (_dir, bare) = &clones[0];
+    let control = test_control(Instant::now() + Duration::from_secs(60), false);
+    let cancel = control.cancelled[0].clone();
+    let resolving = std::rc::Rc::new(Cell::new(false));
+    on_transfer_progress({
+        let resolving = resolving.clone();
+        move |stats| {
+            if stats.total_deltas() > 0 {
+                resolving.set(true);
+                cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    });
+    let result = fetch_controlled(bare, &forge.url("repo"), &token(), FAST, Some(&control));
+    assert!(resolving.get(), "the pack must hold deltas");
+    let error = result.result.unwrap_err();
+    assert!(error.to_string().contains("cancelled"), "{error}");
+    assert_eq!(result.attempts, 1);
+    assert_eq!(ref_id(bare, "refs/remotes/origin/main"), before);
+}
+
 #[test]
 fn start_point_sha_fetches_non_tip_from_local_bare_remote() {
     let dir = tempfile::tempdir().unwrap();
@@ -2970,6 +3308,418 @@ fn same_host_redirect_cannot_connect_to_another_repository() {
     );
 }
 
+fn seed_candidate(branch: &str, commit: u8, time: i64) -> SeedCandidate {
+    SeedCandidate {
+        branch: branch.to_owned(),
+        commit: Oid::from_bytes(&[commit; 20]).unwrap(),
+        time,
+    }
+}
+
+fn oids(bytes: impl IntoIterator<Item = u8>) -> Vec<Oid> {
+    bytes
+        .into_iter()
+        .map(|byte| Oid::from_bytes(&[byte; 20]).unwrap())
+        .collect()
+}
+
+#[test]
+fn seeds_put_the_default_branch_first_then_the_newest_tips() {
+    let candidates = [
+        seed_candidate("old", 1, 100),
+        seed_candidate("main", 2, 50),
+        seed_candidate("new", 3, 300),
+        seed_candidate("tie-b", 4, 200),
+        seed_candidate("tie-a", 5, 200),
+        seed_candidate("same-commit-as-new", 3, 300),
+    ];
+    assert_eq!(
+        select_seeds(&candidates, Some("main")),
+        oids([2, 3, 5, 4, 1])
+    );
+    // Without a default branch among the candidates: newest first, ties by
+    // branch name.
+    assert_eq!(select_seeds(&candidates, None), oids([3, 5, 4, 1, 2]));
+    assert_eq!(
+        select_seeds(&candidates, Some("absent")),
+        oids([3, 5, 4, 1, 2])
+    );
+    assert!(select_seeds(&[], Some("main")).is_empty());
+}
+
+#[test]
+fn seeds_stop_at_the_cap_and_keep_the_default_branch() {
+    let mut candidates: Vec<SeedCandidate> = (1..=30u8)
+        .map(|n| seed_candidate(&format!("dev/{n:02}"), n, 1_000 + i64::from(n)))
+        .collect();
+    candidates.push(seed_candidate("main", 100, 0));
+    let seeds = select_seeds(&candidates, Some("main"));
+    assert_eq!(seeds.len(), NEGOTIATION_SEED_CAP);
+    // `main`, then the 19 newest `dev` tips.
+    assert_eq!(seeds, oids(std::iter::once(100).chain((12..=30).rev())));
+    // Duplicate commits do not use up the cap.
+    let mut repeated = candidates.clone();
+    repeated.extend((1..=30u8).map(|n| seed_candidate(&format!("copy/{n:02}"), n, 5_000)));
+    assert_eq!(
+        select_seeds(&repeated, Some("main")).len(),
+        NEGOTIATION_SEED_CAP
+    );
+}
+
+#[test]
+fn negotiated_refspecs_are_the_forced_tracking_forms() {
+    for refspec in [
+        "+refs/heads/*:refs/remotes/origin/*",
+        "+refs/heads/main:refs/remotes/origin/main",
+        "+refs/heads/release/v1:refs/remotes/origin/release/v1",
+    ] {
+        assert!(TrackingRefspec::parse(refspec).is_ok(), "{refspec}");
+    }
+    for refspec in [
+        "refs/heads/*:refs/remotes/origin/*",
+        "+refs/heads/*:refs/heads/*",
+        "+refs/tags/*:refs/tags/*",
+        "+refs/heads/*:refs/remotes/origin/main",
+        "+refs/heads/a*:refs/remotes/origin/a*",
+        "+refs/heads/main",
+        "0123456789abcdef0123456789abcdef01234567",
+    ] {
+        assert!(TrackingRefspec::parse(refspec).is_err(), "{refspec}");
+    }
+    let glob = TrackingRefspec::parse("+refs/heads/*:refs/remotes/origin/*").unwrap();
+    assert_eq!(
+        glob.destination_of(b"refs/heads/a/b").as_deref(),
+        Some(&b"refs/remotes/origin/a/b"[..])
+    );
+    assert_eq!(
+        glob.destination_of(b"refs/heads/caf\xe9").as_deref(),
+        Some(&b"refs/remotes/origin/caf\xe9"[..])
+    );
+    assert_eq!(glob.destination_of(b"refs/tags/v1"), None);
+    assert_eq!(
+        glob.source_of(b"refs/remotes/origin/HEAD").as_deref(),
+        Some(&b"refs/heads/HEAD"[..])
+    );
+    let exact = TrackingRefspec::parse("+refs/heads/main:refs/remotes/origin/main").unwrap();
+    assert_eq!(exact.destination_of(b"refs/heads/main/x"), None);
+}
+
+/// A commit in `repo` whose tree is `base`'s tree (empty without one) plus
+/// `files`, committed at `time`; `branch` points at it when given.
+fn commit_at(
+    repo: &git2::Repository,
+    branch: Option<&str>,
+    base: Option<Oid>,
+    parents: &[Oid],
+    files: &[(String, String)],
+    time: i64,
+) -> Oid {
+    let base_tree = base.map(|oid| repo.find_commit(oid).unwrap().tree().unwrap());
+    let mut builder = repo.treebuilder(base_tree.as_ref()).unwrap();
+    for (path, content) in files {
+        let blob = repo.blob(content.as_bytes()).unwrap();
+        builder.insert(path, blob, 0o100644).unwrap();
+    }
+    let tree = repo.find_tree(builder.write().unwrap()).unwrap();
+    let signature = git2::Signature::new("t", "t@example.com", &git2::Time::new(time, 0)).unwrap();
+    let parents: Vec<git2::Commit<'_>> = parents
+        .iter()
+        .map(|oid| repo.find_commit(*oid).unwrap())
+        .collect();
+    let parents: Vec<&git2::Commit<'_>> = parents.iter().collect();
+    let message = files.first().map_or("commit", |(path, _)| path.as_str());
+    let oid = repo
+        .commit(None, &signature, &signature, message, &tree, &parents)
+        .unwrap();
+    if let Some(branch) = branch {
+        repo.reference(&format!("refs/heads/{branch}"), oid, true, "test")
+            .unwrap();
+    }
+    oid
+}
+
+/// Writes a commit-graph of `bare` in the format libgit2 reads: without
+/// generation-data chunks, which libgit2 rejects as unrecognized.
+fn write_commit_graph(bare: &Path) {
+    git(
+        bare,
+        &[
+            "-c",
+            "commitGraph.generationVersion=1",
+            "commit-graph",
+            "write",
+            "--reachable",
+        ],
+    );
+    assert!(bare.join("objects/info/commit-graph").is_file());
+}
+
+#[test]
+fn a_negotiation_repository_walks_only_its_seeds() {
+    for commit_graph in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let real = Repository::init_bare(dir.path()).unwrap();
+        let file = |name: &str| vec![(name.to_owned(), name.to_owned())];
+        let root = commit_at(&real, None, None, &[], &file("root"), 1_000);
+        let middle = commit_at(&real, None, Some(root), &[root], &file("middle"), 2_000);
+        let tip = commit_at(
+            &real,
+            Some("x"),
+            Some(middle),
+            &[middle],
+            &file("tip"),
+            3_000,
+        );
+        let side = commit_at(&real, Some("y"), Some(root), &[root], &file("side"), 4_000);
+        let merge = commit_at(
+            &real,
+            Some("z"),
+            Some(tip),
+            &[tip, side],
+            &file("merge"),
+            5_000,
+        );
+        if commit_graph {
+            write_commit_graph(dir.path());
+        }
+        // Candidates `tip` and `side`; only `tip` is a seed. `merge` is a
+        // ref of the bare clone, not of the negotiation repository.
+        let scratch = NegotiationRepo::create(&real, &[tip, side], &[tip]).unwrap();
+        let mut walk = scratch.repo.revwalk().unwrap();
+        walk.push_glob("refs/*").unwrap();
+        let walked: Vec<Oid> = walk.map(Result::unwrap).collect();
+        assert_eq!(walked, [tip], "commit-graph={commit_graph}");
+        // The bare clone's objects are shared, history and all.
+        assert!(scratch.repo.find_commit(merge).is_ok());
+        // The caller's handle keeps its own graph-backed, ungrafted view.
+        let mut walk = real.revwalk().unwrap();
+        walk.push(tip).unwrap();
+        assert_eq!(walk.count(), 3, "commit-graph={commit_graph}");
+        let path = scratch.repo.path().to_owned();
+        drop(scratch);
+        assert!(!path.exists());
+    }
+}
+
+const EXTRA_ROOT_COMMITS: usize = 30;
+const NEWER_BRANCHES: usize = 24;
+
+/// A forge `repo` whose `main` merged a second root history of
+/// [`EXTRA_ROOT_COMMITS`] commits, three objects each, which no other branch
+/// reaches. [`NEWER_BRANCHES`] `dev/NN` branches fork from the seed commit,
+/// each with two commits newer than `main`, so a date-ordered walk over a
+/// clone's refs reaches 20 `dev` commits before `main`. Returns the forge, the
+/// object count of the second history and `main`'s commit time.
+fn forge_with_extra_root() -> (TestForge, usize, i64) {
+    let forge = TestForge::start(ForgeOptions::default());
+    seed_repo(&forge, "repo");
+    let origin = git2::Repository::open_bare(forge.repo_path("repo")).unwrap();
+    let seed = origin.refname_to_id("refs/heads/main").unwrap();
+    let time = origin.find_commit(seed).unwrap().time().seconds() + 10_000;
+    let mut extra: Option<Oid> = None;
+    let mut files = Vec::new();
+    for n in 0..EXTRA_ROOT_COMMITS {
+        let file = (format!("extra-{n:02}.txt"), format!("extra root {n}\n"));
+        let parents: Vec<Oid> = extra.into_iter().collect();
+        extra = Some(commit_at(
+            &origin,
+            None,
+            extra,
+            &parents,
+            std::slice::from_ref(&file),
+            time - 5_000 + n as i64,
+        ));
+        files.push(file);
+    }
+    commit_at(
+        &origin,
+        Some("main"),
+        Some(seed),
+        &[seed, extra.unwrap()],
+        &files,
+        time,
+    );
+    for n in 0..NEWER_BRANCHES {
+        let branch = format!("dev/{n:02}");
+        let first = commit_at(
+            &origin,
+            None,
+            Some(seed),
+            &[seed],
+            &[(format!("dev-{n:02}-a.txt"), format!("{branch} a\n"))],
+            time + 100 + n as i64,
+        );
+        commit_at(
+            &origin,
+            Some(&branch),
+            Some(first),
+            &[first],
+            &[(format!("dev-{n:02}-b.txt"), format!("{branch} b\n"))],
+            time + 200 + n as i64,
+        );
+    }
+    (forge, 3 * EXTRA_ROOT_COMMITS, time)
+}
+
+/// Advance `branch` of `origin` by one commit adding `path`, at `time`.
+fn advance_at(origin: &Path, branch: &str, path: &str, time: i64) -> String {
+    let repo = git2::Repository::open_bare(origin).unwrap();
+    let tip = repo.refname_to_id(&format!("refs/heads/{branch}")).unwrap();
+    commit_at(
+        &repo,
+        Some(branch),
+        Some(tip),
+        &[tip],
+        &[(path.to_owned(), format!("{branch} {path}\n"))],
+        time,
+    )
+    .to_string()
+}
+
+fn pack_indexes(bare: &Path) -> std::collections::BTreeSet<std::path::PathBuf> {
+    std::fs::read_dir(bare.join("objects/pack"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "idx"))
+        .collect()
+}
+
+/// Objects in the packs `bare` gained since `before`, from the last entry of
+/// each new version-2 index's fanout table.
+fn objects_in_new_packs(
+    bare: &Path,
+    before: &std::collections::BTreeSet<std::path::PathBuf>,
+) -> usize {
+    pack_indexes(bare)
+        .difference(before)
+        .map(|index| {
+            let bytes = std::fs::read(index).unwrap();
+            assert_eq!(&bytes[..8], b"\xfftOc\0\0\0\x02", "{}", index.display());
+            let last = 8 + 255 * 4;
+            u32::from_be_bytes(bytes[last..last + 4].try_into().unwrap()) as usize
+        })
+        .sum()
+}
+
+fn tracking_fetch_direct(bare: &Path, url: &str) {
+    let repo = Repository::open_bare(bare).unwrap();
+    fetch_attempt(
+        &repo,
+        url,
+        &token(),
+        &["+refs/heads/*:refs/remotes/origin/*"],
+        AutotagOption::Auto,
+        Some(FetchDeadline(Instant::now() + Duration::from_secs(60))),
+        None,
+        DeadlineScope::WholeAttempt,
+        Transfer::Direct,
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_fetch_offers_the_default_branch_behind_many_newer_branches() {
+    let (forge, extra_objects, time) = forge_with_extra_root();
+    let url = forge.url("repo");
+    let clone = |fetched: bool, commit_graph: bool| {
+        let (dir, bare) = runtime_clone(&forge, "repo");
+        if fetched {
+            fetch(&bare, &url, &token(), FAST).result.unwrap();
+        }
+        if commit_graph {
+            write_commit_graph(&bare);
+        }
+        (dir, bare)
+    };
+    // Tracking refs from an earlier fetch; only the clone's local branches;
+    // and tracking refs with a commit-graph, which libgit2's walk reads
+    // parents from.
+    let negotiated = [
+        ("tracking refs", clone(true, false)),
+        ("after clone", clone(false, false)),
+        ("commit-graph", clone(true, true)),
+    ];
+    let direct = [
+        ("tracking refs", clone(true, false)),
+        ("after clone", clone(false, false)),
+    ];
+    let next = advance_at(&forge.repo_path("repo"), "main", "next.txt", time + 1_000);
+
+    for (case, (_dir, bare)) in &negotiated {
+        let before = pack_indexes(bare);
+        fetch(bare, &url, &token(), FAST).result.unwrap();
+        let received = objects_in_new_packs(bare, &before);
+        assert!(
+            received < extra_objects,
+            "{case}: {received} objects, the second root has {extra_objects}"
+        );
+        assert_eq!(ref_id(bare, "refs/remotes/origin/main"), next, "{case}");
+    }
+    // libgit2's own negotiation offers 20 `dev` commits and stops there, so
+    // the remote resends the second root's history.
+    for (case, (_dir, bare)) in &direct {
+        let before = pack_indexes(bare);
+        tracking_fetch_direct(bare, &url);
+        let received = objects_in_new_packs(bare, &before);
+        assert!(
+            received >= extra_objects,
+            "{case}: {received} objects, the second root has {extra_objects}"
+        );
+        assert_eq!(ref_id(bare, "refs/remotes/origin/main"), next, "{case}");
+    }
+}
+
+/// `name -> target` of the direct refs under `prefix`.
+fn direct_refs(repo: &Path, prefix: &str) -> std::collections::BTreeMap<String, String> {
+    let repo = git2::Repository::open_bare(repo).unwrap();
+    let refs = repo
+        .references_glob(&format!("{prefix}*"))
+        .unwrap()
+        .flatten()
+        .filter_map(|reference| {
+            let name = reference.name().ok()?.strip_prefix(prefix)?.to_owned();
+            Some((name, reference.target()?.to_string()))
+        })
+        .collect();
+    refs
+}
+
+#[test]
+fn a_fetch_applies_more_updated_branches_than_it_offers_haves() {
+    let (forge, _, time) = forge_with_extra_root();
+    let url = forge.url("repo");
+    let origin = forge.repo_path("repo");
+    let (_dir, bare) = runtime_clone(&forge, "repo");
+    fetch(&bare, &url, &token(), FAST).result.unwrap();
+
+    for n in 0..NEWER_BRANCHES {
+        advance_at(
+            &origin,
+            &format!("dev/{n:02}"),
+            &format!("dev-{n:02}-c.txt"),
+            time + 2_000 + n as i64,
+        );
+    }
+    advance_at(&origin, "main", "next.txt", time + 3_000);
+    git(&origin, &["branch", "fresh", "dev/00"]);
+    git(&origin, &["branch", "-D", "feature"]);
+    fetch(&bare, &url, &token(), FAST).result.unwrap();
+
+    let tracking = direct_refs(&bare, "refs/remotes/origin/");
+    assert_eq!(tracking, direct_refs(&origin, "refs/heads/"));
+    assert!(tracking.len() > NEGOTIATION_SEED_CAP);
+    let local = Repository::open_bare(&bare).unwrap();
+    assert_eq!(
+        local
+            .find_reference("refs/remotes/origin/HEAD")
+            .unwrap()
+            .symbolic_target()
+            .unwrap(),
+        Some("refs/remotes/origin/main")
+    );
+}
+
 #[test]
 fn verified_transport_streams_git_and_reprobes_after_reassignment() {
     let forge = TestForge::start(ForgeOptions::default());
@@ -3045,4 +3795,359 @@ fn verified_transport_streams_git_and_reprobes_after_reassignment() {
         "no Git request may follow the failed retry probe: {:?}",
         &traffic[before..]
     );
+}
+
+#[test]
+fn a_fetch_applies_branches_prunes_and_follows_only_new_tags() {
+    let forge = TestForge::start(ForgeOptions::default());
+    seed_repo(&forge, "repo");
+    let url = forge.url("repo");
+    let origin = forge.repo_path("repo");
+    git(&origin, &["tag", "kept", "main"]);
+    let (_dir, bare) = runtime_clone(&forge, "repo");
+    fetch(&bare, &url, &token(), FAST).result.unwrap();
+    let kept = ref_id(&bare, "refs/tags/kept");
+    let feature = ref_id(&bare, "refs/remotes/origin/feature");
+
+    let main = commit_on(&origin, "main", "advance");
+    git(&origin, &["tag", "-f", "kept", "main"]);
+    git(&origin, &["tag", "fresh", "main"]);
+    git(
+        &origin,
+        &["tag", "-a", "annotated", "-m", "annotated", "main"],
+    );
+    git(&origin, &["branch", "topic", "main"]);
+    let topic = commit_on(&origin, "topic", "topic");
+    git(&origin, &["branch", "unmerged", "main"]);
+    let unreached = commit_on(&origin, "unmerged", "unreached");
+    git(&origin, &["tag", "unreached", &unreached]);
+    git(&origin, &["branch", "-D", "unmerged", "feature"]);
+
+    // An exact refresh of a branch origin no longer has fails and leaves its
+    // tracking ref to the next full fetch.
+    let error = fetch_branch(&bare, &url, &token(), "feature", FAST)
+        .result
+        .expect_err("origin has no feature");
+    assert!(
+        error
+            .to_string()
+            .contains("requested remote branch not found"),
+        "{error}"
+    );
+    assert_eq!(ref_id(&bare, "refs/remotes/origin/feature"), feature);
+
+    fetch(&bare, &url, &token(), FAST).result.unwrap();
+    let local = Repository::open_bare(&bare).unwrap();
+    assert_eq!(ref_id(&bare, "refs/remotes/origin/main"), main);
+    assert_eq!(ref_id(&bare, "refs/remotes/origin/topic"), topic);
+    assert_eq!(
+        local
+            .refname_to_id("refs/remotes/origin/feature")
+            .unwrap_err()
+            .code(),
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        local
+            .find_reference("refs/remotes/origin/HEAD")
+            .unwrap()
+            .symbolic_target()
+            .unwrap(),
+        Some("refs/remotes/origin/main")
+    );
+    // New tags on fetched commits arrive; an existing tag keeps its value and
+    // a tag on a commit the fetch did not bring stays away.
+    assert_eq!(ref_id(&bare, "refs/tags/fresh"), main);
+    assert_eq!(
+        ref_id(&bare, "refs/tags/annotated"),
+        ref_id(&origin, "refs/tags/annotated")
+    );
+    assert_eq!(ref_id(&bare, "refs/tags/kept"), kept);
+    assert_ne!(ref_id(&origin, "refs/tags/kept"), kept);
+    assert_eq!(
+        local
+            .refname_to_id("refs/tags/unreached")
+            .unwrap_err()
+            .code(),
+        ErrorCode::NotFound
+    );
+
+    // A fetch without tags applies none.
+    git(&origin, &["tag", "untracked", "topic"]);
+    let topic = commit_on(&origin, "topic", "topic again");
+    fetch_branch(&bare, &url, &token(), "topic", FAST)
+        .result
+        .unwrap();
+    assert_eq!(ref_id(&bare, "refs/remotes/origin/topic"), topic);
+    assert_eq!(
+        local
+            .refname_to_id("refs/tags/untracked")
+            .unwrap_err()
+            .code(),
+        ErrorCode::NotFound
+    );
+}
+
+/// Runs the git CLI in `dir` with `args`, which may hold ref names that are
+/// not UTF-8. Returns stdout when git succeeded.
+fn git_raw(dir: &Path, args: &[&[u8]]) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args.iter().map(|arg| std::ffi::OsStr::from_bytes(arg)))
+        .output()
+        .unwrap();
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Points the ref `name`, given as raw bytes, at `target` in `repo`.
+fn update_raw_ref(repo: &Path, name: &[u8], target: &str) {
+    git_raw(repo, &[b"update-ref", name, target.as_bytes()]).expect("git update-ref");
+}
+
+/// The target of the ref `name`, given as raw bytes, in `repo`.
+fn raw_ref_id(repo: &Path, name: &[u8]) -> Option<String> {
+    git_raw(repo, &[b"rev-parse", b"--verify", b"--quiet", name])
+}
+
+#[test]
+fn a_remote_with_non_utf8_ref_names_clones_and_fetches_every_ref() {
+    let forge = TestForge::start(ForgeOptions::default());
+    let feature = seed_repo(&forge, "repo");
+    let url = forge.url("repo");
+    let origin = forge.repo_path("repo");
+    let main = ref_id(&origin, "refs/heads/main");
+    // A branch and a tag migrated from a Latin-1 repository: `café` with
+    // `é` as the single byte 0xE9.
+    update_raw_ref(&origin, b"refs/heads/caf\xe9", &main);
+    update_raw_ref(&origin, b"refs/tags/caf\xe9", &main);
+
+    // A clone transfers directly; libgit2 applies every advertised ref, as
+    // `git clone --bare` does.
+    let (_dir, bare) = runtime_clone(&forge, "repo");
+    let branches = |pairs: &[(&str, &str)]| -> std::collections::BTreeMap<String, String> {
+        pairs
+            .iter()
+            .map(|(name, oid)| ((*name).to_owned(), (*oid).to_owned()))
+            .collect()
+    };
+    assert_eq!(
+        direct_refs(&bare, "refs/heads/"),
+        branches(&[("feature", &feature), ("main", &main)])
+    );
+    assert_eq!(raw_ref_id(&bare, b"refs/heads/caf\xe9"), Some(main.clone()));
+    assert_eq!(raw_ref_id(&bare, b"refs/tags/caf\xe9"), Some(main.clone()));
+
+    // A full negotiated fetch applies and prunes refs whatever their names'
+    // encoding, as libgit2 does: the non-UTF-8 branch advances and a new
+    // non-UTF-8 tag is followed, and a non-UTF-8 tracking ref whose branch
+    // origin does not advertise is pruned.
+    update_raw_ref(&bare, b"refs/remotes/origin/gon\xe9", &feature);
+    let main = commit_on(&origin, "main", "advance");
+    git(&origin, &["branch", "topic", "main"]);
+    git(&origin, &["tag", "fresh", "main"]);
+    update_raw_ref(&origin, b"refs/heads/caf\xe9", &main);
+    update_raw_ref(&origin, b"refs/tags/fr\xe9sh", &main);
+    fetch(&bare, &url, &token(), FAST).result.unwrap();
+    assert_eq!(
+        direct_refs(&bare, "refs/remotes/origin/"),
+        branches(&[("feature", &feature), ("main", &main), ("topic", &main)])
+    );
+    assert_eq!(ref_id(&bare, "refs/tags/fresh"), main);
+    assert_eq!(
+        raw_ref_id(&bare, b"refs/remotes/origin/caf\xe9"),
+        Some(main.clone())
+    );
+    assert_eq!(raw_ref_id(&bare, b"refs/tags/fr\xe9sh"), Some(main.clone()));
+    assert_eq!(raw_ref_id(&bare, b"refs/remotes/origin/gon\xe9"), None);
+    let origin_head = || {
+        Repository::open_bare(&bare)
+            .unwrap()
+            .find_reference("refs/remotes/origin/HEAD")
+            .unwrap()
+            .symbolic_target_bytes()
+            .map(<[u8]>::to_vec)
+    };
+    assert_eq!(
+        origin_head().as_deref(),
+        Some(&b"refs/remotes/origin/main"[..])
+    );
+
+    // An exact fetch of an unrelated UTF-8 branch updates its tracking ref.
+    let feature = commit_on(&origin, "feature", "feature advance");
+    fetch_branch(&bare, &url, &token(), "feature", FAST)
+        .result
+        .unwrap();
+    assert_eq!(ref_id(&bare, "refs/remotes/origin/feature"), feature);
+
+    // A remote HEAD moved to a non-UTF-8 branch moves `origin/HEAD` with it,
+    // so `origin/HEAD` never names the former default. The local default,
+    // named as UTF-8, is left as it was.
+    git_raw(&origin, &[b"symbolic-ref", b"HEAD", b"refs/heads/caf\xe9"]).unwrap();
+    let local_main = ref_id(&bare, "refs/heads/main");
+    let main = commit_on(&origin, "main", "advance again");
+    fetch(&bare, &url, &token(), FAST).result.unwrap();
+    assert_eq!(ref_id(&bare, "refs/remotes/origin/main"), main);
+    assert_eq!(
+        origin_head().as_deref(),
+        Some(&b"refs/remotes/origin/caf\xe9"[..])
+    );
+    assert_eq!(ref_id(&bare, "refs/heads/main"), local_main);
+    assert_ne!(local_main, main);
+
+    // Once origin deletes the non-UTF-8 branch, the fetch prunes its tracking
+    // ref.
+    git(&origin, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    git_raw(&origin, &[b"update-ref", b"-d", b"refs/heads/caf\xe9"]).unwrap();
+    fetch(&bare, &url, &token(), FAST).result.unwrap();
+    assert_eq!(raw_ref_id(&bare, b"refs/remotes/origin/caf\xe9"), None);
+    assert_eq!(ref_id(&bare, "refs/remotes/origin/main"), main);
+    assert_eq!(
+        origin_head().as_deref(),
+        Some(&b"refs/remotes/origin/main"[..])
+    );
+}
+
+#[test]
+fn a_refresh_past_its_deadline_at_indexing_checks_against_the_moved_base() {
+    let forge = TestForge::start(ForgeOptions::default());
+    let feature = seed_repo(&forge, "repo");
+    let url = forge.url("repo");
+    let origin = forge.repo_path("repo");
+    let clones = [runtime_clone(&forge, "repo"), runtime_clone(&forge, "repo")];
+    for (_dir, bare) in &clones {
+        commit_file(bare, "feature", "large.txt", "the feature's own file\n");
+        check_mergeable(bare, &url, &token(), "feature", "main", None, FAST)
+            .result
+            .expect("the preflight check passes");
+    }
+    // The base moves after the preflight; its pack holds deltas.
+    let text = |revision: usize| -> String {
+        (0..2048)
+            .map(|line| {
+                if line % 512 == 0 {
+                    format!("line {line:05} at revision {revision}\n")
+                } else {
+                    format!("line {line:05} of the delta fixture\n")
+                }
+            })
+            .collect()
+    };
+    commit_file(&origin, "main", "large.txt", &text(1));
+    let moved = commit_file(&origin, "main", "large.txt", &text(2));
+
+    for (operation, (_dir, bare)) in ["check", "push"].into_iter().zip(&clones) {
+        let _reset = ResetSeams;
+        let resolving = std::rc::Rc::new(Cell::new(false));
+        on_transfer_progress({
+            let resolving = resolving.clone();
+            move |stats| {
+                if stats.total_deltas() > 0 && !resolving.get() {
+                    resolving.set(true);
+                    force_deadline_expired(true);
+                }
+            }
+        });
+        let result = match operation {
+            "check" => check_mergeable(bare, &url, &token(), "feature", "main", None, FAST)
+                .result
+                .map(|()| String::new()),
+            _ => checked_push(&forge, bare),
+        };
+        assert!(resolving.get(), "{operation}: the pack must hold deltas");
+        match result {
+            Err(WorktreeCliError::MergeConflict { paths, .. }) => {
+                assert_eq!(paths, ["large.txt".to_string()], "{operation}");
+            }
+            other => panic!("{operation}: expected a merge conflict, got {other:?}"),
+        }
+        assert_eq!(
+            ref_id(bare, "refs/remotes/origin/main"),
+            moved,
+            "{operation}"
+        );
+    }
+    assert!(!forge.events().iter().any(
+        |event| matches!(event, Event::Served { path, .. } if path.contains("git-receive-pack"))
+    ));
+    assert_eq!(
+        forge_ref(&forge, "repo", "refs/heads/feature"),
+        Some(feature)
+    );
+}
+
+#[test]
+fn bare_clone_fetches_use_the_runtime_proxy() {
+    let _reset = ResetSeams;
+    let forge = TestForge::start(ForgeOptions::default());
+    seed_repo(&forge, "repo");
+    let url = forge.url("repo");
+    let (_dir, bare) = runtime_clone(&forge, "repo");
+    let proxy = CaptureListener::start();
+    seams::ENV.with(|env| {
+        *env.borrow_mut() = vec![
+            (
+                "HTTPS_PROXY",
+                Some(format!("http://127.0.0.1:{}", proxy.port)),
+            ),
+            ("https_proxy", None),
+            ("ALL_PROXY", None),
+            ("all_proxy", None),
+            ("NO_PROXY", None),
+            ("no_proxy", None),
+        ]
+    });
+    let served = forge.events().len();
+    let repo = Repository::open_bare(&bare).unwrap();
+    for (attempt, transfer) in [Transfer::Direct, Transfer::Negotiated]
+        .into_iter()
+        .enumerate()
+    {
+        let result = fetch_attempt(
+            &repo,
+            &url,
+            &token(),
+            &["+refs/heads/*:refs/remotes/origin/*"],
+            AutotagOption::Auto,
+            Some(FetchDeadline(Instant::now() + Duration::from_secs(60))),
+            None,
+            DeadlineScope::UntilIndexing,
+            transfer,
+        );
+        assert!(result.is_err(), "{transfer:?}: the proxy drops connections");
+        assert!(proxy.count() > attempt, "{transfer:?}: {}", proxy.count());
+    }
+    assert_eq!(forge.events().len(), served, "{:?}", forge.events());
+}
+
+#[test]
+fn a_fetch_redirected_across_origins_withholds_the_credential_despite_hostile_config() {
+    let target = TestForge::start(ForgeOptions::default());
+    seed_repo(&target, "repo");
+    let (_dir, bare) = runtime_clone(&target, "repo");
+    let redirecting = TestForge::start(ForgeOptions {
+        redirect_to: Some(format!("https://localhost:{}", target.port)),
+        ..Default::default()
+    });
+    let authenticated = target.authenticated_requests();
+    let proxied = hostile_global_proxy().count();
+    let error = fetch(&bare, &redirecting.url("repo"), &token(), FAST)
+        .result
+        .expect_err("cross-origin redirect must not authenticate");
+    assert!(error.to_string().contains("credential withheld"), "{error}");
+    assert_eq!(
+        target.authenticated_requests(),
+        authenticated,
+        "{:?}",
+        target.events()
+    );
+    assert!(redirecting
+        .events()
+        .iter()
+        .all(|event| matches!(event, Event::Redirected { .. })));
+    assert_eq!(hostile_global_proxy().count(), proxied);
 }

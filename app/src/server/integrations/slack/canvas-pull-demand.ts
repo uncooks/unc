@@ -1,10 +1,11 @@
+import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { and, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import {
   documentBindings,
   documents,
   integrationEntities,
-  taskDocumentAttachments,
+  taskAttachments,
 } from "@/server/db/schema";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { collectPostcommitPublication } from "@/server/scheduler/dispatch-collection";
@@ -57,12 +58,12 @@ function demandKey(target: CanvasPullTarget): string | null {
 function targetPredicate(db: AppDb, target: CanvasPullTarget): SQL | undefined {
   if ("taskId" in target) {
     const attached = db
-      .select({ documentId: taskDocumentAttachments.documentId })
-      .from(taskDocumentAttachments)
+      .select({ documentId: taskAttachments.documentId })
+      .from(taskAttachments)
       .where(
         and(
-          eq(taskDocumentAttachments.taskId, target.taskId),
-          isNull(taskDocumentAttachments.revokedAt),
+          eq(taskAttachments.taskId, target.taskId),
+          activeDocumentTaskAttachmentSql(taskAttachments),
         ),
       );
     const owned = db

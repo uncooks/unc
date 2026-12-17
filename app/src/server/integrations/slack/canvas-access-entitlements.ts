@@ -1,10 +1,11 @@
+import { activeDocumentTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import { NormalWorkPreparationChangedError } from "@/server/db/normal-work-authority";
 import { recheckSlackCanvasPublicationSources } from "./canvas-publication-sources";
 import { CanvasDocumentOwnerChangedError } from "./canvas-document-lock";
 import { CanvasLeaseLostError } from "./due-work/canvas-lease";
 import { isDeepStrictEqual } from "node:util";
-import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
 import { requireLiveDocumentRow } from "@/server/db/live-document";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -17,7 +18,7 @@ import {
   slackCanvasBindingState,
   integrationEntities,
   taskChannels,
-  taskDocumentAttachments,
+  taskAttachments,
   taskStates,
   tasks,
 } from "@/server/db/schema";
@@ -254,14 +255,14 @@ async function loadCanvasAccessEntitlements(
     return empty();
   const document = requireLiveDocumentRow(row.document);
   const attachments = await db
-    .select({ taskId: taskDocumentAttachments.taskId, id: taskDocumentAttachments.id })
-    .from(taskDocumentAttachments)
+    .select({ taskId: taskAttachments.taskId, id: taskAttachments.id })
+    .from(taskAttachments)
     .where(
       and(
-        eq(taskDocumentAttachments.documentId, document.id),
-        eq(taskDocumentAttachments.documentProjectId, document.projectId),
-        eq(taskDocumentAttachments.accountId, binding.accountId),
-        isNull(taskDocumentAttachments.revokedAt),
+        eq(taskAttachments.documentId, document.id),
+        eq(taskAttachments.sourceProjectId, document.projectId),
+        eq(taskAttachments.accountId, binding.accountId),
+        activeDocumentTaskAttachmentSql(taskAttachments),
       ),
     );
   const nativeIds = new Set(attachments.map((attachment) => attachment.taskId));

@@ -115,6 +115,7 @@ export async function routeRearmedIntegrationInput(
       await prepareRoutingHumanDocumentRefParticipants(tx, [
         {
           inbox: effective,
+          delivery,
           taskId: task.id,
           projectId: task.projectId,
           machineUserId: task.createdBy,
@@ -240,7 +241,7 @@ export async function routeRearmedIntegrationInput(
       );
       const documents = await attachRoutingHumanDocumentRefs(tx, {
         inbox: effective,
-        deliveryId: delivery.id,
+        delivery: obligation.live,
         mode: "mutation",
         sourceChannelIds: [],
         taskId: task.id,

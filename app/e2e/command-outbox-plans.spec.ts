@@ -18,7 +18,6 @@ import {
 import { blockCommandStorageWrites } from "./helpers/client-storage-block";
 import { addPlanRegionComment } from "./helpers/plan-region-comment";
 
-const TIP = "Select any part of the plan to comment on it.";
 const FEEDBACK = "Please keep the exact plan owner";
 const COMMENT = "Keep this region comment across remounts";
 const cases = ["approve", "reject-feedback", "reject-comments", "comment"] as const;
@@ -62,7 +61,18 @@ test.describe("Plan commands at their transcript destination", () => {
         frames,
         procedure: `task.${kind}`,
         pendingSelector: `[data-testid="local-command-row"][data-command-kind="${kind}"]`,
-        source: () => page.getByText(TIP, { exact: true }),
+        refusalReusesCommandId: true,
+        source: () => {
+          const control =
+            action === "approve"
+              ? page.getByTestId("plan-approve-full-primary")
+              : action === "reject-feedback"
+                ? openCommandDialog(page).getByRole("button", { name: "Reject plan", exact: true })
+                : action === "reject-comments"
+                  ? page.getByTestId("plan-approve-full-reject")
+                  : page.getByRole("button", { name: "Send", exact: true });
+          return control.and(page.locator("button:enabled"));
+        },
         destination: () => localCommandRow(page, kind),
         confirmed: () => page.getByTestId(`transcript-user-act-${variant}`),
         prepare: async () => {
@@ -97,7 +107,7 @@ test.describe("Plan commands at their transcript destination", () => {
                   .click()
               : page
                   .getByRole("button", {
-                    name: action === "reject-comments" ? "Reject" : "Comment",
+                    name: action === "reject-comments" ? "Reject" : "Send",
                     exact: true,
                   })
                   .click(),
@@ -153,9 +163,9 @@ test.describe("Plan commands at their transcript destination", () => {
     const gate = await gateCommandProcedure(page, "task.commentOnPlan");
     const restore = await blockCommandStorageWrites(page);
     try {
-      await page.getByRole("button", { name: "Comment", exact: true }).click();
+      await page.getByRole("button", { name: "Send", exact: true }).click();
       await expect(page.locator("[data-sonner-toast]")).toBeVisible();
-      await expect(page.getByText(TIP, { exact: true })).toBeVisible();
+      await expect(page.getByTestId("plan-comment-content")).toBeVisible();
       await expectRegionDraft(page);
       expect(await commandRows(page)).toEqual([]);
       expect(gate.calls).toHaveLength(0);
@@ -173,7 +183,7 @@ test.describe("Plan commands at their transcript destination", () => {
     await addPlanRegionComment(page, "Keep the exact owner.", COMMENT);
     const gate = await gateCommandProcedure(page, "task.commentOnPlan");
     try {
-      await page.getByRole("button", { name: "Comment", exact: true }).click();
+      await page.getByRole("button", { name: "Send", exact: true }).click();
       const pending = localCommandRow(page, "commentOnPlan");
       await expect(pending).toBeVisible();
       await expect.poll(async () => (await commandRows(page)).length).toBe(1);
@@ -182,13 +192,13 @@ test.describe("Plan commands at their transcript destination", () => {
       expect(JSON.stringify(row.draft)).toContain(COMMENT);
       await page.reload({ waitUntil: "domcontentloaded" });
       await expect(pending).toHaveAttribute("data-command-id", row.commandId);
-      await expect(page.getByText(TIP, { exact: true })).toHaveCount(0);
+      await expect(page.getByTestId("plan-comment-content")).toHaveCount(0);
       gate.release("refuse");
       await expect(
         page.locator("[data-sonner-toast]").filter({ hasText: REFUSAL_MESSAGE }),
       ).toBeVisible();
       await expect(pending).toHaveCount(0);
-      await expect(page.getByText(TIP, { exact: true })).toBeVisible();
+      await expect(page.getByTestId("plan-comment-content")).toBeVisible();
       await expectRegionDraft(page);
       await expectNoCommandNotices(page);
     } finally {

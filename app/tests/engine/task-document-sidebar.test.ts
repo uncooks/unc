@@ -17,7 +17,7 @@ import {
   documents,
   members,
   projectLinks,
-  taskDocumentAttachments,
+  taskAttachments,
   taskStates,
 } from "@/server/db/schema";
 import {
@@ -269,8 +269,8 @@ describe("task document sidebar projection", () => {
 
     const before = await db
       .select()
-      .from(taskDocumentAttachments)
-      .where(eq(taskDocumentAttachments.taskId, scaffold.taskId));
+      .from(taskAttachments)
+      .where(eq(taskAttachments.taskId, scaffold.taskId));
     const rows = await loadTaskDocumentSidebarItems(db, {
       userId: scaffold.userId,
       projectId: scaffold.projectId,
@@ -278,8 +278,8 @@ describe("task document sidebar projection", () => {
     });
     const after = await db
       .select()
-      .from(taskDocumentAttachments)
-      .where(eq(taskDocumentAttachments.taskId, scaffold.taskId));
+      .from(taskAttachments)
+      .where(eq(taskAttachments.taskId, scaffold.taskId));
 
     expect(rows).toHaveLength(1);
     expect(rows?.[0]).toMatchObject({
@@ -844,7 +844,7 @@ describe("task document sidebar projection", () => {
     const before = {
       proposals: await db.select().from(documentProposals),
       changes: await db.select().from(documentChangelog),
-      attachments: await db.select().from(taskDocumentAttachments),
+      attachments: await db.select().from(taskAttachments),
     };
     const many = observeTestDatabase(pglite);
     expect(await sidebar(many.db, scaffold)).toHaveLength(4);
@@ -854,7 +854,7 @@ describe("task document sidebar projection", () => {
     expect({
       proposals: await db.select().from(documentProposals),
       changes: await db.select().from(documentChangelog),
-      attachments: await db.select().from(taskDocumentAttachments),
+      attachments: await db.select().from(taskAttachments),
     }).toEqual(before);
   });
 
@@ -1085,18 +1085,18 @@ describe("task document sidebar projection", () => {
       title: "First contribution",
       target: { kind: "proposal_diff", proposalRef: firstProposal.ref },
     });
-    const before = await db.select().from(taskDocumentAttachments);
+    const before = await db.select().from(taskAttachments);
     await sidebar(db, observer);
-    expect(await db.select().from(taskDocumentAttachments)).toEqual(before);
+    expect(await db.select().from(taskAttachments)).toEqual(before);
     await db
       .update(tasks)
       .set({ promotedToBacklogAt: new Date() })
       .where(eq(tasks.id, first.taskId));
     expect(await sidebar(db, first)).toEqual([]);
     await db
-      .update(taskDocumentAttachments)
+      .update(taskAttachments)
       .set({ revokedAt: new Date(), revokedByUserId: goal.userId })
-      .where(eq(taskDocumentAttachments.taskId, goal.taskId));
+      .where(eq(taskAttachments.taskId, goal.taskId));
     expect(await sidebar(db, observer)).toEqual([]);
   });
 
@@ -1240,9 +1240,9 @@ describe("task document sidebar projection", () => {
       { status: "created", target: { kind: "proposal_diff" } },
     );
     await db
-      .update(taskDocumentAttachments)
+      .update(taskAttachments)
       .set({ revokedAt: new Date(), revokedByUserId: goal.userId })
-      .where(eq(taskDocumentAttachments.taskId, goal.taskId));
+      .where(eq(taskAttachments.taskId, goal.taskId));
     expect((await sidebar(db, child))?.some((row) => row.projectId === source.projectId)).toBe(
       false,
     );

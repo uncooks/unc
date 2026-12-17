@@ -1,3 +1,4 @@
+import { TASK_RETENTION_GUARD_BOOTSTRAP_SQL } from "./task-retention-guard-bootstrap";
 import { TASK_EFFECT_KIND_STATE_STATISTICS_SQL } from "@/server/db/task-effect-statistics";
 import { AGENT_EXECUTION_STATUS_SQL } from "@/server/db/agent-execution-status";
 import { createHash } from "node:crypto";
@@ -81,6 +82,7 @@ export async function buildTemplateDump() {
   await pglite.exec(LOOP_SEED_INVALIDATION_SQL);
   await pglite.exec(AGENT_EXECUTION_STATUS_SQL);
   await pglite.exec(TASK_EFFECT_KIND_STATE_STATISTICS_SQL);
+  await pglite.exec(TASK_RETENTION_GUARD_BOOTSTRAP_SQL);
   const shape = await readSchemaShape(pglite);
   const dump = await pglite.dumpDataDir();
   await pglite.close();

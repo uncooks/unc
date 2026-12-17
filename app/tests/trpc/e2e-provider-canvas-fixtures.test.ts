@@ -33,7 +33,7 @@ import {
   slackCanvasPublishRequests,
   slackInstallationSecrets,
   taskChannels,
-  taskDocumentAttachments,
+  taskAttachments,
   taskResults,
   tasks,
   integrationEntities,
@@ -741,7 +741,7 @@ async function assertNoHumanCanvasAppRows(db: TestDb) {
   expect(await db.select().from(documents)).toEqual([]);
   expect(await db.select().from(documentRevisions)).toEqual([]);
   expect(await db.select().from(canvasImportRequests)).toEqual([]);
-  expect(await db.select().from(taskDocumentAttachments)).toEqual([]);
+  expect(await db.select().from(taskAttachments)).toEqual([]);
   expect(await db.select().from(documentBindings)).toEqual([]);
   expect(await db.select().from(integrationEntities)).toEqual([]);
   expect(await db.select().from(integrationActionReceipts)).toEqual([]);

@@ -10874,35 +10874,121 @@ describe("forge activated webhook to task", () => {
     },
   );
 
-  it("records an unverified release fact but refuses its fresh occurrence without mutable branch fallback", async () => {
-    await setup();
-    const raw = {
-      repository: { id: 7, html_url: "https://github.com/acme/api" },
-      action: "published",
-      sender: { id: 99, login: "robot", type: "Bot" },
-      release: {
-        id: 55,
-        tag_name: "v1",
-        target_commitish: "main",
-        published_at: FORGE_TIME,
-        created_at: "2026-10-19T00:00:00Z",
-        draft: false,
-      },
-    };
-    await ingest(raw, "release");
-    const rows = await db.select().from(integrationInboxDeliveries);
-    expect(
-      (await db.select().from(integrationReceipts)).some(
-        (item) =>
-          item.eventClass === "provider_state_fact" && item.reason === "state_fact_recorded",
-      ),
-    ).toBe(true);
-    expect(
-      rows.some((item) => item.decision === "refused" && item.reason === "tag_commit_unverified"),
-    ).toBe(true);
-    expect(await created()).toHaveLength(0);
-    expect(client.resolveTagCommit).not.toHaveBeenCalled();
-  });
+  it.each(["matching", "absent", "moved"] as const)(
+    "routes a signed scalar release only with matching original tag and live evidence (%s)",
+    async (proof) => {
+      await setup();
+      const { POST } = await import("@/app/api/webhooks/[projectId]/route");
+      const { encryptAppSecret } = await import("@/server/app-secrets");
+      const secret = "signed-scalar-release-hook";
+      await db
+        .update(projects)
+        .set({
+          webhookSecret: encryptAppSecret(
+            { table: "projects", column: "webhook_secret_ciphertext", rowId: s.projectId },
+            secret,
+          ),
+        })
+        .where(eq(projects.id, s.projectId));
+      const post = async (event: "push" | "release", payload: JsonObject, key = secret) => {
+        const signed = signGithubWebhook({ event, payload, projectId: s.projectId, secret: key });
+        return POST(signed.request(), { params: Promise.resolve({ projectId: s.projectId }) });
+      };
+      const repository = { id: 7, html_url: "https://github.com/acme/api" };
+      const sender = { id: 99, login: "robot", type: "Bot" };
+      const objectSha = "b".repeat(40);
+      const tag = {
+        ...githubWebhookPayload("push"),
+        repository: {
+          ...importObject(githubWebhookPayload("push").repository),
+          ...repository,
+          pushed_at: new Date(Date.parse(FORGE_TIME) - 1000).toISOString(),
+        },
+        sender,
+        ref: "refs/tags/v1",
+        after: objectSha,
+        created: true,
+      };
+      expect((await post("push", tag, "wrong secret")).status).toBe(401);
+      if (proof !== "absent") expect((await post("push", tag)).status).toBe(200);
+      await db.insert(codeOwnershipRecords).values({
+        accountId: s.accountId,
+        host: "github.com",
+        forgeRepoId: "7",
+        commitSha: FORGE_SHA,
+        kind: "tag",
+        refName: "v1",
+        taskId: s.taskId,
+        evidenceRef: "confirmed-tag-owner",
+      });
+      client.resolveTagCommit.mockImplementation((input) =>
+        Promise.resolve({
+          sha: proof === "moved" && "tag" in input ? "d".repeat(40) : FORGE_SHA,
+          annotated: true,
+        }),
+      );
+      expect(
+        (
+          await post("release", {
+            repository,
+            action: "published",
+            sender,
+            release: {
+              id: 55,
+              tag_name: "v1",
+              target_commitish: "main",
+              published_at: FORGE_TIME,
+              created_at: "2026-10-19T00:00:00Z",
+              draft: false,
+            },
+          })
+        ).status,
+      ).toBe(200);
+      const [release] = await db
+        .select({ id: integrationInboxDeliveries.id })
+        .from(integrationInboxDeliveries)
+        .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
+        .where(
+          and(
+            eq(integrationInbox.eventType, "github.release"),
+            eq(integrationInbox.eventClass, "fresh"),
+          ),
+        );
+      if (!release) throw new Error("Missing signed release occurrence");
+      const pending = await db
+        .select({ id: integrationInboxDeliveries.id })
+        .from(integrationInboxDeliveries)
+        .where(eq(integrationInboxDeliveries.status, "pending"));
+      for (const { id } of pending) await processIntegrationDelivery(db, id);
+      expect(await delivery(release.id)).toMatchObject(
+        proof === "matching"
+          ? { status: "settled", decision: "followup", taskId: s.taskId }
+          : {
+              status: "settled",
+              decision: "refused",
+              taskId: null,
+              reason: proof === "moved" ? "stale_tag" : "tag_commit_unverified",
+            },
+      );
+      expect(await created()).toHaveLength(0);
+      expect(
+        (await db.select().from(integrationReceipts)).some(
+          (item) =>
+            item.eventClass === "provider_state_fact" && item.reason === "state_fact_recorded",
+        ),
+      ).toBe(true);
+      expect(client.resolveTagCommit.mock.calls).toEqual(
+        proof === "absent"
+          ? []
+          : [
+              [{ objectSha }],
+              [{ tag: "v1" }], // Record the signed release state fact.
+              [{ objectSha }],
+              [{ tag: "v1" }], // Confirm the actionable release independently.
+            ],
+      );
+    },
+  );
   it.each(["workflow", "runtime"])(
     "does not create work when the forge seed has no %s",
     async (missing) => {

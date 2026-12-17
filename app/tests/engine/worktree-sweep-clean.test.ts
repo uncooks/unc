@@ -10,19 +10,18 @@ import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
  * and the one place a badly-behaved command could otherwise be re-launched every
  * six hours forever.
  */
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { agents, projects, taskStates, tasks } from "@/server/db/schema";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import type { TestDb } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import type { CommandAckMessage, WorktreeEntry } from "@/server/runtime/protocol";
 
 vi.mock("@/server/runtime/connection", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
   getConnectedRuntimeIds: vi.fn((): string[] => []),
-  isRuntimeConnected: vi.fn(() => true),
   // These runtimes enumerate worktrees, not retained metadata.
   runtimeHasCapability: vi.fn(() => false),
 }));
@@ -33,7 +32,11 @@ vi.mock("@/server/runtime/commands", async (importOriginal) => {
   return { ...actual, sendRuntimeCommand: checkedRuntimeCommandMock() };
 });
 
-import { getConnectedRuntimeIds } from "@/server/runtime/connection";
+import {
+  getConnectedRuntimeIds,
+  registerStubRuntimeSocket,
+  resetRuntimeConnectionsForTests,
+} from "@/server/runtime/connection";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { sweepWorktrees } from "@/server/engine/worktree-sweep";
 
@@ -90,6 +93,8 @@ beforeEach(() => {
   vi.mocked(sendRuntimeCommand).mockReset();
 });
 
+afterEach(resetRuntimeConnectionsForTests);
+
 /**
  * A task that is still running, with one agent that is done with its worktree.
  * The goal-task shape: the tree is kept (the task is nowhere near closing) and
@@ -120,12 +125,17 @@ async function retiredAgentOnLiveTask(
   return s;
 }
 
+async function connectedRuntime(db: TestDb) {
+  const { runtimeId } = await createTestRuntime(db, { accountId: crypto.randomUUID() });
+  const session = registerStubRuntimeSocket(runtimeId);
+  await connectTestRuntime(db, runtimeId, { session });
+  return runtimeId;
+}
+
 /** A fresh database plus the one connected runtime the sweep enumerates. */
 async function bootstrap() {
   const { db, pglite } = await createTestDatabase();
-  const { runtimeId } = await createTestRuntime(db, {
-    accountId: crypto.randomUUID(),
-  });
+  const runtimeId = await connectedRuntime(db);
   vi.mocked(getConnectedRuntimeIds).mockReset().mockReturnValue([runtimeId]);
   return { db, pglite, runtimeId };
 }
@@ -311,9 +321,7 @@ describe("sweepWorktrees: the cleanup command on kept trees", () => {
   it("warns about a runtime that cleaned nothing even when another runtime cleaned something", async () => {
     const { db, pglite, runtimeId } = await bootstrap();
     try {
-      const { runtimeId: brokenRuntimeId } = await createTestRuntime(db, {
-        accountId: crypto.randomUUID(),
-      });
+      const brokenRuntimeId = await connectedRuntime(db);
       vi.mocked(getConnectedRuntimeIds).mockReturnValue([runtimeId, brokenRuntimeId]);
       const healthy = await retiredAgentOnLiveTask(db, runtimeId);
       const broken = await retiredAgentOnLiveTask(db, brokenRuntimeId);

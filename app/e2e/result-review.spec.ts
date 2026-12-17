@@ -455,7 +455,6 @@ test.describe("Result review", () => {
     const card = page
       .getByTestId("result-card")
       .filter({ hasText: "Windowed Result ready for review." });
-    await card.getByTestId("result-request-changes-toggle").click();
     const feedback = card.getByRole("textbox", { name: "Requested changes" });
     await expect(card.locator(".comment-surface-note")).toHaveCount(1);
     await expect(feedback).toHaveAttribute("contenteditable", "true");
@@ -502,13 +501,13 @@ test.describe("Result review", () => {
       await expect(feedback).toBeAttached();
       await expect(feedback).toContainText("Keep this inline feedback draft.");
       release();
-      await expect(feedback).toContainText("window-evidence.txt");
+      await expect(card).toHaveCount(0);
       await viewport.evaluate((element) => {
         element.scrollTop = element.scrollHeight;
       });
       await expect(feedback).toBeVisible();
       await expect(feedback).toContainText("Keep this inline feedback draft.");
-      await card.getByTestId("result-request-changes-toggle").click();
+      await expect(feedback).toContainText("window-evidence.txt");
       await viewport.focus();
       await viewport.evaluate((element) => {
         element.scrollTop = 0;
@@ -595,9 +594,8 @@ test.describe("Result review", () => {
     if (!firstResult || !firstAttempt || !firstAction) throw new Error("Review identity missing");
 
     const commandBaseline = activeRuntime.commands().length;
-    await panel.getByTestId("result-request-changes-toggle").click();
     const feedback = panel.getByRole("textbox", { name: "Requested changes" });
-    await expect(feedback).toBeFocused();
+    await expect(feedback).not.toBeFocused();
     await expect(feedback).toHaveAttribute("aria-required", "true");
     await expect(
       feedback.locator("xpath=ancestor::*[contains(@class, 'comment-surface-note')]").first(),
@@ -616,7 +614,6 @@ test.describe("Result review", () => {
     const expandedFeedback = await feedback.boundingBox();
     if (!expandedFeedback) throw new Error("Expanded Requested changes field missing");
     expect(expandedFeedback.height).toBeLessThanOrEqual(176);
-    await feedback.fill("Please tighten the answer and resubmit.");
     let ambiguousCommandId: string | null = null;
     await page.route("**/api/trpc/**", async (route) => {
       const request = route.request();
@@ -627,7 +624,8 @@ test.describe("Result review", () => {
       }
       await route.continue();
     });
-    await panel.getByTestId("result-request-changes-submit").click();
+    await feedback.fill("Please tighten the answer and resubmit.");
+    await feedback.press("ControlOrMeta+Enter");
     // A request that dies on the wire has an unknown outcome. The command outbox
     // keeps it, shows it as pending with a way to stop retrying, and retries it
     // on its own with the same command id. Nothing raises an error toast.
@@ -864,10 +862,29 @@ test.describe("Result review", () => {
     let panel = await openResult(directRejectTaskId);
     await expect(panel).not.toContainText("Pull request");
     await expect(panel.getByRole("button", { name: "Accept", exact: true })).toBeVisible();
-    await expect(panel.getByTestId("result-request-changes-toggle")).toBeVisible();
+    await expect(panel.getByTestId("result-request-changes-submit")).toBeVisible();
     await captureBoth("result-review-direct-reject");
+    // At phone width the tray's longest verb keeps its label: it wraps under
+    // the Requested changes field rather than hiding or clipping.
+    const requestChanges = panel.getByTestId("result-request-changes-submit");
+    await expect(requestChanges).toHaveText(/^Request changes/);
+    for (const control of [requestChanges, panel.getByLabel("Requested changes")]) {
+      await expect
+        .poll(async () => {
+          const [box, frame] = await Promise.all([
+            control.boundingBox(),
+            resultDrawer.boundingBox(),
+          ]);
+          return (
+            box !== null &&
+            frame !== null &&
+            box.x >= frame.x &&
+            box.x + box.width <= frame.x + frame.width + 1
+          );
+        })
+        .toBe(true);
+    }
     await page.setViewportSize({ width: 1280, height: 900 });
-    await panel.getByTestId("result-request-changes-toggle").click();
     await panel.getByLabel("Requested changes").fill("Reject this exact attempt.");
     await panel.getByTestId("result-request-changes-submit").click();
     await expect(resultDrawer).toHaveCount(0, { timeout: UI_TIMEOUT });
@@ -1532,7 +1549,72 @@ test.describe("Result review", () => {
   });
 
   // Last in the serial describe: a red run here skips nothing.
-  test("a blank Requested changes field sends nothing, by Mod-Enter or by Send", async ({
+  test("Result feedback and its upload survive drawer close and transfer to the inline editor", async ({
+    page,
+  }) => {
+    await openTask(page, credentials, designationPendingTaskId);
+    const card = page.getByTestId("result-card").last();
+    const open = card.getByRole("button", { name: "Open Result review" });
+    const panel = page.getByTestId("result-panel");
+    const drawerField = panel.getByRole("textbox", { name: "Requested changes" });
+    const inlineField = card.getByRole("textbox", { name: "Requested changes" });
+    await open.click();
+    await expect(drawerField).toBeVisible();
+    await expect(drawerField).not.toBeFocused();
+    await drawerField.fill("Feedback from the drawer.");
+    await page.keyboard.press("Escape");
+    await expect(panel).not.toBeVisible();
+    await inlineField.focus();
+    await expect(inlineField).toContainText("Feedback from the drawer.");
+    await inlineField.fill("Feedback from the transcript.");
+    await open.click();
+    await drawerField.focus();
+    await expect(drawerField).toContainText("Feedback from the transcript.");
+
+    let release: () => void = () => undefined;
+    let start: () => void = () => undefined;
+    const started = new Promise<void>((resolve) => {
+      start = resolve;
+    });
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await page.route("**/api/upload", async (route) => {
+      start();
+      await pending;
+      await route.fulfill({
+        json: { id: "c480217b-a015-4e6a-9bd6-c60a901ee1fd", filename: "result-evidence.txt" },
+      });
+    });
+    try {
+      const [picker] = await Promise.all([
+        page.waitForEvent("filechooser"),
+        panel.getByRole("button", { name: "Attach files", exact: true }).click(),
+      ]);
+      await picker.setFiles({
+        name: "result-evidence.txt",
+        mimeType: "text/plain",
+        buffer: Buffer.from("Evidence"),
+      });
+      await started;
+      await page.keyboard.press("Escape");
+      await expect(panel).not.toBeVisible();
+      await open.click();
+      const send = panel.getByTestId("result-request-changes-submit");
+      await expect(send).toBeDisabled();
+      release();
+      await expect(drawerField).toContainText("result-evidence.txt");
+      await expect(send).toBeEnabled();
+
+      await drawerField.fill("x".repeat(8193));
+      await expect(panel.getByText("Feedback must be 8,192 characters or fewer.")).toBeVisible();
+      await expect(send).toBeDisabled();
+    } finally {
+      release();
+    }
+  });
+
+  test("a blank Requested changes field sends nothing, by Mod-Enter or the tray action", async ({
     page,
   }) => {
     const sent: string[] = [];
@@ -1546,9 +1628,8 @@ test.describe("Result review", () => {
     const drawer = page.getByRole("dialog", { name: "Result" });
     const panel = drawer.getByTestId("result-panel");
     await expect(panel).toBeVisible({ timeout: UI_TIMEOUT });
-    await panel.getByTestId("result-request-changes-toggle").click();
     const feedback = panel.getByRole("textbox", { name: "Requested changes" });
-    await expect(feedback).toBeFocused();
+    await expect(feedback).not.toBeFocused();
 
     await feedback.press("ControlOrMeta+Enter");
     // Spaces are blank too, though the editor serializes them as entities.
@@ -1559,10 +1640,6 @@ test.describe("Result review", () => {
     await expect(panel.getByTestId("result-request-changes-submit")).toBeDisabled();
     await page.waitForTimeout(500);
     expect(sent).toHaveLength(0);
-    await expect(drawer).toBeVisible();
-
-    await panel.getByRole("button", { name: "Cancel", exact: true }).click();
-    await expect(feedback).toHaveCount(0);
     await expect(drawer).toBeVisible();
   });
   // Reopen as new task: clone, then archive the source, then follow the clone.

@@ -921,13 +921,14 @@ printf 'Current week (Sonnet only)\n26%% used\nResets Apr 30, 3am (UTC)\n'
         let load_failed = panel("Couldn't load usage data · r to retry");
         let quota = panel("Current session\n  10% used");
         // (frames before `/usage`, frames after, panel, verdict, cause)
-        let cases: [(
-            &[&str],
-            Vec<&str>,
+        type Case<'a> = (
+            &'a [&'a str],
+            Vec<&'a str>,
             UsagePanel,
-            Option<&str>,
+            Option<&'a str>,
             RuntimeFailureCause,
-        ); 9] = [
+        );
+        let cases: [Case<'_>; 9] = [
             (
                 &[],
                 vec!["❯ /usage"],

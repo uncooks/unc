@@ -10,7 +10,10 @@ import {
   lockRuntimeForRouting,
 } from "@/server/engine/runtime-dispatchability";
 import { claimWakeBotDelivery } from "./wake-bots";
-import { attachRoutingHumanDocumentRefs } from "./human-document-refs";
+import {
+  attachRoutingHumanDocumentRefs,
+  hasRoutingHumanTaskRefOwners,
+} from "./human-document-refs";
 import type { HumanTextAttachments } from "@/server/engine/human-text-attachments";
 import { recordChannelInputStatus } from "../outbound/status-snapshot";
 import { render } from "./template-language/render";
@@ -41,7 +44,13 @@ import { and, eq, inArray } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { JsonValue } from "@/lib/json-value";
 import { deriveExecutionPolicy } from "@/lib/task-policy";
-import { taskChannels, tasks, projectLoopRevisions, taskSubscriptions } from "@/server/db/schema";
+import {
+  taskChannels,
+  tasks,
+  projectLoopRevisions,
+  runtimes,
+  taskSubscriptions,
+} from "@/server/db/schema";
 import type { Tx } from "@/server/task-state/tx";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { allocateProjectOwnedSerial } from "@/server/engine/serials";
@@ -50,6 +59,7 @@ import { selectInitiatorRuntime } from "@/server/engine/initiator-runtime";
 import { resolveWorkflowRoleConfigs } from "@/server/engine/runtime-dispatchability";
 import {
   isEligibleUncUser,
+  readActorEligibility,
   authorizeRoutingActor,
   withEffectiveActor,
   authorizedMemberText,
@@ -70,7 +80,7 @@ import { resolveTaskChannelDestinations } from "./channel-destinations";
 import type { PreparedTaskChannelDestinations } from "./channel-destinations";
 import { findRoutingHolder, lockRoutingKeys } from "./claims";
 import { linkDeliveryAttachments } from "./attachments";
-import { RoutingRefusal, settleRoutingDelivery } from "./settlement";
+import { RoutingRefusal, RoutingRetry, settleRoutingDelivery } from "./settlement";
 import { businessDedupeKey } from "./holder-keys";
 export type RoutingRevision = typeof projectLoopRevisions.$inferSelect;
 export class RoutingHolderHandoff extends Error {
@@ -144,6 +154,33 @@ export async function checkForgeCreateOwner(tx: Tx, inbox: InboxOccurrence) {
   if ("refused" in owner) throw new RoutingRefusal(owner.refused);
   if (evidence.routing.owner) throw new RoutingRefusal("owner_unauthorized");
   throw new LateForgeOwnerHandoff(owner.taskId);
+}
+
+const materializationRuntimes = new WeakMap<Tx, Map<string, typeof runtimes.$inferSelect>>();
+
+/** Runtime rows precede the cited tasks, including when a live initiator selects its own runtime. */
+export async function prelockMaterializationRuntimeForRefs(
+  tx: Tx,
+  inbox: InboxOccurrence,
+  revision: RoutingRevision,
+): Promise<void> {
+  if (!hasRoutingHumanTaskRefOwners(tx)) return;
+  const author =
+    revision.runtimeRouting === "initiator"
+      ? await readActorEligibility(tx, inbox, revision.projectId, revision.runAsUserId ?? "")
+      : null;
+  const runtime =
+    revision.runtimeRouting === "initiator"
+      ? author?.userId
+        ? and(eq(runtimes.accountId, inbox.accountId), eq(runtimes.assigneeUserId, author.userId))
+        : undefined
+      : revision.runtimeId
+        ? eq(runtimes.id, revision.runtimeId)
+        : undefined;
+  const rows = runtime
+    ? await tx.select().from(runtimes).where(runtime).orderBy(runtimes.id).for("share")
+    : [];
+  materializationRuntimes.set(tx, new Map(rows.map((row) => [row.id, row])));
 }
 
 /** Authority and delivery are locked by the caller; all creation is rolled back on refusal. */
@@ -321,8 +358,17 @@ export async function materializeIntegrationTask(
       : null;
   if (revision.runtimeRouting === "initiator" && initiatorRuntime === null)
     throw new RoutingRefusal("initiator_runtime_unavailable");
+  const runtimeId = initiatorRuntime?.id ?? revision.runtimeId;
+  const preparedRuntimes = materializationRuntimes.get(tx);
+  if (preparedRuntimes && initiatorRuntime && !preparedRuntimes.has(initiatorRuntime.id))
+    throw new RoutingRetry("materialization_runtime_changed");
   const runtime = await lockRuntimeForRouting(tx, {
-    runtimeId: initiatorRuntime?.id ?? revision.runtimeId,
+    runtimeId,
+    lockedRuntime: preparedRuntimes
+      ? runtimeId
+        ? (preparedRuntimes.get(runtimeId) ?? null)
+        : null
+      : undefined,
     projectId: revision.projectId,
     accountId: inbox.accountId,
     actorUserId: null,
@@ -518,7 +564,7 @@ export async function materializeIntegrationTask(
       });
       const documents = await attachRoutingHumanDocumentRefs(ownerTx, {
         inbox,
-        deliveryId: delivery.id,
+        delivery,
         mode: "message",
         sourceChannelIds: originChannels.map((channel) => channel.id),
         taskId: task.id,

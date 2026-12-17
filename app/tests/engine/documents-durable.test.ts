@@ -15,7 +15,7 @@ import {
   documents,
   events,
   integrationEntities,
-  taskDocumentAttachments,
+  taskAttachments,
   tasks,
   documentKinds,
   slackCanvasBindingState,
@@ -40,6 +40,7 @@ import {
   saveDocumentAsHuman,
   resolveMcpDocumentRead,
   DEFAULT_MEMBER_DELETE_RATIONALE,
+  sweepReleasedDocuments,
 } from "@/server/engine/documents";
 import { listAttachableDocuments } from "@/server/engine/document-attachments";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
@@ -50,7 +51,11 @@ import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { runCanvasSyncDrainLane } from "../helpers/canvas-due-work";
 import { type ResolvedMcpSession } from "@/server/mcp/session";
 import { readCanvasMirror } from "@/server/integrations/slack/canvas-binding-state";
-import { ownedBindingId } from "@/server/integrations/provider-sync-storage";
+import { resolveEffectiveDocumentAttachment } from "@/server/engine/document-effective-attachments";
+import {
+  deleteUnstartedBinding,
+  ownedBindingId,
+} from "@/server/integrations/provider-sync-storage";
 import {
   readCanvasBindingRow,
   readCanvasWorkRow,
@@ -111,8 +116,8 @@ describe("documents-durable", () => {
       expect(
         await db
           .select()
-          .from(taskDocumentAttachments)
-          .where(eq(taskDocumentAttachments.documentId, "reserved-document")),
+          .from(taskAttachments)
+          .where(eq(taskAttachments.documentId, "reserved-document")),
       ).toEqual([]);
     });
 
@@ -273,11 +278,11 @@ describe("documents-durable", () => {
         (
           await db
             .select()
-            .from(taskDocumentAttachments)
+            .from(taskAttachments)
             .where(
               and(
-                eq(taskDocumentAttachments.documentId, created.id),
-                eq(taskDocumentAttachments.taskId, attachedTask.id),
+                eq(taskAttachments.documentId, created.id),
+                eq(taskAttachments.taskId, attachedTask.id),
               ),
             )
         )[0],
@@ -320,11 +325,11 @@ describe("documents-durable", () => {
       ).toHaveLength(changelogBeforeRevokedWrite.length);
       const [revokedAttachment] = await db
         .select()
-        .from(taskDocumentAttachments)
+        .from(taskAttachments)
         .where(
           and(
-            eq(taskDocumentAttachments.documentId, created.id),
-            eq(taskDocumentAttachments.taskId, attachedTask.id),
+            eq(taskAttachments.documentId, created.id),
+            eq(taskAttachments.taskId, attachedTask.id),
           ),
         );
       expect(revokedAttachment).toMatchObject({
@@ -712,6 +717,84 @@ describe("documents-human-audit", () => {
 
     beforeEach(() => {
       process.env.VITEST = "true";
+    });
+
+    it("retains a cited observation through Library release without granting document access", async () => {
+      const human = { projectId: s.projectId, userId: s.userId };
+      const doc = await createDocumentAsHuman(db, human, {
+        placement: "library",
+        title: "Observation release fixture",
+        kind: GENERAL_DOCUMENT_KIND_NAME,
+        body: "Observed content",
+        rationale: "Seed a Library document.",
+      });
+      const {
+        integration,
+        binding: projectIntegration,
+        providerScopeId,
+      } = await seedSlackIntegration(db, s);
+      const bindingId = ulid();
+      await db.insert(documentBindings).values({
+        id: bindingId,
+        accountId: s.accountId,
+        projectId: s.projectId,
+        documentId: doc.id,
+        accountIntegrationId: integration.id,
+        projectIntegrationId: projectIntegration.id,
+        providerScopeId,
+        state: "provisioning",
+        origin: "owned",
+        creationProvenance: "test",
+      });
+      const observationId = ulid();
+      await db.insert(documentObservations).values({
+        id: observationId,
+        projectId: s.projectId,
+        documentId: doc.id,
+        documentRevisionId: doc.revision.id,
+        bindingId,
+        number: 1,
+        cause: "test",
+        availability: "available",
+        observedAt: new Date(),
+      });
+      const citationId = ulid();
+      await db.insert(taskAttachments).values({
+        id: citationId,
+        kind: "observation",
+        accountId: s.accountId,
+        taskId: s.taskId,
+        taskProjectId: s.projectId,
+        sourceProjectId: s.projectId,
+        observationId,
+        observationDocumentId: doc.id,
+        independent: true,
+      });
+      const deleteBinding = () =>
+        db.transaction((tx) => deleteUnstartedBinding(tx, { projectId: s.projectId, bindingId }));
+      await expect(deleteBinding()).resolves.toBe(false);
+      await expect(
+        resolveEffectiveDocumentAttachment(db, { taskId: s.taskId, documentId: doc.id }),
+      ).resolves.toBeNull();
+      await expect(
+        deleteDocumentAsHuman(db, human, {
+          documentId: doc.id,
+          version: doc.version,
+          rationale: "Hide the pinned document from discovery.",
+        }),
+      ).resolves.toMatchObject({ released: true });
+
+      await sweepReleasedDocuments(db);
+      expect(
+        await db
+          .select({ id: documentObservations.id })
+          .from(documentObservations)
+          .where(eq(documentObservations.id, observationId)),
+      ).toEqual([{ id: observationId }]);
+      await db.delete(taskAttachments).where(eq(taskAttachments.id, citationId));
+      await expect(deleteBinding()).resolves.toBe(true);
+      await sweepReleasedDocuments(db);
+      expect(await db.select().from(documents).where(eq(documents.id, doc.id))).toEqual([]);
     });
 
     it("releases a member-deleted Library document while references keep it, and defaults a blank rationale", async () => {

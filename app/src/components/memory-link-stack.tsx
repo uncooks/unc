@@ -1,7 +1,6 @@
 "use client";
 
 import type { ReactNode } from "react";
-import { Search } from "lucide-react";
 import { trpc } from "@/components/providers";
 import {
   useMemoryLinkContext,
@@ -11,19 +10,13 @@ import {
 import { useProjectSlugs } from "@/contexts/project-slugs";
 import { useRouteEntities } from "@/contexts/route-entities";
 import { MemoryPreviewDrawer } from "@/components/memory-preview-drawer";
-import {
-  Drawer,
-  DrawerContent,
-  DrawerDescription,
-  DrawerHeader,
-  DrawerTitle,
-} from "@/components/ui/drawer";
+import { RefDrawerContent } from "@/components/ref-header/ref-drawer-content";
+import { RefHeader } from "@/components/ref-header/ref-header";
+import { Drawer } from "@/components/ui/drawer";
 import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton, SkeletonStatus } from "@/components/ui/skeleton";
-
-const drawerContentClass =
-  "flex h-[100dvh] max-h-[100dvh] min-h-0 flex-col gap-0 rounded-none border-0 border-l border-[var(--line)] bg-[var(--content)] p-0 shadow-lg outline-none";
+import { UNC_REF_DRAWER_CONTENT_CLASS } from "@/components/unc-ref-state";
 
 type OpenScopedMemory = (seq: number, scope: { projectId: string; stageId?: string }) => void;
 
@@ -40,25 +33,25 @@ function StagedBadge() {
   );
 }
 
-function searchHint(kind?: string, query?: string): string {
-  const hintParts: string[] = [];
-  if (kind) hintParts.push(`kind:${kind}`);
-  if (query) hintParts.push(query);
-  return hintParts.length > 0 ? hintParts.join(" ") : "(no filter)";
+/** The kind filter, or "(no filter)" when the search had neither a kind nor a query. */
+function kindFilterFact(kind?: string, query?: string): string | null {
+  if (kind) return `kind:${kind}`;
+  return query ? null : "(no filter)";
 }
 
 const resultCardClass =
   "group flex flex-col gap-1 rounded-md border border-line/50 px-3 py-2 text-left transition-colors cursor-pointer hover:bg-bubble/30 hover:border-line";
 
 function SearchDrawerFrame({
-  hint,
+  state,
   onClose,
   children,
 }: {
-  hint: string;
+  state: Pick<MemorySearchState, "kind" | "query">;
   onClose: () => void;
   children: ReactNode;
 }) {
+  const filter = kindFilterFact(state.kind, state.query);
   return (
     <Drawer
       direction="right"
@@ -68,16 +61,21 @@ function SearchDrawerFrame({
         if (!o) onClose();
       }}
     >
-      <DrawerContent className={drawerContentClass}>
-        <DrawerHeader className="shrink-0 border-b border-line px-4 py-4 text-left">
-          <DrawerTitle className="flex items-center gap-2">
-            <Search className="size-4 text-t3" />
-            <span>Memory search</span>
-          </DrawerTitle>
-          <DrawerDescription className="font-mono text-xs break-all">{hint}</DrawerDescription>
-        </DrawerHeader>
+      <RefDrawerContent
+        className={UNC_REF_DRAWER_CONTENT_CLASS}
+        header={
+          <RefHeader
+            surface="drawer"
+            kind="search"
+            kindLabel="Memory search"
+            title={state.query === "" ? undefined : state.query}
+            refValue={null}
+            facts={filter ? <span className="font-mono">{filter}</span> : undefined}
+          />
+        }
+      >
         <ScrollArea className="min-h-0 flex-1 px-4 py-3">{children}</ScrollArea>
-      </DrawerContent>
+      </RefDrawerContent>
     </Drawer>
   );
 }
@@ -136,10 +134,9 @@ export function MemorySearchDrawer({
   onOpenMemory: OpenScopedMemory;
   onClose: () => void;
 }) {
-  const hint = searchHint(state.kind, state.query);
   if (state.recorded) {
     return (
-      <SearchDrawerFrame hint={hint} onClose={onClose}>
+      <SearchDrawerFrame state={state} onClose={onClose}>
         <RecordedMemorySearchResults
           hits={state.recorded}
           hostProjectId={state.hostProjectId}
@@ -150,7 +147,7 @@ export function MemorySearchDrawer({
   }
   if (state.unrecordedProjectSlug !== undefined) {
     return (
-      <SearchDrawerFrame hint={hint} onClose={onClose}>
+      <SearchDrawerFrame state={state} onClose={onClose}>
         <p className="text-xs text-t3" data-testid="memory-search-unrecorded">
           {unrecordedSearchCopy(state.unrecordedProjectSlug)}
         </p>
@@ -163,7 +160,6 @@ export function MemorySearchDrawer({
     <ReplayedMemorySearch
       projectId={projectId}
       state={state}
-      hint={hint}
       onOpenMemory={onOpenMemory}
       onClose={onClose}
     />
@@ -177,13 +173,11 @@ export function unrecordedSearchCopy(projectSlug: string): string {
 function ReplayedMemorySearch({
   projectId,
   state,
-  hint,
   onOpenMemory,
   onClose,
 }: {
   projectId: string;
   state: MemorySearchState;
-  hint: string;
   onOpenMemory: OpenScopedMemory;
   onClose: () => void;
 }) {
@@ -201,7 +195,7 @@ function ReplayedMemorySearch({
   const results = data?.memories ?? [];
 
   return (
-    <SearchDrawerFrame hint={hint} onClose={onClose}>
+    <SearchDrawerFrame state={state} onClose={onClose}>
       {isLoading ? (
         // Result cards: a kind/id line over a description line, each in
         // the card's own bordered box.
