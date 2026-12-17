@@ -796,16 +796,14 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       },
     );
   });
-  async function inlineClock() {
+  async function leaseClock() {
     await keeper.query(`create schema inline_clock;
       create sequence inline_clock.offset_ms;
       create function inline_clock.clock_timestamp() returns timestamptz language sql as
         $$ select pg_catalog.clock_timestamp()+last_value*interval '1 millisecond' from inline_clock.offset_ms $$`);
     await first.query("set search_path to inline_clock, public, pg_catalog");
-    return async () => {
-      await keeper.query("select setval('inline_clock.offset_ms', $1)", [
-        WEBHOOK_CLAIM_LEASE_MS + 1000,
-      ]);
+    return async (offset = WEBHOOK_CLAIM_LEASE_MS + 1000) => {
+      await keeper.query("select setval('inline_clock.offset_ms', $1)", [offset]);
     };
   }
 
@@ -814,7 +812,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     async (mode) => {
       const remote = mode === "partial" ? await pinAppRoute() : null;
       await bindSeed();
-      const expire = await inlineClock();
+      const expire = await leaseClock();
       if (mode === "partial") {
         github.install(42, { repos: [{ ...A, id: 21 }, B] });
         github.setPageSize(1);
@@ -880,7 +878,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     await storedInstallation();
     await seedLookupFailure();
     const before = await mandatoryCauses();
-    const expire = await inlineClock();
+    const expire = await leaseClock();
     const publication = gateBeforeCommit(first, [], "kind");
     const attempt = inline("late-clear", publication.db);
     try {
@@ -898,31 +896,70 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     expect(await mandatoryCauses()).toEqual(before);
   });
 
+  async function metadataBarrier(operation: string) {
+    await storedInstallation();
+    github.setIntercept(({ path }) =>
+      path === "/app" ? new Response("{}", { status: 503 }) : undefined,
+    );
+    expect(await inline("seed-metadata")).toBe("done");
+    const cause = () =>
+      keeper.query(
+        "select * from external_failure_causes where work_kind='github_app_installation:getApp'",
+      );
+    const before = await cause();
+    expect(before).toMatchObject([{ failure_count: 1, http_status: 503 }]);
+    const expire = await leaseClock();
+    github.setIntercept(async ({ path }) => {
+      if (path !== "/app") return undefined;
+      await second.query("begin");
+      await second.query(
+        "select id from external_failure_causes where work_kind='github_app_installation:getApp' for update",
+      );
+      return operation === "clear" ? metadata() : new Response("{}", { status: 403 });
+    });
+    return { cause, before, expire };
+  }
+
+  it.each(["clear", "record"])(
+    "rolls back optional getApp %s after scheduled expiry during the cause wait",
+    async (operation) => {
+      const { cause, before, expire } = await metadataBarrier(operation);
+      await demand();
+      const claim = () => keeper.query("select * from github_app_installation_reconciles");
+      const binding = await installationRow();
+      const running = scheduled();
+      let admitted;
+      try {
+        expect(await env.waitUntilBlocked(first, { operation: running })).toContain(second.pid);
+        admitted = await claim();
+        expect(admitted).toMatchObject([
+          { claim_token: expect.any(String), claim_until: expect.anything() },
+        ]);
+        await expire(3600000);
+      } finally {
+        await second.query("rollback");
+      }
+      await (await running).complete();
+      expect(await claim()).toEqual(admitted);
+      expect(await cause()).toEqual(before);
+      expect(await installationRow()).toEqual(binding);
+      await first.query("reset search_path");
+      await keeper.query(
+        "update github_app_installation_reconciles set claim_until=clock_timestamp()-interval '1 second'",
+      );
+      github.setIntercept(({ path }) => (path === "/app" ? metadata() : undefined));
+      await (await scheduled()).complete();
+      expect(await cause()).toMatchObject([{ failure_count: 0 }]);
+      expect(await claim()).toMatchObject([{ claim_token: null }]);
+    },
+  );
+
   it.each(["clear", "record"])(
     "rolls back optional getApp %s after signed inline expiry during the cause wait",
     async (operation) => {
-      await storedInstallation();
-      github.setIntercept(({ path }) =>
-        path === "/app" ? new Response("{}", { status: 503 }) : undefined,
-      );
-      expect(await inline("seed-metadata")).toBe("done");
-      const cause = () =>
-        keeper.query(
-          "select * from external_failure_causes where work_kind='github_app_installation:getApp'",
-        );
-      const before = await cause();
-      expect(before).toMatchObject([{ failure_count: 1, http_status: 503 }]);
-      const expire = await inlineClock();
+      const { cause, before, expire } = await metadataBarrier(operation);
       const message = lifecycle("added"),
         headers = { id: "late-metadata", event: "installation" };
-      github.setIntercept(async ({ path }) => {
-        if (path !== "/app") return undefined;
-        await second.query("begin");
-        await second.query(
-          "select id from external_failure_causes where work_kind='github_app_installation:getApp' for update",
-        );
-        return operation === "clear" ? metadata() : new Response("{}", { status: 403 });
-      });
       const receipt = () =>
         keeper.query("select * from webhook_deliveries where delivery_id='late-metadata'");
       const binding = await installationRow();

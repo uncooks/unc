@@ -53,6 +53,7 @@ import {
 import {
   bumpInstallationReconcile,
   retireInstallationDemand,
+  liveDeadline,
   lockLiveInstallationClaim,
   keepInstallationReconcilePending,
   lockInstallationReconcile,
@@ -432,18 +433,20 @@ async function fetchState(
                   ))
                 )
                   throw new InstallationIssuerConflict();
-                if (
-                  input.jobToken &&
-                  !(await lockLiveInstallationClaim(tx, String(installationId), input.jobToken))
-                )
-                  throw new InstallationIssuerConflict();
+                const deadline = input.jobToken
+                  ? await lockLiveInstallationClaim(tx, String(installationId), input.jobToken)
+                  : undefined;
+                if (deadline === null) throw new InstallationIssuerConflict();
                 const receipt = input.receipt;
-                if (!receipt) return;
-                const assertLive = async () => {
-                  if (!(await receipt.lock(tx))) throw new InstallationIssuerConflict();
+                if (receipt && !(await receipt.lock(tx))) throw new InstallationIssuerConflict();
+                if (!deadline && !receipt) return;
+                return async () => {
+                  if (
+                    (receipt && !(await receipt.lock(tx))) ||
+                    (deadline && !(await liveDeadline(tx, deadline)))
+                  )
+                    throw new InstallationIssuerConflict();
                 };
-                await assertLive();
-                return assertLive;
               },
             },
           )
