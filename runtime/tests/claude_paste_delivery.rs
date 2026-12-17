@@ -322,6 +322,7 @@ async fn exercise(real: bool, multiline: bool) {
         proxy,
         unc_runtime::docker::DockerClaim::none(),
         tokio::sync::mpsc::unbounded_channel().1,
+        std::sync::Arc::new(unc_runtime::engine::agent_supervisor::LiveSessionFacts::default()),
     ));
     cmd.send(SupervisorMsg::Input {
         text: text.clone(),
@@ -523,6 +524,7 @@ async fn late_recorded_paste_consumes_once_and_releases_follower() {
         proxy,
         unc_runtime::docker::DockerClaim::none(),
         mpsc::unbounded_channel().1,
+        std::sync::Arc::new(unc_runtime::engine::agent_supervisor::LiveSessionFacts::default()),
     ));
     let text = format!("{} END", "x".repeat(1765));
     let follower = format!("{} END", "f".repeat(600));
@@ -733,6 +735,7 @@ async fn continue_behind_replayed_banner(
         proxy,
         unc_runtime::docker::DockerClaim::none(),
         mpsc::unbounded_channel().1,
+        std::sync::Arc::new(unc_runtime::engine::agent_supervisor::LiveSessionFacts::default()),
     ));
     // The engine queues the spawn's `continueInput` as its first input.
     cmd.send(SupervisorMsg::Input {

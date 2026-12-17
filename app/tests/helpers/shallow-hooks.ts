@@ -80,7 +80,7 @@ export function shallowHooks() {
     mount() {
       const instance: Instance = { cursor: 0, slots: new Map(), commits: [], cleanups: new Map() };
       instances.add(instance);
-      return <T>(render: () => T): T => {
+      const render = <T>(render: () => T): T => {
         active = instance;
         instance.cursor = 0;
         let value: T;
@@ -92,6 +92,14 @@ export function shallowHooks() {
         for (const commit of instance.commits.splice(0)) commit();
         return value;
       };
+      return Object.assign(render, {
+        /** Unmount: run the instance's effect cleanups and forget it. */
+        unmount() {
+          for (const cleanup of instance.cleanups.values()) cleanup();
+          instance.cleanups.clear();
+          instances.delete(instance);
+        },
+      });
     },
     dispose() {
       for (const instance of instances) {

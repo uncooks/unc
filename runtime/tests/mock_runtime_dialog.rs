@@ -459,6 +459,7 @@ async fn spawn_dialog_supervisor_with_status(
         // No docker in these tests: an inert claim reaps nothing.
         unc_runtime::docker::DockerClaim::none(),
         tokio::sync::mpsc::unbounded_channel().1,
+        std::sync::Arc::new(unc_runtime::engine::agent_supervisor::LiveSessionFacts::default()),
     ));
     drop(scratch);
     (agent_id, signal_rx, dir, cmd_tx, status_rx)

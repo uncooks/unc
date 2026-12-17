@@ -1,9 +1,12 @@
 import { linkSchema } from "@milkdown/kit/preset/commonmark";
 import type { Ctx } from "@milkdown/kit/ctx";
 import type { MarkSchema } from "@milkdown/kit/transformer";
-import type { GetMarkSchema } from "@milkdown/kit/utils";
-import type { DOMOutputSpec, Mark } from "@milkdown/kit/prose/model";
+import { $view, type GetMarkSchema } from "@milkdown/kit/utils";
+import { type DOMOutputSpec, DOMSerializer, type Mark } from "@milkdown/kit/prose/model";
+import type { MarkViewConstructor } from "@milkdown/kit/prose/view";
 import { CUSTOM_LINK_PROTOCOL_RE } from "@/lib/custom-link";
+import { fileLinksInert } from "@/lib/milkdown-ref-pill";
+import { refKindOf } from "@/lib/ref-kind";
 
 /**
  * Re-admits the app's own link protocols past Milkdown's href sanitizer.
@@ -79,3 +82,25 @@ export function withCustomProtocolHrefs(prev: GetMarkSchema): GetMarkSchema {
  * real `toDOM` — see `tests/lib/milkdown-link-schema.test.ts`.
  */
 export const customProtocolLinkSchema = linkSchema.extendSchema(withCustomProtocolHrefs);
+
+/**
+ * A link renders as its schema says, except a file link while the editor's
+ * file references have nowhere to open (`setFileLinksInert`): then it is a
+ * span around its formatted content, with no `href`, so no link role, tab stop
+ * or link menu. The mark and its Markdown keep the `href`.
+ */
+export const linkView: MarkViewConstructor = (mark, view, inline) => {
+  const doc = view.dom.ownerDocument;
+  const href = typeof mark.attrs.href === "string" ? mark.attrs.href : "";
+  if (fileLinksInert(view) && refKindOf(href) === "file") {
+    const dom = doc.createElement("span");
+    dom.setAttribute("data-ref-inert", "");
+    return { dom, contentDOM: dom };
+  }
+  const toDOM = mark.type.spec.toDOM;
+  const { dom, contentDOM } = DOMSerializer.renderSpec(doc, toDOM ? toDOM(mark, inline) : ["a", 0]);
+  return { dom, contentDOM: contentDOM ?? dom };
+};
+
+/** Register after `customProtocolLinkSchema` and the ref pill plugins. */
+export const linkMarkView = $view(customProtocolLinkSchema.mark, () => linkView);

@@ -93,6 +93,9 @@ export const UNCOVERED_REPOSITORY_MESSAGE =
   "No GitHub App or GitLab bot covers this repository. Install the App or add the bot for it, or enter a personal access token.";
 
 export const NOT_CONNECTED_LABEL = "Not connected";
+export const REPOSITORY_IDENTITY_CONFLICT_PROBLEM = "repository_identity_conflict";
+export const REPOSITORY_IDENTITY_CONFLICT_MESSAGE =
+  "Repository identity conflict. Ask an admin to restore the original repository at this URL and reverify it in Repository & Git.";
 
 export function formatConnectionLabel(parts: ConnectionLabelParts | null): string {
   if (parts === null) return NOT_CONNECTED_LABEL;

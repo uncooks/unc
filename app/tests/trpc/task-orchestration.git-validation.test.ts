@@ -368,7 +368,11 @@ describe("gitPushWithSshKey", () => {
         .set({ remoteId: remote.id, baseBranch: "main" })
         .where(eq(tasks.id, s.taskId));
       const caller = taskOrchestrationRouter.createCaller(ctxFor(db, s.userId, s.accountId));
-      const input = { projectId: s.projectId, taskId: s.taskId };
+      const input = {
+        projectId: s.projectId,
+        taskId: s.taskId,
+        expectedRoute: { remoteId: remote.id, webUrl: repoUrl.replace(/\.git$/, "") },
+      };
       const wrong = await sealTestSecret(
         db,
         s.accountId,
@@ -385,6 +389,14 @@ describe("gitPushWithSshKey", () => {
         .set({ repoUrl: null, gitProvider: null, defaultBranch: null })
         .where(eq(projects.id, s.projectId));
       const correct = await sealTestSecret(db, s.accountId, "key", sshKeyBinding(repoUrl));
+      for (const expectedRoute of [
+        undefined,
+        { ...input.expectedRoute, remoteId: "another" },
+        { ...input.expectedRoute, webUrl: "https://gitlab.example.test/group/other" },
+      ])
+        await expect(
+          caller.gitPushWithSshKey({ ...input, expectedRoute, sshPrivateKey: correct.envelope }),
+        ).rejects.toMatchObject({ code: "CONFLICT" });
       await expect(
         caller.gitPushWithSshKey({ ...input, sshPrivateKey: correct.envelope }),
       ).resolves.toEqual({ started: true });

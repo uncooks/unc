@@ -3,7 +3,13 @@ import superjson from "superjson";
 import type { EffectCallback } from "react";
 import type { WsChannelOptions } from "@/lib/ws-channel";
 import type { UserSignal } from "@/lib/user-event-wire";
-import { onlineManager, QueryClient, QueryObserver, type QueryKey } from "@tanstack/react-query";
+import {
+  hashKey,
+  onlineManager,
+  QueryClient,
+  QueryObserver,
+  type QueryKey,
+} from "@tanstack/react-query";
 import { createTRPCQueryUtils, getQueryKey } from "@trpc/react-query";
 import { createTRPCClient, TRPCClientError } from "@trpc/client";
 import { observable } from "@trpc/server/observable";
@@ -15,8 +21,10 @@ import {
   readMoveDestination,
   setDefaultRemote,
 } from "@/lib/project-remote-writes";
-import { UserUiEventsProvider } from "@/contexts/user-ui-events";
+import { catchUpRepositoryReads, UserUiEventsProvider } from "@/contexts/user-ui-events";
 import { TaskEntityCache } from "@/lib/task-entity-cache";
+import { readRepositorySignal } from "@/lib/repository-signal-generation";
+import { RepositoryTreeBudget } from "@/lib/repository-tree-budget";
 import { getSyncStatus, registerSyncSource } from "@/lib/sync-status";
 import { ConnectionEdge } from "@/components/connection-edge";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -354,8 +362,11 @@ describe("connection edge during visibility catch-up", () => {
     // client is part of the provider's bound utils.
     mocks.utils.mockReturnValue({
       ...utils,
+      invalidate: (...args: Parameters<typeof utils.invalidate>) => utils.invalidate(...args),
       task: utils.task,
       project: utils.project,
+      user: utils.user,
+      account: utils.account,
       playbook: utils.playbook,
       loop: utils.loop,
       memory: utils.memory,
@@ -951,7 +962,7 @@ describe("connection edge during visibility catch-up", () => {
     },
   );
 
-  it("refreshes coverage and default branch checks but leaves task pins alone on projectChanged", async () => {
+  it("refreshes coverage and default branch checks at once and task pins once with the project's reset on projectChanged", async () => {
     const f = providerHarness();
     const projectId = scope.projectId;
     const branch = { projectId, branch: "release" };
@@ -975,10 +986,13 @@ describe("connection edge during visibility catch-up", () => {
     expect(check.read).toHaveBeenCalledOnce();
     expect(pinned.read).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(200);
+    // The signal expired the pin's grant; the reset reads it again, and
+    // leaves the default check to the read the receipt already started.
     expect(check.read).toHaveBeenCalledOnce();
-    expect(pinned.read).not.toHaveBeenCalled();
+    expect(pinned.read).toHaveBeenCalledOnce();
     expect(coverage.read).toHaveBeenCalledOnce();
     check.release();
+    pinned.release();
     coverage.release();
     await settle();
   });
@@ -998,6 +1012,137 @@ describe("connection edge during visibility catch-up", () => {
     expect(otherLibrary.read).not.toHaveBeenCalled();
     library.release();
     await settle();
+  });
+
+  it("advances the repository signal on receipt and resets that project's repository reads", async () => {
+    const f = providerHarness();
+    const queryClient = mocks.queryClient();
+    const own = { projectId: scope.projectId };
+    const pairScope = { taskId: scope.taskId, expectedCardChangeSeq: 3, remoteId: "another" };
+    const reads = [
+      getQueryKey(trpc.task.repositorySetup, { ...own, taskId: scope.taskId }, "query"),
+      getQueryKey(trpc.project.checkBranchExists, { ...own, branch: "main" }, "query"),
+      getQueryKey(
+        trpc.project.checkBranchExists,
+        { ...own, branch: "release/next", scope: pairScope },
+        "query",
+      ),
+      getQueryKey(trpc.project.listRepoFiles, own, "query"),
+      getQueryKey(
+        trpc.project.listRepoFiles,
+        { ...own, ref: "release/next", scope: pairScope },
+        "query",
+      ),
+    ];
+    const otherProject = getQueryKey(
+      trpc.project.listRepoFiles,
+      { projectId: "other-project" },
+      "query",
+    );
+    for (const key of [...reads, otherProject]) queryClient.setQueryData(key, { cached: true });
+    const before = readRepositorySignal(scope.projectId);
+    const otherBefore = readRepositorySignal("other-project");
+
+    // A readiness change carries no card and no pair: only the signal says
+    // that an answer read before it may be stale.
+    f.send({ type: "projectChanged", projectId: scope.projectId, slug: "project" });
+    expect(readRepositorySignal(scope.projectId)).toBe(before + 1);
+    expect(readRepositorySignal("other-project")).toBe(otherBefore);
+    expect(queryClient.getQueryData(reads[0] ?? [])).toEqual({ cached: true });
+
+    await vi.advanceTimersByTimeAsync(200);
+    // The default check is refreshed on receipt instead: kept, marked stale.
+    const [setupRead, defaultCheck, ...pinnedReads] = reads;
+    for (const key of [setupRead ?? [], ...pinnedReads])
+      expect(queryClient.getQueryData(key)).toBeUndefined();
+    expect(queryClient.getQueryState(defaultCheck ?? [])).toMatchObject({
+      data: { cached: true },
+      isInvalidated: true,
+    });
+    expect(queryClient.getQueryData(otherProject)).toEqual({ cached: true });
+
+    f.send({ type: "projectListChanged" });
+    expect(readRepositorySignal("other-project")).toBe(otherBefore + 1);
+    expect(readRepositorySignal(scope.projectId)).toBe(before + 2);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(queryClient.getQueryData(otherProject)).toBeUndefined();
+    await settle();
+  });
+
+  it("reads a mounted setup once for a settings batch covering the list and project", async () => {
+    const f = providerHarness();
+    const setup = f.holdRead(getQueryKey(trpc.task.repositorySetup, scope, "query"));
+    f.visible();
+    f.send({ type: "projectListChanged" });
+    f.send({ type: "projectChanged", projectId: scope.projectId, slug: "project" });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(setup.read).toHaveBeenCalledOnce();
+    setup.release();
+    await settle();
+    expect(setup.read).toHaveBeenCalledOnce();
+  });
+
+  it("on reconnect, unconfirms every repository read and drops it", async () => {
+    const queryClient = new QueryClient();
+    const reads = [
+      getQueryKey(trpc.task.repositorySetup, { ...scope }, "query"),
+      getQueryKey(trpc.project.listRepoFiles, { projectId: "other-project" }, "query"),
+    ];
+    const kept = getQueryKey(trpc.task.taskMetaSlice, scope, "query");
+    for (const key of [...reads, kept]) queryClient.setQueryData(key, { cached: true });
+    const before = readRepositorySignal(scope.projectId);
+    const otherBefore = readRepositorySignal("other-project");
+    const done = catchUpRepositoryReads(queryClient);
+    // Before any read settles: an answer from before the reconnect is not current.
+    expect(readRepositorySignal(scope.projectId)).toBe(before + 1);
+    expect(readRepositorySignal("other-project")).toBe(otherBefore + 1);
+    await done;
+    for (const key of reads) expect(queryClient.getQueryData(key)).toBeUndefined();
+    expect(queryClient.getQueryData(kept)).toEqual({ cached: true });
+  });
+
+  it("on reconnect, lets the open picker's one warm-tree recovery finish", async () => {
+    const f = providerHarness();
+    f.visible();
+    await settle();
+    const { queryClient } = f;
+    const queryKey = getQueryKey(
+      trpc.project.listRepoFiles,
+      {
+        projectId: scope.projectId,
+        ref: "main",
+        scope: { taskId: scope.taskId, remoteId: "origin", expectedCardChangeSeq: 5 },
+      },
+      "query",
+    );
+    const hash = hashKey(queryKey);
+    queryClient.setQueryData(queryKey, { files: ["old"] });
+    const budget = new RepositoryTreeBudget(queryClient);
+    cleanups.push(budget.observe());
+    budget.sync(hash, true);
+    const fresh = Promise.withResolvers<{ files: string[] }>();
+    const aborted = vi.fn();
+    const read = vi.fn(({ signal }: { signal: AbortSignal }) => {
+      signal.addEventListener("abort", aborted);
+      return fresh.promise;
+    });
+    const observer = new QueryObserver(queryClient, {
+      queryKey,
+      queryFn: read,
+      staleTime: Infinity,
+      ...budget.queryOptions(hash, true),
+    });
+    cleanups.push(observer.subscribe(() => undefined));
+    expect(read).not.toHaveBeenCalled();
+    must(mocks.options, "user socket").onOpen?.(false);
+    await settle();
+    expect(read).toHaveBeenCalledOnce();
+    expect(queryClient.getQueryData(queryKey)).toBeUndefined();
+    fresh.resolve({ files: ["fresh"] });
+    await settle();
+    expect(aborted).not.toHaveBeenCalled();
+    expect(queryClient.getQueryData(queryKey)).toEqual({ files: ["fresh"] });
+    expect(budget.mayRead(hash)).toBe(false);
   });
 
   it("rechecks open memory refs of the changed project, which settings deletes signal", async () => {

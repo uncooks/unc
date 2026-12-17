@@ -216,6 +216,7 @@ pub async fn spawn_supervisor_with_status(
         proxy_claim,
         unc_runtime::docker::DockerClaim::none(),
         tokio::sync::mpsc::unbounded_channel().1,
+        std::sync::Arc::new(unc_runtime::engine::agent_supervisor::LiveSessionFacts::default()),
     ));
     drop(scratch);
     (agent_id, signal_rx, status_rx, dir)
@@ -313,6 +314,7 @@ pub async fn spawn_supervisor_owned_with_heartbeat(
         proxy_claim,
         unc_runtime::docker::DockerClaim::none(),
         tokio::sync::mpsc::unbounded_channel().1,
+        std::sync::Arc::new(unc_runtime::engine::agent_supervisor::LiveSessionFacts::default()),
     ));
     drop(scratch);
     (

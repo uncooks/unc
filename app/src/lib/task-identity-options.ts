@@ -48,18 +48,20 @@ export function identityType(input: {
 
 /**
  * The Types a project offers: each has at least one matching workflow, and
- * Code also needs a ready repository. `current` is always kept so a value the
+ * Code also needs a ready repository, unless `codeUnavailable` lists it to
+ * show disabled with its reason. `current` is always kept so a value the
  * project no longer supports stays representable.
  */
 export function offeredTypes(input: {
   workflows: readonly IdentityWorkflow[];
   codeReady: boolean;
+  codeUnavailable?: boolean;
   current?: TaskIdentityType;
 }): TaskIdentityType[] {
   return TASK_IDENTITY_TYPES.filter(
     (type) =>
       type === input.current ||
-      ((type !== "code" || input.codeReady) &&
+      ((type !== "code" || input.codeReady || input.codeUnavailable === true) &&
         input.workflows.some((workflow) => workflowMatchesType(type, workflow))),
   );
 }

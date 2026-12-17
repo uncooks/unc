@@ -1,6 +1,12 @@
 import type { MilkdownPlugin } from "@milkdown/kit/ctx";
 import { keymap } from "@milkdown/kit/prose/keymap";
-import type { DOMOutputSpec, Node as PMNode, NodeType, Schema } from "@milkdown/kit/prose/model";
+import {
+  type DOMOutputSpec,
+  DOMSerializer,
+  type Node as PMNode,
+  type NodeType,
+  type Schema,
+} from "@milkdown/kit/prose/model";
 import {
   type Command,
   type EditorState,
@@ -9,9 +15,16 @@ import {
   TextSelection,
   type Transaction,
 } from "@milkdown/kit/prose/state";
-import { Decoration, DecorationSet, type EditorView } from "@milkdown/kit/prose/view";
+import {
+  Decoration,
+  DecorationSet,
+  type EditorView,
+  type MarkViewConstructor,
+  type NodeView,
+  type NodeViewConstructor,
+} from "@milkdown/kit/prose/view";
 import type { NodeSchema } from "@milkdown/kit/transformer";
-import { $ctx, $nodeSchema, $prose, $remark } from "@milkdown/kit/utils";
+import { $ctx, $nodeSchema, $prose, $remark, $view } from "@milkdown/kit/utils";
 import { CUSTOM_LINK_PROTOCOL_RE, findCustomLinks } from "@/lib/custom-link";
 import { appUrlRefCtx, refInputPlugin, refInputRule } from "@/lib/milkdown-ref-input";
 import { REF_PILL } from "@/lib/ref-pill-node";
@@ -413,40 +426,164 @@ export function foreignRefPillDecorations(doc: PMNode, contextSlug: string | nul
 
 interface RefPillContextState {
   slug: string | null;
+  /** File references have nowhere to open: they render as plain text. */
+  inertFiles: boolean;
   decorations: DecorationSet;
 }
 
 const refPillContextKey = new PluginKey<RefPillContextState>("UNC_REF_PILL_CONTEXT");
 
+/** The decoration spec that renders a file pill as plain text. */
+const INERT_FILE_SPEC = { inertFile: true } as const;
+
+function isFileHref(href: string): boolean {
+  return refKindOf(href) === "file";
+}
+
+/** Every file pill, marked for the inert node view. */
+export function inertFilePillDecorations(doc: PMNode): Decoration[] {
+  const decorations: Decoration[] = [];
+  doc.descendants((node, pos) => {
+    if (node.type.name !== REF_PILL) return;
+    if (isFileHref(attrsOf(node).href))
+      decorations.push(Decoration.node(pos, pos + node.nodeSize, {}, INERT_FILE_SPEC));
+    return false;
+  });
+  return decorations;
+}
+
+function refPillContextDecorations(
+  doc: PMNode,
+  slug: string | null,
+  inertFiles: boolean,
+): DecorationSet {
+  const foreign = foreignRefPillDecorations(doc, slug);
+  if (!inertFiles) return foreign;
+  return DecorationSet.create(doc, [...foreign.find(), ...inertFilePillDecorations(doc)]);
+}
+
 /**
  * Holds the project the document is read in and decorates the pills that
  * point out of it. The owner sets the project with `setRefPillContext` once
- * its slug is known; until then nothing is marked.
+ * its slug is known; until then nothing is marked. It also holds whether file
+ * references may open (`setFileLinksInert`).
  */
-export const refPillContextPlugin = $prose(
-  () =>
-    new Plugin<RefPillContextState>({
-      key: refPillContextKey,
-      state: {
-        init: () => ({ slug: null, decorations: DecorationSet.empty }),
-        apply: (tr, value, _oldState, newState) => {
-          const meta = tr.getMeta(refPillContextKey) as { slug: string | null } | undefined;
-          const slug = meta === undefined ? value.slug : meta.slug;
-          if (meta === undefined && !tr.docChanged) return value;
-          return { slug, decorations: foreignRefPillDecorations(newState.doc, slug) };
-        },
+export function createRefPillContextPlugin(): Plugin<RefPillContextState> {
+  return new Plugin<RefPillContextState>({
+    key: refPillContextKey,
+    state: {
+      init: () => ({ slug: null, inertFiles: false, decorations: DecorationSet.empty }),
+      apply: (tr, value, _oldState, newState) => {
+        const meta = tr.getMeta(refPillContextKey) as
+          | { slug?: string | null; inertFiles?: boolean }
+          | undefined;
+        if (meta === undefined && !tr.docChanged) return value;
+        const slug = meta?.slug === undefined ? value.slug : meta.slug;
+        const inertFiles = meta?.inertFiles ?? value.inertFiles;
+        return {
+          slug,
+          inertFiles,
+          decorations: refPillContextDecorations(newState.doc, slug, inertFiles),
+        };
       },
-      props: {
-        decorations: (state) => refPillContextKey.getState(state)?.decorations,
-      },
-    }),
-);
+    },
+    props: {
+      decorations: (state) => refPillContextKey.getState(state)?.decorations,
+    },
+  });
+}
+
+export const refPillContextPlugin = $prose(createRefPillContextPlugin);
 
 /** Tell the editor which project it is read in. A no-op when it already knows. */
 export function setRefPillContext(view: EditorView, slug: string | null): void {
   if (refPillContextKey.getState(view.state)?.slug === slug) return;
   view.dispatch(view.state.tr.setMeta(refPillContextKey, { slug }).setMeta("addToHistory", false));
 }
+
+/** Whether file references in this editor render as plain text. */
+export function fileLinksInert(view: Pick<EditorView, "state">): boolean {
+  return refPillContextKey.getState(view.state)?.inertFiles === true;
+}
+
+/** The file-link state requested during an editor's composition. */
+const composedInert = new WeakMap<EditorView, boolean>();
+
+/**
+ * Make file references plain text, or links again. Pills follow their
+ * decoration. A formatted file link is a link mark, and mark views see no
+ * decorations, so the views are handed over anew, which makes ProseMirror
+ * redraw the document. The stored Markdown is untouched either way. During
+ * composition the redraw would break the composed text, so it waits for the
+ * composition to end.
+ */
+export function setFileLinksInert(view: EditorView, inert: boolean): void {
+  if (view.isDestroyed) return;
+  if (view.composing) {
+    // Only the latest request applies when the composition ends, whatever
+    // the editor shows meanwhile.
+    const waiting = composedInert.has(view);
+    composedInert.set(view, inert);
+    if (!waiting)
+      view.dom.addEventListener(
+        "compositionend",
+        () => {
+          const latest = composedInert.get(view);
+          composedInert.delete(view);
+          if (latest !== undefined) setFileLinksInert(view, latest);
+        },
+        { once: true },
+      );
+    return;
+  }
+  composedInert.delete(view);
+  if (fileLinksInert(view) === inert) return;
+  view.dispatch(
+    view.state.tr.setMeta(refPillContextKey, { inertFiles: inert }).setMeta("addToHistory", false),
+  );
+  redrawViews(view);
+}
+
+/** Fresh view constructors: ProseMirror rebuilds every view when they change. */
+function redrawViews(view: EditorView): void {
+  const markViews: Record<string, MarkViewConstructor> = {};
+  for (const [name, ctor] of Object.entries(view.props.markViews ?? {})) {
+    markViews[name] = (mark, markView, inline) => ctor(mark, markView, inline);
+  }
+  view.setProps({ nodeViews: { ...view.props.nodeViews }, markViews });
+}
+
+/** The DOM of a pill that cannot open: no `href`, so no link role or tab stop. */
+export function inertRefPillDOM(node: PMNode): DOMOutputSpec {
+  const spec = refPillDOM(node) as [string, Record<string, string>, ...DOMOutputSpec[]];
+  const [, attrs, ...children] = spec;
+  const rest = Object.fromEntries(Object.entries(attrs).filter(([name]) => name !== "href"));
+  return ["span", { ...rest, "data-ref-inert": "" }, ...children];
+}
+
+function decoratedInert(decorations: readonly Decoration[]): boolean {
+  return decorations.some(
+    (decoration) => (decoration.spec as { inertFile?: boolean }).inertFile === true,
+  );
+}
+
+/** The pill's own DOM, or the inert span while its file has nowhere to open. */
+export const refPillView: NodeViewConstructor = (node, view, _getPos, decorations): NodeView => {
+  const inert = decoratedInert(decorations) && isFileHref(attrsOf(node).href);
+  const { dom } = DOMSerializer.renderSpec(
+    view.dom.ownerDocument,
+    inert ? inertRefPillDOM(node) : refPillDOM(node),
+  );
+  return {
+    dom,
+    // Same pill, same rendering: keep the DOM. Anything else is rebuilt.
+    update: (next, nextDecorations) =>
+      next.sameMarkup(node) &&
+      (decoratedInert(nextDecorations) && isFileHref(attrsOf(next).href)) === inert,
+  };
+};
+
+export const refPillNodeView = $view(refPillSchema.node, () => refPillView);
 
 export interface RefPillInput {
   href: string;
@@ -522,6 +659,7 @@ export const refPillPlugins: MilkdownPlugin[] = [
   refInputPlugin,
   refInputRule,
   refPillContextPlugin,
+  refPillNodeView,
 ].flat();
 
 /** Pill inputs for uploaded files: the filename is the label. */

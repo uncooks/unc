@@ -242,3 +242,10 @@ export class RepositoryIdentityPreparationError extends GitProviderError {
           : "access";
   }
 }
+
+/** Both endpoints answered: one requires signatures, the other rejected credentials. */
+export class SigningCredentialRefusal extends GitProviderError {
+  constructor() {
+    super("GitHub rejected the signing policy credential.", 401, "unauthorized");
+  }
+}

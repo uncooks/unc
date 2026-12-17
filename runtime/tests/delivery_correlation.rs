@@ -877,6 +877,7 @@ async fn spawn_supervisor_with(
         proxy_claim,
         unc_runtime::docker::DockerClaim::none(),
         tokio::sync::mpsc::unbounded_channel().1,
+        std::sync::Arc::new(unc_runtime::engine::agent_supervisor::LiveSessionFacts::default()),
     ));
 
     drop(scratch);

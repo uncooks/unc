@@ -6,6 +6,7 @@ import {
   type QueryKey,
 } from "@tanstack/react-query";
 import { onClientCacheReset } from "@/lib/client-cache/generation";
+import { subscribeWhileAlive } from "@/lib/owned-subscription";
 
 /** Quiet period after the last queued frame before its slices refetch. */
 export const SLICE_INVALIDATION_DEBOUNCE_MS = 250;
@@ -64,8 +65,8 @@ export class TaskSliceInvalidationCoalescer {
         this.fetchStarts.set(event.query, ++this.seq);
     });
     // Outgoing-session work must not invalidate the incoming session's queries.
-    this.unsubscribeReset = onClientCacheReset(() => {
-      this.reset();
+    this.unsubscribeReset = subscribeWhileAlive(this, onClientCacheReset, (coalescer) => {
+      coalescer.reset();
     });
   }
 
