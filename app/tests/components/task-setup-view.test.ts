@@ -2842,42 +2842,52 @@ describe("repository pair in a project with remotes", () => {
     expectStart(basic);
   });
 
-  it("discards a verdict once the page shows a newer card, before the setup is read again", async () => {
-    serveRepository(convertedSetup);
-    shownCard = convertedSetup.cardChangeSeq;
-    const held = Promise.withResolvers<undefined>();
-    fakes.checkBranch.mockImplementationOnce(async () => {
-      await held.promise;
-      return { exists: true, remoteId: "r-origin", baseBranch: "main" };
-    });
-    const ui = pairUi();
-    await ui.settle();
-    ui.go();
-    await ui.settle();
-    // Another tab retargets the task; this page receives its card first.
-    repo.server = { ...repo.server, cardChangeSeq: 6, remoteId: "r-another", baseBranch: "main" };
-    const setupRead = Promise.withResolvers<undefined>();
-    fakes.fetchSetup.mockImplementation(async () => {
-      await setupRead.promise;
-      return serveSetup();
-    });
-    shownCard = 6;
-    await ui.advance();
-    held.resolve(undefined);
-    await ui.settle();
-    expect(fakes.enqueue).not.toHaveBeenCalled();
-    setupRead.resolve(undefined);
-    await ui.settle();
-    expect(fakes.errorToast).toHaveBeenCalledWith(
-      "Repository selection changed; reload and retry.",
-    );
-    expect(fakes.enqueue).not.toHaveBeenCalled();
-    expect(ui.pair().value).toEqual({ remoteId: "r-another", branch: "main" });
-    ui.go();
-    await ui.advance();
-    expect(checkedPairs()).toEqual(["r-origin:main", "r-another:main"]);
-    expectStart(basic);
-  });
+  it.each(["before", "after"])(
+    "stops Go when a competing pair refresh finishes %s the held verdict",
+    async (order) => {
+      serveRepository(convertedSetup);
+      shownCard = convertedSetup.cardChangeSeq;
+      const held = Promise.withResolvers<undefined>();
+      fakes.checkBranch.mockImplementationOnce(async () => {
+        await held.promise;
+        return { exists: true, remoteId: "r-origin", baseBranch: "main" };
+      });
+      const ui = pairUi();
+      await ui.settle();
+      ui.go();
+      await ui.settle();
+      // Another tab retargets the task; this page receives its card first.
+      repo.server = { ...repo.server, cardChangeSeq: 6, remoteId: "r-another", baseBranch: "main" };
+      const setupRead = Promise.withResolvers<undefined>();
+      fakes.fetchSetup.mockImplementation(async () => {
+        await setupRead.promise;
+        return serveSetup();
+      });
+      shownCard = 6;
+      if (order === "before") {
+        setupRead.resolve(undefined);
+        await serveSetup();
+      }
+      await ui.advance();
+      if (order === "before")
+        expect(ui.pair().value).toEqual({ remoteId: "r-another", branch: "main" });
+      held.resolve(undefined);
+      await ui.settle();
+      expect(fakes.enqueue).not.toHaveBeenCalled();
+      if (order === "after") setupRead.resolve(undefined);
+      await ui.settle();
+      expect(fakes.errorToast).toHaveBeenCalledWith(
+        "Repository selection changed; reload and retry.",
+      );
+      expect(fakes.enqueue).not.toHaveBeenCalled();
+      expect(checkedPairs()).toEqual(["r-origin:main"]);
+      expect(ui.pair().value).toEqual({ remoteId: "r-another", branch: "main" });
+      ui.go();
+      await ui.advance();
+      expect(checkedPairs()).toEqual(["r-origin:main", "r-another:main"]);
+      expectStart(basic);
+    },
+  );
 
   it("writes text typed while the check is held before it starts", async () => {
     serveRepository(convertedSetup);

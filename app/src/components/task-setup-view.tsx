@@ -224,9 +224,12 @@ function sameIdentity(a: RepositorySetup["identity"], b: RepositorySetup["identi
   return a.workflowId === b.workflowId && a.kind === b.kind && a.deliveryCode === b.deliveryCode;
 }
 
-/** Keep the displayed identity across restarts of the same Go press. */
+/** Keep the displayed identity and selection across restarts of the same Go press. */
 interface StartAttempt {
   identity: RepositorySetup["identity"];
+  /** Undefined until the first setup; null is a known empty selection. */
+  pair: RepositoryPair | null | undefined;
+  acks: number;
   rereads: number;
 }
 
@@ -1283,9 +1286,11 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       ? savedRepositoryPair(setup)
       : writes.expected;
   };
-  const draftBasis = (draft: NonNullable<BranchDraft["repository"]>) => {
+  // Only an acknowledged selection write here can move a draft or Go press
+  // to another pair. A refreshed card from another tab cannot.
+  const pairAfterWrites = (basis: RepositoryPair | null, acks: number) => {
     const writes = repositoryWrites.current;
-    return writes.acks > draft.acks ? writes.expected : draft.basis;
+    return writes.acks > acks ? writes.expected : basis;
   };
   // What the row renders of that write: its pair until a read observes it.
   const [unreadWrite, setUnreadWrite] = useState<{
@@ -1516,7 +1521,8 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
             deliverable,
             expectedCardChangeSeq: setup.cardChangeSeq,
           });
-          recordRepositoryWrite(expected, setup.cardChangeSeq);
+          if (deliveryCode !== current.deliveryCode)
+            recordRepositoryWrite(expected, setup.cardChangeSeq);
           await observeRepositoryWrite();
         } else {
           await setTaskKind.mutateAsync({ ...scope, kind, workflowId: id, deliverable });
@@ -1988,7 +1994,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       throw new Error("The Type change discarded this base branch edit");
     validateCode();
     const saved = savedRepositoryPair(setup);
-    if (setup.legacy || !samePair(saved, draftBasis(draft))) {
+    if (setup.legacy || !samePair(saved, pairAfterWrites(draft.basis, draft.acks))) {
       if (branchActive.current) dropRepositoryDraft(submission.draft);
       throw new Error(REPOSITORY_CHANGED);
     }
@@ -2911,7 +2917,8 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       toast.error("Task type or workflow changed; reload and retry.");
       return "stop";
     }
-    if (converted && !samePair(acknowledgedPair(converted), savedRepositoryPair(setup))) {
+    if (attempt.pair === undefined) attempt.pair = acknowledgedPair(converted ?? setup);
+    if (!samePair(pairAfterWrites(attempt.pair, attempt.acks), savedRepositoryPair(setup))) {
       toast.error(REPOSITORY_CHANGED);
       return "stop";
     }
@@ -3123,7 +3130,12 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     const failureRevision = () => configQueue.failureRevision() + textWriter.failureRevision();
     const mounted = () => barrier.current !== null;
     const initialFailures = failureRevision();
-    const attempt: StartAttempt = { identity: identityCtl.value, rereads: 0 };
+    const attempt: StartAttempt = {
+      identity: identityCtl.value,
+      pair: converted ? acknowledgedPair(converted) : undefined,
+      acks: repositoryWrites.current.acks,
+      rereads: 0,
+    };
     try {
       for (;;) {
         const generation = configGeneration.current();
