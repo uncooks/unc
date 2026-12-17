@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { tryLockCanvasTasksInTransaction } from "@/server/integrations/slack/canvas-lock";
 import { HardDeleteCleanupPending } from "./hard-delete";
 import { survivingForgeMutations } from "@/server/integrations/routing/mutations";
-import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
+import { and, eq, inArray, notInArray, or, sql } from "drizzle-orm";
 import type { Tx } from "@/server/task-state/tx";
 import type { AppDb } from "@/server/db/client";
 import {
@@ -28,6 +28,7 @@ import { pendingRepositoryPushSql } from "./retention/task-retention-gate";
 import { retireUnsent, transportGuard } from "./input-transport";
 import { failForgeAssignment } from "./pending-input-outbox";
 import {
+  EXECUTION_REPO_INVALIDATED,
   ensureExecutionInvalidationTeardown,
   readInvalidatedSessionOwner,
 } from "./agent-execution-repo";
@@ -37,9 +38,12 @@ import type { Claim } from "./remote-deletion";
 async function linkedOwners(tx: Tx, ids: string[]) {
   if (!ids.length) return [];
   // Execution ownership is independent of the host task's pin and terminal phase.
-  const scope = and(
-    notInArray(tasks.projectId, ids),
-    sql`(${inArray(agents.executionProjectId, ids)} or ${inArray(sql`${agents.executionRepo}->>'projectId'`, ids)})`,
+  const scope = or(
+    and(inArray(tasks.projectId, ids), eq(agents.errorType, EXECUTION_REPO_INVALIDATED)),
+    and(
+      notInArray(tasks.projectId, ids),
+      sql`(${inArray(agents.executionProjectId, ids)} or ${inArray(sql`${agents.executionRepo}->>'projectId'`, ids)})`,
+    ),
   );
   const candidates = await tx
     .select({ taskId: tasks.id })
@@ -73,36 +77,43 @@ export async function driveLinkedCleanup(
   db: AppDb,
   linked: Awaited<ReturnType<typeof linkedOwners>>,
   check: (tx: Tx) => Promise<void>,
+  claim: Claim,
 ) {
   for (const agent of linked) {
     if (agent.workspaceCleanClaimId) continue;
     // The stop effect owns the captured execution after admission, never the task's other agents.
-    await ensureExecutionInvalidationTeardown(db, agent, undefined, async (tx) => {
-      await check(tx);
-      // Recheck the frozen workspace on both sides of the agent mutation.
-      // The second read is under the mutation's row lock.
-      const [current] = await tx
-        .select({
-          taskId: agents.taskId,
-          executionRepo: agents.executionRepo,
-          executionProjectId: agents.executionProjectId,
-          path: agents.worktreePath,
-          claim: agents.workspaceCleanClaimId,
-          cleanedAt: agents.workspaceCleanedAt,
-        })
-        .from(agents)
-        .where(eq(agents.id, agent.id));
-      if (
-        !current ||
-        current.taskId !== agent.taskId ||
-        current.claim ||
-        current.path !== agent.worktreePath ||
-        current.executionProjectId !== agent.executionProjectId ||
-        !isDeepStrictEqual(current.executionRepo, agent.executionRepo) ||
-        current.cleanedAt?.getTime() !== agent.workspaceCleanedAt?.getTime()
-      )
-        throw new HardDeleteCleanupPending();
-    });
+    await ensureExecutionInvalidationTeardown(
+      db,
+      agent,
+      undefined,
+      async (tx) => {
+        await check(tx);
+        // Recheck the frozen workspace on both sides of the agent mutation.
+        // The second read is under the mutation's row lock.
+        const [current] = await tx
+          .select({
+            taskId: agents.taskId,
+            executionRepo: agents.executionRepo,
+            executionProjectId: agents.executionProjectId,
+            path: agents.worktreePath,
+            claim: agents.workspaceCleanClaimId,
+            cleanedAt: agents.workspaceCleanedAt,
+          })
+          .from(agents)
+          .where(eq(agents.id, agent.id));
+        if (
+          !current ||
+          current.taskId !== agent.taskId ||
+          current.claim ||
+          current.path !== agent.worktreePath ||
+          current.executionProjectId !== agent.executionProjectId ||
+          !isDeepStrictEqual(current.executionRepo, agent.executionRepo) ||
+          current.cleanedAt?.getTime() !== agent.workspaceCleanedAt?.getTime()
+        )
+          throw new HardDeleteCleanupPending();
+      },
+      { requestId: claim.requestId, token: claim.token },
+    );
   }
 }
 

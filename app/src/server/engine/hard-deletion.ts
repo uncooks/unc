@@ -453,6 +453,8 @@ export async function deleteOrAcceptHardDeletion(
     return { status: "deleting" };
   }
   try {
+    if (remoteHooks?.deletionClaim && input.target.kind === "project")
+      await publishProjectListChanged(db, input.target.accountId);
     await runPipeline(db, accepted, false, remoteHooks);
   } catch (error) {
     const disposition = classifyHardDeletionError(asError(error), !!remoteHooks?.deletionClaim);
@@ -936,7 +938,8 @@ async function runProjectDeletion(
     await startProjectHardDeletion(db, [input.projectId]);
     // The committed access fence already drops the project from `project.list`;
     // clients must hear it before cleanup, or a mounted sidebar keeps reading it.
-    await publishProjectListChanged(db, input.accountId);
+    if (!input.remoteHooks?.deletionClaim || input.claimed)
+      await publishProjectListChanged(db, input.accountId);
     cardDeletionToken = await beginResultCardDeletion(db, [input.projectId], {
       takeOver: input.claimed,
     });
@@ -971,10 +974,21 @@ async function runProjectDeletion(
     // cannot be drained is a defect, and deletion fails closed rather
     // than inventing a failure mode that cannot occur.
     await drainSlackProjectBindingsForDeletion(db, input.projectId, new Date());
-    await invalidateAgentExecutionTargets(db, { executionProjectId: input.projectId });
+    if (!input.remoteHooks?.deletionClaim)
+      await invalidateAgentExecutionTargets(db, {
+        executionProjectId: input.projectId,
+        scalarDeletion: true,
+      });
     // Keep the owning rows until runtime cleanup has settled; an unavailable
     // runtime does not authorize the tenant cascade.
-    await cleanupProjectWorktrees(db, input.projectId, project.repoUrl);
+    await cleanupProjectWorktrees(
+      db,
+      input.projectId,
+      project.repoUrl,
+      input.remoteHooks?.deletionClaim
+        ? { requestId: input.projectId, token: input.remoteHooks.deletionClaim }
+        : undefined,
+    );
     await deleteProjectRows(
       db,
       { accountId: input.accountId, projectId: input.projectId },
@@ -1058,7 +1072,14 @@ async function runAccountDeletion(
     for (const project of projectsToReclaim) {
       await drainSlackProjectBindingsForDeletion(db, project.id, new Date());
       try {
-        await cleanupProjectWorktrees(db, project.id, project.repoUrl);
+        await cleanupProjectWorktrees(
+          db,
+          project.id,
+          project.repoUrl,
+          input.remoteHooks?.deletionClaim
+            ? { requestId: input.accountId, token: input.remoteHooks.deletionClaim }
+            : undefined,
+        );
       } catch (error) {
         if (
           !(error instanceof WorktreeCleanupPendingError) ||

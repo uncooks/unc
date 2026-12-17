@@ -28,6 +28,12 @@ import {
 } from "@/server/task-state/effects/dispatch-policy";
 import { deleteUploads } from "@/server/storage/uploads";
 import { noDurableUploadReference } from "@/server/engine/upload-detach";
+import {
+  deletionLeaseLive,
+  workspaceDispatchAllowed,
+  workspaceDeletionSchema,
+  type WorkspaceDeletion,
+} from "./workspace-deletion";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { wireCommandId } from "@/server/runtime/command-id";
 import { and, eq, isNotNull, isNull, ne, sql } from "drizzle-orm";
@@ -78,6 +84,7 @@ type RetentionClaim = z.infer<typeof retentionClaimSchema>;
 const cleanupScopeSchema = z.strictObject({
   cycle: z.number().int().nonnegative(),
   retentionClaim: retentionClaimSchema.optional(),
+  deletion: workspaceDeletionSchema.optional(),
 });
 type CleanupScope = z.infer<typeof cleanupScopeSchema>;
 
@@ -86,6 +93,8 @@ async function assertCleanupScope(
   taskId: string,
   scope: CleanupScope,
 ): Promise<void> {
+  if (scope.deletion && !(await workspaceDispatchAllowed(tx, taskId, undefined, scope.deletion)))
+    throw new CleanupAuthorityLostError();
   const [task] = await tx
     .select({ id: tasks.id })
     .from(tasks)
@@ -179,6 +188,11 @@ const worktreeStopPolicy = defineDispatchPolicy(
             leaseToken: input.lease.leaseToken,
           })
         ).outcome === "lost_lease"
+      )
+        throw new CleanupAuthorityLostError();
+      if (
+        input.cleanupScope?.deletion &&
+        !(await deletionLeaseLive(tx, input.cleanupScope.deletion))
       )
         throw new CleanupAuthorityLostError();
       dispatch?.();
@@ -676,6 +690,7 @@ export async function cleanupTaskWorktrees(
     /** Re-prove permanent-retention ownership before each cleanup step. */
     beforeCleanup?: () => Promise<void>;
     retentionClaim?: RetentionClaim;
+    deletion?: WorkspaceDeletion;
   } = {},
 ): Promise<void> {
   await opts.beforeCleanup?.();
@@ -1442,6 +1457,11 @@ const invalidatedPurgePolicy = defineDispatchPolicy(
         !samePurgeAddress(resolved.owner, input.address)
       )
         throw new CleanupAuthorityLostError();
+      if (
+        input.cleanupScope?.deletion &&
+        !(await deletionLeaseLive(tx, input.cleanupScope.deletion))
+      )
+        throw new CleanupAuthorityLostError();
       dispatch?.();
       return true;
     });
@@ -1483,6 +1503,7 @@ async function cleanupPermanentTaskOwners(
   opts: {
     deleteAllUploads?: boolean;
     retentionClaim?: RetentionClaim;
+    deletion?: WorkspaceDeletion;
     beforeCleanup?: () => Promise<void>;
   },
 ): Promise<void> {
@@ -1496,7 +1517,11 @@ async function cleanupPermanentTaskOwners(
     if (opts.deleteAllUploads) await deleteAllTaskUploads(db, taskId, opts.beforeCleanup);
     return;
   }
-  const cleanupScope = { cycle: state.cycle, retentionClaim: opts.retentionClaim };
+  const cleanupScope = {
+    cycle: state.cycle,
+    retentionClaim: opts.retentionClaim,
+    deletion: opts.deletion,
+  };
   const closures = await db
     .select()
     .from(taskEffects)
@@ -1622,6 +1647,7 @@ export async function cleanupProjectWorktrees(
   db: AppDb,
   projectId: string,
   repoUrl: string | null,
+  deletion?: WorkspaceDeletion,
 ): Promise<void> {
   const taskRows = await db
     .select({ id: tasks.id })
@@ -1631,6 +1657,7 @@ export async function cleanupProjectWorktrees(
   for (const task of taskRows) {
     try {
       await cleanupTaskWorktrees(db, task.id, repoUrl, {
+        deletion,
         deleteAllUploads: true,
         purgeSessions: true,
       });

@@ -28,7 +28,7 @@ export function repositoryDeletionOwner(db: AppDb): RemoteDeletionOwner<Work, Pr
       return { linked, replies: await claimReplies(tx, claim) };
     },
     async reconcile(claim, { linked, replies }) {
-      await driveLinkedCleanup(db, linked, (tx) => prefix(tx, claim));
+      await driveLinkedCleanup(db, linked, (tx) => prefix(tx, claim), claim);
       return Promise.all(replies.map((row) => readReply(db, claim, row)));
     },
     async settle(tx, claim, { replies }, proofs) {

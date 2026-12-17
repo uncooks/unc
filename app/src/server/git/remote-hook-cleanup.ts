@@ -1354,8 +1354,10 @@ export function createRemoteHookCleanup(deps: {
           projectDeleting: project.deletionStarted !== null,
           accountDeleting: account.deletionStartedAt !== null,
         }))
-      )
+      ) {
+        if (input.deletionClaim) return null;
         throw new Error("Remote hook deletion requires an exact live request");
+      }
       const now = await dueWorkTime(tx);
       for (const remote of rows) {
         const ref = refOf(remote);
@@ -1369,6 +1371,7 @@ export function createRemoteHookCleanup(deps: {
       return rows.map(refOf);
     });
     let settled = true;
+    if (!refs) return { settled: false, notBefore: null };
     let readyAgain = false;
     let notBefore: Date | null = null;
     // At most one operation per remote per pass; other hooks remain durable.

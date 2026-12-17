@@ -5970,7 +5970,7 @@ describePostgres("project remote storage", () => {
                 error: { class: "invalid", message: "unexpected fixture operation" },
               };
           }
-          const ack = () =>
+          const ack = () => {
             ws.send(
               JSON.stringify({
                 v: RUNTIME_PROTOCOL_VERSION,
@@ -5981,6 +5981,7 @@ describePostgres("project remote storage", () => {
                   : { accepted: true, result }),
               }),
             );
+          };
           if (delay && op.type === "deleteWebhook" && deleteCount === 1) paused.resolve(ack);
           else ack();
         });
@@ -6264,6 +6265,7 @@ describePostgres("project remote storage", () => {
           } else {
             const key = {
               ...accountScope,
+              kind: "cleanup" as const,
               remoteId: a.id,
               cleanupId: parked.cleanupId,
               generation: parked.block.generation,

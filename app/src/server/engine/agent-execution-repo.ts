@@ -1769,6 +1769,7 @@ export async function ensureExecutionInvalidationTeardown(
     authority: SessionAuthority;
   },
   admission?: (tx: Tx) => Promise<void>,
+  workspaceDeletion?: import("./workspace-deletion").InvalidationOwner,
 ): Promise<ExecutionInvalidationTeardownStatus> {
   let effect;
   if (reconciliation) {
@@ -1804,7 +1805,7 @@ export async function ensureExecutionInvalidationTeardown(
   if (effect.state === "succeeded") return "succeeded";
   if (effect.state === "ambiguous" || effect.state === "dead") return "manual";
   if (effect.state === "leased") return "retryable";
-  await retryInvalidationStop(db, agent.taskId, effect.id);
+  await retryInvalidationStop(db, agent.taskId, effect.id, admission, workspaceDeletion);
   const [settled] = await db
     .select({ state: taskEffects.state })
     .from(taskEffects)
@@ -1836,7 +1837,13 @@ export async function ensureExecutionInvalidationTeardown(
   return "manual";
 }
 
-async function retryInvalidationStop(db: AppDb, taskId: string, effectId: string) {
+async function retryInvalidationStop(
+  db: AppDb,
+  taskId: string,
+  effectId: string,
+  admission?: (tx: Tx) => Promise<void>,
+  workspaceDeletion?: import("./workspace-deletion").InvalidationOwner,
+) {
   // An explicit Start or ActiveAgents reconnect is fresh evidence that the
   // runtime may now accept the exact persisted effect. Do not leave that
   // recovery behind the backoff written by an earlier disconnected attempt.
@@ -1844,19 +1851,21 @@ async function retryInvalidationStop(db: AppDb, taskId: string, effectId: string
   // active lease; the outbox lease remains the sole dispatch owner.
   const rearmBoundary = productionTaskEntityMutationBoundary(db);
   await rearmBoundary.settle(
-    db.transaction((tx) =>
-      rearmBoundary.mutateInTransaction(tx, taskId, async (ownerTx) => {
+    db.transaction(async (tx) => {
+      await admission?.(tx);
+      return rearmBoundary.mutateInTransaction(tx, taskId, async (ownerTx) => {
         await rearmEffect(ownerTx, effectId, {
           clearRetryGate: true,
           predicate: eq(taskEffects.state, "pending"),
         });
         // Only the backoff clock moves; no entity field or slice reads it.
         return { value: undefined, sources: [] };
-      }),
-    ),
+      });
+    }),
     [taskId],
   );
   await runEffectSweep(db, {
+    workspaceDeletion,
     kinds: NORMAL_RUNTIME_EFFECT_KINDS,
     effectIds: [effectId],
     limit: 1,
@@ -1926,7 +1935,7 @@ export async function requireExecutionInvalidationTeardown(
 /** Stop and fence every agent whose immutable target matches the invalidated identity. */
 export async function invalidateAgentExecutionTargets(
   db: AppDb,
-  input: { executionProjectId: string; hostProjectId?: string },
+  input: { executionProjectId: string; hostProjectId?: string; scalarDeletion?: true },
 ): Promise<void> {
   const conditions = [
     eq(agents.executionProjectId, input.executionProjectId),
@@ -1943,7 +1952,14 @@ export async function invalidateAgentExecutionTargets(
     const effectId = await armExecutionInvalidationStop(db, agent);
     if (effectId !== null && agent.runtimeId !== null && authorityForRuntime(agent.runtimeId)) {
       const [current] = await db.select().from(agents).where(eq(agents.id, agent.id)).limit(1);
-      if (current) await ensureExecutionInvalidationTeardown(db, current);
+      if (current)
+        await ensureExecutionInvalidationTeardown(
+          db,
+          current,
+          undefined,
+          undefined,
+          input.scalarDeletion ? { scalarProjectId: input.executionProjectId } : undefined,
+        );
     }
   }
 }

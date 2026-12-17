@@ -6346,6 +6346,165 @@ describePostgres("remote webhook transport", () => {
         .where(eq(projectGitRemotes.id, remoteId));
     }
 
+    it.each(["permanent", "open", "pending", "afterStop", "beforePurge"] as const)(
+      "fences workspace %s at the physical send",
+      async (mode) => {
+        const { scaffoldTask } = await import("../helpers/fixtures");
+        const commands = await import("@/server/runtime/commands");
+        const invalidation = await import("@/server/engine/agent-execution-repo");
+        if (mode === "pending") await disconnectRuntime();
+        const host = await scaffoldTask(first.db, {
+          accountId,
+          userId,
+          withWorker: false,
+          withRuntime: { coordinatorRuntimeId: runtimeId },
+        });
+        const linked = mode !== "permanent" && mode !== "open";
+        const id = linked ? "linked" : host.projectId;
+        if (linked) await first.db.insert(projects).values({ id, accountId, slug: id });
+        await first.db
+          .update(agents)
+          .set({
+            turnIncarnationId: randomUUID(),
+            executionGeneration: 3,
+            executionProjectId: id,
+            executionRepo: {
+              kind: "git",
+              gitProvider: "github",
+              repoUrl: "https://github.com/o/r",
+              defaultBranch: "main",
+              projectId: id,
+              readOnly: linked,
+              ...(linked
+                ? {}
+                : {
+                    effectiveRepoUrl: "https://github.com/o/r",
+                    verifiedOwner: {
+                      provider: "github" as const,
+                      forgeOrigin: "https://github.com",
+                      repositoryId: "333",
+                    },
+                  }),
+            },
+            worktreePath: "/workspace",
+          })
+          .where(eq(agents.id, host.coordinator.id))
+          .returning();
+        const project = createRemoteAutomation(first.db).deletion.procedures.project.createCaller(
+          browserContext(),
+        );
+        const remove = () => project.deleteForAccount({ accountId, id });
+        const account = createRemoteAutomation(second.db).deletion.procedures.account.createCaller({
+          ...browserContext(),
+          db: second.db,
+        });
+        const frames = () =>
+          runtimeCommands.filter((x) =>
+            ["StopAgent", "RemoveWorktree", "PurgeAgentSession"].includes(x),
+          );
+        if (mode === "open") {
+          expect(await remove()).toEqual({ status: "deleted" });
+          expect(frames()).toEqual(["StopAgent", "RemoveWorktree", "PurgeAgentSession"]);
+          return;
+        }
+        if (mode === "pending") {
+          expect(await remove()).toEqual({ status: "deleting" });
+          expect(
+            await first.query("select state from task_effects where effect_kind='runtime_stop'"),
+          ).toEqual([{ state: "pending" }]);
+          await first.query(
+            "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
+          );
+          await reconnect();
+        }
+        const at =
+          mode === "afterStop"
+            ? "RemoveWorktree"
+            : mode === "beforePurge"
+              ? "PurgeAgentSession"
+              : "StopAgent";
+        const send = commands.sendRuntimeCommand;
+        let tookOver = false;
+        using spy = vi.spyOn(commands, "sendRuntimeCommand").mockImplementation(async (...args) => {
+          if (args[1].type === at && !tookOver) {
+            tookOver = true;
+            expect(await account.delete({ accountId })).toEqual({ status: "deleting" });
+          }
+          return send(...args);
+        });
+        expect(await remove()).toEqual({ status: "deleting" });
+        expect(tookOver).toBe(true);
+        expect(spy).toHaveBeenCalled();
+        const before =
+          mode === "afterStop"
+            ? ["StopAgent"]
+            : mode === "beforePurge"
+              ? ["StopAgent", "RemoveWorktree"]
+              : [];
+        expect(frames()).toEqual(before);
+        if (linked) {
+          const [current] = await first.db
+            .select()
+            .from(agents)
+            .where(eq(agents.id, host.coordinator.id));
+          await invalidation.ensureExecutionInvalidationTeardown(
+            first.db,
+            must(current, "linked execution"),
+          );
+          expect(frames()).toEqual(before);
+        }
+        expect(
+          await first.query("select due_at from hard_deletion_requests where kind='project'"),
+        ).toEqual([{ due_at: null }]);
+        await first.query(
+          "update hard_deletion_requests set claim_until=to_timestamp(1) where kind='project'",
+        );
+        await first.query(
+          "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1) where kind='account'",
+        );
+        const result = await account.delete({ accountId });
+        expect(
+          result,
+          JSON.stringify({
+            frames: frames(),
+            effects: await first.query(
+              "select state,last_error from task_effects where effect_kind='runtime_stop'",
+            ),
+          }),
+        ).toEqual({ status: "deleted" });
+        expect(frames()).toContain("PurgeAgentSession");
+      },
+    );
+
+    it("displaces project hook teardown without reporting an error", async () => {
+      await remote("a", "ra", "alpha");
+      const { cleanup } = await import("@/server/git/remote-lifecycle");
+      const run = cleanup.teardownForDeletion;
+      const account = createRemoteAutomation(second.db).deletion.procedures.account.createCaller({
+        ...browserContext(),
+        db: second.db,
+      });
+      using spy = vi
+        .spyOn(cleanup, "teardownForDeletion")
+        .mockImplementationOnce(async (...args) => {
+          expect(await account.delete({ accountId })).toEqual({ status: "deleting" });
+          return run(...args);
+        });
+      const project = createRemoteAutomation(first.db).deletion.procedures.project.createCaller(
+        browserContext(),
+      );
+      expect(await project.deleteForAccount({ accountId, id: "a" })).toEqual({
+        status: "deleting",
+      });
+      expect(spy).toHaveBeenCalledOnce();
+      expect(operations.some((x) => x.op.type === "deleteWebhook")).toBe(false);
+      expect(
+        await first.query(
+          "select due_at,blocked_reason from hard_deletion_requests where kind='project'",
+        ),
+      ).toEqual([{ due_at: null, blocked_reason: null }]);
+    });
+
     it("holds only frozen machine CI recipients during deletion", async () => {
       await remote("a", "ra", "alpha");
       await remote("b", "rb", "beta", "github", "101");
