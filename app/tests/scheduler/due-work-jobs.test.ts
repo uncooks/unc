@@ -5,6 +5,7 @@ import { ensureRegistration } from "@/server/unc-cloud/registration";
 import { UNC_CLOUD_PATHS } from "@/server/unc-cloud/protocol";
 import * as dueWorkModule from "@/server/scheduler/due-work";
 import { dialectOf } from "@/server/db/compiled-sql";
+import { deliveryClaimClass } from "@/server/integrations/routing/delivery-claim";
 import { runTasklessExpiry, type TasklessExpiryEntry } from "@/server/scheduler/taskless-expiry";
 import { EMAIL_OUTBOX_LEASE_MS } from "@/server/email/outbox";
 import { PENDING_INPUT_CANCELLATION_LEASE_MS } from "@/server/engine/pending-input-cancellations";
@@ -66,6 +67,7 @@ import {
   recordExternalFailure,
 } from "@/server/external-failure";
 import { createExternalFailureUnblockSweepJob } from "@/server/external-failure/unblock-sweep";
+import { claimWebhookDelivery } from "@/server/git/webhook-deliveries";
 import { GitProviderError } from "@/server/git/errors";
 import {
   forgeDueAdmission,
@@ -737,12 +739,14 @@ describe("compiled due claims", () => {
       includeBackgroundRefresh: true,
     });
     const query = vi.spyOn(dueWorkModule.DueClaim.prototype, "query");
+    const deliveryQuery = vi.spyOn(deliveryClaimClass().prototype, "query");
     const render = vi.spyOn(dialectOf(db), "sqlToQuery");
     const uncompiled: string[] = [];
     const claiming: string[] = [];
     try {
       for (const name of registeredDueWorkJobs()) {
         query.mockClear();
+        deliveryQuery.mockClear();
         render.mockClear();
         await runDueWorkJobBatch(db, name).catch(() => undefined);
         const claimed = render.mock.results.some(
@@ -752,10 +756,12 @@ describe("compiled due claims", () => {
         );
         if (!claimed) continue;
         claiming.push(name);
-        if (query.mock.calls.length === 0) uncompiled.push(name);
+        const expected = name === "integration-inbox-delivery" ? deliveryQuery : query;
+        if (expected.mock.calls.length === 0) uncompiled.push(name);
       }
     } finally {
       query.mockRestore();
+      deliveryQuery.mockRestore();
       render.mockRestore();
     }
     expect(claiming).toEqual(
@@ -2439,20 +2445,27 @@ describe("repository reach claim gates", () => {
       });
       const table =
         family === "installation" ? "github_app_installation_reconciles" : "webhook_deliveries";
-      const id = family === "installation" ? installationId : ulid();
-      if (family === "installation")
+      let id = installationId;
+      if (family === "installation") {
         await db.insert(githubAppInstallationReconciles).values({ installationId, dueAt: now });
-      else
-        await db.insert(webhookDeliveries).values({
-          id,
+      } else {
+        const claim = await claimWebhookDelivery(db, {
           scope: "installation",
           installationId,
+          projectId: null,
           deliveryId: ulid(),
           bodySha256: "a".repeat(64),
           event: "push",
-          status: "failed",
-          nextAttemptAt: now,
+          action: null,
         });
+        if (claim.kind !== "claimed") throw new Error("Missing installation receipt");
+        expect(claim.binding).toMatchObject({ accountId: f.accountId, integrationId });
+        id = claim.receiptId;
+        await db
+          .update(webhookDeliveries)
+          .set({ status: "failed", claimToken: null, leaseUntil: null, nextAttemptAt: now })
+          .where(eq(webhookDeliveries.id, id));
+      }
       if (tombstone) {
         const admission = must(await forgeDueAdmission(db, table, id, now), "installation key");
         await db.insert(externalFailureCauses).values({
@@ -2471,7 +2484,7 @@ describe("repository reach claim gates", () => {
           table,
           id,
           async () => {
-            await forgeDueCall(() => Promise.resolve(true));
+            expect(await forgeDueCall(() => Promise.resolve(true))).toBe(true);
             expect(counter.counts()).toMatchObject({
               statements: 1,
               reads: 1,
@@ -2480,12 +2493,14 @@ describe("repository reach claim gates", () => {
               transactions: 0,
             });
             const operation = family === "installation" ? "listRepositories" : "redeliver";
-            await forgeDueCall(
-              () => forgeDueCall(() => Promise.resolve(true), undefined, undefined, operation),
-              undefined,
-              undefined,
-              operation,
-            );
+            expect(
+              await forgeDueCall(
+                () => forgeDueCall(() => Promise.resolve(true), undefined, undefined, operation),
+                undefined,
+                undefined,
+                operation,
+              ),
+            ).toBe(true);
             return { next: null };
           },
           now,

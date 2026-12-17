@@ -5,10 +5,16 @@ import {
   type Locator,
   type Page,
   type Route,
+  type WebSocket,
   type WebSocketRoute,
 } from "@playwright/test";
 import superjson from "superjson";
-import { connectFakeRuntime, type FakeRuntime } from "./helpers/fake-runtime";
+import { WS_KEEPALIVE_FRAME } from "../src/server/ws-heartbeat";
+import {
+  connectFakeRuntime,
+  type FakeProviderOpResults,
+  type FakeRuntime,
+} from "./helpers/fake-runtime";
 import { readTaskEventRows, writeClientCacheRows } from "./helpers/client-db";
 import { waitForCheckpointedTask } from "./helpers/cache-first";
 import { loginViaApi, signInThroughForm } from "./helpers/login";
@@ -17,6 +23,7 @@ import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { suppressToastPointerEvents } from "./helpers/toasts";
 import { gateCommandProcedure } from "./helpers/command-outbox";
 import { createTrpcClient } from "./helpers/trpc-client";
+import { parseUserSignalJson } from "../src/lib/user-event-wire";
 import { HISTORICAL_BRANCH_OPEN_DEADLINE_MS } from "../src/lib/historical-branch-open";
 
 /**
@@ -81,6 +88,7 @@ async function seedUser(request: Parameters<typeof seedAuthUserAndOrg>[0], label
 }
 
 interface Scenario {
+  agentId: number;
   client: Client;
   projectId: string;
   workflowId: string;
@@ -92,7 +100,7 @@ interface Scenario {
 }
 
 /** A fresh project and task, pinned to A, with a working coordinator. */
-async function scenario(page: Page, seed: Seed): Promise<Scenario> {
+async function scenario(page: Page, seed: Seed, forge?: FakeProviderOpResults): Promise<Scenario> {
   await loginViaApi(page, seed);
   const origin = baseURL();
   const cookieHeader = (await page.context().cookies())
@@ -137,7 +145,20 @@ async function scenario(page: Page, seed: Seed): Promise<Scenario> {
     taskId: task.id,
     preset: "executing",
   });
-  const runtime = await connectFakeRuntime(client, origin, { ackCommands: true });
+  const runtime = await connectFakeRuntime(client, origin, {
+    ackCommands: true,
+    ...(forge
+      ? {
+          capabilities: [
+            "repository-bound-reads-v1",
+            "repository-editor-reads-v1",
+            "repository-bound-branches-v1",
+            "repository-bound-hooks-v1",
+          ],
+          results: { ProviderOp: forge },
+        }
+      : {}),
+  });
   const incarnation = crypto.randomUUID();
   const agent = await client.e2e.injectAgent.mutate({
     projectId: project.id,
@@ -164,11 +185,13 @@ async function scenario(page: Page, seed: Seed): Promise<Scenario> {
     repoUrl: A.repoUrl,
     gitProvider: "github",
     forgeRepoId: A.forgeRepoId,
+    ...(forge ? { execution: { agentId: agent.agentId, branch: BRANCH } } : {}),
   });
   const remoteId = "remoteId" in pinned ? pinned.remoteId : undefined;
   if (!remoteId) throw new Error("pin returned no remote");
   return {
     client,
+    agentId: agent.agentId,
     projectId: project.id,
     workflowId: workflow.id,
     taskId: task.id,
@@ -199,7 +222,7 @@ type ResolverReply =
   | { status: null };
 
 /** Every request to the resolver, as the browser sent it, with its reply. */
-function captureResolver(page: Page) {
+function captureResolver(page: Page, resolver = RESOLVER) {
   const calls: {
     path: string;
     batched: boolean;
@@ -211,7 +234,7 @@ function captureResolver(page: Page) {
     const url = new URL(request.url());
     if (!url.pathname.startsWith("/api/trpc/")) return;
     const path = decodeURIComponent(url.pathname.slice("/api/trpc/".length));
-    if (!path.split(",").includes(RESOLVER)) return;
+    if (!path.split(",").includes(resolver)) return;
     const reply = request
       .response()
       .then(async (response): Promise<ResolverReply> => {
@@ -479,6 +502,452 @@ for (const mobile of [false, true]) {
     test.beforeAll(async ({ request }) => {
       seed = await seedUser(request, mobile ? "m" : "d");
     });
+    test("[real router] historical commit opens only A across the production default switch", async ({
+      page,
+    }) => {
+      await commitJourney(page, seed, "switch");
+    });
+
+    test("[real router] retirement removes Open from a mounted commit without a task update", async ({
+      page,
+      request,
+    }) => {
+      await commitJourney(page, await seedUser(request, mobile ? "rm" : "rd"), "retire");
+    });
+
+    for (const change of ["gap", "revoke"] as const) {
+      test("[real router] stale SHA response during " + change, async ({ page, request }) => {
+        await commitJourney(page, await seedUser(request, (mobile ? "m" : "d") + change), change);
+      });
+    }
+
+    async function commitJourney(
+      page: Page,
+      user: Seed,
+      change: "switch" | "retire" | "gap" | "revoke",
+    ) {
+      test.setTimeout(120000);
+      const sha = "a".repeat(40);
+      const probes: string[] = [];
+      let liveId = A.forgeRepoId;
+      let transient = false;
+      const identity = (url: string) => {
+        if (url === A.repoUrl) return liveId;
+        if (url === SIBLING.repoUrl) return SIBLING.forgeRepoId;
+        throw new Error("Unrecognized forge repository " + url);
+      };
+      const s = await scenario(page, user, {
+        probe: ({ repoUrl }) => {
+          probes.push(repoUrl);
+          if (transient) return { ok: true, value: { denied: "transient" } };
+          return {
+            ok: true,
+            value: {
+              gitProvider: "github",
+              repoUrl,
+              repoId: identity(repoUrl),
+              defaultBranch: "master",
+            },
+          };
+        },
+        verifyGitPatRepository: ({ repoUrl, op }) => {
+          const repoId = identity(repoUrl);
+          if (op.expectedRepositoryId && op.expectedRepositoryId !== repoId)
+            return {
+              ok: true,
+              value: {
+                denied: "repository_identity_mismatch",
+                repositoryObservation: { gitProvider: "github", repoUrl, repoId },
+              },
+            };
+          return {
+            ok: true,
+            value: {
+              gitProvider: "github",
+              repoUrl,
+              repoId,
+              owner: { login: "fixture", email: null, userId: "4242" },
+              expiresAt: null,
+              membershipExpiresAt: null,
+            },
+          };
+        },
+      });
+      const { client, projectId, taskId, remoteId } = s;
+      const owner = { projectId, accountId: user.organizationId };
+      const pinned = { projectId, taskId };
+      const resolver = "task.resolveHistoricalCommitLink";
+      try {
+        await client.runtimePref.set.mutate({ projectId, runtimeId: s.runtime.runtimeId });
+        const { integrationId } = await client.accountGitPat.create.mutate({
+          accountId: owner.accountId,
+          gitProvider: "github",
+          repoUrls: [A.repoUrl, SIBLING.repoUrl],
+          access: { mode: "selected_projects", projectIds: [projectId] },
+          token: await sealForAccount(client, owner.accountId, "synthetic-forge-read"),
+        });
+        await s.runtime.sendSignal({
+          type: "CommitDetected",
+          agentId: String(s.agentId),
+          sha,
+          branch: BRANCH,
+          message: "Shared head",
+          changedFiles: [],
+        });
+        const artifact = (await client.task.listArtifacts.query(pinned)).find(
+          (r) => r.type === "commit" && r.refData.sha === sha,
+        );
+        if (!artifact) throw new Error("No live commit");
+        const artifactId = artifact.id;
+        const calls = captureResolver(page, resolver);
+        const hits: string[] = [];
+        const destination = A.repoUrl + "/commit/" + sha;
+        // The same branch and full SHA exist on both repository pages.
+        const pages = new Map(
+          [A, SIBLING].map((repo) => [
+            repo.repoUrl + "/commit/" + sha,
+            { branch: BRANCH, sha, id: repo.forgeRepoId },
+          ]),
+        );
+        await page.context().route("https://github.com/**", async (route) => {
+          const url = route.request().url();
+          hits.push(url);
+          const head = pages.get(url);
+          if (!head) return route.abort();
+          await route.fulfill({ contentType: "text/html", body: JSON.stringify(head) });
+        });
+        await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+        const tabs = trackTabs(page.context());
+        const action = page.getByTestId("commit-drawer-sha-link");
+        const copy = async () => {
+          await expect(action).toHaveText(sha.slice(0, 7));
+          await expect(page.locator('a[href*="/commit/"],a[href*="/tree/"]')).toHaveCount(0);
+          for (const [name, value, id] of [
+            ["Copy commit sha", sha, "commit-drawer-sha-link"],
+            ["Copy branch name", BRANCH, "commit-drawer-branch"],
+          ] as const) {
+            if (!mobile) await page.getByTestId(id).hover();
+            await page.getByRole("button", { name, exact: true }).click();
+            await expect
+              .poll(() => page.evaluate(() => navigator.clipboard.readText()))
+              .toBe(value);
+          }
+        };
+        // A rendered drawer can precede server-side user subscription. Only
+        // accept the authenticated snapshot of the current connection.
+        let current: WebSocket | undefined;
+        let subscribed = false;
+        page.on("websocket", (socket) => {
+          if (new URL(socket.url()).pathname !== "/ws/user") return;
+          current = socket;
+          subscribed = false;
+          socket.on("framereceived", ({ payload }) => {
+            const signal = parseUserSignalJson(String(payload));
+            if (
+              socket === current &&
+              signal?.type === "noticesChanged" &&
+              signal.accountId === owner.accountId
+            )
+              subscribed = true;
+          });
+        });
+        const waitForSubscription = () =>
+          expect
+            .poll(() => subscribed && !current?.isClosed(), { message: "user stream subscribed" })
+            .toBe(true);
+        const chat = page.locator(`.chat-transcript-scroll [data-artifact-id="${artifactId}"]`);
+        const reloadDrawer = async () => {
+          current = undefined;
+          subscribed = false;
+          await page.reload();
+          await suppressToastPointerEvents(page);
+          await activate(chat, mobile);
+        };
+        const activateSha = async (expected: string | null) => {
+          await waitForSubscription();
+          const index = calls.length;
+          const before = probes.length;
+          const count = hits.length;
+          const opened = page.context().waitForEvent("page");
+          await activate(action, mobile);
+          const tab = await opened;
+          await expect.poll(() => calls.length).toBe(index + 1);
+          const call = calls[index];
+          expect(await call?.reply).toEqual({ status: 200, data: expected });
+          expect(call?.body).toEqual(superjson.serialize({ ...pinned, remoteId, artifactId, sha }));
+          if (expected) {
+            await expect(tab).toHaveURL(expected);
+            await expect(tab.locator("body")).toHaveText(
+              JSON.stringify({ branch: BRANCH, sha, id: A.forgeRepoId }),
+            );
+            expect(await tab.evaluate(() => [window.opener, document.referrer])).toEqual([
+              null,
+              "",
+            ]);
+            await tab.close();
+          } else await expect.poll(() => tab.isClosed()).toBe(true);
+          expect(hits.slice(count)).toEqual(expected ? [expected] : []);
+          return probes.slice(before);
+        };
+        const expectCopyOnly = async (value: string) => {
+          const before = [calls.length, tabs.length, probes.length];
+          const text = page.getByTestId("commit-drawer-sha-text");
+          await expect(text).toHaveText(value.slice(0, 7));
+          await expect(action).toHaveCount(0);
+          await expect(page.locator('a[href*="/commit/"]')).toHaveCount(0);
+          await activate(text, mobile);
+          await page.evaluate(() => navigator.clipboard.writeText(""));
+          if (!mobile) await text.hover();
+          await page.getByRole("button", { name: "Copy commit sha", exact: true }).click();
+          await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(value);
+          expect([calls.length, tabs.length, probes.length]).toEqual(before);
+        };
+        const grant = async (projectIds: string[]) => {
+          const target = { accountId: owner.accountId, integrationId };
+          const { lifecycleRevision, accessRevision } =
+            await client.accountGitPat.get.query(target);
+          await client.accountGitPat.setAccess.mutate({
+            ...target,
+            lifecycleRevision,
+            accessRevision,
+            access: { mode: "selected_projects", projectIds },
+          });
+        };
+        const resume = Promise.withResolvers<undefined>();
+        const userSockets: WebSocketRoute[] = [];
+        if (change === "gap") {
+          await page.routeWebSocket(/\/ws\/user(?:\?|$)/, async (socket) => {
+            if (userSockets.length) await resume.promise;
+            socket.connectToServer();
+            userSockets.push(socket);
+          });
+        }
+        probes.length = 0;
+        await openTask(page, taskId, mobile);
+        await activate(chat, mobile);
+        await copy();
+        expect(calls).toHaveLength(0);
+        expect(probes).toEqual([]);
+        expect(await activateSha(destination)).toEqual([A.repoUrl]);
+        const holdSuccess = async () => {
+          await waitForSubscription();
+          const held = Promise.withResolvers<undefined>();
+          const release = Promise.withResolvers<undefined>();
+          await page.route(
+            "**/api/trpc/" + resolver + "**",
+            async (route) => {
+              const response = await route.fetch();
+              expect(await response.json()).toMatchObject({
+                result: { data: { json: destination } },
+              });
+              held.resolve(undefined);
+              await release.promise;
+              await route.fulfill({ response }).catch(() => undefined);
+            },
+            { times: 1 },
+          );
+          const opened = page.context().waitForEvent("page");
+          await activate(action, mobile);
+          const reserved = await opened;
+          await held.promise;
+          return { reserved, release };
+        };
+        if (change === "gap" || change === "revoke") {
+          const { reserved, release } = await holdSuccess();
+          try {
+            if (change === "gap") {
+              expect(userSockets).toHaveLength(1);
+              await userSockets[0]?.close({ code: 1012, reason: "Service restart" });
+              await expect.poll(() => reserved.isClosed()).toBe(true);
+              await expect(action).toHaveAttribute("aria-busy", "false");
+              await activate(action, mobile);
+              // HTTP remains available while the user channel misses retirement.
+              await s.fixture({ kind: "retire", projectId, remoteId });
+              expect([calls.length, tabs.length, probes.length]).toEqual([2, 2, 2]);
+            } else {
+              const refreshing = Promise.withResolvers<undefined>();
+              // Invalidation can abort and replace a batched slice request.
+              // Hold every response until the cancelled click has settled.
+              await page.route("**/api/trpc/*task.artifactSlice**", async (route) => {
+                const response = await route.fetch();
+                expect(response.ok()).toBe(true);
+                refreshing.resolve(undefined);
+                await resume.promise;
+                await route.fulfill({ response }).catch((error: Error) => {
+                  if (!route.request().failure()) throw error;
+                });
+              });
+              await grant([]);
+              expect(
+                (
+                  await client.accountGitPat.get.query({
+                    accountId: owner.accountId,
+                    integrationId,
+                  })
+                ).grantedProjectIds,
+              ).toEqual([]);
+              await refreshing.promise;
+              await expect.poll(() => reserved.isClosed()).toBe(true);
+            }
+            release.resolve(undefined);
+            await copy();
+            expect(hits).toEqual([destination]);
+          } finally {
+            release.resolve(undefined);
+            resume.resolve(undefined);
+          }
+          if (change === "gap") {
+            await expectCopyOnly(sha);
+          } else {
+            await grant([projectId]);
+            expect(await activateSha(destination)).toEqual([A.repoUrl]);
+          }
+          return;
+        }
+        if (change === "retire") {
+          // Only the remote changes. No task update, reload or earlier denial
+          // can withdraw this proven action for the mounted drawer.
+          const before = await client.task.artifactSlice.query(pinned);
+          expect(before.commitCandidates).toContain(artifactId);
+          await expect(action).toBeVisible();
+          await s.fixture({ kind: "retire", projectId, remoteId });
+          await expectCopyOnly(sha);
+          const after = await client.task.artifactSlice.query(pinned);
+          expect(after.viewVersion).toBe(before.viewVersion);
+          expect(after.commitCandidates).not.toContain(artifactId);
+          expect(calls).toHaveLength(1);
+          expect(probes).toEqual([A.repoUrl]);
+          expect(tabs).toHaveLength(1);
+          expect(hits).toEqual([destination]);
+          return;
+        }
+        await page.keyboard.press("Escape");
+        await expect(action).toHaveCount(0);
+        const b = await client.e2e.attachProjectRemote.mutate({
+          projectId,
+          name: "b",
+          defaultBranch: "master",
+          ...SIBLING,
+        });
+        if (mobile)
+          await page.getByRole("button", { name: "Open task panel", exact: true }).click();
+        const sidebar = page.locator(`.rside-body:visible [data-artifact-id="${artifactId}"]`);
+        await expect(sidebar).toBeVisible();
+        const consumed = page.waitForResponse(async (response) => {
+          const index =
+            decodeURIComponent(new URL(response.url()).pathname)
+              .split("/api/trpc/")[1]
+              ?.split(",")
+              .indexOf("task.repositorySetup") ?? -1;
+          if (index < 0 || !response.ok()) return false;
+          const body = (await response.json()) as {
+            result?: { data: Parameters<typeof superjson.deserialize>[0] };
+          }[];
+          const result = body[index]?.result;
+          if (!result) return false;
+          const fresh = superjson.deserialize<{
+            remoteId: string;
+            remotes: { id: string; isDefault: boolean }[];
+          }>(result.data);
+          return (
+            fresh.remoteId === remoteId && fresh.remotes.some((r) => r.id === b.id && r.isDefault)
+          );
+        });
+        const version = await client.e2e.remoteSettingsVersion.query(owner);
+        await client.e2e.setDefaultRemote.mutate({ ...owner, remoteId: b.id, version });
+        const setup = await client.task.repositorySetup.query(pinned);
+        expect(setup.remoteId).toBe(remoteId);
+        expect(setup.remotes.map((r) => [r.id, r.isDefault, r.ready])).toEqual(
+          expect.arrayContaining([
+            [remoteId, false, true],
+            [b.id, true, true],
+          ]),
+        );
+        await consumed;
+        await page.evaluate(
+          () =>
+            new Promise<void>((resolve) =>
+              requestAnimationFrame(() =>
+                requestAnimationFrame(() => {
+                  resolve();
+                }),
+              ),
+            ),
+        );
+        await activate(sidebar, mobile);
+        await copy();
+        expect(await activateSha(destination)).toEqual([A.repoUrl]);
+        const { reserved, release } = await holdSuccess();
+        const rewrite = (value: string) =>
+          client.e2e.setCommitArtifactWithdrawn.mutate({
+            ...pinned,
+            artifactId,
+            withdrawn: false,
+            sha: value,
+          });
+        try {
+          await rewrite("b".repeat(40));
+          await expect.poll(() => reserved.isClosed()).toBe(true);
+          await expectCopyOnly("b".repeat(40));
+        } finally {
+          release.resolve(undefined);
+        }
+        await rewrite(sha);
+        await expect(action).toHaveText("aaaaaaa");
+        expect(await activateSha(destination)).toEqual([A.repoUrl]);
+        await grant([]);
+        await reloadDrawer();
+        await copy();
+        expect(await activateSha(null)).toEqual([]);
+        await grant([projectId]);
+        await reloadDrawer();
+        await copy();
+        expect(await activateSha(destination)).toEqual([A.repoUrl]);
+        // A temporary forge failure leaves the same drawer eligible to retry.
+        const refreshReady = Promise.withResolvers<undefined>();
+        const releaseRefresh = Promise.withResolvers<undefined>();
+        await page.route(
+          "**/api/trpc/*task.artifactSlice**",
+          async (route) => {
+            const response = await route.fetch();
+            expect(response.ok()).toBe(true);
+            refreshReady.resolve(undefined);
+            await releaseRefresh.promise;
+            await route.fulfill({ response });
+          },
+          { times: 1 },
+        );
+        transient = true;
+        try {
+          expect(await activateSha(null)).toEqual([A.repoUrl]);
+          await refreshReady.promise;
+          await expect(action).toHaveAttribute("aria-busy", "true");
+          const before = [calls.length, tabs.length, probes.length];
+          await activate(action, mobile);
+          expect([calls.length, tabs.length, probes.length]).toEqual(before);
+        } finally {
+          releaseRefresh.resolve(undefined);
+        }
+        await expect(action).toHaveAttribute("aria-busy", "false");
+        transient = false;
+        expect(await activateSha(destination)).toEqual([A.repoUrl]);
+        // A recorded conflict instead removes Open, without remounting the drawer.
+        const beforeConflict = [calls.length, tabs.length, probes.length];
+        liveId = "303";
+        expect(await activateSha(null)).toEqual([A.repoUrl]);
+        await expectCopyOnly(sha);
+        expect([calls.length, tabs.length, probes.length]).toEqual(
+          beforeConflict.map((n) => n + 1),
+        );
+        await s.fixture({ kind: "retire", projectId, remoteId });
+        await reloadDrawer();
+        await expectCopyOnly(sha);
+        expect(tabs.every((t) => t.isClosed())).toBe(true);
+        expect(hits).toEqual([destination, destination, destination, destination, destination]);
+      } finally {
+        await s.runtime.close();
+      }
+    }
 
     test("[simulated reply] a delayed verified reply opens the sidebar, stored v35 and live SSH rows exactly once each", async ({
       page,
@@ -599,6 +1068,7 @@ for (const mobile of [false, true]) {
       const s = await scenario(page, seed);
       const v35 = await s.push("v35", "b");
       const ssh = await s.push("ssh", "c");
+      const legacyCommit = await s.push("legacy", "d");
       await s.fixture({
         kind: "replace",
         projectId: s.projectId,
@@ -623,7 +1093,18 @@ for (const mobile of [false, true]) {
       if (!row) throw new Error("v35 event not journaled");
       const wire = superjson.parse<{ payload: Record<string, string> }>(row.value);
       wire.payload.url = STALE_URL;
+      const legacyRow = rows.find((r) => r.eventId === legacyCommit.eventId);
+      if (!legacyRow) throw new Error("Missing legacy event");
+      const cachedCommit = superjson.parse<{ payload: Record<string, string> }>(legacyRow.value);
+      const url = SIBLING.repoUrl + "/commit/" + "d".repeat(40);
+      cachedCommit.payload = {
+        type: "ArtifactCreated",
+        artifactType: "commit",
+        url,
+        title: "Legacy commit without ID",
+      };
       await writeClientCacheRows(page, "taskEvents", [
+        { ...legacyRow, value: superjson.stringify(cachedCommit) },
         { ...row, value: superjson.stringify(wire) },
       ]);
       const readBack = (await readTaskEventRows(page)).find((r) => r.eventId === v35.eventId);
@@ -656,6 +1137,12 @@ for (const mobile of [false, true]) {
       await openTask(page, s.taskId, mobile);
       const cached = transcriptBranch(page, v35.eventId);
       await expect(cached).toBeVisible();
+      const legacy = page.getByText("Legacy commit without ID", { exact: true });
+      await expect(legacy).toBeVisible();
+      await expect(page.locator('a[href*="/commit/"]')).toHaveCount(0);
+      await legacy.click();
+      expect(tabs).toHaveLength(0);
+      expect(forge.stale).toEqual([]);
       expect(released).toBe(false);
       // The replay holding the marker has reached the browser and is held.
       await expect
@@ -894,17 +1381,29 @@ test.describe("historical branch links — desktop lifecycle", () => {
     const v35 = await s.push("v35", "b");
     const forge = await forgeRoutes(page.context());
     const hold = await holdResolver(page);
+    // Browser time advances across three deadlines while the server clock
+    // stays real. Keep live channels from hitting their silence watchdogs.
+    const sockets = new Set<WebSocketRoute>();
+    await page.routeWebSocket(/\/ws\/(user|ui)(?:\?|$)/, (socket) => {
+      socket.connectToServer();
+      sockets.add(socket);
+    });
+    const keepAlive = () => {
+      for (const socket of sockets) socket.send(WS_KEEPALIVE_FRAME);
+    };
     await page.clock.install();
     await openTask(page, s.taskId, false);
     await expect(transcriptBranch(page, v35.eventId)).toBeVisible();
     const ssh = await s.push("ssh", "c");
     await expect(transcriptBranch(page, ssh.eventId)).toBeVisible();
     await expect(sidebarBranch(page)).toBeVisible();
+    keepAlive();
     await expectStallThenRetry(page, hold, forge, sidebarBranch(page), {
       taskId: s.taskId,
       artifactId: ssh.artifactId,
     });
     for (const eventId of [v35.eventId, ssh.eventId]) {
+      keepAlive();
       await expectStallThenRetry(page, hold, forge, transcriptBranch(page, eventId), {
         taskId: s.taskId,
         eventId,

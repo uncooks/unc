@@ -12673,9 +12673,6 @@ export const integrationInboxDeliveries = pgTable(
     uniqueIndex("integration_inbox_deliveries_decision_sequence_uidx")
       .on(sql`coalesce(${t.decisionGroupId}, ${t.id})`, t.decisionGeneration, t.decisionSequence)
       .where(sql`${t.decisionSequence} IS NOT NULL`),
-    index("integration_inbox_deliveries_decision_live_idx")
-      .on(sql`coalesce(${t.decisionGroupId}, ${t.id})`, t.decisionSequence)
-      .where(sql`${t.decisionSequence} IS NOT NULL AND ${t.status} <> 'settled'`),
     index("integration_inbox_deliveries_decision_due_idx")
       .on(effectiveDueAtSql(t.decisionDueAt, t.decisionRetryNotBefore), t.id)
       .where(
@@ -13138,7 +13135,7 @@ export const taskInputMailbox = pgTable(
       .on(t.taskId, t.sequence)
       .where(sql`${t.drainedAt} IS NULL`),
     index("task_input_mailbox_exhausted_idx")
-      .on(t.sequence)
+      .on(t.sequence, t.id)
       .where(sql`${t.drainedAt} IS NULL AND ${t.retryGaveUpAt} IS NOT NULL`),
     index("task_input_mailbox_due_idx")
       .on(effectiveDueAtSql(t.dueAt, t.retryNotBefore), t.id)

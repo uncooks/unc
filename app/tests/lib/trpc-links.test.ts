@@ -168,11 +168,18 @@ describe("createAppTrpcLinks", () => {
 
     void client.user.updateUiPrefs.mutate({ chatVerbose: true });
     void client.task.resolveHistoricalBranchLink.mutate(item);
+    const commit = { ...item, projectId: "project-a", remoteId: "remote-a", sha: "a".repeat(40) };
+    void client.task.resolveHistoricalCommitLink.mutate(commit);
     void client.user.updateUiPrefs.mutate({ chatVerbose: false });
 
     await vi.waitFor(() => {
-      expect(requests).toHaveLength(2);
+      expect(requests).toHaveLength(3);
     });
+    const sha = defined(requests.find((r) => r.url.includes("resolveHistoricalCommitLink")));
+    expect(sha.method).toBe("POST");
+    expect(new URL(sha.url).pathname).toBe("/api/trpc/task.resolveHistoricalCommitLink");
+    expect(sha.url).not.toContain("batch=1");
+    expect(JSON.parse(sha.body)).toEqual(superjson.serialize(commit));
     const open = defined(requests.find((r) => r.url.includes("resolveHistoricalBranchLink")));
     const other = defined(requests.find((r) => r.url.includes("user.updateUiPrefs")));
     expect(open.method).toBe("POST");

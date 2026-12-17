@@ -159,19 +159,6 @@ export async function settleRoutingDelivery(
     )
     .returning(settlementColumns);
   if (!settled) throw new RoutingRetry("lost_lease");
-  if (delivery.inputRearmedAt && delivery.decisionSequence) {
-    const d = integrationInboxDeliveries;
-    await tx
-      .update(d)
-      .set({ decisionDueAt: dbNow() })
-      .where(
-        and(
-          eq(d.id, delivery.decisionGroupId ?? delivery.id),
-          sql`${d.decisionState}->>'phase'='failed'`,
-        ),
-      );
-    wakeDueWorkJobs(["integration-decision-group"]);
-  }
   if (delivery.inputRearmedAt && decision !== "followup")
     await retireParkedInput(tx, delivery.id, delivery.taskId);
   const projectId = fields.destinationProjectId ?? delivery.destinationProjectId;

@@ -1841,6 +1841,50 @@ fn checkout_is_gone(dir: &Path) -> bool {
     backlink.parent().is_some_and(absent)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum BranchUse {
+    Attach,
+    Write,
+}
+
+/// A rebase or bisect can hold a branch even with a detached HEAD.
+/// A queued rebase update prevents a ref write, but not attachment.
+pub(crate) fn operation_branch_holds(
+    dir: &Path,
+    usage: BranchUse,
+) -> Result<HashSet<String>, String> {
+    let mut holds = HashSet::new();
+    for state in ["rebase-merge/head-name", "rebase-apply/head-name"] {
+        if let Some(name) = read_state_file(&dir.join(state))? {
+            if let Some(branch) = name.trim().strip_prefix("refs/heads/") {
+                holds.insert(branch.to_owned());
+            }
+        }
+    }
+    if let Some(start) = read_state_file(&dir.join("BISECT_START"))? {
+        let start = start.trim();
+        if !start.is_empty() {
+            holds.insert(
+                start
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(start)
+                    .to_owned(),
+            );
+        }
+    }
+    if usage == BranchUse::Write {
+        if let Some(updates) = read_state_file(&dir.join("rebase-merge/update-refs"))? {
+            holds.extend(
+                updates
+                    .lines()
+                    .filter_map(|line| line.trim().strip_prefix("refs/heads/"))
+                    .map(str::to_owned),
+            );
+        }
+    }
+    Ok(holds)
+}
+
 /// Branches the bare `HEAD` and every worktree registration hold: a
 /// registration's `HEAD`, the branch a rebase or bisect will return to, and
 /// the branches a rebase updates. A stale registration (see
@@ -1869,32 +1913,7 @@ fn read_branch_holds(bare: &Path, budget: &PruneBudget) -> Result<HashSet<String
             continue;
         }
         hold_head(&dir.join("HEAD"), &mut holds)?;
-        for state in ["rebase-merge/head-name", "rebase-apply/head-name"] {
-            if let Some(name) = read_state_file(&dir.join(state))? {
-                if let Some(branch) = name.trim().strip_prefix("refs/heads/") {
-                    holds.insert(branch.to_owned());
-                }
-            }
-        }
-        if let Some(updates) = read_state_file(&dir.join("rebase-merge/update-refs"))? {
-            holds.extend(
-                updates
-                    .lines()
-                    .filter_map(|line| line.trim().strip_prefix("refs/heads/"))
-                    .map(str::to_owned),
-            );
-        }
-        if let Some(start) = read_state_file(&dir.join("BISECT_START"))? {
-            let start = start.trim();
-            if !start.is_empty() {
-                holds.insert(
-                    start
-                        .strip_prefix("refs/heads/")
-                        .unwrap_or(start)
-                        .to_owned(),
-                );
-            }
-        }
+        holds.extend(operation_branch_holds(&dir, BranchUse::Write)?);
     }
     Ok(holds)
 }

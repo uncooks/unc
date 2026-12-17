@@ -218,7 +218,10 @@ function projectResultHits(
 type RenderableControlEvent = Exclude<ControlEvent, { type: typeof journalOnlyTaskEvent }>;
 
 function controlEventShortFromPayload(payload: RenderableControlEvent): ControlEventShort {
-  if (payload.type === "ArtifactCreated" && payload.artifactType === "branch-pushed") {
+  if (
+    payload.type === "ArtifactCreated" &&
+    (payload.artifactType === "branch-pushed" || payload.artifactType === "commit")
+  ) {
     const history = { ...payload };
     delete history.url;
     return history;

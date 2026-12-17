@@ -14,14 +14,16 @@ import {
   isForgeRuntimeWaitCode,
   publicRoutingRetryReason,
 } from "./runtime-wait";
-import { routingRuntimeNotHeldSql } from "@/server/runtime/repository-reach";
-import { sweepExhaustion, exhaustionDeadline } from "./exhaustion";
+import { deliveryClaimClass, runnableDeliverySql } from "./delivery-claim";
+import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
+import { onCollectorDiscard, runAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import { describeDbError } from "@/server/db/error";
 import {
   lockFailureRecipientCandidates,
   readReceiptTaskId,
   recordDeadLetterTaskEvents,
 } from "./dead-letter-events";
+import { BACKGROUND_SWEEP_WATCHDOG_MS, runWithTickWatchdog } from "@/server/lib/tick-watchdog";
 import { ValidationCancellationConflictError } from "@/server/engine/validation-cancellation-errors";
 import { ExternalCauseBusyError } from "@/server/external-failure/mutation-busy";
 import {
@@ -35,7 +37,6 @@ import {
   inboundFailureObservationSql,
   inboundDeliverySuppressedSql,
   inboundDeliveryCauseSuppressedSql,
-  inboundDeliveryHasBlockedWorkSql,
 } from "./external-failure-sql";
 import { routeExternalBot } from "./passive-context";
 import { readEarlyIgnoredDisposition } from "./early-disposition";
@@ -93,7 +94,7 @@ import {
   discardStagedSubject,
   routeIdentityHeldDeletion,
 } from "./mutations";
-import { and, or, sql, eq, isNull, isNotNull, inArray, gt, type SQL } from "drizzle-orm";
+import { and, or, sql, eq, isNull, isNotNull, gt } from "drizzle-orm";
 import type { JsonValue } from "@/lib/json-value";
 import { getDb, type AppDb } from "@/server/db/client";
 import type { CandidateSnapshot, RenderedIntent, IntegrationActor } from "@/server/db/json-types";
@@ -104,13 +105,12 @@ import {
   externalFailureBlockedWork,
   openIntegrationDeliveryStatusSql,
 } from "@/server/db/schema";
-import { disableTransactionJit } from "@/server/db/jit";
+import { disableTransactionJit, withoutJit } from "@/server/db/jit";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { Tx } from "@/server/task-state/tx";
 import {
   claimDueRows,
   completeDueRow,
-  defineDueClaim,
   registeredDueWorkJobs,
   registerDueWorkJob,
   runDueWorkJobBatch,
@@ -147,13 +147,13 @@ import {
   RoutingRetry,
   RoutingDeferred,
   settleRoutingDelivery,
-  wakeNextIntake,
 } from "./settlement";
 import { readSenderLinkingUnavailable } from "./sender-linking";
 import type { ConditionResult } from "./template-language/conditions";
 import { declareCiHandoffSettled } from "../forge/ci-handoff";
 import {
   isStagedForgeDelivery,
+  discoveryLaneSql,
   routingDeliveryLaneSql,
   type RoutingDeliveryLane,
 } from "./delivery-lane";
@@ -626,10 +626,12 @@ async function dispatch(db: AppDb, context: RoutingStageContext): Promise<void> 
     });
     return;
   }
-  const canonical = await db.transaction(async (tx) => {
-    await lockRemoteRouting(tx, inbox);
-    return readFrozenForgeOwner(tx, inbox);
-  });
+  const canonical = isStagedForgeDelivery(inbox)
+    ? await db.transaction(async (tx) => {
+        await lockRemoteRouting(tx, inbox);
+        return readFrozenForgeOwner(tx, inbox);
+      })
+    : null;
   if (canonical) {
     if ("refused" in canonical) throw new RoutingRefusal(canonical.refused);
     if (!remoteRoutingEvidence(inbox)?.routing.owner)
@@ -1175,19 +1177,14 @@ async function runIntegrationDeliveryAttempt(
   }
 }
 
-const integrationDeliveryExternalClaim = (lane: RoutingDeliveryLane) => ({
-  externalSuppressed: inboundDeliveryCauseSuppressedSql(),
+const integrationDeliveryExternalClaim = (
+  lane: RoutingDeliveryLane,
+  options?: { boundedLocks: boolean },
+) => ({
   externalSettlement: async (owner: AppDbOrTx, row: InboxDelivery) => {
-    await settleExhaustedRoutingDelivery(owner, { row, retryGaveUpAtExact: null }, lane);
+    await settleExhaustedRoutingDelivery(owner, { row, retryGaveUpAtExact: null }, lane, options);
   },
 });
-const runnableDeliverySql = (lane: RoutingDeliveryLane, now?: Date | SQL) =>
-  sql`${inArray(integrationInboxDeliveries.status, ["pending", "held", "awaiting_decision", "awaiting_identity"])}
-    AND ${integrationInboxDeliveries.retryGaveUpAt} IS NULL
-    AND ${routingDeliveryLaneSql(lane)}
-    AND ${routingRuntimeNotHeldSql("integration_inbox_deliveries", now)}
-    AND NOT ${inboundDeliveryHasBlockedWorkSql(sql`${integrationInboxDeliveries.id}`)}`;
-
 async function processIntegrationDeliveryInternal(
   db: AppDb,
   id: string,
@@ -1197,8 +1194,13 @@ async function processIntegrationDeliveryInternal(
   const rows = await claimDueRows(db, {
     ...integrationDeliveryColumns,
     ...integrationDeliveryExternalClaim(lane),
+    externalSuppressed: inboundDeliveryCauseSuppressedSql(),
     limit: 1,
-    extraPredicate: and(runnableDeliverySql(lane), eq(integrationInboxDeliveries.id, id)),
+    extraPredicate: and(
+      runnableDeliverySql(),
+      routingDeliveryLaneSql(lane),
+      eq(integrationInboxDeliveries.id, id),
+    ),
   });
   for (const row of rows) {
     const outcome = await runIntegrationDeliveryAttempt(db, row, lane, options);
@@ -1209,8 +1211,9 @@ async function processIntegrationDeliveryInternal(
       outcome,
     });
   }
-  const [exhausted] = await exhaustedDeliveryById(db, id, lane);
-  if (exhausted) await settleExhaustedRoutingDelivery(db, exhausted, lane);
+  const [candidate] = await exhaustedRoutingDeliveryCandidates(db, { limit: 1, id });
+  if (candidate?.row?.id && candidate.lane === lane)
+    await settleExhaustedRoutingDelivery(db, { ...candidate, row: candidate.row }, lane);
 }
 export async function processIntegrationDelivery(db: AppDb, id: string): Promise<void> {
   await routingWorkerBoundary(() => processIntegrationDeliveryInternal(db, id, "scalar"));
@@ -1238,17 +1241,27 @@ async function routingWorkerBoundary<T>(work: () => Promise<T>): Promise<T> {
 
 const INTEGRATION_DELIVERY_POLL_MS = 1000;
 
-/**
- * At most one exhausted-delivery sweep per poll interval across timer polls,
- * backlog refills and wake batches, which all share the registered job. A
- * skipped sweep runs on a later timer poll.
- */
-function exhaustedSweepGate(intervalMs: number, clock: () => number, lane: RoutingDeliveryLane) {
-  let lastAt: number | null = null;
-  return async (db: AppDb, deadline: number, signal?: AbortSignal): Promise<void> => {
-    if (lastAt !== null && clock() - lastAt < intervalMs) return;
-    lastAt = clock();
-    await settleRoutingLaneExhaustion(db, lane, signal, EXHAUSTED_SWEEP_PAGE_SIZE, deadline);
+/** Reserve before enqueue, including time spent waiting for a pool checkout.
+ * The next poll rediscovers skipped work; never queue a trailing batch. */
+function routingRecoveryGate(label: string, clock: () => number, throttleInline: boolean) {
+  let running = false;
+  let nextAt = -Infinity;
+  return async (owner: AppDb, hasLeases: boolean, recover: (db: AppDb) => Promise<void>) => {
+    if (running || ((hasLeases || throttleInline) && clock() < nextAt)) return;
+    running = true;
+    const run = async (root: AppDb) => {
+      nextAt = clock() + INTEGRATION_DELIVERY_POLL_MS;
+      try {
+        await recover(root);
+      } finally {
+        running = false;
+      }
+    };
+    if (!hasLeases) return run(owner);
+    onCollectorDiscard(() => {
+      running = false;
+    });
+    runAfterCommit(owner, label, (root) => routingWorkerBoundary(() => run(root)));
   };
 }
 
@@ -1271,59 +1284,64 @@ function createRoutingDeliveryJob(
 ): DueWorkJob<InboxDelivery> {
   ensureInboundFailureRegistry();
   const name = lane === "scalar" ? "integration-inbox-delivery" : "staged-forge-inbox-delivery";
-  const sweep = exhaustedSweepGate(
-    INTEGRATION_DELIVERY_POLL_MS,
-    options.clock ?? (() => performance.now()),
-    lane,
-  );
-  const claim = defineDueClaim({
-    ...integrationDeliveryColumns,
-    ...integrationDeliveryExternalClaim(lane),
-    directRangeClaim: true,
+  const clock = options.clock ?? (() => performance.now());
+  const sweep = routingRecoveryGate("routing exhausted sweep", clock, true);
+  const settleSuppressed = routingRecoveryGate("routing suppressed deliveries", clock, false);
+  const DeliveryClaim = deliveryClaimClass();
+  const claim = new DeliveryClaim(
     name,
-    extraPredicate: (now) => runnableDeliverySql(lane, now),
-  });
+    lane,
+    integrationDeliveryExternalClaim(lane, { boundedLocks: true }).externalSettlement,
+  );
   return {
     planCases: () => [
       ...claim.planCases(),
       {
         key: `${name}:exhausted`,
-        build: () => exhaustedRoutingDeliveryCandidates(db, lane),
+        build: (owner) => exhaustedRoutingDeliveryCandidates(owner).getSQL(),
         ...exhaustedRoutingPlanRules,
       },
       {
         key: `${name}:exhausted-candidate`,
-        build: () => exhaustedRoutingDeliveryCandidates(db, lane, 1),
+        build: () => exhaustedRoutingProbe(),
         ...exhaustedRoutingPlanRules,
       },
-      ...deliveryStreams.flatMap((stream) =>
-        [false, true].map((resume) => ({
-          key: `${name}:exhausted-${stream === "page" && resume ? "resume-candidate" : stream + (resume ? "-resume" : "")}`,
-          build: () =>
-            deliveryPage(
-              stream,
-              lane,
-              EXHAUSTED_SWEEP_PAGE_SIZE,
-              resume
-                ? { id: "80000000-0000-0000-0000-000000000000", sortKey: "2026-01-01T00:00:00Z" }
-                : undefined,
-            ),
-          ...exhaustedRoutingPlanRules,
-        })),
-      ),
+      {
+        key: `${name}:exhausted-resume-candidate`,
+        build: () =>
+          exhaustedRoutingProbe({ id: "80000000-0000-0000-0000-000000000000", claimUntil: null }),
+        ...exhaustedRoutingPlanRules,
+      },
+      {
+        key: `${name}:exhausted-page`,
+        build: () => exhaustedRoutingDeliveryPage({ limit: EXHAUSTED_SWEEP_PAGE_SIZE }),
+        ...exhaustedRoutingPlanRules,
+      },
     ],
     name,
     pollMs: INTEGRATION_DELIVERY_POLL_MS,
     concurrency: 4,
     drainBacklog: true,
-    claim: (owner, { limit, now, signal }) =>
+    claimUsesWatchdog: lane === "staged-forge",
+    claim: (owner, { limit, now }, signal) =>
       routingWorkerBoundary(async () => {
-        const deadline = exhaustionDeadline();
-        if (lane === "staged-forge") await expireStagedIdentities(db, limit);
-        signal?.throwIfAborted();
-        const claimed = await claimDueRows(owner, claim, { limit, now });
-        // After the claim: its expired-lease completion can exhaust the retry budget.
-        await sweep(owner, deadline, signal);
+        if (lane === "staged-forge") {
+          await expireStagedIdentities(db, limit);
+          signal?.throwIfAborted();
+        }
+        const claimed = await claimDueRows(owner, claim, {
+          limit,
+          now,
+          handleSettlements: (settle, hasLeases) => settleSuppressed(owner, hasLeases, settle),
+        });
+        // Expired-lease completion can exhaust the retry budget. Never make
+        // committed leases wait for the sweep's separate watchdog or publication.
+        await sweep(owner, claimed.length > 0, (root) =>
+          runWithTickWatchdog(
+            { name: "routing exhausted sweep", deadlineMs: BACKGROUND_SWEEP_WATCHDOG_MS },
+            (deadline) => settleRoutingLaneExhaustion(root, lane, deadline),
+          ),
+        );
         return claimed;
       }),
     run: (row) => routingWorkerBoundary(() => runIntegrationDeliveryAttempt(db, row, lane)),
@@ -1364,271 +1382,292 @@ const exhaustedRoutingPlanRules = {
   exactEligibilityIndex: "integration_inbox_deliveries_exhausted_idx",
 };
 
-const deliveryStreams = ["page", "expired", "blocked"] as const;
-const EXHAUSTED_SWEEP_PAGE_SIZE = 100;
+interface ExhaustionCursor {
+  id: string;
+  // Preserve PostgreSQL precision across a lease tie.
+  claimUntil: string | null;
+}
 
-function deliveryPage(
-  stream: (typeof deliveryStreams)[number],
-  lane: RoutingDeliveryLane,
-  limit: number,
-  after?: { id: string; sortKey?: string },
-) {
+interface ExhaustionPage {
+  after?: ExhaustionCursor;
+  limit: number;
+  id?: string;
+}
+
+function exhaustedRoutingProbe(after?: ExhaustionCursor) {
+  return exhaustedRoutingDeliveryPage({ after, limit: 1 });
+}
+
+/** One worklist: free rows and raw suppression witnesses in ID order, then
+ * expired leases in (claim_until, id) order. Each arm seeks its own index;
+ * only the bounded union needs to be sorted. Even stale links consume space. */
+function exhaustedRoutingDeliveryPage({ after, id: target, limit }: ExhaustionPage) {
   const { id, status, retryGaveUpAt, decisionSequence, claimToken, claimUntil } =
     integrationInboxDeliveries;
   const links = externalFailureBlockedWork;
-  if (stream === "blocked")
-    return sql`SELECT DISTINCT ${links.workId} AS id, null::text AS "sortKey"
-    FROM ${links} WHERE ${links.workKind}='integration_inbox_deliveries'
-      ${after ? sql`AND ${gt(links.workId, after.id)}` : sql``}
-    ORDER BY ${links.workId} LIMIT ${limit}`;
-  const exhausted = sql`${openIntegrationDeliveryStatusSql(status)} AND ${retryGaveUpAt} IS NOT NULL
-    ${lane === "scalar" ? sql`AND ${decisionSequence} IS NULL` : sql``}`;
-  if (stream === "expired")
-    return sql`SELECT ${id}::text AS id,${claimUntil}::text AS "sortKey"
-    FROM ${integrationInboxDeliveries} WHERE ${exhausted}
-      AND ${claimUntil} IS NOT NULL AND ${claimUntil}<=${dbNow()}
-      ${after ? sql`AND (${claimUntil},${id}) > (${after.sortKey}::timestamptz,${after.id}::uuid)` : sql``}
-    ORDER BY ${claimUntil},${id} LIMIT ${limit}`;
-  return sql`SELECT ${id}::text AS id,null::text AS "sortKey" FROM ${integrationInboxDeliveries}
-    WHERE ${exhausted} AND ${claimToken} IS NULL
-      ${after ? sql`AND ${gt(id, after.id)}` : sql``}
-    ORDER BY ${id} LIMIT ${limit}`;
+  const direct = target ? sql`AND ${eq(id, target)}` : sql``;
+  const exhausted = sql`${openIntegrationDeliveryStatusSql(status)} AND ${decisionSequence} IS NULL
+    AND ${retryGaveUpAt} IS NOT NULL ${direct}`;
+  const leaseSeek = after?.claimUntil
+    ? sql`AND (${claimUntil}, ${id}) > (${after.claimUntil}::timestamptz, ${after.id}::uuid)`
+    : sql``;
+  const leases = sql`SELECT ${id}, ${claimUntil} FROM ${integrationInboxDeliveries}
+    WHERE ${exhausted} AND ${claimUntil} IS NOT NULL AND ${claimUntil} <= ${dbNow()} ${leaseSeek}
+    ORDER BY ${claimUntil}, ${id} LIMIT ${limit}`;
+  if (after?.claimUntil) return leases;
+  return sql`SELECT id, claim_until FROM (
+    (SELECT ${id}, NULL::timestamptz AS claim_until FROM ${integrationInboxDeliveries}
+      WHERE ${exhausted} AND ${claimToken} IS NULL ${after ? sql`AND ${gt(id, after.id)}` : sql``}
+      ORDER BY ${id} LIMIT ${limit})
+    UNION ALL
+    (${leases})
+    UNION ALL
+    (SELECT witness.work_id::uuid AS id, NULL::timestamptz AS claim_until FROM (
+      SELECT ${links.workId} FROM ${links}
+      WHERE ${links.workKind} = 'integration_inbox_deliveries'
+        ${after ? sql`AND ${gt(links.workId, after.id)}` : sql``}
+        ${target ? sql`AND ${eq(links.workId, target)}` : sql``}
+      ORDER BY ${links.workId} LIMIT ${limit}
+    ) AS witness)
+  ) AS inspected_page ORDER BY claim_until NULLS FIRST, id LIMIT ${limit}`;
 }
 
-/** Check the three index heads without loading payloads on an idle poll. */
-export function exhaustedRoutingDeliveryCandidates(
-  _db: AppDbOrTx,
-  lane: RoutingDeliveryLane = "scalar",
-  limit = EXHAUSTED_SWEEP_PAGE_SIZE,
-) {
-  return sql`${sql.join(
-    deliveryStreams.map((stream) => sql`(${deliveryPage(stream, lane, 1)})`),
-    sql` UNION ALL `,
-  )} LIMIT ${limit}`;
-}
-
-function exhaustedDeliveryById(tx: AppDbOrTx, id: string, lane: RoutingDeliveryLane) {
+function openExhaustionOwner() {
   const d = integrationInboxDeliveries;
-  return tx
+  return and(
+    openIntegrationDeliveryStatusSql(d.status),
+    isNull(d.decisionSequence),
+    or(isNull(d.claimToken), sql`${d.claimUntil} <= ${dbNow()}`),
+  );
+}
+
+/** Keep the inspected ID even when no eligible delivery survives the point probe. */
+export function exhaustedRoutingDeliveryCandidates(
+  tx: AppDbOrTx,
+  page: ExhaustionPage = { limit: EXHAUSTED_SWEEP_PAGE_SIZE },
+) {
+  const d = integrationInboxDeliveries;
+  const inspectedId = sql<string>`inspected.id`;
+  // Pin discovery to the worklist; a hash join could scan all delivery history.
+  const owner = tx
     .select({
-      row: {
-        id: d.id,
-        retryAttempts: d.retryAttempts,
-        failureOwnerTaskId: d.failureOwnerTaskId,
-        receiptId: d.receiptId,
-      },
-      retryGaveUpAtExact: sql<string | null>`${d.retryGaveUpAt}::text`,
+      id: d.id,
+      retryAttempts: d.retryAttempts,
+      failureOwnerTaskId: d.failureOwnerTaskId,
+      receiptId: d.receiptId,
+      retryGaveUpAtExact: sql<string | null>`${d.retryGaveUpAt}::text`.as("gave_up"),
+      lane: discoveryLaneSql(sql`${d.inboxId}`).as("lane"),
     })
     .from(d)
-    .where(
-      and(
-        eq(d.id, id),
-        openIntegrationDeliveryStatusSql(d.status),
-        lane === "scalar" ? isNull(d.decisionSequence) : undefined,
-        routingDeliveryLaneSql(lane),
-        or(isNull(d.claimToken), sql`${d.claimUntil}<=${dbNow()}`),
-        or(isNotNull(d.retryGaveUpAt), inboundDeliveryHasBlockedWorkSql(sql`${d.id}`)),
-      ),
-    );
+    .where(and(eq(d.id, inspectedId), openExhaustionOwner()))
+    .limit(1)
+    .as("owner");
+  return tx
+    .select({
+      inspectedId,
+      inspectedClaimUntil: sql<string | null>`inspected.claim_until::text`,
+      row: {
+        id: owner.id,
+        retryAttempts: owner.retryAttempts,
+        failureOwnerTaskId: owner.failureOwnerTaskId,
+        receiptId: owner.receiptId,
+      },
+      retryGaveUpAtExact: owner.retryGaveUpAtExact,
+      lane: owner.lane,
+    })
+    .from(sql`(WITH inspected AS MATERIALIZED (${exhaustedRoutingDeliveryPage(page)})
+      SELECT id, claim_until FROM inspected) AS inspected`)
+    .leftJoinLateral(owner, sql`true`)
+    .orderBy(sql`inspected.claim_until NULLS FIRST`, inspectedId);
 }
 
-function lockedExhaustedDelivery(
+function lockExhaustedDelivery(
   tx: AppDbOrTx,
   discovered: {
     row: Pick<InboxDelivery, "id" | "retryAttempts">;
     retryGaveUpAtExact: string | null;
   },
   lane: RoutingDeliveryLane,
-  background: boolean,
 ) {
-  const query = tx
+  const d = integrationInboxDeliveries;
+  return tx
     .select({
-      row: integrationInboxDeliveries,
-      // Preserve timestamp precision when comparing the discovery and locked snapshots.
-      retryGaveUpAtExact: sql<string | null>`${integrationInboxDeliveries.retryGaveUpAt}::text`,
+      row: d,
       inbox: integrationInbox,
       externalObservation: inboundFailureObservationSql(
-        sql`${integrationInboxDeliveries.id}`,
-        sql`${integrationInboxDeliveries.preparedOccurrence} IS NOT NULL`,
+        sql`${d.id}`,
+        sql`${d.preparedOccurrence} IS NOT NULL`,
       ),
     })
-    .from(integrationInboxDeliveries)
-    .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
+    .from(d)
+    .innerJoin(integrationInbox, eq(integrationInbox.id, d.inboxId))
     .where(
       and(
-        eq(integrationInboxDeliveries.id, discovered.row.id),
-        eq(integrationInboxDeliveries.retryAttempts, discovered.row.retryAttempts),
-        sql`${integrationInboxDeliveries.retryGaveUpAt} IS NOT DISTINCT FROM ${discovered.retryGaveUpAtExact}::timestamptz`,
-        openIntegrationDeliveryStatusSql(integrationInboxDeliveries.status),
-        lane === "scalar" ? isNull(integrationInboxDeliveries.decisionSequence) : undefined,
+        eq(d.id, discovered.row.id),
+        eq(d.retryAttempts, discovered.row.retryAttempts),
+        sql`${d.retryGaveUpAt} IS NOT DISTINCT FROM ${discovered.retryGaveUpAtExact}::timestamptz`,
+        openExhaustionOwner(),
         routingDeliveryLaneSql(lane),
-        or(
-          isNull(integrationInboxDeliveries.claimToken),
-          sql`${integrationInboxDeliveries.claimUntil} <= ${dbNow()}`,
-        ),
-        or(isNotNull(integrationInboxDeliveries.retryGaveUpAt), inboundDeliverySuppressedSql()),
+        or(isNotNull(d.retryGaveUpAt), inboundDeliverySuppressedSql()),
       ),
-    );
-  return query.for(
-    "update",
-    background
-      ? { of: integrationInboxDeliveries, noWait: true }
-      : { of: integrationInboxDeliveries, skipLocked: true },
-  );
+    )
+    .for("update", { of: d, skipLocked: true });
 }
 
+/** Rows inspected per sweep pass. */
+const EXHAUSTED_SWEEP_PAGE_SIZE = 100;
+
+/** Per-database resume point: the last row a full page inspected. */
+const exhaustedSweepCursors = {
+  scalar: new WeakMap<AppDb, ExhaustionCursor>(),
+  "staged-forge": new WeakMap<AppDb, ExhaustionCursor>(),
+};
+
+/**
+ * Expired-lease completion can exhaust the generic budget without running the processor.
+ * Each pass inspects one bounded page and resumes after it on the next pass, so contended
+ * rows cannot hide later settleable ones and a backlog never prolongs the claim callback.
+ */
 export async function settleExhaustedRoutingDeliveries(
   db: AppDb,
   signal?: AbortSignal,
   pageSize = EXHAUSTED_SWEEP_PAGE_SIZE,
-) {
+): Promise<void> {
   await settleRoutingLaneExhaustion(db, "scalar", signal, pageSize);
 }
 
 async function settleRoutingLaneExhaustion(
   db: AppDb,
   lane: RoutingDeliveryLane,
-  signal: AbortSignal | undefined,
-  pageSize: number,
-  deadline?: number,
-) {
-  await sweepExhaustion(db, {
-    name: "delivery:" + lane,
-    size: pageSize,
-    lockMs: 100,
-    signal,
-    deadline,
-    probe: (tx) =>
-      tx
-        .execute(exhaustedRoutingDeliveryCandidates(tx, lane, 1))
-        .then((result) => result.rows.length > 0),
-    pages: deliveryStreams.map(
-      (stream) => async (tx, limit, after) =>
-        (
-          await tx.execute<{ id: string; sortKey: string }>(
-            deliveryPage(stream, lane, limit, after),
-          )
-        ).rows,
-    ),
-    settle: async (tx, id) => {
-      const [candidate] = await exhaustedDeliveryById(tx, id, lane);
-      if (candidate) await settleExhaustedRoutingDeliveryInTx(tx, candidate, lane, true, signal);
-    },
-  });
-}
-
-interface ExhaustedCandidate {
-  row: Pick<InboxDelivery, "id" | "retryAttempts" | "failureOwnerTaskId" | "receiptId">;
-  retryGaveUpAtExact: string | null;
+  signal?: AbortSignal,
+  pageSize = EXHAUSTED_SWEEP_PAGE_SIZE,
+): Promise<void> {
+  signal?.throwIfAborted();
+  const cursors = exhaustedSweepCursors[lane];
+  const after = cursors.get(db);
+  const page = { after, limit: pageSize };
+  if (idleClaimProbe(db) && !(await db.execute(exhaustedRoutingProbe(after))).rows.length) {
+    cursors.delete(db);
+    return;
+  }
+  const candidates = await withoutJit(db, (tx) => exhaustedRoutingDeliveryCandidates(tx, page));
+  const last = candidates.at(-1);
+  if (candidates.length < pageSize || !last) cursors.delete(db);
+  else cursors.set(db, { id: last.inspectedId, claimUntil: last.inspectedClaimUntil });
+  const seen = new Set<string>();
+  for (const { inspectedId, row, retryGaveUpAtExact, lane: owner } of candidates) {
+    if (seen.has(inspectedId)) continue;
+    seen.add(inspectedId);
+    if (!row?.id || owner !== lane) continue;
+    await settleExhaustedRoutingDelivery(db, { row, retryGaveUpAtExact }, lane, { signal });
+  }
 }
 
 async function settleExhaustedRoutingDelivery(
   db: AppDbOrTx,
-  candidate: ExhaustedCandidate,
+  candidate: {
+    row: Pick<InboxDelivery, "id" | "retryAttempts" | "failureOwnerTaskId" | "receiptId">;
+    retryGaveUpAtExact: string | null;
+  },
   lane: RoutingDeliveryLane,
-) {
+  { signal, boundedLocks }: { signal?: AbortSignal; boundedLocks?: boolean } = {},
+): Promise<boolean> {
+  signal?.throwIfAborted();
   try {
+    // The rollback (or rollback to a savepoint) must complete before a busy
+    // recipient is treated as a skipped victim.
     return await db.transaction(async (tx) => {
       await disableTransactionJit(tx);
-      return settleExhaustedRoutingDeliveryInTx(tx, candidate, lane, false);
+      // The sweep also writes receipts, parked inputs and events. Roll back
+      // this candidate on secondary lock contention and continue the page.
+      if (signal || boundedLocks) await tx.execute(sql`SET LOCAL lock_timeout = '100ms'`);
+      if (lane === "staged-forge") {
+        const [loaded] = await tx
+          .select({ inbox: integrationInbox })
+          .from(integrationInboxDeliveries)
+          .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
+          .where(
+            and(eq(integrationInboxDeliveries.id, candidate.row.id), routingDeliveryLaneSql(lane)),
+          );
+        if (!loaded) return false;
+        if (!(await lockRemoteRouting(tx, loaded.inbox, { nonWaiting: true }))) return false;
+      }
+      const locked = await lockFailureRecipientCandidates(
+        tx,
+        [
+          await owedTaskId(tx, candidate.row.id),
+          candidate.row.failureOwnerTaskId,
+          await readReceiptTaskId(tx, candidate.row.receiptId),
+        ],
+        { noWait: true },
+      );
+      const [current] = await lockExhaustedDelivery(tx, candidate, lane);
+      if (!current) return false;
+      const { row, inbox, externalObservation } = current;
+      if (isHeldRoute(row) && !row.taskId && (await hasRetraction(tx, { i: inbox, d: row })))
+        return false;
+      const owners = locked.verify([
+        await owedTaskId(tx, row.id),
+        row.failureOwnerTaskId,
+        await readReceiptTaskId(tx, row.receiptId),
+      ]);
+      if (!owners) return false;
+      if (inboundObservationNeedsSettlement(externalObservation)) {
+        if (await gateInboundDelivery(tx, row, inbox, externalObservation)) return false;
+      }
+      signal?.throwIfAborted();
+      if (!row.retryGaveUpAt) return false;
+      const lastTrace = row.routingTrace.at(-1);
+      const deferredReason = row.retryLastError?.startsWith("deferred:")
+        ? row.retryLastError.slice("deferred:".length)
+        : lastTrace?.step === "deferred"
+          ? lastTrace.reason
+          : null;
+      const reason = row.receiptId
+        ? deferredReason
+          ? `deferred_exhausted:${deferredReason}`
+          : "dead_letter"
+        : "receipt_expired";
+      await tx
+        .update(integrationInboxDeliveries)
+        .set({
+          status: "settled",
+          inputRearmedAt: null,
+          identityHoldActive: false,
+          failureOwnerTaskId: null,
+          decision: "refused",
+          reason,
+          settledAt: dbNow(),
+          dueAt: null,
+          routingTrace: [
+            ...row.routingTrace.slice(-63),
+            {
+              step: "retry",
+              reason: publicRoutingRetryReason(row.retryLastError ?? "retry_exhausted"),
+            },
+          ],
+        })
+        .where(eq(integrationInboxDeliveries.id, row.id));
+      signal?.throwIfAborted();
+      if (row.receiptId)
+        await tx
+          .update(integrationReceipts)
+          .set({ decision: "refused", reason, updatedAt: dbNow() })
+          .where(eq(integrationReceipts.id, row.receiptId));
+      await retireParkedInput(tx, row.id, row.inputRearmedAt ? row.taskId : null);
+      if (lane === "scalar") await declareCiHandoffSettled(tx, row.id);
+      await recordDeadLetterTaskEvents(tx, {
+        deliveryId: row.id,
+        provider: inbox.provider,
+        eventType: inbox.eventType,
+        reason: deferredReason ? "deferred_exhausted" : "dead_letter",
+        ownerTaskIds: owners,
+      });
+      signal?.throwIfAborted();
+      return true;
     });
   } catch (error) {
     if (describeDbError(error)?.code !== "55P03") throw error;
     return false;
   }
-}
-
-async function settleExhaustedRoutingDeliveryInTx(
-  tx: Tx,
-  candidate: ExhaustedCandidate,
-  lane: RoutingDeliveryLane,
-  background: boolean,
-  signal?: AbortSignal,
-): Promise<boolean> {
-  signal?.throwIfAborted();
-  if (lane === "staged-forge") {
-    const [loaded] = await tx
-      .select({ inbox: integrationInbox })
-      .from(integrationInboxDeliveries)
-      .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
-      .where(
-        and(eq(integrationInboxDeliveries.id, candidate.row.id), routingDeliveryLaneSql(lane)),
-      );
-    if (!loaded) return false;
-    await lockRemoteRouting(tx, loaded.inbox);
-  }
-  const locked = await lockFailureRecipientCandidates(
-    tx,
-    [
-      await owedTaskId(tx, candidate.row.id),
-      candidate.row.failureOwnerTaskId,
-      await readReceiptTaskId(tx, candidate.row.receiptId),
-    ],
-    { noWait: true },
-  );
-  const [current] = await lockedExhaustedDelivery(tx, candidate, lane, background);
-  if (!current) return false;
-  const { row, inbox, externalObservation } = current;
-  if (isHeldRoute(row) && !row.taskId && (await hasRetraction(tx, { i: inbox, d: row })))
-    return false;
-  const owners = locked.verify([
-    await owedTaskId(tx, row.id),
-    row.failureOwnerTaskId,
-    await readReceiptTaskId(tx, row.receiptId),
-  ]);
-  if (!owners) return false;
-  if (inboundObservationNeedsSettlement(externalObservation)) {
-    if (await gateInboundDelivery(tx, row, inbox, externalObservation)) return false;
-  }
-  signal?.throwIfAborted();
-  if (!row.retryGaveUpAt) return false;
-  const lastTrace = row.routingTrace.at(-1);
-  const deferredReason = row.retryLastError?.startsWith("deferred:")
-    ? row.retryLastError.slice("deferred:".length)
-    : lastTrace?.step === "deferred"
-      ? lastTrace.reason
-      : null;
-  const reason = row.receiptId
-    ? deferredReason
-      ? `deferred_exhausted:${deferredReason}`
-      : "dead_letter"
-    : "receipt_expired";
-  await tx
-    .update(integrationInboxDeliveries)
-    .set({
-      status: "settled",
-      inputRearmedAt: null,
-      identityHoldActive: false,
-      failureOwnerTaskId: null,
-      decision: "refused",
-      reason,
-      settledAt: dbNow(),
-      dueAt: null,
-      routingTrace: [
-        ...row.routingTrace.slice(-63),
-        {
-          step: "retry",
-          reason: publicRoutingRetryReason(row.retryLastError ?? "retry_exhausted"),
-        },
-      ],
-    })
-    .where(eq(integrationInboxDeliveries.id, row.id));
-  signal?.throwIfAborted();
-  if (row.receiptId)
-    await tx
-      .update(integrationReceipts)
-      .set({ decision: "refused", reason, updatedAt: dbNow() })
-      .where(eq(integrationReceipts.id, row.receiptId));
-  if (row.decisionSequence === null) await wakeNextIntake(tx, row);
-  await retireParkedInput(tx, row.id, row.inputRearmedAt ? row.taskId : null);
-  if (lane === "scalar") await declareCiHandoffSettled(tx, row.id);
-  await recordDeadLetterTaskEvents(tx, {
-    deliveryId: row.id,
-    provider: inbox.provider,
-    eventType: inbox.eventType,
-    reason: deferredReason ? "deferred_exhausted" : "dead_letter",
-    ownerTaskIds: owners,
-  });
-  signal?.throwIfAborted();
-  return true;
 }

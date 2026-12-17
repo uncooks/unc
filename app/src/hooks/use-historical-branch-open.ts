@@ -45,7 +45,7 @@ export function useHistoricalBranchOpen(
       token.handle?.cancel();
       if (owner.current === token) owner.current = null;
     };
-  }, [key, viewerId]);
+  }, [key, viewerId, projectId]);
 
   if (!item) return { open: null, pending: false };
 
@@ -55,19 +55,54 @@ export function useHistoricalBranchOpen(
     // Repeated clicks on a live reservation add nothing; a closed tab ends it.
     if (token.handle?.isWaiting()) return;
     token.handle?.cancel();
+    const slice = { projectId, taskId: item.taskId };
     const handle = startHistoricalBranchOpen(item, projectId, {
       reserve: () => window.open("about:blank", "_blank"),
       resolve: (input, signal) =>
-        utils.client.task.resolveHistoricalBranchLink.mutate(input, { signal }),
+        "sha" in input
+          ? utils.client.task.resolveHistoricalCommitLink.mutate(input, { signal })
+          : utils.client.task.resolveHistoricalBranchLink.mutate(input, { signal }),
+      // A direct read cannot populate the shared cache after cancellation.
+      recheckCommit:
+        "sha" in item
+          ? async (signal) => {
+              const fresh = await utils.client.task.artifactSlice.query(slice, { signal });
+              return (
+                fresh.remoteId === item.remoteId &&
+                fresh.commitCandidates.includes(item.artifactId) &&
+                fresh.artifacts.some(
+                  (row) => row.id === item.artifactId && row.refData.sha === item.sha,
+                )
+              );
+            }
+          : undefined,
       isCurrent: () => token.live && !isRealtimeShutdown(),
     });
     token.handle = handle;
     setPendingHandle(handle);
     void handle.outcome.then((outcome) => {
+      if (token.live && token.handle === handle && !isRealtimeShutdown()) {
+        const kind = "sha" in item ? "commit" : "branch";
+        if (outcome === "ineligible" && "sha" in item) {
+          // Remove only this action; never replay an older artifact list over a rewrite.
+          utils.task.artifactSlice.setData(slice, (current) => {
+            if (
+              current?.remoteId !== item.remoteId ||
+              current.artifacts.find((row) => row.id === item.artifactId)?.refData.sha !== item.sha
+            )
+              return undefined;
+            return {
+              ...current,
+              commitCandidates: current.commitCandidates.filter((id) => id !== item.artifactId),
+            };
+          });
+        }
+        if (outcome === "denied" || outcome === "ineligible")
+          toast.error("Couldn't verify this " + kind);
+        else if (outcome === "blocked") toast.error("Couldn't open a new tab for this " + kind);
+      }
       if (token.handle === handle) token.handle = null;
       setPendingHandle((current) => (current === handle ? null : current));
-      if (outcome === "denied") toast.error("Couldn't verify this branch");
-      else if (outcome === "blocked") toast.error("Couldn't open a new tab for this branch");
     });
   };
 

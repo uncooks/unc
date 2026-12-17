@@ -456,6 +456,17 @@ describe("pushed branch transcript row", () => {
     return ev;
   };
 
+  it("drops legacy commit URLs in both cached mapping and fallback rendering", () => {
+    const url = "https://github.com/acme/api-next/commit/abc";
+    const ev = mapped({ artifactType: "commit", title: "old commit", url });
+    expect(ev).not.toHaveProperty("url");
+    if (ev.kind !== "artifact") throw new Error("Missing artifact");
+    const html = render({ ...ev, url }, "task-db-id");
+    expect(html).toContain("old commit");
+    expect(html).not.toContain("href");
+    expect(html).not.toContain(url);
+  });
+
   it("opens a cached v35 row through the resolver by its event, never its stored URL", () => {
     const html = render(
       mapped({ title: "fix/retry+metrics", url: stale, artifactId: "artifact-a" }),

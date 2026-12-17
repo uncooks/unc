@@ -1085,7 +1085,11 @@ fn refresh_local_default(
         let name = name?.ok_or_else(|| git2::Error::from_str("non-UTF-8 worktree name"))?;
         let worktree = repo.find_worktree(name)?;
         let checkout = Repository::open_from_worktree(&worktree)?;
-        if checkout.find_reference("HEAD")?.symbolic_target_bytes() == Some(local_ref.as_bytes()) {
+        if checkout.find_reference("HEAD")?.symbolic_target_bytes() == Some(local_ref.as_bytes())
+            || crate::repo::operation_branch_holds(checkout.path(), crate::repo::BranchUse::Write)
+                .map_err(|error| git2::Error::from_str(&error))?
+                .contains(branch)
+        {
             return Ok(());
         }
     }

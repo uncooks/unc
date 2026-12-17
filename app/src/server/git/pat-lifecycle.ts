@@ -1,3 +1,7 @@
+import {
+  grantedRepositoryProjects,
+  publishRepositoryGrantLoss,
+} from "@/server/git/repository-grant-loss";
 import type { ObserverHooks } from "./observer-scan";
 import type { HeldPath } from "./pat-verification";
 import { digest } from "./legacy-authority";
@@ -881,7 +885,7 @@ export async function setGitPatAccess(db: AppDb, input: StoredPatInput & { acces
   const projectIds = grantIds(input.access);
   const mode = input.access.mode;
   const { accountId, integrationId } = input;
-  await db.transaction(async (tx) => {
+  const lost = await db.transaction(async (tx) => {
     await lockPatActor(tx, input);
     const row = await readIntegration(tx, input, { lock: true });
     await lockGrantProjects(tx, accountId, projectIds);
@@ -892,7 +896,12 @@ export async function setGitPatAccess(db: AppDb, input: StoredPatInput & { acces
       projectIds.length === current.size &&
       projectIds.every((id) => current.has(id))
     )
-      return;
+      return [];
+    const retained = new Set(projectIds);
+    const previous =
+      row.accessMode === "all_projects"
+        ? await grantedRepositoryProjects(tx, integrationId)
+        : currentIds;
     await tx
       .delete(grants)
       .where(and(eq(grants.accountId, accountId), eq(grants.accountIntegrationId, integrationId)));
@@ -913,17 +922,20 @@ export async function setGitPatAccess(db: AppDb, input: StoredPatInput & { acces
       lifecycleRevision: row.lifecycleRevision,
       accessRevision: row.accessRevision + 1,
     });
+    return mode === "all_projects" ? [] : previous.filter((id) => !retained.has(id));
   });
+  await publishRepositoryGrantLoss(db, lost);
   return { integrationId };
 }
 
 /** Local unbind only; no provider call or usable token is required. */
 export async function removeGitPat(db: AppDb, input: StoredPatInput) {
   const { accountId, integrationId } = input;
-  await db.transaction(async (tx) => {
+  const lost = await db.transaction(async (tx) => {
     await lockPatActor(tx, input);
     await lockAccountKeyGenerations(tx, accountId);
     const row = await readIntegration(tx, input, { lock: true });
+    const projectIds = await grantedRepositoryProjects(tx, integrationId);
     await tx.delete(secrets).where(slotOwner(accountId, integrationId));
     await tx.delete(integrations).where(integrationOwner(accountId, integrationId));
     await emitIntegrationChange(tx, {
@@ -934,6 +946,8 @@ export async function removeGitPat(db: AppDb, input: StoredPatInput) {
       lifecycleRevision: row.lifecycleRevision + 1,
       accessRevision: row.accessRevision,
     });
+    return projectIds;
   });
+  await publishRepositoryGrantLoss(db, lost);
   return { integrationId };
 }

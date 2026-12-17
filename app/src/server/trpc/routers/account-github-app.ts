@@ -1,3 +1,7 @@
+import {
+  grantedRepositoryProjects,
+  publishRepositoryGrantLoss,
+} from "@/server/git/repository-grant-loss";
 import { appEpoch, lockCurrentBinding } from "@/server/git/github-app/installation-binding";
 import { retireInstallationDemand } from "@/server/git/github-app/reconcile-pending";
 import { and, eq } from "drizzle-orm";
@@ -205,7 +209,7 @@ export const accountGithubAppRouter = router({
   /** Unbinds the installation from unc. Nothing changes on GitHub. */
   remove: protectedProcedure.input(integrationInput).mutation(async ({ ctx, input }) => {
     const row = await installationForAdmin(ctx.db, ctx.session.user.id, input.integrationId);
-    await ctx.db.transaction(async (tx) => {
+    const lost = await ctx.db.transaction(async (tx) => {
       await installationAdvisoryLock(tx, row.installationId);
       if (
         !(await lockCurrentBinding(tx, String(row.installationId), {
@@ -215,6 +219,7 @@ export const accountGithubAppRouter = router({
         }))
       )
         throw new TRPCError({ code: "NOT_FOUND", message: "integration_not_found" });
+      const projectIds = await grantedRepositoryProjects(tx, row.id);
       const [deleted] = await tx
         .delete(accountIntegrations)
         .where(eq(accountIntegrations.id, row.id))
@@ -229,7 +234,9 @@ export const accountGithubAppRouter = router({
         lifecycleRevision: deleted.lifecycleRevision,
         accessRevision: deleted.accessRevision,
       });
+      return projectIds;
     });
+    await publishRepositoryGrantLoss(ctx.db, lost);
     return { removed: true };
   }),
 });
