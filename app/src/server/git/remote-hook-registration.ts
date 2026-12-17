@@ -998,6 +998,56 @@ export function createRemoteHookRegistration(
         hookId,
         ...(provenDisabled ? { disabledCandidateAttemptId: fence.attemptId } : {}),
       });
+      // Exact late CREATE evidence converts the original marker debt to
+      // known-ID cleanup in this transaction. A concurrent lookup loses its token.
+      if (
+        current &&
+        ref.provider === "gitlab" &&
+        current.attempt.callbackUrl === fence.callback.url &&
+        current.attempt.repoUrl === ref.repoUrl &&
+        current.attempt.forgeRepoId === ref.forgeRepoId &&
+        isDeepStrictEqual(witnessOf(current.attempt).credentialWitness, fence.credentialWitness)
+      ) {
+        const [marker] = await tx
+          .update(cleanups)
+          .set({
+            outcome: "cancelled",
+            completedAt: sql`clock_timestamp()`,
+            dueAt: null,
+            claimToken: null,
+            claimUntil: null,
+            manualBlock: null,
+          })
+          .where(
+            and(
+              eq(cleanups.remoteId, ref.remoteId),
+              eq(cleanups.remoteProjectId, ref.projectId),
+              eq(cleanups.accountId, ref.accountId),
+              eq(cleanups.registrationId, fence.attemptId),
+              eq(cleanups.callbackUrl, fence.callback.url),
+              eq(cleanups.repoUrl, ref.repoUrl),
+              eq(cleanups.forgeRepoId, ref.forgeRepoId),
+              isNull(cleanups.completedAt),
+              sql`${cleanups.credentialWitness}->>'integrationId'=${fence.credentialWitness.integrationId} and ${cleanups.credentialWitness}->>'kind'=${fence.credentialWitness.kind}`,
+            ),
+          )
+          .returning();
+        if (marker?.deletionRequestId) {
+          await tx
+            .update(cleanups)
+            .set({ deletionRequestId: marker.deletionRequestId })
+            .where(
+              and(
+                eq(cleanups.remoteId, ref.remoteId),
+                eq(cleanups.hookId, hookId),
+                isNull(cleanups.completedAt),
+                isNull(cleanups.deletionRequestId),
+              ),
+            );
+          const { wakeDeletion } = await import("./remote-hook-cleanup");
+          await wakeDeletion(tx, marker.deletionRequestId);
+        }
+      }
       if (current) await retireAttempt(tx, ref, fence.attemptId, provenDisabled);
       if (denied) {
         const { integrationId, lifecycleRevision } = fence.credentialWitness;

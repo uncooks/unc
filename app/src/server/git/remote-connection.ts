@@ -676,6 +676,33 @@ export function requestFor(anchor: RemoteAnchor): Request {
   return { accountId, projectId, remoteId };
 }
 
+/** Reconciliation only. The deletion socket fence owns the request and both anchors.
+ * A restored grant may advance accessRevision but cannot substitute a credential. */
+export async function originalReplySelection(db: AppDbOrTx, anchor: RemoteAnchor) {
+  if (anchor.purpose !== "automation" || !anchor.remoteId || !anchor.projectId)
+    throw new CoverageChangedError();
+  const rows = await readRows(
+    db,
+    [requestFor(anchor)],
+    false,
+    { integrationId: anchor.integrationId, deletionOwned: true },
+    allowsLogicalHttp(anchor.purpose),
+  );
+  const result = decide(rows, anchor.purpose);
+  if (!result) throw new CoverageChangedError();
+  const { selection, nowMs } = result;
+  if (
+    !selection ||
+    !isDeepStrictEqual(selection.anchor, {
+      ...anchor,
+      defaultBranch: selection.anchor.defaultBranch,
+      accessRevision: selection.anchor.accessRevision,
+    })
+  )
+    throw new CoverageChangedError();
+  return { ...selection, nowMs };
+}
+
 export async function currentRemoteSelection(
   db: AppDbOrTx,
   anchor: RemoteAnchor,

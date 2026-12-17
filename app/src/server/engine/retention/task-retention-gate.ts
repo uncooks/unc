@@ -69,8 +69,16 @@ const idList = (taskIds: string[]) =>
     sql`, `,
   );
 
+/** A reporting timeout is not a terminal push receipt, including SSH. */
+export const unresolvedDispatchSql = sql`(send_attempts>0 and failure_cause='runtime_no_report'
+ and not exists(select from git_push_requests proof
+ where git_push_requests.credential_fence ? 'checkout'
+ and proof.id=git_push_requests.credential_fence->>'recoveredByPushId'
+ and proof.task_id=git_push_requests.task_id and proof.project_id=git_push_requests.project_id
+ and proof.origin in ('manual','ssh') and proof.state='succeeded' and proof.head_sha is not null))`;
+
 export function pendingTaskRequestSql(taskIds: string[]) {
-  return sql`(exists(select from forge_self_operations op where op.task_id in (${idList(taskIds)}) and ${pinnedWritePendingSql()})
+  return sql`(exists(select from git_push_requests where task_id in (${idList(taskIds)}) and ${unresolvedDispatchSql}) or exists(select from forge_self_operations op where op.task_id in (${idList(taskIds)}) and ${pinnedWritePendingSql()})
     or exists(select from pending_agent_inputs p where p.task_id in (${idList(taskIds)})
       and (p.dispatch_guard->>'kind'='forge_assignment' or p.dispatch_guard->>'staged'='true'))
     or exists(select from task_input_mailbox m where m.task_id in (${idList(taskIds)})

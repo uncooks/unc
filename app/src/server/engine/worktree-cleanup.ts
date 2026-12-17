@@ -1449,7 +1449,7 @@ const invalidatedPurgePolicy = defineDispatchPolicy(
   },
 );
 
-function hasPossibleWorkspace(agent: typeof agents.$inferSelect): boolean {
+export function hasPossibleWorkspace(agent: typeof agents.$inferSelect): boolean {
   return (
     agent.runtimeId !== null ||
     agent.worktreePath !== "" ||

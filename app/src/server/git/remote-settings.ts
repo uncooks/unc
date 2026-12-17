@@ -1,3 +1,4 @@
+import { unresolvedDispatchSql } from "@/server/engine/retention/task-retention-gate";
 import { PINNED_PR_PREFIX, pinnedWritePendingSql } from "@/server/engine/results/pinned-pr-key";
 import { recoveryVersion } from "./repository-conflict";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
@@ -319,7 +320,7 @@ async function taskBlocker(tx: Tx, remote: Remote) {
       archived: tasks.errorArchivedAt,
       codeTarget: tasks.codeTarget,
       outstanding: outstandingTaskWork,
-      pending: sql<boolean>`exists(select from git_push_requests where task_id=${tasks.id} and (state not in ('succeeded','failed') or link_change_pending))
+      pending: sql<boolean>`exists(select from git_push_requests where task_id=${tasks.id} and (state not in ('succeeded','failed') or link_change_pending or ${unresolvedDispatchSql}))
       or exists(select from artifacts where task_id=${tasks.id} and
         (ci_next_check_at is not null or ci_claim_token is not null or mergeability_next_check_at is not null or mergeability_claim_token is not null))
       -- Match task-repository-preflight.sql: a root send can outlive its subscription.
@@ -352,12 +353,10 @@ async function taskBlocker(tx: Tx, remote: Remote) {
 
 // Mailbox handoff settles the delivery. Keep the sources that drain reauthorizes:
 // the current input, its canonical original and the winning staged edit.
-async function forgeMailHolds(tx: Tx, row: Remote) {
+export function forgeMailScope(row: Pick<Remote, "accountId" | "projectId" | "id">) {
   const ref = JSON.stringify({ projectId: row.projectId, remoteId: row.id });
   // A close can swap the pending row for its slot in one commit. Read both in one snapshot.
-  const result = await tx.execute<{ queued: boolean | null; pending: boolean | null }>(sql`
-    select bool_or(m.drained_at is null) queued, bool_or(p.id is not null) pending
-    from task_input_mailbox m
+  return sql`    from task_input_mailbox m
     left join pending_agent_inputs p on p.task_id=m.task_id and p.integration_delivery_id=m.delivery_id
     join integration_inbox_deliveries d on d.id=m.delivery_id
     join integration_inbox i on i.id=d.inbox_id
@@ -375,15 +374,20 @@ async function forgeMailHolds(tx: Tx, row: Remote) {
             or (d.destination_project_id=${row.projectId} and
               evidence#>'{frozen,routing,destinations}' @> jsonb_build_array(jsonb_build_object('anchor',${ref}::jsonb)))
         ))
-    `);
+    `;
+}
+
+async function forgeMailHolds(tx: Tx, row: Remote) {
+  const result = await tx.execute<{ queued: boolean | null; pending: boolean | null }>(sql`
+  select bool_or(m.drained_at is null) queued,bool_or(p.id is not null) pending ${forgeMailScope(row)}`);
   return result.rows[0];
 }
 
 /** The assignment is owed independently of a Code pin, including for scratch work. */
-async function hasForgeStartDemand(tx: Tx, row: Remote) {
+export function forgeStartScope(row: Pick<Remote, "accountId" | "projectId" | "id">) {
   const ref = JSON.stringify({ projectId: row.projectId, remoteId: row.id });
-  const result = await tx.execute(sql`
- select 1 from integration_inbox i
+  return sql`
+ from integration_inbox i
  join integration_inbox_deliveries d on d.inbox_id=i.id
  join tasks t on t.inbox_delivery_id=d.id and t.id=d.task_id
  where i.account_id=${row.accountId} and i.access_target#>>'{frozen,mode}'='remote_ingress'
@@ -395,7 +399,10 @@ async function hasForgeStartDemand(tx: Tx, row: Remote) {
  and (t.integration_provenance#>'{forgeStart,edit,accessTarget,frozen,authority,anchor}' @> ${ref}::jsonb or
  i.access_target#>'{frozen,authority,anchor}' @> ${ref}::jsonb or
  (t.project_id=${row.projectId} and i.access_target#>'{frozen,routing,destinations}' @>
- jsonb_build_array(jsonb_build_object('anchor',${ref}::jsonb)))) limit 1`);
+ jsonb_build_array(jsonb_build_object('anchor',${ref}::jsonb))))`;
+}
+async function hasForgeStartDemand(tx: Tx, row: Remote) {
+  const result = await tx.execute(sql`select 1 ${forgeStartScope(row)} limit 1`);
   return result.rows.length > 0;
 }
 

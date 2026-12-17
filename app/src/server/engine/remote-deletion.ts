@@ -26,7 +26,7 @@ import {
 } from "./hard-deletion";
 
 type Row = typeof requests.$inferSelect;
-interface Claim {
+export interface Claim {
   target: HardDeletionTarget;
   requestId: string;
   token: string;
@@ -79,7 +79,7 @@ async function checkProject(tx: Tx, target: Extract<HardDeletionTarget, { kind: 
   if (!p?.clock) throw new HardDeleteCleanupPending();
 }
 
-async function prefix(tx: Tx, claim: Claim, final = false) {
+export async function prefix(tx: Tx, claim: Claim, final = false) {
   const { target } = claim;
   const account = await lockRemoteCoverage(tx, target.accountId, { deletionOwned: true });
   if (target.kind === "project") {
@@ -174,7 +174,9 @@ export function createRemoteDeletion<Work, Proof>(
       async drain() {
         const work = await db.transaction(async (tx) => {
           await prefix(tx, claim);
-          return owner.claim(tx, claim);
+          const work = await owner.claim(tx, claim);
+          await current(tx, claim);
+          return work;
         });
         const proof = await owner.reconcile(claim, work);
         const result = await db.transaction(async (tx) => {

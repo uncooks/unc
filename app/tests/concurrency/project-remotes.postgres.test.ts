@@ -5801,9 +5801,14 @@ describePostgres("project remote storage", () => {
     expect(await db.transaction((tx) => cleanup.settledForDeletion(tx, [projectId]))).toBe(true);
   });
 
-  it.each(["github", "gitlab"] as const)(
-    "composes migrated %s ingress, reconciliation, replay and retirement with repository-bound dispatch",
-    async (provider) => {
+  it.each([
+    ["github", false],
+    ["gitlab", false],
+    ["github", true],
+    ["gitlab", true],
+  ] as const)(
+    "composes migrated %s ingress, reconciliation, replay and retirement with repository-bound dispatch (ambiguous=%s)",
+    async (provider, ambiguous) => {
       const { db } = first;
       const isGitlab = provider === "gitlab";
       const origin = isGitlab ? "https://gitlab.example" : "https://github.com";
@@ -5962,8 +5967,9 @@ describePostgres("project remote storage", () => {
               v: RUNTIME_PROTOCOL_VERSION,
               kind: "commandAck",
               commandId: frame.data.commandId,
-              accepted: true,
-              result,
+              ...(op.type === "deleteWebhook" && deleteCount === 1 && !ambiguous
+                ? { accepted: false, error: "secret_unavailable" }
+                : { accepted: true, result }),
             }),
           );
         });
@@ -6155,6 +6161,26 @@ describePostgres("project remote storage", () => {
           .select()
           .from(projectHookCleanups)
           .where(eq(projectHookCleanups.remoteId, a.id));
+        if (ambiguous) {
+          expect(retry).toMatchObject({
+            outcome: null,
+            retryLastError: "deletion_dispatch_unknown",
+            manualBlock: { code: "cleanup_unconfirmed" },
+          });
+          await db
+            .update(projectHookCleanups)
+            .set({ providerDispatchLeaseUntil: sql`clock_timestamp() - interval '1 second'` })
+            .where(eq(projectHookCleanups.remoteId, a.id));
+          const restarted = createRemoteHookCleanupJob(db, cleanup.worker, {
+            resolveCleanupWitness: resolveRemoteHookCleanupWitness,
+          });
+          expect(await restarted.claim(db, { limit: 2 })).toEqual([]);
+          expect(
+            await db.transaction((tx) => cleanup.settledForDeletion(tx, [owner.projectId])),
+          ).toBe(false);
+          expect(deleteCount).toBe(1);
+          return;
+        }
         expect(retry).toMatchObject({
           outcome: null,
           retryAttempts: 1,

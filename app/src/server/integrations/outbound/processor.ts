@@ -529,7 +529,7 @@ export async function finalizeOutboxSendAuthority(
 }
 
 /** Caller holds the channel; wake transitions without stealing another worker's claim or retry gate. */
-async function wakePendingLane(tx: Tx, channelId: string): Promise<void> {
+export async function wakePendingLane(tx: Tx, channelId: string): Promise<void> {
   await tx
     .update(integrationOutbox)
     .set({ dueAt: sql`greatest(${dbNow()},${integrationOutbox.retryAfter})`, updatedAt: dbNow() })
@@ -607,7 +607,7 @@ function firstReconcileAt(op: OutboxRow, now: Date): Date {
 
 // A staged worker must replace this exact claim witness with the marker
 // checkpoint before the socket can admit a post. Absence alone proves nothing.
-function replyPreflight(row: OutboxRow) {
+export function replyPreflight(row: OutboxRow) {
   return {
     stage: "reply_preflight",
     opId: row.id,
@@ -617,6 +617,10 @@ function replyPreflight(row: OutboxRow) {
 }
 
 /** Dispatch recovery never reposts an expired sending lease. Reconcile has independent lease state. */
+const replyOwnersOpen = sql`not exists(select from accounts a where a.id=integration_outbox.account_id and a.deletion_started_at is not null)
+          and not exists(select from projects p where p.canvas_deletion_started_at is not null and p.id in
+          (integration_outbox.project_id,integration_outbox.destination#>>'{coordinates,sourceAuthority,anchor,projectId}'))`;
+
 function expiredOutboxDispatchQuery(db: AppDb, now: Date, limit: number, staged = false) {
   return db
     .select()
@@ -624,6 +628,7 @@ function expiredOutboxDispatchQuery(db: AppDb, now: Date, limit: number, staged 
     .where(
       and(
         outboundLaneSql(staged),
+        staged ? replyOwnersOpen : undefined,
         lte(integrationOutbox.claimExpiresAt, now),
         sql`${integrationOutbox.status} IN ('pending', 'sending')`,
       ),
@@ -673,8 +678,8 @@ async function recoverExpired(db: AppDb, now: Date, limit: number, staged: boole
         .update(integrationOutbox)
         .set({
           status: ambiguous ? "unconfirmed" : "pending",
-          claimToken: null,
-          claimExpiresAt: null,
+          claimToken: ambiguous && staged ? row.claimToken : null,
+          claimExpiresAt: ambiguous && staged ? row.claimExpiresAt : null,
           // A claimed row keeps a not-before that moved while it was claimed.
           dueAt: ambiguous ? null : row.dueAt && row.dueAt > now ? row.dueAt : now,
           lastErrorCode: ambiguous ? "lease_expired" : row.lastErrorCode,
@@ -714,6 +719,7 @@ function outboxDispatchCandidatesQuery(
     .where(
       and(
         outboundLaneSql(staged),
+        staged ? replyOwnersOpen : undefined,
         isNotNull(integrationOutbox.dueAt),
         isNull(integrationOutbox.claimToken),
         sql`${integrationOutbox.status} = 'pending'`,
@@ -1260,6 +1266,10 @@ function outboxPhysicalDispatch(
 
 async function settleDispatch(db: AppDb, op: OutboxRow, outcome: DispatchOutcome): Promise<void> {
   await db.transaction(async (tx) => {
+    if (stagedOperation(op) && ("sent" in outcome || "not_sent" in outcome)) {
+      const { acceptLateReply } = await import("../forge/deletion-replies");
+      if (await acceptLateReply(tx, op, outcome)) return;
+    }
     const checking = stagedOperation(op) && "sent" in outcome;
     const allowed = !checking || (await lockReplyOwner(tx, op));
     const destination = await readOutboundDestination(tx, op);
@@ -1889,7 +1899,10 @@ function dispatchJob(db: AppDb, staged: boolean): DueWorkJob<OutboxRow> {
                       dispatch,
                       dispatchLease: prepared.dispatchLease,
                       notice: prepared.notice,
-                      checkpoint: (value) => writeProviderCheckpoint(db, prepared.op, value),
+                      checkpoint: async (value) => {
+                        await writeProviderCheckpoint(db, prepared.op, value);
+                        if (stagedOperation(prepared.op)) prepared.op.providerCheckpoint = value;
+                      },
                       beforeSettle,
                     },
                   )
@@ -1902,7 +1915,10 @@ function dispatchJob(db: AppDb, staged: boolean): DueWorkJob<OutboxRow> {
                       dispatch,
                       dispatchLease: prepared.dispatchLease,
                       notice: prepared.notice,
-                      checkpoint: (value) => writeProviderCheckpoint(db, prepared.op, value),
+                      checkpoint: async (value) => {
+                        await writeProviderCheckpoint(db, prepared.op, value);
+                        if (stagedOperation(prepared.op)) prepared.op.providerCheckpoint = value;
+                      },
                       beforeSettle,
                     },
                   ) ??
@@ -1967,6 +1983,7 @@ function outboxReconcileCandidatesQuery(
     .where(
       and(
         outboundLaneSql(staged),
+        staged ? replyOwnersOpen : undefined,
         opId ? eq(integrationOutbox.id, opId) : undefined,
         sql`${integrationOutbox.status} = 'unconfirmed'`,
         sql`${integrationOutbox.resolution} IS DISTINCT FROM 'dismissed'`,

@@ -1,0 +1,468 @@
+import { repositoryServingRuntimeSql } from "@/server/runtime/repository-reach";
+import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { and, eq, sql, inArray } from "drizzle-orm";
+import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import type { Tx } from "@/server/task-state/tx";
+import type { AppDb } from "@/server/db/client";
+import {
+  integrationOutbox as journal,
+  hardDeletionRequests as requests,
+  projects,
+  tasks,
+  taskChannels,
+} from "@/server/db/schema";
+import { beginProviderDispatchLease } from "@/server/db/provider-dispatch-lease";
+import {
+  lockRemoteCoverage,
+  lockRemoteFenceTarget,
+  originalReplySelection,
+  type RemoteAnchor,
+} from "@/server/git/remote-connection";
+import { CoverageChangedError } from "@/server/git/coverage-changed-error";
+import { deletionReplyReader } from "@/server/git/remote-credentials";
+import { wakeDeletion } from "@/server/git/remote-hook-cleanup";
+import type { ProviderOperation } from "@/server/runtime/protocol";
+import type { Claim } from "@/server/engine/remote-deletion";
+import type { HardDeletionTarget } from "@/server/engine/hard-deletion";
+import { SLACK_CLIENT_DEFAULT_MAX_CALL_WINDOW_MS } from "../slack/client-policy";
+import type { DispatchOutcome, OutboxRow, ReconcileOutcome } from "../routing/registry";
+import { replyPreflight, wakePendingLane } from "../outbound/processor";
+import { recordDisclosureOutcome } from "../outbound/disclosure-grants";
+import { forgeReplyCoordinatesSchema } from "./contracts";
+import { checkpoint, recordReplyReceipt } from "./reply-fence";
+import { reconcileForgeComment } from "./outbox-reconcile";
+
+function owned(target: HardDeletionTarget) {
+  return and(
+    eq(journal.accountId, target.accountId),
+    sql`${journal.destination}->>'provider' in ('github','gitlab')`,
+    target.kind === "account"
+      ? undefined
+      : sql`(${journal.projectId}=${target.projectId}
+ or ${journal.destination}#>>'{coordinates,authority,anchor,projectId}'=${target.projectId}
+ or ${journal.destination}#>>'{coordinates,sourceAuthority,anchor,projectId}'=${target.projectId})`,
+  );
+}
+function coordinates(row: OutboxRow) {
+  const c = forgeReplyCoordinatesSchema.safeParse(row.destination.coordinates).data;
+  if (
+    !c ||
+    !row.taskId ||
+    !row.channelId ||
+    row.actor?.kind !== "agent" ||
+    row.op !== "post" ||
+    row.subjectKind !== "task_channel" ||
+    row.accountId !== c.authority.accountId ||
+    row.accountId !== c.sourceAuthority.accountId ||
+    row.projectId !== c.authority.anchor.projectId ||
+    row.destination.provider !== c.authority.provider ||
+    c.authority.provider !== c.sourceAuthority.provider ||
+    c.repoId !== c.authority.repository.id ||
+    c.repoId !== c.sourceAuthority.repository.id ||
+    c.host !== c.authority.repository.host ||
+    c.host !== c.sourceAuthority.repository.host
+  )
+    return null;
+  return c;
+}
+
+async function lockRecipient(tx: Tx, row: OutboxRow) {
+  if (!row.taskId || !row.channelId) return;
+  await tx
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(eq(tasks.id, row.taskId))
+    .for(TASK_ROW_LOCK, { noWait: true });
+  await tx
+    .select({ id: taskChannels.id })
+    .from(taskChannels)
+    .where(eq(taskChannels.id, row.channelId))
+    .for("update", { noWait: true });
+}
+
+const finished = {
+  claimToken: null,
+  claimExpiresAt: null,
+  dueAt: null,
+  retryAfter: null,
+  reconcileClaimToken: null,
+  reconcileClaimExpiresAt: null,
+  reconcileDueAt: null,
+  reconcileRetryAfter: null,
+  updatedAt: sql`clock_timestamp()`,
+};
+type Found = Extract<ReconcileOutcome, { found: true }>;
+async function finish(tx: Tx, row: OutboxRow, result: Found | null) {
+  if (result && !(await recordReplyReceipt(tx, row, row, result.receipt))) return false;
+  await tx
+    .update(journal)
+    .set(
+      result
+        ? {
+            ...finished,
+            status: "sent",
+            sentAt: sql`clock_timestamp()`,
+            providerMessageId: result.providerMessageId,
+            receipt: result.receipt,
+            lastErrorCode: null,
+          }
+        : { ...finished, status: "superseded", lastErrorCode: "deletion_cancelled" },
+    )
+    .where(eq(journal.id, row.id));
+  if (result) await recordDisclosureOutcome(tx, row, result.providerMessageId, result.receipt);
+  if (row.channelId && row.laneRole) await wakePendingLane(tx, row.channelId);
+  return true;
+}
+
+/** The dispatch worker may report its own result, not exercise a successor's authority. */
+export async function acceptLateReply(tx: Tx, op: OutboxRow, outcome: DispatchOutcome) {
+  const c = coordinates(op);
+  if (!c || !op.claimToken) return false;
+  const account = await lockRemoteCoverage(tx, op.accountId, { deletionOwned: true });
+  const owners = [c.authority.anchor.projectId, c.sourceAuthority.anchor.projectId];
+  const [project] = await tx
+    .select({ id: projects.id })
+    .from(projects)
+    .where(and(inArray(projects.id, owners), sql`${projects.canvasDeletionStartedAt} is not null`));
+  const request = account.deletionStartedAt ? op.accountId : project?.id;
+  if (!request) {
+    const [active] = await tx
+      .select({ id: journal.id })
+      .from(journal)
+      .where(
+        and(
+          eq(journal.id, op.id),
+          eq(journal.claimToken, op.claimToken),
+          sql`${journal.claimExpiresAt}>clock_timestamp()`,
+        ),
+      );
+    if (active) return false;
+  }
+  await lockRecipient(tx, op);
+  const [live] = await tx
+    .select({ row: journal, active: sql<boolean>`${journal.claimExpiresAt}>clock_timestamp()` })
+    .from(journal)
+    .where(and(eq(journal.id, op.id), eq(journal.claimToken, op.claimToken)))
+    .for("update", { noWait: true });
+  if (!live) return true;
+  if (!request && live.active) return false;
+  const row = live.row;
+  if (
+    (row.status !== "sending" && row.status !== "unconfirmed") ||
+    !checkpoint(row) ||
+    row.accountId !== op.accountId ||
+    row.projectId !== op.projectId ||
+    row.op !== op.op ||
+    row.attempts !== op.attempts ||
+    row.resendCount !== op.resendCount ||
+    !isDeepStrictEqual(op.providerCheckpoint, row.providerCheckpoint) ||
+    !isDeepStrictEqual(
+      [
+        row.destination,
+        row.taskId,
+        row.channelId,
+        row.actor,
+        row.payload,
+        row.disclosureGrantId,
+        row.disclosureGeneration,
+      ],
+      [
+        op.destination,
+        op.taskId,
+        op.channelId,
+        op.actor,
+        op.payload,
+        op.disclosureGrantId,
+        op.disclosureGeneration,
+      ],
+    )
+  )
+    return true;
+  if ("sent" in outcome && outcome.providerMessageId && outcome.receipt) {
+    await finish(tx, row, {
+      found: true,
+      providerMessageId: outcome.providerMessageId,
+      receipt: outcome.receipt,
+    });
+  } else if ("not_sent" in outcome) {
+    if (request) await finish(tx, row, null);
+    else
+      await tx
+        .update(journal)
+        .set({
+          ...finished,
+          status: "pending",
+          dueAt: sql`clock_timestamp()`,
+          providerCheckpoint: null,
+        })
+        .where(eq(journal.id, row.id));
+  }
+  if (request) await wakeDeletion(tx, request);
+  return true;
+}
+
+export async function checkDeletionReplyFrame(
+  tx: Tx,
+  anchor: RemoteAnchor,
+  op: ProviderOperation | null,
+  owner: { id: string; claimToken: string },
+  deletion: { requestId: string; token: string },
+  budget: number,
+) {
+  const [snapshot] = await tx.select().from(journal).where(eq(journal.id, owner.id));
+  const c = snapshot && coordinates(snapshot);
+  const cp = snapshot && checkpoint(snapshot);
+  if (
+    !snapshot ||
+    !c ||
+    !cp ||
+    !isDeepStrictEqual(c.authority.anchor, anchor) ||
+    snapshot.status !== "unconfirmed" ||
+    snapshot.reconcileClaimToken !== owner.claimToken ||
+    (op &&
+      (op.type !== "findCommentByMarker" ||
+        op.target.kind !== c.targetKind ||
+        op.target.number !== c.number ||
+        op.marker !== cp.marker ||
+        op.authorId !== cp.authorId ||
+        op.expectedRepositoryId !== c.repoId))
+  )
+    throw new CoverageChangedError();
+  const account = await lockRemoteCoverage(tx, anchor.accountId, { deletionOwned: true });
+  for (const a of [c.authority.anchor, c.sourceAuthority.anchor].sort((a, b) =>
+    a.remoteId.localeCompare(b.remoteId),
+  )) {
+    await lockRemoteFenceTarget(tx, a);
+    await originalReplySelection(tx, a);
+  }
+  const requestId = deletion.requestId;
+  const scope = account.deletionStartedAt
+    ? and(eq(requests.kind, "account"), eq(requests.id, anchor.accountId))
+    : and(
+        eq(requests.kind, "project"),
+        eq(requests.projectId, requestId),
+        inArray(requests.projectId, [
+          c.authority.anchor.projectId,
+          c.sourceAuthority.anchor.projectId,
+        ]),
+        sql`exists(select from projects where id=${requestId} and account_id=${anchor.accountId} and canvas_deletion_started_at is not null)`,
+      );
+  const [request] = await tx
+    .select({ id: requests.id })
+    .from(requests)
+    .where(
+      and(
+        scope,
+        eq(requests.accountId, anchor.accountId),
+        eq(requests.id, requestId),
+        eq(requests.claimToken, deletion.token),
+        sql`${requests.blockedReason} is null and ${requests.claimUntil}>clock_timestamp()+${budget}*interval '1 millisecond'`,
+      ),
+    )
+    .for("no key update", { noWait: true });
+  const [row] = await tx
+    .select()
+    .from(journal)
+    .where(
+      and(
+        eq(journal.id, owner.id),
+        sql`${journal.reconcileClaimExpiresAt}>clock_timestamp()+${budget}*interval '1 millisecond' and to_timestamp(${cp.reconcileAfter}::double precision / 1000)<=clock_timestamp()`,
+      ),
+    )
+    .for("update", { noWait: true });
+  if (!request || !isDeepStrictEqual(row, snapshot)) throw new CoverageChangedError();
+}
+
+const available = sql`(greatest(${journal.claimExpiresAt},${journal.reconcileClaimExpiresAt},${journal.providerDispatchLeaseUntil},${journal.reconcileRetryAfter},${journal.reconcileDueAt})>clock_timestamp()) is not true`;
+export async function claimReplies(tx: Tx, { target }: Claim) {
+  const rows = await tx
+    .select()
+    .from(journal)
+    .where(
+      and(
+        owned(target),
+        available,
+        inArray(journal.status, ["pending", "sending", "unconfirmed", "failed"]),
+        sql`${journal.destination}#>>'{coordinates,authority,mode}'='remote' and ${journal.op}='post' and ${journal.actor}->>'kind'='agent'`,
+      ),
+    )
+    .orderBy(journal.updatedAt, journal.id)
+    .limit(32)
+    .for("update", { noWait: true });
+  const selected: OutboxRow[] = [];
+  for (const row of rows) {
+    if (!coordinates(row)) continue;
+    const cp = checkpoint(row);
+    if (
+      row.status === "pending" ||
+      row.status === "failed" ||
+      (row.status === "sending" && isDeepStrictEqual(row.providerCheckpoint, replyPreflight(row)))
+    ) {
+      if (
+        !row.providerCheckpoint ||
+        isDeepStrictEqual(row.providerCheckpoint, replyPreflight(row)) ||
+        cp
+      ) {
+        await lockRecipient(tx, row);
+        await finish(tx, row, null);
+      }
+      continue;
+    }
+    if (!cp || cp.reconcileAfter > Date.now()) continue;
+    const [claimed] = await tx
+      .update(journal)
+      .set({
+        status: "unconfirmed",
+        dueAt: null,
+        reconcileClaimToken: randomUUID(),
+        reconcileClaimExpiresAt: sql`clock_timestamp()+interval '4 minutes'`,
+        reconcileDueAt: null,
+        updatedAt: sql`clock_timestamp()`,
+      })
+      .where(eq(journal.id, row.id))
+      .returning();
+    if (claimed) selected.push(claimed);
+    if (selected.length === 4) break;
+  }
+  return selected;
+}
+
+export async function readReply(db: AppDb, claim: Claim, row: OutboxRow): Promise<Found | null> {
+  const c = coordinates(row),
+    cp = checkpoint(row);
+  if (!c || !cp || !row.reconcileClaimToken) return null;
+  const deletion = { requestId: claim.requestId, token: claim.token };
+  const owner = { kind: "outbox" as const, id: row.id, claimToken: row.reconcileClaimToken };
+  try {
+    const dispatchLease = await db.transaction(async (tx) => {
+      await lockRemoteCoverage(tx, row.accountId, { deletionOwned: true });
+      await checkDeletionReplyFrame(
+        tx,
+        c.authority.anchor,
+        null,
+        owner,
+        deletion,
+        SLACK_CLIENT_DEFAULT_MAX_CALL_WINDOW_MS,
+      );
+      return beginProviderDispatchLease(tx, owner, SLACK_CLIENT_DEFAULT_MAX_CALL_WINDOW_MS);
+    });
+    const reader = deletionReplyReader(db, c.authority.anchor, { dispatchLease }, deletion);
+    const result = await reconcileForgeComment(reader, row, cp);
+    return "found" in result ? result : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function settleReplies(
+  tx: Tx,
+  claim: Claim,
+  rows: OutboxRow[],
+  proofs: (Found | null)[],
+) {
+  for (const [index, snapshot] of rows.entries()) {
+    await lockRecipient(tx, snapshot);
+    const [row] = await tx
+      .select()
+      .from(journal)
+      .where(
+        and(
+          owned(claim.target),
+          eq(journal.id, snapshot.id),
+          eq(journal.status, "unconfirmed"),
+          sql`${journal.reconcileClaimExpiresAt}>clock_timestamp()`,
+        ),
+      )
+      .for("update", { noWait: true });
+    if (
+      !row ||
+      row.reconcileClaimToken !== snapshot.reconcileClaimToken ||
+      row.resendCount !== snapshot.resendCount ||
+      row.attempts !== snapshot.attempts ||
+      row.claimToken !== snapshot.claimToken ||
+      row.channelId !== snapshot.channelId ||
+      row.taskId !== snapshot.taskId ||
+      !isDeepStrictEqual(row.payload, snapshot.payload) ||
+      !isDeepStrictEqual(row.actor, snapshot.actor) ||
+      !isDeepStrictEqual(row.providerCheckpoint, snapshot.providerCheckpoint) ||
+      !isDeepStrictEqual(row.destination, snapshot.destination)
+    )
+      continue;
+    const result = proofs[index];
+    if (result && (await finish(tx, row, result))) continue;
+    await tx
+      .update(journal)
+      .set({
+        reconcileClaimToken: null,
+        reconcileClaimExpiresAt: null,
+        reconcileDueAt: null,
+        reconcileRetryAfter: sql`clock_timestamp()+interval '1 minute'`,
+        updatedAt: sql`clock_timestamp()`,
+      })
+      .where(eq(journal.id, row.id));
+  }
+}
+export async function pendingReplies(tx: Tx, target: HardDeletionTarget) {
+  const [row] = await tx
+    .select({ id: journal.id })
+    .from(journal)
+    .where(
+      and(
+        owned(target),
+        sql`(${journal.providerDispatchLeaseUntil}>clock_timestamp() or
+          (${journal.status} not in ('sent','superseded') and not (
+          ${journal.status} in ('failed','unconfirmed') and ${journal.resolution} is not distinct from 'dismissed'
+          and ${journal.resolvedAt} is not null and ${journal.dueAt} is null and ${journal.reconcileDueAt} is null
+          and ${journal.claimToken} is null and ${journal.reconcileClaimToken} is null
+          and ${journal.destination}#>>'{coordinates,authority,mode}' is distinct from 'remote'
+          and ${journal.destination}#>>'{coordinates,stagedUnproven}' is distinct from 'true')))`,
+      ),
+    )
+    .limit(1);
+  return !!row;
+}
+
+/** The original author and both grants must still be provable before waking a runtime. */
+export async function replyDeletionDemand(tx: Tx, runtimeId: string, now: Date, quiet: boolean) {
+  const rows = await tx
+    .select({
+      row: journal,
+      busy: sql<boolean>`greatest(${journal.providerDispatchLeaseUntil},${journal.reconcileClaimExpiresAt})>${now}`,
+    })
+    .from(journal)
+    .innerJoin(
+      requests,
+      and(
+        eq(requests.accountId, journal.accountId),
+        sql`${requests.blockedReason} is null and (
+    (${requests.kind}='account' and exists(select from accounts a where a.id=${requests.accountId} and a.deletion_started_at is not null))
+    or (${requests.kind}='project' and ${requests.projectId} in (${journal.projectId},${journal.destination}#>>'{coordinates,sourceAuthority,anchor,projectId}')
+     and exists(select from projects p join accounts a on a.id=p.account_id where p.id=${requests.projectId} and p.canvas_deletion_started_at is not null and a.deletion_started_at is null)))`,
+      ),
+    )
+    .where(
+      and(
+        inArray(journal.status, ["sending", "unconfirmed"]),
+        sql`${journal.destination}#>>'{coordinates,authority,mode}'='remote'
+    and ${repositoryServingRuntimeSql(sql`${journal.accountId}`, null, now, "repository-bound-reads-v1")}=${runtimeId}
+    and ((${quiet} and greatest(${journal.providerDispatchLeaseUntil},${journal.reconcileClaimExpiresAt})>${now}) or
+      (greatest(${requests.dueAt},${requests.retryNotBefore},${journal.reconcileRetryAfter},${journal.reconcileDueAt},${journal.claimExpiresAt},${journal.reconcileClaimExpiresAt},${journal.providerDispatchLeaseUntil})<=${now}))`,
+      ),
+    );
+  for (const { row, busy } of rows) {
+    const cp = checkpoint(row),
+      c = coordinates(row);
+    if (!cp || !c) continue;
+    if (quiet && busy) return true;
+    if (cp.reconcileAfter > now.getTime()) continue;
+    try {
+      await originalReplySelection(tx, c.sourceAuthority.anchor);
+      await originalReplySelection(tx, c.authority.anchor);
+      return true;
+    } catch (error) {
+      if (!(error instanceof CoverageChangedError)) throw error;
+    }
+  }
+  return false;
+}

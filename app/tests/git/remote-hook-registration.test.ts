@@ -1,3 +1,7 @@
+import { createRemoteAutomation } from "@/server/git/remote-automation";
+import { taskActionsContext } from "../helpers/action-envelope";
+import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
+import { remoteHookDispatch } from "@/server/git/remote-hook-dispatch";
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1301,6 +1305,94 @@ describe("remote hook registration", () => {
     }
     expect(send).not.toHaveBeenCalled();
     expect(await db.select().from(projectWebhookRegistrations)).toEqual([]);
+  });
+
+  it("keeps an unconfirmed GitHub CREATE under the current account until authorized resolution", async () => {
+    const first = repo("one", "github");
+    await attach(first);
+    send.mockRejectedValueOnce(new GitProviderError("Lost ack", null, "ambiguous"));
+    expect(await registration.register(db, first)).toBe("manual");
+    const api = createRemoteAutomation(db).deletion.procedures;
+    const context = taskActionsContext(db, "owner", ACCOUNT);
+    expect(
+      await api.project.createCaller(context).deleteForAccount({ accountId: ACCOUNT, id: PROJECT }),
+    ).toMatchObject({ status: "deleting" });
+    const key = { accountId: ACCOUNT, projectId: PROJECT, requestId: PROJECT };
+    const caller = api.hooks.createCaller(context);
+    const status = must((await caller.deletionHookStatus(key))[0]);
+    if (!("attemptId" in status)) throw new Error("Missing attempt");
+    const resolve = {
+      ...key,
+      remoteId: "one",
+      kind: "registration" as const,
+      attemptId: status.attemptId,
+      generation: must(status.block).generation,
+      evidence: "Verified manual cleanup on the original repository",
+    };
+    const remove = () =>
+      createRemoteAutomation(db)
+        .deletion.procedures.account.createCaller(context)
+        .delete({ accountId: ACCOUNT });
+    expect(await remove()).toMatchObject({ status: "deleting" });
+    await expect(caller.acknowledgeDeletionHook(resolve)).rejects.toMatchObject({
+      code: "CONFLICT",
+    });
+    expect(await caller.acknowledgeDeletionHook({ ...resolve, requestId: ACCOUNT })).toEqual({
+      resolved: true,
+    });
+    expect(await db.select().from(projectWebhookRegistrations)).toMatchObject([
+      {
+        state: "retired",
+        manualResolution: { actorUserId: "owner", generation: resolve.generation },
+      },
+    ]);
+    expect(await remove()).toEqual({ status: "deleted" });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("converges a transferred GitLab marker with a late CREATE after account takeover", async () => {
+    const first = repo("one", "gitlab");
+    await attach(first);
+    const actual = createRemoteHookRegistration(dispatch, remoteHookCleanup);
+    const input = {
+      actorUserId: "owner",
+      forceAbandonSlackCanvases: false,
+      forceAbandonSlackTokens: false,
+    };
+    const lookup = vi.spyOn(remoteHookDispatch, "send").mockResolvedValue({ id: null });
+    try {
+      send.mockImplementationOnce(async () => {
+        await db
+          .update(projectWebhookRegistrations)
+          .set({ providerDispatchStartedAt: new Date(1), providerDispatchLeaseUntil: new Date(2) });
+        expect(
+          await createRepositoryDeletion(db).remove({
+            ...input,
+            target: { kind: "project", accountId: ACCOUNT, projectId: PROJECT },
+          }),
+        ).toMatchObject({ status: "deleting" });
+        expect(
+          await createRepositoryDeletion(db).remove({
+            ...input,
+            target: { kind: "account", accountId: ACCOUNT },
+          }),
+        ).toMatchObject({ status: "deleting" });
+        return { id: "91" };
+      });
+      await expect(actual.register(db, first)).rejects.toThrow();
+      const rows = await db.select().from(projectHookCleanups);
+      expect(rows.filter((r) => !r.completedAt)).toMatchObject([
+        { hookId: "91", deletionRequestId: ACCOUNT, registrationId: null },
+      ]);
+      expect(rows.find((r) => r.registrationId)).toMatchObject({
+        outcome: "cancelled",
+        deletionRequestId: ACCOUNT,
+      });
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(lookup.mock.calls[0]?.[1].operation.type).toBe("findWebhookRegistration");
+    } finally {
+      lookup.mockRestore();
+    }
   });
 
   it("transfers a late create to cleanup instead of activating under changed coverage", async () => {

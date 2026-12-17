@@ -457,9 +457,9 @@ async function transferHooks(tx: Tx, remote: Remote, now: Date, deletion?: Delet
       (row.state === "creating" && row.providerDispatchStartedAt) ||
       row.manualBlock
     ) {
-      if (row.provider === "gitlab" && !row.manualBlock) {
+      if (row.provider === "gitlab" && (!row.manualBlock || deletion?.deletionClaim)) {
         await recordRemoteHookCleanupTarget(tx, targetForAttempt(remote, row), deletion?.requestId);
-      } else if (deletion) {
+      } else if (deletion && !deletion.deletionClaim) {
         await abandon(
           tx,
           deletion,
@@ -470,12 +470,12 @@ async function transferHooks(tx: Tx, remote: Remote, now: Date, deletion?: Delet
           now,
         );
       } else {
-        if (!row.manualBlock)
+        if (!row.manualBlock || row.state === "creating")
           await tx
             .update(registrations)
             .set({
               state: "unknown",
-              manualBlock: block("registration_unconfirmed"),
+              manualBlock: row.manualBlock ?? block("registration_unconfirmed"),
               updatedAt: clock,
             })
             .where(and(attemptOwner(ref), eq(registrations.id, row.id)));
@@ -506,14 +506,82 @@ async function transferHooks(tx: Tx, remote: Remote, now: Date, deletion?: Delet
           expired(cleanups.providerDispatchLeaseUntil),
         ),
       );
+    if (deletion.deletionClaim) {
+      // Preserve the reservation token for exact late evidence. Neither expiry
+      // nor a missing provider reply turns this into a dispatchable DELETE.
+      const uncertain = await tx
+        .select({ id: cleanups.id })
+        .from(cleanups)
+        .where(
+          and(
+            cleanupOwner(ref),
+            eq(cleanups.deletionRequestId, deletion.requestId),
+            isNull(cleanups.completedAt),
+            isNull(cleanups.registrationId),
+            isNull(cleanups.manualBlock),
+            expired(cleanups.claimUntil),
+            expired(cleanups.providerDispatchLeaseUntil),
+            or(
+              eq(cleanups.retryLastError, "deletion_dispatch_unknown"),
+              and(isNotNull(cleanups.claimToken), isNotNull(cleanups.providerDispatchStartedAt)),
+            ),
+          ),
+        )
+        .for("update");
+      for (const row of uncertain)
+        await tx
+          .update(cleanups)
+          .set({ dueAt: null, manualBlock: block("cleanup_unconfirmed"), updatedAt: clock })
+          .where(eq(cleanups.id, row.id));
+    }
   }
+}
+
+/** Called under the live deletion prefix, before any other owner can defer. */
+export async function adoptDeletionHooks(
+  tx: Tx,
+  input: Omit<DeletionScope, "projectId"> & { projectId?: string },
+) {
+  const owners = await tx
+    .select({ id: projects.id })
+    .from(projects)
+    .where(
+      and(
+        eq(projects.accountId, input.accountId),
+        input.projectId ? eq(projects.id, input.projectId) : undefined,
+      ),
+    )
+    .orderBy(projects.id)
+    .for("no key update", { noWait: true });
+  const ids = owners.map((p) => p.id);
+  const rows = await tx
+    .select()
+    .from(remotes)
+    .where(and(eq(remotes.accountId, input.accountId), inArray(remotes.projectId, ids)))
+    .orderBy(remotes.id)
+    .for("no key update", { noWait: true });
+  const now = await dueWorkTime(tx);
+  for (const row of rows) await transferHooks(tx, row, now, { ...input, projectId: row.projectId });
+  return ids;
+}
+
+export async function wakeDeletion(tx: Tx, id: string) {
+  await tx
+    .update(requests)
+    .set({ dueAt: clock, retryNotBefore: null })
+    .where(and(eq(requests.id, id), isNull(requests.blockedReason)));
 }
 
 function earlier(next: Date | null, candidate: Date | null) {
   return candidate && (!next || candidate < next) ? candidate : next;
 }
 
-async function readDrain(tx: Tx, remote: Remote, now: Date): Promise<RemoteHookRetirementStatus> {
+async function readDrain(
+  tx: Tx,
+  remote: Remote,
+  now: Date,
+  deleting = false,
+): Promise<RemoteHookRetirementStatus> {
   const ref = refOf(remote);
   const attempts = await tx
     .select()
@@ -540,6 +608,22 @@ async function readDrain(tx: Tx, remote: Remote, now: Date): Promise<RemoteHookR
         ),
       ),
     );
+  if (deleting && (rows.length || attempts.length)) {
+    const retry = [...attempts, ...rows].map((row) => {
+      const lease = Math.max(
+        row.providerDispatchLeaseUntil?.getTime() ?? 0,
+        "claimUntil" in row ? (row.claimUntil?.getTime() ?? 0) : 0,
+      );
+      if (
+        row.manualBlock ||
+        ("retryLastError" in row && row.retryLastError === "deletion_dispatch_unknown")
+      )
+        return lease > now.getTime() ? lease : now.getTime() + 3600000;
+      return Math.max(lease, "retryNotBefore" in row ? (row.retryNotBefore?.getTime() ?? 0) : 0);
+    });
+    const next = Math.min(...retry);
+    return { kind: "pending", notBefore: next > now.getTime() ? new Date(next) : null };
+  }
   const attempt = attempts.find((row) => row.manualBlock);
   if (attempt?.manualBlock)
     return {
@@ -996,13 +1080,14 @@ export function createRemoteHookCleanup(deps: {
               manualBlock: null,
               retryLastError: null,
               ...(unsent
-                ? { dueAt: retryAt, retryNotBefore: retryAt }
+                ? { dueAt: retryAt, retryNotBefore: retryAt, providerDispatchStartedAt: null }
                 : { outcome: "deleted" as const, completedAt: clock, dueAt: null }),
               claimToken: null,
               claimUntil: null,
               updatedAt: clock,
             })
             .where(live);
+          if (current.deletionRequestId) await wakeDeletion(tx, current.deletionRequestId);
           return;
         }
       }
@@ -1027,7 +1112,7 @@ export function createRemoteHookCleanup(deps: {
             claimUntil: null,
             dueAt: null,
             retryLastError: "deletion_dispatch_unknown",
-            manualBlock: deletion ? null : block("cleanup_unconfirmed"),
+            manualBlock: deletion && !deletionClaim ? null : block("cleanup_unconfirmed"),
             updatedAt: clock,
           })
           .where(live);
@@ -1041,6 +1126,7 @@ export function createRemoteHookCleanup(deps: {
               claimToken: null,
               claimUntil: null,
               dueAt: outcome.next,
+              ...(unsent ? { providerDispatchStartedAt: null } : {}),
               ...(deletion ? { retryNotBefore: outcome.next } : {}),
               updatedAt: clock,
             })
@@ -1127,7 +1213,7 @@ export function createRemoteHookCleanup(deps: {
           ? "cleanup_unconfirmed"
           : null);
       const stopped = externallyParked || !!manual;
-      if (manual && deletion) {
+      if (manual && deletion && !deletionClaim) {
         await abandon(
           tx,
           deletion,
@@ -1146,14 +1232,15 @@ export function createRemoteHookCleanup(deps: {
         .set({
           claimToken: null,
           claimUntil: null,
+          ...(unsent ? { providerDispatchStartedAt: null } : {}),
           retryAttempts: decision.attempts,
           retryFirstFailedAt: decision.firstFailedAt,
           retryLastError: externallyParked ? "external_cause_blocked" : outcome.retryable,
           retryNotBefore: stopped ? null : decision.notBefore,
           retryGaveUpAt: stopped ? at : null,
           dueAt: stopped ? null : decision.notBefore,
-          manualBlock: manual && !deletion ? block(manual) : null,
-          ...(manual && deletion
+          manualBlock: manual && (!deletion || deletionClaim) ? block(manual) : null,
+          ...(manual && deletion && !deletionClaim
             ? { completedAt: at, outcome: "gave_up", orphanReportedAt: at }
             : {}),
           updatedAt: clock,
@@ -1209,6 +1296,7 @@ export function createRemoteHookCleanup(deps: {
           and(
             cleanupOwner(ref),
             eq(cleanups.deletionRequestId, input.requestId),
+            input.deletionClaim ? isNull(cleanups.manualBlock) : undefined,
             // Interrupted DELETEs need original-authority readback before another send.
             sql`(${cleanups.registrationId} is not null or
               (${cleanups.retryLastError} is distinct from 'deletion_dispatch_unknown' and
@@ -1298,7 +1386,7 @@ export function createRemoteHookCleanup(deps: {
         const owner = await lockRemote(tx, ref);
         if (!owner) return { kind: "settled" };
         if (await deps.admission.hasPending(tx, ref)) return { kind: "pending", notBefore: null };
-        return readDrain(tx, owner.remote, await dueWorkTime(tx));
+        return readDrain(tx, owner.remote, await dueWorkTime(tx), !!input.deletionClaim);
       });
       if (status.kind !== "settled") settled = false;
       if (status.kind !== "settled" && (status.kind !== "pending" || !status.notBefore))

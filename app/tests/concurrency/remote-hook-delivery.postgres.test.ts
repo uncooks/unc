@@ -1,3 +1,6 @@
+import { settleGitPush } from "@/server/engine/git-push-requests";
+import { createRemoteAutomation } from "@/server/git/remote-automation";
+import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { taskCodeTargetSchema } from "@/server/db/json-types";
 import { armForTest, claimRetention, RETENTION_NOW } from "../helpers/retention-due-work";
 import { taskDataRetentionColumns } from "@/server/scheduler/due-work-jobs";
@@ -20,7 +23,7 @@ import { deferredPendingInputTargets } from "@/server/task-state/effects/deferre
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { settleTransportReceipt } from "@/server/engine/input-transport";
 import { createHash, createHmac, randomUUID } from "node:crypto";
-import { and, eq, like, ne } from "drizzle-orm";
+import { and, eq, like, ne, sql } from "drizzle-orm";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import { taskCreationPolicy, withTaskExecutionPolicy } from "@/lib/task-policy";
 import { ulid } from "ulid";
@@ -817,6 +820,8 @@ describePostgres("remote webhook transport", () => {
     let runtimeCommands: string[];
     let inputFrames: string[];
     let pauseIdentity: ((ack: () => void) => void) | undefined;
+    let refusePost = false;
+    let pausePost: ((ack: () => void) => void) | undefined;
     let acknowledgePost = false;
     let markerResult: "found" | "wrong" | "incomplete" | "ambiguous";
     let socketClosed: Promise<void>;
@@ -852,6 +857,7 @@ describePostgres("remote webhook transport", () => {
         providerId: "github",
         forgeLogin: actor.login,
       });
+      refusePost = false;
       const runtime = await createTestRuntime(first.db, { accountId });
       runtimeId = runtime.runtimeId;
       setTestDb((await env.session("owning runtime")).db);
@@ -982,6 +988,18 @@ describePostgres("remote webhook transport", () => {
                                   }
                                 : null;
           const ack = () => {
+            if (op.type === "postComment" && refusePost) {
+              ws.send(
+                JSON.stringify({
+                  v: RUNTIME_PROTOCOL_VERSION,
+                  kind: "commandAck",
+                  commandId,
+                  accepted: false,
+                  error: "secret_unavailable",
+                }),
+              );
+              return;
+            }
             ws.send(
               JSON.stringify({
                 v: RUNTIME_PROTOCOL_VERSION,
@@ -998,6 +1016,7 @@ describePostgres("remote webhook transport", () => {
             );
           };
           if (op.type === "getPostingIdentity" && pauseIdentity) pauseIdentity(ack);
+          else if (op.type === "postComment" && pausePost) pausePost(ack);
           else ack();
         });
         ws.send(
@@ -2591,6 +2610,42 @@ describePostgres("remote webhook transport", () => {
       ).toHaveLength(1);
     });
 
+    it.each(["a", "b"])(
+      "cancels frozen A to B intake on deletion of %s without processing unrelated work",
+      async (projectId) => {
+        const ra = await remote("a", "ra", "shared");
+        const rb = await remote("b", "rb", "shared");
+        await installApp(["a", "b"]);
+        const a = await activate(ra);
+        const b = await activate(rb);
+        const survivor = projectId === "a" ? b : a;
+        expect(
+          (await signedDirect(a, "to-delete", comment(64, 355, "@unc b implement pending work")))
+            .status,
+        ).toBe(200);
+        const firstPending = must((await deliveries())[0], "pending");
+        expect(
+          (await signedDirect(survivor, "survivor", comment(65, 356, "@unc implement independent")))
+            .status,
+        ).toBe(200);
+        const other = must(
+          (await deliveries()).find((d) => d.id !== firstPending.id),
+          "sibling",
+        );
+        expect(await blockersFor(b)).toContainEqual(expect.stringContaining("forge delivery"));
+        const { deletion } = createRemoteAutomation(first.db);
+        const caller = deletion.procedures.project.createCaller(browserContext());
+        expect(await caller.deleteForAccount({ accountId, id: projectId })).toMatchObject({
+          status: "deleting",
+        });
+        expect((await deliveries()).find((d) => d.id === other.id)).toEqual(other);
+        expect(
+          (await deliveries()).filter((d) => d.id === firstPending.id && d.status !== "settled"),
+        ).toEqual([]);
+        expect(await first.db.select().from(tasks)).toEqual([]);
+      },
+    );
+
     it("retains an aged staged inbox and receipt until its destination drains", async () => {
       const ra = await remote("a", "ra", "shared");
       const rb = await remote("b", "rb", "shared");
@@ -2817,6 +2872,17 @@ describePostgres("remote webhook transport", () => {
         },
       );
     }
+    for (const mode of [
+      "deleteReply",
+      "lateReply",
+      "lateUnsent",
+      "lateMismatch",
+      "editDelete",
+      "editDeleteStart",
+    ] as const)
+      it.each(["github", "gitlab"] as const)("deletion " + mode + " on %s", (provider) =>
+        exerciseDrain(provider, mode),
+      );
     it.each(["github", "gitlab"] as const)(
       "reconciles an interrupted agent reply on %s",
       async (provider) => {
@@ -2932,6 +2998,8 @@ describePostgres("remote webhook transport", () => {
         | "scalarCorrectionLeased"
         | "scalarRefuse"
         | "scalarExhaust"
+        | "editDelete"
+        | "editDeleteStart"
         | "editAuto"
         | "editBrowser"
         | "editSend"
@@ -2943,6 +3011,10 @@ describePostgres("remote webhook transport", () => {
         | "closeFirst"
         | "clearFirst"
         | "reply"
+        | "deleteReply"
+        | "lateReply"
+        | "lateUnsent"
+        | "lateMismatch"
         | "uncertain"
         | "overlap"
         | "lease"
@@ -2963,7 +3035,14 @@ describePostgres("remote webhook transport", () => {
       vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const row = await remote("a", "ra", "shared", provider);
       const replying =
-        mode === "reply" || mode === "uncertain" || mode === "overlap" || mode === "lease";
+        mode === "deleteReply" ||
+        mode === "lateReply" ||
+        mode === "lateUnsent" ||
+        mode === "lateMismatch" ||
+        mode === "reply" ||
+        mode === "uncertain" ||
+        mode === "overlap" ||
+        mode === "lease";
       const edited = mode.startsWith("edit");
       const sibling = replying || edited ? await remote("c", "rc", "shared", provider) : null;
       const dest = replying || edited ? await remote("b", "rb", "shared", provider) : null;
@@ -3059,7 +3138,7 @@ describePostgres("remote webhook transport", () => {
           ).toBe(active);
         }
       };
-      const waiting = mode === "editAuto" || mode === "editBrowser";
+      const waiting = mode === "editDeleteStart" || mode === "editAuto" || mode === "editBrowser";
       if (waiting) vi.spyOn(routed, "startRoutedTask").mockResolvedValueOnce("waiting");
       if (edited && mode !== "editRace") await early(356);
       else await post(356, "owner");
@@ -3067,6 +3146,20 @@ describePostgres("remote webhook transport", () => {
       if (edited && mode !== "editRace") {
         expect(task.content).toContain("edited winner");
         await holds(true);
+        if (mode === "editDelete" || mode === "editDeleteStart") {
+          const caller = createRemoteAutomation(first.db).deletion.procedures.project.createCaller(
+            browserContext(),
+          );
+          expect(await caller.deleteForAccount({ accountId, id: "c" })).toMatchObject({
+            status: "deleting",
+          });
+          expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+          const [remaining] = await first.db.select().from(tasks).where(eq(tasks.id, task.id));
+          expect(remaining?.autoStartRequestedAt).toBeNull();
+          if (!waiting)
+            expect(remaining?.integrationProvenance?.forgeAssignment?.refused).toBe(true);
+          return;
+        }
         if (waiting) {
           await disconnect(must(editorBinding, "C").ref);
           if (mode === "editAuto")
@@ -3255,6 +3348,57 @@ describePostgres("remote webhook transport", () => {
         ).toEqual([]);
         const job = createStagedForgeOutboxDispatchJob(first.db);
         const claimed = must((await job.claim(first.db, { limit: 1 }))[0], "claimed dispatch");
+        const remove = () =>
+          createRepositoryDeletion(second.db).remove({
+            target: { kind: "project", accountId, projectId: "a" },
+            actorUserId: userId,
+            forceAbandonSlackCanvases: false,
+            forceAbandonSlackTokens: false,
+          });
+        if (mode === "lateReply" || mode === "lateUnsent" || mode === "lateMismatch") {
+          refusePost = mode === "lateUnsent";
+          acknowledgePost = true;
+          const paused = Promise.withResolvers<() => void>();
+          pausePost = paused.resolve;
+          const running = job.run(claimed);
+          const ack = await Promise.race([
+            paused.promise,
+            running.then(() => {
+              throw new Error("no POST");
+            }),
+          ]);
+          pausePost = undefined;
+          try {
+            await second.query(
+              "update integration_outbox set claim_expires_at=now()-interval '1 minute'",
+            );
+            expect(await remove()).toEqual({ status: "deleting" });
+            const caller = createRemoteAutomation(
+              first.db,
+            ).deletion.procedures.account.createCaller(browserContext());
+            expect(await caller.delete({ accountId })).toMatchObject({ status: "deleting" });
+            if (mode === "lateMismatch")
+              await second.query(
+                "update integration_outbox set provider_checkpoint=jsonb_set(provider_checkpoint,'{opId}',to_jsonb('different'::text))",
+              );
+          } finally {
+            ack();
+            await job.complete(claimed, await running);
+          }
+          if (mode === "lateMismatch") {
+            expect(await journal()).toMatchObject({ status: "sending", providerMessageId: null });
+            expect(await second.db.$count(forgeChannelComments)).toBe(0);
+            expect(operations.filter((x) => x.op.type === "postComment")).toHaveLength(1);
+            return;
+          }
+          expect(await journal()).toMatchObject(
+            refusePost
+              ? { status: "superseded", providerMessageId: null }
+              : { status: "sent", providerMessageId: "851" },
+          );
+          expect(operations.filter((x) => x.op.type === "findCommentByMarker")).toHaveLength(0);
+          return;
+        }
         if (mode === "lease") {
           const pause = Promise.withResolvers<() => void>();
           pauseIdentity = pause.resolve;
@@ -3348,6 +3492,64 @@ describePostgres("remote webhook transport", () => {
           await holds(true);
           if (result !== "wrong") await admin.checkIfSent(ref);
         }
+        if (mode === "deleteReply") {
+          await first.query(
+            "update project_git_remotes set webhook_id=null,webhook_secret_ciphertext=null,webhook_installed_generation=null,webhook_credential_witness=null,webhook_integration_id=null,webhook_registrar_kind=null,webhook_callback_url=null where project_id='a'",
+          );
+          expect(await remove()).toEqual({ status: "deleting" });
+          expect(await journal()).toMatchObject({
+            status: "unconfirmed",
+            reconcileRetryAfter: expect.any(Date) as Date,
+          });
+          markerResult = "found";
+          await first.query(
+            "update integration_outbox set provider_dispatch_lease_until=null,reconcile_retry_after=null",
+          );
+          await first.query(
+            "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
+          );
+          const recoveryOwner = createRemoteAutomation(second.db);
+          const grants = await first.db
+            .delete(accountIntegrationProjects)
+            .where(eq(accountIntegrationProjects.projectId, "a"))
+            .returning();
+          expect(grants).toHaveLength(1);
+          const frames = operations.length;
+          expect(await recoveryOwner.idle.hasRuntimeDueWork(second.db, runtimeId)).toBe(false);
+          expect(await remove()).toEqual({ status: "deleting" });
+          expect(operations).toHaveLength(frames);
+          expect(await journal()).toMatchObject({
+            status: "unconfirmed",
+            reconcileDueAt: null,
+            resendCount: 0,
+          });
+          await first.db.insert(accountIntegrationProjects).values(grants);
+          await first.query("update account_integrations set access_revision=access_revision+1");
+          await first.query("update integration_outbox set reconcile_retry_after=null");
+          await first.query(
+            "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
+          );
+
+          const incapable = await createTestRuntime(first.db, { accountId });
+          expect(await recoveryOwner.idle.hasRuntimeDueWork(second.db, runtimeId)).toBe(true);
+          expect(await recoveryOwner.idle.hasRuntimeDueWork(second.db, incapable.runtimeId)).toBe(
+            false,
+          );
+          await recoveryOwner.reconnect(runtimeId);
+          expect(await remove()).toEqual({ status: "deleting" });
+          expect(await journal(), JSON.stringify(operations.slice(-2))).toMatchObject({
+            status: "sent",
+            providerMessageId: "851",
+          });
+          await first.query("update integration_outbox set provider_dispatch_lease_until=null");
+          await first.query(
+            "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
+          );
+          expect(await remove()).toEqual({ status: "deleted" });
+          expect(operations.filter((x) => x.op.type === "postComment")).toHaveLength(1);
+          expect(await first.db.$count(tasks, eq(tasks.id, task.id))).toBe(1);
+          return;
+        }
         markerResult = "found";
         await close();
         await first.db
@@ -3393,6 +3595,11 @@ describePostgres("remote webhook transport", () => {
           expect(operations.filter((x) => x.op.type === "postComment")).toHaveLength(1);
           return;
         }
+        await first.query(
+          `insert into git_push_requests(id,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,default_branch,branch,origin,timeout_seconds,deadline_at,completed_at,state,failure_cause,send_attempts)
+          select 'missing-report',id,project_id,$2,$3,$4,$5,'main','work','ssh',60,now(),now(),'failed','runtime_no_report',1 from tasks where id=$1`,
+          [task.id, runtimeId, agentId, dest.target.repoUrl, provider],
+        );
         await check();
         await holds(false);
         expect(await journal(), JSON.stringify(operations)).toMatchObject({
@@ -3409,6 +3616,15 @@ describePostgres("remote webhook transport", () => {
             },
           },
         ]);
+        expect(await collect()).toMatchObject({ retryable: "provider_receipt_work_pending" });
+        expect(
+          await settleGitPush(first.db, {
+            pushId: "missing-report",
+            runtimeId,
+            authenticatedReport: { branch: "work", receiptReplay: true },
+            outcome: { state: "succeeded", headSha: "a".repeat(40) },
+          }),
+        ).toMatchObject({ settled: true });
         expect(await collect()).toBeNull();
         expect(await first.db.$count(tasks)).toBe(0);
         return;
@@ -5273,6 +5489,45 @@ describePostgres("remote webhook transport", () => {
       await removeUnhooked(ra);
     });
 
+    it.each(["native", "direct"])(
+      "keeps the %s source fact after dropping only B routing",
+      async (lane) => {
+        const a = await remote("a", "ra", "shared");
+        const b = await remote("b", "rb", "shared");
+        await installApp(["a", "b"]);
+        await activate(a, "pr.updated");
+        await activate(b, "pr.updated");
+        const id = "parked-pr";
+        const payload = pullRequest(itemRepo, headSha, "@unc b implement this PR");
+        const send = () =>
+          lane === "native"
+            ? signedNative(id, payload, 42, "pull_request")
+            : signedDirect(a, id, payload, "pull_request");
+        await failAfterInboxInsert(async () => {
+          expect((await send()).status).toBe(500);
+        });
+        expect(
+          (await blockersFor(b)).some(
+            (reason) => reason.includes("admission") || reason.includes("delivery recovery"),
+          ),
+        ).toBe(true);
+        await first.query(
+          "update project_git_remotes set webhook_id=null,webhook_secret_ciphertext=null,webhook_installed_generation=null,webhook_credential_witness=null,webhook_integration_id=null,webhook_registrar_kind=null,webhook_callback_url=null where project_id='b'",
+        );
+        expect(
+          await createRemoteAutomation(first.db)
+            .deletion.procedures.project.createCaller(browserContext())
+            .deleteForAccount({ accountId, id: "b" }),
+        ).toEqual({ status: "deleted" });
+        await recover(id);
+        const facts = () =>
+          first.db.$count(integrationInbox, sql`access_target#>>'{frozen,target,remoteId}'='ra'`);
+        expect(await facts()).toBe(1);
+        expect((await send()).status).toBe(200);
+        expect(await facts()).toBe(1);
+        expect((await deliveries()).filter((d) => d.createProjectId === "b")).toEqual([]);
+      },
+    );
     it("blocks only the owning attachment while native hook admission awaits recovery", async () => {
       const ra = await remote("a", "ra", "shared");
       const gitlab = await remote("a", "gl", "other", "gitlab", "101");
@@ -5302,9 +5557,16 @@ describePostgres("remote webhook transport", () => {
           ?.drainedAt,
       ).toBeInstanceOf(Date);
     }
-    it.each(["early", "replacement", "pending"] as const)(
-      "holds all accepted mailbox sources and only the actual destination (%s edit)",
-      async (timing) => {
+    it.each([
+      ["early", false],
+      ["replacement", false],
+      ["pending", false],
+      ["early", true],
+      ["replacement", true],
+      ["pending", true],
+    ] as const)(
+      "holds all accepted mailbox sources and only the actual destination (%s edit, deletion=%s)",
+      async (timing, deleting) => {
         vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
         const ra = await remote("a", "ra", "shared");
         const rb = await remote("b", "rb", "shared");
@@ -5368,6 +5630,25 @@ describePostgres("remote webhook transport", () => {
         const blocker = "Drain or cancel queued Forge mailbox input before removal.";
         for (const row of [a, b, c])
           expect(await blockersFor(row), row.target.projectId).toContainEqual(blocker);
+        if (deleting) {
+          if (timing === "pending") await drainEntry(must(mail, "pending").id);
+          const caller = createRemoteAutomation(first.db).deletion.procedures.project.createCaller(
+            browserContext(),
+          );
+          expect(await caller.deleteForAccount({ accountId, id: "c" })).toMatchObject({
+            status: "deleting",
+          });
+          expect(
+            await first.db.$count(
+              pendingAgentInputs,
+              eq(pendingAgentInputs.kind, "integration_delivery"),
+            ),
+          ).toBe(0);
+          expect(await first.db.$count(taskInputMailbox, sql`drained_at is null`)).toBe(0);
+          for (const row of [a, b]) expect(await blockersFor(row)).not.toContainEqual(blocker);
+          expect(await first.db.$count(tasks, eq(tasks.projectId, "b"))).toBe(1);
+          return;
+        }
         if (early) {
           await drainEntry(must(mail, "early mail").id);
           expect(
@@ -5762,6 +6043,37 @@ describePostgres("remote webhook transport", () => {
         expect(await aliases()).toEqual([]);
         expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
         expect(await first.db.select().from(taskEffects)).toEqual([]);
+      },
+    );
+
+    it.each(["a", "b"] as const)(
+      "preserves the sibling pre-original retraction on deletion of %s",
+      async (deleted) => {
+        const { b } = await splitCredentials();
+        const send = destinationCopies(b);
+        const body = "@unc implement task";
+        const raw = comment(991, 990, body);
+        for (const destination of ["a", "b"] as const) {
+          const copy = await send(destination, "retract", {
+            ...raw,
+            action: "deleted",
+            comment: { id: 990, body, updated_at: "2026-10-20T10:01:00.000Z", user: actor },
+          });
+          await settleDestinationCopy(copy.id, first.db, "followup", "staged_awaiting_original");
+        }
+        const survivor = deleted === "a" ? "b" : "a";
+        const original = await send(survivor, "survivor", raw);
+        const caller = createRemoteAutomation(first.db).deletion.procedures.project.createCaller(
+          browserContext(),
+        );
+        expect(await caller.deleteForAccount({ accountId, id: deleted })).toMatchObject({
+          status: "deleting",
+        });
+        const [slot] = await first.db.select().from(integrationSubjects);
+        expect(slot?.winningContent?.stagingAuthority).toMatchObject({ projectId: survivor });
+        expect(slot?.winningContent?.otherForgeMutations).toBeUndefined();
+        await settleDestinationCopy(original.id, second.db, "ignored", "tombstoned");
+        expect(await first.db.$count(tasks)).toBe(0);
       },
     );
 

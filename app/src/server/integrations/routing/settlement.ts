@@ -160,6 +160,7 @@ export async function expireRoutingDelivery(
   tx: Tx,
   delivery: InboxDelivery,
   now: SQL,
+  reason: "expired" | "deletion_cancelled" = "expired",
 ): Promise<boolean> {
   if (delivery.status === "settled") return true;
   const [settled] = await tx
@@ -168,7 +169,7 @@ export async function expireRoutingDelivery(
       status: "settled",
       identityHoldActive: false,
       decision: "refused",
-      reason: "expired",
+      reason,
       settledAt: dbNow(),
       inputRearmedAt: null,
       failureOwnerTaskId: null,
@@ -193,7 +194,7 @@ export async function expireRoutingDelivery(
   if (delivery.receiptId)
     await tx
       .update(integrationReceipts)
-      .set({ decision: "refused", reason: "expired", taskId: null, updatedAt: dbNow() })
+      .set({ decision: "refused", reason, taskId: null, updatedAt: dbNow() })
       .where(eq(integrationReceipts.id, delivery.receiptId));
   return true;
 }
