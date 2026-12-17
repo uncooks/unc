@@ -2951,6 +2951,8 @@ const LONG_SOURCE =
   "release/2026/customer-platform-integration/harden-installation-reconciliation-and-provider-dispatch";
 const LONG_TARGET =
   "feature/customer-platform-integration/goal-provisioning-with-an-unbreakably-long-branch-name";
+/** Longer than a 1280px row beside the line. */
+const LONGER_TARGET = `${LONG_TARGET}/verification`;
 
 /**
  * A goal's new base branch, end to end through the real router: the scoped
@@ -2980,7 +2982,9 @@ test.describe("task setup: a goal's new base branch through the real router", ()
     bRemoteId: string;
   }
   const fixtures = new Map<string, Fixture>();
-  const provider = branchPolicyProvider({ exists: (_, branch) => branch !== LONG_TARGET });
+  const provider = branchPolicyProvider({
+    exists: (_, branch) => !branch.startsWith(LONG_TARGET),
+  });
   let runtime: FakeRuntime | null = null;
 
   async function apiClient(page: Page) {
@@ -3638,60 +3642,115 @@ test.describe("task setup: a goal's new base branch through the real router", ()
     ).toBe(true);
   });
 
-  test("at 1280px a long source keeps the missing line and Create beside the field, truncated, through consent", async ({
-    page,
-  }, info) => {
-    test.setTimeout(120_000);
-    await page.setViewportSize({ width: 1280, height: 800 });
-    const client = await apiClient(page);
-    const target = fixture("long");
-    const { projectId } = target;
-    const view = ui(page);
-    provider.answer(B_ID, TYPED, "unrelated_literal_signing");
-    const goalId = await createGoal(client, target);
-    const created = await client.task.repositorySetup.query({ projectId, taskId: goalId });
-    await client.task.update.mutate({
-      projectId,
-      taskId: goalId,
-      expectedCardChangeSeq: created.cardChangeSeq,
-      remoteId: target.bRemoteId,
-      baseBranch: LONG_SOURCE,
-    });
-    await openTask(page, goalId);
-    await expect(view.rest).toHaveText(`b/${LONG_SOURCE}`, { timeout: 20_000 });
-    // The row at its usual height: its own floor, the same as any compact row.
-    const row = view.rest.locator("xpath=ancestor::*[@data-setup-row][1]");
-    const rowHeight = await row.evaluate((node) => parseFloat(getComputedStyle(node).minHeight));
-    await view.rest.click();
-    await view.branch.fill(TYPED);
-    await view.branch.press("Enter");
-    await expect(view.rest).toHaveText(`b/${TYPED}`);
-    const create = `Create from ${LONG_SOURCE}`;
-    await expect(view.create).toHaveText(create, { timeout: 20_000 });
-    await expect(view.line).toHaveText(missingLine);
-    // One line beside the field, the row its usual height: the long source
-    // truncates on screen and stays whole in the name and title.
-    await expect(view.create).toHaveAccessibleName(create);
-    await expect(view.create.locator("span")).toHaveAttribute("title", create);
-    expect(await besideField(view.line, view.rest)).toBe(true);
-    expect(await besideField(view.create, view.rest)).toBe(true);
-    expect(await lineCount(view.line)).toBe(1);
-    expect((await row.boundingBox())?.height).toBe(rowHeight);
-    expect(
-      await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
-    ).toBe(true);
-    await shoot(page, info, "goal-base-long-create-desktop", view.rest, view.line, view.create);
+  for (const { title, project, short, target } of [
+    { title: "a long source and a short target", project: "long", short: false, target: TYPED },
+    {
+      title: "a long target and a short source",
+      project: "misc",
+      short: true,
+      target: LONGER_TARGET,
+    },
+    { title: "a long source and target", project: "long", short: false, target: LONGER_TARGET },
+    {
+      title: "a long source and a target just short of the row",
+      project: "long",
+      short: false,
+      target: LONG_TARGET,
+    },
+  ]) {
+    test(`at 1280px ${title} keep the line and its action beside the field, one line, through Create, consent and Retry`, async ({
+      page,
+    }, info) => {
+      test.setTimeout(150_000);
+      await page.setViewportSize({ width: 1280, height: 800 });
+      const client = await apiClient(page);
+      const fixtureProject = fixture(project);
+      const { projectId } = fixtureProject;
+      const source = short ? "develop" : LONG_SOURCE;
+      const view = ui(page);
+      const gate = await gateCommandProcedure(page, "task.startTask");
+      const slug = title.replaceAll(" ", "-");
+      provider.answer(B_ID, TYPED, "unrelated_literal_signing");
+      const row = view.rest.locator("xpath=ancestor::*[@data-setup-row][1]");
+      /** One line beside the field at the row's own floor, nothing scrolled. */
+      const beside = async (...parts: Locator[]) => {
+        const floor = await row.evaluate((node) => parseFloat(getComputedStyle(node).minHeight));
+        expect((await row.boundingBox())?.height).toBe(floor);
+        expect(
+          await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+        ).toBe(true);
+        expect(await lineCount(view.line)).toBe(1);
+        for (const part of parts) expect(await besideField(part, view.rest)).toBe(true);
+      };
+      /**
+       * A sentence naming a branch reads whole around the name: its words
+       * show, and the name shows at least a character or its whole.
+       */
+      const readable = async (text: Locator) => {
+        const words = text.locator(":scope > span:not([data-name])");
+        for (const word of await words.all()) expect(await fullyShown(word)).toBe(true);
+        const name = text.locator(":scope > [data-name]");
+        expect(await name.evaluate((node) => node.clientWidth)).toBeGreaterThan(12);
+      };
+      try {
+        const goalId = await createGoal(client, fixtureProject);
+        const created = await client.task.repositorySetup.query({ projectId, taskId: goalId });
+        await client.task.update.mutate({
+          projectId,
+          taskId: goalId,
+          expectedCardChangeSeq: created.cardChangeSeq,
+          remoteId: fixtureProject.bRemoteId,
+          baseBranch: source,
+        });
+        await openTask(page, goalId);
+        await expect(view.rest).toHaveText(`b/${source}`, { timeout: 20_000 });
+        await view.rest.click();
+        await view.branch.fill(target);
+        await view.branch.press("Enter");
+        await expect(view.rest).toHaveText(`b/${target}`);
+        await expect(view.rest).toHaveAccessibleName(`Base branch: b/${target}`);
+        await expect(view.rest).toHaveAttribute("title", `b/${target}`);
+        const create = `Create from ${source}`;
+        await expect(view.create).toHaveText(create, { timeout: 20_000 });
+        const missing = `Branch "${target}" does not exist on b.`;
+        await expect(view.line).toHaveText(missing);
+        await expect(view.line).toHaveAttribute("title", missing);
+        await expect(view.create).toHaveAccessibleName(create);
+        await expect(view.create.locator("[title]")).toHaveAttribute("title", create);
+        await beside(view.line, view.create);
+        await readable(view.line);
+        await readable(view.create.locator("[title]"));
+        await shoot(page, info, `goal-base-wide-${slug}-create`, view.rest, view.line, view.create);
 
-    await view.create.click();
-    const grantLine = `Will be created from ${LONG_SOURCE} when the goal starts.`;
-    await expect(view.line).toHaveText(grantLine);
-    await expect(view.line).toHaveAttribute("title", grantLine);
-    expect(await besideField(view.line, view.rest)).toBe(true);
-    expect(await lineCount(view.line)).toBe(1);
-    expect(await fullyShown(view.line)).toBe(false);
-    expect((await row.boundingBox())?.height).toBe(rowHeight);
-    await shoot(page, info, "goal-base-long-grant-desktop", view.rest, view.line);
-  });
+        await view.create.click();
+        const grantLine = `Will be created from ${source} when the goal starts.`;
+        await expect(view.line).toHaveText(grantLine);
+        await expect(view.line).toHaveAttribute("title", grantLine);
+        await beside(view.line);
+        await readable(view.line);
+        await shoot(page, info, `goal-base-wide-${slug}-grant`, view.rest, view.line);
+
+        // Go's read is refused: the failure and its Retry sit beside the
+        // field too, and Retry reads the grant back.
+        provider.refuse(B_ID, target);
+        await view.primary.click();
+        await expect(view.retry).toBeVisible({ timeout: 20_000 });
+        await expect(view.line).toContainText("HTTP 401");
+        await beside(view.line, view.retry);
+        expect(await fullyShown(view.line)).toBe(true);
+        expect(await fullyShown(view.retry)).toBe(true);
+        await shoot(page, info, `goal-base-wide-${slug}-retry`, view.rest, view.line, view.retry);
+        expect(gate.calls).toHaveLength(0);
+        provider.refuse(B_ID, target, false);
+        await view.retry.click();
+        await expect(view.line).toHaveText(grantLine, { timeout: 20_000 });
+        await beside(view.line);
+      } finally {
+        provider.refuse(B_ID, target, false);
+        await gate.dispose();
+      }
+    });
+  }
 
   test("at 390px a long source and target keep to the row through Create, consent, a keyboard Retry and Go", async ({
     page,
@@ -3734,7 +3793,7 @@ test.describe("task setup: a goal's new base branch through the real router", ()
       await expect(view.rest).toHaveText(`b/${LONG_TARGET}`);
       await expect(view.create).toHaveText(`Create from ${LONG_SOURCE}`, { timeout: 20_000 });
       await expect(view.line).toHaveText(`Branch "${LONG_TARGET}" does not exist on b.`);
-      const label = view.create.locator("span");
+      const label = view.create.locator("[title]");
       await fits(view.rest, view.line, view.create, label);
       await shoot(page, info, "goal-base-long-create-mobile", view.rest, view.line, view.create);
 

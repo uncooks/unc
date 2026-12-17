@@ -487,8 +487,48 @@ const BRANCH_INPUT_INVALID = "border-[var(--tone-error)] text-[var(--tone-error)
  * focus where it was, but takes no edits until it is read again.
  */
 const HELD_CONTROL = "cursor-not-allowed opacity-50 hover:bg-transparent";
-/** A value at rest that wraps instead of clipping: a long name stays readable. */
-const WRAPPED_VALUE = "h-auto min-h-7 whitespace-normal py-1 text-right";
+/**
+ * A value at rest that wraps on a phone instead of clipping, so a long name
+ * stays readable there. From `sm` it keeps the row's one line, truncated, the
+ * whole value in its title and accessible name.
+ */
+const WRAPPED_VALUE =
+  "h-auto min-h-7 whitespace-normal py-1 text-right sm:h-7 sm:py-0 sm:whitespace-nowrap";
+const WRAPPED_TEXT = "min-w-0 wrap-anywhere sm:truncate";
+/**
+ * From `sm`, a value with a line beside it takes its share of the row, 1 to
+ * the line's 2, and truncates past it; whichever needs less leaves the rest
+ * to the other.
+ */
+const SHARED_VALUE = "sm:max-w-max sm:flex-[1_1_0%]";
+/** From `sm`, one line whose `NamedText` name truncates and nothing else. */
+const TRUNCATING_LINE = "sm:flex sm:min-w-0 sm:overflow-hidden sm:whitespace-nowrap";
+
+/**
+ * A sentence naming a branch. Inline it wraps as one text; inside
+ * `TRUNCATING_LINE` the words around the name keep their width and the name
+ * truncates, so a long name never hides what the sentence says.
+ */
+function NamedText({ text, name }: { text: string; name: string | null }) {
+  if (!name) return text;
+  // The name as a word: a branch name has no spaces, and a sentence quotes it
+  // or sets it off with spaces, so a name inside another word is not it.
+  const bound = (char: string | undefined) => char === undefined || char === " " || char === '"';
+  let at = text.indexOf(name);
+  while (at >= 0 && !(bound(text[at - 1]) && bound(text[at + name.length]))) {
+    at = text.indexOf(name, at + 1);
+  }
+  if (at < 0) return text;
+  return (
+    <>
+      <span className="sm:shrink-0 sm:whitespace-pre">{text.slice(0, at)}</span>
+      <span className="sm:min-w-0 sm:truncate" data-name="">
+        {name}
+      </span>
+      <span className="sm:shrink-0 sm:whitespace-pre">{text.slice(at + name.length)}</span>
+    </>
+  );
+}
 
 /**
  * The base branch: a typed value, so at rest it is the picker look with a
@@ -510,6 +550,7 @@ function BaseBranchField({
   onChange,
   asyncState,
   wrap = false,
+  share = false,
   held = false,
   pair,
 }: {
@@ -520,8 +561,10 @@ function BaseBranchField({
   disabled: boolean;
   invalid: boolean;
   onChange: (next: string) => void;
-  /** Wrap a long value at rest instead of truncating it. */
+  /** Wrap a long value at rest on a phone instead of truncating it. */
   wrap?: boolean;
+  /** A line sits beside the value at rest (see `SHARED_VALUE`). */
+  share?: boolean;
   /** Shown and focusable, but takes no edits (see `HELD_CONTROL`). */
   held?: boolean;
   pair?: {
@@ -566,12 +609,14 @@ function BaseBranchField({
         disabled={disabled}
         aria-disabled={held || undefined}
         aria-label={`Base branch: ${effective}`}
+        title={wrap ? effective : undefined}
         data-testid="task-setup-base-branch"
         data-async={asyncState}
         className={cn(
           PICKER_EDGE_END,
           "font-mono text-13",
           wrap && WRAPPED_VALUE,
+          share && SHARED_VALUE,
           held && HELD_CONTROL,
         )}
         onClick={() => {
@@ -579,7 +624,7 @@ function BaseBranchField({
           begin();
         }}
       >
-        <span className={cn("min-w-0", wrap ? "wrap-anywhere" : "truncate")}>{effective}</span>
+        <span className={wrap ? WRAPPED_TEXT : "min-w-0 truncate"}>{effective}</span>
         <PickerPencil />
       </PickerButton>
     );
@@ -650,6 +695,7 @@ function RepositoryPairField({
   disabled,
   held,
   invalid,
+  share,
   asyncState,
   boundary,
   onOpen,
@@ -664,6 +710,8 @@ function RepositoryPairField({
   /** Shown, open or closed, and focusable, but takes no edits (see `HELD_CONTROL`). */
   held: boolean;
   invalid: boolean;
+  /** A line sits beside the pair at rest (see `SHARED_VALUE`). */
+  share: boolean;
   asyncState: AsyncState;
   /** The row's notices: focus there stays inside the open group. */
   boundary: RefObject<HTMLElement | null>;
@@ -773,12 +821,19 @@ function RepositoryPairField({
         aria-disabled={held || undefined}
         aria-invalid={invalid || undefined}
         aria-label={`Base branch: ${remoteName}/${branch}`}
+        title={`${remoteName}/${branch}`}
         data-testid="task-setup-base-branch"
         data-async={asyncState}
-        className={cn(PICKER_EDGE_END, "font-mono text-13", WRAPPED_VALUE, held && HELD_CONTROL)}
+        className={cn(
+          PICKER_EDGE_END,
+          "font-mono text-13",
+          WRAPPED_VALUE,
+          share && SHARED_VALUE,
+          held && HELD_CONTROL,
+        )}
         onClick={open}
       >
-        <span className="min-w-0 wrap-anywhere">
+        <span className={WRAPPED_TEXT}>
           {remote ? remote.name : <span className="text-t3">unavailable</span>}/{branch}
         </span>
         <PickerPencil />
@@ -2359,6 +2414,21 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     pairVerdict.exists === false;
   const checkLineRetry = heldCheckRetry !== null || offerCheckRetry;
   const setupLine = repository.failed || retrying?.kind === "setup";
+  // A pressed check Retry keeps its line under the setup's until its read
+  // settles.
+  const checkLineShown =
+    converted !== null && (!setupLine || heldCheckRetry !== null) && checkLine !== null;
+  // From `sm` a line beside the field shares the row with it (see
+  // `SHARED_VALUE`); a check line under the setup's wraps under the field.
+  const lineBeside = converted !== null && (setupLine || checkLineShown);
+  const soleCheckLine = checkLineShown && !setupLine;
+  // The name a branch line truncates beside the field: the missing target,
+  // or the source the grant creates it from.
+  const branchLineName = !branchLine
+    ? null
+    : pairGranted
+      ? (converted.baseProvision?.sourceRef ?? null)
+      : (readablePair?.baseBranch ?? null);
   /** The Base branch control a focused Retry hands focus to as its line goes. */
   const baseBranchControl = useCallback(
     () =>
@@ -3585,6 +3655,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                       disabled={pairDisabled}
                       held={!pairDisabled && pairHeld}
                       invalid={verdictBlocks}
+                      share={lineBeside}
                       asyncState={baseWrite.state}
                       boundary={noticesRef}
                       onOpen={openRepositoryEdit}
@@ -3615,6 +3686,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                       }
                       invalid={converted ? verdictBlocks : baseBranchBlocksStart}
                       wrap={converted !== null}
+                      share={lineBeside}
                       held={converted !== null && !pairDisabled && pairHeld}
                       asyncState={baseWrite.state}
                       {...(converted
@@ -3677,16 +3749,15 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                         />
                       </span>
                     )}
-                    {/* A pressed check Retry keeps its line under the setup's
-                        until its read settles. */}
-                    {converted && (!setupLine || heldCheckRetry !== null) && checkLine !== null && (
+                    {checkLineShown && (
                       <span
                         className={cn(
                           "flex max-w-full min-w-0 flex-wrap items-center justify-end gap-x-2 text-right text-12 wrap-anywhere",
-                          // A branch line takes the room left of the field as
-                          // one shrinking line, whatever its names' lengths:
-                          // it never wraps under the field on its own.
-                          branchLine && !setupLine && "sm:flex-1 sm:basis-0 sm:flex-nowrap",
+                          // Beside the field from `sm`: 2 to the value's 1 of
+                          // the row, its text and action on one line. A
+                          // branch line keeps one text line, its name
+                          // truncated; any other wraps within its share.
+                          soleCheckLine && "sm:max-w-max sm:flex-[2_1_0%] sm:flex-nowrap",
                           repositoryBlocksStart || repositoryNotice === checkLine
                             ? "text-[var(--tone-error)]"
                             : "text-t3",
@@ -3694,21 +3765,28 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                       >
                         <span
                           data-testid="task-setup-base-branch-error"
-                          className={cn(branchLine && "sm:max-w-full sm:min-w-0 sm:truncate")}
+                          className={cn(
+                            soleCheckLine && "sm:max-w-max sm:min-w-0 sm:flex-[1_1_0%]",
+                            branchLine && TRUNCATING_LINE,
+                          )}
                           title={branchLine ? checkLine : undefined}
                         >
-                          {checkLine}
+                          {branchLine ? (
+                            <NamedText text={checkLine} name={branchLineName} />
+                          ) : (
+                            checkLine
+                          )}
                         </span>
                         {createCandidate !== null && heldCheckRetry === null && (
                           // The source is a branch name of any length: the
                           // button keeps to the row, its label wrapping on a
-                          // phone. Beside the field from `sm` it keeps its
-                          // width up to half the line, truncated past that,
-                          // and the line's text gives way first.
+                          // phone. Beside the field from `sm` it shares the
+                          // line evenly with the text, never narrower than
+                          // "Create from …", its source truncated.
                           <Button
                             size="xs"
                             variant="outline"
-                            className="h-auto min-h-6 max-w-full min-w-0 shrink py-0.5 text-left whitespace-normal sm:h-6 sm:max-w-1/2 sm:shrink-0 sm:py-0"
+                            className="h-auto min-h-6 max-w-full min-w-0 shrink py-0.5 text-left whitespace-normal sm:h-6 sm:max-w-max sm:min-w-30 sm:flex-[1_1_0%] sm:py-0"
                             data-testid="task-setup-base-branch-create"
                             aria-disabled={creatingBase || undefined}
                             onMouseDown={(event) => {
@@ -3724,10 +3802,13 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                               className="size-3"
                             />
                             <span
-                              className="min-w-0 wrap-anywhere sm:truncate"
+                              className={cn("min-w-0 wrap-anywhere", TRUNCATING_LINE)}
                               title={`Create from ${createCandidate.sourceDefault}`}
                             >
-                              Create from {createCandidate.sourceDefault}
+                              <NamedText
+                                text={`Create from ${createCandidate.sourceDefault}`}
+                                name={createCandidate.sourceDefault}
+                              />
                             </span>
                           </Button>
                         )}

@@ -9,7 +9,11 @@ export function jsxNodes<P extends { children?: ReactNode }>(node: ReactNode): R
 /** The text a shallow JSX node renders: its strings and numbers, in order. */
 export function jsxText(node: ReactNode): string {
   if (typeof node === "string" || typeof node === "number") return String(node);
-  if (!isValidElement<{ children?: ReactNode }>(node)) return "";
+  if (!isValidElement<{ children?: ReactNode; text?: ReactNode }>(node)) return "";
+  // A component given its sentence as `text` (no children) renders that text.
+  if (node.props.children === undefined && typeof node.props.text === "string") {
+    return node.props.text;
+  }
   return Children.toArray(node.props.children).map(jsxText).join("");
 }
 

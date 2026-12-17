@@ -1942,10 +1942,12 @@ describe("repository pair in a project with remotes", () => {
       const props: PairFieldProps = node.props as never;
       return props;
     };
-    const message = () =>
-      jsxNodes<ElementProps>(ui.find(() => true)).find(
+    const message = () => {
+      const line = jsxNodes<ElementProps>(ui.find(() => true)).find(
         ({ props }) => props["data-testid"] === "task-setup-base-branch-error",
-      )?.props.children ?? null;
+      );
+      return line ? jsxText(line) : null;
+    };
     const editor = () => ui.brief() as ElementProps & EditorProps;
     const settle = async () => {
       await ui.advance();
