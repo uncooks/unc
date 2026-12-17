@@ -2,7 +2,12 @@ import { isDeepStrictEqual } from "node:util";
 import { lockPinnedCiProjection } from "./ci-handoff";
 import type { AppDb } from "@/server/db/client";
 import { ownerEvidence, mergeCiHeadDemand } from "./ci-demand";
-import { ciReaderAuthority, lockedCiOwners, type PinnedOwner } from "./ci-pinned-owners";
+import {
+  hasMrPipelineProof,
+  ciReaderAuthority,
+  lockedCiOwners,
+  type PinnedOwner,
+} from "./ci-pinned-owners";
 import { requestSchema, requestsFor } from "./request-fence";
 import { armRequest } from "./request-work";
 import { and, eq, isNull, or, sql } from "drizzle-orm";
@@ -515,7 +520,7 @@ async function freezeRecipients(
                 eq(heads.host, new URL(target.origin).host),
                 or(
                   pipelineId
-                    ? sql`${heads.prWitnesses} @> ${JSON.stringify([{ pipelineId }])}::jsonb`
+                    ? sql`${heads.prWitnesses} @> ${JSON.stringify([{ provenMrPipelineIds: [pipelineId] }])}::jsonb`
                     : undefined,
                   ci.pipelineSha
                     ? sql`${heads.prWitnesses} @> ${JSON.stringify([{ pipelineSha: ci.pipelineSha }])}::jsonb`
@@ -527,7 +532,7 @@ async function freezeRecipients(
           row.witnesses
             .filter(
               (w) =>
-                (!!pipelineId && w.pipelineId === pipelineId) ||
+                (!!pipelineId && hasMrPipelineProof(w, pipelineId)) ||
                 (ci.pipelineSha &&
                   (!pipelineId || !w.pipelineId) &&
                   w.pipelineSha === ci.pipelineSha),
@@ -536,7 +541,7 @@ async function freezeRecipients(
               sha: row.sha,
               number: w.prNumber,
               id: w.coveredMrId,
-              exact: !!pipelineId && w.pipelineId === pipelineId,
+              exact: !!pipelineId && hasMrPipelineProof(w, pipelineId),
             })),
         )
       : [];

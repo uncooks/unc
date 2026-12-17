@@ -24,7 +24,8 @@ export async function expireForgeCiHead(
   if (!snapshot) return false;
   if (pinned) {
     await lockRemoteCoverage(tx, snapshot.accountId);
-    if ((await lockedCiOwners(tx, snapshot)).liveWitness) return false;
+    const { liveWitness, retentionIds } = await lockedCiOwners(tx, snapshot, true);
+    if (liveWitness || retentionIds.length) return false;
   }
   await lockCiHeadIdentity(tx, snapshot);
   if (!(await guards.lock())) return false;

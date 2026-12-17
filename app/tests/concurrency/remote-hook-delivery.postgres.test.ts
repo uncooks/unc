@@ -1375,6 +1375,7 @@ describePostgres("remote webhook transport", () => {
       ["Pipeline Hook", "common"],
       ["Pipeline Hook", "witnessed"],
       ["Pipeline Hook", "unproved"],
+      ["Pipeline Hook", "ambiguous"],
       ["Job Hook", "witnessed"],
     ] as const)(
       "machine signed GitLab %s %s refreshes only the original associated requests",
@@ -1386,7 +1387,7 @@ describePostgres("remote webhook transport", () => {
           "resident-expired-before",
           "resident-expired-after",
         ].includes(mode);
-        const exact = event === "Pipeline Hook" && mode !== "unproved";
+        const exact = event === "Pipeline Hook" && mode !== "unproved" && mode !== "ambiguous";
         const row = await remote("a", "ra", "shared", "gitlab");
         const patId = await installPat(row);
         const binding = await activate(row);
@@ -1460,14 +1461,24 @@ describePostgres("remote webhook transport", () => {
           ? await observeCiView(first.db, peerTask, "a", accountId, userId)
           : null;
         if (target) expect(target.initial?.ciOutcomeHandoff).toBeNull();
-        const synthetic = mode === "witnessed" || mode === "unproved" ? "d".repeat(40) : headSha;
-        if (mode === "witnessed" || mode === "common") {
+        const synthetic = ["witnessed", "unproved", "ambiguous"].includes(mode)
+          ? "d".repeat(40)
+          : headSha;
+        if (mode === "witnessed" || mode === "common" || mode === "ambiguous") {
           vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
           const { reconcilePinnedCiDemand } = await import("@/server/integrations/forge/ci-demand");
           await reconcilePinnedCiDemand(first.db, original);
-          await first.query(
-            `update forge_ci_head_states set pr_witnesses='[{"prNumber":12,"coveredMrId":"112","pipelineId":"99","pipelineSha":null}]'`,
-          );
+          await first.query("update forge_ci_head_states set pr_witnesses=$1::jsonb", [
+            JSON.stringify([
+              {
+                prNumber: 12,
+                coveredMrId: "112",
+                pipelineId: "99",
+                pipelineSha: null,
+                provenMrPipelineIds: mode === "ambiguous" ? undefined : ["99"],
+              },
+            ]),
+          ]);
         }
         const unbound = [
           "fork",

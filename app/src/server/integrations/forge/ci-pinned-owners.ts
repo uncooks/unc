@@ -224,6 +224,14 @@ export interface StructuralCiOwner {
 }
 
 type CoverageHead = typeof forgeCiHeadStates.$inferSelect;
+export function hasMrPipelineProof(witness: CoverageHead["prWitnesses"][number], id: string) {
+  return (
+    !!witness.prNumber &&
+    !!witness.coveredMrId &&
+    witness.provenMrPipelineIds?.includes(id) === true
+  );
+}
+
 export function currentMrCoverage(
   head: CoverageHead,
   witness: CoverageHead["prWitnesses"][number] | undefined,
@@ -293,8 +301,13 @@ export async function lockedCiOwners(
         publication?: true;
         structuralOnly?: true;
       },
+  retainClocks = false,
 ) {
   const sha = scope.headSha;
+  const retention = retainClocks && "provider" in scope && scope.provider === "gitlab";
+  const retentionIds: string[] = [];
+  const outsideDemand = (projectId: string) =>
+    "projectIds" in scope && !scope.projectIds.includes(projectId);
   const candidates = await tx
     .select({ id: tasks.id, projectId: tasks.projectId, remoteId: tasks.remoteId })
     .from(tasks)
@@ -305,7 +318,14 @@ export async function lockedCiOwners(
         "taskId" in scope
           ? eq(tasks.id, scope.taskId)
           : and(
-              inArray(tasks.projectId, scope.projectIds),
+              retention
+                ? sql`(${inArray(tasks.projectId, scope.projectIds)} OR EXISTS (
+                  SELECT 1 FROM project_git_remotes r JOIN artifacts a ON a.task_id=${tasks.id}
+                  WHERE r.id=${tasks.remoteId} AND r.project_id=${tasks.projectId}
+                    AND r.account_id=${scope.accountId} AND r.state='attached'
+                    AND r.git_provider='gitlab' AND r.forge_repo_id=${scope.forgeRepoId}
+                    AND a.type='pr' AND ${artifactHeadShaSql(sql`a`)}=${sha}))`
+                : inArray(tasks.projectId, scope.projectIds),
               sql`(EXISTS (SELECT 1 FROM artifacts a WHERE a.task_id=${tasks.id} AND a.type IN ('pr','branch-pushed') AND ${artifactHeadShaSql(sql`a`)}=${sha})
       OR EXISTS (SELECT 1 FROM result_attempt_publications rp WHERE rp.task_id=${tasks.id} AND rp.submitted_head_sha=${sha})
       OR EXISTS (SELECT 1 FROM git_push_requests p WHERE p.task_id=${tasks.id} AND p.state='succeeded' AND lower(p.head_sha)=${sha}))`,
@@ -341,7 +361,7 @@ export async function lockedCiOwners(
     pins.set(remoteId, {
       coordinates,
       reader:
-        "structuralOnly" in scope && scope.structuralOnly
+        outsideDemand(projectId) || ("structuralOnly" in scope && scope.structuralOnly)
           ? null
           : await pinFor(tx, ref, "publication" in scope && !!scope.publication),
     });
@@ -352,7 +372,7 @@ export async function lockedCiOwners(
   let liveWitness = false;
   // An admitted mailbox input needs current access, not an outstanding CI owner.
   const taskPin = "taskId" in scope ? pins.values().next().value?.reader : undefined;
-  if (!pins.size) return { owners, liveWitness, deferred, taskPin, witness };
+  if (!pins.size) return { owners, liveWitness, deferred, taskPin, witness, retentionIds };
   const locked = await tx
     .select()
     .from(tasks)
@@ -402,6 +422,9 @@ export async function lockedCiOwners(
       pin.provider === "gitlab"
         ? hints.filter((a) => forgeWireIdSchema.safeParse(a.refData.providerId).success)
         : hints;
+    // Retention-only peers never join dispatch, receipts or demand liveness.
+    if (retention) for (const pr of prs) retentionIds.push(pr.id);
+    if (outsideDemand(task.projectId)) continue;
     if (hints.length) liveWitness = true;
     const branchEvidence = evidence.filter((a) => a.type === "branch-pushed");
     const target = task.codeTarget;
@@ -463,7 +486,7 @@ export async function lockedCiOwners(
     if (reader) owners.push({ ...evidenceOwner, pin: reader });
     else if (attempt) deferred.push(attempt.link);
   }
-  return { owners, liveWitness, deferred, taskPin, witness };
+  return { owners, liveWitness, deferred, taskPin, witness, retentionIds };
 }
 
 export async function lockedCiTask(tx: Tx, taskId: string, headSha: string, publication?: true) {

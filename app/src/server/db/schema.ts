@@ -11707,7 +11707,8 @@ export const forgeCiHeadStates = pgTable(
             requestId: string;
             state: "covered" | "outstanding" | "displaced";
           };
-          retainedMrPipelineId?: string;
+          /** Exact GitLab MR-only pipeline and proven clocks on live artifacts. */
+          provenMrPipelineIds?: string[];
           terminalHints?: { id: string | null; mr?: number; mrPipelineRequestId?: string }[];
           pipelineId?: string | null;
           status?: "empty" | "passed" | "failed" | "cancelled" | "unknown" | "pending";

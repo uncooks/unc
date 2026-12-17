@@ -3614,6 +3614,304 @@ describePostgres("account Git PAT authority races", () => {
       .where(eq(artifacts.id, f.artifactId));
   }
 
+  async function signedPipeline(f: Fixture) {
+    const { receiveRemoteWebhook } = await import("@/server/git/remote-webhook-receiver");
+    const { remoteHookDelivery } = await import("@/server/git/remote-hook-delivery");
+    const { createForgeRemoteIngress } = await import("@/server/integrations/forge/remote-ingress");
+    const { encryptAppSecret } = await import("@/server/app-secrets");
+    const { WEBHOOK_EVENTS_VERSION } = await import("@/server/git/webhook-setup");
+    const { createHmac } = await import("node:crypto");
+    const { db, projectId, remoteId } = f;
+    const { anchor } = await requireRemoteSelection(db, { projectId, accountId, remoteId });
+    if (!anchor.slot) throw Error("missing reader slot");
+    const key = Buffer.alloc(32, 9);
+    const url = "https://unc.example/api/webhooks/" + projectId + "/" + remoteId;
+    await db
+      .update(projectGitRemotes)
+      .set({
+        webhookId: "1",
+        webhookInstalledGeneration: randomUUID(),
+        webhookCallbackUrl: url,
+        webhookSecret: encryptAppSecret(
+          { table: "project_git_remotes", column: "webhook_secret_ciphertext", rowId: remoteId },
+          "whsec_" + key.toString("base64"),
+        ),
+        webhookEventsVersion: WEBHOOK_EVENTS_VERSION,
+        webhookRegistrarKind: "git_pat",
+        webhookIntegrationId: f.baseline.integrationId,
+        webhookCredentialWitness: {
+          kind: "git_pat",
+          integrationId: f.baseline.integrationId,
+          accessRevision: anchor.accessRevision,
+          lifecycleRevision: anchor.lifecycleRevision,
+          slot: anchor.slot,
+        },
+      })
+      .where(eq(projectGitRemotes.id, remoteId));
+    return (id: number, head = sha) => {
+      const delivery = "pipeline-" + id;
+      const body = JSON.stringify({
+        project_id: 41,
+        project: { id: 41, web_url: GITLAB_REPO },
+        object_kind: "pipeline",
+        merge_request: { iid: 7, id: 501, target_project_id: 41 },
+        object_attributes: {
+          id,
+          source: "merge_request_event",
+          status: id === 15 ? "failed" : "success",
+          sha: head,
+          ref: "b1",
+        },
+      });
+      const stamp = String(Math.floor(Date.now() / 1000));
+      const signature = createHmac("sha256", key)
+        .update(delivery + "." + stamp + "." + body)
+        .digest("base64");
+      return receiveRemoteWebhook(
+        new Request(url, {
+          method: "POST",
+          body,
+          headers: {
+            "x-gitlab-event": "Pipeline Hook",
+            "webhook-id": delivery,
+            "webhook-timestamp": stamp,
+            "webhook-signature": "v1," + signature,
+          },
+        }),
+        { kind: "remote", projectId, remoteId },
+        {
+          db,
+          delivery: remoteHookDelivery,
+          consumer: createForgeRemoteIngress({
+            stageVerified: (_, d) => Promise.resolve(d.binding),
+          }),
+          upgrade: () => {
+            throw Error("unexpected upgrade");
+          },
+        },
+      );
+    };
+  }
+  function jobless(id: number) {
+    const sample = pipeline(id);
+    return {
+      ...sample,
+      items: sample.items.map((item) => ({ ...item, conclusion: "skipped" })),
+      settlements: [],
+    };
+  }
+
+  it.each([true, false])(
+    "pinned CI shared MR retains both clocks through jobless restart (15 first: %s)",
+    async (first) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const a = await pinnedFixture("gitlab");
+      const b = await pinnedFixture("gitlab", { otherToken: true });
+      expect(a.projectId).not.toBe(b.projectId);
+      const { pollRequest } = await import("@/server/integrations/forge/request-work");
+      const { recoverMachineFacts } =
+        await import("@/server/integrations/forge/staged-repository-facts");
+      const { maybeNotifyTaskReview } = await import("@/server/engine/review-notify");
+      const send = await signedPipeline(a);
+      b.hooks.mergeable = true;
+      const owners = [];
+      const earlier = a.taskId < b.taskId ? a : b;
+      for (const f of [a, b]) {
+        const attempt = await parkArtifactReview(f);
+        const poll = await armFixtureRequest(f);
+        expect(await pollRequest(reader.db, poll)).toBe(true);
+        owners.push({
+          f,
+          attempt,
+          poll,
+          view: await watchCi(f),
+          clock: (f === earlier) === first ? 15 : 14,
+        });
+      }
+      b.replies.push(pipeline(14));
+      await b.run();
+      for (const o of owners) {
+        expect(await o.attempt.ready()).toBe(true);
+        await retainPipeline(o.f, o.clock);
+      }
+      for (const id of [15, 17]) {
+        if (id === 17 && first) {
+          expect((await send(14, "d".repeat(40))).status).toBe(200);
+          await recoverMachineFacts(a.db);
+          expect((await a.read()).prWitnesses.find((w) => !w.prNumber)?.terminalHints).toEqual([
+            { id: "14", mr: 7, mrPipelineRequestId: "501" },
+          ]);
+          b.replies.push(jobless(16));
+          expect((await b.run()).prWitnesses[0]?.provenMrPipelineIds).toEqual(["14", "15", "16"]);
+        }
+        expect((await send(id)).status).toBe(200);
+        await recoverMachineFacts(a.db);
+        for (const { f, attempt, poll, view } of owners) {
+          if (f === a) expect(await pollRequest(reader.db, poll)).toBe(true);
+          expect(await attempt.ready()).toBe(false);
+          expect(view.frames.at(-1)?.entity?.reviewChecksPending).toBe(true);
+        }
+        b.replies.push(id === 15 ? jobless(16) : pipeline(17));
+        const settled = await b.run();
+        expect(settled).toMatchObject({
+          terminalDemand: false,
+          inventoryStatus: "passed",
+          prWitnesses: [
+            {
+              prNumber: 7,
+              coveredMrId: "501",
+              pipelineId: id === 15 ? "16" : "17",
+              status: "passed",
+            },
+          ],
+        });
+        for (const { f, attempt, view, clock: retained } of owners) {
+          expect(await f.pr()).toMatchObject({
+            ciRun: { pipelineId: id === 15 ? retained : 17 },
+            gitlabCiScope: { status: "success" },
+          });
+          expect(await attempt.ready()).toBe(true);
+          expect(view.frames.at(-1)).toMatchObject({
+            toVersion: (await view.fresh())?.version,
+            entity: { reviewChecksPending: false },
+          });
+          await maybeNotifyTaskReview(f.db, f.taskId, clock, { machine: true });
+          expect(
+            await writer.query("select id from user_notifications where subject_ref=$1", [
+              "review:" + f.taskId,
+            ]),
+          ).toHaveLength(1);
+        }
+        await machine().restart();
+        expect((await b.read()).prWitnesses[0]?.provenMrPipelineIds).toEqual(
+          id === 15 ? ["14", "15", "16"] : ["17"],
+        );
+      }
+      await exactRefresh(a);
+      b.replies.push(jobless(18));
+      expect((await b.run()).prWitnesses[0]?.provenMrPipelineIds).toEqual(["17", "18"]);
+      await a.db.delete(artifacts).where(eq(artifacts.id, a.artifactId));
+      await exactRefresh(b);
+      b.replies.push({ status: "unknown" });
+      expect((await b.run()).prWitnesses[0]?.provenMrPipelineIds).toEqual(["17", "18"]);
+      await exactRefresh(b);
+      b.hooks.after = async () => {
+        b.hooks.after = undefined;
+        await retainPipeline(b, 18);
+      };
+      b.replies.push({ status: "unknown" });
+      expect((await b.run()).prWitnesses[0]?.provenMrPipelineIds).toEqual(["18"]);
+    },
+  );
+
+  it.each([true, false])(
+    "pinned CI shared MR holds readerless proof (absent before first demand: %s)",
+    async (absent) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const a = await pinnedFixture("gitlab");
+      const b = await pinnedFixture("gitlab", { otherToken: true, skipDemand: absent });
+      const { row } = await snapshot(b.baseline.integrationId);
+      if (!row) throw Error("missing peer");
+      const access = (ok: boolean) =>
+        b.db
+          .update(accountIntegrations)
+          .set({
+            config: ok
+              ? row.config
+              : { ...gitPatConfigSchema.parse(row.config), expiresAt: new Date(0).toISOString() },
+          })
+          .where(eq(accountIntegrations.id, row.id));
+      if (absent) await access(false);
+      await retainPipeline(b, 14);
+      b.replies.push(pipeline(14));
+      await a.run();
+      if (!absent) await access(false);
+      await retainPipeline(a, 15);
+      await exactRefresh(a, "15", { terminalMrPipeline: true });
+      b.replies.push(jobless(16));
+      const settled = await a.run();
+      expect(settled.prWitnesses[0]?.provenMrPipelineIds).toEqual(["14", "15", "16"]);
+      expect(settled.projectIds.includes(b.projectId)).toBe(!absent);
+      if (absent) expect((await b.pr())?.gitlabCiScope).toBeUndefined();
+      const close = (f: Fixture) =>
+        writer.query(
+          "update task_states set phase='closed', outcome='abandoned',closure_cause='user',finished_at=now() where task_id=$1",
+          [f.taskId],
+        );
+      const { sql } = await import("drizzle-orm");
+      const expire = async () => {
+        await writer.query("update forge_ci_head_states set created_at='2001-01-01'");
+        return a.db.transaction((tx) =>
+          machine().expireHead(
+            tx,
+            { keys: [a.id], created: "2001-01-01" },
+            {
+              now: sql`clock_timestamp()`,
+              lock: () => Promise.resolve(true),
+              delete: async () => {
+                await tx.delete(heads).where(eq(heads.id, a.id));
+                return true;
+              },
+            },
+          ),
+        );
+      };
+      await close(a);
+      expect(await expire()).toBe(false);
+      await machine().restart();
+      await access(true);
+      await b.demand();
+      b.replies.push(pipeline(17));
+      expect((await b.run()).prWitnesses[0]?.provenMrPipelineIds).toEqual(["17"]);
+      expect(await b.pr()).toMatchObject({
+        ciRun: { pipelineId: 17 },
+        gitlabCiScope: { status: "success" },
+      });
+      await close(b);
+      expect(await expire()).toBe(true);
+    },
+  );
+
+  it("pinned CI shared MR keeps exact clock evidence even on the first held read", async () => {
+    const a = await pinnedFixture("gitlab");
+    const b = await pinnedFixture("gitlab", { otherToken: true });
+    await retainPipeline(a, 14);
+    await retainPipeline(b, 15);
+    b.replies.push(pipeline(14));
+    expect((await b.run()).prWitnesses).toMatchObject([
+      { prNumber: 7, coveredMrId: "501", status: "unknown", provenMrPipelineIds: ["14"] },
+    ]);
+    await exactRefresh(a, "15", { terminalMrPipeline: true });
+    b.replies.push(jobless(16));
+    expect((await b.run()).prWitnesses[0]?.provenMrPipelineIds).toEqual(["14", "15", "16"]);
+  });
+
+  it.each(["common", "legacy"])(
+    "pinned CI shared MR rejects %s head pointer as exact proof",
+    async (mode) => {
+      const f = await pinnedFixture("gitlab");
+      const read = pipeline(14);
+      f.replies.push({
+        ...read,
+        commonPipelineIds: ["14"],
+        excludedTagPipelineIds: [],
+        items: read.items.map((i) => ({ ...i, pipelineId: "14" })),
+      });
+      expect(await f.run()).toMatchObject({ inventoryStatus: "passed" });
+      if (mode === "legacy")
+        await writer.query(
+          `update forge_ci_head_states set pr_witnesses='[{"prNumber":7,"coveredMrId":"501","pipelineSha":null,"pipelineId":"14","retainedMrPipelineId":"14"}]'`,
+        );
+      await exactRefresh(f, "14");
+      f.replies.push(pipeline(17));
+      expect(await f.run()).toMatchObject({ inventoryStatus: "unknown", terminalDemand: true });
+      expect(await f.pr()).toMatchObject({ ciRun: { pipelineId: 14 } });
+      await f.db.update(artifacts).set({ refData: f.data }).where(eq(artifacts.id, f.artifactId));
+      f.replies.push(pipeline(17));
+      expect((await f.run()).terminalDemand).toBe(true);
+    },
+  );
+
   it.each(["with jobs", "jobless"] as const)(
     "pinned CI advances a migrated pipeline clock on signed same-MR successor proof: %s",
     async (mode) => {
@@ -3623,13 +3921,6 @@ describePostgres("account Git PAT authority races", () => {
       const { pollRequest } = await import("@/server/integrations/forge/request-work");
       const { recoverMachineFacts } =
         await import("@/server/integrations/forge/staged-repository-facts");
-      const { receiveRemoteWebhook } = await import("@/server/git/remote-webhook-receiver");
-      const { remoteHookDelivery } = await import("@/server/git/remote-hook-delivery");
-      const { createForgeRemoteIngress } =
-        await import("@/server/integrations/forge/remote-ingress");
-      const { encryptAppSecret } = await import("@/server/app-secrets");
-      const { WEBHOOK_EVENTS_VERSION } = await import("@/server/git/webhook-setup");
-      const { createHmac } = await import("node:crypto");
       f.hooks.mergeable = true;
       const poll = await armFixtureRequest(f);
       expect(await pollRequest(reader.db, poll)).toBe(true);
@@ -3637,92 +3928,15 @@ describePostgres("account Git PAT authority races", () => {
       await f.run();
       expect(await a.ready()).toBe(true);
       await retainPipeline(f, 15);
-      const { db, projectId, remoteId } = f;
-      const { anchor } = await requireRemoteSelection(db, { projectId, accountId, remoteId });
-      if (!anchor.slot) throw Error("missing reader slot");
-      const key = Buffer.alloc(32, 9);
-      const url = "https://unc.example/api/webhooks/" + projectId + "/" + remoteId;
-      await db
-        .update(projectGitRemotes)
-        .set({
-          webhookId: "1",
-          webhookInstalledGeneration: randomUUID(),
-          webhookCallbackUrl: url,
-          webhookSecret: encryptAppSecret(
-            { table: "project_git_remotes", column: "webhook_secret_ciphertext", rowId: remoteId },
-            "whsec_" + key.toString("base64"),
-          ),
-          webhookEventsVersion: WEBHOOK_EVENTS_VERSION,
-          webhookRegistrarKind: "git_pat",
-          webhookIntegrationId: f.baseline.integrationId,
-          webhookCredentialWitness: {
-            kind: "git_pat",
-            integrationId: f.baseline.integrationId,
-            accessRevision: anchor.accessRevision,
-            lifecycleRevision: anchor.lifecycleRevision,
-            slot: anchor.slot,
-          },
-        })
-        .where(eq(projectGitRemotes.id, remoteId));
+      const { db } = f;
+      const send = await signedPipeline(f);
       const view = await watchCi(f);
-      const send = (id: number) => {
-        const delivery = "pipeline-" + id;
-        const body = JSON.stringify({
-          project_id: 41,
-          project: { id: 41, web_url: GITLAB_REPO },
-          object_kind: "pipeline",
-          merge_request: { iid: 7, id: 501, target_project_id: 41 },
-          object_attributes: {
-            id,
-            source: "merge_request_event",
-            status: id === 15 ? "failed" : "success",
-            sha,
-            ref: "b1",
-          },
-        });
-        const stamp = String(Math.floor(Date.now() / 1000));
-        const signature = createHmac("sha256", key)
-          .update(delivery + "." + stamp + "." + body)
-          .digest("base64");
-        return receiveRemoteWebhook(
-          new Request(url, {
-            method: "POST",
-            body,
-            headers: {
-              "x-gitlab-event": "Pipeline Hook",
-              "webhook-id": delivery,
-              "webhook-timestamp": stamp,
-              "webhook-signature": "v1," + signature,
-            },
-          }),
-          { kind: "remote", projectId, remoteId },
-          {
-            db,
-            delivery: remoteHookDelivery,
-            consumer: createForgeRemoteIngress({
-              stageVerified: (_, d) => Promise.resolve(d.binding),
-            }),
-            upgrade: () => {
-              throw Error("unexpected upgrade");
-            },
-          },
-        );
-      };
       expect((await send(15)).status).toBe(200);
       await recoverMachineFacts(db);
       expect(await pollRequest(reader.db, poll)).toBe(true);
       expect(view.frames.at(-1)?.entity?.reviewChecksPending).toBe(true);
       expect(await a.ready()).toBe(false);
-      const successor = pipeline(16);
-      f.replies.push(
-        mode === "jobless"
-          ? {
-              ...successor,
-              items: successor.items.map((item) => ({ ...item, conclusion: "skipped" })),
-              settlements: [],
-            }
-          : successor,
-      );
+      f.replies.push(mode === "jobless" ? jobless(16) : pipeline(16));
       const result = await f.run();
       expect(result.terminalDemand).toBe(false);
       expect(result.prWitnesses).toMatchObject([
@@ -3747,7 +3961,7 @@ describePostgres("account Git PAT authority races", () => {
       if (mode === "jobless") {
         await machine().restart();
         expect((await f.read()).prWitnesses).toMatchObject([
-          { prNumber: 7, coveredMrId: "501", pipelineId: "16", retainedMrPipelineId: "15" },
+          { prNumber: 7, coveredMrId: "501", pipelineId: "16", provenMrPipelineIds: ["15", "16"] },
         ]);
         expect((await send(17)).status).toBe(200);
         await recoverMachineFacts(db);
@@ -5739,6 +5953,7 @@ describePostgres("account Git PAT authority races", () => {
       pushOnly?: boolean;
       unsupported?: boolean;
       otherToken?: boolean;
+      skipDemand?: boolean;
       mr?: number;
     } = {},
   ) {
@@ -5907,7 +6122,7 @@ describePostgres("account Git PAT authority races", () => {
     const job = pinnedCiJob(reader.db, receipt);
     const input = { taskId, sha, ...(opts.pushOnly ? {} : { artifactId }) };
     const demand = () => db.transaction((tx) => demandPinnedCi(tx, input));
-    expect(await demand()).toBe(true);
+    if (!opts.skipDemand) expect(await demand()).toBe(true);
     async function read() {
       const [row] = await db.select().from(heads).where(eq(heads.headSha, sha));
       if (!row) throw Error("no demand");

@@ -6,7 +6,7 @@ import {
   withWebhookCiRunUpdate,
 } from "./artifact-state";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import type { z } from "zod";
 import type { AppDb } from "@/server/db/client";
 import { artifacts, forgeCiHeadStates as heads, integrationInbox } from "@/server/db/schema";
@@ -34,7 +34,7 @@ import { cancelledCiNames, formatCiUploadRefs, scopedGitlabFailures } from "./ci
 import { ciOutcomeOccurrenceId, pinnedEpisodeStart } from "./ci-outcome-occurrence";
 import { assertCiRead } from "./ci-pinned-fence";
 import type { Claim } from "./ci-pinned-job";
-import { pinnedSource, pinnedRequests } from "./ci-pinned-owners";
+import { hasMrPipelineProof, pinnedSource, pinnedRequests } from "./ci-pinned-owners";
 import {
   type collectCiInventory,
   CI_PENDING_SAFETY_MS,
@@ -353,6 +353,8 @@ function gitlabScopes(claim: Claim, read: Inventory, byMr: ReadonlyMap<number, I
           prNumber: mr,
           pipelineSha: null,
           pipelineId,
+          provenMrPipelineIds:
+            pipelineId && !outsideMrLane(exact, pipelineId) ? [pipelineId] : undefined,
           coveredMrId: typeof coveredMrId === "string" ? coveredMrId : undefined,
           status,
           scope:
@@ -366,15 +368,24 @@ function gitlabScopes(claim: Claim, read: Inventory, byMr: ReadonlyMap<number, I
     });
 }
 
-function nextWitnesses(
+function outsideMrLane(sample: Inventory | undefined, id: string) {
+  return (
+    sample?.commonPipelineIds?.includes(id) === true ||
+    sample?.commonReplacements?.some((r) => r.previous === id) === true ||
+    sample?.excludedTagPipelineIds?.includes(id) === true
+  );
+}
+
+async function nextWitnesses(
+  tx: Tx,
   row: Claim["row"],
-  owners: Claim["owners"],
+  retentionIds: string[],
   byMr: ReadonlyMap<number, Inventory>,
   witnesses: Claim["row"]["prWitnesses"],
   displaced: ReadonlySet<number> | undefined,
   missing: boolean,
   remaining: NonNullable<Claim["row"]["prWitnesses"][number]["terminalHints"]>,
-  provenClock: (artifact: Pr, id: number) => boolean,
+  provenClock: (artifact: Pick<Pr, "prNumber" | "refData">, id: number) => boolean,
 ) {
   // Preserve episode identity through a hold, never the readiness of a stale sample.
   for (const w of row.prWitnesses) {
@@ -382,7 +393,7 @@ function nextWitnesses(
     const scope = w.scope?.revision === row.demandRevision && !missing ? w.scope : undefined;
     if (!w.episodeStart && !w.coveredMrId && !scope) continue;
     if (scope?.state === "covered" && !displaced?.has(w.prNumber)) {
-      witnesses.push(w);
+      witnesses.push({ ...w });
       continue;
     }
     witnesses.push({
@@ -392,26 +403,51 @@ function nextWitnesses(
       scope: scope && displaced?.has(w.prNumber) ? { ...scope, state: "displaced" } : scope,
     });
   }
-  for (const owner of owners)
-    for (const a of owner.prs) {
-      const mr = a.prNumber;
-      const retained = readCiRun(a.refData)?.pipelineId;
-      if (!mr || retained === undefined || typeof a.refData.providerId !== "string") continue;
-      // A jobless successor consumes the signed hint without advancing ciRun.
-      // Keep that clock's lane proof alongside the accepted successor.
-      if (byMr.get(mr)?.mrPipelineId !== String(retained) && !provenClock(a, retained)) continue;
-      let w = witnesses.find((w) => w.prNumber === mr);
-      if (!w) {
-        w = {
-          prNumber: mr,
-          coveredMrId: a.refData.providerId,
-          pipelineSha: null,
-          status: "unknown",
-        };
-        witnesses.push(w);
-      }
-      if (w.coveredMrId === a.refData.providerId) w.retainedMrPipelineId = String(retained);
+  // Badge and job application can change ciRun without changing the claim objects.
+  // Read only the structural artifacts locked under this repository/head fence.
+  const live = retentionIds.length
+    ? await tx
+        .select({ prNumber: artifacts.prNumber, refData: artifacts.refData })
+        .from(artifacts)
+        .where(inArray(artifacts.id, retentionIds))
+    : [];
+  const clocks = new Map<number, Set<string>>();
+  for (const a of live) {
+    const mr = a.prNumber;
+    const retained = readCiRun(a.refData)?.pipelineId;
+    const providerId = a.refData.providerId;
+    if (
+      !mr ||
+      typeof providerId !== "string" ||
+      retained === undefined ||
+      !provenClock(a, retained)
+    )
+      continue;
+    // A held first read can prove a live clock without covering the MR.
+    let w = witnesses.find((v) => v.prNumber === mr);
+    if (!w) {
+      w = { prNumber: mr, pipelineSha: null, status: "unknown" };
+      witnesses.push(w);
     }
+    w.coveredMrId ??= providerId;
+    if (w.coveredMrId !== providerId) continue;
+    const ids = clocks.get(mr) ?? new Set<string>();
+    ids.add(String(retained));
+    clocks.set(mr, ids);
+  }
+  for (const w of witnesses) {
+    if (!w.prNumber || !w.coveredMrId) continue;
+    const ids = clocks.get(w.prNumber) ?? new Set<string>();
+    if (
+      !missing &&
+      !displaced?.has(w.prNumber) &&
+      w.pipelineId &&
+      hasMrPipelineProof(w, w.pipelineId) &&
+      !outsideMrLane(byMr.get(w.prNumber), w.pipelineId)
+    )
+      ids.add(w.pipelineId);
+    w.provenMrPipelineIds = ids.size ? [...ids].sort() : undefined;
+  }
   if (remaining.length) {
     const zero = witnesses.find((w) => !w.prNumber);
     if (zero) zero.terminalHints = remaining;
@@ -456,7 +492,8 @@ export async function settlePinnedCi(
       row.prWitnesses.some(
         (w) =>
           w.prNumber === target &&
-          (w.pipelineId === String(id) || w.retainedMrPipelineId === String(id)),
+          w.coveredMrId === artifact.refData.providerId &&
+          hasMrPipelineProof(w, String(id)),
       )
     )
       return false;
@@ -493,15 +530,30 @@ export async function settlePinnedCi(
       !!mrPipelineRequestId &&
       s.witness.coveredMrId === mrPipelineRequestId &&
       !!current &&
-      !s.exact.commonPipelineIds?.includes(current) &&
+      !outsideMrLane(s.exact, current) &&
+      !outsideMrLane(s.exact, id) &&
       (current === id || (Number.isSafeInteger(Number(id)) && Number(current) > Number(id)))
     );
   }
-  function provenMrClock(a: Pr, id: number, scopes: typeof candidates) {
+  const requests = owners.flatMap(pinnedRequests);
+  function provenMrClock(
+    a: Pick<Pr, "prNumber" | "refData">,
+    id: number,
+    scopes: typeof candidates,
+  ) {
+    const sample = byMr.get(a.prNumber ?? 0);
+    if (outsideMrLane(sample, String(id))) return false;
+    if (
+      sample?.mrPipelineId === String(id) &&
+      requests.some(
+        (r) => r.prNumber === a.prNumber && r.refData.providerId === a.refData.providerId,
+      )
+    )
+      return true;
     const prior = row.prWitnesses.find(
       (w) => w.prNumber === a.prNumber && w.coveredMrId === a.refData.providerId,
     );
-    if (prior?.pipelineId === String(id) || prior?.retainedMrPipelineId === String(id)) return true;
+    if (prior && hasMrPipelineProof(prior, String(id))) return true;
     const scope = scopes?.find(
       (s) => s.mr === a.prNumber && s.witness.coveredMrId === a.refData.providerId,
     );
@@ -534,6 +586,7 @@ export async function settlePinnedCi(
         ) {
           if (
             !sample.mrPipelineId ||
+            outsideMrLane(sample, sample.mrPipelineId) ||
             Number(sample.mrPipelineId) <= observed ||
             !provenMrClock(a, observed, candidates)
           )
@@ -584,12 +637,14 @@ export async function settlePinnedCi(
           return true;
         return (
           !!s.witness.pipelineId &&
+          !outsideMrLane(inventory, s.witness.pipelineId) &&
+          !outsideMrLane(inventory, id) &&
           Number(s.witness.pipelineId) > Number(id) &&
           row.prWitnesses.some(
             (w) =>
               w.prNumber === s.mr &&
               w.coveredMrId === s.witness.coveredMrId &&
-              (w.pipelineId === id || w.retainedMrPipelineId === id),
+              hasMrPipelineProof(w, id),
           )
         );
       });
@@ -725,9 +780,10 @@ export async function settlePinnedCi(
           ...(row.provider === "gitlab"
             ? {
                 terminalDemand: remaining.length > 0,
-                prWitnesses: nextWitnesses(
+                prWitnesses: await nextWitnesses(
+                  tx,
                   row,
-                  current.owners,
+                  current.retentionIds,
                   byMr,
                   scopes?.map((s) => s.witness) ?? [],
                   displaced,
