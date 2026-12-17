@@ -937,7 +937,12 @@ describe("task repository editor", () => {
       ).rejects.toMatchObject({ code: "CONFLICT" });
       const lookup = () =>
         caller.project.checkBranchExists({ projectId, branch: pasted, scope: pending });
+      // A scoped check refuses on a refused rules read; only the loop editor's
+      // unscoped check treats it as advisory.
       rules.mockRejectedValueOnce(new GitProviderError("no administration permission", 403));
+      await expect(lookup()).rejects.toThrow("no administration permission");
+      expect(check).not.toHaveBeenCalled();
+      rules.mockResolvedValueOnce({ requiresSignedCommits: null });
       check.mockResolvedValueOnce({ exists: false });
       expect(await lookup()).toMatchObject({
         exists: false,

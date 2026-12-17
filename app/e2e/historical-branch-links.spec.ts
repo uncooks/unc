@@ -1011,11 +1011,20 @@ test.describe("historical branch links — desktop lifecycle", () => {
         await expect(fetchItem).toBeEnabled();
         await page.context().clearCookies();
         // Any RPC now answers UNAUTHORIZED. A background request may get there
-        // first and start the held sign-in navigation, so the click must not
-        // wait for the page to settle.
-        await fetchItem.evaluate((control) => {
-          if (control instanceof HTMLElement) control.click();
-        });
+        // first, start the held sign-in navigation and close the menu, so the
+        // click neither waits for the item nor for the page to settle: it
+        // presses Fetch only if the menu is still open.
+        await page
+          .evaluate(() => {
+            const item = Array.from(document.querySelectorAll('[role="menuitem"]')).find(
+              (control) => control.textContent.trim() === "Fetch",
+            );
+            if (item instanceof HTMLElement) item.click();
+          })
+          // The held sign-in navigation may already be replacing the document.
+          .catch((error: Error) => {
+            if (!/context was destroyed/i.test(error.message)) throw error;
+          });
         await expect.poll(() => loginRequested).toBe(true);
       },
       false,
