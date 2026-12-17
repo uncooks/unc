@@ -998,13 +998,17 @@ fn acquire_cross_mount_checkout(
 /// Only protected publication hands a pin to retirement. A separate mount
 /// returns a launch-only descriptor for verification, never for cleanup.
 #[cfg(target_os = "linux")]
-fn try_add_pinned_checkout(
+fn try_add_pinned_checkout<T>(
     pin: &SpawnCheckout,
     roots: &CleanupRoots,
     relative: &std::path::Path,
     bare_identity: (u64, u64),
     #[cfg(test)] gate: &Option<SpawnPhaseGate>,
-    add: impl FnOnce(&std::path::Path) -> std::result::Result<(), crate::types::WorktreeCliError>,
+    prepare_cross_mount: impl FnOnce() -> Result<T>,
+    add: impl FnOnce(
+        &std::path::Path,
+        Option<T>,
+    ) -> std::result::Result<(), crate::types::WorktreeCliError>,
 ) -> Result<Option<crate::safe_remove::PinnedRoot>> {
     use std::path::Path;
     // A failed publication must never resample the public leaf at exit,
@@ -1063,6 +1067,9 @@ fn try_add_pinned_checkout(
             if error.kind() == std::io::ErrorKind::CrossesDevices
                 && roots.worktrees.directory_identity(relative)?.is_none()
             {
+                // No safe rollback is available on this mount. Resolve the
+                // actual start before reserving a public directory.
+                let start = prepare_cross_mount()?;
                 #[cfg(test)]
                 if let Some((SpawnPhase::FallbackAdd, gate)) = gate {
                     gate.wait();
@@ -1081,7 +1088,7 @@ fn try_add_pinned_checkout(
                 if let Some((SpawnPhase::GitAdd, gate)) = gate {
                     gate.wait();
                 }
-                add(&destination.descriptor_path())?;
+                add(&destination.descriptor_path(), Some(start))?;
                 if roots.worktrees.directory_identity(relative)? != Some(identity) {
                     return Err(review::mismatch());
                 }
@@ -1105,7 +1112,7 @@ fn try_add_pinned_checkout(
         if let Some((SpawnPhase::GitAdd, gate)) = gate {
             gate.wait();
         }
-        if let Err(error) = add(&destination.descriptor_path()) {
+        if let Err(error) = add(&destination.descriptor_path(), None) {
             if bucket.directory_identity(leaf)? == Some(identity)
                 && std::fs::read_dir(destination.descriptor_path())?
                     .next()
@@ -14733,7 +14740,10 @@ async fn perform_spawn_inner(
                                 launch_only = try_add_pinned_checkout(
                                     &add_pin, &cleanup_roots, &checkout_relative, resolved.marker().bare_identity,
                                     #[cfg(test)] &add_gate,
-                                    |dest| worktree::add_detached_in_empty_dir(&bare_path, dest, &remote_ref),
+                                    || worktree::preflight_cross_mount(&bare_path, &wt_path, &remote_ref, None),
+                                    |dest, selected| worktree::add_detached_in_empty_dir(
+                                        &bare_path, dest, selected.as_ref().map_or(&remote_ref, |s| &s.commit),
+                                    ),
                                 )?;
                                 pin_fresh_add = launch_only.is_none();
                             }
@@ -14869,9 +14879,12 @@ async fn perform_spawn_inner(
                                     launch_only = try_add_pinned_checkout(
                                         &add_pin, &cleanup_roots, &checkout_relative, resolved.marker().bare_identity,
                                         #[cfg(test)] &add_gate,
-                                        |dest| worktree::add_branch_at_destination(
+                                        || worktree::preflight_cross_mount(
+                                            &bare_path, &wt_path, &start_point, Some((&branch, preserve_branch || local_start_point)),
+                                        ),
+                                        |dest, selected| worktree::add_branch_at_destination(
                                             &bare_path, &wt_path, &branch, &start_point,
-                                            preserve_branch || local_start_point, true, Some(dest),
+                                            preserve_branch || local_start_point, true, Some((dest, selected)),
                                         ),
                                     )?;
                                     pin_fresh_add = launch_only.is_none();
@@ -28276,7 +28289,8 @@ esac
                 &relative,
                 resolved.marker().bare_identity,
                 &None,
-                |dest| {
+                || Ok(()),
+                |dest, _| {
                     if registered {
                         worktree::add_detached_in_empty_dir(
                             &resolved.layout().bare_path(),
@@ -28349,7 +28363,8 @@ esac
                     &relative,
                     resolved.marker().bare_identity,
                     &None,
-                    |_| panic!("must not adopt interrupted checkout"),
+                    || Ok(()),
+                    |_, _| panic!("must not adopt interrupted checkout"),
                 )
                 .unwrap_err();
             }
@@ -28361,7 +28376,8 @@ esac
                 &sibling,
                 resolved.marker().bare_identity,
                 &None,
-                |dest| worktree::add_detached_in_empty_dir(&layout.bare_path(), dest, "HEAD"),
+                || Ok(()),
+                |dest, _| worktree::add_detached_in_empty_dir(&layout.bare_path(), dest, "HEAD"),
             )
             .unwrap();
             let sibling_path = layout.worktree_path("18").unwrap();
@@ -28392,19 +28408,31 @@ esac
         .unwrap();
         let relative = std::path::Path::new("bucket/agent");
         let pin = SpawnCheckout::default();
-        assert!(
-            try_add_pinned_checkout(&pin, &roots, relative, (1, 2), &None, |dest| {
+        assert!(try_add_pinned_checkout(
+            &pin,
+            &roots,
+            relative,
+            (1, 2),
+            &None,
+            || Ok(()),
+            |dest, _| {
                 std::fs::write(dest.join("owned"), b"keep")?;
                 Ok(())
-            })
-            .unwrap()
-            .is_none()
-        );
+            }
+        )
+        .unwrap()
+        .is_none());
         let owner = pin.lock().unwrap().clone().unwrap().workspace.unwrap();
         let conflict = SpawnCheckout::default();
-        try_add_pinned_checkout(&conflict, &roots, relative, (1, 2), &None, |_| {
-            panic!("occupied destination")
-        })
+        try_add_pinned_checkout(
+            &conflict,
+            &roots,
+            relative,
+            (1, 2),
+            &None,
+            || Ok(()),
+            |_, _| panic!("occupied destination"),
+        )
         .unwrap_err();
         assert!(conflict
             .lock()
@@ -28437,6 +28465,201 @@ esac
             interrupted_checkout(detached, CheckoutStop::CrossMountRun).await;
             interrupted_checkout(detached, CheckoutStop::FallbackConflict).await;
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancelled_spawn_exdev_missing_parent_allows_corrected_retry() {
+        let _executors = crate::blocking::isolate_test_executors(4, 4);
+        for detached in [false, true] {
+            for restart in [false, true] {
+                retry_cross_mount_checkout(detached, restart).await;
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn retry_cross_mount_checkout(detached: bool, restart: bool) {
+        let (origin, sha) = init_expected_parent_repo();
+        let repo = git2::Repository::open(origin.path()).unwrap();
+        repo.find_branch("goal/source", git2::BranchType::Local)
+            .unwrap()
+            .rename("goal/renamed", false)
+            .unwrap();
+        let binding = repo::RepoBinding::local(origin.path()).unwrap();
+        let repos = tempfile::tempdir().unwrap();
+        let disk = tempfile::tempdir().unwrap();
+        let open = || async {
+            let mut engine = RuntimeEngine::new().with_repos_dir(Some(repos.path().to_owned()));
+            let roots = engine.cleanup_roots.as_mut().unwrap();
+            roots.isolated_checkout_stage = true;
+            let mount = separate_checkout_mount(roots);
+            let journal = crate::ws_client::DurableSignalStore::open(
+                disk.path(),
+                "01TEST00000000000000000000",
+            )
+            .await
+            .unwrap();
+            engine
+                .install_durable_signal_store(Arc::new(journal))
+                .await
+                .unwrap();
+            (Arc::new(engine), mount)
+        };
+        let agent = AgentId::new("17");
+        let command = |generation, incarnation, parent: &str| {
+            let mut cmd = mock_spawn_command(&agent, generation, incarnation);
+            let Command::SpawnAgent { git, .. } = &mut cmd else {
+                unreachable!()
+            };
+            let mut config = git_for_expected_parent(false, None);
+            config.repo_url = binding.endpoint().into();
+            config.verified_owner = spawn_test_owner("local");
+            if detached {
+                config.worktree = WorktreeKind::Detached {
+                    parent_branch: parent.into(),
+                };
+            } else if let WorktreeKind::Branch { parent_branch, .. } = &mut config.worktree {
+                *parent_branch = parent.into();
+            }
+            *git = Some(config);
+            cmd
+        };
+        let (engine, mount) = open().await;
+        let layout = engine.repo_store().unwrap().provisional(&binding).unwrap();
+        let path = layout.worktree_path(&agent.0).unwrap();
+        let check_inventory = |engine: &RuntimeEngine, count| {
+            let roots = engine.cleanup_roots.as_ref().unwrap();
+            let store = &roots.repo_store;
+            let listing = worktree::list_worktrees_for_store(
+                store,
+                &roots.worktrees,
+                &roots.agents,
+                Some(&binding),
+                false,
+                10,
+                None,
+            )
+            .unwrap();
+            assert_eq!(listing.entries.len(), count);
+            assert_eq!(store.verified_retention_scope().unwrap().len(), 1);
+            repo::prune_verified_branches_chunk(
+                store,
+                layout.bucket(),
+                &Default::default(),
+                &repo::SpawnedBranches::default(),
+                &Default::default(),
+                &repo::PruneBudget::new(Duration::from_secs(10)),
+                16,
+            )
+            .unwrap();
+        };
+        let mut signals = engine.subscribe_signals();
+        let failed = uuid::Uuid::new_v4();
+        engine
+            .handle_command(command(0, failed, "goal/source"))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match signals.recv().await.unwrap() {
+                    Signal::SpawnFailed { agent_id, .. } => {
+                        assert_eq!(agent_id, agent);
+                        break;
+                    }
+                    Signal::AgentSpawned { .. } => panic!("missing parent launched"),
+                    _ => {}
+                }
+            }
+            while engine.spawning.read().await.contains_key(&agent) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            !path.try_exists().unwrap(),
+            "failed add reserved the checkout"
+        );
+        check_inventory(&engine, 0);
+        // Settle the failed execution's services without requesting any
+        // workspace cleanup. The path must already be free for retry.
+        engine
+            .handle_command(Command::StopAgent {
+                agent_id: agent.clone(),
+                reason: None,
+                keep_worktree: true,
+                expected_execution_generation: Some(0),
+                expected_spawn_incarnation_id: Some(failed),
+            })
+            .await
+            .unwrap();
+        let (engine, _mount) = if restart {
+            engine.stop_all_agents().await;
+            drop((signals, engine, mount));
+            let reopened = open().await;
+            check_inventory(&reopened.0, 0);
+            reopened
+        } else {
+            (engine, mount)
+        };
+        let gate = Arc::new(crate::blocking::DelayGate::default());
+        let _release = crate::blocking::ReleaseGateOnDrop(gate.clone());
+        *engine.spawn_phase_gate.lock().unwrap() = Some((SpawnPhase::FallbackAdd, gate.clone()));
+        let mut signals = engine.subscribe_signals();
+        engine
+            .handle_command(command(1, uuid::Uuid::new_v4(), "goal/renamed"))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    _ = gate.wait_for_entries(1) => break,
+                    signal = signals.recv() => match signal.unwrap() {
+                        failure @ (Signal::SpawnFailed { .. } | Signal::AgentExited { .. } | Signal::AgentSpawned { .. }) =>
+                            panic!("retry did not reach EXDEV (detached={detached}, restart={restart}): {failure:?}"),
+                        _ => {}
+                    }
+                }
+            }
+        }).await.expect("retry did not reach checkout");
+        assert!(!path.try_exists().unwrap());
+        // The acquired checkout must use the selected commit, not re-resolve the parent.
+        git2::Repository::open_bare(layout.bare_path())
+            .unwrap()
+            .find_reference("refs/remotes/origin/goal/renamed")
+            .unwrap()
+            .delete()
+            .unwrap();
+        gate.release();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match signals.recv().await.unwrap() {
+                    Signal::AgentSpawned { agent_id, .. } => {
+                        assert_eq!(agent_id, agent);
+                        break;
+                    }
+                    failure @ Signal::SpawnFailed { .. } => panic!("retry failed: {failure:?}"),
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let checkout = git2::Repository::open(&path).unwrap();
+        assert_eq!(checkout.head_detached().unwrap(), detached);
+        assert_eq!(
+            checkout
+                .head()
+                .unwrap()
+                .peel_to_commit()
+                .unwrap()
+                .id()
+                .to_string(),
+            sha
+        );
+        check_inventory(&engine, 1);
+        engine.stop_all_agents().await;
     }
 
     #[cfg(target_os = "linux")]
