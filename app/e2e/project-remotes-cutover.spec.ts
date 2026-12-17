@@ -13,6 +13,7 @@ import { signInThroughForm } from "./helpers/login";
 import { sealForAccount } from "./helpers/sealed-secrets";
 import { E2E_INSTANCE_ADMIN_EMAIL, openVerificationLink } from "./helpers/seed-auth-user";
 import { openOrgSettings, openProjectSettings } from "./helpers/sidebar";
+import { createForgeWorkflows } from "./helpers/remote-fixtures";
 import { createTrpcClient } from "./helpers/trpc-client";
 
 /**
@@ -64,6 +65,7 @@ const READ_CAPABILITIES: NonNullable<ReturnType<typeof providerOperationCapabili
   "repository-bound-reads-v1",
   "repository-editor-reads-v1",
   "repository-bound-branches-v1",
+  "repository-bound-hooks-v1",
 ];
 
 /** Branches that exist on every live repository; any other is missing. */
@@ -100,6 +102,7 @@ function liveRepository(
   return { ...row, repoUrl };
 }
 
+let denyCleanup = true;
 const PROVIDER_OPS: FakeProviderOpResults = {
   probe: (command) => {
     const row = liveRepository(command.op.type, command.repoUrl, command.op.expectedRepositoryId);
@@ -142,8 +145,27 @@ const PROVIDER_OPS: FakeProviderOpResults = {
     );
     return { ok: true, value: { exists: KNOWN_BRANCHES.has(command.op.branch) } };
   },
+  deleteWebhook: (command) => {
+    const row = liveRepository(command.op.type, command.repoUrl, command.op.expectedRepositoryId);
+    if (
+      row.repoUrl !== R3 ||
+      command.op.expectedRepositoryId !== "203" ||
+      command.op.webhookId !== "fixture-hook-203"
+    )
+      throw new Error("Unexpected hook deletion");
+    return denyCleanup
+      ? {
+          ok: false,
+          error: { class: "forbidden", httpStatus: 403, message: "Registrar unavailable" },
+        }
+      : {
+          ok: false,
+          error: { class: "invalid", message: "HOOK_CALLBACK_MISMATCH", mutationUnsent: true },
+        };
+  },
   registerWebhook: (command) => {
-    const row = liveRepository(command.op.type, command.repoUrl);
+    if (!command.op.expectedRepositoryId) throw new Error("Missing hook repository pin");
+    const row = liveRepository(command.op.type, command.repoUrl, command.op.expectedRepositoryId);
     return { ok: true, value: { id: `fixture-hook-${row.repoId}` } };
   },
 };
@@ -176,7 +198,7 @@ async function signedInClient(page: Page): Promise<TrpcClient> {
 /** Nothing here means anything unless the real router serves remotes and removal. */
 async function requireServedRemotes(client: TrpcClient): Promise<void> {
   const surfaces = await client.remoteCutover.surfaces.query(undefined, deadline());
-  if (!surfaces.remotes || !surfaces.removal)
+  if (!surfaces.remotes || !surfaces.removal || !surfaces.hooks || !surfaces.forge)
     throw new Error(
       `This spec needs the projectRemotes router served with removal, but remoteCutover.surfaces reported ${JSON.stringify(surfaces)}.`,
     );
@@ -702,6 +724,36 @@ test("a selected-projects PAT covers its granted project only", async ({ page })
     twoRemotes.remotes.find((remote) => remote.name === "second")?.id,
   );
 
+  async function grantTo(projectIds: string[]) {
+    const { lifecycleRevision, accessRevision } = await client.accountGitPat.get.query(
+      { accountId, integrationId: selectedPatId },
+      deadline(),
+    );
+    await client.accountGitPat.setAccess.mutate(
+      {
+        accountId,
+        integrationId: selectedPatId,
+        lifecycleRevision,
+        accessRevision,
+        access: { mode: "selected_projects", projectIds },
+      },
+      deadline(),
+    );
+  }
+  const origin = twoRemotes.remotes.find((row) => row.name === "origin");
+  const second = twoRemotes.remotes.find((row) => row.name === "second");
+  if (!origin || !second) throw new Error("Missing selected attachments");
+  const target = { ...owner, remoteId: origin.id };
+  const sibling = { ...owner, remoteId: second.id };
+  const api = client.projectRemotes;
+  for (const ref of [target, sibling])
+    await expect
+      .poll(async () => (await api.hookStatus.query(ref, deadline())).source, {
+        timeout: API_TIMEOUT_MS,
+      })
+      .toBe("remote");
+  await expect(section.getByTestId("project-remote-remove-origin")).toBeEnabled();
+
   // Remove R3 after a clean preflight.
   await section.getByTestId("project-remote-remove-origin").click();
   const dialog = page.getByTestId("project-remote-remove-dialog");
@@ -710,6 +762,34 @@ test("a selected-projects PAT covers its granted project only", async ({ page })
   await expect(dialog.getByTestId("project-remote-remove-blockers")).toHaveCount(0);
   await removeSubmit.click();
   await expect(dialog).toBeHidden();
+  const retirement = section.getByTestId("project-remote-retirement");
+  async function review(code: string) {
+    await expect
+      .poll(
+        async () => {
+          const { version } = await api.hookStatus.query(target, deadline());
+          const result = await api.removalPreflight.query({ ...target, version }, deadline());
+          return result.retirement?.kind === "manual" ? result.retirement.block.code : null;
+        },
+        { timeout: CASE_TIMEOUT_MS / 3 },
+      )
+      .toBe(code);
+    await retirement.getByRole("button", { name: "Check again" }).click();
+  }
+  await review("credential_unavailable");
+  denyCleanup = false;
+  await grantTo([projectA, projectB]);
+  await retirement.getByRole("button", { name: "Retry with original registrar" }).click();
+  await review("callback_changed");
+  await expect(retirement).toContainText("fixture-hook-203");
+  await retirement.getByRole("button", { name: "Verify manually" }).click();
+  await retirement
+    .getByLabel("Verification evidence")
+    .fill("Fixture owner verified removal of hook 203");
+  await retirement.getByRole("button", { name: "Acknowledge cleanup" }).click();
+  await retirement.getByRole("button", { name: "Finish removal" }).click();
+  expect((await api.hookStatus.query(sibling, deadline())).source).toBe("remote");
+  await grantTo([projectA]);
   await expect(section.getByTestId("project-remote-single")).toBeVisible();
   await expect(section.getByTestId("project-remote-url")).toHaveText(R2);
   section = await reloadRemotes(page, projectA);
@@ -741,6 +821,45 @@ test("a selected-projects PAT covers its granted project only", async ({ page })
   await expect(page.getByTestId("new-project-save")).toBeDisabled();
 
   expect(forgeOps(R3, blockedMark)).toEqual([]);
+  await createForgeWorkflows(client, projectA);
+  const { status, options } = await api.forgeAutomation.query(sibling, deadline());
+  const runtime = options.runtimes[0];
+  const implement = options.workflows.find((w) => !w.isCollabWorkflow);
+  const converse = options.workflows.find((w) => w.isCollabWorkflow);
+  const member = options.members[0];
+  if (!status.authorityVersion || !runtime || !implement || !converse || !member)
+    throw new Error("Missing connection or seeded automation options");
+  await api.connectForgeAutomation.mutate(
+    {
+      ...sibling,
+      expectedEpoch: status.epoch,
+      expectedAuthorityVersion: status.authorityVersion,
+      runtimeId: runtime.id,
+      implementWorkflowId: implement.id,
+      converseWorkflowId: converse.id,
+      runAsUserId: member.id,
+    },
+    deadline(),
+  );
+  const active = (await api.forgeAutomation.query(sibling, deadline())).status;
+  if (!active.authorityVersion) throw new Error("Activation unavailable");
+  await api.setForgeRoutingDefault.mutate(
+    { ...sibling, expectedEpoch: active.epoch, expectedAuthorityVersion: active.authorityVersion },
+    deadline(),
+  );
+  expect((await api.forgeAutomation.query(sibling, deadline())).status.routingDefault).toEqual({
+    savedProjectId: projectA,
+    eligible: true,
+  });
+  await grantTo([projectB]);
+  const suspended = (await api.forgeAutomation.query(sibling, deadline())).status;
+  expect(suspended.state).toBe("suspended");
+  await api.disconnectForgeAutomation.mutate(
+    { ...sibling, expectedEpoch: suspended.epoch },
+    deadline(),
+  );
+  expect((await api.forgeAutomation.query(sibling, deadline())).status.choices).toBeNull();
+  await grantTo([projectA]);
   expect(
     await client.projectRemotes.get.query({ accountId, projectId: projectB }, deadline()),
   ).toMatchObject({ remotes: [] });

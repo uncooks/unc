@@ -4,6 +4,24 @@ import { RefreshCw } from "lucide-react";
 
 import { runtimeChoiceLabel, type RuntimePresentation } from "@/lib/runtime-choice";
 
+import {
+  useCutoverFence,
+  useFormActions,
+  useMissingProcedureRecheck,
+} from "@/hooks/use-remote-surfaces";
+import {
+  sameSnapshot,
+  useLifecycleAction,
+  useLifecycleReads,
+  type Attachment,
+} from "@/hooks/use-remote-lifecycle";
+import type {
+  ForgeAutomationChoices,
+  StoredForgeAutomationChoices,
+  ForgeAutomationFieldErrors,
+} from "@/lib/forge-automation";
+import { StaleRepositoryForm } from "../repository-cutover";
+import { openOwnSubview } from "./settings-modal-shell";
 import { useState } from "react";
 import { useEditorSubmission } from "@/hooks/use-editor-submission";
 import type { inferRouterOutputs } from "@trpc/server";
@@ -63,6 +81,9 @@ export function ForgeAutomationStatus({
   const subview = useSettingsSubview();
   const settings = useSettingsModal();
   const utils = trpc.useUtils();
+  const fence = useCutoverFence("remotes", false);
+  const actions = useFormActions();
+  const [guardError, setGuardError] = useState(false);
   const [reconnected, setReconnected] = useState(false);
   const connect = trpc.project.connectForgeAutomation.useMutation({
     onMutate: () => {
@@ -77,6 +98,7 @@ export function ForgeAutomationStatus({
       ]);
     },
   });
+  if (fence.stale) return <StaleRepositoryForm />;
   const status = query.data?.status;
   if (!status || (notice && status.ready && status.state === "configured")) return null;
   const configured = status.ready && status.choices !== null;
@@ -107,7 +129,7 @@ export function ForgeAutomationStatus({
           disabled={!status.ready || connect.isPending}
           onClick={() => {
             if (status.choices?.runtimeId) {
-              connect.mutate({
+              const input = {
                 projectId,
                 connectionKey: status.choices.connectionKey,
                 host: status.choices.host,
@@ -116,7 +138,15 @@ export function ForgeAutomationStatus({
                 implementWorkflowId: status.choices.implementWorkflowId,
                 converseWorkflowId: status.choices.converseWorkflowId,
                 runAsUserId: status.choices.runAsUserId,
-              });
+              };
+              void fence.ensure(actions.begin()).then(
+                () => {
+                  connect.mutate(input);
+                },
+                () => {
+                  setGuardError(true);
+                },
+              );
             } else openForm();
           }}
         >
@@ -162,7 +192,9 @@ export function ForgeAutomationStatus({
         Loops up to date
       </span>
     ) : null;
-  const error = connect.error ? (
+  const error = guardError ? (
+    <p role="alert">Check repository setup and try again.</p>
+  ) : connect.error ? (
     <span role="alert" className="block text-destructive">
       {connect.error.message}
     </span>
@@ -219,42 +251,97 @@ function ForgeAutomationForm({
   initial: Automation | undefined;
   onDone: () => void;
 }) {
-  const query = trpc.project.forgeAutomation.useQuery({ projectId }, { initialData: initial });
-  const choices = initial?.status?.choices;
-  const [saved, setSaved] = useState(
-    choices && {
-      runtimeId: choices.runtimeId,
-      implementWorkflowId: choices.implementWorkflowId,
-      converseWorkflowId: choices.converseWorkflowId,
-      runAsUserId: choices.runAsUserId,
-    },
+  const fence = useCutoverFence("remotes", false);
+  const actions = useFormActions();
+  const [guardError, setGuardError] = useState(false);
+  const query = trpc.project.forgeAutomation.useQuery(
+    { projectId },
+    { initialData: initial, enabled: !fence.stale },
   );
+  const utils = trpc.useUtils();
+  const connect = trpc.project.connectForgeAutomation.useMutation();
+  if (fence.stale) return <StaleRepositoryForm onClose={onDone} />;
+  if (!query.data) return <SettingsLoading />;
+  const { status, options } = query.data;
+  if (!status) return <p>This project has no repository.</p>;
+  return (
+    <ChoiceEditor
+      editorKey={projectId}
+      status={status}
+      options={options}
+      summary={initial?.status?.summary}
+      saved={choiceIds(initial?.status?.choices)}
+      onDone={onDone}
+      fieldsError={connect.error?.data?.forgeAutomationFields}
+      reset={connect.reset}
+      error={
+        guardError
+          ? "Check repository setup and try again."
+          : connect.error?.data?.forgeAutomationFields
+            ? undefined
+            : connect.error?.message
+      }
+      save={async (values, saved) => {
+        if (!status.repositoryId) return false;
+        try {
+          await fence.ensure(actions.begin());
+        } catch {
+          setGuardError(true);
+          return false;
+        }
+        await connect.mutateAsync({
+          projectId,
+          connectionKey: status.connectionKey,
+          host: status.host,
+          repositoryId: status.repositoryId,
+          ...values,
+          expectedChoices: saved,
+        });
+        await Promise.all([
+          utils.project.forgeAutomation.invalidate({ projectId }),
+          utils.loop.list.invalidate({ projectId }),
+          utils.loop.get.invalidate(undefined, { refetchType: "all" }),
+        ]);
+        return true;
+      }}
+    />
+  );
+}
+
+function choiceIds(value?: StoredForgeAutomationChoices | null) {
+  if (!value) return undefined;
+  const { runtimeId, implementWorkflowId, converseWorkflowId, runAsUserId } = value;
+  return { runtimeId, implementWorkflowId, converseWorkflowId, runAsUserId };
+}
+function ChoiceEditor({
+  editorKey,
+  status,
+  options,
+  summary,
+  saved,
+  onDone,
+  fieldsError,
+  error,
+  reset,
+  save,
+}: {
+  editorKey: string;
+  status: Pick<Status, "invalidFields" | "ready" | "repositoryPath" | "connectionLabel">;
+  options: Automation["options"];
+  summary?: Status["summary"];
+  saved?: StoredForgeAutomationChoices;
+  onDone: () => void;
+  fieldsError?: ForgeAutomationFieldErrors | null;
+  error?: string;
+  reset: () => void;
+  save: (values: ForgeAutomationChoices, saved?: StoredForgeAutomationChoices) => Promise<boolean>;
+}) {
   const [runtimeId, setRuntimeId] = useState(saved?.runtimeId ?? "");
   const [implementWorkflowId, setImplementWorkflowId] = useState(saved?.implementWorkflowId ?? "");
   const [converseWorkflowId, setConverseWorkflowId] = useState(saved?.converseWorkflowId ?? "");
   const [runAsUserId, setRunAsUserId] = useState(saved?.runAsUserId ?? "");
-  const utils = trpc.useUtils();
-  const submission = useEditorSubmission(`forge-automation:${projectId}`);
+  const submission = useEditorSubmission("forge-automation:" + editorKey);
   const pending = submission.asyncProps["data-async"] === "saving";
-  const connect = trpc.project.connectForgeAutomation.useMutation({
-    onSuccess: async (_result, input) => {
-      setSaved({
-        runtimeId: input.runtimeId,
-        implementWorkflowId: input.implementWorkflowId,
-        converseWorkflowId: input.converseWorkflowId,
-        runAsUserId: input.runAsUserId,
-      });
-      await Promise.all([
-        utils.project.forgeAutomation.invalidate({ projectId }),
-        utils.loop.list.invalidate({ projectId }),
-        utils.loop.get.invalidate(undefined, { refetchType: "all" }),
-      ]);
-      if (submission.matches()) onDone();
-    },
-  });
-  if (!query.data) return <SettingsLoading />;
-  const { status, options } = query.data;
-  if (!status) return <p>This project has no repository.</p>;
   const savedErrors = status.invalidFields;
   const errors = {
     runtime: runtimeId === (saved?.runtimeId ?? "") ? savedErrors.runtime : undefined,
@@ -265,7 +352,7 @@ function ForgeAutomationForm({
     converseWorkflow:
       converseWorkflowId === saved?.converseWorkflowId ? savedErrors.converseWorkflow : undefined,
     runAs: runAsUserId === saved?.runAsUserId ? savedErrors.runAs : undefined,
-    ...connect.error?.data?.forgeAutomationFields,
+    ...fieldsError,
   };
   const hasFieldErrors = Object.values(errors).some(Boolean);
   const fields = [
@@ -279,7 +366,7 @@ function ForgeAutomationForm({
       placeholder: "Choose runtime",
       empty: "",
       savedValue: saved?.runtimeId,
-      savedLabel: initial?.status?.summary?.runtime,
+      savedLabel: summary?.runtime,
     },
     {
       key: "implementWorkflow",
@@ -291,7 +378,7 @@ function ForgeAutomationForm({
       placeholder: "Choose code workflow",
       empty: "Create a standard workflow first.",
       savedValue: saved?.implementWorkflowId,
-      savedLabel: initial?.status?.summary?.codeWorkflow,
+      savedLabel: summary?.codeWorkflow,
     },
     {
       key: "converseWorkflow",
@@ -303,7 +390,7 @@ function ForgeAutomationForm({
       placeholder: "Choose conversation workflow",
       empty: "Create a collab workflow first.",
       savedValue: saved?.converseWorkflowId,
-      savedLabel: initial?.status?.summary?.conversationWorkflow,
+      savedLabel: summary?.conversationWorkflow,
     },
     {
       key: "runAs",
@@ -316,7 +403,7 @@ function ForgeAutomationForm({
       placeholder: "Choose member",
       empty: "Add an organization member first.",
       savedValue: saved?.runAsUserId,
-      savedLabel: initial?.status?.summary?.runAs,
+      savedLabel: summary?.runAs,
     },
   ] satisfies {
     key: ForgeAutomationField;
@@ -336,30 +423,17 @@ function ForgeAutomationForm({
       data-testid="forge-automation-form"
       onSubmit={(event) => {
         event.preventDefault();
-        const { repositoryId } = status;
-        if (!repositoryId || pending) return;
-        submission.submit(() =>
-          connect.mutateAsync({
-            projectId,
-            connectionKey: status.connectionKey,
-            host: status.host,
-            repositoryId,
-            runtimeId,
-            implementWorkflowId,
-            converseWorkflowId,
-            runAsUserId,
-            ...(saved
-              ? {
-                  expectedChoices: {
-                    runtimeId: saved.runtimeId,
-                    implementWorkflowId: saved.implementWorkflowId,
-                    converseWorkflowId: saved.converseWorkflowId,
-                    runAsUserId: saved.runAsUserId,
-                  },
-                }
-              : {}),
-          }),
-        );
+        if (pending) return;
+        submission.submit(async () => {
+          if (
+            (await save(
+              { runtimeId, implementWorkflowId, converseWorkflowId, runAsUserId },
+              saved,
+            )) &&
+            submission.matches()
+          )
+            onDone();
+        });
       }}
     >
       <SettingsRow
@@ -380,13 +454,14 @@ function ForgeAutomationForm({
           <div className="w-full min-w-0 sm:w-64 sm:shrink-0">
             {field.options.length || field.value ? (
               <Select
+                disabled={pending}
                 value={field.value}
                 onValueChange={(value) => {
                   if (value && value !== field.value) {
                     submission.changed();
                     field.change(value);
                   }
-                  if (!pending) connect.reset();
+                  if (!pending) reset();
                 }}
               >
                 <SelectTrigger
@@ -441,9 +516,9 @@ function ForgeAutomationForm({
           </div>
         </SettingsRow>
       ))}
-      {connect.error && !connect.error.data?.forgeAutomationFields ? (
+      {error ? (
         <p role="alert" className="text-13 text-destructive">
-          {connect.error.message}
+          {error}
         </p>
       ) : null}
       <SettingsFormActions
@@ -460,5 +535,298 @@ function ForgeAutomationForm({
         }
       />
     </form>
+  );
+}
+
+type RemoteAutomation = inferRouterOutputs<AppRouter>["projectRemotes"]["forgeAutomation"];
+function useForgeActions(target: Attachment, initial?: RemoteAutomation) {
+  const { projectId } = target;
+  const utils = trpc.useUtils();
+  const client = utils.client.projectRemotes;
+  const query = trpc.projectRemotes.forgeAutomation.useQuery(target, {
+    retry: false,
+    staleTime: 0,
+    refetchOnMount: "always",
+  });
+  useMissingProcedureRecheck(query.error);
+  const capabilities = trpc.directory.integrationCapabilities.useQuery({ projectId });
+  const canManage = !!capabilities.data?.canManage && !capabilities.error;
+  const { forge } = useLifecycleReads(target);
+  const action = useLifecycleAction("forge", async () => {
+    await Promise.all([
+      utils.loop.list.invalidate({ projectId }),
+      utils.loop.get.invalidate(undefined, { refetchType: "all" }),
+      utils.projectRemotes.forgeAutomation.invalidate({ accountId: target.accountId }),
+      utils.directory.integrationCapabilities.invalidate({ projectId }),
+    ]);
+    await forge();
+  });
+  const status = (initial ?? query.data)?.status;
+  const stale =
+    action.stale || !!(initial && query.data && !sameSnapshot(initial.status, query.data.status));
+  const verify = async () =>
+    !!status && canManage && !stale && sameSnapshot(status, (await forge()).status);
+  const expectedEpoch = status?.epoch ?? "";
+  const bound = {
+    ...target,
+    expectedEpoch,
+    expectedAuthorityVersion: status?.authorityVersion ?? "",
+  };
+  const connect = trpc.projectRemotes.connectForgeAutomation.useMutation();
+  const save = (values: ForgeAutomationChoices, expectedChoices?: StoredForgeAutomationChoices) =>
+    action.run(verify, async () => {
+      await connect.mutateAsync({ ...bound, ...values, expectedChoices });
+      return "";
+    });
+  const disconnect = () =>
+    action.run(verify, async () => {
+      await client.disconnectForgeAutomation.mutate({ ...target, expectedEpoch });
+      return "";
+    });
+  const elect = () =>
+    action.run(verify, async () => {
+      await client.setForgeRoutingDefault.mutate(bound);
+      return "";
+    });
+  const blocked = action.failed || query.error;
+  const feedback = blocked ? (
+    <div role="alert" className="text-13">
+      Couldn’t check Forge settings.{" "}
+      <button
+        className="btn btn-ghost"
+        type="button"
+        disabled={action.pending}
+        onClick={() => {
+          void action.run();
+        }}
+      >
+        Check again
+      </button>
+    </div>
+  ) : action.message ? (
+    <p className="text-13 text-t2" role="status">
+      {action.message}
+    </p>
+  ) : null;
+  return {
+    query,
+    canManage,
+    stale,
+    blocked,
+    feedback,
+    save,
+    disconnect,
+    elect,
+    pending: action.pending,
+    connect,
+  };
+}
+
+function RemoteEditor({
+  target,
+  initial,
+  onDone,
+}: {
+  target: Attachment;
+  initial: RemoteAutomation;
+  onDone: () => void;
+}) {
+  const form = useForgeActions(target, initial);
+  if (form.stale) return <StaleRepositoryForm onClose={onDone} />;
+  if (form.blocked) return form.feedback;
+  if (!form.canManage) return <p>Ask an organization admin to configure automation.</p>;
+  return (
+    <>
+      {form.feedback}
+      <ChoiceEditor
+        editorKey={target.remoteId}
+        status={initial.status}
+        options={initial.options}
+        saved={choiceIds(initial.status.choices)}
+        onDone={onDone}
+        fieldsError={form.connect.error?.data?.forgeAutomationFields}
+        reset={form.connect.reset}
+        save={form.save}
+      />
+    </>
+  );
+}
+
+function remoteDescription({ status, options }: RemoteAutomation) {
+  const c = status.choices;
+  if (status.state === "suspended")
+    return "Automation suspended. Review the connection before configuring again, or disconnect.";
+  if (!status.ready) return "Check repository identity and access in Integrations first.";
+  if (!c)
+    return "Forge automation not configured. Choose a runtime, workflows and member to activate forge automation.";
+  return (
+    <>
+      <span className="block">
+        Connection defaults: Runtime:{" "}
+        {options.runtimes.find((r) => r.id === c.runtimeId)?.name ?? "Unavailable"} · Code:{" "}
+        {options.workflows.find((w) => w.id === c.implementWorkflowId)?.name ?? "Unavailable"}
+      </span>
+      <span className="block">
+        Conversation:{" "}
+        {options.workflows.find((w) => w.id === c.converseWorkflowId)?.name ?? "Unavailable"} · Run
+        as: {options.members.find((m) => m.id === c.runAsUserId)?.name ?? "Unavailable"}
+      </span>
+    </>
+  );
+}
+
+export function RemoteForge({ target, notice }: { target: Attachment; notice?: string }) {
+  const { accountId, projectId, remoteId } = target;
+  const settings = useSettingsModal();
+  const subview = useSettingsSubview();
+  const form = useForgeActions(target);
+  const data = form.query.data;
+  const election = data?.status.routingDefault;
+  const peers = trpc.projectRemotes.list.useQuery(
+    { accountId },
+    { enabled: !notice && !!election?.savedProjectId && election.savedProjectId !== projectId },
+  );
+  if (form.stale) return <StaleRepositoryForm />;
+  if (form.blocked) return form.feedback;
+  if (!data) return notice ? null : <SettingsLoading />;
+  const { status } = data;
+  const configured = status.state === "configured";
+  const description = remoteDescription(data);
+  const invalid = Object.values(status.invalidFields).join(" ");
+  if (notice)
+    return configured ? null : (
+      <SettingsAttentionCallout className="my-3" data-testid="forge-automation-notice">
+        <div className="flex flex-col items-start gap-2 text-13 wrap-anywhere">
+          <strong>
+            {notice} · {status.repositoryPath}
+          </strong>
+          <div>
+            {description} {invalid}
+          </div>
+          <button
+            type="button"
+            className="btn btn-attention"
+            onClick={() => {
+              settings.openProjectSettings(projectId, "general", { remoteId, focus: "forge" });
+            }}
+          >
+            Repository &amp; Git
+          </button>
+        </div>
+      </SettingsAttentionCallout>
+    );
+  const selected = election?.savedProjectId === projectId;
+  const peer = peers.data?.find((p) => p.projectId === election?.savedProjectId);
+  function open() {
+    if (!subview || !data) return;
+    openOwnSubview({ open: subview.push, close: subview.pop }, (dismiss) => ({
+      isolateCovered: true,
+      title: "Connect forge automation",
+      content: <RemoteEditor key={remoteId} target={target} initial={data} onDone={dismiss} />,
+    }));
+  }
+  const saved = choiceIds(status.choices);
+  const busy = form.pending;
+  return (
+    <>
+      <SettingsRow
+        label="Forge automation"
+        data-testid="forge-automation-row"
+        className="max-sm:flex-col max-sm:items-stretch max-sm:gap-1.5"
+        description={
+          <>
+            {description}
+            {!form.canManage ? (
+              <span className="block">Ask an organization admin to manage automation.</span>
+            ) : null}
+            {election && (configured || election.savedProjectId) ? (
+              <span className="block wrap-anywhere">
+                Forge destination:{" "}
+                {election.savedProjectId
+                  ? (selected ? "this project" : (peer?.slug ?? "another project")) +
+                    (election.eligible ? " · eligible" : " · not eligible")
+                  : "none selected"}
+                . This routes new Forge work for this repository only. It does not change the Git
+                default.
+              </span>
+            ) : null}
+          </>
+        }
+      >
+        {form.canManage ? (
+          <span className="flex max-w-full flex-wrap gap-2 sm:max-w-64 sm:justify-end">
+            {configured && saved?.runtimeId ? (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                data-testid="forge-automation-configure"
+                disabled={busy}
+                onClick={() => {
+                  if (saved.runtimeId)
+                    void form.save({ ...saved, runtimeId: saved.runtimeId }, saved);
+                }}
+              >
+                <PendingIcon pending={busy} icon={RefreshCw} />
+                Reconnect
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="btn btn-ghost"
+              data-testid={
+                saved && status.state !== "suspended"
+                  ? "forge-automation-change"
+                  : "forge-automation-configure"
+              }
+              disabled={!status.ready || busy}
+              onClick={open}
+            >
+              {saved && status.state !== "suspended" ? "Change" : "Configure"}
+            </button>
+            {saved ? (
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={busy}
+                onClick={() => {
+                  void form.disconnect();
+                }}
+              >
+                Disconnect
+              </button>
+            ) : null}
+            {configured ? (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={() => {
+                  settings.setTab("loops");
+                }}
+              >
+                Edit loops
+              </button>
+            ) : null}
+            {configured && election && !selected ? (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                disabled={busy}
+                onClick={() => {
+                  void form.elect();
+                }}
+              >
+                Set Forge destination
+              </button>
+            ) : null}
+          </span>
+        ) : null}
+      </SettingsRow>
+      {form.feedback}
+      {invalid ? (
+        <SettingsAttentionCallout data-testid="forge-automation-invalid">
+          {invalid}
+        </SettingsAttentionCallout>
+      ) : null}
+    </>
   );
 }

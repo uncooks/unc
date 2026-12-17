@@ -467,6 +467,41 @@ async function currentPrepared(tx: Tx, prepared: PreparedRemoteHookAdmin, restor
   return row;
 }
 
+function compensationFilter(row: RemoteRef) {
+  return and(
+    eq(cleanups.remoteId, row.remoteId),
+    eq(cleanups.remoteProjectId, row.projectId),
+    eq(cleanups.accountId, row.accountId),
+    isNull(cleanups.installedGeneration),
+    sql`(${cleanups.completedAt} IS NULL OR (${cleanups.manualBlock} IS NOT NULL AND ${cleanups.manualResolution} IS NULL))`,
+  );
+}
+
+/** The journal may transfer an unknown provider result to compensation. */
+export async function registrationPending(db: AppDbOrTx, ref: RemoteRef) {
+  const [attempt] = await db
+    .select({ id: attempts.id })
+    .from(attempts)
+    .where(
+      and(
+        eq(attempts.remoteId, ref.remoteId),
+        eq(attempts.projectId, ref.projectId),
+        eq(attempts.purpose, "register"),
+        ne(attempts.state, "retired"),
+        isNull(attempts.manualBlock),
+        isNull(attempts.manualResolution),
+      ),
+    )
+    .limit(1);
+  if (attempt) return true;
+  const [cleanup] = await db
+    .select({ id: cleanups.id })
+    .from(cleanups)
+    .where(and(compensationFilter(ref), isNull(cleanups.manualBlock)))
+    .limit(1);
+  return !!cleanup;
+}
+
 async function readManualBlock(
   db: AppDbOrTx,
   ref: RemoteRef,
@@ -760,15 +795,7 @@ export function createRemoteHookRegistration(
         .select({ work: cleanups, proof: attempts })
         .from(cleanups)
         .leftJoin(attempts, eq(attempts.id, cleanups.id))
-        .where(
-          and(
-            eq(cleanups.remoteId, row.id),
-            eq(cleanups.remoteProjectId, row.projectId),
-            eq(cleanups.accountId, row.accountId),
-            isNull(cleanups.installedGeneration),
-            sql`(${cleanups.completedAt} IS NULL OR (${cleanups.manualBlock} IS NOT NULL AND ${cleanups.manualResolution} IS NULL))`,
-          ),
-        )
+        .where(compensationFilter(ref))
         .orderBy(cleanups.createdAt, cleanups.id)
         .for("update", { of: cleanups });
       for (const { work, proof } of compensations) {
@@ -1385,9 +1412,17 @@ async function rearmAfterResolution(tx: Tx, row: Remote, ref: RemoteRef) {
 }
 
 async function acknowledgeManualResolution(db: AppDb, input: RemoteHookManualResolutionInput) {
-  return db.transaction((tx) => acknowledgeInTransaction(tx, input));
+  return db.transaction((tx) => settleManual(tx, input, "operator"));
 }
 async function acknowledgeInTransaction(tx: Tx, input: RemoteHookManualResolutionInput) {
+  return settleManual(tx, input, "browser");
+}
+
+async function settleManual(
+  tx: Tx,
+  input: RemoteHookManualResolutionInput,
+  path: "operator" | "browser",
+) {
   const account = await lockAccountDeletionAuthority(tx, input.accountId);
   const [actor] = await tx
     .select({ role: members.role })
@@ -1411,6 +1446,7 @@ async function acknowledgeInTransaction(tx: Tx, input: RemoteHookManualResolutio
       current.dispatchLive ||
       !["unknown", "failed"].includes(current.attempt.state) ||
       current.attempt.manualBlock?.generation !== input.generation ||
+      (path === "browser" && current.attempt.provider === "github" && !current.attempt.webhookId) ||
       current.attempt.manualResolution
     )
       return false;
@@ -1446,6 +1482,9 @@ async function acknowledgeInTransaction(tx: Tx, input: RemoteHookManualResolutio
     !current ||
     current.live ||
     current.cleanup.manualBlock?.generation !== input.generation ||
+    (path === "browser" &&
+      current.cleanup.provider === "github" &&
+      (!!current.cleanup.registrationId || !current.cleanup.hookId)) ||
     current.cleanup.manualResolution ||
     (current.cleanup.outcome && current.cleanup.outcome !== "gave_up")
   )

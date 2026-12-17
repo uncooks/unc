@@ -25,6 +25,7 @@ import { captureBackgroundErrors } from "./helpers/background-errors";
 import { startFakeGitLabProvider, type FakeGitLabProvider } from "./helpers/fake-gitlab";
 import {
   ACCESS_DENIED_MESSAGE,
+  createForgeWorkflows,
   RemoteFixtures,
   SETUP_CHANGED_MESSAGE,
   createRealProject,
@@ -2063,7 +2064,364 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     }
   });
 
+  test("attachment notices stream, open only B and clear; missing targets never open A", async ({
+    page,
+  }) => {
+    const f = await start(page);
+    f.surfaces.hooks = true;
+    f.surfaces.forge = true;
+    const project = await realProject(page, "notice");
+    f.seedRemote(project, { name: "origin", repoUrl: repoUrl("first") });
+    const b = f.seedRemote(project, { name: "second", repoUrl: "https://gitlab.com/group/notice" });
+    const hook = f.hook(project.id, b);
+    hook.failure = "token_invalid";
+    await page.addInitScript(() => {
+      window.WebSocket = class extends WebSocket {
+        constructor(url: string | URL, protocols?: string | string[]) {
+          super(url, protocols);
+          if (new URL(this.url).pathname === "/ws/user")
+            window.addEventListener("testNotice", (e) => {
+              this.dispatchEvent(
+                new MessageEvent("message", { data: (e as CustomEvent<string>).detail }),
+              );
+            });
+        }
+      };
+    });
+    await page.goto("/home");
+    await expect.poll(() => f.userSocketReady, { timeout: UI_TIMEOUT }).toBe(true);
+    const notice = {
+      kind: "webhookRegistrationFailed",
+      key: "hook:" + b,
+      level: "warning",
+      message: "Review the secondary hook",
+      fingerprint: "token_invalid",
+      action: {
+        type: "projectSettings",
+        projectId: project.id,
+        tab: "general",
+        focus: "webhook",
+        remoteId: b,
+        label: "Open webhook settings",
+      },
+    } as const;
+    let issued = Date.now();
+    const push = (notices: import("@/lib/notices").Notice[]) =>
+      page.evaluate(
+        (data) => {
+          window.dispatchEvent(new CustomEvent("testNotice", { detail: data }));
+        },
+        JSON.stringify({
+          type: "noticesChanged",
+          accountId: seed.organizationId,
+          issuedAt: new Date(++issued),
+          notices,
+        }),
+      );
+    await push([
+      {
+        ...notice,
+        message: "Old project token advice",
+        action: { ...notice.action, remoteId: undefined },
+      },
+      notice,
+    ]);
+    const card = page.getByTestId("notice-bar");
+    await expect(card).toContainText(notice.message);
+    await page.getByTestId("notice-bar-action").press("Enter");
+    const panel = page.getByTestId("project-remote-manage");
+    await expect(panel).toContainText("Renew the original token");
+    hook.failure = null;
+    hook.canManage = false;
+    hook.canRegister = false;
+    await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
+    await expect(panel).toContainText("Ask an organization admin to manage this webhook");
+    await expect(panel.getByTestId("settings-webhook-setup")).toHaveCount(0);
+    await push([]);
+    await expect(card).toHaveCount(0);
+    await page.getByTestId("settings-modal-back").click();
+    await switchTab(page, "desktop", "loops", "Loops");
+    const link = page
+      .getByTestId("forge-automation-notice")
+      .filter({ hasText: "group/notice" })
+      .getByRole("button");
+    await expect(link).toBeVisible();
+    f.retire(project.id, "second");
+    await link.click();
+    await expect(
+      page.getByText("This repository is no longer available. Check settings again."),
+    ).toBeVisible();
+    await expect(panel).toHaveCount(0);
+    expect(f.callsTo("projectRemotes.registerHook")).toHaveLength(0);
+  });
+
+  test("attachment recovery keeps unknown GitHub blocked and interrupted replacement unconfirmed", async ({
+    page,
+  }) => {
+    const f = await start(page);
+    f.surfaces.hooks = true;
+    const project = await realProject(page, "blocked");
+    const id = f.seedRemote(project, { name: "origin", repoUrl: repoUrl("orphan") });
+    const hook = f.hook(project.id, id);
+    hook.source = null;
+    hook.isSet = false;
+    hook.manualBlock = {
+      generation: crypto.randomUUID(),
+      code: "registration_unconfirmed",
+      owner: { kind: "registration", attemptId: crypto.randomUUID() },
+    };
+    hook.recovery = {
+      provider: "github",
+      registrar: "git_pat",
+      integrationId: "original",
+      repositoryId: "432",
+      host: "github.com",
+      hookId: null,
+      marker: null,
+    };
+    await openSettings(page, project.id, "desktop");
+    const section = await remotesSection(page);
+    await expect(section).toContainText("Absence from the hook list is not proof");
+    await expect(section.getByRole("button", { name: "Verify manually" })).toHaveCount(0);
+    hook.manualBlock = null;
+    hook.recovery = null;
+    hook.isSet = true;
+    hook.source = "remote";
+    hook.canRegister = true;
+    hook.replacementPending = true;
+    await section.getByRole("button", { name: "Check again" }).click();
+    const setup = section.getByTestId("settings-webhook-setup");
+    await expect(setup).toHaveText("Re-register");
+    f.failAfterCommit("registerHook", "error");
+    await setup.click();
+    await expect(section).toContainText("Change not confirmed");
+    await expect(section).toContainText("Replacement pending");
+    await expect(section).toContainText("Registered");
+    await expect(page.getByText("Webhook registered", { exact: true })).toHaveCount(0);
+    await expect(setup).toHaveCount(0);
+    expect(f.callsTo("projectRemotes.acknowledgeHook")).toHaveLength(0);
+  });
+
+  test("attachment contract blocks a retained scalar Configure on partial switch", async ({
+    page,
+  }) => {
+    const f = await start(page);
+    f.surfaces = { ...SURFACES_OFF };
+    const slug = uniqueSlug("partial");
+    const url = repoUrl(slug);
+    const client = createTrpcClient(
+      projectBaseURL(),
+      (await page.context().cookies()).map((c) => c.name + "=" + c.value).join("; "),
+    );
+    const project = await createRealProject(page, {
+      accountId: seed.organizationId,
+      slug,
+      repoUrl: url,
+      defaultBranch: LEGACY_BRANCH,
+      gitProvider: "github",
+      gitToken: await sealForAccount(client, seed.organizationId, "synthetic-legacy-pat", url),
+    });
+    await createForgeWorkflows(client, project.id);
+    f.seedRemote(project, { name: "origin", repoUrl: url });
+    await openSettings(page, project.id, "desktop");
+    await page.getByTestId("forge-automation-configure").click();
+    const editor = page.getByTestId("forge-automation-form");
+    for (const key of ["runtime", "implementWorkflow", "converseWorkflow", "runAs"]) {
+      await editor.getByTestId("forge-" + key).click();
+      await page.getByRole("option").first().click({ timeout: UI_TIMEOUT });
+      await expect(page.getByRole("option")).toHaveCount(0);
+    }
+    f.surfaces.remotes = true;
+    await editor.getByRole("button", { name: "Connect", exact: true }).click();
+    await expect(page.getByTestId("stale-repository-form")).toBeVisible();
+    expect(f.callsTo("project.connectForgeAutomation")).toHaveLength(0);
+    expect(f.callsTo("projectRemotes.connectForgeAutomation")).toHaveLength(0);
+  });
+
   for (const viewport of VIEWPORTS) {
+    test(`attachment lifecycle: B stays selected through registration, Forge and removal (${viewport})`, async ({
+      page,
+    }) => {
+      const f = await start(page);
+      f.surfaces.hooks = true;
+      f.surfaces.forge = true;
+      const project = await realProject(page, "hooks");
+      const peer = await realProject(page, "peer");
+      const url = "https://gitlab.com/group/secondary";
+      f.grant(url, { kind: "pat", integrationId: "original", label: "Team token" });
+      const first = repoUrl("native");
+      f.grant(first, APP);
+      const a = f.seedRemote(project, { name: "origin", repoUrl: first });
+      const other = f.seedRemote(peer, { name: "origin", repoUrl: url });
+      await openSettings(page, project.id, viewport);
+      const section = await remotesSection(page);
+      await expect(section).toContainText("Delivered by GitHub App");
+      await expect(section.getByTestId("settings-webhook-setup")).toHaveCount(0);
+      await expect(section.getByTestId("forge-automation-configure")).toBeEnabled();
+      await section.evaluate((el) => {
+        el.scrollIntoView({ block: "start" });
+      });
+      await shot(page, "native-single", viewport, section);
+      await section.getByTestId("project-remote-edit").click();
+      const form = page.getByTestId("project-remote-form");
+      await form.getByTestId("project-remote-name").fill("second");
+      await form.getByTestId("project-remote-url-input").fill(url);
+      await expectCovered(form, "project-remote-coverage", "Team token");
+      await form.getByTestId("project-remote-submit").click();
+      const manage = section.getByTestId("project-remote-manage-second");
+      await expect(manage).toBeVisible();
+      const b = f.remotesOf(project.id).find((row) => row.name === "second")?.id;
+      if (!b) throw new Error("Missing B");
+      const panel = page.getByTestId("project-remote-manage");
+      const setup = panel.getByTestId("settings-webhook-setup");
+      await manage.press("Enter");
+      f.failAfterCommit("registerHook", "abort");
+      await setup.press("Enter");
+      await expect(panel).toContainText("Registration pending");
+      await openSettings(page, project.id, viewport);
+      await manage.press("Enter");
+      await expect(panel).toContainText("Registration pending");
+      await panel.getByRole("button", { name: "Check again" }).click();
+      await expect(panel.getByRole("button", { name: "Check again" })).toBeEnabled();
+      await expect(setup).toHaveCount(0);
+      const hook = f.hook(project.id, b);
+      Object.assign(hook, {
+        registrationPending: false,
+        isSet: true,
+        source: "remote",
+        registrarKind: "git_pat",
+        authentication: "signed",
+        canRegister: true,
+      });
+      await panel.getByRole("button", { name: "Check again" }).press("Enter");
+      await expect(setup).toHaveText("Re-register");
+      expect(inputsOf(f, "projectRemotes.registerHook")).toEqual([
+        expect.objectContaining({ projectId: project.id, remoteId: b }),
+      ]);
+      await panel.getByTestId("forge-automation-configure").press("Enter");
+      const editor = page.getByTestId("forge-automation-form");
+      for (const key of ["runtime", "implementWorkflow", "converseWorkflow", "runAs"]) {
+        await editor.getByTestId("forge-" + key).click();
+        await page.getByRole("option").first().click({ timeout: UI_TIMEOUT });
+        await expect(page.getByRole("option")).toHaveCount(0);
+      }
+      await editor.getByRole("button", { name: "Connect", exact: true }).press("Enter");
+      await expect(panel).toContainText("Reconnect");
+      await panel.getByRole("button", { name: "Set Forge destination" }).press("Enter");
+      await expect(panel).toContainText("this project · eligible");
+      expect(f.automation(peer.id, other).status.routingDefault).toEqual({
+        savedProjectId: project.id,
+        eligible: true,
+      });
+      await shot(page, "manage-connected", viewport, panel);
+      const status = f.automation(project.id, b).status;
+      await panel.getByTestId("forge-automation-change").click();
+      await expect(editor).toBeVisible();
+      status.authorityVersion = "b".repeat(64);
+      await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
+      await expect(editor).toHaveCount(0);
+      await expect(page.getByTestId("stale-repository-form")).toBeVisible();
+      expect(inputsOf(f, "projectRemotes.connectForgeAutomation")).toHaveLength(1);
+      await page.getByTestId("settings-modal-back").click();
+      await panel.getByTestId("forge-automation-configure").click();
+      await expect.poll(() => inputsOf(f, "projectRemotes.connectForgeAutomation").length).toBe(2);
+      await page.getByTestId("settings-modal-back").click();
+      await section.getByTestId("project-remote-set-default-second").click();
+      await section.getByTestId("project-remote-set-default-origin").click();
+      await expect(section.getByTestId("project-remote-set-default-second")).toBeEnabled();
+      status.state = "suspended";
+      status.ready = false;
+      status.authorityVersion = null;
+      await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
+      await switchTab(page, viewport, "loops", "Loops");
+      const notice = page.getByTestId("forge-automation-notice").filter({ hasText: "secondary" });
+      await expect(notice).toContainText("suspended");
+      await page.getByRole("button", { name: "Forge events" }).click();
+      await expect.poll(() => f.callsTo("loop.listProjectForgeEvents").length).toBeGreaterThan(0);
+      await page.getByTestId("settings-modal-back").click();
+      await notice.getByRole("button").press("Enter");
+      await expect(panel).toContainText(url);
+      await expect(panel.locator(`[id="forge-${b}"]`)).toBeFocused();
+      await page.keyboard.press("Tab");
+      await expect(panel.getByRole("button", { name: "Disconnect" })).toBeFocused();
+      await page.keyboard.press("Enter");
+      await expect(panel.getByRole("button", { name: "Disconnect" })).toHaveCount(0);
+      expect(inputsOf(f, "projectRemotes.disconnectForgeAutomation")).toEqual([
+        expect.objectContaining({ remoteId: b }),
+      ]);
+      expect(f.automation(peer.id, other).status.routingDefault?.eligible).toBe(false);
+      await page.getByTestId("settings-modal-back").click();
+      f.hookCleanup(project.id, "second", { kind: "pending", notBefore: null });
+      await section.getByTestId("project-remote-remove-second").click();
+      await page.getByTestId("project-remote-remove-submit").click();
+      const retirement = section.getByTestId("project-remote-retirement");
+      await expect(retirement).toContainText("Hook cleanup pending");
+      const owner = { kind: "cleanup" as const, cleanupId: "actual-blocker" };
+      const generation = crypto.randomUUID();
+      hook.manualBlock = {
+        generation: crypto.randomUUID(),
+        owner: { kind: "cleanup", cleanupId: "different-owner" },
+        code: "cleanup_unconfirmed",
+      };
+      if (!status.repositoryId) throw new Error("Missing repository ID");
+      f.hookCleanup(project.id, "second", {
+        kind: "manual",
+        block: { code: "credential_unavailable", generation },
+        owner,
+        recovery: {
+          provider: "gitlab",
+          host: "gitlab.com",
+          repositoryId: status.repositoryId,
+          registrar: "git_pat",
+          integrationId: "original",
+          hookId: "987",
+          marker: null,
+        },
+      });
+      await retirement.getByRole("button", { name: "Check again" }).click();
+      await expect(retirement).toContainText("actual-blocker");
+      await expect(retirement).not.toContainText("different-owner");
+      await retirement
+        .getByRole("button", { name: "Retry with original registrar" })
+        .press("Enter");
+      await expect(retirement).toContainText("Callback changed");
+      await retirement.getByRole("button", { name: "Verify manually" }).press("Enter");
+      await retirement.getByLabel("Verification evidence").fill("Audit reference 42");
+      const old = f.remotesOf(project.id).find((row) => row.id === b)?.cleanup;
+      if (old?.kind !== "manual") throw new Error("Missing manual recovery");
+      f.hookCleanup(project.id, "second", {
+        ...old,
+        block: { ...old.block, generation: crypto.randomUUID() },
+      });
+      await retirement.getByRole("button", { name: "Acknowledge cleanup" }).click();
+      await expect(retirement.getByLabel("Verification evidence")).toHaveCount(0);
+      expect(f.callsTo("projectRemotes.acknowledgeHook")).toHaveLength(0);
+      await retirement.getByRole("button", { name: "Verify manually" }).press("Enter");
+      await expect(retirement.getByLabel("Verification evidence")).toHaveValue("");
+      await retirement.getByLabel("Verification evidence").fill("Updated audit reference");
+      await retirement.evaluate((el) => {
+        el.scrollIntoView({ block: "center" });
+      });
+      await shot(page, "manual-cleanup", viewport, section);
+      await retirement.getByRole("button", { name: "Acknowledge cleanup" }).press("Enter");
+      await retirement.getByRole("button", { name: "Finish removal" }).press("Enter");
+      await expect(section).toContainText("Delivered by GitHub App");
+      expect(inputsOf(f, "projectRemotes.retryHook")).toEqual([
+        expect.objectContaining({ remoteId: b, generation, owner }),
+      ]);
+      expect(inputsOf(f, "projectRemotes.acknowledgeHook")).toEqual([
+        expect.objectContaining({ remoteId: b, owner }),
+      ]);
+      expect(inputsOf(f, "projectRemotes.registerHook")).toHaveLength(1);
+      expect(inputsOf(f, "project.setupWebhook")).toEqual([]);
+      expect(inputsOf(f, "project.connectForgeAutomation")).toEqual([]);
+      expect(f.remotesOf(project.id).find((row) => row.id === a)?.isDefault).toBe(true);
+      await section.getByTestId("project-remote-edit").click();
+      await page.getByTestId("project-remote-remove-origin").click();
+      await page.getByTestId("project-remote-remove-submit").click();
+      await expect(section.getByTestId("project-repo-less-note")).toBeVisible();
+    });
+
     test(`identity conflict requires served recovery and the reviewed admin version (${viewport})`, async ({
       page,
     }) => {

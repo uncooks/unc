@@ -30,7 +30,8 @@ import {
 } from "@/components/ui/settings";
 import { useSettingsSubview } from "./settings-modal-shell";
 import { LoopEditorView } from "./loop-editor";
-import { ForgeAutomationStatus } from "./forge-automation";
+import { useRemoteSurfaces } from "@/hooks/use-remote-surfaces";
+import { ForgeAutomationStatus, RemoteForge } from "./forge-automation";
 import { LoopEventsView } from "./loop-events";
 
 export type SettingsLoop = inferRouterOutputs<AppRouter>["loop"]["get"];
@@ -86,7 +87,18 @@ export function LoopSubscriptionAutomationWarning() {
 }
 export function ProjectSettingsLoops({ projectId }: { projectId: string }) {
   const loops = trpc.loop.list.useQuery({ projectId });
-  const automation = trpc.project.forgeAutomation.useQuery({ projectId });
+  const { surfaces } = useRemoteSurfaces();
+  const project = trpc.project.get.useQuery({ id: projectId }, { enabled: !!surfaces?.remotes });
+  const accountId = project.data?.accountId ?? "";
+  const remotes = trpc.projectRemotes.get.useQuery(
+    { accountId, projectId },
+    { enabled: !!surfaces?.remotes && !!accountId },
+  );
+  const attached = remotes.data?.remotes.filter((r) => r.state === "attached") ?? [];
+  const automation = trpc.project.forgeAutomation.useQuery(
+    { projectId },
+    { enabled: surfaces?.remotes === false },
+  );
   const catalog = trpc.loop.triggerCatalog.useQuery({ projectId });
   const destinations = trpc.loop.listDestinations.useQuery({ projectId });
   const workflows = trpc.workflow.list.useQuery({ projectId });
@@ -192,7 +204,7 @@ export function ProjectSettingsLoops({ projectId }: { projectId: string }) {
       }
       action={
         <div className="flex flex-wrap gap-2">
-          {automation.data?.status ? (
+          {(surfaces?.remotes ? attached.length > 0 : surfaces && automation.data?.status) ? (
             <button
               type="button"
               className="btn btn-ghost"
@@ -223,7 +235,17 @@ export function ProjectSettingsLoops({ projectId }: { projectId: string }) {
       }
     >
       <LoopSubscriptionAutomationWarning />
-      <ForgeAutomationStatus projectId={projectId} notice />
+      {surfaces?.remotes === false ? (
+        <ForgeAutomationStatus projectId={projectId} notice />
+      ) : surfaces?.remotes && surfaces.forge ? (
+        attached.map((remote) => (
+          <RemoteForge
+            key={remote.id}
+            target={{ projectId, accountId, remoteId: remote.id }}
+            notice={remote.name}
+          />
+        ))
+      ) : null}
       <div className="my-3 flex flex-wrap gap-2">
         <Input
           aria-label="Search loops"

@@ -51,7 +51,14 @@ export type NoticeLevel = (typeof NOTICE_LEVELS)[number];
  */
 export type NoticeAction =
   | { type: "accountSettings"; tab: string; label: string }
-  | { type: "projectSettings"; projectId: string; tab: "general"; focus: "webhook"; label: string }
+  | {
+      type: "projectSettings";
+      projectId: string;
+      tab: "general";
+      focus: "webhook";
+      remoteId?: string;
+      label: string;
+    }
   | { type: "externalFailureRetry"; noticeKey: string; label: string }
   | { type: "href"; href: string; label: string };
 

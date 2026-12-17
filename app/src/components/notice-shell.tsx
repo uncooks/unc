@@ -3,6 +3,7 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { NoticeCard, NOTICE_WELL_TONE } from "@/components/notice-bar";
 import { useNotices } from "@/contexts/notices";
+import { useRemoteSurfaces } from "@/hooks/use-remote-surfaces";
 import { useMounted } from "@/hooks/use-mounted";
 
 /**
@@ -16,7 +17,15 @@ import { useMounted } from "@/hooks/use-mounted";
  * `--banner-h` instead and nothing is ever obscured.
  */
 export function NoticeShell({ children }: { children: React.ReactNode }) {
-  const notices = useNotices();
+  const all = useNotices();
+  const { surfaces } = useRemoteSurfaces({
+    enabled: all.some((n) => n.kind === "webhookRegistrationFailed"),
+  });
+  const notices = all.filter(
+    (n) =>
+      n.kind !== "webhookRegistrationFailed" ||
+      (n.action?.type === "projectSettings" && !!n.action.remoteId === surfaces?.remotes),
+  );
   const notice = notices[0] ?? null;
 
   // Dismissal is server-confirmed — the card leaves when the pushed frame lands,

@@ -34,6 +34,7 @@ export const noticeWireSchema = z
           projectId: z.string(),
           tab: z.literal("general"),
           focus: z.literal("webhook"),
+          remoteId: z.string().optional(),
           label: z.string(),
         }),
         z.object({

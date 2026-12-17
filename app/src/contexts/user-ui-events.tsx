@@ -860,6 +860,8 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       add(utils.account.listDeletionOutcomes.invalidate());
       // Membership and credential coverage affect every derived validity projection.
       add(utils.project.forgeAutomation.invalidate());
+      add(utils.projectRemotes.hookStatus.invalidate(undefined, replaceColdRead));
+      add(utils.projectRemotes.forgeAutomation.invalidate(undefined, replaceColdRead));
       add(utils.loop.list.invalidate());
       add(utils.loop.get.invalidate());
       // A deleted link target leaves every source's link list.
@@ -882,6 +884,8 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       add(utils.directory.listProjectIntegrations.invalidate());
       add(utils.directory.getAccountIntegration.invalidate());
       add(utils.project.forgeAutomation.invalidate());
+      add(utils.projectRemotes.hookStatus.invalidate(undefined, replaceColdRead));
+      add(utils.projectRemotes.forgeAutomation.invalidate(undefined, replaceColdRead));
       add(utils.loop.list.invalidate());
       add(utils.loop.get.invalidate());
     }
@@ -927,6 +931,8 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       for (const projectId of workflowProjects) {
         add(utils.loop.list.invalidate({ projectId }));
         add(utils.project.forgeAutomation.invalidate({ projectId }));
+        add(utils.projectRemotes.hookStatus.invalidate({ projectId }, replaceColdRead));
+        add(utils.projectRemotes.forgeAutomation.invalidate({ projectId }, replaceColdRead));
         add(utils.workflow.matrix.invalidate({ projectId }));
         add(utils.workflow.get.invalidate({ projectId }));
         add(utils.workflow.childConfigs.invalidate({ projectId }, replaceColdRead));
@@ -955,6 +961,8 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
         add(utils.project.getWebhookStatus.invalidate({ id: projectId }));
         add(refreshEligibility(utils, projectId));
         add(utils.project.forgeAutomation.invalidate({ projectId }));
+        add(utils.projectRemotes.hookStatus.invalidate({ projectId }, replaceColdRead));
+        add(utils.projectRemotes.forgeAutomation.invalidate({ projectId }, replaceColdRead));
         add(utils.loop.list.invalidate({ projectId }));
         add(utils.task.agentSlice.invalidate({ projectId }));
         add(utils.task.joinableRolesSlice.invalidate({ projectId }));

@@ -14,6 +14,7 @@ import type { SealedSecretInput } from "@/lib/sealed-secret";
 import { parseUserSignalJson, type UserSignal } from "@/lib/user-event-wire";
 import { INTERNAL_SERVER_ERROR_MESSAGE } from "@/server/engine/messages/sentinels";
 import { repositoryCoordinates } from "@/server/git/repo-url";
+import type { createTrpcClient } from "./trpc-client";
 import type { AppRouter } from "@/server/trpc/router";
 
 /**
@@ -34,17 +35,7 @@ type RouterInputs = inferRouterInputs<AppRouter>;
 type RouterOutputs = inferRouterOutputs<AppRouter>;
 type Inputs = RouterInputs["projectRemotes"];
 type Outputs = RouterOutputs["projectRemotes"];
-export type RemoteProcedure = Exclude<
-  keyof Inputs,
-  | "forgeAutomation"
-  | "hookStatus"
-  | "registerHook"
-  | "retryHook"
-  | "acknowledgeHook"
-  | "connectForgeAutomation"
-  | "disconnectForgeAutomation"
-  | "setForgeRoutingDefault"
->;
+export type RemoteProcedure = keyof Inputs;
 type RemotesView = Outputs["get"];
 type RemoteRow = RemotesView["remotes"][number];
 type Connection = Outputs["coverage"];
@@ -204,6 +195,14 @@ export interface SeedRemote {
 
 function remoteProcedure(name: string): RemoteProcedure | null {
   const names: readonly RemoteProcedure[] = [
+    "forgeAutomation",
+    "hookStatus",
+    "registerHook",
+    "retryHook",
+    "acknowledgeHook",
+    "connectForgeAutomation",
+    "disconnectForgeAutomation",
+    "setForgeRoutingDefault",
     "list",
     "get",
     "setDefault",
@@ -380,6 +379,28 @@ export async function publishUserSignal(
   input: RouterInputs["e2e"]["publishUserSignal"],
 ): Promise<void> {
   await realCall(page, "e2e.publishUserSignal", "mutation", input);
+}
+
+export async function createForgeWorkflows(
+  client: ReturnType<typeof createTrpcClient>,
+  projectId: string,
+) {
+  const role = await client.role.create.mutate({
+    projectId,
+    name: "Coordinator",
+    description: "Forge automation",
+    systemPrompt: "Coordinate",
+    agent: { type: "claude", model: "sonnet" },
+  });
+  if (!role) throw new Error("Missing coordinator");
+  for (const isCollabWorkflow of [false, true])
+    await client.workflow.create.mutate({
+      projectId,
+      name: isCollabWorkflow ? "Conversation" : "Code",
+      coordinatorRoleId: role.id,
+      roleIds: [],
+      isCollabWorkflow,
+    });
 }
 
 export class RemoteFixtures {
@@ -972,7 +993,167 @@ export class RemoteFixtures {
     };
   }
 
+  private readonly hooks = new Map<string, Outputs["hookStatus"]>();
+  private readonly automations = new Map<string, Outputs["forgeAutomation"]>();
+  private readonly destinations = new Map<string, string>();
+  hook(projectId: string, remoteId: string) {
+    const project = this.requireProject(projectId);
+    const row = this.removalTarget(project, remoteId);
+    const app = row.gitProvider === "github";
+    const status: Outputs["hookStatus"] = this.hooks.get(remoteId) ?? {
+      version: this.version(project),
+      canManage: true,
+      canRegister: !app,
+      isSet: app,
+      source: app ? "github_app" : null,
+      authentication: null,
+      registrarKind: null,
+      registrationPending: false,
+      replacementPending: false,
+      failure: null,
+      manualBlock: null,
+      recovery: null,
+    };
+    status.version = this.version(project);
+    this.hooks.set(remoteId, status);
+    return status;
+  }
+  automation(projectId: string, remoteId: string) {
+    const project = this.requireProject(projectId);
+    const row = this.attachedTarget(project, remoteId);
+    const result: Outputs["forgeAutomation"] = this.automations.get(remoteId) ?? {
+      status: {
+        epoch: crypto.randomUUID(),
+        routingDefault: null,
+        authorityVersion: "a".repeat(64),
+        ready: true,
+        state: "unconfigured",
+        connectionKey: "pat",
+        host: new URL(row.repoUrl).host,
+        repositoryId: row.forgeRepoId,
+        repositoryPath: new URL(row.repoUrl).pathname.slice(1),
+        connectionLabel: "Team connection",
+        invalidFields: {},
+        choices: null,
+      },
+      options: {
+        runtimes: [{ id: "machine", name: "Runner", kind: "shared", assignee: null }],
+        workflows: [
+          { id: "code", name: "Code", isCollabWorkflow: false },
+          { id: "chat", name: "Conversation", isCollabWorkflow: true },
+        ],
+        members: [{ id: "owner", name: "Team owner", email: "owner@example.test" }],
+      },
+    };
+    const elected = this.destinations.get(row.repoUrl) ?? null;
+    const peer = elected
+      ? this.requireProject(elected).remotes.find(
+          (r) => r.repoUrl === row.repoUrl && r.state === "attached",
+        )
+      : null;
+    result.status.routingDefault = result.status.ready
+      ? {
+          savedProjectId: elected,
+          eligible: !!peer && this.automations.get(peer.id)?.status.state === "configured",
+        }
+      : null;
+    this.automations.set(remoteId, result);
+    return result;
+  }
   private readonly handlers: Handlers = {
+    hookStatus: ({ projectId, remoteId }) => Promise.resolve(this.hook(projectId, remoteId)),
+    registerHook: ({ projectId, remoteId, version }) => {
+      this.settingsAt(projectId, version);
+      const status = this.hook(projectId, remoteId);
+      if (!status.canRegister || status.registrationPending)
+        throw new Refusal("FORBIDDEN", "Not allowed");
+      status.registrationPending = true;
+      status.canRegister = false;
+      return Promise.resolve({ outcome: "pending" });
+    },
+    retryHook: ({ projectId, remoteId, owner, generation, version }) => {
+      const row = this.removalTarget(this.settingsAt(projectId, version), remoteId);
+      const block = row.cleanup;
+      if (
+        block?.kind !== "manual" ||
+        block.block.generation !== generation ||
+        JSON.stringify(block.owner) !== JSON.stringify(owner)
+      )
+        throw new Refusal("CONFLICT", SETUP_CHANGED_MESSAGE);
+      row.cleanup = {
+        ...block,
+        block: { generation: crypto.randomUUID(), code: "callback_changed" },
+      };
+      return Promise.resolve({ queued: true });
+    },
+    acknowledgeHook: ({ projectId, remoteId, owner, generation, version }) => {
+      const row = this.removalTarget(this.settingsAt(projectId, version), remoteId);
+      const block = row.cleanup;
+      if (
+        block?.kind !== "manual" ||
+        block.block.generation !== generation ||
+        JSON.stringify(block.owner) !== JSON.stringify(owner)
+      )
+        throw new Refusal("CONFLICT", SETUP_CHANGED_MESSAGE);
+      row.cleanup = { kind: "settled" };
+      return Promise.resolve({ resolved: true });
+    },
+    forgeAutomation: ({ projectId, remoteId }) =>
+      Promise.resolve(this.automation(projectId, remoteId)),
+    connectForgeAutomation: ({
+      projectId,
+      remoteId,
+      expectedEpoch,
+      expectedAuthorityVersion,
+      runtimeId,
+      implementWorkflowId,
+      converseWorkflowId,
+      runAsUserId,
+    }) => {
+      const { status } = this.automation(projectId, remoteId);
+      if (
+        !status.ready ||
+        status.epoch !== expectedEpoch ||
+        status.authorityVersion !== expectedAuthorityVersion
+      )
+        throw new Refusal("CONFLICT", SETUP_CHANGED_MESSAGE);
+      status.state = "configured";
+      status.epoch = crypto.randomUUID();
+      if (!status.repositoryId) throw new Error("Missing repository ID");
+      status.choices = {
+        provider: status.host === "github.com" ? "github" : "gitlab",
+        host: status.host,
+        connectionKey: "pat",
+        repositoryId: status.repositoryId,
+        runtimeId,
+        implementWorkflowId,
+        converseWorkflowId,
+        runAsUserId,
+      };
+      return Promise.resolve({ configured: true, epoch: status.epoch });
+    },
+    disconnectForgeAutomation: ({ projectId, remoteId, expectedEpoch }) => {
+      const { status } = this.automation(projectId, remoteId);
+      if (status.epoch !== expectedEpoch) throw new Refusal("CONFLICT", SETUP_CHANGED_MESSAGE);
+      status.state = "unconfigured";
+      status.choices = null;
+      status.epoch = crypto.randomUUID();
+      return Promise.resolve({ disconnected: true, epoch: status.epoch });
+    },
+    setForgeRoutingDefault: ({ projectId, remoteId, expectedEpoch, expectedAuthorityVersion }) => {
+      const { status } = this.automation(projectId, remoteId);
+      if (
+        status.state !== "configured" ||
+        status.epoch !== expectedEpoch ||
+        status.authorityVersion !== expectedAuthorityVersion
+      )
+        throw new Refusal("CONFLICT", SETUP_CHANGED_MESSAGE);
+      this.destinations.set(
+        this.attachedTarget(this.requireProject(projectId), remoteId).repoUrl,
+        projectId,
+      );
+      return Promise.resolve({ updated: true });
+    },
     list: async ({ accountId }) => {
       this.assertAccount(accountId);
       return (await this.realProjects(accountId)).map((project) => this.view(project));
@@ -1006,8 +1187,9 @@ export class RemoteFixtures {
       this.assertAccount(accountId);
       const project = this.settingsAt(projectId, version);
       const target = this.removalTarget(project, remoteId);
+      const status = target.state === "retiring" ? target.cleanup : null;
       return Promise.resolve({
-        retirement: target.state === "retiring" ? (target.cleanup ?? null) : null,
+        retirement: status?.kind === "manual" ? { recovery: null, ...status } : (status ?? null),
         blockers: this.blockers(project, target),
       });
     },

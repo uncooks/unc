@@ -2,10 +2,22 @@ import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { protectedProcedure } from "@/server/trpc/init";
 import type { Tx } from "@/server/task-state/tx";
-import { publishProjectChanged } from "@/server/engine/user-signals";
+import { and, eq } from "drizzle-orm";
+import {
+  projectHookCleanups as cleanups,
+  projectWebhookRegistrations as attempts,
+} from "@/server/db/schema";
+import type { RemoteHookManualOwner } from "@/server/git/remote-hook-contracts";
+import {
+  publishNoticesToConnectedMembers,
+  publishProjectChanged,
+} from "@/server/engine/user-signals";
 import { registration } from "@/server/git/remote-lifecycle";
 import { recoverHookAttempt } from "@/server/git/remote-hook-cleanup";
-import { RemoteHookRegistrationPendingError } from "@/server/git/remote-hook-registration";
+import {
+  registrationPending,
+  RemoteHookRegistrationPendingError,
+} from "@/server/git/remote-hook-registration";
 import { retryRemoteHookCleanupWithVerifiedRegistrar } from "@/server/git/remote-hook-jobs";
 import { resolveRemoteHookCleanupWitness } from "@/server/git/remote-hook-dispatch";
 import { remoteHookManualResolutionSchema } from "@/server/git/remote-hook-contracts";
@@ -35,15 +47,88 @@ async function authorize(tx: Tx, input: RemoteRef & { version?: string }, userId
   return { row, admin, memberId: actor.id, version: settings.version };
 }
 
+/** Admin-only, frozen recovery coordinates. Never return the witness or callback. */
+export async function recoveryCoordinates(
+  tx: Tx,
+  ref: RemoteRef,
+  owner: RemoteHookManualOwner,
+  generation: string,
+) {
+  const [row] =
+    owner.kind === "registration"
+      ? await tx
+          .select({
+            provider: attempts.provider,
+            repo: attempts.repoUrl,
+            id: attempts.forgeRepoId,
+            witness: attempts.credentialWitness,
+            hook: attempts.webhookId,
+            marker: attempts.id,
+            block: attempts.manualBlock,
+            resolution: attempts.manualResolution,
+          })
+          .from(attempts)
+          .where(
+            and(
+              eq(attempts.id, owner.attemptId),
+              eq(attempts.projectId, ref.projectId),
+              eq(attempts.remoteId, ref.remoteId),
+            ),
+          )
+      : await tx
+          .select({
+            provider: cleanups.provider,
+            repo: cleanups.repoUrl,
+            id: cleanups.forgeRepoId,
+            witness: cleanups.credentialWitness,
+            hook: cleanups.hookId,
+            marker: cleanups.registrationId,
+            block: cleanups.manualBlock,
+            resolution: cleanups.manualResolution,
+          })
+          .from(cleanups)
+          .where(
+            and(
+              eq(cleanups.id, owner.cleanupId),
+              eq(cleanups.accountId, ref.accountId),
+              eq(cleanups.remoteProjectId, ref.projectId),
+              eq(cleanups.remoteId, ref.remoteId),
+            ),
+          );
+  if (!row || row.block?.generation !== generation || row.resolution) return null;
+  const host = URL.parse(row.repo)?.host;
+  if (!row.witness || !row.id || !host) return null;
+  return {
+    provider: row.provider,
+    host,
+    repositoryId: row.id,
+    registrar: row.witness.kind,
+    integrationId: row.witness.integrationId,
+    hookId: owner.kind === "cleanup" && row.marker ? null : row.hook,
+    marker: row.provider === "gitlab" ? row.marker : null,
+  };
+}
+
 export const hookProcedures = {
   hookStatus: protectedProcedure.input(ref).query(({ ctx, input }) =>
     ctx.db.transaction(
       async (tx) => {
         const { admin, row, version } = await authorize(tx, input, ctx.session.user.id);
         const status = await registration.status(tx, input);
+        const pending = await registrationPending(tx, input);
         return {
           version,
           canManage: admin,
+          registrationPending: pending,
+          recovery:
+            admin && status.manualBlock
+              ? await recoveryCoordinates(
+                  tx,
+                  input,
+                  status.manualBlock.owner,
+                  status.manualBlock.generation,
+                )
+              : null,
           isSet: status.isSet,
           source: status.source,
           authentication: status.authentication ?? null,
@@ -56,6 +141,7 @@ export const hookProcedures = {
             row.state === "attached" &&
             row.repositoryConflictRevision === null &&
             status.source !== "github_app" &&
+            !pending &&
             !status.manualBlock,
         };
       },
@@ -71,6 +157,7 @@ export const hookProcedures = {
       return { ...actor, recovered: await recoverHookAttempt(tx, actor.row) };
     });
     if (recovered) {
+      await publishNoticesToConnectedMembers(ctx.db, input.accountId);
       await publishProjectChanged(ctx.db, row.projectId);
       return { outcome: "pending" as const };
     }
@@ -97,6 +184,7 @@ export const hookProcedures = {
         message: "Hook setup could not finish. Refresh repository settings.",
       });
     } finally {
+      await publishNoticesToConnectedMembers(ctx.db, input.accountId);
       await publishProjectChanged(ctx.db, input.projectId);
     }
   }),
@@ -116,6 +204,7 @@ export const hookProcedures = {
             );
       if (!ok) stale();
     });
+    await publishNoticesToConnectedMembers(ctx.db, input.accountId);
     await publishProjectChanged(ctx.db, input.projectId);
     return { queued: true };
   }),
@@ -134,6 +223,7 @@ export const hookProcedures = {
         )
           stale();
       });
+      await publishNoticesToConnectedMembers(ctx.db, input.accountId);
       await publishProjectChanged(ctx.db, input.projectId);
       return { resolved: true };
     }),

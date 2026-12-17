@@ -449,6 +449,161 @@ describe("account Git PAT administration", () => {
     await expect(api.createOnboarding(save)).rejects.toThrow();
   });
 
+  it("isolates pending compensation, known cleanup and GitHub registration placeholders", async () => {
+    await seedProject(p1);
+    await seedProject(p2);
+    const a = await attach(p1, "42"),
+      b = await attach(p2, "42");
+    const api = projectRemotesRouter.createCaller(ctx);
+    const ref = { accountId, projectId: p1, remoteId: a.id };
+    const id = crypto.randomUUID();
+    const generation = crypto.randomUUID();
+    const base = {
+      ...ref,
+      remoteProjectId: p1,
+      id,
+      repoUrl: alpha,
+      provider: "github" as const,
+      hookId: "known",
+      forgeRepoId: "42",
+      callbackUrl: "https://unc.test/api/webhooks/private-callback",
+      credentialWitness: {
+        kind: "git_pat" as const,
+        integrationId: "exact-registrar",
+        accessRevision: 1,
+        lifecycleRevision: 1,
+        slot: { secretId: "private-slot", updatedAt: new Date().toISOString(), kid: "private-key" },
+      },
+    };
+    await db.insert(projectHookCleanups).values(base);
+    expect((await api.hookStatus(ref)).registrationPending).toBe(true);
+    expect(
+      (await api.hookStatus({ accountId, projectId: p2, remoteId: b.id })).registrationPending,
+    ).toBe(false);
+    await db.update(projectHookCleanups).set({ installedGeneration: crypto.randomUUID() });
+    expect((await api.hookStatus(ref)).registrationPending).toBe(false);
+    await db
+      .update(projectHookCleanups)
+      .set({ installedGeneration: null, completedAt: new Date(), outcome: "deleted" });
+    expect((await api.hookStatus(ref)).registrationPending).toBe(false);
+    await db.delete(projectHookCleanups);
+    await db.insert(projectHookCleanups).values({
+      ...base,
+      registrationId: id,
+      hookId: id,
+      manualBlock: { generation, code: "registration_unconfirmed" },
+    });
+    const { recovery, version } = await api.hookStatus(ref);
+    expect(recovery).toMatchObject({
+      hookId: null,
+      marker: null,
+      integrationId: "exact-registrar",
+    });
+    const request = {
+      ...ref,
+      version,
+      owner: { kind: "cleanup" as const, cleanupId: id },
+      generation,
+      evidence: "admin note",
+    };
+    const before = await db.select().from(projectHookCleanups);
+    await expect(api.acknowledgeHook(request)).rejects.toThrow();
+    expect(await db.select().from(projectHookCleanups)).toEqual(before);
+    expect(await db.select().from(remoteHookReconciles)).toEqual([]);
+    await db.update(projectHookCleanups).set({ registrationId: null, hookId: "known" });
+    expect((await api.hookStatus(ref)).recovery?.hookId).toBe("known");
+    expect(await api.acknowledgeHook(request)).toEqual({ resolved: true });
+  });
+
+  it.each([null, "9821"])(
+    "requires operator proof only for unknown GitHub creates: %s",
+    async (webhookId) => {
+      await seedProject(p1);
+      const remote = await attach(p1, "42");
+      const api = projectRemotesRouter.createCaller(ctx);
+      const viewer = (await otherActor(true)).remotes;
+      const ref = { accountId, projectId: p1, remoteId: remote.id };
+      const id = crypto.randomUUID();
+      const generation = crypto.randomUUID();
+      await db.insert(projectWebhookRegistrations).values({
+        id,
+        projectId: p1,
+        remoteId: remote.id,
+        provider: "github",
+        repoUrl: alpha,
+        forgeRepoId: "42",
+        state: "unknown",
+        webhookId,
+        credentialWitness: {
+          kind: "git_pat",
+          integrationId: "original-pat",
+          lifecycleRevision: 0,
+          accessRevision: 0,
+          slot: {
+            secretId: "private-slot",
+            updatedAt: new Date().toISOString(),
+            kid: "private-key",
+          },
+        },
+        callbackUrl: "https://unc.test/api/webhooks/private-callback",
+        manualBlock: { generation, code: "registration_unconfirmed" },
+      });
+      const status = await api.hookStatus(ref);
+      expect(status.recovery).toMatchObject({
+        integrationId: "original-pat",
+        repositoryId: "42",
+        hookId: webhookId,
+        marker: null,
+      });
+      expect(JSON.stringify(status)).not.toContain("private-");
+      expect(await viewer.hookStatus(ref)).toMatchObject({
+        manualBlock: null,
+        recovery: null,
+        canManage: false,
+        canRegister: false,
+      });
+      const owner = { kind: "registration" as const, attemptId: id };
+      const request = { ...ref, owner, version: status.version, generation, evidence: "verified" };
+      const snapshot = async () =>
+        Promise.all([
+          db.select().from(projectWebhookRegistrations),
+          db.select().from(remoteHookReconciles),
+          db.select().from(projectGitRemotes),
+        ]);
+      const before = await snapshot();
+      await expect(viewer.acknowledgeHook(request)).rejects.toThrow();
+      await expect(
+        api.acknowledgeHook({ ...request, generation: crypto.randomUUID() }),
+      ).rejects.toThrow();
+      if (!webhookId) await expect(api.acknowledgeHook(request)).rejects.toThrow();
+      expect(await snapshot()).toEqual(before);
+      if (webhookId) await api.acknowledgeHook(request);
+      else {
+        const { registration } = await import("@/server/git/remote-lifecycle");
+        const verified = {
+          ...ref,
+          ...owner,
+          actorUserId,
+          generation,
+          evidence: "provider audit 421: original-pat creation rejected before creation",
+        };
+        expect(
+          await registration.acknowledgeManualResolution(db, {
+            ...verified,
+            generation: crypto.randomUUID(),
+          }),
+        ).toBe(false);
+        expect(await registration.acknowledgeManualResolution(db, verified)).toBe(true);
+      }
+      expect(await db.select().from(projectWebhookRegistrations)).toMatchObject([
+        { state: "retired", manualResolution: { generation, actorUserId } },
+      ]);
+      expect(await db.select().from(remoteHookReconciles)).toMatchObject([
+        { remoteId: remote.id, demandGeneration: 1 },
+      ]);
+    },
+  );
+
   it.each(["tie", "missing", "unsent"])(
     "recovers an idle GitLab registration journal after restart: %s",
     async (mode) => {
@@ -520,6 +675,10 @@ describe("account Git PAT administration", () => {
           createdAt: new Date(1),
         });
       const [journal] = await db.select().from(projectWebhookRegistrations);
+      expect(await api.hookStatus(ref)).toMatchObject({
+        registrationPending: true,
+        canRegister: false,
+      });
       if (mode === "missing")
         await db
           .update(accountIntegrations)
@@ -565,6 +724,14 @@ describe("account Git PAT administration", () => {
             credentialWitness: { integrationId: credentialWitness.integrationId },
           },
         ]);
+      if (mode === "tie")
+        expect(await api.hookStatus(ref)).toMatchObject({
+          registrationPending: true,
+          canRegister: false,
+          manualBlock: null,
+        });
+      if (mode === "unsent")
+        expect(await api.hookStatus(ref)).toMatchObject({ registrationPending: false });
       if (mode === "tie") await expect(remoteHookDispatch.prepare(db, ref)).rejects.toThrow();
       if (mode === "missing") {
         const { createRemoteAutomation } = await import("@/server/git/remote-automation");

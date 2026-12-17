@@ -14,6 +14,8 @@ import { getQueryKey } from "@trpc/react-query";
 import { GitBranch, RefreshCw, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 
+import { RemoteForge } from "./settings/forge-automation";
+import { RemoteWebhook } from "./settings/remote-webhook";
 import { trpc } from "@/components/providers";
 import { PendingIcon } from "@/components/ui/pending-icon";
 import { Spinner } from "@/components/ui/spinner";
@@ -212,6 +214,55 @@ export function ProjectRemotesSection({ project }: { project: RemotesProject }) 
   const multi = remotes.attached.length >= 2;
   const single = remotes.attached.length === 1 ? remotes.attached[0] : undefined;
 
+  const settings = useSettingsModalOptional();
+  const target = settings?.target;
+  const focus =
+    target?.kind === "project" && target.projectId === project.id ? target.focus : undefined;
+  const focusId = target?.kind === "project" ? target.remoteId : undefined;
+  const read = useEffectEvent(useRemotesRead(owner));
+  function manage(remote: ProjectRemote, section?: "webhook" | "forge") {
+    if (!subview) return;
+    openOwnSubview(subview, (dismiss) => ({
+      title: remote.name,
+      isolateCovered: true,
+      content: (
+        <ManageRemoteSubview
+          owner={owner}
+          remoteId={remote.id}
+          onOpenIntegrations={openIntegrations}
+          onClose={dismiss}
+          focus={section}
+        />
+      ),
+    }));
+  }
+  const consume = useEffectEvent((fresh: ProjectRemotesView | null) => {
+    settings?.clearProjectFocus();
+    const attached = fresh?.remotes.filter((r) => r.state === "attached") ?? [];
+    const remote = attached.find((r) => r.id === focusId);
+    if (!remote) {
+      toast.error("This repository is no longer available. Check settings again.");
+      return;
+    }
+    if (attached.length > 1) manage(remote, focus);
+    else focusSection(remote.id, focus);
+  });
+  useEffect(() => {
+    if (!focus) return;
+    let active = true;
+    void read().then(
+      (fresh) => {
+        if (active) consume(fresh);
+      },
+      () => {
+        if (active) consume(null);
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [focus, focusId]);
+
   function openAddForm(mode: "attach" | "add"): void {
     if (!subview) return;
     openOwnSubview(subview, (dismiss) => ({
@@ -326,6 +377,7 @@ export function ProjectRemotesSection({ project }: { project: RemotesProject }) 
         <BranchNameTemplateField project={project} />
         <RemoteIdentity key={remote.id} remote={remote} owner={owner} />
         <RemoteConnectionRow remote={remote} onOpenIntegration={openIntegrations} />
+        <LifecycleRows key={remote.id + "-actions"} owner={owner} remote={remote} />
         {recovery}
       </>
     );
@@ -341,18 +393,7 @@ export function ProjectRemotesSection({ project }: { project: RemotesProject }) 
             removable={surfaces?.removal === true}
             last={false}
             onManage={() => {
-              if (!subview) return;
-              openOwnSubview(subview, (dismiss) => ({
-                title: remote.name,
-                content: (
-                  <ManageRemoteSubview
-                    owner={owner}
-                    remoteId={remote.id}
-                    onOpenIntegrations={openIntegrations}
-                    onClose={dismiss}
-                  />
-                ),
-              }));
+              manage(remote);
             }}
           />
         ))}
@@ -715,12 +756,56 @@ function RepositorySubview({
 }
 
 /** One remote of several: where it points, its default branch and its connection. */
+function focusSection(id: string, focus?: "webhook" | "forge") {
+  if (!focus) return;
+  requestAnimationFrame(() => {
+    const row = document.getElementById(focus + "-" + id);
+    row?.scrollIntoView({ block: "center" });
+    row?.focus({ preventScroll: true });
+  });
+}
+
+function LifecycleRows({ owner, remote }: { owner: RemoteOwner; remote: ProjectRemote }) {
+  const { surfaces } = useRemoteSurfaces();
+  const target = { ...owner, remoteId: remote.id };
+  return (
+    <>
+      <div id={"webhook-" + remote.id} tabIndex={-1}>
+        {surfaces?.remotes && surfaces.hooks ? (
+          <RemoteWebhook target={target} />
+        ) : (
+          <SettingsRow
+            label="Webhook"
+            description="Webhook settings unavailable. Check again after setup completes."
+          >
+            <span />
+          </SettingsRow>
+        )}
+      </div>
+      <div id={"forge-" + remote.id} tabIndex={-1}>
+        {surfaces?.remotes && surfaces.forge ? (
+          <RemoteForge target={target} />
+        ) : (
+          <SettingsRow
+            label="Forge automation"
+            description="Forge settings unavailable. Check again after setup completes."
+          >
+            <span />
+          </SettingsRow>
+        )}
+      </div>
+    </>
+  );
+}
+
 function ManageRemoteSubview({
+  focus,
   owner,
   remoteId,
   onOpenIntegrations,
   onClose,
 }: {
+  focus?: "webhook" | "forge";
   owner: RemoteOwner;
   remoteId: string;
   onOpenIntegrations?: (integrationId?: string) => void;
@@ -730,6 +815,9 @@ function ManageRemoteSubview({
   const { surfaces } = useRemoteSurfaces();
   const fence = useCutoverFence("remotes", true);
   const remote = remotes.attached.find((row) => row.id === remoteId);
+  useEffect(() => {
+    focusSection(remoteId, focus);
+  }, [remoteId, focus]);
   useCloseWhenDetached(remotes.view, remote, onClose);
   if (fence.stale) return <StaleRepositoryForm onClose={onClose} />;
   if (!remotes.view || !remote) return <SettingsLoading />;
@@ -747,6 +835,7 @@ function ManageRemoteSubview({
       />
       <RemoteIdentity key={remote.id} remote={remote} owner={owner} />
       <RemoteConnectionRow remote={remote} onOpenIntegration={onOpenIntegrations} />
+      <LifecycleRows key={remote.id + "-actions"} owner={owner} remote={remote} />
     </div>
   );
 }
@@ -914,6 +1003,7 @@ function RemoveRemoteDialog({
   onClose?: () => void;
 }) {
   const retiring = remote.state === "retiring";
+  const { surfaces } = useRemoteSurfaces();
   const utils = trpc.useUtils();
   const readView = useRemotesRead(owner);
   const fence = useCutoverFence("removal", true);
@@ -1071,7 +1161,19 @@ function RemoveRemoteDialog({
         data-testid="project-remote-retirement"
       >
         {check.status === "checking" ? <span>Checking hook cleanup…</span> : null}
-        {status ? <RetirementStatus status={status} /> : null}
+        {status?.kind === "manual" &&
+        check.status === "answered" &&
+        surfaces?.remotes &&
+        surfaces.hooks &&
+        surfaces.removal ? (
+          <RemoteWebhook
+            key={status.block.generation}
+            target={{ ...owner, remoteId: remote.id }}
+            removal={{ status, version: check.version, refresh: () => recover(session.current) }}
+          />
+        ) : status ? (
+          <RetirementStatus status={status} />
+        ) : null}
         {blockers.map((blocker) => (
           <p role="alert" key={blocker}>
             {blocker}
