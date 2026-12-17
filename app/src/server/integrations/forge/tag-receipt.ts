@@ -18,7 +18,7 @@ import type { VerifiedGithubAppInstallationDelivery } from "@/server/git/github-
 import type { Tx } from "@/server/task-state/tx";
 import {
   releasePayload,
-  samePossibleUpdate,
+  guardedReplay,
   tagRepoKey,
   unboundTagKey,
   tagRevision,
@@ -117,18 +117,15 @@ export async function firstRelease(
   for (const row of rows) {
     if (row === exact) continue;
     const other = decision.parse(row.actionResult);
-    if (!samePossibleUpdate(other, r)) continue;
+    const possible = guardedReplay(other, actionResult);
+    const reverse = actionResult.at <= other.at && guardedReplay(actionResult, other);
+    if (!possible && !reverse) continue;
     classify(other, false);
-    if (other.pending) waiting = true;
-    if (other.skip === "first_day" && !actionResult.skip && !actionResult.pending)
+    if (possible && other.pending) waiting = true;
+    if (possible && other.skip === "first_day" && !actionResult.skip && !actionResult.pending)
       actionResult.skip = "ambiguous_copy";
     // Tighten an already admitted later copy even if it has no worker.
-    if (
-      actionResult.skip === "first_day" &&
-      !other.skip &&
-      !other.pending &&
-      actionResult.at <= other.at
-    )
+    if (actionResult.skip === "first_day" && !other.skip && !other.pending && reverse)
       other.skip = "ambiguous_copy";
     if (!isDeepStrictEqual(other, row.actionResult))
       await tx.update(receipts).set({ actionResult: other }).where(eq(receipts.id, row.id));

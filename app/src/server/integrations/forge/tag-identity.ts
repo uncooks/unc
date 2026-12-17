@@ -67,8 +67,8 @@ export function tagRevision(
   const fields: Record<string, string> = {};
   if (repo.provider === "gitlab" && p.kind === "release") {
     // Missing or defaulted fields cannot exclude an earlier signed copy.
-    if (p.title && (!raw || typeof raw.name === "string")) fields.title = digest([p.title]);
-    if (p.body && (!raw || typeof raw.description === "string")) fields.body = digest([p.body]);
+    if (raw ? typeof raw.name === "string" : p.title !== "") fields.title = digest([p.title]);
+    if (raw ? typeof raw.description === "string" : p.body !== "") fields.body = digest([p.body]);
     if (p.headSha) fields.commit = digest([p.headSha]);
   }
   return {
@@ -83,10 +83,14 @@ export function tagRevision(
   };
 }
 
-export function samePossibleUpdate(
-  a: Pick<TagRevision, "scope" | "message" | "fields">,
-  b: TagRevision,
-) {
+type Projection = Pick<TagRevision, "scope" | "message" | "fields">;
+
+// Content can rule out an old copy, but cannot supply a missing revision.
+export function guardedReplay(original: Projection, incoming: Projection) {
+  return (!!incoming.scope && !incoming.message) || samePossibleUpdate(original, incoming);
+}
+
+export function samePossibleUpdate(a: Projection, b: Projection) {
   if (a.scope && a.scope === b.scope && a.message && b.message) return a.message === b.message;
   return !Object.entries(a.fields).some(([k, v]) => b.fields[k] !== undefined && b.fields[k] !== v);
 }

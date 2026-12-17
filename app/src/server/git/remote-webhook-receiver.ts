@@ -15,7 +15,9 @@ import { accounts, projects, type GitProvider } from "@/server/db/schema";
 import { verifyGithubSignature } from "./github-app/app-webhook";
 import { originalWebhookRemote } from "./legacy-authority";
 import { readProjectRemote } from "./project-remotes";
-import { canonicalRepoUrl } from "./repo-url";
+import { authenticatedWebhookRepository } from "./webhook-repository";
+import { tagRepoKey } from "@/server/integrations/forge/tag-identity";
+export { authenticatedWebhookRepository };
 import {
   type RemoteHookConsumer,
   type RemoteHookDeliveryApi,
@@ -37,40 +39,6 @@ export interface RemoteWebhookReceiverDeps {
 
 export function remoteWebhookResponse(status: number, outcome: string): Response {
   return Response.json({ status: outcome }, { status, headers: { "cache-control": "no-store" } });
-}
-
-function repositoryId(value: JsonObject[string] | undefined): string | null {
-  const id = typeof value === "number" && Number.isSafeInteger(value) ? String(value) : value;
-  return typeof id === "string" && /^[1-9][0-9]{0,19}$/.test(id) ? id : null;
-}
-
-export function authenticatedWebhookRepository(
-  provider: GitProvider,
-  payload: JsonObject,
-): { id: string; origin: string } | null {
-  const primary = (provider === "github" ? payload.repository : payload.project) ?? null;
-  const repo = isJsonObject(primary) ? primary : {};
-  const repository = payload.repository ?? null;
-  const legacy = isJsonObject(repository) ? repository : {};
-  const value = provider === "github" ? repo.id : (repo.id ?? payload.project_id);
-  const id = repositoryId(value);
-  if (!id) return null;
-  if (
-    provider === "gitlab" &&
-    payload.project_id !== undefined &&
-    repositoryId(payload.project_id) !== id
-  )
-    return null;
-  const url =
-    provider === "github"
-      ? (repo.html_url ?? repo.clone_url)
-      : (repo.web_url ?? repo.git_http_url ?? legacy.homepage ?? legacy.git_http_url);
-  if (typeof url !== "string") return null;
-  try {
-    return { id, origin: new URL(canonicalRepoUrl(url)).origin };
-  } catch {
-    return null;
-  }
 }
 
 function callbackPath(route: Route) {
@@ -217,7 +185,7 @@ async function handleEntry(
     input.data.event === "Release Hook" ||
     (typeof payload.ref === "string" && payload.ref.startsWith("refs/tags/"))
   )
-    authenticatedTagEntry();
+    authenticatedTagEntry(tagRepoKey(input.data.target));
   if (remote.webhookEventsVersion < WEBHOOK_EVENTS_VERSION && !remote.webhookCutoverIntegrationId) {
     try {
       await deps.upgrade(db, input.data);

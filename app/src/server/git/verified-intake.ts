@@ -1,9 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { instanceSettings } from "@/server/db/schema";
-import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import type { Tx } from "@/server/task-state/tx";
 import { releaseReceipt, type ReleaseReceipt } from "./upgrade-state";
 import { digest } from "./legacy-authority";
@@ -22,10 +21,39 @@ function sequence(slot: Slot) {
 const current = new AsyncLocalStorage<{
   listener: VerifiedListener;
   seq?: number;
-  authenticated?: boolean;
+  authenticated?: Loss;
   failedBody?: boolean;
   registration?: Pick<Intake, "gap" | "sources"> & { earliest: number };
 }>();
+
+function earliestPeer(i: Intake) {
+  return Math.min(...Object.values(i.peers).map((p) => p.start));
+}
+
+function replaceSource(i: Intake, repo: string, now: number, source?: Intake["sources"][string]) {
+  (i.displaced ??= []).push({ until: now, repo, source: i.sources[repo] ?? null });
+  if (source) i.sources[repo] = source;
+  else Reflect.deleteProperty(i.sources, repo);
+}
+
+// A peer cannot checkpoint past a local entry waiting for registration.
+// Undo only changes that overtook this entry; live settlement never rolls back.
+function atEntry(i: Intake, at: number) {
+  const sources = { ...i.sources };
+  let gap = i.gap,
+    earliest = earliestPeer(i);
+  for (const change of (i.displaced ?? []).toReversed()) {
+    if (change.until <= at) continue;
+    if ("repo" in change) {
+      if (change.source) sources[change.repo] = change.source;
+      else Reflect.deleteProperty(sources, change.repo);
+    } else {
+      gap = change.gap;
+      earliest = change.earliest;
+    }
+  }
+  return { gap, earliest, sources };
+}
 
 // The locked clearance row serializes all serving generations. An idle registration
 // cannot attest beyond its own last sample, regardless of liveness elsewhere.
@@ -37,9 +65,21 @@ async function underCut<T>(tx: Tx, clearance: string, apply: (i: Intake, now: nu
     .for("update");
   const release = releaseReceipt.parse(row?.value);
   if (release.clearance !== clearance) throw Error("Intake clearance changed");
-  const now = (await dueWorkTime(tx)).getTime();
+  // Transaction start can precede both the lock and an overtaken request.
+  const [sample] = (await tx.execute<{ at: string }>(sql`select clock_timestamp() as at`)).rows;
+  if (!sample) throw Error("Missing intake clock");
+  const now = new Date(sample.at).getTime();
   const i: Intake = release.intake ?? { version: 1, gap: now, peers: {}, sources: {} };
+  const earliest = earliestPeer(i),
+    gap = i.gap;
   const result = apply(i, now);
+  if (Number.isFinite(earliest) && (gap !== i.gap || earliest !== earliestPeer(i)))
+    (i.displaced ??= []).push({ until: now, gap, earliest });
+  if (i.displaced) {
+    const through = Math.min(...Object.values(i.peers).map((p) => p.through));
+    i.displaced = i.displaced.filter((change) => change.until >= through);
+    if (!i.displaced.length) delete i.displaced;
+  }
   // A slow first receipt can straddle marker expiry. Keep the 24h window
   // relative to the oldest unresolved server entry, not its later commit.
   if (i.unbound) {
@@ -98,12 +138,12 @@ export class VerifiedListener {
     const repository = unboundTagKey(target);
     await underCut(tx, this.clearance, (i, now) => {
       this.sample(i, now);
-      if (epoch === null) Reflect.deleteProperty(i.sources, repo);
+      if (epoch === null) replaceSource(i, repo, now);
       else if (
         i.sources[repo]?.epoch !== digest([epoch]) ||
         i.sources[repo].repository !== repository
       )
-        i.sources[repo] = { epoch: digest([epoch]), repository, start: now };
+        replaceSource(i, repo, now, { epoch: digest([epoch]), repository, start: now });
     });
   }
   // A generation declared lost cannot subsequently attest, even when its
@@ -146,11 +186,7 @@ export class VerifiedListener {
           peer.slots.push({ seq, at: +time });
           // This parsed snapshot stays request-local. Only authenticated
           // admission can select a source; later resets still fence settlement.
-          return {
-            gap: i.gap,
-            sources: i.sources,
-            earliest: Math.min(...Object.values(i.peers).map((peer) => peer.start)),
-          };
+          return atEntry(i, +time);
         }),
       );
     } catch (error) {
@@ -172,7 +208,13 @@ export class VerifiedListener {
     } finally {
       this.pending.delete(seq);
     }
-    const entry = { listener: this, seq, authenticated: false, failedBody: false, registration };
+    const entry = {
+      listener: this,
+      seq,
+      authenticated: false as Loss,
+      failedBody: false,
+      registration,
+    };
     let result: Response;
     try {
       result = await current.run(entry, () => handle(time));
@@ -180,7 +222,7 @@ export class VerifiedListener {
       // Only a failed body read is conclusively pre-authentication. A journal
       // commit removes its slot atomically, so a later throw cannot undo it.
       await this.db.transaction((tx) =>
-        this.resolve(tx, !entry.failedBody || entry.authenticated, seq),
+        this.resolve(tx, entry.authenticated || !entry.failedBody, seq),
       );
       throw error;
     }
@@ -198,11 +240,12 @@ export class VerifiedListener {
       if (p.slots.some((s) => sequence(s) === seq) && lost) {
         if (typeof lost === "string") {
           const source = i.sources[lost];
-          if (source) source.start = now;
+          if (source) replaceSource(i, lost, now, { ...source, start: now });
         } else if (typeof lost === "object") {
           (i.unbound ??= {})[lost.unbound] = now;
-          for (const source of Object.values(i.sources))
-            if (source.repository === lost.unbound) source.start = now;
+          for (const [repo, source] of Object.entries(i.sources))
+            if (source.repository === lost.unbound)
+              replaceSource(i, repo, now, { ...source, start: now });
         } else i.gap = now;
       }
       p.slots = p.slots.filter((s) => sequence(s) !== seq);
@@ -248,9 +291,9 @@ export class VerifiedListener {
 export function intakeCut(tx: Tx, repo: string, repository: string) {
   return current.getStore()?.listener.cut(tx, repo, repository);
 }
-export function authenticatedTagEntry() {
+export function authenticatedTagEntry(loss: Loss) {
   const entry = current.getStore();
-  if (entry?.seq) entry.authenticated = true;
+  if (entry?.seq) entry.authenticated = loss;
 }
 export function failedIntakeBody() {
   const entry = current.getStore();

@@ -899,14 +899,16 @@ export async function guardTagBirthsBeforeProjectCascade(tx: Tx, input: TagDelet
   const repos = new Set(stages.map((s) => s.repo));
   for (const repo of [...repos].sort()) await lockTagRepository(tx, repo);
   await liveDeletion(tx, input);
-  for (const s of stages) {
-    if (s.target.projectId === projectId) continue;
-    if (!s.completion && !s.owner) {
-      const [row] = await tx
-        .select({ p: inbox.payload })
-        .from(inbox)
-        .where(eq(inbox.id, s.binding));
-      const payload = forgePayloadSchema.safeParse(row?.p).data;
+  // Proof consults the shared birth, even when cancellation finished its
+  // own stage. The outstanding copies determine which births need fencing.
+  const unresolved = new Set(
+    stages
+      .filter((s) => s.target.projectId !== projectId && !s.completion && !s.owner)
+      .map((s) => s.birth),
+  );
+  for (const [index, s] of stages.entries()) {
+    if (unresolved.has(s.binding) && !s.owner) {
+      const payload = forgePayloadSchema.safeParse(rows[index]?.payload).data;
       if (!payload || !("tag" in payload)) s.excluded.push("*");
       else
         for await (const h of atBirth(tx, s.target, s.interval, { projectId })) {

@@ -1,7 +1,7 @@
 import {
   TAG_READ,
   dueProofSql,
-  tagSourceSql,
+  tagProofLiveSql,
   tagDeliverySql,
   tagDeliveryLiveSql,
 } from "@/server/integrations/forge/tag-work";
@@ -800,7 +800,7 @@ export function runtimeRepositoryDemandSql(
     }
     OR ${
       pinnedCi
-        ? sql`exists(select from integration_inbox where ${dueProofSql(clock)} and ${tagSourceSql}
+        ? sql`exists(select from integration_inbox where ${dueProofSql(clock)} and ${tagProofLiveSql}
      and coalesce((access_target#>>'{frozen,failed}')::numeric+86400000>extract(epoch from ${clock}::timestamptz)*1000,true)
      and ${repositoryServingRuntimeSql(sql`integration_inbox.account_id`, null, now, TAG_READ)}=${runtimeId})
      OR exists(select from integration_inbox_deliveries where ${openDelivery} and retry_gave_up_at is null

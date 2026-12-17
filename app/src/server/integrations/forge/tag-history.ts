@@ -2,7 +2,12 @@ import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { integrationReceipts as receipts, integrationInbox as inbox } from "@/server/db/schema";
 import type { Tx } from "@/server/task-state/tx";
-import { revisionSchema, samePossibleUpdate, type TagRevision } from "./tag-identity";
+import {
+  guardedReplay,
+  revisionSchema,
+  samePossibleUpdate,
+  type TagRevision,
+} from "./tag-identity";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "./staged-fact-namespace";
 
 export const SCALAR_GUARD = "forge-scalar-tag-guard:v1";
@@ -21,7 +26,7 @@ export async function scalarAmbiguity(tx: Tx, account: string, r: TagRevision) {
         sql`(${receipts.actionResult}->>'until')::numeric>extract(epoch from clock_timestamp())*1000`,
       ),
     );
-  return rows.some((row) => samePossibleUpdate(guard.parse(row.actionResult).revision, r));
+  return rows.some((row) => guardedReplay(guard.parse(row.actionResult).revision, r));
 }
 
 export async function legacyObservation(tx: Tx, account: string, r: TagRevision) {

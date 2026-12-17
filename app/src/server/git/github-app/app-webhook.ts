@@ -1,3 +1,5 @@
+import { authenticatedWebhookRepository } from "../webhook-repository";
+import { unboundTagKey } from "@/server/integrations/forge/tag-identity";
 import {
   authenticatedTagEntry,
   failedIntakeBody,
@@ -168,8 +170,20 @@ async function handleEntry(request: Request, deps: GithubAppWebhookDeps, receive
           (event === "push" &&
             typeof verified.payload.ref === "string" &&
             verified.payload.ref.startsWith("refs/tags/"))
-        )
-          authenticatedTagEntry();
+        ) {
+          const repo = authenticatedWebhookRepository("github", verified.payload);
+          authenticatedTagEntry(
+            repo
+              ? {
+                  unbound: unboundTagKey({
+                    provider: "github",
+                    origin: repo.origin,
+                    forgeRepoId: repo.id,
+                  }),
+                }
+              : true,
+          );
+        }
         const remote = await deps.receiveInstallation?.(deps.db, verified, {
           lifecycleBumped: false,
         });

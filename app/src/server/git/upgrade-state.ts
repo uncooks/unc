@@ -71,6 +71,11 @@ export const machineReceipt = z.strictObject({
   blocked: z.array(z.strictObject({ id: z.string(), reason: z.string() })),
 });
 export type MachineReceipt = z.infer<typeof machineReceipt>;
+const intakeSource = z.strictObject({
+  epoch: hash,
+  start: z.number(),
+  repository: hash.optional(),
+});
 export const releaseReceipt = z.strictObject({
   intake: z
     .strictObject({
@@ -86,10 +91,15 @@ export const releaseReceipt = z.strictObject({
           ),
         }),
       ),
-      sources: z.record(
-        hash,
-        z.strictObject({ epoch: hash, start: z.number(), repository: hash.optional() }),
-      ),
+      sources: z.record(hash, intakeSource),
+      displaced: z
+        .array(
+          z.union([
+            z.strictObject({ until: z.number(), repo: hash, source: intakeSource.nullable() }),
+            z.strictObject({ until: z.number(), gap: z.number(), earliest: z.number() }),
+          ]),
+        )
+        .optional(),
       unbound: z.record(hash, z.number()).optional(),
     })
     .optional(),

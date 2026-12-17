@@ -9,10 +9,11 @@ import type { InboxDelivery, InboxOccurrence } from "../routing/registry";
 import { RoutingRefusal, RoutingRetry } from "../routing/settlement-errors";
 import { forgeReleasePayloadSchema } from "./contracts";
 import { forgeRoutingEvidenceSchema, type ForgeRoutingEvidence } from "./remote-ingress-contracts";
+import { checkFrozenForgeCandidateRoute, checkFrozenForgeDestination } from "./remote-routing";
 import { lockTagRepository, tagOwner } from "./tag-owner";
 import { createForgeRoutingRuntimeClient } from "./runtime-client";
 import { readTag, sourceLive, verifyWindow } from "./tag-proof";
-import { DAY, tagStageSchema } from "./tag-stage";
+import { DAY, tagStageSchema, type TagStage } from "./tag-stage";
 
 const fresh = new WeakMap<
   InboxDelivery,
@@ -43,6 +44,27 @@ async function load(db: AppDb | Tx, e: ForgeRoutingEvidence) {
   return { s, p, proof };
 }
 
+async function requireRoute(
+  tx: Tx,
+  row: InboxOccurrence,
+  d: InboxDelivery,
+  e: ForgeRoutingEvidence,
+  lock = false,
+) {
+  const projectId = e.routing.owner?.projectId;
+  if (!projectId || "refused" in (await checkFrozenForgeDestination(tx, e, { projectId }, lock)))
+    throw new RoutingRefusal("destination_access_revoked");
+  for (const candidate of d.candidates) {
+    if (
+      candidate.projectId === projectId &&
+      candidate.action === "follow_up" &&
+      "ok" in (await checkFrozenForgeCandidateRoute(tx, row, candidate, lock))
+    )
+      return;
+  }
+  throw new RoutingRefusal("destination_access_revoked");
+}
+
 // Never save the read as a prepared projection. The original follow-up already
 // carries H; only this attempt's token may spend a live check.
 export async function prepareTagDelivery(db: AppDb, row: InboxOccurrence, d: InboxDelivery) {
@@ -53,6 +75,10 @@ export async function prepareTagDelivery(db: AppDb, row: InboxOccurrence, d: Inb
   if (d.retryFirstFailedAt && +(await dueWorkTime(db)) >= +d.retryFirstFailedAt + DAY)
     throw new RoutingRefusal("tag_proof_expired");
   const { s, p, proof } = await load(db, e);
+  await db.transaction(async (tx) => {
+    if (!s.owner || !(await currentPin(tx, s.owner))) throw new RoutingRefusal("owner_changed");
+    await requireRoute(tx, row, d, e);
+  });
   const result = await readTag(
     db,
     s,
@@ -81,6 +107,7 @@ export async function settleTagDelivery(tx: Tx, row: InboxOccurrence, d: InboxDe
   )
     throw new RoutingRetry("lost_lease");
   const { s, p } = await load(tx, e);
+  await requireRoute(tx, row, d, e, true);
   await lockTagRepository(tx, s.repo);
   if (
     !s.owner ||
@@ -102,16 +129,18 @@ export async function retainedTagOwner(tx: Tx, e: ForgeRoutingEvidence, head: st
     !(await sourceLive(tx, s))
   )
     return { refused: "owner_changed" };
+  if (!(await currentPin(tx, s.owner))) return { refused: "owner_changed" };
+  return { taskId: s.owner.taskId };
+}
+
+async function currentPin(tx: Tx, owner: NonNullable<TagStage["owner"]>) {
   const [task] = await tx
     .select({ remote: tasks.remoteId, epoch: tasks.codeTargetEpoch, project: tasks.projectId })
     .from(tasks)
-    .where(eq(tasks.id, s.owner.taskId));
-  if (
-    !task ||
-    task.remote !== s.owner.remoteId ||
-    task.project !== s.owner.projectId ||
-    task.epoch !== s.owner.epoch
-  )
-    return { refused: "owner_changed" };
-  return { taskId: s.owner.taskId };
+    .where(eq(tasks.id, owner.taskId));
+  return (
+    task?.remote === owner.remoteId &&
+    task.project === owner.projectId &&
+    task.epoch === owner.epoch
+  );
 }

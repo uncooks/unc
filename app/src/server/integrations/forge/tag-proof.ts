@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { dueProofSql } from "./tag-work";
+import { dueProofSql, tagProofLiveSql } from "./tag-work";
 import { isJsonObject } from "@/lib/json-value";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { randomUUID } from "node:crypto";
@@ -331,6 +331,13 @@ export function tagJob(
       if (c.expired) {
         await settle(c, undefined, "tag_proof_expired");
         return;
+      }
+      if (c.p.kind === "release") {
+        const [live] = await db
+          .select({ id: inbox.id })
+          .from(inbox)
+          .where(and(eq(inbox.id, c.id), tagProofLiveSql));
+        if (!live) throw new RoutingRefusal("destination_access_revoked");
       }
       await settle(c, await readTag(db, c.s, c.p, factory, AbortSignal.timeout(60000)));
     } catch (error) {

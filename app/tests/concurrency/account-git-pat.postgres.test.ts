@@ -5681,6 +5681,15 @@ describePostgres("account Git PAT authority races", () => {
             message: "b".repeat(64),
           };
           expect(await db.transaction((tx) => scalarAmbiguity(tx, accountId, r))).toBe(held);
+          expect(
+            await db.transaction((tx) => scalarAmbiguity(tx, accountId, { ...r, message: null })),
+          ).toBe(true);
+          const clear = tagRevision(repo, { ...p, body: "" }, { description: "" });
+          expect(
+            await db.transaction((tx) =>
+              scalarAmbiguity(tx, accountId, { ...r, fields: clear.fields }),
+            ),
+          ).toBe(false);
         }
       }
     },
