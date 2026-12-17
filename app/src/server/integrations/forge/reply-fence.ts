@@ -1,3 +1,7 @@
+import { stagedPrompt } from "../outbound/forge-lane";
+import { authorizePrompt, promptMessage } from "./prompt";
+import { forgePromptCoordinatesSchema } from "./contracts";
+import { forgeIdentityPrompts } from "@/server/db/schema";
 import { isDeepStrictEqual } from "node:util";
 import { eq, and } from "drizzle-orm";
 import { z } from "zod";
@@ -67,16 +71,37 @@ export async function checkReplyFrame(
   op: ProviderOperation,
   id: string,
   token: string,
+  taskless: boolean,
 ) {
   const [snapshot] = await tx.select().from(integrationOutbox).where(eq(integrationOutbox.id, id));
-  if (!snapshot || !(await lockReplyOwner(tx, snapshot))) throw new CoverageChangedError();
+  if (!snapshot) throw new CoverageChangedError();
+  const prompt = stagedPrompt(snapshot);
+  if (taskless !== prompt) throw new CoverageChangedError();
+  const coordinates = prompt
+    ? await authorizePrompt(tx, snapshot, snapshot.status === "unconfirmed" ? "reconcile" : "send")
+    : null;
+  if (prompt ? !coordinates : !(await lockReplyOwner(tx, snapshot)))
+    throw new CoverageChangedError();
   const [row] = await tx
     .select()
     .from(integrationOutbox)
     .where(eq(integrationOutbox.id, id))
     .for("update", { noWait: true });
   if (!row || !isDeepStrictEqual(row, snapshot)) throw new CoverageChangedError();
-  const c = forgeReplyCoordinatesSchema.parse(row.destination.coordinates);
+  const c = coordinates ?? forgeReplyCoordinatesSchema.parse(row.destination.coordinates);
+  if (prompt && row.status !== "pending") {
+    const [reservation] = await tx
+      .select()
+      .from(forgeIdentityPrompts)
+      .where(eq(forgeIdentityPrompts.outboxOpId, id))
+      .for("share");
+    if (
+      !reservation ||
+      reservation.state === "sent" ||
+      !isDeepStrictEqual(reservation.coordinates, c)
+    )
+      throw new CoverageChangedError();
+  }
   if (!isDeepStrictEqual(c.authority.anchor, anchor)) throw new CoverageChangedError();
   const sending = row.claimToken === token && row.status === "sending";
   if (op.type === "getPostingIdentity" && sending) {
@@ -93,6 +118,21 @@ export async function checkReplyFrame(
     if (op.type === "getCommentTarget" && row.claimToken === token && row.status === "pending")
       return;
     const cp = checkpoint(row);
+    if (prompt && cp) {
+      if (
+        op.type === "getCommentTarget" &&
+        row.status === "unconfirmed" &&
+        row.reconcileClaimToken === token &&
+        Date.now() >= cp.reconcileAfter
+      )
+        return;
+      if (
+        op.type === "postComment" &&
+        sending &&
+        op.body === promptMessage(anchor.provider) + "\n\n" + cp.marker
+      )
+        return;
+    }
     if (
       cp &&
       op.type === "postComment" &&
@@ -128,7 +168,7 @@ export async function recordReplyReceipt(
     .safeParse(receipt?.providerReceipt).data;
   if (
     !cp ||
-    !live.channelId ||
+    (!live.channelId && !stagedPrompt(live)) ||
     !comment ||
     cp.marker !== comment.marker ||
     cp.authorId !== comment.authorId ||
@@ -143,6 +183,31 @@ export async function recordReplyReceipt(
     live.disclosureGeneration !== op.disclosureGeneration
   )
     return false;
+  if (stagedPrompt(live)) {
+    const c = forgePromptCoordinatesSchema.safeParse(cp.coordinates).data;
+    if (
+      !c ||
+      live.identityHoldId !== c.prompt.holdId ||
+      live.recipientProviderUserId !== c.prompt.sender ||
+      op.identityHoldId !== live.identityHoldId ||
+      op.id !== live.id ||
+      op.resendCount !== live.resendCount
+    )
+      return false;
+    const [saved] = await tx
+      .update(forgeIdentityPrompts)
+      .set({ state: "sent" })
+      .where(
+        and(
+          eq(forgeIdentityPrompts.outboxOpId, live.id),
+          eq(forgeIdentityPrompts.coordinates, c),
+          eq(forgeIdentityPrompts.providerUserId, c.prompt.sender),
+        ),
+      )
+      .returning();
+    return !!saved;
+  }
+  if (!live.channelId) return false;
   const [inserted] = await tx
     .insert(forgeChannelComments)
     .values({

@@ -143,6 +143,7 @@ const declarations: Record<string, ExternalWorkRegistration> = {
   web_push: entry("web_push", "Push delivery", ["sendNotification"]),
   mcp_oauth_refresh: entry("mcp", "OAuth refresh", ["McpOAuthRefresh"]),
   forge_inbound_pr_read: entry("github", "Inbound pull request", [
+    "getCommentTarget",
     "listOpenPullRequestsByHead",
     "getPullRequestTarget",
   ]),

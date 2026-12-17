@@ -1,3 +1,4 @@
+import { expirePrompt } from "@/server/integrations/forge/prompt-expiry";
 import { sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import {
@@ -213,6 +214,7 @@ export const REMAINING_TASKLESS_EXPIRY_ENTRIES: readonly TasklessExpiryEntry[] =
     table: forgeIdentityPrompts,
     keyColumns: [forgeIdentityPrompts.id],
     createdColumn: forgeIdentityPrompts.createdAt,
+    handler: expirePrompt,
     ownerFree: all,
   },
   {

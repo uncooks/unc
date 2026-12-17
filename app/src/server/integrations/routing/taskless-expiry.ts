@@ -1,4 +1,13 @@
-import { and, asc, eq, inArray, isNotNull, or, sql, type SQL } from "drizzle-orm";
+import { isDeepStrictEqual } from "node:util";
+import {
+  hasRetraction,
+  readHeldOriginal,
+  semanticOriginal,
+  verifiedPendingCopies,
+} from "./mutation-origin";
+import { replayable } from "../forge/prompt-expiry";
+import { z } from "zod";
+import { and, asc, eq, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
 import {
   accounts,
   forgeCiHeadStates,
@@ -76,7 +85,8 @@ function inboxUnleased(now: SQL) {
         SELECT 1 FROM integration_outbox o
         WHERE (o.delivery_id = d.id OR o.identity_hold_id = d.id)
           AND (o.claim_expires_at >= ${now} OR o.reconcile_claim_expires_at >= ${now}
-            OR o.provider_dispatch_lease_until >= ${now})
+            OR o.provider_dispatch_lease_until >= ${now}
+            OR (o.destination#>'{coordinates,prompt}' is not null and o.status not in ('sent','superseded')))
         OFFSET 0
       ))
     OFFSET 0
@@ -131,6 +141,61 @@ function lockLinkedCiHeads(db: AppDb | Tx, deliveryId: string) {
 
 function cohortRootId(row: InboxDelivery) {
   return row.decisionGroupId ?? row.identityGroupId ?? row.id;
+}
+
+// Under the account fence, preserve both sides of the canonical handoff
+// until a frozen deletion can install its own semantic tombstone.
+async function retainHeldOrigin(tx: Tx, account: string, subject: string, deliveryId: string) {
+  const held = await readHeldOriginal(tx, deliveryId);
+  if (!held) return false;
+  if (await hasRetraction(tx, held)) return true;
+
+  // Preserve the canonical delivery and its receipt until the last verified
+  // copy loses the ability to start work or a tombstone carries the proof.
+  const proof = semanticOriginal(held.i);
+  if (!proof) return false;
+  const [slot] = await tx
+    .select({
+      tombstone: integrationSubjects.tombstone,
+      content: integrationSubjects.winningContent,
+    })
+    .from(integrationSubjects)
+    .where(
+      and(
+        eq(integrationSubjects.accountId, account),
+        eq(integrationSubjects.provider, held.i.provider),
+        eq(integrationSubjects.connectionKey, proof.repository),
+        eq(integrationSubjects.subjectKey, subject),
+        eq(integrationSubjects.canonicalDeliveryId, deliveryId),
+        eq(integrationSubjects.handoff, "awaiting_identity"),
+        isNull(integrationSubjects.taskId),
+      ),
+    );
+  if (!slot || (slot.tombstone && isDeepStrictEqual(slot.content?.retractedOriginal, proof)))
+    return false;
+  if ((await verifiedPendingCopies(tx, held.i, false)).length) return true;
+  return replayableOriginal(tx, account, subject, proof.repository, proof);
+}
+
+function replayableOriginal(
+  tx: Tx,
+  account: string,
+  subject: string,
+  repository: string,
+  proof: { sender: string; semanticId: string; semanticHash: string },
+) {
+  const namespace = repository.slice(FORGE_ROUTING_REPOSITORY_PREFIX.length);
+  return replayable(
+    tx,
+    account,
+    sql`
+    frozen#>>'{authority,provider}'=(${namespace}::jsonb->>1)
+    and frozen#>>'{authority,repository,id}'=(${namespace}::jsonb->>3)
+    and regexp_replace(substring(frozen#>>'{authority,repository,url}', '^(https?://[^/]+)'), '^(http://.*):80$', '\\1')=(${namespace}::jsonb->>2)
+    and occurrence->>'subjectKey'=${subject} and occurrence#>>'{envelope,actor,providerUserId}'=${proof.sender}
+    and occurrence#>>'{routing,semanticId}'=${proof.semanticId} and occurrence#>>'{routing,semanticHash}'=${proof.semanticHash}
+  `,
+  );
 }
 
 async function expireInbox(
@@ -266,6 +331,14 @@ async function expireInbox(
     return false;
   }
   if (!(await guards.lock())) return false;
+  if (
+    staged &&
+    snapshot.subjectKey &&
+    (live.identityKey
+      ? await retainHeldOrigin(tx, snapshot.accountId, snapshot.subjectKey, live.id)
+      : await hasRetraction(tx, { i: snapshot, d: live }))
+  )
+    return false;
   const root = members.find((row) => row.id === rootId);
   // Decision leases are rooted and protect every member; expiry must not invalidate a live drain.
   const [leased] = await tx
@@ -371,7 +444,35 @@ async function expireSubject(
       .from(accounts)
       .where(eq(accounts.id, accountId))
       .for("share", { skipLocked: true });
-    if (!account) return false;
+    if (!account || !(await guards.lock())) return false;
+    const [, provider, , subject] = candidate.keys;
+    const [row] = await tx
+      .select()
+      .from(integrationSubjects)
+      .where(
+        and(
+          eq(integrationSubjects.accountId, accountId),
+          eq(integrationSubjects.provider, provider ?? ""),
+          eq(integrationSubjects.connectionKey, connectionKey),
+          eq(integrationSubjects.subjectKey, subject ?? ""),
+        ),
+      );
+    if (
+      row?.handoff === "awaiting_identity" &&
+      row.canonicalDeliveryId &&
+      (await retainHeldOrigin(tx, accountId, row.subjectKey, row.canonicalDeliveryId))
+    )
+      return false;
+    const proof = z
+      .object({ semanticId: z.string(), semanticHash: z.string(), sender: z.string() })
+      .safeParse(row?.winningContent?.retractedOriginal).data;
+    if (
+      row?.provider === "github" &&
+      row.tombstone &&
+      proof &&
+      (await replayableOriginal(tx, accountId, row.subjectKey, connectionKey, proof))
+    )
+      return false;
   }
   return (await guards.lock()) && guards.delete();
 }

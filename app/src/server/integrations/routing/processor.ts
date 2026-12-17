@@ -1,3 +1,4 @@
+import { checkHeldWriter, prepareHeldPrivacy, isHeldRoute } from "../forge/held-route";
 import { owedTaskId, recheckScalarDeferral, retireParkedInput } from "./owed-input";
 import {
   checkFrozenForgeCandidateRoute,
@@ -40,7 +41,7 @@ import {
 import { routeExternalBot } from "./passive-context";
 import { readEarlyIgnoredDisposition } from "./early-disposition";
 import type { RoutingTitleMutation } from "./task-title";
-import { readMutationOrigin } from "./mutation-origin";
+import { hasRetraction, readMutationOrigin } from "./mutation-origin";
 import { routingRefusalDecision } from "./settlement";
 import { notifyProjectSelectionRefusal } from "./project-refusal";
 import { MessageTextAttachmentRequired, prepareMessageTextAttachment } from "./message-render";
@@ -57,7 +58,8 @@ import {
   publishHumanTextAttachments,
   type HumanTextAttachments,
 } from "@/server/engine/human-text-attachments";
-import { routeIdentityHold } from "./identity-holds";
+import { RoutingIdentityChanged } from "./settlement-errors";
+import { routeIdentityHold, expireStagedIdentities } from "./identity-holds";
 import {
   effectiveInbox,
   loadEffectiveInbox,
@@ -134,6 +136,7 @@ import {
 import { prepareTaskChannelDestinations } from "./channel-destinations";
 import { deliverExplicitTarget } from "./explicit-target";
 import {
+  deferHeldWithdrawal,
   lockRoutingDelivery,
   RoutingRefusal,
   RoutingRetry,
@@ -150,6 +153,7 @@ import {
 } from "./delivery-lane";
 
 export interface RoutingPlan {
+  heldClaim?: import("./owner-delivery").OwnerRoutingProfile["claim"];
   previousChannelContext?: import("@/server/db/json-types").PreviousChannelContext;
   decision:
     | "created"
@@ -173,6 +177,7 @@ export interface RoutingPlan {
   renderedIntent: RenderedIntent | null;
 }
 export interface RoutingStageContext {
+  heldPrivacy?: { key: string; token: string | null; checkedAt: number };
   inbox: InboxOccurrence;
   delivery: InboxDelivery;
   witness: JsonValue | null;
@@ -298,6 +303,7 @@ export async function lockRoutingApplicationAuthority(
       (plan.decision === "created" && remote.routing.createProjectId !== plan.candidate.projectId))
   )
     throw new RoutingRefusal("destination_access_revoked");
+  if (remote && plan.decision === "created") await checkHeldWriter(tx, context, plan);
   if (remote && plan.decision === "created") await checkForgeCreateOwner(tx, inbox);
   await prepareForgeRoutingWinner(tx, inbox, delivery);
   delivery.destinationProjectId = plan.candidate.projectId;
@@ -461,6 +467,7 @@ function resetClaimFilterMismatch(context: RoutingStageContext): void {
 }
 
 async function routeLateForgeOwner(db: AppDb, context: RoutingStageContext, taskId: string) {
+  if (isHeldRoute(context.delivery)) throw new RoutingRefusal("owner_changed");
   if (context.lateForgeOwnerTaskId && context.lateForgeOwnerTaskId !== taskId)
     throw new RoutingRefusal("owner_changed");
   context.lateForgeOwnerTaskId = taskId;
@@ -767,6 +774,8 @@ async function processClaimedIntegrationDeliveryInternal(
       }
       const earlyIgnored = await db.transaction(async (tx) => {
         await lockRemoteRouting(tx, inbox);
+        if (delivery.status === "pending" && (await deferHeldWithdrawal(tx, delivery, inbox)))
+          return true;
         const reason = await readEarlyIgnoredDisposition(tx, inbox);
         if (!reason) return false;
         const live = await lockRoutingDelivery(tx, delivery);
@@ -842,6 +851,13 @@ async function processClaimedIntegrationDeliveryInternal(
         if (await routeIdentityHeldDeletion(db, context)) return;
       }
       context.senderLinkingUnavailable = await readSenderLinkingUnavailable(db, inbox);
+      // A linked hold is still unconsumed. Poll before the ordinary loop gate
+      // can mistake a temporary sign-in outage for a lack of routing demand.
+      if (lane === "staged-forge" && isHeldRoute(delivery) && context.senderLinkingUnavailable) {
+        context.inbox = effectiveInbox(inbox, delivery);
+        await routeIdentityHold(db, context);
+        return;
+      }
       if (await settleUnavailable(contentPrepared ? context.inbox : inbox, contentPrepared)) return;
       if (!contentPrepared) {
         if (inbox.eventClass === "input_mutation")
@@ -856,15 +872,20 @@ async function processClaimedIntegrationDeliveryInternal(
           context.senderLinkingUnavailable,
         );
         if (await settleUnavailable(context.inbox, true)) return;
-        context.witness = await prepareRoutingWitness(db, context.inbox);
-        const provider = getIntegrationProvider(inbox.provider);
-        context.senderResolution =
+        const resolveSender = async () =>
           context.inbox.eventClass === "capability_press"
             ? null
             : (context.inbox.actor.uncUserId ??
               (await db.transaction(
-                (tx) => provider.resolveSender?.(tx, context.inbox) ?? Promise.resolve(null),
+                (tx) =>
+                  readinessProvider.resolveSender?.(tx, context.inbox) ?? Promise.resolve(null),
               )));
+        // If a sender links during the permission read, hold arming detects
+        // the change and retries both reads instead of using an unlinked proof.
+        if (lane === "staged-forge") context.senderResolution = await resolveSender();
+        context.witness = await prepareRoutingWitness(db, context.inbox);
+        await prepareHeldPrivacy(db, context);
+        if (lane === "scalar") context.senderResolution = await resolveSender();
         if (delivery.decisionActivation) {
           context.selectionActor = delivery.decisionActivation.actor;
           context.selectionWitness = await prepareRoutingWitness(
@@ -955,7 +976,11 @@ async function processClaimedIntegrationDeliveryInternal(
         if (error instanceof CodeOwnershipObservationChanged) {
           await resetPreparedOccurrence(db, delivery);
           contentPrepared = false;
-        } else if (error instanceof PrivateAccessTargetChanged) contentPrepared = false;
+        } else if (
+          error instanceof PrivateAccessTargetChanged ||
+          (lane === "staged-forge" && error instanceof RoutingIdentityChanged)
+        )
+          contentPrepared = false;
         continue;
       }
       const reason =
@@ -1276,6 +1301,7 @@ function createRoutingDeliveryJob(
     drainBacklog: true,
     claim: (owner, { limit, now }) =>
       routingWorkerBoundary(async () => {
+        if (lane === "staged-forge") await expireStagedIdentities(db, limit);
         const claimed = await claimDueRows(owner, claim, { limit, now });
         // After the claim: its expired-lease completion can exhaust the retry budget.
         await sweep(owner);
@@ -1496,6 +1522,8 @@ async function settleExhaustedRoutingDelivery(
       const [current] = await exhaustedRoutingDeliveryCandidates(tx, candidate, undefined, lane);
       if (!current) return false;
       const { row, inbox, externalObservation } = current;
+      if (isHeldRoute(row) && !row.taskId && (await hasRetraction(tx, { i: inbox, d: row })))
+        return false;
       const owners = locked.verify([
         await owedTaskId(tx, row.id),
         row.failureOwnerTaskId,

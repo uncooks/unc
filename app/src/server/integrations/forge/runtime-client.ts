@@ -52,6 +52,7 @@ export const createForgeRoutingRuntimeClient: ForgeRoutingClientFactory = async 
       }
     };
     return {
+      getCommentTarget: (input) => bound(() => remote.getCommentTarget(input)),
       getPullRequestTarget: (input) => bound(() => remote.getPullRequestTarget(input)),
       listOpenPullRequestsByHead: (input) => bound(() => remote.listOpenPullRequestsByHead(input)),
       getCollaboratorPermission: (input) =>

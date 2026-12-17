@@ -16,7 +16,7 @@ import type {
   NormalizedOccurrence,
   InboxOccurrence,
 } from "../routing/registry";
-import { RoutingRefusal, RoutingRetry } from "../routing/settlement";
+import { RoutingRefusal, RoutingIdentityChanged } from "../routing/settlement-errors";
 import {
   forgeFrozenAuthoritySchema,
   forgePayloadSchema,
@@ -307,15 +307,20 @@ export const armForgeIdentityPending: NonNullable<
 > = async (tx, input) => {
   const parsed = forgePermissionWitnessSchema.safeParse(input.witness),
     frozen = inboxForgeRoutingAuthority(input.inbox);
-  if (frozen && (await resolveForgeIdentity(tx, frozen, input.inbox.actor.providerUserId)))
-    throw new RoutingRetry("identity_changed");
-  if (
-    !parsed.success ||
-    !frozen ||
-    input.inbox.actor.isBot ||
-    input.inbox.actor.machine ||
-    !(await verifyForgeWriteWitness(tx, parsed.data, frozen, input.inbox.actor.providerUserId))
-  )
+  const linked = () => frozen && resolveForgeIdentity(tx, frozen, input.inbox.actor.providerUserId);
+  if (await linked()) throw new RoutingIdentityChanged("identity_changed");
+  if (!parsed.success || !frozen || input.inbox.actor.isBot || input.inbox.actor.machine)
     throw new RoutingRefusal("context_only");
+  const valid = await verifyForgeWriteWitness(
+    tx,
+    parsed.data,
+    frozen,
+    input.inbox.actor.providerUserId,
+  );
+  if (!valid) {
+    // The link may commit while the write witness waits on remote authority.
+    if ("mode" in frozen && (await linked())) throw new RoutingIdentityChanged("identity_changed");
+    throw new RoutingRefusal("context_only");
+  }
   return { expiresAt: input.expiresAt };
 };

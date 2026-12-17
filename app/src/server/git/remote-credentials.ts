@@ -399,6 +399,7 @@ export async function createRemoteProvider(
     | "listFiles"
     | "branchRules"
     | "repository"
+    | "getCommentTarget"
     | "getPullRequestTarget"
     | "listOpenPullRequestsByHead"
     | "getCollaboratorPermission"

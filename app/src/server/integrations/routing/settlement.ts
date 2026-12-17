@@ -1,3 +1,5 @@
+import { hasRetraction } from "./mutation-origin";
+import { finishHeldWriter, isHeldRoute } from "../forge/held-route";
 import { retireParkedInput } from "./owed-input";
 import { commitForgeRoutingWinner } from "../forge/remote-routing";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
@@ -6,13 +8,14 @@ import { RoutingRefusal, RoutingRetry } from "./settlement-errors";
 import { notifyDecisionMutation } from "./decision-notifications";
 import { and, asc, eq, gt, isNull, lt, ne, or, sql, type SQL } from "drizzle-orm";
 import {
+  integrationInbox,
   integrationInboxDeliveries,
   integrationReceipts,
   type IntegrationDecision,
 } from "@/server/db/schema";
 import { dbNow } from "@/server/db/sql-clock";
 import type { Tx } from "@/server/task-state/tx";
-import type { InboxDelivery } from "./registry";
+import type { InboxDelivery, InboxOccurrence } from "./registry";
 import { declareCiHandoffSettled } from "../forge/ci-handoff";
 /** Inactive automation is an intentional no-op, including revocation during materialization. */
 export function routingRefusalDecision(reason: string): "ignored" | "refused" {
@@ -64,6 +67,38 @@ export async function lockRoutingDelivery(
   if (!row.receiptId && !options.allowMissingReceipt) throw new RoutingRefusal("receipt_expired");
   return row;
 }
+
+export const IDENTITY_POLL_MS = 60_000;
+
+/** The signed deletion worker owns both receipts until acceptance. Do not spend
+ * the original's retry budget or extend its deadline while admission retries. */
+export async function deferHeldWithdrawal(tx: Tx, d: InboxDelivery, inbox?: InboxOccurrence) {
+  if (
+    !isHeldRoute(d) ||
+    d.taskId ||
+    !d.identityExpiresAt ||
+    !d.claimToken ||
+    (d.status !== "pending" && d.status !== "awaiting_identity")
+  )
+    return false;
+  const i =
+    inbox ??
+    (await tx.select().from(integrationInbox).where(eq(integrationInbox.id, d.inboxId)))[0];
+  if (!i || !(await hasRetraction(tx, { i, d }))) return false;
+  await tx
+    .update(integrationInboxDeliveries)
+    .set({
+      dueAt: sql`least(${integrationInboxDeliveries.identityExpiresAt},clock_timestamp()+${IDENTITY_POLL_MS} * interval '1 millisecond')`,
+    })
+    .where(
+      and(
+        eq(integrationInboxDeliveries.id, d.id),
+        eq(integrationInboxDeliveries.claimToken, d.claimToken),
+      ),
+    );
+  return true;
+}
+
 export async function settleRoutingDelivery(
   tx: Tx,
   delivery: InboxDelivery,
@@ -88,6 +123,14 @@ export async function settleRoutingDelivery(
   > = {},
 ): Promise<void> {
   if (!delivery.claimToken) throw new RoutingRetry("lost_lease");
+  // Recheck after contention, including the refusal path when a locked writer
+  // finds a tombstone between its initial route decision and materialization.
+  if (
+    decision !== "created" &&
+    decision !== "followup" &&
+    (await deferHeldWithdrawal(tx, delivery))
+  )
+    return;
   const { taskId, ...fields } = extra;
   const [settled] = await tx
     .update(integrationInboxDeliveries)
@@ -131,6 +174,8 @@ export async function settleRoutingDelivery(
       .set({ decision, reason, taskId: taskId ?? null, updatedAt: dbNow() })
       .where(eq(integrationReceipts.id, delivery.receiptId));
   await notifyDecisionMutation(tx, { ...delivery, ...extra });
+  if (taskId && (decision === "created" || decision === "followup"))
+    await finishHeldWriter(tx, delivery);
 }
 
 const settlementColumns = {
