@@ -11,9 +11,9 @@ import type { Tx } from "@/server/task-state/tx";
 import { withExpectedLockContention } from "@/server/tracing/expected-contention";
 
 export class RetiredOwner extends Error {}
-export const retired = <E>(error: E) =>
+export const retired = (error: Parameters<typeof describeDbError>[0]) =>
   error instanceof RetiredOwner || error instanceof AccountDeletionStartedError;
-export const busy = <E>(error: E) =>
+export const busy = (error: Parameters<typeof describeDbError>[0]) =>
   error instanceof RowLockBusyError ||
   error instanceof ExternalCauseBusyError ||
   (!(error instanceof UnsentDispatchContentionError) && describeDbError(error)?.code === "55P03");
@@ -24,7 +24,7 @@ interface Attempt {
 }
 const recovery = new AsyncLocalStorage<Attempt>();
 export const restarting = () => recovery.getStore() !== undefined;
-export const restartDeferral = <E>(error: E) =>
+export const restartDeferral = (error: Parameters<typeof describeDbError>[0]) =>
   restarting() && (busy(error) || retired(error) || error instanceof UnsentDispatchContentionError);
 
 // Serial until a captured response needs DB-only retries. Let later items
@@ -52,16 +52,23 @@ export async function restartItem<T>(run: () => Promise<T>) {
     return;
   }
   const yielded = Promise.withResolvers<boolean>();
-  const done = recovery.run({ yield: () => yielded.resolve(true) }, async () => {
-    try {
-      await withExpectedLockContention(run);
-    } catch (error) {
-      if (!restartDeferral(error))
-        group.failures.push(
-          error instanceof Error ? error : Error("Forge restart failed", { cause: error }),
-        );
-    }
-  });
+  const done = recovery.run(
+    {
+      yield: () => {
+        yielded.resolve(true);
+      },
+    },
+    async () => {
+      try {
+        await withExpectedLockContention(run);
+      } catch (error) {
+        if (!restartDeferral(error))
+          group.failures.push(
+            error instanceof Error ? error : Error("Forge restart failed", { cause: error }),
+          );
+      }
+    },
+  );
   group.pending.push(done);
   await Promise.race([done, yielded.promise]);
 }
@@ -83,7 +90,12 @@ export async function recoverRow(db: AppDb, run: (tx: Tx) => Promise<void>) {
       recovery.run({ yield: () => undefined }, () => machineTransaction(db, run)),
     );
   } catch (error) {
-    if (!busy(error) && !retired(error)) throw error;
+    if (busy(error) || retired(error)) return;
+    const group = batch.getStore();
+    if (!group) throw error;
+    group.failures.push(
+      error instanceof Error ? error : Error("Forge replay failed", { cause: error }),
+    );
   }
 }
 

@@ -1,4 +1,4 @@
-import { recoverRow } from "@/server/git/forge-recovery";
+import { recoverRow, restarting } from "@/server/git/forge-recovery";
 import { lockTagRepository, nextInterval, tagOwner, witnessSchema } from "./tag-owner";
 import type { AppDb } from "@/server/db/client";
 import { lockLiveRemoteCoverage } from "@/server/git/remote-connection";
@@ -334,7 +334,7 @@ export async function consumeTagStage(
     .select()
     .from(inbox)
     .where(and(tagStages, eq(inbox.id, machine.binding)))
-    .for("update");
+    .for("update", restarting() ? { noWait: true } : {});
   if (!row || machine.staged !== "tag:" + row.id) throw new WebhookDeliveryConflictError();
   const s = tagStageSchema.parse(row.accessTarget.frozen);
   const source = remoteHookDeliverySourceSchema.parse(input.source);
@@ -389,7 +389,7 @@ export async function recoverTagReservations(db: AppDb) {
  d.remote_retry#>>'{forgeRouting,machine,binding}'=${row.id} or (t.outcome is null and t.source#>>'{forgeRouting,machine,binding}'=${row.id})))`,
           ),
         )
-        .for("update");
+        .for("update", { noWait: true });
       if (!orphan) return;
       const s = tagStageSchema.parse(orphan.accessTarget.frozen);
       s.state = "discarded";

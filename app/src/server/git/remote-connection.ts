@@ -1,10 +1,11 @@
+import { accounts } from "@/server/db/schema";
 import { restarting } from "@/server/git/forge-recovery";
 import type { RemoteAnchor } from "./remote-credential-contract";
 export type { RemoteAnchor } from "./remote-credential-contract";
 import { recoveryVersion } from "./repository-conflict";
 import { readProjectRemote } from "./project-remotes";
 import { isDeepStrictEqual } from "node:util";
-import { sql } from "drizzle-orm";
+import { sql, eq, and, isNull } from "drizzle-orm";
 import {
   AMBIGUOUS_COVERAGE_MESSAGE,
   AMBIGUOUS_COVERAGE_PROBLEM,
@@ -716,11 +717,11 @@ export function assertRemoteCoverageHeld(tx: Tx, accountId: string): void {
 
 /** Delivery and replay leave pending work to deletion once the account fence closes. */
 export async function lockLiveRemoteCoverage(tx: Tx, accountId: string) {
-  const { rows } = await tx.execute(
-    restarting()
-      ? sql`select id from accounts where id=${accountId} and deletion_started_at is null for update nowait`
-      : sql`select id from accounts where id=${accountId} and deletion_started_at is null for update`,
-  );
+  const rows = await tx
+    .select({ id: accounts.id })
+    .from(accounts)
+    .where(and(eq(accounts.id, accountId), isNull(accounts.deletionStartedAt)))
+    .for("update", restarting() ? { noWait: true } : undefined);
   if (!rows.length) return false;
   await lockRemoteCoverage(tx, accountId);
   return true;

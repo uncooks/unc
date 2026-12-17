@@ -1,4 +1,4 @@
-import { recoverRow } from "@/server/git/forge-recovery";
+import { recoverRow, restarting } from "@/server/git/forge-recovery";
 import { tagAccess, tagStageSchema, tagStages, type TagStage } from "./tag-stage";
 import { CHANGE, lockTagRepository, atBirth } from "./tag-owner";
 import { isDeepStrictEqual } from "node:util";
@@ -247,7 +247,7 @@ export async function stageForgeRepositoryFact(
           eq(inbox.occurrenceId, occurrenceId),
         ),
       )
-      .for("update");
+      .for("update", restarting() ? { noWait: true } : {});
     const { binding, phase } = reservation;
     if (existing) {
       const first = frozenSchema.parse(existing.accessTarget.frozen);
@@ -712,7 +712,7 @@ export async function recoverMachineFacts(db: AppDb) {
         .select()
         .from(inbox)
         .where(and(eq(inbox.id, row.id), pending()))
-        .for("update");
+        .for("update", { noWait: true });
       if (!current) return;
       const frozen = frozenSchema.parse(current.accessTarget.frozen);
       const m = frozen.machine;

@@ -11,7 +11,7 @@ import {
 import { dueProofSql, tagProofLiveSql } from "./tag-work";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { randomUUID } from "node:crypto";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, sql, DrizzleQueryError } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import {
   integrationInbox as inbox,
@@ -253,6 +253,17 @@ export function tagJob(
 ) {
   async function claim(id: string) {
     return machineTransaction(db, async (tx) => {
+      if (restarting()) {
+        const [sample] = await tx
+          .select({ access: inbox.accessTarget })
+          .from(inbox)
+          .where(and(eq(inbox.id, id), dueTags));
+        if (!sample) return;
+        const { target, repo } = tagStageSchema.parse(sample.access.frozen);
+        await lockRemoteCoverage(tx, target.accountId);
+        await lockLiveProjects(tx, target.accountId, [target.projectId]);
+        await lockTagRepository(tx, repo);
+      }
       const [row] = await tx
         .select()
         .from(inbox)
@@ -358,7 +369,7 @@ export function tagJob(
         if (!(error instanceof RetiredOwner)) await settle(c, undefined, undefined, true);
         return;
       }
-      if (restarting() && error instanceof Error && "query" in error) throw error;
+      if (restarting() && error instanceof DrizzleQueryError) throw error;
       await settle(c, undefined, error instanceof RoutingRefusal ? error.reason : undefined);
     }
   }

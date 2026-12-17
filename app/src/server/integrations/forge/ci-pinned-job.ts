@@ -262,6 +262,11 @@ async function schedule(
     }
   }
   if (rearmOnly) return null;
+  // Restart reclaims expired pinned work under the locked, revalidated
+  // owner. A lost lease alone is not a failed provider attempt.
+  if (restarting() && row.claimToken && row.claimUntil && row.claimUntil <= at) {
+    await update(tx, id, { claimToken: null, claimUntil: null, dueAt: row.dueAt ?? at });
+  }
   const state = forgeDueClaimStateSql(table, sql`${heads.id}`, now, operations);
   const [claimed] = await claimDueRows(tx, {
     externalSuppressed: sql<boolean>`(${state}) = 2`,
@@ -356,8 +361,17 @@ async function run(db: AppDb, claim: Claim, write: PinnedCiReceiptWriter): Promi
   }
 }
 
-async function complete(tx: Tx, { row }: Claim, outcome: DueWorkOutcome) {
+async function complete(tx: Tx, { row, reader, fence }: Claim, outcome: DueWorkOutcome) {
   await lockRemoteCoverage(tx, row.accountId);
+  if (restarting() && "retryable" in outcome && outcome.external) {
+    // An access failure belongs only to the reader that made this exact read.
+    try {
+      await assertCiRead(tx, reader, fence);
+    } catch (error) {
+      if (!(error instanceof CoverageChangedError)) throw error;
+      outcome = { next: await dueWorkTime(tx), preserveRetry: true };
+    }
+  }
   const publish = await lockPinnedCiProjection(tx, [row]);
   const [current] = await tx.select().from(heads).where(eq(heads.id, row.id)).for("update");
   if (!current || current.claimToken !== row.claimToken) return;
@@ -366,6 +380,7 @@ async function complete(tx: Tx, { row }: Claim, outcome: DueWorkOutcome) {
   const now = await dueWorkTime(tx);
   if (!isCurrentCiRead(current, row, now) || !isDeepStrictEqual(row.authority, current.authority)) {
     if (
+      !restarting() &&
       current.claimUntil &&
       current.claimUntil > now &&
       "retryable" in outcome &&
