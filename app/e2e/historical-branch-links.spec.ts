@@ -632,6 +632,18 @@ for (const mobile of [false, true]) {
           expect(hits.slice(count)).toEqual(expected ? [expected] : []);
           return probes.slice(before);
         };
+        const expectCopyOnly = async (value: string) => {
+          const before = [calls.length, tabs.length, probes.length];
+          const text = page.getByTestId("commit-drawer-sha-text");
+          await expect(text).toHaveText(value.slice(0, 7));
+          await expect(action).toHaveCount(0);
+          await expect(page.locator('a[href*="/commit/"]')).toHaveCount(0);
+          await activate(text, mobile);
+          if (!mobile) await text.hover();
+          await page.getByRole("button", { name: "Copy commit sha", exact: true }).click();
+          await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(value);
+          expect([calls.length, tabs.length, probes.length]).toEqual(before);
+        };
         const chat = page.locator(`.chat-transcript-scroll [data-artifact-id="${artifactId}"]`);
         probes.length = 0;
         await openTask(page, taskId, mobile);
@@ -725,8 +737,8 @@ for (const mobile of [false, true]) {
           });
         try {
           await rewrite("b".repeat(40));
-          await expect(action).toHaveText("bbbbbbb");
           await expect.poll(() => reserved.isClosed()).toBe(true);
+          await expectCopyOnly("b".repeat(40));
         } finally {
           release.resolve(undefined);
         }
@@ -763,8 +775,7 @@ for (const mobile of [false, true]) {
         await page.reload();
         await suppressToastPointerEvents(page);
         await activate(chat, mobile);
-        await copy();
-        expect(await activateSha(null)).toEqual([]);
+        await expectCopyOnly(sha);
         expect(tabs.every((t) => t.isClosed())).toBe(true);
         expect(hits).toEqual([destination, destination, destination, destination]);
       } finally {

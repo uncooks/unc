@@ -13934,14 +13934,16 @@ describePostgres("account Git PAT authority races", () => {
         },
       ]);
     });
+    await writer.db.update(tasks).set({ cardChangeSeq: 1 }).where(eq(tasks.id, taskId));
     const input = { taskId, artifactId, projectId: PROJECT, remoteId: ref.remoteId, sha };
     const open = () => api.resolveHistoricalCommitLink(input);
-    await create();
+    const { integrationId } = await create();
     return {
       api,
       input,
       agentId,
       open,
+      integrationId,
       href: REPO + "/commit/" + sha,
       snapshot,
       spawnIncarnationId,
@@ -13955,6 +13957,9 @@ describePostgres("account Git PAT authority races", () => {
       await commitHistory();
     const sends = vi.mocked(sendRuntimeCommand);
     sends.mockClear();
+    const eligible = async () =>
+      (await api.artifactSlice({ projectId: PROJECT, taskId: input.taskId })).commitCandidates;
+    expect(await eligible()).toEqual([input.artifactId]);
     const history = await api.loadPreviousSession({
       projectId: PROJECT,
       taskId: input.taskId,
@@ -13980,6 +13985,7 @@ describePostgres("account Git PAT authority races", () => {
       .where(eq(agents.id, agentId));
     sends.mockClear();
     expect(await open()).toBeNull();
+    expect(await eligible()).toEqual([]);
     expect(sends).not.toHaveBeenCalled();
     await writer.db.insert(taskEffects).values({
       id: "historical-launch",
@@ -14009,6 +14015,7 @@ describePostgres("account Git PAT authority races", () => {
         },
       },
     });
+    expect(await eligible()).toEqual([input.artifactId]);
     expect(await open()).toBe(href);
     exactSetupMismatch();
     expect(await open()).toBeNull();
@@ -14016,6 +14023,82 @@ describePostgres("account Git PAT authority races", () => {
     sends.mockClear();
     expect(await open()).toBeNull();
     expect(sends).not.toHaveBeenCalled();
+  });
+
+  it.each(["grant", "retirement", "conflict"] as const)(
+    "refuses historical commit on %s at final admission",
+    async (change) => {
+      const { open, input, integrationId } = await commitHistory();
+      const coverage = await import("@/server/git/remote-connection");
+      const lock = coverage.lockRemoteCoverage;
+      const mutate = vi.fn(async () => {
+        if (change === "grant")
+          await writer.query(
+            "DELETE FROM account_integration_projects WHERE account_integration_id=$1",
+            [integrationId],
+          );
+        else if (change === "retirement")
+          await writer.query(
+            "UPDATE project_git_remotes SET state='retired',is_default=false WHERE id=$1",
+            [input.remoteId],
+          );
+        else
+          await writer.query(
+            "UPDATE project_git_remotes SET repository_conflict_revision=$1 WHERE id=$2",
+            [randomUUID(), input.remoteId],
+          );
+      });
+      // The forge has given a valid answer. Change the DB as final confirmation
+      // starts, independently of dispatch, browser caches and notifications.
+      nextProof = {
+        repoUrl: REPO,
+        resolve: (proof) => {
+          vi.spyOn(coverage, "lockRemoteCoverage").mockImplementationOnce(async (...args) => {
+            await mutate();
+            return lock(...args);
+          });
+          return Promise.resolve(proof);
+        },
+      };
+      try {
+        expect(await open()).toBeNull();
+        expect(mutate).toHaveBeenCalledOnce();
+        await mutate.mock.results[0]?.value;
+      } finally {
+        vi.mocked(coverage.lockRemoteCoverage).mockRestore();
+      }
+    },
+  );
+
+  it("holds the grant, original pin and reader throughout final historical commit evidence", async () => {
+    const { open, href, input, integrationId } = await commitHistory();
+    const authority = await import("@/server/git/source-authority");
+    const read = authority.historicalCommitEvidence;
+    const verify = vi.fn(async () => {
+      for (const [table, column, id] of [
+        ["account_integration_projects", "account_integration_id", integrationId],
+        ["project_git_remotes", "id", input.remoteId],
+        ["members", "id", "pat-admin-membership"],
+        ["tasks", "id", input.taskId],
+      ] as const) {
+        await expect(
+          writer.query(`SELECT 1 FROM ${table} WHERE ${column}=$1 FOR UPDATE NOWAIT`, [id]),
+        ).rejects.toMatchObject({ code: "55P03" });
+      }
+    });
+    const check = vi
+      .spyOn(authority, "historicalCommitEvidence")
+      .mockImplementationOnce(read)
+      .mockImplementationOnce(async (...args) => {
+        await verify();
+        return read(...args);
+      });
+    try {
+      expect(await open()).toBe(href);
+      expect(verify).toHaveBeenCalledOnce();
+    } finally {
+      check.mockRestore();
+    }
   });
 
   it("rejects historical commit re-pointing during proof and refuses to borrow the original fact", async () => {

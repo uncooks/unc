@@ -201,10 +201,19 @@ function CommitDrawerEntryRenderer({
   onScopeChange: (scope: DiffScope) => void;
 }) {
   const [peekedPath, setPeekedPath] = useState<string | null>(null);
-  const artifactSlice = trpc.task.artifactSlice.useQuery({
-    projectId: entry.projectId,
-    taskId: entry.taskId,
-  });
+  // Remote retirement need not change the task card version. A cached slice
+  // can display and copy refs, but only a current drawer read can offer Open.
+  const artifactSlice = trpc.task.artifactSlice.useQuery(
+    {
+      projectId: entry.projectId,
+      taskId: entry.taskId,
+    },
+    { refetchOnMount: "always" },
+  );
+  const eligible =
+    artifactSlice.isSuccess &&
+    artifactSlice.isFetchedAfterMount &&
+    artifactSlice.data.commitCandidates.includes(entry.artifactId);
   const artifactSummary = artifactSlice.data?.artifacts.find(
     (candidate) => candidate.id === entry.artifactId,
   );
@@ -316,7 +325,7 @@ function CommitDrawerEntryRenderer({
                   <ShaRef
                     sha={commit.sha}
                     entry={entry}
-                    remoteId={artifactSlice.data?.remoteId}
+                    remoteId={eligible ? artifactSlice.data.remoteId : null}
                     withdrawn={commit.rewriteRetired === true}
                   />
                   <ScopeFacts

@@ -1870,22 +1870,19 @@ const taskCrudRouter = router({
         ctx.db,
         { accountId, projectId, taskId, userId, membershipId },
         evidence.frozen,
+        async (tx) => {
+          const current = await getTaskForUser(tx, userId, taskId);
+          return (
+            current.accountId === accountId &&
+            current.membershipId === membershipId &&
+            current.task.projectId === projectId &&
+            current.task.remoteId === remoteId &&
+            current.task.cardChangeSeq === task.cardChangeSeq &&
+            isDeepStrictEqual(evidence, await historicalCommitEvidence(tx, input))
+          );
+        },
       );
-      if (
-        !source ||
-        /\.git$/i.test(source.repoUrl) ||
-        !isDeepStrictEqual(evidence, await historicalCommitEvidence(ctx.db, input))
-      )
-        return null;
-      const current = await getTaskForUser(ctx.db, userId, taskId);
-      if (
-        current.accountId !== accountId ||
-        current.membershipId !== membershipId ||
-        current.task.projectId !== projectId ||
-        current.task.remoteId !== remoteId ||
-        current.task.cardChangeSeq !== task.cardChangeSeq
-      )
-        return null;
+      if (!source || /\.git$/i.test(source.repoUrl)) return null;
       return commitUrlFor(source.gitProvider, source.repoUrl, sha);
     }),
 

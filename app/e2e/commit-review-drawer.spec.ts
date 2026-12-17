@@ -2348,18 +2348,19 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
       .toBe("unc/commit-review-454/coordinator");
     // A pin without producing execution evidence cannot open any destination.
     await expect(content.locator('a[href*="/commit/"]')).toHaveCount(0);
-    const sha = page.getByTestId("commit-drawer-sha-link");
+    const sha = page.getByTestId("commit-drawer-sha-text");
     await expect(sha).toHaveText(SHA.slice(0, 7));
-    const reply = page.waitForResponse((r) => r.url().includes("task.resolveHistoricalCommitLink"));
-    const tab = page.context().waitForEvent("page");
+    await expect(page.getByTestId("commit-drawer-sha-link")).toHaveCount(0);
+    const calls: string[] = [];
+    page.on("request", (r) => {
+      if (r.url().includes("task.resolveHistoricalCommitLink")) calls.push(r.url());
+    });
+    const tabs = page.context().pages();
     await sha.click();
-    expect((await reply).status()).toBe(200);
-    expect(await (await reply).json()).toMatchObject({ result: { data: { json: null } } });
-    const reserved = await tab;
-    await expect.poll(() => reserved.isClosed()).toBe(true);
-    await sha.hover();
     await content.getByRole("button", { name: "Copy commit sha", exact: true }).click();
     await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(SHA);
+    expect(page.context().pages()).toEqual(tabs);
+    expect(calls).toEqual([]);
 
     // Expanded to the task scope, the base ref is text too.
     await enterReview(page);

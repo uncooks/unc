@@ -1,6 +1,7 @@
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
+import { historicalCommitCandidates } from "@/server/git/source-authority";
 import { withDbRetry } from "@/server/db/retry";
 import { taskVisibleToUserSql } from "@/server/db/task-visibility";
 import { TRPCError } from "@trpc/server";
@@ -163,6 +164,9 @@ export const taskHeavySlicesRouter = router({
         return {
           viewVersion: task.cardChangeSeq,
           remoteId: task.remoteId,
+          commitCandidates: task.remoteId
+            ? await historicalCommitCandidates(tx, { ...input, remoteId: task.remoteId })
+            : [],
           artifacts: await resolveArtifacts(tx, input.taskId, ctx.session.user.id),
           prEventStatuses: await resolvePrStatuses(tx, input.taskId),
         };

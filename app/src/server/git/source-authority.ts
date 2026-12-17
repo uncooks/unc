@@ -1,7 +1,9 @@
 import { and, eq, lte, sql } from "drizzle-orm";
+import { matchesRepositoryRoute } from "./repository-conflict";
 import { normalizeBranchName } from "@/lib/git-ref";
 import {
   agents,
+  projectGitRemotes,
   taskEffects,
   artifacts,
   events,
@@ -193,12 +195,27 @@ export async function currentHistoricalBranchArtifactSource(
  * to preserve microseconds and never borrow a later observation on reconcile.
  * An agent can change executions; an old incarnation needs its own launch.
  */
-export async function historicalCommitEvidence(
-  db: AppDb,
-  item: { projectId: string; taskId: string; remoteId: string; artifactId: string; sha: string },
-) {
-  const rows = await db
+async function commitRows(db: AppDb | Tx, item: PinnedTask, artifactId?: string) {
+  // Read only identity fields from the main checkout, never launch credentials.
+  const config = sql`${taskEffects.payload} #> '{launch,gitConfig}'`;
+  return db
     .select({
+      artifactId: artifacts.id,
+      remote: {
+        origin: projectGitRemotes.origin,
+        repoUrl: projectGitRemotes.repoUrl,
+        gitProvider: projectGitRemotes.gitProvider,
+        forgeRepoId: projectGitRemotes.forgeRepoId,
+      },
+      launchId: taskEffects.id,
+      launchState: taskEffects.state,
+      frozen: sql<boolean>`${taskEffects.payload} ? 'launch'`,
+      repoUrl: sql<string>`${config} ->> 'repoUrl'`,
+      verifiedOwner: sql<
+        import("./verified-repository-owner").VerifiedRepositoryOwner | null
+      >`${config} -> 'verifiedOwner'`,
+      launchProject: sql<string | null>`${config} ->> 'credentialProjectId'`,
+      worktree: sql<string>`${config} #>> '{worktree,type}'`,
       ref: sql<{
         sha: string;
         branch: string;
@@ -225,7 +242,27 @@ export async function historicalCommitEvidence(
         eq(events.lifecycleSubjectKind, "agent"),
         eq(events.eventType, "CommitDetected"),
         eq(events.source, "runtime"),
-        sql`${events.payload}->>'sha' = ${item.sha}`,
+        sql`${events.payload}->>'sha' = ${artifacts.refData}->>'sha'`,
+      ),
+    )
+    .innerJoin(
+      projectGitRemotes,
+      and(
+        eq(projectGitRemotes.id, tasks.remoteId),
+        eq(projectGitRemotes.projectId, tasks.projectId),
+        eq(projectGitRemotes.state, "attached"),
+        sql`${projectGitRemotes.repositoryConflictRevision} is null`,
+      ),
+    )
+    .leftJoin(
+      taskEffects,
+      and(
+        eq(taskEffects.effectKind, "runtime_spawn"),
+        eq(taskEffects.taskId, tasks.id),
+        sql`${taskEffects.agentId} = ${agents.id}::text`,
+        sql`${taskEffects.runtimeId} = ${events.payload}->>'runtimeId'`,
+        sql`${taskEffects.executionGeneration}::text = ${events.payload}->>'executionGeneration'`,
+        sql`${taskEffects.spawnIncarnationId} = ${events.payload}->>'spawnIncarnationId'`,
       ),
     )
     .where(
@@ -233,14 +270,17 @@ export async function historicalCommitEvidence(
         eq(tasks.id, item.taskId),
         eq(tasks.projectId, item.projectId),
         eq(tasks.remoteId, item.remoteId),
-        eq(artifacts.id, item.artifactId),
+        artifactId === undefined ? undefined : eq(artifacts.id, artifactId),
         eq(artifacts.projectId, item.projectId),
         eq(artifacts.type, "commit"),
       ),
-    )
-    .limit(2);
-  const [row] = rows;
-  if (!row || rows.length !== 1 || row.ref.sha !== item.sha || row.ref.rewriteRetired) return null;
+    );
+}
+
+type CommitRow = Awaited<ReturnType<typeof commitRows>>[number];
+
+function evidenceFor(row: CommitRow, projectId: string) {
+  if (row.ref.rewriteRetired) return null;
   const parsed = agentLifecycleEventPayloadSchema.safeParse(row.fact);
   if (!parsed.success || parsed.data.type !== "CommitDetected") return null;
   const fact = parsed.data;
@@ -253,44 +293,16 @@ export async function historicalCommitEvidence(
   )
     return null;
 
-  // Select only the main checkout identity, never credentials or linked repos.
-  const config = sql`${taskEffects.payload} #> '{launch,gitConfig}'`;
-  const launches = await db
-    .select({
-      id: taskEffects.id,
-      state: taskEffects.state,
-      frozen: sql<boolean>`${taskEffects.payload} ? 'launch'`,
-      repoUrl: sql<string>`${config} ->> 'repoUrl'`,
-      verifiedOwner: sql<
-        import("./verified-repository-owner").VerifiedRepositoryOwner | null
-      >`${config} -> 'verifiedOwner'`,
-      project: sql<string | null>`${config} ->> 'credentialProjectId'`,
-      worktree: sql<string>`${config} #>> '{worktree,type}'`,
-    })
-    .from(taskEffects)
-    .where(
-      and(
-        eq(taskEffects.effectKind, "runtime_spawn"),
-        eq(taskEffects.taskId, item.taskId),
-        eq(taskEffects.agentId, String(row.agentId)),
-        eq(taskEffects.runtimeId, fact.runtimeId),
-        eq(taskEffects.executionGeneration, fact.executionGeneration),
-        eq(taskEffects.spawnIncarnationId, fact.spawnIncarnationId),
-      ),
-    )
-    .limit(2);
-  if (launches.length > 1) return null;
-  const [launch] = launches;
   let repo = null;
-  if (launch?.frozen) {
+  if (row.frozen) {
     const frozen = verifiedGitRepositorySchema.safeParse({
-      repoUrl: launch.repoUrl,
-      verifiedOwner: launch.verifiedOwner,
+      repoUrl: row.repoUrl,
+      verifiedOwner: row.verifiedOwner,
     });
     if (
       !frozen.success ||
-      launch.worktree !== "Branch" ||
-      (launch.project !== null && launch.project !== item.projectId)
+      row.worktree !== "Branch" ||
+      (row.launchProject !== null && row.launchProject !== projectId)
     )
       return null;
     repo = frozen.data;
@@ -306,24 +318,55 @@ export async function historicalCommitEvidence(
       !current ||
       snapshot?.kind !== "git" ||
       snapshot.readOnly ||
-      snapshot.projectId !== item.projectId ||
-      row.project !== item.projectId ||
+      snapshot.projectId !== projectId ||
+      row.project !== projectId ||
       !savedGitRepoUrlSchema.safeParse(snapshot.repoUrl).success ||
       effectiveGitRepoUrl(snapshot.repoUrl) !== current.repoUrl ||
       (repo && !sameVerifiedGitRepository(repo, current))
     )
       return null;
     repo = current;
-  } else if (launch?.state !== "succeeded" || !repo) return null;
+  } else if (row.launchState !== "succeeded" || !repo) return null;
+  const frozen = {
+    repoUrl: repo.repoUrl,
+    gitProvider: repo.verifiedOwner.provider,
+    repoId: repo.verifiedOwner.repositoryId,
+  };
+  if (row.remote.forgeRepoId !== frozen.repoId || !matchesRepositoryRoute(row.remote, frozen))
+    return null;
   return {
     eventId: row.eventId,
-    launchId: launch?.id,
+    launchId: row.launchId,
     generation: row.generation,
     incarnation: row.incarnation,
-    frozen: {
-      repoUrl: repo.repoUrl,
-      gitProvider: repo.verifiedOwner.provider,
-      repoId: repo.verifiedOwner.repositoryId,
-    },
+    frozen,
   };
+}
+
+interface PinnedTask {
+  projectId: string;
+  taskId: string;
+  remoteId: string;
+}
+
+/** Local eligibility in the artifact slice's snapshot, never authority to navigate. */
+export async function historicalCommitCandidates(tx: Tx, item: PinnedTask) {
+  const rows = await commitRows(tx, item);
+  const byArtifact = new Map<string, CommitRow | null>();
+  for (const row of rows)
+    byArtifact.set(row.artifactId, byArtifact.has(row.artifactId) ? null : row);
+  return [...byArtifact.values()].flatMap((row) =>
+    row && evidenceFor(row, item.projectId) ? [row.artifactId] : [],
+  );
+}
+
+export async function historicalCommitEvidence(
+  db: AppDb | Tx,
+  item: PinnedTask & { artifactId: string; sha: string },
+) {
+  const rows = await commitRows(db, item, item.artifactId);
+  const [row] = rows;
+  return row && rows.length === 1 && row.ref.sha === item.sha
+    ? evidenceFor(row, item.projectId)
+    : null;
 }
