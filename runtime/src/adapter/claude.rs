@@ -398,6 +398,24 @@ fn validate_owned_guardrail_settings(
     Ok(())
 }
 
+pub const RESUME_HOOK_ARG: &str = "__unc-claude-resume";
+const RESUME_EVENT_LIMIT: u64 = 65536;
+
+/// Forward Claude's hook input with no dependency on a host interpreter.
+/// Wait for the receiver to close so it can check the live sender's ancestry.
+pub fn send_resume_event(socket: &Path) -> std::io::Result<()> {
+    use std::io::Read;
+    let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
+    let timeout = Some(std::time::Duration::from_secs(5));
+    stream.set_write_timeout(timeout)?;
+    stream.set_read_timeout(timeout)?;
+    // Include one excess byte so an oversized event can never become valid by truncation.
+    let mut input = std::io::stdin().lock().take(RESUME_EVENT_LIMIT + 1);
+    std::io::copy(&mut input, &mut stream)?;
+    stream.shutdown(std::net::Shutdown::Write)?;
+    stream.read(&mut [0]).map(|_| ())
+}
+
 /// A single launch's SessionStart event, independent of user input and
 /// of transcript content that predates the child. Never change profile or
 /// permission settings to make the hook run.
@@ -431,12 +449,15 @@ impl ResumeProbe {
         let dir = tempfile::tempdir()?;
         let socket = dir.path().join("start");
         let listener = tokio::net::UnixListener::bind(&socket)?;
-        let node = shell_quote(harness_node().unwrap_or("node"));
-        let script = "process.stdin.pipe(require('node:net').connect(process.argv[1]))";
+        let exe = std::env::current_exe()?;
+        let exe = shell_quote(exe.to_str().ok_or_else(invalid)?);
+        let socket = shell_quote(socket.to_str().ok_or_else(invalid)?);
+        #[cfg(not(test))]
+        let command = format!("{exe} {RESUME_HOOK_ARG} {socket}");
+        // The unit-test executable dispatches through libtest instead of main.
+        #[cfg(test)]
         let command = format!(
-            "{node} -e {} {}",
-            shell_quote(script),
-            shell_quote(socket.to_str().ok_or_else(invalid)?)
+            "UNC_TEST_RESUME_SOCKET={socket} {exe} --exact adapter::claude::tests::resume_probe_ignores_matching_same_uid_peer_before_child_hook >/dev/null"
         );
         entries.push(
             json!({"matcher":"resume","hooks":[{"type":"command","command":command,"timeout":5}]}),
@@ -476,7 +497,13 @@ impl ResumeProbe {
             }
         };
         let mut bytes = Vec::new();
-        if stream.take(65537).read_to_end(&mut bytes).await.is_err() || bytes.len() > 65536 {
+        if stream
+            .take(RESUME_EVENT_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .is_err()
+            || bytes.len() as u64 > RESUME_EVENT_LIMIT
+        {
             return false;
         }
         let Ok(event) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
@@ -3870,6 +3897,10 @@ mod tests {
     #[tokio::test]
     async fn resume_probe_ignores_matching_same_uid_peer_before_child_hook() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        if let Some(socket) = std::env::var_os("UNC_TEST_RESUME_SOCKET") {
+            send_resume_event(Path::new(&socket)).unwrap();
+            return;
+        }
         let _guard = crate::engine::claude_config_guard_for_test();
         let scratch = tempdir().unwrap();
         let cwd = scratch.path();
@@ -3891,10 +3922,12 @@ mod tests {
         })
         .to_string();
         // Hold the real hook behind stdin until the unrelated connection closes.
-        let mut child = tokio::process::Command::new("sh")
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .env("PATH", cwd)
+            .env_remove("UNC_HARNESS_NODE")
             .args([
                 "-c",
-                r#"read -r line; printf %s "$line" | sh -c "$1"; exit $?"#,
+                r#"read -r line; printf %s "$line" | /bin/sh -c "$1"; exit $?"#,
                 "cli",
                 command,
             ])

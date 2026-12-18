@@ -27,6 +27,15 @@ fn main() {
     // before the async runtime, telemetry or the panic hook exist.
     let mut args = std::env::args_os();
     let mode = args.nth(1);
+    if mode.as_deref() == Some(unc_runtime::adapter::claude::RESUME_HOOK_ARG.as_ref()) {
+        let Some(socket) = args.next().filter(|_| args.next().is_none()) else {
+            std::process::exit(2);
+        };
+        if unc_runtime::adapter::claude::send_resume_event(std::path::Path::new(&socket)).is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     if mode.as_deref() == Some(unc_runtime::sandbox::exec_helper::HELPER_ARG.as_ref()) {
         unc_runtime::sandbox::exec_helper::run(args.collect());
     }
