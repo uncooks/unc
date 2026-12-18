@@ -9,7 +9,7 @@ import { accounts, projects, type GitProvider } from "@/server/db/schema";
 import { verifyGithubSignature } from "./github-app/app-webhook";
 import { hookEndpoint, originalWebhookRemote } from "./legacy-authority";
 import { readProjectRemote } from "./project-remotes";
-import { canonicalRepoUrl } from "./repo-url";
+import { canonicalRepoUrl, effectiveGitRepoUrl, sameRepositoryUrl } from "./repo-url";
 import {
   type RemoteHookConsumer,
   type RemoteHookDeliveryApi,
@@ -40,6 +40,7 @@ function repositoryId(value: JsonObject[string] | undefined): string | null {
 export function authenticatedWebhookRepository(
   provider: GitProvider,
   payload: JsonObject,
+  savedUrl?: string,
 ): { id: string; origin: string } | null {
   const primary = (provider === "github" ? payload.repository : payload.project) ?? null;
   const repo = isJsonObject(primary) ? primary : {};
@@ -60,7 +61,12 @@ export function authenticatedWebhookRepository(
       : (repo.web_url ?? repo.git_http_url ?? legacy.homepage ?? legacy.git_http_url);
   if (typeof url !== "string") return null;
   try {
-    return { id, origin: new URL(canonicalRepoUrl(url)).origin };
+    const canonical = canonicalRepoUrl(url);
+    if (provider === "gitlab" && savedUrl?.startsWith("http://")) {
+      if (!sameRepositoryUrl(canonical, savedUrl, provider)) return null;
+      return { id, origin: new URL(effectiveGitRepoUrl(canonical)).origin };
+    }
+    return { id, origin: new URL(canonical).origin };
   } catch {
     return null;
   }
@@ -156,7 +162,7 @@ export async function receiveRemoteWebhook(
   } catch {
     return remoteWebhookResponse(400, "invalid_payload");
   }
-  const repository = authenticatedWebhookRepository(provider, payload);
+  const repository = authenticatedWebhookRepository(provider, payload, remote.repoUrl);
   const endpoint = hookEndpoint(remote);
   if (!repository || repository.id !== remote.forgeRepoId || repository.origin !== endpoint.origin)
     return remoteWebhookResponse(404, "repository_mismatch");

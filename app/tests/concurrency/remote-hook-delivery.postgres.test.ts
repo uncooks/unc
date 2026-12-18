@@ -4672,7 +4672,7 @@ describePostgres("remote webhook transport", () => {
         .where(eq(artifacts.taskId, taskId));
       expect(await proof()).toMatchObject({ taskId });
       const raw = {
-        project: { id: 100, web_url: b.target.repoUrl },
+        project: { id: 100, web_url: logical },
         tag,
         action: "update",
         released_at: revisionTime,

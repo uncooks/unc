@@ -5428,6 +5428,25 @@ describe("Git personal access tokens", () => {
       expect(html).not.toContain("settings-git-pat-status-callout");
     });
 
+    it("marks the undated migrated repository unverified alongside its exact impact", () => {
+      const html = renderToStaticMarkup(
+        createElement(GitPatDetailView, {
+          detail: patDetail({
+            status: "unverified",
+            healthCheckedAt: null,
+            owner: null,
+            coverage: [{ ...repo("acme/api"), verifiedAt: null }],
+          }),
+          projects: [],
+          actions: actions(),
+          now,
+        }),
+      );
+      expect(text(html)).toContain("Unverified");
+      expect(text(html)).not.toContain("Verified repositories");
+      expect(text(html)).toContain("api· origin");
+    });
+
     it("renders unknown fields and hides token actions without a stored origin", () => {
       const html = renderToStaticMarkup(
         createElement(GitPatDetailView, {

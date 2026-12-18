@@ -589,6 +589,39 @@ describePostgres("project remote storage", () => {
           ),
         ).rejects.toThrow();
       }
+      const { getAccountGitPat, previewAccountGitPatImpact } =
+        await import("@/server/git/pat-projections");
+      const { readEligibleAccountPats } = await import("@/server/git/pat-eligibility");
+      const { anchor } = await remoteConnection.requireRemoteSelection(db, ref);
+      const adminTarget = {
+        actorUserId: createdBy,
+        accountId: owner.accountId,
+        integrationId: anchor.integrationId,
+      };
+      const detail = await getAccountGitPat(db, adminTarget);
+      expect(detail).toMatchObject({
+        status: "unverified",
+        coverage: [{ verifiedAt: null }],
+        impact: [{ projectId: "one", remoteId: original.id, repoUrl: logical }],
+      });
+      for (const access of [
+        { mode: "selected_projects" as const, projectIds: ["two"] },
+        { mode: "all_projects" as const },
+      ])
+        expect(await previewAccountGitPatImpact(db, { ...adminTarget, access })).toMatchObject({
+          current: detail.impact,
+          lost: detail.impact,
+          proposed: [],
+        });
+      expect(
+        await readEligibleAccountPats(db, {
+          accountId: owner.accountId,
+          projectId: null,
+          provider: "gitlab",
+          origin: new URL(tls).origin,
+          forgeRepoId: "42",
+        }),
+      ).toEqual([]);
       const { prepareForgeRemoteAuthority } =
         await import("@/server/integrations/forge/remote-authority");
       const { discoverDestinations } = await import("@/server/integrations/forge/remote-ingress");
@@ -604,15 +637,15 @@ describePostgres("project remote storage", () => {
         ),
       );
       expect([...routing.destinations.keys()]).toEqual(["one"]);
-      const consumer = vi.fn(() => Promise.resolve("admitted" as const));
-      const receive = (webUrl: string, id = 42) =>
+      const consumer = vi.fn<RemoteHookConsumer>(() => Promise.resolve("admitted" as const));
+      const receive = (webUrl: string, id = 42, signingKey = key) =>
         receiveRemoteWebhook(
           signedRepositoryEvent(
             "gitlab",
             callback,
             JSON.stringify({ project: { id, web_url: webUrl } }),
-            key,
-            "message-1",
+            signingKey,
+            webUrl === logical ? "original" : "message-1",
           ),
           { kind: "legacy", projectId: "one" },
           { db, consumer, delivery: remoteHookDelivery, upgrade: vi.fn() },
@@ -620,13 +653,22 @@ describePostgres("project remote storage", () => {
       for (const url of [
         port === 80 ? "https://gitlab.example/team/repo" : "https://gitlab.example:80/team/repo",
         "https://other.example:80/team/repo",
-        logical,
+        logical.replace("/team/", "/other/"),
+        logical.replace(":" + port, port === 80 ? ":443" : ":80"),
       ])
         expect((await receive(url)).status).toBe(404);
+      expect((await receive(logical, 43)).status).toBe(404);
+      expect(
+        (await receive(logical, 42, "whsec_" + Buffer.alloc(32, 8).toString("base64"))).status,
+      ).toBe(401);
+      expect(await (await receive(logical)).json()).toEqual({ status: "admitted" });
+      expect(await (await receive(logical)).json()).toEqual({ status: "duplicate" });
       expect((await receive(tls, 43)).status).toBe(404);
       expect(await (await receive(tls)).json()).toEqual({ status: "admitted" });
       expect(await (await receive(tls)).json()).toEqual({ status: "duplicate" });
-      expect(consumer).toHaveBeenCalledOnce();
+      expect(consumer).toHaveBeenCalledTimes(2);
+      for (const [, delivery] of consumer.mock.calls)
+        expect(delivery.input.target).toMatchObject({ repoUrl: tls, origin: new URL(tls).origin });
     },
   );
 

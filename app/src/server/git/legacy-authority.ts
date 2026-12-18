@@ -64,6 +64,44 @@ export function legacyPatId(owner: Owner, witness: Generation) {
   ]);
 }
 
+type OriginalPatOwner = Pick<
+  RemoteAnchor,
+  "projectId" | "accountId" | "remoteId" | "slot" | "integrationId"
+>;
+export function originalPat({
+  projectId,
+  accountId,
+  remoteId,
+  slot,
+  integrationId,
+}: OriginalPatOwner) {
+  if (!projectId || !slot) return false;
+  const ref = { projectId, accountId };
+  return (
+    remoteId === legacyOriginId(ref) &&
+    integrationId ===
+      legacyPatId(ref, {
+        secretId: slot.secretId,
+        secretUpdatedAt: new Date(slot.updatedAt).toISOString(),
+      })
+  );
+}
+
+/** An undated project token is not account-wide repository coverage. */
+export function originalPatCovers(
+  owner: OriginalPatOwner & Pick<RemoteAnchor, "repoUrl" | "forgeRepoId">,
+  selectedGrant: boolean,
+  entry: { repoUrl: string; forgeRepoId: string } | undefined,
+) {
+  return (
+    selectedGrant &&
+    !!entry &&
+    entry.forgeRepoId === owner.forgeRepoId &&
+    entry.repoUrl === owner.repoUrl &&
+    originalPat(owner)
+  );
+}
+
 /** Original route identity only. Callers must still check lifecycle and authenticate delivery. */
 export function originalWebhookRemote(db: AppDbOrTx, owner: Owner) {
   return readProjectRemote(db, { ...owner, id: legacyOriginId(owner) });

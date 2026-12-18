@@ -1,16 +1,4 @@
-import { legacyPatId, legacyOriginId } from "./legacy-authority";
-function originalPat({ projectId, accountId, remoteId, slot, integrationId }: RemoteAnchor) {
-  if (!projectId || !slot) return false;
-  const ref = { projectId, accountId };
-  return (
-    remoteId === legacyOriginId(ref) &&
-    integrationId ===
-      legacyPatId(ref, {
-        secretId: slot.secretId,
-        secretUpdatedAt: new Date(slot.updatedAt).toISOString(),
-      })
-  );
-}
+import { originalPat, originalPatCovers } from "./legacy-authority";
 import { accounts } from "@/server/db/schema";
 import { restarting } from "@/server/git/forge-recovery";
 import type { RemoteAnchor } from "./remote-credential-contract";
@@ -255,10 +243,7 @@ function eligible(
     if (kind === "pat") {
       const { config, eligibleCoverage: dated, originalCoverage } = readPatSnapshot(row);
       const eligibleCoverage =
-        originalPat(anchor) &&
-        row.selectedGrant &&
-        row.forgeRepoId &&
-        originalCoverage[0]?.repoUrl === row.repoUrl &&
+        originalPatCovers(anchor, row.selectedGrant, originalCoverage[0]) &&
         config?.provider === row.provider
           ? originalCoverage
           : dated;
