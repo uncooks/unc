@@ -5,6 +5,7 @@ import {
   tagProofLiveSql,
   tagDeliverySql,
   tagDeliveryLiveSql,
+  joinedTagDeliveryLiveSql,
 } from "@/server/integrations/forge/tag-work";
 import { replyOwnersOpen, outboundLaneSql } from "@/server/integrations/outbound/forge-lane";
 import { mcpReplayCandidateSql, mcpReplayDemandSql } from "@/server/engine/mcp-refresh-predicates";
@@ -358,6 +359,24 @@ export function tagProofNotHeldSql(clock: SQL) {
   return sql`(not ${tagProofNeedsRuntimeSql(clock)}
     or not ${repositoryRuntimeWaitableSql(account, clock, TAG_READ)}
     or ${repositoryRuntimeNotHeldSql(account, clock, true, TAG_READ)})`;
+}
+
+/** Batch intake already joined the lane owner. Only remote ingress can
+ * carry an admitted signed follow-up. Check its source only on a real wait
+ * without a capable runtime: revoked work must still settle offline. */
+export function joinedDeliveryNotHeldSql(lane: "scalar" | "staged-forge", now?: Date | SQL) {
+  const account = sql`owner.account_id`;
+  const wait = routingWaitSql("integration_inbox_deliveries", account, clockSql(now));
+  const ordinary = repositoryRuntimeNotHeldSql(account, now, true);
+  const available =
+    lane === "scalar"
+      ? ordinary
+      : sql`CASE
+    WHEN integration_inbox.access_target#>'{frozen,routing,tagProof}' IS NULL THEN ${ordinary}
+    WHEN ${repositoryRuntimeNotHeldSql(account, now, true, TAG_READ)} THEN true
+    ELSE NOT ${joinedTagDeliveryLiveSql} END`;
+  return sql`(SELECT CASE WHEN ${wait} THEN ${available} ELSE true END
+    FROM (SELECT integration_inbox_deliveries.account_id AS account_id OFFSET 0) owner)`;
 }
 
 export function routingRuntimeNotHeldSql(table: RoutingOwner, now?: Date | SQL): SQL<boolean> {

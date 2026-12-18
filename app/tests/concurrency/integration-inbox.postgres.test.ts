@@ -300,9 +300,13 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     await env.destroy();
   });
 
-  async function fixture(dedupeKeyTemplate: string | null = null, provider = "fixture") {
-    const s = await scaffoldTask(seed.db, { taskStatus: "created", withWorker: false });
-    const runtime = await createTestRuntime(seed.db, {
+  async function fixture(
+    dedupeKeyTemplate: string | null = null,
+    provider = "fixture",
+    db = seed.db,
+  ) {
+    const s = await scaffoldTask(db, { taskStatus: "created", withWorker: false });
+    const runtime = await createTestRuntime(db, {
       accountId: s.accountId,
       availableAdapters: [
         {
@@ -319,7 +323,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
     const loopId = randomUUID();
     const revisionId = randomUUID();
     const subscriptionId = randomUUID();
-    await insertFixtureCredential(seed.db, {
+    await insertFixtureCredential(db, {
       id: apiKeyId,
       projectId: s.projectId,
       label: "Inbox race authority",
@@ -353,7 +357,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
         payloadSchemas: { fresh: { type: "object" } },
       },
     };
-    await seed.db.insert(projectLoops).values({
+    await db.insert(projectLoops).values({
       id: loopId,
       accountId: s.accountId,
       projectId: s.projectId,
@@ -361,7 +365,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       action: "create",
       createdBy: s.userId,
     });
-    await seed.db.insert(projectLoopRevisions).values({
+    await db.insert(projectLoopRevisions).values({
       id: revisionId,
       loopId,
       projectId: s.projectId,
@@ -374,11 +378,11 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       config,
       createdBy: s.userId,
     });
-    await seed.db
+    await db
       .update(projectLoops)
       .set({ currentRevisionId: revisionId })
       .where(eq(projectLoops.id, loopId));
-    await seed.db.insert(projectSubscriptions).values({
+    await db.insert(projectSubscriptions).values({
       id: subscriptionId,
       accountId: s.accountId,
       projectId: s.projectId,
@@ -391,7 +395,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       payloadSchemas: { fresh: { type: "object" } },
     });
     const identity = { accountId: s.accountId, provider, connectionKey: apiKeyId };
-    await seed.db.transaction(async (tx) => {
+    await db.transaction(async (tx) => {
       await prepareConnectionDefault(tx, identity, s.projectId);
       await setConnectionDefaultProject(tx, identity, s.projectId);
     });
@@ -2123,6 +2127,38 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       await Promise.allSettled([winner, ...(loser ? [loser] : [])]);
       await observed;
       await gate.drop();
+    }
+  });
+
+  it.each([
+    [100, false],
+    [10000, false],
+    [100, true],
+    [10000, true],
+  ] as const)("reached ordinary delivery history %i foreign=%s", async (size, foreign) => {
+    const { deliveryHistory } = await import("../helpers/staged-repair-plans");
+    const isolated = await createPostgresTestEnv({
+      label: "delivery_history",
+      schema: { kind: "app" },
+    });
+    try {
+      const worker = await isolated.session("batch");
+      const f = await fixture(null, "fixture", worker.db);
+      const admitted = await worker.db.transaction((tx) =>
+        admitPreparedInboxOccurrence(tx, f.occurrence()),
+      );
+      if (!admitted.deliveryId) throw new Error("Missing admission");
+      await deliveryHistory(
+        worker,
+        createIntegrationDeliveryJob,
+        f.accountId,
+        admitted.deliveryId,
+        size,
+        foreign,
+      );
+    } finally {
+      await flushBackgroundWork();
+      await isolated.destroy();
     }
   });
 
