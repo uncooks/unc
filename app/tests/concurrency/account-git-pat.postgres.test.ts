@@ -18091,10 +18091,23 @@ describePostgres("account Git PAT authority races", () => {
                 });
               await db
                 .update(projects)
-                .set({ nudgeOnMergeConflict: true })
+                .set({ nudgeOnMergeConflict: !failedAdoption })
                 .where(eq(projects.id, projectId));
               const review = await observeCiView(db, taskId, projectId, accountId, actorUserId);
               expect(review.initial?.reviewChecksPending).toBe(true);
+              const { recomputeTaskEntityFields } =
+                await import("@/server/task-state/entity-recompute");
+              const runningCard = () =>
+                db.transaction(
+                  async (tx) =>
+                    (
+                      await recomputeTaskEntityFields(tx, taskId, {
+                        entityFields: ["ciRunning"],
+                        internalFields: [],
+                      })
+                    )?.entity.ciRunning,
+                );
+              expect(await runningCard()).toBe(false);
               expect((await sidebarArtifact())?.refData).not.toHaveProperty("ciRun");
               expect(await request()).toBe(true);
               machineRead = true;
@@ -18119,12 +18132,18 @@ describePostgres("account Git PAT authority races", () => {
                   },
                 });
                 expect((await review.fresh())?.reviewChecksPending).toBe(true);
+                expect(await runningCard()).toBe(true);
+                await coverage(false);
+                expect((await sidebarArtifact())?.refData).not.toHaveProperty("ciRun");
+                expect(await runningCard()).toBe(false);
+                await coverage(true);
                 runningAdoption = false;
                 expect(await request()).toBe(true);
               }
               const count = artifactFrames()?.length ?? 0;
               await settle();
               expect(artifactFrames()?.length).toBeGreaterThan(count);
+              expect((await review.fresh())?.reviewChecksPending).toBe(true);
               const pollMr = async () => {
                 await writer.query(
                   "update integration_inbox_deliveries set due_at='2001-01-01' where status='pending' and task_id=$1",
@@ -18164,11 +18183,14 @@ describePostgres("account Git PAT authority races", () => {
               ).toHaveLength(0);
               unconfirmedConflict = false;
               await pollMr();
+              expect((await review.fresh())?.reviewChecksPending).toBe(true);
               expect(await work()).toEqual([{ sha: source.headSha, status: "checking" }]);
-              expect(await sidebarArtifact()).toMatchObject({
-                mergeabilityNextCheckAt: null,
-                refData: { merge_conflict: "checking" },
-              });
+              const checking = await sidebarArtifact();
+              expect(checking?.mergeabilityNextCheckAt).toBeNull();
+              if (failedAdoption) {
+                expect(checking?.refData).not.toHaveProperty("merge_conflict");
+                expect(await runningCard()).toBe(false);
+              } else expect(checking?.refData.merge_conflict).toBe("checking");
               expect(await direct()).toBe(false);
               for (const mode of [false, true]) expect(await tick(mode)).toHaveProperty("next");
               expect(await notices()).toHaveLength(0);
@@ -18367,7 +18389,24 @@ describePostgres("account Git PAT authority races", () => {
                 await db.select().from(artifacts).where(eq(artifacts.id, original.id)),
               ).toMatchObject([{ refData: { gitlabCiProof: { status: "displaced" } } }]);
               await hidden();
+              const { mergeabilityEpisode } = await import("@/server/engine/mergeability-state");
+              const generation = mergeabilityEpisode(
+                (await sidebarArtifact())?.refData ?? {},
+              )?.generation;
+              await db
+                .update(artifacts)
+                .set({ mergeabilityNextCheckAt: new Date(0) })
+                .where(eq(artifacts.id, original.id));
               await pollMr();
+              const advanced = await sidebarArtifact();
+              expect(advanced?.mergeabilityNextCheckAt).toBeNull();
+              expect(mergeabilityEpisode(advanced?.refData ?? {})?.generation).not.toBe(generation);
+              expect(
+                await writer.query(
+                  "select i.payload->>'sha' sha from integration_inbox i join integration_inbox_deliveries d on d.inbox_id=i.id where i.task_id=$1 and i.connection_key='forge_machine:request:v1' and d.status='pending' and d.due_at is not null",
+                  [taskId],
+                ),
+              ).toEqual([{ sha: status.headSha }]);
               expect(await work()).toMatchObject([{ status: "advanced" }, { sha: status.headSha }]);
               expect(await sidebarArtifact()).toMatchObject({
                 refData: { headSha: status.headSha },

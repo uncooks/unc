@@ -565,7 +565,7 @@ export async function publishMergeConflictNotice(
 /** Exact owner mutation under the caller's receipt/reconcile transaction. */
 export async function updateWebhookArtifactInTransaction(
   tx: Tx,
-  artifact: ArtifactRow,
+  artifact: ArtifactRow & { adoptedFromHost?: string },
   identity: string,
   derive: (current: ArtifactRefData) => ArtifactRefData | null,
   onApplied?: (tx: Tx) => Promise<void>,
@@ -606,8 +606,11 @@ export async function updateWebhookArtifactInTransaction(
         ingress: "git_webhook",
         payloadHash: hash,
         onApplied: async (tx) => {
-          if (!sameMergeabilityEpisode(current.refData, next))
-            await armMergeabilityRecheck(tx, current.id);
+          if (!sameMergeabilityEpisode(current.refData, next)) {
+            // The exact successor request owns the adopted head's new episode.
+            if (artifact.adoptedFromHost) await clearMergeabilityRecheck(tx, current.id);
+            else await armMergeabilityRecheck(tx, current.id);
+          }
           await onApplied?.(tx);
         },
       },

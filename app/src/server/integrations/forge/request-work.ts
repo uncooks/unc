@@ -595,7 +595,15 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
         await publish();
       }
       await armTaskDueWork(tx, r.taskId);
-      await declareTaskEntitySources(tx, r.taskId, ["integration_inbox_deliveries"]);
+      // An adopted artifact's CI projection includes the exact request verdict,
+      // even when conflict nudges leave its stored badges untouched.
+      await declareTaskEntitySources(
+        tx,
+        r.taskId,
+        artifact?.adoptedFromHost
+          ? ["integration_inbox_deliveries", "artifacts.ci"]
+          : ["integration_inbox_deliveries"],
+      );
       await finishRemoteFence(tx, owner.pin);
       // Terminal ingress can ignore a close while Result settlement is active.
       // Keep the recurring poll until the locked task actually closes.
