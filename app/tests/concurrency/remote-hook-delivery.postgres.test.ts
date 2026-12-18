@@ -2,7 +2,12 @@ import { directoryRouter } from "@/server/trpc/routers/directory";
 import { instanceSettings } from "@/server/db/schema";
 import { fakeStoredGithubApp } from "../helpers/fake-github-app";
 import { encryptGithubAppSecret } from "@/server/app-secrets";
-import { machineHistory, machinePlans, machineProbes } from "../helpers/machine-plans";
+import {
+  armLinkedPublication,
+  machineHistory,
+  machinePlans,
+  machineProbes,
+} from "../helpers/machine-plans";
 import { createForgeMachineJobs } from "@/server/integrations/forge/machine-jobs";
 import { createForgeMachine as scheduledMachine } from "@/server/integrations/forge/machine";
 import { executeDueWorkItem as executeMachine } from "@/server/scheduler/due-work";
@@ -1286,6 +1291,63 @@ describePostgres("remote webhook transport", () => {
           await installPat(sibling);
           const other = await activate(sibling);
           const observer = await add(3, 12, other);
+          const { seedSubmittedResult } = await import("../helpers/result-fixtures");
+          const { resultItems, resultAttemptPublications } = await import("@/server/db/schema");
+          await first.db.insert(agents).values({
+            taskId: observer,
+            runtimeId,
+            roleId: "b-coordinator",
+            state: "unknown",
+            agentConfig: { type: "claude", model: "sonnet" },
+            worktreePath: "",
+            branchName: headBranch,
+            wireName: "coordinator",
+          });
+          await first.query("update task_states set phase='execute' where task_id=$1", [observer]);
+          const { resultId, attemptId } = await seedSubmittedResult(first.db, observer, "ready");
+          const linkedBranch = 'review/"quoted"-é';
+          const primaryItemId = randomUUID();
+          await first.db.insert(resultItems).values({
+            id: primaryItemId,
+            projectId: "b",
+            attemptId,
+            position: 0,
+            registeredType: "repository_snapshot",
+            role: "primary",
+            title: "code",
+            displayMetadata: {},
+            snapshotSourceTaskId: observer,
+            snapshotBranch: linkedBranch,
+            snapshotHeadSha: headSha,
+            snapshotProvider: "gitlab",
+          });
+          await first.db.insert(resultAttemptPublications).values({
+            id: randomUUID(),
+            projectId: "b",
+            taskId: observer,
+            resultId,
+            attemptId,
+            primaryItemId,
+            provider: "gitlab",
+            providerPullRequestId: "112",
+            providerPullRequestNumber: 12,
+            providerPullRequestUrl: row.target.repoUrl + "/-/merge_requests/12",
+            baseBranch,
+            headBranch: linkedBranch,
+            submittedHeadSha: headSha,
+            publicationCommandId: randomUUID(),
+          });
+          const linked = await armLinkedPublication(
+            first,
+            accountId,
+            observer,
+            sibling.target.repoUrl,
+          );
+          await first.query(
+            `update integration_inbox i set access_target=jsonb_set(i.access_target,'{frozen,gitlabCiProof}',jsonb_build_object('head',h.id,'mr',12,'requestId','112','revision',h.demand_revision,'pipelineId','98'))
+           from integration_inbox_deliveries d,forge_ci_head_states h where d.id=$1 and d.inbox_id=i.id and h.head_sha=$2`,
+            [linked, headSha],
+          );
           await first.query(
             `update artifacts a set ref_data=jsonb_set(ref_data,'{gitlabCiProof}',jsonb_build_object('head',h.id,'mr',a.pr_number,'requestId',a.ref_data->>'providerId','revision',h.demand_revision,'pipelineId','99')) from forge_ci_head_states h where a.task_id=$1`,
             [observer],
@@ -1325,7 +1387,6 @@ describePostgres("remote webhook transport", () => {
               await first.query(`
             create index probe_request_pipeline on integration_inbox(account_id,(access_target#>>'{frozen,gitlabCiProof,pipelineId}')) where connection_key='forge_machine:request:v1' and provider='gitlab';
             create index probe_request_clock on integration_inbox(account_id,(access_target#>>'{frozen,gitlabCiProof,clockId}')) where connection_key='forge_machine:request:v1' and provider='gitlab';
-            create index probe_live on task_states(task_id) where phase<>'closed';
             create index probe_witness on forge_ci_head_states using gin(pr_witnesses jsonb_path_ops);
             create index probe_pipeline on artifacts((ref_data#>>'{gitlabCiProof,pipelineId}')) where type='pr';
             create index probe_clock on artifacts((ref_data#>>'{gitlabCiProof,clockId}')) where type='pr';`);
@@ -1348,8 +1409,9 @@ describePostgres("remote webhook transport", () => {
             );
             expect(tag.result.status).toBe(200);
             reportAdmission(tag.plans, tagLabel, indexed && size === 10000);
-            for (const test of ["miss", "proof", "fallback"]) {
-              const id = test === "proof" ? 99 : test === "fallback" ? 101 : 102;
+            for (const test of ["miss", "proof", "linked", "fallback"]) {
+              const id =
+                test === "linked" ? 98 : test === "proof" ? 99 : test === "fallback" ? 101 : 102;
               const sha = test === "fallback" ? headSha : "d".repeat(40);
               const raw = {
                 project_id: 100,
@@ -1377,8 +1439,21 @@ describePostgres("remote webhook transport", () => {
                 "select access_target#>'{frozen,machine,recipients}' recipients from integration_inbox where connection_key='forge_staged_fact:v1' and access_target#>'{frozen,machine}' is not null order by created_at desc limit 1",
               );
               expect(fact?.recipients.map((r) => r.taskId).sort()).toEqual(
-                test === "miss" ? [] : test === "proof" ? [original] : [original, peerTask].sort(),
+                test === "miss"
+                  ? []
+                  : test === "fallback"
+                    ? [original, peerTask].sort()
+                    : [original],
               );
+              if (test === "linked" || test === "proof")
+                expect(fact?.recipients).toMatchObject([
+                  {
+                    taskId: original,
+                    sha: headSha,
+                    requests: [{ number: 12, requestId: "112" }],
+                    pipelineBinding: { id: String(id), mr: 12, requestId: "112" },
+                  },
+                ]);
             }
           }
           return;

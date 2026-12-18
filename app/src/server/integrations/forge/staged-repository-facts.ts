@@ -1,4 +1,4 @@
-import { ciHintSchema, proofOwners } from "./ci-gitlab";
+import { ciHintSchema, proofOwners, livePhaseSql } from "./ci-gitlab";
 import { recoverRow, restarting } from "@/server/git/forge-recovery";
 import { tagAccess, tagStageSchema, tagStages, type TagStage } from "./tag-stage";
 import { CHANGE, lockTagRepository, atBirth } from "./tag-owner";
@@ -647,19 +647,19 @@ async function freezeRecipients(
   }>(sql`
     with evidence as (
       select a.task_id,lower(a.ref_data->>'headSha') sha from artifacts a
-      join task_states ts on ts.task_id=a.task_id and ts.phase<>'closed'
+      join task_states ts on ts.task_id=a.task_id and ${livePhaseSql}
       where a.project_id=${target.projectId} and a.type='pr' and a.pr_number>0
         and ${byRequest(sql`lower(a.ref_data->>'headSha')`, sql`a.pr_number`, sql`a.ref_data->>'headBranch'`, sql`a.ref_data->>'providerId'`)}
       union all
       select p.task_id,p.submitted_head_sha from task_results r
-      join task_states ts on ts.task_id=r.task_id and ts.phase<>'closed'
+      join task_states ts on ts.task_id=r.task_id and ${livePhaseSql}
       join result_attempt_publications p on p.attempt_id=r.current_attempt_id and p.task_id=r.task_id
       where r.state='open' and p.project_id=${target.projectId}
         and ${byRequest(sql`p.submitted_head_sha`, sql`p.provider_pull_request_number`, sql`p.head_branch`, sql`p.provider_pull_request_id`)}
       union all
       select g.task_id,lower(g.head_sha) from git_push_requests g join agents ag on ag.task_id=g.task_id
       and ag.wire_name='coordinator' and ag.branch_name=g.branch and ag.id=g.coordinator_agent_id
-      join task_states ts on ts.task_id=g.task_id and ts.phase<>'closed'
+      join task_states ts on ts.task_id=g.task_id and ${livePhaseSql}
       where g.project_id=${target.projectId} and g.state='succeeded' and g.git_provider=${target.provider}
         and g.forge_repo_id=${target.forgeRepoId} and ${push}
     )

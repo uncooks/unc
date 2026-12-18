@@ -1,3 +1,4 @@
+import { currentRequests } from "@/server/integrations/forge/current-requests";
 import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
 import {
   adoptedGitlabMrHostSql,
@@ -210,7 +211,7 @@ function reviewedResultSql<T>(select: SQL<T>, withReader: boolean): SQL<T | null
         LIMIT 1
       ) publish ON true
       LEFT JOIN LATERAL (
-        SELECT (${retainedGitlabMrSql(sql`artifacts`)} AND tasks.remote_id IS NOT NULL) AS retained, artifacts.id, artifacts.ref_data, artifacts.pr_number, ${artifactCiHostSql(sql`artifacts`, withReader ? "live" : "ordinary")} AS ci_host
+        SELECT (${retainedGitlabMrSql(sql`artifacts`)} AND tasks.remote_id IS NOT NULL) AS retained, artifacts.id, artifacts.pr_url, artifacts.ref_data, artifacts.pr_number, ${artifactCiHostSql(sql`artifacts`, withReader ? "live" : "ordinary")} AS ci_host
         FROM artifacts
         WHERE artifacts.task_id = tasks.id
           AND artifacts.type = 'pr'
@@ -220,7 +221,7 @@ function reviewedResultSql<T>(select: SQL<T>, withReader: boolean): SQL<T | null
       ) pr ON true
       LEFT JOIN LATERAL (
         SELECT i.access_target#>>'{frozen,status}' AS status,i.access_target#>'{frozen,gitlabCiProof}' AS proof,i.payload->>'artifactId' artifact_id,r.forge_repo_id,r.git_provider,r.origin
-        FROM integration_inbox i JOIN project_git_remotes r ON r.id=tasks.remote_id
+        FROM ${currentRequests({ task: sql`tasks.id`, review: true })} i JOIN project_git_remotes r ON r.id=tasks.remote_id
           AND r.project_id=tasks.project_id AND r.account_id=i.account_id
           AND r.forge_repo_id=i.payload->>'repoId' AND r.state='attached'
         WHERE i.task_id=tasks.id AND i.connection_key='forge_machine:request:v1'
@@ -388,7 +389,7 @@ const handoffSql = (
   ORDER BY i.created_at DESC, i.id DESC LIMIT 1
 ), (
   SELECT jsonb_build_object('headSha', h.head_sha, 'stage', 'sending')
-  FROM integration_inbox req
+  FROM ${currentRequests({ task: sql`tasks.id` })} req
   JOIN project_git_remotes r ON r.id=req.payload->>'remoteId'
   JOIN forge_ci_head_states h ON h.account_id=req.account_id AND h.provider='gitlab'
     AND h.host=split_part(r.origin,'://',2) AND h.forge_repo_id=r.forge_repo_id
@@ -411,7 +412,7 @@ const handoffSql = (
         handoff_pr.ref_data#>>'{gitlabCiScope,status}' IN ('success','running')
         OR exact_scope.state IN ('passed','empty','failed','cancelled','displaced')
       ) THEN NULL
-      WHEN h.last_outcome = 'failed' AND EXISTS (
+      WHEN h.last_outcome = 'failed' AND h.outcome_delivery_id IS NOT NULL AND EXISTS (
         SELECT 1 FROM integration_inbox_deliveries handoff_delivery
         JOIN integration_inbox receipt ON receipt.id=handoff_delivery.inbox_id
         WHERE handoff_delivery.id = h.outcome_delivery_id

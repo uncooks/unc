@@ -136,69 +136,122 @@ export async function machinePlans(session: PostgresSession, run: () => Promise<
   }
 }
 
-// Replay the complete commit-collector read. The candidate restriction is
-// necessary, not sufficient: keep every live-owner and sending check intact.
-export async function probeRequestCard(
-  db: PostgresSession,
-  query: { sql: string; parameters?: QueryParam[] },
-  fixture: { size: number; provider: string; designated: boolean },
-) {
-  async function measure(sql: string) {
-    const [row] = await db.query<ExplainRow>(
-      "explain (analyze,buffers,format json) " + sql,
-      query.parameters,
-    );
-    const plan = must(row?.["QUERY PLAN"][0], "task card").Plan;
-    const scans = nodes(plan).filter((n) => n["Relation Name"] ?? n["Index Name"]);
-    expect(plan["Actual Rows"]).toBe(1);
-    expect(Number(Reflect.get(plan, "Temp Written Blocks"))).toBe(0);
-    return {
-      total: countVisits(scans),
-      req: countVisits(scans.filter((n) => n.Alias === "req")),
-      buffers: plan["Shared Hit Blocks"] + plan["Shared Read Blocks"],
-    };
-  }
-  const baseline = await measure(query.sql);
-  await db.query(`create index probe_card_request on integration_inbox ((payload->>'designationId'),task_id)
-    where connection_key='forge_machine:request:v1' and payload->>'designationId' is not null;
-    create index probe_card_failure on integration_inbox (account_id,(access_target#>>'{frozen,head}'),(access_target#>>'{frozen,mr}'),(access_target#>>'{frozen,requestId}'))
-    where connection_key='forge_machine:ci:v1' and payload->>'outcome'='failed';
-    analyze integration_inbox`);
-  const indexes = await measure(query.sql);
-  const marker = "req.payload->>'designationId' IS NOT NULL";
-  expect(query.sql).toContain(marker);
-  const seek = await measure(
-    query.sql.replace(
-      marker,
-      `${marker}
-    AND req.payload->>'designationId' = ANY(ARRAY(
-      SELECT pub.id FROM task_results current_result
-      JOIN result_attempt_publications pub ON pub.attempt_id=current_result.current_attempt_id
-        AND pub.task_id=current_result.task_id
-      WHERE current_result.task_id=tasks.id AND current_result.state='open'))`,
-    ),
-  );
-  console.info("Forge task card", JSON.stringify({ ...fixture, baseline, indexes, seek }));
-  if (fixture.size > 100) {
-    expect(seek.total).toBeLessThan(200);
-    expect(seek.req).toBeLessThanOrEqual(1);
-  }
-}
-
 interface Captured {
   sql: string;
   parameters?: QueryParam[];
 }
-// Compare the complete reached statements. A publication narrows the candidate
-// range; the live ownership predicate still decides which proofs can count.
-export async function probeGitlabOwners(
+
+const receiptProbe = `create index probe_receipt on integration_inbox(account_id,(access_target#>>'{frozen,head}'),(access_target#>>'{frozen,mr}'),(access_target#>>'{frozen,requestId}'))
+ where access_target#>>'{frozen,head}' is not null;
+ analyze integration_inbox`;
+
+async function measured(db: PostgresSession, q: Captured) {
+  const [row] = await db.query<ExplainRow>(
+    "explain (analyze,buffers,format json) " + q.sql,
+    q.parameters,
+  );
+  const plan = must(row?.["QUERY PLAN"][0], "machine query").Plan;
+  const scans = nodes(plan).filter((n) => n["Relation Name"] ?? n["Index Name"]);
+  expect(Number(Reflect.get(plan, "Temp Written Blocks"))).toBe(0);
+  const requests = scans.filter(
+    (n) =>
+      n["Relation Name"] === "integration_inbox" &&
+      [n.Filter, n["Index Cond"], n["Recheck Cond"]].join(" ").includes("forge_machine:request:v1"),
+  );
+  if (q.sql.includes("current_request.occurrence_id")) expect(requests.length).toBeGreaterThan(0);
+  return {
+    results: plan["Actual Rows"],
+    total: countVisits(scans),
+    req: countVisits(requests),
+    inbox: countVisits(scans.filter((n) => n["Relation Name"] === "integration_inbox")),
+    buffers: plan["Shared Hit Blocks"] + plan["Shared Read Blocks"],
+  };
+}
+
+export async function probeRequestCard(
   db: PostgresSession,
-  size: number,
-  request: string,
-  proof: Captured,
-  prior: Captured,
-  current: Captured,
+  query: Captured,
+  fixture: { size: number; provider: string; designated: boolean },
+  review?: Captured,
 ) {
+  async function measure() {
+    const card = await measured(db, query);
+    expect(card.results).toBe(1);
+    const parked = review && (await measured(db, review));
+    if (parked) expect(parked.req).toBe(1);
+    return { card, parked };
+  }
+  const baseline = await measure();
+  await db.query(receiptProbe);
+  const indexed = await measure();
+  console.info("Forge task card", JSON.stringify({ ...fixture, baseline, indexed }));
+  for (const plan of [baseline.card, baseline.parked, indexed.card, indexed.parked])
+    if (plan) {
+      expect(plan.total).toBeLessThan(200);
+      expect(plan.req).toBeLessThanOrEqual(1);
+    }
+}
+
+export async function armLinkedPublication(
+  session: PostgresSession,
+  accountId: string,
+  taskId: string,
+  repoUrl: string,
+) {
+  const { resultAttemptPublications, tasks, projectGitRemotes } =
+    await import("@/server/db/schema");
+  const { eq } = await import("drizzle-orm");
+  const { armOwnedRequest } = await import("@/server/integrations/forge/request-work");
+  const [row] = await session.db
+    .select({ pub: resultAttemptPublications, pin: projectGitRemotes })
+    .from(resultAttemptPublications)
+    .innerJoin(tasks, eq(tasks.id, resultAttemptPublications.taskId))
+    .innerJoin(projectGitRemotes, eq(projectGitRemotes.id, tasks.remoteId))
+    .where(eq(tasks.id, taskId));
+  const { pub, pin } = must(row, "publication");
+  const request = {
+    taskId,
+    remoteId: pin.id,
+    projectId: pin.projectId,
+    repoId: must(pin.forgeRepoId, "repo"),
+    sha: pub.submittedHeadSha,
+    base: pub.baseBranch,
+    branch: pub.headBranch,
+    artifactId: null,
+    designationId: pub.id,
+    number: pub.providerPullRequestNumber,
+    requestId: pub.providerPullRequestId,
+    url: pub.providerPullRequestUrl,
+  };
+  await session.query(
+    `with src as (
+      insert into integration_inbox(account_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+      values($1,'gitlab','source','trigger','hash','provider_state_fact','gitlab.mr','{}','{}',jsonb_build_object('target',jsonb_build_object('number',$4::int)),'{}',now()) returning id,account_id),
+      link as (insert into integration_inbox_deliveries(inbox_id,account_id,task_id,status,decision,settled_at,due_at)
+        select id,account_id,$2,'settled','created',now(),null from src returning id)
+      update tasks set inbox_delivery_id=link.id,code_target_remote_head_sha=$3,code_target=$5::jsonb from link where tasks.id=$2`,
+    [
+      accountId,
+      taskId,
+      request.sha,
+      request.number,
+      JSON.stringify({
+        kind: "trigger_pr_head",
+        branch: request.branch,
+        baseBranch: request.base,
+        initialHeadSha: request.sha,
+        repository: { provider: "gitlab", forgeRepoId: request.repoId, repoUrl },
+      }),
+    ],
+  );
+  const id = await session.db.transaction((tx) =>
+    armOwnedRequest(tx, request, { accountId, provider: "gitlab" }, true),
+  );
+  if (!id) throw Error("missing linked work");
+  return id;
+}
+
+export async function seedGitlabHistory(db: PostgresSession, size: number, request: string) {
   await db.query(
     `insert into integration_inbox(account_id,task_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
     select i.account_id,i.task_id,i.provider,i.connection_key,'past-'||n,i.payload_hash,i.event_class,i.event_type,i.actor,i.envelope,
@@ -209,78 +262,60 @@ export async function probeGitlabOwners(
   );
   await db.query(
     `insert into integration_inbox(account_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
-    select i.account_id,i.provider,i.connection_key,'past-'||n,i.payload_hash,i.event_class,i.event_type,i.actor,i.envelope,
-    jsonb_set(i.payload,'{settlement,headStateId}',to_jsonb('other-'||n)),
-    jsonb_set(i.access_target,'{frozen,head}',to_jsonb('other-'||n)),i.received_at
-    from integration_inbox i cross join generate_series(1,$1::int)n where i.connection_key='forge_machine:ci:v1'`,
-    [size],
+    select i.account_id,'gitlab','forge_machine:ci:v1','episode-'||n,i.payload_hash,i.event_class,i.event_type,i.actor,i.envelope,
+    jsonb_build_object('settlement',jsonb_build_object('headStateId','other-'||n,'generation',1)),
+    jsonb_build_object('frozen',jsonb_build_object('head','other-'||n,'fingerprint','old','mr',7)),i.received_at
+    from integration_inbox i join integration_inbox_deliveries d on d.inbox_id=i.id
+    cross join generate_series(1,$2::int)n where d.id=$1`,
+    [request, size],
   );
   await db.query("analyze integration_inbox");
-  const marker = "i.payload->>'designationId' is not null";
-  const param = (re: RegExp) => must(re.exec(proof.sql)?.[1], "parameter " + re.source);
-  const seek = {
-    ...proof,
-    sql: proof.sql.replace(
-      marker,
-      `${marker}
-    and i.payload->>'designationId'=any(array(
-      select pub.id from project_git_remotes current_remote
-      join tasks active on active.remote_id=current_remote.id
-      join task_results cr on cr.task_id=active.id and cr.state='open'
-      join result_attempt_publications pub on pub.task_id=active.id and pub.attempt_id=cr.current_attempt_id
-      where current_remote.account_id=${param(/i.account_id=(\$\d+)/)} and current_remote.git_provider='gitlab'
-        and current_remote.forge_repo_id=${param(/r.forge_repo_id=(\$\d+)/)}
-        and split_part(current_remote.origin,'://',2)=${param(/split_part\(r.origin,':\/\/',2\)=(\$\d+)/)}
-        and lower(active.code_target_remote_head_sha)=${param(/i.payload->>'sha'=(\$\d+)/)}))`,
-    ),
-  };
-  expect(seek.sql).not.toEqual(proof.sql);
-  async function measure(q: Captured) {
-    const [row] = await db.query<ExplainRow>(
-      "explain (analyze,buffers,format json) " + q.sql,
-      q.parameters,
-    );
-    const plan = must(row?.["QUERY PLAN"][0], "GitLab").Plan;
-    const scans = nodes(plan).filter((n) => n["Relation Name"] ?? n["Index Name"]);
-    return {
-      results: plan["Actual Rows"],
-      total: countVisits(scans),
-      inbox: countVisits(scans.filter((n) => n.Alias === "i")),
-      buffers: plan["Shared Hit Blocks"] + plan["Shared Read Blocks"],
-    };
-  }
+}
+
+export async function probeGitlabOwners(
+  db: PostgresSession,
+  size: number,
+  request: string,
+  proof: Captured,
+  prior: Captured,
+  current: Captured,
+  handoff: Captured,
+  artifact: string,
+) {
+  const [linked] = await db.query<{ id: string }>(
+    "select inbox_id id from integration_inbox_deliveries where id=$1",
+    [request],
+  );
   async function compare() {
-    const initial = await measure(prior),
-      delivery = await measure(current),
-      owners = await measure(proof),
-      selected = await measure(seek);
+    const initial = await measured(db, prior),
+      delivery = await measured(db, current),
+      owners = await measured(db, proof),
+      readers = await measured(db, handoff);
     expect(initial.results).toBe(0);
-    expect(delivery.results).toBeGreaterThan(0);
+    expect(delivery.results).toBe(1);
+    expect(readers.results).toBe(1);
     const rows = await db.query<{ id: string; linked: boolean }>(proof.sql, proof.parameters);
-    expect(rows.some((r) => r.linked)).toBe(true);
-    expect(await db.query(seek.sql, seek.parameters)).toEqual(expect.arrayContaining(rows));
-    expect(selected.results).toBe(owners.results);
-    return { initial, delivery, owners, selected };
+    expect(rows.filter((r) => r.linked).map((r) => r.id)).toEqual([linked?.id]);
+    expect(rows.filter((r) => !r.linked).map((r) => r.id)).toEqual([artifact]);
+    return { initial, delivery, owners, readers };
   }
   const base = await compare();
-  await db.query(`create index probe_episode on integration_inbox(account_id,((access_target->'frozen')->>'head'))
-    where provider='gitlab' and connection_key='forge_machine:ci:v1' and (access_target->'frozen') ? 'fingerprint' and (access_target->'frozen') ? 'mr';
-    create index probe_card_request on integration_inbox ((payload->>'designationId'),task_id)
-    where connection_key='forge_machine:request:v1' and payload->>'designationId' is not null;
-    create index probe_linked_task on tasks(remote_id,lower(code_target_remote_head_sha));
-    analyze integration_inbox;analyze tasks`);
+  for (const plan of [base.initial, base.delivery]) {
+    if (plan.total >= 200 || plan.inbox >= 5)
+      console.info("Default episode budget miss", size, plan);
+  }
+  await db.query(receiptProbe);
   const indexed = await compare();
+  expect(indexed.owners.results).toBe(base.owners.results);
   await db.query(
     "update tasks set code_target_remote_head_sha=null where inbox_delivery_id is not null",
   );
-  const absent = await measure(seek);
+  const absent = await measured(db, proof);
   expect(absent.results).toBe(indexed.owners.results - 1);
   console.info("Forge GitLab", JSON.stringify({ size, base, indexed, absent }));
-  if (size > 100) {
-    for (const plan of [indexed.initial, indexed.delivery, indexed.selected, absent]) {
-      expect(plan.inbox).toBeLessThan(5);
-      expect(plan.total).toBeLessThan(200);
-    }
+  for (const plan of [base.owners, base.readers, ...Object.values(indexed), absent]) {
+    expect(plan.inbox).toBeLessThan(5);
+    expect(plan.total).toBeLessThan(200);
   }
 }
 

@@ -1,3 +1,4 @@
+import { must } from "../helpers/assert";
 import {
   deliveryBacklog,
   measureDeliveryClaim,
@@ -6,6 +7,8 @@ import {
   machineProbes,
   probeRequestCard,
   probeGitlabOwners,
+  seedGitlabHistory,
+  armLinkedPublication,
 } from "../helpers/machine-plans";
 import { createForgeMachineJobs } from "@/server/integrations/forge/machine-jobs";
 import { executeDueWorkItem as executeMachine } from "@/server/scheduler/due-work";
@@ -8790,23 +8793,8 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
 
-  async function linkDesignation(f: Fixture, request: string, designationId: string) {
-    await writer.query(
-      `with src as (
-      insert into integration_inbox(account_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
-      values($1,'gitlab','source','trigger','hash','provider_state_fact','gitlab.mr','{}','{}','{"target":{"number":7}}','{}',now()) returning id,account_id),
-      link as (insert into integration_inbox_deliveries(inbox_id,account_id,task_id,status,decision,settled_at,due_at)
-        select id,account_id,$2,'settled','created',now(),null from src returning id)
-      update tasks set inbox_delivery_id=link.id,code_target_remote_head_sha=$3,
-        code_target=jsonb_build_object('kind','trigger_pr_head','branch','b1','baseBranch','main','initialHeadSha',$3::text,
-        'repository',jsonb_build_object('provider','gitlab','forgeRepoId','41','repoUrl',$4::text)) from link where tasks.id=$2`,
-      [accountId, f.taskId, sha, GITLAB_REPO],
-    );
-    await writer.query(
-      `update integration_inbox i set payload=i.payload || jsonb_build_object('artifactId',null,'designationId',$2::text)
-      from integration_inbox_deliveries d where d.id=$1 and d.inbox_id=i.id`,
-      [request, designationId],
-    );
+  async function linkDesignation(f: Fixture) {
+    return armLinkedPublication(writer, accountId, f.taskId, GITLAB_REPO);
   }
 
   it("bounded Forge MR refusal opens only possible target readers on the same credential", async () => {
@@ -8831,7 +8819,7 @@ describePostgres("account Git PAT authority races", () => {
     const candidates = () => writer.query(query.sql, query.parameters);
     await writer.query("update forge_ci_head_states set due_at=now() where id=$1", [f.id]);
     expect(await candidates()).toEqual([{ id: f.id }]);
-    const request = await armFixtureRequest(f);
+    await armFixtureRequest(f);
     const { publication } = await f.attempt();
     await writer.query("update artifacts set ref_data=ref_data-'providerId' where id=$1", [
       f.artifactId,
@@ -8841,7 +8829,7 @@ describePostgres("account Git PAT authority races", () => {
     await f.db.delete(resultAttemptPublications);
     expect(await candidates()).toEqual([]);
     await f.db.insert(resultAttemptPublications).values(publication);
-    await linkDesignation(f, request, publication.id);
+    const request = await linkDesignation(f);
     expect(await candidates()).toEqual([{ id: f.id }]);
     await writer.query(
       `update integration_inbox i set access_target=jsonb_set(i.access_target,'{frozen,status}','"retargeted"')
@@ -9031,7 +9019,15 @@ describePostgres("account Git PAT authority races", () => {
     async ({ size, provider, designated }) => {
       vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const f = await pinnedFixture(provider);
-      if (designated) await f.attempt();
+      if (designated) {
+        // Both PRs have the same number. Make the reviewed repository's PR newest.
+        await writer.query("update artifacts set created_at=to_timestamp(1) where id=$1", [
+          f.sibling,
+        ]);
+        await f.attempt();
+        const { ensureDeliverableReviewFixture } = await import("../helpers/task-review-state");
+        expect((await ensureDeliverableReviewFixture(f.db, f.taskId)).eligible).toBe(true);
+      }
       const id = await armFixtureRequest(f);
       await writer.query(
         `with history as (
@@ -9055,13 +9051,39 @@ describePostgres("account Git PAT authority races", () => {
       f.hooks.before = () => Promise.reject(Error("request unavailable"));
       const { instrumentPostgresPool } = await import("../helpers/postgres");
       const writes = (q: string) => /^update "integration_inbox(_deliveries)?"/i.test(q);
-      const card = (q: string) => q.includes("FROM integration_inbox req");
+      const card = (q: string) =>
+        q.includes("current_request.occurrence_id") && q.includes("handoff_head.stage");
+      const parked = (q: string) =>
+        q.includes("review_anchor") && !q.includes("handoff_head.stage");
+      const { recomputeTaskEntityFields } = await import("@/server/task-state/entity-recompute");
+      const pending = () =>
+        reader.db.transaction(
+          async (tx) =>
+            (
+              await recomputeTaskEntityFields(tx, f.taskId, {
+                entityFields: ["reviewChecksPending"],
+                internalFields: [],
+              })
+            )?.entity.reviewChecksPending,
+        );
       const recorder = instrumentPostgresPool(reader.db.$client, {
-        captureParameters: (q) => writes(q) || card(q),
+        captureParameters: (q) => writes(q) || card(q) || parked(q),
       });
       try {
         recorder.start();
         expect(await executeMachine(job, item)).toHaveProperty("retryable");
+        if (designated) {
+          await writer.query(
+            `update artifacts a set ref_data=jsonb_set(ref_data,'{gitlabCiProof}',jsonb_build_object('head',h.id,'mr',a.pr_number,'requestId',a.ref_data->>'providerId','revision',h.demand_revision,'status','passed')) from forge_ci_head_states h where a.id=$1 and h.id=$2`,
+            [f.artifactId, f.id],
+          );
+          expect(await pending()).toBe(true);
+          await writer.query(
+            "update integration_inbox i set access_target=jsonb_set(access_target,'{frozen,status}','\"mergeable\"') from integration_inbox_deliveries d where d.id=$1 and i.id=d.inbox_id",
+            [id],
+          );
+          expect(await pending()).toBe(false);
+        }
       } finally {
         recorder.stop();
         recorder.restore();
@@ -9096,7 +9118,14 @@ describePostgres("account Git PAT authority races", () => {
       expect(visits).toBeLessThan(10);
       const handoff = recorder.queries.find((q) => card(q.sql));
       if (!handoff) throw Error("missing handoff recomputation");
-      await probeRequestCard(writer, handoff, { size, provider, designated });
+      const review = recorder.queries.findLast((q) => parked(q.sql));
+      if (designated && !review) throw Error("missing parked review");
+      await probeRequestCard(
+        writer,
+        handoff,
+        { size, provider, designated },
+        designated ? review : undefined,
+      );
     },
   );
 
@@ -10690,28 +10719,37 @@ describePostgres("account Git PAT authority races", () => {
       vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const f = await pinnedFixture("gitlab");
       await f.activate();
-      const { publication } = await f.attempt();
-      const request = await armFixtureRequest(f);
-      await linkDesignation(f, request, publication.id);
+      await f.attempt();
+      await armFixtureRequest(f);
+      const request = await linkDesignation(f);
+      await seedGitlabHistory(writer, size, request);
       await writer.query(
-        "update integration_inbox_deliveries set due_at=now()+interval '1 hour' where id=$1",
-        [request],
+        "update integration_inbox_deliveries set due_at=now()+interval '1 hour' where machine_kind='request'",
       );
       await writer.query("update forge_ci_head_states set due_at=to_timestamp(1)");
       f.hooks.failedMr = 7;
       const { instrumentPostgresPool } = await import("../helpers/postgres");
       const episode = (q: string) => q.includes("distinct on (f->>'mr'");
       const owner = (q: string) => q.includes("false linked");
+      const handoff = (q: string) =>
+        q.includes("SELECT DISTINCT i.task_id FROM") && q.includes("current_request.occurrence_id");
       let phase = "ci";
       const recorder = instrumentPostgresPool(reader.db.$client, {
-        captureParameters: (q) => owner(q) || episode(q),
+        captureParameters: (q) => owner(q) || episode(q) || handoff(q),
         label: () => phase,
       });
       try {
         recorder.start();
         expect(await machineTick("ci")).toHaveLength(1);
         phase = "delivery";
-        expect(await machineTick("delivery")).toHaveLength(1);
+        const delivered = await machineTick("delivery");
+        expect(delivered).toHaveLength(1);
+        expect(
+          await writer.query(
+            `select i.payload->>'outcome' outcome,i.access_target#>>'{frozen,head}' head,i.access_target#>>'{frozen,mr}' mr,d.claim_token from integration_inbox i join integration_inbox_deliveries d on d.inbox_id=i.id where d.id=$1`,
+            [must(delivered[0], "delivery").id],
+          ),
+        ).toEqual([{ outcome: "failed", head: f.id, mr: "7", claim_token: null }]);
       } finally {
         recorder.stop();
         recorder.restore();
@@ -10721,7 +10759,13 @@ describePostgres("account Git PAT authority races", () => {
       const current = recorder.queries.find((q) => q.label === "delivery" && episode(q.sql));
       if (!proof || !prior || !current)
         throw Error("missing preflight, settlement or delivery read");
-      await probeGitlabOwners(writer, size, request, proof, prior, current);
+      const readers = must(
+        recorder.queries.find((q) => handoff(q.sql)),
+        "handoff",
+      );
+      await probeGitlabOwners(writer, size, request, proof, prior, current, readers, f.artifactId);
+      // The linked head is now gone; the designated PR still reads the handoff.
+      expect(await writer.query(readers.sql, readers.parameters)).toEqual([{ task_id: f.taskId }]);
     },
     60000,
   );

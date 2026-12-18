@@ -1,3 +1,4 @@
+import { currentRequests } from "@/server/integrations/forge/current-requests";
 import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
 import { artifactCiHostSql } from "@/server/engine/results/pinned-pr-key";
 import { isDeepStrictEqual } from "node:util";
@@ -74,7 +75,7 @@ async function linkedTaskIds(
   exact?: { mr: string | null; requestId: string | null },
 ) {
   const linked = await db.execute<{ task_id: string }>(sql`
-      SELECT DISTINCT i.task_id FROM integration_inbox i
+      SELECT DISTINCT i.task_id FROM ${currentRequests({ head })} i
       JOIN project_git_remotes r ON r.id=i.payload->>'remoteId'
       WHERE i.connection_key='forge_machine:request:v1' AND i.account_id=${head.accountId} AND i.provider=${head.provider}
         AND split_part(r.origin,'://',2)=${head.host} AND r.forge_repo_id=${head.forgeRepoId}
