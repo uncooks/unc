@@ -6,7 +6,7 @@ import type { GitProvider } from "@/server/db/schema";
 import type { Tx } from "./convert-pins";
 
 // Only columns read or cleared between repository_owners and remote_forge_seed_scopes.
-// This mapping is private to the stopped copy, not part of schema generation.
+// Schema generation excludes this private mapping for the stopped copy.
 export const conversionProjects = pgTable("projects", {
   id: text("id").notNull(),
   accountId: text("account_id").notNull(),
@@ -31,8 +31,8 @@ export const conversionProjects = pgTable("projects", {
 export const projectTokenName = "git_token";
 
 // Only validated GitHub roots reach this lookup. App candidates all have equal
-// rank and match by immutable ID even after a rename. Signing affects readiness,
-// not credential choice. PAT presence here is independent of envelope eligibility.
+// rank and match by immutable ID even after a rename. Credential choice
+// is independent of signing readiness. PAT presence is independent of envelope eligibility.
 export async function conversionHookMode(tx: Tx, project: typeof conversionProjects.$inferSelect) {
   const {
     rows: [choice],
