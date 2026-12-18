@@ -68,7 +68,8 @@ export function TaskOwnerSelect({
         )}
       >
         <UserAvatar name={name} image={current?.image} className="size-5 shrink-0" />
-        <span className="min-w-0 truncate">{name}</span>
+        {/* A phone keeps the meta row for the label: the avatar names the owner. */}
+        <span className="min-w-0 truncate max-sm:hidden">{name}</span>
         <ChevronDown aria-hidden className="size-3 shrink-0 text-t3" />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" minWidth="11rem" data-testid="task-setup-owner-menu">
