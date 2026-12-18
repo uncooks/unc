@@ -37,7 +37,7 @@ import {
   gateForgeDueDemand,
   runForgeDueUnit,
 } from "@/server/git/forge-retry";
-import { lockRemoteCoverage } from "@/server/git/remote-connection";
+import { lockProjectCoverage } from "@/server/git/remote-connection";
 import { pinnedCiProvider } from "@/server/git/remote-credentials";
 import { isRuntimeAbsentError } from "@/server/git/runtime-required";
 import { PINNED_GITLAB_CI } from "@/server/runtime/protocol";
@@ -133,7 +133,7 @@ async function update(tx: Tx, id: string, fields: PgUpdateSetSource<typeof heads
 async function preflight(tx: Tx, id: string, mode: Preflight, now?: Date): Promise<Claim | null> {
   const [sample] = await tx.select().from(heads).where(eq(heads.id, id));
   if (!sample) return null;
-  await lockRemoteCoverage(tx, sample.accountId);
+  await lockProjectCoverage(tx, sample.accountId, []);
   const { owners, liveWitness } = await lockedCiOwners(tx, sample);
   const retained =
     sample.provider === "gitlab" && !liveWitness
@@ -347,7 +347,7 @@ async function schedule(
 
 async function waitForRuntime(db: AppDb, claim: Claim): Promise<DueWorkOutcome> {
   return machineTransaction(db, async (tx) => {
-    await lockRemoteCoverage(tx, claim.row.accountId);
+    await lockProjectCoverage(tx, claim.row.accountId, []);
     const { row } = await assertCiRead(tx, claim.reader, claim.fence);
     const canWait = await placeable(tx, row);
     const now = await dueWorkTime(tx);
@@ -408,7 +408,7 @@ async function run(
       async () => {
         try {
           const ready = await machineTransaction(db, async (tx) => {
-            await lockRemoteCoverage(tx, row.accountId);
+            await lockProjectCoverage(tx, row.accountId, []);
             await assertCiRead(tx, reader, fence);
             await update(tx, row.id, { eligibleCheckedAt: null });
             return placeable(tx, row);
@@ -523,7 +523,7 @@ async function complete(
   phase: "reader" | "resume" = "reader",
 ) {
   const { row, reader, fence } = claim;
-  await lockRemoteCoverage(tx, row.accountId);
+  await lockProjectCoverage(tx, row.accountId, []);
   if (await releaseCoveredRead(tx, claim, outcome)) return true;
   // Successful operations can clear an external episode even on a retry-preserving
   // outcome. On authority loss, discard accounting and keep committed inventory and verdicts.
@@ -578,7 +578,7 @@ async function restoreDemand(
   const prior = outcome.externalSuccesses?.filter((a) => a.observedFailure) ?? [];
   if (prior.length)
     await settleResponse(db, async (tx) => {
-      await lockRemoteCoverage(tx, row.accountId);
+      await lockProjectCoverage(tx, row.accountId, []);
       await assertCiRead(tx, reader, fence);
       for (const admission of prior) await clearExternalFailureCause(tx, admission);
     });

@@ -1,3 +1,4 @@
+import { lockProjectCoverage, checkRetainedAccess } from "@/server/git/remote-connection";
 import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
 import {
   completeChild,
@@ -908,6 +909,7 @@ async function drainClaim(
             .where(eq(taskInputMailbox.id, entry.id));
         }
         if (lane === "staged-forge") await wakeMailHead(tx, taskId);
+        await checkRetainedAccess(tx);
         return events;
       });
       for (const event of publications) await publishInsertedTaskEvent(db, event);
@@ -1065,7 +1067,11 @@ async function reconcileExhaustedMailbox(
           { noWait: true },
         );
         const [delivery] = await tx
-          .select({ receiptId: integrationInboxDeliveries.receiptId })
+          .select({
+            receiptId: integrationInboxDeliveries.receiptId,
+            projectId: integrationInboxDeliveries.destinationProjectId,
+            taskId: integrationInboxDeliveries.taskId,
+          })
           .from(integrationInboxDeliveries)
           .where(
             and(
@@ -1085,6 +1091,20 @@ async function reconcileExhaustedMailbox(
           await readReceiptTaskId(tx, delivery.receiptId, staged),
         ]);
         if (!owners) return;
+        if (staged) {
+          const projectId = recipients.projects.get(entry.taskId);
+          if (
+            (delivery.taskId && delivery.taskId !== entry.taskId) ||
+            (projectId && delivery.projectId && projectId !== delivery.projectId)
+          )
+            return;
+          await lockProjectCoverage(
+            tx,
+            origin.inbox.accountId,
+            [...recipients.projects.values(), ...(delivery.projectId ? [delivery.projectId] : [])],
+            { nonWaiting: true },
+          );
+        }
         if (origin.inbox.subjectKey)
           await lockIntegrationSubject(tx, {
             ...origin.inbox,

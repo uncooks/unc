@@ -281,9 +281,13 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
                 github: github.deps,
               });
         await Promise.race([gate.entered, operation]);
+        const before = await snapshot();
         const request = zero(second, "race");
         try {
-          expect(await env.waitUntilBlocked(second, { operation: request })).toContain(first.pid);
+          if (action === "Remove") expect((await request).status).toBe(500);
+          else
+            expect(await env.waitUntilBlocked(second, { operation: request })).toContain(first.pid);
+          expect(await snapshot()).toEqual(before);
           expect(await keeper.query("select * from webhook_deliveries")).toHaveLength(0);
         } finally {
           gate.release();
@@ -2474,6 +2478,46 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     ).toEqual([{ status: "claimed" }]);
   });
 
+  it("orders a signed lifecycle retry behind publication before touching the same receipt", async () => {
+    await bindSeed();
+    github.install(42, { repos: [] });
+    const message = lifecycle("added");
+    const headers = { event: "installation", id: "inline-duplicate" };
+    await second.query("begin");
+    const original = deliver(
+      first,
+      message,
+      headers,
+      {
+        afterFetch: async () => {
+          await second.query(
+            "select id from webhook_deliveries where delivery_id='inline-duplicate' for update",
+          );
+        },
+      },
+      true,
+    );
+    let retry;
+    try {
+      expect(await env.waitUntilBlocked(first, { operation: original })).toContain(second.pid);
+      retry = deliver(third, message, headers, undefined, true);
+      expect(await env.waitUntilBlocked(third, { operation: retry })).toContain(first.pid);
+      const [waiting] = await keeper.query<{ query: string }>(
+        "select query from pg_stat_activity where pid=$1",
+        [third.pid],
+      );
+      expect(waiting?.query).toMatch(/account_integrations[\s\S]*for key share/i);
+    } finally {
+      await second.query("rollback");
+    }
+    expect((await original).status).toBe(200);
+    expect(await (await retry).json()).toEqual({ status: "duplicate" });
+    expect(await coverageIds()).toEqual([]);
+    expect(await keeper.query("select status from webhook_deliveries")).toEqual([
+      { status: "done" },
+    ]);
+  });
+
   it("applies one effect for two concurrent deliveries of one id", async () => {
     await bindSeed();
     github.installations.get(42)?.repos.splice(1, 1);
@@ -2928,6 +2972,84 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
           "select work_kind from external_failure_causes where work_kind like 'github_app_hook_redelivery:%'",
         ),
       ).toEqual([]);
+    },
+  );
+
+  it.each(["list", "post", "clear", "record"] as const)(
+    "rolls back expired App recovery at the observed cause wait (%s)",
+    async (phase) => {
+      await bindSeed();
+      const expire = await leaseClock();
+      const { createAppHookRedeliverer } = await import("@/server/git/github-app/hook-redelivery");
+      const redeliver = createAppHookRedeliverer({ db: first.db, minter: github.minter });
+      const settle = phase === "clear" || phase === "record";
+      const holdCause = async () => {
+        expect(
+          await second.query(
+            "select id from external_failure_causes where work_kind like 'github_app_hook_redelivery:%' for update",
+          ),
+        ).toHaveLength(1);
+      };
+      let seed = true;
+      unregister.push(
+        registerWebhookRedeliverer("installation", async (rows, context) => {
+          const result = await redeliver(rows, context);
+          if (!seed && settle) await holdCause();
+          return result;
+        }),
+      );
+      const guid = "lease";
+      await claimWebhookDelivery(keeper.db, incoming(guid, lifecycle("x").sha, "push"));
+      await keeper.query(
+        "update webhook_deliveries set status='failed',claim_token=null,lease_until=null,retry_attempts=1,retry_first_failed_at=now()",
+      );
+      const claim = async () => {
+        await keeper.query("update webhook_deliveries set next_attempt_at=to_timestamp(1)");
+        const [batch] = await claimWebhookRecoveries(first.db);
+        if (!batch) throw Error("missing batch");
+        return batch;
+      };
+      github.hookDeliveries.push({
+        id: 42,
+        guid,
+        deliveredAt: new Date().toISOString(),
+        event: "push",
+        action: "",
+        installationId: 42,
+      });
+      const calls: string[] = [];
+      github.setIntercept(({ path, method }) => {
+        if (!path.startsWith("/app/hook/deliveries")) return;
+        calls.push(method);
+        if ((seed || phase === "record") && method === (phase === "post" ? "POST" : "GET"))
+          return new Response("{}", { status: 503 });
+        return undefined;
+      });
+      await runWebhookRecoveryBatch(first.db, await claim());
+      const cause = () =>
+        keeper.query(
+          "select * from external_failure_causes where work_kind like 'github_app_hook_redelivery:%'",
+        );
+      expect(await cause()).toMatchObject([{ failure_count: 1 }]);
+      seed = false;
+      calls.length = 0;
+      const batch = await claim();
+      const receipt = () => keeper.query("select * from webhook_deliveries");
+      const before = await receipt(),
+        evidence = await cause();
+      await second.query("begin");
+      if (!settle) await holdCause();
+      const running = runWebhookRecoveryBatch(first.db, batch);
+      try {
+        expect(await env.waitUntilBlocked(first, { operation: running })).toContain(second.pid);
+        await expire();
+      } finally {
+        await second.query("rollback");
+      }
+      await running;
+      expect(calls).toEqual(phase === "list" ? [] : phase === "clear" ? ["GET", "POST"] : ["GET"]);
+      expect(await receipt()).toEqual(before);
+      expect(await cause()).toEqual(evidence);
     },
   );
 

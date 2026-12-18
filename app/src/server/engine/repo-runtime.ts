@@ -35,6 +35,7 @@ import {
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import {
   lockRemoteCoverage,
+  lockProjectCoverage,
   finishRemoteFence,
   type RemoteAnchor,
 } from "@/server/git/remote-connection";
@@ -627,7 +628,7 @@ async function runRepoRuntimeDispatchFence(
     }
     const sent = witness
       ? await db.transaction(async (tx) => {
-          await lockRemoteCoverage(tx, witness.anchor.accountId, {
+          await lockProjectCoverage(tx, witness.anchor.accountId, [target.projectId], {
             sessionGate: async () => {
               await authority.assertHeld(tx);
             },

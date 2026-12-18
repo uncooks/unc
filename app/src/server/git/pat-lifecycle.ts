@@ -1,3 +1,4 @@
+import { lockGitCoverageChange } from "@/server/git/coverage-gates";
 import {
   grantedRepositoryProjects,
   publishRepositoryGrantLoss,
@@ -448,6 +449,7 @@ export async function insertVerifiedPat(
   const projectIds = grantIds(access);
   const { actor, proof, token, id: integrationId } = prepared;
   await lockPreparedActor(tx, prepared, input.requireOwner);
+  await lockGitCoverageChange(tx, actor.accountId);
   await lockGrantProjects(tx, actor.accountId, projectIds);
   const now = await wallClock(tx);
   requirePublishableProof(prepared.start, proof, now);

@@ -1,3 +1,7 @@
+import { directoryRouter } from "@/server/trpc/routers/directory";
+import { instanceSettings } from "@/server/db/schema";
+import { fakeStoredGithubApp } from "../helpers/fake-github-app";
+import { encryptGithubAppSecret } from "@/server/app-secrets";
 import { machineHistory, machinePlans, machineProbes } from "../helpers/machine-plans";
 import { createForgeMachineJobs } from "@/server/integrations/forge/machine-jobs";
 import { createForgeMachine as scheduledMachine } from "@/server/integrations/forge/machine";
@@ -10,6 +14,8 @@ import {
   expectExpiryAction,
   installRepairIndexes,
   measureRepair,
+  reportCoverage,
+  reportAdmission,
   measureDelivery,
   deliveryHistory,
   exhaustionHistory,
@@ -556,6 +562,7 @@ describePostgres("remote webhook transport", () => {
     let liveTag: string | null;
     const tagCommits = new Map<string, string>();
     let runtimeCommands: string[];
+    let signingPermission: boolean;
     let launches:
       | {
           commandId: string;
@@ -593,6 +600,7 @@ describePostgres("remote webhook transport", () => {
       nextComment = undefined;
       markerResult = "found";
       runtimeCommands = [];
+      signingPermission = false;
       launches = undefined;
       inputFrames = [];
       await first.db.insert(users).values({
@@ -628,6 +636,7 @@ describePostgres("remote webhook transport", () => {
               metadata: "read",
               pull_requests: "write",
               issues: "write",
+              ...(signingPermission ? { administration: "read" as const } : {}),
             },
             repositorySelection: "selected",
             repositoryIds: [...(options?.repositoryIds ?? [Number(repoId)])],
@@ -903,7 +912,7 @@ describePostgres("remote webhook transport", () => {
           WHERE id=$1`,
         [id],
       );
-      await grantApp(projectIds, id);
+      if (projectIds.length) await grantApp(projectIds, id);
     }
 
     async function grantApp(projectIds: string[], id = "installation") {
@@ -1187,6 +1196,8 @@ describePostgres("remote webhook transport", () => {
       ["Pipeline Hook", "historical"],
       ["Pipeline Hook", "running"],
       ["Pipeline Hook", "common"],
+      ["Pipeline Hook", "history100"],
+      ["Pipeline Hook", "history10000"],
       ["Pipeline Hook", "cleanup"],
       ["Pipeline Hook", "witnessed"],
       ["Pipeline Hook", "unproved"],
@@ -1206,34 +1217,34 @@ describePostgres("remote webhook transport", () => {
         const row = await remote("a", "ra", "shared", "gitlab");
         const patId = await installPat(row);
         const binding = await activate(row);
-        const add = async (number: number, mr: number) => {
+        const add = async (number: number, mr: number, owner = binding) => {
           const id = ulid();
           await first.db.transaction((tx) =>
             createTaskWithLifecycle(tx, {
               task: withTaskExecutionPolicy({
                 id,
-                projectId: "a",
+                projectId: owner.target.projectId,
                 number,
                 slug: "owner-" + number,
                 title: "MR owner",
                 content: "CI recovery",
                 kind: "regular",
-                workflowId: binding.workflowId,
+                workflowId: owner.workflowId,
                 runtimeId,
-                remoteId: "ra",
+                remoteId: owner.target.remoteId,
                 baseBranch,
                 createdBy: userId,
                 ...taskCreationPolicy({ product: "code" }),
               }),
               commandId: "create:" + id,
               ingress: "browser",
-              receipt: { scope: "project", scopeId: "a" },
+              receipt: { scope: "project", scopeId: owner.target.projectId },
               beforeLifecycleEvent: async (ownerTx) => {
                 await ownerTx.insert(artifacts).values({
                   id: randomUUID(),
                   taskId: id,
                   type: "pr",
-                  projectId: "a",
+                  projectId: owner.target.projectId,
                   prNumber: mr,
                   prUrl: row.target.repoUrl + "/-/merge_requests/" + mr,
                   refData: {
@@ -1261,6 +1272,117 @@ describePostgres("remote webhook transport", () => {
         consumer = createForgeRemoteIngress({
           stageVerified: (_, d) => Promise.resolve(d.binding),
         });
+        if (mode === "history100" || mode === "history10000") {
+          const size = mode === "history100" ? 100 : 10000;
+          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+          consumer = createForgeRemoteIngress({ stageVerified });
+          const { reconcilePinnedCiDemand } = await import("@/server/integrations/forge/ci-demand");
+          await reconcilePinnedCiDemand(first.db, original);
+          await first.query(
+            `update artifacts set ref_data=jsonb_set(ref_data,'{headSha}',to_jsonb(repeat('b',40))) where task_id=$1`,
+            [peerTask],
+          );
+          const sibling = await remote("b", "rb", "shared", "gitlab");
+          await installPat(sibling);
+          const other = await activate(sibling);
+          const observer = await add(3, 12, other);
+          await first.query(
+            `update artifacts a set ref_data=jsonb_set(ref_data,'{gitlabCiProof}',jsonb_build_object('head',h.id,'mr',a.pr_number,'requestId',a.ref_data->>'providerId','revision',h.demand_revision,'pipelineId','99')) from forge_ci_head_states h where a.task_id=$1`,
+            [observer],
+          );
+          await first.query(
+            `insert into tasks(id,slug,project_id,number,workflow_id,title,content,execution_policy,created_by,remote_id)
+            select 'hist-'||n,'hist-'||n,project_id,n+100,workflow_id,title,content,execution_policy,created_by,remote_id from tasks cross join generate_series(1,$1::int)n where id=$2`,
+            [size, original],
+          );
+          await first.query(
+            `with e as (
+            insert into events(id,task_id,event_type,source,payload,lifecycle_subject_kind,lifecycle_task_id)
+            select lpad((20000000+n)::text,26,'0'),'hist-'||n,'TaskStateChanged','system','{}','task','hist-'||n from generate_series(1,$1::int)n returning id,task_id)
+            insert into task_states(task_id,lifecycle_version,cycle,phase,outcome,closure_cause,plan_gate,assess_mode,phase_changed_at,finished_at,last_lifecycle_event_id,last_lifecycle_subject_kind)
+            select e.task_id,1,1,'closed','abandoned','user',s.plan_gate,s.assess_mode,now(),now(),e.id,'task' from e cross join task_states s where s.task_id=$2`,
+            [size, original],
+          );
+          await first.query(
+            `insert into artifacts(id,task_id,project_id,type,pr_number,pr_url,ref_data)
+           select 'hist-'||n,'hist-'||n,project_id,type,pr_number,pr_url,ref_data from artifacts cross join generate_series(1,$1::int)n where task_id=$2`,
+            [size, original],
+          );
+          await first.query(
+            `insert into forge_ci_head_states select (jsonb_populate_record(null::forge_ci_head_states,to_jsonb(h)||jsonb_build_object('id',gen_random_uuid(),'head_sha',md5(n::text)||'00000000'))).* from forge_ci_head_states h cross join generate_series(1,$1::int)n where h.head_sha=$2`,
+            [size, headSha],
+          );
+          await first.query(
+            `insert into integration_inbox(account_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,received_at,access_target,task_id)
+          select $1,'gitlab','forge_machine:request:v1','hist-'||n,repeat('a',64),'provider_state_fact','gitlab.pr.state','{}','{}',
+            jsonb_build_object('remoteId','ra','sha',$2::text,'designationId','old-'||n,'number',12,'requestId','112'),now(),
+            jsonb_build_object('frozen',jsonb_build_object('gitlabCiProof',jsonb_build_object('pipelineId','past-'||n))),'hist-'||n
+            from generate_series(1,$3::int)n`,
+            [accountId, headSha, size],
+          );
+          for (const indexed of [false, true]) {
+            if (indexed)
+              await first.query(`
+            create index probe_request_pipeline on integration_inbox(account_id,(access_target#>>'{frozen,gitlabCiProof,pipelineId}')) where connection_key='forge_machine:request:v1' and provider='gitlab';
+            create index probe_request_clock on integration_inbox(account_id,(access_target#>>'{frozen,gitlabCiProof,clockId}')) where connection_key='forge_machine:request:v1' and provider='gitlab';
+            create index probe_live on task_states(task_id) where phase<>'closed';
+            create index probe_witness on forge_ci_head_states using gin(pr_witnesses jsonb_path_ops);
+            create index probe_pipeline on artifacts((ref_data#>>'{gitlabCiProof,pipelineId}')) where type='pr';
+            create index probe_clock on artifacts((ref_data#>>'{gitlabCiProof,clockId}')) where type='pr';`);
+            await first.query(
+              "analyze tasks; analyze task_states; analyze artifacts; analyze forge_ci_head_states; analyze integration_inbox",
+            );
+            const tagLabel = "gitlab-tag-" + size + "-" + indexed;
+            const tag = await measureRepair(first, "hosted", () =>
+              signedDirect(
+                row,
+                tagLabel,
+                {
+                  project: { id: 100, web_url: row.target.repoUrl },
+                  ref: "refs/tags/" + tagLabel,
+                  after: "e".repeat(40),
+                  checkout_sha: "e".repeat(40),
+                },
+                "Tag Push Hook",
+              ),
+            );
+            expect(tag.result.status).toBe(200);
+            reportAdmission(tag.plans, tagLabel, indexed && size === 10000);
+            for (const test of ["miss", "proof", "fallback"]) {
+              const id = test === "proof" ? 99 : test === "fallback" ? 101 : 102;
+              const sha = test === "fallback" ? headSha : "d".repeat(40);
+              const raw = {
+                project_id: 100,
+                project: { id: 100, web_url: row.target.repoUrl },
+                object_kind: "pipeline",
+                object_attributes: {
+                  id,
+                  sha,
+                  ...(test === "miss" ? { source_sha: sha } : {}),
+                  status: "failed",
+                  ref: headBranch,
+                },
+              };
+              const label = ["pipeline", size, indexed, test].join("-");
+              if (indexed)
+                await first.query(
+                  "delete from integration_inbox where connection_key='forge_staged_fact:v1'",
+                );
+              const { result, plans } = await measureRepair(first, "hosted", () =>
+                signedDirect(row, label, raw, "Pipeline Hook"),
+              );
+              expect(result.status).toBe(200);
+              reportAdmission(plans, label, indexed && size === 10000);
+              const [fact] = await first.query<{ recipients: { taskId: string }[] }>(
+                "select access_target#>'{frozen,machine,recipients}' recipients from integration_inbox where connection_key='forge_staged_fact:v1' and access_target#>'{frozen,machine}' is not null order by created_at desc limit 1",
+              );
+              expect(fact?.recipients.map((r) => r.taskId).sort()).toEqual(
+                test === "miss" ? [] : test === "proof" ? [original] : [original, peerTask].sort(),
+              );
+            }
+          }
+          return;
+        }
         const { observeCiView } = await import("../helpers/forge-state");
         if (resident) {
           vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
@@ -1675,7 +1797,13 @@ describePostgres("remote webhook transport", () => {
       expect(await first.db.$count(tasks)).toBe(1);
     });
 
-    function signedDirect(row: Remote, id: string, payload: JsonObject, event = "issue_comment") {
+    function signedDirect(
+      row: Remote,
+      id: string,
+      payload: JsonObject,
+      event = "issue_comment",
+      db = first.db,
+    ) {
       const { projectId, remoteId } = row.target;
       const request =
         row.target.provider === "github"
@@ -1685,7 +1813,7 @@ describePostgres("remote webhook transport", () => {
         request,
         row.isLegacy ? { kind: "legacy", projectId } : { kind: "remote", projectId, remoteId },
         {
-          db: first.db,
+          db,
           delivery: remoteHookDelivery,
           consumer,
           upgrade: () => {
@@ -3668,6 +3796,85 @@ describePostgres("remote webhook transport", () => {
       return { b, taskId, artifactId, revisionId: revision.revisionId };
     }
 
+    it.each([100, 10000])(
+      "hosted tag birth and interrupted reservation %i",
+      { timeout: 180000 },
+      async (size) => {
+        const { b } = await preparePinnedPrOwner("comment.created", headSha);
+        const live = createForgeRemoteIngress({ stageVerified });
+        consumer = live;
+        const { recoverTagReservations } = await import("@/server/integrations/forge/tag-stage");
+        expect((await signedDirect(b, "seed", githubTag(), "push")).status).toBe(200);
+        await first.query(
+          `insert into integration_inbox(account_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,received_at,access_target)
+        select account_id,provider,connection_key,'past-'||n,payload_hash,event_class,event_type,actor,envelope,
+          jsonb_set(payload,'{tag}',to_jsonb('past-'||n)),received_at,
+          jsonb_set(jsonb_set(jsonb_set(access_target,'{frozen,interval}',to_jsonb(n+1)),'{frozen,revision,base}',to_jsonb('past-'||n)),'{frozen,completion}','{"kind":"handed_off","retainThroughMs":1}')
+        from integration_inbox cross join generate_series(1,$1::int)n where event_type='github.tag.state'`,
+          [size],
+        );
+        await first.query(
+          `insert into integration_inbox(account_id,provider,connection_key,occurrence_id,subject_key,payload_hash,event_class,event_type,actor,envelope,payload,received_at,access_target)
+        select account_id,provider,'forge-tag-prior:v1','change-'||n,access_target#>>'{frozen,repo}',payload_hash,event_class,event_type,actor,envelope,
+          jsonb_build_object('interval',n),received_at,access_target
+        from (select * from integration_inbox where event_type='github.tag.state' limit 1)s cross join generate_series(1,$1::int)n`,
+          [size],
+        );
+        await first.query(
+          `insert into webhook_deliveries(id,scope,remote_id,project_id,delivery_id,body_sha256,event,status,retry_repo_snapshot)
+        select 'similar-'||n,'remote',remote_id,project_id,'similar-'||n,body_sha256,event,'failed',
+         jsonb_set(retry_repo_snapshot,'{forgeRouting,machine,binding}',to_jsonb(gen_random_uuid()))
+        from webhook_deliveries cross join generate_series(1,$1::int)n where delivery_id='seed'`,
+          [size],
+        );
+        for (const indexed of [false, true]) {
+          if (indexed)
+            await first.query(`
+          create index probe_stage_interval on integration_inbox((access_target#>>'{frozen,repo}'),((access_target#>>'{frozen,interval}')::int) desc nulls last) where connection_key='forge_staged_fact:v1';
+          create index probe_change_interval on integration_inbox(subject_key,((payload->>'interval')::int) desc nulls last) where connection_key='forge-tag-prior:v1';
+          create index probe_stage_base on integration_inbox(account_id,(access_target#>>'{frozen,revision,base}')) where connection_key='forge_staged_fact:v1';
+          create index probe_stage_tag on integration_inbox(account_id,provider,(access_target#>>'{frozen,target,origin}'),(access_target#>>'{frozen,target,forgeRepoId}'),(payload->>'tag'),id) where connection_key='forge_staged_fact:v1';
+          create index probe_reserved on integration_inbox(id) where connection_key='forge_staged_fact:v1' and access_target#>>'{frozen,version}'='2' and access_target#>>'{frozen,state}'='reserved' and access_target#>>'{frozen,completion}' is null;
+          create index probe_binding on webhook_deliveries((retry_repo_snapshot#>>'{forgeRouting,machine,binding}')) where scope='remote' and status<>'done' and retry_gave_up_at is null`);
+          await first.query("analyze integration_inbox; analyze webhook_deliveries");
+          const label = "tags-" + size + "-" + indexed;
+          const tag = (id: string) =>
+            signedDirect(b, id, { ...githubTag(), ref: "refs/tags/" + id }, "push");
+          consumer = Object.assign(() => Promise.reject(Error("stop after bind")), {
+            firstBind: live.firstBind,
+          });
+          const orphan = label + "-orphan";
+          const born = await measureRepair(first, "hosted", () => tag(label));
+          expect(born.result.status).toBe(500);
+          reportAdmission(born.plans, label + "-birth", indexed);
+          expect((await tag(orphan)).status).toBe(500);
+          await first.query("delete from webhook_deliveries where delivery_id=$1", [orphan]);
+          const recovery = await measureRepair(first, "hosted", () =>
+            recoverTagReservations(first.db),
+          );
+          reportAdmission(recovery.plans, label + "-recover", indexed);
+          const state = (id: string) =>
+            first.query(
+              "select access_target#>>'{frozen,state}' state from integration_inbox where connection_key='forge_staged_fact:v1' and payload->>'tag'=$1",
+              [id],
+            );
+          expect(await state(label)).toEqual([{ state: "reserved" }]);
+          expect(await state(orphan)).toEqual([{ state: "discarded" }]);
+          consumer = live;
+          expect((await tag(label)).status).toBe(200);
+          expect(await state(label)).toEqual([{ state: "admitted" }]);
+          const release = githubRelease();
+          release.release.target_commitish = "main";
+          release.release.id = indexed ? 201 : 202;
+          const released = await measureRepair(first, "hosted", () =>
+            signedDirect(b, "release-" + label, release, "release"),
+          );
+          expect(released.result.status).toBe(200);
+          reportAdmission(released.plans, label + "-release", indexed);
+          expect(released.plans.some((p) => p.sql.includes("frozen,target,origin"))).toBe(true);
+        }
+      },
+    );
     it("held tag preserves the history high-water mark beyond the newest stage tombstone", async () => {
       consumer = createForgeRemoteIngress({ stageVerified });
       const { b, taskId } = await preparePinnedPrOwner("comment.created", "a".repeat(40));
@@ -5435,6 +5642,29 @@ describePostgres("remote webhook transport", () => {
       ).toEqual([{ account_id: accountId }]);
     }
 
+    it("hosted tag worker confirms the original owner under an unrelated grant lock", async () => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const { createForgeMachine } = await import("@/server/integrations/forge/machine");
+      const machine = createForgeMachine(second.db, { upgrade: () => Promise.resolve() });
+      consumer = machine.consumer;
+      const healthy = await stageHealthyTagAndCi();
+      await remote("other", "ro", "other", "gitlab", "101");
+      const { anchor } = await requireRemoteSelection(first.db, healthy.b.target);
+      await grantApp(["other"], anchor.integrationId);
+      const locker = await env.session("sibling");
+      await locker.query("begin");
+      try {
+        expect(
+          await locker.query(
+            "select project_id from account_integration_projects where project_id='other' for update",
+          ),
+        ).toHaveLength(1);
+        await machine.restart();
+        await expectHealthyTagAndCi(healthy);
+      } finally {
+        await locker.query("rollback");
+      }
+    });
     it.each([100, 10000])(
       "bounded Forge tag birth and prior expiry across %i old pushes",
       async (size) => {
@@ -7123,7 +7353,7 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
-    it.each(["direct", "installation"] as const)(
+    it.each(["direct", "installation", "pr"] as const)(
       "machine signed %s freezes two B owners and rolls back interrupted fanout",
       async (firstCopy) => {
         const row = await remote("a", "ra", "shared");
@@ -7182,20 +7412,30 @@ describePostgres("remote webhook transport", () => {
         consumer = Object.assign(() => Promise.reject(Error("stop after bind")), {
           firstBind: original.firstBind,
         });
-        const raw = {
-          repository: itemRepo,
-          sender: actor,
-          ref: "refs/heads/" + headBranch,
-          after: headSha,
-          before: "1".repeat(40),
-        };
-        const direct = () => signedDirect(row, "direct", raw, "push");
-        const native = () => signedNative("installation", raw, 42, "push");
+        const event = firstCopy === "pr" ? "pull_request" : "push";
+        const raw =
+          firstCopy === "pr"
+            ? pullRequest()
+            : {
+                repository: itemRepo,
+                sender: actor,
+                ref: "refs/heads/" + headBranch,
+                after: "c".repeat(40),
+                before: "1".repeat(40),
+              };
+        const direct = () => signedDirect(row, firstCopy, raw, event);
+        const native = () => signedNative("installation", raw, 42, event);
         const appFirst = firstCopy === "installation";
         if (appFirst) {
           consumer = original;
           expect((await native()).status).toBe(200);
         } else expect((await direct()).status).not.toBe(200);
+        const [fact] = await first.query<{ recipients: { taskId: string; sha: string }[] }>(
+          "select access_target#>'{frozen,machine,recipients}' recipients from integration_inbox where connection_key='forge_staged_fact:v1'",
+        );
+        expect(fact?.recipients.map(({ taskId, sha }) => ({ taskId, sha }))).toEqual(
+          [...owners].sort().map((taskId) => ({ taskId, sha: headSha })),
+        );
         await add(3);
         consumer = original;
         expect((await (appFirst ? direct() : native())).status).toBe(200);
@@ -9214,8 +9454,21 @@ describePostgres("remote webhook transport", () => {
     it.each([200, 201, 220])("exhausted short tail after restart and wire settlement %i", (size) =>
       exerciseDrain("github", "exhaustedReceipt", undefined, size),
     );
+    it("hosted assignment checks again after caller admission", () =>
+      exerciseDrain("github", "callerRace"));
+    it("hosted assignment denies a revision changed behind the task lock", () =>
+      exerciseDrain("github", "revisionRace"));
     it.each([151, 10000])("exhausted receipt rollback and wire settlement %i", (size) =>
       exerciseDrain("github", "exhaustedReceipt", undefined, size),
+    );
+    it.each([
+      [151, 1],
+      [151, 120],
+      [151, 2],
+      [10000, 1],
+      [10000, 120],
+    ])("hosted grant regression %i with %i grants", (size, grants) =>
+      exerciseDrain("github", "exhaustedReceipt", undefined, size, grants),
     );
     it.each(["matching", "moved"])(
       "exhausted retained edit wrap and wire settlement %s",
@@ -9428,6 +9681,8 @@ describePostgres("remote webhook transport", () => {
         | "restart"
         | "send"
         | "refuse"
+        | "callerRace"
+        | "revisionRace"
         | "assignment"
         | "started"
         | "dropped"
@@ -9437,6 +9692,7 @@ describePostgres("remote webhook transport", () => {
         | "after",
       result?: "started" | "dropped" | "legacy" | "moved",
       historySize?: number,
+      grantCount?: number,
     ) {
       vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const row = await remote("a", "ra", "shared", provider);
@@ -10454,6 +10710,8 @@ describePostgres("remote webhook transport", () => {
         mode === "rearm" ||
         mode === "maintainer" ||
         mode === "refuse" ||
+        mode === "callerRace" ||
+        mode === "revisionRace" ||
         mode === "assignment" ||
         edited ||
         mode.startsWith("scalar") ||
@@ -10469,6 +10727,61 @@ describePostgres("remote webhook transport", () => {
           .update(taskEffects)
           .set({ state: "succeeded" })
           .where(eq(taskEffects.taskId, task.id));
+        if (mode === "callerRace") {
+          await remote("other", "rother", "other", "github", "101");
+          let reached = false;
+          await deferredPostCommitWork.run([], () =>
+            dispatchPendingInputsForAgent(second.db, agentId, {
+              dispatchFence: async (send) => {
+                expect(await access(first, "other", 0, true)).toMatchObject({ accessRevision: 1 });
+                reached = true;
+                send();
+              },
+            }),
+          );
+          expect(reached).toBe(true);
+          expect(inputFrames).toHaveLength(0);
+          expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+          return;
+        }
+        if (mode === "revisionRace") {
+          await remote("other", "rother", "other", "github", "101");
+          const start = await import("@/server/integrations/forge/start-authority");
+          const lock = start.lockForgeStart;
+          const keeper = await env.session("task keeper");
+          await keeper.query("begin");
+          const reached = barrier();
+          const spy = vi.spyOn(start, "lockForgeStart").mockImplementation(async (...args) => {
+            const verify = await lock(...args);
+            if (args[3] && verify) {
+              await keeper.query("select id from tasks where id=$1 for update", [task.id]);
+              reached.release();
+            }
+            return verify;
+          });
+          const operation = dispatch();
+          try {
+            await Promise.race([
+              reached.wait,
+              operation.then(() => {
+                throw Error("not checked");
+              }),
+            ]);
+            expect(await env.waitUntilBlocked(second, { operation })).toContain(keeper.pid);
+            expect(await access(first, "other", 0, true)).toMatchObject({ accessRevision: 1 });
+          } finally {
+            spy.mockRestore();
+            await keeper.query("rollback");
+          }
+          await operation;
+          expect(inputFrames).toHaveLength(0);
+          expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+          expect(
+            (await first.db.select().from(tasks))[0]?.integrationProvenance?.forgeAssignment
+              ?.refused,
+          ).toBe(true);
+          return;
+        }
         if (mode === "assignment" || mode === "editSend") {
           await disconnect(editorBinding?.ref ?? a.ref);
           await dispatch();
@@ -11241,6 +11554,53 @@ describePostgres("remote webhook transport", () => {
           );
           await grantApp(["a"], "chat");
         }
+        if (grantCount) {
+          await first.query(
+            "insert into accounts(id,slug,created_at) values ('elsewhere','elsewhere',now())",
+          );
+          await app("outside", "99", "elsewhere");
+          await first.query(
+            "update account_integrations set access_mode='selected_projects' where id='outside'",
+          );
+          const extra = Array.from({ length: grantCount - 1 }, (_, i) => "selected-" + i);
+          if (extra.length) {
+            await first.db
+              .insert(projects)
+              .values(extra.map((id) => ({ id, slug: id, accountId })));
+            await grantApp(extra);
+          }
+          await first.query(
+            `with foreign_projects as (
+            insert into projects(id,slug,account_id)
+            select 'foreign-'||n,'foreign-'||n,'elsewhere' from generate_series(1,$1::int)n returning id)
+            insert into account_integration_projects(account_id,account_integration_id,project_id)
+            select 'elsewhere','outside',id from foreign_projects`,
+            [must(historySize, "history")],
+          );
+          await first.query(
+            "analyze account_integrations; analyze account_integration_projects; analyze projects",
+          );
+        }
+        const writers: ReturnType<typeof access>[] = [];
+        if (grantCount === 2) await installApp([], "competitor", "43");
+        const race = async () => {
+          const sibling = await env.session("sibling access");
+          await sibling.query("set lock_timeout='2s'");
+          expect(await access(sibling, "selected-0", 0, false)).toMatchObject({
+            accessRevision: 1,
+          });
+          expect(await access(sibling, "selected-0", 1, true)).toMatchObject({ accessRevision: 2 });
+          for (const [id, grant, revision] of [
+            ["installation", false, 2],
+            ["competitor", true, 0],
+          ] as const) {
+            const same = await env.session("same " + id);
+            const operation = access(same, "a", revision, grant, id);
+            writers.push(operation);
+            void operation.catch(() => undefined);
+            await env.waitUntilBlocked(same, { operation });
+          }
+        };
         const inspect = async (
           session: PostgresSession,
           count: number,
@@ -11253,6 +11613,7 @@ describePostgres("remote webhook transport", () => {
             () => job.claim(session.db, { limit: 1 }),
             "worker",
             grantObserver,
+            grantCount === 2 ? race : undefined,
           );
           expect(audit.result).toEqual([]);
           const discovery = must(audit.plans[0], "exhaustion discovery").plan;
@@ -11316,6 +11677,9 @@ describePostgres("remote webhook transport", () => {
           await inspect(fresh, 32);
         }
         const plans = await inspect(wrap ? second : fresh, wrap ? 32 : 1, wrap ? undefined : first);
+        if (grantCount === 2) await Promise.all(writers);
+        if (grantCount)
+          reportCoverage(plans, "worker-" + String(historySize) + "-" + String(grantCount));
         for (const pattern of [/^update "integration_receipts"/i, /^with head as materialized/i])
           expect(
             plans.filter((p) => pattern.test(p.sql)).map((p) => p.plan["Actual Rows"]),
@@ -11336,6 +11700,15 @@ describePostgres("remote webhook transport", () => {
           ]),
         ).toHaveLength(1);
         expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+        if (grantCount === 2) {
+          expect(writers).toHaveLength(2);
+          expect(
+            await first.query(
+              "select account_integration_id from account_integration_projects where project_id='a' order by 1",
+            ),
+          ).toEqual([{ account_integration_id: "chat" }, { account_integration_id: "competitor" }]);
+          return;
+        }
         const { createStagedForgeDeliveryJob } =
           await import("@/server/integrations/routing/processor");
         const worker = createStagedForgeDeliveryJob(second.db);
@@ -12047,6 +12420,691 @@ describePostgres("remote webhook transport", () => {
       expect(await first.db.$count(tasks)).toBe(1);
       expect(await first.db.$count(taskInputMailbox)).toBe(0);
     });
+    function access(
+      session: { db: AppDb },
+      projectId: string,
+      accessRevision: number,
+      grant: boolean,
+      accountIntegrationId = "installation",
+    ) {
+      const caller = directoryRouter.createCaller({ ...browserContext(), db: session.db });
+      const input = { projectId, accessRevision, accountIntegrationId };
+      return grant ? caller.grantProjectAccess(input) : caller.revokeProjectAccess(input);
+    }
+
+    it("hosted recovery permits sibling Selected edits across expiry, claim and settlement", async () => {
+      await remote("a", "ra", "shared");
+      await remote("b", "rb", "other", "github", "101");
+      await installApp(["a"]);
+      const { claimWebhookDelivery } = await import("@/server/git/webhook-deliveries");
+      const { claimWebhookRecoveries, runWebhookRecoveryBatch, registerWebhookRedeliverer } =
+        await import("@/server/git/webhook-delivery-recovery");
+      const { gateBeforeCommit } = await import("../helpers/postgres");
+      const unregister = registerWebhookRedeliverer("installation", (rows) =>
+        Promise.resolve(new Map(rows.map((row) => [row.id, "requested" as const]))),
+      );
+      await second.query("set lock_timeout='2s'");
+      const concurrent = async <T>(run: (db: AppDb) => Promise<T>, revision: number) => {
+        const gate = gateBeforeCommit(first);
+        const running = run(gate.db);
+        try {
+          await Promise.race([
+            gate.entered,
+            running.then(() => {
+              throw Error("recovery skipped");
+            }),
+          ]);
+          expect(await access(second, "b", revision, revision % 2 === 0)).toMatchObject({
+            accessRevision: revision + 1,
+          });
+        } finally {
+          gate.release();
+        }
+        return running;
+      };
+      try {
+        expect(
+          (
+            await claimWebhookDelivery(first.db, {
+              scope: "installation",
+              installationId: "42",
+              projectId: null,
+              deliveryId: "expired",
+              event: "push",
+              bodySha256: "a".repeat(64),
+              action: null,
+            })
+          ).kind,
+        ).toBe("claimed");
+        await first.query("update webhook_deliveries set lease_until=now()-interval '1 minute'");
+        await concurrent((db) => claimWebhookRecoveries(db), 0);
+        await first.query(
+          "update webhook_deliveries set next_attempt_at=to_timestamp(1) where status='failed'",
+        );
+        const [batch] = await concurrent((db) => claimWebhookRecoveries(db), 1);
+        expect(
+          await concurrent((db) => runWebhookRecoveryBatch(db, must(batch, "due recovery")), 2),
+        ).toMatchObject({ requested: 1 });
+        expect(await first.query("select recovery_claim_token from webhook_deliveries")).toEqual([
+          { recovery_claim_token: null },
+        ]);
+      } finally {
+        unregister();
+      }
+    });
+
+    function grantAll(db: AppDb, accountIntegrationId: string) {
+      return directoryRouter.createCaller({ ...browserContext(), db }).setIntegrationAccess({
+        accountIntegrationId,
+        accessRevision: 0,
+        mode: "all_projects",
+        projects: [],
+      });
+    }
+
+    it.each(["grant", "revoke", "All competitor"] as const)(
+      "hosted %s first fences matching intake until commit",
+      async (mode) => {
+        const a = await remote("a", "ra", "shared");
+        await remote("b", "rb", "other", "github", "101");
+        await installApp(["a", "b"]);
+        await activate(a);
+        await installApp([], "candidate", "43");
+        const { gateBeforeCommit } = await import("../helpers/postgres");
+        await second.query("select 1");
+        const gate = gateBeforeCommit(second);
+        const granting = mode === "grant";
+        const operation =
+          mode === "All competitor"
+            ? grantAll(gate.db, "candidate")
+            : access({ db: gate.db }, "a", 0, granting, granting ? "candidate" : "installation");
+        try {
+          await Promise.race([
+            gate.entered,
+            operation.then(() => {
+              throw Error("writer skipped");
+            }),
+          ]);
+          expect((await signedNative("busy", comment(45, 99, "@unc implement"))).status).toBe(500);
+          expect(await deliveries()).toHaveLength(0);
+          expect(await first.db.$count(webhookDeliveries)).toBe(0);
+        } finally {
+          gate.release();
+        }
+        await operation;
+        expect((await signedNative("busy", comment(45, 99, "@unc implement"))).status).toBe(200);
+        expect(await deliveries()).toHaveLength(0);
+      },
+    );
+
+    async function addSharedAttachments(count: number) {
+      await first.query(
+        `insert into projects(id,account_id,slug) select 'other-'||n,$1,'other-'||n from generate_series(1,$2::int)n`,
+        [accountId, count],
+      );
+      await first.query(
+        `insert into project_git_remotes
+       (id,account_id,project_id,repo_url,repo_url_key,git_provider,origin,forge_repo_id,default_branch,name,state)
+       select 'remote-'||n,$1,'other-'||n,'https://github.com/org/shared','github.com/org/shared','github','https://github.com','100','main','origin','attached'
+       from generate_series(1,$2::int)n`,
+        [accountId, count],
+      );
+    }
+
+    it.each(["native", "legacy", "remote"])(
+      "hosted All %s ranks 7282 shared attachments with one untied winner",
+      { timeout: 120000 },
+      async (kind) => {
+        const winner = await remote(
+          "winner",
+          kind === "legacy" ? legacyOriginId({ accountId, projectId: "winner" }) : "rw",
+          "shared",
+        );
+        await installApp([]);
+        await grantAll(first.db, "installation");
+        await activate(winner);
+        // Nine binds per attachment would exceed the protocol limit. The sole
+        // winner sorts last; the other attachments have two equal App grants.
+        await addSharedAttachments(7281);
+        await installApp([], "competitor", "43");
+        await first.query(
+          `insert into account_integration_projects(account_id,account_integration_id,project_id)
+           select $1,'competitor','other-'||n from generate_series(1,7281)n`,
+          [accountId],
+        );
+        await first.query(
+          "analyze projects; analyze project_git_remotes; analyze account_integration_projects",
+        );
+        const payload = comment(45, 99, "@unc implement");
+        const send = () =>
+          kind === "native" ? signedNative("all", payload) : signedDirect(winner, "all", payload);
+        expect((await send()).status).toBe(200);
+        expect((await send()).status).toBe(200);
+        expect(await deliveries()).toMatchObject([{ createProjectId: "winner" }]);
+        expect(operations).toEqual([]);
+      },
+    );
+
+    it.each(["native", "legacy", "remote"])(
+      "hosted App intake %s skips an ineligible same-repository PAT attachment during a Selected edit",
+      async (kind) => {
+        const a = await remote(
+          "a",
+          kind === "legacy" ? legacyOriginId({ accountId, projectId: "a" }) : "ra",
+          "shared",
+        );
+        const b = await remote("b", "rb", "shared");
+        await installApp(["a"]);
+        const pat = await installPat(b);
+        await activate(a);
+        await activate(b);
+        await addSharedAttachments(513);
+        await first.query("create index test_designation on projects(account_id,lower(slug))");
+        await first.query(
+          "analyze projects; analyze project_git_remotes; analyze account_integration_projects",
+        );
+        await installApp([], "other-app", "43");
+        const { gateBeforeCommit } = await import("../helpers/postgres");
+        const gate = gateBeforeCommit(second);
+        const edit = access({ db: gate.db }, "b", 0, true, "other-app");
+        const holder = await env.session("PAT grant");
+        await holder.query("begin");
+        const payload = comment(45, 99, "@unc a implement");
+        const send = () =>
+          kind === "native"
+            ? signedNative("eligible", payload)
+            : signedDirect(a, "eligible", payload);
+        try {
+          await Promise.race([
+            gate.entered,
+            edit.then(() => {
+              throw Error("writer skipped");
+            }),
+          ]);
+          expect(
+            await holder.query(
+              "select project_id from account_integration_projects where project_id='b' and account_integration_id=$1 for update",
+              [pat],
+            ),
+          ).toHaveLength(1);
+          const { result, plans } = await measureRepair(first, "hosted", send);
+          expect(result.status).toBe(200);
+          reportAdmission(plans, "negative-" + kind);
+          reportCoverage(plans, "negative-" + kind);
+          expect(await deliveries()).toHaveLength(1);
+        } finally {
+          await holder.query("rollback");
+          gate.release();
+        }
+        await edit;
+        expect((await send()).status).toBe(200);
+        expect(await deliveries()).toHaveLength(1);
+      },
+    );
+
+    it.each(["overlap", "exhaust", "consume"])("hosted direct NOWAIT %s", async (mode) => {
+      const a = await remote("a", legacyOriginId({ accountId, projectId: "a" }), "shared");
+      const b = await remote("b", "rb", "shared");
+      await installApp(["a", "b"]);
+      await activate(a);
+      await activate(b);
+      const bind = must(consumer.firstBind, "bind");
+      const held = barrier();
+      const refused = barrier();
+      let attempts = 0;
+      const hold = async () => {
+        await second.query("begin");
+        await second.query("select id from project_git_remotes where id='rb' for update");
+      };
+      consumer.firstBind = async (tx, d) => {
+        if (d.input.target.projectId === "b") {
+          held.release();
+          await refused.wait;
+          return bind(tx, d);
+        }
+        attempts++;
+        try {
+          const result = await bind(tx, d);
+          return result;
+        } catch (e) {
+          refused.release();
+          await other;
+          throw e;
+        }
+      };
+      if (mode === "consume") {
+        const current = consumer;
+        consumer = Object.assign(
+          async (...args: Parameters<typeof current>) => {
+            consumer = current;
+            await hold();
+            return current(...args);
+          },
+          { firstBind: current.firstBind },
+        );
+      }
+      if (mode === "exhaust") await hold();
+      const other =
+        mode === "overlap"
+          ? signedDirect(
+              b,
+              "other",
+              comment(43, 101, "@unc b implement"),
+              "issue_comment",
+              second.db,
+            )
+          : null;
+      if (other) await held.wait;
+      try {
+        const res = await signedDirect(a, "bound", comment(42, 100, "@unc a implement"));
+        expect(res.status).toBe(other ? 200 : 500);
+        if (other) expect((await other).status).toBe(200);
+      } finally {
+        refused.release();
+        if (!other) await second.query("rollback");
+      }
+      if (mode === "consume") {
+        expect(attempts).toBe(1);
+        await recover("bound");
+        expect(attempts).toBe(1);
+      } else expect(attempts).toBeGreaterThan(1);
+      expect(await first.db.$count(webhookDeliveries)).toBe(other ? 2 : mode === "consume" ? 1 : 0);
+    });
+
+    function afterTransaction(key: string, run: () => Promise<void>) {
+      return new Proxy(first.db, {
+        get(source, prop, receiver): AppDb[keyof AppDb] {
+          if (prop !== "transaction")
+            return Reflect.get(source, prop, receiver) as AppDb[keyof AppDb];
+          return async <T>(body: (tx: never) => Promise<T>) => {
+            const result = await source.transaction((tx) => body(tx as never));
+            if (result && typeof result === "object" && key in result) await run();
+            return result;
+          };
+        },
+      });
+    }
+    it.each(["native", "direct"])("hosted revision commit across %s admission", async (kind) => {
+      const a = await remote("a", "ra", "shared");
+      await remote("b", "rb", "other", "github", "101");
+      await installApp(["a"]);
+      await activate(a);
+      const raw = comment(45, 99, "@unc implement");
+      const send = () =>
+        kind === "native" ? signedNative("revision", raw) : signedDirect(a, "revision", raw);
+      const original = consumer;
+      const edit = async () => {
+        await access(second, "b", 0, true);
+      };
+      if (kind === "native") {
+        const installation = must(original.installation, "installation");
+        consumer = Object.assign(original.bind(null), {
+          installation: async (...args: Parameters<typeof installation>) => {
+            await installation(...args);
+            await edit();
+          },
+        });
+      }
+      const response =
+        kind === "native"
+          ? await send()
+          : await signedDirect(
+              a,
+              "revision",
+              raw,
+              "issue_comment",
+              afterTransaction("claimed", edit),
+            );
+      expect(response.status).toBe(kind === "native" ? 500 : 404);
+      expect(await deliveries()).toHaveLength(0);
+      expect(await first.db.$count(webhookDeliveries)).toBe(kind === "native" ? 0 : 1);
+      consumer = original;
+      await send();
+      await send();
+      expect(await first.db.$count(webhookDeliveries)).toBe(1);
+      expect(await deliveries()).toHaveLength(kind === "native" ? 1 : 0);
+    });
+    it.each([100, 10000])("hosted human ownership %i", { timeout: 120000 }, async (size) => {
+      const a = await remote("a", "ra", "shared");
+      await installApp(["a"]);
+      await activate(a);
+      expect((await signedDirect(a, "own", comment(45, 99, "@unc a implement"))).status).toBe(200);
+      await processPending();
+      await first.query(
+        `insert into projects(id,account_id,slug) select 'other-'||n,$1,'other-'||n from generate_series(1,$2::int)n`,
+        [accountId, size],
+      );
+      await first.query(
+        `insert into integration_subjects(account_id,provider,connection_key,subject_key)
+      select $1,'github','other-'||n,'other-'||n from generate_series(1,$2::int)n`,
+        [accountId, size],
+      );
+      await first.query(
+        `insert into task_subscriptions(account_id,project_id,task_id,trigger_provider,loop_revision_id,purpose,followup_row,key_scope,key,acceptance)
+      select account_id,project_id,task_id,'github',loop_revision_id,purpose,followup_row,'legacy-'||n,'other-'||n,acceptance from
+      (select * from task_subscriptions where purpose='continuation' limit 1)s cross join generate_series(1,$1::int)n`,
+        [size],
+      );
+      expect(
+        await first.query(
+          "select count(*)::int n from task_subscriptions where key_scope like 'legacy-%'",
+        ),
+      ).toEqual([{ n: size }]);
+      let id = 100;
+      for (const indexed of ["existing", "isolated", "mixed"]) {
+        // Record default plans on small standalone tables too. A hosted
+        // account also retains unrelated provider and repository history.
+        if (indexed === "mixed") {
+          await first.query(
+            `insert into projects(id,account_id,slug) select 'foreign-'||n,$1,'foreign-'||n from generate_series(1,1000)n`,
+            [accountId],
+          );
+          await first.query(
+            `insert into integration_subjects(account_id,provider,connection_key,subject_key)
+          select $1,'gitlab','foreign-'||n,'other-'||n from generate_series(1,1000)n`,
+            [accountId],
+          );
+          await first.query(`insert into task_subscriptions(account_id,project_id,task_id,trigger_provider,loop_revision_id,purpose,followup_row,key_scope,key,acceptance)
+          select account_id,project_id,task_id,'gitlab',loop_revision_id,purpose,followup_row,'foreign-'||n,'other-'||n,acceptance from
+          (select * from task_subscriptions where purpose='continuation' limit 1)s cross join generate_series(1,1000)n`);
+        }
+
+        if (indexed === "isolated")
+          await first.query(`create index test_designation on projects(account_id,lower(slug));
+        create index test_claim on task_subscriptions(account_id,trigger_provider,key);
+        create index test_subject on integration_subjects(account_id,provider,subject_key)`);
+        await first.query(
+          "analyze projects; analyze integration_subjects; analyze task_subscriptions",
+        );
+        for (const hit of [false, true]) {
+          const raw = comment(hit ? 45 : id, id++, "@unc A implement");
+          const { result, plans } = await measureRepair(first, "hosted", () =>
+            signedDirect(a, "comment-" + id, raw),
+          );
+          expect(result.status).toBe(200);
+          const stats = reportAdmission(plans, ["human", size, indexed, hit].join("-"));
+          if (indexed === "mixed")
+            for (const key of ["projects", "integration_subjects", "task_subscriptions"])
+              expect(stats[key]?.peak, key).toBeLessThanOrEqual(100);
+        }
+      }
+      await first.query("insert into projects(id,account_id,slug) values ('twin',$1,'A')", [
+        accountId,
+      ]);
+      expect((await signedDirect(a, "twin", comment(888, 889, "@unc a implement"))).status).toBe(
+        200,
+      );
+      expect(
+        await first.query(
+          "select access_target#>>'{frozen,routing,designation,status}' status from integration_inbox where access_target#>>'{frozen,routing,designation,status}'='ambiguous'",
+        ),
+      ).toEqual([{ status: "ambiguous" }]);
+    });
+    it(
+      "hosted true fanout freezes every activated winner and matching candidate",
+      { timeout: 180000 },
+      async () => {
+        const a = await remote("a", "ra", "shared");
+        await installApp(["a"]);
+        await activate(a);
+        await first.query(
+          `insert into projects(id,account_id,slug) select 'other-'||n,$1,'other-'||n from generate_series(1,512)n`,
+          [accountId],
+        );
+        await first.query(`insert into project_git_remotes
+       (id,account_id,project_id,repo_url,repo_url_key,git_provider,origin,forge_repo_id,default_branch,name,state,forge_automation)
+       select 'remote-'||n,account_id,'other-'||n,repo_url,repo_url_key,git_provider,origin,forge_repo_id,default_branch,name,state,forge_automation
+       from project_git_remotes cross join generate_series(1,512)n where id='ra'`);
+        await grantApp(Array.from({ length: 512 }, (_, i) => "other-" + (i + 1)));
+        await first.query(`with seed as materialized (
+       select s.*,l.created_by,l.current_revision_id,l.action from project_subscriptions s join project_loops l on l.id=s.loop_id
+       where s.project_id='a' and l.current_revision_id is not null and l.action='create' and 'github.comment.created'=any(s.event_types) limit 1
+      ), copies as (
+       insert into project_loops(account_id,project_id,name,action,current_revision_id,created_by)
+       select account_id,project_id,'copy-'||n,action,current_revision_id,created_by from seed cross join generate_series(1,10000)n returning id
+      )
+      insert into project_subscriptions(account_id,project_id,loop_id,provider,authority_kind,authority_config,connection_key,event_types,payload_schemas)
+      select account_id,project_id,copies.id,provider,authority_kind,authority_config,connection_key,event_types,payload_schemas from copies cross join seed`);
+        const send = () => signedDirect(a, "big", comment(45, 99, "@unc a implement"));
+        await failAfterInboxInsert(async () => {
+          expect((await send()).status).toBe(500);
+        });
+        expect(await deliveries()).toEqual([]);
+        const frozen = must(
+          readEnvelope(await receipt("big")).forgeRouting?.occurrences[0]?.routing,
+          "first-bound route",
+        );
+        expect(frozen.destinations).toHaveLength(513);
+        expect(frozen.candidates.length).toBeGreaterThanOrEqual(10000);
+        await recover("big");
+        const rows = await deliveries();
+        expect(rows).toHaveLength(1);
+        const delivery = must(rows[0], "recovered delivery");
+        expect(delivery.createProjectId).toBe("a");
+        expect(delivery.candidates).toEqual(frozen.candidates);
+        const [inbox] = await first.db
+          .select()
+          .from(integrationInbox)
+          .where(eq(integrationInbox.id, delivery.inboxId));
+        expect(forgeRoutingEvidenceSchema.parse(inbox?.accessTarget.frozen).routing).toEqual(
+          frozen,
+        );
+        expect((await send()).status).toBe(200);
+        expect(await first.db.$count(integrationInboxDeliveries)).toBe(1);
+      },
+    );
+    it("hosted independent workers settle separate repositories under one installation", async () => {
+      const a = await remote("a", "ra", "shared");
+      const b = await remote("b", "rb", "other", "github", "101");
+      await installApp(["a", "b"]);
+      await first.query(
+        `update account_integrations set coverage=coverage||'[{"fullName":"org/other","key":"org/other","repoId":"101"}]'::jsonb where id='installation'`,
+      );
+      const left = await activate(a);
+      const right = await activate(b);
+      expect((await signedNative("a", comment(45, 99, "@unc implement first"))).status).toBe(200);
+      expect(
+        (
+          await signedNative("b", {
+            ...comment(46, 100, "@unc implement second"),
+            repository: { id: 101, full_name: "org/other", html_url: b.target.repoUrl },
+          })
+        ).status,
+      ).toBe(200);
+      const rows = await deliveries();
+      const id = (project: string) =>
+        must(
+          rows.find((d) => d.createProjectId === project),
+          project,
+        ).id;
+      const settlement = await import("@/server/integrations/routing/settlement");
+      const settle = settlement.settleRoutingDelivery;
+      const reached = barrier(),
+        resume = barrier();
+      const spy = vi
+        .spyOn(settlement, "settleRoutingDelivery")
+        .mockImplementation(async (...args) => {
+          if (args[1].id === id("a") && args[2] === "created") {
+            reached.release();
+            await resume.wait;
+          }
+          await settle(...args);
+        });
+      const work = processStagedForgeDelivery(second.db, id("a"));
+      let all: ReturnType<typeof grantAll> | undefined;
+      try {
+        await Promise.race([
+          reached.wait,
+          work.then(() => {
+            throw Error("A did not reach settlement");
+          }),
+        ]);
+        await first.query("set lock_timeout='2s'");
+        await processStagedForgeDelivery(first.db, id("b"));
+        await assertCreated(right);
+        const replacing = await env.session("replace access");
+        all = grantAll(replacing.db, "installation");
+        void all.catch(() => undefined);
+        expect(await env.waitUntilBlocked(replacing, { operation: all })).toContain(second.pid);
+      } finally {
+        resume.release();
+        spy.mockRestore();
+        await work;
+      }
+      expect(await all).toMatchObject({ accessRevision: 1 });
+      await assertCreated(left);
+      expect((await deliveries()).map((d) => d.decision)).toEqual(["created", "created"]);
+      expect(await first.db.$count(tasks)).toBe(2);
+    });
+
+    it("hosted grant writer rejects a logically deleted project without changing coverage", async () => {
+      await remote("a", "ra", "shared");
+      await installApp([]);
+      await first.query("update projects set canvas_deletion_started_at=now() where id='a'");
+      await expect(access(second, "a", 0, true)).rejects.toThrow("Project is being deleted");
+      expect(await first.db.$count(accountIntegrationProjects)).toBe(0);
+      expect(
+        await first.query(
+          "select access_revision from account_integrations where id='installation'",
+        ),
+      ).toEqual([{ access_revision: 0 }]);
+    });
+
+    it.each(["native", "legacy", "remote"] as const)(
+      "hosted signed %s reaches only repository participants",
+      async (kind) => {
+        const row = await remote(
+          "a",
+          kind === "legacy" ? legacyOriginId({ accountId, projectId: "a" }) : "ra",
+          "shared",
+        );
+        await installApp(["a"]);
+        await activate(row);
+        await first.query(
+          `insert into projects(id,account_id,slug)
+       select 'other-'||n,$1,'other-'||n from generate_series(1,10000)n`,
+          [accountId],
+        );
+        await first.query(
+          `insert into project_git_remotes
+       (id,account_id,project_id,repo_url,repo_url_key,git_provider,origin,forge_repo_id,default_branch,name,state)
+       select 'remote-'||n,$1,'other-'||n,'https://github.com/org/other-'||n,'github.com/org/other-'||n,'github','https://github.com',(100+n)::text,'main','origin','attached'
+       from generate_series(1,10000)n`,
+          [accountId],
+        );
+        await grantApp(Array.from({ length: 119 }, (_, i) => "other-" + String(i + 1)));
+        await first.query(
+          `update account_integrations set coverage=coverage||(select jsonb_agg(jsonb_build_object('fullName','org/other-'||n,'key','org/other-'||n,'repoId',(100+n)::text)) from generate_series(1,119)n) where id='installation'`,
+        );
+        await first.query(
+          "analyze projects; analyze project_git_remotes; analyze account_integrations; analyze account_integration_projects",
+        );
+        await second.query("begin");
+        try {
+          await second.query("select id from projects where id='other-1' for update");
+          await second.query(
+            "select project_id from account_integration_projects where project_id='other-1' for update",
+          );
+          const raw = comment(45, 101, "@unc implement");
+          const { result, plans } = await measureRepair(first, "hosted", () =>
+            kind === "native" ? signedNative("scoped", raw) : signedDirect(row, "scoped", raw),
+          );
+          expect(result.status).toBe(200);
+          expect(await deliveries()).toHaveLength(1);
+          expect(operations).toEqual([]);
+          reportCoverage(plans, kind);
+        } finally {
+          await second.query("rollback");
+        }
+      },
+    );
+
+    it.each(["remove", "replace", "rotate", "issuer"] as const)(
+      "hosted signer %s after verification cannot accept a fresh receipt",
+      async (change) => {
+        const row = await remote("a", "ra", "shared");
+        await installApp(["a"]);
+        await activate(row);
+        vi.unstubAllEnvs();
+        const app = FAKE_GITHUB_APP_CREDENTIALS;
+        const secret = must(app.webhookSecret, "webhook");
+        const value = {
+          ...fakeStoredGithubApp(userId),
+          clientSecretCiphertext: encryptGithubAppSecret("clientSecret", app.clientSecret),
+          privateKeyCiphertext: encryptGithubAppSecret("privateKey", app.privateKey),
+          webhookSecretCiphertext: encryptGithubAppSecret("webhookSecret", secret),
+        };
+        const restore = () =>
+          first.db.insert(instanceSettings).values({ key: "github_app", value });
+        await restore();
+        const send = (db: AppDb, id: string) =>
+          handleGithubAppWebhook(
+            signed("https://unc.example/api/webhooks/github-app", secret, id, "issue_comment", {
+              ...comment(32, 45, "@unc implement"),
+              installation: { id: 42 },
+            }),
+            { db, receiveInstallation: createRemoteGithubAppInstallationReceiver({ consumer }) },
+          );
+        expect((await send(first.db, "done")).status).toBe(200);
+        const before = await deliveries();
+        for (const id of ["fresh", "done"]) {
+          const entered = barrier(),
+            release = barrier();
+          const db = new Proxy(second.db, {
+            get(target, key, receiver) {
+              if (key !== "transaction")
+                return Reflect.get(target, key, receiver) as AppDb[keyof AppDb];
+              return async <T>(body: (tx: never) => Promise<T>) => {
+                entered.release();
+                await release.wait;
+                return target.transaction((tx) => body(tx as never));
+              };
+            },
+          });
+          const op = send(db, id);
+          await Promise.race([
+            entered.wait,
+            op.then(() => {
+              throw Error("no verification");
+            }),
+          ]);
+          try {
+            await first.db.delete(instanceSettings).where(eq(instanceSettings.key, "github_app"));
+            if (change !== "remove")
+              await first.db.insert(instanceSettings).values({
+                key: "github_app",
+                value:
+                  change === "replace"
+                    ? { ...value, appId: 999 }
+                    : change === "issuer"
+                      ? {
+                          ...value,
+                          privateKeyCiphertext: encryptGithubAppSecret(
+                            "privateKey",
+                            app.privateKey,
+                          ),
+                        }
+                      : {
+                          ...value,
+                          webhookSecretCiphertext: encryptGithubAppSecret(
+                            "webhookSecret",
+                            "changed",
+                          ),
+                        },
+              });
+          } finally {
+            release.release();
+          }
+          expect((await op).status).toBe(id === "done" ? 200 : 401);
+          await first.db.delete(instanceSettings).where(eq(instanceSettings.key, "github_app"));
+          await restore();
+        }
+        expect(await deliveries()).toEqual(before);
+        expect(await first.db.$count(webhookDeliveries)).toBe(1);
+        expect(operations).toEqual([]);
+      },
+    );
+
     it("commits once under concurrent redelivery and never elects later attachments", async () => {
       const ra = await remote("a", "ra", "shared");
       const rb = await remote("b", "rb", "shared");
@@ -12099,13 +13157,173 @@ describePostgres("remote webhook transport", () => {
       expect(await first.db.$count(taskInputMailbox)).toBe(0);
     });
 
+    it.each(["revoke", "late", "replace", "diagnosis", "busy", "control"])(
+      "hosted blocked Start %s",
+      async (mode) => {
+        const source = await remote("a", "ra", "shared");
+        const dest = await remote("b", "rb", "shared");
+        await remote("c", "rc", "unrelated", "github", "101");
+        await installApp(["a", "b", "c"]);
+        await activate(source);
+        const binding = await activate(dest);
+        expect(
+          (await signedDirect(source, "blocked", comment(65, 356, "@unc b implement owner")))
+            .status,
+        ).toBe(200);
+        await processPending();
+        const task = await assertCreated(binding);
+        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+        const [runtime] = await first.query<{ adapters: string }>(
+          "select available_adapters::text adapters from runtimes where id=$1",
+          [task.runtimeId],
+        );
+        await first.query("update runtimes set available_adapters='[]' where id=$1", [
+          task.runtimeId,
+        ]);
+        const close = await import("@/server/engine/close-transition");
+        const { registerRootFinalCheck } = await import("@/server/task-state/card-cursor-intents");
+        const claim = close.claimTaskCloseTransition;
+        let late = false;
+        const spy = vi
+          .spyOn(close, "claimTaskCloseTransition")
+          .mockImplementationOnce(async (db, id, input) => {
+            if (mode === "revoke" || mode === "replace") await access(second, "a", 0, false);
+            if (mode === "replace")
+              await second.query(
+                "update tasks set auto_start_requested_at=auto_start_requested_at+interval '1 minute' where id=$1",
+                [id],
+              );
+            if (mode === "diagnosis")
+              await second.query("update runtimes set available_adapters=$1 where id=$2", [
+                must(runtime, "runtime").adapters,
+                task.runtimeId,
+              ]);
+            if (mode === "busy") {
+              await second.query("begin");
+              await second.query("select id from project_git_remotes where id='ra' for update");
+            }
+            return claim(db, id, {
+              ...input,
+              beforeTaskLock: async (tx) => {
+                await input.beforeTaskLock?.(tx);
+                if (mode === "late")
+                  registerRootFinalCheck(tx, async (writer) => {
+                    const [state] = await writer
+                      .select()
+                      .from(taskStates)
+                      .where(eq(taskStates.taskId, id));
+                    expect(state?.phase).toBe("closed");
+                    await access(second, "c", 0, false);
+                    late = true;
+                  });
+              },
+            });
+          });
+        const effects = await first.db.$count(taskEffects);
+        try {
+          expect(await startRoutedTask(first.db, task.id)).toBe(
+            mode === "control" ? "failed" : mode === "busy" ? "waiting" : "skipped",
+          );
+          expect(spy).toHaveBeenCalledOnce();
+        } finally {
+          spy.mockRestore();
+          if (mode === "busy") await second.query("rollback");
+        }
+        expect(late).toBe(mode === "late");
+        const [live] = await first.db.select().from(tasks).where(eq(tasks.id, task.id));
+        const [state] = await first.db
+          .select()
+          .from(taskStates)
+          .where(eq(taskStates.taskId, task.id));
+        expect(state?.phase).toBe(mode === "control" ? "closed" : "setup");
+        expect(live?.autoStartRequestedAt === null).toBe(
+          ["control", "revoke", "late"].includes(mode),
+        );
+        if (mode !== "control") expect(await first.db.$count(taskEffects)).toBe(effects);
+      },
+    );
+    it.each(["launch", "armed", "marked", "regranted"] as const)(
+      "hosted routed spawn: %s",
+      async (mode) => {
+        signingPermission = true;
+        const source = await remote("a", "ra", "shared");
+        const dest = await remote("b", "rb", "shared");
+        await remote("c", "rc", "unrelated", "github", "101");
+        await installApp(["a", "b", "c"]);
+        await activate(source);
+        const binding = await activate(dest);
+        expect(
+          (await signedDirect(source, "routed", comment(65, 356, "@unc b implement owner"))).status,
+        ).toBe(200);
+        await processPending();
+        const task = await assertCreated(binding);
+        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+        launches = [];
+        const keeper = await env.session("sibling");
+        await keeper.query("begin");
+        try {
+          expect(
+            await keeper.query(
+              "select project_id from account_integration_projects where project_id='c' for update",
+            ),
+          ).toHaveLength(1);
+          operations.length = 0;
+          expect(
+            await deferredPostCommitWork.run([], () => startRoutedTask(second.db, task.id)),
+          ).toBe("started");
+          expect(operations.map((o) => o.op.type)).toContain("branch_rules");
+          const effect = must(
+            (
+              await first.db
+                .select()
+                .from(taskEffects)
+                .where(eq(taskEffects.effectKind, "runtime_spawn"))
+            )[0],
+            "armed",
+          );
+          const revoke = async () => {
+            expect(await access(first, "a", 0, false)).toMatchObject({ accessRevision: 1 });
+          };
+          if (mode === "armed" || mode === "regranted") await revoke();
+          if (mode === "regranted")
+            expect(await access(first, "a", 1, true)).toMatchObject({ accessRevision: 2 });
+          let marked = false;
+          await runEffectSweep(second.db, {
+            kinds: ["runtime_spawn"],
+            effectIds: [effect.id],
+            limit: 1,
+            afterRuntimeDispatchMarked: async () => {
+              marked = true;
+              if (mode === "marked") await revoke();
+            },
+          });
+          const [live] = await first.db
+            .select()
+            .from(taskEffects)
+            .where(eq(taskEffects.id, effect.id));
+          expect(marked, JSON.stringify([live?.state, live?.lastError])).toBe(
+            mode !== "armed" && mode !== "regranted",
+          );
+          expect(launches).toHaveLength(mode === "launch" ? 1 : 0);
+          if (mode === "launch")
+            expect(launches).toMatchObject([{ command: { taskId: task.id, projectSlug: "b" } }]);
+        } finally {
+          await keeper.query("rollback");
+        }
+      },
+    );
+
     it.each([6, 50])(
       "commits all %i signed attachments in one transaction after full rollback",
+      // Allow for 50 real activation and publication transactions on a shared
+      // runner. Bound lock waits separately during the actual intake.
+      { timeout: 180_000 },
       async (size) => {
         const ids = Array.from({ length: size }, (_, i) => "proj" + String(i).padStart(2, "0"));
         const rows = [];
         for (const id of ids) rows.push(await remote(id, "r" + id, "shared"));
-        await installApp(ids);
+        await remote("other", "rother", "other", "github", "101");
+        await installApp([...ids, "other"]);
         for (const row of rows) await activate(row);
         const measured = instrumentPostgresPool(first.db.$client);
         const payload = comment(40, 100, "@unc implement");
@@ -12134,7 +13352,15 @@ describePostgres("remote webhook transport", () => {
             status === 500 ? "rollback" : "commit",
           );
         };
+        await first.query("set lock_timeout='2s'");
+        const keeper = await env.session("foreign grant");
+        await keeper.query("begin");
         try {
+          expect(
+            await keeper.query(
+              "select project_id from account_integration_projects where project_id='other' for update",
+            ),
+          ).toHaveLength(1);
           await failAfterInboxInsert(
             () => run("rollback", "retry", 500),
             "r" + must(ids.at(-1), "last"),
@@ -12156,6 +13382,7 @@ describePostgres("remote webhook transport", () => {
           expect(await deliveries()).toHaveLength(2 * size);
         } finally {
           measured.restore();
+          await keeper.query("rollback");
         }
       },
     );

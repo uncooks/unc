@@ -24,7 +24,7 @@ import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { missingInstallationPermissions } from "@/server/git/github-app/capabilities";
 import { GITHUB_APP_OPERATION_PERMISSIONS } from "@/server/git/github-app/operation-permissions";
 import {
-  lockRemoteCoverage,
+  lockProjectCoverage,
   lockRemoteFenceTarget,
   requireRemoteSelection,
   automationReaderBatch,
@@ -439,6 +439,12 @@ export async function lockedCiOwners(
       ),
     )
     .orderBy(asc(tasks.projectId), asc(tasks.remoteId), asc(tasks.id));
+  if (!display)
+    await lockProjectCoverage(
+      tx,
+      scope.accountId,
+      candidates.map((c) => c.projectId),
+    );
   // Reader loss is reversible. Only the attached coordinates and live task
   // evidence decide whether outstanding demand can be retired.
   if (!display && candidates.length)
@@ -673,7 +679,7 @@ export async function lockedCiTask(tx: Tx, taskId: string, headSha: string, publ
     .innerJoin(projects, eq(projects.id, tasks.projectId))
     .where(eq(tasks.id, taskId));
   if (!project || !/^[a-f0-9]{40}$/i.test(headSha)) return null;
-  await lockRemoteCoverage(tx, project.accountId);
+  await lockProjectCoverage(tx, project.accountId, [project.project]);
   if (restarting()) await lockLiveProjects(tx, project.accountId, [project.project]);
   const {
     owners: [owner],

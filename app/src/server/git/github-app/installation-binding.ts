@@ -1,3 +1,4 @@
+import { lockAccountNotDeleting } from "@/server/db/account-deletion-authority";
 import { and, eq, sql } from "drizzle-orm";
 import {
   accounts,
@@ -5,7 +6,7 @@ import {
   externalFailureCredentialEpochs as epochs,
 } from "@/server/db/schema";
 import type { Tx } from "@/server/task-state/tx";
-import { lockRemoteCoverage } from "../remote-connection";
+import { lockProjectCoverage } from "../remote-connection";
 
 export interface InstallationBinding {
   accountId: string;
@@ -36,10 +37,19 @@ export function sameBinding(a: InstallationBinding | null, b: InstallationBindin
   );
 }
 
-export async function lockIngressBinding(tx: Tx, id: string) {
+export async function lockIngressBinding(tx: Tx, id: string, routed = false) {
   const original = await currentBinding(tx, id);
   if (original) {
-    await lockRemoteCoverage(tx, original.accountId);
+    if (routed) await lockProjectCoverage(tx, original.accountId, []);
+    else {
+      // A lifecycle receipt waits behind its own reconcile, not unrelated definitions.
+      await lockAccountNotDeleting(tx, original.accountId);
+      await tx
+        .select({ id: integrations.id })
+        .from(integrations)
+        .where(eq(integrations.id, original.integrationId))
+        .for("key share");
+    }
   } else {
     await tx.execute(sql`select ${installationLockSql(Number(id))}`);
   }
@@ -50,7 +60,12 @@ export async function lockIngressBinding(tx: Tx, id: string) {
 
 /** Serialize response-time signals with Remove, reconnect and final account deletion.
  * The account lock precedes the integration, never the other way round. */
-export async function lockCurrentBinding(tx: Tx, id: string, expected: InstallationBinding | null) {
+export async function lockCurrentBinding(
+  tx: Tx,
+  id: string,
+  expected: InstallationBinding | null,
+  mode: "definition" | "receipt" = "definition",
+) {
   if (expected) {
     const [active] = await tx
       .select({ id: accounts.id })
@@ -67,7 +82,7 @@ export async function lockCurrentBinding(tx: Tx, id: string, expected: Installat
           eq(integrations.accountId, expected.accountId),
         ),
       )
-      .for("update");
+      .for(mode === "receipt" ? "key share" : "update");
   } else await tx.execute(sql`select ${installationLockSql(Number(id))}`);
   return sameBinding(expected, await currentBinding(tx, id));
 }

@@ -68,7 +68,7 @@ const frozenRoutingSchema = z.strictObject({
   // Optional for retained version-one snapshots and inbox evidence.
   semanticHash: digest.optional(),
   designation: designationSchema.nullable(),
-  destinations: z.array(forgeRemoteAuthoritySchema).max(512),
+  destinations: z.array(forgeRemoteAuthoritySchema),
   createProjectId: id.nullable(),
   projectRefusal: id.nullable(),
   ownerRefusal: id.nullable(),
@@ -82,7 +82,7 @@ const frozenRoutingSchema = z.strictObject({
       codeTargetEpoch: z.number().int().nonnegative().optional(),
     })
     .nullable(),
-  candidates: z.array(candidateSchema).max(2048),
+  candidates: z.array(candidateSchema),
 });
 
 /** Access evidence is explicit; scalar authority parsers cannot admit this shape. */

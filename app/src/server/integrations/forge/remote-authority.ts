@@ -9,9 +9,9 @@ import { accounts, members, projectGitRemotes as remotes, projects } from "@/ser
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { legacyOriginId, originalPatAuthority } from "@/server/git/legacy-authority";
 import {
-  assertRemoteCoverageHeld,
+  assertCoveragePrefix,
   currentRemoteSelection,
-  lockRemoteCoverage,
+  lockProjectCoverage,
   requireRemoteSelection,
   type RemoteAnchor,
   type RemoteRef,
@@ -267,8 +267,10 @@ export async function lockForgeRemoteTargets(
   if (!first) return;
   if (refs.some((ref) => ref.accountId !== first.accountId))
     throw new Error("Remote Forge targets must belong to one account");
-  assertRemoteCoverageHeld(tx, first.accountId);
+
   const projectIds = [...new Set(refs.map((ref) => ref.projectId))].sort();
+  assertCoveragePrefix(tx, first.accountId);
+  await lockProjectCoverage(tx, first.accountId, projectIds);
   const mode = options.write ? "update" : "share";
   const owners = await tx
     .select({ id: projects.id })
@@ -311,7 +313,7 @@ export async function lockForgeRemoteAuthority(
   options: AuthorityOptions & { coverageHeld?: boolean } = {},
 ): Promise<boolean> {
   const ref = forgeRemoteRef(frozen);
-  if (!options.coverageHeld) await lockRemoteCoverage(tx, ref.accountId);
+  if (!options.coverageHeld) await lockProjectCoverage(tx, ref.accountId, [ref.projectId]);
   try {
     await lockForgeRemoteTargets(tx, [ref]);
     return await revalidateForgeRemoteAuthority(tx, frozen, options);

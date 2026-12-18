@@ -194,6 +194,7 @@ export function ownerQuery(
     ${column(`${p}retry_first_failed_at`)}::text AS first,
     ${column(table === "webhook_deliveries" ? "recovery_claim_token" : `${p}claim_token`)} AS "leaseToken",
     ${generation ? column(generation.name) : sql`NULL::text`}::text AS generation,
+    ${table === "webhook_deliveries" ? sql`${column("status")}='failed' AND` : sql.empty()}
     coalesce(${column(table === "webhook_deliveries" ? "recovery_claim_until" : `${p}claim_until`)} > ${now ? sql`${now}::timestamptz` : sql`clock_timestamp()`}, false) AS live,
     ${d.authority ? column("authority") : sql`NULL::jsonb`} AS authority,
     ${table === "project_hook_cleanups" ? column("repo_url") : sql`NULL::text`} AS repo_url,

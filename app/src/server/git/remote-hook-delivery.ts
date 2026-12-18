@@ -1,3 +1,4 @@
+import { withDbRetry } from "@/server/db/retry";
 import { busy, recoverRow, restarting, recordReplayFailure } from "@/server/git/forge-recovery";
 import { asError } from "@/server/tracing";
 import { directTransportId } from "@/server/integrations/forge/tag-identity";
@@ -18,6 +19,7 @@ import { RETRY_GIVE_UP_MS, retryAfterFailure } from "@/server/retry-policy";
 import { CoverageChangedError } from "./coverage-changed-error";
 import { hookEndpoint, legacyOriginId } from "./legacy-authority";
 import {
+  assertAccessRevisions,
   lockLiveRemoteCoverage,
   requireRemoteSelection,
   type RemoteAnchor,
@@ -255,7 +257,7 @@ async function claimDirect(
   firstBind?: RemoteHookConsumer["firstBind"],
 ): Promise<Admission> {
   const { target } = input;
-  const liveAccount = await lockLiveRemoteCoverage(tx, target.accountId);
+  const liveAccount = await lockLiveRemoteCoverage(tx, target.accountId, target.projectId);
   // Deletion cancels journal ownership explicitly; no new work takes its place.
   if (!liveAccount) return { outcome: "rejected" };
   const locked = await lockRemoteOwner(tx, target);
@@ -332,7 +334,9 @@ async function claimDirect(
     })
     .returning();
   if (!row) throw new Error("Remote receipt was not recorded");
-  return { claimed: await claimReceipt(tx, row, now) };
+  const claimed = await claimReceipt(tx, row, now);
+  if (winner) await assertAccessRevisions(tx, [winner]);
+  return { claimed };
 }
 
 async function admitDirect(
@@ -343,7 +347,14 @@ async function admitDirect(
 ): Promise<RemoteHookAdmissionOutcome> {
   const claimedInput = readEnvelope(claim.receipt);
 
-  if (!(await lockLiveRemoteCoverage(tx, claimedInput.target.accountId))) return "in_progress";
+  if (
+    !(await lockLiveRemoteCoverage(
+      tx,
+      claimedInput.target.accountId,
+      claimedInput.target.projectId,
+    ))
+  )
+    return "in_progress";
   const owner = await lockRemoteOwner(tx, claimedInput.target);
   if (!owner || owner.projectDeleting) return "in_progress";
   const now = await receiptClock(tx, at);
@@ -375,6 +386,7 @@ async function admitDirect(
         })
       : "rejected";
   await finish(tx, row.id, outcome, await receiptClock(tx, at));
+  if (current && matching && outcome === "admitted") await assertAccessRevisions(tx, [current]);
   return outcome;
 }
 
@@ -389,7 +401,14 @@ async function runDirect(
     return await db.transaction((tx) => admitDirect(tx, claim, consumer, at));
   } catch (error) {
     await db.transaction(async (tx) => {
-      if (!(await lockLiveRemoteCoverage(tx, claimedInput.target.accountId))) return;
+      if (
+        !(await lockLiveRemoteCoverage(
+          tx,
+          claimedInput.target.accountId,
+          claimedInput.target.projectId,
+        ))
+      )
+        return;
       const owner = await lockRemoteOwner(tx, claimedInput.target);
       if (owner?.remote.state === "attached" && !owner.projectDeleting) await fail(tx, claim, at);
     });
@@ -405,8 +424,12 @@ async function ingest(
   const input = remoteHookRetryEnvelopeSchema.parse(value);
   if (input.source.kind !== "direct")
     throw new Error("Installation delivery requires atomic inbox admission");
-  const admission = await db.transaction((tx) =>
-    claimDirect(tx, input, false, undefined, undefined, consumer.firstBind),
+  const admission = await withDbRetry(
+    () =>
+      db.transaction((tx) =>
+        claimDirect(tx, input, false, undefined, undefined, consumer.firstBind),
+      ),
+    { extraRetryableCodes: new Set(["55P03"]) },
   );
   return "claimed" in admission ? runDirect(db, admission.claimed, consumer) : admission.outcome;
 }

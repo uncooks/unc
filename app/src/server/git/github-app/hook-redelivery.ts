@@ -1,3 +1,4 @@
+import { lockRecoveryReceipt } from "../webhook-deliveries";
 import { ExternalAdmissionSupersededError } from "@/server/external-failure/types";
 import { forgeDueAdmission } from "../forge-retry";
 import type { AppDb } from "@/server/db/client";
@@ -26,12 +27,40 @@ export function createAppHookRedeliverer(
   deps: { minter?: ForgeTokenMinter; budgetMs?: number; db?: AppDb } = {},
 ): WebhookRedeliverer {
   // Admit at the physical send, including every page and clock-skew retry.
-  const gateFor = (row: WebhookRecoveryRow, op: "getDelivery" | "redeliver") =>
-    deps.db
-      ? forgeDueAdmission(deps.db, "webhook_deliveries", row.id, undefined, op, undefined, {
-          leaseToken: row.recoveryClaimToken,
-        })
-      : Promise.resolve(null);
+  const gateFor = async (
+    db: AppDb,
+    row: WebhookRecoveryRow,
+    op: "getDelivery" | "redeliver",
+    send: () => void,
+  ) => {
+    const path = { slow: false };
+    const gate = await forgeDueAdmission(
+      db,
+      "webhook_deliveries",
+      row.id,
+      undefined,
+      op,
+      undefined,
+      {
+        leaseToken: row.recoveryClaimToken,
+        onSlowPath: () => {
+          path.slow = true;
+        },
+      },
+    );
+    if (!gate || gate.blocked || gate.pendingUnblock) return gate;
+    // The healthy observation includes the live binding and claim. Cause admission
+    // can wait after that observation, even if a concurrent clear makes it healthy.
+    if (path.slow) {
+      await db.transaction(async (tx) => {
+        if (!(await lockRecoveryReceipt(tx, row)))
+          throw new ExternalAdmissionSupersededError("owner");
+        send();
+      });
+    } else send();
+    return gate;
+  };
+  const db = deps.db;
   const runGroup = async (
     rows: readonly WebhookRecoveryRow[],
     minter: ForgeTokenMinter,
@@ -51,13 +80,13 @@ export function createAppHookRedeliverer(
         const page = await minter.listAppHookDeliveries(
           cursor,
           signal,
-          deps.db
+          db
             ? async (send) => {
                 pageAdmission.gate = null;
                 // A webhook may take over one row while other receipts still need this page.
                 for (let candidate = rows[reader]; candidate; candidate = rows[++reader]) {
                   try {
-                    pageAdmission.gate = await gateFor(candidate, "getDelivery");
+                    pageAdmission.gate = await gateFor(db, candidate, "getDelivery", send);
                     break;
                   } catch (error) {
                     if (
@@ -73,7 +102,6 @@ export function createAppHookRedeliverer(
                   pageAdmission.gate.pendingUnblock
                 )
                   throw new GitProviderError("Delivery log admission refused", 403, "forbidden");
-                send();
               }
             : undefined,
         );
@@ -118,13 +146,12 @@ export function createAppHookRedeliverer(
         await minter.redeliverAppHookDelivery(
           hookId,
           signal,
-          deps.db
+          db
             ? async (send) => {
                 post.gate = null;
-                post.gate = await gateFor(row, "redeliver");
+                post.gate = await gateFor(db, row, "redeliver", send);
                 if (!post.gate || post.gate.blocked || post.gate.pendingUnblock)
                   throw new GitProviderError("Redelivery admission refused", 403, "forbidden");
-                send();
               }
             : undefined,
         );

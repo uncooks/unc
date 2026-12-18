@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { and, eq } from "drizzle-orm";
 import type { Tx } from "@/server/task-state/tx";
 import { taskChannels } from "@/server/db/schema";
-import { lockRemoteCoverage } from "@/server/git/remote-connection";
+import { retainAccessRevision, lockProjectCoverage } from "@/server/git/remote-connection";
 import { OutboxError } from "../outbound/errors";
 import type { InboxOccurrence } from "../routing/registry";
 import {
@@ -49,12 +49,16 @@ function sameChannelTarget(c: ForgeReplyCoordinates, channel: Channel) {
 export async function lockReplyAttachments(tx: Tx, c: ForgeReplyCoordinates) {
   const { authority: a, sourceAuthority: s } = c;
   if (a.accountId !== s.accountId) return false;
-  await lockRemoteCoverage(tx, a.accountId);
+  await lockProjectCoverage(tx, a.accountId, [a.anchor.projectId, s.anchor.projectId]);
   await lockForgeRemoteTargets(tx, [forgeRemoteRef(a), forgeRemoteRef(s)]);
-  return (
+  const ok =
     (await revalidateForgeRemoteAuthority(tx, s, { activation: "epoch" })) &&
-    (await revalidateForgeRemoteAuthority(tx, a, { activation: "enabled" }))
-  );
+    (await revalidateForgeRemoteAuthority(tx, a, { activation: "enabled" }));
+  if (ok) {
+    retainAccessRevision(tx, a.anchor);
+    retainAccessRevision(tx, s.anchor);
+  }
+  return ok;
 }
 export function verifiedReply(channel: Channel, accountId: string, projectId: string) {
   const c = forgeReplyCoordinatesSchema.safeParse(channel.coordinates).data;

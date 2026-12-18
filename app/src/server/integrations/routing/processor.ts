@@ -1,3 +1,4 @@
+import { lockProjectCoverage } from "@/server/git/remote-connection";
 import { checkHeldWriter, prepareHeldPrivacy, isHeldRoute } from "../forge/held-route";
 import { owedTaskId, recheckScalarDeferral, retireParkedInput } from "./owed-input";
 import {
@@ -1614,6 +1615,16 @@ async function settleExhaustedRoutingDelivery(
         await readReceiptTaskId(tx, row.receiptId),
       ]);
       if (!owners) return false;
+      if (lane === "staged-forge")
+        await lockProjectCoverage(
+          tx,
+          inbox.accountId,
+          [
+            ...locked.projects.values(),
+            ...(row.destinationProjectId ? [row.destinationProjectId] : []),
+          ],
+          { nonWaiting: true },
+        );
       if (inboundObservationNeedsSettlement(externalObservation)) {
         if (await gateInboundDelivery(tx, row, inbox, externalObservation)) return false;
       }

@@ -56,7 +56,7 @@ export async function failUnexpectedInlineDelivery(db: AppDb, id: string, claim:
   if (binding === undefined) return false;
   try {
     return await db.transaction(async (tx) => {
-      if (!(await lockCurrentBinding(tx, id, binding))) return false;
+      if (!(await lockCurrentBinding(tx, id, binding, "receipt"))) return false;
       const deadline = await lockedWebhookDeadline(tx, receiptId, claimToken);
       await checkDeadline(tx, deadline);
       const failed = await failWebhookDelivery(tx, receiptId, claimToken, {

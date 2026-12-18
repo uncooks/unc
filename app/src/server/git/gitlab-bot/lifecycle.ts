@@ -1,3 +1,4 @@
+import { lockGitCoverageChange } from "@/server/git/coverage-gates";
 import {
   grantedRepositoryProjects,
   publishRepositoryGrantLoss,
@@ -180,6 +181,7 @@ export async function createGitlabBot(
   try {
     await db.transaction(async (tx) => {
       await lockAccountNotDeleting(tx, input.accountId);
+      await lockGitCoverageChange(tx, input.accountId);
       if (projectIds.length > 0) {
         const rows = await tx
           .select({ id: projects.id })
