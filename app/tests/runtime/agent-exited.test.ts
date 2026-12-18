@@ -498,7 +498,7 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
           })
           .where(eq(agents.id, coordinatorAgentId));
 
-        // Refire requires the original durable stop, not just its superseding projection.
+        // Refire requires the durable predecessor stop.
         const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, taskId));
         if (!state) throw new Error("Missing task state");
         const effectId = ulid();
@@ -557,7 +557,7 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
           identifiedRuntimeSignal({
             type: "AgentStateChanged",
             agentId: String(coordinatorAgentId),
-            // The surviving process reports its own generation, not the invalidation fence.
+            // The surviving process reports generation 6.
             executionGeneration: 6,
             spawnIncarnationId: TEST_EXECUTION_IDENTITY.spawnIncarnationId,
             state: { newState: "idle" },

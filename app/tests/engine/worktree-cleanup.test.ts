@@ -561,11 +561,10 @@ describe("permanent session retirement", () => {
       if (!s.worker) throw new Error("Missing worker");
       const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
       if (!state) throw new Error("Missing task state");
-      const generation = 9;
-      const sessions = [s.coordinator.id, s.worker.id].map((agentId) => ({
+      const sessions = [s.coordinator.id, s.worker.id].map((agentId, index) => ({
         agentId,
         repoUrl: null,
-        executionGeneration: generation,
+        executionGeneration: 8 + index,
         spawnIncarnationId: crypto.randomUUID(),
       }));
       const [closure] = await db
@@ -624,18 +623,18 @@ describe("permanent session retirement", () => {
       };
       expect(await sweep()).toMatchObject({ state: "pending", attempts: 1 });
       const firstPass = [...writes];
-      expect(
-        firstPass.map(({ command }) => command.type === "PurgeAgentSession" && command.agentId),
-      ).toEqual(sessions.map((session) => String(session.agentId)));
+      expect(firstPass).toHaveLength(2);
+      expect(firstPass.map(({ command }) => command)).toEqual(
+        sessions.map((session) => ({
+          type: "PurgeAgentSession",
+          taskId: s.taskId,
+          agentId: String(session.agentId),
+          expectedExecutionGeneration: session.executionGeneration,
+          expectedSpawnIncarnationId: session.spawnIncarnationId,
+        })),
+      );
       expect(firstPass.map((w) => w.id)).toEqual([expect.any(String), expect.any(String)]);
       expect(firstPass[0]?.id).not.toBe(firstPass[1]?.id);
-      expect(firstPass).toHaveLength(2);
-      expect(firstPass[1]?.command).toMatchObject({
-        type: "PurgeAgentSession",
-        taskId: s.taskId,
-        expectedExecutionGeneration: generation,
-        expectedSpawnIncarnationId: sessions[1]?.spawnIncarnationId,
-      });
       expect(await sweep()).toMatchObject({ state: "succeeded", attempts: 2 });
       expect(writes.slice(2)).toEqual(firstPass);
     } finally {
