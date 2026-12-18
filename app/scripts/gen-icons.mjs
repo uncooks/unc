@@ -23,6 +23,9 @@
 //   public/icon-mark.svg -> icon-512.png           512, content 317 (~62%), ink
 //   public/icon-mark.svg -> icon-maskable-512.png  512, content 266 (~52%), ink
 //
+// `icon.svg` is the tab icon, full bleed. favicon.ico trims it and pads it back
+// to 75% for search results (see composeIco).
+//
 // Two sources: `icon.svg` is bare and theme-aware for the tab strip, which
 // supplies its own background; the installed-app icons are masked onto
 // arbitrary wallpaper, so they need an opaque ink tile with the mark knocked
@@ -80,9 +83,10 @@ function compose(glyphPng, { content, canvas, background }, outAbsPath) {
   ]);
 }
 
-// Multi-resolution .ico on a transparent square, padded like icon.svg (330-wide
-// mark on a 440 canvas). Search results crop favicons to the inscribed circle,
-// so a full-bleed mark loses its corners there.
+// Multi-resolution .ico on a transparent square, mark at 75% of the canvas.
+// This is the raster Google Search picks up. It crops favicons to the
+// inscribed circle, so a full-bleed mark loses its corners there. Browser tabs
+// render the full-bleed icon.svg instead.
 function composeIco(glyphPng, outAbsPath) {
   const square = join(tmp, "favicon-square.png");
   compose(glyphPng, { content: 192, canvas: 256, background: "none" }, square);
