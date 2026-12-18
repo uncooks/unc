@@ -2003,6 +2003,31 @@ describePostgres("SSH final permission against repository replacement and signed
     return { ...f, observer };
   }
 
+  it("bounded Forge keeps converted GitLab HTTP :80 push-only demand through preflight", async () => {
+    const f = await sshFixture({ convert: true, gitProvider: "gitlab", inherited: true });
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const { db } = seed;
+    const [push] = await db
+      .select()
+      .from(gitPushRequests)
+      .where(eq(gitPushRequests.taskId, f.taskId));
+    if (!push?.headSha) throw Error("missing inherited push");
+    expect(push.repoUrl).toEqual(LOGICAL_GITLAB);
+    expect(f.remote.repoUrl).toEqual(LOGICAL_GITLAB);
+    const machine = createForgeMachine(db, { upgrade: () => Promise.reject(Error("no hooks")) });
+    const api = createForgeMachineJobs(db, machine);
+    const evidence = { pushId: push.id, taskId: f.taskId, sha: push.headSha };
+    expect(await db.transaction((tx) => api.evidence(tx, evidence))).toBe(true);
+    const [head] = await seed.query<{ id: string; host: string }>(
+      "update forge_ci_head_states set due_at=to_timestamp(1) returning id,host",
+    );
+    if (!head) throw Error("missing CI head");
+    expect(head.host).toEqual("gitlab.example:80");
+    expect(await machine.ci.scheduledClaim(head.id)).toMatchObject({
+      owners: [{ pushId: push.id }],
+    });
+  });
+
   it.each(["retired", "unbound"] as const)(
     "isolates %s checkout without reserving the new default",
     async (mode) => {
@@ -7626,6 +7651,41 @@ describePostgres("account Git PAT authority races", () => {
     const next = later;
     f.hooks.advance = next;
     await machine().committed(f.taskId);
+    const requests = () =>
+      writer.query(
+        `select d.id, d.status, i.payload->>'sha' sha from integration_inbox i
+      join integration_inbox_deliveries d on d.inbox_id=i.id
+      where i.connection_key='forge_machine:request:v1' and i.task_id=$1`,
+        [f.taskId],
+      );
+    const original = await requests();
+    expect(original).toMatchObject([{ status: "pending", sha }]);
+    // A sequence witnesses the attempted demand even when the transaction aborts.
+    await writer.query(`create sequence demand_attempt;
+      create function reject_demand() returns trigger language plpgsql as $$
+      begin perform nextval('demand_attempt'); raise exception 'reject CI demand'; end $$;
+      create trigger reject_demand before insert on forge_ci_head_states
+      for each row when (new.head_sha='${next}') execute function reject_demand()`);
+    const job = createForgeMachineJobs(reader.db, machine()).jobs.find(
+      (j) => j.name === "forge-pinned-delivery",
+    );
+    if (!job) throw Error("missing delivery job");
+    const [item] = await job.claim(reader.db, { limit: 1 });
+    if (!item) throw Error("missing request");
+    expect(await executeMachine(job, item)).toHaveProperty("retryable");
+    expect(await writer.query("select is_called from demand_attempt")).toEqual([
+      { is_called: true },
+    ]);
+    expect(await f.pr()).toMatchObject({ headSha: sha });
+    expect(await requests()).toEqual(original);
+    expect((await f.db.select().from(heads)).map((r) => r.headSha)).not.toContain(next);
+    await writer.query(
+      "drop trigger reject_demand on forge_ci_head_states;drop function reject_demand();drop sequence demand_attempt",
+    );
+    await writer.query(
+      "update integration_inbox_deliveries set due_at=to_timestamp(1) where id=$1",
+      [item.id],
+    );
     expect(await machineTick("delivery")).toHaveLength(1);
     expect(await f.pr()).toMatchObject({ headSha: next });
     expect(await f.pr(f.sibling)).toMatchObject({ headSha: sha });
@@ -8693,6 +8753,72 @@ describePostgres("account Git PAT authority races", () => {
       }
     },
     60000,
+  );
+
+  it.each([100, 10000])(
+    "bounded Forge retries only the failed poll with %i retained requests",
+    async (size) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const f = await pinnedFixture();
+      const id = await armFixtureRequest(f);
+      await writer.query(
+        `with history as (
+      insert into integration_inbox(account_id,task_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+      select i.account_id,i.task_id,i.provider,i.connection_key,'past-'||n,i.payload_hash,i.event_class,i.event_type,i.actor,i.envelope,
+        jsonb_set(i.payload,'{sha}',to_jsonb(md5(n::text)||'12345678')),i.access_target,i.received_at
+      from integration_inbox i join integration_inbox_deliveries d on d.inbox_id=i.id
+      cross join generate_series(1,$2::int)n where d.id=$1 returning id,account_id,task_id)
+      insert into integration_inbox_deliveries(inbox_id,account_id,task_id,status,decision,settled_at,due_at)
+      select id,account_id,task_id,'settled','ignored',now(),null from history`,
+        [id, size],
+      );
+      await writer.query("analyze integration_inbox;analyze integration_inbox_deliveries");
+      const job = createForgeMachineJobs(reader.db, machine()).jobs.find(
+        (j) => j.name === "forge-pinned-delivery",
+      );
+      if (!job) throw Error("missing delivery job");
+      const [item] = await job.claim(reader.db, { limit: 1 });
+      if (!item || item.id !== id) throw Error("missing request");
+      f.hooks.before = () => Promise.reject(Error("request unavailable"));
+      const { instrumentPostgresPool } = await import("../helpers/postgres");
+      const writes = (q: string) => /^update "integration_inbox(_deliveries)?"/i.test(q);
+      const recorder = instrumentPostgresPool(reader.db.$client, { captureParameters: writes });
+      try {
+        recorder.start();
+        expect(await executeMachine(job, item)).toHaveProperty("retryable");
+      } finally {
+        recorder.stop();
+        recorder.restore();
+      }
+      expect(
+        await writer.query(
+          "select status,claim_token,due_at>now() as retry from integration_inbox_deliveries where id=$1",
+          [id],
+        ),
+      ).toEqual([{ status: "pending", claim_token: null, retry: true }]);
+      const changes = recorder.queries.filter((q) => writes(q.sql));
+      expect(changes.some((q) => q.sql.includes("gitlabCiProof"))).toBe(false);
+      const retirement = changes.find((q) =>
+        q.sql.includes("EXISTS (SELECT 1 FROM integration_inbox i"),
+      );
+      if (!retirement) throw Error("missing selected retirement check");
+      const { nodes } = await import("../helpers/postgres-plan");
+      const [plan] = await writer.query<import("../helpers/postgres-plan").ExplainRow>(
+        "explain (analyze,buffers,format json) " + retirement.sql,
+        retirement.parameters,
+      );
+      const root = plan?.["QUERY PLAN"][0]?.Plan;
+      if (!root) throw Error("missing retirement plan");
+      const visits = nodes(root)
+        .filter((n) => n["Relation Name"]?.startsWith("integration_inbox"))
+        .reduce(
+          (sum, n) =>
+            sum + (n["Actual Rows"] + (n["Rows Removed by Filter"] ?? 0)) * n["Actual Loops"],
+          0,
+        );
+      console.info("Forge selected retirement", { size, visits });
+      expect(visits).toBeLessThan(10);
+    },
   );
 
   it("bounded Forge a slow request read leaves capacity for an expired sibling", async () => {

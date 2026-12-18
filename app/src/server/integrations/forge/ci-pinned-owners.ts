@@ -1,7 +1,7 @@
 import { lockLiveProjects, restarting } from "@/server/git/forge-recovery";
 import { readCiRun } from "@/lib/ci-status";
 import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
-import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, ne, sql, type SQL } from "drizzle-orm";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
   accountIntegrations,
@@ -257,6 +257,12 @@ export function pinnedMrs(owners: PinnedOwner[]) {
   return [...new Set(numbers)].sort((a, b) => a - b);
 }
 
+// Compare saved logical authorities on both sides. URL.origin strips explicit
+// HTTP :80, which denotes a distinct HTTPS endpoint for a converted GitLab pin.
+function pushOrigin(url: SQL) {
+  return sql`lower(substring(${url} from '^https?://[^/]+'))`;
+}
+
 function pinnedPush(taskId: string, pin: Coordinates, branch: string) {
   return and(
     eq(gitPushRequests.taskId, taskId),
@@ -265,12 +271,12 @@ function pinnedPush(taskId: string, pin: Coordinates, branch: string) {
     eq(gitPushRequests.branch, branch),
     eq(gitPushRequests.gitProvider, pin.provider),
     eq(gitPushRequests.forgeRepoId, pin.forgeRepoId),
-    sql`lower(substring(${gitPushRequests.repoUrl} from '^https?://[^/]+'))=${new URL(pin.repoUrl).origin}`,
+    sql`${pushOrigin(sql`${gitPushRequests.repoUrl}`)}=${pushOrigin(sql`${pin.repoUrl}::text`)}`,
   );
 }
 const pushOnPin = sql`p.project_id=r.project_id AND p.state='succeeded'
   AND p.git_provider=r.git_provider AND p.forge_repo_id=r.forge_repo_id
-  AND lower(substring(p.repo_url from '^https?://[^/]+'))=lower(substring(r.repo_url from '^https?://[^/]+'))`;
+  AND ${pushOrigin(sql`p.repo_url`)}=${pushOrigin(sql`r.repo_url`)}`;
 const artifactOnPin = sql`a.project_id=r.project_id
   AND a.ref_data#>>'{repository,forgeRepoId}'=r.forge_repo_id
   AND a.ref_data#>>'{repository,provider}'=r.git_provider::text

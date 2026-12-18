@@ -49,7 +49,11 @@ import { assertRequest, requestSchema, requestsFor, type RequestProof } from "./
 
 /** Invalidate even a leased read if its immutable owner has been displaced.
  * A missing reader alone is never evidence of displacement. */
-export async function retireSupersededRequests(tx: Tx, taskId: string) {
+export async function retireSupersededRequests(
+  tx: Tx,
+  taskId: string,
+  selected?: { id: string; inboxId: string },
+) {
   if (restarting()) {
     const [scope] = await tx
       .select({ account: projects.accountId, project: projects.id })
@@ -64,20 +68,26 @@ export async function retireSupersededRequests(tx: Tx, taskId: string) {
     .from(tasks)
     .where(eq(tasks.id, taskId))
     .for(TASK_ROW_LOCK, restarting() ? { noWait: true } : undefined);
-  // A PR can own proof without a poll or Result. Closure ends that ownership,
-  // unlike supersession of just the designation or loss of reader access.
-  // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Locked closed task; remove only non-presentational proof.
-  await tx
-    .update(artifacts)
-    .set({ refData: sql`${artifacts.refData} - 'gitlabCiProof'` })
-    .where(
-      and(
-        eq(artifacts.taskId, taskId),
-        eq(artifacts.type, "pr"),
-        sql`${artifacts.refData} ? 'gitlabCiProof'`,
-        sql`exists(select 1 from task_states where task_id=${taskId} and phase='closed')`,
-      ),
-    );
+  // Only a task lifecycle handoff owns retained proof outside the selected poll.
+  if (!selected) {
+    // A PR can own proof without a poll or Result. Closure ends that ownership,
+    // unlike supersession of just the designation or loss of reader access.
+    // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Locked closed task; remove only non-presentational proof.
+    await tx
+      .update(artifacts)
+      .set({ refData: sql`${artifacts.refData} - 'gitlabCiProof'` })
+      .where(
+        and(
+          eq(artifacts.taskId, taskId),
+          eq(artifacts.type, "pr"),
+          sql`${artifacts.refData} ? 'gitlabCiProof'`,
+          sql`exists(select 1 from task_states where task_id=${taskId} and phase='closed')`,
+        ),
+      );
+  }
+  // An exact poll can check the immutable request once, independently of
+  // the delivery scan. Keep the delivery-to-inbox binding in the write fence.
+  const source = selected ? sql`${selected.inboxId}::uuid` : sql`${work.inboxId}`;
   const retired = await tx
     .update(work)
     .set({
@@ -90,27 +100,30 @@ export async function retireSupersededRequests(tx: Tx, taskId: string) {
     })
     .where(
       and(
+        selected ? and(eq(work.id, selected.id), eq(work.inboxId, selected.inboxId)) : undefined,
         eq(work.taskId, taskId),
         eq(work.status, "pending"),
         sql`EXISTS (SELECT 1 FROM integration_inbox i
-      WHERE i.id = ${work.inboxId} AND i.task_id = ${taskId} AND i.connection_key = ${REQUEST_KEY}
+      WHERE i.id = ${source} AND i.task_id = ${taskId} AND i.connection_key = ${REQUEST_KEY}
         AND i.access_target#>>'{frozen,mode}' = ${MACHINE_MODE} AND NOT ${liveRequestOwnerSql(sql`i`)})`,
       ),
     )
     .returning({ id: work.inboxId });
   // Inert holds and retargeted polls can already be settled. The proof
   // belongs to the live designation, not the retained delivery history.
-  const scrubbed = await tx
-    .update(inbox)
-    .set({ accessTarget: sql`${inbox.accessTarget} #- '{frozen,gitlabCiProof}'` })
-    .where(
-      and(
-        eq(inbox.taskId, taskId),
-        eq(inbox.connectionKey, REQUEST_KEY),
-        sql`${inbox.accessTarget}#>'{frozen,gitlabCiProof}' is not null AND NOT ${liveRequestOwnerSql(sql`${inbox}`)}`,
-      ),
-    )
-    .returning({ id: inbox.id });
+  const scrubbed = selected
+    ? []
+    : await tx
+        .update(inbox)
+        .set({ accessTarget: sql`${inbox.accessTarget} #- '{frozen,gitlabCiProof}'` })
+        .where(
+          and(
+            eq(inbox.taskId, taskId),
+            eq(inbox.connectionKey, REQUEST_KEY),
+            sql`${inbox.accessTarget}#>'{frozen,gitlabCiProof}' is not null AND NOT ${liveRequestOwnerSql(sql`${inbox}`)}`,
+          ),
+        )
+        .returning({ id: inbox.id });
   if (!retired.length && !scrubbed.length) return;
   if (retired.length)
     await tx
@@ -268,7 +281,12 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
     }
     const now = await dueWorkTime(tx);
     const [item] = await tx
-      .select({ payload: inbox.payload, account: inbox.accountId, due: work.dueAt })
+      .select({
+        inboxId: inbox.id,
+        payload: inbox.payload,
+        account: inbox.accountId,
+        due: work.dueAt,
+      })
       .from(work)
       .innerJoin(inbox, eq(inbox.id, work.inboxId))
       .where(
@@ -283,7 +301,7 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
       .for("update", { of: work, skipLocked: true });
     if (!item) {
       const [obsolete] = await tx
-        .select({ taskId: inbox.taskId })
+        .select({ taskId: inbox.taskId, inboxId: inbox.id })
         .from(work)
         .innerJoin(inbox, eq(inbox.id, work.inboxId))
         .where(
@@ -294,7 +312,12 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
             sql`NOT ${liveRequestOwnerSql(sql`${inbox}`)}`,
           ),
         );
-      if (obsolete?.taskId) await retireSupersededRequests(tx, obsolete.taskId);
+      if (obsolete?.taskId)
+        await retireSupersededRequests(
+          tx,
+          obsolete.taskId,
+          scheduled ? { id, inboxId: obsolete.inboxId } : undefined,
+        );
       return null;
     }
     const token = randomUUID();
@@ -303,6 +326,7 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
       .set({ claimToken: token, claimUntil: new Date(now.getTime() + 60000), dueAt: null })
       .where(eq(work.id, id));
     return {
+      inboxId: item.inboxId,
       request: requestSchema.parse(item.payload),
       deliveryId: id,
       token,
@@ -635,7 +659,11 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
       return false;
     }
     await settleResponse(db, async (tx) => {
-      await retireSupersededRequests(tx, r.taskId);
+      await retireSupersededRequests(
+        tx,
+        r.taskId,
+        scheduled ? { id, inboxId: claim.inboxId } : undefined,
+      );
       const [item] = await tx
         .update(work)
         .set({
