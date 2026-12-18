@@ -7,6 +7,9 @@ import {
 } from "@/server/replica/publication-batch";
 import { browserPublications, installBrowserPublications } from "@/server/replica/browser";
 import { collectPostcommitPublication } from "@/server/scheduler/dispatch-collection";
+import { emitIntegrationChange } from "@/server/integrations/change-events";
+import { publishProjectListChanged } from "@/server/engine/user-signals";
+import { scaffoldTask } from "../helpers/fixtures";
 import { createUserHub } from "@/server/ui/user-hub";
 import { BrowserPublications, type BrowserMessage } from "@/server/replica/browser";
 import { ReplicaTransport } from "@/server/replica/transport";
@@ -82,6 +85,51 @@ describe("user-hub", () => {
   afterEach(() => {
     setUserSignalFanoutAdmissionForTests(undefined);
     resetUserHubForTests();
+  });
+
+  it("publishes account-safe credential hints only on commit and preserves deletion list frames", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { accountId, projectId } = await scaffoldTask(db);
+      const same = new MockWebSocket(),
+        other = new MockWebSocket(),
+        revoked = new MockWebSocket();
+      registerTestUserSubscriber(accountId, asWs(same));
+      registerTestUserSubscriber("other", asWs(other));
+      registerUserSubscriberWithIdentity(
+        { membershipId: "revoked", userId: "former", accountId },
+        asWs(revoked),
+      );
+      setUserSignalFanoutAdmissionForTests((identity) => identity.membershipId !== "revoked");
+      const change = {
+        accountId,
+        integrationId: "public-id",
+        provider: "git_pat",
+        kind: "removed",
+        lifecycleRevision: 5,
+        accessRevision: 2,
+      } as const;
+      await expect(
+        db.transaction(async (tx) => {
+          await emitIntegrationChange(tx, change);
+          throw new Error("rollback");
+        }),
+      ).rejects.toThrow("rollback");
+      await db.transaction(async (tx) => {
+        await emitIntegrationChange(tx, change);
+        expect(same.sentMessages).toEqual([]);
+      });
+      await publishProjectListChanged(db, accountId, projectId);
+      expect(same.sentMessages.map((x) => JSON.parse(x))).toEqual([
+        { type: "repositoryCoverageChanged", accountId, patId: change.integrationId },
+        { type: "projectListChanged" },
+        { type: "projectDeletionChanged", accountId, projectId },
+      ]);
+      expect(other.sentMessages).toEqual([]);
+      expect(revoked.sentMessages).toEqual([]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
   });
 
   it("registerUserSubscriber creates set on first call and returns unsubscribe", () => {

@@ -17,6 +17,7 @@ import {
   useQueryClient,
   hashKey,
   partialMatchKey,
+  type Query,
   type QueryClient,
   type QueryFilters,
   type QueryKey,
@@ -187,6 +188,66 @@ function taskListInputFromQueryKey(queryKey: QueryKey): TaskListQueryInput | und
 function searchInputFromQueryKey(queryKey: QueryKey): SearchEverythingInput | undefined {
   const second = queryKey[1] as { input?: SearchEverythingInput } | undefined;
   return second?.input;
+}
+
+const credentialReads = [
+  getQueryKey(trpc.projectRemotes.coverage),
+  getQueryKey(trpc.accountGitPat.list),
+  getQueryKey(trpc.accountGitPat.get),
+];
+
+/** Cancel before invalidating: cold readers otherwise join stale work and
+ * unobserved warm reads can clear the invalidation after a dialog closes. */
+function replaceCredentialRead(query: Query) {
+  if (query.state.fetchStatus !== "idle") void query.cancel({ revert: true });
+  return true;
+}
+
+function refreshCredentialReads(
+  client: QueryClient,
+  signal: Extract<UserSignal, { type: "repositoryCoverageChanged" | "projectDeletionChanged" }>,
+) {
+  const account = { accountId: signal.accountId };
+  if (signal.type === "projectDeletionChanged") {
+    const id = signal.projectId;
+    // Snapshot matches before cancellation reverts the in-flight query state.
+    const affected = new Set(
+      client.getQueryCache().findAll({
+        queryKey: getQueryKey(trpc.accountGitPat.get, account, "query"),
+        predicate(query) {
+          const detail = query.state.data as
+            | inferRouterOutputs<AppRouter>["accountGitPat"]["get"]
+            | undefined;
+          if (
+            detail &&
+            query.state.fetchStatus === "idle" &&
+            !detail.grantedProjectIds.includes(id) &&
+            !detail.unavailableGrants.some((row) => row.projectId === id) &&
+            !detail.impact.some((row) => row.projectId === id)
+          )
+            return false;
+          return true;
+        },
+      }),
+    );
+    return client.invalidateQueries({
+      predicate: (query) => affected.has(query) && replaceCredentialRead(query),
+    });
+  }
+  const keys = [getQueryKey(trpc.projectRemotes.coverage, account, "query")];
+  if (signal.patId) {
+    keys.push(
+      getQueryKey(trpc.accountGitPat.list, account, "query"),
+      getQueryKey(trpc.accountGitPat.get, { ...account, integrationId: signal.patId }, "query"),
+    );
+  }
+  return client.invalidateQueries({
+    predicate(query) {
+      if (!keys.some((key) => partialMatchKey(query.queryKey, key))) return false;
+      const input = (query.queryKey[1] as { input?: { projectId?: string } }).input;
+      return !input?.projectId && replaceCredentialRead(query);
+    },
+  });
 }
 
 const REPOSITORY_READ_PATHS = new Set([
@@ -1090,6 +1151,10 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       // must be dropped now, not one render later.
       if (isRealtimeShutdown()) return;
       switch (signal.type) {
+        case "repositoryCoverageChanged":
+        case "projectDeletionChanged":
+          void trackResourceRead(observeClientWork(refreshCredentialReads(queryClient, signal)));
+          break;
         case "projectListChanged":
           // Before the batch: a read answered after this point may predate it.
           invalidateUploadLinks();
@@ -1326,12 +1391,15 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
     // A failure in one family must not stop waiting for the other.
     await Promise.allSettled([
       observeClientWork(catchUpRepositoryReads(queryClient)),
+      observeClientWork(refreshRetirements(queryClient)),
       observeClientWork(reconcileTaskLists(queryClient, utils)),
       // A missed retirement changes commit eligibility without a task update.
       observeClientWork(cancelArtifactReads(queryClient)),
       observeClientWork(
         utils.invalidate(undefined, {
           predicate: (query) => {
+            if (credentialReads.some((key) => partialMatchKey(query.queryKey, key)))
+              return replaceCredentialRead(query);
             // Reconnect also consumes deferred task-list notices.
             if (partialMatchKey(query.queryKey, MANAGER_HOME_QUERY_PATH_HEAD))
               return replaceColdRead.predicate(query);

@@ -38,11 +38,12 @@ const resource = (reason: string): QueryChannel => ({ category: "non-task-resour
  * timer, or local owner responsible for changing an already-open view.
  */
 const QUERY_CHANNELS = {
-  // A different admin's projectChanged signals don't refresh PAT grants or remove list rows.
-  "accountGitPat.get": resource(
+  "accountGitPat.get": live(
+    "repositoryCoverageChanged for this PAT and projectDeletionChanged for affected grants and remotes.",
     "Token detail refetches on open, confirms after local writes and retries, and refetches on /ws/user reconnect.",
   ),
-  "accountGitPat.list": resource(
+  "accountGitPat.list": live(
+    "repositoryCoverageChanged for PAT writes in this account.",
     "Integrations updates or invalidates the account list after local token changes; /ws/user reconnect refetches it.",
   ),
   "accountGitPat.previewImpact": resource(
@@ -79,7 +80,7 @@ const QUERY_CHANNELS = {
   "projectRemotes.coverage": live(
     "Repository forms re-key by URL and refetch on mount, focus, Retry and verification denial.",
     "Without a user socket, onboarding refreshes on GitLab bot setup, GitHub App return, successful Connect in the existing-installation chooser and browser connectivity recovery.",
-    "projectListChanged and /ws/user reconnect cover both scopes.",
+    "projectListChanged and /ws/user reconnect cover both scopes; repositoryCoverageChanged refreshes New Project for the account.",
     "Remote write settlement and ordinary projectChanged refresh only project-scoped URLs, not New Project.",
   ),
   "projectRemotes.get": live(
@@ -100,7 +101,7 @@ const QUERY_CHANNELS = {
   ),
   "projectRemotes.removalPreflight": live(
     "The dialog checks on open, recovery and Check again; only retiring rows watch ordinary projectChanged and projectListChanged.",
-    "The answer is dialog state, not a cached query refreshed on reconnect.",
+    "/ws/user reconnect rechecks open retiring rows through the dialog session.",
   ),
   // Remove with the last procedure-selection caller at activation.
   "remoteCutover.surfaces": resource(

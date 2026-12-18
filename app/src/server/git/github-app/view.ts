@@ -4,7 +4,8 @@ import { createHash } from "node:crypto";
 import type { AppDb } from "@/server/db/client";
 import { accountIntegrations, instanceSettings } from "@/server/db/schema";
 import { githubAppInstallationConfigSchema } from "@/server/db/json-types";
-import { githubAppIdentity, nextCapabilitySnapshot } from "./capabilities";
+import { deferRepositoryCoverageChanged } from "@/server/integrations/change-events";
+import { githubAppIdentity, nextCapabilitySnapshot, pushAdmissionChanged } from "./capabilities";
 import { loadGithubAppCredentials } from "./config";
 import { GithubAppClient, type GithubAppClientDeps, type GithubAppMetadata } from "./client";
 import { readGithubAppEnv, readStoredGithubApp } from "./config";
@@ -101,18 +102,23 @@ async function refreshInstallationCapabilities(
             app: githubAppIdentity(app),
             checkedAt: new Date().toISOString(),
           });
-          await db
-            .update(accountIntegrations)
-            .set({
-              config: sql`jsonb_set(${accountIntegrations.config}, '{capabilities}', ${JSON.stringify(capabilities)}::jsonb)`,
-            })
-            .where(
-              and(
-                eq(accountIntegrations.id, row.id),
-                eq(accountIntegrations.lifecycleRevision, row.lifecycleRevision),
-                eq(accountIntegrations.config, config.data),
-              ),
-            );
+          await db.transaction(async (tx) => {
+            const [written] = await tx
+              .update(accountIntegrations)
+              .set({
+                config: sql`jsonb_set(${accountIntegrations.config}, '{capabilities}', ${JSON.stringify(capabilities)}::jsonb)`,
+              })
+              .where(
+                and(
+                  eq(accountIntegrations.id, row.id),
+                  eq(accountIntegrations.lifecycleRevision, row.lifecycleRevision),
+                  eq(accountIntegrations.config, config.data),
+                ),
+              )
+              .returning({ accountId: accountIntegrations.accountId });
+            if (written && pushAdmissionChanged(config.data.capabilities, capabilities))
+              deferRepositoryCoverageChanged(written.accountId);
+          });
         } catch {
           // Capability diagnostics do not invalidate healthy installation coverage.
         }

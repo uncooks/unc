@@ -694,9 +694,19 @@ export async function publishTaskEntitySources(
   if (commit !== undefined) await boundary.settle(Promise.resolve(commit), taskIds);
 }
 
-export async function publishProjectListChanged(db: AppDb, accountId: string): Promise<void> {
+export async function publishProjectListChanged(
+  db: AppDb,
+  accountId: string,
+  deletingProjectId?: string,
+): Promise<void> {
   try {
     await publishUserSignal(db, accountId, { type: "projectListChanged" });
+    if (deletingProjectId)
+      await publishUserSignal(db, accountId, {
+        type: "projectDeletionChanged",
+        accountId,
+        projectId: deletingProjectId,
+      });
   } catch (err) {
     console.error("[user-signals] publishProjectListChanged failed:", err);
   }

@@ -1543,6 +1543,118 @@ describe("connection edge during visibility catch-up", () => {
     },
   );
 
+  it("replaces cold account coverage and matching PAT reads without touching other scopes", async () => {
+    const f = providerHarness();
+    f.visible();
+    const accountId = "a",
+      integrationId = "pat";
+    const url = { accountId, repoUrl: "https://github.com/org/repo" };
+    const before = Promise.withResolvers<string>();
+    const observe = (queryKey: QueryKey) => {
+      const read = vi.fn(() => Promise.resolve("new")).mockReturnValueOnce(before.promise);
+      const observer = new QueryObserver(f.queryClient, { queryKey, queryFn: read });
+      cleanups.push(observer.subscribe(() => undefined));
+      return () => observer.getCurrentResult().data;
+    };
+    const creation = observe(getQueryKey(trpc.projectRemotes.coverage, url, "query"));
+    const project = observe(
+      getQueryKey(trpc.projectRemotes.coverage, { ...url, projectId: "p" }, "query"),
+    );
+    const other = observe(
+      getQueryKey(trpc.projectRemotes.coverage, { ...url, accountId: "b" }, "query"),
+    );
+    const pat = (id: string) =>
+      observe(getQueryKey(trpc.accountGitPat.get, { accountId, integrationId: id }, "query"));
+    const token = pat(integrationId),
+      sibling = pat("sibling");
+    const signal = { type: "repositoryCoverageChanged", accountId } as const;
+    f.send(signal);
+    await settle();
+    expect(creation()).toBe("new");
+    expect(token()).toBeUndefined();
+    f.send({ ...signal, patId: integrationId });
+    await settle();
+    before.resolve("old");
+    await settle();
+    expect([creation(), token(), project(), other(), sibling()]).toEqual([
+      "new",
+      "new",
+      "old",
+      "old",
+      "old",
+    ]);
+  });
+
+  it("stales a closed token list without fetching, even with an older response pending", async () => {
+    const f = providerHarness();
+    f.visible();
+    const accountId = "a";
+    const queryKey = getQueryKey(trpc.accountGitPat.list, { accountId }, "query");
+    const before = Promise.withResolvers<string[]>();
+    const read = vi.fn(() => Promise.resolve<string[]>([])).mockReturnValueOnce(before.promise);
+    const observer = new QueryObserver(f.queryClient, {
+      queryKey,
+      initialData: ["old"],
+      queryFn: read,
+      staleTime: 10000,
+      refetchOnMount: true,
+    });
+    const close = observer.subscribe(() => undefined);
+    void observer.refetch();
+    close();
+    f.send({ type: "repositoryCoverageChanged", accountId, patId: "old" });
+    before.resolve(["old"]);
+    await settle();
+    expect(read).toHaveBeenCalledOnce();
+    expect(f.queryClient.getQueryState(queryKey)?.isInvalidated).toBe(true);
+    cleanups.push(observer.subscribe(() => undefined));
+    await settle();
+    expect(observer.getCurrentResult().data).toEqual([]);
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("refreshes only affected PAT grants through deletion and final removal", async () => {
+    const f = providerHarness();
+    f.visible();
+    const accountId = "a",
+      projectId = "p";
+    const initialData = {
+      grantedProjectIds: [projectId],
+      unavailableGrants: [] as { projectId: string }[],
+      impact: [],
+    };
+    const unavailable = {
+      ...initialData,
+      grantedProjectIds: [],
+      unavailableGrants: [{ projectId }],
+    };
+    const removed = { ...initialData, grantedProjectIds: [] };
+    const mount = (account: string, integrationId: string, data: typeof initialData) => {
+      const read = vi.fn(() => Promise.resolve(removed)).mockResolvedValueOnce(unavailable);
+      const observer = new QueryObserver(f.queryClient, {
+        queryKey: getQueryKey(
+          trpc.accountGitPat.get,
+          { accountId: account, integrationId },
+          "query",
+        ),
+        initialData: data,
+        queryFn: read,
+      });
+      cleanups.push(observer.subscribe(() => undefined));
+      return { data: () => observer.getCurrentResult().data, read };
+    };
+    const own = mount(accountId, "token", initialData);
+    const unrelated = mount(accountId, "other", removed);
+    const foreign = mount("b", "token", initialData);
+    for (const expected of [unavailable, removed]) {
+      f.send({ type: "projectDeletionChanged", accountId, projectId });
+      await settle();
+      expect(own.data()).toEqual(expected);
+    }
+    expect(unrelated.read).not.toHaveBeenCalled();
+    expect(foreign.read).not.toHaveBeenCalled();
+  });
+
   it("refreshes retirement cleanup on each project signal even during a pending settings read", async () => {
     const f = providerHarness();
     const { projectId } = scope;
@@ -1565,6 +1677,13 @@ describe("connection edge during visibility catch-up", () => {
     cleanup = "complete";
     f.send({ type: "projectChanged", projectId, slug: "project" });
     expect(answers).toEqual(["pending", "complete"]);
+    const socket = must(mocks.options, "socket");
+    const closed = vi.fn(() => Promise.resolve());
+    watchRetirement(f.queryClient, projectId, closed)();
+    socket.onDisconnect(null);
+    socket.onOpen?.(false);
+    expect(answers).toEqual(["pending", "complete", "complete"]);
+    expect(closed).not.toHaveBeenCalled();
     view.release();
     await vi.advanceTimersByTimeAsync(200);
   });
