@@ -61,12 +61,20 @@ import {
   type RequestProof,
 } from "./request-fence";
 
+// A selection can cross ranges before it runs. Recheck both clocks, including
+// at the write that retires a selected obsolete request without claiming it.
+function requestClock() {
+  return sql`((${work.claimToken} IS NOT NULL AND ${work.claimUntil} <= statement_timestamp())
+    OR (${work.claimToken} IS NULL AND ${work.dueAt} IS NOT NULL AND ${work.retryGaveUpAt} IS NULL
+      AND ${effectiveDueAtSql(work.dueAt, work.retryNotBefore)} <= statement_timestamp()))`;
+}
+
 /** Invalidate even a leased read if its immutable owner has been displaced.
  * A missing reader alone is never evidence of displacement. */
 export async function retireSupersededRequests(
   tx: Tx,
   taskId: string,
-  selected?: { id: string; inboxId: string },
+  selected?: { id: string; inboxId: string; token?: string },
 ) {
   if (restarting()) {
     const [scope] = await tx
@@ -114,7 +122,19 @@ export async function retireSupersededRequests(
     })
     .where(
       and(
-        selected ? and(eq(work.id, selected.id), eq(work.inboxId, selected.inboxId)) : undefined,
+        selected
+          ? and(
+              eq(work.id, selected.id),
+              eq(work.inboxId, selected.inboxId),
+              eq(work.machineKind, "request"),
+              selected.token
+                ? and(
+                    eq(work.claimToken, selected.token),
+                    sql`${work.claimUntil}>clock_timestamp()`,
+                  )
+                : requestClock(),
+            )
+          : undefined,
         eq(work.taskId, taskId),
         eq(work.status, "pending"),
         sql`EXISTS (SELECT 1 FROM integration_inbox i
@@ -283,13 +303,25 @@ export async function requestReady(tx: Tx, r: RequestProof) {
 
 export async function pollRequest(db: AppDb, id: string, scheduled = false) {
   const claim = await machineTransaction(db, async (tx) => {
+    const candidate = and(
+      eq(work.id, id),
+      eq(work.status, "pending"),
+      eq(inbox.connectionKey, REQUEST_KEY),
+      scheduled
+        ? and(
+            eq(work.machineKind, "request"),
+            sql`${inbox.accessTarget}#>>'{frozen,mode}'=${MACHINE_MODE}`,
+            requestClock(),
+          )
+        : undefined,
+    );
     if (restarting()) {
       const [scope] = await tx
         .select({ account: inbox.accountId, project: tasks.projectId })
         .from(work)
         .innerJoin(inbox, eq(inbox.id, work.inboxId))
         .innerJoin(tasks, eq(tasks.id, inbox.taskId))
-        .where(eq(work.id, id));
+        .where(candidate);
       if (!scope) return null;
       await lockLiveProjects(tx, scope.account, [scope.project]);
     }
@@ -307,15 +339,10 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
       .innerJoin(inbox, eq(inbox.id, work.inboxId))
       .where(
         and(
-          eq(work.id, id),
-          eq(work.status, "pending"),
-          eq(inbox.connectionKey, REQUEST_KEY),
+          candidate,
           liveRequestOwnerSql(sql`${inbox}`),
           scheduled
-            ? and(
-                requestRuntimeReady(sql`${inbox.accountId}`, sql`${inbox.provider}`),
-                sql`(${work.claimUntil} <= ${now} OR (${work.claimToken} IS NULL AND ${work.dueAt} IS NOT NULL AND ${work.retryGaveUpAt} IS NULL AND ${effectiveDueAtSql(work.dueAt, work.retryNotBefore)} <= ${now}))`,
-              )
+            ? requestRuntimeReady(sql`${inbox.accountId}`, sql`${inbox.provider}`)
             : sql`(${work.claimUntil} <= ${now} OR (${work.claimToken} IS NULL AND ${work.dueAt} <= ${now}))`,
         ),
       )
@@ -325,14 +352,7 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
         .select({ taskId: inbox.taskId, inboxId: inbox.id })
         .from(work)
         .innerJoin(inbox, eq(inbox.id, work.inboxId))
-        .where(
-          and(
-            eq(work.id, id),
-            eq(work.status, "pending"),
-            eq(inbox.connectionKey, REQUEST_KEY),
-            sql`NOT ${liveRequestOwnerSql(sql`${inbox}`)}`,
-          ),
-        );
+        .where(and(candidate, sql`NOT ${liveRequestOwnerSql(sql`${inbox}`)}`));
       if (obsolete?.taskId)
         await retireSupersededRequests(
           tx,
@@ -728,7 +748,7 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
       await retireSupersededRequests(
         tx,
         r.taskId,
-        scheduled ? { id, inboxId: claim.inboxId } : undefined,
+        scheduled ? { id, inboxId: claim.inboxId, token: claim.token } : undefined,
       );
       const [item] = await tx
         .update(work)

@@ -292,3 +292,81 @@ export async function probeGitlabOwners(
     }
   }
 }
+
+// Bracket the target (second 5) in both shared orders. Include machine
+// history on both sides of the partial-index predicates and clock cutoffs.
+export async function deliveryBacklog(db: PostgresSession, account: string, size: number) {
+  await db.query(
+    `with history as (
+      insert into integration_inbox(account_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+      select $1,case when bucket<=2 and n%2=0 then 'slack' else 'github' end,
+        case when bucket<=2 then 'human' when bucket=3 then 'forge_machine:ci:v1' else 'forge_machine:request:v1' end,
+        bucket||':'||n,'hash','fresh','other','{}','{}','{}',
+        case when bucket<=2 then '{}'::jsonb else '{"frozen":{"mode":"pinned_machine"}}'::jsonb end,now()
+      from generate_series(1,$2::int)n cross join generate_series(1,5)bucket
+      returning id,account_id,occurrence_id)
+    insert into integration_inbox_deliveries(account_id,inbox_id,machine_kind,due_at,retry_not_before,claim_token,claim_until,status,settled_at,decision)
+    select account_id,id,
+      case when b=3 then 'ci' when b>3 then 'request' end,
+      case when b in (1,4) then edge end,
+      case when b=4 then now()+interval '1 day' end,
+      case when b in (2,5) then gen_random_uuid() end,
+      case when b=2 then edge when b=5 then now()+interval '1 day' end,
+      case when b=3 then 'settled' else 'pending' end::integration_delivery_status,
+      case when b=3 then now() end,
+      case when b=3 then 'ignored' end::integration_decision
+    from (select *,split_part(occurrence_id,':',1)::int b,
+      to_timestamp(case when split_part(occurrence_id,':',2)::int<=$2/2 then 1 else 9 end) edge from history) d`,
+    [account, size],
+  );
+  await db.query("analyze integration_inbox; analyze integration_inbox_deliveries");
+}
+
+export async function measureDeliveryClaim<T>(
+  session: PostgresSession,
+  label: string,
+  claim: () => Promise<T>,
+  hits: 0 | 1,
+  requestRemote?: string,
+) {
+  const { instrumentPostgresPool } = await import("./postgres");
+  const recorder = instrumentPostgresPool(session.db.$client, { captureParameters: () => true });
+  recorder.start();
+  const result = await claim().finally(() => {
+    recorder.stop();
+    recorder.restore();
+  });
+  const statements = recorder.queries.length;
+  expect(statements).toBeLessThanOrEqual(4);
+  const batches = recorder.queries.filter((q) => q.sql.includes("WITH targets AS"));
+  expect(batches).toHaveLength(requestRemote ? 1 : 0);
+  if (requestRemote) {
+    const refs = batches[0]?.parameters?.[0];
+    if (typeof refs !== "string") throw Error("missing reader targets");
+    expect(JSON.parse(refs)).toMatchObject([{ remoteId: requestRemote }]);
+  }
+  const discovery = recorder.queries.filter((q) => q.sql.includes("with raw as materialized"));
+  expect(discovery).toHaveLength(1);
+  for (const q of recorder.queries) {
+    const [row] = await session.query<ExplainRow>(
+      "explain (analyze,buffers,format json) " + q.sql,
+      q.parameters,
+    );
+    const plan = must(row?.["QUERY PLAN"][0], "claim plan").Plan;
+    const scans = nodes(plan).filter((n) => n["Relation Name"] ?? n["Index Name"]);
+    const visits = countVisits(scans);
+    const buffers = plan["Shared Hit Blocks"] + plan["Shared Read Blocks"];
+    const range = q === discovery[0];
+    console.info("Forge delivery", { label, range, statements, visits, buffers });
+    expect(nodes(plan).some((n) => n["Node Type"] === "LockRows")).toBe(false);
+    expect(visits).toBeLessThanOrEqual(64);
+    if (range) {
+      // A fresh job sees only the target in its ascending and descending windows.
+      expect(plan["Actual Rows"]).toBe(2 * hits);
+      expect(
+        countVisits(scans.filter((n) => n["Relation Name"] === "integration_inbox")),
+      ).toBeLessThanOrEqual(2 * hits);
+    }
+  }
+  return result;
+}

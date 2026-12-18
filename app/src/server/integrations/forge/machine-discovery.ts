@@ -62,8 +62,19 @@ const ranges = {
     key: sql`account_id`,
     predicate: sql`runtime_unplaceable_since is not null and due_at is null and claim_token is null and retry_gave_up_at is null`,
   },
-  delivery: { table: delivery, key: due, predicate: unclaimed },
-  deliveryLease: { table: delivery, key: sql`claim_until`, predicate: expired },
+  delivery: {
+    table: delivery,
+    key: due,
+    predicate: sql`status='pending' and machine_kind in ('request','ci') and ${unclaimed}`,
+  },
+  deliveryLease: {
+    table: delivery,
+    key: sql`claim_until`,
+    // A statement cutoff as an InitPlan keeps PG18 from preferring an
+    // incremental sort of the shared lease index on clustered foreign clocks.
+    predicate: sql`status='pending' and machine_kind='request' and claim_token is not null
+      and claim_until is not null and claim_until <= (select ${now})`,
+  },
   retention: {
     table: receipts,
     key: sql`created_at`,
@@ -130,7 +141,7 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
     table === ci
       ? parkedFields
       : table === delivery
-        ? sql`,inbox_id,status`
+        ? sql`,inbox_id,machine_kind`
         : lane === "tags"
           ? sql`,account_id,provider,access_target,payload`
           : lane === "facts"
@@ -219,8 +230,8 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
       select d.*, i.connection_key, i.account_id, i.provider, i.payload,
         case when i.connection_key=${REQUEST_KEY} then ${liveRequestOwnerSql(sql`i`)} else false end as live
       from raw d left join lateral (
-        select * from integration_inbox i where i.id=d.inbox_id and d.status='pending'
-          and (i.connection_key=${REQUEST_KEY} ${lane === "delivery" ? sql`or i.connection_key=${CI_KEY}` : sql``})
+        select * from integration_inbox i where i.id=d.inbox_id
+          and i.connection_key=case d.machine_kind when 'request' then ${REQUEST_KEY} when 'ci' then ${CI_KEY} end
           and i.access_target#>>'{frozen,mode}'='pinned_machine' limit 1
       ) i on true
     )
