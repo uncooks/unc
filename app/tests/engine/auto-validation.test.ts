@@ -3020,6 +3020,15 @@ describe("result gate", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const { worker, pass } = await submittedForLiveValidator(db, "review-checkout-reconnect");
+        const written: Parameters<typeof sendRuntimeCommand>[1][] = [];
+        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+          const [, command] = args;
+          await runSendBoundary(args, () => {
+            if ("agentId" in command && command.agentId === String(worker.id))
+              written.push(command);
+          });
+          return acceptRuntimeCommand(args[0], command, args[2], args[3], args[4]);
+        });
         const assignment = await assignmentRow(db, pass.validationId);
         const session = runtimeAuthority.current;
         if (!session) throw new Error("missing live validator session");
@@ -3037,8 +3046,8 @@ describe("result gate", () => {
         expect(await assignmentRow(db, pass.validationId)).toEqual(assignment);
 
         await connectValidator(db, runtimeId, activeConnectionSeq + 1);
-        await dispatchPendingInputsForAgent(db, worker.id);
-        expect(workerCommands(worker.id)).toMatchObject([
+        expect(await dispatchPendingInputsForAgent(db, worker.id)).toBe("sent");
+        expect(written).toMatchObject([
           { type: "CheckoutReviewHead", sha: pass.sha },
           { type: "SendInput", reviewHeadSha: pass.sha },
         ]);

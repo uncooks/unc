@@ -540,7 +540,7 @@ async fn legacy_marker_accepts_historical_origin_without_a_checkout_using_that_s
 
     let source = tempfile::tempdir().unwrap();
     init_repo(source.path());
-    let volume = tempfile::tempdir().unwrap();
+    let volume = v35_tempdir();
     let bucket = "forge.example.test-group-repo";
     let origin = "https://forge.example.test/group/repo";
     let saved = "https://forge.example.test/group/repo.git";
