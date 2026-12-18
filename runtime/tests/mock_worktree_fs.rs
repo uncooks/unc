@@ -1639,6 +1639,8 @@ async fn v35_first_use_corroborates_history_and_exact_park_before_allocation() {
     let runtime_id = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
     for case in [
         "clean",
+        "ordinary",
+        "missing-volume",
         "plan",
         "review",
         "deleted",
@@ -1716,12 +1718,18 @@ async fn v35_first_use_corroborates_history_and_exact_park_before_allocation() {
         if case == "changed-origin" {
             git_output(&bare, &["remote", "set-url", "origin", collider]);
         }
-        if case != "clean" {
+        if !matches!(case, "clean" | "ordinary") {
             fs::write(cwd.join("notes"), case).unwrap();
         }
+        let missing = case == "missing-volume";
+        let active = if missing {
+            root.path().join("empty-volume")
+        } else {
+            repos.clone()
+        };
         let engine = RuntimeEngine::new()
             .with_runtime_id(Some(runtime_id.into()))
-            .with_repos_dir(Some(repos.clone()));
+            .with_repos_dir(Some(active.clone()));
         engine
             .install_durable_signal_store_at(root.path(), runtime_id, root.path().join("codex"))
             .await
@@ -1738,7 +1746,17 @@ async fn v35_first_use_corroborates_history_and_exact_park_before_allocation() {
         spawn.execution_generation = Some(1);
         spawn.spawn_incarnation_id = Some(uuid::Uuid::new_v4());
         if case != "unknown" {
+            spawn.assigned_branch_only =
+                matches!(case, "ordinary" | "missing-volume" | "replacement");
             spawn.legacy_park = Some(unc_runtime::types::LegacyPark {
+                wake_generation: None,
+                local_branch: spawn
+                    .assigned_branch_only
+                    .then(|| unc_runtime::types::LocalBranch {
+                        branch: "task/validator".into(),
+                        head_sha: None,
+                    }),
+                siblings: vec![],
                 frozen_repo_url: url.into(),
                 runtime_id: runtime_id.into(),
                 execution_generation: 1,
@@ -1753,7 +1771,11 @@ async fn v35_first_use_corroborates_history_and_exact_park_before_allocation() {
         }
         let outcome = spawn_outcome(&engine, &mut signals, command).await;
         let stores = RepoStore::open(PinnedRoot::admit(&repos, false).unwrap()).unwrap();
-        if matches!(case, "clean" | "plan" | "review" | "deleted") {
+        if missing {
+            assert!(!repo::bare_clone_dir_for(&active, url).exists());
+            assert!(!repo::worktree_dir_for(&active, url, &id.0).exists());
+        }
+        if matches!(case, "clean" | "ordinary" | "plan" | "review" | "deleted") {
             assert_eq!(checkout_path(&outcome), cwd, "{case}");
             assert_eq!(
                 original.identity().unwrap(),
@@ -1792,7 +1814,7 @@ async fn v35_first_use_corroborates_history_and_exact_park_before_allocation() {
                 1
             );
         }
-        if case != "clean" {
+        if !matches!(case, "clean" | "ordinary") {
             assert_eq!(fs::read(cwd.join("notes")).unwrap(), case.as_bytes());
         }
         assert_eq!(git_head(&cwd), base);
@@ -1903,9 +1925,7 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
         legacy_incarnation,
     );
 
-    if matched {
-        git_output(&legacy_cwd, &["push", "origin", branch]);
-    } else {
+    if !matched {
         // Independent historical ownership is established in the fixture by
         // constructing the v35 bare and checkout from A alone before cutover.
         let store = RepoStore::open(PinnedRoot::admit(&repos, false).unwrap()).unwrap();
@@ -1988,7 +2008,14 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
             } = &mut command
             {
                 if matched && id == &source {
+                    spawn.assigned_branch_only = true;
                     spawn.legacy_park = Some(unc_runtime::types::LegacyPark {
+                        wake_generation: None,
+                        siblings: vec![],
+                        local_branch: Some(unc_runtime::types::LocalBranch {
+                            branch: branch.into(),
+                            head_sha: Some(unpublished.clone()),
+                        }),
                         frozen_repo_url: url_a.into(),
                         runtime_id: runtime_id.into(),
                         execution_generation: 1,
@@ -2008,6 +2035,23 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
             }
             command
         };
+    if matched {
+        let stale = spawn_outcome(
+            &engine,
+            &mut signals,
+            claude_spawn(
+                &source,
+                branch,
+                &fork_session,
+                generation,
+                uuid::Uuid::new_v4(),
+                None,
+            ),
+        )
+        .await;
+        assert!(matches!(stale, Signal::SpawnFailed { .. }));
+        assert_eq!(git_head(&legacy_cwd), unpublished);
+    }
     let resumed = spawn_outcome(
         &engine,
         &mut signals,
@@ -2422,4 +2466,197 @@ async fn review_proof_survives_session_purge_but_not_exact_worktree_removal() {
         path
     );
     assert_eq!(fs::read(path.join("notes")).unwrap(), b"replacement");
+}
+
+#[tokio::test]
+async fn v35_joint_first_use_proves_each_attached_branch() {
+    use unc_runtime::repo::{self, RepoBinding, RepoStore};
+    use unc_runtime::safe_remove::PinnedRoot;
+    use unc_runtime::types::{LegacyPark, LocalBranch, ParkedSibling};
+    let runtime = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
+    for case in [
+        "first",
+        "reverse",
+        "concurrent",
+        "wrong-tip",
+        "wrong-branch",
+        "stale",
+        "missing-exit",
+        "same-tip",
+        "ancestor",
+        "orphan-ref",
+        "detached",
+        "marked-published",
+        "marked-advanced",
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let repos = root.path().join("repos");
+        let origin = root.path().join("origin");
+        fs::create_dir(&origin).unwrap();
+        init_repo(&origin);
+        git_output(&origin, &["checkout", "-qb", "release"]);
+        let url = origin.to_str().unwrap();
+        let bare = repo::ensure_bare_clone(&repos, url, "", None).unwrap();
+        let base = git_head(&origin);
+        let ids = [AgentId::new("5711"), AgentId::new("5712")];
+        let keys = [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()];
+        let branches = ["task/a", "task/b"];
+        let paths = ids
+            .each_ref()
+            .map(|id| repo::worktree_dir_for(&repos, url, &id.0));
+        fs::create_dir_all(paths[0].parent().unwrap()).unwrap();
+        for (i, cwd) in paths.iter().enumerate() {
+            let start = match (i, case) {
+                (1, "same-tip") => "task/a",
+                (1, "ancestor") => "task/a~",
+                _ => &base,
+            };
+            git_output(
+                &bare,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    branches[i],
+                    cwd.to_str().unwrap(),
+                    start,
+                ],
+            );
+            if i == 0 {
+                git_output(cwd, &["commit", "--allow-empty", "-m", "one"]);
+                git_output(cwd, &["commit", "--allow-empty", "-m", "two"]);
+            } else if !matches!(case, "same-tip" | "ancestor") && !case.starts_with("marked-") {
+                git_output(cwd, &["commit", "--allow-empty", "-m", "three"]);
+            }
+            if case == "detached" && i == 1 {
+                git_output(cwd, &["checkout", "--detach"]);
+            }
+            if case != "missing-exit" || i == 0 {
+                write_v35_parked_exit(root.path(), runtime, &repos, cwd, &bare, &ids[i], keys[i]);
+            }
+            fs::write(cwd.join("seed.txt"), branches[i]).unwrap();
+            fs::write(cwd.join("notes"), case).unwrap();
+        }
+        if case == "orphan-ref" {
+            git_output(&bare, &["branch", "leftover", "task/a~"]);
+        }
+        let pins = paths
+            .each_ref()
+            .map(|p| PinnedRoot::admit(p, false).unwrap());
+        let heads = paths.each_ref().map(|p| git_head(p));
+        let command = |i: usize| {
+            let other = 1 - i;
+            let mut cmd = branch_spawn_command(&ids[i], url, branches[i], false, false, None);
+            let Command::SpawnAgent { spawn, .. } = &mut cmd else {
+                unreachable!()
+            };
+            spawn.execution_generation = Some(1 + i as u64);
+            spawn.spawn_incarnation_id = Some(uuid::Uuid::new_v4());
+            spawn.assigned_branch_only = true;
+            spawn.legacy_park = Some(LegacyPark {
+                frozen_repo_url: url.into(),
+                runtime_id: runtime.into(),
+                execution_generation: 1,
+                wake_generation: (i == 1).then_some(2),
+                spawn_incarnation_id: keys[i],
+                worktree_path: paths[i].clone(),
+                published_heads: vec![],
+                local_branch: Some(LocalBranch {
+                    branch: if case == "wrong-branch" {
+                        "wrong".into()
+                    } else {
+                        branches[i].into()
+                    },
+                    head_sha: if case == "wrong-tip" {
+                        Some(base.clone())
+                    } else if case.starts_with("marked-") && i == 1 {
+                        None
+                    } else {
+                        Some(heads[i].clone())
+                    },
+                }),
+                siblings: if matches!(case, "same-tip" | "ancestor") || case.starts_with("marked-")
+                {
+                    vec![]
+                } else {
+                    vec![ParkedSibling {
+                        agent_id: ids[other].0.clone(),
+                        execution_generation: 1,
+                        spawn_incarnation_id: if case == "stale" {
+                            uuid::Uuid::new_v4()
+                        } else {
+                            keys[other]
+                        },
+                        worktree_path: paths[other].clone(),
+                        branch: branches[other].into(),
+                        head_sha: heads[other].clone(),
+                    }]
+                },
+            });
+            cmd
+        };
+        let engine = RuntimeEngine::new()
+            .with_runtime_id(Some(runtime.into()))
+            .with_repos_dir(Some(repos.clone()));
+        engine
+            .install_durable_signal_store_at(root.path(), runtime, root.path().join("codex"))
+            .await
+            .unwrap();
+        let mut a = engine.subscribe_signals();
+        let mut b = engine.subscribe_signals();
+        let mut expected = heads.clone();
+        if case == "concurrent" {
+            let (left, right) = tokio::join!(
+                spawn_outcome(&engine, &mut a, command(0)),
+                spawn_outcome(&engine, &mut b, command(1))
+            );
+            assert_eq!(checkout_path(&left), paths[0]);
+            assert_eq!(checkout_path(&right), paths[1]);
+        } else {
+            let first = usize::from(case == "reverse");
+            let result = spawn_outcome(&engine, &mut a, command(first)).await;
+            if matches!(
+                case,
+                "first" | "reverse" | "marked-published" | "marked-advanced"
+            ) {
+                assert_eq!(checkout_path(&result), paths[first], "{case}");
+                if case == "marked-advanced" {
+                    git_output(&paths[1], &["commit", "--allow-empty", "-m", "unobserved"]);
+                    expected[1] = git_head(&paths[1]);
+                }
+                let second = spawn_outcome(&engine, &mut b, command(1 - first)).await;
+                if case == "marked-advanced" {
+                    assert!(matches!(second, Signal::SpawnFailed { .. }));
+                } else {
+                    assert_eq!(checkout_path(&second), paths[1 - first]);
+                }
+            } else {
+                assert!(
+                    matches!(result, Signal::SpawnFailed { .. }),
+                    "{case}: {result:?}"
+                );
+                let store = RepoStore::open(PinnedRoot::admit(&repos, false).unwrap()).unwrap();
+                assert!(
+                    store.lookup(&RepoBinding::local(&origin).unwrap()).is_err(),
+                    "{case}"
+                );
+            }
+        }
+        for i in 0..2 {
+            assert_eq!(
+                pins[i].identity().unwrap(),
+                PinnedRoot::admit(&paths[i], false)
+                    .unwrap()
+                    .identity()
+                    .unwrap()
+            );
+            assert_eq!(git_head(&paths[i]), expected[i]);
+            assert_eq!(fs::read(paths[i].join("notes")).unwrap(), case.as_bytes());
+            assert_eq!(
+                fs::read(paths[i].join("seed.txt")).unwrap(),
+                branches[i].as_bytes()
+            );
+        }
+        engine.stop_all_agents().await;
+    }
 }

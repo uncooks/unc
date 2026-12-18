@@ -3334,6 +3334,13 @@ async fn resolve_thread_controlled(
             .and_then(|i| i.as_str())
             .ok_or_else(|| "thread/resume: no thread.id in response".to_string())?
             .to_string();
+        if ctx.session_resume_policy == crate::types::SessionResumePolicy::RequiredPark
+            && new_id != prior
+        {
+            return Err(CodexEstablishError::SessionRejected(
+                "thread/resume returned a different thread".into(),
+            ));
+        }
         let active_turn_id = active_turn_from_thread(thread);
         let waiting_on_user_input = thread_waiting_on_user_input(thread);
         tracing::info!(
@@ -8095,6 +8102,7 @@ mod tests {
     enum FakeAppServerMode {
         /// Answer every request.
         Normal,
+        WrongThread,
         /// Close every connection when `initialize` arrives, before replying.
         DropOnInitialize,
         /// Close the first connection right after `thread/start` answers, and
@@ -8158,7 +8166,9 @@ mod tests {
                             "thread/resume" => {
                                 let target =
                                     frame["params"]["threadId"].as_str().unwrap().to_owned();
-                                if threads.lock().unwrap().contains(&target) {
+                                if mode == FakeAppServerMode::WrongThread {
+                                    json!({ "id": id, "result": { "thread": thread("different") } })
+                                } else if threads.lock().unwrap().contains(&target) {
                                     json!({ "id": id, "result": { "thread": thread(&target) } })
                                 } else {
                                     json!({ "id": id, "error": {
@@ -8254,6 +8264,23 @@ mod tests {
         };
         assert!(matches!(error, CodexEstablishError::SessionRejected(_)));
         assert!(error.to_string().contains("no rollout found"));
+    }
+
+    #[tokio::test]
+    async fn parked_resume_never_substitutes_another_thread() {
+        for mode in [FakeAppServerMode::Normal, FakeAppServerMode::WrongThread] {
+            let rollouts = tempfile::tempdir().unwrap();
+            let server = fake_app_server(rollouts.path().to_path_buf(), mode).await;
+            let (mut ctx, _commands, mut signals) = test_ctx();
+            ctx.base_url = server.base_url.clone();
+            ctx.resume_session_id = Some("sess-1".into());
+            ctx.session_resume_policy = crate::types::SessionResumePolicy::RequiredPark;
+            CodexHttpProtocol.run(ctx).await;
+            assert!(server.threads.lock().unwrap().is_empty());
+            assert!(drain_signals(&mut signals)
+                .iter()
+                .any(|signal| matches!(signal, Signal::SpawnFailed { .. })));
+        }
     }
 
     #[tokio::test]

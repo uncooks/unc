@@ -1214,14 +1214,26 @@ impl RepoStore {
         park: &crate::types::LegacyPark,
         transport: &super::RepoTransport,
         preparation: &super::Preparation,
-        verify: impl Fn(&ResolvedRepo) -> io::Result<()>,
+        mut verify: impl FnMut(&ResolvedRepo, bool) -> io::Result<()>,
     ) -> crate::types::Result<()> {
         let bucket = layout.bucket();
         let frozen = &park.frozen_repo_url;
         if effective_git_endpoint(frozen)? != binding.endpoint() {
             return Err(invalid("legacy repository endpoint changed").into());
         }
-        if self.owner_marker(bucket)?.is_some() {
+        let marked = self.owner_marker(bucket)?.is_some();
+        if marked
+            && park
+                .local_branch
+                .as_ref()
+                .is_none_or(|b| b.head_sha.is_some())
+        {
+            if park.local_branch.is_some() {
+                let found = self
+                    .lookup(binding)?
+                    .ok_or_else(|| invalid("missing parked Git store"))?;
+                verify(&found, true)?;
+            }
             return Ok(());
         }
         if super::normalize_repo_name(frozen) != bucket {
@@ -1231,7 +1243,12 @@ impl RepoStore {
             let _lock = self.lock("volume.lock")?;
             self.legacy_candidate(bucket, binding, frozen)?.0
         };
-        verify(&candidate)?;
+        verify(&candidate, marked)?;
+        let tip = park
+            .local_branch
+            .as_ref()
+            .map(|b| assigned_tip(&park.worktree_path, &b.branch))
+            .transpose()?;
         let fresh = tempfile::tempdir()?;
         let destination = PinnedRoot::admit(fresh.path(), false)?;
         transport.clone_into(
@@ -1244,12 +1261,31 @@ impl RepoStore {
         if candidate.marker != checked.marker {
             return Err(invalid("legacy Git store changed during verification").into());
         }
-        verify(&checked)?;
-        verify_published_history(&checked.bare, &destination, &paths, park, preparation)
-            .map_err(|_| invalid("unverified legacy Git history"))?;
-        verify(&checked)?;
+        verify(&checked, marked)?;
+        verify_legacy_history(
+            &checked.bare,
+            &destination,
+            &paths,
+            park,
+            preparation,
+            marked,
+        )
+        .map_err(|_| invalid("unverified legacy Git history or branch"))?;
+        verify(&checked, marked)?;
+        if tip
+            != park
+                .local_branch
+                .as_ref()
+                .map(|b| assigned_tip(&park.worktree_path, &b.branch))
+                .transpose()?
+        {
+            return Err(invalid("legacy branch moved during verification").into());
+        }
         if !preparation.control.active() {
             return Err(invalid("legacy verification cancelled").into());
+        }
+        if marked {
+            return Ok(());
         }
         write_json(&self.private, &owner_path(bucket), checked.marker())?;
         self.refresh()?;
@@ -2426,14 +2462,38 @@ fn read_path_file(root: &PinnedRoot, file: &str, prefix: &str) -> io::Result<Opt
     Ok(Some(clean))
 }
 
-/// All commits (including detached history) must be independently published.
-/// Index-only blobs and working files do not establish or need history authority.
-fn verify_published_history(
+/// Require a direct assigned branch, not detached HEAD or a symbolic alias.
+pub(crate) fn assigned_tip(path: &Path, branch: &str) -> io::Result<git2::Oid> {
+    let bad = || invalid("parked checkout is not on its assigned branch");
+    let checkout = git2::Repository::open(path).map_err(|_| bad())?;
+    let name = format!("refs/heads/{branch}");
+    if checkout
+        .find_reference("HEAD")
+        .map_err(|_| bad())?
+        .symbolic_target()
+        .map_err(|_| bad())?
+        != Some(name.as_str())
+    {
+        return Err(bad());
+    }
+    let tip = checkout
+        .find_reference(&name)
+        .map_err(|_| bad())?
+        .target()
+        .ok_or_else(bad)?;
+    checkout.find_commit(tip).map_err(|_| bad())?;
+    Ok(tip)
+}
+
+/// Published history authorizes commits. Local observations corroborate only
+/// their own attached tip and the objects leading back to published history.
+fn verify_legacy_history(
     bare: &PinnedRoot,
     fresh: &PinnedRoot,
     paths: &[PathBuf],
     park: &crate::types::LegacyPark,
     preparation: &super::Preparation,
+    marked: bool,
 ) -> Result<(), git2::Error> {
     use git2::{ObjectType, Oid, Repository};
     let unknown = || git2::Error::from_str("unproven published history");
@@ -2464,11 +2524,62 @@ fn verify_published_history(
         }
         pending.extend(repo.find_commit(id)?.parent_ids());
     }
-    let known = |id| receipts.contains(&id) || published.exists(id);
+    let public = |id| receipts.contains(&id) || published.exists(id);
+    if marked {
+        let branch = park.local_branch.as_ref().ok_or_else(unknown)?;
+        let id = assigned_tip(&park.worktree_path, &branch.branch).map_err(|_| unknown())?;
+        return public(id).then_some(()).ok_or_else(unknown);
+    }
+    let mut tips = BTreeMap::new();
+    let mut checkouts = BTreeMap::new();
+    let own = park
+        .local_branch
+        .as_ref()
+        .map(|b| (&park.worktree_path, &b.branch, b.head_sha.as_deref()));
+    for (path, branch, sha) in own.into_iter().chain(
+        park.siblings
+            .iter()
+            .map(|s| (&s.worktree_path, &s.branch, Some(s.head_sha.as_str()))),
+    ) {
+        let id = assigned_tip(path, branch).map_err(|_| unknown())?;
+        if !paths.contains(path)
+            || !local.exists(id)
+            || match sha {
+                Some(expected) => Oid::from_str(expected)? != id,
+                None => !public(id),
+            }
+            || tips.insert(format!("refs/heads/{branch}"), id).is_some()
+            || checkouts.insert(path, (branch, id)).is_some()
+        {
+            return Err(unknown());
+        }
+        pending.push(id);
+    }
+    let mut ancestry = BTreeSet::new();
+    while let Some(id) = pending.pop() {
+        if !preparation.control.active() {
+            return Err(unknown());
+        }
+        if public(id) || !ancestry.insert(id) {
+            continue;
+        }
+        let object = local.read(id)?;
+        if object.kind() != ObjectType::Commit
+            || Oid::hash_object(ObjectType::Commit, object.data())? != id
+        {
+            return Err(unknown());
+        }
+        let commit = repo.find_commit(id)?;
+        if commit.parent_count() == 0 {
+            return Err(unknown());
+        }
+        pending.extend(commit.parent_ids());
+    }
     let mut verified = true;
     local.foreach(|id| {
         verified = preparation.control.active()
-            && (known(*id)
+            && (public(*id)
+                || ancestry.contains(id)
                 || local
                     .read_header(*id)
                     .is_ok_and(|(_, kind)| kind != ObjectType::Commit));
@@ -2478,15 +2589,23 @@ fn verify_published_history(
         return Err(unknown());
     }
     for reference in repo.references()? {
-        let id = reference?.resolve()?.target().ok_or_else(unknown)?;
-        if !known(id) || !local.exists(id) {
+        let reference = reference?;
+        let id = reference.resolve()?.target().ok_or_else(unknown)?;
+        if !local.exists(id)
+            || (!public(id)
+                && (reference.target() != Some(id) || tips.get(reference.name()?) != Some(&id)))
+        {
             return Err(unknown());
         }
     }
     for path in paths {
         let checkout = Repository::open(path)?;
-        if !known(checkout.head()?.peel_to_commit()?.id()) {
-            return Err(unknown());
+        let tip = checkout.head()?.peel_to_commit()?.id();
+        if !public(tip) {
+            let (branch, expected) = checkouts.get(path).ok_or_else(unknown)?;
+            if *expected != tip || assigned_tip(path, branch).map_err(|_| unknown())? != tip {
+                return Err(unknown());
+            }
         }
     }
     Ok(())
@@ -2999,6 +3118,9 @@ mod tests {
         let layout = store.provisional(&binding).unwrap();
         assert_eq!(layout.bucket(), bucket);
         let park = crate::types::LegacyPark {
+            wake_generation: None,
+            local_branch: None,
+            siblings: vec![],
             frozen_repo_url: frozen.into(),
             runtime_id: "runtime".into(),
             execution_generation: 1,
@@ -3021,7 +3143,7 @@ mod tests {
                 &park,
                 &transport,
                 &preparation,
-                |candidate| store.verify_workspace(candidate, &cwd).map(|_| ()),
+                |candidate, _| store.verify_workspace(candidate, &cwd).map(|_| ()),
             )
             .unwrap();
         // The new worker selects the marked legacy alias through the canonical route.
@@ -3046,7 +3168,7 @@ mod tests {
                 &second_park,
                 &transport,
                 &preparation,
-                |candidate| reopened.verify_workspace(candidate, &second).map(|_| ()),
+                |candidate, _| reopened.verify_workspace(candidate, &second).map(|_| ()),
             )
             .unwrap();
         let resolved = reopened.lookup(&binding).unwrap().unwrap();

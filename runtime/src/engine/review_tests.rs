@@ -139,6 +139,9 @@ impl Fixture {
                 unreachable!()
             };
             spawn.legacy_park = Some(crate::types::LegacyPark {
+                wake_generation: None,
+                local_branch: None,
+                siblings: vec![],
                 frozen_repo_url: self.url.clone(),
                 runtime_id: "01TEST00000000000000000000".into(),
                 execution_generation: 1,
@@ -1176,6 +1179,17 @@ async fn publish_legacy_park(
 
 #[tokio::test]
 async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
+    legacy_plan_wake(false, false).await;
+}
+
+#[tokio::test]
+async fn legacy_ordinary_wake_reopens_only_the_assigned_branch() {
+    for detach in [false, true] {
+        legacy_plan_wake(true, detach).await;
+    }
+}
+
+async fn legacy_plan_wake(ordinary: bool, detach: bool) {
     use crate::git_transport::test_forge::{seed_repo, ForgeOptions, TestForge, TOKEN};
     const EXPIRED: &str = "ghs_expired_installation";
     const RUNTIME: &str = "01TEST00000000000000000000";
@@ -1215,6 +1229,11 @@ async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
         &bare,
         &["worktree", "add", "--detach", path.to_str().unwrap(), &head],
     );
+    if ordinary {
+        git(&path, &["switch", "-c", "goal/replacement"]);
+        git(&path, &["commit", "--allow-empty", "-m", "unpublished"]);
+    }
+    let head = git(&path, &["rev-parse", "HEAD"]);
     let inode = fs::metadata(&path).unwrap().ino();
     fs::write(path.join("notes"), "keep").unwrap();
     let engine = Arc::new(test_engine(root.path()).with_runtime_id(Some(RUNTIME.into())));
@@ -1243,6 +1262,19 @@ async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
                         && r.service_disposition == ExitedAgentDisposition::Cleaned
                 }) {
                     assert!(ack.envelope_json.is_none());
+                    if ordinary && predecessor == park {
+                        let mut record = ack.clone();
+                        record.live_session_facts.session_id = None;
+                        let roots = engine.cleanup_roots.as_ref().unwrap();
+                        session_paths::verify_parked_session(
+                            roots, &record, &path, "codex", "sess-1",
+                        )
+                        .unwrap();
+                        assert!(session_paths::verify_parked_session(
+                            roots, &record, &path, "codex", "stale"
+                        )
+                        .is_err());
+                    }
                     if !handoff {
                         assert!(ack.superseded.contains(&(Some(1), Some(park))));
                     }
@@ -1258,14 +1290,42 @@ async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
                 assert_eq!(proof.execution.key.incarnation, predecessor);
                 assert_eq!(proof.workspace.target_inode, inode);
             }
+            let restarted = if ordinary && !handoff {
+                if detach {
+                    git(&path, &["checkout", "--detach"]);
+                }
+                let restarted = test_engine(root.path()).with_runtime_id(Some(RUNTIME.into()));
+                let recovered = DurableSignalStore::open(root.path(), RUNTIME)
+                    .await
+                    .unwrap();
+                Box::pin(restarted.install_durable_signal_store(Arc::new(recovered)))
+                    .await
+                    .unwrap();
+                signals = restarted.subscribe_signals();
+                Some(restarted)
+            } else {
+                None
+            };
             // Identity probe succeeds; Git rejects the expired credential.
             forge.set_read_token(token);
             predecessor = Uuid::new_v4();
             let mut command = tests::mock_spawn_command(&id, 1, predecessor);
-            let Command::SpawnAgent { spawn, git, .. } = &mut command else {
+            let Command::SpawnAgent {
+                spawn,
+                git: command_git,
+                ..
+            } = &mut command
+            else {
                 unreachable!()
             };
+            spawn.assigned_branch_only = ordinary;
             spawn.legacy_park = handoff.then(|| crate::types::LegacyPark {
+                wake_generation: None,
+                local_branch: ordinary.then(|| crate::types::LocalBranch {
+                    branch: "goal/replacement".into(),
+                    head_sha: Some(head.clone()),
+                }),
+                siblings: vec![],
                 frozen_repo_url: frozen.clone(),
                 runtime_id: RUNTIME.into(),
                 execution_generation: 1,
@@ -1277,14 +1337,19 @@ async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
             if let WorktreeKind::Branch { parent_branch, .. } = &mut config.worktree {
                 *parent_branch = "main".into();
             }
-            *git = Some(GitConfig {
+            *command_git = Some(GitConfig {
                 repo_url: url.clone(),
                 verified_owner: owner.clone(),
                 git_token: token.into(),
                 auth_scheme: Some(crate::types::GitAuthScheme::GitlabPrivateToken),
                 ..config
             });
-            engine.review_command(command).await.unwrap();
+            restarted
+                .as_ref()
+                .unwrap_or(&engine)
+                .review_command(command)
+                .await
+                .unwrap();
             loop {
                 match signals.recv().await.unwrap() {
                     Signal::SpawnFailed {
@@ -1293,6 +1358,9 @@ async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
                         error,
                         ..
                     } => {
+                        if detach && !handoff {
+                            break;
+                        }
                         assert_eq!(token, EXPIRED, "{error}");
                         assert_eq!(error_class, Some(ErrorClass::AuthRejected), "{error}");
                         assert_eq!(failed_repo_url.as_deref(), Some(url.as_str()));
@@ -1301,6 +1369,7 @@ async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
                         break;
                     }
                     Signal::AgentSpawned { worktree_path, .. } => {
+                        assert!(!detach || handoff);
                         assert_eq!(token, TOKEN);
                         assert_eq!(worktree_path.as_ref(), Some(&path));
                         assert_eq!(
@@ -1318,7 +1387,22 @@ async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
                 }
             }
             assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
-            assert!(worktree::review_head_matches(&path, &head));
+            if ordinary {
+                assert_eq!(git(&path, &["rev-parse", "HEAD"]), head);
+                assert_eq!(
+                    git(&path, &["branch", "--show-current"]),
+                    if detach && !handoff {
+                        ""
+                    } else {
+                        "goal/replacement"
+                    }
+                );
+            } else {
+                assert!(worktree::review_head_matches(&path, &head));
+            }
+            if let Some(restarted) = restarted {
+                Box::pin(restarted.stop_all_agents()).await;
+            }
             assert_eq!(fs::read(path.join("notes")).unwrap(), b"keep");
             if token == TOKEN && handoff {
                 fs::write(path.join("plan-notes"), "second wake").unwrap();

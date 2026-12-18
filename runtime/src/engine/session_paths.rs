@@ -138,6 +138,105 @@ fn witness_path(roots: &CleanupRoots, record: &ExitedAgentRecord, saved: &Path) 
     Ok(saved.to_owned())
 }
 
+pub(super) fn verify_parked_session(
+    roots: &CleanupRoots,
+    record: &ExitedAgentRecord,
+    path: &Path,
+    adapter: &str,
+    requested: &str,
+) -> Result<()> {
+    use std::io::{BufRead, BufReader, Read};
+    let failed = || RuntimeError::Other("parked adapter session could not be verified".into());
+    let facts = &record.live_session_facts;
+    if !is_safe_codex_session_id(requested)
+        || facts
+            .session_id
+            .as_deref()
+            .is_some_and(|id| id != requested)
+    {
+        return Err(failed());
+    }
+    let valid = match adapter {
+        "codex" => {
+            let rollout = facts.codex_rollout.as_ref().ok_or_else(failed)?;
+            RuntimeEngine::durable_root_matches(&roots.codex_home, rollout)
+                && roots
+                    .codex_home
+                    .open_regular(Path::new(&rollout.relative))
+                    .is_ok_and(|mut file| {
+                        session_export::codex_rollout_names_session(&mut file, requested)
+                    })
+        }
+        "claude" if facts.codex_rollout.is_none() => {
+            let project = crate::adapter::claude_jsonl::project_dir_for_exact_cwd(path);
+            let dir = PinnedRoot::open_absolute_no_follow(&project).map_err(|_| failed())?;
+            let file = dir
+                .open_regular(Path::new(&format!("{requested}.jsonl")))
+                .map_err(|_| failed())?;
+            let mut reader = BufReader::new(file.take(4 * 1024 * 1024));
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                if reader.read_until(b'\n', &mut line).map_err(|_| failed())? == 0
+                    || line.last() != Some(&b'\n')
+                {
+                    break false;
+                }
+                let entry: serde_json::Value =
+                    serde_json::from_slice(&line).map_err(|_| failed())?;
+                if let (Some(id), Some(cwd)) = (entry["sessionId"].as_str(), entry["cwd"].as_str())
+                {
+                    break id == requested && path.as_os_str() == cwd;
+                }
+            }
+        }
+        _ => false,
+    };
+    valid.then_some(()).ok_or_else(failed)
+}
+
+// Called only during first store verification under the physical bucket lock.
+// No sibling process, session or workspace operation is admitted here.
+pub(super) fn verify_sibling_parks(
+    roots: &CleanupRoots,
+    store: &crate::ws_client::DurableSignalStore,
+    candidate: &repo::ResolvedRepo,
+    park: &crate::types::LegacyPark,
+) -> std::io::Result<()> {
+    let bad = || std::io::Error::other("unverified parked branch in shared Git store");
+    for sibling in &park.siblings {
+        let path = candidate.layout().worktree_path(&sibling.agent_id)?;
+        if path.as_os_str() != sibling.worktree_path.as_os_str() || path == park.worktree_path {
+            return Err(bad());
+        }
+        let record = tokio::runtime::Handle::current()
+            .block_on(store.legacy_review(sibling.agent_id.clone()))?
+            .ok_or_else(bad)?;
+        let wt = record.worktree.ok_or_else(bad)?;
+        if record.execution_generation != Some(sibling.execution_generation)
+            || record.spawn_incarnation_id != Some(sibling.spawn_incarnation_id)
+            || !record.phase.is_acknowledged()
+            || record.bare_repo
+                != Some(RuntimeEngine::durable_relative_path(
+                    &roots.repos,
+                    &candidate.layout().bare_relative(),
+                    None,
+                )?)
+            || !RuntimeEngine::durable_root_matches(&roots.worktrees, &wt)
+            || roots.worktrees.path().join(&wt.relative).as_os_str() != path.as_os_str()
+            || roots
+                .repo_store
+                .verify_workspace(candidate, &path)?
+                .identity()?
+                != (wt.target_device, wt.target_inode)
+            || repo::assigned_tip(&path, &sibling.branch)?.to_string() != sibling.head_sha
+        {
+            return Err(bad());
+        }
+    }
+    Ok(())
+}
+
 impl RuntimeEngine {
     /// Even a sessionless branch wake must not move away from a parked
     /// validator simply because the provisional endpoint now selects elsewhere.
@@ -164,7 +263,9 @@ impl RuntimeEngine {
             if self.runtime_id.as_ref() != Some(&expected.runtime_id)
                 || expected.worktree_path.as_os_str() != path.as_os_str()
                 || record.execution_generation != Some(expected.execution_generation)
-                || spawn.execution_generation != record.execution_generation
+                || !spawn
+                    .execution_generation
+                    .is_some_and(|g| expected.valid(g))
                 || record.spawn_incarnation_id != Some(expected.spawn_incarnation_id)
                 || record.spawn_incarnation_id == spawn.spawn_incarnation_id
                 || !record.phase.is_acknowledged()

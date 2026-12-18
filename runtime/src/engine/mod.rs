@@ -1377,15 +1377,7 @@ impl Drop for FreshAgentRoots {
                 notify: self.filesystem_notify.clone(),
             };
             runtime.spawn(async move {
-                loop {
-                    let notified = operation.notify.notified();
-                    tokio::pin!(notified);
-                    notified.as_mut().enable();
-                    if operation.count.load(Ordering::SeqCst) <= 1 {
-                        break;
-                    }
-                    notified.await;
-                }
+                wait_for_spawn_filesystem(&operation.count, &operation.notify, 1).await;
                 let _ = crate::blocking::run_blocking(move || {
                     let _operation = operation;
                     cleanup.reclaim();
@@ -1401,6 +1393,22 @@ impl Drop for FreshAgentRoots {
 struct FilesystemOpGuard {
     count: Arc<AtomicUsize>,
     notify: Arc<tokio::sync::Notify>,
+}
+
+async fn wait_for_spawn_filesystem(
+    count: &AtomicUsize,
+    notify: &tokio::sync::Notify,
+    remaining: usize,
+) {
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if count.load(Ordering::SeqCst) <= remaining {
+            return;
+        }
+        notified.await;
+    }
 }
 
 impl Drop for FilesystemOpGuard {
@@ -14090,6 +14098,20 @@ async fn perform_spawn(params: SpawnParams, launched: &AtomicBool) -> Result<Spa
     let generation = params.execution_generation.unwrap_or_default();
     let incarnation = params.spawn.spawn_incarnation_id.unwrap_or_default();
     let cancel = params.cancel.clone();
+    let parked_or_review = params.spawn.legacy_park.is_some()
+        || matches!(
+            params.git.as_ref().map(|config| &config.worktree),
+            Some(WorktreeKind::Branch {
+                review_head_sha: Some(_),
+                ..
+            })
+        );
+    let park_cleanup = parked_or_review.then(|| {
+        (
+            params.filesystem_ops.clone(),
+            params.filesystem_notify.clone(),
+        )
+    });
     let result = repo_preparation::with_reporter(
         perform_spawn_inner(params, tx, launched),
         rx,
@@ -14099,6 +14121,13 @@ async fn perform_spawn(params: SpawnParams, launched: &AtomicBool) -> Result<Spa
         incarnation,
     )
     .await;
+    // An auth rejection allows an immediate retry. Finish reclaiming the
+    // failed attempt's fresh runtime directories before releasing that retry.
+    if let Some((ops, notify)) =
+        park_cleanup.filter(|_| result.is_err() && !launched.load(Ordering::SeqCst))
+    {
+        wait_for_spawn_filesystem(&ops, &notify, 0).await;
+    }
     if result.is_err() && cancel.load(Ordering::SeqCst) {
         Ok(SpawnOutcome::Cancelled)
     } else {
@@ -14164,6 +14193,16 @@ async fn perform_spawn_inner(
     if cancel.load(Ordering::SeqCst) {
         return Ok(SpawnOutcome::Cancelled);
     }
+    let local_park = spawn
+        .legacy_park
+        .as_ref()
+        .and_then(|p| p.local_branch.clone());
+    let assigned_only = spawn.assigned_branch_only || local_park.is_some();
+    let session_resume_policy = if local_park.is_some() && session_id.is_some() {
+        crate::types::SessionResumePolicy::RequiredPark
+    } else {
+        session_resume_policy
+    };
     let review_target = git.as_ref().and_then(|gc| match &gc.worktree {
         WorktreeKind::Branch {
             review_head_sha, ..
@@ -14302,7 +14341,13 @@ async fn perform_spawn_inner(
                     ..
                 }
             );
-        if legacy.is_some() && !ordinary_branch {
+        let branch_changed = local_park.as_ref().is_some_and(|proof| {
+            !matches!(&gc.worktree, WorktreeKind::Branch { branch, .. } if branch == &proof.branch)
+        });
+        if (legacy.is_some() && !ordinary_branch)
+            || (assigned_only && review_target.is_some())
+            || branch_changed
+        {
             return Err(review::mismatch());
         }
         // After the first Plan wake settles, the journal retains the checkout
@@ -14348,8 +14393,10 @@ async fn perform_spawn_inner(
             } => {
                 !adopt_remote_head
                     && expected_remote_head_sha.is_none()
-                    && if review_checkout {
+                    && if review_checkout && !assigned_only {
                         worktree::worktree_is_healthy_for_review(path, branch)
+                    } else if review_checkout {
+                        repo::assigned_tip(path, branch).is_ok()
                     } else {
                         (is_resume || *preserve_existing_branch)
                             && worktree::worktree_is_healthy_on_branch(path, branch)
@@ -14399,7 +14446,7 @@ async fn perform_spawn_inner(
             let wt_path = replacement_path;
             // Snapshot only verified checkouts. Hold the same physical lock
             // over snapshot and checkout; the worker rechecks after the wait.
-            let (prior_workspace, prior_store, healthy) = {
+            let (prior_workspace, prior_store, healthy, assigned_tip) = {
                 let stores = stores.clone();
                 let selection = selection.clone();
                 let relative = replacement_relative.clone();
@@ -14408,7 +14455,10 @@ async fn perform_spawn_inner(
                 let review = review.clone();
                 let roots = engine.cleanup_roots.clone();
                 let guard = (repo_guard.clone(), spawn_registration.clone());
-                let handoff = spawn.legacy_park.clone();
+                let handoff = spawn.legacy_park.take();
+                let journal = signal_tx.durable_store();
+                let requested = session_id.clone();
+                let adapter_name = adapter.name().to_owned();
                 let preparation = preparation.clone();
                 let ca = ca.clone();
                 let auth = gc.auth_scheme;
@@ -14420,6 +14470,7 @@ async fn perform_spawn_inner(
                             "Git store path changed since reservation".into(),
                         ));
                     }
+                    let mut tip = None;
                     if let Some(record) = &legacy {
                         let wt = record.worktree.as_ref().ok_or_else(review::mismatch)?;
                         let identity = (wt.target_device, wt.target_inode);
@@ -14427,6 +14478,17 @@ async fn perform_spawn_inner(
                             return Err(review::mismatch());
                         }
                         if let Some(park) = &handoff {
+                            if let Some(id) =
+                                requested.as_ref().filter(|_| park.local_branch.is_some())
+                            {
+                                session_paths::verify_parked_session(
+                                    roots.as_ref().ok_or_else(review::mismatch)?,
+                                    record,
+                                    &path,
+                                    &adapter_name,
+                                    id,
+                                )?;
+                            }
                             let transport = repo::RepoTransport::from_binding(
                                 &selection.binding,
                                 &token,
@@ -14440,7 +14502,19 @@ async fn perform_spawn_inner(
                                 park,
                                 &transport,
                                 &preparation,
-                                |candidate| {
+                                |candidate, marked| {
+                                    if !marked && !park.siblings.is_empty() {
+                                        session_paths::verify_sibling_parks(
+                                            roots.as_ref().ok_or_else(|| {
+                                                std::io::Error::other("missing checkout roots")
+                                            })?,
+                                            journal.as_deref().ok_or_else(|| {
+                                                std::io::Error::other("missing parked exits")
+                                            })?,
+                                            candidate,
+                                            park,
+                                        )?;
+                                    }
                                     let pinned = stores.verify_workspace(candidate, &path)?;
                                     if pinned.identity()? != identity
                                         || !healthy_to_reuse(&path, &worktree_kind)
@@ -14448,6 +14522,20 @@ async fn perform_spawn_inner(
                                         return Err(std::io::Error::other(
                                             "legacy checkout changed",
                                         ));
+                                    }
+                                    if let Some(local) = &park.local_branch {
+                                        let actual = repo::assigned_tip(&path, &local.branch)?;
+                                        if tip.is_some_and(|prior| prior != actual)
+                                            || local
+                                                .head_sha
+                                                .as_ref()
+                                                .is_some_and(|sha| sha != &actual.to_string())
+                                        {
+                                            return Err(std::io::Error::other(
+                                                "parked branch HEAD changed",
+                                            ));
+                                        }
+                                        tip = Some(actual);
                                     }
                                     Ok(())
                                 },
@@ -14485,7 +14573,7 @@ async fn perform_spawn_inner(
                             return Err(review::mismatch());
                         }
                     }
-                    Ok((prior, resolved, healthy))
+                    Ok((prior, resolved, healthy, tip))
                 })
                 .await?
             };
@@ -14688,6 +14776,11 @@ async fn perform_spawn_inner(
                 }
                 if prior_workspace.is_some() {
                     stores.verify_workspace(&checked, &wt_path)?;
+                }
+                if review_checkout && assigned_only {
+                    let WorktreeKind::Branch {branch,..}=&gc.worktree else {return Err(review::mismatch());};
+                    let current=repo::assigned_tip(&wt_path,branch)?;
+                    if assigned_tip.is_some_and(|tip|tip!=current) {return Err(review::mismatch());}
                 }
                 if stores.partial_unlink_proof(&wt_path)?.is_some() {
                     return Err(RuntimeError::Other(

@@ -17,8 +17,8 @@ pub use command::{
     SpawnFile, TaskRefSource, UploadEntry, WorktreeKind,
 };
 pub use config::{
-    ContinueInput, HarnessSettings, LegacyPark, McpConfig, McpServerEntry, ModelEntry, ModelTier,
-    SpawnConfig,
+    ContinueInput, HarnessSettings, LegacyPark, LocalBranch, McpConfig, McpServerEntry, ModelEntry,
+    ModelTier, ParkedSibling, SpawnConfig,
 };
 pub use error::{
     AdapterError, ErrorClass, RuntimeError, SpawnError, WorktreeCliError, WorktreePaths,

@@ -16,6 +16,7 @@ pub(crate) fn prune_endpoint_key(url: &str) -> std::io::Result<String> {
     endpoint::endpoint_key(&effective_git_endpoint(url)?)
 }
 
+pub(crate) use store::assigned_tip;
 pub use store::{
     LegacyPreflightResult, PartialUnlinkProof, RepoLayout, RepoStore, ResolvedRepo,
     StoreOwnerMarker,
