@@ -451,10 +451,48 @@ impl ResumeProbe {
         })
     }
 
-    pub(crate) async fn established(&self, cwd: &Path, id: &str) -> bool {
-        use tokio::io::AsyncReadExt;
-        let Ok((stream, _)) = self.listener.accept().await else {
+    // The supervisor owns the unreaped PTY child throughout this check.
+    // Hooks may run through several shells, and a shared uid is not a launch id.
+    fn hook_descends_from(mut peer: u32, child: u32) -> bool {
+        if child == 0 {
             return false;
+        }
+        for _ in 0..64 {
+            let path = format!("/proc/{peer}/stat");
+            let Ok(stat) = crate::proc_stat::read_stat(Path::new(&path)) else {
+                return false;
+            };
+            if !stat.is_alive() || stat.ppid == 0 {
+                return false;
+            }
+            if stat.ppid == child {
+                return true;
+            }
+            peer = stat.ppid;
+        }
+        false
+    }
+
+    pub(crate) async fn established(&self, child: u32, cwd: &Path, id: &str) -> bool {
+        use tokio::io::AsyncReadExt;
+        let stream = loop {
+            let Ok((stream, _)) = self.listener.accept().await else {
+                return false;
+            };
+            let Some(peer) = stream
+                .peer_cred()
+                .ok()
+                .and_then(|cred| cred.pid())
+                .and_then(|pid| u32::try_from(pid).ok())
+            else {
+                continue;
+            };
+            if crate::blocking::run_short_blocking(move || Self::hook_descends_from(peer, child))
+                .await
+                .unwrap_or(false)
+            {
+                break stream;
+            }
         };
         let mut bytes = Vec::new();
         if stream.take(65537).read_to_end(&mut bytes).await.is_err() || bytes.len() > 65536 {
@@ -3847,6 +3885,67 @@ mod tests {
     use std::io::Write;
     use std::process::{Command as ProcessCommand, Stdio};
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn resume_probe_ignores_matching_same_uid_peer_before_child_hook() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let _guard = crate::engine::claude_config_guard_for_test();
+        let scratch = tempdir().unwrap();
+        let cwd = scratch.path();
+        let settings = cwd.join(GUARDRAIL_SETTINGS_FILENAME);
+        std::fs::write(&settings, r#"{"hooks":{}}"#).unwrap();
+        let mut args = ["--settings".into(), settings.display().to_string()];
+        let probe = ResumeProbe::attach(cwd, &mut args).unwrap();
+        let config: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&args[1]).unwrap()).unwrap();
+        let command = config["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        let event = json!({
+            "hook_event_name":"SessionStart", "source":"resume", "session_id":"sess",
+            "cwd":cwd, "transcript_path":crate::adapter::claude_jsonl::jsonl_path_for(cwd, "sess")
+        })
+        .to_string();
+        // Hold the real hook behind stdin until the unrelated connection closes.
+        let mut child = tokio::process::Command::new("sh")
+            .args([
+                "-c",
+                r#"read -r line; printf %s "$line" | sh -c "$1"; exit $?"#,
+                "cli",
+                command,
+            ])
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut foreign = tokio::net::UnixStream::connect(
+            probe.listener.local_addr().unwrap().as_pathname().unwrap(),
+        )
+        .await
+        .unwrap();
+        foreign.write_all(event.as_bytes()).await.unwrap();
+        foreign.shutdown().await.unwrap();
+        let ready = probe.established(child.id().unwrap(), cwd, "sess");
+        tokio::pin!(ready);
+        tokio::select! {
+            biased;
+            result = &mut ready => panic!("foreign event decided readiness: {result}"),
+            _ = foreign.read_u8() => {}
+        }
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{event}\n").as_bytes())
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), ready)
+                .await
+                .expect("child hook did not establish the resume")
+        );
+        assert!(child.wait().await.unwrap().success());
+    }
 
     #[test]
     fn long_input_is_one_explicit_paste_without_enter() {

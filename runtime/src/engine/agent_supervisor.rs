@@ -4000,7 +4000,7 @@ async fn run_supervisor_with_git(
     let mut resume_failed = false;
     if let Some(probe) = &probe {
         let id = resume_session_id.as_deref().unwrap_or_default();
-        let event = probe.established(&working_dir, id);
+        let event = probe.established(pid, &working_dir, id);
         tokio::pin!(event);
         let mut retry = interval(SUPERVISOR_TICK_PERIOD);
         let established = loop {
