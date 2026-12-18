@@ -1210,6 +1210,82 @@ for (const mobile of [false, true]) {
   });
 }
 
+async function shareMarkdown(page: Page, s: Scenario, ownerTaskId: string, name: string) {
+  const { projectId, taskId } = s;
+  const response = await page.request.post(baseURL() + "/api/upload", {
+    multipart: {
+      projectId,
+      taskId: ownerTaskId,
+      file: {
+        name,
+        mimeType: "text/markdown",
+        buffer: Buffer.from("Shared notes with [source](file://README.md)."),
+      },
+    },
+  });
+  expect(response.ok()).toBe(true);
+  const { id } = (await response.json()) as { id: string };
+  await s.client.e2e.injectChatMessage.mutate({
+    projectId,
+    taskId,
+    kind: "user",
+    text: "[" + name + "](upload://" + id + ")",
+  });
+  return id;
+}
+
+async function viewSharedUpload(page: Page, taskId: string, id: string) {
+  await openTask(page, taskId, false);
+  await page
+    .locator('a[href="upload://' + id + '"]')
+    .first()
+    .click();
+}
+
+test("shared Markdown renders without access to the private manager task", async ({
+  page,
+  request,
+  browser,
+}) => {
+  const s = await scenario(page, await seedUser(request, "shared"));
+  const peer = await browser.newContext({ baseURL: baseURL() });
+  try {
+    const { projectId, client } = s;
+    const manager = await client.task.createManager.mutate({
+      projectId,
+      brief: "Private notes",
+      commandId: crypto.randomUUID(),
+    });
+    const id = await shareMarkdown(page, s, manager.taskId, "notes.md");
+    const suffix = uniqueSuffix();
+    const email = "peer-" + suffix + "@example.com";
+    await client.e2e.seedCollidingGitEmailMember.mutate({
+      email,
+      handle: "peer" + suffix,
+      gitEmail: "git-" + email,
+    });
+    const reader = await peer.newPage();
+    await loginViaApi(reader, { email, password: "password12345" });
+    const teammate = createTrpcClient(
+      baseURL(),
+      (await peer.cookies()).map((c) => c.name + "=" + c.value).join("; "),
+    );
+    await expect(
+      teammate.task.taskMetaSlice.query({ projectId, taskId: manager.taskId }),
+    ).rejects.toMatchObject({ data: { code: "NOT_FOUND" } });
+    expect(await teammate.upload.viewer.query({ id })).toMatchObject({
+      type: "markdown",
+      taskId: manager.taskId,
+    });
+    await viewSharedUpload(reader, s.taskId, id);
+    await expect(reader.getByText("Shared notes with", { exact: false })).toBeVisible();
+    await expect(reader.locator('a[href="file://README.md"]')).toBeVisible();
+  } finally {
+    await peer.close();
+    await s.runtime.close();
+  }
+});
+
 test("converted uploads open files on the saved base only while proved", async ({
   page,
   request,
@@ -1226,37 +1302,29 @@ test("converted uploads open files on the saved base only while proved", async (
         return null;
       };
     });
-    const openUpload = async (name: string) => {
-      const response = await page.request.post(baseURL() + "/api/upload", {
-        multipart: {
-          projectId,
-          taskId,
-          file: {
-            name,
-            mimeType: "text/markdown",
-            buffer: Buffer.from("See [source](file://README.md)."),
-          },
-        },
-      });
-      expect(response.ok()).toBe(true);
-      const { id } = (await response.json()) as { id: string };
-      await s.client.e2e.injectChatMessage.mutate({
-        projectId,
-        taskId,
-        kind: "user",
-        text: "[" + name + "](upload://" + id + ")",
-      });
-      await openTask(page, taskId, false);
-      await page
-        .locator('a[href="upload://' + id + '"]')
-        .first()
-        .click();
-      await page.locator('a[href="file://README.md"]').click();
-      return page.evaluate(() => Reflect.get(window, "__openedUrls") as string[]);
-    };
-    expect(await openUpload("pinned.md")).toEqual([A.repoUrl + "/blob/master/README.md"]);
+    const file = page.locator('a[href="file://README.md"]');
+    const opened = () => page.evaluate(() => Reflect.get(window, "__openedUrls") as string[]);
+    const id = await shareMarkdown(page, s, taskId, "pinned.md");
+    await viewSharedUpload(page, taskId, id);
+    await file.click();
+    const original = [A.repoUrl + "/blob/master/README.md"];
+    expect(await opened()).toEqual(original);
+
+    const refreshed = page.waitForResponse(
+      (response) =>
+        response.url().includes("upload.viewer") && response.url().includes(id) && response.ok(),
+    );
     await s.fixture({ kind: "retire", projectId, remoteId: s.remoteId });
-    expect(await openUpload("history.md")).toEqual([]);
+    await refreshed;
+    await file.click();
+    await expect(
+      page.getByText("This project has no repository to open the file in"),
+    ).toBeVisible();
+    expect(await opened()).toEqual(original);
+
+    await viewSharedUpload(page, taskId, await shareMarkdown(page, s, taskId, "history.md"));
+    await file.click();
+    expect(await opened()).toEqual([]);
     await expect(
       page.getByText("This project has no repository to open the file in"),
     ).toBeVisible();

@@ -318,9 +318,7 @@ const QUERY_CHANNELS = {
   ),
   "upNext.list": live("taskListChanged"),
   "upload.list": resource("The mention popover owns upload changes."),
-  "upload.viewer": resource(
-    "The file dialog enables metadata reads on open, keyed by the exact upload id.",
-  ),
+  "upload.viewer": live("projectChanged", "projectListChanged", "repository reconnect reset"),
   "user.getSelf": resource("Account settings own this query."),
   "user.listProjectGitEmails": live(
     "projectListChanged, including organization renames",

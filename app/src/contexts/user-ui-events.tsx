@@ -13,7 +13,13 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { useQueryClient, hashKey, type QueryClient, type QueryKey } from "@tanstack/react-query";
+import {
+  useQueryClient,
+  hashKey,
+  type QueryClient,
+  type QueryFilters,
+  type QueryKey,
+} from "@tanstack/react-query";
 import {
   replaceColdRead,
   refreshEligibility,
@@ -178,6 +184,7 @@ function searchInputFromQueryKey(queryKey: QueryKey): SearchEverythingInput | un
 }
 
 const REPOSITORY_READ_PATHS = new Set([
+  "upload.viewer",
   "task.repositorySetup",
   "project.checkBranchExists",
   "project.listRepoFiles",
@@ -215,10 +222,16 @@ export async function resetRepositoryReads(
   projectId?: string,
   { keepDefaultChecks = false } = {},
 ) {
-  const filters = {
-    predicate: (query: { queryKey: QueryKey }) => {
+  const filters: QueryFilters = {
+    predicate: (query) => {
       const path = repositoryReadPath(query.queryKey);
       if (!path) return false;
+      if (path === "upload.viewer") {
+        // Upload keys carry only the file ID. Cancel unresolved reads too:
+        // their first answer may still contain the retired destination.
+        const owner = (query.state.data as { projectId: string } | undefined)?.projectId;
+        return projectId === undefined || owner === undefined || owner === projectId;
+      }
       const input = (
         query.queryKey[1] as { input?: { projectId?: string; scope?: object } } | undefined
       )?.input;

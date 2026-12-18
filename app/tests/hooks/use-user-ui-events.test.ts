@@ -1190,6 +1190,10 @@ describe("connection edge during visibility catch-up", () => {
       { projectId: "other-project" },
       "query",
     );
+    const upload = getQueryKey(trpc.upload.viewer, { id: "upload" }, "query");
+    const otherUpload = getQueryKey(trpc.upload.viewer, { id: "other-upload" }, "query");
+    queryClient.setQueryData(upload, own);
+    queryClient.setQueryData(otherUpload, { projectId: "other-project" });
     for (const key of [...reads, otherProject]) queryClient.setQueryData(key, { cached: true });
     const before = readRepositorySignal(scope.projectId);
     const otherBefore = readRepositorySignal("other-project");
@@ -1211,12 +1215,15 @@ describe("connection edge during visibility catch-up", () => {
       isInvalidated: true,
     });
     expect(queryClient.getQueryData(otherProject)).toEqual({ cached: true });
+    expect(queryClient.getQueryData(upload)).toBeUndefined();
+    expect(queryClient.getQueryData(otherUpload)).toEqual({ projectId: "other-project" });
 
     f.send({ type: "projectListChanged" });
     expect(readRepositorySignal("other-project")).toBe(otherBefore + 1);
     expect(readRepositorySignal(scope.projectId)).toBe(before + 2);
     await vi.advanceTimersByTimeAsync(200);
     expect(queryClient.getQueryData(otherProject)).toBeUndefined();
+    expect(queryClient.getQueryData(otherUpload)).toBeUndefined();
     await settle();
   });
 
@@ -1237,6 +1244,7 @@ describe("connection edge during visibility catch-up", () => {
     const queryClient = new QueryClient();
     const reads = [
       getQueryKey(trpc.task.repositorySetup, { ...scope }, "query"),
+      getQueryKey(trpc.upload.viewer, { id: "upload" }, "query"),
       getQueryKey(trpc.project.listRepoFiles, { projectId: "other-project" }, "query"),
     ];
     const kept = getQueryKey(trpc.task.taskMetaSlice, scope, "query");
