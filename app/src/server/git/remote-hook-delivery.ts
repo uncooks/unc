@@ -16,7 +16,7 @@ import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
 import { RETRY_GIVE_UP_MS, retryAfterFailure } from "@/server/retry-policy";
 import { CoverageChangedError } from "./coverage-changed-error";
-import { legacyOriginId } from "./legacy-authority";
+import { callbackEndpoint, legacyOriginId } from "./legacy-authority";
 import {
   lockLiveRemoteCoverage,
   requireRemoteSelection,
@@ -112,11 +112,13 @@ async function validateSource(
   const { source, target } = input;
   if (!liveOwner || liveOwner.projectDeleting) return null;
   const { remote } = liveOwner;
+  if (source.kind !== "direct") return null;
+  const endpoint = callbackEndpoint(remote, source.callback.route);
   if (
     remote.state !== "attached" ||
     remote.gitProvider !== target.provider ||
-    remote.origin !== target.origin ||
-    remote.repoUrl !== target.repoUrl ||
+    endpoint.origin !== target.origin ||
+    endpoint.repoUrl !== target.repoUrl ||
     remote.forgeRepoId !== target.forgeRepoId ||
     payloadRepoId(input) !== target.forgeRepoId
   )
@@ -129,8 +131,6 @@ async function validateSource(
       if (!(error instanceof CoverageChangedError)) throw error;
     }
   }
-  if (source.kind !== "direct") return null;
-
   if (
     !remote.webhookSecret ||
     remote.webhookId !== source.hookId ||

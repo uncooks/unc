@@ -1,6 +1,7 @@
 import { requireRemoteSelection, currentRemoteSelection } from "@/server/git/remote-connection";
 import { legacyOriginId } from "@/server/git/legacy-authority";
-import { appRelations } from "@/server/db/schema";
+import { encryptAppSecret } from "@/server/app-secrets/aead";
+import { appRelations, members, users } from "@/server/db/schema";
 import { provisionTestAccountKeys, sealTestSecret } from "../helpers/secrets";
 import { LOOP_SEED_INVALIDATION_SQL } from "@/server/db/loop-seed-invalidation";
 import { TEST_APP_SECRETS_KEYRING } from "../fixtures/app-secrets";
@@ -237,7 +238,7 @@ describePostgres("migration runner", () => {
     expect(await journal()).toEqual(ledger);
   }, 180_000);
 
-  it.each(["empty", "populated"] as const)(
+  it.each(["empty", "populated", "unproved-project", "unproved-account"] as const)(
     "upgrades the %s dev tip offline and reruns unchanged",
     async (fixture) => {
       const prefix = join(directory, database);
@@ -254,6 +255,20 @@ describePostgres("migration runner", () => {
       expect(prefixLedger.map(({ name }) => name)).toEqual(prefixNames);
 
       const repoUrl = "https://github.com/team/legacy";
+      if (fixture.startsWith("unproved")) {
+        await client.query(
+          "insert into accounts(id,slug,created_at) values ('account','account',now())",
+        );
+        const secret = encryptAppSecret(
+          { table: "projects", rowId: "legacy", column: "webhook_secret_ciphertext" },
+          "secret",
+        );
+        await client.query(
+          `insert into projects(id,slug,account_id,repo_url,default_branch,git_provider,webhook_id,webhook_secret_ciphertext)
+          values('legacy','legacy','account',$1,'main','github','27',$2)`,
+          [repoUrl, secret],
+        );
+      }
       if (fixture === "populated") {
         await client.query(`
         INSERT INTO accounts (id, slug, created_at) VALUES ('account', 'account', now());
@@ -382,6 +397,10 @@ describePostgres("migration runner", () => {
         expect(converted.remotes).toMatchObject([
           { project_id: "legacy", repo_url: repoUrl, forge_repo_id: "42", state: "attached" },
         ]);
+      } else if (fixture.startsWith("unproved")) {
+        expect(converted.remotes).toMatchObject([
+          { project_id: "legacy", state: "quarantined", forge_repo_id: null },
+        ]);
       } else expect(converted.remotes).toEqual([]);
 
       expect(await receipts()).toEqual(history);
@@ -429,6 +448,48 @@ describePostgres("migration runner", () => {
       expect(await journal()).toEqual(ledger);
       expect(await state()).toEqual(converted);
       expect(await receipts()).toEqual(history);
+      if (fixture.startsWith("unproved")) {
+        const { createRepositoryDeletion } = await import("@/server/engine/repository-deletion");
+        await db.insert(users).values({ id: "owner", name: "Owner", email: "owner@example.org" });
+        await db.insert(members).values({
+          id: "m",
+          userId: "owner",
+          organizationId: "account",
+          role: "owner",
+          createdAt: new Date(),
+        });
+        expect(
+          (await client.query("select webhook_id, webhook_callback_url from project_git_remotes"))
+            .rows,
+        ).toEqual([{ webhook_id: "27", webhook_callback_url: null }]);
+        expect(
+          await createRepositoryDeletion(db).remove({
+            target:
+              fixture === "unproved-project"
+                ? { kind: "project", ...owner }
+                : { kind: "account", accountId: owner.accountId },
+            actorUserId: "owner",
+            forceAbandonSlackCanvases: false,
+            forceAbandonSlackTokens: false,
+          }),
+        ).toMatchObject({ status: "deleted" });
+        expect((await client.query("select id from projects")).rows).toEqual([]);
+        expect(
+          (await client.query("select abandoned_hooks from hard_deletion_outcomes")).rows,
+        ).toMatchObject([
+          {
+            abandoned_hooks: [
+              {
+                projectId: "legacy",
+                remoteId: ref.remoteId,
+                repoUrl,
+                hookId: "27",
+                reason: "Unproved hook target",
+              },
+            ],
+          },
+        ]);
+      }
       if (fixture === "populated") {
         expect((await requireRemoteSelection(db, ref)).anchor.integrationId).toBe("other");
         expect((await client.query("select slug from projects where id='no-git'")).rows).toEqual([

@@ -288,6 +288,18 @@ export async function recordRemoteHookCleanupTarget(
     );
 }
 
+const clearedHook = {
+  webhookId: null,
+  webhookSecret: null,
+  webhookCallbackUrl: null,
+  webhookIntegrationId: null,
+  webhookRegistrarKind: null,
+  webhookCredentialWitness: null,
+  webhookInstalledGeneration: null,
+  webhookEventsVersion: 0,
+  updatedAt: clock,
+};
+
 async function clearInstalled(
   tx: Tx,
   ref: RemoteRef,
@@ -297,17 +309,7 @@ async function clearInstalled(
   if (!input.installedGeneration) return false;
   const [cleared] = await tx
     .update(remotes)
-    .set({
-      webhookId: null,
-      webhookSecret: null,
-      webhookCallbackUrl: null,
-      webhookIntegrationId: null,
-      webhookRegistrarKind: null,
-      webhookCredentialWitness: null,
-      webhookInstalledGeneration: null,
-      webhookEventsVersion: 0,
-      updatedAt: clock,
-    })
+    .set(clearedHook)
     .where(
       and(
         remoteOwner(ref),
@@ -548,6 +550,51 @@ async function transferHooks(tx: Tx, remote: Remote, now: Date, deletion?: Delet
     .limit(1);
   if (leased) return;
   if (
+    remote.id === legacyOriginId(ref) &&
+    remote.webhookId &&
+    !remote.webhookCredentialWitness &&
+    !remote.webhookCallbackUrl &&
+    !remote.webhookInstalledGeneration
+  ) {
+    // No proven target or installed generation: this is local abandonment, not remote cleanup.
+    await tx
+      .insert(cleanups)
+      .values({
+        ...gaveUp,
+        id: randomUUID(),
+        accountId: ref.accountId,
+        projectId: ref.projectId,
+        repoUrl: remote.repoUrl,
+        provider: remote.gitProvider,
+        hookId: remote.webhookId,
+        deletionRequestId: deletion?.requestId,
+      })
+      .onConflictDoNothing();
+    if (deletion)
+      await abandon(
+        tx,
+        deletion,
+        remote.id,
+        remote.repoUrl,
+        remote.webhookId,
+        "Unproved hook target",
+        now,
+      );
+    await tx
+      .update(remotes)
+      .set(clearedHook)
+      .where(
+        and(
+          remoteOwner(ref),
+          eq(remotes.repoUrl, remote.repoUrl),
+          eq(remotes.webhookId, remote.webhookId),
+          isNull(remotes.webhookCredentialWitness),
+          isNull(remotes.webhookCallbackUrl),
+          isNull(remotes.webhookInstalledGeneration),
+        ),
+      );
+  }
+  if (
     remote.webhookId &&
     !remote.webhookCredentialWitness &&
     remote.webhookCallbackUrl &&
@@ -750,7 +797,8 @@ export async function adoptDeletionHooks(
       }))
     )
       continue;
-    await settleLegacy(tx, { ...owner, remoteId: legacyOriginId(owner) }, now, scope);
+    if (!(await settleLegacy(tx, { ...owner, remoteId: legacyOriginId(owner) }, now, scope)))
+      continue;
     for (const row of rows)
       if (row.projectId === projectId) await transferHooks(tx, row, now, scope);
   }

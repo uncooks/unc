@@ -7,7 +7,7 @@ import { decryptAppSecret } from "@/server/app-secrets";
 import type { AppDb } from "@/server/db/client";
 import { accounts, projects, type GitProvider } from "@/server/db/schema";
 import { verifyGithubSignature } from "./github-app/app-webhook";
-import { originalWebhookRemote } from "./legacy-authority";
+import { callbackEndpoint, originalWebhookRemote } from "./legacy-authority";
 import { readProjectRemote } from "./project-remotes";
 import { canonicalRepoUrl } from "./repo-url";
 import {
@@ -157,7 +157,8 @@ export async function receiveRemoteWebhook(
     return remoteWebhookResponse(400, "invalid_payload");
   }
   const repository = authenticatedWebhookRepository(provider, payload);
-  if (!repository || repository.id !== remote.forgeRepoId || repository.origin !== remote.origin)
+  const endpoint = callbackEndpoint(remote, route.kind);
+  if (!repository || repository.id !== remote.forgeRepoId || repository.origin !== endpoint.origin)
     return remoteWebhookResponse(404, "repository_mismatch");
 
   const id =
@@ -180,8 +181,7 @@ export async function receiveRemoteWebhook(
       ...owner,
       remoteId: remote.id,
       provider,
-      origin: remote.origin,
-      repoUrl: remote.repoUrl,
+      ...endpoint,
       forgeRepoId: repository.id,
     },
     source: {

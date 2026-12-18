@@ -23,6 +23,22 @@ export function legacyOriginId({ accountId, projectId }: Owner) {
   return digest(["legacy-origin-v1", accountId, projectId]);
 }
 
+/** Match signed legacy GitLab events against the provider endpoint, not the logical clone. */
+export function callbackEndpoint(
+  remote: { gitProvider: GitProvider; repoUrl: string; origin: string },
+  route: "legacy" | "remote",
+) {
+  if (
+    route === "legacy" &&
+    remote.gitProvider === "gitlab" &&
+    remote.repoUrl.startsWith("http://")
+  ) {
+    const repoUrl = effectiveGitRepoUrl(remote.repoUrl);
+    return { repoUrl, origin: new URL(repoUrl).origin };
+  }
+  return { repoUrl: remote.repoUrl, origin: remote.origin };
+}
+
 export function legacyHookGeneration(
   owner: Owner,
   forgeRepoId: string,

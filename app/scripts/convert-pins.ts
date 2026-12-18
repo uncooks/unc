@@ -376,7 +376,7 @@ export async function convertPins(
   projectId: string,
   current: Root | null,
 ) {
-  const history = new Map<string, Root>();
+  const history = new Set<string>();
   for (const task of await tx
     .select()
     .from(tasks)
@@ -397,23 +397,18 @@ export async function convertPins(
       continue;
     }
     const { remoteId, history: old } = pin;
-    if (old) {
-      const prior = history.get(remoteId);
-      if (prior && prior.defaultBranch !== old.defaultBranch) {
-        continue;
-      }
-      if (!prior) {
-        await tx.insert(projectGitRemotes).values({
-          ...old,
-          id: remoteId,
-          accountId,
-          projectId,
-          name: "history-" + remoteId,
-          state: "retired",
-          forgeAutomationEpoch: remoteId,
-        });
-        history.set(remoteId, old);
-      }
+    // The retired row's display default is not the task's frozen base.
+    if (old && !history.has(remoteId)) {
+      await tx.insert(projectGitRemotes).values({
+        ...old,
+        id: remoteId,
+        accountId,
+        projectId,
+        name: "history-" + remoteId,
+        state: "retired",
+        forgeAutomationEpoch: remoteId,
+      });
+      history.add(remoteId);
     }
     // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Stopped migration holds the task table and writes only the exact frozen selection.
     const [written] = await tx

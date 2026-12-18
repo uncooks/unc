@@ -23,7 +23,7 @@ import {
   matchesClone,
 } from "@/server/git/legacy-authority";
 import { patSecretTimestamp } from "@/server/git/pat-storage";
-import { repositoryCoordinates } from "@/server/git/repo-url";
+import { effectiveGitRepoUrl, repositoryCoordinates } from "@/server/git/repo-url";
 import { loadProjectHookMode } from "@/server/git/github-app/project-hook-mode";
 
 type Project = typeof projects.$inferSelect;
@@ -71,11 +71,13 @@ async function movePat(tx: Tx, p: Project, root: Root) {
     );
   if (!row) return null;
   const { slot, stamp } = row;
+  // The stored clone selection is logical. Credentials belong to the transport endpoint.
+  const endpoint = repositoryCoordinates(effectiveGitRepoUrl(root.repoUrl));
   if (
     slot.bindPurpose !== "git-token" ||
     !bindingMatches(
       { purpose: slot.bindPurpose, target: slot.bindTarget, label: slot.bindLabel },
-      gitTokenBinding(root.repoUrl),
+      gitTokenBinding(endpoint.repoUrl),
     )
   )
     return null;
@@ -91,7 +93,7 @@ async function movePat(tx: Tx, p: Project, root: Root) {
     accessMode: "selected_projects",
     config: {
       provider: root.gitProvider,
-      origin: root.origin,
+      origin: endpoint.origin,
       owner: { login: p.gitTokenLogin, email: p.gitTokenEmail },
       refreshSeq: 0,
       expiresAt: null,
@@ -99,8 +101,8 @@ async function movePat(tx: Tx, p: Project, root: Root) {
     },
     coverage: [
       {
-        repoUrl: root.repoUrl,
-        repoUrlKey: root.repoUrlKey,
+        repoUrl: endpoint.repoUrl,
+        repoUrlKey: endpoint.repoUrlKey,
         forgeRepoId: root.forgeRepoId,
         verifiedAt: null,
       },
