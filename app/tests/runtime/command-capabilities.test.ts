@@ -3,6 +3,7 @@ import { tasks } from "@/server/db/schema";
 import { handleRepoFetchDue, REPO_FETCH_DUE_DEADLINE_MS } from "@/server/engine/repo-fetch-due";
 import { sendPinnedTaskFetchRepo } from "@/server/engine/repo-fetch";
 import { resolveRepoRuntimeTarget, sendRepoRuntimeCommand } from "@/server/engine/repo-runtime";
+import * as gitCredentials from "@/server/git/credentials";
 import * as remoteCredentials from "@/server/git/remote-credentials";
 import { readTaskExecutionRepository } from "@/server/git/task-repository";
 import { insertProjectRemote } from "@/server/git/project-remotes";
@@ -19,7 +20,7 @@ import { eq } from "drizzle-orm";
 import { agents, projects, runtimes, runtimeToolchains } from "@/server/db/schema";
 import * as toolchainsSync from "@/server/runtime/toolchains-sync";
 import { newWireCommandId } from "@/server/runtime/command-id";
-import { seedAccount, sealTestSecret } from "../helpers/secrets";
+import { seedAccount, sealTestSecret, seedProjectGitToken } from "../helpers/secrets";
 import { inspect } from "node:util";
 import { InMemorySpanExporter, SimpleSpanProcessor } from "@opentelemetry/sdk-trace-base";
 import { NodeSDK } from "@opentelemetry/sdk-node";
@@ -1187,6 +1188,86 @@ describe("runtime command dispatch", () => {
       expect(received).toEqual([legacy, command]);
     } finally {
       await close();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("refuses a replaced legacy PAT at the probe socket and retries with the current PAT", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const server = await startRuntimeWsTestServer();
+    let ws: WebSocket | undefined;
+    const resolve = gitCredentials.resolveGitCredential;
+    const resolver = vi.spyOn(gitCredentials, "resolveGitCredential");
+    try {
+      const { accountId, projectId, coordinator, taskId } = await scaffoldVerifiedGitTask(db, {
+        withWorker: false,
+      });
+      const { runtimeId, apiKey } = await createTestRuntime(db, { accountId });
+      const socket = await connect(server.port, runtimeId, apiKey, []);
+      ws = socket;
+      const authority = must(authorityForRuntime(runtimeId), "missing authority");
+      markRuntimeReady(runtimeId, authority.connectionId, authority.activeConnectionSeq);
+      const sent: ControlPlaneToRuntimeMessage["command"][] = [];
+      socket.on("message", (raw) => {
+        const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(wsRawToUtf8(raw)));
+        if (!parsed.success) return;
+        const { commandId, command } = parsed.data;
+        if (command.type !== "ProviderOp" && command.type !== "FetchRepo") return;
+        sent.push(command);
+        socket.send(
+          JSON.stringify({
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId,
+            accepted: true,
+            result:
+              command.type === "ProviderOp"
+                ? {
+                    ok: true,
+                    value: {
+                      gitProvider: "github",
+                      repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+                      defaultBranch: "main",
+                    },
+                  }
+                : {},
+          }),
+        );
+      });
+      const hint = {
+        type: "RepoFetchDue" as const,
+        agentId: String(coordinator.id),
+        executionGeneration: 2,
+        spawnIncarnationId: crypto.randomUUID(),
+      };
+      await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, taskId));
+      await db
+        .update(agents)
+        .set({
+          runtimeId,
+          executionGeneration: 2,
+          turnIncarnationId: hint.spawnIncarnationId,
+          pid: 42,
+          state: "idle",
+        })
+        .where(eq(agents.id, coordinator.id));
+      resolver.mockImplementationOnce(async (...args) => {
+        const original = await resolve(...args);
+        await seedProjectGitToken(db, { accountId, projectId, plaintext: "fixture-rotation" });
+        return original;
+      });
+      await expect(handleRepoFetchDue(db, authority, hint)).rejects.toThrow("credential changed");
+      expect(sent).toHaveLength(0);
+      const current = await resolve(db, { projectId, op: "fetch", actor: null });
+      await handleRepoFetchDue(db, authority, hint);
+      expect(sent).toMatchObject([
+        { type: "ProviderOp", op: { type: "probe" }, token: current.envelope },
+        { type: "FetchRepo", gitToken: current.envelope },
+      ]);
+    } finally {
+      resolver.mockRestore();
+      ws?.terminate();
+      await server.close();
       await destroyTestDatabase(pglite);
     }
   });

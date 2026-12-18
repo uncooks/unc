@@ -3,7 +3,13 @@ import { defineDispatchOwnerPolicy } from "@/server/runtime/dispatch-policy";
 import { eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { agents, projects, roles, tasks, taskStates } from "@/server/db/schema";
-import type { AppDbOrTx, SessionAuthority } from "@/server/runtime/session-authority";
+import { lockProjectRow } from "./project-row-lock";
+import { lockRuntimeReachabilityForProject } from "./runtime-pinning";
+import {
+  sessionAuthority,
+  type AppDbOrTx,
+  type SessionAuthority,
+} from "@/server/runtime/session-authority";
 import type { RuntimeSignal } from "@/server/runtime/protocol";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { prepareExecutionFetchCredential } from "@/server/git/remote-credentials";
@@ -98,6 +104,8 @@ async function eligibleExecution(db: AppDbOrTx, runtimeId: string, hint: FetchHi
     !project.connectionReady ||
     project.repoUrl !== snapshot.repoUrl ||
     project.gitProvider !== snapshot.gitProvider ||
+    (project.effectiveForgeRepoId !== null &&
+      project.effectiveForgeRepoId !== repository.verifiedOwner.repositoryId) ||
     !(task.baseBranch ?? project.defaultBranch)
   )
     return null;
@@ -142,9 +150,7 @@ export async function handleRepoFetchDue(
     const credential = owner.pinned
       ? await prepareExecutionFetchCredential(db, owner.pinned, null, repoUrl)
       : await resolveGitCredential(db, { projectId, op: "fetch", actor: null });
-    if (!("witness" in credential))
-      await verifyFetchRepository(db, target.target, owner.repository, credential);
-    const lockOwners = repoFetchOwnerPolicy.bind({
+    const ownership = {
       runtimeId,
       hint,
       projectId,
@@ -152,7 +158,23 @@ export async function handleRepoFetchDue(
       repository: owner.repository,
       credentialAuthorityHash:
         "witness" in credential ? null : hashTaskStatePayload(credential.authority),
-    });
+    };
+    if (!("witness" in credential)) {
+      // The ownership proof itself sends the credential, on a provider socket
+      // that can differ from the checkout host.
+      const probe = repoFetchOwnerPolicy.bind({
+        ...ownership,
+        probe: {
+          connectionId: source.connectionId,
+          activeConnectionSeq: source.activeConnectionSeq,
+          taskId: target.target.taskId,
+          taskRuntimeId: target.target.taskRuntimeId,
+        },
+      });
+      if (!probe.policy) throw new Error("Missing fetch probe policy");
+      await verifyFetchRepository(db, target.target, owner.repository, credential, probe.policy);
+    }
+    const lockOwners = repoFetchOwnerPolicy.bind(ownership);
     // The socket retains the physical fetch until ACK or disconnect. Only the
     // supervisor's wait (and therefore its throttle slot) expires here.
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -198,6 +220,14 @@ const repoFetchOwnerPolicy = defineDispatchOwnerPolicy(
     projectId: z.string(),
     remoteId: z.string().nullable(),
     credentialAuthorityHash: z.string().nullable(),
+    probe: z
+      .object({
+        connectionId: z.string(),
+        activeConnectionSeq: z.number().int(),
+        taskId: z.string(),
+        taskRuntimeId: z.string().nullable(),
+      })
+      .optional(),
     repository: verifiedGitRepositorySchema,
     hint: z.object({
       type: z.literal("RepoFetchDue"),
@@ -206,12 +236,42 @@ const repoFetchOwnerPolicy = defineDispatchOwnerPolicy(
       spawnIncarnationId: z.uuid(),
     }),
   }),
-  async (tx, { runtimeId, hint, projectId, remoteId, credentialAuthorityHash, repository }) => {
-    // Repository dispatch holds reachability, project, task and agent locks.
+  async (
+    tx,
+    { runtimeId, hint, projectId, remoteId, credentialAuthorityHash, repository, probe },
+  ) => {
+    // FetchRepo already holds the repository host and task locks. ProviderOp
+    // owns only its own session, coverage and runtime.
+    if (probe) {
+      await sessionAuthority(runtimeId, probe.connectionId, probe.activeConnectionSeq).assertHeld(
+        tx,
+        { nonWaiting: true },
+      );
+      if (
+        !(await lockRuntimeReachabilityForProject(
+          tx,
+          runtimeId,
+          projectId,
+          {},
+          { nonWaiting: true },
+        ))
+      )
+        throw new Error("Repository fetch runtime is no longer reachable");
+      await lockProjectRow(tx, projectId, "share", { nonWaiting: true });
+      const [task] = await tx
+        .select({ projectId: tasks.projectId, runtimeId: tasks.runtimeId })
+        .from(tasks)
+        .where(eq(tasks.id, probe.taskId))
+        .for("share", { skipLocked: true })
+        .limit(1);
+      if (task?.projectId !== projectId || task.runtimeId !== probe.taskRuntimeId)
+        throw new Error("Repository fetch task changed before probe");
+    }
     const current = await eligibleExecution(tx, runtimeId, hint, true);
     if (
       !current ||
       current.task.projectId !== projectId ||
+      (probe && current.task.id !== probe.taskId) ||
       (current.pinned?.ref.remoteId ?? null) !== remoteId ||
       !sameVerifiedGitRepository(repository, current.repository)
     )
