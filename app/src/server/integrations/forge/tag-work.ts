@@ -82,6 +82,22 @@ function liveFollowup(routing: SQL) {
 export const tagProofLiveSql = sql`${liveSource} and (integration_inbox.payload->>'kind'='tag'
   or ${liveFollowup(sql`${stage}#>'{route,routing}'`)})`;
 export const tagDeliverySql = sql`exists(select from integration_inbox tag_i where tag_i.id=integration_inbox_deliveries.inbox_id and tag_i.access_target#>'{frozen,routing,tagProof}' is not null)`;
-export const tagDeliveryLiveSql = sql`exists(select from integration_inbox tag_i join integration_inbox on integration_inbox.id::text=tag_i.access_target#>>'{frozen,routing,tagProof,binding}'
- where tag_i.id=integration_inbox_deliveries.inbox_id and ${liveSource}
- and ${liveFollowup(sql`tag_i.access_target#>'{frozen,routing}'`)})`;
+// A delivery references a distinct signed observation. Seek its PK, then
+// check canonical text equality before using any of the observation's authority.
+function liveBinding(routing: SQL) {
+  return sql`exists(select from (select ${routing} as route offset 0) routed
+    cross join lateral (select route#>>'{tagProof,binding}' as binding) proof
+    cross join lateral (
+      select * from integration_inbox tag_binding
+      where id >= case when binding ~ '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' then binding::uuid end
+      order by id limit 1
+    ) integration_inbox
+    where integration_inbox.id::text=binding and ${liveSource}
+      and ${liveFollowup(sql`routed.route`)})`;
+}
+
+export const joinedTagDeliveryLiveSql = liveBinding(
+  sql`integration_inbox.access_target#>'{frozen,routing}'`,
+);
+export const tagDeliveryLiveSql = sql`exists(select from integration_inbox tag_i
+ where tag_i.id=integration_inbox_deliveries.inbox_id and ${liveBinding(sql`tag_i.access_target#>'{frozen,routing}'`)})`;

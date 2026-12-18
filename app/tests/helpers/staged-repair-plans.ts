@@ -33,7 +33,7 @@ const blocks = (p: PlanNode) =>
   p["Shared Read Blocks"] +
   (p["Local Hit Blocks"] ?? 0) +
   (p["Local Read Blocks"] ?? 0);
-function checkBounds(plans: Measurement[], discovery: boolean, sources = 1) {
+function checkBounds(plans: Measurement[], discovery: boolean, sources = 1, publication = false) {
   const visits = new Map<string, number>();
   const probes = new Map<string, number>();
   let total = 0;
@@ -63,7 +63,9 @@ function checkBounds(plans: Measurement[], discovery: boolean, sources = 1) {
       );
     }
   }
-  expect(total).toBeLessThanOrEqual(discovery ? 2048 * sources : 256);
+  // Exhaustion includes task publication, which has its own projection costs.
+  // The exhaustion gate counts all physical visits, including publication.
+  if (!publication) expect(total).toBeLessThanOrEqual(discovery ? 2048 * sources : 256);
   for (const [name, count] of visits)
     expect(count, name).toBeLessThanOrEqual(discovery ? 200 * sources : 100);
   for (const [name, count] of probes)
@@ -181,7 +183,8 @@ export async function measureRepair<T>(
   session: PostgresSession,
   label: string,
   run: () => Promise<T>,
-  scope: "worker" | "prompt" | "mutation" = "worker",
+  scope: "worker" | "prompt" | "mutation" | "delivery" = "worker",
+  grantObserver?: PostgresSession,
 ) {
   const client = await session.db.$client.connect();
   const raw = client.query.bind(client);
@@ -192,12 +195,26 @@ export async function measureRepair<T>(
       })
     : undefined;
   const plans: Measurement[] = [];
+  const observedLocks: { account_integration_id: string; project_id: string }[][] = [];
   const planIssues: string[] = [];
   interface Row {
     "QUERY PLAN": [{ Plan: PlanNode; Planning: { "Memory Used": number } }];
   }
   const explain = async (sql: string, binds: QueryParam[]) => {
     const nested = client.getTransactionStatus() === "T";
+    if (grantObserver && sql.startsWith('update "integration_receipts"')) {
+      // The preceding EXPLAIN has rolled back. Only the worker's real
+      // statement can keep these grants unavailable to an independent writer.
+      expect(nested).toBe(true);
+      const held = await grantObserver.query<{
+        account_integration_id: string;
+        project_id: string;
+      }>(`WITH free AS MATERIALIZED (
+        SELECT account_integration_id,project_id FROM account_integration_projects FOR UPDATE SKIP LOCKED)
+        SELECT account_integration_id,project_id FROM account_integration_projects
+        EXCEPT SELECT * FROM free ORDER BY project_id`);
+      observedLocks.push(held);
+    }
     await raw(nested ? "SAVEPOINT pre_action" : "BEGIN");
     try {
       // Scalar claim includes the returned row lookup. Record the subsequent
@@ -205,7 +222,8 @@ export async function measureRepair<T>(
       const leased = plans.findIndex((p) => lease.test(p.sql));
       const inClaim = leased === -1 || plans.length === leased + 1;
       const memory =
-        inClaim && relations && sql.includes("task_input_mailbox")
+        (inClaim && relations && sql.includes("task_input_mailbox")) ||
+        (scope === "delivery" && lease.test(sql))
           ? must(
               (await raw<Row>("EXPLAIN (GENERIC_PLAN,MEMORY,FORMAT JSON) " + sql)).rows[0],
               "generic",
@@ -332,6 +350,20 @@ export async function measureRepair<T>(
     const pages = new Map<string, Measurement[]>();
     // Exhaustion precedes repair; inspect that inherited path separately.
     const repairStart = label === "exhaustion" ? plans.findIndex((p) => page.test(p.sql)) : 0;
+    if (label === "exhaustion") {
+      expect(repairStart).toBeGreaterThan(0);
+      if (grantObserver)
+        expect(observedLocks).toEqual([
+          [{ account_integration_id: "installation", project_id: "a" }],
+        ]);
+      for (const [index, item] of plans.slice(0, repairStart).entries())
+        checkBounds(
+          [item],
+          index === 0,
+          1,
+          item.sql.startsWith('select "tasks"."id", "tasks"."project_id", "tasks"."number"'),
+        );
+    }
     for (const item of plans.slice(repairStart)) {
       const sql = item.sql;
       // Cohort reads predicate on the key without the occurrence ID.
@@ -345,7 +377,7 @@ export async function measureRepair<T>(
             : "mail";
         pages.set(source, [...(pages.get(source) ?? []), item]);
       } else if (lease.test(sql) || item.memory !== undefined) {
-        if (item.memory !== undefined) {
+        if (item.memory !== undefined && scope !== "delivery") {
           // The ad hoc per-task claim uses the unregistered statement limits.
           const hot = lease.test(sql) && !label.includes("per-task");
           expect(Buffer.byteLength(sql)).toBeLessThanOrEqual(hot ? 5093 : 143471);
@@ -378,4 +410,177 @@ export async function measureRepair<T>(
   } finally {
     client.query = raw;
   }
+}
+
+type DeliveryJob = import("@/server/scheduler/due-work").DueWorkJob<
+  import("@/server/integrations/routing/registry").InboxDelivery
+>;
+
+export async function measureDelivery(
+  session: PostgresSession,
+  job: DeliveryJob,
+  proofReads: 0 | 1 = 0,
+  history?: { size: number; foreign: boolean },
+) {
+  const staged = job.name === "staged-forge-inbox-delivery";
+  const { result, plans } = await measureRepair(
+    session,
+    job.name,
+    () => job.claim(session.db, { limit: 4 }),
+    "delivery",
+  );
+  // Lease and reload (or inline sweep on a miss), plus staged identity discovery.
+  expect(plans).toHaveLength(staged ? 3 : 2);
+  const claims = plans.filter((p) => lease.test(p.sql));
+  expect(claims).toHaveLength(1);
+  const item = must(claims[0], "lease");
+  expect(Buffer.byteLength(item.sql)).toBeLessThanOrEqual(staged ? 143471 : 14669);
+  expect(item.memory).toBeLessThanOrEqual(staged ? 32768 : 1451);
+  const all = nodes(item.plan);
+  const scans = all.filter((n) => n["Relation Name"] === "integration_inbox");
+  expect(scans.filter((n) => n.Alias !== "tag_binding")).toHaveLength(1);
+  const proof = scans.filter((n) => n.Alias === "tag_binding");
+  expect(proof).toMatchObject(
+    staged
+      ? [
+          {
+            "Index Name": "integration_inbox_pkey",
+            "Actual Loops": proofReads,
+            "Actual Rows": proofReads,
+          },
+        ]
+      : [],
+  );
+  if (history) {
+    const visits = scans.reduce(
+      (sum, n) =>
+        sum +
+        (n["Actual Rows"] +
+          (n["Rows Removed by Filter"] ?? 0) +
+          (n["Rows Removed by Index Recheck"] ?? 0)) *
+          n["Actual Loops"],
+      0,
+    );
+    expect(visits).toBeLessThanOrEqual(history.size + 1);
+    expect(blocks(item.plan)).toBeLessThanOrEqual(history.foreign ? 100 + 8 * history.size : 100);
+    if (history.size === 10000 && !history.foreign)
+      expectBoundedScans(item.plan, ["integration_inbox", "integration_inbox_deliveries"], 16);
+    for (const node of all) {
+      if (
+        node["Relation Name"] === "external_failure_causes" ||
+        node["Relation Name"] === "external_failure_blocked_work"
+      )
+        expect(node["Actual Loops"]).toBeLessThanOrEqual(result.length);
+    }
+  }
+  if (staged) expect(proof[0]?.["Index Cond"]).toContain("id >=");
+  if (proofReads) expect(blocks(must(proof[0], "binding"))).toBeLessThanOrEqual(8);
+  expect(item.plan["Actual Rows"]).toBe(result.length);
+  expect(item.plan).toMatchObject({ "Temp Written Blocks": 0, "Temp Read Blocks": 0 });
+  return result;
+}
+
+export async function deliveryHistory(
+  session: PostgresSession,
+  createJob: (db: PostgresSession["db"]) => DeliveryJob,
+  accountId: string,
+  id: string,
+  size: number,
+  foreign: boolean,
+) {
+  let job = createJob(session.db);
+  const staged = job.name === "staged-forge-inbox-delivery";
+  if (staged) await installRepairIndexes(session);
+  const mode = staged !== foreign ? "remote_ingress" : "scalar";
+  await session.query(
+    `with originals as (
+    insert into integration_inbox(id,account_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+    select md5('history'||n)::uuid,$1,'fixture','history',n::text,'hash','fresh','other','{}','{}','{}',
+      jsonb_build_object('frozen',jsonb_build_object('mode',$3::text)),now() from generate_series(1,$2::int)n returning id,account_id)
+    insert into integration_inbox_deliveries(id,account_id,inbox_id,due_at,retry_not_before)
+    select id,account_id,id,'2020-01-01',case when not $4 then timestamptz '2100-01-01' end from originals`,
+    [accountId, size, mode, foreign],
+  );
+  await session.query(
+    "update integration_inbox_deliveries set retry_not_before='2100-01-01' where id=$1",
+    [id],
+  );
+  await session.query("analyze integration_inbox; analyze integration_inbox_deliveries");
+  expect(await measureDelivery(session, job, 0, { size, foreign })).toEqual([]);
+  await session.query(
+    "update integration_inbox_deliveries set retry_not_before=null,due_at='2021-01-01' where id=$1 and claim_token is null returning id",
+    [id],
+  );
+  const batch = await measureDelivery(session, job, 0, { size, foreign });
+  expect(batch.map((row) => row.id)).toEqual([id]);
+  expect(batch[0]?.claimToken).toBeTruthy();
+  let row = must(batch[0], "leased");
+  if (size === 100 && !foreign) {
+    // Restart after a committed lease. Expiry reconciles the stranded
+    // attempt without dispatching it or immediately consuming its retry.
+    const token = row.claimToken;
+    await session.query(
+      "update integration_inbox_deliveries set claim_until='2020-01-01' where id=$1",
+      [id],
+    );
+    job = createJob(session.db);
+    expect(await job.claim(session.db, { limit: 4 })).toEqual([]);
+    expect(
+      await session.query(
+        "select claim_token,retry_last_error,retry_attempts,decision from integration_inbox_deliveries where id=$1",
+        [id],
+      ),
+    ).toEqual([
+      { claim_token: null, retry_last_error: "lease_expired", retry_attempts: 1, decision: null },
+    ]);
+    await session.query(
+      "update integration_inbox_deliveries set retry_not_before=null,due_at='2021-01-01' where id=$1",
+      [id],
+    );
+    row = must((await measureDelivery(session, job, 0, { size, foreign }))[0], "restart");
+    expect(row.id).toBe(id);
+    expect(row.claimToken).not.toBe(token);
+  }
+  await job.complete(row, await job.run(row));
+  expect(
+    await session.query(
+      `select d.status,d.claim_token,r.decision from integration_inbox_deliveries d join integration_receipts r on r.id=d.receipt_id where d.id=$1`,
+      [id],
+    ),
+  ).toEqual([{ status: "settled", claim_token: null, decision: "created" }]);
+  expect(
+    await session.query(
+      `select count(*)::int from integration_inbox_deliveries where id=inbox_id and status='pending' and claim_token is null and due_at='2020-01-01'`,
+    ),
+  ).toEqual([{ count: size }]);
+}
+
+export async function exhaustionHistory(
+  session: PostgresSession,
+  taskId: string,
+  accountId: string,
+  size: number,
+  wrap: boolean,
+) {
+  await session.query(
+    `insert into tasks(id,slug,project_id,number,execution_policy,title,content,created_by)
+    select 'foreign-mail','foreign-mail',project_id,100000,execution_policy,title,content,created_by from tasks where id=$1`,
+    [taskId],
+  );
+  await session.query(
+    `with origins as (
+    insert into integration_inbox(id,account_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+    select lpad(n::text,32,'0')::uuid,$1,'github','history',n::text,'hash','fresh','other','{}','{}','{}',
+      case when n=1 then '{"frozen":{"mode":"pinned_machine"}}'::jsonb else '{}'::jsonb end,now() from generate_series(1,$2::int)n returning id,account_id,occurrence_id::int n),
+    deliveries as (insert into integration_inbox_deliveries(id,account_id,inbox_id,status) select id,account_id,id,'settled' from origins),
+    receipts as (insert into integration_receipts(account_id,provider,connection_key,occurrence_id,payload_hash)
+      select account_id,'github','history',n::text,'hash' from origins),
+    subjects as (insert into integration_subjects(account_id,provider,connection_key,subject_key,task_id)
+      select account_id,'github','history',n::text,$3 from origins)
+    insert into task_input_mailbox(id,task_id,delivery_id,sequence,payload,sender,drained_at,retry_gave_up_at)
+    select id,'foreign-mail',id,-1,'other','{}',case when n>$4 then now() end,now() from origins`,
+    [accountId, size, taskId, wrap ? 33 : 32],
+  );
+  await session.query("analyze integration_subjects;analyze integration_receipts");
+  await installRepairIndexes(session);
 }

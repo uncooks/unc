@@ -10,6 +10,16 @@ interface Position {
   key: string;
 }
 
+// Cost even a sparse first page as an ordered range. Both ends matter on
+// small heaps. Include every bigint/UUID pair, even negative reservations.
+export function stagedMailRange(after?: { sequence: number; id: string }) {
+  return after
+    ? sql`(sequence,id) > ((SELECT ${after.sequence}::bigint), (SELECT ${after.id}::uuid))`
+    : sql`(sequence,id) BETWEEN
+        ((SELECT '-9223372036854775808'::bigint), (SELECT '00000000-0000-0000-0000-000000000000'::uuid))
+        AND ((SELECT '9223372036854775807'::bigint), (SELECT 'ffffffff-ffff-ffff-ffff-ffffffffffff'::uuid))`;
+}
+
 // A single candidate can use a direct seek. On competing pages, avoid
 // repeating a small-table scan per candidate: use the bounded snapshot
 // only if complete. Otherwise spend at most one seek per page key.
@@ -51,6 +61,7 @@ export function stagedRepairPage(source: {
   const key = source.key && sql.identifier(source.key);
   const type = source.key === "sequence" ? sql`bigint` : sql`timestamptz`;
   const order = key ? sql`${key}, id` : sql`id`;
+  const firstRange = source.key === "sequence" ? sql` AND ${stagedMailRange()}` : sql.empty();
   // Use runtime bounds and a shared runtime limit so the planner costs
   // ordered startup rather than sorting a whole estimated short range.
   const bound = (p: Position) =>
@@ -75,7 +86,7 @@ export function stagedRepairPage(source: {
             ORDER BY ${order} LIMIT ((SELECT capacity FROM budget)-(SELECT count(*) FROM tail))))`
       : sql`page AS MATERIALIZED (
           SELECT ${fields},false AS wrapped FROM ${table}
-          WHERE ${predicate} ORDER BY ${order} LIMIT (SELECT capacity FROM budget))`;
+          WHERE ${predicate}${firstRange} ORDER BY ${order} LIMIT (SELECT capacity FROM budget))`;
     const { rows } = await db.execute<{ id: string; key: string; eligible: boolean }>(sql`
       WITH budget AS (SELECT ${100}::int AS capacity), ${ranges}
       ${source.children ?? sql.empty()}

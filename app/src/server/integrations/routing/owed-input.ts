@@ -1,3 +1,4 @@
+import { exactTuple } from "./staged-repair";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import type { Tx } from "@/server/task-state/tx";
 import type { AppDb } from "@/server/db/client";
@@ -181,28 +182,74 @@ export async function owedTaskId(tx: Tx, deliveryId: string) {
   return entry?.taskId ?? null;
 }
 
+// A retained credential-key subject may belong to a different delivery
+// from the edit occupying the slot. Verify the canonical key on the result.
+export const canonicalSubjectTuple = (
+  id: string,
+) => sql`ctid=(select case when canonical_delivery_id=${id} then ctid end
+  from integration_subjects where canonical_delivery_id >= (select ${id}::uuid)
+  order by canonical_delivery_id limit 1)`;
+
 /** Local, under the task fence. A subject pointer can already belong to a newer correction. */
-export async function retireParkedInput(tx: Tx, deliveryId: string, rearmedTaskId?: string | null) {
+export async function retireParkedInput(
+  tx: Tx,
+  deliveryId: string,
+  rearmedTaskId?: string | null,
+  exhausted?: { entry: Slot; canonical?: string | null },
+) {
   const [entry] = await tx
     .update(mail)
     .set({ drainedAt: dbNow(), dueAt: null, claimToken: null, claimUntil: null })
-    .where(and(eq(mail.deliveryId, deliveryId), isNull(mail.drainedAt)))
+    .where(
+      and(
+        eq(mail.deliveryId, deliveryId),
+        isNull(mail.drainedAt),
+        exhausted
+          ? and(
+              exactTuple(sql`task_input_mailbox`, exhausted.entry.id),
+              eq(mail.id, exhausted.entry.id),
+              eq(mail.taskId, exhausted.entry.taskId),
+            )
+          : undefined,
+      ),
+    )
     .returning();
   if (!entry) {
+    if (exhausted) throw new RoutingRetry("mailbox_changed");
     if (rearmedTaskId) await wakeScalarSuccessors(tx, rearmedTaskId);
     return;
   }
+  const pointer = and(eq(subjects.taskId, entry.taskId), eq(subjects.mailboxEntryId, entry.id));
+  const canonical =
+    entry.presentation?.obligation?.originalId ?? exhausted?.canonical ?? deliveryId;
   await tx
     .update(subjects)
     .set({ mailboxEntryId: null, updatedAt: dbNow() })
-    .where(and(eq(subjects.taskId, entry.taskId), eq(subjects.mailboxEntryId, entry.id)));
-  await wakeMailHead(tx, entry.taskId);
+    .where(
+      and(
+        pointer,
+        exhausted
+          ? and(canonicalSubjectTuple(canonical), eq(subjects.canonicalDeliveryId, canonical))
+          : undefined,
+      ),
+    );
+  await wakeMailHead(tx, entry.taskId, !!exhausted);
 }
 
-export async function wakeMailHead(tx: Tx, taskId: string) {
-  await tx.execute(
-    sql`update integration_inbox_deliveries set due_at=${dbNow()} where input_rearmed_at is not null and status='pending' and claim_token is null and id=(select delivery_id from task_input_mailbox where task_id=${taskId} and drained_at is null order by sequence limit 1)`,
-  );
+export async function wakeMailHead(tx: Tx, taskId: string, stagedExhaustion = false) {
+  // Verify the exact FIFO owner after seeking the partial (task, sequence) index.
+  if (stagedExhaustion)
+    await tx.execute(sql`with head as materialized (
+    select case when task_id=${taskId} then delivery_id end delivery_id from task_input_mailbox
+    where task_id >= (select ${taskId}::text) and drained_at is null order by task_id,sequence limit 1)
+    update integration_inbox_deliveries set due_at=${dbNow()} where input_rearmed_at is not null and status='pending' and claim_token is null
+    and id=(select delivery_id from head)
+    and ctid=(select ctid from integration_inbox_deliveries where id>=(select delivery_id from head) order by id limit 1)
+    returning id`);
+  else
+    await tx.execute(
+      sql`update integration_inbox_deliveries set due_at=${dbNow()} where input_rearmed_at is not null and status='pending' and claim_token is null and id=(select delivery_id from task_input_mailbox where task_id=${taskId} and drained_at is null order by sequence limit 1)`,
+    );
   wakeDueWorkJobs([
     "integration-mailbox-drain",
     "staged-forge-mailbox",

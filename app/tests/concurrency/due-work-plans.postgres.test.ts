@@ -2045,8 +2045,21 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
             );
           }
           const scans = all.filter((n) => n["Relation Name"] === "integration_inbox");
-          expect(scans).toHaveLength(1);
-          const [scan] = scans;
+          const proof = scans.filter((n) => n.Alias === "tag_binding");
+          expect(proof).toMatchObject(
+            staged
+              ? [
+                  {
+                    "Index Name": "integration_inbox_pkey",
+                    "Actual Loops": 0,
+                  },
+                ]
+              : [],
+          );
+          if (staged) expect(proof[0]?.["Index Cond"]).toContain("id >=");
+          const laneScans = scans.filter((n) => n.Alias !== "tag_binding");
+          expect(laneScans).toHaveLength(1);
+          const [scan] = laneScans;
           if (!scan) throw new Error("missing inbox scan");
           const visits =
             (scan["Actual Rows"] + (scan["Rows Removed by Filter"] ?? 0)) * scan["Actual Loops"];
