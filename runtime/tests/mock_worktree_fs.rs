@@ -1552,6 +1552,11 @@ async fn review_checkout_detaches_validator_worktree_across_spawn_live_and_resum
     }
 }
 
+// Git records physical checkout paths and the session verifier rejects symlink components.
+fn v35_tempdir() -> tempfile::TempDir {
+    tempfile::tempdir_in(std::env::temp_dir().canonicalize().unwrap()).unwrap()
+}
+
 /// Seed the compacted on-disk record of an acknowledged v35 park. v35 kept a
 /// relative checkout and inode witness, but no repository ID or absolute cwd.
 fn write_v35_parked_exit(
@@ -1636,7 +1641,7 @@ async fn v35_first_use_corroborates_history_and_exact_park_before_allocation() {
         "wrong-path",
         "replacement",
     ] {
-        let root = tempfile::tempdir().unwrap();
+        let root = v35_tempdir();
         let repos = root.path().join("repos");
         let origin = root.path().join("a-b/c");
         let other = root.path().join("a/b-c");
@@ -1818,7 +1823,7 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
     // Isolate the process-wide transcript lookup from parallel test runtimes.
     const CHILD: &str = "UNC_V35_UPGRADE_TEST_CHILD";
     const NAME: &str = "v35_parked_worktree_survives_upgrade_and_isolated_collision";
-    let config = tempfile::tempdir().unwrap();
+    let config = v35_tempdir();
     if std::env::var_os(CHILD).is_none() {
         for mode in ["offline", "matched"] {
             let status = StdCommand::new(std::env::current_exe().unwrap())
@@ -2489,7 +2494,7 @@ async fn v35_joint_first_use_proves_each_attached_branch() {
         "marked-published",
         "marked-advanced",
     ] {
-        let root = tempfile::tempdir().unwrap();
+        let root = v35_tempdir();
         let repos = root.path().join("repos");
         let origin = root.path().join("origin");
         fs::create_dir(&origin).unwrap();
