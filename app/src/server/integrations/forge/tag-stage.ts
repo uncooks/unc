@@ -394,7 +394,8 @@ export async function recoverTagReservations(db: AppDb) {
             eq(inbox.id, row.id),
             sql`not exists(
  select from webhook_deliveries d
- where d.scope='remote' and d.status <> 'done' and d.retry_gave_up_at is null and
+ where d.scope='remote' and d.remote_id=${inbox.accessTarget}#>>'{frozen,target,remoteId}'
+ and d.project_id=${row.project} and d.status <> 'done' and d.retry_gave_up_at is null and
  d.retry_repo_snapshot#>>'{forgeRouting,machine,binding}'=${row.id})`,
           ),
         )

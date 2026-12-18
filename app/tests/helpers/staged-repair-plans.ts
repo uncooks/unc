@@ -620,7 +620,7 @@ export async function exhaustionHistory(
   await installRepairIndexes(session);
 }
 
-export function reportAdmission(plans: Measurement[], label: string) {
+export function reportAdmission(plans: Measurement[], label: string, checkPoints = false) {
   const summary: Record<string, { visits: number; probes: number; blocks: number; peak: number }> =
     {};
   for (const { plan } of plans) {
@@ -649,5 +649,8 @@ export function reportAdmission(plans: Measurement[], label: string) {
     plans.reduce((n, p) => n + blocks(p.plan), 0),
     JSON.stringify(summary),
   );
+  if (checkPoints)
+    for (const [name, stats] of Object.entries(summary))
+      expect(stats.peak, label + " " + name).toBeLessThanOrEqual(100);
   return summary;
 }

@@ -6,11 +6,11 @@ import { isDeepStrictEqual } from "node:util";
 import { lockPinnedCiProjection } from "./ci-handoff";
 import type { AppDb } from "@/server/db/client";
 
-import { ownerEvidence, mergeCiHeadDemand } from "./ci-demand";
+import { mergeCiHeadDemand } from "./ci-demand";
 import { ciReaderAuthority, lockedCiOwners, type PinnedOwner } from "./ci-pinned-owners";
 import { requestSchema, requestsFor } from "./request-fence";
 import { armRequest } from "./request-work";
-import { and, eq, isNull, or, sql } from "drizzle-orm";
+import { and, eq, isNull, or, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
@@ -531,42 +531,50 @@ async function freezeRecipients(
     { sha: string; number: number; id?: string; exact: boolean }
   >();
   if (ci && target.provider === "gitlab" && (pipelineId || ci.pipelineSha)) {
-    const candidates = await tx
-      .select()
-      .from(heads)
-      .where(
-        and(
-          eq(heads.accountId, target.accountId),
-          eq(heads.provider, "gitlab"),
-          eq(heads.forgeRepoId, target.forgeRepoId),
-          eq(heads.host, new URL(target.origin).host),
-          or(
-            ci.pipelineSha
-              ? sql`${heads.prWitnesses} @> ${JSON.stringify([{ pipelineSha: ci.pipelineSha }])}::jsonb`
-              : undefined,
-            pipelineId
-              ? sql`${heads.id}::text in (
-                with attached as materialized (
-                  select r.id,r.project_id from project_git_remotes r
-                  where r.account_id=${target.accountId} and r.git_provider='gitlab' and r.state='attached'
-                  and r.forge_repo_id=${target.forgeRepoId} and split_part(r.origin,'://',2)=${new URL(target.origin).host}
-                ), owners as materialized (
-                  select a.ref_data->'gitlabCiProof' proof from attached r
-                  join tasks t on t.remote_id=r.id and t.project_id=r.project_id
-                  join artifacts a on a.task_id=t.id and a.project_id=r.project_id
-                  where a.type='pr'
-                  union all
-                  select i.access_target#>'{frozen,gitlabCiProof}' from attached r
-                  join integration_inbox i on i.payload->>'remoteId'=r.id
-                  where i.account_id=${target.accountId} and i.provider='gitlab' and i.connection_key='forge_machine:request:v1'
-                )
-                select proof->>'head' from owners
-                where proof->>'pipelineId'=${pipelineId} or proof->>'clockId'=${pipelineId}
-              )`
-              : undefined,
+    // Pipeline identity spans attachments. Seek proof keys before joining
+    // the head and validating the live owners, never the target pin alone.
+    const repo = and(
+      eq(heads.accountId, target.accountId),
+      eq(heads.provider, "gitlab"),
+      eq(heads.forgeRepoId, target.forgeRepoId),
+      eq(heads.host, new URL(target.origin).host),
+    );
+    const candidates = ci.pipelineSha
+      ? await tx
+          .select()
+          .from(heads)
+          .where(
+            and(
+              repo,
+              sql`${heads.prWitnesses} @> ${JSON.stringify([{ pipelineSha: ci.pipelineSha }])}::jsonb`,
+            ),
+          )
+      : [];
+    const witnessed = new Set(candidates.map((h) => h.id));
+    if (pipelineId) {
+      const proved = await tx
+        .select()
+        .from(heads)
+        .where(
+          and(
+            repo,
+            sql`${heads.id} in (
+        select case when id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then id::uuid end from (
+        select ref_data#>>'{gitlabCiProof,head}' id from artifacts where type='pr'
+          and ref_data#>>'{repository,provider}'='gitlab'
+          and ref_data#>>'{repository,host}'=${new URL(target.origin).host}
+          and ref_data#>>'{repository,forgeRepoId}'=${target.forgeRepoId}
+          and (ref_data#>>'{gitlabCiProof,pipelineId}'=${pipelineId} or ref_data#>>'{gitlabCiProof,clockId}'=${pipelineId})
+        union all
+        select access_target#>>'{frozen,gitlabCiProof,head}' from integration_inbox where account_id=${target.accountId}
+          and provider='gitlab' and connection_key='forge_machine:request:v1' and
+          (access_target#>>'{frozen,gitlabCiProof,pipelineId}'=${pipelineId} or access_target#>>'{frozen,gitlabCiProof,clockId}'=${pipelineId})
+        ) proofs
+      )`,
           ),
-        ),
-      );
+        );
+      for (const h of proved) if (!witnessed.has(h.id)) candidates.push(h);
+    }
     for (const h of candidates) {
       if (ci.pipelineSha)
         for (const w of h.prWitnesses)
@@ -577,7 +585,7 @@ async function freezeRecipients(
               exact: false,
             });
       if (pipelineId)
-        for (const o of await proofOwners(tx, h)) {
+        for (const o of await proofOwners(tx, h, pipelineId)) {
           if (
             o.proof?.status === "displaced" ||
             (o.proof?.pipelineId !== pipelineId && o.proof?.clockId !== pipelineId)
@@ -600,102 +608,143 @@ async function freezeRecipients(
   const branches = new Set(
     payload.cores.flatMap((c) => (c.kind === "push" ? [c.payload.branch] : [])),
   );
-  const candidates = await tx
-    .select({
-      id: tasks.id,
-      base: tasks.baseBranch,
-      branch: sql<
-        string | null
-      >`(select branch_name from agents where task_id=tasks.id and wire_name='coordinator')`,
-    })
-    .from(tasks)
-    .where(and(eq(tasks.remoteId, target.remoteId), eq(tasks.projectId, target.projectId)))
-    .orderBy(tasks.id);
-  for (const task of candidates) {
-    const shas = new Set((await ownerEvidence(tx, task.id)).map((e) => e.sha));
-    for (const sha of shas) {
-      if (typeof sha !== "string" || !/^[a-f0-9]{40}$/i.test(sha)) continue;
-      const { witness: owner } = await lockedCiOwners(tx, {
-        accountId: target.accountId,
-        taskId: task.id,
-        headSha: sha.toLowerCase(),
-        structuralOnly: true,
-        excludeClosed: true,
-      });
-      if (!owner || owner.displaced || owner.pin.remoteId !== target.remoteId) continue;
-      const corroborated = (r: { number: number; requestId: string }) =>
-        !!(
-          ci?.terminal &&
-          pipelineId &&
-          ci.pipelineSha &&
-          ci.pipelineSha !== sha &&
-          !ci.sourceSha &&
-          known.length === 1 &&
-          known[0]?.exact &&
-          known[0].sha === sha &&
-          known[0].number === r.number &&
-          known[0].id === r.requestId
-        );
-      const matchesCi = (r: { number: number; requestId: string }) => {
-        if (!ci) return false;
-        if (ci.mergeRequestIid || gitlabMr)
-          return (
-            (!ci.sourceSha || ci.sourceSha === sha) &&
-            matchesGitlabRequest(
-              r,
-              ci.mergeRequestIid,
-              gitlabMr,
-              target.forgeRepoId,
-              corroborated(r),
-            )
-          );
-        if (ci.headSha === sha) return true;
-        if (known.length)
-          return known.some(
-            (k) => k.sha === sha && k.number === r.number && (!k.id || k.id === r.requestId),
-          );
-        // A synthetic SHA can request verification, never a terminal hint by itself.
-        return target.provider === "gitlab" && !ci.sourceSha;
-      };
-      const requests = requestsFor(owner, sha, task.base).filter((r) =>
-        ci ? matchesCi(r) : numbers.has(r.number) || branches.has(r.branch),
+  // Seed the same three possible owners as requestsFor and pushId.
+  // An uncorroborated synthetic GitLab SHA still asks every live MR
+  // for verification, even if a different request matches the SHA.
+  const mr = Boolean(ci?.mergeRequestIid) || Boolean(ci && gitlabMr);
+  const fallback = ci && !mr && target.provider === "gitlab" && !ci.sourceSha && !known.length;
+  const byRequest = (sha: SQL, number: SQL, branch: SQL, id: SQL) => {
+    if (!ci)
+      return (
+        or(
+          numbers.size ? sql`${number} in ${[...numbers]}` : undefined,
+          branches.size ? sql`${branch} in ${[...branches]}` : undefined,
+        ) ?? sql`false`
       );
-      // Preserve CI-only owners even when a missing URL or branch precludes a poll.
-      const ciArtifacts = owner.prs.flatMap((a) => {
-        if (
-          !ci ||
-          !a.prNumber ||
-          typeof a.refData.providerId !== "string" ||
-          requests.some((r) => r.artifactId === a.id)
-        )
-          return [];
-        const witness = { artifactId: a.id, number: a.prNumber, requestId: a.refData.providerId };
-        return matchesCi(witness) ? [witness] : [];
-      });
-      const pushId = (
-        ci
-          ? !ci.mergeRequestIid && !gitlabMr && ci.headSha === sha
-          : task.branch && branches.has(task.branch)
+    if (mr)
+      return (
+        and(
+          ci.mergeRequestIid ? sql`${number}=${ci.mergeRequestIid}` : undefined,
+          gitlabMr?.requestId ? sql`${id}=${gitlabMr.requestId}` : undefined,
+          ci.sourceSha ? sql`${sha}=${ci.sourceSha}` : undefined,
+        ) ?? sql`true`
+      );
+    if (fallback) return sql`true`;
+    return sql`${sha} in ${[ci.headSha ?? null, ...known.map((k) => k.sha)]}`;
+  };
+  const push = mr
+    ? sql`false`
+    : ci
+      ? sql`lower(g.head_sha)=${ci.headSha ?? null}`
+      : branches.size
+        ? sql`ag.branch_name in ${[...branches]}`
+        : sql`false`;
+  const candidates = await tx.execute<{
+    id: string;
+    base: string | null;
+    branch: string | null;
+    sha: string;
+  }>(sql`
+    with evidence as (
+      select a.task_id,lower(a.ref_data->>'headSha') sha from artifacts a
+      join task_states ts on ts.task_id=a.task_id and ts.phase<>'closed'
+      where a.project_id=${target.projectId} and a.type='pr' and a.pr_number>0
+        and ${byRequest(sql`lower(a.ref_data->>'headSha')`, sql`a.pr_number`, sql`a.ref_data->>'headBranch'`, sql`a.ref_data->>'providerId'`)}
+      union all
+      select p.task_id,p.submitted_head_sha from task_results r
+      join task_states ts on ts.task_id=r.task_id and ts.phase<>'closed'
+      join result_attempt_publications p on p.attempt_id=r.current_attempt_id and p.task_id=r.task_id
+      where r.state='open' and p.project_id=${target.projectId}
+        and ${byRequest(sql`p.submitted_head_sha`, sql`p.provider_pull_request_number`, sql`p.head_branch`, sql`p.provider_pull_request_id`)}
+      union all
+      select g.task_id,lower(g.head_sha) from git_push_requests g join agents ag on ag.task_id=g.task_id
+      and ag.wire_name='coordinator' and ag.branch_name=g.branch and ag.id=g.coordinator_agent_id
+      join task_states ts on ts.task_id=g.task_id and ts.phase<>'closed'
+      where g.project_id=${target.projectId} and g.state='succeeded' and g.git_provider=${target.provider}
+        and g.forge_repo_id=${target.forgeRepoId} and ${push}
+    )
+    select distinct t.id,t.base_branch as base,ag.branch_name as branch,e.sha
+    from evidence e join tasks t on t.id=e.task_id
+    left join agents ag on ag.task_id=t.id and ag.wire_name='coordinator'
+    where t.project_id=${target.projectId} and t.remote_id=${target.remoteId}
+    order by t.id,e.sha`);
+  for (const task of candidates.rows) {
+    const sha = task.sha;
+    if (typeof sha !== "string" || !/^[a-f0-9]{40}$/i.test(sha)) continue;
+    const { witness: owner } = await lockedCiOwners(tx, {
+      accountId: target.accountId,
+      taskId: task.id,
+      headSha: sha.toLowerCase(),
+      structuralOnly: true,
+      excludeClosed: true,
+    });
+    if (!owner || owner.displaced || owner.pin.remoteId !== target.remoteId) continue;
+    const corroborated = (r: { number: number; requestId: string }) =>
+      !!(
+        ci?.terminal &&
+        pipelineId &&
+        ci.pipelineSha &&
+        ci.pipelineSha !== sha &&
+        !ci.sourceSha &&
+        known.length === 1 &&
+        known[0]?.exact &&
+        known[0].sha === sha &&
+        known[0].number === r.number &&
+        known[0].id === r.requestId
+      );
+    const matchesCi = (r: { number: number; requestId: string }) => {
+      if (!ci) return false;
+      if (ci.mergeRequestIid || gitlabMr)
+        return (
+          (!ci.sourceSha || ci.sourceSha === sha) &&
+          matchesGitlabRequest(r, ci.mergeRequestIid, gitlabMr, target.forgeRepoId, corroborated(r))
+        );
+      if (ci.headSha === sha) return true;
+      if (known.length)
+        return known.some(
+          (k) => k.sha === sha && k.number === r.number && (!k.id || k.id === r.requestId),
+        );
+      // A synthetic SHA can request verification, never a terminal hint by itself.
+      return target.provider === "gitlab" && !ci.sourceSha;
+    };
+    const requests = requestsFor(owner, sha, task.base).filter((r) =>
+      ci ? matchesCi(r) : numbers.has(r.number) || branches.has(r.branch),
+    );
+    // Preserve CI-only owners even when a missing URL or branch precludes a poll.
+    const ciArtifacts = owner.prs.flatMap((a) => {
+      if (
+        !ci ||
+        !a.prNumber ||
+        typeof a.refData.providerId !== "string" ||
+        requests.some((r) => r.artifactId === a.id)
       )
-        ? owner.pushId
-        : null;
-      // Synthetic merge commits identify a source head only through an exact
-      // provider pipeline and MR witness present at first bind.
-      const bound = [...requests, ...ciArtifacts].find(corroborated);
-      if (requests.length || ciArtifacts.length || pushId)
-        recipients.push({
-          taskId: task.id,
-          sha,
-          pushId,
-          requests,
-          ...(ciArtifacts.length && { ciArtifacts }),
-          ...(bound &&
-            pipelineId && {
-              pipelineBinding: { id: pipelineId, mr: bound.number, requestId: bound.requestId },
-            }),
-        });
-      if (recipients.length > 128) throw Error("Machine fact fanout limit");
-    }
+        return [];
+      const witness = { artifactId: a.id, number: a.prNumber, requestId: a.refData.providerId };
+      return matchesCi(witness) ? [witness] : [];
+    });
+    const pushId = (
+      ci
+        ? !ci.mergeRequestIid && !gitlabMr && ci.headSha === sha
+        : task.branch && branches.has(task.branch)
+    )
+      ? owner.pushId
+      : null;
+    // Synthetic merge commits identify a source head only through an exact
+    // provider pipeline and MR witness present at first bind.
+    const bound = [...requests, ...ciArtifacts].find(corroborated);
+    if (requests.length || ciArtifacts.length || pushId)
+      recipients.push({
+        taskId: task.id,
+        sha,
+        pushId,
+        requests,
+        ...(ciArtifacts.length && { ciArtifacts }),
+        ...(bound &&
+          pipelineId && {
+            pipelineBinding: { id: pipelineId, mr: bound.number, requestId: bound.requestId },
+          }),
+      });
+    if (recipients.length > 128) throw Error("Machine fact fanout limit");
   }
   return recipients;
 }
