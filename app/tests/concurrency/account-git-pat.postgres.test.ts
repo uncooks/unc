@@ -5612,15 +5612,20 @@ describePostgres("account Git PAT authority races", () => {
     expect(await signedHints(f.db, await f.read())).toEqual([]);
   });
 
-  // Recovery uses the database clock. Exercise the last millisecond of the
-  // actual retry floor regardless of how long delivery and assertions take.
-  async function restartBeforeRetry(floor: Date | null) {
-    if (!floor) throw Error("missing retry floor");
-    await installReadClock(floor.getTime() - 1);
+  async function installRecoveryClock(now: number) {
+    const advance = await installReadClock(now);
     await writer.query(`
       CREATE FUNCTION pat_test_clock.now() RETURNS timestamptz LANGUAGE SQL AS
       $$ SELECT pat_test_clock.clock_timestamp() $$
     `);
+    return advance;
+  }
+
+  // Exercise the last millisecond of the actual retry floor regardless of
+  // how long delivery and assertions take.
+  async function restartBeforeRetry(floor: Date | null) {
+    if (!floor) throw Error("missing retry floor");
+    await installRecoveryClock(floor.getTime() - 1);
     try {
       await machine().restart();
       await machine().drain();
@@ -5872,6 +5877,59 @@ describePostgres("account Git PAT authority races", () => {
         .map((i) => i.taskId),
     ).toEqual([b.taskId]);
   });
+
+  it.each(["refresh", "reconnect"] as const)(
+    "pinned CI %s catches a missed retry beyond a completed pending window",
+    async (recover) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const f = await pinnedFixture("gitlab");
+      await f.activate();
+      const m = machine();
+      const inputs = async () =>
+        (await f.db.select().from(pendingAgentInputs))
+          .filter((r) => r.integrationDeliveryId)
+          .map((r) => r.taskId);
+      // End at the connected runtime's current time, inside its live lease.
+      const now = Date.now();
+      const start = now - 25 * 60 * 60_000;
+      await writer.query("update forge_ci_head_states set due_at=$1", [new Date(start)]);
+      const advance = await installRecoveryClock(start);
+      try {
+        const sample = pipeline(12);
+        f.replies.push({
+          ...sample,
+          items: sample.items.map((i) => ({ ...i, conclusion: null, status: "in_progress" })),
+          settlements: [],
+        });
+        await m.drain();
+        const pending = await f.read();
+        expect(pending.pendingSince).toEqual(new Date(start));
+        if (!pending.dueAt) throw Error("missing safety poll");
+        await advance(pending.dueAt.getTime() + 1);
+        f.replies.push(sample);
+        await m.drain();
+        expect(await f.pr()).toMatchObject({ ci_build: "success" });
+        expect(await f.read()).toMatchObject({
+          inventoryStatus: "passed",
+          pendingSince: null,
+          pendingFingerprint: null,
+          dueAt: null,
+        });
+        expect(await inputs()).toEqual([]);
+        await advance(now);
+        for (let i = 0; i < 2; i++) {
+          f.replies.push(failedPipeline(13));
+          await m[recover]();
+          await m.drain();
+          expect(await f.pr()).toMatchObject({ ci_build: "failure", ciRun: { pipelineId: 13 } });
+          expect(await inputs()).toEqual([f.taskId]);
+        }
+        expect(f.mrReads).toEqual([7, 7, 7, 7]);
+      } finally {
+        await reader.query("RESET search_path");
+      }
+    },
+  );
 
   it.each([false, true])(
     "pinned CI honors the safety stop for a stale sibling after partial settlement (terminal demand: %s)",

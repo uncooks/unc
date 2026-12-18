@@ -997,10 +997,21 @@ export async function settlePinnedCi(
         );
       }
       const branch = row.observedBranches.length === 1 ? (row.observedBranches[0] ?? null) : null;
+      // A terminal aggregate can still have a lagging MR or an outstanding hint.
+      // End the stall clock only when the entire read is covered.
+      const unsettled =
+        held.size > 0 ||
+        unverified ||
+        (!missing && !!displaced?.size) ||
+        (remaining.length > 0 && read.status === "ok") ||
+        emptyHold ||
+        status === "pending";
+      const covered = !unsettled && (settled === true || status === "empty");
       // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Pinned aggregate, exact artifact changes and terminal receipt share this transaction.
       await tx
         .update(heads)
         .set({
+          ...(gitlab && covered ? { pendingFingerprint: null, pendingSince: null } : {}),
           inventoryStatus: keepEmpty
             ? "empty"
             : commonHeld
@@ -1062,19 +1073,11 @@ export async function settlePinnedCi(
         if (owner.attempt) await armTaskDueWork(tx, owner.taskId);
       }
       let next: DueWorkOutcome = { next: null };
-      let covered = false;
       if (missing && gitlab) {
         // Deliberate stop, not an interrupted lease. Only new demand can
         // rearm this missing commit; the original signed obligations survive.
         next = await scheduleUnsettledHead(tx, row, "missing_commit", CI_PENDING_SAFETY_MS, false);
-      } else if (
-        held.size ||
-        unverified ||
-        (!missing && displaced?.size) ||
-        (remaining.length && read.status === "ok") ||
-        emptyHold ||
-        status === "pending"
-      ) {
+      } else if (unsettled) {
         const key = displaced?.size
           ? "displaced"
           : held.size
@@ -1092,7 +1095,6 @@ export async function settlePinnedCi(
           current.owners.length > 0,
         );
       } else if (status === "unknown") next = { retryable: "ci_inventory_unknown" };
-      else covered = settled === true || status === "empty";
       for (const pin of new Map(owners.map((o) => [o.pin.remoteId, o.pin])).values())
         await finishRemoteFence(tx, pin);
       if (!isCurrentCiRead(current.row, row, await dueWorkTime(tx))) throw new StaleCiRead();
