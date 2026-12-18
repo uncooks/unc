@@ -42,7 +42,8 @@ function checkBounds(plans: Measurement[], discovery: boolean) {
     expect(Reflect.get(plan, "Temp Read Blocks")).toBe(0);
     expect(Reflect.get(plan, "Temp Written Blocks")).toBe(0);
     for (const node of nodes(plan)) {
-      const relation = node["Relation Name"];
+      // Bitmap leaves can walk dead entries invisible to the heap scan.
+      const relation = node["Relation Name"] ?? node["Index Name"];
       const loops = node["Actual Loops"];
       if (!loops) continue;
       expect(
@@ -92,14 +93,18 @@ export async function measureRepair<T>(
     const nested = client.getTransactionStatus() === "T";
     await raw(nested ? "SAVEPOINT pre_action" : "BEGIN");
     try {
+      // Scalar claim includes the returned row lookup. Record the subsequent
+      // provider, task and settlement work separately from its planner budget.
+      const leased = plans.findIndex((p) => lease.test(p.sql));
+      const inClaim = leased === -1 || plans.length === leased + 1;
       const memory =
-        sql.includes("task_input_mailbox") && label.includes("scalar")
+        inClaim && relations && sql.includes("task_input_mailbox")
           ? must(
               (await raw<Row>("EXPLAIN (GENERIC_PLAN,MEMORY,FORMAT JSON) " + sql)).rows[0],
               "generic",
             )["QUERY PLAN"][0].Planning["Memory Used"]
           : undefined;
-      if (relations) {
+      if (relations && inClaim) {
         // Replay the reached binds with the structural guard independently
         // of the default-planner execution, including the ad hoc task claim.
         await raw("SAVEPOINT structural; SET LOCAL enable_seqscan=off; SET LOCAL jit=off");
@@ -139,7 +144,7 @@ export async function measureRepair<T>(
         Reflect.apply(target, receiver, args) as Promise<import("pg").QueryResult> | undefined;
       if (
         !/^\s*(select|update|with|insert|delete)/i.test(sql) ||
-        !/integration_inbox|task_input_mailbox|identity_hold_id|integration_receipts|accounts|advisory/i.test(
+        !/integration_inbox|integration_outbox|task_input_mailbox|identity_hold_id|integration_receipts|accounts|advisory/i.test(
           sql,
         )
       )
@@ -159,10 +164,17 @@ export async function measureRepair<T>(
     expect(plans.length, label).toBeGreaterThan(0);
     if (relations) {
       expect(planIssues, label).toEqual([]);
-      expect(plans.length).toBe(label.endsWith("late") || label.endsWith("idle") ? 3 : 2);
       expect(plans.filter((p) => lease.test(p.sql))).toHaveLength(1);
+      const claimEnd = plans.findIndex((p) => lease.test(p.sql)) + 2;
+      if (label.endsWith("hit")) {
+        // Exhaustion miss, optional idle witness, lease and returned head.
+        expect(
+          plans.slice(0, claimEnd).map((p) => p.plan["Actual Rows"]),
+          label,
+        ).toEqual(label.includes("idle") ? [0, 1, 1, 1] : [0, 1, 1]);
+      } else expect(plans.length).toBe(label.endsWith("late") || label.endsWith("idle") ? 3 : 2);
       const queues = ["task_input_mailbox", "integration_inbox_deliveries", "integration_inbox"];
-      for (const { plan, sql } of plans) {
+      for (const { plan, sql } of plans.slice(0, claimEnd)) {
         expect(blocks(plan), label).toBeLessThanOrEqual(100);
         if (!label.startsWith("100 ")) expectBoundedScans(plan, queues, 20);
         else {

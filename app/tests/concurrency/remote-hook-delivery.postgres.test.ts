@@ -2896,9 +2896,14 @@ describePostgres("remote webhook transport", () => {
           expect(await first.db.$count(integrationSubjects)).toBe(0);
         },
       );
-    it.each(["before", "after"] as const)(
-      "identity journey GitHub deletion admitted %s expiry preserves the terminal receipt",
-      async (timing) => {
+    it.each([
+      { timing: "before", size: 0 },
+      { timing: "after", size: 0 },
+      { timing: "after", size: 100 },
+      { timing: "after", size: 10000 },
+    ])(
+      "identity journey GitHub deletion admitted $timing expiry preserves the terminal receipt ($size)",
+      async ({ timing, size }) => {
         const h = await identityFixture("github");
         await h.elect("c");
         const raw = comment(65, 872, "@unc implement held command");
@@ -2931,11 +2936,23 @@ describePostgres("remote webhook transport", () => {
           "delete",
         );
         expect(deletion.createProjectId).toBe("b");
+        if (size) expect(await first.db.$count(integrationOutbox)).toBe(1);
         await agePrompts();
         await first.query(
           "update integration_inbox_deliveries set due_at=now()-interval '1 second' where status='pending'",
         );
-        await processStagedForgeDelivery(second.db, deletion.id);
+        if (size) {
+          await repairHistory(size - 2);
+          await measureRepair(second, size + " retained deletion", () =>
+            processStagedForgeDelivery(second.db, deletion.id),
+          );
+          expect(
+            await first.db.$count(
+              integrationInboxDeliveries,
+              eq(integrationInboxDeliveries.accountId, accountId),
+            ),
+          ).toBe(3);
+        } else await processStagedForgeDelivery(second.db, deletion.id);
         await expectDisposition(copy, withdrawn);
         await expectDisposition(deletion, withdrawn);
         await expectDisposition(h.held, { decision: "refused", reason: "identity_expired" });
@@ -2943,8 +2960,14 @@ describePostgres("remote webhook transport", () => {
           (await first.db.select().from(integrationSubjects))[0]?.winningContent?.retractedOriginal,
         ).toBeTruthy();
         await h.link();
-        await processPending();
-        expect(await first.db.$count(tasks)).toBe(0);
+        if (size) {
+          expect(await first.db.$count(integrationOutbox)).toBe(0);
+          expect(await first.db.$count(tasks, eq(tasks.projectId, "b"))).toBe(0);
+          expect(await first.db.$count(tasks, eq(tasks.projectId, "c"))).toBe(0);
+        } else {
+          await processPending();
+          expect(await first.db.$count(tasks)).toBe(0);
+        }
       },
     );
     it.each(["held", "copy first", "transport", "direct retry", "native retry"] as const)(
@@ -6698,6 +6721,83 @@ describePostgres("remote webhook transport", () => {
       return history;
     }
 
+    it.each([100, 10000].flatMap((size) => ["idle", "per-task"].map((path) => ({ size, path }))))(
+      "staged recovery scalar $path eligible original $size",
+      async ({ size, path }) => {
+        await repairHistory(size);
+        const { scaffoldTask } = await import("../helpers/fixtures");
+        const ready = await scaffoldTask(first.db, { withWorker: false });
+        const db = second.db;
+        const { registerFixtureProvider, fixtureOccurrence, admitPreparedInboxOccurrence } =
+          await import("../helpers/fixture-provider");
+        const { insertFixtureCredential } = await import("../helpers/fixture-authority");
+        registerFixtureProvider();
+        const key = randomUUID();
+        await insertFixtureCredential(first.db, {
+          id: key,
+          label: "late",
+          projectId: ready.projectId,
+        });
+        const input = fixtureOccurrence(ready.accountId, key);
+        const admitted = await first.db.transaction((tx) =>
+          admitPreparedInboxOccurrence(tx, input),
+        );
+        const id = must(admitted.deliveryId, "late scalar delivery");
+        await first.query("update task_states set phase='plan' where task_id=$1", [ready.taskId]);
+        await first.query(
+          "update integration_inbox_deliveries set status='settled',settled_at=now(),due_at=null,task_id=$2,destination_project_id=$3,decision='followup' where id=$1",
+          [id, ready.taskId, ready.projectId],
+        );
+        await first.query(
+          "update integration_receipts set decision='followup',task_id=$2 where id=$1",
+          [admitted.receiptId, ready.taskId],
+        );
+        await first.query(
+          `insert into task_input_mailbox(id,task_id,delivery_id,sequence,payload,sender,due_at)
+          values($1,$2,$1,100001,'late scalar input','{}',now()-interval '1 minute')`,
+          [id, ready.taskId],
+        );
+        await installRepairIndexes(first);
+        const job = createIntegrationMailboxJob(db);
+        let leased: Awaited<ReturnType<typeof job.claim>> = [];
+        const probe = async (...args: Parameters<typeof job.claim>) => {
+          leased = await job.claim(...args);
+          return leased;
+        };
+        const scheduler = await import("@/server/scheduler/due-work");
+        const unregister = scheduler.registerDueWorkJob({ ...job, claim: probe });
+        try {
+          const measured = await measureRepair(second, size + " scalar " + path + " hit", () =>
+            deferredPendingInputTargets.run(new Set(), async () => {
+              if (path === "per-task") return drainTaskInputMailbox(ready.taskId, db);
+              expect(await scheduler.idleDueWorkPollForTests(db, job.name, new Date())).toBe(true);
+
+              const head = must(leased[0], "head");
+              expect(head.id).toBe(id);
+              await job.complete(head, await job.run(head));
+            }),
+          );
+          expect(measured.plans.find((p) => /claimed as/i.test(p.sql))?.plan["Actual Rows"]).toBe(
+            1,
+          );
+        } finally {
+          unregister();
+        }
+        expect(
+          await first.query(
+            "select id from task_input_mailbox where id=$1 and drained_at is not null and claim_token is null and due_at is null",
+            [id],
+          ),
+        ).toEqual([{ id }]);
+        expect(
+          await first.query(
+            `select p.payload from integration_inbox_deliveries d join pending_agent_inputs p
+          on p.id=d.pending_input_id and p.integration_delivery_id=d.id where d.id=$1 and d.decision='followup'`,
+            [id],
+          ),
+        ).toEqual([{ payload: "late scalar input" }]);
+      },
+    );
     it.each([100, 10000])("staged recovery plans: mailbox %i", async (size) => {
       const { scaffoldTask } = await import("../helpers/fixtures");
       const ready = await scaffoldTask(first.db, { withWorker: false });
@@ -6827,29 +6927,7 @@ describePostgres("remote webhook transport", () => {
 
     it.each([100, 10000])(
       "staged recovery plans: pending prompt after linked input rearm %i",
-      async (size) => {
-        const h = await identityFixture("github");
-        await h.link();
-        await h.poll();
-        const linked = must((await deliveries())[0], "linked");
-        expect(linked.status).toBe("pending");
-        const prompt = await h.journal();
-        expect(prompt).toMatchObject({ status: "pending", identityHoldId: linked.id });
-        await first.query(
-          "update integration_inbox_deliveries set input_rearmed_at=now(),due_at=null where id=$1",
-          [linked.id],
-        );
-        await repairHistory(size);
-        const { promptLinkingUnavailable } = await import("@/server/integrations/forge/prompt");
-        const lookup = await measureRepair(second, size + " rearmed prompt", () =>
-          promptLinkingUnavailable(second.db, prompt),
-        );
-        expect(lookup.result).toBe(false);
-        expect(lookup.plans).toHaveLength(1);
-        expect(lookup.plans[0]?.binds[0]).toBe(linked.id);
-        expect(lookup.plans[0]?.plan["Actual Rows"]).toBe(1);
-        expect(await h.journal()).toEqual(prompt);
-      },
+      (size) => exerciseDrain("github", "rearm", undefined, size),
     );
 
     it.each([100, 10000])(
@@ -7212,6 +7290,33 @@ describePostgres("remote webhook transport", () => {
         ).pages.get(source);
         expect(fresh).toHaveLength(1);
         expect(fresh?.[0]?.binds).toEqual([100]);
+      },
+    );
+
+    it.each([100, 10000])(
+      "staged recovery bounds competing expiry inbox checks %i",
+      async (size) => {
+        await repairHistory(size + 1);
+        await first.query(
+          `update integration_inbox_deliveries set identity_expires_at='2020-01-01',
+          identity_key='forge-hold:'||id,status='pending',due_at=null
+          where id in (select id from integration_inbox_deliveries order by id limit 100)`,
+        );
+        await installRepairIndexes(first);
+        const { createStagedForgeDeliveryJob } =
+          await import("@/server/integrations/routing/processor");
+        const db = second.db;
+        const reached = await measureRepair(second, size + " skew expiry", () =>
+          createStagedForgeDeliveryJob(db).claim(db, { limit: 4 }),
+        );
+        expect(reached.result).toEqual([]);
+        const page = must(reached.pages.get("expiry")?.[0], "expiry page");
+        expect(page.plan["Actual Rows"]).toBe(100);
+        expect(
+          nodes(page.plan).some(
+            (node) => node["Relation Name"] === "integration_inbox" && node["Actual Loops"] > 0,
+          ),
+        ).toBe(true);
       },
     );
 
@@ -8020,6 +8125,7 @@ describePostgres("remote webhook transport", () => {
         | "uncertain"
         | "overlap"
         | "lease"
+        | "rearm"
         | "missingEvidence"
         | "cancelLease"
         | "exhaustion"
@@ -8036,6 +8142,7 @@ describePostgres("remote webhook transport", () => {
         | "during"
         | "after",
       result?: "started" | "dropped" | "legacy",
+      historySize?: number,
     ) {
       vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const row = await remote("a", "ra", "shared", provider);
@@ -9083,6 +9190,8 @@ describePostgres("remote webhook transport", () => {
       const late = mode === "started" || mode === "dropped" || mode === "snapshot";
       if (
         mode === "send" ||
+        mode === "missingEvidence" ||
+        mode === "rearm" ||
         mode === "maintainer" ||
         mode === "refuse" ||
         mode === "assignment" ||
@@ -9618,6 +9727,91 @@ describePostgres("remote webhook transport", () => {
         ).toMatchObject([{ deliveryId: frozen.id }]);
         return;
       }
+      if (mode === "rearm") {
+        const [writer] = await first.db
+          .delete(credentialAccounts)
+          .where(eq(credentialAccounts.id, "forge-writer-linked"))
+          .returning();
+        await post(357, "held continuation");
+        const held = must(
+          (await deliveries()).find((d) => d.status === "awaiting_identity"),
+          await reportDeliveries(),
+        );
+        const journal = async () =>
+          must(
+            (
+              await first.db
+                .select()
+                .from(integrationOutbox)
+                .where(eq(integrationOutbox.identityHoldId, held.id))
+            )[0],
+            "pending prompt",
+          );
+        expect((await journal()).status).toBe("pending");
+        await first.db.insert(credentialAccounts).values(must(writer, "writer"));
+        for (const status of ["awaiting_identity", "pending"]) {
+          expect(
+            await first.query(
+              "update integration_inbox_deliveries set due_at=now()-interval '1 second' where id=$1 and status=$2 returning id",
+              [held.id, status],
+            ),
+          ).toEqual([{ id: held.id }]);
+          await deferredPostCommitWork.run([], () =>
+            processStagedForgeDelivery(second.db, held.id),
+          );
+        }
+        const get = async () =>
+          must(
+            (
+              await first.db
+                .select()
+                .from(integrationInboxDeliveries)
+                .where(eq(integrationInboxDeliveries.id, held.id))
+            )[0],
+            "continuation",
+          );
+        const linked = await get();
+        expect(linked.identityKey).toMatch(/^forge-hold:/);
+        expect(linked, await reportDeliveries()).toMatchObject({
+          status: "settled",
+          taskId: task.id,
+        });
+        await close();
+        await finishClose(task.id);
+        expect((await get()).inputRearmedAt).toBeInstanceOf(Date);
+        expect(await get()).toMatchObject({
+          status: "pending",
+          identityKey: linked.identityKey,
+        });
+        const prompt = await journal();
+        expect(prompt.status).toBe("pending");
+        const size = must(historySize, "history size");
+        await repairHistory(size - 1);
+        const { promptLinkingUnavailable } = await import("@/server/integrations/forge/prompt");
+        const db = second.db;
+        const lookup = await measureRepair(second, size + " rearmed prompt", () =>
+          promptLinkingUnavailable(db, prompt),
+        );
+        expect(lookup.result).toBe(false);
+        expect(lookup.plans).toHaveLength(1);
+        expect(lookup.plans[0]?.binds[0]).toBe(held.id);
+        expect(lookup.plans[0]?.plan["Actual Rows"]).toBe(1);
+        const before = operations.length;
+        const worker = createStagedForgeOutboxDispatchJob(db);
+        await measureRepair(second, size + " prompt disposition", async () => {
+          for (const op of await worker.claim(db, { limit: 1 })) {
+            expect(op.id).toBe(prompt.id);
+            await worker.complete(op, await worker.run(op));
+          }
+        });
+        expect(await journal()).toMatchObject({ id: prompt.id, status: "superseded" });
+        expect(
+          await first.db.$count(integrationOutbox, eq(integrationOutbox.identityHoldId, held.id)),
+        ).toBe(1);
+        expect(operations.slice(before).filter((x) => x.op.type === "postComment")).toEqual([]);
+        expect(inputFrames).toHaveLength(1);
+        return;
+      }
       await post(357, "first");
       if (mode === "maintainer") {
         await drainStagedHead();
@@ -9791,6 +9985,10 @@ describePostgres("remote webhook transport", () => {
           ),
         ).toBe(0);
         await reconnect();
+        await first.db
+          .update(agents)
+          .set({ state: "idle", pid: 42, turnIncarnationId: incarnation })
+          .where(eq(agents.id, agentId));
         await drainEntry(next.id);
         expect(
           await first.db.$count(
@@ -9799,6 +9997,17 @@ describePostgres("remote webhook transport", () => {
           ),
         ).toBe(1);
         expect(await job.claim(db, { limit: 4 })).toEqual([]);
+        const successor = must((await first.db.select().from(pendingAgentInputs))[0], "successor");
+        expect(successor.integrationDeliveryId).toBe(next.deliveryId);
+        expect(await dispatch()).toBe("sent");
+        await verdict(successor.id, "started");
+        expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+        await dispatch();
+        expect(inputFrames).toEqual([
+          expect.stringContaining("get your assignment"),
+          expect.stringContaining("second"),
+        ]);
+        expect(inputFrames.join(" ")).not.toContain("implement first");
         return;
       }
       if (mode === "exhaustion") {

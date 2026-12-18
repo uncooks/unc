@@ -1030,14 +1030,16 @@ const stagedMailMode = (deliveryId: SQL) => sql`(SELECT i.access_target#>>'{froz
   FROM integration_inbox i WHERE i.id=(SELECT d.inbox_id FROM integration_inbox_deliveries d WHERE d.id=${deliveryId}))`;
 
 const unarmed = sql`drained_at IS NULL AND due_at IS NULL AND retry_gave_up_at IS NULL`;
-const settledPage = sql`, settled AS MATERIALIZED (
-  SELECT id,inbox_id FROM integration_inbox_deliveries
-  WHERE id=ANY(ARRAY(SELECT delivery_id FROM page)) AND status='settled')`;
+// Key before filtering status: a sparse settled index can still contain
+// a full history of dead entries after retention removes the originals.
+const deliveryPage = sql`, originals AS MATERIALIZED (
+  SELECT id,inbox_id,status FROM integration_inbox_deliveries
+  WHERE id=ANY(ARRAY(SELECT delivery_id FROM page)))`;
 const eligibleMail = sql`page.claim_token IS NULL
   AND page.task_id IN (SELECT task_id FROM task_states
     WHERE task_id=ANY(ARRAY(SELECT task_id FROM page)) AND phase NOT IN ('setup','closed'))
-  AND page.delivery_id IN (SELECT id FROM settled
-    WHERE (inbox_id IN (${remoteInboxIds(sql`settled`)})) IS TRUE)
+  AND page.delivery_id IN (SELECT id FROM originals
+    WHERE status='settled' AND (inbox_id IN (${remoteInboxIds(sql`originals`)})) IS TRUE)
   AND (page.task_id,page.delivery_id) NOT IN (
     SELECT task_id,integration_delivery_id FROM pending_agent_inputs
     WHERE integration_delivery_id=ANY(ARRAY(SELECT delivery_id FROM page)))`;
@@ -1047,14 +1049,14 @@ const mailPage = stagedRepairPage({
   fields: sql`task_id, delivery_id, claim_token`,
   predicate: sql`presentation->'obligation' IS NOT NULL AND ${unarmed}`,
   key: sql`sequence`,
-  children: settledPage,
+  children: deliveryPage,
   eligible: eligibleMail,
 });
 const missingEvidencePage = stagedRepairPage({
   table: sql`task_input_mailbox`,
   fields: sql`task_id, delivery_id, claim_token, (${unarmed} AND presentation->'obligation' IS NULL) AS missing`,
   predicate: sql`true`,
-  children: settledPage,
+  children: deliveryPage,
   eligible: sql`page.missing AND ${eligibleMail}`,
 });
 
