@@ -73,12 +73,14 @@ export async function taskLinkMetadata(
   if (binding.kind === "legacy")
     return {
       ...binding.summary,
+      bound: binding.hasRepository,
       defaultBranch: task.baseBranch ?? binding.summary.defaultBranch,
       forgeRepoId: null,
     };
-  if (binding.kind !== "pinned" || task.goalTaskId !== null) return null;
+  if (binding.kind !== "pinned") return null;
   return {
-    repoUrl: remoteWebUrl(binding.savedUrl),
+    bound: true,
+    repoUrl: task.goalTaskId === null ? remoteWebUrl(binding.savedUrl) : null,
     gitProvider: binding.verifiedOwner.provider,
     defaultBranch: binding.baseBranch,
     forgeRepoId: binding.verifiedOwner.repositoryId,

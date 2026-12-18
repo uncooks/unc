@@ -1,3 +1,4 @@
+import { taskLinkMetadata } from "@/server/git/task-repository-metadata";
 import * as metadata from "@/server/git/project-repository-metadata";
 import { pinConvertedTask } from "../helpers/converted-task";
 import { observeTestDatabase } from "../helpers/db";
@@ -26,6 +27,7 @@ import {
   agents,
   events,
   pendingAgentInputs,
+  projectGitRemotes,
   members,
   runtimes,
   taskEffects,
@@ -134,10 +136,24 @@ describe("versioned task heavy slices", () => {
         const read = async () =>
           (await caller.taskMetaSlice({ projectId: f.projectId, taskId: f.taskId })).repository;
         expect(await read()).toMatchObject({
+          bound: true,
           repoUrl: a.repoUrl,
           defaultBranch: "main",
           forgeRepoId: "7",
         });
+        const [pinned] = await db.select().from(tasks).where(eq(tasks.id, f.taskId));
+        if (!pinned) throw new Error("missing pinned task");
+        expect(
+          await taskLinkMetadata(observed, { ...pinned, goalTaskId: "local-goal" }),
+        ).toMatchObject({
+          bound: true,
+          repoUrl: null,
+        });
+        await db
+          .update(projectGitRemotes)
+          .set({ repositoryConflictRevision: crypto.randomUUID() })
+          .where(eq(projectGitRemotes.id, a.id));
+        expect(await read()).toBeNull();
         await db
           .update(tasks)
           .set({ remoteId: b.id, baseBranch: "release" })

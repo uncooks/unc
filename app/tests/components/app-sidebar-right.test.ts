@@ -979,27 +979,32 @@ describe("historical branch row", () => {
     expect(html).not.toContain("animate-spin");
   });
 
-  it("keeps a retained branch readable after the project loses its repository", () => {
+  it("keeps PR and branch history after the last remote retires", () => {
     const older = { ...branch, id: "b-0", createdAt: new Date("2026-09-16T10:00:00Z") };
     const pr: SidebarArtifact = { ...branch, id: "p-1", type: "pr", title: "Fix", prNumber: 7 };
     const withBranch = partitionArtifacts([branch, older]).git;
-    // The PR is not drawn without Git controls, so it must not hide the branch.
     const withPr = partitionArtifacts([pr, branch, older]).git;
     expect(withPr).toMatchObject({ pr, branch });
-    const none = partitionArtifacts([pr]).git;
+    const onlyPr = partitionArtifacts([pr]).git;
     expect(taskSidebarGitSection({ hasCodeRepo: true, git: withBranch })).toEqual({
       kind: "full",
     });
-    expect(taskSidebarGitSection({ hasCodeRepo: true, git: none })).toEqual({ kind: "full" });
+    expect(taskSidebarGitSection({ hasCodeRepo: true, git: onlyPr })).toEqual({ kind: "full" });
     expect(taskSidebarGitSection({ hasCodeRepo: false, git: withBranch })).toEqual({
-      kind: "retained-branch",
+      kind: "history",
+      pr: null,
       branch,
     });
     expect(taskSidebarGitSection({ hasCodeRepo: false, git: withPr })).toEqual({
-      kind: "retained-branch",
+      kind: "history",
+      pr,
       branch,
     });
-    expect(taskSidebarGitSection({ hasCodeRepo: false, git: none })).toBeNull();
+    expect(taskSidebarGitSection({ hasCodeRepo: false, git: onlyPr })).toEqual({
+      kind: "history",
+      pr,
+      branch: null,
+    });
   });
 
   it("shows the open as busy, with a spinner in the icon slot, while it verifies", () => {
@@ -1090,6 +1095,26 @@ describe("PR row CI progress", () => {
     );
   }
 
+  it("links verified GitHub PR and checks despite path capitalization", () => {
+    const refData = {
+      headSha: "abc123",
+      ci_test: "success",
+      repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
+    };
+    const prUrl = "https://github.com/Acme/Widget/pull/42";
+    const html = renderToStaticMarkup(
+      createElement(ArtifactRow, {
+        artifact: { id: "pr", type: "pr", title: "PR", prNumber: 42, prUrl, refData },
+        onSelect: vi.fn(),
+        gitProvider: "github",
+        repoUrl: "https://github.com/acme/widget",
+        forgeRepoId: "7",
+        prStatus: derivePrStatus(refData, undefined),
+      }),
+    );
+    expect(html).toContain(`href="${prUrl}"`);
+    expect(html).toContain('href="https://github.com/acme/widget/commit/abc123/checks"');
+  });
   it("keeps both anchors inert without the task repository witness", () => {
     const ref = {
       ...runningRefData,

@@ -686,7 +686,7 @@ describe("drainRetentionJobs", () => {
     expect(await db.select().from(taskAttachments)).toEqual([]);
     expect(
       vi.mocked(cleanupTaskWorktrees).mock.calls.map(([, id, repoUrl]) => [id, repoUrl]),
-    ).toEqual(owners.map((member) => [member.taskId, `https://example.com/${member.projectId}`]));
+    ).toEqual(owners.map((member) => [member.taskId, null]));
   });
 
   it.each(["oldest-first", "newest-first"] as const)(

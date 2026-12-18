@@ -30,3 +30,19 @@ export function effectiveGitEndpoint(input: string): URL {
   if (port !== null) url.port = port;
   return url;
 }
+
+/** Compare a provider PR path after the caller validates both endpoints. */
+export function samePullRequestPath(pr: URL, repo: URL, provider: "github" | "gitlab") {
+  const path = pr.pathname.match(
+    provider === "github" ? /^(.*)\/pull\/\d+\/?$/ : /^(.*)\/-\/merge_requests\/\d+\/?$/,
+  )?.[1];
+  return (
+    pr.origin === repo.origin &&
+    path !== undefined &&
+    path.toLowerCase() ===
+      repo.pathname
+        .replace(/\/+$/, "")
+        .replace(/\.git$/i, "")
+        .toLowerCase()
+  );
+}

@@ -129,7 +129,6 @@ import {
   ComposerSendAvailabilityProvider,
   useComposerSendAvailability,
 } from "@/components/chat-composer";
-import { showGitControls } from "@/lib/task-ui-capabilities";
 import { taskSupportsValidation, validationAttemptHint } from "@/lib/validation-effort";
 import { useTaskEntity } from "@/hooks/use-task-entity-cache";
 import { planValidationChip, planValidationSummary } from "@/lib/validation-dot";
@@ -363,7 +362,6 @@ export const TaskChatView = memo(function TaskChatView({
 
   // Server-side last-used runtime pref
   const { data: savedRuntimePref } = trpc.runtimePref.get.useQuery({ projectId });
-  const { data: project } = trpc.project.get.useQuery({ id: projectId });
   const taskRepo = heavySlices.repository;
   const isCreated = snapshot?.taskState.phase === "setup";
   const pendingPlan = snapshot?.pendingPlan ?? null;
@@ -1620,8 +1618,7 @@ export const TaskChatView = memo(function TaskChatView({
     hasValidator &&
     snapshot != null &&
     taskSupportsValidation(task) &&
-    (!codeDelivery ||
-      showGitControls({ deliveryCode: task.deliveryCode, repoUrl: project?.repoUrl ?? null })) &&
+    (!codeDelivery || taskRepo?.bound === true) &&
     snapshot.taskState.phase === "assess" &&
     (snapshot.taskState.assessMode === "deliverable" ||
       (snapshot.taskState.assessMode === "dormant" && snapshot.resultReviewTarget != null));

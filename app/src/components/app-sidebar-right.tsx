@@ -1,5 +1,6 @@
 "use client";
 
+import { samePullRequestPath } from "@/lib/git-endpoint";
 import { useToolchainsPreparing } from "@/hooks/use-toolchains-preparing";
 
 import { getVerifiedSealingKey } from "@/lib/kbs-account-key";
@@ -443,11 +444,7 @@ export function agentErrorTooltip(
 }
 
 import { useUncLink } from "@/contexts/unc-link";
-import {
-  shouldCheckGoalBaseBranch,
-  showGitControls,
-  baseBranchValidation,
-} from "@/lib/task-ui-capabilities";
+import { shouldCheckGoalBaseBranch, baseBranchValidation } from "@/lib/task-ui-capabilities";
 import {
   agentDisplayState,
   agentStateLabel,
@@ -1167,19 +1164,17 @@ function repoWebBase(repoUrl: string): string {
   return repoUrl.replace(/\.git$/i, "").replace(/\/$/, "");
 }
 
-/**
- * Which Git section the task sidebar draws. Actions, counts, the PR and
- * commits need the Git controls (a task that delivers code in a project with a
- * current repository); a pushed branch is history and stays readable without
- * them. The PR is not drawn there, so it cannot stand in for the branch.
- */
+/** PR and pushed-branch history survive loss of checkout eligibility. */
 export function taskSidebarGitSection(input: {
   hasCodeRepo: boolean;
   git: PartitionedArtifacts["git"];
-}): { kind: "full" } | { kind: "retained-branch"; branch: SidebarArtifact } | null {
+}):
+  | { kind: "full" }
+  | { kind: "history"; branch: SidebarArtifact | null; pr: SidebarArtifact | null }
+  | null {
   if (input.hasCodeRepo) return { kind: "full" };
-  const branch = input.git.branch;
-  return branch ? { kind: "retained-branch", branch } : null;
+  const { branch, pr } = input.git;
+  return branch || pr ? { kind: "history", branch, pr } : null;
 }
 
 /**
@@ -2686,12 +2681,7 @@ function TaskRightSidebar() {
       })
     : null;
   const projectGit = heavySlices.repository;
-  const hasCodeRepo = data
-    ? showGitControls({
-        deliveryCode: data.task.deliveryCode,
-        repoUrl: projectRow?.repoUrl ?? null,
-      })
-    : false;
+  const hasCodeRepo = data?.task.deliveryCode === "required" && projectGit?.bound === true;
   const filteredArtifacts =
     filterAgentId != null
       ? artifactList.filter(
@@ -3846,19 +3836,29 @@ function TaskRightSidebar() {
 
       {/* History outlives the project's repository: a pushed branch stays
           readable, and opens only if its original repository still verifies. */}
-      {!!data && gitSection?.kind === "retained-branch" && (
+      {!!data && gitSection?.kind === "history" && (
         <section>
           <div className="flex items-center justify-between mb-1.5">
             <h3 className="sect">Git</h3>
           </div>
           <div className="flex flex-col gap-0.5">
-            <ArtifactRow
-              artifact={gitSection.branch}
-              onSelect={openArtifact}
-              gitProvider={null}
-              repoUrl={null}
-              historicalBranchOwner={projectId && taskId ? { projectId, taskId } : null}
-            />
+            {gitSection.pr && (
+              <ArtifactRow
+                artifact={gitSection.pr}
+                onSelect={openArtifact}
+                gitProvider={null}
+                repoUrl={null}
+              />
+            )}
+            {gitSection.branch && (
+              <ArtifactRow
+                artifact={gitSection.branch}
+                onSelect={openArtifact}
+                gitProvider={null}
+                repoUrl={null}
+                historicalBranchOwner={projectId && taskId ? { projectId, taskId } : null}
+              />
+            )}
           </div>
         </section>
       )}
@@ -5055,7 +5055,6 @@ function matchesPrLink(
   try {
     const repo = new URL(repoUrl),
       pr = new URL(url);
-    const prefix = repo.pathname + (provider === "github" ? "/pull/" : "/-/merge_requests/");
     return (
       "provider" in source &&
       source.provider === provider &&
@@ -5065,9 +5064,7 @@ function matchesPrLink(
       source.forgeRepoId === id &&
       !pr.username &&
       !pr.password &&
-      pr.origin === repo.origin &&
-      pr.pathname.startsWith(prefix) &&
-      /^\d+\/?$/.test(pr.pathname.slice(prefix.length))
+      samePullRequestPath(pr, repo, provider)
     );
   } catch {
     return false;

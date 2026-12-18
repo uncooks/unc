@@ -25,6 +25,7 @@ import {
   events,
   pendingAgentInputs,
   projects,
+  projectGitRemotes,
   resultAttempts,
   resultItems,
   resultAttemptPublications,
@@ -1004,26 +1005,38 @@ describe("maybeFireUnsubmittedResultNudge — guards", () => {
 });
 
 describe("maybeFireUnsubmittedResultNudge — wording per delivery shape", () => {
-  it("reminds a required non-code task without implying the project has no repository", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const { s, coord } = await scaffoldIdleCoordinator(db);
-      await updateTaskPolicy(db, s.taskId, {
-        deliveryCode: "not_required",
-        resultRequirement: "required",
-      });
+  it.each([false, true])(
+    "reminds a required non-code task without implying the project has no repository (conflict: %s)",
+    async (conflict) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { s, coord } = await scaffoldIdleCoordinator(db);
+        await updateTaskPolicy(db, s.taskId, {
+          deliveryCode: "not_required",
+          resultRequirement: "required",
+        });
 
-      expect(await maybeFireUnsubmittedResultNudge(db, s.taskId, coord, "ordinary_task")).toBe(
-        true,
-      );
+        if (conflict) {
+          const { installTestCodeTarget } = await import("../helpers/code-target");
+          await installTestCodeTarget(db, s.taskId);
+          const { a } = await pinConvertedTask(db, s);
+          await db
+            .update(projectGitRemotes)
+            .set({ repositoryConflictRevision: crypto.randomUUID() })
+            .where(eq(projectGitRemotes.id, a.id));
+        }
+        expect(await maybeFireUnsubmittedResultNudge(db, s.taskId, coord, "ordinary_task")).toBe(
+          true,
+        );
 
-      const text = textOf((await nudgeEvents(db, s.taskId))[0]);
-      expect(text).toContain("The Result itself is the deliverable.");
-      expect(text).not.toMatch(/branch|pull request|commit|no repository/i);
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
+        const text = textOf((await nudgeEvents(db, s.taskId))[0]);
+        expect(text).toContain("The Result itself is the deliverable.");
+        expect(text).not.toMatch(/branch|pull request|commit|no repository/i);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it.each([false, true])(
     "uses a repository attached before the receipt lock (commit evidence: %s)",

@@ -1,3 +1,4 @@
+import { projectPresenceSql, mountedMetadataMode } from "@/server/git/project-repository-metadata";
 import { readTaskExecutionPaused } from "@/server/task-state/pause-policy";
 import { loadGoalCompletionBlockers } from "@/server/engine/goal-blockers";
 
@@ -163,6 +164,7 @@ export async function maybeFireUnsubmittedResultNudge(
     const [lockedRows] = await tx
       .select({
         state: taskStates,
+        projectHasRepository: projectPresenceSql(mountedMetadataMode),
         ignoredReminder: preRestReminderIgnoredSql(taskId, preRestReminderMode(locked)),
         memoryRepairOnly: terminalMemoryRepairOnlySql(tx, taskId),
       })
@@ -261,7 +263,7 @@ export async function maybeFireUnsubmittedResultNudge(
         : await failingCi(tx, taskId, owed.attemptId, binding);
     const nudgeText = formatUnsubmittedResultNudge({
       subject,
-      projectHasRepository: binding.kind === "pinned" || binding.hasRepository,
+      projectHasRepository: lockedRows.projectHasRepository,
       reason: reasonFor(arm, owed.attemptState),
       recordedCommitsSinceAttempt,
       failingChecks: ci?.failingChecks,
