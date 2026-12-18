@@ -1,3 +1,4 @@
+import { resultCheckoutBinding } from "./publication-intent";
 import { beforeTagOwnerChange } from "@/server/integrations/forge/tag-owner";
 import { continuePinnedPublication, upsertRequestArtifact } from "../push";
 import { reserveArtifactInsert } from "../artifacts";
@@ -296,15 +297,9 @@ async function loadExactPublishOwners(
   )
     return null;
   if (owner.task.remoteId) {
-    const repo = await readTaskPinnedRepository(tx, {
-      accountId: owner.project.accountId,
-      projectId: payload.projectId,
-      taskId: payload.taskId,
-    });
-    const checkout = owner.coordinator.executionRepo;
+    const repo = await resultCheckoutBinding(tx, owner.task, owner.coordinator.executionRepo);
     if (
-      !repo ||
-      repo.repositoryConflictRevision ||
+      repo?.kind !== "pinned" ||
       owner.item.snapshotSourceTaskId !== payload.taskId ||
       owner.attempt.validationStanding === "running" ||
       owner.attempt.validationStanding === "failed" ||
@@ -312,11 +307,8 @@ async function loadExactPublishOwners(
       owner.result.cycle !== owner.state.cycle ||
       owner.item.projectId !== payload.projectId ||
       owner.state.phase === "closed" ||
-      repo.repoUrl !== payload.repoUrl ||
-      repo.gitProvider !== payload.provider ||
-      checkout?.kind !== "git" ||
-      checkout.verifiedOwner?.repositoryId !== repo.forgeRepoId ||
-      checkout.repoUrl !== repo.repoUrl ||
+      repo.savedUrl !== payload.repoUrl ||
+      repo.verifiedOwner.provider !== payload.provider ||
       owner.task.baseBranch !== payload.baseBranch
     )
       return null;

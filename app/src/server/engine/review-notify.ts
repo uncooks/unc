@@ -1,3 +1,4 @@
+import { retainedGitlabMrSql } from "./results/pinned-pr-key";
 import { taskChildRouting } from "@/server/engine/child-routing";
 import { isManagerTask } from "@/lib/manager-task";
 import {
@@ -12,7 +13,7 @@ import {
   raiseNotification,
   type RaiseNotificationInput,
 } from "@/server/notifications/notifications";
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { resultAttemptPublications, taskResults, taskStates, tasks } from "@/server/db/schema";
@@ -50,8 +51,20 @@ export { readReviewReadiness } from "./review-readiness";
  * preview on, so the coordinator gets it exactly when the review notification
  * is issued.
  */
-/** The task columns the review notification reads. */
+// Routing only: even broken journal evidence must reach the locked request
+// gate rather than release a notification from historical badges.
+const retainedMr = sql<boolean>`EXISTS (
+  SELECT FROM artifacts a
+  LEFT JOIN task_results tr ON tr.task_id=a.task_id AND tr.state='open'
+  LEFT JOIN result_attempt_publications rp ON rp.attempt_id=tr.current_attempt_id
+  WHERE a.task_id=tasks.id AND ${retainedGitlabMrSql(sql`a`)}
+    AND CASE WHEN rp.id IS NOT NULL THEN a.pr_number=rp.provider_pull_request_number
+      ELSE a.id=(SELECT id FROM artifacts WHERE task_id=tasks.id AND type='pr'
+        ORDER BY created_at DESC,id DESC LIMIT 1) END
+)`;
+
 const reviewNotifyTaskSelect = {
+  retainedMr,
   id: tasks.id,
   kind: tasks.kind,
   workflowId: tasks.workflowId,
@@ -64,7 +77,10 @@ const reviewNotifyTaskSelect = {
   createdBy: tasks.createdBy,
   title: tasks.title,
 };
-type ReviewNotifyTask = Pick<typeof tasks.$inferSelect, keyof typeof reviewNotifyTaskSelect>;
+type ReviewNotifyTask = Pick<
+  typeof tasks.$inferSelect,
+  Exclude<keyof typeof reviewNotifyTaskSelect, "retainedMr">
+> & { retainedMr: boolean };
 
 export async function maybeNotifyTaskReview(
   db: AppDb,
@@ -132,10 +148,11 @@ export async function maybeNotifyTaskReview(
   // review→running bounce (`resumeTaskFromReview` no longer clears it), so the
   // same ready state is never re-announced. Only the caller that wins the
   // null→now flip actually sends.
+  const machine = options.machine === true || task.retainedMr;
   let sentPush = false;
   if (
     task.ciGreenNotifiedAt == null &&
-    (options.machine || (await readReviewReadiness(db, taskId, state.phaseChangedAt, now)))
+    (machine || (await readReviewReadiness(db, taskId, state.phaseChangedAt, now)))
   ) {
     const url = (await buildTaskPath(db, taskId)) ?? "/";
     sentPush = await claimReviewNotification(
@@ -154,7 +171,7 @@ export async function maybeNotifyTaskReview(
         url,
       },
       options.claimToken,
-      options.machine ? state.phaseChangedAt : undefined,
+      machine ? state.phaseChangedAt : undefined,
     );
   }
 
@@ -226,14 +243,17 @@ async function claimReviewNotification(
               assessMode: taskStates.assessMode,
               cycle: taskStates.cycle,
               phaseChangedAt: taskStates.phaseChangedAt,
+              retainedMr,
             })
             .from(taskStates)
+            .innerJoin(tasks, eq(tasks.id, taskStates.taskId))
             .where(eq(taskStates.taskId, task.id))
             .limit(1);
           if (
             locked?.phase !== "assess" ||
             !(await assessModeAdmitsResultDecision(tx, task.id, locked.assessMode)) ||
             locked.cycle !== cycle ||
+            locked.retainedMr !== task.retainedMr ||
             (notification !== undefined &&
               (machinePhase
                 ? locked.phaseChangedAt.getTime() !== machinePhase.getTime()
@@ -263,6 +283,7 @@ async function claimReviewNotification(
     if (admitted.nudge) await dispatchRunDevServerNudge(db, admitted.nudge);
     return true;
   } catch (error) {
+    if (machinePhase && error instanceof ReviewNotReadyError) return false;
     if (claimToken) throw error;
     // A competing resume, CI projection, notifier, or a readiness change seen
     // under the lock (`ReviewNotReadyError`) rolled the claim back. The caller's
@@ -288,12 +309,11 @@ export async function runReviewNotificationJob(
     });
   } catch (error) {
     if (error instanceof ReviewNotificationTaskBusy) return { retryable: "task_owner_busy" };
-    // A locked readiness hold rolls back the notification, not the scheduler's
-    // retry budget. Settlement may bring the next check forward.
-    if (!machine || !(error instanceof ReviewNotReadyError)) throw error;
+    throw error;
   }
   const [current] = await db
     .select({
+      retainedMr,
       notifiedAt: tasks.ciGreenNotifiedAt,
       phase: taskStates.phase,
       mode: taskStates.assessMode,
@@ -325,7 +345,7 @@ export async function runReviewNotificationJob(
   const anchor = Math.max(current.changedAt.getTime(), publication?.createdAt.getTime() ?? 0);
   const dwell = new Date(anchor + REVIEW_RELEASE_GRACE_MS);
   if (dwell > now) return dwell;
-  if (machine) return new Date(now.getTime() + REVIEW_RELEASE_GRACE_MS);
+  if (machine || current.retainedMr) return new Date(now.getTime() + REVIEW_RELEASE_GRACE_MS);
   return (await readReviewReadiness(db, task.id, current.changedAt, now))
     ? { retryable: "review_notification_no_progress" }
     : null;

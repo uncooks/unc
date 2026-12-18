@@ -1,3 +1,8 @@
+import { taskLinkMetadata } from "@/server/git/task-repository-metadata";
+import * as metadata from "@/server/git/project-repository-metadata";
+import { pinConvertedTask } from "../helpers/converted-task";
+import { observeTestDatabase } from "../helpers/db";
+import { readRoutingTaskSnapshot } from "@/server/integrations/routing/task-snapshot";
 import { TOOLCHAINS_PREPARING_MAX } from "@/server/runtime/toolchains-install-status";
 import { runtimeRouter } from "@/server/trpc/routers/runtime";
 import { taskRouter } from "@/server/trpc/routers/task";
@@ -22,6 +27,7 @@ import {
   agents,
   events,
   pendingAgentInputs,
+  projectGitRemotes,
   members,
   runtimes,
   taskEffects,
@@ -118,6 +124,70 @@ describe("versioned task heavy slices", () => {
     },
   );
 
+  it("projects one visible task pair through edits without reading project Git columns", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const f = await scaffoldTask(db, { withWorker: false });
+      const { a, b } = await pinConvertedTask(db, f);
+      const { db: observed, queries } = observeTestDatabase(pglite);
+      const mode = vi.spyOn(metadata, "mountedMetadataMode", "get").mockReturnValue("remote-only");
+      try {
+        const caller = taskHeavySlicesRouter.createCaller(ctxFor(observed, f.userId, f.accountId));
+        const read = async () =>
+          (await caller.taskMetaSlice({ projectId: f.projectId, taskId: f.taskId })).repository;
+        expect(await read()).toMatchObject({
+          bound: true,
+          repoUrl: a.repoUrl,
+          defaultBranch: "main",
+          forgeRepoId: "7",
+        });
+        const [pinned] = await db.select().from(tasks).where(eq(tasks.id, f.taskId));
+        if (!pinned) throw new Error("missing pinned task");
+        expect(
+          await taskLinkMetadata(observed, { ...pinned, goalTaskId: "local-goal" }),
+        ).toMatchObject({
+          bound: true,
+          repoUrl: null,
+        });
+        await db
+          .update(projectGitRemotes)
+          .set({ repositoryConflictRevision: crypto.randomUUID() })
+          .where(eq(projectGitRemotes.id, a.id));
+        expect(await read()).toBeNull();
+        await db
+          .update(tasks)
+          .set({ remoteId: b.id, baseBranch: "release" })
+          .where(eq(tasks.id, f.taskId));
+        expect(await read()).toMatchObject({
+          repoUrl: b.repoUrl,
+          defaultBranch: "release",
+          forgeRepoId: "8",
+        });
+        await db
+          .update(agents)
+          .set({ executionRepo: null, executionProjectId: null, branchName: "kept" })
+          .where(eq(agents.taskId, f.taskId));
+        const [task] = await db
+          .update(tasks)
+          .set({ remoteId: null, baseBranch: null })
+          .where(eq(tasks.id, f.taskId))
+          .returning();
+        if (!task) throw new Error("missing task");
+        expect(await read()).toBeNull();
+        const snapshot = await db.transaction((tx) => readRoutingTaskSnapshot(tx, task));
+        expect(snapshot).not.toHaveProperty("branch");
+        expect(snapshot).not.toHaveProperty("baseBranch");
+        for (const q of queries)
+          expect(q.sql).not.toMatch(
+            /"projects"\."(?:repo_url|default_branch|git_provider|forge_repo_id|git_token_\w+|webhook_\w+)"/,
+          );
+      } finally {
+        mode.mockRestore();
+      }
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
   it("reports only this task's attached external threads, independently of creation origin", async () => {
     const { db, pglite } = await createTestDatabase();
     try {

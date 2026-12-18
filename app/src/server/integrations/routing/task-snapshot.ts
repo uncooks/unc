@@ -2,9 +2,9 @@ import { and, eq } from "drizzle-orm";
 import type { JsonObject } from "@/lib/json-value";
 import { formatTaskRef } from "@/lib/unc-ref";
 import { projects, tasks, users, workflows } from "@/server/db/schema";
-import { legacyAgentExecutionSnapshot } from "@/server/engine/agent-execution-repo";
+import { readTaskBinding } from "@/server/git/task-repository-metadata";
+import { pinnedRepositoryMatchesSnapshot } from "@/server/git/task-repository";
 import { getCoordinatorAgentForTask } from "@/server/engine/coordinator";
-import { hasRepo } from "@/server/engine/repo";
 import { formatUserWire } from "@/server/ids/wire";
 import type { Tx } from "@/server/task-state/tx";
 import type { RoutingTask } from "./registry";
@@ -15,9 +15,6 @@ export async function readRoutingTaskSnapshot(tx: Tx, task: RoutingTask): Promis
   const [row] = await tx
     .select({
       projectSlug: projects.slug,
-      repoUrl: projects.repoUrl,
-      defaultBranch: projects.defaultBranch,
-      gitProvider: projects.gitProvider,
       user: users.name,
       workflow: workflows.name,
     })
@@ -32,17 +29,26 @@ export async function readRoutingTaskSnapshot(tx: Tx, task: RoutingTask): Promis
     .limit(1);
   if (!row) throw new RoutingRetry("owner_changed");
   const coordinator = await getCoordinatorAgentForTask(tx, task.id);
-  const executionRepo = coordinator?.branchName
-    ? (coordinator.executionRepo ?? (await legacyAgentExecutionSnapshot(tx, task.id)))
-    : null;
-  const baseBranch = task.baseBranch ?? (hasRepo(row) ? row.defaultBranch : null);
+  const executionRepo = coordinator?.executionRepo;
+  const binding = await readTaskBinding(tx, task);
+  const baseBranch =
+    task.baseBranch ??
+    (binding.kind === "legacy" && binding.hasRepository ? binding.summary.defaultBranch : null);
+  const verified =
+    binding.kind === "legacy" ||
+    (binding.kind === "pinned" &&
+      executionRepo &&
+      pinnedRepositoryMatchesSnapshot(binding, executionRepo));
   return {
     id: task.number,
     ref: formatTaskRef(row.projectSlug, task.number),
     title: task.title,
     kind: task.kind,
     source: task.source,
-    ...(coordinator?.branchName && executionRepo?.kind === "git" && !executionRepo.readOnly
+    ...(verified &&
+    coordinator?.branchName &&
+    executionRepo?.kind === "git" &&
+    !executionRepo.readOnly
       ? { branch: coordinator.branchName }
       : {}),
     ...(baseBranch !== null ? { baseBranch } : {}),

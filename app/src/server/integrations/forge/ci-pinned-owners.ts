@@ -18,6 +18,7 @@ import {
   taskStates,
 } from "@/server/db/schema";
 import { authorizesPrArtifactRepository } from "@/server/engine/pr-artifact-repository";
+import { adoptedGitlabMrHostSql, legacyGitlabHost } from "@/server/engine/results/pinned-pr-key";
 import { forgeWireIdSchema } from "@/server/git/schemas";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { missingInstallationPermissions } from "@/server/git/github-app/capabilities";
@@ -42,7 +43,7 @@ type Head = Pick<
   typeof forgeCiHeadStates.$inferSelect,
   "accountId" | "projectIds" | "headSha" | "provider" | "host" | "forgeRepoId"
 >;
-type Artifact = typeof artifacts.$inferSelect;
+type Artifact = typeof artifacts.$inferSelect & { adoptedFromHost?: string };
 type Pin = RemoteAnchor & { projectId: string; remoteId: string; forgeRepoId: string };
 type Coordinates = Pick<Pin, "projectId" | "provider" | "repoUrl" | "forgeRepoId">;
 export function pinnedSource(pin: Coordinates) {
@@ -52,6 +53,12 @@ export function pinnedSource(pin: Coordinates) {
     forgeRepoId: pin.forgeRepoId,
     repoUrl: pin.repoUrl,
   };
+}
+
+/** CI writes compare the frozen stamp of the exact artifact locked at settlement. */
+export function ciArtifactSource(pin: Coordinates, artifact: Artifact) {
+  const source = pinnedSource(pin);
+  return artifact.adoptedFromHost ? { ...source, host: artifact.adoptedFromHost } : source;
 }
 
 /** Failure ledger projection only. Never resolve a credential from this JSON. */
@@ -331,7 +338,8 @@ function branchAtHeadSql(sha: string | SQL) {
 
 function witnessSql(sha: string | SQL, participant: SQL, retention: boolean) {
   const pr = sql`EXISTS (SELECT 1 FROM artifacts a WHERE a.task_id=${tasks.id}
-    AND ${artifactOnPin} AND a.type='pr' AND ${artifactHeadShaSql(sql`a`)}=${sha})`;
+    AND (${artifactOnPin} OR ${adoptedGitlabMrHostSql(sql`a`)}=split_part(r.origin,'://',2))
+    AND a.type='pr' AND ${artifactHeadShaSql(sql`a`)}=${sha})`;
   // PRs qualify independently. A local snapshot alone never owns remote work:
   // linked tasks need their designation; unlinked ones can retain a landed
   // snapshot even after the coordinator branch advances.
@@ -512,8 +520,12 @@ export async function lockedCiOwners(
     const [live] = await (display ? stateQuery : stateQuery.for("update", { noWait: true }));
     if (!live) continue;
     const source = pinnedSource(pin);
+    const logical = legacyGitlabHost(pin.provider, pin.repoUrl, source.host);
     const artifactQuery = tx
-      .select()
+      .select({
+        artifact: artifacts,
+        adoptedHost: logical ? adoptedGitlabMrHostSql(sql`artifacts`) : sql<null>`null`,
+      })
       .from(artifacts)
       .where(
         and(
@@ -524,9 +536,19 @@ export async function lockedCiOwners(
         ),
       )
       .orderBy(asc(artifacts.id));
-    const evidence = (
-      await (display ? artifactQuery : artifactQuery.for("update", { noWait: true }))
-    ).filter((a) => authorizesPrArtifactRepository(a, source));
+    const lockedArtifacts = await (display
+      ? artifactQuery
+      : artifactQuery.for("update", { noWait: true }));
+    const evidence: Artifact[] = [];
+    for (const { artifact, adoptedHost } of lockedArtifacts) {
+      if (authorizesPrArtifactRepository(artifact, source)) evidence.push(artifact);
+      else if (
+        logical &&
+        adoptedHost === source.host &&
+        authorizesPrArtifactRepository(artifact, { ...source, host: logical })
+      )
+        evidence.push({ ...artifact, adoptedFromHost: logical });
+    }
     const hints = evidence.filter(
       (a) =>
         a.type === "pr" &&

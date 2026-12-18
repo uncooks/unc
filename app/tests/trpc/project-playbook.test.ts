@@ -1,4 +1,9 @@
-import { insertProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
+import * as metadata from "@/server/git/project-repository-metadata";
+import {
+  insertProjectRemote,
+  retireProjectRemote,
+  setDefaultProjectRemote,
+} from "@/server/git/project-remotes";
 import { projectRepositoryMetadata } from "@/server/git/project-repository-metadata";
 import * as warmup from "@/server/engine/project-repo-warmup";
 import * as validation from "@/server/git/validate-project-credentials";
@@ -365,6 +370,62 @@ describe("installing from Settings", () => {
         );
       }
       expect((await workflowShapes(db, projectId)).map((w) => w.name)).toEqual(["solo"]);
+    });
+  });
+
+  it("reads only remote metadata through authorized browser and playbook callers", async () => {
+    await withAccount(async ({ db, accountId, userId }, observe) => {
+      const projectId = await create({ db, accountId, userId }, {});
+      const input = {
+        projectId,
+        accountId,
+        state: "attached" as const,
+        gitProvider: "github" as const,
+        origin: "https://github.com",
+        defaultBranch: "main",
+      };
+      await db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          ...input,
+          repoUrl: "https://github.com/team/a",
+          forgeRepoId: "1",
+        }),
+      );
+      const b = await db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          ...input,
+          name: "second",
+          repoUrl: "https://github.com/team/b",
+          forgeRepoId: "2",
+          defaultBranch: "release",
+        }),
+      );
+      await db.transaction((tx) => setDefaultProjectRemote(tx, b));
+      const { db: observed, queries } = observe();
+      const browser = projectRouter.createCaller(ctx(observed, userId));
+      const library = playbookRouter.createCaller(ctx(observed, userId));
+      const mode = vi.spyOn(metadata, "mountedMetadataMode", "get").mockReturnValue("remote-only");
+      try {
+        const expected = { repoUrl: b.repoUrl, defaultBranch: "release" };
+        expect(await browser.get({ id: projectId })).toMatchObject({ ...expected, gitToken: null });
+        expect(await browser.list()).toMatchObject([expected]);
+        expect(await browser.listForAccount({ accountId })).toMatchObject([expected]);
+        expect((await library.listForProject({ projectId })).some((p) => p.id === "solo")).toBe(
+          true,
+        );
+        await expect(library.install({ projectId, playbookId: "solo" })).resolves.toEqual({
+          installed: ["solo"],
+        });
+        await expect(browser.get({ id: ulid() })).rejects.toMatchObject({ code: "NOT_FOUND" });
+        for (const q of queries) {
+          expect(q.sql).not.toMatch(
+            /"projects"\."(?:repo_url|default_branch|git_provider|forge_repo_id|git_token_\w+|webhook_\w+|forge_automation\w*)"/,
+          );
+          expect(q.params).not.toContain("git-token");
+        }
+      } finally {
+        mode.mockRestore();
+      }
     });
   });
 

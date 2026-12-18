@@ -256,7 +256,7 @@ async function checkLockedRetentionInspection(
   // Policy writers lock every closed task of the project. Read the policy again
   // after these locks, rather than taking an earlier snapshot of the owner rows.
   const policyRows = await tx
-    .select({ id: projects.id, days: projects.taskDataRetentionDays, repoUrl: projects.repoUrl })
+    .select({ id: projects.id, days: projects.taskDataRetentionDays })
     .from(projects)
     .innerJoin(accounts, eq(accounts.id, projects.accountId))
     .where(

@@ -1,3 +1,5 @@
+import { observeTestDatabase } from "../helpers/db";
+import { pinConvertedTask } from "../helpers/converted-task";
 import { readCoordinationText } from "../helpers/mcp-text";
 import { seedProjectGitToken } from "../helpers/secrets";
 import { formatTaskSessionClaimForTest } from "../helpers/session-claims";
@@ -143,6 +145,26 @@ describe("get_project", () => {
     }
   });
 
+  it("reports the host pin instead of the new default without reading project Git fields", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const f = await scaffoldTask(db, { withWorker: false, coordinatorState: "idle" });
+      const { a } = await pinConvertedTask(db, f);
+      const { queries } = observeTestDatabase(pglite);
+      expect(await getProject(await coordinatorToken(f))).toMatchObject({
+        repo_url: a.repoUrl,
+        default_branch: "main",
+        git_provider: "github",
+      });
+      expect(queries.length).toBeGreaterThan(0);
+      for (const q of queries)
+        expect(q.sql).not.toMatch(
+          /"projects"\."(?:repo_url|default_branch|git_provider|forge_repo_id|git_token_\w+|webhook_\w+)"/,
+        );
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
   it("reports the host project for an unscoped agent", async () => {
     const { db, pglite } = await createTestDatabase();
     try {

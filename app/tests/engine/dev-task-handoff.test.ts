@@ -536,6 +536,47 @@ describe("existing development handoff records and discovery", () => {
     }
   });
 
+  it("only exposes attached defaults through a live direct handoff grant", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const f = await scaffoldDevTaskHandoff(db, { linked: false });
+      const accountId = f.source.accountId,
+        projectId = f.target.projectId;
+      const { insertProjectRemote, retireProjectRemote } =
+        await import("@/server/git/project-remotes");
+      await db
+        .update(projects)
+        .set({ repoUrl: null, gitProvider: null, defaultBranch: null, forgeRepoId: null })
+        .where(eq(projects.id, projectId));
+      const remote = await db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          projectId,
+          accountId,
+          gitProvider: "github",
+          origin: "https://github.com",
+          repoUrl: "https://github.com/team/target",
+          forgeRepoId: "22",
+          state: "attached",
+          defaultBranch: "stable",
+        }),
+      );
+      const target = async () =>
+        (await listLinkedDevTargets(db, f.session)).find((t) => t.projectId === projectId);
+      expect(await target()).toBeUndefined();
+      await db.insert(projectLinks).values({
+        id: ulid(),
+        accountId,
+        sourceProjectId: f.source.projectId,
+        targetProjectId: projectId,
+      });
+      expect(await target()).toMatchObject({ hasRepo: true, defaultBranch: "stable" });
+      await db.transaction((tx) => retireProjectRemote(tx, remote, "retiring"));
+      expect(await target()).toMatchObject({ hasRepo: false, defaultBranch: null });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("discovers the own project and directly linked targets and records no origin without a source channel", async () => {
     const { db, pglite } = await createTestDatabase();
     try {

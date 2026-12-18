@@ -2,7 +2,10 @@ import { AUTO_PUSH_RETRY_LIMIT, retryPushId } from "./persisted-push";
 import { beforeTagOwnerChange } from "@/server/integrations/forge/tag-owner";
 import { applicableForgeAutomation } from "@/lib/forge-automation";
 import { loadGoalPublicationOwner } from "@/server/task-state/effects/goal-publication-owner";
-import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
+import {
+  pinnedPushCheckoutMatches,
+  taskRepositoryExecutionEnabled,
+} from "@/server/git/task-repository";
 import { isDeepStrictEqual } from "node:util";
 import { normalizeBranchName } from "@/lib/git-ref";
 import { findLinkedForgeActor } from "@/server/git/linked-user";
@@ -486,12 +489,26 @@ function checkoutBase(task: TaskRow, snapshotDefault: string): string | null {
   return base.value;
 }
 
+function pinnedCheckoutTransport(
+  row: Pick<SshPushRow, "projectId" | "repoUrl">,
+  checkout: SshPushExecution,
+  snapshot: typeof agents.$inferSelect.executionRepo,
+) {
+  const owner = {
+    ref: { projectId: row.projectId },
+    savedUrl: row.repoUrl,
+    verifiedOwner: checkout.verifiedOwner,
+  };
+  return pinnedPushCheckoutMatches(owner, snapshot) ? snapshot.effectiveRepoUrl : null;
+}
+
 async function checkoutOwnerMatches(
   db: AppDbOrTx,
   row: SshPushRow,
   lock: boolean,
   options: {
     tokenCheckout?: SshPushExecution;
+    transport?: string;
     historical?: true;
     sshCheckoutOnly?: true;
     sentExecution?: SshPushExecution;
@@ -524,7 +541,10 @@ async function checkoutOwnerMatches(
   const current = sshExecutionFor(task, coordinator);
   if (
     !current ||
-    current.snapshot.repoUrl !== row.repoUrl ||
+    (options.tokenCheckout
+      ? pinnedCheckoutTransport(row, frozen, current.snapshot) !==
+        (options.transport ?? current.snapshot.effectiveRepoUrl)
+      : current.snapshot.repoUrl !== row.repoUrl) ||
     current.snapshot.gitProvider !== row.gitProvider ||
     checkoutBase(task, current.snapshot.defaultBranch) !== row.defaultBranch ||
     current.execution.verifiedOwner.repositoryId !== row.forgeRepoId ||
@@ -857,7 +877,11 @@ export async function insertGitPushRequest(
       sshAgent.branchName !== input.coordinator.branchName)
   )
     return "code_target_repository_mismatch";
-  const repo = ssh?.snapshot ?? requireRepo(input.project);
+  // The attachment URL identifies the durable reservation.
+  const repo = pinned
+    ? await readSshPushIdentityRoute(tx, input.project, task, "nowait")
+    : (ssh?.snapshot ?? requireRepo(input.project));
+  if (!repo) return "code_target_repository_mismatch";
   const defaultBranch = checkoutBase(task, repo.defaultBranch);
   if (defaultBranch === null) return "code_target_repository_mismatch";
   const owner = {
@@ -985,6 +1009,7 @@ export async function gitPushOwnerMatches(
     sshCheckoutOnly?: true;
     sentExecution?: SshPushExecution;
     nonWaiting?: true;
+    transport?: string;
   },
 ): Promise<boolean> {
   if (row.origin === "ssh") return checkoutOwnerMatches(db, row, lock, options);
@@ -993,6 +1018,7 @@ export async function gitPushOwnerMatches(
     return checkoutOwnerMatches(db, row, lock, {
       ...options,
       tokenCheckout: pin.checkout,
+      transport: row.command?.repoUrl ?? options?.transport,
       sshCheckoutOnly: options?.historical ?? options?.sshCheckoutOnly,
     });
   const [converted] = await db
@@ -1264,15 +1290,23 @@ async function prepareTokenPushBinding(
   writer: ResolvedGitCredential,
   anchor?: RemoteAnchor | null,
 ) {
-  const repoUrl = effectiveGitRepoUrl(row.repoUrl);
+  const snapshot = coordinator.executionRepo;
+  const pin = pinnedFence(row);
+  let repoUrl = effectiveGitRepoUrl(row.repoUrl);
+  if (pin) {
+    const transport = pinnedCheckoutTransport(row, pin.checkout, snapshot);
+    if (!transport || (row.command && row.command.repoUrl !== transport))
+      throw new GitPushFenceError("Push execution repository identity changed");
+    repoUrl = row.command?.repoUrl ?? transport;
+  }
   const owner = verifiedRepositoryOwnerSchema.safeParse({
     provider: row.gitProvider,
     forgeOrigin: canonicalVerifiedForgeOrigin(repoUrl, row.gitProvider),
     repositoryId: row.forgeRepoId,
   });
   if (!owner.success) throw new GitPushFenceError("Push repository identity is missing");
-  const snapshot = coordinator.executionRepo;
   if (
+    !pin &&
     row.repoUrl !== repoUrl &&
     (snapshot?.kind !== "git" ||
       snapshot.repoUrl !== row.repoUrl ||
@@ -1738,7 +1772,12 @@ async function driveGitPushInner(
           (row.command ? row.credentialUserFence : candidateCredential?.userFence)?.linkId,
         );
         await lockProjectRow(tx, row.projectId, "no key update", { nonWaiting: true });
-        if (!(await gitPushOwnerMatches(tx, row, true, { nonWaiting: true })))
+        if (
+          !(await gitPushOwnerMatches(tx, row, true, {
+            nonWaiting: true,
+            transport: preparedBinding?.repoUrl,
+          }))
+        )
           throw new GitPushFenceError(GIT_PUSH_OBSOLETE_REASON);
         await finishRemoteFence(tx, anchor, undefined, "read", { branchIndependent: true });
       } else await assertCoverageFence(tx, probeCoverage(expectedProbe));
@@ -1821,7 +1860,10 @@ async function driveGitPushInner(
       if (command.type === "GitPush") {
         if (
           !matchesFrozenTokenCommand(current, command) ||
-          command.repoUrl !== effectiveGitRepoUrl(current.repoUrl) ||
+          command.repoUrl !==
+            (pin
+              ? (current.command?.repoUrl ?? preparedBinding?.repoUrl)
+              : effectiveGitRepoUrl(current.repoUrl)) ||
           command.verifiedOwner.repositoryId !== current.forgeRepoId ||
           command.verifiedOwner.provider !== current.gitProvider ||
           (command.authScheme === "gitlab_oauth" &&
@@ -4364,7 +4406,7 @@ async function sendGitPushRenewalRefusal(
       type: "RefuseGitPushCredentialRenewal",
       pushId: row.id,
       renewalId: input.renewalId,
-      repoUrl: effectiveGitRepoUrl(row.repoUrl),
+      repoUrl: row.command?.repoUrl ?? effectiveGitRepoUrl(row.repoUrl),
     },
     {
       commandId: derivedWireCommandId(`git-push-renewal-refusal:${row.id}:${input.renewalId}`),
@@ -4637,7 +4679,11 @@ const gitPushRenewalOwnerPolicy = defineDispatchOwnerPolicy(
       throw new GitPushFenceError("push is no longer awaiting this credential");
     if (!input.refusal) {
       await assertPinnedSendOwner(tx, locked);
-      if (!locked.renewalCommand) throw new GitPushFenceError("Frozen renewal is missing");
+      if (
+        !locked.renewalCommand ||
+        (pinnedFence(locked) && locked.renewalCommand.body.repoUrl !== locked.command?.repoUrl)
+      )
+        throw new GitPushFenceError("Frozen renewal is missing");
       await assertPushEnvelopes(
         tx,
         locked,

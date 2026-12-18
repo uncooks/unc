@@ -47,6 +47,7 @@ import {
   updateWebhookArtifactInTransaction,
 } from "./artifact-state";
 import {
+  ciArtifactSource,
   availableCiReaders,
   ciReaderAuthority,
   lockedCiTask,
@@ -444,7 +445,7 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
             providerTargetBranch: status.targetBranch,
           }),
           undefined,
-          source,
+          ciArtifactSource(current.owner.pin, artifact),
         );
         // Retire this head only with durable work for the adopted head. A merge
         // between polls needs a new exact request fence, never S's designation.
@@ -472,7 +473,7 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
             "poll-base:" + id + ":" + claim.token,
             (data) => ({ ...data, providerTargetBranch: status.targetBranch }),
             undefined,
-            source,
+            ciArtifactSource(current.owner.pin, artifact),
           );
       } else if (!advanced && status.state !== "open") {
         const at = status.state === "merged" ? status.mergedAt : status.closedAt;
@@ -594,7 +595,15 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
         await publish();
       }
       await armTaskDueWork(tx, r.taskId);
-      await declareTaskEntitySources(tx, r.taskId, ["integration_inbox_deliveries"]);
+      // An adopted artifact's CI projection includes the exact request verdict,
+      // even when conflict nudges leave its stored badges untouched.
+      await declareTaskEntitySources(
+        tx,
+        r.taskId,
+        artifact?.adoptedFromHost
+          ? ["integration_inbox_deliveries", "artifacts.ci"]
+          : ["integration_inbox_deliveries"],
+      );
       await finishRemoteFence(tx, owner.pin);
       // Terminal ingress can ignore a close while Result settlement is active.
       // Keep the recurring poll until the locked task actually closes.

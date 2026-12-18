@@ -20,6 +20,7 @@ const harness = await vi.hoisted(async () => {
   return shallowHooks();
 });
 const fakes = vi.hoisted(() => ({
+  openCommit: vi.fn(),
   update: vi.fn(),
   setTaskKind: vi.fn(),
   setWorkflowId: vi.fn(),
@@ -105,7 +106,11 @@ vi.mock("@/hooks/use-task-entity-cache", () => ({
 }));
 vi.mock("@/hooks/use-task-heavy-slices", () => ({
   useTaskHeavySlices: () => ({
+    repository: sidebarRepository,
+
     data: {
+      artifacts: sidebarArtifacts,
+      prEventStatuses: {},
       task,
       workflowList: workflows,
       taskState: { phase, availableActions: [] },
@@ -146,7 +151,9 @@ vi.mock("@/components/ui/sidebar", () => ({
   useRightSidebar: () => ({ setAvailable: vi.fn(), selectedSubagent: null }),
 }));
 vi.mock("@/contexts/unc-link", () => ({ useUncLink: () => null }));
-vi.mock("@/contexts/diff-drawer", () => ({ useDiffDrawerContext: () => null }));
+vi.mock("@/contexts/diff-drawer", () => ({
+  useDiffDrawerContext: () => ({ openCommit: fakes.openCommit }),
+}));
 vi.mock("@/contexts/task-ui-events", () => ({
   useTaskUiEventsContext: () => ({ events: [], filterAgentId: null }),
 }));
@@ -297,7 +304,13 @@ vi.mock("@/components/providers", () => {
   };
 });
 
-import { AppSidebarRight, GoalModeSections } from "@/components/app-sidebar-right";
+import {
+  AppSidebarRight,
+  ArtifactRow,
+  GoalModeSections,
+  SidebarCommitRows,
+  type SidebarArtifact,
+} from "@/components/app-sidebar-right";
 import { trpc } from "@/components/providers";
 import { TaskSetupView } from "@/components/task-setup-view";
 import {
@@ -499,6 +512,14 @@ const initial = {
   startMode: "plan" as "plan" | "direct",
 };
 let task = initial;
+const pinnedRepository = {
+  bound: true,
+  repoUrl: "https://github.com/o/r",
+  gitProvider: "github",
+  forgeRepoId: "7" as string | null,
+};
+let sidebarRepository: typeof pinnedRepository | null = pinnedRepository;
+let sidebarArtifacts: SidebarArtifact[] = [];
 let replacementStart: { branch: string; headSha: string } | null = null;
 let goalChildCoordinatorConfig: AgentConfig | null = null;
 let loadedWorkflows = workflows;
@@ -638,6 +659,8 @@ beforeEach(() => {
   Object.assign(route, scope);
   access.canEditSettings = true;
   task = { ...initial, workerAgentOverrides: {} };
+  sidebarRepository = pinnedRepository;
+  sidebarArtifacts = [];
   replacementStart = null;
   goalChildCoordinatorConfig = null;
   loadedWorkflows = workflows;
@@ -5766,6 +5789,105 @@ describe("repository pair in a project with remotes", () => {
     await ui.settle();
     expect(fakes.update.mock.calls).toEqual([[{ ...scope, baseBranch: "develop" }]]);
   });
+});
+
+it.each(["missing pin witness", "legacy repoint"])(
+  "keeps an unbound PR beside the live branch and the local diff: %s",
+  (scenario) => {
+    phase = "execute";
+    task = { ...task, deliveryCode: "required" };
+    const common = { agentId: 1, createdAt: new Date(), prNumber: null, prUrl: null };
+    const pr: SidebarArtifact = {
+      ...common,
+      id: "pr",
+      type: "pr",
+      title: "History",
+      prNumber: 1,
+      prUrl: "https://github.com/o/r/pull/1",
+      seq: 3,
+      refData: { ci_test: "failure" },
+    };
+    sidebarArtifacts = [
+      pr,
+      {
+        ...common,
+        id: "branch",
+        type: "branch-pushed",
+        title: "work",
+        seq: 2,
+        refData: { branch: "work" },
+      },
+      {
+        ...common,
+        id: "commit",
+        type: "commit",
+        title: "Fix",
+        seq: 1,
+        refData: { sha: "a".repeat(40) },
+      },
+    ];
+    const frame = harness.mount();
+    const render = () => frame(() => callChild(AppSidebarRight()));
+    const rows = (view: ReactNode) =>
+      jsxNodes<ComponentProps<typeof ArtifactRow> & { children?: ReactNode }>(view)
+        .filter(({ type }) => type === ArtifactRow)
+        .map((row) => row.props);
+    if (scenario === "legacy repoint") {
+      sidebarRepository = {
+        ...pinnedRepository,
+        repoUrl: "http://github.com/o/r.git",
+        forgeRepoId: null,
+      };
+      expect(rows(render())).toMatchObject([{ artifact: { id: "pr" }, prStatus: { mark: "red" } }]);
+      sidebarRepository = { ...sidebarRepository, repoUrl: "http://github.com/o/replacement" };
+    }
+    const view = render();
+    expect(rows(view)).toMatchObject([
+      { artifact: { id: "pr" }, prStatus: undefined, ciProgress: null, ciHandoff: null },
+      { artifact: { id: "branch" }, historicalBranchOwner: scope },
+    ]);
+    jsxNodes<ComponentProps<typeof SidebarCommitRows> & { children?: ReactNode }>(view)
+      .find(({ type }) => type === SidebarCommitRows)
+      ?.props.onCommitClick?.("commit");
+    expect(fakes.openCommit).toHaveBeenCalledExactlyOnceWith({ ...scope, artifactId: "commit" });
+    if (scenario === "legacy repoint") return;
+    pr.refData = {
+      ...pr.refData,
+      repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
+    };
+    expect(rows(render())).toMatchObject([{ artifact: { id: "pr" }, prStatus: { mark: "red" } }]);
+  },
+);
+
+it("keeps the task commit drawer after a pin conflict despite a healthy project default", () => {
+  phase = "execute";
+  task = { ...task, deliveryCode: "required" };
+  sidebarArtifacts = [
+    {
+      id: "stored",
+      type: "commit",
+      title: "Fix",
+      refData: { sha: "a".repeat(40) },
+      prNumber: null,
+      prUrl: null,
+      seq: 1,
+      agentId: 1,
+      createdAt: new Date(),
+    },
+  ];
+  const frame = harness.mount();
+  const rows = () => {
+    const view = frame(() => callChild(AppSidebarRight()));
+    return jsxNodes<ComponentProps<typeof SidebarCommitRows> & { children?: ReactNode }>(view).find(
+      ({ type }) => type === SidebarCommitRows,
+    )?.props;
+  };
+  expect(rows()?.commits).toEqual(sidebarArtifacts);
+  sidebarRepository = null;
+  const retained = rows();
+  expect(retained?.commits).toEqual(sidebarArtifacts);
+  retained?.onCommitClick?.("stored");
+  expect(fakes.openCommit).toHaveBeenCalledExactlyOnceWith({ ...scope, artifactId: "stored" });
 });
 
 describe("sidebar validation effort", () => {

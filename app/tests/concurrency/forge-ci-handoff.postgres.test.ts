@@ -14,6 +14,7 @@ import {
   integrationInboxDeliveries,
   appRelations,
   pendingAgentInputs,
+  projects,
   resultAttempts,
   resultItems,
   taskResults,
@@ -400,6 +401,13 @@ describePostgres("CI outcome handoff commits", () => {
     });
     expect(peer.projectId).not.toBe(fixture.projectId);
     await parkReviewDormantFixture(seeder.db, peer.taskId);
+    // Both scalar projects independently bind the same immutable repository.
+    await seeder.db
+      .update(projects)
+      .set({
+        forgeRepoId: sql`(SELECT forge_repo_id FROM projects WHERE id=${fixture.projectId})`,
+      })
+      .where(eq(projects.id, peer.projectId));
     const [artifact] = await seeder.db
       .select()
       .from(artifacts)
