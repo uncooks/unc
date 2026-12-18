@@ -235,13 +235,7 @@ export async function recordRemoteHookCleanupTarget(
     });
     return;
   }
-  const sameTarget =
-    existing.callbackUrl === frozen.callbackUrl &&
-    existing.forgeRepoId === frozen.forgeRepoId &&
-    existing.registrationId === frozen.registrationId &&
-    existing.installedGeneration === frozen.installedGeneration &&
-    existing.credentialWitness?.integrationId === frozen.credentialWitness.integrationId &&
-    existing.credentialWitness.kind === frozen.credentialWitness.kind;
+  const sameTarget = matchesCleanupTarget(existing, input);
   if (!existing.completedAt || existing.deletionRequestId) {
     // Don't overwrite an outstanding cleanup's registrar, lease, or callback.
     if (!sameTarget) throw new Error("Hook ID is already owned by a different cleanup");
@@ -609,6 +603,28 @@ async function reconcileLease(tx: Tx, ref: RemoteRef) {
   return lease?.until;
 }
 
+function matchesCleanupTarget(row: RemoteHookCleanupRow, input: RemoteHookCleanupTarget) {
+  return (
+    row.hookId === input.hookId &&
+    row.callbackUrl === input.callback.url &&
+    row.forgeRepoId === input.target.forgeRepoId &&
+    row.registrationId === (input.registrationId ?? null) &&
+    row.installedGeneration === input.installedGeneration &&
+    row.credentialWitness?.integrationId === input.credentialWitness.integrationId &&
+    row.credentialWitness.kind === input.credentialWitness.kind
+  );
+}
+
+function abandonmentKind(row: RemoteHookCleanupRow) {
+  if (
+    !row.registrationId &&
+    (row.retryLastError === "deletion_dispatch_unknown" ||
+      (row.claimToken && row.providerDispatchStartedAt))
+  )
+    return "uncertain";
+  return row.retryGaveUpAt ? "unavailable" : null;
+}
+
 async function transferHooks(tx: Tx, remote: Remote, now: Date, deletion?: DeletionScope) {
   const ref = refOf(remote);
   if (await reconcileLease(tx, ref)) return;
@@ -824,11 +840,8 @@ async function transferHooks(tx: Tx, remote: Remote, now: Date, deletion?: Delet
     )
     .for("update");
   for (const item of pending) {
-    const uncertain =
-      !item.registrationId &&
-      (item.retryLastError === "deletion_dispatch_unknown" ||
-        (item.claimToken && item.providerDispatchStartedAt));
-    if (!uncertain && !item.retryGaveUpAt) continue;
+    const kind = abandonmentKind(item);
+    if (!kind) continue;
     if (deletion)
       await abandon(
         tx,
@@ -836,14 +849,14 @@ async function transferHooks(tx: Tx, remote: Remote, now: Date, deletion?: Delet
         remote.id,
         item.repoUrl,
         item.hookId,
-        uncertain ? "Unconfirmed hook deletion" : "Hook cleanup unavailable",
+        kind === "uncertain" ? "Unconfirmed hook deletion" : "Hook cleanup unavailable",
         now,
       );
     await tx
       .update(cleanups)
       .set({
         ...gaveUp,
-        retryLastError: uncertain ? "deletion_dispatch_unknown" : item.retryLastError,
+        retryLastError: kind === "uncertain" ? "deletion_dispatch_unknown" : item.retryLastError,
       })
       .where(eq(cleanups.id, item.id));
     await clearInstalled(tx, ref, item);
@@ -960,25 +973,28 @@ async function readDrain(
     return { kind: "settled" };
   let notBefore: Date | null = null;
   for (const deadline of [
+    ...rows.flatMap((r) => [r.claimUntil, r.providerDispatchLeaseUntil]),
+    ...attempts.map((r) => r.providerDispatchLeaseUntil),
     ...legacy.work.flatMap((r) => [r.claimUntil, r.providerDispatchLeaseUntil]),
     ...legacy.attempts.map((r) => r.providerDispatchLeaseUntil ?? localReservationUntil(r)),
   ])
     if (deadline && deadline > now && (!notBefore || deadline > notBefore)) notBefore = deadline;
+  // Predict only the local work explicit Remove can finish now. A different
+  // installed generation needs its own cleanup, even with the same hook ID.
+  const installed =
+    remote.webhookCredentialWitness && current?.hook ? installedTarget(remote) : null;
   if (
     !deleting &&
-    outstanding &&
+    (outstanding || rows.length) &&
     !notBefore &&
     !attempts.length &&
-    !rows.length &&
-    !remote.webhookCredentialWitness &&
-    !legacy.work.some((r) => r.deletionRequestId)
+    !legacy.work.some((r) => r.deletionRequestId) &&
+    rows.every((r) => !r.deletionRequestId && !r.completedAt && abandonmentKind(r)) &&
+    (!installed || rows.some((r) => matchesCleanupTarget(r, installed)))
   )
     return { kind: "pending", notBefore: null, canFinish: true };
-  for (const row of [...attempts, ...rows])
-    if (row.providerDispatchLeaseUntil && row.providerDispatchLeaseUntil > now)
-      notBefore = earlier(notBefore, row.providerDispatchLeaseUntil);
+  if (notBefore) return { kind: "pending", notBefore };
   for (const row of rows) {
-    if (row.claimUntil && row.claimUntil > now) notBefore = earlier(notBefore, row.claimUntil);
     if (row.retryNotBefore && row.retryNotBefore > now)
       notBefore = earlier(notBefore, row.retryNotBefore);
   }

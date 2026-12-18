@@ -1196,20 +1196,66 @@ describePostgres("project remote storage", () => {
         expect(send.mock.calls[0]?.[1].operation.type).toBe("deleteWebhook");
         const restart = await env.session("resumed standalone teardown");
         const resumed = remoteSettingsCaller(restart, admin);
+        const snapshot = async () => ({
+          remote: await db
+            .select()
+            .from(projectGitRemotes)
+            .where(eq(projectGitRemotes.id, remoteId)),
+          work: await db
+            .select()
+            .from(projectHookCleanups)
+            .where(eq(projectHookCleanups.remoteId, remoteId)),
+        });
+        const live = await snapshot();
+        const deadline = must(live.work[0]?.providerDispatchLeaseUntil, "DELETE deadline");
+        expect((await resumed.removalPreflight(await input())).retirement).toEqual({
+          kind: "pending",
+          notBefore: deadline,
+        });
+        expect(await snapshot()).toEqual(live);
         expect(await resumed.remove(await input())).toMatchObject({
           retirement: { kind: "pending" },
         });
         await restart.query(
-          "update project_hook_cleanups set provider_dispatch_lease_until=now()-interval '1 minute',provider_dispatch_started_at=now()-interval '5 minutes' where remote_id=$1",
+          "update project_hook_cleanups set provider_dispatch_lease_until=now()-interval '1 minute',provider_dispatch_started_at=now()-interval '5 minutes',claim_token='worker',claim_until=now()+interval '1 minute' where remote_id=$1",
           [remoteId],
         );
-        expect(await resumed.removalPreflight(await input())).toMatchObject({
-          retirement: { kind: "pending" },
+        const claimed = await snapshot();
+        expect((await resumed.removalPreflight(await input())).retirement).toEqual({
+          kind: "pending",
+          notBefore: must(claimed.work[0]?.claimUntil, "worker lease"),
         });
+        await restart.query(
+          "update project_hook_cleanups set claim_until=now()-interval '1 minute' where remote_id=$1",
+          [remoteId],
+        );
+        const setGeneration = (webhookInstalledGeneration: string) =>
+          db
+            .update(projectGitRemotes)
+            .set({ webhookInstalledGeneration })
+            .where(eq(projectGitRemotes.id, remoteId));
+        await setGeneration(crypto.randomUUID());
+        expect((await resumed.removalPreflight(await input())).retirement).toEqual({
+          kind: "pending",
+          notBefore: null,
+        });
+        await setGeneration(
+          must(live.remote[0]?.webhookInstalledGeneration, "installed generation"),
+        );
+        const expired = await snapshot();
+        expect(await resumed.removalPreflight(await input())).toMatchObject({
+          blockers: [],
+          retirement: { kind: "pending", canFinish: true, notBefore: null },
+        });
+        expect(await snapshot()).toEqual(expired);
+        expect(send).toHaveBeenCalledOnce();
         expect(await job.claim(db, { limit: 1 })).toEqual([]);
         expect(await resumed.remove(await input())).toMatchObject({
           retirement: { kind: "settled", orphan: true },
         });
+        expect((await snapshot()).work).toMatchObject([
+          { outcome: "gave_up", orphanReportedAt: expect.any(Date) as Date },
+        ]);
         expect(await api.get(owner)).toMatchObject({ orphanedHooks: ["origin"] });
         expect(send).toHaveBeenCalledOnce();
       }
