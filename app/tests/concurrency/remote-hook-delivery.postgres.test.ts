@@ -12338,18 +12338,31 @@ describePostgres("remote webhook transport", () => {
       insert into project_subscriptions(account_id,project_id,loop_id,provider,authority_kind,authority_config,connection_key,event_types,payload_schemas)
       select account_id,project_id,copies.id,provider,authority_kind,authority_config,connection_key,event_types,payload_schemas from copies cross join seed`);
         const send = () => signedDirect(a, "big", comment(45, 99, "@unc a implement"));
-        expect((await send()).status).toBe(200);
-        expect((await send()).status).toBe(200);
+        await failAfterInboxInsert(async () => {
+          expect((await send()).status).toBe(500);
+        });
+        expect(await deliveries()).toEqual([]);
+        const frozen = must(
+          readEnvelope(await receipt("big")).forgeRouting?.occurrences[0]?.routing,
+          "first-bound route",
+        );
+        expect(frozen.destinations).toHaveLength(513);
+        expect(frozen.candidates.length).toBeGreaterThanOrEqual(10000);
+        await recover("big");
         const rows = await deliveries();
         expect(rows).toHaveLength(1);
-        expect(rows[0]?.createProjectId).toBe("a");
-        expect(rows[0]?.candidates.length).toBeGreaterThanOrEqual(10000);
-        expect(
-          await first.query(
-            "select jsonb_array_length(access_target#>'{frozen,routing,destinations}') n from integration_inbox where id=$1",
-            [must(rows[0], "delivery").inboxId],
-          ),
-        ).toEqual([{ n: 513 }]);
+        const delivery = must(rows[0], "recovered delivery");
+        expect(delivery.createProjectId).toBe("a");
+        expect(delivery.candidates).toEqual(frozen.candidates);
+        const [inbox] = await first.db
+          .select()
+          .from(integrationInbox)
+          .where(eq(integrationInbox.id, delivery.inboxId));
+        expect(forgeRoutingEvidenceSchema.parse(inbox?.accessTarget.frozen).routing).toEqual(
+          frozen,
+        );
+        expect((await send()).status).toBe(200);
+        expect(await first.db.$count(integrationInboxDeliveries)).toBe(1);
       },
     );
     it("hosted independent workers settle separate repositories under one installation", async () => {

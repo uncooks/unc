@@ -113,8 +113,10 @@ the repository-aware receiver, including on original callback URLs.
   transaction. Discover attached remotes by account, provider, origin and immutable
   repository ID. Resolve winners before taking project gates: a PAT-only
   attachment of the same repository is not an App recipient. Lock the selected
-  grants and owners and recheck those exact winners before writing. Normalize
-  and designate from repository participants only. Keep the final reconcile
+  grants and owners and recheck those exact winners before writing. For an
+  explicit designation, check the case-folded slug across the whole account
+  first. Refuse ambiguous matches even if only one is eligible. A unique match
+  must be an eligible repository participant. Keep the final reconcile
   generation write atomic: concurrent receipts can serialize on that installation
   row, not on all its project grants. Original and remote callback URLs both go to
   `machine.receive` with the exact legacy or remote target. Direct receipt repair
