@@ -11,7 +11,7 @@ import { resolveRepoRuntimeTarget, sendRepoRuntimeCommand } from "@/server/engin
 import * as gitCredentials from "@/server/git/credentials";
 import * as remoteCredentials from "@/server/git/remote-credentials";
 import { readTaskExecutionRepository } from "@/server/git/task-repository";
-import { insertProjectRemote } from "@/server/git/project-remotes";
+import { insertProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
 import { defineDispatchOwnerPolicy } from "@/server/runtime/dispatch-policy";
 import {
   FIXTURE_GIT_ROUTE,
@@ -307,6 +307,73 @@ describe("runtime command dispatch", () => {
       forgeOrigin: "https://example.test",
       repositoryId: "17",
     } as const;
+
+    it("refuses a missing checkout snapshot through conversion and retirement without blocking scratch", async () => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { accountId, projectId, coordinator } = await scaffoldTask(db, { withWorker: false });
+        const { runtimeId } = await createTestRuntime(db, { accountId });
+        const read = () => toolchainsSync.readToolchainsConfiguration(db, runtimeId);
+        const unsafe = "unsafe or unverified repository";
+        await db
+          .update(agents)
+          .set({ runtimeId, executionRepo: null })
+          .where(eq(agents.id, coordinator.id));
+        await expect(read()).rejects.toThrow(unsafe);
+        await db
+          .update(projects)
+          .set({
+            repoUrl: null,
+            defaultBranch: null,
+            gitProvider: null,
+            forgeRepoId: null,
+            taskDataRetentionDays: 9,
+          })
+          .where(eq(projects.id, projectId));
+        expect((await read()).repoRetentionDays).toEqual([]);
+        const remote = await db.transaction((tx) =>
+          insertProjectRemote(tx, {
+            accountId,
+            projectId,
+            repoUrl: retainedUrl,
+            gitProvider: "gitlab",
+            origin: retainedOwner.forgeOrigin,
+            defaultBranch: "stable",
+            state: "attached",
+            forgeRepoId: retainedOwner.repositoryId,
+          }),
+        );
+        await expect(read()).rejects.toThrow(unsafe);
+        await db.transaction((tx) => retireProjectRemote(tx, remote, "retiring"));
+        await db.transaction((tx) => retireProjectRemote(tx, remote, "retired"));
+        await expect(read()).rejects.toThrow(unsafe);
+        await db
+          .update(agents)
+          .set({ executionRepo: { kind: "scratch", projectId, readOnly: false } })
+          .where(eq(agents.id, coordinator.id));
+        expect((await read()).repoRetentionDays).toEqual([]);
+        await db
+          .update(agents)
+          .set({
+            executionRepo: {
+              kind: "git",
+              projectId,
+              readOnly: false,
+              gitProvider: "gitlab",
+              defaultBranch: "stable",
+              repoUrl: retainedUrl,
+              effectiveRepoUrl: retainedUrl,
+              verifiedOwner: retainedOwner,
+            },
+          })
+          .where(eq(agents.id, coordinator.id));
+        expect((await read()).repoRetentionDays).toEqual([
+          { repoUrl: retainedUrl, verifiedOwner: retainedOwner, days: 9 },
+        ]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    });
 
     it("aggregates an exact URL and owner without merging colliding paths or replacement repositories", async () => {
       const { db, pglite } = await createTestDatabase();

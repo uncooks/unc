@@ -136,9 +136,11 @@ export function ArtifactDialog({
     { enabled: open && shown !== null && isUpload },
   );
   const metadata = isUpload ? uploadMetadata : artifactMetadata;
+  const needsTask =
+    !isUpload && metadata.data?.type === "markdown" && metadata.data.taskId !== null;
   const taskMeta = trpc.task.taskMetaSlice.useQuery(
     { projectId: metadata.data?.projectId ?? "", taskId: metadata.data?.taskId ?? "" },
-    { enabled: open && metadata.data?.type === "markdown" && metadata.data.taskId !== null },
+    { enabled: open && needsTask },
   );
   const ownerTaskId = isUpload ? null : (artifactMetadata.data?.taskId ?? null);
   const siblings = trpc.task.artifactSlice.useQuery(
@@ -160,7 +162,6 @@ export function ArtifactDialog({
         .map((row) => ({ id: row.id, type: row.type, title: row.title, seq: row.seq })),
     [siblings.data],
   );
-  const needsTask = metadata.data?.type === "markdown" && metadata.data.taskId !== null;
   const viewerArtifact =
     shown && metadata.data
       ? {

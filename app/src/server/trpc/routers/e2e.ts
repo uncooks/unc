@@ -5761,6 +5761,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       z.discriminatedUnion("kind", [
         z.strictObject({
           kind: z.literal("pin"),
+          saveBase: z.boolean().optional(),
           execution: z
             .strictObject({ agentId: z.number().int().positive(), branch: z.string().min(1) })
             .optional(),
@@ -5782,6 +5783,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         }),
         z.strictObject({
           kind: z.literal("sibling-default"),
+          convert: z.boolean().optional(),
           projectId: z.string().min(1),
           repoUrl: z.url(),
           forgeRepoId: z.string().min(1),
@@ -5858,7 +5860,13 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
                   state: "attached",
                 })
               ).id;
-            await tx.update(tasks).set({ remoteId: id }).where(eq(tasks.id, input.taskId));
+            await tx
+              .update(tasks)
+              .set({
+                remoteId: id,
+                ...(input.saveBase ? { baseBranch: project.defaultBranch ?? "main" } : {}),
+              })
+              .where(eq(tasks.id, input.taskId));
             if (input.execution) {
               await tx
                 .update(agents)
@@ -5995,6 +6003,16 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
               state: "attached",
             });
             await setDefaultProjectRemote(tx, { ...owner, id: sibling.id });
+            if (input.convert) {
+              await tx
+                .update(projectGitRemotes)
+                .set({ defaultBranch: "new-base" })
+                .where(eq(projectGitRemotes.projectId, project.id));
+              await tx
+                .update(projects)
+                .set({ repoUrl: null, gitProvider: null, defaultBranch: null, forgeRepoId: null })
+                .where(eq(projects.id, project.id));
+            }
           });
           await publishProjectChanged(ctx.db, project.id);
           return { ok: true };

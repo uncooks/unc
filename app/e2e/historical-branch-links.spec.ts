@@ -8,6 +8,7 @@ import {
   type WebSocket,
   type WebSocketRoute,
 } from "@playwright/test";
+import type { RuntimeCommandBody } from "../src/server/runtime/protocol";
 import superjson from "superjson";
 import { WS_KEEPALIVE_FRAME } from "../src/server/ws-heartbeat";
 import {
@@ -95,12 +96,18 @@ interface Scenario {
   taskId: string;
   remoteId: string;
   runtime: FakeRuntime;
+  reconnect: () => Promise<FakeRuntime>;
   push: (event: PushEvent, shaChar: string) => Promise<{ artifactId: string; eventId: string }>;
   fixture: Client["e2e"]["historicalBranchFixture"]["mutate"];
 }
 
 /** A fresh project and task, pinned to A, with a working coordinator. */
-async function scenario(page: Page, seed: Seed, forge?: FakeProviderOpResults): Promise<Scenario> {
+async function scenario(
+  page: Page,
+  seed: Seed,
+  forge?: FakeProviderOpResults,
+  converted = false,
+): Promise<Scenario> {
   await loginViaApi(page, seed);
   const origin = baseURL();
   const cookieHeader = (await page.context().cookies())
@@ -145,7 +152,12 @@ async function scenario(page: Page, seed: Seed, forge?: FakeProviderOpResults): 
     taskId: task.id,
     preset: "executing",
   });
+  const created = await client.runtime.create.mutate({
+    name: "history-" + unique,
+    accountId: seed.organizationId,
+  });
   const runtime = await connectFakeRuntime(client, origin, {
+    created,
     ackCommands: true,
     ...(forge
       ? {
@@ -180,6 +192,7 @@ async function scenario(page: Page, seed: Seed, forge?: FakeProviderOpResults): 
     client.e2e.historicalBranchFixture.mutate(input);
   const pinned = await fixture({
     kind: "pin",
+    saveBase: converted,
     projectId: project.id,
     taskId: task.id,
     repoUrl: A.repoUrl,
@@ -197,6 +210,18 @@ async function scenario(page: Page, seed: Seed, forge?: FakeProviderOpResults): 
     taskId: task.id,
     remoteId,
     runtime,
+    reconnect: async () => {
+      const identity = { executionGeneration: 0, spawnIncarnationId: incarnation, turnEpoch: 0 };
+      const agentId = String(agent.agentId);
+      await runtime.close();
+      const replacement = await connectFakeRuntime(client, origin, {
+        created,
+        ackCommands: true,
+        activeAgents: [{ agentId, ...identity, state: "working", pid: 4242 }],
+      });
+      replacement.rememberAgentIdentity(agentId, identity);
+      return replacement;
+    },
     fixture,
     push: async (event, shaChar) => {
       const pushed = await fixture({
@@ -1184,6 +1209,143 @@ for (const mobile of [false, true]) {
     });
   });
 }
+
+test("converted uploads open files on the saved base only while proved", async ({
+  page,
+  request,
+}) => {
+  const s = await scenario(page, await seedUser(request, "upload"), undefined, true);
+  const { projectId, taskId } = s;
+  try {
+    await s.fixture({ kind: "sibling-default", projectId, ...SIBLING, convert: true });
+    await page.addInitScript(() => {
+      const opened: string[] = [];
+      Reflect.set(window, "__openedUrls", opened);
+      window.open = (url?: string | URL) => {
+        opened.push(String(url));
+        return null;
+      };
+    });
+    const openUpload = async (name: string) => {
+      const response = await page.request.post(baseURL() + "/api/upload", {
+        multipart: {
+          projectId,
+          taskId,
+          file: {
+            name,
+            mimeType: "text/markdown",
+            buffer: Buffer.from("See [source](file://README.md)."),
+          },
+        },
+      });
+      expect(response.ok()).toBe(true);
+      const { id } = (await response.json()) as { id: string };
+      await s.client.e2e.injectChatMessage.mutate({
+        projectId,
+        taskId,
+        kind: "user",
+        text: "[" + name + "](upload://" + id + ")",
+      });
+      await openTask(page, taskId, false);
+      await page
+        .locator('a[href="upload://' + id + '"]')
+        .first()
+        .click();
+      await page.locator('a[href="file://README.md"]').click();
+      return page.evaluate(() => Reflect.get(window, "__openedUrls") as string[]);
+    };
+    expect(await openUpload("pinned.md")).toEqual([A.repoUrl + "/blob/master/README.md"]);
+    await s.fixture({ kind: "retire", projectId, remoteId: s.remoteId });
+    expect(await openUpload("history.md")).toEqual([]);
+    await expect(
+      page.getByText("This project has no repository to open the file in"),
+    ).toBeVisible();
+  } finally {
+    await s.runtime.close();
+  }
+});
+
+test("converted coordinator badge follows a fresh pinned fetch on runtime reconnect", async ({
+  page,
+  request,
+}) => {
+  test.skip(
+    process.env.UNC_TASK_REPOSITORY_EXECUTION !== "1",
+    "Requires the isolated pinned execution lane",
+  );
+  const user = await seedUser(request, "badge");
+  const s = await scenario(
+    page,
+    user,
+    {
+      verifyGitPatRepository: ({ repoUrl }) => ({
+        ok: true,
+        value: {
+          gitProvider: "github",
+          repoUrl,
+          repoId: A.forgeRepoId,
+          owner: { login: "fixture", email: null, userId: "4242" },
+          expiresAt: null,
+          membershipExpiresAt: null,
+        },
+      }),
+    },
+    true,
+  );
+  const { client, projectId, taskId } = s;
+  let runtime = s.runtime;
+  try {
+    await client.runtimePref.set.mutate({ projectId, runtimeId: runtime.runtimeId });
+    await client.accountGitPat.create.mutate({
+      accountId: user.organizationId,
+      gitProvider: "github",
+      repoUrls: [A.repoUrl],
+      access: { mode: "selected_projects", projectIds: [projectId] },
+      token: await sealForAccount(client, user.organizationId, "synthetic-forge-read"),
+    });
+    const agentId = String(s.agentId);
+    const observe = (behind: number) =>
+      runtime.sendSignal({
+        type: "BranchStatus",
+        agentId,
+        branch: BRANCH,
+        baseBranch: "master",
+        ahead: 1,
+        behind,
+      });
+    await observe(1);
+    await openTask(page, taskId, false);
+    const heading = page.getByTestId("sidebar-git-heading");
+    await expect(heading).toBeVisible();
+    await expect(heading).toContainText("↓1");
+    await s.fixture({ kind: "sibling-default", projectId, ...SIBLING, convert: true });
+    expect(await client.project.get.query({ id: projectId })).toMatchObject({
+      repoUrl: SIBLING.repoUrl,
+      defaultBranch: "new-base",
+    });
+    runtime = await s.reconnect();
+    await runtime.sendSignal({ type: "RepoFetchDue", agentId });
+    const fetch = await runtime.waitForCommand(
+      (command): command is Extract<RuntimeCommandBody, { type: "FetchRepo" }> =>
+        command.type === "FetchRepo",
+    );
+    expect(fetch).toMatchObject({
+      agentId,
+      repoUrl: A.repoUrl,
+      verifiedOwner: {
+        provider: "github",
+        forgeOrigin: "https://github.com",
+        repositoryId: A.forgeRepoId,
+      },
+    });
+    await observe(4);
+    await expect(heading).toContainText("↓4");
+    await expect(heading).toHaveAccessibleName("Git: 4 behind / 1 ahead of origin/master");
+    runtime.assertNoErrors();
+  } finally {
+    await runtime.close();
+  }
+});
 
 test.describe("historical branch links — desktop lifecycle", () => {
   let seed: Seed;
