@@ -357,7 +357,7 @@ async function claimReconciles(db: AppDb, limit: number, now?: Date) {
               isNull(reconciles.claimToken),
               dueAt(reconciles.dueAt, reconciles.retryNotBefore, at),
             ),
-            sql`${reconciles.claimUntil} <= ${at}::timestamptz and (${reconciles.retryNotBefore} is null or ${reconciles.retryNotBefore}<=${at}::timestamptz)`,
+            sql`${reconciles.claimUntil} <= ${at}::timestamptz and (${reconciles.dueAt} is null or ${reconciles.dueAt}<=${at}::timestamptz) and (${reconciles.retryNotBefore} is null or ${reconciles.retryNotBefore}<=${at}::timestamptz)`,
           ),
         ),
       )

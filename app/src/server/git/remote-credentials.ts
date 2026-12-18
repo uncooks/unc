@@ -444,7 +444,7 @@ export async function createSelectedBranchProvider(
 ): Promise<SelectedBranchProvider> {
   const { anchor } = await requireRemoteSelection(db, selected.ref);
   if (
-    anchor.repoUrl !== selected.savedUrl ||
+    anchor.repoUrl !== selected.repoUrl ||
     anchor.provider !== selected.verifiedOwner.provider ||
     anchor.forgeRepoId !== selected.verifiedOwner.repositoryId
   )

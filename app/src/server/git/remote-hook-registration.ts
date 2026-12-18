@@ -25,7 +25,12 @@ import {
   remoteConnections,
   type RemoteRef,
 } from "./remote-connection";
-import { definitiveGitlabHookDenial, wakeDeletion } from "./remote-hook-cleanup";
+import {
+  definitiveGitlabHookDenial,
+  wakeDeletion,
+  legacyPending,
+  unconfirmedGithubCreate,
+} from "./remote-hook-cleanup";
 import { RuntimeRequiredError } from "./runtime-required";
 import {
   remoteHookCallbackSchema,
@@ -443,9 +448,12 @@ function compensationFilter(row: RemoteRef) {
 }
 
 /** The journal may transfer an unknown provider result to compensation. */
-export async function registrationPending(db: AppDbOrTx, ref: RemoteRef) {
+export async function registrationState(db: AppDbOrTx, ref: RemoteRef) {
   const [attempt] = await db
-    .select({ id: attempts.id })
+    .select({
+      failed: sql<boolean>`${unconfirmedGithubCreate} and
+      (${attempts.state}='unknown' or coalesce(${attempts.providerDispatchLeaseUntil},${attempts.createdAt}+interval '180 seconds') <= clock_timestamp())`,
+    })
     .from(attempts)
     .where(
       and(
@@ -456,13 +464,13 @@ export async function registrationPending(db: AppDbOrTx, ref: RemoteRef) {
       ),
     )
     .limit(1);
-  if (attempt) return true;
+  if (attempt) return attempt.failed ? "failed" : "pending";
   const [cleanup] = await db
     .select({ id: cleanups.id })
     .from(cleanups)
     .where(compensationFilter(ref))
     .limit(1);
-  return !!cleanup;
+  return cleanup ? "pending" : null;
 }
 
 async function captureFailure(
@@ -553,21 +561,7 @@ export function createRemoteHookRegistration(
       const at = new Date(await databaseTime(tx));
       if (row.webhookId && !row.webhookCredentialWitness)
         return { kind: "skip", outcome: "failed" };
-      const [legacy] = await tx
-        .select({ id: attempts.id })
-        .from(attempts)
-        .where(
-          and(
-            eq(attempts.projectId, row.projectId),
-            isNull(attempts.remoteId),
-            eq(attempts.provider, row.gitProvider),
-            eq(attempts.repoUrl, row.repoUrl),
-            eq(attempts.purpose, "register"),
-            ne(attempts.state, "retired"),
-          ),
-        )
-        .limit(1);
-      if (legacy) return { kind: "skip", outcome: "failed" };
+      if (await legacyPending(tx, row)) return { kind: "skip", outcome: "failed" };
       const [incomplete] = await tx
         .select()
         .from(attempts)

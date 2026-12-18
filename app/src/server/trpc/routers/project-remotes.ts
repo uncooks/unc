@@ -6,11 +6,7 @@ import { normalizeBranchName } from "@/lib/git-ref";
 import { sealedSecretInputSchema, type SealedSecretInput } from "@/lib/sealed-secret";
 import { projectSlugFieldSchema } from "@/lib/slug-regex";
 import type { AppDb } from "@/server/db/client";
-import {
-  projectHookCleanups,
-  projectGitRemotes,
-  PROJECT_DESCRIPTION_MAX,
-} from "@/server/db/schema";
+import { projectGitRemotes, PROJECT_DESCRIPTION_MAX } from "@/server/db/schema";
 import {
   publishProjectChanged,
   publishProjectListChanged,
@@ -44,6 +40,7 @@ import {
 } from "@/server/git/remote-credentials";
 import {
   remoteViews,
+  orphanedHooks,
   removalBlockers,
   lockRemoteSettings,
   stale,
@@ -55,8 +52,8 @@ import { armRemoteHookReconcile } from "@/server/git/remote-hook-jobs";
 import { hookProcedures } from "./remote-hooks";
 import type { RemoteRef } from "@/server/git/remote-connection";
 import { remoteHookDelivery } from "@/server/git/remote-hook-delivery";
-import { legacyOriginId } from "@/server/git/legacy-authority";
-import { eq, and, or, isNull } from "drizzle-orm";
+
+import { eq, and } from "drizzle-orm";
 
 import {
   isForgeRemoteActivated,
@@ -457,34 +454,13 @@ async function change(
     if (removal) await lockRemoteCoverage(tx, accountId, { sessionGate: lock });
     else await lock();
     const settings = await lockRemoteSettings(tx, input, version);
-    const origin =
-      remoteId === legacyOriginId({ accountId, projectId })
-        ? [...settings.rows, ...settings.history].find((r) => r.id === remoteId)
-        : undefined;
     const orphan = async () =>
-      !!(
-        await tx
-          .select({ id: projectHookCleanups.id })
-          .from(projectHookCleanups)
-          .where(
-            and(
-              eq(projectHookCleanups.accountId, accountId),
-              eq(projectHookCleanups.projectId, projectId),
-              eq(projectHookCleanups.outcome, "gave_up"),
-              or(
-                eq(projectHookCleanups.remoteId, remoteId),
-                origin
-                  ? and(
-                      isNull(projectHookCleanups.remoteId),
-                      eq(projectHookCleanups.repoUrl, origin.repoUrl),
-                      eq(projectHookCleanups.provider, origin.gitProvider),
-                    )
-                  : undefined,
-              ),
-            ),
-          )
-          .limit(1)
-      ).length;
+      (
+        await orphanedHooks(
+          tx,
+          [...settings.rows, ...settings.history].filter((r) => r.id === remoteId),
+        )
+      ).has(remoteId);
     if (removal && settings.history.some((r) => r.id === remoteId))
       return { blockers: [], retirement: { kind: "settled" as const, orphan: await orphan() } };
     const row = settings.rows.find((r) => r.id === remoteId);

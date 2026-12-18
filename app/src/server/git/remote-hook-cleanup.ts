@@ -435,9 +435,8 @@ function legacyScope(ref: RemoteRef, remote?: Remote) {
   };
 }
 
-async function legacyPending(tx: Tx, remote: Remote) {
+export async function legacyPending(tx: Tx, remote: Remote) {
   const ref = refOf(remote);
-  if (remote.id !== legacyOriginId(ref)) return false;
   const scope = legacyScope(ref, remote);
   return !!(
     (
@@ -458,7 +457,6 @@ async function settleLegacy(
   deletion?: DeletionScope,
   remote?: Remote,
 ) {
-  if (!deletion && ref.remoteId !== legacyOriginId(ref)) return true;
   if (await reconcileLease(tx, ref)) return false;
   const scope = legacyScope(ref, deletion ? undefined : remote);
   const work = await tx.select().from(cleanups).where(scope.cleanup).for("update");
@@ -693,6 +691,23 @@ async function transferHooks(tx: Tx, remote: Remote, now: Date, deletion?: Delet
           "Unconfirmed hook creation",
           now,
         );
+      else {
+        // A missing ID is evidence of a possible orphan, never a DELETE target.
+        await tx.insert(cleanups).values({
+          ...gaveUp,
+          id: randomUUID(),
+          accountId: ref.accountId,
+          projectId: ref.projectId,
+          remoteProjectId: ref.projectId,
+          remoteId: ref.remoteId,
+          provider: row.provider,
+          repoUrl: row.repoUrl,
+          forgeRepoId: row.forgeRepoId,
+          callbackUrl: row.callbackUrl,
+          hookId: "registration:" + row.id,
+          registrationId: row.id,
+        });
+      }
     }
     await retireAttempt(tx, ref, row);
   }
@@ -1689,12 +1704,14 @@ export async function expireRemoteHookCleanup(
   return rows.length > 0;
 }
 
+export const unconfirmedGithubCreate = sql`(${registrations.provider}='github' and ${registrations.webhookId} is null and
+     (${registrations.state}='unknown' or ${registrations.providerDispatchStartedAt} is not null))`;
+
 const expiredAttempt = and(
   eq(registrations.purpose, "register"),
   ne(registrations.state, "retired"),
   ne(registrations.state, "failed"),
-  sql`not (${registrations.provider}='github' and ${registrations.webhookId} is null and
-     (${registrations.state}='unknown' or ${registrations.providerDispatchStartedAt} is not null))`,
+  sql`not ${unconfirmedGithubCreate}`,
   sql`coalesce(${registrations.providerDispatchLeaseUntil},${registrations.createdAt}+interval '180 seconds') <= clock_timestamp()`,
 );
 

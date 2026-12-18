@@ -727,7 +727,9 @@ async function readyRepository(
     )
       return false;
     if (!repository.pinned) return !changed;
-    const { anchor } = await requireRemoteSelection(tx, repository.pinned);
+    const { anchor } = await requireRemoteSelection(tx, repository.pinned, "automation", {
+      requireIdentity: true,
+    });
     return !changed || changed.includes(anchor.integrationId);
     // oxlint-disable-next-line unc/no-swallowed-tx-catch -- Only explicit repository refusals park; propagate database errors.
   } catch (error) {
@@ -846,11 +848,16 @@ export async function repairRepositoryRollovers(
       .map((e) => e.integrationId);
     if (changed) {
       try {
-        const { anchor } = await requireRemoteSelection(tx, {
-          projectId: project.id,
-          accountId: project.accountId,
-          remoteId: task.remoteId,
-        });
+        const { anchor } = await requireRemoteSelection(
+          tx,
+          {
+            projectId: project.id,
+            accountId: project.accountId,
+            remoteId: task.remoteId,
+          },
+          "automation",
+          { requireIdentity: true },
+        );
         if (!changed.includes(anchor.integrationId)) continue;
       } catch (error) {
         if (error instanceof CoverageChangedError) continue;

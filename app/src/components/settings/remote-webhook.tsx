@@ -112,7 +112,11 @@ export function RemoteWebhook({ target }: { target: Attachment }) {
                 Replacement pending. The existing hook may still be active.
               </span>
             ) : null}
-            {pending ? (
+            {status.registrationFailed ? (
+              <span className="block" role="status">
+                {outcomes.failed}
+              </span>
+            ) : pending ? (
               <span className="block" role="status">
                 Registration pending. Check again for the outcome.
               </span>
@@ -124,7 +128,7 @@ export function RemoteWebhook({ target }: { target: Attachment }) {
             {canRegister && status.isSet ? (
               <span className="block">Re-register may keep the existing hook.</span>
             ) : null}
-            {status.canManage && !canRegister && !app && !pending ? (
+            {status.canManage && !canRegister && !app && !pending && !status.registrationFailed ? (
               <span className="block">Check repository identity and access first.</span>
             ) : null}
           </>
@@ -148,7 +152,9 @@ export function RemoteWebhook({ target }: { target: Attachment }) {
               {status.isSet ? "Re-register" : "Register"}
             </button>
           ) : null}
-          {pending || status.replacementPending || action.message ? check : null}
+          {!status.registrationFailed && (pending || status.replacementPending || action.message)
+            ? check
+            : null}
         </span>
       </SettingsRow>
       {content}

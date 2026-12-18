@@ -115,7 +115,7 @@ async function frozenSelection(
     if (
       op.accountId !== accountId ||
       pr.projectId !== projectId ||
-      new URL(pr.repoUrl).host !== op.host ||
+      new URL(effectiveGitRepoUrl(pr.repoUrl)).host !== op.host ||
       (pr.request &&
         (pr.request.sourceRepositoryId !== op.repoId ||
           pr.request.targetRepositoryId !== op.repoId))
@@ -157,7 +157,7 @@ async function frozenSelection(
           p.pinned.accountId !== accountId ||
           p.pinned.projectId !== projectId ||
           p.gitProvider !== p.pinned.verifiedOwner.provider ||
-          new URL(p.repoUrl).origin !== p.pinned.verifiedOwner.forgeOrigin
+          new URL(effectiveGitRepoUrl(p.repoUrl)).origin !== p.pinned.verifiedOwner.forgeOrigin
         )
           return;
         remoteIds.add(p.pinned.remoteId);
@@ -173,7 +173,7 @@ async function frozenSelection(
       const result = EFFECT_INTENT_SPECS.pr_close.payloadSchema.safeParse(effect.payload);
       if (!result.success) return;
       const r = result.data.repository;
-      if (r.host !== new URL(r.repoUrl).host) return;
+      if (r.host !== new URL(effectiveGitRepoUrl(r.repoUrl)).host) return;
       routes.push({ url: r.repoUrl, provider: r.provider, repoId: r.forgeRepoId });
     }
     if (effect.effectKind === "git_push") {
@@ -289,7 +289,9 @@ async function frozenSelection(
       const src = forgeSourceSchema.safeParse(a.repository);
       if (!src.success) return;
       const match = routes.find(
-        (r) => new URL(r.url).host === src.data.host && r.provider === src.data.provider,
+        (r) =>
+          new URL(effectiveGitRepoUrl(r.url)).host === src.data.host &&
+          r.provider === src.data.provider,
       );
       if (!match) return;
       routes.push({ ...match, repoId: src.data.forgeRepoId });
@@ -299,7 +301,7 @@ async function frozenSelection(
       !routes.some(
         (r) =>
           (r.provider === "github" || r.provider === "gitlab") &&
-          pullRequestBelongsToRepository(a.prUrl ?? "", r.url, r.provider),
+          pullRequestBelongsToRepository(a.prUrl ?? "", effectiveGitRepoUrl(r.url), r.provider),
       )
     )
       return;
@@ -322,7 +324,11 @@ async function frozenSelection(
       r.publicationCommandId !== "result-publication:" + r.attemptId ||
       r.projectId !== projectId ||
       r.provider !== repo.gitProvider ||
-      !pullRequestBelongsToRepository(r.providerPullRequestUrl, repo.repoUrl, r.provider)
+      !pullRequestBelongsToRepository(
+        r.providerPullRequestUrl,
+        effectiveGitRepoUrl(repo.repoUrl),
+        r.provider,
+      )
     )
       return;
     const item = await tx.execute(sql`

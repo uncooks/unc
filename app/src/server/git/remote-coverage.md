@@ -148,7 +148,7 @@ The client is built on the projectRemotes contract but switches on what the serv
 - **Playbook eligibility.** Listing and installation use attachment metadata. At offline cutover switch mountedMetadataMode from pre-cutover (scalar fallback only with no remote history) to remote-only. Verify both operations against the mounted router after first attach, disconnection, last removal and reattachment. Only attachment counts, not readiness.
 - **Recovery.** Mount reverify only with authenticated conflict producers, reconciled evidence and matching socket owners. Check the reviewed identity with admin and member accounts. Refresh project and connection views without replaying work.
 - **Per-remote hooks and Forge.** Settings show one connection per remote. They send no scalar hook or Forge request for a non-default remote. Webhook and Forge actions per remote come with their repository-scoped server contracts.
-- **Rollback boundary.** Before the first write through the new contract, rolling back means redeploying without the mount; the UI then returns to the scalar path. Any new-path write ends that window: a create with or without Git, a first attach, an add, a default change, a branch save, identity verification or a removal. After one, the scalar fields no longer describe the project (there is no scalar mirror), so roll forward instead.
+- **Rollback boundary.** Follow the [joint release procedure](../../../scripts/task-repository-cutover.md). After any migration change, including the additive prefix, restore the matched database, keys, configuration, uploads, volumes and builds together before returning to the original system. Do not start scalar readers on converted data, even before the first user write.
 
 ### Verification at cutover
 

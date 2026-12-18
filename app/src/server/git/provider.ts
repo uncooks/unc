@@ -2481,7 +2481,7 @@ function checkBaseProvisionOperation(
     !anchor.remoteId ||
     anchor.purpose !== "automation" ||
     anchor.remoteId !== bound.remoteId ||
-    anchor.repoUrl !== recipe.repoUrl ||
+    anchor.repoUrl !== effectiveGitRepoUrl(recipe.repoUrl) ||
     anchor.provider !== owner.provider ||
     anchor.forgeRepoId !== owner.repositoryId ||
     anchor.projectId !== recipe.projectId ||

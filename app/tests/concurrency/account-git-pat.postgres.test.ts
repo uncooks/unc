@@ -221,6 +221,7 @@ vi.mock("node:dns/promises", async (importOriginal) => {
 const ORIGIN = "https://github.com";
 const REPO = `${ORIGIN}/team/app`;
 const OTHER_REPO = `${ORIGIN}/team/other`;
+const LOGICAL_GITLAB = "http://gitlab.example:80/team/subgroup/app";
 const PINNED_GITLAB = "https://gitlab.com/team/subgroup/app";
 const GITLAB_ORIGIN = "https://gitlab.example";
 const GITLAB_REPO = `${GITLAB_ORIGIN}/team/subgroup/app`;
@@ -409,12 +410,28 @@ describePostgres("SSH final permission against repository replacement and signed
         return { ...ack, result: { ok: true, value: { allowed: allowLinked } } };
       }
       if (command.op.type === "checkBranch") {
-        expect(command.repoUrl).toBe(command.provider === "github" ? REPO : PINNED_GITLAB);
-        expect(command.op).toMatchObject({ branch: "stable/v2", expectedRepositoryId: "41" });
+        const converted = command.op.branch === "maintenance/v1";
+        expect(command.repoUrl).toBe(
+          command.provider === "github"
+            ? REPO
+            : converted
+              ? effectiveGitRepoUrl(LOGICAL_GITLAB)
+              : PINNED_GITLAB,
+        );
+        expect(command.op).toMatchObject({
+          branch: converted ? "maintenance/v1" : "stable/v2",
+          expectedRepositoryId: "41",
+        });
         return { ...ack, result: { ok: true, value: { exists: true } } };
       }
       if (command.op.type === "branch_rules") {
-        expect(command.repoUrl).toBe(REPO);
+        expect(command.repoUrl).toBe(
+          command.provider === "github"
+            ? REPO
+            : command.op.branch === "maintenance/v1"
+              ? effectiveGitRepoUrl(LOGICAL_GITLAB)
+              : PINNED_GITLAB,
+        );
         if (command.op.branch === "maintenance/v1" || command.op.branch === "stable/v2") {
           expect(command.op.expectedRepositoryId).toBe("41");
           return { ...ack, result: { ok: true, value: { requiresSignedCommits: false } } };
@@ -481,6 +498,7 @@ describePostgres("SSH final permission against repository replacement and signed
     } = {},
   ) {
     const gitProvider = options.gitProvider ?? "github";
+    const convertedLab = options.convert && gitProvider === "gitlab";
     const s = await scaffoldTask(seed.db, {
       withWorker: false,
       coordinatorState: options.convert ? "unknown" : "idle",
@@ -501,14 +519,27 @@ describePostgres("SSH final permission against repository replacement and signed
     await seed.db
       .update(projects)
       .set({
-        repoUrl: REPO,
+        repoUrl: convertedLab ? LOGICAL_GITLAB : REPO,
         gitProvider,
         forgeRepoId: options.convert && options.pinUrl ? "42" : "41",
         defaultBranch: "main",
       })
       .where(eq(projects.id, s.projectId));
     await seed.db.delete(secrets).where(eq(secrets.scopeId, s.projectId));
-    const repoUrl = options.pinUrl ?? REPO;
+    const repoUrl = convertedLab ? LOGICAL_GITLAB : (options.pinUrl ?? REPO);
+    if (convertedLab)
+      await putSealedSecret(seed.db, {
+        accountId: s.accountId,
+        scope: "project",
+        scopeId: s.projectId,
+        name: SECRET_NAMES.gitToken,
+        ...(await sealTestSecret(
+          seed.db,
+          s.accountId,
+          TOKEN,
+          gitTokenBinding(effectiveGitRepoUrl(repoUrl)),
+        )),
+      });
     await seed.db
       .update(agents)
       .set({
@@ -525,7 +556,7 @@ describePostgres("SSH final permission against repository replacement and signed
           readOnly: false,
           verifiedOwner: {
             provider: gitProvider,
-            forgeOrigin: new URL(repoUrl).origin,
+            forgeOrigin: new URL(effectiveGitRepoUrl(repoUrl)).origin,
             repositoryId: "41",
           },
         },
@@ -552,7 +583,7 @@ describePostgres("SSH final permission against repository replacement and signed
       seed.db,
       s.accountId,
       "synthetic-ssh-key",
-      sshKeyBinding(repoUrl),
+      sshKeyBinding(convertedLab ? REPO : repoUrl),
     );
     return { ...s, runtimeId, authority, instanceId, remote, key };
   }
@@ -1032,8 +1063,8 @@ describePostgres("SSH final permission against repository replacement and signed
 
   async function readRule(f: SshFixture) {
     const [rule] = await env.readCommitted<{ requires_signed_commits: boolean }>(
-      `SELECT requires_signed_commits FROM project_branch_rules
-       WHERE project_id = $1 AND remote_id = $2 AND forge_repo_id = '41' AND branch = 'main'`,
+      `SELECT requires_signed_commits FROM project_branch_rules r join project_git_remotes g on g.id=r.remote_id
+       WHERE r.project_id = $1 AND remote_id = $2 AND g.forge_repo_id = '41' AND branch = 'main'`,
       [f.projectId, f.remote.id],
     );
     return rule?.requires_signed_commits;
@@ -1983,85 +2014,108 @@ describePostgres("SSH final permission against repository replacement and signed
     },
   );
 
-  it("pinned token resumes a converted custom-base checkout through renewal and landing", async () => {
-    const f = await sshFixture({ convert: true });
-    await createObserver(f, true);
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
-    const { respawnAgent } = await import("@/server/engine/lifecycle");
-    const { pushCoordinator } = await import("@/server/engine/push");
-    const { flushBackgroundWork } = await import("@/server/engine/background");
-    await respawnAgent(seed.db, f.coordinator.id);
-    await flushBackgroundWork();
-    const spawn = vi
-      .mocked(sendRuntimeCommand)
-      .mock.calls.map(([, cmd]) => cmd)
-      .find((cmd) => cmd.type === "SpawnAgent");
-    expect(spawn?.gitConfig?.worktree).toMatchObject({
-      type: "Branch",
-      branch: "b1",
-      parentBranch: "maintenance/v1",
-    });
-    if (!spawn) throw new Error("Missing resumed coordinator");
-    await setRuntimeStateStream(seed.db, f.runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
-    await signal(
-      f,
-      runtimeSignalSchema.parse({
-        type: "AgentSpawned",
-        agentId: spawn.agentId,
-        executionGeneration: spawn.executionGeneration,
-        streamEpoch: TEST_STREAM_EPOCH,
-        stateSequence: 1,
-        spawnIncarnationId: spawn.spawnIncarnationId,
+  it.each(["github", "gitlab"] as const)(
+    "pinned token resumes a converted custom-base checkout through renewal and landing on %s",
+    async (gitProvider) => {
+      const f = await sshFixture({ convert: true, gitProvider });
+      if (gitProvider === "github") await createObserver(f, true);
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const { respawnAgent } = await import("@/server/engine/lifecycle");
+      const { pushCoordinator } = await import("@/server/engine/push");
+      const { flushBackgroundWork } = await import("@/server/engine/background");
+      const { readTaskExecutionRepository, assertPinnedRepositoryReady } =
+        await import("@/server/git/task-repository");
+      const { checkSelectedBaseBranch } = await import("@/server/engine/runtime-pinning");
+      const [task] = await seed.db.select().from(tasks).where(eq(tasks.id, f.taskId));
+      if (!task) throw Error("Missing task");
+      const selected = await readTaskExecutionRepository(seed.db, task);
+      if (selected.kind !== "pinned") throw Error("Missing pin");
+      expect(selected.baseBranch).toBe("maintenance/v1");
+      await assertPinnedRepositoryReady(seed.db, selected);
+      expect(await checkSelectedBaseBranch(seed.db, selected)).toEqual({ exists: true });
+      expect(
+        await env.readCommitted(
+          "select requires_signed_commits from project_branch_rules r join project_git_remotes g on g.id=r.remote_id where remote_id=$1 and branch='maintenance/v1' and g.forge_repo_id='41'",
+          [f.remote.id],
+        ),
+      ).toEqual([{ requires_signed_commits: false }]);
+      await respawnAgent(seed.db, f.coordinator.id);
+      await flushBackgroundWork();
+      const spawn = vi
+        .mocked(sendRuntimeCommand)
+        .mock.calls.map(([, cmd]) => cmd)
+        .find((cmd) => cmd.type === "SpawnAgent");
+      expect(spawn?.gitConfig?.worktree).toMatchObject({
+        type: "Branch",
+        branch: "b1",
+        parentBranch: "maintenance/v1",
+      });
+      if (!spawn) throw new Error("Missing resumed coordinator");
+      await setRuntimeStateStream(seed.db, f.runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
+      await signal(
+        f,
+        runtimeSignalSchema.parse({
+          type: "AgentSpawned",
+          agentId: spawn.agentId,
+          executionGeneration: spawn.executionGeneration,
+          streamEpoch: TEST_STREAM_EPOCH,
+          stateSequence: 1,
+          spawnIncarnationId: spawn.spawnIncarnationId,
+          pid: 1234,
+          turnEpoch: 0,
+          worktreePath: "/w1",
+        }),
+      );
+      const [agent] = await seed.db.select().from(agents).where(eq(agents.id, f.coordinator.id));
+      expect(agent).toMatchObject({
         pid: 1234,
-        turnEpoch: 0,
+        executionRepo: { defaultBranch: "main" },
         worktreePath: "/w1",
-      }),
-    );
-    const [agent] = await seed.db.select().from(agents).where(eq(agents.id, f.coordinator.id));
-    expect(agent).toMatchObject({
-      pid: 1234,
-      executionRepo: { defaultBranch: "main" },
-      worktreePath: "/w1",
-      turnIncarnationId: spawn.spawnIncarnationId,
-    });
-    await pushCoordinator(seed.db, f.taskId, f.userId);
-    expect(sent).toHaveLength(1);
-    const command = sent[0];
-    if (command?.type !== "GitPush") throw new Error("Missing manual push");
-    const { pushId } = command;
-    expect(command).toMatchObject({
-      branch: "b1",
-      repoUrl: REPO,
-      pinned: { expectedSpawnIncarnationId: spawn.spawnIncarnationId },
-    });
-    const input = { pushId, runtimeId: f.runtimeId, renewalId: randomUUID() };
-    expect(await seed.db.transaction((tx) => prepareGitPushCredentialRenewal(tx, input))).toBe(
-      true,
-    );
-    await sendGitPushCredentialRenewal(seed.db, input);
-    const row = await loadGitPushRequest(seed.db, pushId);
-    expect(row).toMatchObject({
-      defaultBranch: "maintenance/v1",
-      credentialFence: { generation: { defaultBranch: "maintenance/v1" } },
-      state: "running",
-      renewalCommand: { body: { gitToken: command.gitToken } },
-    });
-    expect(row?.renewalDeliveredAt).toBeInstanceOf(Date);
-    const headSha = "c".repeat(40);
-    await signal(f, { type: "GitPushFinished", branch: "b1", pushId, headSha });
-    const landed = await loadGitPushRequest(seed.db, pushId);
-    if (!landed) throw new Error("Missing push");
-    expect(landed).toMatchObject({ state: "succeeded", defaultBranch: "maintenance/v1", headSha });
-    await applyGitPushOutcome(seed.db, landed);
-    expect(
-      await env.readCommitted(
-        "SELECT ref_data FROM artifacts WHERE task_id=$1 AND type='branch-pushed'",
-        [f.taskId],
-      ),
-    ).toMatchObject([
-      { ref_data: { branch: "b1", sha: headSha, repository: { forgeRepoId: "41" } } },
-    ]);
-  });
+        turnIncarnationId: spawn.spawnIncarnationId,
+      });
+      await pushCoordinator(seed.db, f.taskId, f.userId);
+      expect(sent).toHaveLength(1);
+      const command = sent[0];
+      if (command?.type !== "GitPush") throw new Error("Missing manual push");
+      const { pushId } = command;
+      expect(command).toMatchObject({
+        branch: "b1",
+        repoUrl: effectiveGitRepoUrl(f.remote.repoUrl),
+        pinned: { expectedSpawnIncarnationId: spawn.spawnIncarnationId },
+      });
+      const input = { pushId, runtimeId: f.runtimeId, renewalId: randomUUID() };
+      expect(await seed.db.transaction((tx) => prepareGitPushCredentialRenewal(tx, input))).toBe(
+        true,
+      );
+      await sendGitPushCredentialRenewal(seed.db, input);
+      const row = await loadGitPushRequest(seed.db, pushId);
+      expect(row).toMatchObject({
+        defaultBranch: "maintenance/v1",
+        credentialFence: { generation: { defaultBranch: "maintenance/v1" } },
+        state: "running",
+        renewalCommand: { body: { gitToken: command.gitToken } },
+      });
+      expect(row?.renewalDeliveredAt).toBeInstanceOf(Date);
+      const headSha = "c".repeat(40);
+      await signal(f, { type: "GitPushFinished", branch: "b1", pushId, headSha });
+      const landed = await loadGitPushRequest(seed.db, pushId);
+      if (!landed) throw new Error("Missing push");
+      expect(landed).toMatchObject({
+        state: "succeeded",
+        defaultBranch: "maintenance/v1",
+        headSha,
+      });
+      await applyGitPushOutcome(seed.db, landed);
+      expect(
+        await env.readCommitted(
+          "SELECT ref_data FROM artifacts WHERE task_id=$1 AND type='branch-pushed'",
+          [f.taskId],
+        ),
+      ).toMatchObject([
+        { ref_data: { branch: "b1", sha: headSha, repository: { forgeRepoId: "41" } } },
+      ]);
+    },
+  );
 
   it("pinned SSH uses the custom task base through one-shot permission without a grant", async () => {
     const f = await sshFixture();
@@ -9829,7 +9883,7 @@ describePostgres("account Git PAT authority races", () => {
         (!gh && (scenario === "terminal" || scenario === "journal-adopt"));
       const repoUrl = gh
         ? REPO
-        : port
+        : port || scalar
           ? "http://gitlab.example:80/team/subgroup/app"
           : scenario === "retry-443"
             ? "http://gitlab.example:443/team/subgroup/app"
@@ -9860,9 +9914,36 @@ describePostgres("account Git PAT authority races", () => {
       let rolloverPat: Baseline | undefined;
       if (gh && !takeover && !linkedBlock) await app("99");
       else if (port) await seedRecoveryGroupBot(new URL(transport).host);
-      else {
+      else if (scalar) {
+        await db
+          .update(projects)
+          .set({ repoUrl, gitProvider: provider, forgeRepoId: "41", defaultBranch: "main" })
+          .where(eq(projects.id, projectId));
+        await putSealedSecret(db, {
+          accountId,
+          scope: "project",
+          scopeId: projectId,
+          name: SECRET_NAMES.gitToken,
+          ...(await sign(TOKEN, origin)),
+        });
+        await db.transaction(convertRepositories);
+        const remote = await originalWebhookRemote(db, { accountId, projectId });
+        if (!remote) throw Error("No converted GitLab remote");
+        const { anchor } = await requireRemoteSelection(db, {
+          projectId,
+          accountId,
+          remoteId: remote.id,
+        });
+        expect(anchor.repoUrl).toBe(transport);
+        rolloverPat = {
+          accountId,
+          actorUserId,
+          integrationId: anchor.integrationId,
+          lifecycleRevision: 0,
+          accessRevision: 0,
+        };
+      } else {
         const pat = await create(provider);
-        if (scalar) rolloverPat = pat;
         await setGitPatAccess(writer.db, {
           ...pat,
           access: { mode: "selected_projects", projectIds: [projectId] },
@@ -9884,7 +9965,7 @@ describePostgres("account Git PAT authority races", () => {
         repositoryIds,
         repositorySelection: "selected",
       });
-      if (scenario.startsWith("linked-result") || poll)
+      if (scenario.startsWith("linked-result") || poll || (scalar && !gh))
         await writer.query("delete from runtimes where id<>$1", [runtimeId]);
       const socket = await env.session("publication socket");
       setTestDb(socket.db);
@@ -10040,8 +10121,12 @@ describePostgres("account Git PAT authority races", () => {
           forgeRepoId: "41",
           state: "attached" as const,
         };
-        const b = await db.transaction((tx) => insertProjectRemote(tx, target));
-        if (scalar) {
+        const b =
+          scalar && !gh
+            ? await originalWebhookRemote(db, { accountId, projectId })
+            : await db.transaction((tx) => insertProjectRemote(tx, target));
+        if (!b) throw Error("Missing rollover owner");
+        if (scalar && gh) {
           const { legacyOriginId } = await import("@/server/git/legacy-authority");
           const original = legacyOriginId({ projectId, accountId });
           await db
@@ -10597,6 +10682,36 @@ describePostgres("account Git PAT authority races", () => {
           withdrawn = false,
           red = false;
         function respond({ command, commandId }: ControlPlaneToRuntimeMessage) {
+          if (
+            scalar &&
+            !gh &&
+            command.type === "ProviderOp" &&
+            (command.op.type === "probe" || command.op.type === "verifyGitPatRepository")
+          ) {
+            expect(command.repoUrl).toBe(transport);
+            if (command.op.type === "verifyGitPatRepository")
+              expect(command.op.expectedRepositoryId).toBe("41");
+            const identity = { gitProvider: provider, repoId: "41" };
+            return {
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck" as const,
+              commandId,
+              accepted: true,
+              result: {
+                ok: true,
+                value:
+                  command.op.type === "probe"
+                    ? { ...identity, defaultBranch: "main" }
+                    : {
+                        ...identity,
+                        repoUrl: transport,
+                        owner: { userId: "100", login: "operator", email: null },
+                        expiresAt: null,
+                        membershipExpiresAt: null,
+                      },
+              },
+            };
+          }
           if (machineRead && command.type === "ProviderOp") {
             expect(command.repoUrl).toBe(transport);
             const op = command.op;
@@ -12342,6 +12457,37 @@ describePostgres("account Git PAT authority races", () => {
                 [taskId],
               ),
             ).toEqual([{ resolution: "matched" }]);
+            if (scenario === "member") {
+              const { remoteWorkBlockers } = await import("@/server/git/remote-settings");
+              await writer.db.transaction(async (tx) => {
+                await lockRemoteCoverage(tx, accountId);
+                await tx.execute(sql`savepoint isolated_task`);
+                await tx.execute(sql`update tasks set remote_id=null where id=${taskId}`);
+                await tx.execute(
+                  sql`update provider_event_receipts set repair_due_at=null where task_id=${taskId} and resolution='matched'`,
+                );
+
+                await tx.execute(
+                  sql`insert into provider_event_receipts(id,project_id,provider,delivery_id,payload_hash,event_kind,subject_kind,provider_subject_id,provider_subject_number,event_payload)
+                  select 'pending-merge',project_id,provider,'pending-merge',payload_hash,event_kind,subject_kind,provider_subject_id,provider_subject_number,event_payload
+                  from provider_event_receipts where task_id=${taskId}`,
+                );
+                const settings = await lockRemoteSettings(tx, { accountId, projectId });
+                expect(await removalBlockers(tx, settings, a)).toEqual([]);
+                expect(await remoteWorkBlockers(tx, b)).toContainEqual(
+                  expect.stringMatching(/provider receipt/),
+                );
+                await tx.execute(sql`delete from provider_event_receipts where id='pending-merge'`);
+                await tx.execute(
+                  sql`update result_member_merge_commands set provider_dispatch_lease_until=date_trunc('milliseconds',now())+interval '1 hour' where task_id=${taskId}`,
+                );
+                expect(await removalBlockers(tx, settings, a)).toEqual([]);
+                expect(await remoteWorkBlockers(tx, b)).toContainEqual(
+                  expect.stringMatching(/member merge/),
+                );
+                await tx.execute(sql`rollback to isolated_task`);
+              });
+            }
             if (rollover) {
               const { claimEffects } = await import("@/server/task-state/effects/claim");
               const { handleConversationBranchRollover } =
@@ -12414,7 +12560,7 @@ describePostgres("account Git PAT authority races", () => {
                       lifecycleRevision: row.lifecycleRevision,
                       access: {
                         mode: "selected_projects",
-                        projectIds: [present ? projectId : PROJECT],
+                        projectIds: present ? [projectId] : [],
                       },
                     });
                   }
@@ -12461,7 +12607,13 @@ describePostgres("account Git PAT authority races", () => {
                   )[0];
                 const claim = () => claimEffects(db, { effectIds: [saved.id], limit: 1 });
                 await consumeRemoteHookChanges(writer.db, 100);
-                await grant(false);
+                if (!gh) {
+                  expect(
+                    await recordRepositoryObservations(writer.db, accountId, [
+                      { gitProvider: provider, repoUrl: transport, repoId: "404" },
+                    ]),
+                  ).toBe(1);
+                } else await grant(false);
                 await consumeRemoteHookChanges(writer.db, 100);
                 const [blocked] = await claim();
                 if (!blocked) throw Error("Missing original effect");
@@ -12479,8 +12631,15 @@ describePostgres("account Git PAT authority races", () => {
                   [b.id],
                 );
                 expect(await claim()).toEqual([]);
+                if (!gh) await grant(false);
                 await grant(true);
                 await consumeRemoteHookChanges(holder.db, 100);
+                if (!gh) {
+                  expect(await read()).toMatchObject({ state: "dead", payload: saved.payload });
+                  expect(await claim()).toEqual([]);
+                  const input = await reviewed({ accountId, projectId, remoteId: b.id });
+                  await expect(remoteApi().reverify(input)).resolves.toEqual(verified);
+                }
                 expect(await read()).toMatchObject({
                   state: "pending",
                   payload: saved.payload,

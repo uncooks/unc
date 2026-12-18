@@ -123,6 +123,7 @@ async function readRows(
   frozen?: { integrationId: string; deletionOwned: boolean },
   allowLogicalHttp = false,
   expected?: RemoteAnchor,
+  requireIdentity = false,
 ) {
   const values = sql.join(
     requests.map((r, i) => {
@@ -142,7 +143,7 @@ async function readRows(
  FROM (VALUES ${values}) v(idx,account_id,project_id,remote_id,url,provider,origin,url_key,pin)
  JOIN accounts a ON a.id=v.account_id AND (${frozen?.deletionOwned === true} OR a.deletion_started_at IS NULL)
  LEFT JOIN projects owner ON owner.id=v.project_id AND owner.account_id=v.account_id AND (${frozen?.deletionOwned === true} OR owner.canvas_deletion_started_at IS NULL)
- LEFT JOIN project_git_remotes r ON r.id=v.remote_id AND r.account_id=v.account_id AND r.project_id=owner.id AND r.state='attached' AND r.forge_repo_id IS NOT NULL
+ LEFT JOIN project_git_remotes r ON r.id=v.remote_id AND r.account_id=v.account_id AND r.project_id=owner.id AND r.state='attached' AND r.forge_repo_id IS NOT NULL ${requireIdentity ? sql`AND r.repository_conflict_revision IS NULL` : sql.empty()}
  WHERE (v.project_id IS NULL OR owner.id IS NOT NULL) AND (v.remote_id IS NULL OR r.id IS NOT NULL))
  SELECT t.idx,t.account_id "accountId",t.project_id "projectId",t.remote_id "remoteId",t.repo_url "repoUrl",
  t.url_key "repoUrlKey",t.provider,t.origin,t.forge_repo_id "forgeRepoId",t.default_branch "defaultBranch",t.webhook_bot_denied denied,
@@ -337,7 +338,7 @@ function earliest(a: string | null, b: string | null) {
 }
 
 function allowsLogicalHttp(purpose: RemoteAnchor["purpose"]) {
-  return purpose === "recovery" || purpose === "publication";
+  return purpose !== "webhook_admin";
 }
 
 function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
@@ -446,6 +447,7 @@ async function resolve(
   purpose: RemoteAnchor["purpose"],
   withDefaultRules = false,
   expected?: RemoteAnchor,
+  requireIdentity = false,
 ) {
   if (!requests.length) return [];
   const groups = requests.map((): Row[] => []);
@@ -456,6 +458,7 @@ async function resolve(
     undefined,
     allowsLogicalHttp(purpose),
     expected,
+    requireIdentity,
   ))
     groups[row.idx]?.push(row);
   return groups.map((rows) => decide(rows, purpose));
@@ -558,8 +561,9 @@ export async function requireRemoteSelection(
   db: AppDbOrTx,
   ref: Request,
   purpose: RemoteAnchor["purpose"] = "automation",
+  options?: { requireIdentity: true },
 ) {
-  const [result] = await resolve(db, [ref], purpose);
+  const [result] = await resolve(db, [ref], purpose, false, undefined, options?.requireIdentity);
   if (!result?.selection) throw new CoverageChangedError();
   return { ...result.selection, nowMs: result.nowMs };
 }

@@ -18,6 +18,7 @@ import {
 } from "@/server/git/remote-connection";
 import {
   parseGitLabRepoUrl,
+  effectiveGitRepoUrl,
   repositoryCoordinates,
   sameRepositoryUrl,
 } from "@/server/git/repo-url";
@@ -92,7 +93,7 @@ function repositoryOf(row: ForgeRemote): ForgeRepository | null {
     const parsed = forgeRepositorySchema.safeParse({
       id: row.forgeRepoId,
       host: new URL(row.origin).host,
-      url: row.repoUrl,
+      url: effectiveGitRepoUrl(row.repoUrl),
       fullPath: parseGitLabRepoUrl(row.repoUrl).projectPath,
     });
     return parsed.data ?? null;
@@ -183,7 +184,7 @@ export async function snapshotForgeRemote(
   if (
     !repository ||
     anchor.provider !== row.provider ||
-    anchor.repoUrl !== row.repoUrl ||
+    anchor.repoUrl !== repository.url ||
     (!options?.branchIndependent && anchor.defaultBranch !== row.defaultBranch) ||
     anchor.forgeRepoId !== repository.id
   )
@@ -214,7 +215,7 @@ export function isForgeRemoteActivated(row: ForgeRemote, frozen: ForgeRemoteAuth
     row.projectId === frozen.anchor.projectId &&
     row.remoteId === frozen.anchor.remoteId &&
     row.provider === frozen.provider &&
-    row.repoUrl === frozen.repository.url &&
+    effectiveGitRepoUrl(row.repoUrl) === frozen.repository.url &&
     row.forgeRepoId === frozen.repository.id &&
     row.activationEpoch === frozen.activationEpoch &&
     applicableForgeAutomation(choices.data, {

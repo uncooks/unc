@@ -9,7 +9,7 @@ import {
 import { registration } from "@/server/git/remote-lifecycle";
 import { recoverHookAttempt } from "@/server/git/remote-hook-cleanup";
 import {
-  registrationPending,
+  registrationState,
   RemoteHookRegistrationPendingError,
 } from "@/server/git/remote-hook-registration";
 import { lockRemoteCoverage, type RemoteRef } from "@/server/git/remote-connection";
@@ -35,11 +35,12 @@ export const hookProcedures = {
       async (tx) => {
         const { admin, row, version } = await authorize(tx, input, ctx.session.user.id);
         const status = await registration.status(tx, input);
-        const pending = await registrationPending(tx, input);
+        const state = await registrationState(tx, input);
         return {
           version,
           canManage: admin,
-          registrationPending: pending,
+          registrationPending: state === "pending",
+          ...(state === "failed" ? { registrationFailed: true } : {}),
           isSet: status.isSet,
           source: status.source,
           authentication: status.authentication ?? null,
@@ -51,7 +52,7 @@ export const hookProcedures = {
             row.state === "attached" &&
             row.repositoryConflictRevision === null &&
             status.source !== "github_app" &&
-            !pending,
+            !state,
         };
       },
       { isolationLevel: "repeatable read" },

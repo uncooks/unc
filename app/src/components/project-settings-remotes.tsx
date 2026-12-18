@@ -432,6 +432,12 @@ export function ProjectRemotesSection({ project }: { project: RemotesProject }) 
           }}
         />
       ) : null}
+      {surfaces?.removal && view?.orphanedHooks?.length ? (
+        <SettingsRow
+          label="Removed repositories"
+          description={`Webhook deletion could not be confirmed for ${view.orphanedHooks.join(", ")}. A hook may still exist at the provider.`}
+        />
+      ) : null}
       {body}
     </SettingsSection>
   );

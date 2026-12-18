@@ -5,6 +5,11 @@ import { coverageIntegrationEligibleSql } from "./connection-target";
 import { GITHUB_APP_CAPABILITY_TTL_MS } from "./github-app/capabilities";
 import { GITHUB_APP_OPERATION_PERMISSIONS } from "./github-app/operation-permissions";
 
+// The stored TLS origin preserves an explicit HTTP :80 which URL parsing otherwise drops.
+export function endpointSql(url: SQL, origin: SQL) {
+  return sql`(case when ${url} like 'http://%' then ${origin} || substring(${url} from '^http://[^/]+(/.*)$') else ${url} end)`;
+}
+
 // t is the exact attachment or setup target in remote-connection.
 export function remoteCandidateJoins(allowLogicalHttp = false, integrationId?: string) {
   const t = {
@@ -58,7 +63,7 @@ export function matchesAutomationWinnerSql(pin: SQL) {
     from (
       select jsonb_build_object(
         'accountId',t.account_id, 'projectId',t.project_id, 'remoteId',t.remote_id,
-        'repoUrl',t.repo_url, 'provider',t.provider, 'forgeRepoId',t.forge_repo_id,
+        'repoUrl',${endpointSql(sql`t.repo_url`, sql`t.origin`)}, 'provider',t.provider, 'forgeRepoId',t.forge_repo_id,
         'purpose','automation', 'kind',c.kind, 'integrationId',i.id,
         'accessRevision',i.access_revision, 'lifecycleRevision',i.lifecycle_revision,
         'installationId',case when c.kind='github_app' then i.external_id end,
@@ -96,7 +101,7 @@ export function matchesAutomationWinnerSql(pin: SQL) {
         and s.ciphertext is not null
         and case when c.kind='pat' then
           i.config#>>'{verifiedSecret,id}'=s.id and i.config#>>'{verifiedSecret,updatedAt}'=stamp
-          and (entry->>'verifiedAt' is not null or (${original} and jsonb_array_length(i.coverage)=1 and entry->>'repoUrl'=t.repo_url))
+          and (entry->>'verifiedAt' is not null or (${original} and jsonb_array_length(i.coverage)=1 and entry->>'repoUrl'=${endpointSql(sql`t.repo_url`, sql`t.origin`)}))
           and entry->>'forgeRepoId'=t.forge_repo_id and entry->>'repoUrlKey'=t.url_key
         else i.config#>>'{writeEvidence,canPush}'='true'
           and i.config#>>'{writeEvidence,secretId}'=s.id and i.config#>>'{writeEvidence,updatedAt}'=stamp

@@ -463,6 +463,16 @@ describePostgres("project remote storage", () => {
           repoUrl: logical,
           gitProvider: "gitlab",
           forgeRepoId: "42",
+          forgeAutomation: {
+            runtimeId: null,
+            implementWorkflowId: "implement",
+            converseWorkflowId: "converse",
+            runAsUserId: "owner",
+            provider: "gitlab",
+            connectionKey: "pat:" + projectId,
+            host: "gitlab.example:80",
+            repositoryId: "42",
+          },
           defaultBranch: "main",
           ...(projectId === "one"
             ? {
@@ -494,7 +504,7 @@ describePostgres("project remote storage", () => {
     expect(original.repoUrl).toBe(logical);
     const ref = { ...owner, remoteId: original.id };
     const other = { ...owner, projectId: "two" };
-    for (const purpose of ["publication", "recovery"] as const) {
+    for (const purpose of ["automation", "publication", "recovery"] as const) {
       const { anchor } = await remoteConnection.requireRemoteSelection(db, ref, purpose);
       expect(anchor).toMatchObject({
         repoUrl: tls,
@@ -515,6 +525,21 @@ describePostgres("project remote storage", () => {
         ),
       ).rejects.toThrow();
     }
+    const { prepareForgeRemoteAuthority } =
+      await import("@/server/integrations/forge/remote-authority");
+    const { discoverDestinations } = await import("@/server/integrations/forge/remote-ingress");
+    const authority = must(await prepareForgeRemoteAuthority(db, ref), "converted automation");
+    await remoteConnection.currentRemoteSelection(db, authority.anchor, {
+      branchIndependent: true,
+    });
+    const routing = await db.transaction((tx) =>
+      discoverDestinations(
+        tx,
+        { ...ref, provider: "gitlab", origin: new URL(tls).origin, forgeRepoId: "42" },
+        authority,
+      ),
+    );
+    expect([...routing.destinations.keys()]).toEqual(["one"]);
     const consumer = vi.fn(() => Promise.resolve("admitted" as const));
     const receive = (webUrl: string, id = 42) =>
       receiveRemoteWebhook(
@@ -645,6 +670,7 @@ describePostgres("project remote storage", () => {
     expect(await restarted.remove(await target())).toMatchObject({
       retirement: { kind: "settled", orphan: true },
     });
+    expect(await api.get(owner)).toMatchObject({ orphanedHooks: [remote.name] });
     expect(await api.remove(await target())).toMatchObject({
       retirement: { kind: "settled", orphan: true },
     });
@@ -658,7 +684,7 @@ describePostgres("project remote storage", () => {
     ).toEqual([{ outcome: "gave_up" }, { outcome: "gave_up" }]);
   });
 
-  it.each(["github", "gitlab", "restore"] as const)(
+  it.each(["github", "gitlab", "restore", "lost-create"] as const)(
     "runs only the live %s hook episode after both original lease deadlines",
     async (mode) => {
       const { db } = first;
@@ -692,7 +718,9 @@ describePostgres("project remote storage", () => {
        values('one',now(),'ordinary',now()+interval '20 minutes',now()-interval '2 days',10,now());
        insert into project_hook_reconciles(project_id,due_at,claim_token,claim_until,demand_generation)
        values('one',now(),'app',now()+interval '10 minutes',8)`);
-      if (mode !== "restore") {
+      if (mode === "restore") {
+        await first.query("update project_hook_reconciles set due_at=now()+interval '1 hour'");
+      } else {
         await first.query(
           "update project_webhook_reconciles set retry_gave_up_at=null,retry_attempts=2,retry_first_failed_at=now()",
         );
@@ -726,6 +754,10 @@ describePostgres("project remote storage", () => {
       await first.query(
         "update project_webhook_reconciles set claim_until=now()-interval '1 minute'",
       );
+      if (mode === "restore") {
+        expect(await work.claim(db, { limit: 1 })).toEqual([]);
+        await first.query("update project_hook_reconciles set due_at=now()-interval '1 minute'");
+      }
       const claim = must((await work.claim(db, { limit: 1 }))[0], "due live work");
       await work.complete(claim, await work.run(claim));
       expect(register).toHaveBeenCalledOnce();
@@ -735,6 +767,44 @@ describePostgres("project remote storage", () => {
         expect.objectContaining({ marker: mode === "restore" ? "removed-app" : null }),
       );
       expect(await work.claim(db, { limit: 1 })).toEqual([]);
+      if (mode === "lost-create") {
+        const admin = await seedRemoteAdmin();
+        const api = remoteSettingsCaller(first, admin);
+        const ref = { ...owner, remoteId };
+        const input = async () => ({ ...ref, version: (await api.get(owner)).version });
+        using send = vi.spyOn(remoteHookDispatch, "send").mockImplementation(async () => {
+          await first.query(
+            "update project_webhook_registrations set provider_dispatch_started_at=now(),provider_dispatch_lease_until=now()+interval '10 minutes' where remote_id=$1",
+            [remoteId],
+          );
+          throw new GitProviderError("Lost ack", null, "deadline");
+        });
+        expect(await api.registerHook(await input())).toEqual({ outcome: "failed" });
+        const resumed = remoteSettingsCaller(await env.session("lost create"), admin);
+        expect(await resumed.hookStatus(ref)).toMatchObject({
+          registrationFailed: true,
+          registrationPending: false,
+          canRegister: false,
+          isSet: false,
+        });
+        expect(await resumed.remove(await input())).toMatchObject({
+          retirement: { kind: "pending" },
+        });
+        await first.query(
+          "update project_webhook_registrations set provider_dispatch_started_at=now()-interval '10 minutes', provider_dispatch_lease_until=now()-interval '1 minute' where remote_id=$1",
+          [remoteId],
+        );
+        expect(await resumed.remove(await input())).toMatchObject({
+          retirement: { kind: "settled", orphan: true },
+        });
+        expect(await api.get(owner)).toMatchObject({ remotes: [], orphanedHooks: ["origin"] });
+        expect(await api.remove(await input())).toMatchObject({
+          retirement: { kind: "settled", orphan: true },
+        });
+        expect(send).toHaveBeenCalledOnce();
+        await db.update(members).set({ role: "member" }).where(eq(members.userId, admin));
+        expect(await api.get(owner)).not.toHaveProperty("orphanedHooks");
+      }
       if (mode === "github") {
         const { createRemoteHookCleanupJob } = await import("@/server/git/remote-hook-jobs");
         const { credentialWitness } = await remoteHookDispatch.prepare(db, { ...owner, remoteId });
@@ -789,6 +859,7 @@ describePostgres("project remote storage", () => {
         expect(await resumed.remove(await input())).toMatchObject({
           retirement: { kind: "settled", orphan: true },
         });
+        expect(await api.get(owner)).toMatchObject({ orphanedHooks: ["origin"] });
         expect(send).toHaveBeenCalledOnce();
       }
       if (mode === "gitlab") {

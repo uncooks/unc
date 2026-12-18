@@ -33,7 +33,10 @@ import type {
   RemoteHookRetryEnvelope,
   RemoteHookTarget,
 } from "@/server/git/remote-hook-contracts";
-import { createRemoteHookRegistration } from "@/server/git/remote-hook-registration";
+import {
+  createRemoteHookRegistration,
+  registrationState,
+} from "@/server/git/remote-hook-registration";
 import {
   armRemoteHookReconcile,
   createRemoteHookCleanupJob,
@@ -677,6 +680,30 @@ describe("remote hook registration", () => {
     },
   );
 
+  it("fences only the returning route while its legacy DELETE remains unsettled", async () => {
+    const first = repo("one", "github"),
+      second = repo("two", "github");
+    await attach(first);
+    await attach(second);
+    await db.insert(projectHookCleanups).values({
+      id: "prior",
+      projectId: PROJECT,
+      accountId: ACCOUNT,
+      repoUrl: first.repoUrl,
+      provider: first.provider,
+      hookId: "old",
+    });
+    expect(await registration.register(db, first)).toBe("failed");
+    expect(send).not.toHaveBeenCalled();
+    send.mockRejectedValue(
+      new GitProviderError("Bind timeout", null, "deadline", { mutationUnsent: true }),
+    );
+    await expect(registration.register(db, second)).rejects.toThrow("Bind timeout");
+    await db.update(projectHookCleanups).set({ completedAt: new Date(), outcome: "deleted" });
+    await expect(registration.register(db, first)).rejects.toThrow("Bind timeout");
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps a lost GitHub POST fenced across expiry and fresh demand", async () => {
     const first = repo("one", "github"),
       second = repo("two", "github");
@@ -697,6 +724,14 @@ describe("remote hook registration", () => {
     await db.transaction((tx) => armRemoteHookReconcile(tx, first));
     expect(await registration.register(db, first)).toBe("failed");
     expect(await installed(first)).toMatchObject({ webhookId: null });
+    expect(await registrationState(db, first)).toBe("failed");
+    // Process loss can leave just the dispatch and its expired lease.
+    await db
+      .update(projectWebhookRegistrations)
+      .set({ state: "creating" })
+      .where(eq(projectWebhookRegistrations.state, "unknown"));
+    expect(await registrationState(db, first)).toBe("failed");
+    expect(await registration.register(db, first)).toBe("failed");
     expect(send).toHaveBeenCalledTimes(2);
     expect(
       await db.transaction((tx) =>
@@ -711,7 +746,11 @@ describe("remote hook registration", () => {
     ).toEqual({
       kind: "settled",
     });
-    expect(await db.select().from(projectHookCleanups)).toEqual([]);
+    const history = await db.select().from(projectHookCleanups);
+    expect(history).toMatchObject([{ remoteId: first.remoteId, outcome: "gave_up" }]);
+    expect(history[0]?.hookId).toMatch(/^registration:/);
+    expect(history[0]?.orphanReportedAt).toBeInstanceOf(Date);
+    expect(send).toHaveBeenCalledTimes(2);
   });
 
   it.each(["direct", "retiring", "project", "account", "native", "replaced"])(

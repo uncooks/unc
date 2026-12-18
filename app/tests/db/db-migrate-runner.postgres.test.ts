@@ -238,7 +238,14 @@ describePostgres("migration runner", () => {
     expect(await journal()).toEqual(ledger);
   }, 180_000);
 
-  it.each(["empty", "populated", "unproved-project", "unproved-account"] as const)(
+  it.each([
+    "empty",
+    "populated",
+    "unproved-project",
+    "unproved-account",
+    "unproved-page-project",
+    "unproved-page-account",
+  ] as const)(
     "upgrades the %s dev tip offline and reruns unchanged",
     async (fixture) => {
       const prefix = join(directory, database);
@@ -254,7 +261,9 @@ describePostgres("migration runner", () => {
       const prefixLedger = await journal();
       expect(prefixLedger.map(({ name }) => name)).toEqual(prefixNames);
 
-      const repoUrl = "https://github.com/team/legacy";
+      const repoUrl = fixture.includes("page")
+        ? "https://github.com/team/legacy/tree/main"
+        : "https://github.com/team/legacy";
       if (fixture.startsWith("unproved")) {
         await client.query(
           "insert into accounts(id,slug,created_at) values ('account','account',now())",
@@ -334,7 +343,7 @@ describePostgres("migration runner", () => {
       if (fixture === "populated") {
         await client.query(`
           insert into project_branch_rules(project_id,repo_url,git_provider,branch,requires_signed_commits,checked_at)
-           values('legacy','https://github.com/team/legacy','github','stable',true,now());
+           values('legacy','https://github.com/team/legacy','github','stable',true,'2025-01-01Z'),('legacy','https://github.com/team/legacy','github','topic/off',false,'2025-01-02Z');
           insert into webhook_deliveries(id,scope,project_id,delivery_id,event,body_sha256,status,claim_token,lease_until,completed_at)
            values ('inflight','project','legacy','new','push',repeat('0',64),'claimed','expired',now(),null),
                   ('archive','app',null,'old','push',repeat('1',64),'done',null,null,now());
@@ -407,9 +416,25 @@ describePostgres("migration runner", () => {
       if (fixture === "populated") {
         expect(await original()).toEqual(before);
         expect(
-          (await client.query("select remote_id,requires_signed_commits from project_branch_rules"))
-            .rows,
-        ).toEqual([{ remote_id: ref.remoteId, requires_signed_commits: true }]);
+          (
+            await client.query(
+              "select remote_id,branch,requires_signed_commits,checked_at from project_branch_rules order by branch",
+            )
+          ).rows,
+        ).toEqual([
+          {
+            remote_id: ref.remoteId,
+            branch: "stable",
+            requires_signed_commits: true,
+            checked_at: new Date("2025-01-01Z"),
+          },
+          {
+            remote_id: ref.remoteId,
+            branch: "topic/off",
+            requires_signed_commits: false,
+            checked_at: new Date("2025-01-02Z"),
+          },
+        ]);
         expect(
           (
             await client.query(
@@ -464,10 +489,9 @@ describePostgres("migration runner", () => {
         ).toEqual([{ webhook_id: "27", webhook_callback_url: null }]);
         expect(
           await createRepositoryDeletion(db).remove({
-            target:
-              fixture === "unproved-project"
-                ? { kind: "project", ...owner }
-                : { kind: "account", accountId: owner.accountId },
+            target: fixture.endsWith("project")
+              ? { kind: "project", ...owner }
+              : { kind: "account", accountId: owner.accountId },
             actorUserId: "owner",
             forceAbandonSlackCanvases: false,
             forceAbandonSlackTokens: false,

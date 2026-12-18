@@ -230,7 +230,7 @@ function pushAnchor(row: GitPushRequestRow, task: TaskRow) {
     !a ||
     !task.remoteId ||
     a.projectId !== row.projectId ||
-    a.repoUrl !== row.repoUrl ||
+    a.repoUrl !== effectiveGitRepoUrl(row.repoUrl) ||
     a.provider !== row.gitProvider ||
     a.forgeRepoId !== row.forgeRepoId ||
     a.defaultBranch !== row.defaultBranch ||
@@ -1879,7 +1879,7 @@ async function driveGitPushInner(
         await recordForgeSelfOperation(tx, {
           accountId: project.accountId,
           provider: row.gitProvider,
-          host: new URL(row.repoUrl).host,
+          host: new URL(effectiveGitRepoUrl(row.repoUrl)).host,
           repoId: row.forgeRepoId,
           kind: "push",
           target: row.branch,

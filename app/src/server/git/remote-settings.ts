@@ -7,6 +7,7 @@ import { TRPCError } from "@trpc/server";
 import { and, eq, isNull, sql, or, inArray } from "drizzle-orm";
 
 import {
+  projectHookCleanups as cleanups,
   agents,
   tasks,
   taskStates,
@@ -29,6 +30,42 @@ export { lockRemoteSettings, stale } from "./remote-settings-lock";
 
 type Remote = typeof remotes.$inferSelect;
 type Settings = Awaited<ReturnType<typeof lockRemoteSettings>>;
+
+export async function orphanedHooks(tx: Tx, rows: Remote[]) {
+  const [first] = rows;
+  if (!first) return new Set<string>();
+  const abandoned = await tx
+    .select({
+      remoteId: cleanups.remoteId,
+      projectId: cleanups.projectId,
+      repoUrl: cleanups.repoUrl,
+      provider: cleanups.provider,
+    })
+    .from(cleanups)
+    .where(
+      and(
+        eq(cleanups.accountId, first.accountId),
+        inArray(
+          cleanups.projectId,
+          rows.map((r) => r.projectId),
+        ),
+        eq(cleanups.outcome, "gave_up"),
+      ),
+    );
+  const ids = new Set<string>();
+  for (const item of abandoned) {
+    if (item.remoteId) ids.add(item.remoteId);
+    else
+      for (const row of rows)
+        if (
+          row.projectId === item.projectId &&
+          row.repoUrl === item.repoUrl &&
+          row.gitProvider === item.provider
+        )
+          ids.add(row.id);
+  }
+  return ids;
+}
 
 export async function remoteViews(
   tx: Tx,
@@ -61,6 +98,12 @@ export async function remoteViews(
       ),
     )
     .orderBy(remotes.id);
+  const orphaned = allowRecovery
+    ? await orphanedHooks(
+        tx,
+        rows.filter((r) => r.state === "retired"),
+      )
+    : new Set<string>();
   const visible = rows.filter((r) => r.state !== "retired");
   const connections = await remoteConnections(
     tx,
@@ -70,11 +113,15 @@ export async function remoteViews(
   const groups = Map.groupBy(rows, (r) => r.projectId);
   return owners.map((project) => {
     const all = groups.get(project.id) ?? [];
+    const warnings = all
+      .filter((r) => r.state === "retired" && orphaned.has(r.id))
+      .map((r) => r.name);
     const active = all.filter((r) => r.state !== "retired");
     return {
       projectId: project.id,
       slug: project.slug,
       version: settingsVersion(project.id, all),
+      ...(warnings.length ? { orphanedHooks: warnings } : {}),
       defaultRemoteId: active.find((r) => r.isDefault)?.id ?? null,
       remotes: active.map((remote) => {
         const {
@@ -112,11 +159,21 @@ export async function remoteViews(
   });
 }
 
+function matchesPublication(remote: Remote) {
+  const route = URL.parse(remote.origin) ? effectiveGitRepoUrl(remote.repoUrl) : remote.repoUrl;
+  const root = route.replace(/(\.git)?\/?$/i, "");
+  const prefix = root + (remote.gitProvider === "github" ? "/pull/" : "/-/merge_requests/");
+  return remote.gitProvider === "github"
+    ? sql`starts_with(lower(p.provider_pull_request_url),lower(${prefix}::text))`
+    : sql`starts_with(p.provider_pull_request_url,${prefix})`;
+}
+
 // The coverage/account fence makes ownership stable across receipt, inbox and outbox handoffs.
 export function pendingScope(row: Remote, deletion = false) {
   const { id, projectId, accountId, origin, forgeRepoId, gitProvider } = row;
-  const host = new URL(origin).host;
-  const publicationHost = new URL(effectiveGitRepoUrl(row.repoUrl)).host;
+  // An isolated route can own local work without identifying a provider endpoint.
+  const host = URL.parse(origin)?.host ?? null;
+  const publicationHost = host;
   const ref = JSON.stringify({ projectId, remoteId: id });
   const array = (value: ReturnType<typeof sql>) => sql`
     jsonb_array_elements(case when jsonb_typeof(${value})='array' then ${value} else '[]'::jsonb end)
@@ -138,6 +195,16 @@ export function pendingScope(row: Remote, deletion = false) {
   const noPin = (taskId: ReturnType<typeof sql>) => sql`not exists (
     select from tasks t where t.id=${taskId} and t.remote_id is not null
   )`;
+  // A publication is stronger evidence than sharing a project. With no publication,
+  // keep the conservative blocker until its task or original route is known.
+  const mergeOwner = (member: boolean) => {
+    const publication = sql`p.project_id=r.project_id and p.provider=r.provider and
+      (p.id=r.result_publication_id or (r.result_publication_id is null and
+       ${member ? sql`p.task_id=r.task_id and p.attempt_id=r.attempt_id` : sql`(r.task_id is null or p.task_id=r.task_id) and p.provider_pull_request_id=r.provider_subject_id`}))`;
+    return sql`(${pin(sql`r.task_id`)} or (${noPin(sql`r.task_id`)} and
+      (not exists(select from result_attempt_publications p where ${publication})
+      or exists(select from result_attempt_publications p where ${publication} and ${matchesPublication(row)}))))`;
+  };
   // Taskless CI has no legacy repository key. Only narrow complete frozen recipient sets.
   const recipients = sql`i.access_target#>'{frozen,recipients}'`;
   const machine = sql`((i.connection_key='forge_machine:ci:v1' or i.payload->>'kind'='ci')
@@ -222,11 +289,11 @@ export function pendingScope(row: Remote, deletion = false) {
     ),
     provider_event_receipts as (
       select * from provider_event_receipts r where project_id=${projectId} and r.provider=${gitProvider}
-        and (${pin(sql`r.task_id`)} or ${noPin(sql`r.task_id`)})
+        and ${mergeOwner(false)}
     ),
     result_member_merge_commands as (
-      select * from result_member_merge_commands where project_id=${projectId}
-        and (${pin(sql`task_id`)} or ${noPin(sql`task_id`)})
+      select * from result_member_merge_commands r where r.project_id=${projectId} and r.provider=${gitProvider}
+        and ${mergeOwner(true)}
     ),
     forge_self_operations as (select op.* from forge_self_operations op where op.account_id=${accountId} and op.provider=${gitProvider} and op.repo_id=${forgeRepoId}
       and ((op.host=${host} and coalesce(op.owner_key,'') not like ${PINNED_PR_PREFIX + "%"}) or
@@ -283,10 +350,10 @@ async function taskBlocker(tx: Tx, remote: Remote) {
       isNull(tasks.remoteId),
       sql`(${tasks.codeTarget}#>>'{repository,repoUrl}' = ${remote.repoUrl}
          or (${tasks.codeTarget}#>>'{repository,forgeRepoId}' = ${remote.forgeRepoId} and ${tasks.codeTarget}#>>'{repository,provider}'=${remote.gitProvider}
-            and split_part(${tasks.codeTarget}#>>'{repository,repoUrl}','/',3)=${new URL(remote.origin).host})
+            and split_part(${tasks.codeTarget}#>>'{repository,repoUrl}','/',3)=${URL.parse(remote.origin)?.host ?? null})
          or exists(select from git_push_requests p where p.task_id=${tasks.id} and p.repo_url=${remote.repoUrl})
-         or exists(select from result_attempt_publications p where p.task_id=${tasks.id} and starts_with(p.provider_pull_request_url,regexp_replace(${remote.repoUrl}::text,'([.]git)?/?$','') || '/'))
-         or exists(select from forge_self_operations op where op.task_id=${tasks.id} and op.host=${new URL(remote.origin).host} and op.repo_id=${remote.forgeRepoId})
+         or exists(select from result_attempt_publications p where p.task_id=${tasks.id} and ${matchesPublication(remote)})
+         or exists(select from forge_self_operations op where op.task_id=${tasks.id} and op.host=${URL.parse(remote.origin)?.host ?? null} and op.repo_id=${remote.forgeRepoId})
          or exists(select from task_effects e where e.task_id=${tasks.id}
            and (e.payload->>'repoUrl'=${remote.repoUrl} or e.payload#>>'{pinned,remoteId}'=${remote.id}
              or e.payload#>>'{repository,repoUrl}'=${remote.repoUrl} or e.payload->>'remoteId'=${remote.id})))`,

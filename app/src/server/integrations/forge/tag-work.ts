@@ -1,4 +1,4 @@
-import { matchesAutomationWinnerSql } from "@/server/git/remote-automation-winner";
+import { endpointSql, matchesAutomationWinnerSql } from "@/server/git/remote-automation-winner";
 import { sql, type SQL } from "drizzle-orm";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "./staged-fact-namespace";
 
@@ -25,7 +25,7 @@ function liveAuthority(authority: SQL, condition: SQL) {
     cross join lateral (select r.id remote_id, r.project_id, r.account_id, r.git_provider provider,
       r.repo_url,r.repo_url_key url_key,r.origin,r.forge_repo_id) t
     where r.account_id=integration_inbox.account_id and r.state='attached'
-    and r.git_provider=integration_inbox.provider and r.repo_url=pin->>'repoUrl'
+    and r.git_provider=integration_inbox.provider and ${endpointSql(sql`r.repo_url`, sql`r.origin`)}=pin->>'repoUrl'
     and r.origin=integration_inbox.access_target#>>'{frozen,target,origin}' and r.forge_repo_id=pin->>'forgeRepoId'
     and r.forge_automation_epoch=auth->>'activationEpoch'
     and ${matchesAutomationWinnerSql(sql`pin`)}
