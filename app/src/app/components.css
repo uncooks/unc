@@ -2659,15 +2659,9 @@
       align-items: flex-start;
     }
   }
-  .comment-bar-hint,
   .comment-bar-reason {
     margin: 0;
     font-size: var(--text-12);
-  }
-  .comment-bar-hint {
-    color: var(--t3);
-  }
-  .comment-bar-reason {
     color: var(--tone-error);
   }
   .comment-bar--tray .comment-surface-note-field {

@@ -392,7 +392,6 @@ export function ArtifactCommentSurface({
             <CommentBar
               verb="send"
               disabledReason={note.disabledReason}
-              hint={kind === "region" ? "Select text to comment." : "Click the image to comment."}
               items={items}
               onReveal={(id) => {
                 if (kind === "region") reviewRef.current?.reveal(id);

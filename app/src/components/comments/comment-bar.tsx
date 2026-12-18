@@ -37,7 +37,6 @@ export type CommentBarProps = SharedProps &
         verb: keyof typeof trayVerbs;
         action: TrayAction;
         decisions?: ReactNode;
-        hint?: string;
         disabledReason?: string | null;
         disabledReasonId?: string;
       }
@@ -111,7 +110,6 @@ export function CommentBar(props: CommentBarProps) {
             {note}
             <div className="comment-bar-actions">{list}</div>
           </div>
-          {tray.hint && items.length === 0 && <p className="comment-bar-hint">{tray.hint}</p>}
           {tray.disabledReason && (
             <p className="comment-bar-reason" id={reasonId} role="status">
               {tray.disabledReason}

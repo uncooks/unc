@@ -1069,7 +1069,6 @@ export function DiffReview({
 
             <CommentBar
               verb="send"
-              hint="Select a line to comment."
               disabledReason={note.disabledReason}
               items={scopeComments.map((comment, index) => ({
                 id: comment.id,
