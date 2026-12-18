@@ -44,7 +44,7 @@ import {
   publishHumanTextAttachments,
 } from "@/server/engine/human-text-attachments";
 import { inheritPrivateAccessPreparation } from "./private-access";
-import { routingDeliveryLaneSql } from "./delivery-lane";
+import { exactTuple, remoteInbox } from "./staged-repair";
 import {
   lockIdentityHoldGroup,
   lockIdentityHoldKey,
@@ -1107,10 +1107,10 @@ async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext
                 .from(d)
                 .where(
                   and(
-                    eq(d.id, originalId),
+                    exactTuple(sql`integration_inbox_deliveries`, originalId),
                     eq(d.identityKey, key),
                     eq(d.inboxId, originalSnapshot.inboxId),
-                    routingDeliveryLaneSql("staged-forge"),
+                    remoteInbox(sql`${d.inboxId}`),
                   ),
                 )
                 .for("update")

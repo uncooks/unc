@@ -139,9 +139,40 @@ export function expectExpiryAction(plans: Measurement[]) {
       plans.find((p) => p.sql.startsWith('update "' + table + '"')),
       table,
     );
-    expect(scans(write, table).some((n) => n["Actual Rows"] === 1)).toBe(true);
+    expect(
+      scans(write, table).some((n) => n["Node Type"] === "Tid Scan" && n["Actual Rows"] === 1),
+    ).toBe(true);
     checkBounds([write], false);
   }
+}
+
+function expectPromptReads(plans: Measurement[], retry: boolean) {
+  const prompts = plans.filter((p) =>
+    /from "integration_outbox" where .*"identity_hold_id" >=/i.test(p.sql),
+  );
+  expect(prompts).toHaveLength(1);
+  const prompt = must(prompts[0], "prompt");
+  const lookup = must(scans(prompt, "integration_outbox")[0], "prompt probe");
+  expect(lookup["Index Name"]).toBe("integration_outbox_identity_hold_idx");
+  expect(lookup["Index Cond"]).toContain("identity_hold_id >=");
+  if (retry) expect(lookup["Actual Rows"]).toBe(1);
+  const origins = plans.filter((p) =>
+    /from "integration_inbox_deliveries" inner join "integration_inbox".*where "integration_inbox_deliveries"."id" = \$1 limit/i.test(
+      p.sql,
+    ),
+  );
+  expect(origins.length).toBeGreaterThan(0);
+  for (const item of origins) {
+    expect(item.plan["Actual Rows"]).toBe(1);
+    checkBounds([item], false);
+  }
+  const anchor = must(plans[plans.indexOf(prompt) - 1], "prompt anchor");
+  expect(anchor.sql).toContain('from "integration_inbox_deliveries" where ctid=');
+  expect(anchor.plan["Actual Rows"]).toBe(1);
+  if (retry)
+    expect(plans.filter((p) => /identity_expires_at.*clock_timestamp/i.test(p.sql))).toHaveLength(
+      1,
+    );
 }
 
 /** Explain on the worker's own connection before each action, including
@@ -150,6 +181,7 @@ export async function measureRepair<T>(
   session: PostgresSession,
   label: string,
   run: () => Promise<T>,
+  scope: "worker" | "prompt" | "mutation" = "worker",
 ) {
   const client = await session.db.$client.connect();
   const raw = client.query.bind(client);
@@ -280,6 +312,23 @@ export async function measureRepair<T>(
         }
       }
     }
+    if (scope === "prompt") expectPromptReads(plans, label.endsWith("unlinked retry"));
+    if (scope === "mutation") {
+      const locked = must(
+        plans.find((p) => p.sql.includes("ctid=") && p.sql.endsWith("for update")),
+        "singleton lock",
+      );
+      expectTupleLock(locked, "integration_inbox_deliveries");
+      expect(scans(locked, "integration_inbox")[0]?.["Index Cond"]).toContain("id >=");
+      if (label.endsWith("deleted")) {
+        for (const table of ["integration_inbox_deliveries", "integration_receipts"])
+          expect(
+            plans.filter(
+              (p) => p.sql.startsWith('update "' + table + '"') && p.sql.includes("ctid="),
+            ),
+          ).toHaveLength(2);
+      }
+    }
     const pages = new Map<string, Measurement[]>();
     // Exhaustion precedes repair; inspect that inherited path separately.
     const repairStart = label === "exhaustion" ? plans.findIndex((p) => page.test(p.sql)) : 0;
@@ -303,7 +352,16 @@ export async function measureRepair<T>(
           expect(item.memory).toBeLessThanOrEqual(hot ? 441 : 32768);
         }
       } else if (
-        /ctid=\(SELECT CASE WHEN id=|UPDATE task_input_mailbox m SET due_at|"identity_hold_id" =|where \(*"integration_inbox_deliveries"\."id" = \$|identity_expires_at.*clock_timestamp|^update "integration_(inbox_deliveries|receipts)" set/i.test(
+        /ctid=\(SELECT CASE WHEN id=|UPDATE task_input_mailbox m SET due_at|"identity_hold_id" (?:=|>=)|identity_expires_at.*clock_timestamp/i.test(
+          sql,
+        )
+      ) {
+        checkBounds([item], false);
+      } else if (
+        // Existing worker controls additionally cap the surrounding routing,
+        // lease and authority statements. Singleton audits record these separately.
+        scope === "worker" &&
+        /where \(*"integration_inbox_deliveries"\."id" = \$|^update "integration_(inbox_deliveries|receipts)" set/i.test(
           sql,
         )
       )

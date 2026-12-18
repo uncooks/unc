@@ -6946,12 +6946,34 @@ describePostgres("remote webhook transport", () => {
       (size) => exerciseDrain("github", "rearm", undefined, size),
     );
 
+    async function padReceipts() {
+      await first.query(`insert into integration_receipts
+            (id,account_id,provider,connection_key,occurrence_id,payload_hash,event_class)
+            select id,account_id,provider,connection_key,occurrence_id,payload_hash,event_class
+            from integration_inbox where connection_key='history'`);
+      await first.query("analyze integration_receipts");
+    }
+
     it.each([100, 150, 151, 10000])(
       "staged recovery plans: held retry and future-due expiry %i",
       async (size) => {
         const h = await identityFixture("github", { beforeArm: true });
         const midsize = size === 150 || size === 151;
-        if (!midsize) await repairHistory(size);
+        await repairHistory(size);
+        if (midsize) {
+          // Pad both the receipt write and the partial prompt index before
+          // admission. A large delivery table alone proves neither plan.
+          await padReceipts();
+          await first.query(`insert into integration_outbox
+            (account_id,subject_kind,recipient_provider_user_id,identity_hold_id,destination,op,payload,idempotency_key,status)
+            select account_id,'connection_user','other',id,'{}','identity_prompt','{}',id::text,'sent'
+            from integration_inbox_deliveries where identity_key like 'history:%'`);
+          await first.query("analyze integration_outbox");
+          expect(await first.db.$count(integrationInboxDeliveries)).toBe(size);
+          expect(await first.db.$count(integrationInbox)).toBe(size);
+          expect(await first.db.$count(integrationReceipts)).toBe(size);
+          expect(await first.db.$count(integrationOutbox)).toBe(size - 1);
+        }
         const db = second.db;
         const { createStagedForgeDeliveryJob } =
           await import("@/server/integrations/routing/processor");
@@ -6972,7 +6994,8 @@ describePostgres("remote webhook transport", () => {
         const attempt = async (name: string) => {
           const row = must((await measure(name + " lease", poll)).result[0], "leased");
           expect(row.id).toBe(h.held.id);
-          await measure(name, async () => job.complete(row, await job.run(row)));
+          const run = async () => job.complete(row, await job.run(row));
+          await measureRepair(second, size + " " + name, run, midsize ? "prompt" : "worker");
         };
         await attempt("initial hold");
         const hold = await state();
@@ -6980,15 +7003,14 @@ describePostgres("remote webhook transport", () => {
         await first.query("update integration_inbox_deliveries set due_at=now() where id=$1", [
           hold.id,
         ]);
+        if (midsize) await first.query("analyze integration_outbox");
         await attempt("unlinked retry");
         expect((await state()).identityExpiresAt).toEqual(hold.identityExpiresAt);
-        expect(await first.db.$count(integrationOutbox)).toBe(1);
-        // The midsize gate targets the poll, after initial hold and retry.
-        if (midsize) {
-          await repairHistory(size);
-          expect(await first.db.$count(integrationInboxDeliveries)).toBe(size);
-          expect(await first.db.$count(integrationInbox)).toBe(size);
-        }
+        expect(await first.db.$count(integrationOutbox)).toBe(midsize ? size : 1);
+        expect(
+          await first.db.$count(integrationOutbox, eq(integrationOutbox.identityHoldId, hold.id)),
+        ).toBe(1);
+        if (midsize) await first.query("analyze integration_receipts; analyze integration_outbox");
         const miss = await measure("expiry miss", poll);
         expect(miss.result).toEqual([]);
         expect(miss.pages.get("expiry")).toHaveLength(1);
@@ -7006,13 +7028,34 @@ describePostgres("remote webhook transport", () => {
               /identity_expires_at.*clock_timestamp/i.test(p.sql) && p.plan["Actual Rows"] === 1,
           ),
         ).toBe(true);
-        expect(await state()).toMatchObject({ status: "settled", reason: "identity_expired" });
+        expect(await state()).toMatchObject({
+          id: hold.id,
+          receiptId: hold.receiptId,
+          status: "settled",
+          decision: "refused",
+          reason: "identity_expired",
+        });
         expect(
           await first.query("select decision,reason from integration_receipts where id=$1", [
             must(hold.receiptId, "held receipt"),
           ]),
         ).toEqual([{ decision: "refused", reason: "identity_expired" }]);
-        expect(await first.db.$count(integrationOutbox)).toBe(1);
+        expect(await first.db.$count(integrationOutbox)).toBe(midsize ? size : 1);
+        expect(
+          await first.db.$count(integrationOutbox, eq(integrationOutbox.identityHoldId, hold.id)),
+        ).toBe(1);
+        if (midsize) {
+          expect(
+            await first.query(
+              "select id from integration_receipts where connection_key='history' and (decision is not null or reason is not null)",
+            ),
+          ).toEqual([]);
+          expect(
+            await first.query(
+              "select id from integration_inbox_deliveries where identity_key like 'history:%' and (status <> 'settled' or reason is not null)",
+            ),
+          ).toEqual([]);
+        }
         // The inherited lease still evaluates due foreign rows. Keep this
         // cost separate from discovery over the same unrelated history.
         await first.query(
@@ -7033,11 +7076,12 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
-    it.each([100, 10000])(
+    it.each([100, 151, 10000])(
       "staged recovery plans: edit and retract held copies %i",
       async (size) => {
         const h = await identityFixture("github");
         await repairHistory(size - 3);
+        if (size === 151) await padReceipts();
         const db = second.db;
         const mutation = async (action: "update" | "deleted") => {
           expect((await h.send(872, action)).status).toBe(200);
@@ -7050,8 +7094,11 @@ describePostgres("remote webhook transport", () => {
             ).find((d) => d.status === "pending" && d.createProjectId === "b"),
             "mutation",
           );
-          await measureRepair(second, size + " " + action, () =>
-            processStagedForgeDelivery(db, row.id),
+          await measureRepair(
+            second,
+            size + " " + action,
+            () => processStagedForgeDelivery(db, row.id),
+            size === 151 ? "mutation" : "worker",
           );
           return row;
         };
