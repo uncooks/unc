@@ -70,7 +70,11 @@ import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { claimEffects } from "@/server/task-state/effects/claim";
 import { sweepExpiredLeases } from "@/server/task-state/effects/recovery";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
-import { runSendBoundary } from "../helpers/runtime-command-mocks";
+import {
+  acceptRuntimeCommand,
+  checkedSpyOn,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
 import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 import {
   barrier,
@@ -80,23 +84,15 @@ import {
   type PostgresTestEnv,
 } from "../helpers/postgres";
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
-  isRuntimeConnected: vi.fn(() => true),
-  runtimeHasCapability: vi.fn(() => true),
-  authorityForRuntime: vi.fn((runtimeId: string) =>
-    sessionAuthority(runtimeId, "spawn-repair-connection", 1),
-  ),
-}));
+import {
+  authorityForRuntime,
+  isRuntimeConnected,
+  runtimeHasCapability,
+} from "@/server/runtime/connection";
+vi.mock("@/server/runtime/connection", { spy: true });
 
-vi.mock("@/server/runtime/commands", async () => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  const actual = await vi.importActual<typeof import("@/server/runtime/commands")>(
-    "@/server/runtime/commands",
-  );
-  return { ...actual, sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand) };
-});
+import * as commands from "@/server/runtime/commands";
+vi.mock("@/server/runtime/commands", { spy: true });
 
 function gateFinalLaunchCas(
   db: AppDb,
@@ -187,6 +183,12 @@ describePostgres("agent spawn claim uniqueness", () => {
   }, 180_000);
 
   beforeEach(async () => {
+    checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(acceptRuntimeCommand);
+    vi.mocked(isRuntimeConnected).mockReturnValue(true);
+    vi.mocked(runtimeHasCapability).mockReturnValue(true);
+    vi.mocked(authorityForRuntime).mockImplementation((runtimeId) =>
+      sessionAuthority(runtimeId, "spawn-repair-connection", 1),
+    );
     const probe = vi
       .spyOn(RuntimeGitProvider.prototype, "probe")
       .mockImplementation(fixtureGitProbe);
