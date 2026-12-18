@@ -1,3 +1,4 @@
+import type { DispatchPolicy } from "@/server/runtime/dispatch-policy";
 import type { ExecutionFetchCredential } from "@/server/git/remote-credentials";
 import type { PinnedExecutionRepository } from "@/server/git/task-repository";
 import { eq } from "drizzle-orm";
@@ -37,6 +38,7 @@ export async function verifyFetchRepository(
   target: RepoRuntimeTarget,
   repository: VerifiedGitRepository,
   credential: ResolvedGitCredential,
+  probeOwner?: DispatchPolicy,
 ): Promise<void> {
   const [project] = await db
     .select(projectRepoSelection())
@@ -58,6 +60,7 @@ export async function verifyFetchRepository(
     forgeRepoId: repository.verifiedOwner.repositoryId,
     credential,
     taskId: target.taskId,
+    probeOwner,
   });
   if (!sameVerifiedGitRepository(repository, { repoUrl: repository.repoUrl, verifiedOwner }))
     throw new ProjectRepositoryMismatchError();

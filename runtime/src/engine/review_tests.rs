@@ -139,6 +139,9 @@ impl Fixture {
                 unreachable!()
             };
             spawn.legacy_park = Some(crate::types::LegacyPark {
+                wake_generation: None,
+                local_branch: None,
+                siblings: vec![],
                 frozen_repo_url: self.url.clone(),
                 runtime_id: "01TEST00000000000000000000".into(),
                 execution_generation: 1,
@@ -1107,6 +1110,8 @@ async fn publish_legacy_park(
     token: Uuid,
     path: &std::path::Path,
     bare: &std::path::Path,
+    session_id: Option<String>,
+    claude: bool,
 ) {
     let roots = engine.cleanup_roots.as_ref().unwrap();
     let exit = Signal::AgentExited {
@@ -1151,8 +1156,8 @@ async fn publish_legacy_park(
                 .unwrap(),
         ),
         crate::ws_client::DurableLiveSessionFacts {
-            session_id: Some("sess-1".into()),
-            codex_rollout: Some(
+            session_id,
+            codex_rollout: (!claude).then(|| {
                 RuntimeEngine::durable_relative_path(
                     &roots.codex_home,
                     rollout(engine)
@@ -1160,8 +1165,8 @@ async fn publish_legacy_park(
                         .unwrap(),
                     None,
                 )
-                .unwrap(),
-            ),
+                .unwrap()
+            }),
         },
     )
     .unwrap();
@@ -1176,9 +1181,45 @@ async fn publish_legacy_park(
 
 #[tokio::test]
 async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
+    legacy_wake(ParkedWake::Plan).await;
+}
+
+#[tokio::test]
+async fn legacy_ordinary_wake_reopens_only_the_assigned_branch() {
+    for kind in [ParkedWake::Ordinary, ParkedWake::Detached] {
+        legacy_wake(kind).await;
+    }
+}
+
+#[tokio::test]
+async fn parked_codex_installs_only_after_exact_resume() {
+    legacy_wake(ParkedWake::Codex).await;
+}
+
+#[tokio::test]
+async fn parked_claude_installs_only_after_exact_resume() {
+    let _guard = claude_config_guard_for_test();
+    legacy_wake(ParkedWake::Claude).await;
+}
+
+#[derive(PartialEq)]
+enum ParkedWake {
+    Claude,
+    Plan,
+    Ordinary,
+    Detached,
+    Codex,
+}
+
+async fn legacy_wake(kind: ParkedWake) {
+    use crate::adapter::codex::tests::{parked_app_server, ParkedReply};
     use crate::git_transport::test_forge::{seed_repo, ForgeOptions, TestForge, TOKEN};
     const EXPIRED: &str = "ghs_expired_installation";
     const RUNTIME: &str = "01TEST00000000000000000000";
+    let ordinary = kind != ParkedWake::Plan;
+    let detach = kind == ParkedWake::Detached;
+    let codex = kind == ParkedWake::Codex;
+    let claude = kind == ParkedWake::Claude;
     let root = tempfile::tempdir().unwrap();
     let repos = root.path().join("repos");
     let (forge, head) = crate::blocking::run_blocking(|| {
@@ -1215,6 +1256,11 @@ async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
         &bare,
         &["worktree", "add", "--detach", path.to_str().unwrap(), &head],
     );
+    if ordinary {
+        git(&path, &["switch", "-c", "goal/replacement"]);
+        git(&path, &["commit", "--allow-empty", "-m", "unpublished"]);
+    }
+    let head = git(&path, &["rev-parse", "HEAD"]);
     let inode = fs::metadata(&path).unwrap().ino();
     fs::write(path.join("notes"), "keep").unwrap();
     let engine = Arc::new(test_engine(root.path()).with_runtime_id(Some(RUNTIME.into())));
@@ -1224,7 +1270,16 @@ async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
             .unwrap(),
     );
     let park = Uuid::from_u128(42);
-    publish_legacy_park(&engine, &store, &id, park, &path, &bare).await;
+    let transcript = crate::adapter::claude_jsonl::jsonl_path_for(&path, "sess-1");
+    if claude {
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(
+            &transcript,
+            format!("{}\n", serde_json::json!({"sessionId":"sess-1","cwd":path})),
+        )
+        .unwrap();
+    }
+    publish_legacy_park(&engine, &store, &id, park, &path, &bare, None, claude).await;
     let (_peer, _) =
         crate::ws_client::review_ack_peer(root.path(), engine.clone(), store.clone()).await;
     let mut signals = engine.subscribe_signals();
@@ -1232,7 +1287,25 @@ async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
     let binding = repo_binding_for_command(&url, &owner).unwrap();
     let case = Box::pin(async {
         let mut predecessor = park;
-        for (token, handoff) in [(EXPIRED, true), (TOKEN, true), (TOKEN, false)] {
+        let attempts = if codex || claude {
+            vec![
+                (TOKEN, true, Some(ParkedReply::Reject)),
+                (TOKEN, true, Some(ParkedReply::WrongThread)),
+                (TOKEN, true, Some(ParkedReply::Accept)),
+                (TOKEN, false, None),
+            ]
+        } else {
+            vec![
+                (EXPIRED, true, None),
+                (TOKEN, true, None),
+                (TOKEN, false, None),
+            ]
+        };
+        let mut attempts = attempts;
+        if claude {
+            attempts.insert(1, (TOKEN, true, Some(ParkedReply::Reject)));
+        }
+        for (index, (token, handoff, reply)) in attempts.into_iter().enumerate() {
             loop {
                 let record = store
                     .exited_agent((id.0.clone(), Some(1), Some(predecessor)))
@@ -1243,6 +1316,26 @@ async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
                         && r.service_disposition == ExitedAgentDisposition::Cleaned
                 }) {
                     assert!(ack.envelope_json.is_none());
+                    if ordinary && !claude && predecessor == park {
+                        assert!(ack.live_session_facts.session_id.is_none());
+                        let roots = engine.cleanup_roots.as_ref().unwrap();
+                        session_paths::verify_parked_session(
+                            roots,
+                            &ack.live_session_facts,
+                            &path,
+                            session_paths::ParkedSessionSource::Codex,
+                            "sess-1",
+                        )
+                        .unwrap();
+                        assert!(session_paths::verify_parked_session(
+                            roots,
+                            &ack.live_session_facts,
+                            &path,
+                            session_paths::ParkedSessionSource::Codex,
+                            "stale"
+                        )
+                        .is_err());
+                    }
                     if !handoff {
                         assert!(ack.superseded.contains(&(Some(1), Some(park))));
                     }
@@ -1251,6 +1344,14 @@ async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
                 tokio::task::yield_now().await;
             }
             drop(engine.claim_agent_operation(&id).await);
+            if (claude || codex) && handoff && predecessor != park {
+                let retained = store.legacy_review(id.0.clone()).await.unwrap().unwrap();
+                assert_eq!(retained.spawn_incarnation_id, Some(park));
+                let proof = store.review_proof(id.0.clone()).await.unwrap().unwrap();
+                assert!(!proof.installed);
+                assert_eq!(proof.execution.key.incarnation, park);
+                assert!(!engine.agents.read().await.contains_key(&id));
+            }
             if !handoff {
                 assert!(store.legacy_review(id.0.clone()).await.unwrap().is_none());
                 let proof = store.review_proof(id.0.clone()).await.unwrap().unwrap();
@@ -1258,14 +1359,80 @@ async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
                 assert_eq!(proof.execution.key.incarnation, predecessor);
                 assert_eq!(proof.workspace.target_inode, inode);
             }
+            let restarted = if ordinary && !handoff {
+                if detach {
+                    git(&path, &["checkout", "--detach"]);
+                }
+                let restarted = test_engine(root.path()).with_runtime_id(Some(RUNTIME.into()));
+                let recovered = DurableSignalStore::open(root.path(), RUNTIME)
+                    .await
+                    .unwrap();
+                Box::pin(restarted.install_durable_signal_store(Arc::new(recovered)))
+                    .await
+                    .unwrap();
+                signals = restarted.subscribe_signals();
+                Some(restarted)
+            } else {
+                None
+            };
             // Identity probe succeeds; Git rejects the expired credential.
             forge.set_read_token(token);
             predecessor = Uuid::new_v4();
             let mut command = tests::mock_spawn_command(&id, 1, predecessor);
-            let Command::SpawnAgent { spawn, git, .. } = &mut command else {
+            let Command::SpawnAgent {
+                spawn,
+                git: command_git,
+                adapter,
+                session_id,
+                session_resume_policy,
+                ..
+            } = &mut command
+            else {
                 unreachable!()
             };
+            if claude && handoff {
+                *adapter = "claude".into();
+                *session_id = Some("sess-1".into());
+                *session_resume_policy = crate::types::SessionResumePolicy::Provisional;
+                let script = match index {
+                    0 => "echo broken; exit 42".to_string(),
+                    1 => {
+                        // A suppressed hook never connects. Expire the installer
+                        // without advancing the clock for Git or the CLI.
+                        engine.expire_next_install.store(true, Ordering::SeqCst);
+                        "exec tail -f /dev/null".to_string()
+                    }
+                    _ => {
+                        let input = serde_json::json!({"hook_event_name":"SessionStart","source":"resume","session_id":if reply==Some(ParkedReply::Accept) {"sess-1"} else {"wrong"},"cwd":path,"transcript_path":transcript});
+                        format!(
+                            r#"set -e
+while [[ "$1" != "--resume" ]]; do shift; done
+[[ "$2" = "sess-1" ]]
+while [[ "$1" != "--settings" ]]; do shift; done
+cmd=$(node -p "require(process.argv[1]).hooks.SessionStart[0].hooks[0].command" "$2")
+echo '{input}' | sh -c "$cmd"
+exec tail -f /dev/null"#
+                        )
+                    }
+                };
+                *engine.http_review_script.lock().unwrap() = Some(script);
+            } else if let Some(reply) = reply {
+                *adapter = "codex".into();
+                *session_id = Some("sess-1".into());
+                *session_resume_policy = crate::types::SessionResumePolicy::Provisional;
+                let base = parked_app_server(root.path().join("codex/sessions"), reply).await;
+                *engine.http_review_script.lock().unwrap() = Some(format!(
+                    "echo 'readyz: {base}/readyz'; exec tail -f /dev/null"
+                ));
+            }
+            spawn.assigned_branch_only = ordinary;
             spawn.legacy_park = handoff.then(|| crate::types::LegacyPark {
+                wake_generation: None,
+                local_branch: ordinary.then(|| crate::types::LocalBranch {
+                    branch: "goal/replacement".into(),
+                    head_sha: Some(head.clone()),
+                }),
+                siblings: vec![],
                 frozen_repo_url: frozen.clone(),
                 runtime_id: RUNTIME.into(),
                 execution_generation: 1,
@@ -1277,22 +1444,55 @@ async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
             if let WorktreeKind::Branch { parent_branch, .. } = &mut config.worktree {
                 *parent_branch = "main".into();
             }
-            *git = Some(GitConfig {
+            *command_git = Some(GitConfig {
                 repo_url: url.clone(),
                 verified_owner: owner.clone(),
                 git_token: token.into(),
                 auth_scheme: Some(crate::types::GitAuthScheme::GitlabPrivateToken),
                 ..config
             });
-            engine.review_command(command).await.unwrap();
+            restarted
+                .as_ref()
+                .unwrap_or(&engine)
+                .review_command(command)
+                .await
+                .unwrap();
+            let mut established = false;
+            let mut installed = false;
             loop {
                 match signals.recv().await.unwrap() {
+                    Signal::SessionStarted { session_id, .. } if reply.is_some() => {
+                        assert_eq!(reply, Some(ParkedReply::Accept));
+                        assert_eq!(session_id, "sess-1");
+                        established = true;
+                        if installed {
+                            break;
+                        }
+                    }
                     Signal::SpawnFailed {
                         error_class,
                         failed_repo_url,
                         error,
                         ..
                     } => {
+                        if let Some(reply) = reply {
+                            if claude {
+                                assert_ne!(reply, ParkedReply::Accept, "{error}");
+                                assert_eq!(error, "Claude resume could not be verified");
+                                assert_eq!(error_class, Some(ErrorClass::Permanent));
+                                break;
+                            }
+                            let expected = match reply {
+                                ParkedReply::Reject => "no rollout found",
+                                ParkedReply::WrongThread => "different thread",
+                                ParkedReply::Accept => panic!("exact resume failed: {error}"),
+                            };
+                            assert!(error.contains(expected), "{error}");
+                            break;
+                        }
+                        if detach && !handoff {
+                            break;
+                        }
                         assert_eq!(token, EXPIRED, "{error}");
                         assert_eq!(error_class, Some(ErrorClass::AuthRejected), "{error}");
                         assert_eq!(failed_repo_url.as_deref(), Some(url.as_str()));
@@ -1301,6 +1501,13 @@ async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
                         break;
                     }
                     Signal::AgentSpawned { worktree_path, .. } => {
+                        if reply.is_some() {
+                            assert_eq!(reply, Some(ParkedReply::Accept));
+                            if !claude {
+                                assert!(established);
+                            }
+                        }
+                        assert!(!detach || handoff);
                         assert_eq!(token, TOKEN);
                         assert_eq!(worktree_path.as_ref(), Some(&path));
                         assert_eq!(
@@ -1312,15 +1519,33 @@ async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
                                 .origin_url,
                             frozen
                         );
-                        break;
+                        installed = true;
+                        if !claude || !handoff || established {
+                            break;
+                        }
                     }
                     _ => {}
                 }
             }
             assert_eq!(fs::metadata(&path).unwrap().ino(), inode);
-            assert!(worktree::review_head_matches(&path, &head));
+            if ordinary {
+                assert_eq!(git(&path, &["rev-parse", "HEAD"]), head);
+                assert_eq!(
+                    git(&path, &["branch", "--show-current"]),
+                    if detach && !handoff {
+                        ""
+                    } else {
+                        "goal/replacement"
+                    }
+                );
+            } else {
+                assert!(worktree::review_head_matches(&path, &head));
+            }
+            if let Some(restarted) = restarted {
+                Box::pin(restarted.stop_all_agents()).await;
+            }
             assert_eq!(fs::read(path.join("notes")).unwrap(), b"keep");
-            if token == TOKEN && handoff {
+            if token == TOKEN && handoff && reply.is_none_or(|r| r == ParkedReply::Accept) {
                 fs::write(path.join("plan-notes"), "second wake").unwrap();
                 engine
                     .review_command(Command::StopAgent {
@@ -1393,7 +1618,17 @@ async fn legacy_review_transition(transition: Attempt) {
     } else {
         1
     });
-    publish_legacy_park(&engine, &store, &id, token, &path, &bare).await;
+    publish_legacy_park(
+        &engine,
+        &store,
+        &id,
+        token,
+        &path,
+        &bare,
+        Some("sess-1".into()),
+        false,
+    )
+    .await;
     let (_peer, ack_gate) =
         crate::ws_client::review_ack_peer(root.path(), engine.clone(), store.clone()).await;
     git(&origin, &["commit", "--allow-empty", "-m", "published"]);

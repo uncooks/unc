@@ -394,6 +394,9 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     await expect(client.instanceAdmin.githubApp.get.query()).resolves.toMatchObject({
       configured: true,
       source: "env",
+      metadataError: null,
+      name: "unc e2e",
+      ownerLogin: "e2e-owner",
     });
     const accountId = (await client.bootstrap.status.query()).progress?.accountId;
     if (!accountId) throw new Error("Onboarding account missing");

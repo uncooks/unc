@@ -1,3 +1,21 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { projectGitRemotes } from "@/server/db/schema";
+import { flushBackgroundWork } from "@/server/engine/background";
+import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
+import { getEnvelope, SECRET_NAMES } from "@/server/kbs/secrets-store";
+import {
+  controlPlaneToRuntimeMessageSchema,
+  type RuntimeCommandBody,
+} from "@/server/runtime/protocol";
+import { createTaskWithLifecycle } from "@/server/task-state/create";
+import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
+import {
+  seedPinnedGithubCredential,
+  verifiedGitExecution,
+} from "../helpers/verified-git-execution";
 import * as delivery from "@/server/engine/delivery";
 import * as telemetryPublications from "@/server/engine/task-telemetry-publication";
 import { runtimeWebSocketDeps } from "@/server/runtime/signals";
@@ -104,7 +122,15 @@ function stateSignal(
   };
 }
 
+interface PendingFetch {
+  command: Extract<RuntimeCommandBody, { type: "FetchRepo" }>;
+  ack: () => void;
+}
+
 interface Rig {
+  projectId: string;
+  accountId: string;
+  fetches: PendingFetch[];
   db: TestDb;
   queries: LoggedQuery[];
   ws: WebSocket;
@@ -125,6 +151,7 @@ async function withRuntime(
   run: (rig: Rig) => Promise<void>,
   beforeSignal?: (signal: RuntimeSignal, ctx: RuntimeSignalContext) => void | Promise<void>,
   releaseBeforeCleanup?: () => void,
+  holdFetches = false,
 ): Promise<void> {
   const { pglite } = await createTestDatabase();
   const { db, queries } = observeTestDatabase(pglite);
@@ -149,6 +176,12 @@ async function withRuntime(
       coordinatorRuntimeId: runtimeId,
       executionIdentity: IDENTITY,
     });
+    const fetches: PendingFetch[] = [];
+    if (holdFetches)
+      await db
+        .update(runtimes)
+        .set({ accountId: seeded.accountId })
+        .where(eq(runtimes.id, runtimeId));
     const connectionId = crypto.randomUUID();
     ws = new WebSocket(`ws://127.0.0.1:${String(port)}/ws/runtime`);
     const socket = ws;
@@ -163,14 +196,24 @@ async function withRuntime(
       const ack = signalAckSchema.safeParse(frame);
       if (ack.success) acks.push(ack.data.signalId);
       if (frame.kind === "command" && frame.commandId) {
-        socket.send(
-          JSON.stringify({
-            v: RUNTIME_PROTOCOL_VERSION,
-            kind: "commandAck",
-            commandId: frame.commandId,
-            accepted: true,
-          }),
-        );
+        const reply = () => {
+          socket.send(
+            JSON.stringify({
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck",
+              commandId: frame.commandId,
+              accepted: true,
+            }),
+          );
+        };
+        if (holdFetches) {
+          const { command } = controlPlaneToRuntimeMessageSchema.parse(frame);
+          if (command.type === "FetchRepo") {
+            fetches.push({ command, ack: reply });
+            return;
+          }
+        }
+        reply();
       }
     });
     await new Promise<void>((resolve, reject) => {
@@ -222,6 +265,7 @@ async function withRuntime(
       runtimeId,
       connectionId,
       ...seeded,
+      fetches,
       acks,
       seen,
       completed,
@@ -268,6 +312,213 @@ beforeEach(() => {
   vi.mocked(publishInsertedTaskEvent).mockResolvedValue(false);
   resetRuntimeConnectionsForTests();
   vi.clearAllMocks();
+});
+
+function localCheckout(root: string, name: string, base: string) {
+  const upstream = join(root, name);
+  const checkout = join(root, name + "-checkout");
+  function git(cwd: string, ...args: string[]) {
+    return execFileSync(
+      "git",
+      [
+        "-c",
+        "user.name=Fixture",
+        "-c",
+        "user.email=fixture@example.org",
+        "-c",
+        "commit.gpgsign=false",
+        ...args,
+      ],
+      { cwd, encoding: "utf8" },
+    ).trim();
+  }
+  git(root, "init", "-q", "-b", base, upstream);
+  const advance = () => git(upstream, "commit", "-q", "--allow-empty", "-m", name);
+  advance();
+  git(root, "clone", "-q", upstream, checkout);
+  git(checkout, "switch", "-qc", "feature");
+  return {
+    advance,
+    refresh() {
+      git(checkout, "fetch", "-q", "origin");
+      const [ahead, behind] = git(
+        checkout,
+        "rev-list",
+        "--left-right",
+        "--count",
+        "HEAD...origin/" + base,
+      )
+        .split(/\s+/)
+        .map(Number);
+      return { ahead, behind, baseBranch: base };
+    },
+  };
+}
+
+it("refreshes both live pinned histories across a default switch without waiting on sibling ACKs", async () => {
+  const root = mkdtempSync(join(tmpdir(), "passive-fetch-"));
+  vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+  try {
+    await withRuntime(
+      async (rig) => {
+        const {
+          db,
+          accountId,
+          projectId,
+          runtimeId,
+          taskId,
+          coordinatorAgentId,
+          workerAgentId,
+          fetches,
+        } = rig;
+        const task = must((await db.select().from(tasks).where(eq(tasks.id, taskId)))[0], "task");
+        const secondId = crypto.randomUUID();
+        await createTaskWithLifecycle(db, {
+          task: { ...task, id: secondId, number: 2, slug: "second" },
+          commandId: "test:passive:second",
+          ingress: "browser",
+          receipt: { scope: "project", scopeId: projectId },
+        });
+        await installLegacyTaskStatusPreset(db, secondId, "running");
+        const first = must(
+          (await db.select().from(agents).where(eq(agents.id, coordinatorAgentId)))[0],
+          "agent",
+        );
+        const [second] = await db
+          .insert(agents)
+          .values({
+            taskId: secondId,
+            runtimeId,
+            roleId: first.roleId,
+            wireName: "coordinator",
+            agentConfig: first.agentConfig,
+            state: "idle",
+            branchName: "feature",
+            worktreePath: "/second",
+            instanceIndex: 1,
+            executionGeneration: IDENTITY.executionGeneration,
+            turnIncarnationId: crypto.randomUUID(),
+          })
+          .returning();
+        const sibling = must(second, "second coordinator");
+        await seedAgentLifecycleProjection(db, sibling.id);
+        async function pin(
+          name: string,
+          id: string,
+          base: string,
+          taskId: string,
+          agent: typeof first,
+        ) {
+          const remote = await db.transaction((tx) =>
+            insertProjectRemote(tx, {
+              accountId,
+              projectId,
+              name,
+              repoUrl: "https://github.com/o/" + name,
+              gitProvider: "github",
+              origin: "https://github.com",
+              forgeRepoId: id,
+              defaultBranch: base,
+              state: "attached",
+            }),
+          );
+          const pat = await seedPinnedGithubCredential(db, accountId, [remote]);
+          const gitToken = must(
+            await getEnvelope(db, {
+              scope: "account",
+              scopeId: pat,
+              name: SECRET_NAMES.gitPatToken,
+            }),
+            "token",
+          );
+          const verifiedOwner = {
+            provider: "github" as const,
+            forgeOrigin: remote.origin,
+            repositoryId: id,
+          };
+          const { executionRepo } = verifiedGitExecution(projectId, {
+            repoUrl: remote.repoUrl,
+            verifiedOwner,
+          });
+          await db
+            .update(tasks)
+            .set({ remoteId: remote.id, baseBranch: base, runtimeId })
+            .where(eq(tasks.id, taskId));
+          await db
+            .update(agents)
+            .set({
+              branchName: "feature",
+              pid: 123,
+              executionProjectId: projectId,
+              executionRepo: { ...executionRepo, defaultBranch: base },
+            })
+            .where(eq(agents.id, agent.id));
+          const identity = {
+            agentId: String(agent.id),
+            executionGeneration: agent.executionGeneration,
+            spawnIncarnationId: agent.turnIncarnationId,
+          };
+          return {
+            remote,
+            gitToken,
+            verifiedOwner,
+            identity,
+            local: localCheckout(root, name, base),
+          };
+        }
+        const a = await pin("r", "123", "stable/a", taskId, first);
+        const b = await pin("other", "456", "stable/b", secondId, sibling);
+        await db.transaction((tx) => setDefaultProjectRemote(tx, b.remote));
+        await db
+          .update(projectGitRemotes)
+          .set({ defaultBranch: "new-base" })
+          .where(eq(projectGitRemotes.projectId, projectId));
+        a.local.advance();
+        b.local.advance();
+        b.local.advance();
+        const hint = (repo: typeof a) => rig.send({ type: "RepoFetchDue", ...repo.identity });
+        const ids = [hint(a)];
+        await waitFor(() => fetches.length === 1, { message: "first fetch" });
+        ids.push(hint(a), hint(b));
+        await waitFor(() => fetches.length === 2, { message: "second fetch" });
+        await rig.barrier();
+        await assertReceiptFree(rig, ids);
+        for (const [index, repo] of [a, b].entries()) {
+          const { command, ack } = must(fetches[index], "missing refresh");
+          expect(command).toMatchObject({
+            agentId: repo.identity.agentId,
+            repoUrl: repo.remote.repoUrl,
+            verifiedOwner: repo.verifiedOwner,
+            gitToken: repo.gitToken,
+          });
+          expect(command.deadlineMs).toBeTypeOf("number");
+          expect(command.branch).toBeUndefined();
+          const observed = repo.local.refresh();
+          ack();
+          const status = rig.send({
+            type: "BranchStatus",
+            ...repo.identity,
+            branch: "feature",
+            ...observed,
+          });
+          await waitFor(() => rig.completed.includes(status));
+        }
+        await flushBackgroundWork();
+        expect(fetches).toHaveLength(2);
+        const badge = async (id: number) =>
+          (await db.select().from(agents).where(eq(agents.id, id)))[0]?.branchStatus;
+        expect(await badge(first.id)).toEqual({ base: "stable/a", ahead: 0, behind: 1 });
+        expect(await badge(sibling.id)).toEqual({ base: "stable/b", ahead: 0, behind: 2 });
+        expect(await badge(workerAgentId)).toBeNull();
+      },
+      undefined,
+      undefined,
+      true,
+    );
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 describe("runtime telemetry on the socket message chain", () => {

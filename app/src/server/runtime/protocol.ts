@@ -691,6 +691,7 @@ export const gitConfigSchema = z
     ...verifiedGitRepositoryFields,
     ...gitCredentialFields,
     worktree: worktreeKindSchema,
+    assignedBranchOnly: z.literal(true).optional(),
     legacyPark: legacyParkSchema.optional(),
     userName: z.string().max(256).optional(),
     userEmail: z.string().max(320).optional(),

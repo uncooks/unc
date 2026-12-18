@@ -360,7 +360,6 @@ export const forgeE2eProcedures = {
           code: runtime.reason === "no_runtime_bound" ? "NOT_FOUND" : "FORBIDDEN",
           message: runtime.reason,
         });
-      registerForgeE2eOrigin(input.installationId, input.fixtureOrigin);
       const host =
         input.provider === "github"
           ? "github.com"
@@ -371,6 +370,7 @@ export const forgeE2eProcedures = {
       const useApp = input.provider === "github" && input.auth === "app";
       const integrationId = useApp ? ulid() : null;
       if (integrationId) {
+        registerForgeE2eOrigin(input.installationId, input.fixtureOrigin);
         const pair = generateKeyPairSync("rsa", {
           modulusLength: 2048,
           privateKeyEncoding: { type: "pkcs8", format: "pem" },

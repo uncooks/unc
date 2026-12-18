@@ -651,7 +651,7 @@ fn find_codex_session_file(
 
 /// A path search only nominates candidates. Read the bounded header from
 /// the same open file that would be exported and require its exact thread id.
-fn codex_rollout_names_session(file: &mut std::fs::File, session_id: &str) -> bool {
+pub(super) fn codex_rollout_names_session(file: &mut std::fs::File, session_id: &str) -> bool {
     use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
     let mut line = Vec::new();
     let mut header = BufReader::new((&mut *file).take(1024 * 1024));

@@ -23,8 +23,9 @@ import {
   offboardRuntimeAssignee,
   seedWorkflowWithTwoAgents,
 } from "../helpers/runtime-fixtures";
-import { runSendBoundary } from "../helpers/runtime-command-mocks";
-import { TEST_CONNECTION_ID, testSignalContext } from "../helpers/runtime-signal";
+import * as commands from "@/server/runtime/commands";
+import { checkedSpyOn, runSendBoundary } from "../helpers/runtime-command-mocks";
+import { testSignalContext } from "../helpers/runtime-signal";
 import { parseCommitRefData } from "@/lib/commit-artifact";
 import {
   accountIntegrations,
@@ -46,7 +47,11 @@ import type {
 } from "@/server/runtime/protocol";
 import type { RuntimeSignalContext } from "@/server/runtime/connection";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
-import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
+import {
+  authorityForRuntime,
+  registerStubRuntimeSocket,
+  resetRuntimeConnectionsForTests,
+} from "@/server/runtime/connection";
 import { claimEffects } from "@/server/task-state/effects/claim";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { EFFECT_HANDLERS } from "@/server/task-state/effects/routing";
@@ -73,21 +78,11 @@ let reply: ListBranchCommitsResult | WorktreeStatusResult | null = null;
 /** Per-branch answers, read before `reply`, for cases with two agents walking. */
 const repliesByBranch = new Map<string, ListBranchCommitsResult>();
 let replyError: Error | null = null;
-let connected = true;
+
 const sentCommands: { type: string }[] = [];
 /** Runs once, inside the next `ListBranchCommits`, before it answers. */
 let beforeReply: (() => Promise<void>) | null = null;
 let beforeRepoDispatch: (() => Promise<void>) | null = null;
-
-vi.mock("@/server/runtime/connection", async () => {
-  const actual = await vi.importActual<typeof import("@/server/runtime/connection")>(
-    "@/server/runtime/connection",
-  );
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(actual, {
-    isRuntimeConnected: vi.fn(() => connected),
-  });
-});
 
 // Keep the amendment's actual owner transaction and stub external Git I/O.
 let mockAmendExternalIo = false;
@@ -149,43 +144,45 @@ vi.mock("@/server/engine/repo-fetch", async (importOriginal) => {
   };
 });
 
-vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(async (...args) => {
-      const command = args[1];
-      const dispatchHook = beforeRepoDispatch;
-      beforeRepoDispatch = null;
-      await dispatchHook?.();
-      await runSendBoundary(args, () => {
-        sentCommands.push(command);
-      });
-      // Lets a test run a sibling handler to completion while this one is
-      // still waiting on its reply, which is the interleaving the task lock
-      // permits but a single-connection PGlite can never produce on its own.
-      const hook = beforeReply;
-      beforeReply = null;
-      if (hook) await hook();
-      if (replyError) return Promise.reject(replyError);
-      const answer =
-        (command.type === "ListBranchCommits" ? repliesByBranch.get(command.branch) : undefined) ??
-        reply;
-      return Promise.resolve({
-        v: RUNTIME_PROTOCOL_VERSION,
-        kind: "commandAck",
-        commandId: "t",
-        accepted: true,
-        ...(answer ? { result: answer } : {}),
-      });
-    }),
+beforeEach(() => {
+  const send = checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(async (...args) => {
+    const command = args[1];
+    const dispatchHook = beforeRepoDispatch;
+    beforeRepoDispatch = null;
+    await dispatchHook?.();
+    await runSendBoundary(args, () => {
+      sentCommands.push(command);
+    });
+    // Lets a test run a sibling handler to completion while this one is
+    // still waiting on its reply, which is the interleaving the task lock
+    // permits but a single-connection PGlite can never produce on its own.
+    const hook = beforeReply;
+    beforeReply = null;
+    if (hook) await hook();
+    if (replyError) return Promise.reject(replyError);
+    const answer =
+      (command.type === "ListBranchCommits" ? repliesByBranch.get(command.branch) : undefined) ??
+      reply;
+    return Promise.resolve({
+      v: RUNTIME_PROTOCOL_VERSION,
+      kind: "commandAck",
+      commandId: "t",
+      accepted: true,
+      ...(answer ? { result: answer } : {}),
+    });
+  });
+  return () => {
+    send.mockRestore();
   };
 });
 
 function fakeCtx(runtimeId: string): RuntimeSignalContext {
+  const sessionAuthority = authorityForRuntime(runtimeId);
+  if (!sessionAuthority) throw new Error("Missing runtime session");
   return testSignalContext({
     runtimeId,
+    sessionAuthority,
+    connectionId: sessionAuthority.connectionId,
     signalId: crypto.randomUUID(),
     acceptHandshake: () => {
       throw new Error("acceptHandshake should not be called here");
@@ -238,15 +235,8 @@ async function seed() {
   const { runtimeId } = await createTestRuntime(db, {
     accountId: crypto.randomUUID(),
   });
-  await db
-    .update(runtimes)
-    .set({
-      activeConnectionId: TEST_CONNECTION_ID,
-      activeConnectionSeq: 0,
-    })
-    .where(eq(runtimes.id, runtimeId));
+  await connectTestRuntime(db, runtimeId, { session: registerStubRuntimeSocket(runtimeId) });
   await setRuntimeStateStream(db, runtimeId, { epoch: STREAM_EPOCH, sequence: 10 });
-  await connectTestRuntime(db, runtimeId);
   const seeded = await seedWorkflowWithTwoAgents(db, {
     workerRuntimeId: runtimeId,
     coordinatorRuntimeId: runtimeId,
@@ -450,7 +440,6 @@ beforeEach(async () => {
   reply = null;
   repliesByBranch.clear();
   replyError = null;
-  connected = true;
   sentCommands.length = 0;
   beforeReply = null;
   beforeRepoDispatch = null;
@@ -1703,14 +1692,25 @@ describe("commit artifact reconcile arming", () => {
       fakeCtx(ctx.runtimeId),
     );
 
-    connected = false;
-    expect(await runReconciles(ctx.db)).toEqual(["retry_scheduled"]);
+    // Claim on the ready session, then lose it before dispatch.
+    const [claimed] = await claimEffects(ctx.db, {
+      kinds: ["commit_artifact_reconcile"],
+      limit: 1,
+      now: await effectRetryClock(ctx.db, { kinds: ["commit_artifact_reconcile"] }),
+    });
+    if (!claimed) throw new Error("Missing reconcile claim");
+    resetRuntimeConnectionsForTests();
+    expect(await EFFECT_HANDLERS.commit_artifact_reconcile(claimed, { db: ctx.db })).toEqual({
+      outcome: "retry_scheduled",
+    });
     const [deferred] = await effectRows(ctx.db, ctx.taskId);
     expect(deferred).toMatchObject({ state: "pending", attempts: 1 });
     expect(sentCommands).toHaveLength(0);
 
     // A runtime that answers and fails is a different thing, and it counts.
-    connected = true;
+    await connectTestRuntime(ctx.db, ctx.runtimeId, {
+      session: registerStubRuntimeSocket(ctx.runtimeId),
+    });
     replyError = new Error("nope");
     await ctx.db
       .update(taskEffects)
@@ -2211,6 +2211,18 @@ describe("commit artifact reconcile for a deliberately stopped agent", () => {
     expect(after?.retryFirstFailedAt).toBeInstanceOf(Date);
   });
 
+  it("refuses an armed walk without the agent's execution evidence", async () => {
+    const ctx = await armed();
+    const before = await rows(ctx.db, ctx.taskId);
+    await ctx.db
+      .update(agents)
+      .set({ executionRepo: null })
+      .where(eq(agents.id, ctx.coordinatorAgentId));
+    expect(await runReconciles(ctx.db)).toEqual(["failed"]);
+    expect(sentCommands).toEqual([]);
+    expect(await rows(ctx.db, ctx.taskId)).toEqual(before);
+  });
+
   it("does not send an armed branch walk to a replacement repository at the same URL", async () => {
     const ctx = await armed();
     beforeRepoDispatch = async () => {
@@ -2231,7 +2243,7 @@ describe("commit artifact reconcile for a deliberately stopped agent", () => {
         .where(eq(agents.id, ctx.coordinatorAgentId));
       await runEffectSweep(ctx.db, { kinds: ["commit_artifact_reconcile"] });
       expect(sentCommands).toEqual([
-        expect.objectContaining({ type: "ListBranchCommits", repoUrl: "https://github.com/o/r" }),
+        expect.objectContaining({ type: "ListBranchCommits", ...repository }),
       ]);
       expect(await effectRows(ctx.db, ctx.taskId)).toEqual([
         expect.objectContaining({ state: "succeeded" }),

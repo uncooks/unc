@@ -81,7 +81,11 @@ import { REPO_NOT_READY } from "@/server/engine/agent-execution-repo";
 import { SessionSupersededError } from "@/server/runtime/session-authority";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { buildMcpSession, scaffoldTask, type ScaffoldOpts } from "../helpers/fixtures";
-import { FIXTURE_GIT_ROUTE, seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
+import {
+  FIXTURE_GIT_ROUTE,
+  seedVerifiedGitTaskAgents,
+  verifiedGitExecution,
+} from "../helpers/verified-git-execution";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
 import { must, waitFor } from "../helpers/assert";
@@ -395,6 +399,44 @@ describe("fork_agent coordinator tool", () => {
           assignments: ["candidate must not fork"],
         }),
       ).rejects.toThrow(/not resumable yet/);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("does not copy a pending parked checkout into a fork", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const scaffold = await scaffoldTask(db, { withWorker: true, workerState: "idle" });
+      const worker = must(scaffold.worker, "worker");
+      const git = verifiedGitExecution(scaffold.projectId);
+      await db
+        .update(agents)
+        .set({
+          sessionId: crypto.randomUUID(),
+          sessionProvisional: false,
+          executionRepo: {
+            ...git.executionRepo,
+            legacyPark: {
+              runtimeId: "runtime",
+              frozenRepoUrl: git.executionRepo.repoUrl,
+              executionGeneration: 0,
+              spawnIncarnationId: crypto.randomUUID(),
+              worktreePath: "/repos/worktrees/repo/" + worker.id,
+              localBranch: { branch: "feature" },
+              publishedHeads: [],
+            },
+          },
+        })
+        .where(eq(agents.id, worker.id));
+      const session = buildMcpSession(scaffold, "coordinator", { requirePlanApproval: false });
+      await expect(
+        mcpForkAgent(db, session, {
+          source_agent_id: worker.wireName,
+          n: 1,
+          assignments: ["new fork"],
+        }),
+      ).rejects.toThrow("source checkout must finish resuming");
     } finally {
       await destroyTestDatabase(pglite);
     }

@@ -139,3 +139,11 @@ export class CommandAckTimeoutError extends CommandAckLostError {
     this.timeoutMs = input.timeoutMs;
   }
 }
+
+export class RetiredParkSiblingError extends Error {
+  override name = "RetiredParkSiblingError";
+  constructor() {
+    super("Parked checkout inventory changed");
+  }
+}
+registerRuntimePolicyError("RetiredParkSiblingError", RetiredParkSiblingError.prototype);

@@ -125,12 +125,38 @@ export function sameCleanupRepository(
     : actual != null && sameVerifiedGitRepository(expected, actual);
 }
 
-export const legacyParkSchema = z.strictObject({
-  frozenRepoUrl: savedGitRepoUrlSchema,
-  runtimeId: z.string().min(1).max(256),
-  executionGeneration: z.number().int().nonnegative(),
-  spawnIncarnationId: z.uuid(),
-  worktreePath: z.string().startsWith("/").max(4096),
-  publishedHeads: z.array(z.string().regex(/^[0-9a-f]{40}$/)).max(4096),
+const localHead = z.string().regex(/^[0-9a-f]{40}$/);
+const localBranch = z.strictObject({
+  branch: z.string().min(1).max(512),
+  headSha: localHead.optional(),
 });
+export const legacyParkSchema = z
+  .strictObject({
+    localBranch: localBranch.optional(),
+    wakeGeneration: z.number().int().positive().optional(),
+    siblings: z
+      .array(
+        localBranch.extend({
+          headSha: localHead,
+          agentId: z.string().regex(/^[1-9][0-9]{0,9}$/),
+          executionGeneration: z.number().int().nonnegative(),
+          spawnIncarnationId: z.uuid(),
+          worktreePath: z.string().startsWith("/").max(4096),
+        }),
+      )
+      .max(128)
+      .optional(),
+    frozenRepoUrl: savedGitRepoUrlSchema,
+    runtimeId: z.string().min(1).max(256),
+    executionGeneration: z.number().int().nonnegative(),
+    spawnIncarnationId: z.uuid(),
+    worktreePath: z.string().startsWith("/").max(4096),
+    publishedHeads: z.array(z.string().regex(/^[0-9a-f]{40}$/)).max(4096),
+  })
+  .refine(
+    (p) =>
+      (p.wakeGeneration === undefined ||
+        (!!p.localBranch && p.wakeGeneration === p.executionGeneration + 1)) &&
+      (!p.siblings || !!p.localBranch),
+  );
 export type LegacyPark = z.infer<typeof legacyParkSchema>;

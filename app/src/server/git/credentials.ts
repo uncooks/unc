@@ -1,3 +1,4 @@
+import type { DispatchPolicy } from "@/server/runtime/dispatch-policy";
 import { repositoryFactsSelection, projectHasRepositoryRows } from "./task-repository";
 import { withReadConnection } from "@/server/db/read-connection";
 import { resolveLinkedUserPushCredential } from "./linked-user";
@@ -179,6 +180,7 @@ export async function verifyGitTransportOwner(
     forgeRepoId: string | null;
     credential: ResolvedGitCredential;
     taskId?: string;
+    probeOwner?: DispatchPolicy;
   },
 ): Promise<VerifiedRepositoryOwner> {
   const repositoryId = forgeWireIdSchema.safeParse(input.forgeRepoId);
@@ -196,6 +198,7 @@ export async function verifyGitTransportOwner(
       repoUrl,
       forgeRepoId: repositoryId.data,
       taskId: input.taskId,
+      probeOwner: input.probeOwner,
       // Never resolve a replacement source during a proof attempt.
       resolve: () => Promise.resolve(input.credential),
     },

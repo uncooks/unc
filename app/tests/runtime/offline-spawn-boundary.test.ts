@@ -1,9 +1,11 @@
+import { RuntimeGitProvider } from "@/server/git/provider";
+import { fixtureGitProbe, seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
 import { seedAccount } from "../helpers/secrets";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
 import { z } from "zod";
 import { and, eq } from "drizzle-orm";
-import { expect, it, vi } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { agents, runtimes, taskEffects, taskStates } from "@/server/db/schema";
 import { deliverOrQueueToAgent } from "@/server/engine/delivery";
 import { armAgentSpawnRepairInTransaction } from "@/server/engine/spawn-repair";
@@ -31,6 +33,13 @@ it.each([false, true])(
           message: "initial process snapshot reconciled",
         });
         const f = await scaffoldTask(db, { withWorker: true, workerState: "unknown" });
+        await seedVerifiedGitTaskAgents(db, f);
+        const probe = vi
+          .spyOn(RuntimeGitProvider.prototype, "probe")
+          .mockImplementation(fixtureGitProbe);
+        onTestFinished(() => {
+          probe.mockRestore();
+        });
         const worker = must(f.worker, "worker");
         const foreign = await seedAccount(db, { slug: `foreign-${runtimeId}` });
         // Hold local transport admission until the delivery has durable socket-free demand.

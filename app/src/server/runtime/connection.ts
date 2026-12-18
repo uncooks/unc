@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { PINNED_PUBLICATION_CAPABILITY } from "./protocol";
 import {
@@ -2267,6 +2268,19 @@ export function localRuntimePresence(): RuntimePresence[] {
   return sessions;
 }
 
+// Logical callers may join a physical fetch only within the same repository
+// authority. The dispatch descriptor travels with both local and relayed sends.
+const fetchScope = z.object({
+  target: z.object({ projectId: z.string() }),
+  pinnedAccess: z.object({ remoteId: z.string() }).optional(),
+});
+
+function boundedFetchScope(fence?: RuntimeDispatchFence) {
+  if (fence?.policy?.kind !== "repo-runtime") return null;
+  const { target, pinnedAccess } = fetchScope.parse(fence.policy.args);
+  return [target.projectId, pinnedAccess?.remoteId ?? null];
+}
+
 export async function sendCommandWithAckLocal(
   runtimeId: string,
   message: ControlPlaneToRuntimeMessage,
@@ -2393,6 +2407,9 @@ export async function sendCommandWithAckLocal(
           dispatchedMessage.command.verifiedOwner.forgeOrigin,
           dispatchedMessage.command.verifiedOwner.repositoryId,
           dispatchedMessage.command.branch ?? null,
+          boundedFetchScope(dispatchFence),
+          dispatchedMessage.command.requestHead?.number ?? null,
+          dispatchedMessage.command.requestHead?.sha ?? null,
         ])
       : undefined;
   let dispatch!: () => void;

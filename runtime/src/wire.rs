@@ -2009,6 +2009,8 @@ impl WireMcpServerEntry {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WireGitConfig {
+    #[serde(default)]
+    pub assigned_branch_only: bool,
     pub legacy_park: Option<crate::types::LegacyPark>,
     pub repo_url: String,
     pub verified_owner: VerifiedRepoOwner,
@@ -5030,20 +5032,18 @@ pub fn wire_command_to_command(cmd: WireCommand) -> Result<Command, String> {
         } => {
             config.guardrail_policy.validate()?;
             let legacy_park = git_config.as_ref().and_then(|gc| gc.legacy_park.clone());
+            let assigned_branch_only = git_config
+                .as_ref()
+                .is_some_and(|gc| gc.assigned_branch_only);
             if legacy_park.as_ref().is_some_and(|park| {
-                park.execution_generation != execution_generation
-                    || park.spawn_incarnation_id.is_nil()
-                    || !park.worktree_path.is_absolute()
-                    || park.published_heads.len() > 4096
-                    || park
-                        .published_heads
-                        .iter()
-                        .any(|sha| sha.len() != 40 || !sha.bytes().all(|c| c.is_ascii_hexdigit()))
+                !park.valid(execution_generation)
+                    || assigned_branch_only != park.local_branch.is_some()
             }) {
                 return Err("invalid legacy checkout witness".into());
             }
             let spawn = SpawnConfig {
                 legacy_park,
+                assigned_branch_only,
                 model: config.model,
                 execution_generation: Some(execution_generation),
                 effort: config.effort,
@@ -7011,6 +7011,22 @@ mod tests {
                 "sessionId": "25da3d7b-356e-4b2e-9599-415c772ad093"
             }
         }"#;
+        let mut wake: serde_json::Value = serde_json::from_str(raw).unwrap();
+        wake["command"]["executionGeneration"] = 8.into();
+        let git = &mut wake["command"]["gitConfig"];
+        git["assignedBranchOnly"] = true.into();
+        git["legacyPark"]["localBranch"] = serde_json::json!({"branch":"unc/fix-login"});
+        git["legacyPark"]["wakeGeneration"] = 8.into();
+        let parse = |value: &serde_json::Value| {
+            wire_command_to_command(decode_message(&value.to_string()).unwrap().command)
+        };
+        assert!(
+            matches!(parse(&wake),Ok(Command::SpawnAgent{spawn,..}) if spawn.assigned_branch_only)
+        );
+        wake["command"]["executionGeneration"] = 9.into();
+        assert!(parse(&wake).is_err());
+        wake["command"]["gitConfig"]["legacyPark"]["wakeGeneration"] = 9.into();
+        assert!(parse(&wake).is_err());
         let msg: ControlPlaneMessage = decode_message(raw).unwrap();
         validate_protocol_compatibility(&msg).unwrap();
         assert_eq!(msg.v, PROTOCOL_VERSION);

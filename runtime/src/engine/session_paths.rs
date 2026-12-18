@@ -138,6 +138,150 @@ fn witness_path(roots: &CleanupRoots, record: &ExitedAgentRecord, saved: &Path) 
     Ok(saved.to_owned())
 }
 
+pub(super) enum ParkedSessionSource {
+    Codex,
+    Claude(PathBuf),
+    Unsupported,
+}
+
+impl ParkedSessionSource {
+    pub(super) fn for_spawn(adapter: &str, env: &crate::kbs::SecretMap) -> Self {
+        match adapter {
+            "codex" => Self::Codex,
+            "claude" => Self::claude(env, crate::adapter::claude_home::child_config_dir(env)),
+            _ => Self::Unsupported,
+        }
+    }
+
+    fn claude(env: &crate::kbs::SecretMap, config: Option<String>) -> Self {
+        if let Some(dir) = config {
+            return Self::Claude(dir.into());
+        }
+        // macOS leaves CLAUDE_CONFIG_DIR unset for Keychain identity. Resolve
+        // the child's implicit profile for proof only, without setting it.
+        let home = crate::adapter::claude_jsonl::account_home(&|key| {
+            env.get(key)
+                .map(|value| value.to_string())
+                .or_else(|| std::env::var(key).ok())
+        });
+        match home {
+            Some(home) => Self::Claude(home.join(".claude")),
+            None => Self::Unsupported,
+        }
+    }
+}
+
+pub(super) fn verify_parked_session(
+    roots: &CleanupRoots,
+    facts: &crate::ws_client::DurableLiveSessionFacts,
+    path: &Path,
+    source: ParkedSessionSource,
+    requested: &str,
+) -> Result<()> {
+    use std::io::{BufRead, BufReader, Read};
+    let failed = || RuntimeError::Other("parked adapter session could not be verified".into());
+    if !is_safe_codex_session_id(requested)
+        || facts
+            .session_id
+            .as_deref()
+            .is_some_and(|id| id != requested)
+    {
+        return Err(failed());
+    }
+    let valid = match source {
+        ParkedSessionSource::Codex => {
+            let rollout = facts.codex_rollout.as_ref().ok_or_else(failed)?;
+            RuntimeEngine::durable_root_matches(&roots.codex_home, rollout)
+                && roots
+                    .codex_home
+                    .open_regular(Path::new(&rollout.relative))
+                    .is_ok_and(|mut file| {
+                        session_export::codex_rollout_names_session(&mut file, requested)
+                    })
+        }
+        ParkedSessionSource::Claude(config) if facts.codex_rollout.is_none() => {
+            let project = crate::adapter::claude_jsonl::project_dir_in(config, path);
+            // The supervisor tails the runtime profile. A matching transcript in
+            // another child profile cannot prove a continuation it can observe.
+            if project != crate::adapter::claude_jsonl::project_dir_for(path) {
+                return Err(failed());
+            }
+            let projects =
+                PinnedRoot::open_absolute_no_follow(project.parent().ok_or_else(failed)?)
+                    .map_err(|_| failed())?;
+            if projects.identity()? != roots.claude_projects.identity()? {
+                return Err(failed());
+            }
+            let dir = projects
+                .child(Path::new(project.file_name().ok_or_else(failed)?), false)
+                .map_err(|_| failed())?;
+            let file = dir
+                .open_regular(Path::new(&format!("{requested}.jsonl")))
+                .map_err(|_| failed())?;
+            let mut reader = BufReader::new(file.take(4 * 1024 * 1024));
+            let mut line = Vec::new();
+            loop {
+                line.clear();
+                if reader.read_until(b'\n', &mut line).map_err(|_| failed())? == 0
+                    || line.last() != Some(&b'\n')
+                {
+                    break false;
+                }
+                let entry: serde_json::Value =
+                    serde_json::from_slice(&line).map_err(|_| failed())?;
+                if let (Some(id), Some(cwd)) = (entry["sessionId"].as_str(), entry["cwd"].as_str())
+                {
+                    break id == requested && path.as_os_str() == cwd;
+                }
+            }
+        }
+        _ => false,
+    };
+    valid.then_some(()).ok_or_else(failed)
+}
+
+// Called only during first store verification under the physical bucket lock.
+// No sibling process, session or workspace operation is admitted here.
+pub(super) fn verify_sibling_parks(
+    roots: &CleanupRoots,
+    store: &crate::ws_client::DurableSignalStore,
+    candidate: &repo::ResolvedRepo,
+    park: &crate::types::LegacyPark,
+) -> std::io::Result<()> {
+    let bad = || std::io::Error::other("unverified parked branch in shared Git store");
+    for sibling in &park.siblings {
+        let path = candidate.layout().worktree_path(&sibling.agent_id)?;
+        if path.as_os_str() != sibling.worktree_path.as_os_str() || path == park.worktree_path {
+            return Err(bad());
+        }
+        let record = tokio::runtime::Handle::current()
+            .block_on(store.legacy_review(sibling.agent_id.clone()))?
+            .ok_or_else(bad)?;
+        let wt = record.worktree.ok_or_else(bad)?;
+        if record.execution_generation != Some(sibling.execution_generation)
+            || record.spawn_incarnation_id != Some(sibling.spawn_incarnation_id)
+            || !record.phase.is_acknowledged()
+            || record.bare_repo
+                != Some(RuntimeEngine::durable_relative_path(
+                    &roots.repos,
+                    &candidate.layout().bare_relative(),
+                    None,
+                )?)
+            || !RuntimeEngine::durable_root_matches(&roots.worktrees, &wt)
+            || roots.worktrees.path().join(&wt.relative).as_os_str() != path.as_os_str()
+            || roots
+                .repo_store
+                .verify_workspace(candidate, &path)?
+                .identity()?
+                != (wt.target_device, wt.target_inode)
+            || repo::assigned_tip(&path, &sibling.branch)?.to_string() != sibling.head_sha
+        {
+            return Err(bad());
+        }
+    }
+    Ok(())
+}
+
 impl RuntimeEngine {
     /// Even a sessionless branch wake must not move away from a parked
     /// validator simply because the provisional endpoint now selects elsewhere.
@@ -164,7 +308,9 @@ impl RuntimeEngine {
             if self.runtime_id.as_ref() != Some(&expected.runtime_id)
                 || expected.worktree_path.as_os_str() != path.as_os_str()
                 || record.execution_generation != Some(expected.execution_generation)
-                || spawn.execution_generation != record.execution_generation
+                || !spawn
+                    .execution_generation
+                    .is_some_and(|g| expected.valid(g))
                 || record.spawn_incarnation_id != Some(expected.spawn_incarnation_id)
                 || record.spawn_incarnation_id == spawn.spawn_incarnation_id
                 || !record.phase.is_acknowledged()
@@ -952,6 +1098,108 @@ mod tests {
     use super::*;
     use crate::ws_client::DurableSignalStore;
     use uuid::Uuid;
+
+    #[test]
+    fn parked_claude_session_requires_the_child_profile() {
+        use crate::adapter::{Adapter, ClaudeAdapter, TailerEntry, TurnBoundary};
+        use std::io::Write;
+
+        let _guard = claude_config_guard_for_test();
+        let disk = tempfile::tempdir().unwrap();
+        let root = disk.path().canonicalize().unwrap();
+        let roots = CleanupRoots::admit(&root.join("repos")).unwrap();
+        let cwd = roots.worktrees.path().join("repo/42");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let project = crate::adapter::claude_jsonl::project_dir_for_exact_cwd(&cwd);
+        std::fs::create_dir_all(&project).unwrap();
+        let line = format!("{}\n", serde_json::json!({"sessionId":"sess-1","cwd":cwd}));
+        std::fs::write(project.join("sess-1.jsonl"), &line).unwrap();
+        let verify = |env: &crate::kbs::SecretMap| {
+            verify_parked_session(
+                &roots,
+                &Default::default(),
+                &cwd,
+                ParkedSessionSource::for_spawn("claude", env),
+                "sess-1",
+            )
+        };
+        let mut env = crate::kbs::SecretMap::new();
+        verify(&env).unwrap();
+
+        // Exercise the unset macOS launch variable on every test host.
+        let home = root.join("child-home");
+        env.insert("HOME".into(), home.display().to_string().into());
+        let implicit = ParkedSessionSource::claude(&env, None);
+        assert!(
+            matches!(&implicit, ParkedSessionSource::Claude(dir) if *dir == home.join(".claude"))
+        );
+        assert!(
+            verify_parked_session(&roots, &Default::default(), &cwd, implicit, "sess-1").is_err()
+        );
+        // The runtime's explicit config still wins over a different HOME.
+        verify(&env).unwrap();
+
+        let profile = root.join("other");
+        env.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            profile.display().to_string().into(),
+        );
+        let other = profile.join("projects").join(project.file_name().unwrap());
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(verify(&env).is_err());
+        std::fs::write(other.join("sess-1.jsonl"), &line).unwrap();
+        assert!(verify(&env).is_err());
+        std::fs::remove_file(project.join("sess-1.jsonl")).unwrap();
+        assert!(verify(&env).is_err());
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(profile, &alias).unwrap();
+        env.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            alias.display().to_string().into(),
+        );
+        assert!(verify(&env).is_err());
+
+        // An explicit override selecting the monitored profile is safe.
+        let config = roots.claude_projects.path().parent().unwrap();
+        env.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            config.display().to_string().into(),
+        );
+        std::fs::write(project.join("sess-1.jsonl"), line).unwrap();
+        verify(&env).unwrap();
+        let mut tailer = ClaudeAdapter
+            .create_session_tailer(&cwd, Some("sess-1"))
+            .unwrap();
+        let append_turn = |dir: &Path, text: &str| {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join("sess-1.jsonl"))
+                .unwrap();
+            writeln!(
+                file,
+                "{}",
+                serde_json::json!({"type":"user","message":{"role":"user","content":"go"}})
+            )
+            .unwrap();
+            writeln!(file, "{}", serde_json::json!({"type":"assistant","message":{
+                "role":"assistant", "content":[{"type":"text","text":text}], "stop_reason":"end_turn",
+                "usage":{"input_tokens":1,"output_tokens":1}
+            }})).unwrap();
+        };
+        append_turn(&other, "unmonitored");
+        append_turn(&project, "resumed");
+        let entries = tailer.flush();
+        let events: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                TailerEntry::TurnBoundary(TurnBoundary::Start) => Some("start"),
+                TailerEntry::AgentMessage { text } => Some(text.as_str()),
+                TailerEntry::TurnBoundary(TurnBoundary::End) => Some("end"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events, ["start", "resumed", "end"]);
+    }
 
     struct Fixture {
         disk: tempfile::TempDir,
