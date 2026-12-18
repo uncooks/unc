@@ -159,7 +159,7 @@ export function createProjectAccessBatch(db: AppDb) {
 }
 export const queryBatch = new AsyncLocalStorage<ReturnType<typeof createProjectAccessBatch>>();
 
-/** Metadata readers need membership and liveness, not repository setup or credentials. */
+/** Metadata reads authorize current project membership and liveness. */
 export async function getMetadataProject(db: AppDbOrTx, userId: string, projectId: string) {
   if (mountedMetadataMode === "pre-cutover") return getProjectForUser(db, userId, projectId);
   const batch = queryBatch.getStore();

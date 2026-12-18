@@ -877,7 +877,7 @@ export async function insertGitPushRequest(
       sshAgent.branchName !== input.coordinator.branchName)
   )
     return "code_target_repository_mismatch";
-  // Reserve against the attachment, not the spelling retained by a parked checkout.
+  // The attachment URL identifies the durable reservation.
   const repo = pinned
     ? await readSshPushIdentityRoute(tx, input.project, task, "nowait")
     : (ssh?.snapshot ?? requireRepo(input.project));

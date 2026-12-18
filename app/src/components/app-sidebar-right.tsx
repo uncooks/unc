@@ -5064,24 +5064,19 @@ function boundPr(
   repoUrl: string | null,
   id?: string | null,
 ) {
-  if (artifact.type !== "pr" || !provider || !repoUrl) return false;
-  if (!id) return true;
-  const url = artifact.prUrl;
-  const source = artifact.refData.repository;
-  if (!url || !source || typeof source !== "object") return false;
+  if (artifact.type !== "pr" || !provider || !repoUrl || !artifact.prUrl) return false;
   try {
-    const repo = new URL(repoUrl),
-      pr = new URL(url);
+    const repo = new URL(repoUrl);
+    const pr = new URL(artifact.prUrl);
+    if (pr.username || pr.password || !samePullRequestPath(pr, repo, provider)) return false;
+    const source = artifact.refData.repository;
+    if (source == null) return id == null;
+    if (typeof source !== "object" || !("provider" in source) || source.provider !== provider)
+      return false;
+    if (!("host" in source)) return id == null;
     return (
-      "provider" in source &&
-      source.provider === provider &&
-      "host" in source &&
       source.host === repo.host &&
-      "forgeRepoId" in source &&
-      source.forgeRepoId === id &&
-      !pr.username &&
-      !pr.password &&
-      samePullRequestPath(pr, repo, provider)
+      (id == null || ("forgeRepoId" in source && source.forgeRepoId === id))
     );
   } catch {
     return false;

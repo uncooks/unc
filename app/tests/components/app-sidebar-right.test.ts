@@ -1102,20 +1102,33 @@ describe("PR row CI progress", () => {
     refData: ArtifactRefData,
     gitProvider: "gitlab" | "github" = "gitlab",
     prEvent?: "merged" | "closed",
-    forgeRepoId?: string,
+    forgeRepoId?: string | null,
+    repoUrl = REPO,
   ) {
     return renderToStaticMarkup(
       createElement(ArtifactRow, {
         artifact: { id: "pr-1", type: "pr", title: "CI", prNumber: 1, prUrl: MR_URL, refData },
         onSelect: vi.fn(),
         gitProvider,
-        repoUrl: REPO,
+        repoUrl,
         forgeRepoId,
         prStatus: derivePrStatus(refData, prEvent),
         ciProgress: prEvent ? null : deriveCiProgress(refData),
       }),
     );
   }
+
+  it("keeps legacy CI inert after a repository or provider change", () => {
+    for (const history of [
+      renderRow(runningRefData, "gitlab", undefined, null, REPO + "-replacement"),
+      renderRow(runningRefData, "github", undefined, null),
+      renderRow({ ...runningRefData, repository: { provider: "github" } }),
+      renderRow({ ...runningRefData, repository: { provider: "gitlab", host: "other.test" } }),
+    ]) {
+      expect(history).toContain("CI");
+      expect(history).not.toMatch(/href=|pr-ci-dot|pr-ci-status-line|data-status=/);
+    }
+  });
 
   it("links verified GitHub PR and checks despite path capitalization", () => {
     const refData = {

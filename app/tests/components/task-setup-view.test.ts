@@ -106,9 +106,7 @@ vi.mock("@/hooks/use-task-entity-cache", () => ({
 }));
 vi.mock("@/hooks/use-task-heavy-slices", () => ({
   useTaskHeavySlices: () => ({
-    repository: sidebarBound
-      ? { bound: true, repoUrl: "https://github.com/o/r", gitProvider: "github", forgeRepoId: "7" }
-      : null,
+    repository: sidebarRepository,
 
     data: {
       artifacts: sidebarArtifacts,
@@ -514,7 +512,13 @@ const initial = {
   startMode: "plan" as "plan" | "direct",
 };
 let task = initial;
-let sidebarBound = true;
+const pinnedRepository = {
+  bound: true,
+  repoUrl: "https://github.com/o/r",
+  gitProvider: "github",
+  forgeRepoId: "7" as string | null,
+};
+let sidebarRepository: typeof pinnedRepository | null = pinnedRepository;
 let sidebarArtifacts: SidebarArtifact[] = [];
 let replacementStart: { branch: string; headSha: string } | null = null;
 let goalChildCoordinatorConfig: AgentConfig | null = null;
@@ -655,7 +659,7 @@ beforeEach(() => {
   Object.assign(route, scope);
   access.canEditSettings = true;
   task = { ...initial, workerAgentOverrides: {} };
-  sidebarBound = true;
+  sidebarRepository = pinnedRepository;
   sidebarArtifacts = [];
   replacementStart = null;
   goalChildCoordinatorConfig = null;
@@ -5787,60 +5791,69 @@ describe("repository pair in a project with remotes", () => {
   });
 });
 
-it("keeps an unbound PR beside the live branch and the local diff", () => {
-  phase = "execute";
-  task = { ...task, deliveryCode: "required" };
-  const common = { agentId: 1, createdAt: new Date(), prNumber: null, prUrl: null };
-  const pr: SidebarArtifact = {
-    ...common,
-    id: "pr",
-    type: "pr",
-    title: "History",
-    prNumber: 1,
-    prUrl: "https://github.com/o/r/pull/1",
-    seq: 3,
-    refData: { ci_test: "failure" },
-  };
-  sidebarArtifacts = [
-    pr,
-    {
+it.each(["missing pin witness", "legacy repoint"])(
+  "keeps an unbound PR beside the live branch and the local diff: %s",
+  (scenario) => {
+    phase = "execute";
+    task = { ...task, deliveryCode: "required" };
+    const common = { agentId: 1, createdAt: new Date(), prNumber: null, prUrl: null };
+    const pr: SidebarArtifact = {
       ...common,
-      id: "branch",
-      type: "branch-pushed",
-      title: "work",
-      seq: 2,
-      refData: { branch: "work" },
-    },
-    {
-      ...common,
-      id: "commit",
-      type: "commit",
-      title: "Fix",
-      seq: 1,
-      refData: { sha: "a".repeat(40) },
-    },
-  ];
-  const frame = harness.mount();
-  const render = () => frame(() => callChild(AppSidebarRight()));
-  const rows = (view: ReactNode) =>
-    jsxNodes<ComponentProps<typeof ArtifactRow> & { children?: ReactNode }>(view)
-      .filter(({ type }) => type === ArtifactRow)
-      .map((row) => row.props);
-  const view = render();
-  expect(rows(view)).toMatchObject([
-    { artifact: { id: "pr" }, prStatus: undefined, ciProgress: null, ciHandoff: null },
-    { artifact: { id: "branch" }, historicalBranchOwner: scope },
-  ]);
-  jsxNodes<ComponentProps<typeof SidebarCommitRows> & { children?: ReactNode }>(view)
-    .find(({ type }) => type === SidebarCommitRows)
-    ?.props.onCommitClick?.("commit");
-  expect(fakes.openCommit).toHaveBeenCalledExactlyOnceWith({ ...scope, artifactId: "commit" });
-  pr.refData = {
-    ...pr.refData,
-    repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
-  };
-  expect(rows(render())).toMatchObject([{ artifact: { id: "pr" }, prStatus: { mark: "red" } }]);
-});
+      id: "pr",
+      type: "pr",
+      title: "History",
+      prNumber: 1,
+      prUrl: "https://github.com/o/r/pull/1",
+      seq: 3,
+      refData: { ci_test: "failure" },
+    };
+    sidebarArtifacts = [
+      pr,
+      {
+        ...common,
+        id: "branch",
+        type: "branch-pushed",
+        title: "work",
+        seq: 2,
+        refData: { branch: "work" },
+      },
+      {
+        ...common,
+        id: "commit",
+        type: "commit",
+        title: "Fix",
+        seq: 1,
+        refData: { sha: "a".repeat(40) },
+      },
+    ];
+    const frame = harness.mount();
+    const render = () => frame(() => callChild(AppSidebarRight()));
+    const rows = (view: ReactNode) =>
+      jsxNodes<ComponentProps<typeof ArtifactRow> & { children?: ReactNode }>(view)
+        .filter(({ type }) => type === ArtifactRow)
+        .map((row) => row.props);
+    if (scenario === "legacy repoint") {
+      sidebarRepository = { ...pinnedRepository, forgeRepoId: null };
+      expect(rows(render())).toMatchObject([{ artifact: { id: "pr" }, prStatus: { mark: "red" } }]);
+      sidebarRepository = { ...sidebarRepository, repoUrl: "https://github.com/o/replacement" };
+    }
+    const view = render();
+    expect(rows(view)).toMatchObject([
+      { artifact: { id: "pr" }, prStatus: undefined, ciProgress: null, ciHandoff: null },
+      { artifact: { id: "branch" }, historicalBranchOwner: scope },
+    ]);
+    jsxNodes<ComponentProps<typeof SidebarCommitRows> & { children?: ReactNode }>(view)
+      .find(({ type }) => type === SidebarCommitRows)
+      ?.props.onCommitClick?.("commit");
+    expect(fakes.openCommit).toHaveBeenCalledExactlyOnceWith({ ...scope, artifactId: "commit" });
+    if (scenario === "legacy repoint") return;
+    pr.refData = {
+      ...pr.refData,
+      repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
+    };
+    expect(rows(render())).toMatchObject([{ artifact: { id: "pr" }, prStatus: { mark: "red" } }]);
+  },
+);
 
 it("keeps the task commit drawer after a pin conflict despite a healthy project default", () => {
   phase = "execute";
@@ -5866,7 +5879,7 @@ it("keeps the task commit drawer after a pin conflict despite a healthy project 
     )?.props;
   };
   expect(rows()?.commits).toEqual(sidebarArtifacts);
-  sidebarBound = false;
+  sidebarRepository = null;
   const retained = rows();
   expect(retained?.commits).toEqual(sidebarArtifacts);
   retained?.onCommitClick?.("stored");
