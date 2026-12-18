@@ -12,6 +12,7 @@ import {
 } from "@/server/db/schema";
 import type { Tx } from "@/server/task-state/tx";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
+import { matchesRepositoryRoute } from "./repository-conflict";
 import { legacyOriginId, matchesClone } from "./legacy-authority";
 import { defaultProjectRemote, readProjectRemote } from "./project-remotes";
 import { readRemoteCredentialConnection, type RemoteRef } from "./remote-connection";
@@ -288,8 +289,35 @@ export async function readProjectDefaultExecutionRepository(
   return { kind: "legacy" };
 }
 
+type CheckoutOwner = Pick<PinnedExecutionRepository, "savedUrl" | "verifiedOwner"> & {
+  ref: Pick<RemoteRef, "projectId">;
+};
+
+/** The attachment owns the grant and PR; the live runtime owns its exact checkout transport. */
+export function pinnedPushCheckoutMatches(
+  selected: CheckoutOwner,
+  snapshot: AgentExecutionRepo | null,
+): snapshot is Extract<AgentExecutionRepo, { kind: "git" }> & { effectiveRepoUrl: string } {
+  return (
+    snapshot?.kind === "git" &&
+    !!snapshot.effectiveRepoUrl &&
+    !snapshot.readOnly &&
+    pinnedRepositoryMatchesSnapshot(selected, snapshot) &&
+    matchesRepositoryRoute(
+      {
+        repoUrl: selected.savedUrl,
+        gitProvider: selected.verifiedOwner.provider,
+        origin: selected.verifiedOwner.forgeOrigin,
+      },
+      snapshot,
+    ) &&
+    new URL(snapshot.effectiveRepoUrl).origin ===
+      new URL(effectiveGitRepoUrl(selected.savedUrl)).origin
+  );
+}
+
 export function pinnedRepositoryMatchesSnapshot(
-  selected: PinnedExecutionRepository,
+  selected: CheckoutOwner,
   snapshot: AgentExecutionRepo,
 ): boolean {
   const owner = executionGitRepository(snapshot)?.verifiedOwner;

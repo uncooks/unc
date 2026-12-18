@@ -106,9 +106,13 @@ vi.mock("@/hooks/use-task-entity-cache", () => ({
 }));
 vi.mock("@/hooks/use-task-heavy-slices", () => ({
   useTaskHeavySlices: () => ({
-    repository: sidebarBound ? { bound: true } : null,
+    repository: sidebarBound
+      ? { bound: true, repoUrl: "https://github.com/o/r", gitProvider: "github", forgeRepoId: "7" }
+      : null,
+
     data: {
       artifacts: sidebarArtifacts,
+      prEventStatuses: {},
       task,
       workflowList: workflows,
       taskState: { phase, availableActions: [] },
@@ -304,6 +308,7 @@ vi.mock("@/components/providers", () => {
 
 import {
   AppSidebarRight,
+  ArtifactRow,
   GoalModeSections,
   SidebarCommitRows,
   type SidebarArtifact,
@@ -5780,6 +5785,61 @@ describe("repository pair in a project with remotes", () => {
     await ui.settle();
     expect(fakes.update.mock.calls).toEqual([[{ ...scope, baseBranch: "develop" }]]);
   });
+});
+
+it("keeps an unbound PR beside the live branch and the local diff", () => {
+  phase = "execute";
+  task = { ...task, deliveryCode: "required" };
+  const common = { agentId: 1, createdAt: new Date(), prNumber: null, prUrl: null };
+  const pr: SidebarArtifact = {
+    ...common,
+    id: "pr",
+    type: "pr",
+    title: "History",
+    prNumber: 1,
+    prUrl: "https://github.com/o/r/pull/1",
+    seq: 3,
+    refData: { ci_test: "failure" },
+  };
+  sidebarArtifacts = [
+    pr,
+    {
+      ...common,
+      id: "branch",
+      type: "branch-pushed",
+      title: "work",
+      seq: 2,
+      refData: { branch: "work" },
+    },
+    {
+      ...common,
+      id: "commit",
+      type: "commit",
+      title: "Fix",
+      seq: 1,
+      refData: { sha: "a".repeat(40) },
+    },
+  ];
+  const frame = harness.mount();
+  const render = () => frame(() => callChild(AppSidebarRight()));
+  const rows = (view: ReactNode) =>
+    jsxNodes<ComponentProps<typeof ArtifactRow> & { children?: ReactNode }>(view)
+      .filter(({ type }) => type === ArtifactRow)
+      .map((row) => row.props);
+  const view = render();
+  expect(rows(view)).toMatchObject([
+    { artifact: { id: "pr" }, prStatus: undefined, ciProgress: null, ciHandoff: null },
+    { artifact: { id: "branch" }, historicalBranchOwner: scope },
+  ]);
+  jsxNodes<ComponentProps<typeof SidebarCommitRows> & { children?: ReactNode }>(view)
+    .find(({ type }) => type === SidebarCommitRows)
+    ?.props.onCommitClick?.("commit");
+  expect(fakes.openCommit).toHaveBeenCalledExactlyOnceWith({ ...scope, artifactId: "commit" });
+  pr.refData = {
+    ...pr.refData,
+    repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
+  };
+  expect(rows(render())).toMatchObject([{ artifact: { id: "pr" }, prStatus: { mark: "red" } }]);
 });
 
 it("keeps the task commit drawer after a pin conflict despite a healthy project default", () => {

@@ -11749,6 +11749,7 @@ describePostgres("account Git PAT authority races", () => {
     ["github", "goal-at-settlement"],
     ["github", "preflight-push"],
     ["gitlab", "preflight-result"],
+    ["github", "resumed"],
     ["github", "empty-push"],
     ["gitlab", "empty-result"],
     ["gitlab", "empty-settled"],
@@ -11807,6 +11808,8 @@ describePostgres("account Git PAT authority races", () => {
               : GITLAB_REPO;
       const transport = effectiveGitRepoUrl(repoUrl);
       const { origin } = repositoryCoordinates(repoUrl);
+      const resumed = scenario === "resumed";
+      const checkoutUrl = resumed ? ORIGIN + "/Team/App.git" : transport;
       const journey = scenario.startsWith("journey-");
       const landed = scenario.startsWith("converted-");
       const resetBefore = scenario.startsWith("converted-reset-before");
@@ -11977,8 +11980,28 @@ describePostgres("account Git PAT authority races", () => {
               starts.push(command.type);
               return;
             }
-            if (journey && (command.type === "GitPush" || command.type === "GitPushSsh")) {
-              expect(command).toMatchObject({ branch: "work", repoUrl: transport });
+            if (resumed && command.type === "WorktreeStatus") {
+              ws.send(
+                JSON.stringify({
+                  v: RUNTIME_PROTOCOL_VERSION,
+                  kind: "commandAck",
+                  commandId,
+                  accepted: true,
+                  result: {
+                    gitBacked: true,
+                    assignedBranch: "work",
+                    assignedBranchHead: source.headSha,
+                    assignedBranchChangesBase: true,
+                  },
+                }),
+              );
+              return;
+            }
+            if (
+              (journey || resumed) &&
+              (command.type === "GitPush" || command.type === "GitPushSsh")
+            ) {
+              expect(command).toMatchObject({ branch: "work", repoUrl: checkoutUrl });
               if (command.type === "GitPush")
                 expect(command.pinned).toMatchObject({
                   taskId,
@@ -12068,7 +12091,7 @@ describePostgres("account Git PAT authority races", () => {
         };
         const setupRemotes = async () => {
           const b =
-            (scalar && !gh) || landed
+            (scalar && !gh) || landed || resumed
               ? await originalWebhookRemote(db, { accountId, projectId })
               : await db.transaction((tx) => insertProjectRemote(tx, target));
           if (!b) throw Error("Missing rollover owner");
@@ -12089,7 +12112,7 @@ describePostgres("account Git PAT authority races", () => {
               forgeRepoId: "42",
             }),
           );
-          if (!landed)
+          if (!landed && !resumed)
             await db
               .update(tasks)
               .set({ runtimeId, remoteId: b.id, baseBranch, deliveryCode: "required" })
@@ -12097,8 +12120,8 @@ describePostgres("account Git PAT authority races", () => {
 
           return { a, b };
         };
-        const initial = landed ? null : await setupRemotes();
-        if (landed) {
+        const initial = landed || resumed ? null : await setupRemotes();
+        if (landed || resumed) {
           await db
             .update(projects)
             .set({ repoUrl, gitProvider: provider, forgeRepoId: "41", defaultBranch: "main" })
@@ -12162,8 +12185,8 @@ describePostgres("account Git PAT authority races", () => {
             executionRepo: {
               kind: "git",
               projectId,
-              repoUrl,
-              effectiveRepoUrl: transport,
+              repoUrl: resumed ? checkoutUrl : repoUrl,
+              effectiveRepoUrl: checkoutUrl,
               gitProvider: provider,
               defaultBranch: "main",
               readOnly: false,
@@ -12329,7 +12352,7 @@ describePostgres("account Git PAT authority races", () => {
             errorClass: reissued ? "credential_expired" : "transient",
           });
         if (resetAfter && retryLanding) await reset();
-        if (!backoff && !late)
+        if (!backoff && !late && !resumed)
           await db.insert(gitPushRequests).values({
             ...pushReservation,
             ...(reissued
@@ -12364,7 +12387,58 @@ describePostgres("account Git PAT authority races", () => {
             pushRequestId: source.pushRequestId,
           });
         if (resetAfter && !retryLanding) await reset();
-        if (landed) await db.transaction(convertRepositories);
+        const projectLifecycle = async (
+          payload: import("@/lib/lifecycle-events").AgentLifecycleEventPayload,
+        ) => {
+          const { appendAndProjectAgentLifecycle } = await import("@/server/lifecycle/projector");
+          await db.transaction(async (tx) => {
+            const [current] = await tx.select().from(agents).where(eq(agents.id, coord));
+            if (!current) throw Error("Missing coordinator");
+            await appendAndProjectAgentLifecycle(tx, {
+              taskId,
+              agentId: coord,
+              previousLifecycleEventId: current.lastLifecycleEventId,
+              dedupeKey: ulid(),
+              source: "system",
+              payload,
+            });
+          });
+        };
+        const checkoutIdentity = {
+          agentId: coord,
+          runtimeId,
+          executionGeneration: agent.executionGeneration,
+          spawnIncarnationId: agent.turnIncarnationId ?? randomUUID(),
+        };
+        if (resumed) {
+          await projectLifecycle({ type: "AgentLifecycleSpawnRequested", ...checkoutIdentity });
+          await projectLifecycle({
+            type: "AgentLifecycleSpawned",
+            ...checkoutIdentity,
+            pid: 123,
+            turnEpoch: 1,
+          });
+          await projectLifecycle({
+            type: "AgentLifecycleStopRequested",
+            ...checkoutIdentity,
+            reason: "idle_ttl",
+          });
+          await projectLifecycle({
+            type: "AgentLifecycleExited",
+            ...checkoutIdentity,
+            exitCode: 0,
+            signal: null,
+            reason: "stopped",
+          });
+          await db.delete(taskEffects).where(eq(taskEffects.id, effect.id));
+          const { updateTaskPolicy } = await import("../helpers/fixtures");
+          await updateTaskPolicy(db, taskId, {
+            deliveryCode: "required",
+            resultRequirement: "required",
+            validationEffort: "off",
+          });
+        }
+        if (landed || resumed) await db.transaction(convertRepositories);
         const { a, b } = initial ?? (await setupRemotes());
         await db.transaction((tx) => setDefaultProjectRemote(tx, a));
         await db
@@ -12982,6 +13056,7 @@ describePostgres("account Git PAT authority races", () => {
                   },
                 };
               if (
+                resumed ||
                 scenario === "cleanup-late" ||
                 reviews ||
                 adopt ||
@@ -13068,6 +13143,122 @@ describePostgres("account Git PAT authority races", () => {
             default:
               throw new Error("unexpected " + op.type);
           }
+        }
+        if (resumed) {
+          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+          const { resolveStoredAgentExecutionTarget } =
+            await import("@/server/engine/agent-execution-repo");
+          const [parked] = await db.select().from(agents).where(eq(agents.id, coord));
+          if (!parked) throw Error("Missing retained checkout");
+          expect(parked).toMatchObject({ pid: null, state: "unknown" });
+          expect(await resolveStoredAgentExecutionTarget(db, parked)).toMatchObject({
+            snapshot: { repoUrl: checkoutUrl },
+            pinnedRepository: { ref: { remoteId: b.id }, savedUrl: repoUrl },
+          });
+          const fresh = { ...checkoutIdentity, spawnIncarnationId: randomUUID() };
+          await projectLifecycle({ type: "AgentLifecycleSpawnRequested", ...fresh });
+          await projectLifecycle({
+            type: "AgentLifecycleSpawned",
+            ...fresh,
+            pid: 456,
+            turnEpoch: 0,
+          });
+          await db.insert(artifacts).values({
+            id: ulid(),
+            taskId,
+            projectId,
+            agentId: coord,
+            type: "commit",
+            title: "work",
+            refData: { sha: source.headSha, branch: "work" },
+          });
+          const { submitResult } = await import("@/server/engine/results/service");
+          const { runEffectSweep } = await import("@/server/task-state/effects/dispatcher");
+          const { settleGitPush } = await import("@/server/engine/git-push-requests");
+          const { useFakeContentionClock } = await import("../helpers/contention-clock");
+          const clock = useFakeContentionClock();
+          await holder.query("begin");
+          await holder.query("select id from project_git_remotes where id=$1 for update", [b.id]);
+          clock.sleep.mockImplementationOnce(async () => {
+            await holder.query("commit");
+          });
+          try {
+            await submitResult(
+              db,
+              {
+                taskId,
+                projectId,
+                coordinatorAgentId: coord,
+                executionGeneration: agent.executionGeneration,
+              },
+              { commandId: randomUUID(), summary: "work", include: [] },
+            );
+            expect(clock.sleep).toHaveBeenCalledTimes(1);
+          } finally {
+            clock.restore();
+            await holder.query("rollback");
+          }
+          const [queued] = await db
+            .select()
+            .from(taskEffects)
+            .where(
+              and(eq(taskEffects.taskId, taskId), eq(taskEffects.effectKind, "result_publish")),
+            );
+          if (!queued) throw Error("No publication");
+          expect(queued.payload).toMatchObject({ repoUrl, submittedHeadSha: source.headSha });
+          const sweep = async () => {
+            await db
+              .update(taskEffects)
+              .set({ availableAt: new Date(0) })
+              .where(eq(taskEffects.id, queued.id));
+            const { effectRetryClock } = await import("../helpers/effect-retry-clock");
+            await runEffectSweep(db, {
+              kinds: ["result_publish"],
+              effectIds: [queued.id],
+              now: await effectRetryClock(db, { effectIds: [queued.id] }),
+            });
+          };
+          await sweep();
+          expect(starts).toHaveLength(1);
+          const [push] = await db
+            .select()
+            .from(gitPushRequests)
+            .where(eq(gitPushRequests.taskId, taskId));
+          if (!push) throw Error("No push");
+          expect(push).toMatchObject({
+            id: starts[0],
+            repoUrl,
+            forgeRepoId: "41",
+            command: {
+              repoUrl: checkoutUrl,
+              pinned: {
+                sourceSha: source.headSha,
+                expectedSpawnIncarnationId: fresh.spawnIncarnationId,
+              },
+            },
+          });
+          expect(
+            await settleGitPush(db, {
+              pushId: push.id,
+              runtimeId,
+              authenticatedReport: { branch: "work" },
+              outcome: { state: "succeeded", headSha: source.headSha },
+            }),
+          ).toMatchObject({ settled: true });
+          await sweep();
+          expect(posts).toBe(1);
+          expect(
+            await db
+              .select()
+              .from(resultAttemptPublications)
+              .where(eq(resultAttemptPublications.taskId, taskId)),
+          ).toMatchObject([
+            { submittedHeadSha: source.headSha, providerPullRequestUrl: status.webUrl },
+          ]);
+          expect(
+            await db.select().from(taskEffects).where(eq(taskEffects.id, queued.id)),
+          ).toMatchObject([{ state: "succeeded" }]);
+          return;
         }
         if (landed) {
           vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");

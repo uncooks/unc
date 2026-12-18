@@ -2691,6 +2691,12 @@ function TaskRightSidebar() {
   const visibleArtifacts = visibleSidebarArtifacts(filteredArtifacts);
 
   const partitioned = partitionArtifacts(visibleArtifacts);
+  const livePr =
+    partitioned.git.pr &&
+    projectGit &&
+    boundPr(partitioned.git.pr, projectGit.gitProvider, projectGit.repoUrl, projectGit.forgeRepoId)
+      ? partitioned.git.pr
+      : null;
   const gitSection = taskSidebarGitSection({ hasCodeRepo, git: partitioned.git });
   // A collab task's own children are listed in its Children section; their
   // creation artifacts would repeat them in the Task section.
@@ -3774,24 +3780,20 @@ function TaskRightSidebar() {
                 gitProvider={projectGit?.gitProvider ?? null}
                 repoUrl={projectGit?.repoUrl ?? null}
                 prStatus={
-                  partitioned.git.pr.prNumber != null
-                    ? derivePrStatus(
-                        partitioned.git.pr.refData,
-                        data.prEventStatuses[partitioned.git.pr.prNumber],
-                      )
+                  livePr?.prNumber != null
+                    ? derivePrStatus(livePr.refData, data.prEventStatuses[livePr.prNumber])
                     : undefined
                 }
                 ciProgress={
-                  partitioned.git.pr.prNumber != null &&
-                  data.prEventStatuses[partitioned.git.pr.prNumber] === undefined
-                    ? deriveCiProgress(partitioned.git.pr.refData)
+                  livePr?.prNumber != null && data.prEventStatuses[livePr.prNumber] === undefined
+                    ? deriveCiProgress(livePr.refData)
                     : null
                 }
-                ciHandoff={prCiHandoff(data.task.ciOutcomeHandoff, partitioned.git.pr.refData)}
+                ciHandoff={livePr && prCiHandoff(data.task.ciOutcomeHandoff, livePr.refData)}
               />
             )}
-            {/* The PR stands in for its branch here. */}
-            {!partitioned.git.pr && partitioned.git.branch && (
+            {/* Only a bound PR stands in for its branch here. */}
+            {!livePr && partitioned.git.branch && (
               <ArtifactRow
                 artifact={partitioned.git.branch}
                 onSelect={openArtifact}
@@ -5056,13 +5058,16 @@ function ChildTaskArtifactRow({
   return <ArtifactRow {...row} artifact={artifact} demoted cancelled={cancelled} id={id} />;
 }
 
-function matchesPrLink(
-  url: string | null,
-  source: ArtifactRefData[string] | undefined,
-  repoUrl: string,
-  provider: GitProvider,
-  id: string,
+function boundPr(
+  artifact: Pick<SidebarArtifact, "type" | "prUrl" | "refData">,
+  provider: GitProvider | null,
+  repoUrl: string | null,
+  id?: string | null,
 ) {
+  if (artifact.type !== "pr" || !provider || !repoUrl) return false;
+  if (!id) return true;
+  const url = artifact.prUrl;
+  const source = artifact.refData.repository;
   if (!url || !source || typeof source !== "object") return false;
   try {
     const repo = new URL(repoUrl),
@@ -5094,9 +5099,9 @@ export function ArtifactRow({
   demoted = false,
   cancelled = false,
   id = null,
-  prStatus,
-  ciProgress = null,
-  ciHandoff = null,
+  prStatus: status,
+  ciProgress: progress = null,
+  ciHandoff: handoff = null,
   historicalBranchOwner = null,
 }: {
   artifact: {
@@ -5226,22 +5231,15 @@ export function ArtifactRow({
   const isViewerArtifact = rowAction === "viewer";
   const hasDrawer = rowAction === "drawer" && artifactDrawerTarget(artifact) !== null;
 
-  const bound =
-    gitProvider &&
-    repoUrl &&
-    artifact.type === "pr" &&
-    (!forgeRepoId ||
-      matchesPrLink(
-        artifact.prUrl,
-        artifact.refData.repository,
-        repoUrl,
-        gitProvider,
-        forgeRepoId,
-      ));
+  const bound = boundPr(artifact, gitProvider, repoUrl, forgeRepoId);
+  const prStatus = bound ? status : undefined;
+  const ciProgress = bound ? progress : null;
+  const ciHandoff = bound ? handoff : null;
   const href = rowAction === "link" && bound ? artifact.prUrl : null;
 
   // The PR and CI destinations are sibling links within the shared tooltip trigger.
-  const prDotHref = bound && prStatus ? ciRunHref(gitProvider, repoUrl, artifact.refData) : null;
+  const prDotHref =
+    gitProvider && repoUrl && prStatus ? ciRunHref(gitProvider, repoUrl, artifact.refData) : null;
   const ciTitle =
     gitProvider === "gitlab"
       ? ciProgress?.pipelineId != null

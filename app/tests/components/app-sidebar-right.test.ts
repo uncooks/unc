@@ -1142,8 +1142,14 @@ describe("PR row CI progress", () => {
       ...runningRefData,
       repository: { provider: "gitlab", host: "gitlab.example.test", forgeRepoId: "7" },
     };
-    expect(renderRow(runningRefData, "gitlab", undefined, "7")).not.toContain("href=");
-    expect(renderRow(ref, "gitlab", undefined, "8")).not.toContain("href=");
+    for (const history of [
+      renderRow(runningRefData, "gitlab", undefined, "7"),
+      renderRow(ref, "gitlab", undefined, "8"),
+      renderRow({ ci_test: "failure" }, "gitlab", undefined, "7"),
+    ]) {
+      expect(history).toContain("CI");
+      expect(history).not.toMatch(/href=|pr-ci-dot|pr-ci-status-line|data-status=/);
+    }
     const html = renderRow(ref, "gitlab", undefined, "7");
     expect(html).toContain(MR_URL);
     expect(html).toContain(REPO + "/-/pipelines/700");

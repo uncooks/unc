@@ -38,7 +38,11 @@ export const remoteIdentityColumns = {
 };
 
 /** Caller owns task visibility. Never resolve a task by project default or by branch. */
-export async function readTaskBinding(db: AppDbOrTx, task: TaskExecutionRepositoryInput) {
+export async function readTaskBinding(
+  db: AppDbOrTx,
+  task: TaskExecutionRepositoryInput,
+  lock?: "nowait",
+) {
   if (task.remoteId === null) {
     const metadata = (
       await projectRepositoryMetadata(db, [task.projectId], mountedMetadataMode)
@@ -46,7 +50,7 @@ export async function readTaskBinding(db: AppDbOrTx, task: TaskExecutionReposito
     if (metadata?.legacy) return { kind: "legacy" as const, ...metadata };
     return { kind: "unbound" as const, hasRepository: metadata?.hasRepository ?? false };
   }
-  const [remote] = await db
+  const query = db
     .select(remoteIdentityColumns)
     .from(remotes)
     .innerJoin(
@@ -54,6 +58,7 @@ export async function readTaskBinding(db: AppDbOrTx, task: TaskExecutionReposito
       and(eq(projects.id, remotes.projectId), eq(projects.accountId, remotes.accountId)),
     )
     .where(and(eq(remotes.projectId, task.projectId), eq(remotes.id, task.remoteId)));
+  const [remote] = lock ? await query.for("share", { of: remotes, noWait: true }) : await query;
   if (remote?.repositoryConflictRevision === null) {
     try {
       return taskRepositoryFromRemote(task, remote);
