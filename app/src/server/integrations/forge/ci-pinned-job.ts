@@ -635,6 +635,7 @@ async function restoreDemand(
     await lockProjectCoverage(tx, row.accountId, []);
     const participants = await lockCiReadParticipants(tx, reader, fence);
     if (!participants) return;
+    const publish = await lockPinnedCiProjection(tx, [participants.sample]);
     const [current] = await tx
       .select()
       .from(heads)
@@ -651,6 +652,7 @@ async function restoreDemand(
     )
       return;
     await releaseUnsettled(tx, current, participants, due ?? (await dueWorkTime(tx)));
+    await publish();
   });
 }
 

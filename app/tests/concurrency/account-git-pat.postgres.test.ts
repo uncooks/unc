@@ -9776,6 +9776,54 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
 
+  it("bounded Forge grant loss publishes the deferred release to a resident red PR", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture();
+    await f.db
+      .update(artifacts)
+      .set({ refData: { ...f.data, ci_build: "failure" } })
+      .where(eq(artifacts.id, f.artifactId));
+    await writer.query("update forge_ci_head_states set due_at=to_timestamp(1)");
+    const view = await watchCi(f);
+    expect(view.initial?.ciOutcomeHandoff?.stage).toBe("preparing");
+    const { deferredRead } = await import("@/server/git/forge-retry");
+    const { consumeRemoteHookChanges } = await import("@/server/git/remote-hook-jobs");
+    const m = machine();
+    const run = m.ci.run;
+    vi.spyOn(m.ci, "run").mockImplementationOnce(async (claim, scheduled) => {
+      await holder.query("begin");
+      let response;
+      try {
+        await holder.query("select id from account_integrations where id=$1 for update", [
+          f.baseline.integrationId,
+        ]);
+        response = await run(claim, scheduled);
+      } finally {
+        await holder.query("rollback");
+      }
+      expect(deferredRead.has(response)).toBe(true);
+      await setGitPatAccess(writer.db, {
+        ...f.baseline,
+        access: { mode: "selected_projects", projectIds: [] },
+      });
+      expect(await consumeRemoteHookChanges(writer.db, 100)).toBeGreaterThan(0);
+      expect((await f.read()).claimToken).toBe(claim.row.claimToken);
+      expect((await view.fresh())?.ciOutcomeHandoff?.stage).toBe("preparing");
+      return response;
+    });
+    const job = createForgeMachineJobs(reader.db, m).jobs.find((j) => j.name === "forge-pinned-ci");
+    if (!job) throw Error("missing CI job");
+    const [item] = await job.claim(reader.db, { limit: 1 });
+    if (!item) throw Error("missing CI work");
+    expect(await executeMachine(job, item)).toEqual({ next: null });
+    expect(f.sends).toEqual([]);
+    expect(await f.read()).toMatchObject({ claimToken: null, dueAt: null });
+    expect(view.frames.at(-1)).toMatchObject({
+      toVersion: (await view.fresh())?.version,
+      entity: { ciOutcomeHandoff: null },
+    });
+  });
+
   it.each(["response", "refused"])(
     "bounded Forge grant keeps a project joining during a %s lease",
     async (mode) => {
