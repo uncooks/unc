@@ -163,7 +163,7 @@ async function convert(tx: Tx, i: Input, d: Delivery, box?: typeof mailbox.$infe
         receipt.tombstone)
   )
     return "ambiguous input progress";
-  let mr: number | undefined;
+
   const recipients = [];
   // Accepted mail is addressed by the committed receipt, not by a list
   // of attempts eligible for a review that may never have existed.
@@ -218,28 +218,11 @@ async function convert(tx: Tx, i: Input, d: Delivery, box?: typeof mailbox.$infe
             eq(resultAttemptPublications.attemptId, attemptId),
           ),
         );
-      if (
-        !d ||
-        d.submittedHeadSha !== head.headSha ||
-        d.provider !== "gitlab" ||
-        (mr !== undefined && mr !== d.providerPullRequestNumber)
-      )
+      if (!d || d.submittedHeadSha !== head.headSha || d.provider !== "gitlab")
         return "ambiguous MR inventory";
       // A scalar union cannot attest which MR failed. Do not initialize a
       // new scope over an outstanding receipt or route it to a new owner.
-      const witness = head.prWitnesses.find(
-        (w) =>
-          w.prNumber === d.providerPullRequestNumber && w.coveredMrId === d.providerPullRequestId,
-      );
-      if (
-        !witness?.episodeStart ||
-        witness.episodeStart > mark.generation ||
-        witness.status !== payload.outcome ||
-        !witness.fingerprint ||
-        witness.fingerprint !== head.lastFingerprint
-      )
-        return "unproved GitLab CI scope";
-      mr = d.providerPullRequestNumber;
+      return "unproved GitLab CI scope";
     }
     const { remote, hold } = owner;
     const { projectId } = remote;
@@ -318,7 +301,6 @@ async function convert(tx: Tx, i: Input, d: Delivery, box?: typeof mailbox.$infe
     mode: MACHINE_MODE,
     head: head.id,
     transfer: authority,
-    mr,
     recipients,
     logOwnerTaskId: payload.uploadRefs ? targets[0]?.taskId : null,
   });

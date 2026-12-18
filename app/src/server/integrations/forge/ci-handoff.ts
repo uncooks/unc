@@ -2,9 +2,18 @@ import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
 import { isDeepStrictEqual } from "node:util";
 import { lockTaskBatch, taskNotClosedSql } from "@/server/task-state/task-batch-locks";
 import { recomputeTaskEntityFieldsBatch } from "@/server/task-state/entity-recompute";
+import { CI_KEY } from "./machine-inbox";
 import { and, asc, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import { getDb, type AppDb } from "@/server/db/client";
-import { artifacts, forgeCiHeadStates, projects, tasks, taskStates } from "@/server/db/schema";
+import {
+  integrationInbox as inbox,
+  integrationInboxDeliveries as work,
+  artifacts,
+  forgeCiHeadStates,
+  projects,
+  tasks,
+  taskStates,
+} from "@/server/db/schema";
 import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { latestTaskCardCursor } from "@/server/task-state/card-cursor-intents";
@@ -26,7 +35,11 @@ export interface CiHandoffHead {
  * match is the entity derivation's own join, so these are exactly the tasks a
  * head or delivery change can repaint.
  */
-export async function ciHandoffTaskIds(db: AppDbOrTx, head: CiHandoffHead): Promise<string[]> {
+export async function ciHandoffTaskIds(
+  db: AppDbOrTx,
+  head: CiHandoffHead,
+  exact?: { mr: string | null; requestId: string | null },
+): Promise<string[]> {
   const rows = await db
     .selectDistinct({ taskId: tasks.id })
     .from(artifacts)
@@ -36,6 +49,9 @@ export async function ciHandoffTaskIds(db: AppDbOrTx, head: CiHandoffHead): Prom
     .where(
       and(
         eq(projects.accountId, head.accountId),
+        exact
+          ? sql`${artifacts.prNumber}::text=${exact.mr} and ${artifacts.refData}->>'providerId'=${exact.requestId}`
+          : undefined,
         sql`${artifacts.type} = 'pr'`,
         ne(taskStates.phase, "closed"),
         sql`${artifacts.refData}->'repository'->>'provider' = ${head.provider}`,
@@ -98,6 +114,23 @@ export async function ciHandoffTaskIdsForDelivery(
   db: AppDbOrTx,
   deliveryId: string,
 ): Promise<string[]> {
+  const [exact] = await db
+    .select({
+      accountId: inbox.accountId,
+      head: sql<string>`${inbox.accessTarget}#>>'{frozen,head}'`,
+      mr: sql<string | null>`${inbox.accessTarget}#>>'{frozen,mr}'`,
+      requestId: sql<string | null>`${inbox.accessTarget}#>>'{frozen,requestId}'`,
+    })
+    .from(work)
+    .innerJoin(inbox, eq(inbox.id, work.inboxId))
+    .where(
+      and(
+        eq(work.id, deliveryId),
+        eq(inbox.connectionKey, CI_KEY),
+        eq(inbox.provider, "gitlab"),
+        sql`${inbox.accessTarget}#>>'{frozen,mr}' is not null`,
+      ),
+    );
   const heads = await db
     .select({
       accountId: forgeCiHeadStates.accountId,
@@ -108,13 +141,20 @@ export async function ciHandoffTaskIdsForDelivery(
     })
     .from(forgeCiHeadStates)
     .where(
-      and(
-        isNotNull(forgeCiHeadStates.outcomeDeliveryId),
-        eq(forgeCiHeadStates.outcomeDeliveryId, deliveryId),
-      ),
+      exact
+        ? and(
+            eq(forgeCiHeadStates.accountId, exact.accountId),
+            eq(forgeCiHeadStates.provider, "gitlab"),
+            eq(forgeCiHeadStates.id, exact.head),
+          )
+        : and(
+            isNotNull(forgeCiHeadStates.outcomeDeliveryId),
+            eq(forgeCiHeadStates.outcomeDeliveryId, deliveryId),
+          ),
     );
   const taskIds = new Set<string>();
-  for (const head of heads) for (const id of await ciHandoffTaskIds(db, head)) taskIds.add(id);
+  for (const head of heads)
+    for (const id of await ciHandoffTaskIds(db, head, exact)) taskIds.add(id);
   return [...taskIds].sort();
 }
 

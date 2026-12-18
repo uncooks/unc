@@ -48,6 +48,9 @@ export const machineReceiptSchema = z.object({
   head: z.string(),
   transfer: forgeFrozenAuthoritySchema.optional(),
   mr: z.number().optional(),
+  requestId: z.string().optional(),
+  fingerprint: z.string().nullable().optional(),
+  revision: z.number().optional(),
   logOwnerTaskId: z.string().nullable(),
   recipients: z.array(recipientSchema),
 });

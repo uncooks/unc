@@ -737,7 +737,7 @@ async function takeBranchHeadCi(
     )
       continue;
     const entries = Object.entries(row.refData);
-    const rowCi = entries.filter(([key]) => isCiRefDataKey(key));
+    const rowCi = entries.filter(([key]) => key !== "gitlabCiProof" && isCiRefDataKey(key));
     if (rowCi.length === 0) continue;
     ci = { ...ci, ...Object.fromEntries(rowCi) };
     await tx

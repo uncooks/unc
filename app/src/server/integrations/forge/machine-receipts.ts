@@ -1,3 +1,4 @@
+import { currentProof, proofOwners, episodes } from "./ci-gitlab";
 import { busy, machineTransaction, lockLiveProjects, retired } from "@/server/git/forge-recovery";
 import {
   type Recipient,
@@ -48,12 +49,7 @@ import { readRoutingTaskSnapshot } from "../routing/task-snapshot";
 import { forgeEventFields } from "./normalize";
 import { formatForAgent, render } from "../routing/template-language/render";
 import { ciOutcomeOccurrenceId, pinnedEpisodeStart } from "./ci-outcome-occurrence";
-import {
-  currentMrCoverage,
-  lockedCiOwners,
-  pinnedRequests,
-  type PinnedOwner,
-} from "./ci-pinned-owners";
+import { lockedCiOwners, pinnedRequests, type PinnedOwner } from "./ci-pinned-owners";
 import type { PinnedCiReceiptWriter } from "./ci-pinned-settle";
 import {
   forgeCiPayloadSchema,
@@ -198,7 +194,14 @@ export const writeMachineCi: PinnedCiReceiptWriter = async (tx, receipt) => {
     head: payload.settlement.headStateId,
     recipients,
     logOwnerTaskId,
-    ...(mr === undefined ? {} : { mr }),
+    ...(mr === undefined
+      ? {}
+      : {
+          mr,
+          ...(receipt.requestId && { requestId: receipt.requestId }),
+          ...(receipt.fingerprint && { fingerprint: receipt.fingerprint }),
+          ...(receipt.revision && { revision: receipt.revision }),
+        }),
   };
   const { delivery, created } = await insertMachineWork(tx, {
     accountId,
@@ -282,6 +285,7 @@ async function serve(db: AppDb, id: string, taskId: string) {
     const {
       owners: [owner],
       liveWitness,
+      witness: structural,
       taskPin: pin,
     } = await lockedCiOwners(tx, {
       accountId: input.accountId,
@@ -328,12 +332,34 @@ async function serve(db: AppDb, id: string, taskId: string) {
           (evidence.transfer || evidence.mr === undefined ? "" : ":mr:" + evidence.mr)
     )
       return null;
-    const witness = head.prWitnesses.find((w) => w.prNumber === evidence.mr);
+    const mr = evidence.mr;
+    const episode =
+      mr === undefined
+        ? undefined
+        : (await episodes(tx, head)).find((e) => e.mr === mr && e.requestId === evidence.requestId);
+    const exact = mr
+      ? (await proofOwners(tx, head)).find(
+          (o) => o.taskId === taskId && o.mr === mr && o.requestId === evidence.requestId,
+        )
+      : undefined;
     const start =
-      evidence.mr === undefined && !r.mailboxId
-        ? await pinnedEpisodeStart(tx, head)
-        : witness?.episodeStart;
-    const status = evidence.mr === undefined ? head.inventoryStatus : witness?.status;
+      mr === undefined && !r.mailboxId ? await pinnedEpisodeStart(tx, head) : episode?.start;
+    const status =
+      mr === undefined
+        ? head.inventoryStatus
+        : mr
+          ? currentProof(head, exact?.proof)
+          : episode?.revision === head.demandRevision
+            ? head.inventoryStatus
+            : null;
+    const removed =
+      !!mr &&
+      (!structural ||
+        structural.displaced === true ||
+        !pinnedRequests(structural).some(
+          (p) => p.prNumber === mr && p.refData.providerId === evidence.requestId,
+        ) ||
+        exact?.proof?.status === "displaced");
     const [attempt] = attemptId
       ? await tx
           .select({ state: resultAttempts.state })
@@ -385,7 +411,9 @@ async function serve(db: AppDb, id: string, taskId: string) {
       state?.phase === "closed" ||
       state?.remote !== r.remoteId ||
       (!r.mailboxId &&
-        ((!attemptId && !liveWitness) ||
+        (removed ||
+          episode?.fingerprint === null ||
+          (!attemptId && !liveWitness) ||
           (!!attemptId && (!result || attempt?.state !== "submitted")) ||
           (!!start && mark.generation < start)));
     let post, event;
@@ -416,13 +444,13 @@ async function serve(db: AppDb, id: string, taskId: string) {
             !start ||
             !status ||
             status !== payload.outcome ||
-            !currentMrCoverage(head, !evidence.transfer && evidence.mr ? witness : undefined) ||
+            (!mr && head.coveredDemandRevision !== head.demandRevision) ||
             (attemptId &&
               (owner.attempt?.link.attemptId !== attemptId ||
                 !mark.attempts.some((a) => a.taskId === taskId && a.attemptId === attemptId))) ||
             (evidence.mr &&
               !pinnedRequests(owner).some(
-                (p) => p.prNumber === evidence.mr && p.refData.providerId === witness?.coveredMrId,
+                (p) => p.prNumber === evidence.mr && p.refData.providerId === evidence.requestId,
               ))
       )
         return null;
@@ -561,4 +589,81 @@ export async function deliverMachineCi(db: AppDb, id: string) {
     )
       count++;
   return count;
+}
+
+/** A confirmed movement supersedes even an in-flight CI read. No input already admitted is withdrawn. */
+export async function revokeLinkedCi(
+  tx: Tx,
+  accountId: string,
+  source: { host: string },
+  r: import("./request-fence").RequestProof,
+) {
+  const identity = {
+    accountId,
+    provider: "gitlab" as const,
+    host: source.host,
+    forgeRepoId: r.repoId,
+    headSha: r.sha,
+  };
+  const publish = await lockPinnedCiProjection(tx, [identity]);
+  const [h] = await tx
+    .select()
+    .from(heads)
+    .where(
+      and(
+        eq(heads.accountId, accountId),
+        eq(heads.provider, "gitlab"),
+        eq(heads.host, source.host),
+        eq(heads.forgeRepoId, r.repoId),
+        eq(heads.headSha, r.sha),
+      ),
+    )
+    .for("update", { noWait: true });
+  if (!h) return;
+  if (h.claimToken) {
+    // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Poll owns the locked request and interrupts its shared CI lease under the projection fence.
+    await tx
+      .update(heads)
+      .set({
+        claimToken: null,
+        claimUntil: null,
+        ...(!h.runtimeUnplaceableSince && {
+          dueAt: sql`greatest(coalesce(${heads.dueAt},clock_timestamp()),${heads.retryNotBefore})`,
+        }),
+      })
+      .where(and(eq(heads.id, h.id), eq(heads.claimToken, h.claimToken)));
+  }
+  const rows = await tx
+    .select({ i: inbox, d: work })
+    .from(inbox)
+    .innerJoin(work, eq(work.inboxId, inbox.id))
+    .where(
+      and(
+        eq(inbox.accountId, accountId),
+        eq(inbox.connectionKey, CI_KEY),
+        eq(work.status, "pending"),
+        sql`${inbox.accessTarget} @> ${JSON.stringify({ frozen: { head: h.id, mr: r.number, requestId: r.requestId, recipients: [{ taskId: r.taskId, disposition: "pending" }] } })}::jsonb`,
+      ),
+    )
+    .for("update", { noWait: true });
+  for (const { i, d } of rows) {
+    const m = machineReceiptSchema.parse(i.accessTarget.frozen);
+    for (const recipient of m.recipients)
+      if (
+        recipient.taskId === r.taskId &&
+        recipient.disposition === "pending" &&
+        !recipient.inputId &&
+        !recipient.mailboxId
+      )
+        recipient.disposition = "stale";
+    await saveMachineReceipt(tx, i, d, m);
+  }
+  await publish();
+  return {
+    head: h.id,
+    mr: r.number,
+    requestId: r.requestId,
+    revision: h.demandRevision,
+    status: "displaced",
+  };
 }

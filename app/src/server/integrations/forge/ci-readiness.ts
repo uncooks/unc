@@ -1,10 +1,5 @@
-import {
-  currentMrCoverage,
-  coversPinnedMr,
-  lockedCiTask,
-  pinnedSource,
-  type PinnedOwner,
-} from "./ci-pinned-owners";
+import { currentProof, proofOwners, episodes } from "./ci-gitlab";
+import { lockedCiTask, pinnedSource, type PinnedOwner } from "./ci-pinned-owners";
 import { deriveCiState, isCiAllGreen } from "@/lib/ci-status";
 import { and, eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
@@ -50,7 +45,7 @@ async function coveredCi(
   sha: string,
   anchor: Date,
   now: Date,
-  mr?: Parameters<typeof coversPinnedMr>[1],
+  mr?: { id?: string; taskId?: string; prNumber: number | null; refData: ArtifactRefData },
 ) {
   const [head] = await db
     .select()
@@ -66,14 +61,19 @@ async function coveredCi(
     )
     .for("share");
   if (!head) return false;
-  if (mr && !coversPinnedMr(head, mr)) return false;
-  const witness = mr
-    ? head.prWitnesses.find(
-        (w) => w.prNumber === mr.prNumber && w.coveredMrId === mr.refData.providerId,
+  const owner = mr
+    ? (await proofOwners(db, head)).find(
+        (o) =>
+          o.mr === mr.prNumber &&
+          o.requestId === mr.refData.providerId &&
+          (mr.id ? o.id === mr.id : o.linked && o.taskId === mr.taskId),
       )
     : undefined;
-  if (!currentMrCoverage(head, witness)) return false;
-  const status = mr ? witness?.status : head.inventoryStatus;
+  const status = mr
+    ? currentProof(head, owner?.proof)
+    : head.coveredDemandRevision === head.demandRevision
+      ? head.inventoryStatus
+      : null;
   return (
     status === "passed" ||
     (status === "empty" && now.getTime() - anchor.getTime() >= REVIEW_RELEASE_GRACE_MS)
@@ -161,9 +161,15 @@ export async function readRemoteAuthoritativeCiReadiness(
       ),
     )
     .for("share");
+  const common =
+    head && remote.provider === "gitlab"
+      ? (await episodes(db, head)).find((e) => !e.mr)
+      : undefined;
   const status =
-    remote.provider === "gitlab"
-      ? head?.prWitnesses.find((w) => w.prNumber === 0)?.status
+    head && remote.provider === "gitlab" && head.inventoryStatus !== "empty"
+      ? common?.revision === head.demandRevision && common.fingerprint
+        ? common.outcome
+        : null
       : head?.inventoryStatus;
   return (
     !!head &&
@@ -187,7 +193,12 @@ export async function readPinnedArtifactCi(
 export function pinnedPrCovered(
   tx: Tx,
   pin: PinnedOwner["pin"],
-  artifact: { prNumber: number | null; refData: import("@/server/db/json-types").ArtifactRefData },
+  artifact: {
+    id?: string;
+    taskId?: string;
+    prNumber: number | null;
+    refData: import("@/server/db/json-types").ArtifactRefData;
+  },
   sha: string,
   anchor: Date,
   now: Date,

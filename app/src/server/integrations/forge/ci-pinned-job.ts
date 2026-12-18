@@ -1,3 +1,4 @@
+import { hintPending, proofOwners, currentProof, signedHints } from "./ci-gitlab";
 import { clearExternalFailureCause } from "@/server/external-failure/cause";
 import {
   boundWait,
@@ -52,7 +53,6 @@ import {
 } from "./ci-pinned-fence";
 import {
   ciReaderAuthority,
-  coversPinnedMr,
   pinnedMrs,
   pinnedRequests,
   lockedCiOwners,
@@ -60,6 +60,7 @@ import {
 } from "./ci-pinned-owners";
 import { settlePinnedCi, type PinnedCiReceiptWriter } from "./ci-pinned-settle";
 import {
+  CI_PENDING_STALL_MS,
   collectCiInventory,
   forgeCiColumns,
   FORGE_CI_LEASE_MS,
@@ -133,8 +134,20 @@ async function preflight(
   if (!sample) return null;
   await lockRemoteCoverage(tx, sample.accountId);
   const { owners, liveWitness } = await lockedCiOwners(tx, sample);
+  const retained =
+    sample.provider === "gitlab" && !liveWitness
+      ? (await lockedCiOwners(tx, sample, "retain")).liveWitness
+      : false;
   const publish = await lockPinnedCiProjection(tx, [sample]);
-  const result = await schedule(tx, sample, owners, liveWitness, rearmOnly, now, refresh);
+  const result = await schedule(
+    tx,
+    sample,
+    owners,
+    liveWitness || retained,
+    rearmOnly,
+    now,
+    refresh,
+  );
   await publish();
   return result;
 }
@@ -164,7 +177,19 @@ async function schedule(
   const blocked = row.retryLastError === "external_cause_blocked";
   // An eligible attempt can still need a receipt even if another project
   // covered its SHA and MR while this owner's credential lacked access.
+  const proofs = row.provider === "gitlab" && owners.length ? await proofOwners(tx, row) : [];
+  // A partial exact verdict is not a clean release of an interrupted terminal probe.
+  const interrupted =
+    row.provider === "gitlab" &&
+    owners.length > 0 &&
+    !row.dueAt &&
+    !row.claimToken &&
+    !row.retryGaveUpAt &&
+    !row.runtimeUnplaceableSince &&
+    (!row.pendingSince || at.getTime() < row.pendingSince.getTime() + CI_PENDING_STALL_MS) &&
+    (row.terminalDemand || (await signedHints(tx, row)).length > 0);
   const outstanding =
+    interrupted ||
     (refresh && !row.retryGaveUpAt && !row.retryNotBefore && owners.length > 0) ||
     (!row.retryGaveUpAt &&
       row.coveredDemandRevision === row.demandRevision &&
@@ -176,7 +201,17 @@ async function schedule(
         (o) =>
           (o.attempt !== null &&
             row.pendingAttempts.some((link) => isDeepStrictEqual(link, o.attempt?.link))) ||
-          (row.provider === "gitlab" && pinnedRequests(o).some((a) => !coversPinnedMr(row, a))),
+          (row.provider === "gitlab" &&
+            pinnedRequests(o).some(
+              (a) =>
+                !proofs.some(
+                  (p) =>
+                    p.taskId === o.taskId &&
+                    p.mr === a.prNumber &&
+                    p.requestId === a.refData.providerId &&
+                    currentProof(row, p.proof),
+                ),
+            )),
       ));
   if (!row.dueAt && !row.claimToken && !blocked && !row.runtimeUnplaceableSince && !outstanding)
     return null;
@@ -256,7 +291,11 @@ async function schedule(
       ? { retryGaveUpAt: null, retryFirstFailedAt: null, retryLastError: null, retryAttempts: 0 }
       : {}),
     ...(parked || blocked || (outstanding && !row.dueAt)
-      ? { runtimeUnplaceableSince: null, dueAt: at }
+      ? {
+          runtimeUnplaceableSince: null,
+          dueAt:
+            interrupted && row.retryNotBefore && row.retryNotBefore > at ? row.retryNotBefore : at,
+        }
       : {}),
   });
   await gateForgeDueDemand(tx, table, id, undefined, undefined, undefined, operations);
@@ -441,7 +480,7 @@ async function releaseCoveredRead(tx: Tx, claim: Claim, outcome: DueWorkOutcome)
             AND ${heads.inventoryStatus} IN ('passed','failed','cancelled','empty')
             AND NOT ${heads.terminalDemand} AND ${heads.dueAt} IS NULL
             AND ${heads.pendingAttempts} = '[]'::jsonb
-            AND NOT ${heads.prWitnesses} @> '[{"scope":{"state":"outstanding"}}]'::jsonb))`,
+            AND NOT ${hintPending(sql`${heads.id}`)}))`,
       ),
     )
     .returning({ id: heads.id });

@@ -34,7 +34,7 @@ import { expireForgeCiHead } from "./ci-expiry";
 import { pinnedCiJob } from "./ci-pinned-job";
 import { lockedCiTask } from "./ci-pinned-owners";
 import { deliverMachineCi, writeMachineCi } from "./machine-receipts";
-import { MACHINE_MODE, REQUEST_KEY } from "./machine-inbox";
+import { REQUEST_KEY } from "./machine-inbox";
 import { createForgeRemoteIngress, stageVerified, type VerifiedStage } from "./remote-ingress";
 import { requestsFor } from "./request-fence";
 import { armRequest, pollRequest, retireSupersededRequests } from "./request-work";
@@ -72,7 +72,7 @@ export function createForgeMachine(
       const removed = await tx
         .update(inbox)
         .set({
-          accessTarget: { kind: REQUEST_KEY, frozen: { mode: MACHINE_MODE, status: "checking" } },
+          accessTarget: sql`jsonb_set(${inbox.accessTarget},'{frozen,status}','"checking"'::jsonb)`,
         })
         .where(
           and(

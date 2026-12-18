@@ -1,3 +1,4 @@
+import { devWitnesses, signedHints } from "./ci-gitlab";
 import {
   machineTransaction,
   restarting,
@@ -336,6 +337,7 @@ export async function collectCiInventory(
   byMr: ReadonlyMap<number, InventoryRead>;
   displaced?: ReadonlySet<number>;
 }> {
+  const hints = pinned ? await signedHints(db, row) : [];
   const byMr = new Map<number, InventoryRead>();
   function inventoryCall<T>(
     run: () => Promise<T>,
@@ -412,13 +414,7 @@ export async function collectCiInventory(
         ...(pinned?.flatMap((a) =>
           mr && a.prNumber === mr.number && a.retainedPipeline ? [String(a.retainedPipeline)] : [],
         ) ?? []),
-        ...(pinned && row.terminalDemand
-          ? (row.prWitnesses
-              .find((w) => !w.prNumber)
-              ?.terminalHints?.flatMap((h) =>
-                h.id && (!h.mr || h.mr === mr?.number) ? [h.id] : [],
-              ) ?? [])
-          : []),
+        ...hints.flatMap((h) => (h.id && (!h.mr || h.mr === mr?.number) ? [h.id] : [])),
       ]),
     ].slice(0, 100);
     const read = await inventoryCall(
@@ -1667,7 +1663,7 @@ async function runEligibleForgeCiHead(
             coveredDemandRevision: current.demandRevision,
             settledDemand: false,
             terminalDemand: false,
-            prWitnesses: current.prWitnesses.filter((w) => w.prNumber !== 0),
+            prWitnesses: devWitnesses(current.prWitnesses),
           })
           .where(eq(forgeCiHeadStates.id, row.id));
         const deliveryId = outcome === "failed" ? await resumePendingCiDelivery(tx, current) : null;
@@ -1741,7 +1737,7 @@ async function runEligibleForgeCiHead(
           coveredDemandRevision: current.demandRevision,
           settledDemand: false,
           terminalDemand: false,
-          prWitnesses: current.prWitnesses.filter((w) => w.prNumber !== 0),
+          prWitnesses: devWitnesses(current.prWitnesses),
           lastFingerprint: fingerprint,
           pendingAttempts: [],
           // The task entity reads this delivery as the failure's `sending` stage.
