@@ -1,4 +1,6 @@
 import {
+  deliveryBacklog,
+  measureDeliveryClaim,
   machineHistory,
   machinePlans,
   machineProbes,
@@ -8824,8 +8826,8 @@ describePostgres("account Git PAT authority races", () => {
         jsonb_build_object('frozen',jsonb_build_object('mode','pinned_machine','head','other-'||n,'recipients',jsonb_build_array(
         jsonb_build_object('taskId','unrelated-'||n,'inputId','queued-'||n,'disposition','pending')))),now(),to_timestamp(1)
         from generate_series(1,$2::int)n returning id,account_id)
-        insert into integration_inbox_deliveries(account_id,inbox_id,due_at)
-        select account_id,id,null from handed_off`,
+        insert into integration_inbox_deliveries(account_id,inbox_id,due_at,machine_kind)
+        select account_id,id,null,'ci' from handed_off`,
         [accountId, size],
       );
       await writer.query(
@@ -8894,8 +8896,8 @@ describePostgres("account Git PAT authority races", () => {
         else jsonb_set(i.payload,'{sha}',to_jsonb(md5(n::text)||'12345678')) end,i.access_target,i.received_at
       from integration_inbox i join integration_inbox_deliveries d on d.inbox_id=i.id
       cross join generate_series(1,$2::int)n where d.id=$1 returning id,account_id,task_id)
-      insert into integration_inbox_deliveries(inbox_id,account_id,task_id,status,decision,settled_at,due_at)
-      select id,account_id,task_id,'settled','ignored',now(),null from history`,
+      insert into integration_inbox_deliveries(inbox_id,account_id,task_id,status,decision,settled_at,due_at,machine_kind)
+      select id,account_id,task_id,'settled','ignored',now(),null,'request' from history`,
         [id, size, designated],
       );
       await writer.query("analyze integration_inbox;analyze integration_inbox_deliveries");
@@ -8982,47 +8984,125 @@ describePostgres("account Git PAT authority races", () => {
     expect(await machineTick("deliveryLease")).toHaveLength(0);
   });
 
-  it.each([100, 10000])(
-    "bounded Forge shared due range advances through %i foreign ready rows",
-    async (size) => {
+  it.each([
+    [100, 100, 100],
+    [10000, 10000, 10000],
+    [100, 10, 100],
+    [100, 100, 20],
+    // PG18.7 can scan both full windows with a direct lease limit at this ratio.
+    [100, 100, 10],
+  ])(
+    "bounded Forge machine ranges isolate %i unrelated rows with %i future deadlines and %i live leases",
+    async (size, deadlines, leases) => {
       vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const f = await pinnedFixture();
-      const id = await armFixtureRequest(f);
-      await writer.query(
-        "update integration_inbox_deliveries set due_at=to_timestamp(2) where id=$1",
-        [id],
-      );
-      await writer.query(
-        `with foreign_ready as (
-    insert into integration_inbox(account_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
-    select $1,'fixture','foreign',n::text,'hash','fresh','other','{}','{}','{}','{}',now() from generate_series(1,$2::int)n returning id,account_id,occurrence_id)
-    insert into integration_inbox_deliveries(account_id,inbox_id,due_at)
-    select account_id,id,to_timestamp(case when occurrence_id::int<=$2/2 then 1 else 3 end) from foreign_ready`,
-        [accountId, size],
-      );
-      await writer.query("analyze integration_inbox;analyze integration_inbox_deliveries");
-      const api = createForgeMachineJobs(reader.db, machine());
-      const job = api.jobs.find((j) => j.name === "forge-pinned-delivery");
-      if (!job) throw Error("missing job");
-      for (let i = 0; i <= Math.floor(size / 64); i++) {
-        const rows = await job.claim(reader.db, { limit: 1 });
-        if (!rows.length) {
-          expect(i).toBeLessThan(Math.floor(size / 64));
-          continue;
+      await deliveryBacklog(writer, accountId, size, deadlines, leases);
+      async function probe(lane: "delivery" | "deliveryLease", label: string, id?: string) {
+        const job = requestJobs().job(lane);
+        const items = await measureDeliveryClaim(
+          reader,
+          size + " " + lane + " " + label,
+          () => job.claim(reader.db, { limit: 1 }),
+          id ? 1 : 0,
+          label === "request" ? f.remoteId : undefined,
+        );
+        if (!id) {
+          expect(items).toEqual([]);
+          return;
         }
-        expect(rows).toMatchObject([{ id }]);
-        console.info("Forge mixed ready range", { size, polls: i + 1 });
-        break;
+        expect(items).toMatchObject([{ id, source: "page" }]);
+        const [item] = items;
+        if (!item) throw Error("missing hit");
+        const { instrumentPostgresPool } = await import("../helpers/postgres");
+        const run = instrumentPostgresPool(reader.db.$client);
+        try {
+          run.start();
+          expect(await executeMachine(job, item)).toEqual({ next: null });
+        } finally {
+          run.stop();
+          run.restore();
+        }
+        expect(
+          await measureDeliveryClaim(
+            reader,
+            size + " " + lane + " re-poll",
+            () => job.claim(reader.db, { limit: 1 }),
+            0,
+          ),
+        ).toEqual([]);
+        console.info("Forge delivery execution", {
+          size,
+          lane,
+          label,
+          statements: run.queries.filter((q) => q.kind === "statement").length,
+        });
       }
-      api.committed("delivery", id);
-      const [item] = await job.claim(reader.db, { limit: 4 });
-      if (!item) throw Error("missed hint");
-      expect(item.id).toBe(id);
-      expect(await executeMachine(job, item)).toEqual({ next: null });
-      expect(f.sends).toEqual(["getPullRequest"]);
+      await probe("delivery", "miss");
+      await probe("deliveryLease", "miss");
+      const id = await armFixtureRequest(f);
+      for (const expired of [false, true]) {
+        await readyPoll(id, expired);
+        await probe(expired ? "delivery" : "deliveryLease", "wrong range");
+        await probe(expired ? "deliveryLease" : "delivery", "request", id);
+        expect(await pollState(id)).toMatchObject({
+          token: null,
+          lease: null,
+          future: true,
+          status: "pending",
+        });
+      }
+      expect(f.sends).toEqual(["getPullRequest", "getPullRequest"]);
+      await f.activate();
+      await f.attempt();
+      await writer.query("update forge_ci_head_states set due_at=to_timestamp(1)");
+      f.replies.push(inventory("failure"));
+      expect(await machineTick("ci")).toHaveLength(1);
+      const [ci] = await writer.query<{ id: string }>(
+        "select id from integration_inbox_deliveries where machine_kind='ci' and status='pending'",
+      );
+      if (!ci) throw Error("missing CI delivery");
+      await readyPoll(ci.id);
+      await probe("delivery", "ci", ci.id);
+      expect(
+        await writer.query(
+          "select d.status,d.due_at from integration_inbox_deliveries d join pending_agent_inputs p on p.integration_delivery_id=d.id where d.id=$1",
+          [ci.id],
+        ),
+      ).toEqual([{ status: "pending", due_at: null }]);
+      await probe("delivery", "handed off");
     },
     60000,
   );
+  it.each([false, true])(
+    "bounded Forge continues a short request page (expired: %s)",
+    async (expired) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const a = await pinnedFixture();
+      const b = await pinnedFixture("github", { otherToken: true });
+      const first = await armFixtureRequest(a);
+      const second = await armFixtureRequest(b);
+      await deliveryBacklog(writer, accountId, 100, 100, 10);
+      await readyPoll(first, expired);
+      await readyPoll(second, expired);
+      await writer.query(
+        expired
+          ? "update integration_inbox_deliveries set claim_until=to_timestamp(6) where id=$1"
+          : "update integration_inbox_deliveries set due_at=to_timestamp(6) where id=$1",
+        [second],
+      );
+      const lane = expired ? "deliveryLease" : "delivery";
+      const job = requestJobs().job(lane);
+      const claim = () => job.claim(reader.db, { limit: 1 });
+      const [item] = await claim();
+      if (!item) throw Error("missing first poll");
+      expect(item).toMatchObject({ id: first, source: "page" });
+      expect(await executeMachine(job, item)).toEqual({ next: null });
+      expect(
+        await measureDeliveryClaim(reader, lane + " continuation", claim, 1, b.remoteId, first),
+      ).toMatchObject([{ id: second, source: "front" }]);
+    },
+  );
+
   it("bounded Forge reoffers a deferred CI read after claim outside both busy windows", async () => {
     vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const f = await pinnedFixture();
@@ -9070,16 +9150,17 @@ describePostgres("account Git PAT authority races", () => {
   });
 
   // Both ends of the raw lane must miss the poll, even at the first keyset page.
-  async function surroundPoll(expired: boolean) {
+  async function surroundPoll(id: string, expired: boolean) {
     await writer.query(
       `with edges as (
-        insert into integration_inbox(account_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
-        select $1,'fixture',gen_random_uuid()::text,n::text,'hash','fresh','other','{}','{}','{}','{}',now()
-        from generate_series(1,80)n returning id,account_id,occurrence_id)
-      insert into integration_inbox_deliveries(account_id,inbox_id,due_at,claim_token,claim_until)
-      select account_id,id,${expired ? "null,gen_random_uuid(),edge" : "edge,null,null"}
-      from (select *,case when occurrence_id::int<=40 then to_timestamp(1) else now() end edge from edges) data`,
-      [accountId],
+        insert into integration_inbox(account_id,task_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+        select i.account_id,i.task_id,i.provider,i.connection_key,'edge-'||gen_random_uuid()::text,i.payload_hash,i.event_class,i.event_type,i.actor,i.envelope,i.payload,i.access_target,to_timestamp(case when n<=40 then 1 else extract(epoch from now()) end)
+        from integration_inbox i join integration_inbox_deliveries d on d.inbox_id=i.id
+        cross join generate_series(1,80)n where d.id=$1 returning id,account_id,task_id,received_at)
+      insert into integration_inbox_deliveries(account_id,inbox_id,task_id,machine_kind,due_at,claim_token,claim_until)
+      select account_id,id,task_id,'request',${expired ? "null,gen_random_uuid(),received_at" : "received_at,null,null"}
+      from edges`,
+      [id],
     );
   }
 
@@ -9095,7 +9176,7 @@ describePostgres("account Git PAT authority races", () => {
       await readyPoll(id, expired);
       const before = await pollState(id);
       const send = await signedPipeline(f);
-      await surroundPoll(expired);
+      await surroundPoll(id, expired);
       const api = requestJobs();
       const job = api.job(lane);
       api.hint(lane, id);
@@ -9170,9 +9251,13 @@ describePostgres("account Git PAT authority races", () => {
       expect(f.sends).toEqual([]);
       if (rearmed) {
         expect(await pollState(id)).toMatchObject({ token: null, lease: null, due: urgent });
-        await surroundPoll(false);
+        await surroundPoll(id, false);
       } else expect(await pollState(id)).toEqual(before);
       await f.connect();
+      const { discover } = await import("@/server/integrations/forge/machine-discovery");
+      const windows = await reader.db.execute(discover(rearmed ? "delivery" : lane));
+      expect(windows.rows).toHaveLength(64);
+      expect(windows.rows.some((row) => row.id === id)).toBe(false);
       const target = rearmed ? api.job("delivery") : job;
       const [next] = await target.claim(reader.db, { limit: 1 });
       if (!next) throw Error("missed retry");
@@ -9184,6 +9269,7 @@ describePostgres("account Git PAT authority races", () => {
         future: true,
         status: "pending",
       });
+      await writer.query("delete from integration_inbox where occurrence_id like 'edge-%'");
       expect(await target.claim(reader.db, { limit: 1 })).toEqual([]);
       expect(f.sends).toEqual(["getPullRequest"]);
     },
@@ -9346,6 +9432,39 @@ describePostgres("account Git PAT authority races", () => {
       });
     },
   );
+
+  it("bounded Forge rechecks stale request type and clocks before claim or offline retirement", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture();
+    const id = await armFixtureRequest(f);
+    const select = async () => {
+      const job = requestJobs().job("delivery");
+      const [item] = await job.claim(reader.db, { limit: 1 });
+      if (!item) throw Error("missing poll");
+      return () => executeMachine(job, item);
+    };
+    const wrongMode = await select(),
+      moved = await select(),
+      obsolete = await select();
+    await writer.query(
+      `update integration_inbox set access_target=jsonb_set(access_target,'{frozen,mode}','"other"')`,
+    );
+    expect(await wrongMode()).toEqual({ next: null });
+    expect(f.sends).toEqual([]);
+    await writer.query(
+      `update integration_inbox set access_target=jsonb_set(access_target,'{frozen,mode}','"pinned_machine"')`,
+    );
+    await readyPoll(id, true);
+    expect(await moved()).toEqual({ next: null });
+    expect(f.sends).toEqual(["getPullRequest"]);
+    await writer.query("update tasks set base_branch='other' where id=$1", [f.taskId]);
+    await writer.query("update runtimes set status='disconnected'");
+    expect(await obsolete()).toEqual({ next: null });
+    expect(await pollState(id)).toMatchObject({ status: "pending", future: true });
+    await readyPoll(id, true);
+    expect(await machineTick("deliveryLease")).toMatchObject([{ id }]);
+    expect(await pollState(id)).toMatchObject({ status: "settled", token: null, lease: null });
+  });
 
   it("bounded Forge request reader hold admits a sibling and still retires obsolete ownership offline", async () => {
     vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
@@ -9719,8 +9838,8 @@ describePostgres("account Git PAT authority races", () => {
       select i.account_id,i.task_id,i.provider,i.connection_key,'sleep-'||n,i.payload_hash,i.event_class,i.event_type,i.actor,i.envelope,i.payload,i.access_target,i.received_at
       from integration_inbox i join integration_inbox_deliveries d on d.inbox_id=i.id
       cross join generate_series(1,6)n where d.id=$1 returning id,account_id,task_id)
-      insert into integration_inbox_deliveries(inbox_id,account_id,task_id,due_at)
-      select id,account_id,task_id,to_timestamp(1) from held`,
+      insert into integration_inbox_deliveries(inbox_id,account_id,task_id,due_at,machine_kind)
+      select id,account_id,task_id,to_timestamp(1),'request' from held`,
       [id],
     );
     expect(await machineTick("delivery")).toMatchObject([{ id: healthy }]);

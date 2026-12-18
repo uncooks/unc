@@ -27,6 +27,7 @@ export async function insertMachineWork(
   },
 ) {
   const { accountId, provider, taskId, connectionKey, occurrenceId, payload } = input;
+  if (connectionKey !== REQUEST_KEY && connectionKey !== CI_KEY) throw Error("Unknown machine key");
   const receivedAt = input.receivedAt ?? (await dueWorkTime(tx));
   const actor = { providerUserId: "", isBot: true, machine: true };
   const payloadHash = hashTaskStatePayload(payload);
@@ -59,7 +60,13 @@ export async function insertMachineWork(
   if (created) {
     const [delivery] = await tx
       .insert(deliveries)
-      .values({ inboxId: created.id, accountId, taskId, dueAt: receivedAt })
+      .values({
+        inboxId: created.id,
+        accountId,
+        taskId,
+        dueAt: receivedAt,
+        machineKind: connectionKey === REQUEST_KEY ? "request" : "ci",
+      })
       .returning();
     if (!delivery) throw Error("Missing machine delivery");
     return { delivery, created: true };

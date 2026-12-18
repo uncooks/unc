@@ -243,6 +243,7 @@ function readWork(tx: Tx, id: string, scheduled: boolean) {
         eq(inbox.connectionKey, CI_KEY),
         scheduled
           ? and(
+              eq(work.machineKind, "ci"),
               isNull(work.claimToken),
               isNull(work.retryGaveUpAt),
               sql`${work.dueAt} is not null and ${effectiveDueAtSql(work.dueAt, work.retryNotBefore)}<=statement_timestamp()`,
