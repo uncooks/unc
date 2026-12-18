@@ -1,3 +1,5 @@
+import { pinConvertedTask } from "../helpers/converted-task";
+import { resolveResultPolicy } from "@/server/engine/results/policy";
 import { seedTaskOwners } from "../helpers/fixtures";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -24,6 +26,8 @@ import {
   pendingAgentInputs,
   projects,
   resultAttempts,
+  resultItems,
+  resultAttemptPublications,
   taskResults,
   taskEffects,
   taskStates,
@@ -423,6 +427,102 @@ describe("maybeFireUnsubmittedResultNudge — ordinary task", () => {
     }
   });
 
+  it.each(["earlier", "sibling", "exact", "new-head"])(
+    "matches only the owed publication for CI: %s",
+    async (evidence) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { s, coord } = await scaffoldIdleCoordinator(db);
+        const { a, b } = await pinConvertedTask(db, s);
+        await seedCommit(db, s.taskId, coord.id, coord.branchName);
+        const attemptId = await seedAttempt(db, s, "changes_requested");
+        const repo = evidence === "sibling" ? "8" : "7";
+        if (evidence !== "earlier") {
+          const [attempt] = await db
+            .select()
+            .from(resultAttempts)
+            .where(eq(resultAttempts.id, attemptId));
+          if (!attempt) throw new Error("missing attempt");
+          const primaryItemId = ulid();
+          await db.insert(resultItems).values({
+            id: primaryItemId,
+            projectId: s.projectId,
+            attemptId,
+            position: 0,
+            registeredType: "repository_snapshot",
+            role: "primary",
+            title: "Head",
+            displayMetadata: {},
+            snapshotSourceTaskId: s.taskId,
+            snapshotBranch: coord.branchName,
+            snapshotHeadSha: COMMIT_SHA,
+          });
+          await db.insert(resultAttemptPublications).values({
+            id: ulid(),
+            projectId: s.projectId,
+            taskId: s.taskId,
+            resultId: attempt.resultId,
+            attemptId,
+            primaryItemId,
+            provider: "github",
+            providerPullRequestId: "1",
+            providerPullRequestNumber: 1,
+            providerPullRequestUrl: a.repoUrl + "/pull/1",
+            baseBranch: "main",
+            headBranch: coord.branchName,
+            submittedHeadSha: COMMIT_SHA,
+            publicationCommandId: ulid(),
+          });
+        }
+        await db.insert(artifacts).values({
+          id: ulid(),
+          taskId: s.taskId,
+          agentId: coord.id,
+          type: "pr",
+          title: "PR",
+          prNumber: 1,
+          prUrl: (repo === "7" ? a : b).repoUrl + "/pull/1",
+          refData: {
+            providerId: "1",
+            headSha: evidence === "new-head" ? "b".repeat(40) : COMMIT_SHA,
+            headBranch: coord.branchName,
+            repository: { provider: "github", host: "github.com", forgeRepoId: repo },
+            ci_tests: "failure",
+          },
+        });
+        expect((await resolveResultPolicy(db, s.taskId)).primaryKind).toBe("repository");
+        expect(await maybeFireUnsubmittedResultNudge(db, s.taskId, coord, "ordinary_task")).toBe(
+          true,
+        );
+        const text = textOf((await nudgeEvents(db, s.taskId))[0]);
+        expect(text).toContain("pushes your branch");
+        expect(text.includes("CI is still failing")).toBe(evidence === "exact");
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+  it("keeps unavailable Code repository-bound without asking for an impossible submission", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { s, coord } = await scaffoldIdleCoordinator(db);
+      await pinConvertedTask(db, s);
+      await db
+        .update(tasks)
+        .set({ remoteId: null, baseBranch: null })
+        .where(eq(tasks.id, s.taskId));
+      await seedCommit(db, s.taskId, coord.id, coord.branchName);
+      expect(await resolveResultPolicy(db, s.taskId)).toMatchObject({
+        primaryKind: "repository",
+        validationDispatchable: false,
+      });
+      expect(await maybeFireUnsubmittedResultNudge(db, s.taskId, coord, "ordinary_task")).toBe(
+        false,
+      );
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
   it("carries the failing checks when a rejected attempt still has red CI", async () => {
     const { db, pglite } = await createTestDatabase();
     try {

@@ -2685,11 +2685,11 @@ function TaskRightSidebar() {
         awaitingApproval: data?.taskState.planGate === "awaiting_user",
       })
     : null;
-  const projectGit = projectRow;
+  const projectGit = heavySlices.repository;
   const hasCodeRepo = data
     ? showGitControls({
         deliveryCode: data.task.deliveryCode,
-        repoUrl: projectGit?.repoUrl ?? null,
+        repoUrl: projectRow?.repoUrl ?? null,
       })
     : false;
   const filteredArtifacts =
@@ -3534,7 +3534,7 @@ function TaskRightSidebar() {
               // The base the coordinator actually measured against, else
               // the one the task is configured to use (its own override,
               // or the project default it inherits).
-              const base = bs?.base ?? data.task.baseBranch ?? projectRow?.defaultBranch ?? null;
+              const base = bs?.base ?? data.task.baseBranch ?? projectGit?.defaultBranch ?? null;
               const counts = bs && (bs.ahead > 0 || bs.behind > 0) ? bs : null;
               const title = <h3 className="sect">Git</h3>;
               const countsMark = counts ? (
@@ -3769,6 +3769,7 @@ function TaskRightSidebar() {
             {partitioned.git.pr && (
               <ArtifactRow
                 artifact={partitioned.git.pr}
+                forgeRepoId={projectGit?.forgeRepoId}
                 onSelect={openArtifact}
                 gitProvider={projectGit?.gitProvider ?? null}
                 repoUrl={projectGit?.repoUrl ?? null}
@@ -5043,12 +5044,43 @@ function ChildTaskArtifactRow({
   return <ArtifactRow {...row} artifact={artifact} demoted cancelled={cancelled} id={id} />;
 }
 
+function matchesPrLink(
+  url: string | null,
+  source: ArtifactRefData[string] | undefined,
+  repoUrl: string,
+  provider: GitProvider,
+  id: string,
+) {
+  if (!url || !source || typeof source !== "object") return false;
+  try {
+    const repo = new URL(repoUrl),
+      pr = new URL(url);
+    const prefix = repo.pathname + (provider === "github" ? "/pull/" : "/-/merge_requests/");
+    return (
+      "provider" in source &&
+      source.provider === provider &&
+      "host" in source &&
+      source.host === repo.host &&
+      "forgeRepoId" in source &&
+      source.forgeRepoId === id &&
+      !pr.username &&
+      !pr.password &&
+      pr.origin === repo.origin &&
+      pr.pathname.startsWith(prefix) &&
+      /^\d+\/?$/.test(pr.pathname.slice(prefix.length))
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function ArtifactRow({
   artifact,
   onSelect,
   onOpenViewer,
   onCommitClick,
   gitProvider,
+  forgeRepoId,
   repoUrl,
   demoted = false,
   cancelled = false,
@@ -5087,6 +5119,7 @@ export function ArtifactRow({
    */
   onCommitClick?: (artifactId: string) => void;
   gitProvider: GitProvider | null;
+  forgeRepoId?: string | null;
   repoUrl: string | null;
   /** Demoted child-task rendering (muted icon, "Subtask" label). */
   demoted?: boolean;
@@ -5184,16 +5217,22 @@ export function ArtifactRow({
   const isViewerArtifact = rowAction === "viewer";
   const hasDrawer = rowAction === "drawer" && artifactDrawerTarget(artifact) !== null;
 
-  const href =
-    rowAction === "link" && gitProvider && repoUrl && artifact.type === "pr"
-      ? artifact.prUrl
-      : null;
+  const bound =
+    gitProvider &&
+    repoUrl &&
+    artifact.type === "pr" &&
+    (!forgeRepoId ||
+      matchesPrLink(
+        artifact.prUrl,
+        artifact.refData.repository,
+        repoUrl,
+        gitProvider,
+        forgeRepoId,
+      ));
+  const href = rowAction === "link" && bound ? artifact.prUrl : null;
 
   // The PR and CI destinations are sibling links within the shared tooltip trigger.
-  const prDotHref =
-    artifact.type === "pr" && prStatus && gitProvider && repoUrl
-      ? ciRunHref(gitProvider, repoUrl, artifact.refData)
-      : null;
+  const prDotHref = bound && prStatus ? ciRunHref(gitProvider, repoUrl, artifact.refData) : null;
   const ciTitle =
     gitProvider === "gitlab"
       ? ciProgress?.pipelineId != null

@@ -154,6 +154,14 @@ export interface ResolvedMcpSession {
   invocationScope: McpInvocationScope;
 }
 
+const sessionProject = {
+  id: projects.id,
+  accountId: projects.accountId,
+  slug: projects.slug,
+  managerRoleId: projects.managerRoleId,
+  memoryEnabled: projects.memoryEnabled,
+};
+
 export async function resolveMcpSession(
   db: AppDb,
   claims: McpJwtPayload,
@@ -182,7 +190,7 @@ async function resolveMcpSessionSnapshot(
   const taskRows = await db
     .select({
       task: tasks,
-      project: projects,
+      project: sessionProject,
       solo: soloTaskSql(tasks.id),
     })
     .from(tasks)
@@ -238,7 +246,7 @@ export async function resolveMcpSessionForRuntimeExecution(
 ): Promise<ResolvedMcpSession> {
   return db.transaction(async (tx) => {
     const [row] = await tx
-      .select({ task: tasks, project: projects, agent: agents, solo: soloTaskSql(tasks.id) })
+      .select({ task: tasks, project: sessionProject, agent: agents, solo: soloTaskSql(tasks.id) })
       .from(tasks)
       .innerJoin(projects, eq(tasks.projectId, projects.id))
       .innerJoin(agents, eq(agents.taskId, tasks.id))
@@ -268,7 +276,11 @@ export async function resolveMcpSessionForRuntimeExecution(
 
 async function hydrateRuntimeMcpSession(
   db: AppDb,
-  row: { task: typeof tasks.$inferSelect; project: typeof projects.$inferSelect; solo: boolean },
+  row: {
+    task: typeof tasks.$inferSelect;
+    project: Pick<typeof projects.$inferSelect, keyof typeof sessionProject>;
+    solo: boolean;
+  },
   agent: typeof agents.$inferSelect,
   claims: Pick<McpJwtPayload, "role" | "executionGeneration" | "nonce">,
 ): Promise<ResolvedMcpSession> {
@@ -452,7 +464,7 @@ export async function resolvePatSession(
   if (taskState === null) return null;
 
   const projectRows = await db
-    .select()
+    .select(sessionProject)
     .from(projects)
     .where(and(eq(projects.id, task.projectId), projectAccessSql(projects.id)))
     .limit(1);

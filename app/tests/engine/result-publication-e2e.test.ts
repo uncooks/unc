@@ -1,3 +1,4 @@
+import { pinConvertedTask } from "../helpers/converted-task";
 import { publicFailureReason } from "@/server/engine/chat-failure-copy";
 import { IDLE_AGENT_PROCESS_TTL_MS } from "@/server/engine/idle-agent-rest";
 import * as prOperationLedger from "@/server/engine/results/pr-operation-ledger";
@@ -2304,6 +2305,44 @@ describe("exact Result publication outbox", () => {
     },
   );
 
+  it.each(["missing", "retired", "conflict"])(
+    "refuses converted Code submission and validation for a %s pin",
+    async (reason) => {
+      const { db, pglite, seeded } = await fixture(9998);
+      try {
+        const { a } = await pinConvertedTask(db, seeded);
+        if (reason === "missing")
+          await db
+            .update(tasks)
+            .set({ remoteId: null, baseBranch: null })
+            .where(eq(tasks.id, seeded.taskId));
+        else if (reason === "retired") {
+          const { retireProjectRemote } = await import("@/server/git/project-remotes");
+          await db.transaction((tx) => retireProjectRemote(tx, a, "retiring"));
+          await db.transaction((tx) => retireProjectRemote(tx, a, "retired"));
+        } else
+          await db
+            .update(projectGitRemotes)
+            .set({ repositoryConflictRevision: crypto.randomUUID() })
+            .where(eq(projectGitRemotes.id, a.id));
+        const { requestValidation } = await import("@/server/engine/validation");
+        await expect(
+          requestValidation(db, {
+            taskId: seeded.taskId,
+            kind: "result",
+            participantUserId: seeded.userId,
+            requesterUserId: seeded.userId,
+          }),
+        ).rejects.toThrow("Result repository unavailable");
+        await expect(submit(db, seeded, "invalid-pin")).rejects.toThrow(
+          "Result checkout no longer matches",
+        );
+        expect(await db.select().from(resultAttempts)).toEqual([]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
   it.each([
     "late",
     "lost",
@@ -5142,6 +5181,17 @@ describe("exact Result publication outbox", () => {
           attemptId: result.attemptId,
         }),
       ).resolves.toBe(false);
+      await pinConvertedTask(db, seeded);
+      expect(
+        await loadResultPublicationView(db, { taskId: seeded.taskId, attemptId: result.attemptId }),
+      ).toMatchObject({
+        state: "designated",
+        designation: {
+          pullRequestUrl: "https://github.com/o/r/pull/51",
+          submittedHeadSha: headSha,
+          baseBranch: "main",
+        },
+      });
     } finally {
       readyHook.mockRestore();
       await destroyTestDatabase(pglite);

@@ -1,3 +1,4 @@
+import { currentTaskRepository, resolveFileLinkUrl } from "@/lib/repo-blob-url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import superjson from "superjson";
 import type { EffectCallback } from "react";
@@ -1076,6 +1077,62 @@ describe("connection edge during visibility catch-up", () => {
     },
   );
 
+  it("replaces an open task Markdown pair together and drops both coordinates on conflict", async () => {
+    const f = providerHarness();
+    f.visible();
+    interface Meta {
+      viewVersion: number;
+      repository: { repoUrl: string; defaultBranch: string } | null;
+    }
+    const next = Promise.withResolvers<Meta>();
+    const conflict = Promise.withResolvers<Meta>();
+    const read = vi.fn(() => next.promise);
+    const observer = new QueryObserver(f.queryClient, {
+      queryKey: getQueryKey(trpc.task.taskMetaSlice, scope, "query"),
+      initialData: {
+        viewVersion: 3,
+        repository: { repoUrl: "https://github.com/o/a", defaultBranch: "stable" },
+      },
+      queryFn: read,
+    });
+    cleanups.push(observer.subscribe(() => undefined));
+    const link = () => {
+      const pair = currentTaskRepository(observer.getCurrentResult());
+      return pair && resolveFileLinkUrl({ ...pair, path: "file.ts" });
+    };
+    expect(link()).toBe("https://github.com/o/a/blob/stable/file.ts");
+    f.send({
+      type: "TaskEntityChanged",
+      ...scope,
+      fromVersion: 3,
+      toVersion: 4,
+      entity: {},
+      lazySlices: ["taskMeta"],
+      actions: [],
+    });
+    await vi.advanceTimersByTimeAsync(SLICE_INVALIDATION_DEBOUNCE_MS);
+    expect(link()).toBeNull();
+    next.resolve({
+      viewVersion: 4,
+      repository: { repoUrl: "https://github.com/o/b", defaultBranch: "release" },
+    });
+    await settle();
+    expect(link()).toBe("https://github.com/o/b/blob/release/file.ts");
+    read.mockReturnValue(conflict.promise);
+    f.send({
+      type: "projectChanged",
+      projectId: scope.projectId,
+      slug: "project",
+      repositoryConflict: true,
+    });
+    await settle();
+    expect(link()).toBeNull();
+    conflict.resolve({ viewVersion: 4, repository: null });
+    await settle();
+    expect(observer.getCurrentResult().data?.repository).toBeNull();
+    expect(link()).toBeNull();
+  });
+
   it("revokes upload links on conflict without running a branch check or file read on a healthy sibling", async () => {
     const f = providerHarness();
     const projectId = scope.projectId;
@@ -1085,6 +1142,7 @@ describe("connection edge during visibility catch-up", () => {
     const files = f.holdRead(getQueryKey(trpc.project.listRepoFiles, { projectId }, "query"));
     const setup = f.holdRead(getQueryKey(trpc.task.repositorySetup, scope, "query"));
     const readiness = f.holdRead(getQueryKey(trpc.project.get, { id: projectId }, "query"));
+    const links = f.holdRead(getQueryKey(trpc.task.taskMetaSlice, scope, "query"));
     const commits = f.holdRead(getQueryKey(trpc.task.artifactSlice, scope, "query"));
     f.visible();
     f.send({ type: "runtimeChanged" });
@@ -1105,6 +1163,8 @@ describe("connection edge during visibility catch-up", () => {
     expect(files.read).not.toHaveBeenCalled();
     setup.release();
     readiness.release();
+    expect(links.read).toHaveBeenCalledOnce();
+    links.release();
     commits.release();
     await settle();
   });

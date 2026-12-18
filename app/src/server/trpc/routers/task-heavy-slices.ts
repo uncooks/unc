@@ -1,3 +1,4 @@
+import { taskLinkMetadata } from "@/server/git/task-repository-metadata";
 import {
   ROLLOVER_REPOSITORY_ERROR,
   activeConversationBranchRollover,
@@ -269,6 +270,7 @@ export const taskHeavySlicesRouter = router({
       const { coordinatorAgentOverride, ...clientRow } = taskRow;
       const rollover = await activeConversationBranchRollover(tx, input.taskId);
       return {
+        repository: await taskLinkMetadata(tx, { ...clientRow, remoteId: task.remoteId }),
         rolloverRefusal:
           rollover?.state === "dead" && rollover.lastError === ROLLOVER_REPOSITORY_ERROR
             ? ROLLOVER_REPOSITORY_ERROR

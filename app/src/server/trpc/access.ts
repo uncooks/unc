@@ -1,3 +1,4 @@
+import { mountedMetadataMode } from "@/server/git/project-repository-metadata";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { runtimeActorEligibleSql } from "@/server/runtime/ownership";
 import { isTaskVisibleToUser } from "@/lib/manager-task";
@@ -124,24 +125,62 @@ export async function getProjectMembershipForUser(
   projectId: string,
 ) {
   const batch = queryBatch.getStore();
-  if (!batch || batch.db !== db) return readProjectMembership(db, userId, projectId);
+  return cachedProjectAccess(batch?.db === db ? batch.lookups : undefined, userId, projectId, () =>
+    readProjectMembership(db, userId, projectId),
+  );
+}
+
+function cachedProjectAccess<T>(
+  cache: Map<string, Promise<T>> | undefined,
+  userId: string,
+  projectId: string,
+  load: () => Promise<T>,
+) {
+  if (!cache) return load();
   const key = JSON.stringify([userId, projectId]);
-  let pending = batch.lookups.get(key);
+  let pending = cache.get(key);
   if (!pending) {
-    pending = readProjectMembership(db, userId, projectId).catch((error: Error) => {
-      if (!(error instanceof TRPCError && error.code === "NOT_FOUND")) batch.lookups.delete(key);
+    pending = load().catch((error: Error) => {
+      if (!(error instanceof TRPCError && error.code === "NOT_FOUND")) cache.delete(key);
       throw error;
     });
-    batch.lookups.set(key, pending);
+    cache.set(key, pending);
   }
   return pending;
 }
 
 type MembershipLookup = ReturnType<typeof readProjectMembership>;
 export function createProjectAccessBatch(db: AppDb) {
-  return { db, lookups: new Map<string, MembershipLookup>() };
+  return {
+    db,
+    lookups: new Map<string, MembershipLookup>(),
+    metadata: new Map<string, ReturnType<typeof readMetadataProject>>(),
+  };
 }
 export const queryBatch = new AsyncLocalStorage<ReturnType<typeof createProjectAccessBatch>>();
+
+/** Metadata readers need membership and liveness, not repository setup or credentials. */
+export async function getMetadataProject(db: AppDbOrTx, userId: string, projectId: string) {
+  if (mountedMetadataMode === "pre-cutover") return getProjectForUser(db, userId, projectId);
+  const batch = queryBatch.getStore();
+  return cachedProjectAccess(batch?.db === db ? batch.metadata : undefined, userId, projectId, () =>
+    readMetadataProject(db, userId, projectId),
+  );
+}
+
+async function readMetadataProject(db: AppDbOrTx, userId: string, projectId: string) {
+  const [project] = await db
+    .select({ id: projects.id, accountId: projects.accountId })
+    .from(projects)
+    .innerJoin(
+      members,
+      and(eq(members.organizationId, projects.accountId), eq(members.userId, userId)),
+    )
+    .where(and(eq(projects.id, projectId), projectAccessSql(projects.id)))
+    .limit(1);
+  if (!project) throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
+  return project;
+}
 
 /** An HTTP batch authorizes at first lookup. Other callers authorize in their data snapshot. */
 export async function withProjectReadSnapshot<T>(
@@ -151,10 +190,10 @@ export async function withProjectReadSnapshot<T>(
   read: (tx: Tx) => Promise<T>,
 ): Promise<T> {
   const batch = queryBatch.getStore()?.db === db;
-  if (batch) await getProjectForUser(db, userId, projectId);
+  if (batch) await getMetadataProject(db, userId, projectId);
   return db.transaction(
     async (tx) => {
-      if (!batch) await getProjectForUser(tx, userId, projectId);
+      if (!batch) await getMetadataProject(tx, userId, projectId);
       return read(tx);
     },
     { isolationLevel: "repeatable read" },

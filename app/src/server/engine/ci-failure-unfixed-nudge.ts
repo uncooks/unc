@@ -1,3 +1,4 @@
+import { legacyProjectSql, mountedMetadataMode } from "@/server/git/project-repository-metadata";
 import { readTaskExecutionPaused } from "@/server/task-state/pause-policy";
 import type { QuiescenceOptions } from "./review";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -58,10 +59,11 @@ import { parseGitLabRepoUrl } from "@/server/git/repo-url";
 
 /** Source/project fences precede task owners. Enablement is read from the live seed. */
 async function hasEnabledCiFollowUp(tx: Tx, projectId: string): Promise<boolean> {
+  if (mountedMetadataMode === "remote-only") return false;
   const [project] = await tx
     .select(projectRepoSelection())
     .from(projects)
-    .where(eq(projects.id, projectId))
+    .where(and(eq(projects.id, projectId), legacyProjectSql(mountedMetadataMode)))
     .limit(1);
   if (!project?.repoUrl || !project.gitProvider) return false;
   const repositoryId = await resolveProjectRepositoryId(tx, project);

@@ -1,3 +1,5 @@
+import { readTaskBinding, taskPinColumns } from "@/server/git/task-repository-metadata";
+import { pinnedRepositoryMatchesSnapshot } from "@/server/git/task-repository";
 import { recordWorktreeStatusFailure } from "@/server/engine/chat-failure-events";
 import { publicFailureReason } from "@/server/engine/chat-failure-copy";
 import { projectRepoSelection } from "@/server/engine/repo";
@@ -316,18 +318,12 @@ export async function freezeResultRepositoryEvidence(
     if (repair) return repair.repository;
   }
   const [task] = await db
-    .select({ id: tasks.id, baseBranch: tasks.baseBranch, remoteId: tasks.remoteId })
+    .select(taskPinColumns)
     .from(tasks)
     .where(and(eq(tasks.id, input.taskId), eq(tasks.projectId, input.projectId)))
     .limit(1);
-  const [project] = await db
-    .select(projectRepoSelection())
-    .from(projects)
-    .where(eq(projects.id, input.projectId))
-    .limit(1);
   const coordinator = await getCoordinatorAgentForTask(db, input.taskId);
-  if (!task || !project || !coordinator)
-    throw new McpToolError("Result repository owner not found");
+  if (!task || !coordinator) throw new McpToolError("Result repository owner not found");
   if (executionRepoIsReadOnly(coordinator)) {
     throw new McpToolError("a read-only coordinator cannot submit a repository Result");
   }
@@ -347,29 +343,27 @@ export async function freezeResultRepositoryEvidence(
   }
   // Only an ordinary repository Result publishes, so only it asks whether
   // there is anything to publish.
-  const pinned =
-    task.remoteId && taskRepositoryExecutionEnabled()
-      ? await readTaskPinnedRepository(db, {
-          taskId: task.id,
-          accountId: project.accountId,
-          projectId: project.id,
-        })
-      : null;
+  const binding = await readTaskBinding(db, task);
   if (
-    task.remoteId &&
-    (!pinned ||
-      pinned.repositoryConflictRevision ||
-      !task.baseBranch ||
-      coordinator.executionRepo?.kind !== "git" ||
-      coordinator.executionRepo.repoUrl !== pinned.repoUrl ||
-      coordinator.executionRepo.verifiedOwner?.repositoryId !== pinned.forgeRepoId)
+    binding.kind === "unbound" ||
+    (binding.kind === "pinned" &&
+      (!taskRepositoryExecutionEnabled() ||
+        !coordinator.executionRepo ||
+        !pinnedRepositoryMatchesSnapshot(binding, coordinator.executionRepo)))
   )
     throw new McpToolError("Result checkout no longer matches the task repository");
+  const baseBranch =
+    binding.kind === "pinned"
+      ? binding.baseBranch
+      : (task.baseBranch ?? binding.summary.defaultBranch);
+  if (
+    input.policy.primaryKind === "repository" &&
+    (!baseBranch || (binding.kind === "legacy" && !binding.hasRepository))
+  )
+    throw new McpToolError("Result repository unavailable");
   const probe = await probeRuntimeFence(db, coordinator, {
     branch,
-    ...(input.policy.primaryKind === "repository"
-      ? { baseBranch: taskBaseBranch(task, pinned ?? requireRepo(project)) }
-      : {}),
+    ...(input.policy.primaryKind === "repository" ? { baseBranch: baseBranch ?? undefined } : {}),
   });
   const fence =
     probe.fence ??
@@ -406,7 +400,8 @@ export async function freezeResultRepositoryEvidence(
     ...(commit ? { sourceArtifactId: commit.artifactId } : {}),
     branch,
     headSha,
-    provider: pinned?.gitProvider ?? project.gitProvider,
+    provider:
+      binding.kind === "pinned" ? binding.verifiedOwner.provider : binding.summary.gitProvider,
     prNumber: null,
     prUrl: null,
     mergeCommitSha: null,
@@ -537,6 +532,7 @@ export async function loadResultPublishIntent(
       row.attempt.validationStanding === "failed")
   )
     return null;
+  if (!pinned && (await readTaskBinding(db, row.task)).kind !== "legacy") return null;
   const repo = pinned ?? requireRepo(row.project);
   if (repo.gitProvider !== row.item.snapshotProvider) return null;
   // Commit evidence ON the frozen branch, and nothing about its sha: the same

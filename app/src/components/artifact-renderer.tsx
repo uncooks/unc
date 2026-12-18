@@ -1,5 +1,6 @@
 "use client";
 
+import { currentTaskRepository } from "@/lib/repo-blob-url";
 import {
   subscribeUploadLinks,
   uploadLinkCurrent,
@@ -177,11 +178,13 @@ export function ArtifactDialog({
           title: isUpload ? (metadata.data.filename ?? "File") : shown.title,
         }
       : null;
+  const repository = currentTaskRepository(taskMeta);
   const viewerScope = needsTask
     ? taskMeta.data && metadata.data
       ? {
           ...metadata.data,
-          defaultBranch: taskMeta.data.task.baseBranch ?? metadata.data.defaultBranch,
+          repoUrl: repository?.repoUrl ?? null,
+          defaultBranch: repository?.defaultBranch ?? null,
         }
       : null
     : (metadata.data ?? null);

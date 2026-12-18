@@ -1075,6 +1075,7 @@ describe("PR row CI progress", () => {
     refData: ArtifactRefData,
     gitProvider: "gitlab" | "github" = "gitlab",
     prEvent?: "merged" | "closed",
+    forgeRepoId?: string,
   ) {
     return renderToStaticMarkup(
       createElement(ArtifactRow, {
@@ -1082,12 +1083,24 @@ describe("PR row CI progress", () => {
         onSelect: vi.fn(),
         gitProvider,
         repoUrl: REPO,
+        forgeRepoId,
         prStatus: derivePrStatus(refData, prEvent),
         ciProgress: prEvent ? null : deriveCiProgress(refData),
       }),
     );
   }
 
+  it("keeps both anchors inert without the task repository witness", () => {
+    const ref = {
+      ...runningRefData,
+      repository: { provider: "gitlab", host: "gitlab.example.test", forgeRepoId: "7" },
+    };
+    expect(renderRow(runningRefData, "gitlab", undefined, "7")).not.toContain("href=");
+    expect(renderRow(ref, "gitlab", undefined, "8")).not.toContain("href=");
+    const html = renderRow(ref, "gitlab", undefined, "7");
+    expect(html).toContain(MR_URL);
+    expect(html).toContain(REPO + "/-/pipelines/700");
+  });
   it("links the dot to the pipeline beside the row's PR link and draws the status line", () => {
     const html = renderRow(runningRefData);
     const rowStart = html.indexOf(`<a href="${MR_URL}"`);

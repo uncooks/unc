@@ -1,3 +1,5 @@
+import { pinConvertedTask } from "../helpers/converted-task";
+import { members } from "@/server/db/schema";
 import { storeTestBlob } from "../helpers/upload-storage";
 import * as artifactEngine from "@/server/engine/artifacts";
 import { MemoryFileStorage } from "@/server/storage/testing";
@@ -196,7 +198,8 @@ describe("file artifact flow: AgentArtifact signal → artifact-file route", () 
     process.env.UPLOADS_DIR = uploadsDir;
     resetServerEnvCache();
     try {
-      const { headers, runtimeId, agentId, taskId, projectId } = await setupAuthedTask(db);
+      const { headers, runtimeId, agentId, taskId, projectId, accountId } =
+        await setupAuthedTask(db);
       await db
         .update(projects)
         .set({ repoUrl: "https://github.com/acme/docs", defaultBranch: "main" })
@@ -237,7 +240,7 @@ describe("file artifact flow: AgentArtifact signal → artifact-file route", () 
         seq: row.seq,
         taskId,
         repoUrl: "https://github.com/acme/docs",
-        defaultBranch: "main",
+        defaultBranch: "release",
       };
       expect(await owner.project.artifactViewer({ artifactId: row.id })).toEqual(expectedMetadata);
       const target = await owner.project.resolveUncRef({
@@ -265,6 +268,22 @@ describe("file artifact flow: AgentArtifact signal → artifact-file route", () 
         await appRouter.createCaller(outsiderCtx).project.artifactViewer({ artifactId: row.id }),
       ).toBeNull();
       expect((await getRoute(row.id, outsider.headers)).status).toBe(404);
+      const { a } = await pinConvertedTask(db, { accountId, projectId, taskId });
+      expect(await owner.project.artifactViewer({ artifactId: row.id })).toMatchObject({
+        repoUrl: a.repoUrl,
+        defaultBranch: "main",
+      });
+      await db.insert(members).values({
+        id: ulid(),
+        organizationId: accountId,
+        userId: outsider.userId,
+        role: "member",
+        createdAt: new Date(),
+      });
+      await db.update(tasks).set({ kind: "manager" }).where(eq(tasks.id, taskId));
+      expect(
+        await appRouter.createCaller(outsiderCtx).project.artifactViewer({ artifactId: row.id }),
+      ).toMatchObject({ repoUrl: null, defaultBranch: null });
     } finally {
       await fsp.rm(uploadsDir, { recursive: true, force: true });
       delete process.env.UPLOADS_DIR;

@@ -1,3 +1,4 @@
+import { taskPinColumns, taskLinkMetadata } from "@/server/git/task-repository-metadata";
 import {
   mountedMetadataMode,
   projectRepositoryMetadata,
@@ -1886,6 +1887,11 @@ export async function resolveSidebarContext(
   const artifactRows = await resolveArtifacts(db, trow.id, viewerUserId);
   const planRows = await resolvePlanSummaries(db, trow.id);
   const workflowRow = await resolveWorkflow(readDb, trow.workflowId);
+  const [pin] = await db
+    .select(taskPinColumns)
+    .from(tasks)
+    .where(and(eq(tasks.id, trow.id), eq(tasks.projectId, project.id)));
+  const repo = pin && (await taskLinkMetadata(db, pin));
   const roleRows = await resolveRoles(readDb, project.id);
   const workflowListRows = await resolveAllWorkflows(readDb, project.id);
   const usage = await resolveUsageBundle(readDb, trow.id);
@@ -1912,7 +1918,7 @@ export async function resolveSidebarContext(
     tokenUsage: usage.tokenUsage,
     subagentUsage: usage.subagentUsage,
     contextLength: usage.contextLength,
-    project: { gitProvider: project.gitProvider, repoUrl: project.repoUrl },
+    project: { gitProvider: repo?.gitProvider ?? null, repoUrl: repo?.repoUrl ?? null },
     prEventStatuses,
     // Read at render time so a `channel_rename` reaches rows already written.
     slackChannelName,

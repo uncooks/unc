@@ -1233,6 +1233,11 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
           break;
 
         case "projectChanged":
+          void trackResourceRead(
+            observeClientWork(
+              utils.task.taskMetaSlice.invalidate({ projectId: signal.projectId }, replaceColdRead),
+            ),
+          );
           invalidateUploadLinks(signal.projectId);
           cancelHistoricalBranchOpensForProject(signal.projectId);
           if (signal.repositoryConflict) {

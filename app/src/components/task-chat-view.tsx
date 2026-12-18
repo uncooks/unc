@@ -364,6 +364,7 @@ export const TaskChatView = memo(function TaskChatView({
   // Server-side last-used runtime pref
   const { data: savedRuntimePref } = trpc.runtimePref.get.useQuery({ projectId });
   const { data: project } = trpc.project.get.useQuery({ id: projectId });
+  const taskRepo = heavySlices.repository;
   const isCreated = snapshot?.taskState.phase === "setup";
   const pendingPlan = snapshot?.pendingPlan ?? null;
   const askUser = usePendingAskUserQuestion({
@@ -1047,8 +1048,8 @@ export const TaskChatView = memo(function TaskChatView({
             projectId={projectId}
             taskId={taskId}
             offerJoinableRoles
-            repoUrl={project?.repoUrl}
-            defaultBranch={task?.baseBranch ?? project?.defaultBranch}
+            repoUrl={taskRepo?.repoUrl}
+            defaultBranch={taskRepo?.defaultBranch}
             isPending={askUser.isPersisting}
             onAnswer={(answers) => askUser.answer(pendingQuestion, answers)}
             onDismiss={(message) => askUser.dismiss(pendingQuestion, message)}
@@ -1158,9 +1159,8 @@ export const TaskChatView = memo(function TaskChatView({
     statusAgent,
     projectId,
     taskId,
-    project?.repoUrl,
-    project?.defaultBranch,
-    task?.baseBranch,
+    taskRepo?.repoUrl,
+    taskRepo?.defaultBranch,
     askUser,
     codexAuthState,
     questionCommand,
@@ -1505,8 +1505,8 @@ export const TaskChatView = memo(function TaskChatView({
       projectId={projectId}
       taskId={taskId}
       task={task}
-      repoUrl={project?.repoUrl}
-      defaultBranch={project?.defaultBranch}
+      repoUrl={taskRepo?.repoUrl}
+      defaultBranch={taskRepo?.defaultBranch}
       ui={headerUi}
       setUi={setHeaderUi}
       titleInput={titleInput}
@@ -1757,8 +1757,8 @@ export const TaskChatView = memo(function TaskChatView({
             entries={visibleChatCommands}
             projectId={projectId}
             taskId={taskId}
-            repoUrl={project?.repoUrl}
-            defaultBranch={task?.baseBranch ?? project?.defaultBranch}
+            repoUrl={taskRepo?.repoUrl}
+            defaultBranch={taskRepo?.defaultBranch}
             onDiscard={(commandId) => {
               outbox.discard(commandId);
             }}
@@ -1783,8 +1783,8 @@ export const TaskChatView = memo(function TaskChatView({
           planAttempts={planAttempts}
           validationEffort={validationEffort}
           isGoal={task?.kind === "goal"}
-          repoUrl={project?.repoUrl}
-          defaultBranch={task?.baseBranch ?? project?.defaultBranch}
+          repoUrl={taskRepo?.repoUrl}
+          defaultBranch={taskRepo?.defaultBranch}
           onDiscuss={() => {
             setPlanView("closed");
           }}
@@ -1849,9 +1849,9 @@ export const TaskChatView = memo(function TaskChatView({
             <ChatTranscript
               projectId={projectId}
               taskId={taskId}
-              repoUrl={project?.repoUrl}
-              defaultBranch={task?.baseBranch ?? project?.defaultBranch}
-              gitProvider={project?.gitProvider}
+              repoUrl={taskRepo?.repoUrl}
+              defaultBranch={taskRepo?.defaultBranch}
+              gitProvider={taskRepo?.gitProvider}
               events={projectedTranscriptEvents}
               uncoverTitles={uncoverTitles}
               historyLoaded={caughtUp}
@@ -1960,8 +1960,8 @@ export const TaskChatView = memo(function TaskChatView({
             <ComposerSendAvailabilityProvider value={sendReady}>
               <ChatComposer
                 projectId={projectId}
-                repoUrl={project?.repoUrl}
-                defaultBranch={task?.baseBranch ?? project?.defaultBranch}
+                repoUrl={taskRepo?.repoUrl}
+                defaultBranch={taskRepo?.defaultBranch}
                 uploadScope={uploadScope}
                 sourceTaskId={taskId}
                 offerJoinableRoles

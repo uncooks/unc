@@ -9,7 +9,7 @@ import { accounts, members, projects, workflows } from "@/server/db/schema";
 import { aggregateAvailableAdapters } from "@/lib/available-adapters";
 import { publishRoleChanged, publishWorkflowChanged } from "@/server/engine/user-signals";
 import { listAccountRuntimeCatalogs } from "@/server/runtime/account-catalog";
-import { getProjectForUser } from "@/server/trpc/access";
+import { getMetadataProject } from "@/server/trpc/access";
 import { protectedProcedure, router } from "@/server/trpc/init";
 import {
   assertPlaybookRepository,
@@ -43,7 +43,7 @@ export const playbookRouter = router({
   listForProject: protectedProcedure
     .input(z.object({ projectId: z.string().min(1) }))
     .query(async ({ ctx, input }) => {
-      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const project = await getMetadataProject(ctx.db, ctx.session.user.id, input.projectId);
       const hasRepository = await repositoryPresent(ctx.db, project);
       const rows = await ctx.db
         .select({ name: workflows.name })
@@ -66,7 +66,7 @@ export const playbookRouter = router({
   install: protectedProcedure
     .input(z.object({ projectId: z.string().min(1), playbookId: z.string().min(1).max(64) }))
     .mutation(async ({ ctx, input }) => {
-      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const project = await getMetadataProject(ctx.db, ctx.session.user.id, input.projectId);
       const playbooks = await resolvePlaybooks(
         playbookSource(),
         [input.playbookId],

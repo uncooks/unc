@@ -101,9 +101,22 @@ export type TaskExecutionRepository =
   | { kind: "scratch" }
   | PinnedExecutionRepository;
 
-type Remote = NonNullable<Awaited<ReturnType<typeof readProjectRemote>>>;
+type Remote = Pick<
+  typeof remotes.$inferSelect,
+  | "id"
+  | "accountId"
+  | "projectId"
+  | "name"
+  | "repoUrl"
+  | "repoUrlKey"
+  | "origin"
+  | "gitProvider"
+  | "forgeRepoId"
+  | "defaultBranch"
+  | "state"
+>;
 
-function pinnedRepository(row: Remote, baseBranch: string): PinnedExecutionRepository {
+export function pinnedRepository(row: Remote, baseBranch: string): PinnedExecutionRepository {
   const parsed = normalizeBranchName(baseBranch);
   const owner = verifiedRepositoryOwnerSchema.safeParse({
     provider: row.gitProvider,

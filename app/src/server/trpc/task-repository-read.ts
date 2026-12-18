@@ -1,3 +1,4 @@
+import { remoteWebUrl } from "@/server/git/task-repository-metadata";
 import { canEditTaskIdentity } from "@/lib/task-identity-options";
 import { normalizeBranchName } from "@/lib/git-ref";
 import { TRPCError } from "@trpc/server";
@@ -13,7 +14,6 @@ import {
   REPOSITORY_IDENTITY_CONFLICT_PROBLEM,
 } from "@/lib/connection-label";
 import { readGoalBaseProvisionGrant } from "@/server/task-state/goal-base-provision-intent";
-import { effectiveGitRepoUrl } from "@/server/git/repo-url";
 import {
   repositoryFixed,
   selectTaskRepository,
@@ -160,24 +160,7 @@ export function repositorySetup(
   );
 }
 
-/**
- * The browser address of a remote: the verified HTTPS endpoint Git and the
- * provider proof use, without the clone suffix or any credentials. Null when
- * the stored URL no longer parses, so no link is built from it.
- */
-export function remoteWebUrl(repoUrl: string): string | null {
-  try {
-    const url = new URL(effectiveGitRepoUrl(repoUrl));
-    url.username = "";
-    url.password = "";
-    url.search = "";
-    url.hash = "";
-    url.pathname = url.pathname.replace(/\/+$/, "").replace(/\.git$/i, "");
-    return url.href.replace(/\/+$/, "");
-  } catch {
-    return null;
-  }
-}
+export { remoteWebUrl };
 
 function stale(): never {
   throw new TRPCError({
