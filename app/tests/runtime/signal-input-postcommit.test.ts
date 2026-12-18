@@ -651,7 +651,7 @@ describe("steer delivery proof after turn completion", () => {
 
 describe("supervisor fetch hint", () => {
   it("finishes the signal while the fetch it started is still pending", async () => {
-    const { workerId, runtimeId, spawnIncarnationId, ctx } = await setup();
+    const { workerId, spawnIncarnationId, ctx } = await setup();
     let release = (): void => undefined;
     const held = new Promise<void>((resolve) => {
       release = resolve;
@@ -665,7 +665,7 @@ describe("supervisor fetch hint", () => {
     };
     await handleRuntimeSignal(signal, ctx);
     expect(fetch).toHaveBeenCalledTimes(1);
-    expect(fetch.mock.calls[0]?.slice(1)).toEqual([runtimeId, signal]);
+    expect(fetch.mock.calls[0]?.slice(1)).toEqual([ctx.sessionAuthority, signal]);
     release();
     await flushBackgroundWork();
   });

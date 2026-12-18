@@ -1,3 +1,8 @@
+import {
+  seedVerifiedGitAgents,
+  seedVerifiedGitTaskAgents,
+  mockFixtureGitProbe,
+} from "../helpers/verified-git-execution";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { activeAgentsSnapshotDigest } from "@/server/runtime/snapshot-digest";
 import { setRuntimeStateStream } from "../helpers/runtime-fixtures";
@@ -32,10 +37,7 @@ import {
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { handleRuntimeSocketClosed, handleRuntimeSignal } from "@/server/runtime/signals";
 import { completeTestHandshake as handleHandshakeSignal } from "../helpers/runtime-admission";
-import {
-  respawnAgent,
-  dispatchNextWorkerDreamWithRuntimeAuthority,
-} from "@/server/engine/lifecycle";
+import { dispatchNextWorkerDreamWithRuntimeAuthority } from "@/server/engine/lifecycle";
 import { endActivePollGuardrailEpisode } from "@/server/engine/poll-guardrails";
 import { setTestDb } from "@/server/db/client";
 import { trace } from "@opentelemetry/api";
@@ -407,7 +409,13 @@ describe("session-authority-windows", () => {
   // Window 2 — auto-resume after the restart claim
   // ===========================================================================
 
-  async function makeResumable(db: TestDb, agentId: number) {
+  async function makeResumable(
+    db: TestDb,
+    fixture: Awaited<ReturnType<typeof seedRuntimeAndWorkflow>>,
+  ) {
+    const agentId = fixture.workerAgentId;
+    await seedVerifiedGitAgents(db, fixture, [agentId]);
+    await mockFixtureGitProbe();
     await db
       .update(agents)
       .set({
@@ -427,8 +435,9 @@ describe("session-authority-windows", () => {
   describe("window 2 — auto-resume after the restart claim", () => {
     // The request reserves identity; the claimed child owns physical launch and socket fencing.
     async function claimedReconnect(db: TestDb, port: number) {
-      const { runtimeId, apiKey, workerAgentId } = await seedRuntimeAndWorkflow(db);
-      await makeResumable(db, workerAgentId);
+      const fixture = await seedRuntimeAndWorkflow(db);
+      const { runtimeId, apiKey, workerAgentId } = fixture;
+      await makeResumable(db, fixture);
       const session = await connectSession(port, runtimeId, apiKey);
       await session.ws.waitForAdmission();
       const [agent] = await db.select().from(agents).where(eq(agents.id, workerAgentId));
@@ -570,15 +579,14 @@ describe("session-authority-windows", () => {
       const { db, pglite } = await createTestDatabase();
       const { port, close } = await startRuntimeWsTestServer();
       try {
-        const { runtimeId, apiKey, workerAgentId } = await seedRuntimeAndWorkflow(db);
-        await makeResumable(db, workerAgentId);
+        const fixture = await seedRuntimeAndWorkflow(db);
+        const { runtimeId, apiKey, workerAgentId } = fixture;
+        await makeResumable(db, fixture);
         const session = await connectSession(port, runtimeId, apiKey, true);
         await waitForAuthority(db, runtimeId, session.connectionId);
-        const result = await respawnAgent(db, workerAgentId, {
-          authority: sessionAuthority(runtimeId, session.connectionId, 1),
-        });
-
-        expect(result).not.toBe("stale");
+        // Reconciliation alone must arm the recovery; drain only its durable work.
+        await runEffectSweep(db, { kinds: ["agent_spawn_request"] });
+        await runEffectSweep(db, { kinds: ["runtime_spawn"], runtimeId });
         await waitFor(
           () =>
             session.commands.some(
@@ -1237,6 +1245,7 @@ describe("session-authority-post-boundary-tails", () => {
         workerRuntimeId: opts.workerRuntimeId,
       },
     });
+    await seedVerifiedGitTaskAgents(db, scaffold);
     if (!scaffold.worker) throw new Error("expected worker");
     await db
       .update(agents)
@@ -1248,7 +1257,7 @@ describe("session-authority-post-boundary-tails", () => {
       .where(eq(agents.id, scaffold.coordinator.id));
     await db
       .update(agents)
-      .set({ executionGeneration: 0, turnIncarnationId: WORKER_INCARNATION_ID })
+      .set({ pid: 1235, executionGeneration: 0, turnIncarnationId: WORKER_INCARNATION_ID })
       .where(eq(agents.id, scaffold.worker.id));
     return {
       ...scaffold,
@@ -1312,6 +1321,7 @@ describe("session-authority-post-boundary-tails", () => {
     port: number,
     runtimeId: string,
     apiKey: string,
+    live?: { scaffold: TwoAgentScaffold; role: "worker" | "coordinator"; streamEpoch?: string },
   ): Promise<RuntimePeer> {
     const connectionId = crypto.randomUUID();
     const ws = new WebSocket(`ws://127.0.0.1:${String(port)}/ws/runtime`);
@@ -1362,6 +1372,37 @@ describe("session-authority-post-boundary-tails", () => {
         }),
       ),
     );
+    if (live) {
+      await ws.waitForAdmission();
+      const worker = live.role === "worker";
+      const snapshot = [
+        {
+          agentId: String(worker ? live.scaffold.workerAgentId : live.scaffold.coordinatorAgentId),
+          executionGeneration: 0,
+          spawnIncarnationId: worker ? WORKER_INCARNATION_ID : COORDINATOR_INCARNATION_ID,
+          turnEpoch: 0,
+          state: "idle" as const,
+          pid: worker ? 1235 : 1234,
+          worktreePath: worker ? "/w2" : "/w1",
+        },
+      ];
+      const order = {
+        streamEpoch: live.streamEpoch ?? crypto.randomUUID(),
+        stateSequenceHighWater: 0,
+      };
+      ws.send(
+        JSON.stringify(
+          signalEnvelope({
+            type: "ActiveAgents",
+            connectionId,
+            ...order,
+            snapshotDigest: activeAgentsSnapshotDigest(snapshot, order),
+            agents: snapshot,
+          }),
+        ),
+      );
+      await ws.waitForReady();
+    }
     return { ws, connectionId, commands };
   }
 
@@ -1406,13 +1447,19 @@ describe("session-authority-post-boundary-tails", () => {
         .where(eq(runtimes.accountId, ownerId));
       const baseline = new Date("2020-01-01T00:00:00.000Z");
       await db.update(tasks).set({ updatedAt: baseline }).where(eq(tasks.id, seeded.taskId));
-      const sessionA = await connectRuntime(port, runtimeA.runtimeId, runtimeA.apiKey);
+      const sessionA = await connectRuntime(port, runtimeA.runtimeId, runtimeA.apiKey, {
+        scaffold: seeded,
+        role: "worker",
+      });
       peers.push(sessionA.ws);
       await waitForAuthority(db, runtimeA.runtimeId, sessionA.connectionId);
       const sessionB =
         mode === "target-unavailable"
           ? null
-          : await connectRuntime(port, runtimeB.runtimeId, runtimeB.apiKey);
+          : await connectRuntime(port, runtimeB.runtimeId, runtimeB.apiKey, {
+              scaffold: seeded,
+              role: "coordinator",
+            });
       if (sessionB) {
         peers.push(sessionB.ws);
         await waitForAuthority(db, runtimeB.runtimeId, sessionB.connectionId);
@@ -1764,7 +1811,7 @@ describe("session-authority-post-boundary-tails", () => {
   }
 
   describe("post-boundary runtime authority tails", () => {
-    it("fences validator-loss tails and dispatches split-runtime recovery to coordinator runtime B", async () => {
+    it("fences Plan validator-loss tails and dispatches split-runtime recovery to coordinator runtime B", async () => {
       const stale = await validationScenario("trigger-replaced");
       expect(stale.staleValidation?.status).toBe("unavailable");
       expect(stale.staleEvents).toHaveLength(1);
@@ -1842,8 +1889,21 @@ describe("session-authority-post-boundary-tails", () => {
           .update(runtimes)
           .set({ accountId: seeded.accountId })
           .where(eq(runtimes.accountId, ownerId));
-        const sessionA = await connectRuntime(port, runtimeA.runtimeId, runtimeA.apiKey);
-        const oldB = await connectRuntime(port, runtimeB.runtimeId, runtimeB.apiKey);
+        const sessionA = await connectRuntime(port, runtimeA.runtimeId, runtimeA.apiKey, {
+          scaffold: seeded,
+          role: "worker",
+        });
+        const coordinatorProcess = {
+          scaffold: seeded,
+          role: "coordinator",
+          streamEpoch: crypto.randomUUID(),
+        } as const;
+        const oldB = await connectRuntime(
+          port,
+          runtimeB.runtimeId,
+          runtimeB.apiKey,
+          coordinatorProcess,
+        );
         peers.push(sessionA.ws, oldB.ws);
         await waitForAuthority(db, runtimeA.runtimeId, sessionA.connectionId);
         await waitForAuthority(db, runtimeB.runtimeId, oldB.connectionId);
@@ -1905,7 +1965,12 @@ describe("session-authority-post-boundary-tails", () => {
           );
         expect(reserved).toEqual([]);
 
-        const newB = await connectRuntime(port, runtimeB.runtimeId, runtimeB.apiKey);
+        const newB = await connectRuntime(
+          port,
+          runtimeB.runtimeId,
+          runtimeB.apiKey,
+          coordinatorProcess,
+        );
         peers.push(newB.ws);
         await waitForAuthority(db, runtimeB.runtimeId, newB.connectionId);
         gate.release();

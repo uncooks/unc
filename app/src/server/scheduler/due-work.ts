@@ -509,6 +509,7 @@ export interface DueClaimDefinition<
 }
 
 export interface DueClaimPollOptions {
+  signal?: AbortSignal;
   /** A job can coalesce unleased, recheckable settlement batches across polls. */
   handleSettlements?: (settle: (root: AppDb) => Promise<void>, hasLeases: boolean) => Promise<void>;
   limit: number;
@@ -686,6 +687,7 @@ export async function claimDueRows<T extends PgTable, K extends DueRowKey<T>>(
       poll.now,
       (tx, at) => source.query(tx, { ...poll, at }),
       poll.handleSettlements,
+      poll.signal,
     );
   }
   assertClaimInputs(source.limit, source.leaseMs);
@@ -756,12 +758,15 @@ async function claimRows<T extends PgTable, K extends DueRowKey<T>>(
   now: Date | undefined,
   statement: (tx: AppDbOrTx, at: Date) => SQL,
   handleSettlements?: DueClaimPollOptions["handleSettlements"],
+  signal?: AbortSignal,
 ): Promise<DueRow<T, K>[]> {
   const settlement = settlementOf(options);
   const claimedBatch = await withoutJit(db, async (tx) => {
     const at = await dueWorkTime(tx, now);
+    signal?.throwIfAborted();
     // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Generic claims write only scheduler due/token/expiry metadata supplied by the job descriptor.
     const result = await tx.execute(statement(tx, at));
+    signal?.throwIfAborted();
     const claims = result.rows as {
       id: string | number;
       expired: boolean;
@@ -848,6 +853,7 @@ async function claimRows<T extends PgTable, K extends DueRowKey<T>>(
         });
       } else runnable.push(row as DueRow<T, K>);
     }
+    signal?.throwIfAborted();
     return { runnable, settlements, at };
   });
   // No lease is assigned to filtered candidates; their owner-prefix settler rechecks current state.

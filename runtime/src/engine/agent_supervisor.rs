@@ -3880,10 +3880,15 @@ async fn run_supervisor_with_git(
     // group-level kill. Snapshot them (while the tree is still intact) right
     // before we tear the agent down, so they can be SIGKILLed individually.
     let mut escapee_pids: Vec<u32> = Vec::new();
-    if signal_tx.review_ready().await {
+    let probe = signal_tx.review_start.as_ref()
+        .and_then(|start| start.claude.lock().unwrap().take());
+    let announce = || async {
+        if !signal_tx.review_ready().await {
+            return false;
+        }
         let _ = signal_tx
             .send(Signal::AgentSpawned {
-                checked_out_head_sha,
+                checked_out_head_sha: checked_out_head_sha.clone(),
                 agent_id: agent_id.clone(),
                 execution_generation,
                 spawn_incarnation_id,
@@ -3893,6 +3898,10 @@ async fn run_supervisor_with_git(
                 worktree_path: worktree_path.clone(),
             })
             .await;
+        true
+    };
+    if probe.is_none() {
+        announce().await;
     }
     let mut detector = StateDetector::with_defaults(adapter.screen_parser()).with_reset_zone(
         crate::adapter::claude_reset_parse::ResetZone::from_tz_env(session.child_tz()),
@@ -3900,12 +3909,14 @@ async fn run_supervisor_with_git(
     let tailer_adapter = adapter.clone();
     let tailer_dir = working_dir.clone();
     let tailer_resume = resume_session_id.clone();
-    let mut session_tailer = crate::blocking::run_blocking(move || {
-        tailer_adapter.create_session_tailer(&tailer_dir, tailer_resume.as_deref())
-    })
-    .await
-    .expect("session tailer setup failed")
-    .map(|tailer| {
+    let require_resume = probe.is_some();
+    let (tailer, monitored) = crate::blocking::run_blocking(move || {
+        let mut tailer = tailer_adapter.create_session_tailer(&tailer_dir, tailer_resume.as_deref());
+        let monitored = !require_resume || tailer.as_mut()
+            .and_then(|t| t.session_id()) == tailer_resume;
+        (tailer, monitored)
+    }).await.expect("session tailer setup failed");
+    let mut session_tailer = tailer.map(|tailer| {
         Box::new(crate::adapter::tailer_worker::AsyncSessionTailer::new(
             tailer,
         )) as Box<dyn crate::adapter::SessionTailer>
@@ -3982,6 +3993,48 @@ async fn run_supervisor_with_git(
     // so we can't disarm on the first frame the composer looks clean. Watch for a
     // bounded number of output frames; disarm once that many pass with no leak.
     let mut leak_watch_frames: u32 = 0;
+
+    // A resumed transcript primes the tailer before the CLI reads it. Until
+    // SessionStart, only drive startup dialogs. The installer sends Stop on
+    // cancellation or deadline; queued user input stays in the reservation.
+    let mut resume_failed = false;
+    if let Some(probe) = &probe {
+        let id = resume_session_id.as_deref().unwrap_or_default();
+        let event = probe.established(pid, &working_dir, id);
+        tokio::pin!(event);
+        let mut retry = interval(SUPERVISOR_TICK_PERIOD);
+        let established = loop {
+            tokio::select! {
+                biased;
+                _ = cmd_rx.recv() => break false,
+                _ = session.child.wait() => break false,
+                exact = &mut event => break exact && monitored && matches!(session.child.try_wait(), Ok(None)),
+                output = output_rx.recv() => {
+                    let Some(bytes) = output else { break false };
+                    detector.on_bytes(&bytes);
+                }
+                _ = retry.tick() => {}
+            }
+            if dialogs_active && !settled_at_prompt(&detector) {
+                answer_startup_dialogs(
+                    &agent_id, &startup_dialogs, &mut startup_dialog_states,
+                    &detector, &mut session, &mut leaked_answer,
+                    &mut leak_clear_attempts, &mut leak_watch_frames,
+                ).await;
+            }
+        };
+        resume_failed = !established || !announce().await;
+        if resume_failed {
+            session_tailer = None;
+            if session.child.id().is_some() && pid != 0 {
+                escapee_pids = crate::blocking::run_short_blocking(move ||
+                    crate::engine::process_tree::all_descendant_pids(pid)
+                ).await.unwrap_or_default();
+            }
+            let _ = session.child.start_kill();
+        }
+    }
+
     const LEAK_WATCH_FRAMES: u32 = 8;
     // Cap so a composer that never clears (adapter has no clear sequence, or the
     // key does nothing) can't turn recovery into its own keystroke flood.
@@ -4096,24 +4149,26 @@ async fn run_supervisor_with_git(
         });
     };
 
-    emit_state(
-        &signal_tx,
-        &agent_id,
-        execution_generation,
-        &detector.state(),
-        &mut last_emitted,
-        &mut session_tailer,
-        &status_tx,
-    )
-    .await;
-    update_status(
-        &status_tx,
-        &shell_veto,
-        &last_emitted,
-        &detector.state(),
-        last_activity_wall,
-    );
+    if !resume_failed {
+        emit_state(
+            &signal_tx,
+            &agent_id,
+            execution_generation,
+            &detector.state(),
+            &mut last_emitted,
+            &mut session_tailer,
+            &status_tx,
+        )
+        .await;
+        update_status(
+            &status_tx,
+            &shell_veto,
+            &last_emitted,
+            &detector.state(),
+            last_activity_wall,
+        );
 
+    }
     let mut observers = Vec::new();
     let mut recovery_observation = None;
     let mut session_id_emitted = false;
@@ -4122,7 +4177,7 @@ async fn run_supervisor_with_git(
     // aborted itself" (SIGABRT — e.g. a thread spawn it could not satisfy) from "something
     // killed it" (SIGKILL). Tracked alongside and carried out on AgentExited.
     let mut exit_signal: Option<String> = None;
-    let mut stop_received = false;
+    let mut stop_received = resume_failed;
     let mut mcp_failed = false;
     let mut held_raw_input = VecDeque::new();
     // When resuming, suppress PTY deltas and Errored transitions until the
@@ -4187,6 +4242,7 @@ async fn run_supervisor_with_git(
     let background_shell_marker = adapter.background_shell_marker();
 
     loop {
+        if resume_failed { break; }
         // Every writer pushes inside this loop; record before any arm pops.
         note_delivery_writes(&mut detector, &delivery_queue);
         last_emitted.next_turn_owed = claude_next_turn_owed(&awaiting_composer, &claude_replay);

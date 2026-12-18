@@ -3313,6 +3313,32 @@ async function handleRuntimeSignalReceipt(
     console.info(`[runtime-ws] Runtime ${runtimeId} is draining; dispatch paused`);
     return "none";
   }
+  if (signal.type === "RepoFetchDue") {
+    // Hints have no durable receipt. Admit the exact process, then leave
+    // credential resolution and the socket wait off the signal lane.
+    const agentId = Number(signal.agentId);
+    if (!Number.isSafeInteger(agentId)) return "none";
+    const live = await withRuntimeFencedFrameRetry(() =>
+      authority.runFenced(db, async (tx) => {
+        const [agent] = await tx
+          .select({ id: agents.id })
+          .from(agents)
+          .where(
+            and(
+              eq(agents.id, agentId),
+              eq(agents.runtimeId, runtimeId),
+              eq(agents.executionGeneration, signal.executionGeneration),
+              eq(agents.turnIncarnationId, signal.spawnIncarnationId),
+              isNotNull(agents.pid),
+            ),
+          )
+          .limit(1);
+        return agent;
+      }),
+    );
+    if (live) runInBackground("repo-fetch-due", () => handleRepoFetchDue(db, authority, signal));
+    return "none";
+  }
   if (signal.type === "SpawnProgress") {
     const agentId = Number(signal.agentId);
     if (!Number.isSafeInteger(agentId)) return "none";
@@ -4495,7 +4521,6 @@ async function handleRuntimeSignalCore(
         if (
           reason !== "sequence_superseded" ||
           signal.type !== "AgentSpawned" ||
-          signal.checkedOutHeadSha === undefined ||
           signal.spawnIncarnationId === undefined
         )
           return;
@@ -4519,14 +4544,48 @@ async function handleRuntimeSignalCore(
         const boundary = productionTaskEntityMutationBoundary(getDb());
         const committed = await runSignalFenced(db, (writer) =>
           boundary.mutateInTransaction(writer as Tx, owner.taskId, async (ownerTx) => {
-            const changed = await confirmCodeTargetCheckoutInTransaction(
-              ownerTx,
-              owner.taskId,
-              runtimeId,
-              signal,
-              false,
-            );
-            return { value: undefined, sources: changed ? ["tasks"] : [] };
+            // The reconnect snapshot can project the successor before its
+            // queued install receipt. Settle only this exact handoff.
+            const generation = signal.executionGeneration ?? 0;
+            const installed =
+              signal.worktreePath && signal.spawnIncarnationId
+                ? await ownerTx
+                    .update(agents)
+                    .set({ executionRepo: sql`${agents.executionRepo} - 'legacyPark'` })
+                    .where(
+                      and(
+                        eq(agents.taskId, owner.taskId),
+                        eq(agents.id, agentId),
+                        eq(agents.runtimeId, runtimeId),
+                        eq(agents.executionGeneration, generation),
+                        eq(agents.turnIncarnationId, signal.spawnIncarnationId),
+                        eq(agents.worktreePath, signal.worktreePath),
+                        sql`${agents.executionRepo}->'legacyPark'->>'runtimeId'=${runtimeId}`,
+                        sql`${agents.executionRepo}->'legacyPark'->>'worktreePath'=${signal.worktreePath}`,
+                        sql`coalesce(${agents.executionRepo}->'legacyPark'->>'wakeGeneration',${agents.executionRepo}->'legacyPark'->>'executionGeneration')=${String(generation)}`,
+                      ),
+                    )
+                    .returning({ id: agents.id })
+                : [];
+            const changed =
+              signal.checkedOutHeadSha !== undefined &&
+              (await confirmCodeTargetCheckoutInTransaction(
+                ownerTx,
+                owner.taskId,
+                runtimeId,
+                signal,
+                false,
+              ));
+            return {
+              value: undefined,
+              sources: installed.length
+                ? changed
+                  ? ["agents", "tasks"]
+                  : ["agents"]
+                : changed
+                  ? ["tasks"]
+                  : [],
+            };
           }),
         );
         if (committed)
@@ -4816,8 +4875,9 @@ async function handleRuntimeSignalCore(
           await runRuntimeEffect(() => publishForRuntime(getDb(), runtimeId));
           break;
         }
+        case "RepoFetchDue":
         case "SpawnProgress":
-          // Ephemeral progress is admitted and relayed by the receipt-free entry path.
+          // Ephemeral telemetry is admitted and relayed by the receipt-free entry path.
           break;
         case "AgentSpawned": {
           const agentId = Number.parseInt(signal.agentId, 10);
@@ -4851,7 +4911,7 @@ async function handleRuntimeSignalCore(
                 if (
                   !signal.spawnIncarnationId ||
                   park.runtimeId !== runtimeId ||
-                  park.executionGeneration !== generation ||
+                  (park.wakeGeneration ?? park.executionGeneration) !== generation ||
                   park.worktreePath !== signal.worktreePath ||
                   current.worktreePath !== park.worktreePath
                 ) {
@@ -5695,19 +5755,6 @@ async function handleRuntimeSignalCore(
               () => sendGitPushCredentialRenewal(getDb(), input),
               () => undefined,
             );
-          break;
-        }
-        case "RepoFetchDue": {
-          // A fetch hint never holds the signal lane for the fetch's ACK.
-          await runRuntimeEffect(
-            () => {
-              runInBackground("repo-fetch-due", () =>
-                handleRepoFetchDue(getDb(), runtimeId, signal),
-              );
-              return Promise.resolve();
-            },
-            () => undefined,
-          );
           break;
         }
         case "GitPushFinished": {

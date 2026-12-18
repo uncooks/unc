@@ -91,18 +91,9 @@ export function publishedRelease(
 }
 
 /** A local Standard Webhooks message is meaningful only on its signing generation. */
-export function tagTransportId(input: RemoteHookRetryEnvelope) {
-  const { target, source, payload, event, deliveryId } = input;
-  if (
-    target.provider === "gitlab" &&
-    source.kind === "direct" &&
-    input.signedGitlabMessage &&
-    ((["Tag Push Hook", "Push Hook"].includes(event) &&
-      text(payload.ref).startsWith("refs/tags/") &&
-      sha(payload.checkout_sha) &&
-      !timestamp(payload.event_created_at)) ||
-      (event === "Release Hook" && payload.action === "update"))
-  )
+export function directTransportId(input: RemoteHookRetryEnvelope) {
+  const { target, source, deliveryId } = input;
+  if (target.provider === "gitlab" && source.kind === "direct" && input.signedGitlabMessage)
     return "gitlab-local:" + digest([source.installedGeneration, deliveryId]);
   return deliveryId;
 }

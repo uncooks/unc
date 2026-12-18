@@ -8,7 +8,6 @@ import {
   integrationInboxDeliveries as work,
   pendingAgentInputs as inputs,
   tasks,
-  taskInputMailbox as mail,
 } from "@/server/db/schema";
 import { retireUnsent } from "@/server/engine/input-transport";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -133,34 +132,10 @@ export async function drainMachine(tx: Tx, account: string, ids: string[]) {
     const m = machineReceiptSchema.safeParse(i.accessTarget.frozen).data;
     const payload = forgeCiPayloadSchema.safeParse(i.payload).data;
     if (!m || !payload?.settlement || payload.settlement.headStateId !== m.head) continue;
-    if (m.transfer) {
-      if (m.recipients.some((r) => r.disposition === "pending" || r.inputId)) continue;
-      if (d.status !== "settled" || !d.decision) continue;
-      delete m.transfer;
-    }
     const removed = m.recipients.filter((r) => ids.includes(r.projectId));
     if (removed.some((r) => r.inputId)) continue;
     for (const r of removed) {
       if (r.disposition !== "pending") continue;
-      if (r.mailboxId) {
-        const [slot] = await tx
-          .select()
-          .from(mail)
-          .where(
-            and(eq(mail.id, r.mailboxId), eq(mail.taskId, r.taskId), eq(mail.deliveryId, d.id)),
-          )
-          .for("update", { noWait: true });
-        if (!slot || slot.drainedAt) throw Error("Missing machine mailbox");
-        await tx
-          .update(mail)
-          .set({
-            drainedAt: sql`clock_timestamp()`,
-            dueAt: null,
-            claimUntil: null,
-            claimToken: null,
-          })
-          .where(eq(mail.id, slot.id));
-      }
       r.disposition = "stale";
     }
     const finished = !m.recipients.some((r) => r.disposition === "pending");

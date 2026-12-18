@@ -1,7 +1,8 @@
 import { getColumns } from "drizzle-orm";
 import { runtimeStateStreamCursors } from "@/server/db/schema";
 import { createWireframe, wireframeCopy } from "@/lib/wireframe/model";
-import { CommandAckLostError } from "@/server/runtime/command-errors";
+import { SessionSupersededError } from "@/server/runtime/session-authority";
+import { CommandAckLostError, CommandNotDispatchedError } from "@/server/runtime/command-errors";
 import type { RawData as WsRawData } from "ws";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "../helpers/runtime-test-websocket";
@@ -52,6 +53,7 @@ import { publishInsertedTaskEvent } from "@/server/engine/events";
 import { publishCommittedTaskMutation } from "@/server/engine/user-signals";
 import {
   invalidateRuntimeSocketAuthority,
+  stubRuntimeSocketForTests,
   resetRuntimeConnectionsForTests,
   sendCommandWithAck,
 } from "@/server/runtime/connection";
@@ -112,8 +114,8 @@ function command(commandId: string, agentId: number): ControlPlaneToRuntimeMessa
       String(agentId),
       "test",
       true,
-      0,
-      "550e8400-e29b-41d4-a716-446655440000",
+      TEST_EXECUTION_IDENTITY.executionGeneration,
+      TEST_EXECUTION_IDENTITY.spawnIncarnationId,
     ),
   };
 }
@@ -384,7 +386,11 @@ describe("post-handshake authority and server-issued sequence identity", () => {
     }
   });
 
-  it("rejects stale writes, publication effects, commands, and ACK completion when a connection id is reused", async () => {
+  it.each(["open", "closing"] as const)(
+    "rejects stale writes, publication effects, commands, and ACK completion when a connection id is reused (%s transport)",
+    checkReusedConnection,
+  );
+  async function checkReusedConnection(transport: "open" | "closing") {
     const { db, pglite } = await createTestDatabase();
     const observed: RuntimeSignalContext[] = [];
     const { port, close } = await startRuntimeWsTestServer({
@@ -435,10 +441,7 @@ describe("post-handshake authority and server-issued sequence identity", () => {
         undefined,
         oldCtx.sessionAuthority,
       );
-      const pendingOldOutcome = pendingOldAck.then(
-        () => "resolved" as const,
-        () => "rejected" as const,
-      );
+      const pendingOldOutcome = pendingOldAck.catch((error: Error) => error);
       await waitFor(() => oldReceivedCommands.length === 1, {
         timeout: 5_000,
         message: "first socket never received its pending command",
@@ -469,7 +472,15 @@ describe("post-handshake authority and server-issued sequence identity", () => {
         },
         { timeout: 5_000, message: "replacement reused-id handshake did not take sequence 2" },
       );
-      expect(await pendingOldOutcome).toBe("rejected");
+      const lost = await pendingOldOutcome;
+      expect(lost).toBeInstanceOf(CommandAckLostError);
+      expect(lost).toMatchObject({
+        name: "CommandAckLostError",
+        message: `Runtime socket invalidated: superseded by a newer connection for runtime ${runtimeId}`,
+        runtimeId,
+        commandId: oldReceivedCommands[0],
+        commandType: "StopAgent",
+      });
 
       currentSocket.send(JSON.stringify(signalEnvelope(noEffectSignal())));
       await waitFor(() => observed.length === 2, {
@@ -572,8 +583,15 @@ describe("post-handshake authority and server-issued sequence identity", () => {
       // transaction cannot commit as sent.
       const authority = currentCtx.sessionAuthority;
       const fenceErrors: Error[] = [];
-      await expect(
-        sendCommandWithAck(
+      const selected = stubRuntimeSocketForTests(runtimeId);
+      if (!selected) throw new Error("Missing selected socket");
+      // Separate revocation of authority from the transport entering CLOSING.
+      // Hold just this close call; invalidation and the send fence run normally.
+      const closeSpy = vi.spyOn(selected, "close");
+      if (transport === "open") closeSpy.mockReturnValueOnce(undefined);
+      const write = vi.spyOn(selected, "send");
+      try {
+        const refused = sendCommandWithAck(
           runtimeId,
           command(ulid(), workerAgentId),
           5_000,
@@ -588,6 +606,9 @@ describe("post-handshake authority and server-issued sequence identity", () => {
               authority.activeConnectionSeq,
               "replaced during dispatch fence",
             );
+            expect(selected.readyState).toBe(
+              transport === "open" ? WebSocket.OPEN : WebSocket.CLOSING,
+            );
             try {
               dispatch();
             } catch (error) {
@@ -595,10 +616,27 @@ describe("post-handshake authority and server-issued sequence identity", () => {
               throw error;
             }
           },
-        ),
-      ).rejects.toThrow(/expected session/);
-      expect(fenceErrors).toHaveLength(1);
-      expect(fenceErrors[0]).not.toBeInstanceOf(CommandAckLostError);
+        );
+        if (transport === "open") {
+          await expect(refused).rejects.toThrow(/expected session/);
+          expect(fenceErrors[0]).toBeInstanceOf(SessionSupersededError);
+        } else {
+          await expect(refused).rejects.toMatchObject({
+            name: "CommandNotDispatchedError",
+            sessionUnavailable: true,
+            message: "Runtime not connected: " + runtimeId,
+          });
+          expect(fenceErrors[0]).toBeInstanceOf(CommandNotDispatchedError);
+        }
+        expect(closeSpy).toHaveBeenCalledOnce();
+        expect(fenceErrors).toHaveLength(1);
+        expect(fenceErrors[0]).not.toBeInstanceOf(CommandAckLostError);
+        await expect(refused).rejects.toBe(fenceErrors[0]);
+        expect(write).not.toHaveBeenCalled();
+      } finally {
+        closeSpy.mockRestore();
+        write.mockRestore();
+      }
       expect(currentReceivedCommands).toHaveLength(commandsBeforeStaleDispatch + 2);
     } finally {
       oldSocket?.terminate();
@@ -606,7 +644,7 @@ describe("post-handshake authority and server-issued sequence identity", () => {
       await close();
       await destroyTestDatabase(pglite);
     }
-  });
+  }
 });
 
 it.each(["DevServerStarted", "WireframePresented"] as const)(

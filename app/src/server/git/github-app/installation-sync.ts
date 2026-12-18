@@ -1,3 +1,4 @@
+import { readRegisteredForgeApp } from "@/server/e2e/forge-network";
 import {
   installationLockSql,
   appEpoch,
@@ -402,7 +403,8 @@ async function fetchState(
     const minter = deps.minter ?? getForgeTokenMinter();
     const read = async () => {
       await beforeSend();
-      return (await minter.getApp?.(deps.signal, deps.fence)) ?? null;
+      const getApp = async () => (await minter.getApp?.(deps.signal, deps.fence)) ?? null;
+      return readRegisteredForgeApp(String(installationId), getApp) ?? getApp();
     };
     app = !minter.getApp
       ? null

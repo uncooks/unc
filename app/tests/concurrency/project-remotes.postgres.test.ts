@@ -1177,100 +1177,160 @@ describePostgres("project remote storage", () => {
     expect(await readProjectRemote(db, b)).toMatchObject({ state: "retired" });
   });
 
+  async function observationFixture(provider: "github" | "gitlab", rawFixture = false) {
+    const { db } = first;
+    const isGitlab = provider === "gitlab";
+    const signingKey = isGitlab ? `whsec_${Buffer.alloc(32, 7).toString("base64")}` : "hook-value";
+    const { manifest, proof } = await populated(
+      null,
+      isGitlab
+        ? {
+            origin: "https://gitlab.example",
+            hookSecret: signingKey,
+            membershipExpiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+          }
+        : undefined,
+    );
+    await db
+      .update(projects)
+      .set({ forgeAutomation: null, webhookCutoverIntegrationId: null })
+      .where(eq(projects.id, owner.projectId));
+    const { baseline } = await offlineBackfill(db, manifest, dry);
+    await offlineBackfill(db, manifest, { mode: "apply", baseline, cutoverReady: true });
+    await offlineBackfill(db, manifest, { mode: "verify", baseline });
+    const remote = must(await originalWebhookRemote(db, owner), "installed original hook");
+    expect(remote.forgeAutomation).toBeNull();
+    const actorUserId = await seedRemoteAdmin();
+    const registrar = must(remote.webhookCredentialWitness, "migrated registrar");
+    // The installed secret still authenticates facts when the PAT loses project access.
+    await setGitPatAccess(db, {
+      accountId: owner.accountId,
+      actorUserId,
+      integrationId: registrar.integrationId,
+      lifecycleRevision: registrar.lifecycleRevision,
+      accessRevision: registrar.accessRevision,
+      access: { mode: "selected_projects", projectIds: ["two"] },
+    });
+
+    const { url } = proof.current.webhook.callback;
+    const target = {
+      ...owner,
+      remoteId: remote.id,
+      provider,
+      origin: remote.origin,
+      repoUrl: remote.repoUrl,
+      forgeRepoId: "42",
+    };
+    const consumer = createForgeRemoteIngress();
+
+    const send = (id: string, event: string, body: JsonValue, key = signingKey) =>
+      receiveRemoteWebhook(
+        signedRepositoryEvent(provider, url, JSON.stringify(body), key, id, event),
+        { kind: "legacy", projectId: owner.projectId },
+        {
+          db,
+          delivery: {
+            ingest(db, input, handler) {
+              // Exercise an authenticated GitLab receipt persisted without message evidence.
+              if (rawFixture) delete input.signedGitlabMessage;
+              return remoteHookDelivery.ingest(db, input, handler);
+            },
+          },
+          consumer,
+          upgrade: vi.fn().mockResolvedValue(undefined),
+        },
+      );
+    const observedAt = new Date();
+    const repoFields: JsonObject = isGitlab
+      ? { project: { id: 42, web_url: remote.repoUrl } }
+      : { repository: { id: 42, html_url: remote.repoUrl, pushed_at: observedAt.toISOString() } };
+    const headSha = "a".repeat(40);
+    const push = {
+      ...repoFields,
+      before: "b".repeat(40),
+      after: headSha,
+      checkout_sha: headSha,
+      event_created_at: observedAt.toISOString(),
+    };
+    const tag = {
+      ...repoFields,
+      before: "0".repeat(40),
+      after: headSha,
+      checkout_sha: headSha,
+      ref: "refs/tags/v1",
+    };
+    const tagEvent = isGitlab ? "Tag Push Hook" : "push";
+    return {
+      db,
+      isGitlab,
+      registrar,
+      remote,
+      actorUserId,
+      target,
+      send,
+      observedAt,
+      repoFields,
+      headSha,
+      push,
+      tag,
+      tagEvent,
+    };
+  }
+
+  it("retains raw GitLab tag evidence only through temporary converter preflight and fact expiry", async () => {
+    const { db, send, tag, tagEvent, target } = await observationFixture("gitlab", true);
+    expect(await (await send("tag", tagEvent, tag)).json()).toEqual({ status: "admitted" });
+    const [row] = await db.select().from(integrationInbox);
+    const fact = must(row, "raw tag");
+    const now = new Date(Date.now() + 25 * 3600000);
+    const preflight = () =>
+      first.query(readFileSync("scripts/gitlab-tag-replay-preflight.sql", "utf8"));
+    for (const stage of ["pending", "handed_off"]) {
+      if (stage === "handed_off")
+        expect(
+          await db.transaction((tx) =>
+            handoffStagedForgeRepositoryFact(tx, target, fact.id, () => Promise.resolve()),
+          ),
+        ).toBe(true);
+      expect(await expireRemoteHookDeliveries(db, { now })).toBe(0);
+      expect(await db.$count(webhookDeliveries, eq(webhookDeliveries.deliveryId, "tag"))).toBe(1);
+      expect(await preflight()).toEqual([]);
+    }
+    await first.query(
+      "update webhook_deliveries set delivery_id='missing' where delivery_id='tag'",
+    );
+    expect(await preflight()).toEqual([{ id: fact.id, project_id: target.projectId }]);
+    await first.query(
+      "update webhook_deliveries set delivery_id='tag' where delivery_id='missing'",
+    );
+    expect((await runTasklessExpiry(db, { tables: ["integration_inbox"], now })).deleted).toBe(1);
+    expect(await expireRemoteHookDeliveries(db, { now })).toBe(1);
+  });
+
   it.each(["github", "gitlab"] as const)(
     "isolates signed %s tag, push and CI observations from scalar workers",
     async (provider) => {
-      const { db } = first;
-      const isGitlab = provider === "gitlab";
-      const signingKey = isGitlab
-        ? `whsec_${Buffer.alloc(32, 7).toString("base64")}`
-        : "hook-value";
-      const { manifest, proof } = await populated(
-        null,
-        isGitlab
-          ? {
-              origin: "https://gitlab.example",
-              hookSecret: signingKey,
-              membershipExpiresAt: new Date(Date.now() + 86_400_000).toISOString(),
-            }
-          : undefined,
-      );
-      await db
-        .update(projects)
-        .set({ forgeAutomation: null, webhookCutoverIntegrationId: null })
-        .where(eq(projects.id, owner.projectId));
-      const { baseline } = await offlineBackfill(db, manifest, dry);
-      await offlineBackfill(db, manifest, { mode: "apply", baseline, cutoverReady: true });
-      await offlineBackfill(db, manifest, { mode: "verify", baseline });
-      const remote = must(await originalWebhookRemote(db, owner), "installed original hook");
-      expect(remote.forgeAutomation).toBeNull();
-      const actorUserId = await seedRemoteAdmin();
-      const registrar = must(remote.webhookCredentialWitness, "migrated registrar");
-      // The installed secret still authenticates facts when the PAT loses project access.
-      await setGitPatAccess(db, {
-        accountId: owner.accountId,
+      const {
+        db,
+        isGitlab,
+        registrar,
+        remote,
         actorUserId,
-        integrationId: registrar.integrationId,
-        lifecycleRevision: registrar.lifecycleRevision,
-        accessRevision: registrar.accessRevision,
-        access: { mode: "selected_projects", projectIds: ["two"] },
-      });
-
-      const { url } = proof.current.webhook.callback;
-      const target = {
-        ...owner,
-        remoteId: remote.id,
-        provider,
-        origin: remote.origin,
-        repoUrl: remote.repoUrl,
-        forgeRepoId: "42",
-      };
-      const consumer = createForgeRemoteIngress();
-      let legacy = true;
-      const send = (id: string, event: string, body: JsonValue, key = signingKey) =>
-        receiveRemoteWebhook(
-          signedRepositoryEvent(provider, url, JSON.stringify(body), key, id, event),
-          { kind: "legacy", projectId: owner.projectId },
-          {
-            db,
-            delivery: {
-              ingest(db, input, handler) {
-                // Exercise an authenticated GitLab receipt persisted without message evidence.
-                if (isGitlab && id === "tag" && legacy) delete input.signedGitlabMessage;
-                return remoteHookDelivery.ingest(db, input, handler);
-              },
-            },
-            consumer,
-            upgrade: vi.fn().mockResolvedValue(undefined),
-          },
-        );
-      const observedAt = new Date();
-      const repoFields: JsonObject = isGitlab
-        ? { project: { id: 42, web_url: remote.repoUrl } }
-        : { repository: { id: 42, html_url: remote.repoUrl, pushed_at: observedAt.toISOString() } };
-      const headSha = "a".repeat(40);
-      const push = {
-        ...repoFields,
-        before: "b".repeat(40),
-        after: headSha,
-        checkout_sha: headSha,
-        event_created_at: observedAt.toISOString(),
-      };
-      const tag = {
-        ...repoFields,
-        before: "0".repeat(40),
-        after: headSha,
-        checkout_sha: headSha,
-        ref: "refs/tags/v1",
-      };
-      const tagEvent = isGitlab ? "Tag Push Hook" : "push";
+        target,
+        send,
+        observedAt,
+        repoFields,
+        headSha,
+        push,
+        tag,
+        tagEvent,
+      } = await observationFixture(provider);
       const invalidKey = isGitlab
         ? `whsec_${Buffer.alloc(32, 8).toString("base64")}`
         : "wrong secret";
       expect((await send("bad-tag", tagEvent, tag, invalidKey)).status).toBe(401);
       expect(await db.$count(integrationInbox)).toBe(0);
       expect(await (await send("tag", tagEvent, tag)).json()).toEqual({ status: "admitted" });
-      legacy = false;
       expect(await (await send("tag", tagEvent, tag)).json()).toEqual({ status: "duplicate" });
       expect(
         await (
@@ -1495,29 +1555,10 @@ describePostgres("project remote storage", () => {
         );
       const expireTransport = () =>
         expireRemoteHookDeliveries(db, { now: new Date(Date.now() + 25 * 3600000) });
-      const preflight = () =>
-        first.query(readFileSync("scripts/gitlab-tag-replay-preflight.sql", "utf8"));
-      const retryLegacy = async () => {
-        await expireTransport();
-        expect(await preflight()).toEqual([]);
-        expect(await (await send("tag", tagEvent, tag)).json()).toEqual({ status: "duplicate" });
-      };
-      if (isGitlab) {
-        expect(await preflight()).toEqual([]);
-        await first.query(
-          "update webhook_deliveries set delivery_id='missing' where delivery_id='tag'",
-        );
-        expect(await preflight()).toEqual([{ id: storedTag.id, project_id: target.projectId }]);
-        await first.query(
-          "update webhook_deliveries set delivery_id='tag' where delivery_id='missing'",
-        );
-        await retryLegacy();
-      }
       await expect(handoff(true)).rejects.toThrow("force handoff rollback");
       expect(await handoff(false)).toBe(true);
       expect(await handoff(false)).toBe(false);
-      if (isGitlab) await retryLegacy();
-      else
+      if (!isGitlab)
         expect(await (await send("tag-copy", tagEvent, tag)).json()).toEqual({
           status: "duplicate",
         });
@@ -1587,7 +1628,7 @@ describePostgres("project remote storage", () => {
         ).deleted,
       ).toBe(4);
       await expireTransport();
-      expect(await db.$count(webhookDeliveries, eq(webhookDeliveries.deliveryId, "tag"))).toBe(0);
+      expect(await db.$count(webhookDeliveries)).toBe(0);
     },
   );
 
@@ -2813,10 +2854,10 @@ describePostgres("project remote storage", () => {
     });
   }
 
-  const historicalReplay = {
+  const liveReplay = {
     status: "settled",
-    decision: "deduped",
-    reason: "forge_semantic_duplicate",
+    decision: "ignored",
+    reason: "subject_already_routed",
   } as const;
 
   async function processFreshForge(
@@ -3362,7 +3403,7 @@ describePostgres("project remote storage", () => {
       );
       const { nativePrior } = fixture;
       expect((await native("issues", nativePrior.body, nativePrior.deliveryId)).status).toBe(200);
-      expect(await processFreshForge("github.issue.updated", historicalReplay)).toBe(1);
+      expect(await processFreshForge("github.issue.updated", liveReplay)).toBe(1);
       const nativeTasks = await db.select().from(tasks).where(eq(tasks.projectId, empty.projectId));
       expect(nativeTasks).toHaveLength(1);
       expect(nativeTasks[0]).toMatchObject({
@@ -3899,7 +3940,7 @@ describePostgres("project remote storage", () => {
       expect((await direct("issues", fixture.prior.body, fixture.prior.deliveryId)).status).toBe(
         200,
       );
-      expect(await processFreshForge("github.issue.updated", historicalReplay)).toBe(1);
+      expect(await processFreshForge("github.issue.updated", liveReplay)).toBe(1);
       expect(
         await db.select().from(tasks).where(eq(tasks.projectId, owner.projectId)),
       ).toHaveLength(3);

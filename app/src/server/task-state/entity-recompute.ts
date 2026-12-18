@@ -333,7 +333,7 @@ const sendingGitlabFailure = (mr: SQL, requestId: SQL) => sql`EXISTS (
 
           AND (i.access_target#>>'{frozen,fingerprint}' IS NOT NULL OR EXISTS (
             SELECT 1 FROM jsonb_array_elements(i.access_target#>'{frozen,recipients}') recipient
-            WHERE recipient->>'disposition'='pending' AND (recipient ? 'inputId' OR recipient ? 'mailboxId')
+            WHERE recipient->>'disposition'='pending' AND recipient ? 'inputId'
           ))
       )`;
 

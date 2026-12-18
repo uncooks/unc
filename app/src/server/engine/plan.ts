@@ -1324,6 +1324,11 @@ async function prepareForks(
     throw new McpToolError("source agent session is not resumable yet");
   }
 
+  // A fork copies the source repository snapshot. A pending checkout
+  // handoff belongs exclusively to its requesting execution.
+  if (source.executionRepo?.kind === "git" && source.executionRepo.legacyPark)
+    throw new McpToolError("source checkout must finish resuming before it can be forked");
+
   // Reject coordinator/manager roles — only workers can be forked
   const taskRows = await db.select().from(tasks).where(eq(tasks.id, session.taskId)).limit(1);
   const task = taskRows[0];

@@ -23,7 +23,13 @@ import { resolveGitCredential, setGitCredentialResolverForTests } from "@/server
 import { restoreRuntimeRelayError } from "@/server/replica/runtime";
 import { RuntimeDrainingError } from "@/server/runtime/command-errors";
 import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
-import { authorityForRuntime, markRuntimeReady } from "@/server/runtime/connection";
+import * as commands from "@/server/runtime/commands";
+import {
+  isRuntimeConnected,
+  runtimeHasCapability,
+  authorityForRuntime,
+  markRuntimeReady,
+} from "@/server/runtime/connection";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { handleRuntimeSignal } from "@/server/runtime/signals";
@@ -37,7 +43,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { installTestCodeTarget } from "../helpers/code-target";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
-import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import {
+  checkedSpyOn,
+  acceptRuntimeCommand,
+  runSendBoundary,
+} from "../helpers/runtime-command-mocks";
 import { createTestRuntime, setRuntimeStateStream } from "../helpers/runtime-fixtures";
 import {
   TEST_STREAM_EPOCH,
@@ -46,28 +56,15 @@ import {
   testSignalContext,
 } from "../helpers/runtime-signal";
 
-vi.mock("@/server/runtime/connection", async (original) => {
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(
-    await original<typeof import("@/server/runtime/connection")>(),
-    {
-      runtimeHasCapability: vi.fn(() => true),
-    },
-  );
-});
-vi.mock("@/server/runtime/commands", async (original) => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await original<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-  };
-});
+vi.mock("@/server/runtime/connection", { spy: true });
+vi.mock("@/server/runtime/commands", { spy: true });
 let db: TestDb;
 let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
 beforeEach(async () => {
   ({ db, pglite } = await createTestDatabase());
-  vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
+  checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(acceptRuntimeCommand);
+  vi.mocked(isRuntimeConnected).mockReturnValue(true);
+  vi.mocked(runtimeHasCapability).mockReturnValue(true);
   vi.mocked(authorityForRuntime).mockImplementation((id) => sessionAuthority(id, `test:${id}`, 1));
 });
 afterEach(async () => {

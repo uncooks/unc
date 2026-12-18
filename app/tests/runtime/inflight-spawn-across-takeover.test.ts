@@ -53,6 +53,7 @@ import type { RawData as WsRawData } from "ws";
  * itself.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mockFixtureGitProbe, seedVerifiedGitAgents } from "../helpers/verified-git-execution";
 import WebSocket from "../helpers/runtime-test-websocket";
 import { and, eq } from "drizzle-orm";
 import { agents, events, runtimes, taskEffects } from "@/server/db/schema";
@@ -356,7 +357,10 @@ describe("in-flight SpawnAgent across a takeover", () => {
     const { db, pglite } = await createTestDatabase();
     const { port, close, settle } = await startRuntimeWsTestServer();
     try {
-      const { runtimeId, apiKey, workerAgentId, taskId } = await seedFixture(db);
+      const fixture = await seedFixture(db);
+      const { runtimeId, apiKey, workerAgentId, taskId } = fixture;
+      await seedVerifiedGitAgents(db, fixture, [workerAgentId]);
+      await mockFixtureGitProbe();
       await makeResumable(db, workerAgentId);
 
       const peerA = await openPeer(port, { autoAck: false });

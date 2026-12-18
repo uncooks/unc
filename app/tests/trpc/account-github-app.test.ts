@@ -1,4 +1,5 @@
 import type { JsonValue } from "@/lib/json-value";
+import { registerForgeE2eOrigin } from "@/server/e2e/forge-network";
 import { clearGithubAppMetadataCache, githubAppPublicView } from "@/server/git/github-app/view";
 import { githubAppEventAvailability } from "@/server/git/github-app/capabilities";
 import { remoteConnections } from "@/server/git/remote-connection";
@@ -1421,6 +1422,65 @@ describe("GitHub App capability snapshots across replicas", () => {
     await linkGithub(userId, "gho_owner");
     await setup(await stateFor());
   }
+
+  it("keeps instance metadata on the launcher and pairs installation diagnostics by ID", async () => {
+    await bind();
+    vi.stubEnv("E2E_DB", "pglite");
+    vi.stubEnv("UNC_FORGE_FAKE", "1");
+    const launcher = "https://127.0.0.1:9443";
+    vi.stubEnv("UNC_E2E_FORGE_OAUTH_ORIGIN", launcher);
+    const origin = "http://127.0.0.1:9800";
+    registerForgeE2eOrigin(42, origin);
+    registerForgeE2eOrigin(43, "http://127.0.0.1:9801");
+    const requests: { url: string; authenticated: boolean }[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      requests.push({ url, authenticated: new Headers(init?.headers).has("authorization") });
+      if (url === origin + "/app/installations/42") {
+        return Promise.resolve(
+          Response.json({
+            id: 42,
+            account: { login: "acme", type: "Organization" },
+            repository_selection: "selected",
+            suspended_at: null,
+            permissions: { checks: "read" },
+          }),
+        );
+      }
+      if (url !== origin + "/app" && url !== launcher + "/app")
+        return Promise.reject(new Error("Unexpected fixture request"));
+      const instance = url === launcher + "/app";
+      return Promise.resolve(
+        Response.json({
+          id: 1,
+          slug: "fixture",
+          owner: { login: "acme", type: "Organization" },
+          name: instance ? "Launcher" : "Registered Forge",
+          html_url: "https://github.com/apps/fixture",
+          events: instance ? ["push"] : ["pull_request", "issues", "check_run"],
+          permissions: instance ? { contents: "write" } : { checks: "read" },
+        }),
+      );
+    });
+
+    expect(await githubAppPublicView(db)).toMatchObject({
+      name: "Launcher",
+      events: ["push"],
+      metadataError: null,
+    });
+    expect(requests).toEqual([
+      { url: launcher + "/app", authenticated: true },
+      { url: origin + "/app/installations/42", authenticated: false },
+      { url: origin + "/app", authenticated: false },
+    ]);
+    expect((await installation()).config).toMatchObject({
+      capabilities: {
+        events: ["pull_request", "issues", "check_run"],
+        appPermissions: { checks: "read" },
+        permissions: { checks: "read" },
+      },
+    });
+  });
 
   it("a fresh sync is not undone by a later view (audit F18)", async () => {
     await bind();

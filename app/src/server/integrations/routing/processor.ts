@@ -64,7 +64,7 @@ import {
   type HumanTextAttachments,
 } from "@/server/engine/human-text-attachments";
 import { RoutingIdentityChanged } from "./settlement-errors";
-import { routeIdentityHold, expireStagedIdentities } from "./identity-holds";
+import { routeIdentityHold, expireStagedIdentities, expireLeasedHold } from "./identity-holds";
 import {
   effectiveInbox,
   loadEffectiveInbox,
@@ -774,6 +774,7 @@ async function processClaimedIntegrationDeliveryInternal(
     try {
       if (lane === "staged-forge") {
         if (!remoteRoutingEvidence(inbox)) throw new RoutingRefusal("destination_access_revoked");
+        if (isHeldRoute(delivery) && (await expireLeasedHold(db, inbox, delivery))) return;
         if (
           delivery.status === "held" ||
           delivery.decisionKey ||
@@ -1326,12 +1327,13 @@ function createRoutingDeliveryJob(
     claim: (owner, { limit, now }, signal) =>
       routingWorkerBoundary(async () => {
         if (lane === "staged-forge") {
-          await expireStagedIdentities(db, limit);
+          await expireStagedIdentities(db, limit, signal);
           signal?.throwIfAborted();
         }
         const claimed = await claimDueRows(owner, claim, {
           limit,
           now,
+          signal: lane === "staged-forge" ? signal : undefined,
           handleSettlements: (settle, hasLeases) => settleSuppressed(owner, hasLeases, settle),
         });
         // Expired-lease completion can exhaust the retry budget. Never make

@@ -89,7 +89,12 @@ import {
 } from "@/server/integrations/forge/authority";
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
-import { defineDispatchPolicy } from "@/server/runtime/dispatch-policy";
+import { dispatchPolicySchema } from "@/server/runtime/dispatch-policy-schema";
+import {
+  defineDispatchPolicy,
+  executeDispatchOwnerPolicy,
+  type DispatchPolicy,
+} from "@/server/runtime/dispatch-policy";
 import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
 import { resolveProjectRepositoryId } from "@/server/git/connection";
 import { CoverageChangedError } from "@/server/git/connection";
@@ -218,6 +223,7 @@ export interface HookCleanupLeaseOwner {
   deletion?: boolean;
 }
 interface ProviderSnapshot {
+  probeOwner?: DispatchPolicy;
   reply?: boolean;
   replyDeletion?: { requestId: string; token: string };
   ciRead?: CiReadFence | RequestFence;
@@ -1795,6 +1801,7 @@ const providerDispatchPolicy = defineDispatchPolicy(
       id: z.string(),
     }),
     snapshot: z.object({
+      probeOwner: dispatchPolicySchema.optional(),
       setupActor: setupActorSchema.optional(),
       frozenForgeAuthority: forgeFrozenAuthoritySchema.optional(),
       accountId: z.string(),
@@ -1892,6 +1899,11 @@ const providerDispatchPolicy = defineDispatchPolicy(
               : undefined;
             await assertCoverageFence(tx, coverageFence);
             await assertProviderRuntime(tx, runtime, snapshot.accountId, maintenance?.runId);
+            if (snapshot.probeOwner) {
+              if (op.type !== "probe" || snapshot.probeOwner.kind !== "repo-fetch-owner")
+                throw new CommandNotDispatchedError("Invalid repository probe owner");
+              await executeDispatchOwnerPolicy(tx, snapshot.probeOwner);
+            }
             // A cleanup's frozen target may be a repository the project left; its
             // persisted owner still names the project whose deletion refuses the send.
             // Project before journal owner, as every cleanup claim and registration locks them.

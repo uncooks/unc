@@ -35,6 +35,15 @@ export function fixtureGitProbe(this: RuntimeGitProvider) {
   });
 }
 
+export async function mockFixtureGitProbe() {
+  const { onTestFinished, vi } = await import("vitest");
+  const { RuntimeGitProvider } = await import("@/server/git/provider");
+  const probe = vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(fixtureGitProbe);
+  onTestFinished(() => {
+    probe.mockRestore();
+  });
+}
+
 interface GitBinding {
   repoUrl: string;
   verifiedOwner: VerifiedRepositoryOwner;
@@ -75,7 +84,7 @@ export function verifiedGitExecution(projectId: string, binding: GitBinding = FI
 
 export async function seedVerifiedGitAgents(
   db: AppDb,
-  scaffold: ScaffoldResult,
+  scaffold: Pick<ScaffoldResult, "projectId" | "taskId">,
   agentIds: number[],
   binding: GitBinding = FIXTURE_GIT_ROUTE,
 ): Promise<void> {

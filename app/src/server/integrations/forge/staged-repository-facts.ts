@@ -192,18 +192,6 @@ export async function stageForgeRepositoryFact(
   if (payload.kind === "tag") {
     if (reservation?.phase === "reserve") return "duplicate";
     if (payload.providerTime) {
-      // A retained SHA-only key proves replay only when its body also proves the revision.
-      const [legacy] = await tx
-        .select({ hash: inbox.payloadHash })
-        .from(inbox)
-        .where(
-          and(
-            ownership(target),
-            eq(inbox.provider, target.provider),
-            eq(inbox.occurrenceId, rowKey(semanticKeyFor(key))),
-          ),
-        );
-      if (legacy?.hash === contentHash(key)) return "duplicate";
       key = JSON.stringify([key, "push", payload.providerTime]);
     } else if (target.provider === "gitlab" && source.kind === "direct" && signedGitlabId) {
       // Message identity is local to this signed hook, not a cross-hook push ID.

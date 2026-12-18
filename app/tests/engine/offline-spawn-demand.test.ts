@@ -1,3 +1,4 @@
+import { mockFixtureGitProbe, seedVerifiedGitAgents } from "../helpers/verified-git-execution";
 import { AUTO_START_MAX } from "@/server/engine/auto-start-budget";
 import { EFFECT_HANDLERS, type EffectHandlerResult } from "@/server/task-state/effects/routing";
 import { resetCounterForUserAction } from "@/server/engine/system-input-counter";
@@ -22,18 +23,20 @@ import { ulid } from "ulid";
 import { armAgentSpawnRepairInTransaction } from "@/server/engine/spawn-repair";
 import { must } from "../helpers/assert";
 
-vi.mock("@/server/runtime/connection", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
-  authorityForRuntime: vi.fn(() => null),
-  isRuntimeConnected: vi.fn(() => true),
-  runtimeHasCapability: vi.fn(() => true),
-}));
+vi.mock("@/server/runtime/connection", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/server/runtime/connection")>();
+  vi.spyOn(actual, "authorityForRuntime").mockReturnValue(null);
+  vi.spyOn(actual, "isRuntimeConnected").mockImplementation(
+    (id) => actual.authorityForRuntime(id)?.runtimeId === id,
+  );
+  vi.spyOn(actual, "runtimeHasCapability").mockReturnValue(true);
+  return actual;
+});
 vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await importOriginal<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(),
-  };
+  const { checkedSpyOn } = await import("../helpers/runtime-command-mocks");
+  const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
+  checkedSpyOn(actual, "sendRuntimeCommand");
+  return actual;
 });
 
 import { authorityForRuntime } from "@/server/runtime/connection";
@@ -86,6 +89,8 @@ const agentRow = async (id: number) =>
 async function offlineWorker(purpose: "pending_input" | "runtime_reconnect" = "pending_input") {
   const s = await scaffoldTask(db, { withWorker: true, workerState: "unknown" });
   const worker = must(s.worker, "worker");
+  await seedVerifiedGitAgents(db, s, [worker.id]);
+  await mockFixtureGitProbe();
   await db
     .update(agents)
     .set({ runtimeId: null, sessionId: null, pid: null })
@@ -149,13 +154,15 @@ async function offlineWorker(purpose: "pending_input" | "runtime_reconnect" = "p
   await db.update(taskEffects).set({ availableAt: NOW }).where(eq(taskEffects.id, parent.id));
   return { ...s, workerId: worker.id, runtimeId, parentId: parent.id };
 }
-async function online(runtimeId: string, now = NOW) {
-  const session = { runtimeId, connectionId: "offline-demand-session", activeConnectionSeq: 1 };
+async function online(
+  runtimeId: string,
+  now = NOW,
+  session = { runtimeId, connectionId: "offline-demand-session", activeConnectionSeq: 1 },
+) {
   await connectTestRuntime(db, runtimeId, { now, session });
   await db.update(runtimes).set({ connectedAt: now }).where(eq(runtimes.id, runtimeId));
-  vi.mocked(authorityForRuntime).mockReturnValue(
-    sessionAuthority(runtimeId, session.connectionId, 1),
-  );
+  const authority = sessionAuthority(runtimeId, session.connectionId, session.activeConnectionSeq);
+  vi.mocked(authorityForRuntime).mockImplementation((id) => (id === runtimeId ? authority : null));
 }
 async function offline(runtimeId: string) {
   await db
@@ -574,10 +581,7 @@ describe("offline spawn demand", () => {
     const takeover = vi.fn(async (effect: Awaited<ReturnType<typeof effectRow>>) => {
       expect(effect).toMatchObject({ attemptState: "dispatched", autoStartChargedAt: NOW });
       expect((await agentRow(f.workerId)).autoStartCount).toBe(AUTO_START_MAX);
-      await connectTestRuntime(db, f.runtimeId, { now: NOW, session: replacement });
-      vi.mocked(authorityForRuntime).mockReturnValue(
-        sessionAuthority(f.runtimeId, replacement.connectionId, replacement.activeConnectionSeq),
-      );
+      await online(f.runtimeId, NOW, replacement);
     });
     const sendRuntime = vi.mocked(sendRuntimeCommand);
     const send = must(sendRuntime.getMockImplementation(), "runtime send implementation");
@@ -726,7 +730,12 @@ describe("offline spawn demand", () => {
       now: recoveredAt,
       availableAt: recoveredAt,
       predicate: eq(taskEffects.state, "ambiguous"),
-      changes: { attemptState: "claimed", dispatchedAt: null },
+      changes: {
+        attemptState: "claimed",
+        dispatchedAt: null,
+        dispatchConnectionSeq: null,
+        dispatchInstanceId: null,
+      },
     });
     expect(await runEffectSweep(db, { effectIds: [f.childId], now: recoveredAt })).toMatchObject({
       ambiguous: 1,

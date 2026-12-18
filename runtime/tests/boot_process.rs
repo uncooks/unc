@@ -16,6 +16,43 @@ mod trustee;
 const ID: &str = "01TEST00000000000000000000";
 const T: Duration = Duration::from_secs(8);
 
+#[tokio::test]
+async fn claude_resume_sender_needs_no_node_and_stays_live_for_peer_check() {
+    use std::process::Stdio;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use unc_runtime::adapter::claude::RESUME_HOOK_ARG;
+
+    let root = tempfile::tempdir().unwrap();
+    let socket = root.path().join("start");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let mut helper = tokio::process::Command::new(env!("CARGO_BIN_EXE_unc"))
+        .arg(RESUME_HOOK_ARG)
+        .arg(&socket)
+        .env_clear()
+        .env("PATH", root.path())
+        .stdin(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let event = br#"{"hook_event_name":"SessionStart","source":"resume"}"#;
+    tokio::time::timeout(T, async {
+        helper.stdin.take().unwrap().write_all(event).await.unwrap();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, event);
+        assert_eq!(
+            stream.peer_cred().unwrap().pid(),
+            Some(helper.id().unwrap() as i32)
+        );
+        assert!(helper.try_wait().unwrap().is_none());
+        drop(stream);
+        assert!(helper.wait().await.unwrap().success());
+    })
+    .await
+    .unwrap();
+}
+
 struct Fixture {
     root: tempfile::TempDir,
     workdir: PathBuf,

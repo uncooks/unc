@@ -5118,7 +5118,7 @@ describe("forge per-head CI settlement journeys", () => {
           external: { failure: { disposition: "access" } },
         });
         expect(mint).toHaveBeenCalledWith(4242, {
-          binding: { accountId: task.accountId, epoch: 0, integrationId },
+          binding: { accountId: task.accountId, integrationId, epoch: 0 },
           repositoryIds: [17],
           permissions: {
             pull_requests: "read",
