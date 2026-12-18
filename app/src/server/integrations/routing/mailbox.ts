@@ -10,6 +10,7 @@ import {
 import {
   deferUnresolvedScalarPrefix,
   retireParkedInput,
+  canonicalSubjectTuple,
   checkMailPosition,
   prepareMailAuthority,
   checkMailOwner,
@@ -478,7 +479,8 @@ export async function refuseMailboxDelivery(
   tx: Tx,
   entry: MailboxEntry,
   reason: string,
-): Promise<void> {
+  stagedExhaustion = false,
+) {
   const [delivery] = await tx
     .update(integrationInboxDeliveries)
     .set({
@@ -490,7 +492,14 @@ export async function refuseMailboxDelivery(
       pendingInputId: null,
       failureOwnerTaskId: null,
     })
-    .where(eq(integrationInboxDeliveries.id, entry.deliveryId))
+    .where(
+      and(
+        eq(integrationInboxDeliveries.id, entry.deliveryId),
+        stagedExhaustion
+          ? exactTuple(sql`integration_inbox_deliveries`, entry.deliveryId)
+          : undefined,
+      ),
+    )
     .returning();
   if (delivery?.canonicalDeliveryId) {
     const [slot] = await tx
@@ -499,23 +508,39 @@ export async function refuseMailboxDelivery(
       .where(
         and(
           eq(integrationSubjects.canonicalDeliveryId, delivery.canonicalDeliveryId),
+          stagedExhaustion ? canonicalSubjectTuple(delivery.canonicalDeliveryId) : undefined,
           eq(integrationSubjects.taskId, entry.taskId),
           eq(integrationSubjects.mailboxEntryId, entry.id),
         ),
       );
     if (slot && slot.winningContent?.correction !== true)
-      await settleDecisionRuntimeInput(tx, {
-        id: entry.id,
-        taskId: entry.taskId,
-        integrationDeliveryId: delivery.canonicalDeliveryId,
-        notificationId: null,
-      });
+      await settleDecisionRuntimeInput(
+        tx,
+        {
+          id: entry.id,
+          taskId: entry.taskId,
+          integrationDeliveryId: delivery.canonicalDeliveryId,
+          notificationId: null,
+        },
+        stagedExhaustion,
+      );
   }
-  if (delivery?.receiptId)
-    await tx
+  if (delivery?.receiptId) {
+    const update = tx
       .update(integrationReceipts)
-      .set({ decision: "refused", reason, taskId: delivery.taskId })
-      .where(eq(integrationReceipts.id, delivery.receiptId));
+      .set({ decision: "refused", reason, taskId: delivery.taskId });
+    const id = eq(integrationReceipts.id, delivery.receiptId);
+    if (!stagedExhaustion) await update.where(id);
+    else if (
+      !(
+        await update
+          .where(and(id, exactTuple(sql`integration_receipts`, delivery.receiptId)))
+          .returning({ id: integrationReceipts.id })
+      ).length
+    )
+      throw new RoutingRetry("mailbox_changed");
+  }
+  return delivery;
 }
 
 async function moveMailboxSubject(
@@ -523,6 +548,7 @@ async function moveMailboxSubject(
   inbox: InboxOccurrence,
   mailboxId: string,
   pendingInputId: string | null,
+  stagedExhaustion = false,
 ) {
   if (!inbox.subjectKey) return;
   await tx
@@ -530,6 +556,12 @@ async function moveMailboxSubject(
     .set({ pendingInputId, mailboxEntryId: null, handoff: "routed", updatedAt: dbNow() })
     .where(
       and(
+        stagedExhaustion
+          ? sql`ctid=(select ctid from integration_subjects
+          where (account_id,provider,connection_key,subject_key) >=
+            (${inbox.accountId},${inbox.provider},${routingSubjectNamespace(inbox)},${inbox.subjectKey})
+          order by account_id,provider,connection_key,subject_key limit 1)`
+          : undefined,
         eq(integrationSubjects.accountId, inbox.accountId),
         eq(integrationSubjects.provider, inbox.provider),
         eq(integrationSubjects.connectionKey, routingSubjectNamespace(inbox)),
@@ -898,29 +930,80 @@ const mailboxCursors = {
   "staged-forge": new WeakMap<AppDb, MailboxCursor>(),
 };
 
-function exhaustedMailboxCandidates(db: AppDb, after?: MailboxCursor) {
-  return db
-    .select({
-      id: taskInputMailbox.id,
-      sequence: taskInputMailbox.sequence,
-      taskId: taskInputMailbox.taskId,
-      deliveryId: taskInputMailbox.deliveryId,
-      retryGaveUpAt: taskInputMailbox.retryGaveUpAt,
-      lane: discoveryLaneSql(sql`(SELECT d.inbox_id FROM integration_inbox_deliveries d
+function exhaustedMailboxCandidates(db: AppDb, lane: RoutingDeliveryLane, after?: MailboxCursor) {
+  const fields = {
+    id: taskInputMailbox.id,
+    sequence: taskInputMailbox.sequence,
+    taskId: taskInputMailbox.taskId,
+    deliveryId: taskInputMailbox.deliveryId,
+    retryGaveUpAt: taskInputMailbox.retryGaveUpAt,
+  };
+  const predicate = and(
+    isNull(taskInputMailbox.drainedAt),
+    isNotNull(taskInputMailbox.retryGaveUpAt),
+    after
+      ? sql`(${taskInputMailbox.sequence}, ${taskInputMailbox.id}) > (${after.sequence}, ${after.id})`
+      : undefined,
+  );
+  const order = [asc(taskInputMailbox.sequence), asc(taskInputMailbox.id)];
+  if (lane === "scalar")
+    return db
+      .select({
+        ...fields,
+        lane: discoveryLaneSql(sql`(SELECT d.inbox_id FROM integration_inbox_deliveries d
         WHERE d.id = ${taskInputMailbox.deliveryId})`),
-    })
+      })
+      .from(taskInputMailbox)
+      .where(predicate)
+      .orderBy(...order)
+      .limit(mailboxPageSize);
+  // Cost a short ordered prefix even when the planner estimates that
+  // all exhausted rows fit in the page.
+  const page = db
+    .select(fields)
     .from(taskInputMailbox)
-    .where(
-      and(
-        isNull(taskInputMailbox.drainedAt),
-        isNotNull(taskInputMailbox.retryGaveUpAt),
-        after
-          ? sql`(${taskInputMailbox.sequence}, ${taskInputMailbox.id}) > (${after.sequence}, ${after.id})`
-          : undefined,
-      ),
-    )
-    .orderBy(asc(taskInputMailbox.sequence), asc(taskInputMailbox.id))
-    .limit(mailboxPageSize);
+    .where(predicate)
+    .orderBy(...order);
+  // Classify only the inspected page. Foreign entries still advance the cursor.
+  return db.select({
+    id: sql<string>`id`,
+    sequence: sql`sequence`.mapWith(Number),
+    taskId: sql<string>`task_id`,
+    deliveryId: sql<string>`delivery_id`,
+    retryGaveUpAt: sql`retry_gave_up_at`.mapWith(taskInputMailbox.retryGaveUpAt),
+    lane: sql<RoutingDeliveryLane | null>`case when staged then 'staged-forge' end`,
+  })
+    .from(sql`(WITH page AS MATERIALIZED (${page} LIMIT (SELECT ${mailboxPageSize}::int)) ${mailOrigins(false)}
+      SELECT page.*,delivery_id IN (SELECT delivery_id FROM originals
+        WHERE (inbox_id IN (${remoteInboxIds(sql`originals`)})) IS TRUE) AS staged
+      FROM page order by sequence,id) task_input_mailbox`);
+}
+
+async function exhaustionOrigin(tx: Tx, deliveryId: string, staged: boolean) {
+  if (!staged) {
+    const [origin] = await tx
+      .select({ inbox: integrationInbox, receiptId: integrationInboxDeliveries.receiptId })
+      .from(integrationInbox)
+      .innerJoin(
+        integrationInboxDeliveries,
+        eq(integrationInboxDeliveries.inboxId, integrationInbox.id),
+      )
+      .where(eq(integrationInboxDeliveries.id, deliveryId));
+    return origin;
+  }
+  const [delivery] = await tx
+    .select({
+      inboxId: integrationInboxDeliveries.inboxId,
+      receiptId: integrationInboxDeliveries.receiptId,
+    })
+    .from(integrationInboxDeliveries)
+    .where(exactTuple(sql`integration_inbox_deliveries`, deliveryId));
+  if (!delivery) return;
+  const [inbox] = await tx
+    .select()
+    .from(integrationInbox)
+    .where(exactTuple(sql`integration_inbox`, delivery.inboxId));
+  return inbox ? { inbox, receiptId: delivery.receiptId } : undefined;
 }
 
 /** Exhausted head entries must not strand later FIFO entries. No input is emitted on this path. */
@@ -930,7 +1013,7 @@ async function reconcileExhaustedMailbox(
   signal?: AbortSignal,
 ): Promise<void> {
   const cursors = mailboxCursors[lane];
-  const entries = await exhaustedMailboxCandidates(db, cursors.get(db));
+  const entries = await exhaustedMailboxCandidates(db, lane, cursors.get(db));
   signal?.throwIfAborted();
   const last = entries.at(-1);
   if (last && entries.length === mailboxPageSize)
@@ -944,14 +1027,12 @@ async function reconcileExhaustedMailbox(
       await db.transaction(async (tx) => {
         // Bound secondary locks too (subject, receipt, orphan cleanup and event writes).
         await tx.execute(sql`SET LOCAL lock_timeout = '100ms'`);
-        const [origin] = await tx
-          .select({ inbox: integrationInbox, receiptId: integrationInboxDeliveries.receiptId })
-          .from(integrationInbox)
-          .innerJoin(
-            integrationInboxDeliveries,
-            eq(integrationInboxDeliveries.inboxId, integrationInbox.id),
-          )
-          .where(eq(integrationInboxDeliveries.id, deliveryId));
+        const staged = lane === "staged-forge";
+        const origin = await exhaustionOrigin(tx, deliveryId, staged);
+        const target = and(
+          eq(integrationInboxDeliveries.id, deliveryId),
+          staged ? exactTuple(sql`integration_inbox_deliveries`, deliveryId) : undefined,
+        );
         if (
           origin &&
           (isMachineDelivery(origin.inbox) ||
@@ -978,18 +1059,28 @@ async function reconcileExhaustedMailbox(
         }
         const recipients = await lockFailureRecipientCandidates(
           tx,
-          [entry.taskId, await readReceiptTaskId(tx, origin.receiptId)],
+          [entry.taskId, await readReceiptTaskId(tx, origin.receiptId, staged)],
           { noWait: true },
         );
         const [delivery] = await tx
           .select({ receiptId: integrationInboxDeliveries.receiptId })
           .from(integrationInboxDeliveries)
-          .where(and(eq(integrationInboxDeliveries.id, deliveryId), routingDeliveryLaneSql(lane)))
+          .where(
+            and(
+              target,
+              staged
+                ? and(
+                    eq(integrationInboxDeliveries.inboxId, origin.inbox.id),
+                    remoteInbox(sql`integration_inbox_deliveries.inbox_id`),
+                  )
+                : routingDeliveryLaneSql(lane),
+            ),
+          )
           .for("update", { skipLocked: true });
         if (!delivery) return;
         const owners = recipients.verify([
           entry.taskId,
-          await readReceiptTaskId(tx, delivery.receiptId),
+          await readReceiptTaskId(tx, delivery.receiptId, staged),
         ]);
         if (!owners) return;
         if (origin.inbox.subjectKey)
@@ -1002,16 +1093,23 @@ async function reconcileExhaustedMailbox(
           .from(taskInputMailbox)
           .where(
             and(
+              staged ? exactTuple(sql`task_input_mailbox`, entry.id) : undefined,
               eq(taskInputMailbox.id, entry.id),
               isNull(taskInputMailbox.drainedAt),
+              staged
+                ? and(
+                    eq(taskInputMailbox.deliveryId, deliveryId),
+                    eq(taskInputMailbox.taskId, entry.taskId),
+                    remoteInbox(sql`${origin.inbox.id}::uuid`),
+                  )
+                : mailboxLane(lane),
               isNotNull(taskInputMailbox.retryGaveUpAt),
-              mailboxLane(lane),
             ),
           )
           .for("update", { skipLocked: true });
         if (!locked || locked.deliveryId !== deliveryId || locked.taskId !== entry.taskId) return;
-        await refuseMailboxDelivery(tx, locked, "dead_letter");
-        await moveMailboxSubject(tx, origin.inbox, entry.id, null);
+        const refused = await refuseMailboxDelivery(tx, locked, "dead_letter", staged);
+        await moveMailboxSubject(tx, origin.inbox, entry.id, null, staged);
         await recordDeadLetterTaskEvents(tx, {
           deliveryId,
           provider: origin.inbox.provider,
@@ -1022,8 +1120,13 @@ async function reconcileExhaustedMailbox(
         await tx
           .update(integrationInboxDeliveries)
           .set({ retryGaveUpAt: entry.retryGaveUpAt })
-          .where(eq(integrationInboxDeliveries.id, deliveryId));
-        await retireParkedInput(tx, entry.deliveryId);
+          .where(target);
+        await retireParkedInput(
+          tx,
+          entry.deliveryId,
+          undefined,
+          staged ? { entry: locked, canonical: refused?.canonicalDeliveryId } : undefined,
+        );
       });
     } catch (error) {
       if (lane === "staged-forge" && error instanceof AccountDeletionStartedError) continue;
@@ -1048,17 +1151,20 @@ const pendingInput = (row: SQL) => sql`(SELECT integration_delivery_id=${row}.de
   WHERE integration_delivery_id>=${row}.delivery_id
     AND (integration_delivery_id IS DISTINCT FROM ${row}.delivery_id OR task_id=${row}.task_id)
   ORDER BY integration_delivery_id LIMIT 1) IS TRUE`;
-const deliveryPage = sql`,
-  states AS MATERIALIZED (SELECT task_id,phase FROM task_states LIMIT 100),
-  inputs AS MATERIALIZED (SELECT task_id,integration_delivery_id FROM pending_agent_inputs LIMIT 100),
-  deliveries AS MATERIALIZED (SELECT id,inbox_id,status FROM integration_inbox_deliveries LIMIT 100),
+function mailOrigins(settled: boolean) {
+  const guard = settled ? sql` AND status='settled'` : sql.empty();
+  return sql`,  deliveries AS MATERIALIZED (SELECT id,inbox_id,status FROM integration_inbox_deliveries LIMIT 100),
   originals AS MATERIALIZED (
     SELECT id AS delivery_id,inbox_id FROM deliveries
-    WHERE ${completeChild(sql`deliveries`)} AND status='settled' AND id IN (SELECT delivery_id FROM page)
+    WHERE ${completeChild(sql`deliveries`)}${guard} AND id IN (SELECT delivery_id FROM page)
     UNION ALL
-    SELECT delivery_id,(SELECT CASE WHEN id=page.delivery_id AND status='settled' THEN inbox_id END
+    SELECT delivery_id,(SELECT CASE WHEN id=page.delivery_id${guard} THEN inbox_id END
       FROM integration_inbox_deliveries WHERE id>=page.delivery_id ORDER BY id LIMIT 1)
     FROM page WHERE NOT (${completeChild(sql`deliveries`)}))`;
+}
+const deliveryPage = sql`,
+  states AS MATERIALIZED (SELECT task_id,phase FROM task_states LIMIT 100),
+  inputs AS MATERIALIZED (SELECT task_id,integration_delivery_id FROM pending_agent_inputs LIMIT 100)${mailOrigins(true)}`;
 const eligibleMail = sql`page.claim_token IS NULL
   AND CASE WHEN ${completeChild(sql`states`)}
     THEN page.task_id IN (SELECT task_id FROM states WHERE phase NOT IN ('setup','closed'))
@@ -1210,7 +1316,7 @@ function mailboxJob(db: AppDb, lane: RoutingDeliveryLane): DueWorkJob<MailboxEnt
       })),
       {
         key: `${name}:exhausted`,
-        build: (owner) => exhaustedMailboxCandidates(owner).getSQL(),
+        build: (owner) => exhaustedMailboxCandidates(owner, lane).getSQL(),
         exactEligibilityIndex: "task_input_mailbox_exhausted_idx",
       },
     ],

@@ -3,7 +3,10 @@ import { ulid } from "ulid";
 import { compiledSql } from "@/server/db/compiled-sql";
 import { compiledClockArg } from "@/server/db/clock-arg";
 import { integrationInbox as inbox, integrationInboxDeliveries as d } from "@/server/db/schema";
-import { routingRuntimeNotHeldSql } from "@/server/runtime/repository-reach";
+import {
+  joinedDeliveryNotHeldSql,
+  routingRuntimeNotHeldSql,
+} from "@/server/runtime/repository-reach";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import {
   DUE_WORK_LEASE_MS,
@@ -16,10 +19,10 @@ import type { RoutingDeliveryLane } from "./delivery-lane";
 import { deliveryCauseMatchesSql, inboundDeliveryHasBlockedWorkSql } from "./external-failure-sql";
 import type { InboxDelivery } from "./registry";
 
-function runnable(now?: Date | SQL) {
+function runnable(lane?: RoutingDeliveryLane, now?: Date | SQL) {
   return sql`${inArray(d.status, ["pending", "held", "awaiting_decision", "awaiting_identity"])}
     AND ${d.retryGaveUpAt} IS NULL
-    AND ${routingRuntimeNotHeldSql("integration_inbox_deliveries", now)}`;
+    AND ${lane ? joinedDeliveryNotHeldSql(lane, now) : routingRuntimeNotHeldSql("integration_inbox_deliveries", now)}`;
 }
 
 const unlinked = () => sql`NOT ${inboundDeliveryHasBlockedWorkSql(sql`${d.id}`)}`;
@@ -63,7 +66,7 @@ const deliveryClaim = compiledSql<
       CROSS JOIN LATERAL (
         SELECT ${deliveryCauseMatchesSql()} AS suppressed WHERE ${unlinked()} OFFSET 0
       ) policy
-      WHERE (${due} OR ${expired}) AND ${runnable(injected ? compiledClockArg(args.clock) : undefined)}
+      WHERE (${due} OR ${expired}) AND ${runnable(lane, injected ? compiledClockArg(args.clock) : undefined)}
       ORDER BY original_due NULLS FIRST, id
     ), external_slow AS MATERIALIZED (
       SELECT id, original_due FROM eligible WHERE suppressed IS TRUE

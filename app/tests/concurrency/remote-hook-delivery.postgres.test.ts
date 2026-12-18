@@ -4,6 +4,9 @@ import {
   expectExpiryAction,
   installRepairIndexes,
   measureRepair,
+  measureDelivery,
+  deliveryHistory,
+  exhaustionHistory,
 } from "../helpers/staged-repair-plans";
 import { checkpoint as replyCheckpoint } from "@/server/integrations/forge/reply-fence";
 import { checkedSpyOn } from "../helpers/runtime-command-mocks";
@@ -5166,7 +5169,10 @@ describePostgres("remote webhook transport", () => {
       "wrong origin",
       "wrong port",
       "changed owner",
-    ])("held tag demand is bound for proof and delivery-only waits (%s)", async (mode) => {
+      "batch unchanged",
+      "batch tied",
+    ])("held tag demand is bound for proof and delivery-only waits (%s)", async (scenario) => {
+      const mode = scenario.replace("batch ", "");
       const native = ["installation", "unchanged", "tied", "permission"].includes(mode);
       const { b, taskId } = await preparePinnedPrOwner(
         "comment.created",
@@ -5281,7 +5287,16 @@ describePostgres("remote webhook transport", () => {
           ).rows,
         ).toEqual([{ claimable: !active }]);
         const reads = operations.length;
-        await processPending(second.db);
+        const { createStagedForgeDeliveryJob } =
+          await import("@/server/integrations/routing/processor");
+        const batchJob = createStagedForgeDeliveryJob(second.db);
+        if (scenario === mode) await processPending(second.db);
+        else {
+          const offline = await measureDelivery(second, batchJob, 1);
+          expect(offline).toHaveLength(active ? 0 : 1);
+          for (const row of offline) await batchJob.complete(row, await batchJob.run(row));
+          expect((await deliveries())[0]?.claimToken).toBeNull();
+        }
         expect(operations).toHaveLength(reads);
         expect(
           await first.query(
@@ -5294,7 +5309,11 @@ describePostgres("remote webhook transport", () => {
             "update runtimes set capabilities=array_append(capabilities,'repository-bound-reads-v1') where id=$1",
             [runtimeId],
           );
-          await processPending(second.db);
+          if (scenario === mode) await processPending(second.db);
+          else {
+            const ready = must((await measureDelivery(second, batchJob))[0], "online");
+            await batchJob.complete(ready, await batchJob.run(ready));
+          }
           expect(
             operations.slice(reads).filter((o) => o.op.type === "resolveTagCommit"),
           ).toMatchObject([
@@ -6746,6 +6765,35 @@ describePostgres("remote webhook transport", () => {
       expect(await first.db.$count(agents)).toBe(0);
       expect(operations).toHaveLength(offline);
     });
+    it.each([
+      [100, false],
+      [10000, false],
+      [100, true],
+      [10000, true],
+    ] as const)("reached staged delivery history %i foreign=%s", async (size, foreign) => {
+      const { createStagedForgeDeliveryJob } =
+        await import("@/server/integrations/routing/processor");
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const row = await remote("a", "ra", "shared");
+      await installApp(["a"]);
+      const binding = await activate(row);
+      expect(
+        (await signedNative("history", comment(64, 355, "@unc implement healthy"))).status,
+      ).toBe(200);
+      const target = must((await deliveries())[0], "target");
+      await deliveryHistory(
+        second,
+        createStagedForgeDeliveryJob,
+        accountId,
+        target.id,
+        size,
+        foreign,
+      );
+      expect((await assertCreated(binding)).integrationProvenance?.forgeStart?.deliveryId).toBe(
+        target.id,
+      );
+    });
+
     it.each(["coverage", "canonical", "receipt"] as const)(
       "runs a healthy staged delivery while an exhausted %s lock is busy",
       async (lock) => {
@@ -7888,20 +7936,22 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
-    it("staged recovery shares one arm budget across exhausted heads, tied repairs and leased rows", async () => {
-      const { seedProjectFixture, insertTaskWithBaselineState } =
-        await import("../helpers/postgres-task-state");
-      const project = await seedProjectFixture(first);
-      const owners: string[] = [];
-      for (let number = 1; number <= 32; number++)
-        owners.push(await insertTaskWithBaselineState(first, project, { number }));
-      await first.query("update task_states set phase='plan'");
-      await first.query(
-        `WITH origins AS (
+    it.each([151, 250, 10000])(
+      "staged recovery shares one arm budget across exhausted heads, tied repairs and leased rows %i",
+      async (size) => {
+        const { seedProjectFixture, insertTaskWithBaselineState } =
+          await import("../helpers/postgres-task-state");
+        const project = await seedProjectFixture(first);
+        const owners: string[] = [];
+        for (let number = 1; number <= 32; number++)
+          owners.push(await insertTaskWithBaselineState(first, project, { number }));
+        await first.query("update task_states set phase='plan'");
+        await first.query(
+          `WITH origins AS (
         INSERT INTO integration_inbox(id,account_id,provider,connection_key,occurrence_id,
           payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
         SELECT lpad(n::text,32,'0')::uuid,$1,'github','x',n::text,'hash','fresh','test','{}','{}','{}',
-          '{"frozen":{"mode":"remote_ingress"}}', now() FROM generate_series(1,151) n RETURNING id, account_id, occurrence_id::int n
+          '{"frozen":{"mode":"remote_ingress"}}', now() FROM generate_series(1,$3::int) n RETURNING id, account_id, occurrence_id::int n
         ), deliveries AS (
           INSERT INTO integration_inbox_deliveries(id,account_id,inbox_id,status)
           SELECT id,account_id,id,'settled' FROM origins
@@ -7911,48 +7961,51 @@ describePostgres("remote webhook transport", () => {
           'entry','{}',case when n not in (35,36) then '{"obligation":{}}'::jsonb end,
           CASE WHEN n>100 THEN now() END, CASE WHEN n<=32 THEN now() END, CASE WHEN n BETWEEN 33 AND 36 THEN 'leased' END,
           CASE WHEN n IN (33,35) THEN now()+interval '1 hour' WHEN n IN (34,36) THEN now()-interval '1 hour' END FROM origins`,
-        [project.accountId, JSON.stringify(owners)],
-      );
-      await installRepairIndexes(first);
-      const db = second.db;
-      const job = createStagedForgeMailboxJob(db);
-      const poll = () => job.claim(db, { limit: 1 });
-      const stats = () =>
-        first.query(`select count(*) filter(where sequence=-1 and drained_at is not null)::int dead,
+          [project.accountId, JSON.stringify(owners), size],
+        );
+        await installRepairIndexes(first);
+        const db = second.db;
+        const job = createStagedForgeMailboxJob(db);
+        const poll = () => job.claim(db, { limit: 1 });
+        const stats = () =>
+          first.query(`select count(*) filter(where sequence=-1 and drained_at is not null)::int dead,
         count(*) filter(where sequence>0 and due_at is not null)::int ready,
         count(*) filter(where sequence=0 and claim_token='leased' and due_at is null)::int leased from task_input_mailbox`);
-      // Expired claims keep NULLS FIRST priority over freshly armed work.
-      const audit = await measureRepair(second, "exhaustion", poll);
-      expect(audit.result).toEqual([]);
-      const beforeRepair = audit.plans.slice(
-        0,
-        audit.plans.indexOf(must(audit.pages.get("mail")?.[0], "repair")),
-      );
-      const exhausted = must(beforeRepair[0], "exhausted page");
-      expect(exhausted.plan["Actual Rows"]).toBe(32);
-      for (const table of ["integration_inbox", "integration_inbox_deliveries"])
-        expect(
-          nodes(exhausted.plan).some((n) => n["Relation Name"] === table && n["Actual Loops"] > 0),
-        ).toBe(true);
-      for (const table of ["task_input_mailbox", "integration_inbox_deliveries"]) {
-        expect(
-          beforeRepair.filter(
-            (p) =>
-              p.plan["Node Type"] === "LockRows" &&
-              p.sql.includes('from "' + table + '"') &&
-              p.plan["Actual Rows"] === 1 &&
-              p.sql.includes("skip locked"),
-          ),
-        ).toHaveLength(32);
-        expect(
-          beforeRepair.filter((p) => p.sql.startsWith('update "' + table + '"')).length,
-        ).toBeGreaterThanOrEqual(32);
-      }
-      expect(await stats()).toEqual([{ dead: 32, ready: 32, leased: 3 }]);
-      expect(await poll()).toEqual([]);
-      expect(await stats()).toEqual([{ dead: 32, ready: 64, leased: 2 }]);
-      expect((await poll())[0]?.sequence).toBe(1);
-    });
+        // Expired claims keep NULLS FIRST priority over freshly armed work.
+        const audit = await measureRepair(second, "exhaustion", poll);
+        expect(audit.result).toEqual([]);
+        const beforeRepair = audit.plans.slice(
+          0,
+          audit.plans.indexOf(must(audit.pages.get("mail")?.[0], "repair")),
+        );
+        const exhausted = must(beforeRepair[0], "exhausted page");
+        expect(exhausted.plan["Actual Rows"]).toBe(32);
+        for (const table of ["integration_inbox", "integration_inbox_deliveries"])
+          expect(
+            nodes(exhausted.plan).some(
+              (n) => n["Relation Name"] === table && n["Actual Loops"] > 0,
+            ),
+          ).toBe(true);
+        for (const table of ["task_input_mailbox", "integration_inbox_deliveries"]) {
+          expect(
+            beforeRepair.filter(
+              (p) =>
+                p.plan["Node Type"] === "LockRows" &&
+                p.sql.includes('from "' + table + '"') &&
+                p.plan["Actual Rows"] === 1 &&
+                p.sql.includes("skip locked"),
+            ),
+          ).toHaveLength(32);
+          expect(
+            beforeRepair.filter((p) => p.sql.startsWith('update "' + table + '"')).length,
+          ).toBeGreaterThanOrEqual(32);
+        }
+        expect(await stats()).toEqual([{ dead: 32, ready: 32, leased: 3 }]);
+        expect(await poll()).toEqual([]);
+        expect(await stats()).toEqual([{ dead: 32, ready: 64, leased: 2 }]);
+        expect((await poll())[0]?.sequence).toBe(1);
+      },
+    );
 
     it("staged recovery resumes tied pages and wraps a behind-cursor arrival on the next timer", async () => {
       const history = await repairHistory(10000);
@@ -8459,6 +8512,14 @@ describePostgres("remote webhook transport", () => {
         await exerciseDrain(provider, "restart");
       },
     );
+    it.each([151, 10000])("exhausted receipt rollback and wire settlement %i", (size) =>
+      exerciseDrain("github", "exhaustedReceipt", undefined, size),
+    );
+    it.each(["matching", "moved"])(
+      "exhausted retained edit wrap and wire settlement %s",
+      (pointer) =>
+        exerciseDrain("github", "retainedEdit", pointer === "moved" ? "moved" : undefined, 151),
+    );
     it.each(["ready", "revoked", "exhaustion", "missingEvidence", "cancelLease"] as const)(
       "drains the staged FIFO head once: %s",
       async (mode) => {
@@ -8657,6 +8718,8 @@ describePostgres("remote webhook transport", () => {
         | "rearm"
         | "missingEvidence"
         | "cancelLease"
+        | "exhaustedReceipt"
+        | "retainedEdit"
         | "exhaustion"
         | "ready"
         | "revoked"
@@ -8670,7 +8733,7 @@ describePostgres("remote webhook transport", () => {
         | "before"
         | "during"
         | "after",
-      result?: "started" | "dropped" | "legacy",
+      result?: "started" | "dropped" | "legacy" | "moved",
       historySize?: number,
     ) {
       vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
@@ -9710,6 +9773,8 @@ describePostgres("remote webhook transport", () => {
       if (
         mode === "send" ||
         mode === "missingEvidence" ||
+        mode === "exhaustedReceipt" ||
+        mode === "retainedEdit" ||
         mode === "rearm" ||
         mode === "maintainer" ||
         mode === "refuse" ||
@@ -10332,6 +10397,7 @@ describePostgres("remote webhook transport", () => {
         return;
       }
       await post(357, "first");
+      if (mode === "retainedEdit") await post(357, prefix + "edited", true, true);
       if (mode === "maintainer") {
         await drainStagedHead();
         await dispatch();
@@ -10428,6 +10494,167 @@ describePostgres("remote webhook transport", () => {
       const entries = await rows();
       expect(entries, await reportDeliveries()).toHaveLength(2);
       expect(entries[0]?.presentation?.obligation?.claim).toBeDefined();
+      if (mode === "exhaustedReceipt" || mode === "retainedEdit") {
+        const wrap = mode === "retainedEdit";
+        const head = must(entries[0], "head");
+        const next = must(entries[1], "successor");
+        await post(359, "later");
+        const later = must((await rows())[2], "later");
+        const target = must(
+          (await deliveries()).find((d) => d.id === head.deliveryId),
+          "exhausted delivery",
+        );
+        const receipt = must(target.receiptId, "receipt");
+        const original = must(head.presentation?.obligation?.originalId, "original");
+        if (wrap) {
+          expect(original).not.toBe(head.deliveryId);
+          // Retained credentials keep their original connection key across an edit.
+          expect(
+            await first.query(
+              `update integration_subjects s set connection_key=i.connection_key
+            from integration_inbox i join integration_inbox_deliveries d on d.inbox_id=i.id
+            where s.canonical_delivery_id=d.id and d.id=$1 and s.mailbox_entry_id=$2 returning s.handoff`,
+              [original, head.id],
+            ),
+          ).toHaveLength(1);
+        }
+        const pointer = async () =>
+          must(
+            (
+              await first.query<{ mailbox_entry_id: string | null; handoff: string }>(
+                "select mailbox_entry_id,handoff from integration_subjects where canonical_delivery_id=$1",
+                [original],
+              )
+            )[0],
+            "slot",
+          );
+        if (result === "moved")
+          await first.query(
+            "update integration_subjects set mailbox_entry_id=$1 where canonical_delivery_id=$2",
+            [later.id, original],
+          );
+        const before = await pointer();
+        expect(before.mailbox_entry_id).toBe(result === "moved" ? later.id : head.id);
+        await first.query("update task_input_mailbox set due_at=null where task_id=$1", [task.id]);
+        await first.query(
+          "update integration_inbox_deliveries set status='pending',decision=null,settled_at=null,input_rearmed_at=now(),due_at=null where id in ($1,$2)",
+          [next.deliveryId, later.deliveryId],
+        );
+        await first.query(
+          "update integration_receipts set decision=null where id in (select receipt_id from integration_inbox_deliveries where id in ($1,$2))",
+          [next.deliveryId, later.deliveryId],
+        );
+        const exhaust = () =>
+          first.query(
+            "update task_input_mailbox set sequence=$2,retry_gave_up_at=now(),due_at=null,claim_token=null,claim_until=null where id=$1",
+            [head.id, wrap ? -2 : -1],
+          );
+        if (!wrap) await exhaust();
+        else
+          await first.query(
+            "update task_input_mailbox set claim_token='busy',claim_until=now()+interval '1 hour' where id=$1",
+            [head.id],
+          );
+        await exhaustionHistory(first, task.id, accountId, must(historySize, "history"), wrap);
+        const inspect = async (session: PostgresSession, count: number) => {
+          const job = createStagedForgeMailboxJob(session.db);
+          const audit = await measureRepair(session, "exhaustion", () =>
+            job.claim(session.db, { limit: 1 }),
+          );
+          expect(audit.result).toEqual([]);
+          expect(audit.plans[0]?.plan["Actual Rows"]).toBe(count);
+          return audit.plans;
+        };
+        const state = () =>
+          first.query(
+            `select d.decision,r.decision receipt,m.drained_at is not null drained,d.due_at is not null due
+          from integration_inbox_deliveries d join integration_receipts r on r.id=d.receipt_id join task_input_mailbox m on m.delivery_id=d.id where m.task_id=$1 order by m.sequence`,
+            [task.id],
+          );
+        await inspect(second, 32);
+        const fresh = await env.session("restarted exhaustion");
+        if (wrap) {
+          await exhaust();
+          await inspect(second, 1);
+          expect((await state())[0]?.drained).toBe(false);
+        } else {
+          const initial = await state();
+          const keeper = await env.session("receipt keeper");
+          const recorder = instrumentPostgresPool(second.db.$client);
+          await keeper.query("begin");
+          try {
+            await keeper.query("select id from integration_receipts where id=$1 for update", [
+              receipt,
+            ]);
+            recorder.start();
+            expect(
+              await createStagedForgeMailboxJob(second.db).claim(second.db, { limit: 1 }),
+            ).toEqual([]);
+            recorder.stop();
+            expect(
+              recorder.queries.filter((q) => q.sql.startsWith('update "integration_receipts"')),
+            ).toMatchObject([{ errorCode: "55P03" }]);
+            expect(
+              recorder.queries.some(
+                (q) =>
+                  q.sql.startsWith('update "integration_inbox_deliveries"') && q.rowCount === 1,
+              ),
+            ).toBe(true);
+          } finally {
+            recorder.restore();
+            await keeper.query("rollback");
+          }
+          expect(await state()).toEqual(initial);
+          expect(await pointer()).toEqual(before);
+          await inspect(fresh, 32);
+        }
+        const plans = await inspect(wrap ? second : fresh, wrap ? 32 : 1);
+        for (const pattern of [/^update "integration_receipts"/i, /^with head as materialized/i])
+          expect(
+            plans.filter((p) => pattern.test(p.sql)).map((p) => p.plan["Actual Rows"]),
+          ).toEqual([1]);
+        expect(await state()).toMatchObject([
+          { decision: "refused", receipt: "refused", drained: true },
+          { decision: null, receipt: null, due: true, drained: false },
+          { decision: null, receipt: null, due: false, drained: false },
+        ]);
+        expect(await pointer()).toEqual({
+          mailbox_entry_id: result === "moved" ? later.id : null,
+          handoff: wrap ? before.handoff : "routed",
+        });
+        expect(
+          await first.query("select id from events where task_id=$1 and dedupe_key=$2", [
+            task.id,
+            "integration-delivery-failed:" + head.deliveryId,
+          ]),
+        ).toHaveLength(1);
+        expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+        const { createStagedForgeDeliveryJob } =
+          await import("@/server/integrations/routing/processor");
+        const worker = createStagedForgeDeliveryJob(second.db);
+        const leased = await worker.claim(second.db, { limit: 4 });
+        expect(leased.map((d) => d.id)).toEqual([next.deliveryId]);
+        const delivery = must(leased[0], "leased successor");
+        await deferredPostCommitWork.run([], async () =>
+          worker.complete(delivery, await worker.run(delivery)),
+        );
+        await drainEntry(next.id);
+        const pending = await first.db.select().from(pendingAgentInputs);
+        expect(pending.map((p) => p.integrationDeliveryId)).toEqual([next.deliveryId]);
+        expect(await dispatch()).toBe("sent");
+        await verdict(must(pending[0], "successor").id, "started");
+        expect(inputFrames).toEqual([
+          expect.stringContaining("get your assignment"),
+          expect.stringContaining("second"),
+        ]);
+        expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+        expect(await state()).toMatchObject([
+          { decision: "refused" },
+          { decision: "followup", receipt: "followup", drained: true },
+          { decision: null, drained: false },
+        ]);
+        return;
+      }
       if (mode === "cancelLease") {
         const head = must(entries[0], "head");
         await first.query("update task_input_mailbox set due_at=now() where id=$1", [head.id]);
