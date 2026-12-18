@@ -1073,9 +1073,11 @@ describePostgres("project remote storage", () => {
       await first.query(
         "update project_hook_reconciles set claim_until=now()-interval '1 minute' where claim_token is not null",
       );
-      await first.query(
-        "update project_webhook_reconciles set claim_until=now()-interval '1 minute'",
-      );
+      expect(
+        await first.query(
+          "select project_id from project_webhook_reconciles where project_id='one'",
+        ),
+      ).toEqual([]);
       if (mode === "restore") {
         expect(await work.claim(db, { limit: 1 })).toEqual([]);
         await first.query("update project_hook_reconciles set due_at=now()-interval '1 minute'");
@@ -1109,6 +1111,58 @@ describePostgres("project remote storage", () => {
             retirement: { kind: "settled", orphan: true },
           });
           expect(send).not.toHaveBeenCalled();
+          const replacement = await db.transaction((tx) =>
+            insertProjectRemote(tx, { ...repo, repoUrl, name: "replacement" }),
+          );
+          const pat = await seedGithubPat([
+            {
+              repoUrl,
+              repoUrlKey: replacement.repoUrlKey,
+              forgeRepoId: "42",
+              verifiedAt: new Date().toISOString(),
+            },
+          ]);
+          await db
+            .insert(accountIntegrationProjects)
+            .values({ ...owner, accountIntegrationId: pat.id });
+          const next = async () => ({ ...(await input()), remoteId: replacement.id });
+          expect(await api.registerHook(await next())).toEqual({ outcome: "registered" });
+          expect(await api.remove(await next())).toMatchObject({ retirement: { kind: "pending" } });
+          const { createRemoteHookCleanupJob } = await import("@/server/git/remote-hook-jobs");
+          const job = createRemoteHookCleanupJob(db, cleanup.worker);
+          const claim = must((await job.claim(db, { limit: 1 }))[0], "replacement cleanup");
+          await job.complete(claim, await job.run(claim));
+          expect(send.mock.calls.map(([, call]) => call.operation.type)).toEqual([
+            "registerWebhook",
+            "deleteWebhook",
+          ]);
+          expect(
+            await first.query("select outcome from project_hook_cleanups where remote_id=$1", [
+              replacement.id,
+            ]),
+          ).toEqual([{ outcome: "deleted" }]);
+          expect(await api.remove(await next())).toMatchObject({
+            retirement: { kind: "settled", orphan: false },
+          });
+          expect(await api.get(owner)).toMatchObject({
+            orphanedHooks: ["origin (previous attachment)"],
+          });
+          await db.insert(projectHookCleanups).values({
+            ...owner,
+            id: "history",
+            repoUrl: repoUrl + "-different",
+            provider: "github",
+            hookId: "75",
+            completedAt: new Date(),
+            outcome: "gave_up",
+            orphanReportedAt: new Date(),
+          });
+          expect(await api.get(owner)).toMatchObject({
+            orphanedHooks: ["origin (previous attachment)", "historical project hooks"],
+          });
+          expect(await api.remove(await next())).toMatchObject({
+            retirement: { kind: "settled", orphan: false },
+          });
         } else {
           expect(await api.hookStatus(ref)).toMatchObject({ canRegister: true });
           expect(await api.registerHook(await input())).toEqual({ outcome: "registered" });

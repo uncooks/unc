@@ -344,10 +344,25 @@ describePostgres("migration runner", () => {
           [kid, enc + "." + ct],
         );
         await client.query(
-          "insert into project_webhook_reconciles(project_id,due_at)values('legacy',now()); insert into project_hook_reconciles(project_id,due_at)values('legacy',now())",
+          `insert into project_webhook_reconciles(project_id,due_at,claim_token,claim_until,retry_attempts,retry_last_error)
+           values('legacy',now(),'ordinary','2030-01-02Z',2,'ordinary error'),('no-git',now(),null,null,1,'unmapped');
+           insert into project_hook_reconciles(project_id,due_at,claim_token,claim_until,demand_generation)
+           values('legacy',now(),'incidental','2030-01-03Z',4)`,
         );
       }
+      const ordinaryJobs = async () =>
+        (
+          await client.query<{ project_id: string; retry_last_error: string | null }>(
+            "select project_id,retry_last_error from project_webhook_reconciles order by project_id",
+          )
+        ).rows;
       const state = async () => ({
+        ordinary: await ordinaryJobs(),
+        mapped: (
+          await client.query(
+            "select remote_id,demand_generation::int,claim_token,claim_until,retry_attempts,retry_last_error from project_hook_reconciles where remote_id is not null",
+          )
+        ).rows,
         receipts: (
           await client.query(
             "SELECT key,value FROM instance_settings WHERE key LIKE 'git_%' ORDER BY key",
@@ -416,6 +431,10 @@ describePostgres("migration runner", () => {
         const interrupted = await migrateDefault();
         expect(interrupted.code).not.toBe(0);
         expect(await journal()).toEqual(prefix);
+        expect(await ordinaryJobs()).toMatchObject([
+          { project_id: "legacy" },
+          { project_id: "no-git" },
+        ]);
         expect(
           (
             await client.query(
@@ -509,6 +528,19 @@ describePostgres("migration runner", () => {
 
       expect(await receipts()).toEqual(history);
       if (fixture === "populated") {
+        expect(converted.ordinary).toEqual([
+          { project_id: "no-git", retry_last_error: "unmapped" },
+        ]);
+        expect(converted.mapped).toEqual([
+          {
+            remote_id: ref.remoteId,
+            demand_generation: 5,
+            claim_token: "incidental",
+            claim_until: new Date("2030-01-03Z"),
+            retry_attempts: 2,
+            retry_last_error: "ordinary error",
+          },
+        ]);
         expect(await original()).toEqual(before);
         expect(
           (

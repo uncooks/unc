@@ -177,6 +177,12 @@ async function moveJobs(tx: Tx, p: Project, remoteId: string, appWork: boolean) 
  from (select claim_until,claim_token from project_webhook_reconciles where project_id=${p.id}
  union all select null,null where not exists(select from project_webhook_reconciles where project_id=${p.id})) w
  where ${appWork} and a.project_id=${p.id} and a.remote_id is null and not exists(select from project_hook_reconciles j where j.remote_id=${remoteId})`);
+  // Both winners carry the ordinary lease high-water. Consume that source
+  // only after its exact attachment has the merged job in this transaction.
+  await tx.execute(sql`delete from project_webhook_reconciles w
+    where w.project_id=${p.id} and exists (
+      select from project_hook_reconciles j where j.project_id=w.project_id and j.remote_id=${remoteId}
+    )`);
 }
 
 async function convert(tx: Tx, p: Project) {

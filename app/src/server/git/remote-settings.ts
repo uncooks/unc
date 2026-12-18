@@ -19,7 +19,7 @@ import type { Tx } from "@/server/task-state/tx";
 
 import { liveRecoveryBinding } from "./forge-due-sql";
 import { pendingWork } from "./pending-repository-work";
-import { matchesClone } from "./legacy-authority";
+import { legacyOriginId, matchesClone } from "./legacy-authority";
 import { executionGitRepository } from "./verified-repository-owner";
 import { effectiveGitRepoUrl, sameRepositoryUrl } from "./repo-url";
 import { assertRemoteCoverageHeld, remoteConnections } from "./remote-connection";
@@ -31,9 +31,15 @@ export { lockRemoteSettings, stale } from "./remote-settings-lock";
 type Remote = typeof remotes.$inferSelect;
 type Settings = Awaited<ReturnType<typeof lockRemoteSettings>>;
 
-export async function orphanedHooks(tx: Tx, rows: Remote[]) {
-  const [first] = rows;
-  if (!first) return new Set<string>();
+export async function orphanedHooks(
+  tx: Tx,
+  accountId: string,
+  projectIds: string[],
+  rows: Remote[],
+) {
+  const remoteIds = new Set<string>();
+  const historicalProjects = new Set<string>();
+  if (!projectIds.length) return { remoteIds, historicalProjects };
   const abandoned = await tx
     .select({
       remoteId: cleanups.remoteId,
@@ -44,28 +50,31 @@ export async function orphanedHooks(tx: Tx, rows: Remote[]) {
     .from(cleanups)
     .where(
       and(
-        eq(cleanups.accountId, first.accountId),
-        inArray(
-          cleanups.projectId,
-          rows.map((r) => r.projectId),
-        ),
+        eq(cleanups.accountId, accountId),
+        inArray(cleanups.projectId, projectIds),
         eq(cleanups.outcome, "gave_up"),
       ),
     );
-  const ids = new Set<string>();
+  const byId = new Map(rows.map((r) => [r.id, r]));
   for (const item of abandoned) {
-    if (item.remoteId) ids.add(item.remoteId);
-    else
-      for (const row of rows)
-        if (
-          row.projectId === item.projectId &&
-          (row.repoUrl === item.repoUrl ||
-            sameRepositoryUrl(row.repoUrl, item.repoUrl, row.gitProvider)) &&
-          row.gitProvider === item.provider
-        )
-          ids.add(row.id);
+    if (item.remoteId) {
+      remoteIds.add(item.remoteId);
+      continue;
+    }
+    if (!item.projectId) continue;
+    // Unbound custody belongs to the original conversion, never a later
+    // attachment that happens to use the same path or name.
+    const original = byId.get(legacyOriginId({ accountId, projectId: item.projectId }));
+    if (
+      original &&
+      original.gitProvider === item.provider &&
+      (original.repoUrl === item.repoUrl ||
+        sameRepositoryUrl(original.repoUrl, item.repoUrl, item.provider))
+    )
+      remoteIds.add(original.id);
+    else historicalProjects.add(item.projectId);
   }
-  return ids;
+  return { remoteIds, historicalProjects };
 }
 
 export async function remoteViews(
@@ -102,9 +111,11 @@ export async function remoteViews(
   const orphaned = allowRecovery
     ? await orphanedHooks(
         tx,
-        rows.filter((r) => r.state === "retired"),
+        accountId,
+        owners.map((p) => p.id),
+        rows,
       )
-    : new Set<string>();
+    : null;
   const visible = rows.filter((r) => r.state !== "retired");
   const connections = await remoteConnections(
     tx,
@@ -115,8 +126,13 @@ export async function remoteViews(
   return owners.map((project) => {
     const all = groups.get(project.id) ?? [];
     const warnings = all
-      .filter((r) => r.state === "retired" && orphaned.has(r.id))
-      .map((r) => r.name);
+      .filter((r) => r.state === "retired" && orphaned?.remoteIds.has(r.id))
+      .map((r) =>
+        all.some((other) => other.id !== r.id && other.name === r.name)
+          ? r.name + " (previous attachment)"
+          : r.name,
+      );
+    if (orphaned?.historicalProjects.has(project.id)) warnings.push("historical project hooks");
     const active = all.filter((r) => r.state !== "retired");
     return {
       projectId: project.id,

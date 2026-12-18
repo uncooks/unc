@@ -107,8 +107,7 @@ async function originalCheckoutPush(
 ) {
   const cmd = row.command;
   if (
-    !cmd ||
-    cmd.type !== "GitPush" ||
+    cmd?.type !== "GitPush" ||
     Object.hasOwn(cmd, "pinned") ||
     Object.hasOwn(cmd, "verifiedOwner") ||
     row.coordinatorAgentId !== agent.id ||

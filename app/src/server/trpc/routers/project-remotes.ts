@@ -456,11 +456,8 @@ async function change(
     const settings = await lockRemoteSettings(tx, input, version);
     const orphan = async () =>
       (
-        await orphanedHooks(
-          tx,
-          [...settings.rows, ...settings.history].filter((r) => r.id === remoteId),
-        )
-      ).has(remoteId);
+        await orphanedHooks(tx, accountId, [projectId], [...settings.rows, ...settings.history])
+      ).remoteIds.has(remoteId);
     if (removal && settings.history.some((r) => r.id === remoteId))
       return { blockers: [], retirement: { kind: "settled" as const, orphan: await orphan() } };
     const row = settings.rows.find((r) => r.id === remoteId);
