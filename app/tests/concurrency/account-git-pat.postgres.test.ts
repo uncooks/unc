@@ -5873,6 +5873,56 @@ describePostgres("account Git PAT authority races", () => {
     ).toEqual([b.taskId]);
   });
 
+  it.each([false, true])(
+    "pinned CI honors the safety stop for a stale sibling after partial settlement (terminal demand: %s)",
+    async (terminal) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const a = await pinnedFixture("gitlab");
+      const b = await pinnedFixture("gitlab", { otherToken: true, mr: 8 });
+      await retainPipeline(b, 19);
+      if (terminal) await writer.query("update forge_ci_head_states set terminal_demand=true");
+      const stale = async () => {
+        b.replies.push(pipeline(14), pipeline(18));
+        return b.run();
+      };
+      const partial = await stale();
+      expect(partial.pendingFingerprint).toBe("lagging");
+      expect(partial.dueAt).not.toBeNull();
+      expect(b.notices).toEqual([7]);
+      await writer.query(
+        "update forge_ci_head_states set pending_since=now()-interval '25 hours',due_at=now()",
+      );
+      const stopped = await stale();
+      expect(stopped).toMatchObject({
+        dueAt: null,
+        terminalDemand: terminal,
+        inventoryStatus: "passed",
+        coveredDemandRevision: stopped.demandRevision,
+      });
+      expect((await a.pr())?.gitlabCiProof).toMatchObject({ status: "passed" });
+      const held = await b.pr();
+      expect(held?.ciRun).toMatchObject({ pipelineId: 19 });
+      const m = machine();
+      await m.drain();
+      await m.restart();
+      await m.refresh();
+      await m.ci.rearm(b.id);
+      await m.drain();
+      expect(b.mrReads).toEqual([7, 8, 7, 8]);
+      expect(b.sends.filter((op) => op === "getPullRequestTarget")).toHaveLength(4);
+      const after = await b.pr();
+      expect(after?.ciRun).toEqual(held?.ciRun);
+      expect(after?.gitlabCiProof).toEqual(held?.gitlabCiProof);
+      expect(await b.read()).toMatchObject({ dueAt: null, terminalDemand: terminal });
+      expect(await b.demand()).toBe(true);
+      b.replies.push(pipeline(14), pipeline(19));
+      expect(await b.run()).toMatchObject({ dueAt: null, terminalDemand: false });
+      expect((await b.pr())?.gitlabCiProof).toMatchObject({ status: "passed" });
+      expect(b.notices).toEqual([7, 8]);
+      expect(b.mrReads).toEqual([7, 8, 7, 8, 7, 8]);
+    },
+  );
+
   it("pinned CI verifies a dev MR-only terminal bit independently of an exact signed hint", async () => {
     const f = await pinnedFixture("gitlab");
     const b = await pinnedFixture("gitlab", { otherToken: true, mr: 8 });
@@ -5990,16 +6040,22 @@ describePostgres("account Git PAT authority races", () => {
     async (recover) => {
       vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       await pinnedFixture("gitlab");
+      const peer = await pinnedFixture("gitlab", { mr: 9, otherToken: true });
       const c = await pinnedFixture("gitlab", { mr: 8, otherToken: true });
       const { publication } = await c.attempt();
-      const { row } = await snapshot(c.baseline.integrationId);
-      if (!row) throw Error("missing peer");
-      await c.db
-        .update(accountIntegrations)
-        .set({
-          config: { ...gitPatConfigSchema.parse(row.config), expiresAt: new Date(0).toISOString() },
-        })
-        .where(eq(accountIntegrations.id, row.id));
+      for (const owner of [c, peer]) {
+        const { row } = await snapshot(owner.baseline.integrationId);
+        if (!row) throw Error("missing peer");
+        await owner.db
+          .update(accountIntegrations)
+          .set({
+            config: {
+              ...gitPatConfigSchema.parse(row.config),
+              expiresAt: new Date(0).toISOString(),
+            },
+          })
+          .where(eq(accountIntegrations.id, row.id));
+      }
       await writer.query(
         "update forge_ci_head_states set last_outcome='failed',last_fingerprint='failed:dev',generation=3,inventory_status='failed'",
       );
@@ -6014,6 +6070,10 @@ describePostgres("account Git PAT authority races", () => {
           [c.taskId],
         );
       const held = await request();
+      const pr = await c.pr();
+      const other = await peer.pr();
+      expect(pr?.gitlabCiProof).toMatchObject({ status: "unknown", mr: 8 });
+      expect(other?.gitlabCiProof).toMatchObject({ status: "unknown", mr: 9 });
       expect(held).toMatchObject([
         {
           payload: { designationId: publication.id, artifactId: c.artifactId },
@@ -6026,13 +6086,23 @@ describePostgres("account Git PAT authority races", () => {
       ]);
       await machine()[recover]();
       expect(await request()).toEqual(held);
-      await writer.query(
-        "update task_states set phase='closed', outcome='abandoned',closure_cause='user',finished_at=now() where task_id=$1",
-        [c.taskId],
-      );
-      await machine()[recover]();
+      expect(await c.pr()).toEqual(pr);
+      const close = async (taskId: string) => {
+        await writer.query(
+          "update task_states set phase='closed', outcome='abandoned',closure_cause='user',finished_at=now() where task_id=$1",
+          [taskId],
+        );
+        await machine()[recover]();
+      };
+      await close(c.taskId);
       expect(await request()).toEqual([{ ...held[0], proof: null }]);
-      expect(c.mrReads).not.toContain(8);
+      const history = { ...pr };
+      delete history.gitlabCiProof;
+      expect(await c.pr()).toStrictEqual(history);
+      expect(await peer.pr()).toEqual(other);
+      await close(peer.taskId);
+      expect(await peer.pr()).not.toHaveProperty("gitlabCiProof");
+      expect(c.mrReads).toEqual([7]);
     },
   );
 

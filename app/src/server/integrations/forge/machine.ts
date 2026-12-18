@@ -95,6 +95,11 @@ export function createForgeMachine(
         and(
           or(
             and(isNotNull(tasks.remoteId), ne(taskStates.phase, "closed")),
+            and(
+              eq(taskStates.phase, "closed"),
+              sql`exists(select 1 from artifacts a where a.task_id=${tasks.id}
+                and a.type='pr' and a.ref_data ? 'gitlabCiProof')`,
+            ),
             sql`exists(select 1 from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id
            where i.task_id=${tasks.id} and i.connection_key=${REQUEST_KEY}
              and (d.status='pending' or (d.status='settled' and i.access_target#>'{frozen,gitlabCiProof}' is not null)))`,

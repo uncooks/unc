@@ -178,8 +178,13 @@ async function schedule(
   // An eligible attempt can still need a receipt even if another project
   // covered its SHA and MR while this owner's credential lacked access.
   const proofs = row.provider === "gitlab" && owners.length ? await proofOwners(tx, row) : [];
-  // A partial exact verdict is not a clean release of an interrupted terminal probe.
-  const stopped = row.provider === "gitlab" && row.pendingFingerprint === "missing_commit";
+  // A covered sibling can leave a terminal aggregate while another MR is
+  // stalled. No automatic rearm may bypass the stop; fresh demand sets dueAt.
+  const stopped =
+    row.provider === "gitlab" &&
+    (row.pendingFingerprint === "missing_commit" ||
+      (row.pendingSince !== null &&
+        at.getTime() >= row.pendingSince.getTime() + CI_PENDING_STALL_MS));
   const interrupted =
     !stopped &&
     row.provider === "gitlab" &&
@@ -188,7 +193,6 @@ async function schedule(
     !row.claimToken &&
     !row.retryGaveUpAt &&
     !row.runtimeUnplaceableSince &&
-    (!row.pendingSince || at.getTime() < row.pendingSince.getTime() + CI_PENDING_STALL_MS) &&
     (row.terminalDemand || (await signedHints(tx, row)).length > 0);
   const outstanding =
     interrupted ||
@@ -202,7 +206,8 @@ async function schedule(
       !row.retryGaveUpAt &&
       !row.retryNotBefore &&
       owners.length > 0) ||
-    (!row.retryGaveUpAt &&
+    (!stopped &&
+      !row.retryGaveUpAt &&
       row.coveredDemandRevision === row.demandRevision &&
       (row.inventoryStatus === "passed" ||
         row.inventoryStatus === "failed" ||

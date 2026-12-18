@@ -15,6 +15,7 @@ import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import type { AppDb } from "@/server/db/client";
 import {
+  artifacts,
   forgeCiHeadStates as heads,
   integrationInbox as inbox,
   integrationInboxDeliveries as work,
@@ -63,6 +64,20 @@ export async function retireSupersededRequests(tx: Tx, taskId: string) {
     .from(tasks)
     .where(eq(tasks.id, taskId))
     .for(TASK_ROW_LOCK, restarting() ? { noWait: true } : undefined);
+  // A PR can own proof without a poll or Result. Closure ends that ownership,
+  // unlike supersession of just the designation or loss of reader access.
+  // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Locked closed task; remove only non-presentational proof.
+  await tx
+    .update(artifacts)
+    .set({ refData: sql`${artifacts.refData} - 'gitlabCiProof'` })
+    .where(
+      and(
+        eq(artifacts.taskId, taskId),
+        eq(artifacts.type, "pr"),
+        sql`${artifacts.refData} ? 'gitlabCiProof'`,
+        sql`exists(select 1 from task_states where task_id=${taskId} and phase='closed')`,
+      ),
+    );
   const retired = await tx
     .update(work)
     .set({
