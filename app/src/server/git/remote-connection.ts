@@ -559,10 +559,6 @@ export async function automationReaderBatch(db: AppDbOrTx, refs: readonly Remote
   });
 }
 
-export async function automationAnchors(tx: Tx, refs: readonly RemoteRef[]) {
-  return (await resolve(tx, refs, "automation")).map((r) => r?.selection?.anchor ?? null);
-}
-
 export async function requireRemoteSelection(
   db: AppDbOrTx,
   ref: Request,

@@ -8,7 +8,7 @@ import {
   accountIntegrationProjects as grants,
 } from "@/server/db/schema";
 import { matchesAutomationWinnerSql } from "./remote-automation-winner";
-import { automationAnchors, lockProjectCoverage } from "./remote-connection";
+import { automationReaderBatch, lockProjectCoverage } from "./remote-connection";
 import type { RemoteHookAdmittedDelivery } from "./remote-hook-contracts";
 import type { Tx } from "@/server/task-state/tx";
 import type { RemoteHookTarget } from "./remote-hook-contracts";
@@ -81,9 +81,12 @@ export async function hookWinners(
     if (!source) throw new CoverageChangedError();
     rows = await candidates(source.mode === "selected_projects");
   }
-  const anchors = await automationAnchors(tx, rows);
+  const readers = await automationReaderBatch(
+    tx,
+    rows.map(({ accountId, projectId, remoteId }) => ({ accountId, projectId, remoteId })),
+  );
   const matches = rows.flatMap((row, i) => {
-    const anchor = anchors[i];
+    const anchor = readers[i]?.anchor;
     return anchor?.integrationId === integrationId ? [{ row, anchor }] : [];
   });
   return {

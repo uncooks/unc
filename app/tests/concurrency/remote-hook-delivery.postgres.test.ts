@@ -12537,6 +12537,54 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
+    async function addSharedAttachments(count: number) {
+      await first.query(
+        `insert into projects(id,account_id,slug) select 'other-'||n,$1,'other-'||n from generate_series(1,$2::int)n`,
+        [accountId, count],
+      );
+      await first.query(
+        `insert into project_git_remotes
+       (id,account_id,project_id,repo_url,repo_url_key,git_provider,origin,forge_repo_id,default_branch,name,state)
+       select 'remote-'||n,$1,'other-'||n,'https://github.com/org/shared','github.com/org/shared','github','https://github.com','100','main','origin','attached'
+       from generate_series(1,$2::int)n`,
+        [accountId, count],
+      );
+    }
+
+    it.each(["native", "legacy", "remote"])(
+      "hosted All %s ranks 7282 shared attachments with one untied winner",
+      { timeout: 120000 },
+      async (kind) => {
+        const winner = await remote(
+          "winner",
+          kind === "legacy" ? legacyOriginId({ accountId, projectId: "winner" }) : "rw",
+          "shared",
+        );
+        await installApp([]);
+        await grantAll(first.db, "installation");
+        await activate(winner);
+        // Nine binds per attachment would exceed the protocol limit. The sole
+        // winner sorts last; the other attachments have two equal App grants.
+        await addSharedAttachments(7281);
+        await installApp([], "competitor", "43");
+        await first.query(
+          `insert into account_integration_projects(account_id,account_integration_id,project_id)
+           select $1,'competitor','other-'||n from generate_series(1,7281)n`,
+          [accountId],
+        );
+        await first.query(
+          "analyze projects; analyze project_git_remotes; analyze account_integration_projects",
+        );
+        const payload = comment(45, 99, "@unc implement");
+        const send = () =>
+          kind === "native" ? signedNative("all", payload) : signedDirect(winner, "all", payload);
+        expect((await send()).status).toBe(200);
+        expect((await send()).status).toBe(200);
+        expect(await deliveries()).toMatchObject([{ createProjectId: "winner" }]);
+        expect(operations).toEqual([]);
+      },
+    );
+
     it.each(["native", "legacy", "remote"])(
       "hosted App intake %s skips an ineligible same-repository PAT attachment during a Selected edit",
       async (kind) => {
@@ -12550,17 +12598,7 @@ describePostgres("remote webhook transport", () => {
         const pat = await installPat(b);
         await activate(a);
         await activate(b);
-        await first.query(
-          `insert into projects(id,account_id,slug) select 'other-'||n,$1,'other-'||n from generate_series(1,513)n`,
-          [accountId],
-        );
-        await first.query(
-          `insert into project_git_remotes
-       (id,account_id,project_id,repo_url,repo_url_key,git_provider,origin,forge_repo_id,default_branch,name,state)
-       select 'remote-'||n,$1,'other-'||n,'https://github.com/org/shared','github.com/org/shared','github','https://github.com','100','main','origin','attached'
-       from generate_series(1,513)n`,
-          [accountId],
-        );
+        await addSharedAttachments(513);
         await first.query("create index test_designation on projects(account_id,lower(slug))");
         await first.query(
           "analyze projects; analyze project_git_remotes; analyze account_integration_projects",
