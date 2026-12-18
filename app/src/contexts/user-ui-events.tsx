@@ -843,7 +843,7 @@ export async function reconcileTaskListSignal(
     utils.task.goalBacklog.invalidate({ projectId }),
     reconcileActiveTaskSearches(queryClient, utils, projectId),
     // The "Tasks" setup step counts non-Manager tasks.
-    utils.project.managerHome.invalidate({ projectId }),
+    utils.project.managerHome.invalidate({ projectId }, replaceColdRead),
   ]);
 }
 
