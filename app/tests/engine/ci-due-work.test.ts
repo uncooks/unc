@@ -1905,6 +1905,7 @@ describe("forge per-head CI settlement journeys", () => {
         task.userId,
       ),
     );
+    return integrationId;
   }
   it("coverage-only App same-head Result B rearms and receives changes without a hook", async () => {
     await setupCoverageForge();
@@ -5089,7 +5090,7 @@ describe("forge per-head CI settlement journeys", () => {
     it.each(["absent", "expired"] as const)(
       "an asleep runtime is neither held nor woken when the app-side probe is refused (%s snapshot)",
       async (snapshot) => {
-        await setupCoverageForge();
+        const integrationId = await setupCoverageForge();
         if (snapshot === "expired") await setCapabilities(new Date(Date.now() - 25 * 3600_000));
         await demandHead();
         const runtimeId = await asleepRuntime();
@@ -5104,6 +5105,7 @@ describe("forge per-head CI settlement journeys", () => {
           external: { failure: { disposition: "access" } },
         });
         expect(mint).toHaveBeenCalledWith(4242, {
+          binding: { accountId: task.accountId, integrationId, epoch: 0 },
           repositoryIds: [17],
           permissions: {
             pull_requests: "read",
