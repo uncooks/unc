@@ -4,24 +4,30 @@ import { nodes, type ExplainRow, type PlanNode } from "./postgres-plan";
 import type { PostgresSession, QueryParam } from "./postgres";
 
 // Isolated throwaway database only. These probes are prerequisites, not migrations.
-export const machineProbes = `
-create index probe_tag_clock on integration_inbox ((greatest((access_target#>>'{frozen,due}')::numeric,(access_target#>>'{frozen,claim,until}')::numeric)),id)
-where connection_key='forge_staged_fact:v1' and access_target#>>'{frozen,completion}' is null and access_target#>>'{frozen,version}'='2' and access_target#>>'{frozen,state}'='admitted';
+const receiptProbe = `create index probe_receipt on integration_inbox(account_id,(access_target#>>'{frozen,head}'),(access_target#>>'{frozen,mr}'),(access_target#>>'{frozen,requestId}'))
+ where access_target#>>'{frozen,head}' is not null;
+ analyze integration_inbox`;
+
+export const branchProbe = `create index probe_push on git_push_requests(task_id,branch,git_provider,created_at desc,id desc) where state='succeeded';`;
+export const tagReservationProbes = `
 create index probe_tag_reserved on integration_inbox(created_at,id)
 where connection_key='forge_staged_fact:v1' and access_target#>>'{frozen,completion}' is null and access_target#>>'{frozen,version}'='2' and access_target#>>'{frozen,state}'='reserved';
+create index probe_binding on webhook_deliveries ((retry_repo_snapshot#>>'{forgeRouting,machine,binding}')) where scope='remote' and status<>'done' and retry_gave_up_at is null;
+create index probe_tag_window on integration_inbox(account_id,provider,connection_key,(access_target#>>'{frozen,target,origin}'),(access_target#>>'{frozen,target,forgeRepoId}'),(payload->>'tag'),id)
+where payload->>'tag' is not null;
+`;
+export const machineProbes = `
+${receiptProbe};
+${branchProbe}
+${tagReservationProbes}
+create index probe_tag_clock on integration_inbox ((greatest((access_target#>>'{frozen,due}')::numeric,(access_target#>>'{frozen,claim,until}')::numeric)),id)
+where connection_key='forge_staged_fact:v1' and access_target#>>'{frozen,completion}' is null and access_target#>>'{frozen,version}'='2' and access_target#>>'{frozen,state}'='admitted';
 create index probe_fact on integration_inbox(created_at,id)
 where connection_key='forge_staged_fact:v1' and access_target#>>'{frozen,completion}' is null and access_target#>>'{frozen,machine,state}' in ('reserved','admitted');
 create index probe_direct on webhook_deliveries ((greatest(next_attempt_at,lease_until,recovery_claim_until,'-infinity'::timestamptz)),id) where scope='remote' and status in ('claimed','failed') and retry_gave_up_at is null;
-create index probe_binding on webhook_deliveries ((retry_repo_snapshot#>>'{forgeRouting,machine,binding}')) where scope='remote' and status<>'done' and retry_gave_up_at is null;
-create index probe_delivery_lease on integration_inbox_deliveries(claim_until,id) where claim_until is not null;
-create index probe_ci_lease on forge_ci_head_states(claim_until,id) where claim_until is not null;
-create index probe_tag_window on integration_inbox(account_id,provider,connection_key,(access_target#>>'{frozen,target,origin}'),(access_target#>>'{frozen,target,forgeRepoId}'),(payload->>'tag'),id)
-where payload->>'tag' is not null;
 create index probe_tag_route on integration_inbox ((access_target#>>'{frozen,routing,tagProof,binding}')) where access_target#>>'{frozen,routing,tagProof,binding}' is not null;
 create index probe_hint on integration_inbox ((access_target#>>'{frozen,machine,ciHint,head}')) where access_target#>>'{frozen,machine,ciHint,head}' is not null;
-create index probe_ci_pending on integration_inbox ((access_target#>>'{frozen,head}')) where access_target#>>'{frozen,mode}'='pinned_machine';
 create index probe_recipient on integration_inbox using gin ((access_target#>'{frozen,recipients}') jsonb_path_ops) where access_target#>'{frozen,recipients}' @> '[{"disposition":"pending"}]'::jsonb;
-create index probe_push on git_push_requests(task_id,branch,project_id,git_provider,forge_repo_id,(lower(substring(repo_url from '^https?://[^/]+'))),created_at desc,id desc) where state='succeeded';
 analyze integration_inbox; analyze webhook_deliveries; analyze integration_inbox_deliveries; analyze forge_ci_head_states; analyze git_push_requests;`;
 
 export async function machineHistory(db: PostgresSession, account: string, size: number) {
@@ -114,7 +120,9 @@ export async function machinePlans(session: PostgresSession, run: () => Promise<
                             ? "failure"
                             : q.includes("retry_last_error='external_cause_blocked'")
                               ? "blocked"
-                              : null;
+                              : q.includes("payload->>'cut'") && q.includes("frozen,interval")
+                                ? "interval"
+                                : null;
       if (!key) return invoke();
       const inspection = explain(q, args[1], key);
       const callback = args.at(-1);
@@ -140,10 +148,6 @@ interface Captured {
   sql: string;
   parameters?: QueryParam[];
 }
-
-const receiptProbe = `create index probe_receipt on integration_inbox(account_id,(access_target#>>'{frozen,head}'),(access_target#>>'{frozen,mr}'),(access_target#>>'{frozen,requestId}'))
- where access_target#>>'{frozen,head}' is not null;
- analyze integration_inbox`;
 
 async function measured(db: PostgresSession, q: Captured) {
   const [row] = await db.query<ExplainRow>(

@@ -305,7 +305,7 @@ export async function reserveTagStage(
   }
   if (s.birth === binding) {
     restrictRoute(s, s);
-    s.interval = await nextInterval(tx, repo);
+    s.interval = await nextInterval(tx, target);
     if (target.provider === "gitlab" && payload.headSha && !s.refusal) {
       s.head = payload.headSha;
       s.owner = await tagOwner(tx, target, payload.tag, payload.headSha);
