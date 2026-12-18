@@ -1483,7 +1483,7 @@ describe("connection edge during visibility catch-up", () => {
           expect(input).toEqual({ ...owner, remoteId: "B", version: "v1" });
           primary = input.remoteId;
         });
-        // A concurrent PAT replacement changes identity, not the generic label.
+        // A different PAT integration takes over coverage. Replacing a token in place keeps its integration ID.
         credential = "replacement";
         await expect(setDefaultRemote(trpc.useUtils(), request)).resolves.toEqual({ kind: "done" });
         expect(f.setDefault).toHaveBeenCalledExactlyOnceWith(request);
