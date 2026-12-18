@@ -812,6 +812,8 @@ describe("legacy parked resume", () => {
     "cross-second",
     "cross-revoked",
     "ordinary",
+    "rotated",
+    "provisional",
     "coordinator",
     "initial",
     "adopt",
@@ -896,6 +898,48 @@ describe("legacy parked resume", () => {
           coverage: [{ repoId: "17", key: "o/pinned", fullName: "o/pinned" }],
         });
         const sha = fullGitShaSchema.parse("a".repeat(40));
+        const reissue = async (
+          witness: typeof spawnCredentialWitnesses.$inferSelect | undefined,
+          childId: string,
+        ) => {
+          if (!witness) throw new Error("Missing parked credential witness");
+          const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+          const { identifiedRuntimeSignal, testSignalContext, TEST_STREAM_EPOCH } =
+            await import("../helpers/runtime-signal");
+          const expiresAt = new Date(0).toISOString();
+          const expiry = witness.repoExpiries[0];
+          if (!expiry?.remote) throw new Error("Missing main credential");
+          expiry.expiresAt = expiresAt;
+          expiry.remote.witness.expiresAt = expiresAt;
+          await db
+            .update(spawnCredentialWitnesses)
+            .set({ repoExpiries: witness.repoExpiries })
+            .where(eq(spawnCredentialWitnesses.commandId, witness.commandId));
+          const authority = sessionAuthority(rt.id, "spawn-repair-connection", 1);
+          await setRuntimeStateStream(db, rt.id, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
+          await handleRuntimeSignal(
+            identifiedRuntimeSignal({
+              type: "SpawnFailed",
+              agentId: String(id),
+              executionGeneration: witness.generation,
+              spawnIncarnationId: witness.incarnation,
+              error: "history clone rejected",
+              errorClass: "auth_rejected",
+              failedRepoUrl: effectiveRepoUrl,
+            }),
+            testSignalContext({
+              runtimeId: rt.id,
+              connectionId: authority.connectionId,
+              signalId: crypto.randomUUID(),
+              sessionAuthority: authority,
+            }),
+          );
+          const [retry] = await spawnChildren(db, f.taskId);
+          expect(retry).toMatchObject({ state: "pending", attemptState: null });
+          expect(retry?.spawnIncarnationId).not.toBe(witness.incarnation);
+          await runEffectSweep(db, { effectIds: [childId] });
+          return retry;
+        };
         // A cached ID on a URL-only success cannot attest a deleted branch.
         const { envelope } = await sealTestSecret(db, f.accountId, "test-token");
         const ordinary = [
@@ -907,6 +951,8 @@ describe("legacy parked resume", () => {
           "cross-second",
           "cross-revoked",
           "ordinary",
+          "rotated",
+          "provisional",
           "coordinator",
           "initial",
           "adopt",
@@ -1216,6 +1262,13 @@ describe("legacy parked resume", () => {
             snapshot,
             mode,
           );
+          const sessionId = crypto.randomUUID();
+          if (mode === "provisional") {
+            await db
+              .update(agents)
+              .set({ sessionId, sessionProvisional: true })
+              .where(eq(agents.id, target));
+          }
           if (mode.startsWith("pr-") || mode === "no-id")
             await db.insert(artifacts).values({
               id: ulid(),
@@ -1270,6 +1323,24 @@ describe("legacy parked resume", () => {
             );
           if (coord)
             expect(child.payload).toMatchObject({ codeTargetLaunch: { mode: "preserve", branch } });
+          if (mode === "rotated") {
+            await db.update(agents).set({ executionRepo: snapshot }).where(eq(agents.id, target));
+            await runEffectSweep(db, { effectIds: [child.id] });
+            const [after] = await spawnChildren(db, f.taskId);
+            expect(after).toMatchObject({
+              id: child.id,
+              dispatchedAt: null,
+              spawnIncarnationId: child.spawnIncarnationId,
+            });
+            expect(
+              vi.mocked(sendRuntimeCommand).mock.calls.some((c) => c[1].type === "SpawnAgent"),
+            ).toBe(false);
+            expect((await db.select().from(agents).where(eq(agents.id, target)))[0]).toMatchObject({
+              executionRepo: snapshot,
+              turnIncarnationId: child.spawnIncarnationId,
+            });
+            return;
+          }
           const sent = vi.fn();
           vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
             const result = await acceptRuntimeCommand(...args);
@@ -1327,6 +1398,25 @@ describe("legacy parked resume", () => {
               },
             },
           });
+          if (mode === "provisional")
+            expect(sent.mock.calls[0]?.[0]).toMatchObject({
+              sessionId,
+              sessionResumePolicy: "required",
+            });
+          if (mode === "joint") {
+            const retry = await reissue(witness, child.id);
+            expect(sent.mock.calls[1]?.[0]).toMatchObject({
+              type: "SpawnAgent",
+              spawnIncarnationId: retry?.spawnIncarnationId,
+              gitConfig: {
+                legacyPark: {
+                  spawnIncarnationId: prior,
+                  localBranch: { branch, headSha: "e".repeat(40) },
+                  siblings: [{ agentId: String(f.coordinator.id), headSha: "f".repeat(40) }],
+                },
+              },
+            });
+          }
           if (mode === "ordinary") {
             await replayParkReceipt(
               db,
@@ -1457,42 +1547,7 @@ describe("legacy parked resume", () => {
           });
         else expect(sent).not.toHaveBeenCalled();
         if (mode === "default-port") {
-          if (!witness) throw new Error("Missing parked credential witness");
-          const { handleRuntimeSignal } = await import("@/server/runtime/signals");
-          const { identifiedRuntimeSignal, testSignalContext, TEST_STREAM_EPOCH } =
-            await import("../helpers/runtime-signal");
-          const expiresAt = new Date(0).toISOString();
-          const expiry = witness.repoExpiries[0];
-          if (!expiry?.remote) throw new Error("Missing main credential");
-          expiry.expiresAt = expiresAt;
-          expiry.remote.witness.expiresAt = expiresAt;
-          await db
-            .update(spawnCredentialWitnesses)
-            .set({ repoExpiries: witness.repoExpiries })
-            .where(eq(spawnCredentialWitnesses.commandId, witness.commandId));
-          const authority = sessionAuthority(rt.id, "spawn-repair-connection", 1);
-          await setRuntimeStateStream(db, rt.id, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
-          await handleRuntimeSignal(
-            identifiedRuntimeSignal({
-              type: "SpawnFailed",
-              agentId: String(id),
-              executionGeneration: witness.generation,
-              spawnIncarnationId: witness.incarnation,
-              error: "history clone rejected",
-              errorClass: "auth_rejected",
-              failedRepoUrl: effectiveRepoUrl,
-            }),
-            testSignalContext({
-              runtimeId: rt.id,
-              connectionId: authority.connectionId,
-              signalId: crypto.randomUUID(),
-              sessionAuthority: authority,
-            }),
-          );
-          const [retry] = await spawnChildren(db, f.taskId);
-          expect(retry).toMatchObject({ state: "pending", attemptState: null });
-          expect(retry?.spawnIncarnationId).not.toBe(witness.incarnation);
-          await runEffectSweep(db, { effectIds: [child.id] });
+          const retry = await reissue(witness, child.id);
           expect(sent.mock.calls[1]?.[0]).toMatchObject({
             type: "SpawnAgent",
             spawnIncarnationId: retry?.spawnIncarnationId,

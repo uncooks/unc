@@ -20,6 +20,7 @@ import {
   restoreSpawnRepoCredential,
   spawnCredentialAccounts,
   spawnRepoExpiry,
+  durableExpiries,
 } from "@/server/engine/spawn-repository-credentials";
 import type { SpawnRepoExpiry } from "@/server/db/json-types";
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
@@ -1993,7 +1994,7 @@ async function runForkDispatch(
           .update(forkSpawnAttempts)
           .set({
             state: "dispatching",
-            repoExpiries: args.repoExpiries,
+            repoExpiries: durableExpiries(args.repoExpiries),
           })
           .where(
             and(
