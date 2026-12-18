@@ -1,3 +1,4 @@
+import { hookEndpoint } from "./legacy-authority";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
@@ -171,7 +172,7 @@ async function lockHookAdmission(
       remote.accountId !== target.accountId ||
       remote.gitProvider !== target.provider ||
       remote.origin !== target.origin ||
-      remote.repoUrl !== target.repoUrl ||
+      hookEndpoint(remote).repoUrl !== target.repoUrl ||
       remote.forgeRepoId !== target.forgeRepoId ||
       remote.state === "quarantined")
   )

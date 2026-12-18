@@ -21,7 +21,7 @@ import { liveRecoveryBinding } from "./forge-due-sql";
 import { pendingWork } from "./pending-repository-work";
 import { matchesClone } from "./legacy-authority";
 import { executionGitRepository } from "./verified-repository-owner";
-import { effectiveGitRepoUrl } from "./repo-url";
+import { effectiveGitRepoUrl, sameRepositoryUrl } from "./repo-url";
 import { assertRemoteCoverageHeld, remoteConnections } from "./remote-connection";
 import { hasPendingForgeRepositoryFacts } from "@/server/integrations/forge/staged-repository-facts";
 import { settingsVersion, type lockRemoteSettings } from "./remote-settings-lock";
@@ -59,7 +59,8 @@ export async function orphanedHooks(tx: Tx, rows: Remote[]) {
       for (const row of rows)
         if (
           row.projectId === item.projectId &&
-          row.repoUrl === item.repoUrl &&
+          (row.repoUrl === item.repoUrl ||
+            sameRepositoryUrl(row.repoUrl, item.repoUrl, row.gitProvider)) &&
           row.gitProvider === item.provider
         )
           ids.add(row.id);

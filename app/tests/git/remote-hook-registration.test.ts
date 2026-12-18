@@ -689,7 +689,7 @@ describe("remote hook registration", () => {
       id: "prior",
       projectId: PROJECT,
       accountId: ACCOUNT,
-      repoUrl: first.repoUrl,
+      repoUrl: first.repoUrl + ".git",
       provider: first.provider,
       hookId: "old",
     });

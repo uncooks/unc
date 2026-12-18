@@ -1,3 +1,4 @@
+import { hookEndpoint } from "./legacy-authority";
 import { checkHookActor } from "./remote-settings-lock";
 import { randomBytes, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -103,8 +104,7 @@ function target(row: Remote): RemoteHookTarget {
     projectId: row.projectId,
     remoteId: row.id,
     provider: row.gitProvider,
-    origin: row.origin,
-    repoUrl: row.repoUrl,
+    ...hookEndpoint(row),
     forgeRepoId: row.forgeRepoId,
   });
 }
@@ -116,7 +116,7 @@ function sameTarget(row: Remote, snapshot: RemoteHookTarget) {
     row.accountId === snapshot.accountId &&
     row.gitProvider === snapshot.provider &&
     row.origin === snapshot.origin &&
-    row.repoUrl === snapshot.repoUrl &&
+    hookEndpoint(row).repoUrl === snapshot.repoUrl &&
     row.forgeRepoId === snapshot.forgeRepoId
   );
 }
@@ -303,7 +303,7 @@ async function createAttempt(
       id: randomUUID(),
       projectId: row.projectId,
       remoteId: row.id,
-      repoUrl: row.repoUrl,
+      repoUrl: prepared.target.repoUrl,
       provider: row.gitProvider,
       forgeRepoId: prepared.target.forgeRepoId,
       callbackUrl,
@@ -384,13 +384,13 @@ function deniedDisabledCandidate(
     proof.projectId !== row.projectId ||
     proof.remoteId !== row.id ||
     proof.provider !== row.gitProvider ||
-    proof.repoUrl !== row.repoUrl ||
+    proof.repoUrl !== hookEndpoint(row).repoUrl ||
     proof.forgeRepoId !== row.forgeRepoId ||
     proof.webhookId !== work.hookId ||
     proof.callbackUrl !== work.callbackUrl ||
     work.projectId !== row.projectId ||
     work.provider !== row.gitProvider ||
-    work.repoUrl !== row.repoUrl ||
+    work.repoUrl !== hookEndpoint(row).repoUrl ||
     work.forgeRepoId !== row.forgeRepoId ||
     work.registrationId ||
     work.completedAt ||
@@ -1206,6 +1206,7 @@ export function createRemoteHookRegistration(
     const matches = (row: Remote) =>
       row.state === "attached" &&
       sameTarget(row, ref) &&
+      !!row.webhookCredentialWitness &&
       row.webhookId === source.hookId &&
       row.webhookInstalledGeneration === source.installedGeneration &&
       row.webhookCallbackUrl === source.callback.url &&

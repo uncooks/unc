@@ -23,20 +23,15 @@ export function legacyOriginId({ accountId, projectId }: Owner) {
   return digest(["legacy-origin-v1", accountId, projectId]);
 }
 
-/** Match signed legacy GitLab events against the provider endpoint, not the logical clone. */
-export function callbackEndpoint(
-  remote: { gitProvider: GitProvider; repoUrl: string; origin: string },
-  route: "legacy" | "remote",
-) {
-  if (
-    route === "legacy" &&
-    remote.gitProvider === "gitlab" &&
-    remote.repoUrl.startsWith("http://")
-  ) {
-    const repoUrl = effectiveGitRepoUrl(remote.repoUrl);
-    return { repoUrl, origin: new URL(repoUrl).origin };
-  }
-  return { repoUrl: remote.repoUrl, origin: remote.origin };
+/** Journal and dispatch use the same TLS target as signed delivery. Keep the saved clone on the attachment. */
+export function hookEndpoint(remote: {
+  gitProvider: GitProvider;
+  repoUrl: string;
+  origin: string;
+}) {
+  const repoUrl =
+    remote.gitProvider === "gitlab" ? effectiveGitRepoUrl(remote.repoUrl) : remote.repoUrl;
+  return { repoUrl, origin: remote.origin };
 }
 
 export function legacyHookGeneration(

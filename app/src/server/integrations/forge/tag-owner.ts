@@ -4,7 +4,11 @@ import { and, eq, inArray, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { integrationInbox as inbox, projectGitRemotes as remotes, tasks } from "@/server/db/schema";
 import { digest } from "@/server/git/legacy-authority";
-import { pullRequestBelongsToRepository, repositoryCoordinates } from "@/server/git/repo-url";
+import {
+  effectiveGitRepoUrl,
+  pullRequestBelongsToRepository,
+  repositoryCoordinates,
+} from "@/server/git/repo-url";
 import type { Tx } from "@/server/task-state/tx";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { tagRepoKey, type TagRepository } from "./tag-identity";
@@ -108,7 +112,7 @@ async function* projections(
       const pr = r.id.startsWith("pr:");
       if (
         pr
-          ? !pullRequestBelongsToRepository(r.url, r.pin_url, t.provider)
+          ? !pullRequestBelongsToRepository(r.url, effectiveGitRepoUrl(r.pin_url), t.provider)
           : r.url && origin(r.url) !== t.origin
       )
         continue;

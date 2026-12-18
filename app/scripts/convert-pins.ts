@@ -339,6 +339,11 @@ async function frozenSelection(
     if (!item.rows.length) return;
     bases.add(r.baseBranch);
   }
+  // A push freezes the selected checkout base, unlike a project or snapshot display default.
+  // Route and immutable-ID agreement above also applies to every contributing push.
+  if (!bases.size && pushes.some((p) => p.forgeRepoId === proof.repoId)) {
+    for (const push of pushes) bases.add(push.defaultBranch);
+  }
   const [base] = bases;
   if (!base || bases.size !== 1) return;
   const branch = normalizeBranchName(base);

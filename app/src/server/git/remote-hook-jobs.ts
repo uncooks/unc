@@ -1,3 +1,4 @@
+import { hookEndpoint } from "./legacy-authority";
 import { and, asc, eq, gt, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
@@ -84,8 +85,7 @@ const targetOf = (remote: Remote): RemoteHookTarget | null =>
         accountId: remote.accountId,
         projectId: remote.projectId,
         remoteId: remote.id,
-        origin: remote.origin,
-        repoUrl: remote.repoUrl,
+        ...hookEndpoint(remote),
         provider: remote.gitProvider,
         forgeRepoId: remote.forgeRepoId,
       }
@@ -955,7 +955,7 @@ async function retainBeforeCleanup(db: AppDb, row: Cleanup) {
     if (
       !remote?.webhookCutoverIntegrationId ||
       remote.gitProvider !== target.provider ||
-      remote.repoUrl !== target.repoUrl ||
+      hookEndpoint(remote).repoUrl !== target.repoUrl ||
       remote.origin !== target.origin ||
       remote.forgeRepoId !== target.forgeRepoId
     )

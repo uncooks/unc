@@ -111,7 +111,7 @@ async function currentReconcileKey(tx: AppDbOrTx, scope: Scope, cause: ExternalC
         cause,
         {
           ...scope,
-          repoUrl: remote.repoUrl,
+          repoUrl: anchor.repoUrl,
           provider: remote.gitProvider,
         },
         {

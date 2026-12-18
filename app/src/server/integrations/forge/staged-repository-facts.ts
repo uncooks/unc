@@ -34,7 +34,7 @@ import {
   type RemoteRef,
 } from "@/server/git/remote-connection";
 import { matchesClone, digest } from "@/server/git/legacy-authority";
-import { repositoryCoordinates } from "@/server/git/repo-url";
+import { effectiveGitRepoUrl, repositoryCoordinates } from "@/server/git/repo-url";
 import {
   remoteHookTargetSchema,
   type RemoteHookRetryEnvelope,
@@ -164,7 +164,7 @@ async function liveTarget(tx: Tx, target: RemoteHookTarget) {
     !!row &&
     row.provider === target.provider &&
     row.origin === target.origin &&
-    row.repoUrl === target.repoUrl &&
+    effectiveGitRepoUrl(row.repoUrl) === target.repoUrl &&
     row.forgeRepoId === target.forgeRepoId
   );
 }

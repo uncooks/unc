@@ -16,7 +16,7 @@ import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
 import { RETRY_GIVE_UP_MS, retryAfterFailure } from "@/server/retry-policy";
 import { CoverageChangedError } from "./coverage-changed-error";
-import { callbackEndpoint, legacyOriginId } from "./legacy-authority";
+import { hookEndpoint, legacyOriginId } from "./legacy-authority";
 import {
   lockLiveRemoteCoverage,
   requireRemoteSelection,
@@ -113,7 +113,7 @@ async function validateSource(
   if (!liveOwner || liveOwner.projectDeleting) return null;
   const { remote } = liveOwner;
   if (source.kind !== "direct") return null;
-  const endpoint = callbackEndpoint(remote, source.callback.route);
+  const endpoint = hookEndpoint(remote);
   if (
     remote.state !== "attached" ||
     remote.gitProvider !== target.provider ||

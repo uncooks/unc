@@ -495,6 +495,7 @@ describePostgres("SSH final permission against repository replacement and signed
       gitProvider?: "github" | "gitlab";
       convert?: true;
       missingBase?: true;
+      inherited?: boolean;
     } = {},
   ) {
     const gitProvider = options.gitProvider ?? "github";
@@ -564,12 +565,32 @@ describePostgres("SSH final permission against repository replacement and signed
       .where(eq(agents.id, s.coordinator.id));
     const owner = { accountId: s.accountId, projectId: s.projectId };
     const repo = { repoUrl, origin: new URL(repoUrl).origin, gitProvider, forgeRepoId: "41" };
+    if (options.inherited) {
+      await seed.db.insert(gitPushRequests).values({
+        id: randomUUID(),
+        projectId: s.projectId,
+        taskId: s.taskId,
+        runtimeId,
+        coordinatorAgentId: s.coordinator.id,
+        repoUrl,
+        gitProvider,
+        forgeRepoId: "41",
+        defaultBranch: "maintenance/v1",
+        branch: "b1",
+        origin: "manual",
+        state: "succeeded",
+        headSha: "a".repeat(40),
+        timeoutSeconds: 60,
+        deadlineAt: new Date(),
+        completedAt: new Date(),
+      });
+    }
     const remote = options.convert
       ? await convertCheckout(
           owner,
           s.taskId,
           runtimeId,
-          options.missingBase ? null : "maintenance/v1",
+          options.missingBase || options.inherited ? null : "maintenance/v1",
         )
       : await seed.db.transaction((tx) =>
           insertProjectRemote(tx, { ...owner, ...repo, state: "attached", defaultBranch: "main" }),
@@ -2014,10 +2035,14 @@ describePostgres("SSH final permission against repository replacement and signed
     },
   );
 
-  it.each(["github", "gitlab"] as const)(
-    "pinned token resumes a converted custom-base checkout through renewal and landing on %s",
-    async (gitProvider) => {
-      const f = await sshFixture({ convert: true, gitProvider });
+  it.each([
+    ["github", false],
+    ["gitlab", false],
+    ["gitlab", true],
+  ] as const)(
+    "pinned token resumes a converted custom-base checkout through renewal and landing on %s (inherited=%s)",
+    async (gitProvider, inherited) => {
+      const f = await sshFixture({ convert: true, gitProvider, inherited });
       if (gitProvider === "github") await createObserver(f, true);
       vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const { respawnAgent } = await import("@/server/engine/lifecycle");

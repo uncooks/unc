@@ -209,12 +209,13 @@ describePostgres("remote webhook transport", () => {
     provider: "github" | "gitlab" = "github",
     repoId = "100",
     ownerId = accountId,
+    gitlabOrigin = "https://gitlab.com",
   ) {
     await first.db
       .insert(projects)
       .values({ id: projectId, accountId: ownerId, slug: projectId })
       .onConflictDoNothing();
-    const origin = provider === "github" ? "https://github.com" : "https://gitlab.com";
+    const origin = provider === "github" ? "https://github.com" : gitlabOrigin;
     const repoUrl = `${origin}/org/${repo}`;
     const target: RemoteHookTarget = {
       projectId,
@@ -737,9 +738,10 @@ describePostgres("remote webhook transport", () => {
                             ? { exists: true }
                             : op.type === "verifyGitPatRepository"
                               ? {
-                                  gitProvider: command.repoUrl.startsWith("https://gitlab.com/")
-                                    ? "gitlab"
-                                    : "github",
+                                  gitProvider:
+                                    new URL(command.repoUrl).hostname === "gitlab.com"
+                                      ? "gitlab"
+                                      : "github",
                                   repoId,
                                   repoUrl: command.repoUrl,
                                   owner: {
@@ -3884,7 +3886,11 @@ describePostgres("remote webhook transport", () => {
       expect(await aliases()).toHaveLength(0);
     });
 
-    async function gitlabReleaseOwner(original?: "github" | "gitlab", legacy = !!original) {
+    async function gitlabReleaseOwner(
+      original?: "github" | "gitlab",
+      legacy = !!original,
+      gitlabOrigin?: string,
+    ) {
       const projectId = "project";
       const provider = original ?? "gitlab";
       const row = await remote(
@@ -3892,6 +3898,9 @@ describePostgres("remote webhook transport", () => {
         legacy ? legacyOriginId({ accountId, projectId }) : "b",
         "shared",
         provider,
+        "100",
+        accountId,
+        gitlabOrigin,
       );
       const pat = await installPat(row);
       if (legacy) {
@@ -4593,6 +4602,55 @@ describePostgres("remote webhook transport", () => {
         ).toEqual([old]);
       },
     );
+
+    it("held tag GitLab signed release uses only the retained MR on a logical TLS pin", async () => {
+      const { b, taskId } = await gitlabReleaseOwner("gitlab", true, "https://gitlab.com:80");
+      const logical = "http://gitlab.com:80/org/shared";
+      await first.query("delete from git_push_requests where task_id=$1", [taskId]);
+      await first.db
+        .update(projectGitRemotes)
+        .set({ repoUrl: logical })
+        .where(eq(projectGitRemotes.id, b.target.remoteId));
+      await first.db
+        .update(tasks)
+        .set({
+          codeTarget: taskCodeTargetSchema.parse({
+            kind: "trigger_pr_head",
+            repository: { repoUrl: logical, provider: "gitlab", forgeRepoId: repoId },
+            branch: headBranch,
+            baseBranch,
+            initialHeadSha: headSha,
+          }),
+        })
+        .where(eq(tasks.id, taskId));
+      const { tagOwner } = await import("@/server/integrations/forge/tag-owner");
+      const tag = "build/v1";
+      const proof = () => first.db.transaction((tx) => tagOwner(tx, b.target, tag, headSha));
+      await first.db
+        .update(artifacts)
+        .set({ prUrl: "https://gitlab.com/org/shared/-/merge_requests/39" })
+        .where(eq(artifacts.taskId, taskId));
+      expect(await proof()).toBeNull();
+      await first.db
+        .update(artifacts)
+        .set({ prUrl: b.target.repoUrl + "/-/merge_requests/39" })
+        .where(eq(artifacts.taskId, taskId));
+      expect(await proof()).toMatchObject({ taskId });
+      const raw = {
+        project: { id: 100, web_url: b.target.repoUrl },
+        tag,
+        action: "update",
+        released_at: revisionTime,
+        commit: { id: headSha },
+        name: "v1",
+      };
+      expect((await signedDirect(b, "release", raw, "Release Hook")).status).toBe(200);
+      await tagJob(second.db).drain();
+      await processPending();
+      expect(await deliveries(), await reportDeliveries()).toMatchObject([
+        { taskId, decision: "followup" },
+      ]);
+    });
 
     it("held tag GitLab signed commit matches the live tag and same-generation recreation is independent", async () => {
       const { b, taskId } = await gitlabReleaseOwner();

@@ -119,6 +119,7 @@ import { gitTokenBinding } from "@/lib/sealed-secret";
 import {
   accounts,
   members,
+  projectHookCleanups,
   projectHookReconciles,
   projectBranchRules,
   projectWebhookRegistrations,
@@ -449,121 +450,185 @@ describePostgres("project remote storage", () => {
     expect(pinned).toEqual(expected);
   });
 
-  it("uses the exact TLS port for a converted logical GitLab PAT and signed callback", async () => {
-    vi.stubEnv("UNC_PUBLIC_URL", "https://control.test");
-    const { db } = first;
-    const logical = "http://gitlab.example:80/team/repo";
-    const tls = "https://gitlab.example:80/team/repo";
-    const key = `whsec_${Buffer.alloc(32, 7).toString("base64")}`;
-    const callback = "https://control.test/api/webhooks/one";
-    for (const projectId of ["one", "two"]) {
-      await db
-        .update(projects)
-        .set({
-          repoUrl: logical,
-          gitProvider: "gitlab",
-          forgeRepoId: "42",
-          forgeAutomation: {
-            runtimeId: null,
-            implementWorkflowId: "implement",
-            converseWorkflowId: "converse",
-            runAsUserId: "owner",
-            provider: "gitlab",
-            connectionKey: "pat:" + projectId,
-            host: "gitlab.example:80",
-            repositoryId: "42",
-          },
-          defaultBranch: "main",
-          ...(projectId === "one"
-            ? {
-                webhookId: "17",
-                webhookSecret: encryptAppSecret(
-                  { table: "projects", column: "webhook_secret_ciphertext", rowId: projectId },
-                  key,
-                ),
-              }
-            : {}),
-        })
-        .where(eq(projects.id, projectId));
-      await putSealedSecret(db, {
+  it.each([80, 443])(
+    "uses the exact TLS port %i for a converted logical GitLab PAT and signed callback",
+    async (port) => {
+      vi.stubEnv("UNC_PUBLIC_URL", "https://control.test");
+      const { db } = first;
+      const logical = `http://gitlab.example:${port}/team/repo`;
+      const tls = new URL(logical.replace("http:", "https:")).href;
+      const key = `whsec_${Buffer.alloc(32, 7).toString("base64")}`;
+      const callback = "https://control.test/api/webhooks/one";
+      for (const projectId of ["one", "two"]) {
+        await db
+          .update(projects)
+          .set({
+            repoUrl: logical,
+            gitProvider: "gitlab",
+            forgeRepoId: "42",
+            forgeAutomation: {
+              runtimeId: null,
+              implementWorkflowId: "implement",
+              converseWorkflowId: "converse",
+              runAsUserId: "owner",
+              provider: "gitlab",
+              connectionKey: "pat:" + projectId,
+              host: new URL(logical).host,
+              repositoryId: "42",
+            },
+            defaultBranch: "main",
+            ...(projectId === "one"
+              ? {
+                  webhookId: "17",
+                  webhookSecret: encryptAppSecret(
+                    { table: "projects", column: "webhook_secret_ciphertext", rowId: projectId },
+                    key,
+                  ),
+                }
+              : {}),
+          })
+          .where(eq(projects.id, projectId));
+        await putSealedSecret(db, {
+          accountId: owner.accountId,
+          scope: "project",
+          scopeId: projectId,
+          name: SECRET_NAMES.gitToken,
+          ...(await sealTestSecret(
+            db,
+            owner.accountId,
+            "legacy-token",
+            gitTokenBinding(projectId === "one" ? tls : logical),
+          )),
+        });
+      }
+      const createdBy = await seedRemoteAdmin();
+      const connection = {
         accountId: owner.accountId,
-        scope: "project",
-        scopeId: projectId,
-        name: SECRET_NAMES.gitToken,
-        ...(await sealTestSecret(
-          db,
-          owner.accountId,
-          "legacy-token",
-          gitTokenBinding(projectId === "one" ? tls : logical),
-        )),
+        provider: "gitlab" as const,
+        connectionKey: "pat:one",
+      };
+      const seed = {
+        provider: connection.provider,
+        connectionKey: connection.connectionKey,
+        projectId: "one",
+      };
+      await db
+        .insert(integrationConnectionDefaults)
+        .values({ ...connection, defaultProjectId: "one" });
+      await db
+        .insert(integrationLoopSeedStates)
+        .values({ ...seed, schemaVersion: 1, catalogVersion: 7 });
+      await db.insert(projectLoops).values({
+        ...owner,
+        createdBy,
+        name: "Customized release",
+        action: "follow_up",
+        priority: 21,
+        enabled: false,
       });
-    }
-    const [before] = await db.select().from(secrets).where(eq(secrets.scopeId, "one"));
-    await db.transaction(convertRepositories);
-    const original = must(await originalWebhookRemote(db, owner), "logical selection");
-    expect(original.repoUrl).toBe(logical);
-    const ref = { ...owner, remoteId: original.id };
-    const other = { ...owner, projectId: "two" };
-    for (const purpose of ["automation", "publication", "recovery"] as const) {
-      const { anchor } = await remoteConnection.requireRemoteSelection(db, ref, purpose);
-      expect(anchor).toMatchObject({
-        repoUrl: tls,
-        forgeRepoId: "42",
-        slot: { secretId: before?.id },
-      });
-      await remoteConnection.currentRemoteSelection(db, anchor);
+      const loops = await db.select().from(projectLoops);
+      await db
+        .insert(integrationLoopSeedDemands)
+        .values({ ...seed, createdAt: new Date("2025-01-03Z") });
+      const demand = () =>
+        db.select().from(integrationLoopSeedDemands).orderBy(integrationLoopSeedDemands.id);
+      const pending = await demand();
+      const [before] = await db.select().from(secrets).where(eq(secrets.scopeId, "one"));
+      await db.transaction(convertRepositories);
+      const original = must(await originalWebhookRemote(db, owner), "logical selection");
+      expect(original.repoUrl).toBe(logical);
+      const admin = remoteSettingsCaller(first, createdBy);
+      using dispatch = vi.spyOn(remoteHookDispatch, "send");
       expect(
-        await db.select().from(secrets).where(eq(secrets.scopeId, anchor.integrationId)),
-      ).toMatchObject([
-        { ciphertext: before?.ciphertext, bindTarget: "https://gitlab.example:80" },
+        await admin.registerHook({
+          ...owner,
+          remoteId: original.id,
+          version: (await admin.get(owner)).version,
+        }),
+      ).toEqual({ outcome: "failed" });
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(original.forgeAutomation).toMatchObject({
+        host: new URL(tls).host,
+        connectionKey: "pat:one",
+        repositoryId: "42",
+      });
+      const scoped = forgeSeedStorageKey("pat:one", original.id);
+      expect(await db.select().from(integrationConnectionDefaults)).toContainEqual({
+        ...forgeRepositoryDefaultKey(connection, { origin: new URL(tls).origin, id: "42" }),
+        defaultProjectId: "one",
+      });
+      expect(await db.select().from(integrationLoopSeedStates)).toMatchObject([
+        { ...seed, connectionKey: scoped, catalogVersion: 7 },
       ]);
-      await expect(
-        remoteConnection.requireRemoteSelection(
-          db,
-          { ...other, remoteId: legacyOriginId(other) },
-          purpose,
+      expect(await demand()).toEqual(
+        pending.map((d) =>
+          d.projectId === "one" && d.provider === "gitlab" && d.connectionKey === "pat:one"
+            ? { ...d, connectionKey: scoped }
+            : d,
         ),
-      ).rejects.toThrow();
-    }
-    const { prepareForgeRemoteAuthority } =
-      await import("@/server/integrations/forge/remote-authority");
-    const { discoverDestinations } = await import("@/server/integrations/forge/remote-ingress");
-    const authority = must(await prepareForgeRemoteAuthority(db, ref), "converted automation");
-    await remoteConnection.currentRemoteSelection(db, authority.anchor, {
-      branchIndependent: true,
-    });
-    const routing = await db.transaction((tx) =>
-      discoverDestinations(
-        tx,
-        { ...ref, provider: "gitlab", origin: new URL(tls).origin, forgeRepoId: "42" },
-        authority,
-      ),
-    );
-    expect([...routing.destinations.keys()]).toEqual(["one"]);
-    const consumer = vi.fn(() => Promise.resolve("admitted" as const));
-    const receive = (webUrl: string, id = 42) =>
-      receiveRemoteWebhook(
-        signedRepositoryEvent(
-          "gitlab",
-          callback,
-          JSON.stringify({ project: { id, web_url: webUrl } }),
-          key,
-          "message-1",
-        ),
-        { kind: "legacy", projectId: "one" },
-        { db, consumer, delivery: remoteHookDelivery, upgrade: vi.fn() },
       );
-    for (const url of [
-      "https://gitlab.example/team/repo",
-      "https://other.example:80/team/repo",
-      logical,
-    ])
-      expect((await receive(url)).status).toBe(404);
-    expect((await receive(tls, 43)).status).toBe(404);
-    expect(await (await receive(tls)).json()).toEqual({ status: "admitted" });
-    expect(await (await receive(tls)).json()).toEqual({ status: "duplicate" });
-    expect(consumer).toHaveBeenCalledOnce();
-  });
+      expect(await db.select().from(projectLoops)).toEqual(loops);
+      const ref = { ...owner, remoteId: original.id };
+      const other = { ...owner, projectId: "two" };
+      for (const purpose of ["automation", "publication", "recovery"] as const) {
+        const { anchor } = await remoteConnection.requireRemoteSelection(db, ref, purpose);
+        expect(anchor).toMatchObject({
+          repoUrl: tls,
+          forgeRepoId: "42",
+          slot: { secretId: before?.id },
+        });
+        await remoteConnection.currentRemoteSelection(db, anchor);
+        expect(
+          await db.select().from(secrets).where(eq(secrets.scopeId, anchor.integrationId)),
+        ).toMatchObject([{ ciphertext: before?.ciphertext, bindTarget: new URL(tls).origin }]);
+        await expect(
+          remoteConnection.requireRemoteSelection(
+            db,
+            { ...other, remoteId: legacyOriginId(other) },
+            purpose,
+          ),
+        ).rejects.toThrow();
+      }
+      const { prepareForgeRemoteAuthority } =
+        await import("@/server/integrations/forge/remote-authority");
+      const { discoverDestinations } = await import("@/server/integrations/forge/remote-ingress");
+      const authority = must(await prepareForgeRemoteAuthority(db, ref), "converted automation");
+      await remoteConnection.currentRemoteSelection(db, authority.anchor, {
+        branchIndependent: true,
+      });
+      const routing = await db.transaction((tx) =>
+        discoverDestinations(
+          tx,
+          { ...ref, provider: "gitlab", origin: new URL(tls).origin, forgeRepoId: "42" },
+          authority,
+        ),
+      );
+      expect([...routing.destinations.keys()]).toEqual(["one"]);
+      const consumer = vi.fn(() => Promise.resolve("admitted" as const));
+      const receive = (webUrl: string, id = 42) =>
+        receiveRemoteWebhook(
+          signedRepositoryEvent(
+            "gitlab",
+            callback,
+            JSON.stringify({ project: { id, web_url: webUrl } }),
+            key,
+            "message-1",
+          ),
+          { kind: "legacy", projectId: "one" },
+          { db, consumer, delivery: remoteHookDelivery, upgrade: vi.fn() },
+        );
+      for (const url of [
+        port === 80 ? "https://gitlab.example/team/repo" : "https://gitlab.example:80/team/repo",
+        "https://other.example:80/team/repo",
+        logical,
+      ])
+        expect((await receive(url)).status).toBe(404);
+      expect((await receive(tls, 43)).status).toBe(404);
+      expect(await (await receive(tls)).json()).toEqual({ status: "admitted" });
+      expect(await (await receive(tls)).json()).toEqual({ status: "duplicate" });
+      expect(consumer).toHaveBeenCalledOnce();
+    },
+  );
 
   it("authenticates the original callback across the drain and explicitly abandons unproved custody", async () => {
     const { db } = first;
@@ -684,7 +749,131 @@ describePostgres("project remote storage", () => {
     ).toEqual([{ outcome: "gave_up" }, { outcome: "gave_up" }]);
   });
 
-  it.each(["github", "gitlab", "restore", "lost-create"] as const)(
+  it("registers converted GitLab jobs and browser requests on the original TLS port", async () => {
+    vi.stubEnv("UNC_PUBLIC_URL", "https://control.test");
+    const { db } = first;
+    const logical = "http://gitlab.example:80/team/repo";
+    const tls = "https://gitlab.example:80/team/repo";
+    const admin = await seedRemoteAdmin();
+    const api = remoteSettingsCaller(first, admin);
+    for (const projectId of ["one", "two"]) {
+      await db
+        .update(projects)
+        .set({ repoUrl: logical, gitProvider: "gitlab", forgeRepoId: "42", defaultBranch: "main" })
+        .where(eq(projects.id, projectId));
+      await putSealedSecret(db, {
+        accountId: owner.accountId,
+        scope: "project",
+        scopeId: projectId,
+        name: SECRET_NAMES.gitToken,
+        ...(await sealTestSecret(db, owner.accountId, "legacy-token", gitTokenBinding(tls))),
+      });
+    }
+    await first.query(
+      "insert into project_webhook_reconciles(project_id,due_at) values('one',now()) on conflict(project_id) do update set due_at=now()",
+    );
+    await db.transaction(convertRepositories);
+    const runtime = await env.session("hook socket");
+    const { runtimeId, apiKey } = await createTestRuntime(db, owner);
+    setTestDb(runtime.db);
+    const server = await startRuntimeWsTestServer();
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/runtime`);
+      await new Promise<void>((resolve, reject) => {
+        ws.once("open", resolve);
+        ws.once("error", reject);
+      });
+      ws.send(
+        JSON.stringify(
+          signalEnvelope({
+            type: "Handshake",
+            store: { encrypted: false, tokenKid: null },
+            connectionId: crypto.randomUUID(),
+            runtimeId,
+            apiKey,
+            version: "test",
+            availableAdapters: [],
+            capabilities: [REPOSITORY_BOUND_HOOKS_CAPABILITY, "repository-bound-reads-v1"],
+          }),
+        ),
+      );
+      await ws.waitForAdmission();
+      const session = must(authorityForRuntime(runtimeId), "hook socket");
+      markRuntimeReady(runtimeId, session.connectionId, session.activeConnectionSeq);
+      const sent: string[] = [];
+      ws.on("message", (raw) => {
+        const bytes = Buffer.isBuffer(raw)
+          ? raw
+          : Array.isArray(raw)
+            ? Buffer.concat(raw)
+            : Buffer.from(raw);
+        const frame = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(bytes.toString()));
+        if (!frame.success || frame.data.command.type !== "ProviderOp") return;
+        const { command } = frame.data;
+        expect(command.repoUrl).toBe(tls);
+        expect(command.op).toMatchObject({ expectedRepositoryId: "42" });
+        sent.push(command.op.type);
+        ws.send(
+          JSON.stringify({
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: frame.data.commandId,
+            accepted: true,
+            result: {
+              ok: true,
+              value: command.op.type === "registerWebhook" ? { id: String(sent.length) } : null,
+            },
+          }),
+        );
+      });
+      const { createRemoteHookReconcileJob, createRemoteHookCleanupJob } =
+        await import("@/server/git/remote-hook-jobs");
+      const { registration, cleanup } = await import("@/server/git/remote-lifecycle");
+      const restarted = await env.session("hook restart");
+      const job = createRemoteHookReconcileJob(restarted.db, { registration, cleanup });
+      const claim = must((await job.claim(restarted.db, { limit: 1 }))[0], "converted demand");
+      await job.complete(claim, await job.run(claim));
+      expect(sent).toEqual(["registerWebhook"]);
+      const input = async (projectId: string) => {
+        const ref = { ...owner, projectId };
+        return { ...ref, remoteId: legacyOriginId(ref), version: (await api.get(ref)).version };
+      };
+      expect(await api.registerHook(await input("two"))).toEqual({ outcome: "registered" });
+      expect(sent).toEqual(["registerWebhook", "registerWebhook"]);
+      for (const projectId of ["one", "two"]) {
+        expect(await originalWebhookRemote(db, { ...owner, projectId })).toMatchObject({
+          repoUrl: logical,
+          webhookId: projectId === "one" ? "1" : "2",
+          webhookRegistrarKind: "git_pat",
+        });
+      }
+      expect(await api.remove(await input("one"))).toMatchObject({
+        retirement: { kind: "pending" },
+      });
+      const cleanupJob = createRemoteHookCleanupJob(db, cleanup.worker);
+      expect(await cleanupJob.claim(db, { limit: 1 })).toEqual([]);
+      await first.query(
+        "update project_webhook_registrations set provider_dispatch_started_at=now()-interval '10 minutes', provider_dispatch_lease_until=now()-interval '1 minute' where project_id='one'",
+      );
+      expect(await api.remove(await input("one"))).toMatchObject({
+        retirement: { kind: "pending" },
+      });
+      const item = must((await cleanupJob.claim(db, { limit: 1 }))[0], "owned DELETE");
+      await cleanupJob.complete(item, await cleanupJob.run(item));
+      expect(sent).toEqual(["registerWebhook", "registerWebhook", "deleteWebhook"]);
+      await first.query(
+        "update project_hook_cleanups set provider_dispatch_started_at=now()-interval '10 minutes', provider_dispatch_lease_until=now()-interval '1 minute' where project_id='one'",
+      );
+      expect(await api.remove(await input("one"))).toMatchObject({
+        retirement: { kind: "settled", orphan: false },
+      });
+    } finally {
+      await server.close();
+      setTestDb(null);
+    }
+  });
+
+  it.each(["github", "gitlab", "restore", "lost-create", "repoint"] as const)(
     "runs only the live %s hook episode after both original lease deadlines",
     async (mode) => {
       const { db } = first;
@@ -728,6 +917,16 @@ describePostgres("project remote storage", () => {
           "update project_hook_reconciles set retry_gave_up_at=now(),retry_attempts=12",
         );
       }
+      if (mode === "repoint")
+        await db.insert(projectHookCleanups).values(
+          [repoUrl + ".git", repoUrl + "-different.git"].map((url, i) => ({
+            ...owner,
+            repoUrl: url,
+            id: "prior" + i,
+            provider: "github" as const,
+            hookId: "17",
+          })),
+        );
       await db.transaction(convertRepositories);
       const remoteId = legacyOriginId(owner);
       const [active] = await db
@@ -767,6 +966,25 @@ describePostgres("project remote storage", () => {
         expect.objectContaining({ marker: mode === "restore" ? "removed-app" : null }),
       );
       expect(await work.claim(db, { limit: 1 })).toEqual([]);
+      if (mode === "repoint") {
+        const admin = await seedRemoteAdmin();
+        const api = remoteSettingsCaller(first, admin);
+        const input = async () => ({ ...owner, remoteId, version: (await api.get(owner)).version });
+        using send = vi.spyOn(remoteHookDispatch, "send");
+        expect(await api.registerHook(await input())).toEqual({ outcome: "failed" });
+        expect(await api.remove(await input())).toMatchObject({
+          retirement: { kind: "settled", orphan: true },
+        });
+        const restarted = remoteSettingsCaller(await env.session("repoint"), admin);
+        expect(await restarted.get(owner)).toMatchObject({ orphanedHooks: ["origin"] });
+        expect(
+          await first.query("select id,outcome from project_hook_cleanups order by id"),
+        ).toEqual([
+          { id: "prior0", outcome: "gave_up" },
+          { id: "prior1", outcome: null },
+        ]);
+        expect(send).not.toHaveBeenCalled();
+      }
       if (mode === "lost-create") {
         const admin = await seedRemoteAdmin();
         const api = remoteSettingsCaller(first, admin);

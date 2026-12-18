@@ -123,7 +123,8 @@ async function moveRouting(tx: Tx, p: Project, root: Root, id: string, pat: stri
   const saved = p.forgeAutomation;
   if (
     !saved ||
-    saved.host !== new URL(root.origin).host ||
+    // Only the saved clone host and its exact transport host describe this repository.
+    (saved.host !== new URL(root.repoUrl).host && saved.host !== new URL(root.origin).host) ||
     saved.provider !== root.gitProvider ||
     saved.repositoryId !== root.forgeRepoId
   )
@@ -152,14 +153,14 @@ async function moveRouting(tx: Tx, p: Project, root: Root, id: string, pat: stri
  where project_id=${p.id} and provider=${provider} and connection_key=${key}
  and not exists(select from ${sql.identifier(table)} n where n.project_id=s.project_id and n.provider=s.provider and n.connection_key=${seed})`);
   }
+  return { ...saved, host: new URL(root.origin).host };
 }
 
-async function moveJobs(tx: Tx, p: Project, remoteId: string) {
-  const mode = p.gitProvider === "github" ? (await loadProjectHookMode(tx, p.id))?.mode : "none";
+async function moveJobs(tx: Tx, p: Project, remoteId: string, appWork: boolean) {
   // Claims fence both sources. Only the live desired operation owns the retry clock.
   await tx.execute(sql`with source as (
  select w.*,a.demand_generation, a.claim_until app_until,a.claim_token app_token,
- (${mode !== "none"} and a.retry_gave_up_at is null and (a.due_at is not null or a.claim_token is not null)) app_live
+ (${appWork} and a.retry_gave_up_at is null and (a.due_at is not null or a.claim_token is not null)) app_live
  from project_webhook_reconciles w left join project_hook_reconciles a on a.project_id=w.project_id and a.remote_id is null
  where w.project_id=${p.id}
  )
@@ -175,7 +176,7 @@ async function moveJobs(tx: Tx, p: Project, remoteId: string) {
  claim_until=greatest(a.claim_until,w.claim_until)
  from (select claim_until,claim_token from project_webhook_reconciles where project_id=${p.id}
  union all select null,null where not exists(select from project_webhook_reconciles where project_id=${p.id})) w
- where ${mode !== "none"} and a.project_id=${p.id} and a.remote_id is null and not exists(select from project_hook_reconciles j where j.remote_id=${remoteId})`);
+ where ${appWork} and a.project_id=${p.id} and a.remote_id is null and not exists(select from project_hook_reconciles j where j.remote_id=${remoteId})`);
 }
 
 async function convert(tx: Tx, p: Project) {
@@ -198,6 +199,11 @@ async function convert(tx: Tx, p: Project) {
       root && p.webhookId && secret
         ? resolveExternalPublicOrigin() + "/api/webhooks/" + encodeURIComponent(p.id)
         : null;
+    // Read the original App restore mode before transferring the project token.
+    const appWork =
+      root?.gitProvider === "github" && (await loadProjectHookMode(tx, p.id))?.mode !== "none";
+    const pat = root ? await movePat(tx, p, root) : null;
+    const mapped = root ? await moveRouting(tx, p, root, id, pat) : null;
     await tx.insert(projectGitRemotes).values({
       ...owner,
       id,
@@ -223,11 +229,11 @@ async function convert(tx: Tx, p: Project) {
         callback && root && p.webhookId
           ? legacyHookGeneration(owner, root.forgeRepoId, p.webhookId, callback)
           : null,
-      forgeAutomation: p.forgeAutomation,
+      forgeAutomation: mapped ?? p.forgeAutomation,
       forgeAutomationEpoch: p.forgeAutomationEpoch,
     });
     if (root) {
-      await moveJobs(tx, p, id);
+      await moveJobs(tx, p, id, appWork);
       for (const rule of await tx
         .select()
         .from(projectBranchRules)
@@ -244,8 +250,6 @@ async function convert(tx: Tx, p: Project) {
             );
       }
     }
-    const pat = root ? await movePat(tx, p, root) : null;
-    if (root) await moveRouting(tx, p, root, id, pat);
     await tx
       .update(projects)
       .set({

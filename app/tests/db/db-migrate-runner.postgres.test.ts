@@ -1,7 +1,7 @@
 import { requireRemoteSelection, currentRemoteSelection } from "@/server/git/remote-connection";
 import { legacyOriginId } from "@/server/git/legacy-authority";
 import { encryptAppSecret } from "@/server/app-secrets/aead";
-import { appRelations, members, users } from "@/server/db/schema";
+import { appRelations, members, users, tasks } from "@/server/db/schema";
 import { provisionTestAccountKeys, sealTestSecret } from "../helpers/secrets";
 import { LOOP_SEED_INVALIDATION_SQL } from "@/server/db/loop-seed-invalidation";
 import { TEST_APP_SECRETS_KEYRING } from "../fixtures/app-secrets";
@@ -11,12 +11,12 @@ import { access, cp, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/prom
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { sql } from "drizzle-orm";
+import { sql, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { Client, Pool } from "pg";
 import { z } from "zod";
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import {
   describePostgres,
   createPostgresTestEnv,
@@ -289,6 +289,15 @@ describePostgres("migration runner", () => {
           forge_repo_id='42' WHERE id='legacy'`,
           [repoUrl],
         );
+        await client.query(`
+          insert into users(id,name,email)values('author','Author','author@example.org');
+          insert into tasks(id,project_id,slug,number,title,content,created_by,execution_policy,delivery_code)
+          select task,'legacy',task,n,task,'','author','{}','required' from (values('inherited',1),('conflicting',2)) t(task,n);
+          insert into git_push_requests(id,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,timeout_seconds,deadline_at,completed_at,state,head_sha)
+          select push,task,'legacy','runtime',1,'https://github.com/team/legacy','github','42',base,'work','manual',60,now(),now(),'succeeded',repeat('a',40)
+          from (values ('saved','inherited','main'),('old','conflicting','main'),('new','conflicting','develop')) t(push,task,base);
+          update projects set default_branch='develop' where id='legacy';
+        `);
         const db = drizzle({ client: appPool, relations: appRelations });
         await provisionTestAccountKeys(db, "account");
         const {
@@ -400,8 +409,36 @@ describePostgres("migration runner", () => {
       const ledger = await journal();
       expect(ledger.slice(0, draftIndex)).toEqual(prefixLedger);
       expect(ledger.map(({ name }) => name)).toEqual(migrations);
+      const startChecks = async () => {
+        const { readTaskExecutionRepository, assertPinnedRepositoryReady } =
+          await import("@/server/git/task-repository");
+        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+        try {
+          for (const id of ["inherited", "conflicting"]) {
+            const [task] = await db.select().from(tasks).where(eq(tasks.id, id));
+            if (!task) throw Error("Missing legacy task");
+            if (id === "conflicting") {
+              expect(task.remoteId).toBeNull();
+              await expect(readTaskExecutionRepository(db, task)).rejects.toThrow(
+                "Task repository or base branch is unavailable",
+              );
+              continue;
+            }
+            const selection = await readTaskExecutionRepository(db, task);
+            if (selection.kind !== "pinned") throw Error("Missing inherited base");
+            expect(selection).toMatchObject({ ref, baseBranch: "main", repoUrl });
+            await assertPinnedRepositoryReady(db, selection);
+          }
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      };
       const converted = await state();
       if (fixture === "populated") {
+        await startChecks();
+        await client.query(
+          "update project_git_remotes set default_branch='trunk' where project_id='legacy'",
+        );
         expect(converted.receipts).toEqual([]);
         expect(converted.remotes).toMatchObject([
           { project_id: "legacy", repo_url: repoUrl, forge_repo_id: "42", state: "attached" },
@@ -515,6 +552,7 @@ describePostgres("migration runner", () => {
         ]);
       }
       if (fixture === "populated") {
+        await startChecks();
         expect((await requireRemoteSelection(db, ref)).anchor.integrationId).toBe("other");
         expect((await client.query("select slug from projects where id='no-git'")).rows).toEqual([
           { slug: "changed" },

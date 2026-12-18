@@ -32,7 +32,8 @@ import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import type { Tx } from "@/server/task-state/tx";
 import { asError } from "@/server/tracing";
 import { GitProviderError } from "./errors";
-import { legacyOriginId } from "./legacy-authority";
+import { sameRepositoryUrl } from "./repo-url";
+import { hookEndpoint, legacyOriginId } from "./legacy-authority";
 import { retireProjectRemote } from "./project-remotes";
 import {
   frozenRemoteHookSelection,
@@ -147,8 +148,7 @@ function targetOf(remote: Remote) {
   return remoteHookTargetSchema.parse({
     ...refOf(remote),
     provider: remote.gitProvider,
-    repoUrl: remote.repoUrl,
-    origin: remote.origin,
+    ...hookEndpoint(remote),
     forgeRepoId: remote.forgeRepoId,
   });
 }
@@ -169,7 +169,7 @@ function installedTarget(remote: Remote): RemoteHookCleanupTarget | null {
 function targetForAttempt(remote: Remote, row: Registration): RemoteHookCleanupTarget {
   if (
     row.forgeRepoId !== remote.forgeRepoId ||
-    row.repoUrl !== remote.repoUrl ||
+    row.repoUrl !== hookEndpoint(remote).repoUrl ||
     row.provider !== remote.gitProvider ||
     !row.callbackUrl
   )
@@ -201,7 +201,7 @@ export async function recordRemoteHookCleanupTarget(
   const owner = await lockRemote(tx, ref);
   if (
     !owner ||
-    owner.remote.repoUrl !== ref.repoUrl ||
+    hookEndpoint(owner.remote).repoUrl !== ref.repoUrl ||
     owner.remote.forgeRepoId !== ref.forgeRepoId ||
     owner.remote.gitProvider !== ref.provider ||
     owner.remote.origin !== ref.origin
@@ -405,17 +405,12 @@ const gaveUp = {
 
 // Published journals carry neither a callback nor a slot generation. Never
 // turn a project match into authority to read or mutate a provider hook.
-function legacyScope(ref: RemoteRef, remote?: Remote) {
-  return {
+async function legacyScope(tx: Tx, ref: RemoteRef, remote?: Remote) {
+  const scope = {
     registration: and(
       eq(registrations.projectId, ref.projectId),
       isNull(registrations.remoteId),
-      remote
-        ? and(
-            eq(registrations.provider, remote.gitProvider),
-            eq(registrations.repoUrl, remote.repoUrl),
-          )
-        : undefined,
+      remote ? eq(registrations.provider, remote.gitProvider) : undefined,
       or(
         ne(registrations.state, "retired"),
         sql`${registrations.providerDispatchLeaseUntil}>clock_timestamp()`,
@@ -424,30 +419,45 @@ function legacyScope(ref: RemoteRef, remote?: Remote) {
     cleanup: and(
       eq(cleanups.projectId, ref.projectId),
       isNull(cleanups.remoteId),
-      remote
-        ? and(eq(cleanups.provider, remote.gitProvider), eq(cleanups.repoUrl, remote.repoUrl))
-        : undefined,
+      remote ? eq(cleanups.provider, remote.gitProvider) : undefined,
       or(
         isNull(cleanups.completedAt),
         sql`greatest(${cleanups.providerDispatchLeaseUntil},${cleanups.claimUntil})>clock_timestamp()`,
       ),
     ),
   };
+  if (!remote) return { ...scope, pending: false };
+  // Compare only local custody. A spelling match never supplies a registrar.
+  const matching = (rows: { id: string; repoUrl: string }[]) =>
+    rows
+      .filter(
+        (r) =>
+          r.repoUrl === remote.repoUrl ||
+          sameRepositoryUrl(r.repoUrl, remote.repoUrl, remote.gitProvider),
+      )
+      .map((r) => r.id);
+  const attempts = matching(
+    await tx
+      .select({ id: registrations.id, repoUrl: registrations.repoUrl })
+      .from(registrations)
+      .where(scope.registration),
+  );
+  const work = matching(
+    await tx
+      .select({ id: cleanups.id, repoUrl: cleanups.repoUrl })
+      .from(cleanups)
+      .where(scope.cleanup),
+  );
+  return {
+    registration: and(scope.registration, inArray(registrations.id, attempts)),
+    cleanup: and(scope.cleanup, inArray(cleanups.id, work)),
+    pending: attempts.length > 0 || work.length > 0,
+  };
 }
 
 export async function legacyPending(tx: Tx, remote: Remote) {
-  const ref = refOf(remote);
-  const scope = legacyScope(ref, remote);
-  return !!(
-    (
-      await tx
-        .select({ id: registrations.id })
-        .from(registrations)
-        .where(scope.registration)
-        .limit(1)
-    ).length ||
-    (await tx.select({ id: cleanups.id }).from(cleanups).where(scope.cleanup).limit(1)).length
-  );
+  const scope = await legacyScope(tx, refOf(remote), remote);
+  return scope.pending;
 }
 
 async function settleLegacy(
@@ -458,7 +468,7 @@ async function settleLegacy(
   remote?: Remote,
 ) {
   if (await reconcileLease(tx, ref)) return false;
-  const scope = legacyScope(ref, deletion ? undefined : remote);
+  const scope = await legacyScope(tx, ref, deletion ? undefined : remote);
   const work = await tx.select().from(cleanups).where(scope.cleanup).for("update");
   const attempts = await tx.select().from(registrations).where(scope.registration).for("update");
   if (
@@ -990,7 +1000,7 @@ function frozenTarget(remote: Remote, row: RemoteHookCleanupRow): RemoteHookClea
   const ref = refFromRow(row);
   if (
     !row.callbackUrl ||
-    remote.repoUrl !== row.repoUrl ||
+    hookEndpoint(remote).repoUrl !== row.repoUrl ||
     remote.forgeRepoId !== row.forgeRepoId ||
     remote.gitProvider !== row.provider ||
     remote.id !== row.remoteId ||

@@ -121,7 +121,6 @@ async function readRows(
   requests: readonly Request[],
   withDefaultRules: boolean,
   frozen?: { integrationId: string; deletionOwned: boolean },
-  allowLogicalHttp = false,
   expected?: RemoteAnchor,
   requireIdentity = false,
 ) {
@@ -160,7 +159,7 @@ async function readRows(
      ? sql`b.remote_id IS NOT NULL "branchRulesObserved",b.requires_signed_commits "requiresSignedCommits",b.read_error "branchRulesReadError"`
      : sql`false "branchRulesObserved",NULL::boolean "requiresSignedCommits",NULL::text "branchRulesReadError"`
  }
- FROM targets t ${remoteCandidateJoins(allowLogicalHttp, frozen?.integrationId)}
+ FROM targets t ${remoteCandidateJoins(frozen?.integrationId)}
  ${
    withDefaultRules
      ? sql`LEFT JOIN project_branch_rules b ON b.project_id=t.project_id AND b.remote_id=t.remote_id
@@ -337,10 +336,6 @@ function earliest(a: string | null, b: string | null) {
   return b === null || Date.parse(a) <= Date.parse(b) ? a : b;
 }
 
-function allowsLogicalHttp(purpose: RemoteAnchor["purpose"]) {
-  return purpose !== "webhook_admin";
-}
-
 function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
   const first = rows[0];
   if (!first) return null;
@@ -366,11 +361,7 @@ function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
     return null;
   // Legacy GitLab pins retain their logical HTTP spelling. Rank credentials
   // only for the actual HTTPS endpoint, preserving even an explicit :80.
-  const legacy =
-    allowsLogicalHttp(purpose) &&
-    remoteId &&
-    provider === "gitlab" &&
-    savedUrl.startsWith("http://");
+  const legacy = remoteId && provider === "gitlab" && savedUrl.startsWith("http://");
   const repoUrl = legacy ? effectiveGitRepoUrl(savedUrl) : savedUrl;
   if (!repoUrl.startsWith("https://")) return null;
   const target = { accountId, projectId, remoteId, repoUrl, provider, forgeRepoId, defaultBranch };
@@ -456,7 +447,6 @@ async function resolve(
     requests,
     withDefaultRules,
     undefined,
-    allowsLogicalHttp(purpose),
     expected,
     requireIdentity,
   ))
@@ -663,13 +653,10 @@ export function requestFor(anchor: RemoteAnchor): Request {
 export async function originalReplySelection(db: AppDbOrTx, anchor: RemoteAnchor) {
   if (anchor.purpose !== "automation" || !anchor.remoteId || !anchor.projectId)
     throw new CoverageChangedError();
-  const rows = await readRows(
-    db,
-    [requestFor(anchor)],
-    false,
-    { integrationId: anchor.integrationId, deletionOwned: true },
-    allowsLogicalHttp(anchor.purpose),
-  );
+  const rows = await readRows(db, [requestFor(anchor)], false, {
+    integrationId: anchor.integrationId,
+    deletionOwned: true,
+  });
   const result = decide(rows, anchor.purpose);
   if (!result) throw new CoverageChangedError();
   const { selection, nowMs } = result;

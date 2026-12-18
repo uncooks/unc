@@ -11,7 +11,7 @@ export function endpointSql(url: SQL, origin: SQL) {
 }
 
 // t is the exact attachment or setup target in remote-connection.
-export function remoteCandidateJoins(allowLogicalHttp = false, integrationId?: string) {
+export function remoteCandidateJoins(integrationId?: string) {
   const t = {
     projectId: sql`t.project_id`,
     accountId: sql`t.account_id`,
@@ -32,7 +32,7 @@ export function remoteCandidateJoins(allowLogicalHttp = false, integrationId?: s
  SELECT 'github_app' kind,h.* FROM (${githubAppCandidatesSql(t)}) h
  UNION ALL SELECT 'gitlab_bot',b.* FROM (${gitlabBotCandidatesSql(t, true)}) b
  UNION ALL SELECT 'pat',p.id,0,NULL,NULL,p.lifecycle_revision,p.access_revision FROM account_integrations p
- WHERE p.provider='git_pat' AND ${patGranted} AND p.config->>'provider'=t.provider AND ${allowLogicalHttp ? sql`(p.config->>'origin'=t.origin OR t.repo_url LIKE 'http://%')` : sql`p.config->>'origin'=t.origin`}
+ WHERE p.provider='git_pat' AND ${patGranted} AND p.config->>'provider'=t.provider AND p.config->>'origin'=t.origin
  AND p.coverage @> jsonb_build_array(jsonb_build_object('repoUrlKey',t.url_key))
  ) c ON (${integrationId ?? null}::text IS NULL OR c.integration_id=${integrationId ?? null})
  LEFT JOIN account_integrations i ON i.id=c.integration_id AND i.account_id=t.account_id
