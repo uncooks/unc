@@ -1,3 +1,4 @@
+import { installRepairIndexes, measureRepair } from "../helpers/staged-repair-plans";
 import { checkpoint as replyCheckpoint } from "@/server/integrations/forge/reply-fence";
 import { checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { repositoryServingRuntimeSql } from "@/server/runtime/repository-reach";
@@ -83,6 +84,7 @@ import * as routed from "@/server/engine/routed-task-start";
 import * as scheduled from "@/server/engine/scheduled-dispatch";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
 import {
+  drainTaskInputMailbox,
   createIntegrationMailboxJob,
   createStagedForgeMailboxJob,
 } from "@/server/integrations/routing/mailbox";
@@ -6560,6 +6562,711 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
+    async function cancelLeaseWrites<T extends { id: string }>(
+      job: import("@/server/scheduler/due-work").DueWorkJob<T>,
+      table: "integration_inbox_deliveries" | "task_input_mailbox",
+      id: string,
+    ) {
+      const scheduler = await import("@/server/scheduler/due-work");
+      const keeper = await env.session("lease gate");
+      const gate = await installTriggerGate(
+        keeper,
+        table,
+        "UPDATE",
+        "new.claim_token is not null AND old.claim_token is null",
+        "AFTER",
+      );
+      const done = barrier();
+      const dispatch = vi.fn(job.run);
+      const complete = vi.fn(async (...args: Parameters<typeof job.complete>) => {
+        await job.complete(...args);
+        done.release();
+      });
+      const healthy = barrier();
+      const claim = vi.fn(job.claim);
+      const unregister = scheduler.registerDueWorkJob({ ...job, claim, run: dispatch, complete });
+      const state = () =>
+        first.query(
+          `select claim_token,claim_until,due_at,retry_attempts,retry_first_failed_at,retry_not_before,retry_gave_up_at from ${table} where id=$1`,
+          [id],
+        );
+      const before = await state();
+      const controller = new AbortController();
+      const probe = vi
+        .spyOn(scheduler.DueClaim.prototype, "idleMiss")
+        .mockImplementationOnce(() => {
+          controller.abort();
+          return Promise.resolve(false);
+        });
+      try {
+        await expect(job.claim(second.db, { limit: 1 }, controller.signal)).rejects.toThrow();
+        expect(await state()).toEqual(before);
+      } finally {
+        probe.mockRestore();
+      }
+      await second.query("select 1");
+      const db = second.db;
+      let runner: ReturnType<typeof scheduler.startDueWorkRunner> | undefined;
+      try {
+        for (const mode of ["batch", "runner"]) {
+          await gate.close();
+          vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+          const pending =
+            mode === "batch"
+              ? scheduler.runDueWorkJobBatch(db, job.name).catch((error: Error) => error)
+              : undefined;
+          if (!pending) runner = scheduler.startDueWorkRunner(db, { onError: () => undefined });
+          for (;;) {
+            const [row] = await first.query<{ blocked: boolean }>(
+              "select $1=any(pg_blocking_pids($2)) blocked",
+              [keeper.pid, second.pid],
+            );
+            if (row?.blocked) break;
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          }
+          // Hold only the healthy timer pass until the rolled-back state is observed.
+          if (runner)
+            claim.mockImplementationOnce(async (...args) => {
+              await healthy.wait;
+              return job.claim(...args);
+            });
+          const work = claim.mock.results.at(-1)?.value as Promise<T[]>;
+          await vi.advanceTimersByTimeAsync(scheduler.DUE_WORK_CLAIM_WATCHDOG_MS);
+          if (pending) expect(await pending).toBeInstanceOf(Error);
+          await gate.open();
+          await expect(work).rejects.toThrow();
+          expect(await state()).toEqual(before);
+          expect(dispatch).not.toHaveBeenCalled();
+          expect(complete).not.toHaveBeenCalled();
+          if (!runner) {
+            vi.useRealTimers();
+            continue;
+          }
+          // At the watchdog deadline the same runner already starts its next timer claim.
+          expect(claim).toHaveBeenCalledTimes(3);
+          healthy.release();
+          vi.useRealTimers();
+          await done.wait;
+          expect(dispatch).toHaveBeenCalledTimes(1);
+          expect(dispatch.mock.calls[0]?.[0].id).toBe(id);
+          expect(complete).toHaveBeenCalledTimes(1);
+          expect(await state()).toMatchObject([{ claim_token: null, claim_until: null }]);
+        }
+      } finally {
+        vi.useRealTimers();
+        healthy.release();
+        await gate.open();
+        await runner?.stop();
+        unregister();
+        await gate.drop();
+      }
+    }
+
+    it("staged recovery rolls back delivery lease writes and resumes on the next timer", async () => {
+      const h = await identityFixture("github", { beforeArm: true });
+      const { createStagedForgeDeliveryJob } =
+        await import("@/server/integrations/routing/processor");
+      await cancelLeaseWrites(
+        createStagedForgeDeliveryJob(second.db),
+        "integration_inbox_deliveries",
+        h.held.id,
+      );
+      expect((await deliveries())[0]?.status).toBe("awaiting_identity");
+      expect(await first.db.$count(integrationOutbox)).toBe(1);
+    });
+    async function repairHistory(size: number) {
+      const { scaffoldTask } = await import("../helpers/fixtures");
+      const history = await scaffoldTask(first.db, { withWorker: false });
+      await first.query(
+        `WITH origins AS (
+        INSERT INTO integration_inbox(id,account_id,provider,connection_key,occurrence_id,
+          payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+        SELECT lpad(n::text,32,'0')::uuid,$1,'github','history',n::text,'hash','fresh','test','{}','{}','{}',
+          '{"frozen":{"mode":"scalar"}}', now() FROM generate_series(1,$2::int) n RETURNING id, account_id
+        ), deliveries AS (
+          INSERT INTO integration_inbox_deliveries(id,account_id,inbox_id,status,identity_key,identity_expires_at)
+          SELECT id,account_id,id,'settled','history:'||id,now() FROM origins
+        ), pending AS (
+          INSERT INTO pending_agent_inputs(id,task_id,target_agent_id,payload,kind,integration_delivery_id)
+          SELECT id::text,$3,$4,'history','integration_delivery',id FROM origins
+        )
+        INSERT INTO task_input_mailbox(id, task_id,delivery_id,sequence,payload,sender)
+        SELECT id,$3,id,-1,'history','{}' FROM origins`,
+        [history.accountId, size - 1, history.taskId, history.coordinator.id],
+      );
+      await installRepairIndexes(first);
+      return history;
+    }
+
+    it.each([100, 10000])("staged recovery plans: mailbox %i", async (size) => {
+      const { scaffoldTask } = await import("../helpers/fixtures");
+      const ready = await scaffoldTask(first.db, { withWorker: false });
+      const history = await repairHistory(size);
+      const db = second.db;
+      const job = createStagedForgeMailboxJob(db);
+      const scalar = createIntegrationMailboxJob(db);
+      const poll = () => job.claim(db, { limit: 4 });
+      const measure = <T>(name: string, run: () => Promise<T>) =>
+        measureRepair(second, size + " " + name, run);
+      const miss = await measure("mail miss", poll);
+      expect(miss.result).toEqual([]);
+      expect(miss.pages.size).toBe(2);
+      const id = "ffffffff-ffff-ffff-ffff-ffffffffffff";
+      await first.query(
+        `INSERT INTO integration_inbox(id,account_id,provider,connection_key,occurrence_id,
+        payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+        VALUES($1,$2,'github','late','late','hash','fresh','test','{}','{}','{}','{"frozen":{"mode":"remote_ingress"}}',now())`,
+        [id, ready.accountId],
+      );
+      await first.query(
+        "insert into integration_inbox_deliveries(id,account_id,inbox_id,status) values($1,$2,$1,'settled')",
+        [id, ready.accountId],
+      );
+      await first.query("update task_states set phase='plan' where task_id=$1", [ready.taskId]);
+      await first.query(
+        `INSERT INTO task_input_mailbox(id,task_id,delivery_id,sequence,payload,sender,presentation)
+        VALUES ($1,$2,$1,100001,'late','{}','{"obligation":{}}')`,
+        [id, ready.taskId],
+      );
+      await installRepairIndexes(first);
+      const late = await measure("mail late", poll);
+      expect(late.result.map((r) => r.id)).toEqual([id]);
+      expect(
+        late.plans.some(
+          (p) =>
+            /UPDATE task_input_mailbox m SET due_at/i.test(p.sql) &&
+            nodes(p.plan).some(
+              (n) => n["Relation Name"] === "integration_inbox" && n["Actual Rows"] > 0,
+            ),
+        ),
+      ).toBe(true);
+      await first.query(
+        "update task_input_mailbox set presentation=null,claim_token=null,claim_until=null,due_at=now()-interval '1 minute' where id=$1",
+        [id],
+      );
+      const scalarPoll = () => scalar.claim(db, { limit: 4 });
+      expect((await measure("scalar miss", scalarPoll)).result).toEqual([]);
+      const scheduler = await import("@/server/scheduler/due-work");
+      const unregister = scheduler.registerDueWorkJob(scalar);
+      try {
+        expect(
+          (
+            await measure("scalar idle", () =>
+              scheduler.idleDueWorkPollForTests(db, scalar.name, new Date()),
+            )
+          ).result,
+        ).toBe(false);
+      } finally {
+        unregister();
+      }
+      await measure("scalar per-task", () => drainTaskInputMailbox(ready.taskId, db));
+      await first.query(
+        "insert into task_input_mailbox(task_id,delivery_id,payload,sender,due_at,sequence) values($1,$2,'orphan','{}',now(),-2)",
+        [history.taskId, randomUUID()],
+      );
+      const orphan = must((await measure("scalar late", scalarPoll)).result[0], "scalar orphan");
+      expect(orphan.taskId).toBe(history.taskId);
+      await first.query("update task_input_mailbox set drained_at=now() where sequence=-1");
+      await scalar.complete(orphan, await scalar.run(orphan));
+      expect(
+        await first.query(
+          "select id from task_input_mailbox where id=$1 and drained_at is not null",
+          [orphan.id],
+        ),
+      ).toHaveLength(1);
+      expect((await poll()).map((r) => r.id)).toEqual([id]);
+
+      // Another transaction can lease a discovered entry before the arm gets its lock.
+      await first.query(
+        `update task_input_mailbox set presentation='{"obligation":{}}',
+        claim_token=null,claim_until=null,due_at=null where id=$1`,
+        [id],
+      );
+      const repair = await import("@/server/integrations/routing/staged-repair");
+      const act = repair.repairCandidate;
+      const race = vi.spyOn(repair, "repairCandidate").mockImplementationOnce(async (...args) => {
+        await first.query(
+          "update task_input_mailbox set claim_token='active', claim_until=now()+interval '1 hour' where id=$1",
+          [id],
+        );
+        await act(...args);
+      });
+      try {
+        expect(await poll()).toEqual([]);
+        expect(
+          await first.query("select due_at,claim_token from task_input_mailbox where id=$1", [id]),
+        ).toEqual([{ due_at: null, claim_token: "active" }]);
+      } finally {
+        race.mockRestore();
+      }
+    });
+
+    it.each([100, 10000])(
+      "staged recovery plans: held retry and future-due expiry %i",
+      async (size) => {
+        const h = await identityFixture("github", { beforeArm: true });
+        await repairHistory(size);
+        const db = second.db;
+        const { createStagedForgeDeliveryJob } =
+          await import("@/server/integrations/routing/processor");
+        const job = createStagedForgeDeliveryJob(db);
+        const poll = () => job.claim(db, { limit: 4 });
+        const measure = <T>(name: string, run: () => Promise<T>) =>
+          measureRepair(second, size + " " + name, run);
+        const state = async () =>
+          must(
+            (
+              await first.db
+                .select()
+                .from(integrationInboxDeliveries)
+                .where(eq(integrationInboxDeliveries.id, h.held.id))
+            )[0],
+            "held original",
+          );
+        const attempt = async (name: string) => {
+          const row = must((await measure(name + " lease", poll)).result[0], "leased");
+          expect(row.id).toBe(h.held.id);
+          await measure(name, async () => job.complete(row, await job.run(row)));
+        };
+        await attempt("initial hold");
+        const hold = await state();
+        expect(hold.status).toBe("awaiting_identity");
+        await first.query("update integration_inbox_deliveries set due_at=now() where id=$1", [
+          hold.id,
+        ]);
+        await attempt("unlinked retry");
+        expect((await state()).identityExpiresAt).toEqual(hold.identityExpiresAt);
+        expect(await first.db.$count(integrationOutbox)).toBe(1);
+        const miss = await measure("expiry miss", poll);
+        expect(miss.result).toEqual([]);
+        expect(miss.pages.get("expiry")).toHaveLength(1);
+        await first.query(
+          "update integration_inbox_deliveries set identity_expires_at=now()-interval '1 minute', due_at=now()+interval '1 day', retry_not_before=now()+interval '2 days' where id=$1",
+          [hold.id],
+        );
+        const late = await measure("expiry late", poll);
+        expect(late.result).toEqual([]);
+        expect(
+          late.plans.some(
+            (p) =>
+              /identity_expires_at.*clock_timestamp/i.test(p.sql) && p.plan["Actual Rows"] === 1,
+          ),
+        ).toBe(true);
+        expect(await state()).toMatchObject({ status: "settled", reason: "identity_expired" });
+        expect(await first.db.$count(integrationOutbox)).toBe(1);
+        // The inherited lease still evaluates due foreign rows. Keep this
+        // cost separate from discovery over the same unrelated history.
+        await first.query(
+          "update integration_inbox_deliveries set status='pending', due_at=now() where id<>$1",
+          [hold.id],
+        );
+        await first.query("analyze integration_inbox_deliveries");
+        const foreign = await measure("foreign due", () =>
+          createStagedForgeDeliveryJob(db).claim(db, { limit: 4 }),
+        );
+        expect(foreign.result).toEqual([]);
+        expect(foreign.plans.some((p) => /claimed as/i.test(p.sql))).toBe(true);
+        expect(
+          await first.query(
+            "select id from integration_inbox_deliveries where claim_token is not null",
+          ),
+        ).toEqual([]);
+      },
+    );
+
+    it.each([100, 10000])(
+      "staged recovery plans: edit and retract held copies %i",
+      async (size) => {
+        const h = await identityFixture("github");
+        await repairHistory(size - 3);
+        const db = second.db;
+        const mutation = async (action: "update" | "deleted") => {
+          expect((await h.send(872, action)).status).toBe(200);
+          const row = must(
+            (
+              await first.db
+                .select()
+                .from(integrationInboxDeliveries)
+                .where(eq(integrationInboxDeliveries.accountId, accountId))
+            ).find((d) => d.status === "pending" && d.createProjectId === "b"),
+            "mutation",
+          );
+          await measureRepair(second, size + " " + action, () =>
+            processStagedForgeDelivery(db, row.id),
+          );
+          return row;
+        };
+        const edit = await mutation("update");
+        await expectDisposition(edit, { decision: "followup", reason: "edited" });
+        await h.elect("c");
+        expect(
+          (await signedDirect(h.b, "copy", comment(65, 872, "@unc implement held command"))).status,
+        ).toBe(200);
+        const [copy] = await first.db
+          .select()
+          .from(integrationInboxDeliveries)
+          .where(eq(integrationInboxDeliveries.createProjectId, "c"));
+        const deletion = await mutation("deleted");
+        for (const row of [h.held, must(copy, "copy"), deletion])
+          await expectDisposition(row, withdrawn);
+        expect(await first.db.$count(integrationOutbox)).toBe(1);
+        expect(
+          await first.db.$count(
+            integrationInboxDeliveries,
+            eq(integrationInboxDeliveries.accountId, accountId),
+          ),
+        ).toBe(4);
+        expect(await first.db.$count(tasks, eq(tasks.projectId, "b"))).toBe(0);
+      },
+    );
+
+    it.each(["offline", "retry"] as const)(
+      "staged recovery expires linked pending before preparation: %s",
+      async (mode) => {
+        const h = await identityFixture("github");
+        await h.link();
+        await h.poll();
+        const db = second.db;
+        const linked = must((await deliveries())[0], "linked");
+        expect(linked.status).toBe("pending");
+        await repairHistory(101);
+        // A full expired page belongs to neither the linked row nor the staged lane.
+        await first.query(
+          `update integration_inbox_deliveries set status='pending',identity_key='forge-hold:'||id,
+       identity_expires_at='2020-01-01',due_at=now()+interval '1 day' where account_id<>$1`,
+          [accountId],
+        );
+        await second.query(`create function public.clock_timestamp() returns timestamptz language sql volatile as $$
+        select pg_catalog.clock_timestamp()+coalesce(current_setting('test.clock',true),'0')::interval $$;
+        set search_path=public,pg_catalog`);
+        const advance = () => second.query("set test.clock='2 days'");
+        if (mode === "offline") {
+          await disconnectRuntime();
+          await advance();
+        }
+        const { createStagedForgeDeliveryJob } =
+          await import("@/server/integrations/routing/processor");
+        const job = createStagedForgeDeliveryJob(db);
+        const row = must((await job.claim(db, { limit: 1 }))[0], "pending lease");
+        expect(row.id).toBe(linked.id);
+        const { getIntegrationProvider } = await import("@/server/integrations/routing/registry");
+        const { RoutingIdentityChanged } =
+          await import("@/server/integrations/routing/settlement-errors");
+        const witness = vi.spyOn(getIntegrationProvider("github"), "permissionWitness");
+        if (mode === "retry")
+          witness.mockImplementationOnce(async () => {
+            await advance();
+            throw new RoutingIdentityChanged("identity_changed");
+          });
+        const calls = operations.length;
+        await job.complete(row, await job.run(row));
+        expect(witness).toHaveBeenCalledTimes(mode === "retry" ? 1 : 0);
+        if (mode === "offline") expect(operations).toHaveLength(calls);
+        await expectDisposition(linked, { decision: "refused", reason: "identity_expired" });
+        expect(
+          (
+            await first.db
+              .select()
+              .from(integrationInboxDeliveries)
+              .where(eq(integrationInboxDeliveries.id, linked.id))
+          )[0]?.identityExpiresAt,
+        ).toEqual(linked.identityExpiresAt);
+        expect(await first.db.$count(integrationOutbox)).toBe(1);
+      },
+    );
+
+    it.each(["deletion", "contention"])(
+      "staged recovery skips %s in both preflights",
+      async (mode) => {
+        const h = await identityFixture("github");
+        const { scaffoldTask } = await import("../helpers/fixtures");
+        const ready = await scaffoldTask(first.db, { withWorker: false });
+        const original = must(
+          (
+            await first.db
+              .select()
+              .from(integrationInbox)
+              .where(eq(integrationInbox.id, h.held.inboxId))
+          )[0],
+          "original",
+        );
+        const id = randomUUID();
+        await first.db
+          .insert(integrationInbox)
+          .values({ ...original, id, occurrenceId: id, accountId: ready.accountId });
+        await first.db
+          .insert(integrationInboxDeliveries)
+          .values({ id, accountId: ready.accountId, inboxId: id, dueAt: new Date(0) });
+        await first.query(
+          "update integration_inbox_deliveries set identity_expires_at=now()-interval '1 minute',due_at=null where id=$1",
+          [h.held.id],
+        );
+        const keeper = await env.session("retirement gate");
+        if (mode === "contention") {
+          await keeper.query("begin");
+          await keeper.query("select id from accounts where id=$1 for update", [accountId]);
+        } else
+          await first.query("update accounts set deletion_started_at=now() where id=$1", [
+            accountId,
+          ]);
+        const { createStagedForgeDeliveryJob } =
+          await import("@/server/integrations/routing/processor");
+        const db = second.db;
+        expect(
+          (await createStagedForgeDeliveryJob(db).claim(db, { limit: 2 })).map((d) => d.id),
+        ).toEqual([id]);
+        expect((await deliveries()).find((d) => d.id === h.held.id)?.status).toBe(
+          "awaiting_identity",
+        );
+        if (mode === "contention") {
+          await keeper.query("rollback");
+          expect(await createStagedForgeDeliveryJob(db).claim(db, { limit: 1 })).toEqual([]);
+          await expectDisposition(h.held, { decision: "refused", reason: "identity_expired" });
+        }
+        await first.query(
+          "update integration_inbox_deliveries set status='settled',identity_hold_active=false,claim_token=null,claim_until=null where id in ($1,$2)",
+          [h.held.id, id],
+        );
+        await first.query(
+          `insert into task_input_mailbox(task_id,delivery_id,payload,sender,sequence,due_at,retry_gave_up_at)
+        values($1,$2,'x','{}',1,now(),null),($1,$3,'y','{}',2,null,now())`,
+          [ready.taskId, id, h.held.id],
+        );
+        if (mode === "contention") {
+          await first.query("update task_states set phase='plan' where task_id=$1", [ready.taskId]);
+          await first.query(
+            `update task_input_mailbox set presentation='{"obligation":{}}',retry_gave_up_at=null where delivery_id=$1`,
+            [h.held.id],
+          );
+          await keeper.query("begin");
+          await keeper.query("select id from task_input_mailbox where delivery_id=$1 for update", [
+            h.held.id,
+          ]);
+        }
+        expect(
+          (await createStagedForgeMailboxJob(db).claim(db, { limit: 1 })).map((m) => m.deliveryId),
+        ).toEqual([id]);
+        expect(
+          await first.query(
+            "select id from task_input_mailbox where delivery_id=$1 and drained_at is null and due_at is null",
+            [h.held.id],
+          ),
+        ).toHaveLength(1);
+        if (mode === "contention") {
+          await keeper.query("rollback");
+          await createStagedForgeMailboxJob(db).claim(db, { limit: 1 });
+          expect(
+            await first.query(
+              "select id from task_input_mailbox where delivery_id=$1 and due_at is not null",
+              [h.held.id],
+            ),
+          ).toHaveLength(1);
+        }
+      },
+    );
+
+    it("staged recovery fills four slots at a busy remote gate then releases healthy work", async () => {
+      const h = await identityFixture("github");
+      for (const n of [873, 874, 875]) expect((await h.send(n)).status).toBe(200);
+      await processPending();
+      const holds = await deliveries();
+      expect(holds.map((d) => d.status)).toEqual(Array(4).fill("awaiting_identity"));
+      await first.query(
+        "update integration_inbox_deliveries set identity_expires_at=now()-interval '1 minute',due_at='2020-01-01'",
+      );
+      expect((await h.send(876)).status).toBe(200);
+      const healthy = must(
+        (await deliveries()).find((d) => d.status === "pending"),
+        "healthy",
+      );
+      const { createStagedForgeDeliveryJob } =
+        await import("@/server/integrations/routing/processor");
+      const db = second.db;
+      const job = createStagedForgeDeliveryJob(db);
+      const keeper = await env.session("busy remote");
+      await keeper.query("begin");
+      await keeper.query("select id from accounts where id=$1 for update", [accountId]);
+      const batch = await job.claim(db, { limit: 4 });
+      expect(batch.map((d) => d.id).sort()).toEqual(holds.map((d) => d.id).sort());
+      const run = Promise.all(batch.map(async (d) => job.complete(d, await job.run(d))));
+      try {
+        expect(await env.waitUntilBlocked(second, { operation: run })).toContain(keeper.pid);
+        expect((await deliveries()).find((d) => d.id === healthy.id)?.claimToken).toBeNull();
+      } finally {
+        await keeper.query("rollback");
+      }
+      await run;
+      for (const d of holds)
+        await expectDisposition(d, { decision: "refused", reason: "identity_expired" });
+      const ready = must((await job.claim(db, { limit: 4 }))[0], "ready");
+      expect(ready.id).toBe(healthy.id);
+      await job.complete(ready, await job.run(ready));
+      expect((await deliveries()).find((d) => d.id === healthy.id)?.status).toBe(
+        "awaiting_identity",
+      );
+    });
+    it.each(["mail", "expiry"])(
+      "staged recovery discards a late aborted %s page across newer polls",
+      async (source) => {
+        await repairHistory(251);
+        await first.query(
+          source === "mail"
+            ? `update task_input_mailbox set presentation='{"obligation":{}}'`
+            : `update integration_inbox_deliveries set identity_expires_at='2020-01-01',identity_key='forge-hold:'||id,status='pending',due_at=null`,
+        );
+        await installRepairIndexes(first);
+        const { createStagedForgeDeliveryJob } =
+          await import("@/server/integrations/routing/processor");
+        const create =
+          source === "mail" ? createStagedForgeMailboxJob : createStagedForgeDeliveryJob;
+        const db = second.db;
+        const job = create(db);
+        const entered = barrier(),
+          resume = barrier();
+        const execute = db.execute.bind(db);
+        const spy = vi.spyOn(db, "execute").mockImplementationOnce((q) => {
+          const page = execute(q);
+          const load = page.execute.bind(page);
+          page.execute = async (...args) => {
+            const rows = await load(...args);
+            entered.release();
+            await resume.wait;
+            return rows;
+          };
+          return page;
+        });
+        const controller = new AbortController();
+        const stale = job.claim(db, { limit: 1 }, controller.signal);
+        const poll = async () => {
+          expect(await job.claim(db, { limit: 1 })).toEqual([]);
+        };
+        try {
+          await entered.wait;
+          controller.abort();
+          await poll();
+          await poll();
+        } finally {
+          resume.release();
+          spy.mockRestore();
+        }
+        await expect(stale).rejects.toThrow();
+        const resumed = (await measureRepair(second, source + " resume", poll)).pages.get(source);
+        expect(resumed).toHaveLength(2);
+        expect(resumed?.[0]?.binds).toContain("00000000-0000-0000-0000-000000000200");
+        const restart = create(first.db);
+        const fresh = (
+          await measureRepair(first, source + " restart", async () => {
+            expect(await restart.claim(first.db, { limit: 1 })).toEqual([]);
+          })
+        ).pages.get(source);
+        expect(fresh).toHaveLength(1);
+        expect(fresh?.[0]?.binds).toEqual([100]);
+      },
+    );
+
+    it("staged recovery shares one arm budget across exhausted heads, tied repairs and leased rows", async () => {
+      const { seedProjectFixture, insertTaskWithBaselineState } =
+        await import("../helpers/postgres-task-state");
+      const project = await seedProjectFixture(first);
+      const owners: string[] = [];
+      for (let number = 1; number <= 32; number++)
+        owners.push(await insertTaskWithBaselineState(first, project, { number }));
+      await first.query("update task_states set phase='plan'");
+      await first.query(
+        `WITH origins AS (
+        INSERT INTO integration_inbox(id,account_id,provider,connection_key,occurrence_id,
+          payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+        SELECT lpad(n::text,32,'0')::uuid,$1,'github','x',n::text,'hash','fresh','test','{}','{}','{}',
+          '{"frozen":{"mode":"remote_ingress"}}', now() FROM generate_series(1,100) n RETURNING id, account_id, occurrence_id::int n
+        ), deliveries AS (
+          INSERT INTO integration_inbox_deliveries(id,account_id,inbox_id,status)
+          SELECT id,account_id,id,'settled' FROM origins
+        )
+        INSERT INTO task_input_mailbox(id,task_id,delivery_id,sequence,payload,sender,presentation,retry_gave_up_at,claim_token,claim_until)
+        SELECT id,($2::jsonb->>((n-1)%32)),id,CASE WHEN n<=32 THEN -1 WHEN n<=36 THEN 0 WHEN n<=68 THEN 1 ELSE 2 END,
+          'entry','{}',case when n not in (35,36) then '{"obligation":{}}'::jsonb end,
+          CASE WHEN n<=32 THEN now() END, CASE WHEN n BETWEEN 33 AND 36 THEN 'leased' END,
+          CASE WHEN n IN (33,35) THEN now()+interval '1 hour' WHEN n IN (34,36) THEN now()-interval '1 hour' END FROM origins`,
+        [project.accountId, JSON.stringify(owners)],
+      );
+      await installRepairIndexes(first);
+      const db = second.db;
+      const job = createStagedForgeMailboxJob(db);
+      const poll = () => job.claim(db, { limit: 1 });
+      const stats = () =>
+        first.query(`select count(*) filter(where sequence=-1 and drained_at is not null)::int dead,
+        count(*) filter(where sequence>0 and due_at is not null)::int ready,
+        count(*) filter(where sequence=0 and claim_token='leased' and due_at is null)::int leased from task_input_mailbox`);
+      // Expired claims keep NULLS FIRST priority over freshly armed work.
+      expect(await poll()).toEqual([]);
+      expect(await stats()).toEqual([{ dead: 32, ready: 32, leased: 3 }]);
+      expect(await poll()).toEqual([]);
+      expect(await stats()).toEqual([{ dead: 32, ready: 64, leased: 2 }]);
+      expect((await poll())[0]?.sequence).toBe(1);
+    });
+
+    it("staged recovery resumes tied pages and wraps a behind-cursor arrival on the next timer", async () => {
+      const history = await repairHistory(10000);
+      const scheduler = await import("@/server/scheduler/due-work");
+      const db = second.db;
+      const job = createStagedForgeMailboxJob(db);
+      await first.query(`update task_input_mailbox set presentation='{"obligation":{}}' where id in
+       (select id from task_input_mailbox order by id limit 100)`);
+      await installRepairIndexes(first);
+      const times: number[] = [];
+      const results: string[][] = [];
+      const timer = barrier();
+      let tick = barrier();
+      const start = Date.now();
+      const unregister = scheduler.registerDueWorkJob({
+        ...job,
+        claim: async (...args) => {
+          times.push(Date.now() - start);
+          const { result } = await measureRepair(second, "timer " + times.length, () =>
+            job.claim(...args),
+          );
+          results.push(result.map((x) => x.id));
+          tick.release();
+          return result;
+        },
+        run: () => Promise.resolve({ next: null }),
+        complete: () => {
+          timer.release();
+          return Promise.resolve();
+        },
+      });
+      vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"], now: start });
+      const runner = scheduler.startDueWorkRunner(db);
+      try {
+        await tick.wait;
+        for (const gap of [1000, 2000, 4000, 8000]) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          tick = barrier();
+          if (gap === 8000) {
+            await first.query("update task_states set phase='plan' where task_id=$1", [
+              history.taskId,
+            ]);
+            await first.query(
+              "delete from pending_agent_inputs where integration_delivery_id=(select min(id::text)::uuid from task_input_mailbox)",
+            );
+            await first.query(`update integration_inbox set access_target='{"frozen":{"mode":"remote_ingress"}}'
+              where id=(select min(id::text)::uuid from task_input_mailbox)`);
+            await first.query(
+              "update task_input_mailbox set drained_at=now() where id<>(select min(id::text)::uuid from task_input_mailbox)",
+            );
+          }
+          await vi.advanceTimersByTimeAsync(gap);
+          await tick.wait;
+        }
+        await timer.wait;
+        expect(times).toEqual([0, 1000, 3000, 7000, 15000]);
+        expect(results).toEqual([[], [], [], [], ["00000000-0000-0000-0000-000000000001"]]);
+      } finally {
+        vi.useRealTimers();
+        await runner.stop();
+        unregister();
+      }
+    });
     it("arms a healthy staged head without stamping an exhausted backlog", async () => {
       const { seedProjectFixture, insertTaskWithBaselineState } =
         await import("../helpers/postgres-task-state");
@@ -7003,7 +7710,7 @@ describePostgres("remote webhook transport", () => {
         await exerciseDrain(provider, "restart");
       },
     );
-    it.each(["ready", "revoked", "exhaustion"] as const)(
+    it.each(["ready", "revoked", "exhaustion", "missingEvidence", "cancelLease"] as const)(
       "drains the staged FIFO head once: %s",
       async (mode) => {
         await exerciseDrain("github", mode);
@@ -7198,6 +7905,8 @@ describePostgres("remote webhook transport", () => {
         | "uncertain"
         | "overlap"
         | "lease"
+        | "missingEvidence"
+        | "cancelLease"
         | "exhaustion"
         | "ready"
         | "revoked"
@@ -8891,6 +9600,92 @@ describePostgres("remote webhook transport", () => {
       const entries = await rows();
       expect(entries, await reportDeliveries()).toHaveLength(2);
       expect(entries[0]?.presentation?.obligation?.claim).toBeDefined();
+      if (mode === "cancelLease") {
+        const head = must(entries[0], "head");
+        await first.query("update task_input_mailbox set due_at=now() where id=$1", [head.id]);
+        await deferredPendingInputTargets.run(new Set(), () =>
+          cancelLeaseWrites(createStagedForgeMailboxJob(second.db), "task_input_mailbox", head.id),
+        );
+        expect((await rows())[0]?.drainedAt).toBeInstanceOf(Date);
+        return;
+      }
+      if (mode === "missingEvidence") {
+        const head = must(entries[0], "head");
+        const next = must(entries[1], "successor");
+        const db = second.db;
+        const scalar = createIntegrationMailboxJob(db);
+        const job = createStagedForgeMailboxJob(db);
+        const original = must(
+          (await deliveries()).find((d) => d.id === head.deliveryId),
+          "original",
+        );
+        expect(original.destinationProjectId).toBe(task.projectId);
+        expect(original.receiptId).not.toBeNull();
+        await first.query(
+          "update task_input_mailbox set presentation=presentation-'obligation', due_at=null where id=$1",
+          [head.id],
+        );
+        await disconnectRuntime();
+        const calls = operations.length;
+        // Interleave after the arm commits and before the lease transaction.
+        const other = await env.session("scalar poll");
+        const { DueClaim } = await import("@/server/scheduler/due-work");
+        const probe = vi.spyOn(DueClaim.prototype, "idleMiss").mockImplementationOnce(async () => {
+          expect((await rows())[0]?.dueAt).toBeInstanceOf(Date);
+          expect(await createIntegrationMailboxJob(other.db).claim(other.db, { limit: 4 })).toEqual(
+            [],
+          );
+          await drainTaskInputMailbox(task.id, other.db);
+          expect((await rows())[0]?.claimToken).toBeNull();
+          return false;
+        });
+        const lease = must(
+          (
+            await job.claim(db, { limit: 1 }).finally(() => {
+              probe.mockRestore();
+            })
+          )[0],
+          "missing head",
+        );
+        expect(lease.id).toBe(head.id);
+        await first.query(`create function fail_refusal() returns trigger language plpgsql as $$
+          begin raise exception 'retry refusal' using errcode='40001'; end $$;
+          create trigger fail_refusal before update on task_input_mailbox
+          for each row when(new.drained_at is not null) execute function fail_refusal()`);
+        const { executeDueWorkItem } = await import("@/server/scheduler/due-work");
+        const outcome = await executeDueWorkItem(job, lease);
+        expect(outcome).toHaveProperty("retryable");
+        await first.query("drop trigger fail_refusal on task_input_mailbox");
+        expect((await rows())[0]?.retryAttempts).toBe(1);
+        await first.query(
+          "update task_input_mailbox set retry_not_before=now(),due_at=now() where id=$1",
+          [head.id],
+        );
+        expect(await scalar.claim(db, { limit: 4 })).toEqual([]);
+        await drainTaskInputMailbox(task.id, db);
+        await drainEntry(head.id);
+        expect((await deliveries()).find((d) => d.id === head.deliveryId)).toMatchObject({
+          decision: "refused",
+          reason: "owner_unauthorized",
+        });
+        expect(operations).toHaveLength(calls);
+        expect(
+          await first.db.$count(
+            pendingAgentInputs,
+            eq(pendingAgentInputs.integrationDeliveryId, head.deliveryId),
+          ),
+        ).toBe(0);
+        await reconnect();
+        await drainEntry(next.id);
+        expect(
+          await first.db.$count(
+            pendingAgentInputs,
+            eq(pendingAgentInputs.integrationDeliveryId, next.deliveryId),
+          ),
+        ).toBe(1);
+        expect(await job.claim(db, { limit: 4 })).toEqual([]);
+        return;
+      }
       if (mode === "exhaustion") {
         const { exerciseMailboxRecovery } = await import("../helpers/mailbox-recovery");
         await exerciseMailboxRecovery(

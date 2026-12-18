@@ -4,11 +4,11 @@ import { AccountDeletionStartedError } from "@/server/db/account-deletion-author
 import { describeDbError } from "@/server/db/error";
 import type { Tx } from "@/server/task-state/tx";
 
-type Position = {
+interface Position {
   id: string;
   // Preserve database precision for both bigint sequences and timestamps.
   key: string;
-};
+}
 
 /** Limit the indexed range before any cross-table checks. A short tail
  * can wrap once within the same budget, even if the cursor row disappeared. */
@@ -36,7 +36,7 @@ export function stagedRepairPage(source: {
         : wrap
           ? sql`AND (${order}) <= (${bound(start)})`
           : sql`AND (${order}) > (${bound(start)})`;
-      const { rows } = await db.execute<Position & { eligible: boolean }>(sql`
+      const { rows } = await db.execute<{ id: string; key: string; eligible: boolean }>(sql`
         SELECT page.id, page.sort_key::text AS key, (${eligible}) AS eligible
         FROM (SELECT id, ${source.fields}, ${key ?? sql`id`} AS sort_key FROM ${table}
           WHERE ${predicate} ${range} ORDER BY ${order} LIMIT ${remaining}) page

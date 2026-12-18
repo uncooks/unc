@@ -633,8 +633,8 @@ const expiryPage = stagedRepairPage({
   fields: sql`inbox_id`,
   predicate: sql`${openHold} AND identity_expires_at <= statement_timestamp()`,
   key: sql`identity_expires_at`,
-  eligible: sql`(SELECT i.access_target#>>'{frozen,mode}' FROM integration_inbox i
-    WHERE i.id=page.inbox_id)='remote_ingress'`,
+  eligible: sql`(SELECT i.id=page.inbox_id AND i.access_target#>>'{frozen,mode}'='remote_ingress'
+    FROM integration_inbox i WHERE i.id>=page.inbox_id ORDER BY i.id LIMIT 1)`,
 });
 
 export async function expireStagedIdentities(db: AppDb, limit: number, signal?: AbortSignal) {

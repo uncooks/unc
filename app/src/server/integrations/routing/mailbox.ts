@@ -1030,11 +1030,15 @@ const stagedMailMode = (deliveryId: SQL) => sql`(SELECT i.access_target#>>'{froz
   FROM integration_inbox i WHERE i.id=(SELECT d.inbox_id FROM integration_inbox_deliveries d WHERE d.id=${deliveryId}))`;
 
 const unarmed = sql`drained_at IS NULL AND due_at IS NULL AND retry_gave_up_at IS NULL`;
+// Seek one row from each key, then verify equality. ORDER BY / LIMIT keeps
+// the correlated probes on ordered paths even for small page fixtures.
 const readyToArm = (alias: SQL) => sql`${alias}.claim_token IS NULL
-  AND (SELECT s.phase NOT IN ('setup','closed') FROM task_states s WHERE s.task_id=${alias}.task_id)
-  AND (SELECT d.status='settled' AND
-    (SELECT i.access_target#>>'{frozen,mode}' FROM integration_inbox i WHERE i.id=d.inbox_id)='remote_ingress'
-    FROM integration_inbox_deliveries d WHERE d.id=${alias}.delivery_id)
+  AND (SELECT s.task_id=${alias}.task_id AND s.phase NOT IN ('setup','closed')
+    FROM task_states s WHERE s.task_id>=${alias}.task_id ORDER BY s.task_id LIMIT 1)
+  AND (SELECT d.id=${alias}.delivery_id AND d.status='settled' AND
+    (SELECT i.id=d.inbox_id AND i.access_target#>>'{frozen,mode}'='remote_ingress'
+       FROM integration_inbox i WHERE i.id>=d.inbox_id ORDER BY i.id LIMIT 1)
+    FROM integration_inbox_deliveries d WHERE d.id>=${alias}.delivery_id ORDER BY d.id LIMIT 1)
   AND (SELECT true FROM pending_agent_inputs p WHERE p.integration_delivery_id=${alias}.delivery_id
     AND p.task_id=${alias}.task_id LIMIT 1) IS NULL`;
 
@@ -1058,8 +1062,11 @@ async function armStagedMail(db: AppDb, signal?: AbortSignal) {
     ids.push(...(await missingEvidencePage(db, mailboxPageSize - ids.length, signal)));
   for (const id of ids)
     await repairCandidate(db, signal, async (tx) => {
+      const locked = await tx.execute(sql`SELECT id FROM task_input_mailbox
+        WHERE id=${id} FOR UPDATE SKIP LOCKED`);
+      if (!locked.rows.length) return;
       await tx.execute(sql`UPDATE task_input_mailbox m SET due_at=${dbNow()}
-        WHERE m.id=(SELECT id FROM task_input_mailbox WHERE id=${id} FOR UPDATE SKIP LOCKED)
+        WHERE m.id=${id}
         AND ${unarmed} AND ${readyToArm(sql`m`)}`);
     });
 }

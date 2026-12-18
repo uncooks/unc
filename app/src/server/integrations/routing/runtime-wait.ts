@@ -47,10 +47,12 @@ export function routingWaitSql(
 }
 
 export function mailboxHeadSql(forClaim = false): SQL<boolean> {
-  const head = sql<boolean>`task_input_mailbox.drained_at IS NULL AND NOT EXISTS (
-    SELECT 1 FROM task_input_mailbox AS earlier
+  const earlier = sql`SELECT 1 FROM task_input_mailbox AS earlier
     WHERE earlier.task_id = task_input_mailbox.task_id AND earlier.drained_at IS NULL
       AND earlier.sequence < task_input_mailbox.sequence
-    ${forClaim ? sql.empty() : sql`ORDER BY earlier.sequence DESC LIMIT 1`} OFFSET 0)`;
-  return forClaim ? head : sql<boolean>`(SELECT ${head} OFFSET 0)`;
+    ORDER BY earlier.sequence DESC LIMIT 1`;
+  // Keep the claim on its due/lease ranges, not the partial undrained index.
+  return forClaim
+    ? sql<boolean>`(SELECT task_input_mailbox.drained_at IS NULL OFFSET 0) AND (${earlier}) IS NULL`
+    : sql<boolean>`(SELECT task_input_mailbox.drained_at IS NULL AND NOT EXISTS (${earlier} OFFSET 0) OFFSET 0)`;
 }

@@ -1,0 +1,161 @@
+import { must } from "./assert";
+import { expect } from "vitest";
+import type { PostgresSession, QueryParam } from "./postgres";
+import { nodes, type PlanNode } from "./postgres-plan";
+
+// Isolated worker fixtures can exercise the exact predicates before rollout.
+export async function installRepairIndexes(session: PostgresSession) {
+  await session.query(`
+    CREATE INDEX IF NOT EXISTS task_input_mailbox_repair_idx ON task_input_mailbox (sequence,id)
+      WHERE presentation->'obligation' IS NOT NULL AND drained_at IS NULL AND due_at IS NULL AND retry_gave_up_at IS NULL;
+    CREATE INDEX IF NOT EXISTS integration_inbox_deliveries_hold_expiry_idx ON integration_inbox_deliveries (identity_expires_at,id)
+      WHERE identity_key LIKE 'forge-hold:%' AND status IN ('pending','held','awaiting_identity') AND input_rearmed_at IS NULL AND task_id IS NULL AND identity_expires_at IS NOT NULL;
+    ANALYZE integration_inbox; ANALYZE integration_inbox_deliveries;
+    ANALYZE task_input_mailbox; ANALYZE pending_agent_inputs; ANALYZE task_states;`);
+}
+
+interface Measurement {
+  sql: string;
+  binds: QueryParam[];
+  plan: PlanNode;
+  memory?: number;
+}
+const page = /select page.id, page.sort_key/i;
+const lease = /claimed as\s*\(/i;
+const blocks = (p: PlanNode) =>
+  p["Shared Hit Blocks"] +
+  p["Shared Read Blocks"] +
+  (p["Local Hit Blocks"] ?? 0) +
+  (p["Local Read Blocks"] ?? 0);
+function checkBounds(plans: Measurement[], discovery: boolean) {
+  const visits = new Map<string, number>();
+  const probes = new Map<string, number>();
+  let total = 0;
+  for (const { plan } of plans) {
+    total += blocks(plan);
+    expect(Reflect.get(plan, "Temp Read Blocks")).toBe(0);
+    expect(Reflect.get(plan, "Temp Written Blocks")).toBe(0);
+    for (const node of nodes(plan)) {
+      const relation = node["Relation Name"];
+      const loops = node["Actual Loops"];
+      if (!loops) continue;
+      expect(
+        (Number(Reflect.get(node, "Rows Removed by Join Filter")) || 0) * loops,
+      ).toBeLessThanOrEqual(200);
+      if (!relation || !node["Node Type"].endsWith("Scan")) continue;
+      const examined =
+        (node["Actual Rows"] +
+          (node["Rows Removed by Filter"] ?? 0) +
+          (node["Rows Removed by Index Recheck"] ?? 0)) *
+        loops;
+      visits.set(relation, (visits.get(relation) ?? 0) + examined);
+      probes.set(
+        relation,
+        (probes.get(relation) ?? 0) +
+          Math.max(loops, Number(Reflect.get(node, "Index Searches")) || 0),
+      );
+    }
+  }
+  expect(total).toBeLessThanOrEqual(discovery ? 2048 : 256);
+  for (const [name, count] of visits)
+    expect(count, name).toBeLessThanOrEqual(discovery ? 200 : 100);
+  for (const [name, count] of probes) expect(count, name).toBeLessThanOrEqual(discovery ? 200 : 8);
+}
+
+/** Explain on the worker's own connection before each action, including
+ * uncommitted changes from earlier statements. Never replay a cleared queue. */
+export async function measureRepair<T>(
+  session: PostgresSession,
+  label: string,
+  run: () => Promise<T>,
+) {
+  const client = await session.db.$client.connect();
+  const raw = client.query.bind(client);
+  const plans: Measurement[] = [];
+  interface Row {
+    "QUERY PLAN": [{ Plan: PlanNode; Planning: { "Memory Used": number } }];
+  }
+  const explain = async (sql: string, binds: QueryParam[]) => {
+    const nested = client.getTransactionStatus() === "T";
+    await raw(nested ? "SAVEPOINT pre_action" : "BEGIN");
+    try {
+      const memory =
+        sql.includes("task_input_mailbox") && label.includes("scalar")
+          ? must(
+              (await raw<Row>("EXPLAIN (GENERIC_PLAN,MEMORY,FORMAT JSON) " + sql)).rows[0],
+              "generic",
+            )["QUERY PLAN"][0].Planning["Memory Used"]
+          : undefined;
+      const result = await raw<Row>("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) " + sql, binds);
+      plans.push({ sql, binds, memory, plan: must(result.rows[0], "plan")["QUERY PLAN"][0].Plan });
+    } finally {
+      await raw(nested ? "ROLLBACK TO pre_action; RELEASE SAVEPOINT pre_action" : "ROLLBACK");
+    }
+  };
+  client.query = new Proxy(raw, {
+    apply(target, receiver, args: [string | { text: string }, QueryParam[]]) {
+      const input = args[0];
+      const sql = typeof input === "string" ? input : input.text;
+      const invoke = () =>
+        Reflect.apply(target, receiver, args) as Promise<import("pg").QueryResult> | undefined;
+      if (
+        !/^\s*(select|update|with|insert|delete)/i.test(sql) ||
+        !/integration_inbox|task_input_mailbox|identity_hold_id|integration_receipts|accounts|advisory/i.test(
+          sql,
+        )
+      )
+        return invoke();
+      const probing = explain(sql, Array.isArray(args[1]) ? args[1] : []);
+      const callback = args.at(-1);
+      if (typeof callback === "function") {
+        void probing.then(invoke, callback);
+        return;
+      }
+      return probing.then(invoke);
+    },
+  });
+  client.release();
+  try {
+    const result = await run();
+    expect(plans.length, label).toBeGreaterThan(0);
+    if (label.includes("scalar")) {
+      expect(plans.length).toBe(label.endsWith("late") || label.endsWith("idle") ? 3 : 2);
+      expect(plans.filter((p) => lease.test(p.sql))).toHaveLength(1);
+    }
+    const pages = new Map<string, Measurement[]>();
+    for (const item of plans) {
+      const sql = item.sql;
+      // Cohort reads predicate on the key without the occurrence ID.
+      if (/where \(*"integration_inbox_deliveries"\."identity_key" =/i.test(sql))
+        throw new Error("unexpected cohort lookup for staged occurrence");
+      if (page.test(sql)) {
+        const source = sql.includes(" AS missing")
+          ? "fallback"
+          : sql.includes("identity_expires_at")
+            ? "expiry"
+            : "mail";
+        pages.set(source, [...(pages.get(source) ?? []), item]);
+      } else if (lease.test(sql) || item.memory !== undefined) {
+        if (item.memory !== undefined) {
+          // The ad hoc per-task claim uses the unregistered statement limits.
+          const hot = lease.test(sql) && !label.includes("per-task");
+          expect(Buffer.byteLength(sql)).toBeLessThanOrEqual(hot ? 5093 : 143471);
+          expect(item.memory).toBeLessThanOrEqual(hot ? 441 : 32768);
+        }
+      } else if (
+        /SELECT id FROM task_input_mailbox\s+WHERE id=|UPDATE task_input_mailbox m SET due_at|"identity_hold_id" =|where \(*"integration_inbox_deliveries"\."id" = \$|identity_expires_at.*clock_timestamp|^update "integration_(inbox_deliveries|receipts)" set/i.test(
+          sql,
+        )
+      )
+        checkBounds([item], false);
+    }
+    for (const items of pages.values()) {
+      expect(items.length).toBeLessThanOrEqual(2);
+      expect(items.reduce((n, q) => n + q.plan["Actual Rows"], 0)).toBeLessThanOrEqual(100);
+      checkBounds(items, true);
+    }
+    return { result, plans, pages };
+  } finally {
+    client.query = raw;
+  }
+}
