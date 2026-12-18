@@ -93,7 +93,7 @@ export interface InstallationFetchAuthority {
 
 /**
  * A webhook receipt finished in the sync's write transaction. `lock` runs after
- * the advisory lock and returns false when the claim token was taken over.
+ * the installation row lock, matching duplicate ingress order, and checks the claim token.
  */
 export interface SyncReceiptHooks {
   /** The claim admits one binding, or explicitly no binding. */
@@ -838,8 +838,8 @@ async function commitFetched(
       if (snapshot.row) await lockAccountNotDeleting(tx, snapshot.row.accountId);
       await installationAdvisoryLock(tx, input.installationId);
     }
-    if (input.receipt && !(await input.receipt.lock(tx))) return { kind: "lost_claim" } as const;
     const row = await lockRow(tx, input.installationId);
+    if (input.receipt && !(await input.receipt.lock(tx))) return { kind: "lost_claim" } as const;
     if (
       !sameBinding(
         bindingOf(snapshot.row),
@@ -1083,10 +1083,10 @@ export async function recordInstallationSyncFailure(
       if (!active) return { lostClaim: true, integrationId: null };
     }
     if (!admitted) await installationAdvisoryLock(tx, input.installationId);
+    const locked = await lockRow(tx, input.installationId);
     if (input.receipt && !(await input.receipt.lock(tx))) {
       return { lostClaim: true, integrationId: null };
     }
-    const locked = await lockRow(tx, input.installationId);
     if (
       (input.expect?.epoch !== undefined && input.expect.epoch !== locked?.epoch) ||
       (input.unbound && locked) ||

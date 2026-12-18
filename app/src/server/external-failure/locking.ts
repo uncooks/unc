@@ -15,7 +15,7 @@ export async function lockOwnersSkipLocked(
   tx: AppDbOrTx,
   table: PgTable,
   ids: readonly string[],
-  options: { idColumn?: PgColumn; rowLock?: "update" | "no key update" } = {},
+  options: { idColumn?: PgColumn; rowLock?: "update" | "no key update" | "share" } = {},
 ): Promise<{ locked: string[]; skipped: string[] }> {
   const ordered = [...new Set(ids)].sort();
   if (!ordered.length) return { locked: [], skipped: [] };
@@ -27,7 +27,7 @@ export async function lockOwnersSkipLocked(
       ordered.map((value) => sql`${value}`),
       sql`, `,
     )}) ORDER BY ${id}
-    ${mode === "no key update" ? sql`FOR NO KEY UPDATE SKIP LOCKED` : sql`FOR UPDATE SKIP LOCKED`}`);
+    ${mode === "share" ? sql`FOR SHARE` : mode === "no key update" ? sql`FOR NO KEY UPDATE` : sql`FOR UPDATE`} SKIP LOCKED`);
   const locked = rows.rows.map((row) => String(row.id));
   const found = new Set(locked);
   return { locked, skipped: ordered.filter((id) => !found.has(id)) };

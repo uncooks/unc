@@ -8432,6 +8432,37 @@ describePostgres("account Git PAT authority races", () => {
     }
   }
 
+  it("hosted pinned CI retries an observed failure alongside another project's coverage read", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture("github", { pushOnly: true });
+    f.replies.push({
+      ok: false,
+      error: { class: "transient", httpStatus: 503, message: "unavailable" },
+    });
+    await f.run();
+    const causes = () => f.db.select().from(externalFailureCauses);
+    expect(await causes()).toMatchObject([{ failureCount: 1, disposition: "transient" }]);
+    await writer.query(
+      "update forge_ci_head_states set retry_not_before=to_timestamp(1),due_at=to_timestamp(1) where id=$1",
+      [f.id],
+    );
+    const sibling = randomUUID();
+    await f.db.insert(projects).values({ id: sibling, slug: sibling, accountId });
+    await f.db
+      .insert(accountIntegrationProjects)
+      .values({ accountId, projectId: sibling, accountIntegrationId: f.baseline.integrationId });
+    const { lockProjectCoverage } = await import("@/server/git/remote-connection");
+    const held = await env.session("sibling reader");
+    await held.db.transaction(async (tx) => {
+      await lockProjectCoverage(tx, accountId, [sibling]);
+      const claim = await f.claim();
+      const response = await f.job.run(claim);
+      expect(response.externalSuccesses?.some((s) => s.observedFailure)).toBe(true);
+      await f.job.complete(claim, response);
+      expect(await causes()).toMatchObject([{ failureCount: 0 }]);
+    });
+  });
+
   it("hosted pinned CI signed failure drains through physical input under sibling grant", async () => {
     vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const f = await pinnedFixture("gitlab");
