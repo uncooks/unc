@@ -8512,6 +8512,9 @@ describePostgres("remote webhook transport", () => {
         await exerciseDrain(provider, "restart");
       },
     );
+    it.each([200, 201, 220])("exhausted short tail after restart and wire settlement %i", (size) =>
+      exerciseDrain("github", "exhaustedReceipt", undefined, size),
+    );
     it.each([151, 10000])("exhausted receipt rollback and wire settlement %i", (size) =>
       exerciseDrain("github", "exhaustedReceipt", undefined, size),
     );
@@ -10579,7 +10582,21 @@ describePostgres("remote webhook transport", () => {
             grantObserver,
           );
           expect(audit.result).toEqual([]);
-          expect(audit.plans[0]?.plan["Actual Rows"]).toBe(count);
+          const discovery = must(audit.plans[0], "exhaustion discovery").plan;
+          expect(discovery["Actual Rows"]).toBe(count);
+          if (count === 1) {
+            const tail = nodes(discovery).filter(
+              (n) => n["Relation Name"] === "task_input_mailbox" && n["Actual Loops"],
+            );
+            expect(tail[0]?.["Index Cond"]).toContain("ROW(sequence, id) > ");
+            expect(tail).toMatchObject([
+              {
+                "Index Name": "task_input_mailbox_exhausted_idx",
+                "Actual Loops": 1,
+                "Actual Rows": 1,
+              },
+            ]);
+          }
           return audit.plans;
         };
         const state = () =>

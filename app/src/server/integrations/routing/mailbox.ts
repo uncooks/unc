@@ -5,6 +5,7 @@ import {
   remoteInbox,
   remoteInboxIds,
   repairCandidate,
+  stagedMailRange,
   stagedRepairPage,
 } from "./staged-repair";
 import {
@@ -941,9 +942,10 @@ function exhaustedMailboxCandidates(db: AppDb, lane: RoutingDeliveryLane, after?
   const predicate = and(
     isNull(taskInputMailbox.drainedAt),
     isNotNull(taskInputMailbox.retryGaveUpAt),
-    after
-      ? sql`(${taskInputMailbox.sequence}, ${taskInputMailbox.id}) > (${after.sequence}, ${after.id})`
-      : undefined,
+    lane === "staged-forge"
+      ? stagedMailRange(after)
+      : after &&
+          sql`(${taskInputMailbox.sequence}, ${taskInputMailbox.id}) > (${after.sequence}, ${after.id})`,
   );
   const order = [asc(taskInputMailbox.sequence), asc(taskInputMailbox.id)];
   if (lane === "scalar")
