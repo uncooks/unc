@@ -5073,9 +5073,12 @@ describePostgres("remote webhook transport", () => {
       ]);
     }
 
-    it.each([100, 10000])(
-      "bounded Forge reached signed release and retention over %i unrelated observations",
-      async (size) => {
+    it.each([100, 10000].flatMap((size) => [false, true].map((indexed) => ({ size, indexed }))))(
+      "bounded Forge reached signed release and retention over $size unrelated observations (indexed: $indexed)",
+      async ({ size, indexed }) => {
+        // Build the probe paths before any stage updates. Each planner
+        // comparison runs in a fresh database with the same signed input.
+        if (indexed) await first.query(machineProbes);
         vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
         const { b } = await preparePinnedPrOwner("comment.created", headSha);
         await publishPinnedPrFollowup(b, "release", true);
@@ -5112,9 +5115,7 @@ describePostgres("remote webhook transport", () => {
             expect(await tagEvidenceNeeded(tx, must(unreferenced, "absent route"))).toBe(false);
           });
         }
-        const baseline = await machinePlans(second, inspect);
-        await first.query(machineProbes);
-        const indexed = await machinePlans(second, async () => {
+        const visits = await machinePlans(second, async () => {
           await inspect();
           const before = operations.length;
           expect(await s.tick("tags")).toHaveLength(1);
@@ -5122,10 +5123,10 @@ describePostgres("remote webhook transport", () => {
             operations.slice(before).filter((o) => o.op.type === "resolveTagCommit"),
           ).toHaveLength(2);
         });
-        console.info("Forge release plans", { size, baseline, indexed });
+        console.info("Forge release plans", { size, indexed, visits });
         for (const key of ["discovery", "observations", "retention"]) {
-          expect(indexed[key], key).toBeDefined();
-          if (size > 100) expect(indexed[key], key).toBeLessThan(200);
+          expect(visits[key], key).toBeDefined();
+          if (indexed && size > 100) expect(visits[key], key).toBeLessThan(200);
         }
       },
     );

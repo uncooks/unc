@@ -4360,16 +4360,16 @@ describePostgres("account Git PAT authority races", () => {
         },
       })
       .where(eq(projectGitRemotes.id, remoteId));
-    return (id: number, head = sha) => {
+    return (id: number, head = sha, branchOnly = false) => {
       const delivery = "pipeline-" + id;
       const body = JSON.stringify({
         project_id: 41,
         project: { id: 41, web_url: GITLAB_REPO },
         object_kind: "pipeline",
-        merge_request: { iid: 7, id: 501, target_project_id: 41 },
+        merge_request: branchOnly ? undefined : { iid: 7, id: 501, target_project_id: 41 },
         object_attributes: {
           id,
-          source: "merge_request_event",
+          source: branchOnly ? "push" : "merge_request_event",
           status: id === 15 ? "failed" : "success",
           sha: head,
           ref: "b1",
@@ -8911,6 +8911,108 @@ describePostgres("account Git PAT authority races", () => {
     },
     60000,
   );
+  it("bounded Forge reoffers a deferred CI read after claim outside both busy windows", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture();
+    await writer.query("update forge_ci_head_states set due_at=to_timestamp(5)");
+    await writer.query(
+      `insert into forge_ci_head_states(account_id,provider,host,forge_repo_id,head_sha,authority,project_ids,due_at)
+      select account_id,provider,host,forge_repo_id,md5(n::text)||'12345678',authority,project_ids,to_timestamp(case when n<=50 then 1 else 9 end)
+      from forge_ci_head_states cross join generate_series(1,100)n where id=$1`,
+      [f.id],
+    );
+    const m = machine();
+    const api = createForgeMachineJobs(reader.db, m);
+    const job = api.jobs.find((j) => j.name === "forge-pinned-ci");
+    if (!job) throw Error("ci job");
+    api.committed("ci", f.id);
+    const [item] = await job.claim(reader.db, { limit: 1 });
+    if (!item) throw Error("hint");
+    expect(item).toMatchObject({ id: f.id, source: "hint" });
+    const run = m.ci.run;
+    vi.spyOn(m.ci, "run").mockImplementationOnce(async (c, scheduled) => {
+      expect((await f.read()).claimToken).toBeTruthy();
+      await holder.query("begin");
+      try {
+        await holder.query("select id from account_integrations where id=$1 for update", [
+          f.baseline.integrationId,
+        ]);
+        return await run(c, scheduled);
+      } finally {
+        await holder.query("rollback");
+      }
+    });
+    expect(await executeMachine(job, item)).toEqual({ next: null });
+    expect(f.sends).toEqual([]);
+    expect(await f.read()).toMatchObject({
+      claimToken: null,
+      dueAt: new Date(5000),
+      retryAttempts: 0,
+    });
+    const [retry] = await job.claim(reader.db, { limit: 1 });
+    if (!retry) throw Error("retry");
+    expect(retry).toMatchObject({ id: f.id, source: "retry" });
+    expect(await executeMachine(job, retry)).toEqual({ next: null });
+    expect(f.sends).toEqual(["readCommitChecks"]);
+    expect(await f.read()).toMatchObject({ claimToken: null, inventoryStatus: "passed" });
+  });
+
+  it.each(["incompatible", "idle", "offline", "dispatch", "expired dispatch"])(
+    "bounded Forge live request yields without a capable runtime: %s",
+    async (boundary) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const f = await pinnedFixture("gitlab", { unsupported: boundary === "incompatible" });
+      const id = await armFixtureRequest(f);
+      const expired = boundary === "expired dispatch";
+      const lane = expired ? "deliveryLease" : "delivery";
+      await writer.query(
+        `update integration_inbox set access_target=jsonb_set(access_target,'{frozen,status}','"mergeable"')`,
+      );
+      if (expired)
+        await writer.query(
+          "update integration_inbox_deliveries set due_at=null,claim_token=gen_random_uuid(),claim_until=to_timestamp(1) where id=$1",
+          [id],
+        );
+      const read = () =>
+        writer.query(
+          `select d.due_at::text,d.claim_token,d.claim_until::text,i.access_target from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id where d.id=$1`,
+          [id],
+        );
+      const before = await read();
+      const api = createForgeMachineJobs(reader.db, machine());
+      api.committed(lane, id);
+      const job = api.jobs.find((j) => j.name === "forge-pinned-" + lane);
+      if (!job) throw Error(lane);
+      if (boundary === "incompatible") {
+        await f.connect([]);
+      } else {
+        const [item] = await job.claim(reader.db, { limit: 1 });
+        if (!item) throw Error("missing live request");
+        const disconnect = async () => {
+          await writer.query("update runtimes set status=$1", [
+            boundary === "idle" ? "idle" : "disconnected",
+          ]);
+        };
+        if (boundary.endsWith("dispatch")) {
+          f.hooks.before = async () => {
+            f.hooks.before = undefined;
+            expect(await read()).not.toEqual(before);
+            await disconnect();
+          };
+        } else await disconnect();
+        expect(await executeMachine(job, item)).toEqual({ next: null });
+        expect(f.hooks.before).toBeUndefined();
+      }
+      expect(await job.claim(reader.db, { limit: 1 })).toEqual([]);
+      expect(await read()).toEqual(before);
+      expect(f.sends).toEqual([]);
+      await f.connect();
+      expect(await machineTick(lane)).toMatchObject([{ id }]);
+      expect(f.sends).toEqual(["getPullRequest"]);
+      expect(await read()).not.toEqual(before);
+    },
+  );
+
   it("bounded Forge sleepy CI preflight arms exact runtime demand and retires offline", async () => {
     vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const f = await pinnedFixture("gitlab");
@@ -8937,6 +9039,45 @@ describePostgres("account Git PAT authority races", () => {
     expect(await machineTick("ciWake")).toHaveLength(1);
     expect((await f.read()).dueAt).toBeNull();
     expect(await wake()).not.toBe(true);
+  });
+
+  it("bounded Forge superseded signed push retires offline while a live push stays held", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture("gitlab", { pushOnly: true });
+    const send = await signedPipeline(f);
+    expect((await send(15, sha, true)).status).toBe(200);
+    const { hasPendingForgeRepositoryFacts } =
+      await import("@/server/integrations/forge/staged-repository-facts");
+    const pending = () =>
+      f.db.transaction((tx) =>
+        hasPendingForgeRepositoryFacts(tx, {
+          accountId,
+          remoteId: f.remoteId,
+          projectId: f.projectId,
+        }),
+      );
+    const snapshotFact = () =>
+      writer.query(`select access_target#>>'{frozen,machine,state}' as state,
+      access_target#>>'{frozen,machine,recipients,0,sha}' as sha,
+      access_target#>>'{frozen,completion,kind}' as completion
+      from integration_inbox where connection_key='forge_staged_fact:v1'`);
+    expect(await snapshotFact()).toEqual([{ state: "admitted", sha, completion: null }]);
+    const { row } = await snapshot(f.baseline.integrationId);
+    if (!row) throw Error("reader");
+    await f.db
+      .update(accountIntegrations)
+      .set({
+        config: { ...gitPatConfigSchema.parse(row.config), expiresAt: new Date(0).toISOString() },
+      })
+      .where(eq(accountIntegrations.id, row.id));
+    expect(await machineTick("facts")).toEqual([]);
+    expect(await pending()).toBe(true);
+    await f.push(later);
+    expect(await machineTick("facts")).toHaveLength(1);
+    expect(await snapshotFact()).toMatchObject([{ sha, completion: "handed_off" }]);
+    expect(await pending()).toBe(false);
+    expect(await machineTick("facts")).toEqual([]);
+    expect(f.sends).toEqual([]);
   });
 
   it("bounded Forge leaves an admitted fact idle until the original reader returns", async () => {
@@ -9046,6 +9187,220 @@ describePostgres("account Git PAT authority races", () => {
     expect(await machineTick("delivery")).toHaveLength(4);
     expect(ready.sends).toEqual(["getPullRequest"]);
   });
+
+  it("bounded Forge batches 96 held remotes across windows and shared readers", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture();
+    await writer.query("update forge_ci_head_states set due_at=now()+interval '1 hour'");
+    const projects: string[] = [];
+    for (let n = 1; n <= 96; n++) {
+      const task = await scaffoldTask(f.db, { accountId, userId: actorUserId, withWorker: false });
+      projects.push(task.projectId);
+      const remote = randomUUID();
+      await writer.query(
+        `insert into project_git_remotes(id,account_id,project_id,name,repo_url,repo_url_key,default_branch,git_provider,origin,state,forge_repo_id)
+        select $1,account_id,$2,name,repo_url,repo_url_key,default_branch,git_provider,origin,state,forge_repo_id from project_git_remotes where id=$3`,
+        [remote, task.projectId, f.remoteId],
+      );
+      await writer.query("update tasks set remote_id=$1,base_branch='main' where id=$2", [
+        remote,
+        task.taskId,
+      ]);
+      const head = String(n).padStart(40, "0");
+      await writer.query(
+        `insert into artifacts(id,task_id,project_id,type,seq,pr_url,pr_number,ref_data)
+        select $1,$2,$3,type,1,pr_url,pr_number,jsonb_set(ref_data,'{headSha}',to_jsonb($4::text)) from artifacts where id=$5`,
+        [randomUUID(), task.taskId, task.projectId, head, f.artifactId],
+      );
+      await writer.query(
+        `insert into forge_ci_head_states(account_id,provider,host,forge_repo_id,head_sha,authority,project_ids,due_at)
+        select account_id,provider,host,forge_repo_id,$1,authority,array[$2::text],to_timestamp($3) from forge_ci_head_states where id=$4`,
+        [head, task.projectId, n, f.id],
+      );
+    }
+    await writer.query(
+      "analyze tasks;analyze task_states;analyze projects;analyze secrets;analyze project_git_remotes;analyze artifacts;analyze forge_ci_head_states",
+    );
+    const { instrumentPostgresPool } = await import("../helpers/postgres");
+    const { nodes } = await import("../helpers/postgres-plan");
+    const newJob = () => {
+      const job = createForgeMachineJobs(reader.db, machine()).jobs.find(
+        (j) => j.name === "forge-pinned-ci",
+      );
+      if (!job) throw Error("ci job");
+      return job;
+    };
+    async function probe(job: ReturnType<typeof newJob>, kind: string) {
+      const recorder = instrumentPostgresPool(reader.db.$client, { captureParameters: () => true });
+      recorder.start();
+      const items = await job.claim(reader.db, { limit: 4 }).finally(() => {
+        recorder.stop();
+        recorder.restore();
+      });
+      expect(recorder.queries.map((q) => q.kind)).toEqual(["statement", "statement"]);
+      const [batch] = recorder.queries.filter((q) => q.sql.includes("WITH targets AS"));
+      const refs = batch?.parameters?.[0];
+      if (typeof refs !== "string") throw Error("reader batch");
+      const count = Number(
+        (await writer.query<{ n: number }>("select jsonb_array_length($1::jsonb) n", [refs]))[0]?.n,
+      );
+      expect(count).toBe(kind === "sparse" ? 97 : 96);
+      const plans = [];
+      for (const q of recorder.queries) {
+        const [p] = await writer.query<import("../helpers/postgres-plan").ExplainRow>(
+          "explain (analyze,buffers,format json) " + q.sql,
+          q.parameters,
+        );
+        const plan = p?.["QUERY PLAN"][0]?.Plan;
+        if (!plan) throw Error("missing probe");
+        const visits = nodes(plan)
+          .filter((n) => n["Relation Name"] ?? n["Index Name"])
+          .reduce(
+            (sum, n) =>
+              sum +
+              (n["Actual Rows"] +
+                (n["Rows Removed by Filter"] ?? 0) +
+                (n["Rows Removed by Index Recheck"] ?? 0)) *
+                n["Actual Loops"],
+            0,
+          );
+        const repeated = nodes(plan)
+          .filter(
+            (n) =>
+              n["Relation Name"] &&
+              n["Actual Loops"] * (n["Actual Rows"] + (n["Rows Removed by Filter"] ?? 0)) >
+                count * 2,
+          )
+          .map((n) => ({
+            table: n["Relation Name"],
+            index: n["Index Name"],
+            loops: n["Actual Loops"],
+            removed: n["Rows Removed by Filter"],
+          }));
+        plans.push({
+          repeated,
+          visits,
+          rows: plan["Actual Rows"],
+          buffers: plan["Shared Hit Blocks"] + plan["Shared Read Blocks"],
+        });
+      }
+      console.info("Forge reader batch", JSON.stringify({ kind, count, plans }));
+      return items;
+    }
+    const job = newJob();
+    expect(await job.claim(reader.db, { limit: 4 })).toEqual([]);
+    expect(await probe(job, "windows")).toEqual([]);
+    await writer.query("update forge_ci_head_states set due_at=null where id<>$1", [f.id]);
+    await writer.query(
+      "update artifacts set ref_data=jsonb_set(ref_data,'{headSha}',to_jsonb($1::text)) where project_id<>$2",
+      [sha, f.projectId],
+    );
+    await writer.query(
+      "update forge_ci_head_states set due_at=to_timestamp(1),project_ids=array(select jsonb_array_elements_text($2::jsonb)) where id=$1",
+      [f.id, JSON.stringify(projects)],
+    );
+    await writer.query("analyze artifacts; analyze forge_ci_head_states");
+    expect(await probe(newJob(), "shared")).toEqual([]);
+    await writer.query(
+      "update forge_ci_head_states set project_ids=array_append(project_ids,$2) where id=$1",
+      [f.id, f.projectId],
+    );
+    const fresh = newJob();
+    const [item] = await probe(fresh, "sparse");
+    if (!item || item.id !== f.id) throw Error("missing sparse reader");
+    const locked = instrumentPostgresPool(reader.db.$client);
+    try {
+      locked.start();
+      expect(await executeMachine(fresh, item)).toEqual({ next: null });
+    } finally {
+      locked.stop();
+      locked.restore();
+    }
+    console.info(
+      "Forge final readers",
+      JSON.stringify({
+        statements: locked.queries.filter((q) => q.kind === "statement").length,
+        authority: locked.queries.filter((q) => q.sql.includes("WITH targets AS")).length,
+      }),
+    );
+    expect(f.sends).toEqual(["readCommitChecks"]);
+    expect(await f.read()).toMatchObject({ claimToken: null, inventoryStatus: "passed" });
+  }, 120000);
+
+  it.each([100, 10000])(
+    "bounded Forge parked discovery ignores %i serving accounts without heads",
+    async (size) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const f = await pinnedFixture("gitlab");
+      await writer.query(
+        `insert into accounts(id,slug,created_at) select 'aaa-'||n,'aaa-'||n,now() from generate_series(1,$1::int)n`,
+        [size],
+      );
+      await writer.query(
+        `insert into runtimes(id,account_id,name,api_key_hash,status,capabilities)
+      select 'rt-'||n,'aaa-'||n,'test','hash-'||n,'idle',capabilities from runtimes cross join generate_series(1,$1::int)n where id=$2`,
+        [size, f.compatible],
+      );
+      await writer.query("analyze runtimes;analyze forge_ci_head_states");
+      const idle = await machinePlans(reader, async () => {
+        expect(await machineTick("parked")).toEqual([]);
+      });
+      await writer.query(
+        "update forge_ci_head_states set due_at=null,runtime_unplaceable_since=now()",
+      );
+      const sample = await machinePlans(reader, async () => {
+        const api = createForgeMachineJobs(reader.db, machine());
+        api.reconnect(accountId);
+        expect(
+          await api.jobs
+            .find((j) => j.name === "forge-pinned-parked")
+            ?.claim(reader.db, { limit: 1 }),
+        ).toMatchObject([{ id: f.id, source: "hint" }]);
+      });
+      const sparse = await machinePlans(reader, async () => {
+        expect(await machineTick("parked")).toMatchObject([{ id: f.id }]);
+      });
+      console.info("Forge serving skew", JSON.stringify({ size, idle, sample, sparse }));
+      expect(f.sends).toContain("readCommitChecks");
+      if (size > 100)
+        for (const visits of [idle, sample, sparse]) expect(visits.discovery).toBeLessThan(200);
+      if (size === 10000) {
+        // Both sides dense and disjoint: neither list is an ordinary wake.
+        // Transition the sole matching account durably, drop all hints and
+        // construct a new scheduler against the committed state.
+        await writer.query(
+          "update forge_ci_head_states set due_at=null,runtime_unplaceable_since=now()",
+        );
+        await writer.query(
+          `insert into accounts(id,slug,created_at) select 'absent-'||n,'absent-'||n,now() from generate_series(1,10000)n`,
+        );
+        await writer.query(
+          `insert into forge_ci_head_states(account_id,provider,host,forge_repo_id,head_sha,authority,project_ids,runtime_unplaceable_since)
+        select 'absent-'||n,provider,host,forge_repo_id,md5(n::text)||'12345678',authority,project_ids,now()
+        from forge_ci_head_states cross join generate_series(1,10000)n where id=$1`,
+          [f.id],
+        );
+        await writer.query("update runtimes set status='disconnected' where account_id=$1", [
+          accountId,
+        ]);
+        await writer.query("analyze forge_ci_head_states;analyze runtimes");
+        const api = createForgeMachineJobs(reader.db, machine());
+        const mixed = await machinePlans(reader, async () => {
+          expect(await machineTick("parked")).toEqual([]);
+          await reader.db.transaction(async (tx) => {
+            await tx.execute(sql`update runtimes set status='connected' where id=${f.compatible}`);
+            await api.placeable(tx, accountId);
+          });
+        });
+        console.info("Forge mixed placement", JSON.stringify(mixed));
+        expect(mixed.placement).toBeLessThan(10);
+        expect(mixed.discovery).toBeLessThan(200);
+        expect((await f.read()).dueAt).not.toBeNull();
+        expect(await machineTick("ci")).toMatchObject([{ id: f.id }]);
+        expect(f.sends.filter((op) => op === "readCommitChecks")).toHaveLength(2);
+      }
+    },
+  );
 
   it("bounded Forge parked CI finds the connected account among 10k unplaceable heads", async () => {
     vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");

@@ -1,3 +1,5 @@
+import { isRuntimeAbsentError } from "@/server/git/runtime-required";
+import { effectiveDueAtSql } from "@/server/db/effective-due";
 import { isDeepStrictEqual } from "node:util";
 import {
   machineTransaction,
@@ -45,7 +47,13 @@ import {
 } from "./artifact-state";
 import { ciReaderAuthority, lockedCiTask, pinnedSource } from "./ci-pinned-owners";
 import { insertMachineWork, MACHINE_MODE, REQUEST_KEY } from "./machine-inbox";
-import { assertRequest, requestSchema, requestsFor, type RequestProof } from "./request-fence";
+import {
+  assertRequest,
+  requestRuntimeReady,
+  requestSchema,
+  requestsFor,
+  type RequestProof,
+} from "./request-fence";
 
 /** Invalidate even a leased read if its immutable owner has been displaced.
  * A missing reader alone is never evidence of displacement. */
@@ -285,7 +293,9 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
         inboxId: inbox.id,
         payload: inbox.payload,
         account: inbox.accountId,
-        due: work.dueAt,
+        due: sql<string | null>`${work.dueAt}::text`,
+        expiredToken: work.claimToken,
+        expiredUntil: sql<string | null>`${work.claimUntil}::text`,
       })
       .from(work)
       .innerJoin(inbox, eq(inbox.id, work.inboxId))
@@ -295,7 +305,12 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
           eq(work.status, "pending"),
           eq(inbox.connectionKey, REQUEST_KEY),
           liveRequestOwnerSql(sql`${inbox}`),
-          sql`(${work.claimUntil} <= ${now} OR (${work.claimToken} IS NULL AND ${work.dueAt} <= ${now}))`,
+          scheduled
+            ? and(
+                requestRuntimeReady(sql`${inbox.accountId}`, sql`${inbox.provider}`),
+                sql`(${work.claimUntil} <= ${now} OR (${work.claimToken} IS NULL AND ${work.dueAt} IS NOT NULL AND ${work.retryGaveUpAt} IS NULL AND ${effectiveDueAtSql(work.dueAt, work.retryNotBefore)} <= ${now}))`,
+              )
+            : sql`(${work.claimUntil} <= ${now} OR (${work.claimToken} IS NULL AND ${work.dueAt} <= ${now}))`,
         ),
       )
       .for("update", { of: work, skipLocked: true });
@@ -331,7 +346,9 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
       deliveryId: id,
       token,
       account: item.account,
-      due: item.due ?? now,
+      due: item.due ?? (scheduled ? null : now),
+      expiredToken: scheduled ? item.expiredToken : null,
+      expiredUntil: scheduled ? item.expiredUntil : null,
     };
   });
   if (!claim) return false;
@@ -351,12 +368,14 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
   };
   bindClaim(guard);
   let committed = false;
+  let observed = false;
   try {
     const { owner, row } = await machineTransaction(db, (tx) =>
       assertRequest(tx, undefined, fence),
     );
     const provider = await pinnedCiProvider(db, owner.pin, fence);
     const status = await provider.getPullRequestStatus({ number: r.number });
+    observed = true;
     if (
       status.number !== r.number ||
       status.id !== r.requestId ||
@@ -635,7 +654,10 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
     return true;
   } catch (error) {
     if (restarting() && committed) throw error;
-    if (restartDeferral(error)) {
+    if (
+      restartDeferral(error) ||
+      (scheduled && !observed && error instanceof Error && isRuntimeAbsentError(error))
+    ) {
       await machineTransaction(db, async (tx) => {
         await guard(tx);
         const [pending] = await tx
@@ -650,8 +672,10 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
           await tx
             .update(work)
             .set({
-              claimToken: null,
-              claimUntil: null,
+              // An unsent expired-lease recovery belongs back in that same
+              // range. Never overwrite fresh demand armed during the claim.
+              claimToken: sql`case when ${work.dueAt} is null then ${claim.expiredToken}::text end`,
+              claimUntil: sql`case when ${work.dueAt} is null then ${claim.expiredUntil}::timestamptz end`,
               dueAt: sql`coalesce(${work.dueAt},${claim.due})`,
             })
             .where(owned);

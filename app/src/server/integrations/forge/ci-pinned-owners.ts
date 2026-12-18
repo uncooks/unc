@@ -26,6 +26,8 @@ import {
   lockRemoteCoverage,
   lockRemoteFenceTarget,
   requireRemoteSelection,
+  automationReaderBatch,
+  type RemoteRef,
   type RemoteAnchor,
 } from "@/server/git/remote-connection";
 import { effectiveGitRepoUrl, pullRequestBelongsToRepository } from "@/server/git/repo-url";
@@ -75,8 +77,26 @@ export function ciReaderAuthority(pin: Pin): ForgeFrozenAuthority {
   };
 }
 
-export async function pinFor(
-  tx: AppDbOrTx,
+export async function availableCiReaders(db: AppDbOrTx, refs: RemoteRef[]) {
+  const available = new Set<string>();
+  for (const reader of await automationReaderBatch(db, refs)) {
+    if (!reader?.anchor.remoteId || !reader.anchor.forgeRepoId) continue;
+    if (
+      reader.anchor.kind === "github_app" &&
+      missingInstallationPermissions(
+        reader.installation ?? null,
+        GITHUB_APP_OPERATION_PERMISSIONS.readCommitChecks,
+        new Date(reader.nowMs),
+      )?.length !== 0
+    )
+      continue;
+    available.add(reader.anchor.remoteId);
+  }
+  return available;
+}
+
+async function pinFor(
+  tx: Tx,
   ref: { accountId: string; projectId: string; remoteId: string },
   publication: boolean,
 ) {
@@ -309,11 +329,7 @@ function branchAtHeadSql(sha: string | SQL) {
   )`;
 }
 
-export function headCandidateSql(head: Head | undefined, retention: boolean) {
-  const sha = head?.headSha ?? sql`forge_ci_head_states.head_sha`;
-  const participant = head
-    ? inArray(tasks.projectId, head.projectIds)
-    : sql`tasks.project_id=any(forge_ci_head_states.project_ids)`;
+function witnessSql(sha: string | SQL, participant: SQL, retention: boolean) {
   const pr = sql`EXISTS (SELECT 1 FROM artifacts a WHERE a.task_id=${tasks.id}
     AND ${artifactOnPin} AND a.type='pr' AND ${artifactHeadShaSql(sql`a`)}=${sha})`;
   // PRs qualify independently. A local snapshot alone never owns remote work:
@@ -345,13 +361,30 @@ export function headCandidateSql(head: Head | undefined, retention: boolean) {
           AND a.type='branch-pushed' AND a.ref_data->>'branch'=i.snapshot_branch
           AND lower(a.ref_data->>'sha')=${sha})
       ) END)`;
+  return sql`((${retention ? sql`true` : participant} AND (${pr} OR ${attempt})) OR (${participant} AND ${branchAtHeadSql(sha)}))`;
+}
+
+// The fact already names its exact task and attachment. The head-specific
+// witness can disappear while both the task and attachment remain live.
+export function factWitnessSql(sha: SQL) {
+  return sql`exists(select from project_git_remotes r
+    where r.id=${tasks.remoteId} and r.project_id=${tasks.projectId} and r.state='attached'
+    and ${witnessSql(sha, sql`true`, false)})`;
+}
+
+// The discovery join has already matched the project, remote and head.
+export function participantWitnessSql(sha: SQL) {
+  return witnessSql(sha, sql`true`, false);
+}
+
+function headCandidateSql(head: Head, retention: boolean) {
+  const participant = inArray(tasks.projectId, head.projectIds);
   return sql`EXISTS (SELECT 1 FROM project_git_remotes r
     WHERE r.id=${tasks.remoteId} AND r.project_id=${tasks.projectId}
-      AND r.account_id=${head?.accountId ?? sql`forge_ci_head_states.account_id`} AND r.state='attached'
-      AND r.git_provider=${head?.provider ?? sql`forge_ci_head_states.provider`} AND r.forge_repo_id=${head?.forgeRepoId ?? sql`forge_ci_head_states.forge_repo_id`}
-      AND split_part(r.origin,'://',2)=${head?.host ?? sql`forge_ci_head_states.host`}
-      AND ((${retention ? sql`true` : participant} AND ${pr})
-        OR (${retention ? sql`true` : participant} AND ${attempt}) OR (${participant} AND ${branchAtHeadSql(sha)})))`;
+      AND r.account_id=${head.accountId} AND r.state='attached'
+      AND r.git_provider=${head.provider} AND r.forge_repo_id=${head.forgeRepoId}
+      AND split_part(r.origin,'://',2)=${head.host}
+      AND ${witnessSql(head.headSha, participant, retention)})`;
 }
 
 /** Only status is observational. Mutations own account coverage and lock pins and tasks before the aggregate. */

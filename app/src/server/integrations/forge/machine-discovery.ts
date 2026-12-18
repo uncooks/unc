@@ -1,7 +1,7 @@
+import { requestRuntimeReady } from "./request-fence";
 import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
-import { runtimeSessionLiveSql } from "@/server/runtime/connection-lease";
 import { ASLEEP_RUNTIME_STATUSES } from "@/server/runtime/presence";
-import { headCandidateSql } from "./ci-pinned-owners";
+import { factWitnessSql, participantWitnessSql } from "./ci-pinned-owners";
 import { sql, type SQL } from "drizzle-orm";
 import { effectiveDueAtSql } from "@/server/db/effective-due";
 import { PINNED_GITLAB_CI } from "@/server/runtime/protocol";
@@ -92,39 +92,34 @@ function notSleeping(account: SQL, provider: SQL) {
   return sql`case when ${provider}='gitlab' then (${available(PINNED_GITLAB_CI)}) else (${available()}) end`;
 }
 
-// Drive parked discovery from serving accounts. Equal lower/upper bounds
-// retain the account prefix on the ordered parked index, even on sparse hits.
-function parkedPage(
-  source: string,
-  condition: SQL,
-  order: SQL,
-  limit: number,
-  fields: SQL,
-  predicate: SQL,
-) {
-  const capabilities = sql.join(
-    PINNED_GITLAB_CI.map((c) => sql`${c}`),
-    sql`,`,
+const parkedPredicate = ranges.parked.predicate;
+const parkedFields = sql`,account_id,provider,host,forge_repo_id,head_sha,project_ids,eligible_checked_at`;
+function parkedWaitable(account: SQL, provider: SQL) {
+  return sql`case when ${provider}='gitlab' then ${repositoryRuntimeWaitableSql(account, now, PINNED_GITLAB_CI)}
+    else ${repositoryRuntimeWaitableSql(account, now)} end`;
+}
+
+// Reserve half of the front window for the other side of the intersection.
+// Limit *before* probing the parked index, including on an empty poll.
+function servingFront() {
+  const statuses = ["connected", ...ASLEEP_RUNTIME_STATUSES];
+  const windows = statuses.map(
+    (status) => sql`(select account_id as serving from runtimes
+    where status=${status} order by account_id limit ${status === "connected" ? 8 : 4})`,
   );
-  // Mutually exclusive arms let an account without GitLab capability seek
-  // only GitHub heads instead of filtering an entire parked account.
-  const range = (
-    capable: boolean,
-  ) => sql`(select id,account_id as sort_key${fields} from forge_ci_head_states
-    where account_id>=serving and account_id<=serving and ${predicate} and ${condition}
-      and ${capable ? sql`ready.gitlab` : sql`not ready.gitlab and provider='github'`}
-    order by account_id ${order},id ${order} limit ${limit})`;
-  return sql`(select ${source}::text as source,picked.* from (
-    select reach_rt.account_id as serving,coalesce(bool_or(reach_rt.capabilities @> array[${capabilities}]::text[]),false) as gitlab
-    from runtimes reach_rt where (reach_rt.status='connected' and ${runtimeSessionLiveSql({ alias: "reach_rt", now })})
-      or reach_rt.status in (${sql.join(
-        ASLEEP_RUNTIME_STATUSES.map((s) => sql`${s}`),
-        sql`,`,
-      )})
-    group by reach_rt.account_id order by reach_rt.account_id ${order}
-  ) ready cross join lateral (
-    ${range(true)} union all ${range(false)}
-  ) picked order by serving ${order},picked.id ${order} limit ${limit})`;
+  return sql`(select 'front'::text as source,picked.* from
+    (select distinct serving from (${sql.join(windows, sql` union all `)}) samples) ready
+    cross join lateral (
+      select id,account_id as sort_key${parkedFields} from forge_ci_head_states
+      where account_id>=serving and account_id<=serving and ${parkedPredicate}
+      order by account_id,id limit 1
+    ) picked where (select count(*)=32 from recent_heads))`;
+}
+
+// Durable placement handoff: the account is fixed, never discovered by
+// walking all serving runtimes. Reject overflow before acknowledging it.
+export function parkedForAccount(account: string) {
+  return sql`account_id>=${account} and account_id<=${account} and ${parkedPredicate}`;
 }
 
 // Return the raw keys even for held or foreign rows. Eligibility must not
@@ -133,7 +128,7 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
   const { table, key, predicate } = ranges[lane];
   const fields =
     table === ci
-      ? sql`,account_id,provider,host,forge_repo_id,head_sha,project_ids,eligible_checked_at`
+      ? parkedFields
       : table === delivery
         ? sql`,inbox_id,status`
         : lane === "tags"
@@ -145,10 +140,11 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
               : sql``;
   const page = (source: Candidate["source"], condition: SQL, reverse = false, limit = 32) => {
     const order = reverse ? sql`desc` : sql`asc`;
-    if (lane === "parked") return parkedPage(source, condition, order, limit, fields, predicate);
     return sql`(select ${source}::text as source,id,${key} as sort_key${fields} from ${table}
  where ${predicate} and ${condition} order by ${key} ${order},id ${order} limit ${limit})`;
   };
+  const recent = page("recent", sql`true`, true, lane === "retention" ? 1 : 32);
+  const sampling = lane === "parked" ? sql`with recent_heads as materialized (${recent})` : sql``;
   const parts = [
     page(
       "page",
@@ -156,12 +152,18 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
         ? sql`(${key},id)>(${round.after.stamp},${round.after.id}) and (${key},id)<=(${round.end.stamp},${round.end.id})`
         : sql`true`,
     ),
-    page("recent", sql`true`, true, lane === "retention" ? 1 : 32),
+    lane === "parked" ? sql`(select * from recent_heads)` : recent,
   ];
-  if (round && lane !== "retention") parts.push(page("front", sql`true`));
+  if (lane === "parked") parts.push(page("front", sql`true`, false, 16), servingFront());
+  else if (round && lane !== "retention") parts.push(page("front", sql`true`));
   if (hint)
     parts.push(
-      page("hint", lane === "parked" ? sql`account_id=${hint}` : sql`id=${hint}`, false, 1),
+      page(
+        "hint",
+        lane === "parked" ? sql`account_id>=${hint} and account_id<=${hint}` : sql`id=${hint}`,
+        false,
+        1,
+      ),
     );
   if (retry) parts.push(page("retry", sql`id=${retry}`, false, 1));
   let eligible = sql`true`;
@@ -172,12 +174,8 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
       sql`forge_ci_head_states.provider`,
     );
     const offline = lane === "ciWake" || lane === "ciLeaseWake";
-    eligible = lane === "parked" ? sql`true` : offline ? sql`not (${awake})` : awake;
-    readers = sql`(select json_agg(distinct jsonb_build_object('accountId',projects.account_id,'projectId',tasks.project_id,'remoteId',tasks.remote_id))::text
-      from tasks join projects on projects.id=tasks.project_id
-      join task_states ts on ts.task_id=tasks.id and ts.phase<>'closed'
-      where projects.account_id=forge_ci_head_states.account_id and projects.canvas_deletion_started_at is null
-      and ${headCandidateSql(undefined, false)})`;
+    eligible = lane === "parked" ? sql`placeable` : offline ? sql`not (${awake})` : awake;
+    readers = sql`refs`;
     if (offline)
       readers = sql`case when ${forgeCiHeadCheckedSql(now)} then
         case when ${readers} is not null then '[]' end else ${readers} end`;
@@ -185,8 +183,8 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
   if (lane === "facts")
     readers = sql`case when access_target#>>'{frozen,machine,state}'='admitted'
     and exists(select from jsonb_array_elements(access_target#>'{frozen,machine,recipients}') recipient
-      join tasks t on t.id=recipient->>'taskId' join task_states ts on ts.task_id=t.id and ts.phase<>'closed'
-      where t.remote_id=integration_inbox.access_target#>>'{frozen,target,remoteId}')
+      join tasks on tasks.id=recipient->>'taskId' join task_states ts on ts.task_id=tasks.id and ts.phase<>'closed'
+      where tasks.remote_id=integration_inbox.access_target#>>'{frozen,target,remoteId}' and ${factWitnessSql(sql`(recipient->>'sha')`)})
     then json_build_array(access_target#>'{frozen,target}')::text end`;
   if (lane === "tags") eligible = tagProofNotHeldSql(now);
   // A reserved stage belongs to the transport through its retry deadline.
@@ -208,9 +206,42 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
       ? sql`case when status='pending' then
  (select connection_key from integration_inbox i where i.id=inbox_id
  and (${lane === "delivery" ? sql`i.connection_key=${CI_KEY}` : sql`false`} or (i.connection_key=${REQUEST_KEY}
-   and (${notSleeping(sql`i.account_id`, sql`i.provider`)} or not ${liveRequestOwnerSql(sql`i`)}))) and i.access_target#>>'{frozen,mode}'='pinned_machine') end`
+   and (${requestRuntimeReady(sql`i.account_id`, sql`i.provider`)} or not ${liveRequestOwnerSql(sql`i`)}))) and i.access_target#>>'{frozen,mode}'='pinned_machine') end`
       : sql`case when ${eligible} then ${lane}::text end`;
-  return sql`with raw as materialized (${sql.join(parts, sql` union all `)})
- select source,id,sort_key::text stamp,${action} as action,${table === ci || lane === "facts" ? sql`case when ${eligible} then ${readers} end` : sql`null::text`} as readers from raw as ${table}
+  const input =
+    lane === "parked"
+      ? sql`(select * from raw join placement using(account_id,provider))`
+      : sql`raw`;
+  const placement =
+    lane === "parked"
+      ? sql`, placement as materialized (
+    select *,${parkedWaitable(sql`owners.account_id`, sql`owners.provider`)} as placeable
+    from (select distinct account_id,provider from raw) owners)`
+      : sql``;
+  const raw = sql`with raw as materialized (${sampling} ${sql.join(parts, sql` union all `)})${placement}`;
+  if (table === ci) {
+    // Share participant joins across all windows. A correlated aggregate
+    // can scan the same account's tasks and remotes once per candidate.
+    return sql`${raw}, visible as materialized (
+      select *,${eligible} as actionable from ${input} as forge_ci_head_states
+    ), members as materialized (
+      select h.id,h.account_id,h.provider,h.host,h.forge_repo_id,h.head_sha,unnest(h.project_ids) as project_id
+      from (select distinct on (id) * from visible where actionable) h
+    ), witnesses as materialized (
+      select h.id,json_agg(distinct jsonb_build_object('accountId',h.account_id,'projectId',tasks.project_id,'remoteId',tasks.remote_id))::text refs
+      from members h
+      join projects p on p.id=h.project_id and p.account_id=h.account_id and p.canvas_deletion_started_at is null
+      join tasks on tasks.project_id=p.id
+      join task_states ts on ts.task_id=tasks.id and ts.phase<>'closed'
+      join project_git_remotes r on r.id=tasks.remote_id and r.project_id=p.id and r.account_id=h.account_id
+        and r.state='attached' and r.git_provider=h.provider and r.forge_repo_id=h.forge_repo_id and split_part(r.origin,'://',2)=h.host
+      where ${participantWitnessSql(sql`h.head_sha`)}
+      group by h.id
+    )
+    select source,id,sort_key::text stamp,case when actionable then ${lane}::text end as action,${readers} as readers
+    from visible as forge_ci_head_states left join witnesses using(id) order by source,sort_key,id`;
+  }
+  return sql`${raw}
+ select source,id,sort_key::text stamp,${action} as action,${lane === "facts" ? sql`case when ${eligible} then ${readers} end` : sql`null::text`} as readers from raw as ${table}
  order by source,sort_key,id`;
 }

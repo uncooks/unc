@@ -524,7 +524,7 @@ async function complete(
 ) {
   const { row, reader, fence } = claim;
   await lockRemoteCoverage(tx, row.accountId);
-  if (await releaseCoveredRead(tx, claim, outcome)) return;
+  if (await releaseCoveredRead(tx, claim, outcome)) return true;
   // Successful operations can clear an external episode even on a retry-preserving
   // outcome. On authority loss, discard accounting and keep committed inventory and verdicts.
   try {
@@ -535,9 +535,9 @@ async function complete(
   }
   const publish = await lockPinnedCiProjection(tx, [row]);
   const [current] = await tx.select().from(heads).where(eq(heads.id, row.id)).for("update");
-  if (!current || current.claimToken !== row.claimToken) return;
+  if (!current || current.claimToken !== row.claimToken) return false;
   if (restarting() && (!current.claimUntil || current.claimUntil <= (await dueWorkTime(tx))))
-    return;
+    return false;
   const now = await dueWorkTime(tx);
   if (!isCurrentCiRead(current, row, now) || !isDeepStrictEqual(row.authority, current.authority)) {
     if (
@@ -557,11 +557,17 @@ async function complete(
       ...(!current.dueAt && !current.runtimeUnplaceableSince ? { dueAt: now } : {}),
     });
     await publish();
-    return;
+    return false;
   }
-  await completeDueRow(tx, { ...forgeCiColumns, id: row.id, token: row.claimToken ?? "", outcome });
+  const settled = await completeDueRow(tx, {
+    ...forgeCiColumns,
+    id: row.id,
+    token: row.claimToken ?? "",
+    outcome,
+  });
   if (current.runtimeUnplaceableSince) await update(tx, row.id, { dueAt: null });
   await publish();
+  return settled && ("retryable" in outcome || !outcome.preserveRetry);
 }
 
 async function restoreDemand(
@@ -606,6 +612,13 @@ async function restoreDemand(
 
 /** @public Disposable, exclusively owned lane. Not registered with the live scheduler. */
 export function pinnedCiJob(db: AppDb, write: PinnedCiReceiptWriter) {
+  async function finishClaim(claim: Claim, outcome: DueWorkOutcome) {
+    if (deferredRead.has(outcome)) {
+      await restoreDemand(db, claim, outcome);
+      return false;
+    }
+    return settleResponse(db, (tx) => complete(tx, claim, outcome));
+  }
   return {
     refresh: (id: string) => machineTransaction(db, (tx) => preflight(tx, id, "refresh")),
     rearm: (id: string) => db.transaction((tx) => preflight(tx, id, "rearm")),
@@ -615,11 +628,17 @@ export function pinnedCiJob(db: AppDb, write: PinnedCiReceiptWriter) {
     claim: (id: string, now?: Date) =>
       machineTransaction(db, (tx) => preflight(tx, id, "claim", now)),
     run: (claim: Claim, scheduled = false) => run(db, claim, write, scheduled),
+    scheduledComplete: finishClaim,
     async complete(claim: Claim, outcome: DueWorkOutcome, group?: RecoveryGroup) {
-      if (deferredRead.has(outcome)) return restoreDemand(db, claim, outcome);
-      const finish = (tx: Tx) => complete(tx, claim, outcome);
-      if (!group || restarting() || coveredReads.get(outcome) !== claim)
-        return settleResponse(db, finish);
+      if (
+        deferredRead.has(outcome) ||
+        !group ||
+        restarting() ||
+        coveredReads.get(outcome) !== claim
+      ) {
+        await finishClaim(claim, outcome);
+        return;
+      }
 
       // Ordinary polling owns the first attempt. On contention the pass keeps
       // the committed response and joins its lease-fenced release after deliveries.
@@ -627,14 +646,14 @@ export function pinnedCiJob(db: AppDb, write: PinnedCiReceiptWriter) {
         await withExpectedLockContention(() =>
           db.transaction(async (tx) => {
             await boundWait(tx);
-            await finish(tx);
+            await complete(tx, claim, outcome);
           }),
         );
       } catch (error) {
         if (!busy(error)) throw error;
-        await restartItem(() => {
+        await restartItem(async () => {
           bindCiClaim(claim, "resume");
-          return settleResponse(db, (tx) => complete(tx, claim, outcome, "resume"));
+          await settleResponse(db, (tx) => complete(tx, claim, outcome, "resume"));
         }, group);
       }
     },

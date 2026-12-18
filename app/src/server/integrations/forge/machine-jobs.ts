@@ -9,9 +9,15 @@ import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { deferAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import type { Tx } from "@/server/task-state/tx";
 import { demandPinnedCi } from "./ci-demand";
-import { lockedCiTask, pinFor } from "./ci-pinned-owners";
+import { lockedCiTask, availableCiReaders } from "./ci-pinned-owners";
 import type { createForgeMachine } from "./machine";
-import { discover, type Candidate, type Lane, type Round } from "./machine-discovery";
+import {
+  discover,
+  parkedForAccount,
+  type Candidate,
+  type Lane,
+  type Round,
+} from "./machine-discovery";
 import { REQUEST_KEY } from "./machine-inbox";
 import { deliverMachineCi } from "./machine-receipts";
 import { requestsFor } from "./request-fence";
@@ -35,23 +41,20 @@ const readerRefs = z.array(
   z.object({ accountId: z.string(), projectId: z.string(), remoteId: z.string() }),
 );
 async function filterReaders(db: AppDb, rows: Candidate[], signal?: AbortSignal) {
-  const available = new Map<string, boolean>();
+  const participants = new Map<string, z.infer<typeof readerRefs>[number]>();
+  const byRow = new Map<Candidate, string[]>();
   for (const row of rows) {
     if (!row.action || !row.readers) continue;
     const refs = readerRefs.parse(JSON.parse(row.readers));
-    let ready = false;
-    for (const ref of refs) {
-      if (!available.has(ref.remoteId)) {
-        signal?.throwIfAborted();
-        available.set(ref.remoteId, !!(await pinFor(db, ref, false)));
-      }
-      if (available.get(ref.remoteId)) {
-        ready = true;
-        break;
-      }
-    }
-    if (!ready) row.action = null;
+    for (const ref of refs) participants.set(ref.remoteId, ref);
+    byRow.set(
+      row,
+      refs.map((r) => r.remoteId),
+    );
   }
+  signal?.throwIfAborted();
+  const available = await availableCiReaders(db, [...participants.values()]);
+  for (const [row, ids] of byRow) if (!ids.some((id) => available.has(id))) row.action = null;
 }
 
 function laneJob(lane: Lane, run: (item: Candidate) => Promise<boolean>) {
@@ -80,7 +83,7 @@ function laneJob(lane: Lane, run: (item: Candidate) => Promise<boolean>) {
       const picked = new Map<string, Candidate>();
       const queues = {
         page,
-        front: round ? rows.filter((r) => r.source === "front") : [...page],
+        front: round || lane === "parked" ? rows.filter((r) => r.source === "front") : [...page],
         recent: lane === "retention" ? [] : recent,
         hint: rows.filter((r) => r.source === "hint"),
         retry: rows.filter((r) => r.source === "retry"),
@@ -132,6 +135,9 @@ function laneJob(lane: Lane, run: (item: Candidate) => Promise<boolean>) {
   };
   return {
     job,
+    retry: (id: string) => {
+      offer(retries, id);
+    },
     hint: (id: string) => {
       offer(hints, id);
     },
@@ -157,11 +163,17 @@ export function createForgeMachineJobs(db: AppDb, machine: Machine) {
     // filter themselves out on the single exact recheck.
     return false;
   }
-  async function check({ id }: Candidate) {
+  async function check({ id, action, source }: Candidate): Promise<boolean> {
     const claim = await ci.scheduledClaim(id);
     if (!claim) return false;
-    await ci.complete(claim, await ci.run(claim, true));
-    return true;
+    const done = await ci.scheduledComplete(claim, await ci.run(claim, true));
+    // Once claimed, an expired or parked head restores demand in the due
+    // range, not the range that discovered the interrupted work.
+    if (!done && action !== "ci") {
+      if (source !== "retry") lanes.ci.retry(id);
+      return true;
+    }
+    return done;
   }
   async function deliver({ id, action }: Candidate) {
     if (action === REQUEST_KEY) return pollRequest(db, id, true);
@@ -217,6 +229,15 @@ export function createForgeMachineJobs(db: AppDb, machine: Machine) {
     jobs: Object.values(lanes).map((l) => l.job),
     committed,
     defer,
+    // Placeability must durably recheck exact parked owners in the same
+    // transaction as the transition, before any optional reconnect hint.
+    async placeable(tx: Tx, account: string) {
+      const { rows } = await tx.execute<{ id: string }>(
+        sql`select id from forge_ci_head_states where ${parkedForAccount(account)} order by account_id,id limit 5`,
+      );
+      if (rows.length > 4) throw Error("Forge placement requires bounded participant handoff");
+      for (const row of rows) await ci.access(tx, row.id);
+    },
     reconnect(account: string) {
       committed("parked", account);
       wakeDueWorkJobs(

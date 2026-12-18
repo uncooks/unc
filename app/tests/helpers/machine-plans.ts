@@ -103,25 +103,27 @@ export async function machinePlans(session: PostgresSession, run: () => Promise<
             q.includes("frozen,completion") &&
             !q.includes("frozen,owner")
           ? "priorExpiry"
-          : /^with raw as materialized/i.test(q)
-            ? "discovery"
-            : /join integration_inbox s on s.account_id/i.test(q)
-              ? "retention"
-              : q.includes("frozen,target,forgeRepoId") && /payload"?\s*->>'tag'/.test(q)
-                ? "observations"
-                : /frozen,recipients.*@>/.test(q)
-                  ? "fifo"
-                  : q.includes("frozen,machine,ciHint,head")
-                    ? "hints"
-                    : q.includes("frozen,head") && q.includes("d.status<>")
-                      ? "expiry"
-                      : /from "git_push_requests".*order by/i.test(q)
-                        ? "push"
-                        : /AS id FROM "forge_ci_head_states".*account_id.*IS NOT NULL OR/i.test(q)
-                          ? "failure"
-                          : q.includes("retry_last_error='external_cause_blocked'")
-                            ? "blocked"
-                            : null;
+          : /^select id from forge_ci_head_states\s+where account_id>=/i.test(q)
+            ? "placement"
+            : /^with raw as materialized/i.test(q)
+              ? "discovery"
+              : /join integration_inbox s on s.account_id/i.test(q)
+                ? "retention"
+                : q.includes("frozen,target,forgeRepoId") && /payload"?\s*->>'tag'/.test(q)
+                  ? "observations"
+                  : /frozen,recipients.*@>/.test(q)
+                    ? "fifo"
+                    : q.includes("frozen,machine,ciHint,head")
+                      ? "hints"
+                      : q.includes("frozen,head") && q.includes("d.status<>")
+                        ? "expiry"
+                        : /from "git_push_requests".*order by/i.test(q)
+                          ? "push"
+                          : /AS id FROM "forge_ci_head_states".*account_id.*IS NOT NULL OR/i.test(q)
+                            ? "failure"
+                            : q.includes("retry_last_error='external_cause_blocked'")
+                              ? "blocked"
+                              : null;
       if (!key) return invoke();
       const inspection = explain(q, args[1], key);
       const callback = args.at(-1);
