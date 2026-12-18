@@ -1,6 +1,4 @@
-import { lockActiveEffectLeaseForCommit } from "@/server/task-state/effects/lease";
-import { TASK_ROW_LOCK } from "@/server/db/row-locks";
-import type { AppDb } from "@/server/db/client";
+import { RetiredParkSiblingError } from "@/server/runtime/command-errors";
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
@@ -30,6 +28,7 @@ import { legacyParkSchema, type LegacyPark } from "@/server/git/verified-reposit
 import { forgeSourceSchema } from "@/server/git/source-authority-schema";
 import { observeRemoteAutomationAnchor } from "@/server/git/remote-connection";
 import {
+  taskRepositoryExecutionEnabled,
   readTaskExecutionRepository,
   pinnedRepositoryMatchesSnapshot,
   type PinnedExecutionRepository,
@@ -110,9 +109,10 @@ export async function legacyParkedResume(
     old.readOnly ||
     (old.verifiedOwner && old.effectiveRepoUrl) ||
     !agent.worktreePath ||
-    !task.remoteId
+    (!task.remoteId && !taskRepositoryExecutionEnabled())
   )
     return;
+  if (!task.remoteId) return null;
   const [role] = agent.roleId
     ? await tx
         .select({ validator: roles.isValidator })
@@ -308,7 +308,13 @@ async function assignedTip(db: AppDbOrTx, agent: Agent) {
   return headSha === null ? null : headSha ? { branch, headSha } : { branch };
 }
 
-async function bucketRows(db: AppDbOrTx, agentId: number, runtimeId: string, parent: string) {
+async function bucketRows(
+  db: AppDbOrTx,
+  agentId: number,
+  runtimeId: string,
+  parent: string,
+  dispatch = false,
+) {
   return db
     .select({ agent: agents, task: tasks, accountId: projects.accountId })
     .from(agents)
@@ -318,6 +324,7 @@ async function bucketRows(db: AppDbOrTx, agentId: number, runtimeId: string, par
       and(
         eq(agents.runtimeId, runtimeId),
         ne(agents.id, agentId),
+        dispatch ? undefined : isNull(agents.workspaceCleanedAt),
         sql`starts_with(${agents.worktreePath}, ${parent})`,
       ),
     )
@@ -364,18 +371,43 @@ type Sibling = NonNullable<LegacyPark["siblings"]>[number];
 
 // Read-only corroboration: never prepare a credential or take ownership of
 // another launch. A concurrent installation can retire the sibling park.
-export async function parkSiblings(
+export function prepareParkSiblings(
+  db: import("@/server/db/client").AppDb,
+  id: number,
+  park: LegacyPark,
+  pin: PinnedExecutionRepository,
+) {
+  return db
+    .transaction((tx) => parkSiblings(tx, id, park, pin), {
+      isolationLevel: "repeatable read",
+      accessMode: "read only",
+    })
+    .catch(() => {
+      throw conflict();
+    });
+}
+async function parkSiblings(
   db: AppDbOrTx,
   id: number,
   park: LegacyPark,
   pin: PinnedExecutionRepository,
-  dispatch = false,
+  dispatch?: "mark" | "send",
 ) {
   const parent = park.worktreePath.slice(0, park.worktreePath.lastIndexOf("/") + 1);
-  const rows = await bucketRows(db, id, park.runtimeId, parent);
+  const rows = await bucketRows(db, id, park.runtimeId, parent, !!dispatch);
   const siblings: Sibling[] = [];
   const expected = new Set(park.siblings?.map((s) => s.agentId));
   for (const { agent, task, accountId } of rows) {
+    if (agent.workspaceCleanedAt) {
+      const witness = park.siblings?.find((s) => s.agentId === String(agent.id));
+      if (witness) {
+        if (witness.worktreePath !== agent.worktreePath || accountId !== pin.ref.accountId)
+          throw conflict();
+        if (dispatch === "send") throw new RetiredParkSiblingError();
+        expected.delete(witness.agentId);
+      }
+      continue;
+    }
     const repo = agent.executionRepo;
     if (
       accountId !== pin.ref.accountId ||
@@ -415,7 +447,6 @@ export async function parkSiblings(
     }
     if (
       agent.pid !== null ||
-      agent.workspaceCleanedAt ||
       agent.workspaceCleanClaimId ||
       agent.worktreePath !== parent + agentId ||
       repo.readOnly ||
@@ -594,54 +625,67 @@ async function pendingPredecessor(db: AppDbOrTx, agent: Agent, required?: Effect
   return { ...agent, executionGeneration: prior, turnIncarnationId: stop.spawnIncarnationId };
 }
 
-export async function preparePendingPark(db: AppDb, effect: Effect) {
-  const { leaseToken, runtimeId } = effect;
+// Caller holds task, agent and exact effect lease. A cleared dispatch stamp
+// alone cannot exclude a previous send (e.g. cleanup rejection).
+export async function preparePendingPark(
+  tx: AppDbOrTx,
+  task: Task,
+  agent: Agent,
+  effect: Effect,
+  commandId: string,
+  frozen?: ReturnType<typeof freezeCodeTargetLaunch>,
+) {
   if (
-    !leaseToken ||
-    !runtimeId ||
-    effect.effectKind !== "runtime_wake" ||
-    effect.dispatchedAt ||
-    effect.attemptState !== "claimed"
+    !agent.turnIncarnationId ||
+    !effect.runtimeId ||
+    !agent.worktreePath ||
+    agent.executionRepo?.kind !== "git" ||
+    agent.executionRepo.readOnly ||
+    agent.executionRepo.verifiedOwner ||
+    agent.workspaceCleanedAt ||
+    agent.workspaceCleanClaimId
   )
-    return false;
-  return db.transaction(async (tx) => {
-    const [task] = await tx
-      .select()
-      .from(tasks)
-      .where(eq(tasks.id, effect.taskId))
-      .for(TASK_ROW_LOCK);
-    const [agent] = await tx
-      .select()
-      .from(agents)
-      .where(and(eq(agents.taskId, effect.taskId), eq(agents.id, Number(effect.agentId))))
-      .for("update");
-    if (
-      !task ||
-      agent?.pid !== null ||
-      agent.runtimeId !== runtimeId ||
-      agent.executionGeneration !== effect.executionGeneration ||
-      agent.turnIncarnationId !== effect.spawnIncarnationId ||
-      agent.executionRepo?.kind !== "git" ||
-      agent.executionRepo.verifiedOwner
+    return "lost";
+  if (
+    effect.attemptState !== "claimed" ||
+    effect.dispatchedAt ||
+    effect.dispatchConnectionSeq !== null ||
+    effect.dispatchInstanceId !== null ||
+    effect.ambiguousAt ||
+    effect.ambiguityDetail ||
+    effect.processAbsentAtSeq !== null ||
+    effect.processAbsentInstanceId !== null
+  )
+    return "uncertain";
+  const [receipt] = await tx
+    .select({ id: spawnCredentialWitnesses.commandId })
+    .from(spawnCredentialWitnesses)
+    .where(
+      or(
+        eq(spawnCredentialWitnesses.effectId, effect.id),
+        eq(spawnCredentialWitnesses.commandId, commandId),
+        and(
+          eq(spawnCredentialWitnesses.agentId, agent.id),
+          eq(spawnCredentialWitnesses.generation, agent.executionGeneration),
+          eq(spawnCredentialWitnesses.incarnation, agent.turnIncarnationId),
+        ),
+      ),
     )
-      return false;
-    const lease = await lockActiveEffectLeaseForCommit(tx, {
-      id: effect.id,
-      leaseToken,
-      attemptState: "claimed",
-    });
-    if (lease.outcome !== "applied") return false;
-    const prior = await pendingPredecessor(tx, agent, lease.effect);
-    if (!prior) return false;
-    const snapshot = await legacyParkedResume(tx, task, prior, runtimeId, true);
-    if (!snapshot) return false;
-    // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Locked task, exact stopped successor and unsent wake lease.
-    await tx
-      .update(agents)
-      .set({ executionRepo: snapshot })
-      .where(and(eq(agents.id, agent.id), eq(agents.executionRepo, agent.executionRepo)));
-    return true;
-  });
+    .limit(1);
+  if (receipt) return "uncertain";
+  if (
+    effect.effectKind !== "runtime_wake" ||
+    !task.remoteId ||
+    (task.codeTarget && (!frozen || !preservesPark(task, frozen.branch, frozen)))
+  )
+    return "missing";
+  const prior = await pendingPredecessor(tx, agent, effect);
+  if (!prior) return "missing";
+  const snapshot = await legacyParkedResume(tx, task, prior, effect.runtimeId, true);
+  if (!snapshot) return "missing";
+  // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Locked task, exact stopped successor and unsent wake lease.
+  await tx.update(agents).set({ executionRepo: snapshot }).where(eq(agents.id, agent.id));
+  return "prepared";
 }
 
 export async function assertParkDispatch(
@@ -651,6 +695,7 @@ export async function assertParkDispatch(
   wireName: string,
   park: LegacyPark | undefined,
   frozen?: ReturnType<typeof freezeCodeTargetLaunch>,
+  phase: "mark" | "send" = "send",
 ) {
   if (!park?.localBranch) return;
   if (
@@ -660,5 +705,10 @@ export async function assertParkDispatch(
     throw conflict();
   const pin = await readTaskExecutionRepository(db, task);
   if (pin.kind !== "pinned") throw conflict();
-  await parkSiblings(db, id, park, pin, true);
+  try {
+    await parkSiblings(db, id, park, pin, phase);
+  } catch (error) {
+    if (error instanceof RetiredParkSiblingError) throw error;
+    throw conflict();
+  }
 }

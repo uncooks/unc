@@ -1,4 +1,4 @@
-import { assertParkDispatch, parkSiblings, preservesPark } from "./legacy-park";
+import { assertParkDispatch, prepareParkSiblings, preservesPark } from "./legacy-park";
 import { allocateMcpRevision } from "@/server/runtime/mcp-config-revision";
 import { executionGitRepository } from "@/server/git/verified-repository-owner";
 import { sameRepositoryUrl } from "@/server/git/repo-url";
@@ -5755,7 +5755,7 @@ export async function respawnAgent(
         (agent.wireName === "coordinator" && !preservesPark(task, work.branch, codeTargetLaunch))
       )
         throw new SessionSupersededError("Parked branch launch changed");
-      const siblings = await parkSiblings(
+      const siblings = await prepareParkSiblings(
         db,
         agent.id,
         gitConfig.legacyPark,

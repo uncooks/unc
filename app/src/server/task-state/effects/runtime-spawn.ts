@@ -1,4 +1,6 @@
-import { assertParkDispatch, preparePendingPark, preservesPark } from "@/server/engine/legacy-park";
+import { RetiredParkSiblingError } from "@/server/runtime/command-errors";
+import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
+import { assertParkDispatch, preparePendingPark } from "@/server/engine/legacy-park";
 import { lockExecutionCredentialCoverage } from "@/server/git/remote-credentials";
 import {
   spawnCoverageSchema,
@@ -997,6 +999,7 @@ async function lockRuntimeStartDispatchOwners(
       agent.wireName,
       expiries.find((e) => e.legacyPark)?.legacyPark,
       input.attempt.codeTargetLaunch ?? input.attempt.launch?.codeTargetLaunch,
+      input.phase,
     );
     if (input.launch.gitRepoOwner)
       assertSpawnGitExecution(input.launch.gitRepoOwner, agent.executionRepo);
@@ -1440,10 +1443,11 @@ async function settleRefusedRuntimeStart(
    */
   refusal?: {
     marker: SpawnFailureMarker;
+    parked?: true;
     catalogRefusedBeforeSend?: true;
     firstStartPrerequisiteRefusal?: FirstStartPrerequisiteRefusal;
   },
-): Promise<boolean> {
+): Promise<boolean | "prepared" | "uncertain"> {
   if (!effect.leaseToken) return false;
   const leaseToken = effect.leaseToken;
   const boundary = productionTaskEntityMutationBoundary(db);
@@ -1452,99 +1456,125 @@ async function settleRefusedRuntimeStart(
     db.transaction(async (tx) => {
       await lockRuntimeCapacity(tx, attempt.runtimeId);
       const [task] = await tx
-        .select({ id: tasks.id })
+        .select()
         .from(tasks)
         .where(eq(tasks.id, attempt.taskId))
         .for(TASK_ROW_LOCK);
       if (!task) return { value: false, installs: [] };
-      return boundary.mutateInTransaction(tx, attempt.taskId, async (ownerTx) => {
-        await ownerTx
-          .select()
-          .from(taskStates)
-          .where(eq(taskStates.taskId, attempt.taskId))
-          .for("update");
-        const [agent] = await ownerTx
-          .select()
-          .from(agents)
-          .where(and(eq(agents.id, attempt.agentId), eq(agents.taskId, attempt.taskId)))
-          .for("update");
-        const locked = await lockActiveEffectLeaseForCommit(ownerTx, { id: effect.id, leaseToken });
-        if (
-          locked.outcome !== "applied" ||
-          locked.effect.taskId !== attempt.taskId ||
-          locked.effect.runtimeId !== attempt.runtimeId ||
-          locked.effect.agentId !== String(attempt.agentId) ||
-          locked.effect.executionGeneration !== attempt.executionGeneration ||
-          locked.effect.spawnIncarnationId !== attempt.spawnIncarnationId ||
-          locked.effect.effectKind !== effect.effectKind ||
-          locked.effect.originKey !== effect.originKey ||
-          locked.effect.originCycle !== effect.originCycle ||
-          JSON.stringify(locked.effect.payload) !== JSON.stringify(effect.payload)
-        ) {
-          return { value: false, sources: [] };
-        }
-        const exactUnsent =
-          agent?.runtimeId === attempt.runtimeId &&
-          agent.executionGeneration === attempt.executionGeneration &&
-          agent.turnIncarnationId === attempt.spawnIncarnationId &&
-          agent.pid === null &&
-          agent.runtimeSpawnAcceptedIncarnationId !== attempt.spawnIncarnationId;
-        if (
-          refusal?.firstStartPrerequisiteRefusal &&
-          (!exactUnsent ||
-            locked.effect.dispatchedAt !== null ||
-            locked.effect.dispatchConnectionSeq !== null ||
-            locked.effect.dispatchInstanceId !== null ||
-            locked.effect.attemptState === "dispatched")
-        )
-          return { value: false, sources: [] };
-        const marker = refusal?.marker ?? null;
-        if (exactUnsent && (!marker || !isRetiredAgent(agent))) {
+      return boundary.mutateInTransaction<boolean | "prepared" | "uncertain">(
+        tx,
+        attempt.taskId,
+        async (ownerTx) => {
           await ownerTx
-            .update(agents)
-            .set({
-              state: marker ? "errored" : "unknown",
-              runningSince: null,
-              stoppedAt: dbNow(),
-              ...(marker ? spawnFailureMarkerFields(marker) : {}),
-              ...(marker && locked.effect.autoStartChargedAt !== null
-                ? { autoStartCount: sql`greatest(0, ${agents.autoStartCount} - 1)` }
-                : {}),
-              ...endedSpawnReservationValues(attempt.spawnIncarnationId),
-            })
-            .where(eq(agents.id, attempt.agentId));
-          if (marker) {
-            await ownerTx
-              .update(taskEffects)
-              .set({
-                autoStartChargedAt: null,
-                ...(attempt.firstStart === true && refusal?.catalogRefusedBeforeSend
-                  ? { result: { catalogRefusedBeforeSend: true } }
-                  : refusal?.firstStartPrerequisiteRefusal
-                    ? {
-                        result: {
-                          firstStartPrerequisiteRefusal: refusal.firstStartPrerequisiteRefusal,
-                        },
-                      }
-                    : {}),
-              })
-              .where(eq(taskEffects.id, locked.effect.id));
-            markerEvent = await insertSpawnFailureMarkerEvent(ownerTx, agent, marker);
+            .select()
+            .from(taskStates)
+            .where(eq(taskStates.taskId, attempt.taskId))
+            .for("update");
+          const [agent] = await ownerTx
+            .select()
+            .from(agents)
+            .where(and(eq(agents.id, attempt.agentId), eq(agents.taskId, attempt.taskId)))
+            .for("update");
+          const locked = await lockActiveEffectLeaseForCommit(ownerTx, {
+            id: effect.id,
+            leaseToken,
+          });
+          if (
+            locked.outcome !== "applied" ||
+            locked.effect.taskId !== attempt.taskId ||
+            locked.effect.runtimeId !== attempt.runtimeId ||
+            locked.effect.agentId !== String(attempt.agentId) ||
+            locked.effect.executionGeneration !== attempt.executionGeneration ||
+            locked.effect.spawnIncarnationId !== attempt.spawnIncarnationId ||
+            locked.effect.effectKind !== effect.effectKind ||
+            locked.effect.originKey !== effect.originKey ||
+            locked.effect.originCycle !== effect.originCycle ||
+            JSON.stringify(locked.effect.payload) !== JSON.stringify(effect.payload)
+          ) {
+            return { value: false, sources: [] };
           }
-        }
-        // A newer/live reservation is not evidence that this older incarnation consumed its inputs.
-        if (exactUnsent || agent?.turnIncarnationId !== attempt.spawnIncarnationId) {
-          await unclaimPendingInputsForIncarnation(
-            ownerTx,
-            attempt.agentId,
-            attempt.spawnIncarnationId,
-          );
-        }
-        const killed = await killEffect(ownerTx, { id: effect.id, leaseToken }, error);
-        if (killed.outcome !== "applied") throw new RuntimeSpawnLeaseLostError();
-        if (refusal) await requestRuntimeSlotWake(ownerTx, attempt.runtimeId);
-        return { value: true, sources: ["agents", "task_effects", "pending_agent_inputs"] };
-      });
+          const exactUnsent =
+            agent?.runtimeId === attempt.runtimeId &&
+            agent.executionGeneration === attempt.executionGeneration &&
+            agent.turnIncarnationId === attempt.spawnIncarnationId &&
+            agent.pid === null &&
+            agent.runtimeSpawnAcceptedIncarnationId !== attempt.spawnIncarnationId;
+          if (
+            refusal?.firstStartPrerequisiteRefusal &&
+            (!exactUnsent ||
+              locked.effect.dispatchedAt !== null ||
+              locked.effect.dispatchConnectionSeq !== null ||
+              locked.effect.dispatchInstanceId !== null ||
+              locked.effect.attemptState === "dispatched")
+          )
+            return { value: false, sources: [] };
+          if (refusal?.parked) {
+            if (!exactUnsent || isRetiredAgent(agent)) return { value: false, sources: [] };
+            const result = await preparePendingPark(
+              ownerTx,
+              task,
+              agent,
+              locked.effect,
+              attempt.commandId,
+              attempt.codeTargetLaunch ?? attempt.launch?.codeTargetLaunch,
+            );
+            if (result !== "missing")
+              return {
+                value: result === "lost" ? false : result,
+                sources: result === "prepared" ? ["agents"] : [],
+              };
+          }
+          const marker = refusal?.marker ?? null;
+          if (exactUnsent && (!marker || !isRetiredAgent(agent))) {
+            await ownerTx
+              .update(agents)
+              .set({
+                state: marker ? "errored" : "unknown",
+                runningSince: null,
+                stoppedAt: dbNow(),
+                ...(marker ? spawnFailureMarkerFields(marker) : {}),
+                ...(marker && locked.effect.autoStartChargedAt !== null
+                  ? { autoStartCount: sql`greatest(0, ${agents.autoStartCount} - 1)` }
+                  : {}),
+                ...endedSpawnReservationValues(attempt.spawnIncarnationId),
+              })
+              .where(eq(agents.id, attempt.agentId));
+            if (marker) {
+              await ownerTx
+                .update(taskEffects)
+                .set({
+                  autoStartChargedAt: null,
+                  ...(attempt.firstStart === true && refusal?.catalogRefusedBeforeSend
+                    ? { result: { catalogRefusedBeforeSend: true } }
+                    : refusal?.firstStartPrerequisiteRefusal
+                      ? {
+                          result: {
+                            firstStartPrerequisiteRefusal: refusal.firstStartPrerequisiteRefusal,
+                          },
+                        }
+                      : {}),
+                })
+                .where(eq(taskEffects.id, locked.effect.id));
+              markerEvent = await insertSpawnFailureMarkerEvent(ownerTx, agent, marker);
+            }
+          }
+          // A newer/live reservation is not evidence that this older incarnation consumed its inputs.
+          if (
+            !refusal?.parked &&
+            (exactUnsent || agent?.turnIncarnationId !== attempt.spawnIncarnationId)
+          ) {
+            await unclaimPendingInputsForIncarnation(
+              ownerTx,
+              attempt.agentId,
+              attempt.spawnIncarnationId,
+            );
+          }
+          const killed = await killEffect(ownerTx, { id: effect.id, leaseToken }, error);
+          if (killed.outcome !== "applied") throw new RuntimeSpawnLeaseLostError();
+          if (refusal) await requestRuntimeSlotWake(ownerTx, attempt.runtimeId);
+          return { value: true, sources: ["agents", "task_effects", "pending_agent_inputs"] };
+        },
+      );
     }),
     [attempt.taskId],
   );
@@ -1688,25 +1718,22 @@ async function handleRuntimeStartAttempt(
     );
     if (preparationRefusal) return preparationRefusal;
     if (
-      preflight?.task?.remoteId &&
+      (preflight?.task?.remoteId || taskRepositoryExecutionEnabled()) &&
       processEvidence?.path &&
       processEvidence.repo?.kind === "git" &&
       !processEvidence.repo.readOnly &&
       !processEvidence.repo.verifiedOwner
     ) {
-      if (effect.dispatchedAt || effect.attemptState === "dispatched")
+      const message =
+        "Parked checkout cannot start: its original repository or execution could not be verified";
+      const result = await settleRefusedRuntimeStart(db, effect, attempt, message, {
+        parked: true,
+        marker: { errorType: "spawn_failed", message },
+      });
+      if (result === "uncertain")
         return { outcome: "waiting", reason: "Waiting for exact parked execution receipt" };
-      if (
-        (preflight.task.codeTarget &&
-          (!attempt.codeTargetLaunch ||
-            !preservesPark(
-              preflight.task,
-              attempt.codeTargetLaunch.branch,
-              attempt.codeTargetLaunch,
-            ))) ||
-        !(await preparePendingPark(db, effect))
-      )
-        return { outcome: "waiting", reason: "Parked checkout has no verified unsent predecessor" };
+      if (result !== "prepared")
+        return result ? { outcome: "already_settled" } : { outcome: "lost_lease" };
     }
     let authority;
     try {
@@ -1750,6 +1777,7 @@ async function handleRuntimeStartAttempt(
 
     try {
       let sessionReprepare = false;
+      let prepared: RuntimeStartLaunch | undefined;
       for (;;) {
         try {
           const dispatchOptions: NonNullable<Parameters<typeof respawnAgent>[2]> = {
@@ -1784,12 +1812,14 @@ async function handleRuntimeStartAttempt(
               { db, authority },
               { runtimeId: attempt.runtimeId, taskId: attempt.taskId },
             ),
-            spawnDispatchPolicyForLaunch: (launch) =>
-              runtimeStartPolicy.descriptor({
+            spawnDispatchPolicyForLaunch: (launch) => {
+              prepared = launch;
+              return runtimeStartPolicy.descriptor({
                 ...effectDispatchWitness(effect),
                 launch: runtimeStartLaunchSchema.parse(launch),
                 now,
-              }),
+              });
+            },
             spawnDispatchFenceForLaunch: async (dispatch, launch) => {
               settlementEffect = await dispatchRuntimeStartFenced(
                 db,
@@ -1851,7 +1881,44 @@ async function handleRuntimeStartAttempt(
             },
           };
         } catch (error) {
-          if (
+          if (error instanceof RetiredParkSiblingError && prepared) {
+            const marked = settlementEffect;
+            const launch = prepared;
+            // Only a delivered pre-send refusal can release this exact mark.
+            // A lost relay response leaves the stamp intact for reconciliation.
+            const reset = await db.transaction(async (tx) => {
+              const lock = await lockActiveEffectLeaseForCommit(tx, {
+                id: effect.id,
+                leaseToken,
+                attemptState: "dispatched",
+              });
+              if (
+                lock.outcome !== "applied" ||
+                !marked.dispatchedAt ||
+                lock.effect.dispatchedAt?.getTime() !== marked.dispatchedAt.getTime() ||
+                lock.effect.dispatchConnectionSeq !== marked.dispatchConnectionSeq ||
+                lock.effect.dispatchInstanceId !== marked.dispatchInstanceId ||
+                lock.effect.spawnIncarnationId !== attempt.spawnIncarnationId
+              )
+                return;
+              await assertExactBoundWitness(tx, { effect: marked, attempt, launch });
+              const [row] = await tx
+                .update(taskEffects)
+                .set({
+                  attemptState: "claimed",
+                  dispatchedAt: null,
+                  dispatchConnectionSeq: null,
+                  dispatchInstanceId: null,
+                  updatedAt: dbNow(),
+                })
+                .where(and(eq(taskEffects.id, marked.id), eq(taskEffects.leaseToken, leaseToken)))
+                .returning();
+              return row;
+            });
+            if (!reset) return { outcome: "lost_lease" };
+            recordEffectSnapshot?.(reset);
+            settlementEffect = reset;
+          } else if (
             typeof error !== "object" ||
             error === null ||
             !isAgentLaunchSessionSnapshotChangedError(error)

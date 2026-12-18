@@ -41,6 +41,7 @@ import { connectTestRuntime } from "../helpers/runtime-fixtures";
 import { afterAll, beforeAll, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import type { AppDb } from "@/server/db/client";
 import {
+  projectGitRemotes,
   agents,
   pendingAgentInputs,
   runtimes,
@@ -94,6 +95,13 @@ vi.mock("@/server/runtime/connection", { spy: true });
 import * as commands from "@/server/runtime/commands";
 vi.mock("@/server/runtime/commands", { spy: true });
 
+import { prepareParkSiblings } from "@/server/engine/legacy-park";
+import { parkOrdinary, queuedWake } from "../helpers/parked-execution";
+import { seedPinnedGithubCredential } from "../helpers/verified-git-execution";
+import { insertProjectRemote } from "@/server/git/project-remotes";
+import { readTaskExecutionRepository } from "@/server/git/task-repository";
+import { fullGitShaSchema } from "@/server/db/json-types";
+import { updateTaskPolicy } from "../helpers/fixtures";
 function gateFinalLaunchCas(
   db: AppDb,
   gates: {
@@ -239,6 +247,118 @@ describePostgres("agent spawn claim uniqueness", () => {
     return task;
   }
 
+  it("reads a sibling park consistently when the sibling commits its wake before history replay", async () => {
+    const f = await fixture();
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    const runtimeId = "spawn-repair-runtime-" + String(taskNumber);
+    const other = await scaffoldTask(first.db, {
+      accountId: f.accountId,
+      userId: f.userId,
+      taskNumber: ++taskNumber,
+      taskSlug: "sibling-" + String(taskNumber),
+    });
+    const repoUrl = "https://github.com/o/r";
+    const sha = fullGitShaSchema.parse("a".repeat(40));
+    async function pin(t: ScaffoldResult) {
+      const remote = await first.db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          accountId: t.accountId,
+          projectId: t.projectId,
+          defaultBranch: "main",
+          state: "attached",
+          gitProvider: "github",
+          origin: "https://github.com",
+          name: "park",
+          repoUrl,
+          forgeRepoId: "123",
+        }),
+      );
+      const [task] = await updateTaskPolicy(first.db, t.taskId, {
+        runtimeId,
+        remoteId: remote.id,
+        baseBranch: "main",
+        deliveryCode: "required",
+        codeTarget: {
+          kind: "trigger_pr_head",
+          branch: "feature",
+          baseBranch: "main",
+          initialHeadSha: sha,
+          repository: { forgeRepoId: "123", repoUrl, provider: "github" },
+        },
+        codeTargetRemoteHeadSha: sha,
+        codeTargetEpoch: 1,
+      });
+      if (!task) throw new Error("Missing task");
+      return { remote, task };
+    }
+    const a = await pin(f);
+    const b = await pin(other);
+    await seedPinnedGithubCredential(first.db, f.accountId, [a.remote]);
+    const own = await readTaskExecutionRepository(first.db, a.task);
+    if (own.kind !== "pinned") throw new Error("Not pinned");
+    const bucket = "/repos/worktrees/github.com-o-r/";
+    const id = other.coordinator.id;
+    const old = await parkOrdinary(
+      first.db,
+      other.taskId,
+      id,
+      runtimeId,
+      "feature",
+      bucket,
+      {
+        kind: "git",
+        projectId: other.projectId,
+        repoUrl,
+        gitProvider: "github",
+        defaultBranch: "main",
+        readOnly: false,
+      },
+      "wake",
+    );
+    const connection = await import("@/server/git/remote-connection");
+    const original = connection.observeRemoteAutomationAnchor;
+    const advance = vi
+      .spyOn(connection, "observeRemoteAutomationAnchor")
+      .mockImplementationOnce(async (...args) => {
+        await queuedWake(second.db, other.taskId, id);
+        return original(...args);
+      });
+    onTestFinished(() => {
+      advance.mockRestore();
+    });
+    const prepare = () =>
+      prepareParkSiblings(
+        first.db,
+        f.coordinator.id,
+        {
+          worktreePath: bucket + f.coordinator.id,
+          frozenRepoUrl: repoUrl,
+          runtimeId,
+          executionGeneration: 0,
+          spawnIncarnationId: crypto.randomUUID(),
+          publishedHeads: [],
+        },
+        own,
+      );
+    const siblings = await prepare();
+    expect(advance).toHaveBeenCalled();
+    expect(siblings).toMatchObject([
+      { agentId: String(id), spawnIncarnationId: old, headSha: "e".repeat(40) },
+    ]);
+    expect((await first.db.select().from(agents).where(eq(agents.id, id)))[0]).toMatchObject({
+      executionGeneration: 1,
+      executionRepo: { legacyPark: { spawnIncarnationId: old } },
+    });
+    await second.db.update(agents).set({ workspaceCleanedAt: new Date() }).where(eq(agents.id, id));
+    await second.db
+      .update(projectGitRemotes)
+      .set({ state: "retired" })
+      .where(eq(projectGitRemotes.id, b.remote.id));
+    expect(await prepare()).toEqual([]);
+  });
   async function leasedRequest(task: ScaffoldResult) {
     const agentId = task.worker?.id ?? 0;
     await first.db.insert(pendingAgentInputs).values({

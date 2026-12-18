@@ -1,5 +1,6 @@
-import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
-import type { AgentLifecycleEventPayload } from "@/lib/lifecycle-events";
+import { restoreRuntimeRelayError } from "@/server/replica/runtime";
+import { CommandAckLostError } from "@/server/runtime/command-errors";
+import { parkOrdinary, queuedWake } from "../helpers/parked-execution";
 import { seedVerifiedGitTaskAgents, FIXTURE_GIT_ROUTE } from "../helpers/verified-git-execution";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { fullGitShaSchema } from "@/server/db/json-types";
@@ -529,129 +530,6 @@ async function dispatchOnlySpawnChild(db: AppDb, taskId: string) {
   return dispatchRuntimeSpawnEffectById(db, children[0]?.id ?? "");
 }
 
-async function parkOrdinary(
-  db: AppDb,
-  taskId: string,
-  id: number,
-  runtimeId: string,
-  branch: string,
-  bucket: string,
-  snapshot: typeof agents.$inferSelect.executionRepo,
-  mode: string,
-  tip = "e".repeat(40),
-) {
-  const incarnation = crypto.randomUUID();
-  const identity = {
-    agentId: id,
-    runtimeId,
-    executionGeneration: 0,
-    spawnIncarnationId: incarnation,
-  };
-  async function fact(payload: AgentLifecycleEventPayload) {
-    const [row] = await db.select().from(agents).where(eq(agents.id, id));
-    if (!row) throw new Error("Missing execution");
-    await db.transaction((tx) =>
-      appendAndProjectAgentLifecycle(tx, {
-        taskId,
-        agentId: id,
-        source: payload.type === "AgentLifecycleSpawnRequested" ? "system" : "runtime",
-        previousLifecycleEventId: row.lastLifecycleEventId,
-        dedupeKey: ulid(),
-        payload,
-      }),
-    );
-  }
-  await fact({ type: "AgentLifecycleSpawnRequested", ...identity });
-  await fact({ type: "AgentLifecycleSpawned", ...identity, pid: 4400 + id, turnEpoch: 0 });
-  await db
-    .update(agents)
-    .set({
-      branchName: branch,
-      executionRepo: snapshot,
-      executionProjectId: snapshot?.projectId,
-      worktreePath: bucket + id,
-    })
-    .where(eq(agents.id, id));
-  const notice = {
-    type: "CommitDetected",
-    ...identity,
-    branch,
-    message: "merge",
-    changedFileCount: 2,
-    sha: "a".repeat(40),
-  } as const;
-  await fact({ ...notice, sha: tip });
-  await fact(notice);
-  const observed = {
-    type: "WorktreeChanged",
-    ...identity,
-    assignedBranch: branch,
-    dirty: true,
-    uncommittedOnly: true,
-    changedFileCount: 1,
-  } as const;
-  if (mode !== "notices") await fact({ ...observed, assignedBranchHead: tip });
-  if (mode === "unresolved") await fact(observed);
-  if (mode === "trailing") await fact(notice);
-  await fact({
-    ...observed,
-    spawnIncarnationId: crypto.randomUUID(),
-    assignedBranchHead: "c".repeat(40),
-  });
-  await fact({
-    ...observed,
-    streamObsoleteReason: "sequence_superseded",
-    assignedBranchHead: "d".repeat(40),
-  });
-  if (mode === "wake") {
-    const { applyDormancyPark } = await import("@/server/task-state/seams/dormancy");
-    const now = new Date();
-    await db.update(tasks).set({ dormancyStartedAt: now }).where(eq(tasks.id, taskId));
-    const owners = await db.select().from(agents).where(eq(agents.taskId, taskId));
-    expect(await applyDormancyPark(db, { taskId, anchor: now, now, agents: owners })).toMatchObject(
-      { parked: true },
-    );
-  }
-  await fact({
-    type: "AgentLifecycleExited",
-    ...identity,
-    exitCode: 0,
-    signal: null,
-    reason: "stopped",
-  });
-  return incarnation;
-}
-
-async function queuedWake(db: AppDb, taskId: string, id: number) {
-  const { wakeConversationalTaskInTransaction, recoverDormantConversationWake } =
-    await import("@/server/engine/dormancy-wake");
-  const wake = await db.transaction((tx) =>
-    wakeConversationalTaskInTransaction(tx, taskId, new Date(), {
-      commandId: "manual-start:" + ulid(),
-    }),
-  );
-  if (!wake.attemptId) throw new Error("Missing repair");
-  const [repair] = await db
-    .select({ key: sql<string>`${taskEffects.payload}->>'repairKey'` })
-    .from(taskEffects)
-    .where(eq(taskEffects.id, wake.attemptId));
-  if (!repair) throw new Error("Missing repair key");
-  expect(
-    await recoverDormantConversationWake(db, { taskId, targetAgentId: id, repairKey: repair.key }),
-  ).toBe("recovered");
-  const [child] = await db
-    .select()
-    .from(taskEffects)
-    .where(and(eq(taskEffects.taskId, taskId), eq(taskEffects.effectKind, "runtime_wake")));
-  if (!child) throw new Error("No wake child");
-  const [parent] = await db.select().from(taskEffects).where(eq(taskEffects.id, wake.attemptId));
-  expect(parent).toMatchObject({
-    state: "pending",
-    result: { childEffectId: child.id, executionGeneration: 1 },
-  });
-  return { child, parent };
-}
-
 async function replayParkReceipt(
   db: AppDb,
   runtimeId: string,
@@ -806,12 +684,19 @@ describe("legacy parked resume", () => {
   const cases = [
     "wake",
     "queued",
+    "missing-wake",
     "broken-wake",
     "unknown-wake",
     "cross-first",
     "cross-second",
     "cross-revoked",
     "ordinary",
+    "cleaned",
+    "after-mark",
+    "reply-lost",
+    "pin",
+    "cleanup-ack",
+    "claude",
     "rotated",
     "provisional",
     "coordinator",
@@ -957,12 +842,19 @@ describe("legacy parked resume", () => {
         const ordinary = [
           "wake",
           "queued",
+          "missing-wake",
           "broken-wake",
           "unknown-wake",
           "cross-first",
           "cross-second",
           "cross-revoked",
           "ordinary",
+          "cleaned",
+          "after-mark",
+          "reply-lost",
+          "pin",
+          "cleanup-ack",
+          "claude",
           "rotated",
           "provisional",
           "coordinator",
@@ -1078,6 +970,7 @@ describe("legacy parked resume", () => {
             [
               "wake",
               "queued",
+              "missing-wake",
               "broken-wake",
               "unknown-wake",
               "cross-first",
@@ -1101,6 +994,7 @@ describe("legacy parked resume", () => {
             // v35 committed this child and repair result without enriching the scalar owner.
             if (mode !== "wake")
               await db.update(agents).set({ executionRepo: snapshot }).where(eq(agents.id, id));
+            if (mode === "missing-wake") await updateTaskPolicy(db, f.taskId, { remoteId: null });
             if (mode === "broken-wake")
               await db
                 .update(taskEffects)
@@ -1116,6 +1010,9 @@ describe("legacy parked resume", () => {
                   ambiguousAt: new Date(),
                 })
                 .where(eq(taskEffects.id, child.id));
+            const claimRows = () =>
+              db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.targetAgentId, id));
+            const beforeClaims = await claimRows();
             const sendWake = async (afterRuntimeDispatchMarked?: () => Promise<void>) => {
               await runEffectSweep(db, { effectIds: [child.id], afterRuntimeDispatchMarked });
               const [after] = await db
@@ -1126,7 +1023,19 @@ describe("legacy parked resume", () => {
                 .mocked(sendRuntimeCommand)
                 .mock.calls.map((c) => c[1])
                 .find((c) => c.type === "SpawnAgent" && c.agentId === String(id));
-              if (mode === "broken-wake") {
+              if (mode === "broken-wake" || mode === "missing-wake") {
+                expect(after).toMatchObject({
+                  state: "dead",
+                  lastError:
+                    "Parked checkout cannot start: its original repository or execution could not be verified",
+                });
+                expect((await db.select().from(agents).where(eq(agents.id, id)))[0]).toMatchObject({
+                  errorType: "spawn_failed",
+                  executionRepo: snapshot,
+                  worktreePath: bucket + id,
+                  turnIncarnationId: child.spawnIncarnationId,
+                });
+                expect(await claimRows()).toEqual(beforeClaims);
                 expect(command).toBeUndefined();
                 expect(after?.dispatchedAt).toBeNull();
                 return;
@@ -1275,21 +1184,25 @@ describe("legacy parked resume", () => {
             mode,
           );
           const sessionId = crypto.randomUUID();
-          if (mode === "provisional") {
-            await db
-              .update(runtimes)
-              .set({
-                availableAdapters: [
-                  { id: "codex", name: "Codex", models: [{ id: "gpt-5.5", efforts: [] }] },
-                ],
-              })
-              .where(eq(runtimes.id, rt.id));
+          if (mode === "provisional" || mode === "claude") {
+            if (mode === "provisional")
+              await db
+                .update(runtimes)
+                .set({
+                  availableAdapters: [
+                    { id: "codex", name: "Codex", models: [{ id: "gpt-5.5", efforts: [] }] },
+                  ],
+                })
+                .where(eq(runtimes.id, rt.id));
             await db
               .update(agents)
               .set({
                 sessionId,
                 sessionProvisional: true,
-                agentConfig: { type: "codex", model: "gpt-5.5" },
+                agentConfig:
+                  mode === "claude"
+                    ? { type: "claude", model: "opus" }
+                    : { type: "codex", model: "gpt-5.5" },
               })
               .where(eq(agents.id, target));
           }
@@ -1306,7 +1219,7 @@ describe("legacy parked resume", () => {
                   ? {}
                   : { repository: { host: "github.com", provider: "github", forgeRepoId: "17" } },
             });
-          if (mode === "joint")
+          if (["joint", "cleaned", "after-mark", "reply-lost"].includes(mode))
             await parkOrdinary(
               db,
               f.taskId,
@@ -1322,6 +1235,29 @@ describe("legacy parked resume", () => {
             .update(projects)
             .set({ defaultBranch: "unrelated" })
             .where(eq(projects.id, f.projectId));
+          const clean = async () => {
+            await db
+              .update(agents)
+              .set({ workspaceCleanedAt: new Date(), executionRepo: null })
+              .where(eq(agents.id, f.coordinator.id));
+          };
+          if (mode === "cleaned") await clean();
+          if (mode === "pin") {
+            await updateTaskPolicy(db, f.taskId, { remoteId: null });
+            await armAgentSpawnRepairInTransaction(db, {
+              taskId: f.taskId,
+              agentId: target,
+              executionGeneration: 0,
+              restartBudget: "manual_reset",
+            });
+            await sweepClaims(db);
+            expect(await spawnChildren(db, f.taskId)).toHaveLength(0);
+            expect((await db.select().from(agents).where(eq(agents.id, target)))[0]).toMatchObject({
+              turnIncarnationId: prior,
+              executionRepo: snapshot,
+            });
+            await updateTaskPolicy(db, f.taskId, { remoteId: remote.id });
+          }
           const request = await armAgentSpawnRepairInTransaction(db, {
             taskId: f.taskId,
             agentId: target,
@@ -1350,9 +1286,25 @@ describe("legacy parked resume", () => {
           if (mode === "joint")
             await db.update(roles).set({ isValidator: true }).where(eq(roles.id, f.workerRoleId));
           if (mode === "rotated") {
+            const claims = () =>
+              db
+                .select()
+                .from(pendingAgentInputs)
+                .where(eq(pendingAgentInputs.targetAgentId, target));
+            const before = await claims();
             await db.update(agents).set({ executionRepo: snapshot }).where(eq(agents.id, target));
             await runEffectSweep(db, { effectIds: [child.id] });
             const [after] = await spawnChildren(db, f.taskId);
+            expect(await claims()).toEqual(before);
+            expect(after).toMatchObject({
+              state: "dead",
+              lastError:
+                "Parked checkout cannot start: its original repository or execution could not be verified",
+            });
+            expect((await db.select().from(agents).where(eq(agents.id, target)))[0]).toMatchObject({
+              errorType: "spawn_failed",
+              worktreePath: bucket + target,
+            });
             expect(after).toMatchObject({
               id: child.id,
               dispatchedAt: null,
@@ -1369,13 +1321,38 @@ describe("legacy parked resume", () => {
           }
           const sent = vi.fn();
           vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
-            const result = await acceptRuntimeCommand(...args);
+            const result = await acceptRuntimeCommand(...args).catch((error) => {
+              if (
+                mode === "reply-lost" &&
+                error instanceof Error &&
+                error.name === "RetiredParkSiblingError"
+              )
+                throw new CommandAckLostError({
+                  message: "relay response lost",
+                  runtimeId: rt.id,
+                  commandId: String(args[4]),
+                  commandType: "SpawnAgent",
+                  dispatchedAt: new Date(),
+                });
+              if (mode === "after-mark" && error instanceof Error)
+                throw restoreRuntimeRelayError(error);
+              throw error;
+            });
+            if (mode === "cleanup-ack" && !sent.mock.calls.length) {
+              sent("rejected");
+              throw new CommandAckRejectedError(
+                String(args[4]),
+                "busy",
+                "workspace_cleanup_in_progress",
+              );
+            }
             sent(args[1]);
             return result;
           });
           await runEffectSweep(db, {
             effectIds: [child.id],
             afterRuntimeDispatchMarked: async () => {
+              if (mode === "after-mark" || mode === "reply-lost") await clean();
               if (mode === "drift")
                 await db.update(agents).set({ branchName: "other" }).where(eq(agents.id, target));
             },
@@ -1396,6 +1373,37 @@ describe("legacy parked resume", () => {
             executionGeneration: 0,
             publishedHeads: [],
           });
+          if (mode === "reply-lost") {
+            expect(sent).not.toHaveBeenCalled();
+            expect(outcome?.dispatchedAt).toBeInstanceOf(Date);
+            expect(outcome).toMatchObject({
+              state: "ambiguous",
+              attemptState: "dispatched",
+
+              dispatchConnectionSeq: 1,
+            });
+            return;
+          }
+          if (mode === "cleanup-ack") {
+            expect(outcome).toMatchObject({ state: "pending", dispatchedAt: null });
+            await db
+              .update(taskEffects)
+              .set({ availableAt: new Date(0) })
+              .where(eq(taskEffects.id, child.id));
+            await runEffectSweep(db, {
+              effectIds: [child.id],
+              now: await effectRetryClock(db, { effectIds: [child.id] }),
+            });
+            expect(sent.mock.calls[1]?.[0]).toHaveProperty(
+              "gitConfig.legacyPark.spawnIncarnationId",
+              prior,
+            );
+            return;
+          }
+          if (mode === "cleaned" || mode === "after-mark") {
+            expect(sent).toHaveBeenCalledTimes(1);
+            expect(sent.mock.calls[0]?.[0]).not.toHaveProperty("gitConfig.legacyPark.siblings");
+          }
           if (mode === "drift") {
             expect(sent).not.toHaveBeenCalled();
             return;
@@ -1424,19 +1432,23 @@ describe("legacy parked resume", () => {
               },
             },
           });
-          if (mode === "provisional") {
+          if (mode === "provisional" || mode === "claude") {
             expect(sent.mock.calls[0]?.[0]).toMatchObject({
-              adapterType: "codex",
+              adapterType: mode === "claude" ? "claude" : "codex",
               sessionId,
               sessionResumePolicy: "required",
             });
             if (!witness) throw new Error("Missing parked credential witness");
             await failParkedLaunch(witness, {
-              error: "codex session establish: thread/resume returned a different thread",
+              error:
+                mode === "claude"
+                  ? "Claude resume could not be verified"
+                  : "codex session establish: thread/resume returned a different thread",
               errorClass: "permanent",
             });
             const [failed] = await db.select().from(agents).where(eq(agents.id, id));
             expect(failed).toMatchObject({
+              sessionProvisional: true,
               state: "errored",
               sessionId,
               executionRepo: { legacyPark: { spawnIncarnationId: prior, localBranch: { branch } } },
@@ -1448,7 +1460,7 @@ describe("legacy parked resume", () => {
             });
             expect(sent.mock.calls[1]?.[0]).toMatchObject({
               type: "SpawnAgent",
-              adapterType: "codex",
+              adapterType: mode === "claude" ? "claude" : "codex",
               sessionId,
               sessionResumePolicy: "required",
               gitConfig: { legacyPark: { spawnIncarnationId: prior, localBranch: { branch } } },
