@@ -112,8 +112,8 @@ export async function retireSupersededRequests(tx: Tx, taskId: string) {
   await declareTaskEntitySources(tx, taskId, ["integration_inbox_deliveries"]);
 }
 
-/** Register an exact linked owner without a runnable poll or a provider grant. */
-export async function registerLinkedRequest(
+/** Register an exact designation without a runnable poll or a provider grant. */
+export async function registerHeldRequest(
   tx: Tx,
   owner: import("./ci-pinned-owners").StructuralCiOwner,
   h: typeof heads.$inferSelect,
@@ -121,7 +121,7 @@ export async function registerLinkedRequest(
   const d = owner.attempt?.designation;
   if (!d) return;
   const request = requestsFor(owner, h.headSha, d.baseBranch).find(
-    (q) => q.designationId === d.id && !q.artifactId,
+    (q) => q.designationId === d.id && q.artifactId === (owner.attempt?.pr?.id ?? null),
   );
   if (!request) return;
   const proof = await tx.execute(
@@ -137,6 +137,23 @@ export async function registerLinkedRequest(
     payload: request,
     evidence: { status: "checking" },
   });
+  // The PR and its submitted Result can have different lifetimes. Bind
+  // the Result's unresolved observation to its immutable poll, not its task.
+  if (request.artifactId) {
+    const hold = {
+      head: h.id,
+      mr: request.number,
+      requestId: request.requestId,
+      revision: h.demandRevision,
+      status: "unknown",
+    };
+    await tx
+      .update(inbox)
+      .set({
+        accessTarget: sql`jsonb_set(${inbox.accessTarget},'{frozen,gitlabCiProof}',${JSON.stringify(hold)}::jsonb)`,
+      })
+      .where(eq(inbox.id, delivery.inboxId));
+  }
   if (created)
     await tx
       .update(work)

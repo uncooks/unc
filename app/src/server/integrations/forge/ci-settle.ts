@@ -339,7 +339,7 @@ export async function collectCiInventory(
   displaced?: ReadonlySet<number>;
   retry?: () => never;
 }> {
-  let retry: (() => never) | undefined;
+  const partial: { retry?: () => never; limited: boolean } = { limited: false };
   const hints = pinned ? await signedHints(db, row) : [];
   const byMr = new Map<number, InventoryRead>();
   function inventoryCall<T>(
@@ -356,6 +356,18 @@ export async function collectCiInventory(
         try {
           return await run();
         } catch (error) {
+          // A cooldown stops collection immediately. With no verified
+          // sibling, propagate the failure without touching settlement.
+          if (
+            pinned &&
+            row.provider === "gitlab" &&
+            byMr.size &&
+            error instanceof GitProviderError &&
+            error.errorClass === "rate_limited"
+          ) {
+            partial.limited = true;
+            transient = error;
+          }
           // Only isolate a provider's transient failure on one exact MR.
           // Credential, identity, lease and diagnostic failures abort the read.
           if (
@@ -394,14 +406,15 @@ export async function collectCiInventory(
       operation,
       failure ? (value) => (value === null ? null : failure(value)) : undefined,
     ).catch((error: Error) => {
-      if (error !== transient) throw error;
+      if (!transient || error !== transient) throw error;
       // A later successful operation can clear the same retry key. Restore
       // the failed call's evidence only after the usable siblings commit.
       const restore = captureForgeDueEvidence();
-      retry ??= () => {
-        restore();
-        throw error;
-      };
+      if (partial.limited || !partial.retry)
+        partial.retry = () => {
+          restore();
+          throw error;
+        };
       return undefined;
     });
   }
@@ -431,7 +444,7 @@ export async function collectCiInventory(
     if (target.headSha.toLowerCase() === row.headSha) validated.push({ number, id: target.id });
     else if (pinned) displaced.add(number);
   }
-  if (!validated.length) retry?.();
+  if (!validated.length) partial.retry?.();
   const reads: InventoryRead[] = [];
   let unknown = false;
   // Each witnessed read includes exact-SHA pipelines as well as its validated synthetic MR pipeline.
@@ -463,6 +476,7 @@ export async function collectCiInventory(
           : null,
       !!mr && numbers.length > 1,
     );
+    if (partial.limited) break;
     if (read === undefined) continue;
     if (!read) {
       if (mr) displaced.add(mr.number);
@@ -531,7 +545,7 @@ export async function collectCiInventory(
     }
     reads.push(read);
   }
-  if (!reads.length) retry?.();
+  if (!reads.length) partial.retry?.();
   // Omitted exact reads remain held by settlement. Only pinned GitLab has
   // per-MR evidence; a partial sample cannot stand in for a scalar union.
   if ((unknown && !(pinned && row.provider === "gitlab")) || !reads.length)
@@ -570,7 +584,7 @@ export async function collectCiInventory(
     settlements: [...settlements.values()],
     failedJobs: [...failedJobs.values()],
   };
-  return { inventory, byMr, displaced, retry };
+  return { inventory, byMr, displaced, retry: partial.retry };
 }
 
 /** Lock every owner first; no aggregate lock can precede a task or artifact lock. */

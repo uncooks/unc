@@ -20,7 +20,8 @@ import {
   withWebhookCiRunUpdate,
 } from "./artifact-state";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
+import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
 import type { z } from "zod";
 import type { AppDb } from "@/server/db/client";
 import { artifacts, forgeCiHeadStates as heads, integrationInbox } from "@/server/db/schema";
@@ -339,6 +340,7 @@ function gitlabScopes(
   byMr: ReadonlyMap<number, Inventory>,
   prior: Episode[],
   proofs: ProofOwner[],
+  heldRequests: ReadonlySet<string>,
 ) {
   const { row, owners } = claim;
   const { common, initial } = gitlabBaseline(row, prior, proofs);
@@ -377,7 +379,14 @@ function gitlabScopes(
       const baseline = !prev && (mr === 0 ? common : initial || heldOwners.size > 0);
       const deliveryOwners = !baseline
         ? recipients
-        : recipients.filter((o) => mr !== 0 && !initial && !heldOwners.has(o.taskId));
+        : recipients.filter(
+            (o) =>
+              mr !== 0 &&
+              !initial &&
+              (o.attempt?.designation
+                ? !heldRequests.has(o.attempt.designation.id)
+                : !heldOwners.has(o.taskId)),
+          );
       const terminal =
         status === "passed" || status === "failed" || status === "cancelled" ? status : null;
       const fingerprint = terminal
@@ -477,7 +486,7 @@ async function saveObservations(
 export async function settlePinnedCi(
   db: AppDb,
   claim: Claim,
-  { inventory: read, byMr, displaced }: Awaited<ReturnType<typeof collectCiInventory>>,
+  { inventory: read, byMr, displaced, retry }: Awaited<ReturnType<typeof collectCiInventory>>,
   client: () => ReturnType<typeof pinnedCiProvider>,
   write: PinnedCiReceiptWriter,
 ): Promise<{ next: DueWorkOutcome; covered: boolean }> {
@@ -498,6 +507,38 @@ export async function settlePinnedCi(
   async function evaluate(tx: Tx, locked: Awaited<ReturnType<typeof assertCiRead>>) {
     const prior = await episodes(tx, row);
     const proofs = await proofOwners(tx, row);
+    const holdsByRequest = proofs.some((o) => o.proof?.status === "unknown")
+      ? (
+          await tx.execute<{
+            id: string;
+            designation: string;
+            artifact: string | null;
+            mr: number;
+            request: string;
+          }>(sql`
+      select i.id,i.payload->>'designationId' designation,i.payload->>'artifactId' artifact,
+        (i.payload->>'number')::int mr,i.payload->>'requestId' request
+      from integration_inbox i
+      where i.connection_key='forge_machine:request:v1' and i.provider='gitlab'
+        and i.account_id=${row.accountId} and i.payload->>'designationId' is not null
+        and i.access_target#>>'{frozen,gitlabCiProof,head}'=${row.id}
+        and i.access_target#>>'{frozen,gitlabCiProof,status}'='unknown'
+        and ${liveRequestOwnerSql(sql`i`)}`)
+        ).rows
+      : [];
+    const heldRequests = new Set(
+      holdsByRequest
+        .filter((q) =>
+          proofs.some(
+            (o) =>
+              o.id === (q.artifact ?? q.id) &&
+              o.mr === q.mr &&
+              o.requestId === q.request &&
+              o.proof?.status === "unknown",
+          ),
+        )
+        .map((q) => q.designation),
+    );
     const hasProof = (mr: number, id: Pr["refData"][string] | undefined, pipeline: string) =>
       proofs.some(
         (o) =>
@@ -507,7 +548,7 @@ export async function settlePinnedCi(
       );
     const candidates =
       row.provider === "gitlab" && read.status === "ok"
-        ? gitlabScopes(claim, read, byMr, prior, proofs)
+        ? gitlabScopes(claim, read, byMr, prior, proofs, heldRequests)
         : null;
     // Only an exact sibling sample can disprove a retained union watermark.
     const inherited = (artifact: Claim["owners"][number]["prs"][number]) => {
@@ -707,6 +748,8 @@ export async function settlePinnedCi(
       held,
       remaining,
       diagnostics,
+      heldRequests,
+      holdsByRequest,
       prior,
       proofs,
       hints,
@@ -718,6 +761,7 @@ export async function settlePinnedCi(
   }
   // Resolve the exact episode under the same fences before optional I/O and at commit.
   const canPrepare =
+    !retry &&
     read.status === "ok" &&
     !displaced?.size &&
     outcome === "failed" &&
@@ -739,6 +783,8 @@ export async function settlePinnedCi(
         held,
         remaining,
         diagnostics,
+        heldRequests,
+        holdsByRequest,
         prior,
         proofs,
         hints,
@@ -782,14 +828,7 @@ export async function settlePinnedCi(
                 !a?.designation ||
                 a.designation.providerPullRequestNumber !== s.mr ||
                 a.designation.providerPullRequestId !== s.verdict.requestId ||
-                (!initial &&
-                  !proofs.some(
-                    (p) =>
-                      p.taskId === o.taskId &&
-                      p.mr === s.mr &&
-                      p.requestId === s.verdict.requestId &&
-                      p.proof?.status === "unknown",
-                  ))
+                (!initial && !heldRequests.has(a.designation.id))
               )
                 return [];
               return [{ taskId: o.taskId, attemptId: a.link.attemptId }];
@@ -896,12 +935,30 @@ export async function settlePinnedCi(
             await updateEpisode(tx, s.prev, null);
           else if (s.terminal && !s.mr) await updateEpisode(tx, s.prev, row.demandRevision);
         }
+        for (const q of holdsByRequest) {
+          if (
+            q.artifact &&
+            (missing ||
+              displaced?.has(q.mr) ||
+              scopes?.some(
+                (s) =>
+                  s.mr === q.mr &&
+                  s.verdict.requestId === q.request &&
+                  (s.terminal !== null || s.verdict.status === "empty"),
+              ))
+          )
+            await tx
+              .update(integrationInbox)
+              .set({
+                accessTarget: sql`${integrationInbox.accessTarget} #- '{frozen,gitlabCiProof}'`,
+              })
+              .where(eq(integrationInbox.id, q.id));
+        }
         if (initial) {
-          const { registerLinkedRequest } = await import("./request-work");
+          const { registerHeldRequest } = await import("./request-work");
           for (const owner of current.structural) {
             const d = owner.attempt?.designation;
             if (
-              !owner.linked ||
               !d ||
               displaced?.has(d.providerPullRequestNumber) ||
               proofs.some(
@@ -919,7 +976,7 @@ export async function settlePinnedCi(
               )
             )
               continue;
-            await registerLinkedRequest(tx, owner, row);
+            await registerHeldRequest(tx, owner, row);
           }
         }
         await saveObservations(
