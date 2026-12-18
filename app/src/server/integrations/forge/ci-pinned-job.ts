@@ -84,6 +84,20 @@ export interface Claim {
   owners: PinnedOwner[];
 }
 
+export const placementKey = (account: string) => "pinned-ci-placement:" + account;
+async function finishPark(tx: Tx, row: ForgeCiHeadState) {
+  if (!row.runtimeUnplaceableSince) return;
+  // Admission holds this short fence only for its set update. On a
+  // concurrent admission offer one locked preflight, not a second read.
+  const { rows } = await tx.execute<{ ok: boolean }>(
+    sql`select pg_try_advisory_xact_lock(hashtextextended(${placementKey(row.accountId)},0)) ok`,
+  );
+  const ready = !rows[0]?.ok || (await placeable(tx, row));
+  await update(tx, row.id, {
+    dueAt: ready ? sql`greatest(clock_timestamp(),retry_not_before)` : null,
+  });
+}
+
 async function placeable(tx: Tx, row: ForgeCiHeadState) {
   const required = row.provider === "gitlab" ? PINNED_GITLAB_CI : undefined;
   const result = await tx.execute<{ ok: boolean }>(
@@ -167,6 +181,7 @@ async function schedule(
     (row.claimUntil && row.claimUntil > at)
   )
     return null;
+  if (mode === "access" && row.claimToken) return null;
   const blocked = row.retryLastError === "external_cause_blocked";
   // An eligible attempt can still need a receipt even if another project
   // covered its SHA and MR while this owner's credential lacked access.
@@ -190,7 +205,16 @@ async function schedule(
     !row.retryGaveUpAt &&
     !row.runtimeUnplaceableSince &&
     (row.terminalDemand || (await signedHints(tx, row)).length > 0);
+  const restored =
+    mode === "access" &&
+    !row.dueAt &&
+    !row.claimToken &&
+    !blocked &&
+    !row.retryGaveUpAt &&
+    !stopped &&
+    (row.demandRevision !== row.coveredDemandRevision || row.inventoryStatus !== null);
   const outstanding =
+    restored ||
     interrupted ||
     (mode === "refresh" &&
       !stopped &&
@@ -229,8 +253,9 @@ async function schedule(
   if (!row.dueAt && !row.claimToken && !blocked && !row.runtimeUnplaceableSince && !outstanding)
     return null;
   if (!owners.length && liveWitness) {
-    // Preserve the existing deadline, expired lease or park for a later reader.
-    if (row.eligibleCheckedAt) await update(tx, id, { eligibleCheckedAt: null });
+    if (!row.claimToken && (mode === "access" || (row.runtimeUnplaceableSince && row.dueAt)))
+      await update(tx, id, { dueAt: null, eligibleCheckedAt: null });
+    else if (row.eligibleCheckedAt) await update(tx, id, { eligibleCheckedAt: null });
     return null;
   }
   if (!liveWitness) {
@@ -270,7 +295,10 @@ async function schedule(
     key !==
     forgeAuthorityFailureKey(row.authority, "forge_ci_read", "readCommitChecks").credentialKey;
   const parked = !!row.runtimeUnplaceableSince;
-  if (parked && !(await placeable(tx, row))) return null;
+  if (parked && !(await placeable(tx, row))) {
+    if (row.dueAt && !row.claimToken) await update(tx, id, { dueAt: null });
+    return null;
+  }
   const kinds = operations.map(
     (op) => forgeAuthorityFailureKey(authority, "forge_ci_read", op).workKind,
   );
@@ -306,8 +334,7 @@ async function schedule(
     ...(parked || blocked || (outstanding && !row.dueAt)
       ? {
           runtimeUnplaceableSince: null,
-          dueAt:
-            interrupted && row.retryNotBefore && row.retryNotBefore > at ? row.retryNotBefore : at,
+          dueAt: row.retryNotBefore && row.retryNotBefore > at ? row.retryNotBefore : at,
         }
       : {}),
   });
@@ -527,11 +554,13 @@ async function complete(
   if (await releaseCoveredRead(tx, claim, outcome)) return true;
   // Successful operations can clear an external episode even on a retry-preserving
   // outcome. On authority loss, discard accounting and keep committed inventory and verdicts.
+  let readerless = false;
   try {
     await lockCiReadParticipants(tx, reader, fence, phase);
   } catch (error) {
     if (!(error instanceof CoverageChangedError)) throw error;
-    outcome = { next: await dueWorkTime(tx), preserveRetry: true };
+    readerless = !(await lockedCiOwners(tx, row)).owners.length;
+    outcome = { next: readerless ? null : await dueWorkTime(tx), preserveRetry: true };
   }
   const publish = await lockPinnedCiProjection(tx, [row]);
   const [current] = await tx.select().from(heads).where(eq(heads.id, row.id)).for("update");
@@ -556,6 +585,7 @@ async function complete(
       claimUntil: null,
       ...(!current.dueAt && !current.runtimeUnplaceableSince ? { dueAt: now } : {}),
     });
+    await finishPark(tx, current);
     await publish();
     return false;
   }
@@ -565,7 +595,8 @@ async function complete(
     token: row.claimToken ?? "",
     outcome,
   });
-  if (current.runtimeUnplaceableSince) await update(tx, row.id, { dueAt: null });
+  if (readerless) await update(tx, row.id, { dueAt: null });
+  else await finishPark(tx, current);
   await publish();
   return settled && ("retryable" in outcome || !outcome.preserveRetry);
 }
@@ -588,6 +619,7 @@ async function restoreDemand(
       row.accountId,
       owners.map((o) => o.pin.projectId),
     );
+    const readerless = !(await lockedCiOwners(tx, row)).owners.length;
     const [current] = await tx
       .select()
       .from(heads)
@@ -605,7 +637,7 @@ async function restoreDemand(
     await update(tx, row.id, {
       claimToken: null,
       claimUntil: null,
-      dueAt: current.dueAt ?? due ?? (await dueWorkTime(tx)),
+      dueAt: readerless ? null : (current.dueAt ?? due ?? (await dueWorkTime(tx))),
     });
   });
 }
@@ -658,4 +690,8 @@ export function pinnedCiJob(db: AppDb, write: PinnedCiReceiptWriter) {
       }
     },
   };
+}
+
+export async function recheckCiAccess(tx: Tx, id: string) {
+  await preflight(tx, id, "access");
 }

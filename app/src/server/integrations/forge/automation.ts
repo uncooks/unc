@@ -650,6 +650,13 @@ export function connectRemoteForgeAutomation(
           .where(exactAutomationRemote(ref, input.expectedEpoch))
           .returning({ id: projectGitRemotes.id });
         if (!updated) remoteForgeChanged();
+        const { accessChanged } = await import("./machine-access");
+        await accessChanged(tx, {
+          accountId,
+          provider: frozen.provider,
+          host: frozen.repository.host,
+          forgeRepoId: frozen.repository.id,
+        });
       }
       const active = { ...frozen, activationEpoch };
       await withForgeRemotePublication(tx, active, async () => {

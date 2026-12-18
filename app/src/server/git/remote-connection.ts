@@ -540,12 +540,16 @@ export async function observeRemoteAutomationAnchor(
 
 /** Read-only discovery. Keep the selected installation permission snapshot
  * in the same statement; dispatch still checks the locked authority. */
-export async function automationReaderBatch(db: AppDbOrTx, refs: readonly RemoteRef[]) {
+export async function automationReaderBatch(
+  db: AppDbOrTx,
+  refs: readonly RemoteRef[],
+  purpose: "automation" | "publication" = "automation",
+) {
   if (!refs.length) return [];
   const groups = refs.map((): Row[] => []);
   for (const row of await readRows(db, { batch: refs }, false)) groups[row.idx]?.push(row);
   return groups.map((rows) => {
-    const result = decide(rows, "automation");
+    const result = decide(rows, purpose);
     const anchor = result?.selection?.anchor;
     if (!anchor) return null;
     return {

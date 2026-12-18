@@ -1011,6 +1011,19 @@ async function settlePublicationSuccess(
       leaseToken: effect.leaseToken ?? "",
     });
     if (completed.outcome === "lost_lease") throw new PublicationLeaseLostError();
+    if ("owner" in prepared) {
+      const { admitEvidence, retirePinnedRequests } =
+        await import("@/server/integrations/forge/ci-demand");
+      await retirePinnedRequests(tx, payload.taskId);
+      if (
+        !(await admitEvidence(tx, {
+          taskId: payload.taskId,
+          attemptId: payload.attemptId,
+          sha: payload.submittedHeadSha,
+        }))
+      )
+        throw Error("Missing pinned publication evidence");
+    }
     await tx.update(tasks).set({ dirty: false }).where(eq(tasks.id, payload.taskId));
     await recordTaskCardUpsert(tx, card);
     // The owner frame carries every completion dependency before drawn events adopt its cursor.

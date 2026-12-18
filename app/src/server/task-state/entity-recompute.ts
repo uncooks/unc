@@ -422,7 +422,7 @@ const handoffSql = (
       ) THEN 'sending'
       WHEN h.retry_gave_up_at IS NULL
         AND (h.host=handoff_pr.ref_data#>>'{repository,host}' OR ${withReader ? adoptedReaderSql(sql`handoff_pr`, sql`tasks`) : sql`false`})
-        AND (h.due_at IS NOT NULL OR h.claim_token IS NOT NULL)
+        AND ((h.due_at IS NOT NULL AND (tasks.remote_id IS NULL OR h.runtime_unplaceable_since IS NULL)) OR h.claim_token IS NOT NULL)
         AND (
           (h.provider='gitlab' AND tasks.remote_id IS NOT NULL AND exact_scope.state IS NULL) OR h.terminal_demand
           OR h.covered_demand_revision IS DISTINCT FROM h.demand_revision

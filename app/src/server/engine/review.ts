@@ -2406,6 +2406,8 @@ async function reopenCompletedTaskForAgentInOutboxBoundary(
           )
           .returning();
         if (!claimed) throw new Error("successful follow-up lost its replacement owner");
+        const { reopenPinnedCi } = await import("@/server/integrations/forge/ci-demand");
+        await reopenPinnedCi(tx, taskId);
         await requestTaskDispatch(tx, taskId);
 
         await recordTaskCardUpsert(tx, {

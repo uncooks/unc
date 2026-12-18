@@ -240,8 +240,40 @@ function affectedByChanges(ids: readonly string[]): SQL {
   )`;
 }
 
+const changeCursor = new WeakMap<AppDb, number>();
 /** @public Replacement cursor: install only when both scalar change consumers are stopped. */
 export async function consumeRemoteHookChanges(db: AppDb, limit: number): Promise<number> {
+  const { busy } = await import("./forge-recovery");
+  const next = async (after: number) =>
+    db
+      .select({ account: integrationChangeEvents.accountId, id: integrationChangeEvents.id })
+      .from(integrationChangeEvents)
+      .where(
+        and(
+          gt(integrationChangeEvents.id, after),
+          inArray(integrationChangeEvents.provider, [...changeProviders]),
+          isNull(integrationChangeEvents.consumedAt),
+        ),
+      )
+      .orderBy(integrationChangeEvents.id)
+      .limit(limit);
+  const cursor = changeCursor.get(db) ?? 0;
+  let page = await next(cursor);
+  if (!page.length && cursor) page = await next(0);
+  let count = 0;
+  for (const account of new Set(page.map((e) => e.account))) {
+    try {
+      count += await consumeAccountChanges(db, account, limit - count);
+    } catch (error) {
+      if (!busy(error)) throw error;
+    }
+    if (count >= limit) break;
+  }
+  changeCursor.set(db, page.at(-1)?.id ?? 0);
+  return count;
+}
+
+async function consumeAccountChanges(db: AppDb, accountId: string, limit: number) {
   return db.transaction(async (tx) => {
     const rows = await tx
       .select({
@@ -253,6 +285,7 @@ export async function consumeRemoteHookChanges(db: AppDb, limit: number): Promis
       .from(integrationChangeEvents)
       .where(
         and(
+          eq(integrationChangeEvents.accountId, accountId),
           inArray(integrationChangeEvents.provider, [...changeProviders]),
           isNull(integrationChangeEvents.consumedAt),
         ),
@@ -272,6 +305,9 @@ export async function consumeRemoteHookChanges(db: AppDb, limit: number): Promis
         const integrationIds = rows
           .filter((event) => event.accountId === id)
           .map((event) => event.integrationId);
+        const { integrationAccessChanged } =
+          await import("@/server/integrations/forge/machine-access");
+        await integrationAccessChanged(tx, id, integrationIds);
         await armAccountRemoteHooks(tx, id, affectedByChanges(integrationIds));
       }
     }

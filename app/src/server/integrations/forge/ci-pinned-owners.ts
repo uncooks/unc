@@ -5,7 +5,6 @@ import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import { and, asc, desc, eq, inArray, ne, sql, type SQL } from "drizzle-orm";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
-  accountIntegrations,
   agents,
   artifacts,
   forgeCiHeadStates,
@@ -20,13 +19,11 @@ import {
 import { authorizesPrArtifactRepository } from "@/server/engine/pr-artifact-repository";
 import { adoptedGitlabMrHostSql, legacyGitlabHost } from "@/server/engine/results/pinned-pr-key";
 import { forgeWireIdSchema } from "@/server/git/schemas";
-import { CoverageChangedError } from "@/server/git/coverage-changed-error";
+
 import { missingInstallationPermissions } from "@/server/git/github-app/capabilities";
 import { GITHUB_APP_OPERATION_PERMISSIONS } from "@/server/git/github-app/operation-permissions";
 import {
   lockProjectCoverage,
-  lockRemoteFenceTarget,
-  requireRemoteSelection,
   automationReaderBatch,
   type RemoteRef,
   type RemoteAnchor,
@@ -84,12 +81,17 @@ export function ciReaderAuthority(pin: Pin): ForgeFrozenAuthority {
   };
 }
 
-export async function availableCiReaders(db: AppDbOrTx, refs: RemoteRef[]) {
-  const available = new Set<string>();
-  for (const reader of await automationReaderBatch(db, refs)) {
-    if (!reader?.anchor.remoteId || !reader.anchor.forgeRepoId) continue;
+async function selectedPins(db: AppDbOrTx, refs: RemoteRef[], publication = false) {
+  const pins = new Map<string, Pin>();
+  for (const reader of await automationReaderBatch(
+    db,
+    refs,
+    publication ? "publication" : "automation",
+  )) {
+    const anchor = reader?.anchor;
+    if (!reader || !anchor?.remoteId || !anchor.projectId || !anchor.forgeRepoId) continue;
     if (
-      reader.anchor.kind === "github_app" &&
+      anchor.kind === "github_app" &&
       missingInstallationPermissions(
         reader.installation ?? null,
         GITHUB_APP_OPERATION_PERMISSIONS.readCommitChecks,
@@ -97,47 +99,18 @@ export async function availableCiReaders(db: AppDbOrTx, refs: RemoteRef[]) {
       )?.length !== 0
     )
       continue;
-    available.add(reader.anchor.remoteId);
+    pins.set(anchor.remoteId, {
+      ...anchor,
+      remoteId: anchor.remoteId,
+      projectId: anchor.projectId,
+      forgeRepoId: anchor.forgeRepoId,
+    });
   }
-  return available;
+  return pins;
 }
 
-async function pinFor(
-  tx: Tx,
-  ref: { accountId: string; projectId: string; remoteId: string },
-  publication: boolean,
-) {
-  try {
-    const { anchor, nowMs } = await requireRemoteSelection(
-      tx,
-      ref,
-      publication ? "publication" : "automation",
-    );
-    if (!anchor.forgeRepoId || !anchor.remoteId || !anchor.projectId) return null;
-    if (anchor.kind === "github_app") {
-      const [installation] = await tx
-        .select({ config: accountIntegrations.config })
-        .from(accountIntegrations)
-        .where(eq(accountIntegrations.id, anchor.integrationId));
-      if (
-        missingInstallationPermissions(
-          installation?.config ?? null,
-          GITHUB_APP_OPERATION_PERMISSIONS.readCommitChecks,
-          new Date(nowMs),
-        )?.length !== 0
-      )
-        return null;
-    }
-    return {
-      ...anchor,
-      projectId: anchor.projectId,
-      remoteId: anchor.remoteId,
-      forgeRepoId: anchor.forgeRepoId,
-    };
-  } catch (error) {
-    if (error instanceof CoverageChangedError) return null;
-    throw error;
-  }
+export async function availableCiReaders(db: AppDbOrTx, refs: RemoteRef[]) {
+  return new Set((await selectedPins(db, refs)).keys());
 }
 
 async function attemptEvidence(
@@ -454,35 +427,46 @@ export async function lockedCiOwners(
       candidates.map((c) => c.projectId),
     );
   const pins = new Map<string, { coordinates: Coordinates; reader: Pin | null }>();
-  for (const { projectId, remoteId } of candidates) {
-    if (!remoteId || pins.has(remoteId)) continue;
-    const ref = { accountId: scope.accountId, projectId, remoteId };
-    if (!display) await lockRemoteFenceTarget(tx, ref);
-    const [remote] = await tx
-      .select({
-        provider: projectGitRemotes.gitProvider,
-        repoUrl: projectGitRemotes.repoUrl,
-        forgeRepoId: projectGitRemotes.forgeRepoId,
-      })
-      .from(projectGitRemotes)
-      .where(
-        and(
-          eq(projectGitRemotes.accountId, scope.accountId),
-          eq(projectGitRemotes.projectId, projectId),
-          eq(projectGitRemotes.id, remoteId),
-          eq(projectGitRemotes.state, "attached"),
-        ),
-      );
-    if (!remote?.forgeRepoId) continue;
-    const coordinates = { ...remote, projectId, forgeRepoId: remote.forgeRepoId };
+  const refs: RemoteRef[] = [];
+  const ids = [...new Set(candidates.flatMap((c) => (c.remoteId ? [c.remoteId] : [])))];
+  const query = tx
+    .select({
+      id: projectGitRemotes.id,
+      projectId: projectGitRemotes.projectId,
+      gitProvider: projectGitRemotes.gitProvider,
+      repoUrl: projectGitRemotes.repoUrl,
+      forgeRepoId: projectGitRemotes.forgeRepoId,
+    })
+    .from(projectGitRemotes)
+    .where(
+      and(
+        eq(projectGitRemotes.accountId, scope.accountId),
+        inArray(projectGitRemotes.id, ids),
+        eq(projectGitRemotes.state, "attached"),
+      ),
+    )
+    .orderBy(projectGitRemotes.projectId, projectGitRemotes.id);
+  const remotes = ids.length ? await (display ? query : query.for("share", { noWait: true })) : [];
+  for (const remote of remotes) {
+    const { id: remoteId, projectId, gitProvider: provider, repoUrl, forgeRepoId } = remote;
+    if (
+      !forgeRepoId ||
+      !candidates.some((c) => c.remoteId === remoteId && c.projectId === projectId)
+    )
+      continue;
+    const coordinates = { provider, projectId, repoUrl, forgeRepoId };
     if ("provider" in scope && !sameForgeSource(scope, pinnedSource(coordinates))) continue;
-    pins.set(remoteId, {
-      coordinates,
-      reader:
-        outsideDemand(projectId) || ("structuralOnly" in scope && scope.structuralOnly)
-          ? null
-          : await pinFor(tx, ref, "publication" in scope && !!scope.publication),
-    });
+    pins.set(remoteId, { coordinates, reader: null });
+    if (!outsideDemand(projectId) && !("structuralOnly" in scope && scope.structuralOnly))
+      refs.push({ accountId: scope.accountId, projectId, remoteId });
+  }
+  for (const [id, pin] of await selectedPins(
+    tx,
+    refs,
+    "publication" in scope && !!scope.publication,
+  )) {
+    const entry = pins.get(id);
+    if (entry) entry.reader = pin;
   }
   const owners: PinnedOwner[] = [];
   let witness: StructuralCiOwner | undefined;
@@ -672,7 +656,12 @@ export async function lockedCiOwners(
   };
 }
 
-export async function lockedCiTask(tx: Tx, taskId: string, headSha: string, publication?: true) {
+export async function lockedCiEvidence(
+  tx: Tx,
+  taskId: string,
+  headSha: string,
+  publication?: true,
+) {
   const [project] = await tx
     .select({ accountId: projects.accountId, project: projects.id })
     .from(tasks)
@@ -683,6 +672,32 @@ export async function lockedCiTask(tx: Tx, taskId: string, headSha: string, publ
   if (restarting()) await lockLiveProjects(tx, project.accountId, [project.project]);
   const {
     owners: [owner],
+    witness,
   } = await lockedCiOwners(tx, { ...project, taskId, headSha: headSha.toLowerCase(), publication });
-  return owner ?? null;
+  return { owner, witness, accountId: project.accountId };
+}
+
+export async function lockedCiTask(tx: Tx, taskId: string, headSha: string, publication?: true) {
+  return (await lockedCiEvidence(tx, taskId, headSha, publication))?.owner ?? null;
+}
+
+export async function reopenEvidence(tx: Tx, taskId: string) {
+  return (
+    await tx.execute<{ sha: string }>(sql`
+  select lower(a.ref_data->>'headSha') sha from artifacts a where a.task_id=${taskId} and a.type='pr'
+  union select i.snapshot_head_sha from task_results r join result_items i on i.attempt_id=r.current_attempt_id
+    where r.task_id=${taskId} and r.state='open' and i.role='primary'
+  union select coalesce(latest.sha, fallback.sha) from tasks t
+    join agents ag on ag.task_id=t.id and ag.wire_name='coordinator'
+    join project_git_remotes r on r.id=t.remote_id
+    left join lateral (select lower(p.head_sha) sha from git_push_requests p
+      where p.task_id=t.id and p.branch=ag.branch_name and ${pushOnPin}
+      order by p.created_at desc,p.id desc limit 1) latest on true
+    left join lateral (select lower(a.ref_data->>'sha') sha from artifacts a
+      where latest.sha is null and a.task_id=t.id and a.agent_id=ag.id and ${artifactOnPin}
+        and a.type='branch-pushed' and a.ref_data->>'branch'=ag.branch_name
+      order by a.seq desc nulls last,a.created_at desc,a.id desc limit 1) fallback on true
+    where t.id=${taskId}
+  order by sha`)
+  ).rows.filter((r) => r.sha);
 }

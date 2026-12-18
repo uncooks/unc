@@ -525,7 +525,13 @@ export async function handleAdmissionProof(
       throw new AdmissionFailedError();
     await persistRuntimeStoreReport(tx, signal.runtimeId, accountId, signal.store);
     await armAccountKeyReseal(tx, accountId);
+    const { taskRepositoryExecutionEnabled } = await import("@/server/git/task-repository");
+    if (taskRepositoryExecutionEnabled()) {
+      const { placeableAccount } = await import("@/server/integrations/forge/machine-access");
+      await placeableAccount(tx, accountId);
+    }
     return {
+      pinned: taskRepositoryExecutionEnabled(),
       activeConnectionSeq,
       isFirstEverHandshake: everConnected.length === 0,
       priorAsleep: isRuntimeAsleep(prior?.status) ? prior.status : null,
@@ -585,6 +591,18 @@ export async function handleAdmissionProof(
       `[runtime-ws] Skipping runtime-changed publication for runtime ${signal.runtimeId}: handshake connection ${signal.connectionId} was superseded during reconciliation`,
     );
     return;
+  }
+  if (takeover.pinned) {
+    const { wakeDueWorkJobs } = await import("@/server/scheduler/due-work-poke");
+    wakeDueWorkJobs([
+      "forge-pinned-ci",
+      "forge-pinned-parked",
+      "forge-pinned-ciLease",
+      "forge-pinned-delivery",
+      "forge-pinned-deliveryLease",
+      "forge-pinned-tags",
+      "forge-pinned-facts",
+    ]);
   }
   await publishForRuntime(db, signal.runtimeId);
 }

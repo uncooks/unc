@@ -12,7 +12,14 @@ import { lockForgeIdentity, machineTransaction } from "@/server/git/forge-recove
 import { lockPinnedCiProjection } from "./ci-handoff";
 import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import type { AppDb } from "@/server/db/client";
-import { ciReaderAuthority, pinnedSource, lockedCiTask } from "./ci-pinned-owners";
+import {
+  ciReaderAuthority,
+  pinnedSource,
+  lockedCiTask,
+  lockedCiEvidence,
+  reopenEvidence,
+  type StructuralCiOwner,
+} from "./ci-pinned-owners";
 import { forgeDueObservationSql } from "@/server/git/forge-due-sql";
 import { gateForgeDueDemand } from "@/server/git/forge-retry";
 import { isRepositoryRuntimeWaitable } from "@/server/runtime/repository-reach";
@@ -56,6 +63,7 @@ export interface ForgeCiObservation {
   prNumber?: number;
 }
 export interface ForgeCiDemand {
+  readerless?: boolean;
   authority: ForgeFrozenAuthority;
   sha: string;
   projectIds: string[];
@@ -139,9 +147,9 @@ export async function mergeCiHeadDemand(
       forgeRepoId: authority.repository.id,
       headSha: sha,
       authority,
-      candidateAuthorities: [authority],
+      candidateAuthorities: input.readerless ? [] : [authority],
       projectIds: [...new Set(input.projectIds)].sort(),
-      dueAt: sql`clock_timestamp() + interval '30 seconds'`,
+      dueAt: input.readerless ? null : sql`clock_timestamp() + interval '30 seconds'`,
     })
     .onConflictDoNothing()
     .returning();
@@ -235,13 +243,15 @@ export async function mergeCiHeadDemand(
   const [armed] = await tx
     .update(forgeCiHeadStates)
     .set({
-      authority: linked ? current.authority : authority,
-      candidateAuthorities: [
-        ...current.candidateAuthorities.filter(
-          (candidate) => JSON.stringify(candidate.config) !== JSON.stringify(authority.config),
-        ),
-        authority,
-      ].slice(-128),
+      authority: linked || input.readerless ? current.authority : authority,
+      candidateAuthorities: input.readerless
+        ? current.candidateAuthorities
+        : [
+            ...current.candidateAuthorities.filter(
+              (candidate) => JSON.stringify(candidate.config) !== JSON.stringify(authority.config),
+            ),
+            authority,
+          ].slice(-128),
       projectIds:
         lane === "scalar"
           ? [...new Set([...current.projectIds, ...input.projectIds])].sort()
@@ -268,7 +278,7 @@ export async function mergeCiHeadDemand(
       // Settled demand survives a superseded in-flight read, so later hooks cannot debounce it.
       settledDemand,
       // Otherwise producer demand sets the deadline and ends the head's placeability wake eligibility.
-      ...(keepParked || linked
+      ...(keepParked || linked || input.readerless
         ? {}
         : {
             runtimeUnplaceableSince: null,
@@ -277,7 +287,7 @@ export async function mergeCiHeadDemand(
               : trailingEdgeCiDemandSql(),
           }),
       updatedAt: dbNow(),
-      ...(current.retryGaveUpAt && !linked
+      ...(current.retryGaveUpAt && !linked && !input.readerless
         ? {
             retryAttempts: 0,
             retryNotBefore: null,
@@ -514,6 +524,11 @@ export async function demandArtifactCi(tx: Tx, artifactId: string): Promise<bool
 
 /** Reopen refreshes existing heads as well as heads absent from the aggregate. */
 export async function demandTaskArtifactCi(tx: Tx, taskId: string): Promise<void> {
+  if (
+    taskRepositoryExecutionEnabled() &&
+    (await tx.select({ remote: tasks.remoteId }).from(tasks).where(eq(tasks.id, taskId)))[0]?.remote
+  )
+    return;
   const rows = await tx
     .select({ id: artifacts.id })
     .from(artifacts)
@@ -530,12 +545,32 @@ export async function demandPinnedCi(
   replay = false,
 ) {
   const owner = await lockedCiTask(tx, input.taskId, input.sha, replay ? true : undefined);
-  if (!owner || owner.displaced || (owner.linked && !owner.attempt?.designation)) return false;
+  return !!owner && writeDemand(tx, input, owner, ciReaderAuthority(owner.pin), replay);
+}
+interface Evidence {
+  taskId: string;
+  sha: string;
+  artifactId?: string;
+  attemptId?: string;
+  pushId?: string;
+}
+type Hint = (lane: "ci" | "delivery", id: string) => void;
+
+async function writeDemand(
+  tx: Tx,
+  input: Evidence,
+  owner: StructuralCiOwner,
+  authority: ForgeFrozenAuthority,
+  replay: boolean,
+  producer?: { readerless: boolean; hint?: Hint },
+) {
+  if (owner.displaced || (owner.linked && !owner.attempt?.designation)) return false;
+  if (input.pushId && input.pushId !== owner.pushId) return false;
   const artifact = [...owner.prs, ...owner.branches].find((a) => a.id === input.artifactId);
   if (input.artifactId !== undefined && !artifact) return false;
   if (input.attemptId !== undefined && owner.attempt?.link.attemptId !== input.attemptId)
     return false;
-  if (!input.artifactId && !input.attemptId && !owner.pushId) return false;
+  if (!input.artifactId && !input.attemptId && !owner.pushId && !producer) return false;
   let attempt = owner.attempt;
   if (replay && attempt) {
     const { exactDesignationCurrent } = await import("@/server/engine/results/publication");
@@ -544,7 +579,21 @@ export async function demandPinnedCi(
       attempt = null;
     }
   }
-  if (owner.linked && owner.pin.provider === "gitlab" && attempt?.designation) {
+  if (producer) {
+    const { requestsFor } = await import("./request-fence");
+    const { armOwnedRequest } = await import("./request-work");
+    const [task] = await tx
+      .select({ base: tasks.baseBranch })
+      .from(tasks)
+      .where(eq(tasks.id, input.taskId));
+    for (const request of requestsFor(owner, input.sha, task?.base ?? null)) {
+      if (input.artifactId && request.artifactId !== input.artifactId) continue;
+      const id = await armOwnedRequest(tx, request, authority, false, producer.readerless);
+      if (id) producer.hint?.("delivery", id);
+      else if (request.designationId && input.attemptId)
+        throw Error("Missing live publication request");
+    }
+  } else if (owner.linked && owner.pin.provider === "gitlab" && attempt?.designation) {
     const { requestsFor } = await import("./request-fence");
     const { armRequest } = await import("./request-work");
     const designation = attempt.designation;
@@ -554,12 +603,13 @@ export async function demandPinnedCi(
     if (!req || !(await armRequest(tx, req))) return false;
   }
   const publish = await lockPinnedCiProjection(tx, [
-    { ...pinnedSource(owner.pin), accountId: owner.pin.accountId, headSha: input.sha },
+    { ...pinnedSource(owner.pin), accountId: authority.accountId, headSha: input.sha },
   ]);
   await mergeCiHeadDemand(
     tx,
     {
-      authority: ciReaderAuthority(owner.pin),
+      authority,
+      readerless: producer?.readerless,
       sha: input.sha,
       projectIds: [owner.pin.projectId],
       prNumber: artifact?.prNumber ?? attempt?.designation?.providerPullRequestNumber ?? undefined,
@@ -574,7 +624,68 @@ export async function demandPinnedCi(
     replay,
   );
   await publish();
+  if (producer?.hint) {
+    const [head] = await tx
+      .select({ id: forgeCiHeadStates.id })
+      .from(forgeCiHeadStates)
+      .where(
+        and(
+          eq(forgeCiHeadStates.accountId, authority.accountId),
+          eq(forgeCiHeadStates.provider, authority.provider),
+          eq(forgeCiHeadStates.host, authority.repository.host),
+          eq(forgeCiHeadStates.forgeRepoId, authority.repository.id),
+          eq(forgeCiHeadStates.headSha, input.sha),
+        ),
+      );
+    if (!head) throw Error("Missing pinned demand");
+    producer.hint("ci", head.id);
+  }
   return true;
+}
+
+/** False denotes inapplicable evidence, never a failed durable write. */
+export async function admitEvidence(tx: Tx, e: Evidence, hint?: Hint) {
+  if (!taskRepositoryExecutionEnabled()) return false;
+  const sha = e.sha.toLowerCase();
+  const locked = await lockedCiEvidence(tx, e.taskId, sha);
+  const owner = locked?.witness;
+  if (!locked || !owner) return false;
+  const { pin } = owner;
+  const url = new URL(pin.repoUrl);
+  // Accounting only: neither this key nor a saved authority authorizes dispatch.
+  const authority: ForgeFrozenAuthority = locked.owner
+    ? ciReaderAuthority(locked.owner.pin)
+    : {
+        provider: pin.provider,
+        accountId: locked.accountId,
+        repository: {
+          id: pin.forgeRepoId,
+          url: pin.repoUrl,
+          host: url.host,
+          fullPath: url.pathname.slice(1).replace(/\.git$/, ""),
+        },
+        config: { via: "pat", projectId: pin.projectId },
+        secretId: null,
+        secretUpdatedAt: null,
+        lifecycleRevision: null,
+        accessRevision: null,
+      };
+  return writeDemand(tx, { ...e, sha }, owner, authority, false, {
+    readerless: !locked.owner,
+    hint,
+  });
+}
+
+export async function reopenPinnedCi(tx: Tx, taskId: string) {
+  if (!taskRepositoryExecutionEnabled()) return;
+  for (const { sha } of await reopenEvidence(tx, taskId)) await admitEvidence(tx, { taskId, sha });
+  await retirePinnedRequests(tx, taskId);
+}
+
+export async function retirePinnedRequests(tx: Tx, taskId: string) {
+  if (!taskRepositoryExecutionEnabled()) return;
+  const { retireSupersededRequests } = await import("./request-work");
+  await retireSupersededRequests(tx, taskId);
 }
 
 /** Isolated producer composition only. Restart from committed evidence, not publication leases.

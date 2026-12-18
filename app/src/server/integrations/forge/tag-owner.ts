@@ -22,7 +22,12 @@ const prior = z.strictObject({
   taskId: z.string(),
   interval: z.number(),
   heads: z.array(
-    tagWitnessSchema.extend({ head: z.string(), tag: z.string().nullable(), valid: z.boolean() }),
+    tagWitnessSchema.extend({
+      head: z.string(),
+      tag: z.string().nullable(),
+      valid: z.boolean(),
+      cut: z.number().nullable().optional(),
+    }),
   ),
 });
 type Projection = z.infer<typeof prior>["heads"][number];
@@ -50,6 +55,9 @@ export async function nextInterval(tx: Tx, repo: string) {
       (select (access_target#>>'{frozen,interval}')::int from integration_inbox
        where connection_key=${STAGES} and access_target#>>'{frozen,repo}'=${repo}
        order by (access_target#>>'{frozen,interval}')::int desc nulls last limit 1),
+      (select (payload->>'cut')::int from integration_inbox
+       where connection_key=${PROOF} and subject_key=${repo}
+       order by (payload->>'cut')::int desc nulls last limit 1),
       (select (payload->>'interval')::int from integration_inbox
        where connection_key=${CHANGE} and subject_key=${repo}
        order by (payload->>'interval')::int desc nulls last limit 1)
@@ -82,6 +90,7 @@ async function* projections(
       pin_url: string;
       target: (typeof tasks.$inferSelect)["codeTarget"];
       valid: boolean | null;
+      cut: number | null;
     }>(sql`
  with pins as (select t.id,t.project_id,t.remote_id,t.code_target_epoch,t.code_target,r.repo_url
  from tasks t join project_git_remotes r on r.id=t.remote_id and r.project_id=t.project_id
@@ -101,7 +110,11 @@ async function* projections(
  from pins p join lateral (
  select 'push:'||g.id as id,lower(g.head_sha) as head,null::text as tag,g.branch,g.repo_url as url,
  (g.forge_repo_id=${t.forgeRepoId} and (g.code_target_epoch=p.code_target_epoch or (g.code_target_epoch is null and p.code_target is null))
- and not exists(select from git_push_requests n where n.task_id=p.id and n.branch=g.branch and n.state='succeeded' and n.git_provider=g.git_provider and n.head_sha is not null and (n.created_at,n.id)>(g.created_at,g.id))) as valid
+ and not exists(select from (
+   select n.created_at,n.id from git_push_requests n
+   where n.task_id=p.id and n.branch=g.branch and n.state='succeeded' and n.git_provider=g.git_provider and n.head_sha is not null
+   order by n.created_at desc,n.id desc limit 1
+ ) newest where (newest.created_at,newest.id)>(g.created_at,g.id))) as valid,null::int as cut
  from git_push_requests g where g.task_id=p.id and g.project_id=p.project_id and g.state='succeeded' and g.git_provider=${t.provider} and g.head_sha is not null and (g.forge_repo_id=${t.forgeRepoId} or g.forge_repo_id is null and g.repo_url=p.repo_url)
  ${scope.head ? sql`and lower(g.head_sha)=${scope.head}` : sql.empty()}
  union all select 'pr:'||a.id,lower(a.ref_data->>'headSha'),null,a.ref_data->>'headBranch',a.pr_url,p.code_target is not null and not exists (
@@ -110,9 +123,9 @@ async function* projections(
       and n.forge_repo_id=${t.forgeRepoId} and n.head_sha is not null
     order by n.created_at desc,n.id desc limit 1) latest
    where lower(latest.head_sha)<>lower(a.ref_data->>'headSha')
- ) from artifacts a where a.task_id=p.id and a.type='pr' and a.ref_data->>'headSha' is not null
+ ),null::int from artifacts a where a.task_id=p.id and a.type='pr' and a.ref_data->>'headSha' is not null
  ${scope.head ? sql`and lower(a.ref_data->>'headSha')=${scope.head}` : sql.empty()}
- union all select 'tag:'||i.id::text,i.payload->>'head',i.payload->>'tag',null,null,true from integration_inbox i where i.task_id=p.id and i.connection_key=${PROOF} and i.subject_key=${repo} and i.payload->>'remoteId'=p.remote_id and (i.payload->>'epoch')::int=p.code_target_epoch
+ union all select 'tag:'||i.id::text,i.payload->>'head',i.payload->>'tag',null,null,true,(i.payload->>'cut')::int from integration_inbox i where i.task_id=p.id and i.connection_key=${PROOF} and i.subject_key=${repo} and i.payload->>'remoteId'=p.remote_id and (i.payload->>'epoch')::int=p.code_target_epoch
  ${scope.head ? sql`and i.payload->>'head'=${scope.head}` : sql.empty()}
  ) w on true where w.id>${after} order by w.id limit 100`);
     for (const r of rows.rows) {
@@ -141,6 +154,7 @@ async function* projections(
         head: r.head,
         tag: r.tag,
         valid,
+        cut: r.cut,
       };
     }
     if (rows.rows.length < 100) break;
@@ -187,7 +201,7 @@ async function privateRecord(
 
 // Capture only changing tasks. An empty prior projection is the absence
 // witness for a first push, PR or tag in this interval.
-export async function beforeTagOwnerChange(tx: Tx, ids: string[], completing?: string) {
+export async function beforeTagOwnerChange(tx: Tx, ids: string[]) {
   if (!ids.length) return;
   const pins = await tx
     .select({
@@ -207,11 +221,7 @@ export async function beforeTagOwnerChange(tx: Tx, ids: string[], completing?: s
   for (const p of ordered) {
     const repo = tagRepoKey(p);
     await lockTagRepository(tx, repo);
-    const [open] = await tx
-      .select({ id: inbox.id })
-      .from(inbox)
-      .where(and(unresolved(repo), completing ? sql`${inbox.id}::text<>${completing}` : undefined))
-      .limit(1);
+    const [open] = await tx.select({ id: inbox.id }).from(inbox).where(unresolved(repo)).limit(1);
     if (!open) continue;
     const interval = (await nextInterval(tx, repo)) - 1;
     const heads: Projection[] = [];
@@ -232,6 +242,7 @@ export async function* atBirth(
   scope: { head?: string; projectId?: string },
 ) {
   const seen = new Set<string>();
+  const visible = (h: Projection) => interval === undefined || h.cut == null || interval > h.cut;
   if (interval !== undefined) {
     const changes = await tx
       .select({ payload: inbox.payload })
@@ -249,10 +260,10 @@ export async function* atBirth(
       const p = prior.parse(row.payload);
       if (seen.has(p.taskId)) continue;
       seen.add(p.taskId);
-      for (const h of p.heads) if (!scope.head || scope.head === h.head) yield h;
+      for (const h of p.heads) if (visible(h) && (!scope.head || scope.head === h.head)) yield h;
     }
   }
-  for await (const h of projections(tx, t, scope)) if (!seen.has(h.taskId)) yield h;
+  for await (const h of projections(tx, t, scope)) if (!seen.has(h.taskId) && visible(h)) yield h;
 }
 
 export async function tagOwner(
@@ -293,14 +304,17 @@ export async function confirmTag(
   head: string,
   binding: string,
 ) {
-  // This proof settles atomically with confirmation. Only other births need a prior.
-  await beforeTagOwnerChange(tx, [w.taskId], binding);
+  // Confirmation only adds a witness. Births already allocated at this
+  // cut must ignore it even if a later destructive change saves a prior.
+  const repo = tagRepoKey(t);
+  await lockTagRepository(tx, repo);
+  const cut = (await nextInterval(tx, repo)) - 1;
   await privateRecord(
     tx,
     t,
     PROOF,
     digest([tagRepoKey(t), w.taskId, w.remoteId, w.epoch, tag, head]),
-    { remoteId: w.remoteId, epoch: w.epoch, tag, head, binding },
+    { remoteId: w.remoteId, epoch: w.epoch, tag, head, binding, cut },
     w.taskId,
   );
 }

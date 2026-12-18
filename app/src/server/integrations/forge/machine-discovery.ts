@@ -93,7 +93,7 @@ function notSleeping(account: SQL, provider: SQL) {
 }
 
 const parkedPredicate = ranges.parked.predicate;
-const parkedFields = sql`,account_id,provider,host,forge_repo_id,head_sha,project_ids,eligible_checked_at`;
+const parkedFields = sql`,account_id,provider,host,forge_repo_id,head_sha,project_ids,eligible_checked_at,runtime_unplaceable_since,due_at`;
 function parkedWaitable(account: SQL, provider: SQL) {
   return sql`case when ${provider}='gitlab' then ${repositoryRuntimeWaitableSql(account, now, PINNED_GITLAB_CI)}
     else ${repositoryRuntimeWaitableSql(account, now)} end`;
@@ -117,7 +117,7 @@ function servingFront() {
 }
 
 // Durable placement handoff: the account is fixed, never discovered by
-// walking all serving runtimes. Reject overflow before acknowledging it.
+// walking all serving runtimes.
 export function parkedForAccount(account: string) {
   return sql`account_id>=${account} and account_id<=${account} and ${parkedPredicate}`;
 }
@@ -249,7 +249,7 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
       where ${participantWitnessSql(sql`h.head_sha`)}
       group by h.id
     )
-    select source,id,sort_key::text stamp,case when actionable then ${lane}::text end as action,${readers} as readers
+    select source,id,sort_key::text stamp,case when actionable then ${lane}::text end as action,case when runtime_unplaceable_since is not null and due_at is not null then null else ${readers} end as readers
     from visible as forge_ci_head_states left join witnesses using(id) order by source,sort_key,id`;
   }
   return sql`${raw}

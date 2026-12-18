@@ -2706,6 +2706,21 @@ export async function settleGitPush(
           (input.runtimeId === undefined || input.runtimeId === candidate.runtimeId)
         )
           refusal = candidate;
+        if (
+          terminal?.state === "succeeded" &&
+          terminal.headSha &&
+          currentTask?.remoteId &&
+          (currentPinned || currentSsh)
+        ) {
+          const { admitEvidence, retirePinnedRequests } =
+            await import("@/server/integrations/forge/ci-demand");
+          await admitEvidence(ownerTx, {
+            taskId: terminal.taskId,
+            pushId: terminal.id,
+            sha: terminal.headSha,
+          });
+          await retirePinnedRequests(ownerTx, terminal.taskId);
+        }
         if (terminal && canReplace) {
           // The terminal parent retains its frozen command. Its unique child owns a new command id.
           await ownerTx
