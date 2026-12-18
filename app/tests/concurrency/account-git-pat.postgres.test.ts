@@ -16399,8 +16399,18 @@ describePostgres("account Git PAT authority races", () => {
           };
           const legacy = await seedLegacy(status.id, status.number);
           const saved = port ? await seedArtifact(legacy.host) : [];
+          const sidebarArtifact = async () => {
+            const { taskHeavySlicesRouter } =
+              await import("@/server/trpc/routers/task-heavy-slices");
+            const caller = taskHeavySlicesRouter.createCaller(callerContext(db, actorUserId));
+            const slice = await caller.artifactSlice({ projectId, taskId });
+            return slice.artifacts.find((row) => row.id === saved[0]?.id);
+          };
           if (port) {
             expect(legacy.host).toBe("gitlab.example");
+            expect(await sidebarArtifact()).toMatchObject({
+              refData: { repository: { host: legacy.host } },
+            });
             const change = (values: Partial<typeof legacy>) =>
               db
                 .update(forgeSelfOperations)
@@ -16425,6 +16435,22 @@ describePostgres("account Git PAT authority races", () => {
           expect(await journal()).toHaveLength(2);
           if (port) {
             expect(staged?.host).toBe(repository.host);
+            expect(await sidebarArtifact()).toMatchObject({
+              prUrl: status.webUrl,
+              refData: { repository: { provider, host: repository.host, forgeRepoId: "41" } },
+            });
+            if (!legacy.prEvidence) throw Error("Missing legacy evidence");
+            await db
+              .update(forgeSelfOperations)
+              .set({ prEvidence: { ...legacy.prEvidence, baseBranch: "unrelated" } })
+              .where(eq(forgeSelfOperations.id, legacy.id));
+            expect(await sidebarArtifact()).toMatchObject({
+              refData: { repository: { host: legacy.host } },
+            });
+            await db
+              .update(forgeSelfOperations)
+              .set({ prEvidence: legacy.prEvidence })
+              .where(eq(forgeSelfOperations.id, legacy.id));
             expect(await db.select().from(artifacts).where(eq(artifacts.taskId, taskId))).toEqual(
               saved,
             );

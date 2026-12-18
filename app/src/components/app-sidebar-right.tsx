@@ -5079,7 +5079,9 @@ function boundPrRepository(
     if (typeof source !== "object" || !("provider" in source) || source.provider !== provider)
       return null;
     if (!("host" in source)) return id == null ? repo.href : null;
-    if (source.host !== repo.host) return null;
+    // Scalar publication stamps the saved URL's host, which drops HTTP's default port.
+    if (source.host !== repo.host && (id != null || source.host !== new URL(repoUrl).host))
+      return null;
     if (id != null && (!("forgeRepoId" in source) || source.forgeRepoId !== id)) return null;
     return repo.href;
   } catch {

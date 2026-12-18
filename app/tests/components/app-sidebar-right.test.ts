@@ -1137,12 +1137,30 @@ describe("PR row CI progress", () => {
     const saved = "http://gitlab.example.test:80/fixture/repository.git";
     const base = "https://gitlab.example.test:80/fixture/repository";
     const pr = base + "/-/merge_requests/1";
-    const html = renderRow(runningRefData, "gitlab", undefined, null, saved, pr);
-    expect(html).toContain(`href="${pr}"`);
-    expect(html).toContain(`href="${base}/-/pipelines/700"`);
-    expect(renderRow(runningRefData, "gitlab", undefined, null, saved)).not.toMatch(
-      /href=|pr-ci-dot|pr-ci-status-line|data-status=/,
-    );
+    const witness = (host: string) => ({
+      ...runningRefData,
+      repository: { provider: "gitlab", host, forgeRepoId: "7" },
+    });
+    const logical = witness("gitlab.example.test");
+    const effective = witness("gitlab.example.test:80");
+    for (const html of [
+      renderRow(logical, "gitlab", undefined, null, saved, pr),
+      renderRow(effective, "gitlab", undefined, null, saved, pr),
+      renderRow(effective, "gitlab", undefined, "7", base, pr),
+    ]) {
+      expect(html).toContain(`href="${pr}"`);
+      expect(html).toContain(`href="${base}/-/pipelines/700"`);
+      expect(html).toContain("pr-ci-status-line");
+    }
+    for (const history of [
+      renderRow(logical, "gitlab", undefined, null, saved, MR_URL),
+      renderRow(logical, "gitlab", undefined, "7", saved, pr),
+      renderRow(logical, "gitlab", undefined, "7", base, pr),
+      renderRow(effective, "gitlab", undefined, "8", base, pr),
+      renderRow(witness("gitlab.example.test:81"), "gitlab", undefined, null, saved, pr),
+    ]) {
+      expect(history).not.toMatch(/href=|pr-ci-dot|pr-ci-status-line|data-status=/);
+    }
   });
 
   it("keeps legacy CI inert after a repository or provider change", () => {
