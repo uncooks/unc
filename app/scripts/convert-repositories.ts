@@ -2,7 +2,6 @@ import { and, eq, sql } from "drizzle-orm";
 import { bindingMatches, gitTokenBinding } from "@/lib/sealed-secret";
 import { decryptAppSecret, encryptAppSecret } from "@/server/app-secrets/aead";
 import {
-  projects,
   projectGitRemotes,
   accountKeys,
   secrets,
@@ -12,8 +11,6 @@ import {
 } from "@/server/db/schema";
 import { resolveExternalPublicOrigin } from "@/server/lib/external-origin";
 import { SECRET_NAMES } from "@/server/kbs/secret-names";
-import { parseForgeConnectionKey } from "@/server/integrations/forge/contracts";
-import { forgeRepositoryDefaultKey } from "@/server/integrations/routing/forge-defaults";
 import { forgeSeedStorageKey } from "@/server/integrations/routing/seed-state";
 import { convertPins, validateRoot, type Root, type Tx } from "./convert-pins";
 import {
@@ -24,7 +21,11 @@ import {
 } from "@/server/git/legacy-authority";
 import { patSecretTimestamp } from "@/server/git/pat-storage";
 import { effectiveGitRepoUrl, repositoryCoordinates } from "@/server/git/repo-url";
-import { loadProjectHookMode } from "@/server/git/github-app/project-hook-mode";
+import {
+  conversionProjects as projects,
+  conversionHookMode,
+  projectTokenName,
+} from "./conversion-project";
 
 type Project = typeof projects.$inferSelect;
 function identity(p: Project) {
@@ -66,7 +67,7 @@ async function movePat(tx: Tx, p: Project, root: Root) {
         eq(secrets.accountId, accountId),
         eq(secrets.scope, "project"),
         eq(secrets.scopeId, projectId),
-        eq(secrets.name, SECRET_NAMES.gitToken),
+        eq(secrets.name, projectTokenName),
       ),
     );
   if (!row) return null;
@@ -130,20 +131,18 @@ async function moveRouting(tx: Tx, p: Project, root: Root, id: string, pat: stri
   )
     return;
   const { provider, connectionKey: key } = saved;
-  const config = parseForgeConnectionKey(provider, key);
-  if (!config) return;
-  if (config.via === "pat") {
-    if (!pat || config.projectId !== p.id) return;
+  const prefix = provider === "github" ? "github_app:" : "gitlab_bot:";
+  if (key.startsWith("pat:")) {
+    if (!pat || key.length === 4 || key.slice(4) !== p.id) return;
   } else {
+    if (!key.startsWith(prefix) || key.length === prefix.length) return;
+    const integrationId = key.slice(prefix.length);
     const grant = await tx.execute(sql`select 1 from account_integrations i
- where i.id=${config.integrationId} and i.account_id=${p.accountId} and i.provider=${provider === "github" ? "github_app" : "gitlab_bot"}
+ where i.id=${integrationId} and i.account_id=${p.accountId} and i.provider=${provider === "github" ? "github_app" : "gitlab_bot"}
  and (i.access_mode='all_projects' or exists(select from account_integration_projects g where g.account_id=i.account_id and g.account_integration_id=i.id and g.project_id=${p.id}))`);
     if (!grant.rows.length) return;
   }
-  const next = forgeRepositoryDefaultKey(
-    { accountId: p.accountId, provider, connectionKey: key },
-    { origin: root.origin, id: root.forgeRepoId },
-  ).connectionKey;
+  const next = JSON.stringify(["forge-repository-default-v1", key, root.origin, root.forgeRepoId]);
   await tx.execute(sql`update integration_connection_defaults d set connection_key=${next} where account_id=${p.accountId}
  and default_project_id=${p.id} and provider=${provider} and connection_key=${key}
  and not exists(select from integration_connection_defaults n where n.account_id=d.account_id and n.provider=d.provider and n.connection_key=${next})`);
@@ -206,8 +205,7 @@ async function convert(tx: Tx, p: Project) {
         ? resolveExternalPublicOrigin() + "/api/webhooks/" + encodeURIComponent(p.id)
         : null;
     // Read the original App restore mode before transferring the project token.
-    const appWork =
-      root?.gitProvider === "github" && (await loadProjectHookMode(tx, p.id))?.mode !== "none";
+    const appWork = root?.gitProvider === "github" && (await conversionHookMode(tx, p)) !== "none";
     const pat = root ? await movePat(tx, p, root) : null;
     const mapped = root ? await moveRouting(tx, p, root, id, pat) : null;
     await tx.insert(projectGitRemotes).values({
