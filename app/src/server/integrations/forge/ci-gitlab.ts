@@ -2,6 +2,7 @@ import type { JsonValue } from "@/lib/json-value";
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import { readCiRun } from "@/lib/ci-status";
+import { adoptedGitlabMrHostSql } from "@/server/engine/results/pinned-pr-key";
 import type { Tx } from "@/server/task-state/tx";
 import type { AppDb } from "@/server/db/client";
 import {
@@ -106,7 +107,7 @@ export async function proofOwners(db: Db, h: Head) {
  and r.forge_repo_id=${h.forgeRepoId} and split_part(r.origin,'://',2)=${h.host}
  and a.type='pr' and a.pr_number>0 and lower(a.ref_data->>'headSha')=${h.headSha}
  and a.ref_data#>>'{repository,provider}'='gitlab'
- and a.ref_data#>>'{repository,host}'=${h.host}
+ and (a.ref_data#>>'{repository,host}'=${h.host} or ${adoptedGitlabMrHostSql(sql`a`)}=${h.host})
  and a.ref_data#>>'{repository,forgeRepoId}'=${h.forgeRepoId}
  and jsonb_typeof(a.ref_data->'providerId')='string'
  union all

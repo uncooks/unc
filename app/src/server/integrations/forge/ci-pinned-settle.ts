@@ -50,7 +50,7 @@ import { cancelledCiNames, formatCiUploadRefs, scopedGitlabFailures } from "./ci
 import { ciOutcomeOccurrenceId, pinnedEpisodeStart } from "./ci-outcome-occurrence";
 import { assertCiRead } from "./ci-pinned-fence";
 import type { Claim } from "./ci-pinned-job";
-import { pinnedSource, pinnedRequests } from "./ci-pinned-owners";
+import { ciArtifactSource, pinnedRequests } from "./ci-pinned-owners";
 import {
   type collectCiInventory,
   CI_PENDING_SAFETY_MS,
@@ -247,7 +247,7 @@ async function apply(
       const settlements = gitlab ? progressLane(artifact, sample) : sample.settlements;
       const applied = await applyRecoveredCiSettlements(
         tx,
-        { exactArtifact: artifact, source: pinnedSource(owner.pin) },
+        { exactArtifact: artifact, source: ciArtifactSource(owner.pin, artifact) },
         {
           id: artifact.id,
           taskId: owner.taskId,
@@ -287,7 +287,7 @@ async function apply(
             return { ...data, gitlabCiScope };
           },
           undefined,
-          pinnedSource(owner.pin),
+          ciArtifactSource(owner.pin, artifact),
         );
       }
       if (
@@ -882,7 +882,7 @@ export async function settlePinnedCi(
               "scope-mr-progress",
               () => clean,
               undefined,
-              pinnedSource(owner.pin),
+              ciArtifactSource(owner.pin, artifact),
             );
             artifact.refData = clean;
           }

@@ -16351,6 +16351,14 @@ describePostgres("account Git PAT authority races", () => {
                 headBranch: source.headBranch,
                 headSha: source.headSha,
                 repository: { provider, host: host, forgeRepoId: "41" },
+                ...(port &&
+                  scenario === "journal-adopt" && {
+                    ci_build: "running",
+                    ciRun: {
+                      pipelineId: 13,
+                      jobs: { build: { id: 13, name: "build", status: "running" } },
+                    },
+                  }),
               },
             })
             .returning();
@@ -16426,7 +16434,14 @@ describePostgres("account Git PAT authority races", () => {
             status.sourceRepositoryId = "41";
             expect(await journal()).toHaveLength(1);
           }
+          const { observeCiView } = await import("../helpers/forge-state");
+          const view = port
+            ? await observeCiView(db, taskId, projectId, accountId, actorUserId)
+            : null;
+          const artifactFrames = () =>
+            view?.frames.filter((frame) => frame.lazySlices.includes("artifacts"));
           const ready = await publish();
+          if (view) expect(artifactFrames()).toHaveLength(1);
           const staged = (await journal()).find((row) => row.kind === "pr_adopt");
           expect(staged?.ownerKey).toBe("pinned-pr-v1:adopt:" + staged?.id);
           expect(ready).toMatchObject({ kind: "ready", operationId: staged?.id });
@@ -16434,16 +16449,24 @@ describePostgres("account Git PAT authority races", () => {
           expect(await publish()).toMatchObject({ kind: "ready", operationId: staged?.id });
           expect(await journal()).toHaveLength(2);
           if (port) {
+            expect(artifactFrames()).toHaveLength(1);
             expect(staged?.host).toBe(repository.host);
             expect(await sidebarArtifact()).toMatchObject({
               prUrl: status.webUrl,
               refData: { repository: { provider, host: repository.host, forgeRepoId: "41" } },
             });
-            if (!legacy.prEvidence) throw Error("Missing legacy evidence");
+            const original = saved[0];
+            if (!original || !staged || !legacy.prEvidence)
+              throw Error("Missing adoption evidence");
             await db
               .update(forgeSelfOperations)
               .set({ prEvidence: { ...legacy.prEvidence, baseBranch: "unrelated" } })
               .where(eq(forgeSelfOperations.id, legacy.id));
+            const request = () =>
+              db.transaction((tx) =>
+                demandPinnedCi(tx, { taskId, sha: source.headSha, artifactId: original.id }),
+              );
+            expect(await request()).toBe(false);
             expect(await sidebarArtifact()).toMatchObject({
               refData: { repository: { host: legacy.host } },
             });
@@ -16460,6 +16483,51 @@ describePostgres("account Git PAT authority races", () => {
                 .from(events)
                 .where(and(eq(events.taskId, taskId), eq(events.eventType, "ArtifactCreated"))),
             ).toHaveLength(0);
+            if (scenario === "journal-adopt") {
+              const change = (values: Partial<typeof staged>) =>
+                db
+                  .update(forgeSelfOperations)
+                  .set(values)
+                  .where(eq(forgeSelfOperations.id, staged.id));
+              const before = frames;
+              await change({ host: "gitlab.example:81" });
+              expect(await request()).toBe(false);
+              await change({ host: staged.host, repoId: "42" });
+              expect(await request()).toBe(false);
+              await change({ repoId: staged.repoId });
+              await coverage(false);
+              expect(await request()).toBe(false);
+              await coverage(true);
+              expect(frames).toBe(before);
+              expect(await sidebarArtifact()).toMatchObject({ refData: { ci_build: "running" } });
+              expect(await request()).toBe(true);
+              machineRead = true;
+              const { ci } = machine();
+              const [head] = await db.select().from(forgeCiHeadStates);
+              if (!head) throw Error("Missing adopted MR demand");
+              const claim = await ci.claim(head.id, new Date(Date.now() + 90000));
+              if (!claim) throw Error("Missing adopted MR claim");
+              expect(claim.owners).toMatchObject([{ taskId, prs: [{ id: original.id }] }]);
+              const count = artifactFrames()?.length ?? 0;
+              await ci.complete(claim, await ci.run(claim));
+              expect(artifactFrames()?.length).toBeGreaterThan(count);
+              expect(await sidebarArtifact()).toMatchObject({
+                id: original.id,
+                refData: {
+                  repository: { host: repository.host },
+                  gitlabCiScope: { status: "success" },
+                  ciRun: { pipelineId: 13, jobs: { build: { status: "success" } } },
+                },
+              });
+              expect(
+                await db.select().from(artifacts).where(eq(artifacts.taskId, taskId)),
+              ).toMatchObject([
+                {
+                  id: original.id,
+                  refData: { repository: { host: legacy.host }, ci_build: "success" },
+                },
+              ]);
+            }
           }
           if (adopt) {
             // Resume on the replacement branch from a retained landing; a logical

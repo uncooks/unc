@@ -1,11 +1,6 @@
-import {
-  readTaskBinding,
-  taskPinColumns,
-  taskLinkMetadata,
-} from "@/server/git/task-repository-metadata";
-import { legacyGitlabHost, PINNED_PR_PREFIX, pinnedKey } from "./results/pinned-pr-key";
-import { forgeSourceSchema } from "@/server/git/source-authority-schema";
-import { pullRequestBelongsToRepository } from "@/server/git/repo-url";
+import { taskPinColumns, taskLinkMetadata } from "@/server/git/task-repository-metadata";
+import { isJsonObject } from "@/lib/json-value";
+import { adoptedGitlabMrHostSql } from "./results/pinned-pr-key";
 import {
   mountedMetadataMode,
   projectRepositoryMetadata,
@@ -63,7 +58,6 @@ import {
   agents,
   artifacts,
   events,
-  forgeSelfOperations,
   plans,
   projects,
   providerEventReceipts,
@@ -448,14 +442,20 @@ export async function resolveArtifacts(db: AppDb | Tx, taskId: string, viewerUse
   // lazy-loads the whole artifact (diffs included) via `task.getArtifact` on
   // open. The sidebar/list needs only sha/branch/message/CI metadata. On rows
   // whose refData has no `changedFiles`, `- 'changedFiles'` is a no-op.
-  const rows = await db
+  const stored = await db
     .select({
       ...getColumns(artifacts),
+      adoptedHost: adoptedGitlabMrHostSql(sql`artifacts`),
       refData: sql<ArtifactRefData>`${artifacts.refData} - 'changedFiles'`,
     })
     .from(artifacts)
     .where(eq(artifacts.taskId, taskId))
     .orderBy(desc(artifacts.createdAt));
+  const rows = stored.map(({ adoptedHost, ...row }): typeof artifacts.$inferSelect => {
+    const source = row.refData.repository;
+    if (!adoptedHost || !source || !isJsonObject(source)) return row;
+    return { ...row, refData: { ...row.refData, repository: { ...source, host: adoptedHost } } };
+  });
   const incoming = await db
     .select({ artifact: artifacts, projectId: taskHandoffs.targetProjectId })
     .from(taskHandoffs)
@@ -480,83 +480,7 @@ export async function resolveArtifacts(db: AppDb | Tx, taskId: string, viewerUse
     if (row.refData.handoff_direction === "source" && !value.refData.target_task_id) continue;
     projected.push(value);
   }
-  return projectAdoptedMergeRequests(db, taskId, projected);
-}
-
-/** A verified adoption can reuse a scalar artifact. Project its effective host only
- * for the exact request corroborated by both completed journals. */
-async function projectAdoptedMergeRequests(
-  db: AppDb | Tx,
-  taskId: string,
-  rows: (typeof artifacts.$inferSelect)[],
-): Promise<typeof rows> {
-  if (!rows.some((row) => row.type === "pr" && row.prUrl?.includes(":80/"))) return rows;
-  const [task] = await db.select(taskPinColumns).from(tasks).where(eq(tasks.id, taskId));
-  if (!task?.remoteId || task.codeTarget) return rows;
-  const pin = await readTaskBinding(db, task);
-  if (pin.kind !== "pinned") return rows;
-  const { provider, forgeOrigin, repositoryId } = pin.verifiedOwner;
-  const host = new URL(forgeOrigin).host;
-  const logical = legacyGitlabHost(provider, pin.savedUrl, host);
-  if (!logical) return rows;
-  const op = forgeSelfOperations;
-  const journal = await db
-    .select()
-    .from(op)
-    .where(
-      and(
-        eq(op.taskId, taskId),
-        eq(op.accountId, pin.ref.accountId),
-        eq(op.provider, provider),
-        eq(op.repoId, repositoryId),
-        inArray(op.host, [logical, host]),
-        inArray(op.kind, ["pr_open", "pr_adopt"]),
-      ),
-    );
-  return rows.map((row) => {
-    if (
-      row.type !== "pr" ||
-      row.projectId !== task.projectId ||
-      row.taskId !== taskId ||
-      !pullRequestBelongsToRepository(row.prUrl, pin.repoUrl, provider)
-    )
-      return row;
-    const source = forgeSourceSchema.safeParse(row.refData.repository);
-    if (
-      !source.success ||
-      source.data.provider !== provider ||
-      source.data.host !== logical ||
-      source.data.forgeRepoId !== repositoryId
-    )
-      return row;
-    const matches = journal.filter(({ target, prEvidence: ev }) => {
-      const request = ev?.request;
-      return (
-        ev?.completedAt &&
-        !ev.knownUnsent &&
-        ev.projectId === task.projectId &&
-        ev.repoUrl === pin.savedUrl &&
-        ev.baseBranch === pin.baseBranch &&
-        target === ev.headBranch &&
-        target === row.refData.headBranch &&
-        request?.id &&
-        request.id === row.refData.providerId &&
-        request.number === row.prNumber &&
-        request.url === row.prUrl &&
-        request.sourceRepositoryId === repositoryId &&
-        request.targetRepositoryId === repositoryId
-      );
-    });
-    const legacy = matches.some(
-      (m) => m.host === logical && !m.ownerKey?.startsWith(PINNED_PR_PREFIX),
-    );
-    const adopted = matches.some(
-      (m) => m.host === host && m.kind === "pr_adopt" && m.ownerKey === pinnedKey("adopt", m.id),
-    );
-    return legacy && adopted
-      ? { ...row, refData: { ...row.refData, repository: { ...source.data, host } } }
-      : row;
-  });
+  return projected;
 }
 
 // --- plans -----------------------------------------------------------------
