@@ -16,6 +16,7 @@ import {
 import {
   useQueryClient,
   hashKey,
+  partialMatchKey,
   type QueryClient,
   type QueryFilters,
   type QueryKey,
@@ -163,6 +164,7 @@ export async function reconcileLoopSignal(
 }
 
 const TASK_LIST_QUERY_PATH_HEAD = getQueryKey(trpc.task.list); // [["task","list"]]
+const MANAGER_HOME_QUERY_PATH_HEAD = getQueryKey(trpc.project.managerHome);
 const SEARCH_EVERYTHING_QUERY_PATH_HEAD = getQueryKey(trpc.search.everything);
 
 /** True for any `task.list` query key (any input) — used to EXCLUDE it from
@@ -1329,10 +1331,16 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       observeClientWork(cancelArtifactReads(queryClient)),
       observeClientWork(
         utils.invalidate(undefined, {
-          predicate: (query) =>
-            !isTaskListQuery(query.queryKey) &&
-            !isProjectMembershipGatedQuery(query.queryKey) &&
-            !repositoryReadPath(query.queryKey),
+          predicate: (query) => {
+            // Reconnect also consumes deferred task-list notices.
+            if (partialMatchKey(query.queryKey, MANAGER_HOME_QUERY_PATH_HEAD))
+              return replaceColdRead.predicate(query);
+            return (
+              !isTaskListQuery(query.queryKey) &&
+              !isProjectMembershipGatedQuery(query.queryKey) &&
+              !repositoryReadPath(query.queryKey)
+            );
+          },
         }),
       ),
       observeClientWork(refreshProjectMembershipThenDoneReads(queryClient)),

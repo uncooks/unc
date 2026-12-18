@@ -458,31 +458,46 @@ describe("connection edge during visibility catch-up", () => {
 
   const draft = (projectId: string) => ({ projectId, isDraft: true, taskId: null });
 
-  it("replaces a pending first Manager home read on return and waits for the fresh Tasks step", async () => {
-    const f = providerHarness();
-    const { projectId } = scope;
-    const before = Promise.withResolvers<boolean>();
-    const after = Promise.withResolvers<boolean>();
-    const read = vi.fn(() => after.promise).mockReturnValueOnce(before.promise);
-    const home = new QueryObserver(f.queryClient, {
-      queryKey: getQueryKey(trpc.project.managerHome, { projectId }, "query"),
-      queryFn: read,
-    });
-    cleanups.push(home.subscribe(() => undefined));
-    expect(read).toHaveBeenCalledOnce();
-    f.send({ type: "taskListChanged", projectId });
-    f.visible();
-    await settle();
-    expect(read).toHaveBeenCalledTimes(2);
-    before.resolve(false);
-    await settle();
-    expect(home.getCurrentResult().data).toBeUndefined();
-    expectEdge("updating");
-    after.resolve(true);
-    await settle();
-    expect(home.getCurrentResult().data).toBe(true);
-    expectEdge("live");
-  });
+  it.each(["healthy", "reconnecting"])(
+    "replaces a pending first Manager home read on %s tab return and waits for the fresh Tasks step",
+    async (connection) => {
+      const f = providerHarness();
+      const { projectId } = scope;
+      const before = Promise.withResolvers<boolean>();
+      const after = Promise.withResolvers<boolean>();
+      const read = vi.fn(() => after.promise).mockReturnValueOnce(before.promise);
+      const home = new QueryObserver(f.queryClient, {
+        queryKey: getQueryKey(trpc.project.managerHome, { projectId }, "query"),
+        queryFn: read,
+      });
+      cleanups.push(home.subscribe(() => undefined));
+      expect(read).toHaveBeenCalledOnce();
+      f.send({ type: "taskListChanged", projectId });
+      const socket = must(mocks.options, "user socket");
+      if (connection === "reconnecting") {
+        socket.onDisconnect(null);
+        mocks.readyState = WebSocket.CONNECTING;
+        socket.onConnecting?.(false);
+      }
+      f.visible();
+      if (connection === "reconnecting") {
+        await settle();
+        expect(read).toHaveBeenCalledOnce();
+        mocks.readyState = WebSocket.OPEN;
+        socket.onOpen?.(false);
+      }
+      await settle();
+      expect(read).toHaveBeenCalledTimes(2);
+      before.resolve(false);
+      await settle();
+      expect(home.getCurrentResult().data).toBeUndefined();
+      expectEdge("updating");
+      after.resolve(true);
+      await settle();
+      expect(home.getCurrentResult().data).toBe(true);
+      expectEdge("live");
+    },
+  );
 
   it("revokes only matching drafts and tracks deferred list reads through search failure", async () => {
     const f = providerHarness();
