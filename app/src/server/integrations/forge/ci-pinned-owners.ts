@@ -491,7 +491,7 @@ export async function lockedCiOwners(
           participatingMrs.push({ mr: pr.prNumber, requestId: pr.refData.providerId });
       }
     if (mode === "retain" && hints.length) liveWitness = true;
-    if (outsideDemand(task.projectId) && !task.codeTarget) continue;
+    if (outsideDemand(task.projectId) && !task.codeTarget && !prs.length) continue;
     if (hints.length) liveWitness = true;
     const branchEvidence = evidence.filter((a) => a.type === "branch-pushed");
     const target = task.codeTarget;
@@ -556,21 +556,23 @@ export async function lockedCiOwners(
     if ("taskId" in scope && task.remoteId)
       witness = { ...evidenceOwner, pin: { ...pin, remoteId: task.remoteId } };
     const designation = attempt?.designation;
-    if (task.remoteId && target && designation && pin.provider === "gitlab") {
-      if (retention && !outsideDemand(task.projectId))
-        participatingMrs.push({
-          mr: designation.providerPullRequestNumber,
-          requestId: designation.providerPullRequestId,
-        });
-      const displaced =
-        await tx.execute(sql`select 1 from integration_inbox i where i.task_id=${task.id} and i.connection_key='forge_machine:request:v1'
+    if (task.remoteId && designation && pin.provider === "gitlab") {
+      if (target) {
+        if (retention && !outsideDemand(task.projectId))
+          participatingMrs.push({
+            mr: designation.providerPullRequestNumber,
+            requestId: designation.providerPullRequestId,
+          });
+        const displaced =
+          await tx.execute(sql`select 1 from integration_inbox i where i.task_id=${task.id} and i.connection_key='forge_machine:request:v1'
      and i.payload->>'designationId'=${designation.id} and i.payload->>'sha'=${sha}
      and (i.access_target#>>'{frozen,gitlabCiProof,status}'='displaced' or i.access_target#>>'{frozen,status}' in ('advanced','retargeted')) limit 1`);
-      if (displaced.rows.length) {
-        if (witness) witness.displaced = true;
-        if ("provider" in scope) continue;
-        if (reader) owners.push({ ...evidenceOwner, pin: reader, displaced: true });
-        continue;
+        if (displaced.rows.length) {
+          if (witness) witness.displaced = true;
+          if ("provider" in scope) continue;
+          if (reader) owners.push({ ...evidenceOwner, pin: reader, displaced: true });
+          continue;
+        }
       }
       structural.push({ ...evidenceOwner, pin: { ...pin, remoteId: task.remoteId } });
     }

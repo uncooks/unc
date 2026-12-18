@@ -487,7 +487,8 @@ export async function collectCiInventory(
           (job) => !read.items.some((i) => i.kind === "job" && i.id === job.jobId),
         )
       ) {
-        return { inventory: { status: "unknown" }, byMr: new Map(), displaced };
+        unknown = true;
+        continue;
       }
     }
     // A standalone branch read is already the complete inventory. Keep
@@ -501,7 +502,10 @@ export async function collectCiInventory(
     }
     reads.push(read);
   }
-  if (unknown || !reads.length) return { inventory: { status: "unknown" }, byMr, displaced };
+  // Omitted exact reads remain held by settlement. Only pinned GitLab has
+  // per-MR evidence; a partial sample cannot stand in for a scalar union.
+  if ((unknown && !(pinned && row.provider === "gitlab")) || !reads.length)
+    return { inventory: { status: "unknown" }, byMr, displaced };
   const items = new Map<string, InventoryRead["items"][number]>(),
     settlements = new Map<string, InventoryRead["settlements"][number]>(),
     failedJobs = new Map<string, InventoryRead["failedJobs"][number]>();

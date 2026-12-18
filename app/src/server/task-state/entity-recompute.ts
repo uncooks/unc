@@ -1,3 +1,4 @@
+import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
 import { runningCiPredicate } from "./owners";
 import { agentExecutionStatusSql } from "./agent-execution-status";
 import { agentSlotWaitingSql } from "./agent-slot-wait";
@@ -321,6 +322,21 @@ const ciKeyHasValue = (value: "failure" | "running") =>
     `'$.keyvalue() ? (@.key like_regex "^ci_" && !(@.key like_regex "_err$") && @.value == "${value}")'`,
   );
 
+// An invalidated episode can finish already admitted inputs, never unsent recipients.
+const sendingGitlabFailure = (mr: SQL, requestId: SQL) => sql`EXISTS (
+        SELECT 1 FROM integration_inbox i JOIN integration_inbox_deliveries d ON d.inbox_id=i.id
+        WHERE i.account_id=h.account_id AND i.connection_key='forge_machine:ci:v1'
+          AND i.access_target#>>'{frozen,head}'=h.id::text
+          AND i.access_target#>>'{frozen,mr}'=${mr}
+          AND i.access_target#>>'{frozen,requestId}'=${requestId}
+          AND i.payload->>'outcome'='failed' AND d.status<>'settled' AND d.retry_gave_up_at IS NULL
+
+          AND (i.access_target#>>'{frozen,fingerprint}' IS NOT NULL OR EXISTS (
+            SELECT 1 FROM jsonb_array_elements(i.access_target#>'{frozen,recipients}') recipient
+            WHERE recipient->>'disposition'='pending' AND (recipient ? 'inputId' OR recipient ? 'mailboxId')
+          ))
+      )`;
+
 /**
  * A failed CI outcome for one of the task's PR heads on its way to the
  * coordinator, in every assess mode. `sending` while the delivery admitted for
@@ -331,20 +347,27 @@ const ciKeyHasValue = (value: "failure" | "running") =>
  * transaction that opens the delivery, whose settlement commits the
  * coordinator's pending input.
  */
-const ciOutcomeHandoff = sql<CiOutcomeHandoff | null>`CASE WHEN task_states.phase <> 'closed' THEN (
+const ciOutcomeHandoff = sql<CiOutcomeHandoff | null>`CASE WHEN task_states.phase <> 'closed' THEN COALESCE((
+  SELECT jsonb_build_object('headSha', h.head_sha, 'stage', 'sending')
+  FROM integration_inbox req
+  JOIN project_git_remotes r ON r.id=req.payload->>'remoteId'
+  JOIN forge_ci_head_states h ON h.account_id=req.account_id AND h.provider='gitlab'
+    AND h.host=split_part(r.origin,'://',2) AND h.forge_repo_id=r.forge_repo_id
+    AND h.head_sha=req.payload->>'sha'
+  WHERE req.task_id=tasks.id AND req.connection_key='forge_machine:request:v1'
+    AND req.provider='gitlab' AND req.payload->>'artifactId' IS NULL
+    AND req.payload->>'designationId' IS NOT NULL
+    AND req.access_target#>>'{frozen,gitlabCiProof,status}' IS DISTINCT FROM 'displaced'
+    AND ${liveRequestOwnerSql(sql`req`)}
+    AND ${sendingGitlabFailure(sql`req.payload->>'number'`, sql`req.payload->>'requestId'`)}
+  LIMIT 1
+), (
   SELECT jsonb_build_object('headSha', handoff_head.head_sha, 'stage', handoff_head.stage)
   FROM artifacts handoff_pr
   INNER JOIN projects handoff_project ON handoff_project.id = tasks.project_id
   CROSS JOIN LATERAL (
     SELECT h.head_sha, CASE
-      WHEN h.provider='gitlab' AND EXISTS (
-        SELECT 1 FROM integration_inbox i JOIN integration_inbox_deliveries d ON d.inbox_id=i.id
-        WHERE i.account_id=h.account_id AND i.connection_key='forge_machine:ci:v1'
-          AND i.access_target#>>'{frozen,head}'=h.id::text
-          AND i.access_target#>>'{frozen,mr}'=handoff_pr.pr_number::text
-          AND i.access_target#>>'{frozen,requestId}'=handoff_pr.ref_data->>'providerId'
-          AND i.payload->>'outcome'='failed' AND d.status<>'settled' AND d.retry_gave_up_at IS NULL
-      ) THEN 'sending'
+      WHEN h.provider='gitlab' AND ${sendingGitlabFailure(sql`handoff_pr.pr_number::text`, sql`handoff_pr.ref_data->>'providerId'`)} THEN 'sending'
       WHEN h.provider='gitlab' AND (
         handoff_pr.ref_data#>>'{gitlabCiScope,status}' IN ('success','running')
         OR exact_scope.state IN ('passed','empty','failed','cancelled','displaced')
@@ -392,7 +415,7 @@ const ciOutcomeHandoff = sql<CiOutcomeHandoff | null>`CASE WHEN task_states.phas
     AND handoff_head.stage IS NOT NULL
   ORDER BY handoff_pr.created_at DESC, handoff_pr.id DESC
   LIMIT 1
-) ELSE NULL END`;
+)) ELSE NULL END`;
 
 const pendingUserQuestionIds = sql<readonly string[]>`CASE
   WHEN task_states.phase = 'closed' THEN '[]'::jsonb

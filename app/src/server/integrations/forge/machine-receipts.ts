@@ -298,15 +298,21 @@ async function serve(db: AppDb, id: string, taskId: string) {
       .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
       .where(eq(tasks.id, taskId))
       .for("share", { noWait: true });
-    const publish = await lockPinnedCiProjection(tx, [
-      {
-        accountId: input.accountId,
-        provider: input.provider,
-        host: payload.repository.host,
-        forgeRepoId: payload.repository.id,
-        headSha: payload.headSha,
-      },
-    ]);
+    const publish = await lockPinnedCiProjection(
+      tx,
+      [
+        {
+          accountId: input.accountId,
+          provider: input.provider,
+          host: payload.repository.host,
+          forgeRepoId: payload.repository.id,
+          headSha: payload.headSha,
+        },
+      ],
+      input.provider === "gitlab" && evidence.mr !== undefined
+        ? { mr: String(evidence.mr), requestId: evidence.requestId ?? null }
+        : undefined,
+    );
     const [head] = await tx
       .select()
       .from(heads)

@@ -179,7 +179,9 @@ async function schedule(
   // covered its SHA and MR while this owner's credential lacked access.
   const proofs = row.provider === "gitlab" && owners.length ? await proofOwners(tx, row) : [];
   // A partial exact verdict is not a clean release of an interrupted terminal probe.
+  const stopped = row.provider === "gitlab" && row.pendingFingerprint === "missing_commit";
   const interrupted =
+    !stopped &&
     row.provider === "gitlab" &&
     owners.length > 0 &&
     !row.dueAt &&
@@ -190,7 +192,16 @@ async function schedule(
     (row.terminalDemand || (await signedHints(tx, row)).length > 0);
   const outstanding =
     interrupted ||
-    (refresh && !row.retryGaveUpAt && !row.retryNotBefore && owners.length > 0) ||
+    (refresh &&
+      !stopped &&
+      !(
+        restarting() &&
+        row.provider === "gitlab" &&
+        row.coveredDemandRevision === row.demandRevision
+      ) &&
+      !row.retryGaveUpAt &&
+      !row.retryNotBefore &&
+      owners.length > 0) ||
     (!row.retryGaveUpAt &&
       row.coveredDemandRevision === row.demandRevision &&
       (row.inventoryStatus === "passed" ||

@@ -205,7 +205,10 @@ export function gitlabBaseline(h: Head, prior: Episode[], owners: ProofOwner[]) 
     h.inventoryStatus !== "empty";
   return {
     common: failed && !prior.some((e) => e.mr === 0),
-    initial: failed && !prior.length && !owners.some((o) => o.proof?.status),
+    initial:
+      failed &&
+      !prior.length &&
+      !owners.some((o) => o.proof?.status && o.proof.status !== "displaced"),
   };
 }
 export async function episodes(db: Db, h: Head) {

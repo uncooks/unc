@@ -83,18 +83,32 @@ export async function retireSupersededRequests(tx: Tx, taskId: string) {
       ),
     )
     .returning({ id: work.inboxId });
-  if (!retired.length) return;
-  await tx
+  // Inert holds and retargeted polls can already be settled. The proof
+  // belongs to the live designation, not the retained delivery history.
+  const scrubbed = await tx
     .update(inbox)
-    .set({
-      accessTarget: { kind: REQUEST_KEY, frozen: { mode: MACHINE_MODE, status: "checking" } },
-    })
+    .set({ accessTarget: sql`${inbox.accessTarget} #- '{frozen,gitlabCiProof}'` })
     .where(
-      inArray(
-        inbox.id,
-        retired.map((r) => r.id),
+      and(
+        eq(inbox.taskId, taskId),
+        eq(inbox.connectionKey, REQUEST_KEY),
+        sql`${inbox.accessTarget}#>'{frozen,gitlabCiProof}' is not null AND NOT ${liveRequestOwnerSql(sql`${inbox}`)}`,
       ),
-    );
+    )
+    .returning({ id: inbox.id });
+  if (!retired.length && !scrubbed.length) return;
+  if (retired.length)
+    await tx
+      .update(inbox)
+      .set({
+        accessTarget: { kind: REQUEST_KEY, frozen: { mode: MACHINE_MODE, status: "checking" } },
+      })
+      .where(
+        inArray(
+          inbox.id,
+          retired.map((r) => r.id),
+        ),
+      );
   await declareTaskEntitySources(tx, taskId, ["integration_inbox_deliveries"]);
 }
 

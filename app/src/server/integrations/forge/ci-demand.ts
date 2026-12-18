@@ -253,6 +253,11 @@ export async function mergeCiHeadDemand(
       ]
         .sort()
         .slice(0, 2),
+      ...(lane === "pinned" &&
+      current.provider === "gitlab" &&
+      current.pendingFingerprint === "missing_commit"
+        ? { pendingFingerprint: null, pendingSince: null }
+        : {}),
       demandRevision: current.demandRevision + 1,
       // New demand or authority is re-checked app-side before it may hold a runtime.
       eligibleCheckedAt: null,

@@ -93,6 +93,7 @@ async function receipt(
     mr: number;
     start: number;
     silent: boolean;
+    baselineAttempts?: { taskId: string; attemptId: string }[];
     verdict: { requestId?: string; fingerprint?: string };
   },
 ) {
@@ -131,6 +132,8 @@ async function receipt(
       return [];
     return [{ taskId, attemptId: attempt.link.attemptId }];
   });
+  for (const link of scope?.baselineAttempts ?? [])
+    if (!attempts.some((a) => a.attemptId === link.attemptId)) attempts.push(link);
   const payload = forgeCiPayloadSchema.parse({
     kind: "ci",
     repository: row.authority.repository,
@@ -350,6 +353,9 @@ function gitlabScopes(
     for (const request of pinnedRequests(owner))
       if (request.prNumber && !groups.has(request.prNumber)) groups.set(request.prNumber, []);
   }
+  // Every exact read also samples common CI. A dev baseline can converge
+  // before the first push-only participant arrives.
+  if (common && !groups.has(0)) groups.set(0, []);
   return [...groups]
     .filter(([mr]) => !mr || byMr.has(mr))
     .map(([mr, recipients]) => {
@@ -615,7 +621,7 @@ export async function settlePinnedCi(
           held.add(0);
         if (
           !scope.sample.items.length &&
-          ((row.terminalDemand && !read.items.length) ||
+          ((scope.mr !== 0 && row.terminalDemand && !read.items.length) ||
             hints.some(
               (h) =>
                 (!h.mr || h.mr === scope.mr) &&
@@ -757,9 +763,40 @@ export async function settlePinnedCi(
       const unverified = row.provider === "gitlab" && row.terminalDemand && !completeUnion;
       const scopes = candidates?.filter((s) => !held.has(s.mr));
       const lag = held.size > 0 && !scopes?.length;
-      const branchScope = scopes?.find((s) => !s.mr);
-      const changed = scopes
-        ? scopes.some((s) => s.terminal && s.recipients.length && (s.fresh || s.pending))
+      const common = scopes?.find((s) => !s.mr);
+      const branchScope = common?.recipients.length ? common : undefined;
+      const initial =
+        gitlabBaseline(row, prior, proofs).initial &&
+        !!scopes?.some((s) => s.terminal !== null || s.verdict.status === "empty");
+      // A silent occurrence binds already submitted Results without routing
+      // to readerless owners or treating later submissions as served.
+      const settlements = scopes?.flatMap((s) => {
+        if (!s.terminal || (!s.fresh && !s.pending)) return [];
+        const baselineAttempts = !s.silent
+          ? []
+          : current.structural.flatMap((o) => {
+              const a = o.attempt;
+              if (
+                !a?.designation ||
+                a.designation.providerPullRequestNumber !== s.mr ||
+                a.designation.providerPullRequestId !== s.verdict.requestId ||
+                (!initial &&
+                  !proofs.some(
+                    (p) =>
+                      p.taskId === o.taskId &&
+                      p.mr === s.mr &&
+                      p.requestId === s.verdict.requestId &&
+                      p.proof?.status === "unknown",
+                  ))
+              )
+                return [];
+              return [{ taskId: o.taskId, attemptId: a.link.attemptId }];
+            });
+        if (!s.recipients.length && !baselineAttempts.length && !(s.silent && !s.mr)) return [];
+        return [{ ...s, terminal: s.terminal, baselineAttempts }];
+      });
+      const changed = settlements
+        ? settlements.length > 0
         : newEpisode || pendingAttempts.length > 0;
       const proven = new Map([...byMr].filter(([mr]) => !held.has(mr)));
       if (!lag && read.status === "ok") {
@@ -803,8 +840,10 @@ export async function settlePinnedCi(
             artifact.refData = clean;
           }
       }
-      const deferred = row.pendingAttempts.filter((link) =>
-        current.deferred.some((other) => isDeepStrictEqual(other, link)),
+      const deferred = row.pendingAttempts.filter(
+        (link) =>
+          current.deferred.some((other) => isDeepStrictEqual(other, link)) &&
+          !settlements?.some((s) => s.baselineAttempts.some((a) => a.attemptId === link.attemptId)),
       );
       const empty = read.status === "ok" && !read.items.length;
       const emptyHold = empty && row.terminalDemand;
@@ -819,20 +858,19 @@ export async function settlePinnedCi(
       const settled = terminal && !lag && read.status === "ok";
       const scopedSettlement = !lag && !!scopes && changed;
       if ((settled || scopedSettlement) && changed) {
-        if (scopes) {
-          for (const scope of scopes) {
-            if (scope.terminal && scope.recipients.length && (scope.fresh || scope.pending))
-              await receipt(
-                tx,
-                { ...claim, owners: scope.recipients },
-                scope.sample,
-                scope.terminal,
-                generation,
-                scope.fresh,
-                logs,
-                write,
-                scope,
-              );
+        if (settlements) {
+          for (const scope of settlements) {
+            await receipt(
+              tx,
+              { ...claim, owners: scope.recipients },
+              scope.sample,
+              scope.terminal,
+              generation,
+              scope.fresh,
+              logs,
+              write,
+              scope,
+            );
           }
         } else if (terminal && read.status === "ok")
           await receipt(tx, claim, read, terminal, generation, newEpisode, logs, write);
@@ -856,14 +894,12 @@ export async function settlePinnedCi(
             await updateEpisode(tx, s.prev, null);
           else if (s.terminal && !s.mr) await updateEpisode(tx, s.prev, row.demandRevision);
         }
-        const initial =
-          gitlabBaseline(row, prior, proofs).initial &&
-          !!scopes?.some((s) => s.terminal !== null || s.verdict.status === "empty");
         if (initial) {
           const { registerLinkedRequest } = await import("./request-work");
           for (const owner of current.structural) {
             const d = owner.attempt?.designation;
             if (
+              !owner.linked ||
               !d ||
               displaced?.has(d.providerPullRequestNumber) ||
               proofs.some(
@@ -929,13 +965,19 @@ export async function settlePinnedCi(
             ? {
                 terminalDemand: unverified,
                 prWitnesses: devWitnesses(row.prWitnesses),
-                ...(branchScope?.terminal
+                ...(common?.terminal
                   ? {
-                      lastOutcome: branchScope.terminal,
-                      lastFingerprint: branchScope.verdict.fingerprint,
+                      lastOutcome: common.terminal,
+                      lastFingerprint: common.verdict.fingerprint,
                     }
                   : row.inventoryStatus === "empty" ||
-                      (!commonHeld && branchScope?.verdict.status === "empty") ||
+                      common?.verdict.status === "empty" ||
+                      // With no receipt, the last exact proof can leave the head.
+                      // End silence, not coverage, on divergent first acceptance.
+                      (initial &&
+                        commonHeld &&
+                        !changed &&
+                        scopes?.some((s) => s.verdict.status === "empty")) ||
                       (status === "empty" && !held.size)
                     ? { lastOutcome: null, lastFingerprint: null }
                     : {}),
@@ -957,7 +999,11 @@ export async function settlePinnedCi(
       }
       let next: DueWorkOutcome = { next: null };
       let covered = false;
-      if (
+      if (missing && gitlab) {
+        // Deliberate stop, not an interrupted lease. Only new demand can
+        // rearm this missing commit; the original signed obligations survive.
+        next = await scheduleUnsettledHead(tx, row, "missing_commit", CI_PENDING_SAFETY_MS, false);
+      } else if (
         held.size ||
         unverified ||
         (!missing && displaced?.size) ||
