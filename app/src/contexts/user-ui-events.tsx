@@ -13,7 +13,14 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { useQueryClient, hashKey, type QueryClient, type QueryKey } from "@tanstack/react-query";
+import {
+  useQueryClient,
+  hashKey,
+  partialMatchKey,
+  type QueryClient,
+  type QueryFilters,
+  type QueryKey,
+} from "@tanstack/react-query";
 import {
   replaceColdRead,
   refreshEligibility,
@@ -68,6 +75,7 @@ import {
 } from "@/lib/historical-branch-open";
 import type { TaskEntityCache, TaskCacheValue } from "@/lib/task-entity-cache";
 import type { AppRouter } from "@/server/trpc/router";
+import { invalidateTaskUploads, invalidateUploadLinks } from "@/lib/upload-link-authority";
 import { bumpRepositorySignal } from "@/lib/repository-signal-generation";
 
 export interface ProjectChange {
@@ -117,6 +125,9 @@ export interface TaskListReconcileUtils {
 }
 
 export interface TaskListSignalUtils {
+  project: {
+    managerHome: Pick<TrpcUtils["project"]["managerHome"], "invalidate">;
+  };
   task: {
     sidebarSources: Pick<TrpcUtils["task"]["sidebarSources"], "invalidate">;
     goalBacklog: Pick<TrpcUtils["task"]["goalBacklog"], "invalidate">;
@@ -153,6 +164,7 @@ export async function reconcileLoopSignal(
 }
 
 const TASK_LIST_QUERY_PATH_HEAD = getQueryKey(trpc.task.list); // [["task","list"]]
+const MANAGER_HOME_QUERY_PATH_HEAD = getQueryKey(trpc.project.managerHome);
 const SEARCH_EVERYTHING_QUERY_PATH_HEAD = getQueryKey(trpc.search.everything);
 
 /** True for any `task.list` query key (any input) — used to EXCLUDE it from
@@ -178,6 +190,7 @@ function searchInputFromQueryKey(queryKey: QueryKey): SearchEverythingInput | un
 }
 
 const REPOSITORY_READ_PATHS = new Set([
+  "upload.viewer",
   "task.repositorySetup",
   "project.checkBranchExists",
   "project.listRepoFiles",
@@ -196,6 +209,7 @@ function repositoryReadPath(queryKey: QueryKey): string | null {
  * the reconnect stops counting as confirmed now, and is read again.
  */
 export function catchUpRepositoryReads(queryClient: QueryClient): Promise<void> {
+  invalidateUploadLinks();
   bumpRepositorySignal();
   return resetRepositoryReads(queryClient);
 }
@@ -215,10 +229,16 @@ export async function resetRepositoryReads(
   projectId?: string,
   { keepDefaultChecks = false } = {},
 ) {
-  const filters = {
-    predicate: (query: { queryKey: QueryKey }) => {
+  const filters: QueryFilters = {
+    predicate: (query) => {
       const path = repositoryReadPath(query.queryKey);
       if (!path) return false;
+      if (path === "upload.viewer") {
+        // Upload keys carry only the file ID. Cancel unresolved reads too:
+        // their first answer may still contain the retired destination.
+        const owner = (query.state.data as { projectId: string } | undefined)?.projectId;
+        return projectId === undefined || owner === undefined || owner === projectId;
+      }
       const input = (
         query.queryKey[1] as { input?: { projectId?: string; scope?: object } } | undefined
       )?.input;
@@ -768,7 +788,7 @@ export async function reconcileActiveTaskSearches(
   const searches = queryClient.getQueryCache().findAll({
     queryKey: SEARCH_EVERYTHING_QUERY_PATH_HEAD,
   });
-  await Promise.all(
+  await Promise.allSettled(
     searches.map(async (query) => {
       if (!query.isActive()) return;
       const input = searchInputFromQueryKey(query.queryKey);
@@ -818,12 +838,14 @@ export async function reconcileTaskListSignal(
   utils: TaskListSignalUtils,
   projectId: string,
 ): Promise<void> {
-  await Promise.all([
+  await Promise.allSettled([
     utils.task.sidebarSources.invalidate({ projectId }),
     // A parent-side change can move Done rows and counts in other projects.
     invalidateListedProjectDoneReads(queryClient),
     utils.task.goalBacklog.invalidate({ projectId }),
     reconcileActiveTaskSearches(queryClient, utils, projectId),
+    // The "Tasks" setup step counts non-Manager tasks.
+    utils.project.managerHome.invalidate({ projectId }, replaceColdRead),
   ]);
 }
 
@@ -1070,6 +1092,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       switch (signal.type) {
         case "projectListChanged":
           // Before the batch: a read answered after this point may predate it.
+          invalidateUploadLinks();
           bumpRepositorySignal();
           cancelAllHistoricalBranchOpens();
           void trackResourceRead(
@@ -1118,17 +1141,15 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
           break;
 
         case "taskListChanged":
-          // The preceding entity frame already updates task.list membership.
+          // Visible tasks have a preceding entity frame for task.list membership.
           // Counts and done rows remain durable envelopes, while search needs
           // a task-group-only refresh for ranking and text membership. Run
           // signals in arrival order instead of merging separate versions in
           // the coarse 200 ms invalidation window.
           taskListReconcileRef.current = taskListReconcileRef.current
-            .catch(() => undefined)
-            .then(() => reconcileTaskListSignal(queryClient, utils, signal.projectId));
-          void observeClientWork(taskListReconcileRef.current).catch(() => undefined);
-          // The "Tasks" setup step counts non-Manager tasks.
-          void utils.project.managerHome.invalidate({ projectId: signal.projectId });
+            .then(() => reconcileTaskListSignal(queryClient, utils, signal.projectId))
+            .catch(() => undefined);
+          void trackResourceRead(observeClientWork(taskListReconcileRef.current));
           break;
 
         case "runtimeUsageChanged":
@@ -1162,6 +1183,12 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
           break;
 
         case "TaskEntityChanged":
+          if (
+            signal.fromVersion === null ||
+            signal.entity === null ||
+            signal.lazySlices.includes("taskMeta")
+          )
+            invalidateTaskUploads(signal.projectId, signal.taskId, signal.fromVersion === null);
           // Finding decision cards ride the frame's `findings` lazy slice,
           // which only a validation write names — so a title, phase, agent or
           // usage change costs nothing here.
@@ -1206,8 +1233,34 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
           break;
 
         case "projectChanged":
-          bumpRepositorySignal(signal.projectId);
+          invalidateUploadLinks(signal.projectId);
           cancelHistoricalBranchOpensForProject(signal.projectId);
+          if (signal.repositoryConflict) {
+            // An observation changes local eligibility, not branch names.
+            // Rechecking the project default could probe a healthy sibling.
+            void trackResourceRead(
+              observeClientWork(
+                Promise.allSettled([
+                  refreshProjectDefault(utils, signal.projectId),
+                  utils.task.repositorySetup.invalidate(
+                    { projectId: signal.projectId },
+                    replaceColdRead,
+                  ),
+                  utils.projectRemotes.list.invalidate(undefined, replaceColdRead),
+                  utils.projectRemotes.get.invalidate(
+                    { projectId: signal.projectId },
+                    replaceColdRead,
+                  ),
+                  utils.task.artifactSlice.invalidate(
+                    { projectId: signal.projectId },
+                    replaceColdRead,
+                  ),
+                ]).then(() => undefined),
+              ),
+            );
+            break;
+          }
+          bumpRepositorySignal(signal.projectId);
           // Fence branch verdicts before publishing the replacement default.
           void trackResourceRead(
             observeClientWork(
@@ -1278,10 +1331,16 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       observeClientWork(cancelArtifactReads(queryClient)),
       observeClientWork(
         utils.invalidate(undefined, {
-          predicate: (query) =>
-            !isTaskListQuery(query.queryKey) &&
-            !isProjectMembershipGatedQuery(query.queryKey) &&
-            !repositoryReadPath(query.queryKey),
+          predicate: (query) => {
+            // Reconnect also consumes deferred task-list notices.
+            if (partialMatchKey(query.queryKey, MANAGER_HOME_QUERY_PATH_HEAD))
+              return replaceColdRead.predicate(query);
+            return (
+              !isTaskListQuery(query.queryKey) &&
+              !isProjectMembershipGatedQuery(query.queryKey) &&
+              !repositoryReadPath(query.queryKey)
+            );
+          },
         }),
       ),
       observeClientWork(refreshProjectMembershipThenDoneReads(queryClient)),

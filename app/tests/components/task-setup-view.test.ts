@@ -324,6 +324,7 @@ import {
   REPOSITORY_UNAVAILABLE,
   REPOSITORY_UNVERIFIED,
   repositoryDataOutcome,
+  repositoryFileUrl,
   repositoryErrorOutcome,
   retryRepositoryRead,
   type RepositoryPairDraft,
@@ -4394,6 +4395,33 @@ describe("repository pair in a project with remotes", () => {
         expect(ui.focus.baseBranch.focus).toHaveBeenCalledTimes(stays ? 1 : 0);
       },
     );
+
+    it("withdraws even a captured setup link during a local readiness refresh without a branch probe", async () => {
+      // The mounted observer exposes the cache's structurally shared answer.
+      repo.cached = queryClient.getQueryData<RepositorySetup>(setupKey);
+      const ui = pairUi();
+      await ui.settle();
+      const link = ui.editor().fileLinks;
+      if (!link || link === "inert") throw new Error("Missing file link");
+      expect(repositoryFileUrl(link, "README.md")).toBe(live.webUrl + "/blob/main/README.md");
+      const checks = fakes.mountedCheck.mock.calls.length;
+      void queryClient.invalidateQueries({ queryKey: setupKey });
+      expect(repositoryFileUrl(link, "README.md")).toBeNull();
+      repo.fetching = true;
+      await ui.settle();
+      expect(ui.editor().fileLinks).toBe("inert");
+      repo.fetching = false;
+      serveRepository({
+        ...repo.server,
+        remotes: repo.server.remotes.map((r) =>
+          r.id === "r-another" ? { ...r, ready: false } : r,
+        ),
+      });
+      await ui.settle();
+      expect(ui.editor().fileLinks).toBe("inert");
+      expect(repositoryFileUrl(link, "README.md")).toBeNull();
+      expect(fakes.mountedCheck).toHaveBeenCalledTimes(checks);
+    });
 
     it("counts no grant from before a repository signal", async () => {
       const ui = pairUi();

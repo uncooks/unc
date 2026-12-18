@@ -5,7 +5,7 @@ import { and, asc, eq, sql } from "drizzle-orm";
 import { verifiedGitRepositorySchema } from "@/server/git/verified-repository-owner";
 import { TOOLCHAINS_RETENTION_KEYS_MAX } from "@/lib/runtime-toolchains";
 import { getDb, type AppDb } from "@/server/db/client";
-import { agents, projects, runtimeToolchains, tasks } from "@/server/db/schema";
+import { agents, projectGitRemotes, projects, runtimeToolchains, tasks } from "@/server/db/schema";
 import { runWithTickWatchdog } from "@/server/lib/tick-watchdog";
 import { isRuntimeDrainingError } from "./command-errors";
 import { sendRuntimeCommand } from "./commands";
@@ -65,8 +65,16 @@ export async function readToolchainsConfiguration(
         .where(
           and(
             eq(agents.runtimeId, runtimeId),
+            // A missing snapshot on a Git project is unresolved even if only
+            // retired remotes remain. Include it so owner validation refuses
+            // the entire scope rather than guessing a retention policy.
             sql`(${agents.executionRepo}->>'kind' = 'git' or
-                 (${agents.executionRepo} is null and ${projects.repoUrl} is not null))`,
+                 (${agents.executionRepo} is null and (
+                   ${projects.repoUrl} is not null or exists (
+                     select 1 from ${projectGitRemotes}
+                     where ${projectGitRemotes.projectId} = ${tasks.projectId}
+                   )
+                 )))`,
           ),
         )
         .groupBy(url, owner)

@@ -1019,6 +1019,7 @@ function useEditorFileSources(
   filesKey: string | null,
   linkWebUrl: string | null,
   linkRef: string | null,
+  isCurrent: () => boolean,
 ): { repoFiles: RepositoryFileSource | null; fileLinks: RepositoryFileLinks } {
   const repoFiles = useMemo(
     () => (filesKey ? (JSON.parse(filesKey) as RepositoryFileSource) : null),
@@ -1026,8 +1027,10 @@ function useEditorFileSources(
   );
   const fileLinks = useMemo<RepositoryFileLinks>(
     () =>
-      linkWebUrl !== null && linkRef !== null ? { webUrl: linkWebUrl, ref: linkRef } : "inert",
-    [linkWebUrl, linkRef],
+      linkWebUrl !== null && linkRef !== null
+        ? { webUrl: linkWebUrl, ref: linkRef, isCurrent }
+        : "inert",
+    [linkWebUrl, linkRef, isCurrent],
   );
   return { repoFiles, fileLinks };
 }
@@ -2700,6 +2703,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
           pair: savedPair,
           confirmed:
             repository.confirmed &&
+            !repository.fetching &&
             editBaseBranch === null &&
             !identityPending &&
             samePair(savedPair, savedRepositoryPair(converted)) &&
@@ -2711,6 +2715,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     repoFilesKey,
     linkTarget?.webUrl ?? null,
     linkTarget?.ref ?? null,
+    repository.fileLinkCurrent,
   );
   const displayedType = identityType(identityCtl.value);
   const answerOnly = identityCtl.value.deliveryCode === "not_required";

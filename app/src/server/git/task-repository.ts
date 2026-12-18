@@ -199,10 +199,7 @@ export async function readTaskRepositoryIdentity(
   task: TaskExecutionRepositoryInput,
   project?: ExecutionProject,
 ): Promise<PinnedExecutionRepository> {
-  const target = task.codeTarget;
-  const needsGit = target !== null || task.deliveryCode === "required";
-  if (task.remoteId === null || !needsGit || !task.baseBranch)
-    throw new TaskRepositoryUnavailable();
+  if (task.remoteId === null) throw new TaskRepositoryUnavailable();
   const owner = await executionProject(db, task.projectId, project);
   const row = await readProjectRemote(db, {
     accountId: owner.accountId,
@@ -210,6 +207,18 @@ export async function readTaskRepositoryIdentity(
     id: task.remoteId,
   });
   if (!row) throw new TaskRepositoryUnavailable();
+  return taskRepositoryFromRemote(task, row);
+}
+
+/** Validate a task pin against an already scoped remote without a second read. */
+export function taskRepositoryFromRemote(
+  task: TaskExecutionRepositoryInput,
+  row: Remote,
+): PinnedExecutionRepository {
+  const target = task.codeTarget;
+  const needsGit = target !== null || task.deliveryCode === "required";
+  if (task.remoteId !== row.id || task.projectId !== row.projectId || !needsGit || !task.baseBranch)
+    throw new TaskRepositoryUnavailable();
   const selected = pinnedRepository(row, task.baseBranch);
   if (
     target &&
