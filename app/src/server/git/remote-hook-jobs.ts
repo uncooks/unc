@@ -1,3 +1,4 @@
+import { boundWait, busy } from "./forge-recovery";
 import { hookEndpoint } from "./legacy-authority";
 import { and, asc, eq, gt, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
@@ -243,7 +244,6 @@ function affectedByChanges(ids: readonly string[]): SQL {
 const changeCursor = new WeakMap<AppDb, number>();
 /** @public Replacement cursor: install only when both scalar change consumers are stopped. */
 export async function consumeRemoteHookChanges(db: AppDb, limit: number): Promise<number> {
-  const { busy } = await import("./forge-recovery");
   const next = async (after: number) =>
     db
       .select({ account: integrationChangeEvents.accountId, id: integrationChangeEvents.id })
@@ -275,6 +275,8 @@ export async function consumeRemoteHookChanges(db: AppDb, limit: number): Promis
 
 async function consumeAccountChanges(db: AppDb, accountId: string, limit: number) {
   return db.transaction(async (tx) => {
+    // Hook and rollover writers share this account's retry boundary.
+    await boundWait(tx);
     const rows = await tx
       .select({
         id: integrationChangeEvents.id,

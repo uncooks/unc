@@ -190,9 +190,15 @@ async function schedule(
   // A covered sibling can leave a terminal aggregate while another MR is
   // stalled. No automatic rearm may bypass the stop; fresh demand sets dueAt.
   const obsoleteClock = coveredScalarClock(row);
+  const terminalInventory =
+    row.inventoryStatus === "passed" ||
+    row.inventoryStatus === "failed" ||
+    row.inventoryStatus === "cancelled" ||
+    row.inventoryStatus === "empty";
   const stopped =
     row.pendingFingerprint === "missing_commit" ||
     (!obsoleteClock &&
+      (row.provider === "gitlab" || !terminalInventory) &&
       row.pendingSince !== null &&
       at.getTime() >= row.pendingSince.getTime() + CI_PENDING_STALL_MS);
   if (mode === "access" && blocked && stopped && !row.dueAt) return null;
@@ -230,10 +236,7 @@ async function schedule(
     (!stopped &&
       !row.retryGaveUpAt &&
       row.coveredDemandRevision === row.demandRevision &&
-      (row.inventoryStatus === "passed" ||
-        row.inventoryStatus === "failed" ||
-        row.inventoryStatus === "cancelled" ||
-        row.inventoryStatus === "empty") &&
+      terminalInventory &&
       owners.some(
         (o) =>
           (o.attempt !== null &&
@@ -544,6 +547,23 @@ async function releaseCoveredRead(tx: Tx, claim: Claim, outcome: DueWorkOutcome)
   return released.length > 0;
 }
 
+async function releaseUnsettled(
+  tx: Tx,
+  current: ForgeCiHeadState,
+  participants: NonNullable<Awaited<ReturnType<typeof lockCiReadParticipants>>>,
+  due: Date,
+) {
+  // A producer joining after the participant snapshot owns its deadline.
+  const sampled = current.demandRevision === participants.sample.demandRevision;
+  let dueAt: Date | null | undefined;
+  if (sampled) {
+    if (!participants.owners.length) dueAt = null;
+    else if (!current.dueAt && !current.runtimeUnplaceableSince) dueAt = due;
+  }
+  await update(tx, current.id, { claimToken: null, claimUntil: null, dueAt });
+  if (sampled && participants.owners.length) await finishPark(tx, current);
+}
+
 async function complete(
   tx: Tx,
   claim: Claim,
@@ -555,15 +575,12 @@ async function complete(
   if (await releaseCoveredRead(tx, claim, outcome)) return true;
   // Successful operations can clear an external episode even on a retry-preserving
   // outcome. On authority loss, discard accounting and keep committed inventory and verdicts.
-  let readerless = false;
-  try {
-    await lockCiReadParticipants(tx, reader, fence, phase);
-  } catch (error) {
-    if (!(error instanceof CoverageChangedError)) throw error;
-    readerless = !(await lockedCiOwners(tx, row)).owners.length;
+  const participants = await lockCiReadParticipants(tx, reader, fence, phase);
+  if (!participants) return false;
+  const readerless = !participants.owners.length;
+  if (!participants.reader)
     outcome = { next: readerless ? null : await dueWorkTime(tx), preserveRetry: true };
-  }
-  const publish = await lockPinnedCiProjection(tx, [row]);
+  const publish = await lockPinnedCiProjection(tx, [participants.sample]);
   const [current] = await tx.select().from(heads).where(eq(heads.id, row.id)).for("update");
   if (!current || current.claimToken !== row.claimToken) return false;
   if (restarting() && (!current.claimUntil || current.claimUntil <= (await dueWorkTime(tx))))
@@ -581,12 +598,7 @@ async function complete(
           .credentialKey
     )
       await recordExternalFailure(tx, outcome.external);
-    await update(tx, row.id, {
-      claimToken: null,
-      claimUntil: null,
-      dueAt: readerless ? null : current.dueAt || current.runtimeUnplaceableSince ? undefined : now,
-    });
-    if (!readerless) await finishPark(tx, current);
+    await releaseUnsettled(tx, current, participants, now);
     await publish();
     return false;
   }
@@ -604,23 +616,25 @@ async function complete(
 
 async function restoreDemand(
   db: AppDb,
-  { row, fence, owners, due, reader }: Claim,
+  { row, fence, due, reader }: Claim,
   outcome: DueWorkOutcome,
 ) {
   const prior = outcome.externalSuccesses?.filter((a) => a.observedFailure) ?? [];
   if (prior.length)
     await settleResponse(db, async (tx) => {
       await lockProjectCoverage(tx, row.accountId, []);
-      await assertCiRead(tx, reader, fence);
+      try {
+        await assertCiRead(tx, reader, fence);
+      } catch (error) {
+        if (error instanceof CoverageChangedError) return;
+        throw error;
+      }
       for (const admission of prior) await clearExternalFailureCause(tx, admission);
     });
   await machineTransaction(db, async (tx) => {
-    await lockLiveProjects(
-      tx,
-      row.accountId,
-      owners.map((o) => o.pin.projectId),
-    );
-    const readerless = !(await lockedCiOwners(tx, row)).owners.length;
+    await lockProjectCoverage(tx, row.accountId, []);
+    const participants = await lockCiReadParticipants(tx, reader, fence);
+    if (!participants) return;
     const [current] = await tx
       .select()
       .from(heads)
@@ -632,14 +646,11 @@ async function restoreDemand(
       !current.claimUntil ||
       current.claimUntil <= (await dueWorkTime(tx)) ||
       current.headSha !== row.headSha ||
-      !isDeepStrictEqual(row.authority, current.authority)
+      (current.demandRevision === fence.demandRevision &&
+        !isDeepStrictEqual(row.authority, current.authority))
     )
       return;
-    await update(tx, row.id, {
-      claimToken: null,
-      claimUntil: null,
-      dueAt: readerless ? null : (current.dueAt ?? due ?? (await dueWorkTime(tx))),
-    });
+    await releaseUnsettled(tx, current, participants, due ?? (await dueWorkTime(tx)));
   });
 }
 
