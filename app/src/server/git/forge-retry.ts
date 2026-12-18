@@ -855,8 +855,17 @@ for (const kind of [...new Set(descriptors.map((d) => d.kind))])
             : d.installation
               ? sql`${physical(d, "installation_id")} IN (SELECT external_id FROM account_integrations WHERE account_id = ${cause.accountId} AND id = ${cause.scopeKey.slice("integration:".length)})`
               : sql`${projectColumn(d)} IN (SELECT id FROM projects WHERE account_id = ${cause.accountId})`;
+        // The last separator isolates the immutable numeric ID even on hosts with ports.
+        const end = cause.scopeKey.lastIndexOf(":");
+        const identity = pinned(getTableName(d.table))
+          ? sql`and provider=${cause.system} and host=${cause.scopeKey.slice(("repo:" + cause.system + ":").length, end)} and forge_repo_id=${cause.scopeKey.slice(end + 1)} and case when authority#>>'{config,via}'='pat' then 'pat:'||coalesce(authority->>'secretId','none') else (case when provider='github' then 'app:' else 'gitlab_bot:' end)|| (authority#>>'{config,integrationId}') end=${cause.credentialKey}`
+          : sql.empty();
+        const operationScope =
+          pinned(getTableName(d.table)) && cause.workKind.endsWith(":getPullRequestTarget")
+            ? sql`AND ${(await import("@/server/integrations/forge/ci-pinned-owners")).possibleMrReadSql()}`
+            : sql.empty();
         const ids = await tx.execute<{ id: string }>(
-          sql`SELECT ${idColumn(d)}::text AS id FROM ${d.table} WHERE ${accountScope} AND (${physical(d, d.due ?? "due_at")} IS NOT NULL OR ${retryColumns(d).until} IS NOT NULL) ORDER BY ${idColumn(d)}`,
+          sql`SELECT ${idColumn(d)}::text AS id FROM ${d.table} WHERE ${accountScope} ${identity} AND (${physical(d, d.due ?? "due_at")} IS NOT NULL OR ${retryColumns(d).until} IS NOT NULL) ${operationScope} ORDER BY ${idColumn(d)}`,
         );
         for (const { id } of ids.rows) {
           const row = await owner(tx, d, id);

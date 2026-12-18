@@ -893,6 +893,10 @@ export async function appendAndProjectTaskLifecycle<TApplied = never>(
   if (projectionChanged || domainMutation?.channelStatusRefreshRequired)
     await requestChannelStatusRefresh(tx, input.taskId);
   const taskViewsChanged = projectionChanged || domainTaskViewsChanged;
+  if (reduction.applied && projection.phase === "closed" && stored.phase !== "closed") {
+    const { retirePinnedRequests } = await import("@/server/integrations/forge/ci-demand");
+    await retirePinnedRequests(tx, input.taskId);
+  }
   if (reduction.applied && input.payload.type === "TaskReopened") {
     const { demandTaskArtifactCi } = await import("@/server/integrations/forge/ci-demand");
     await demandTaskArtifactCi(tx, input.taskId);

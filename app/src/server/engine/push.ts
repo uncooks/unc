@@ -931,6 +931,13 @@ export async function upsertRequestArtifact(
   designation: boolean,
 ) {
   const { pr } = input;
+  async function adopted(artifactId: string) {
+    if (designation || !("owner" in input.prepared)) return;
+    const { admitEvidence, retirePinnedRequests } =
+      await import("@/server/integrations/forge/ci-demand");
+    await admitEvidence(tx, { taskId: input.taskId, sha: pr.headSha, artifactId });
+    await retirePinnedRequests(tx, input.taskId);
+  }
   const providerTargetBranch = "owner" in input.prepared ? input.prepared.owner.baseBranch : null;
   if ("owner" in input.prepared) {
     const evidence = await pinnedEvidence(tx, input.prepared);
@@ -984,6 +991,7 @@ export async function upsertRequestArtifact(
           refData: { ...existing.refData, providerTargetBranch },
         })
         .where(eq(artifacts.id, existing.id));
+      await adopted(existing.id);
       if (!designation) await recordTaskCardUpsert(tx, reservation.card);
       return "advanced" as const;
     }
@@ -1016,10 +1024,13 @@ export async function upsertRequestArtifact(
           ),
         })
         .where(eq(artifacts.id, existing.id));
+      await adopted(existing.id);
       if (!designation) await recordTaskCardUpsert(tx, reservation.card);
       return "advanced" as const;
     }
+    // CI-only changes need a live cursor, not the unused artifact reservation.
     if (!designation) await cancelTaskCardMutation(tx, reservation.card);
+    await adopted(existing.id);
     return null;
   }
   const id = ulid();
@@ -1057,6 +1068,7 @@ export async function upsertRequestArtifact(
       stagedPr: providerTargetBranch ? true : undefined,
     },
   );
+  await adopted(id);
   if (!providerTargetBranch) await armMergeabilityRecheck(tx, id);
   return await insertTaskEventRow(tx, {
     taskId: input.taskId,

@@ -1716,6 +1716,8 @@ export async function runGuardedReopenCommand(
     }
     const appliedResult = appended.appliedResult;
     if (appliedResult === undefined) throw new Error("reopen lifecycle result is missing");
+    const { reopenPinnedCi } = await import("@/server/integrations/forge/ci-demand");
+    await reopenPinnedCi(tx, task.id);
     return {
       id: appended.event.id,
       taskId: task.id,

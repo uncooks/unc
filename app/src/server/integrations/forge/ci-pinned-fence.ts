@@ -56,8 +56,8 @@ export function ciReadFence(row: ForgeCiHeadState, owners: PinnedOwner[]): CiRea
   };
 }
 
-/** Require the original reader and every read-start witness, independently of
- * newer demand on the same head. Caller holds account coverage through settlement. */
+/** Lock current participants even if they invalidate the read. Only an
+ * unchanged reader and witness set can authorize a response. */
 export async function lockCiReadParticipants(
   tx: Tx,
   anchor: RemoteAnchor,
@@ -68,8 +68,7 @@ export async function lockCiReadParticipants(
     .select()
     .from(forgeCiHeadStates)
     .where(eq(forgeCiHeadStates.id, fence.id));
-  if (!sample || sample.accountId !== anchor.accountId || sample.headSha !== fence.sha)
-    throw new CoverageChangedError();
+  if (!sample || sample.accountId !== anchor.accountId || sample.headSha !== fence.sha) return null;
   const { owners, deferred, structural, retentionIds, participatingMrs } = await lockedCiOwners(
     tx,
     sample,
@@ -77,9 +76,10 @@ export async function lockCiReadParticipants(
   );
   // Only an eligible current owner can receive rearmed work on a resumed lease.
   if (phase === "resume" && !owners.length) throw new RetiredOwner();
-  const reader = owners.find((o) => isDeepStrictEqual(o.pin, anchor));
-  if (!reader || ciReadFence(sample, owners).witnessHash !== fence.witnessHash)
-    throw new CoverageChangedError();
+  const reader =
+    ciReadFence(sample, owners).witnessHash === fence.witnessHash
+      ? owners.find((o) => isDeepStrictEqual(o.pin, anchor))
+      : undefined;
   return { sample, reader, owners, deferred, structural, retentionIds, participatingMrs };
 }
 
@@ -92,8 +92,15 @@ export async function assertCiRead(
   mrId?: string,
   settling = false,
 ) {
+  const participants = await lockCiReadParticipants(
+    tx,
+    anchor,
+    fence,
+    settling ? "settle" : "reader",
+  );
+  if (!participants?.reader) throw new CoverageChangedError();
   const { sample, reader, owners, deferred, structural, retentionIds, participatingMrs } =
-    await lockCiReadParticipants(tx, anchor, fence, settling ? "settle" : "reader");
+    participants;
   const publish = settling ? await lockPinnedCiProjection(tx, [sample]) : undefined;
   const [row] = await tx
     .select()

@@ -5731,23 +5731,30 @@ describePostgres("remote webhook transport", () => {
           await one();
           await expiry(true);
         });
-        const [saved] = await first.db
-          .select()
-          .from(integrationInbox)
-          .where(eq(integrationInbox.connectionKey, "forge-tag-prior:v1"));
-        const protectedPrior = () =>
-          second.db.transaction((tx) => tagEvidenceNeeded(tx, must(saved, "prior")));
-        expect(await protectedPrior()).toBe(true);
         await one();
-        expect(await protectedPrior()).toBe(false);
+        await expiry(false);
         const prior = await snapshot();
-        expect(prior).toHaveLength(1);
-        expect(prior[0]?.heads).toBeGreaterThanOrEqual(size);
-        expect(shared.pages).toBeGreaterThanOrEqual(size / 100);
+        expect(prior).toEqual([]);
+        expect(shared.pages).toBeUndefined();
+        const { atBirth, nextInterval } = await import("@/server/integrations/forge/tag-owner");
+        const visible = async (n: number) =>
+          second.db.transaction(async (tx) => {
+            const tags = [];
+            for await (const h of atBirth(tx, b.target, n, { head: headSha }))
+              if (h.tag) tags.push(h.tag);
+            return tags.sort();
+          });
+        expect(await visible(3)).toEqual(["first"]);
+        await first.query("delete from integration_inbox where event_type='github.tag.state'");
+        const fresh = await second.db.transaction((tx) =>
+          nextInterval(tx, must(tag, "confirmation").subjectKey ?? ""),
+        );
+        expect(fresh).toBe(4);
+        expect(await visible(fresh)).toEqual(["first", "other", "second"]);
         console.info("Forge prior", JSON.stringify({ size, base, absent, indexed, shared, prior }));
         if (size > 100) {
           expect(indexed.priorExpiry).toBeLessThan(20);
-          expect(shared.headSeek).toBeLessThan(100);
+          expect(shared.headWitness).toBeLessThan(100);
         }
       },
       120000,

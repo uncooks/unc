@@ -1032,9 +1032,7 @@ export async function settlePinnedCi(
       await tx
         .update(heads)
         .set({
-          ...(gitlab && (covered || scalarEnded)
-            ? { pendingFingerprint: null, pendingSince: null }
-            : {}),
+          ...(covered || scalarEnded ? { pendingFingerprint: null, pendingSince: null } : {}),
           inventoryStatus: keepEmpty
             ? "empty"
             : commonHeld

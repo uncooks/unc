@@ -67,21 +67,6 @@ export async function machinePlans(session: PostgresSession, run: () => Promise<
     const root = must(rows[0]?.["QUERY PLAN"][0], "plan").Plan;
     const scans = nodes(root).filter((n) => n["Relation Name"] ?? n["Index Name"]);
     const visits = countVisits(scans);
-    if (key === "headWitness") {
-      // Same strict later-than check, after a top-one seek. PostgreSQL may
-      // scan every older push to prove NOT EXISTS on a single busy branch.
-      const seek = q
-        .replace(
-          "not exists(select from git_push_requests n",
-          "not exists(select from (select n.created_at,n.id from git_push_requests n",
-        )
-        .replace(
-          "and (n.created_at,n.id)>(g.created_at,g.id)",
-          "order by n.created_at desc,n.id desc limit 1) newest where (newest.created_at,newest.id)>(g.created_at,g.id)",
-        );
-      expect(seek).toContain("newest where");
-      await explain(seek, binds, "headSeek");
-    }
     if (key === "priorWitness") {
       costs.pages = (costs.pages ?? 0) + 1;
       costs.priorTotal = (costs.priorTotal ?? 0) + visits;
@@ -94,7 +79,13 @@ export async function machinePlans(session: PostgresSession, run: () => Promise<
       const q = typeof args[0] === "string" ? args[0] : args[0].text;
       const invoke = () =>
         Reflect.apply(target, receiver, args) as Promise<import("pg").QueryResult> | undefined;
-      if (!/^\s*(select|with raw as materialized|with pins as)/i.test(q)) return invoke();
+      if (/^with ready as materialized/i.test(q) && q.includes("runtime_unplaceable_since")) {
+        // Probe the reached locked selector, never run the UPDATE twice.
+        const selection = q.slice(q.indexOf("(") + 1, q.indexOf(") update forge_ci_head_states"));
+        return explain(selection, args[1], "placement").then(invoke);
+      }
+      if (!/^\s*(select|with raw as materialized|with affected as|with pins as)/i.test(q))
+        return invoke();
       const key = /with pins as/i.test(q)
         ? q.includes("and lower(g.head_sha)=")
           ? "headWitness"

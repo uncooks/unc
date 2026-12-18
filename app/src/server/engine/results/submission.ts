@@ -1002,6 +1002,16 @@ export async function commitResultSubmission(
                     .set({ updatedAt: dbNow() })
                     .where(eq(tasks.id, input.taskId));
                 }
+                if (repository && task.remoteId) {
+                  const { admitEvidence, retirePinnedRequests } =
+                    await import("@/server/integrations/forge/ci-demand");
+                  await retirePinnedRequests(rawTx, input.taskId);
+                  await admitEvidence(rawTx, {
+                    taskId: input.taskId,
+                    attemptId,
+                    sha: repository.headSha,
+                  });
+                }
                 if (repository && !task.remoteId)
                   await demandResultCi(rawTx, {
                     projectId: input.projectId,

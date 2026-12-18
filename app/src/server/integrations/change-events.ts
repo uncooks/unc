@@ -1,5 +1,12 @@
+import { z } from "zod";
+import {
+  originalPatPrioritySql,
+  patAttachmentEntrySql,
+  remoteCandidateJoins,
+} from "@/server/git/remote-automation-winner";
+import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import { deferPublication } from "@/server/task-state/effects/deferred-dispatch";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNull, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import type { IntegrationChangeKind } from "@/server/db/json-types";
 import { integrationChangeEvents, type IntegrationProvider } from "@/server/db/schema";
@@ -61,4 +68,37 @@ export function pendingIntegrationChangeQuery(db: AppDb, provider: IntegrationPr
       ),
     )
     .limit(1);
+}
+
+// Persist only changed attachment IDs. Neither revoked access nor the prior
+// reader preference can be reconstructed from current grants at retry time.
+const prefix = "access_changed:v1:";
+export function changedRemotes(kind: IntegrationChangeKind) {
+  return kind.startsWith(prefix)
+    ? z.array(z.string().min(1)).parse(JSON.parse(kind.slice(prefix.length)))
+    : undefined;
+}
+
+export async function captureGrantChange(tx: Tx, account: string, integration: string) {
+  if (!taskRepositoryExecutionEnabled()) return () => Promise.resolve("access_changed" as const);
+  const eligible = async () => {
+    const rows = await tx.execute<{ remote_id: string; preferred: boolean }>(sql`
+      select distinct t.remote_id, ${originalPatPrioritySql} is true as preferred from (
+        select account_id,project_id,id remote_id,repo_url,origin,git_provider provider,
+          repo_url_key url_key,forge_repo_id
+        from project_git_remotes where account_id=${account} and state='attached' and forge_repo_id is not null
+      ) t ${remoteCandidateJoins(integration)} where c.integration_id=${integration}
+        and (c.kind<>'pat' or exists (
+          select from jsonb_array_elements(i.coverage) entry where ${patAttachmentEntrySql}
+        ))`);
+    return new Map(rows.rows.map((r) => [r.remote_id, r.preferred]));
+  };
+  const previous = await eligible();
+  return async (): Promise<IntegrationChangeKind> => {
+    // A refreshed PAT can stay eligible but lose the tie-break against another PAT.
+    const current = await eligible();
+    const ids = new Set([...previous.keys(), ...current.keys()]);
+    for (const id of ids) if (previous.get(id) === current.get(id)) ids.delete(id);
+    return `${prefix}${JSON.stringify([...ids].sort())}`;
+  };
 }

@@ -22,7 +22,7 @@ import { setConnectionDefaultProject } from "@/server/integrations/routing/admis
 import { seedLoopsForBinding } from "@/server/integrations/routing/loop-seeds";
 import { syntheticGitlabComIntegrationProjection } from "@/server/integrations/slack/provider-storage";
 import { onMcpCredentialsChanged } from "@/server/mcp/live-config";
-import { emitIntegrationChange } from "@/server/integrations/change-events";
+import { captureGrantChange, emitIntegrationChange } from "@/server/integrations/change-events";
 import { mergeDueDemandForColumn } from "@/server/scheduler/retry-demand";
 import { requestBindingChannelStatusRefresh } from "@/server/integrations/outbound/status-refresh";
 // Directory + identity administration.
@@ -249,14 +249,15 @@ async function emitGithubAppAccessChange(
   tx: DirectoryTx,
   integration: { id: string; accountId: string; provider: string; lifecycleRevision: number },
   accessRevision: number,
+  grantChange: Awaited<ReturnType<typeof captureGrantChange>> | undefined,
 ): Promise<void> {
-  if (!isCoverageProvider(integration.provider)) return;
+  if (!isCoverageProvider(integration.provider) || !grantChange) return;
 
   await emitIntegrationChange(tx, {
     accountId: integration.accountId,
     integrationId: integration.id,
     provider: integration.provider,
-    kind: "access_changed",
+    kind: await grantChange(),
     lifecycleRevision: integration.lifecycleRevision,
     accessRevision,
   });
@@ -1077,6 +1078,9 @@ export const directoryRouter = router({
           input,
           ctx.session.user.id,
         );
+        const grantChange = isCoverageProvider(integration.provider)
+          ? await captureGrantChange(tx, integration.accountId, integration.id)
+          : undefined;
         const lostProjectIds = await computeLostProjectIds(tx, integration, input);
 
         await tx
@@ -1161,6 +1165,7 @@ export const directoryRouter = router({
           tx,
           integration,
           updated?.accessRevision ?? input.accessRevision + 1,
+          grantChange,
         );
         return {
           accessRevision: updated?.accessRevision ?? input.accessRevision + 1,
@@ -1388,6 +1393,9 @@ export const directoryRouter = router({
             }
           }
 
+          const grantChange = isCoverageProvider(integration.provider)
+            ? await captureGrantChange(tx, integration.accountId, integration.id)
+            : undefined;
           let accessChanged = bindingSetChanged;
           if (integration.accessMode === "selected_projects") {
             const inserted = await tx
@@ -1415,7 +1423,7 @@ export const directoryRouter = router({
             accessRevision = updated?.accessRevision ?? integration.accessRevision + 1;
             if (integration.provider === "slack")
               await requestCanvasSyncForProjects(tx, [input.projectId]);
-            await emitGithubAppAccessChange(tx, integration, accessRevision);
+            await emitGithubAppAccessChange(tx, integration, accessRevision, grantChange);
           }
           if (integration.provider === "slack") {
             const policy = await loadSlackInstallationAdminProjection(tx, integration.id);
@@ -1705,6 +1713,9 @@ export const directoryRouter = router({
           throw new TRPCError({ code: "BAD_REQUEST", message: "project_not_in_account" });
         }
 
+        const grantChange = isCoverageProvider(integration.provider)
+          ? await captureGrantChange(tx, integration.accountId, integration.id)
+          : undefined;
         let changed = integration.accessMode === "all_projects";
         if (integration.accessMode === "all_projects") {
           await tx
@@ -1802,6 +1813,7 @@ export const directoryRouter = router({
           tx,
           integration,
           updated?.accessRevision ?? integration.accessRevision + 1,
+          grantChange,
         );
         return {
           accessRevision: updated?.accessRevision ?? integration.accessRevision + 1,

@@ -1,27 +1,20 @@
 import { z } from "zod";
-import { and, eq, sql } from "drizzle-orm";
+import { accessChanged, placeableAccount, type Attachment } from "./machine-access";
 import type { AppDb } from "@/server/db/client";
-import { forgeCiHeadStates as heads, tasks } from "@/server/db/schema";
 import { restartBatch, restartItem } from "@/server/git/forge-recovery";
 import { retryDirectById } from "@/server/git/remote-hook-delivery";
 import type { DueWorkJob } from "@/server/scheduler/due-work";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { deferAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import type { Tx } from "@/server/task-state/tx";
-import { demandPinnedCi } from "./ci-demand";
-import { lockedCiTask, availableCiReaders } from "./ci-pinned-owners";
+import { admitEvidence } from "./ci-demand";
+import { availableCiReaders } from "./ci-pinned-owners";
 import type { createForgeMachine } from "./machine";
-import {
-  discover,
-  parkedForAccount,
-  type Candidate,
-  type Lane,
-  type Round,
-} from "./machine-discovery";
+import { discover, type Candidate, type Lane, type Round } from "./machine-discovery";
 import { REQUEST_KEY } from "./machine-inbox";
 import { deliverMachineCi } from "./machine-receipts";
-import { requestsFor } from "./request-fence";
-import { armRequest, pollRequest } from "./request-work";
+
+import { pollRequest } from "./request-work";
 import { recoverMachineFacts } from "./staged-repository-facts";
 import { recoverTagReservations } from "./tag-stage";
 
@@ -149,11 +142,6 @@ type Evidence = { taskId: string; sha: string } & (
   | { attemptId: string }
   | { artifactId: string }
 );
-type Repository = Pick<
-  typeof heads.$inferSelect,
-  "provider" | "accountId" | "host" | "forgeRepoId"
->;
-
 /** @public Exclusive scheduler composition. Construct once per database; no registration here. */
 export function createForgeMachineJobs(db: AppDb, machine: Machine) {
   const { ci, tags } = machine;
@@ -236,13 +224,7 @@ export function createForgeMachineJobs(db: AppDb, machine: Machine) {
     defer,
     // Placeability must durably recheck exact parked owners in the same
     // transaction as the transition, before any optional reconnect hint.
-    async placeable(tx: Tx, account: string) {
-      const { rows } = await tx.execute<{ id: string }>(
-        sql`select id from forge_ci_head_states where ${parkedForAccount(account)} order by account_id,id limit 5`,
-      );
-      if (rows.length > 4) throw Error("Forge placement requires bounded participant handoff");
-      for (const row of rows) await ci.access(tx, row.id);
-    },
+    placeable: placeableAccount,
     reconnect(account: string) {
       committed("parked", account);
       wakeDueWorkJobs(
@@ -250,59 +232,13 @@ export function createForgeMachineJobs(db: AppDb, machine: Machine) {
       );
     },
     // The caller must not acknowledge the integration change until this finishes.
-    async accessChanged(tx: Tx, r: Repository) {
-      const rows = await tx
-        .select({ id: heads.id })
-        .from(heads)
-        .where(
-          and(
-            eq(heads.accountId, r.accountId),
-            eq(heads.provider, r.provider),
-            eq(heads.host, r.host),
-            eq(heads.forgeRepoId, r.forgeRepoId),
-            sql`retry_last_error='external_cause_blocked' and due_at is null and claim_token is null`,
-          ),
-        )
-        .orderBy(heads.id)
-        .limit(33);
-      if (rows.length > 32) throw Error("Forge change requires bounded participant handoff");
-      for (const { id } of rows) {
-        await ci.access(tx, id);
-        defer("ci", id);
-      }
+    async accessChanged(tx: Tx, r: Attachment) {
+      await accessChanged(tx, r, (id) => defer("ci", id));
     },
     // Producer supplies exactly one committed witness. A refusal must not be
     // treated as successful admission by a producer owing durable demand.
     async evidence(tx: Tx, e: Evidence) {
-      const { taskId, sha } = e;
-      const owner = await lockedCiTask(tx, taskId, sha);
-      if (!owner || ("pushId" in e && e.pushId !== owner.pushId)) return false;
-      if (!(await demandPinnedCi(tx, e))) return false;
-      const [task] = await tx
-        .select({ base: tasks.baseBranch })
-        .from(tasks)
-        .where(eq(tasks.id, taskId));
-      for (const request of requestsFor(owner, sha, task?.base ?? null)) {
-        if ("artifactId" in e && request.artifactId !== e.artifactId) continue;
-        const id = await armRequest(tx, request);
-        if (id) defer("delivery", id);
-      }
-      const pin = owner.pin;
-      const [head] = await tx
-        .select({ id: heads.id })
-        .from(heads)
-        .where(
-          and(
-            eq(heads.accountId, pin.accountId),
-            eq(heads.provider, pin.provider),
-            eq(heads.host, new URL(pin.repoUrl).host),
-            eq(heads.forgeRepoId, pin.forgeRepoId),
-            eq(heads.headSha, sha.toLowerCase()),
-          ),
-        );
-      if (!head) throw Error("Missing pinned demand");
-      defer("ci", head.id);
-      return true;
+      return admitEvidence(tx, e, defer);
     },
   };
 }
