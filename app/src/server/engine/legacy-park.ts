@@ -1,3 +1,4 @@
+import { lockActiveEffectLeaseForCommit } from "@/server/task-state/effects/lease";
 import { RetiredParkSiblingError } from "@/server/runtime/command-errors";
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { isDeepStrictEqual } from "node:util";
@@ -628,7 +629,7 @@ async function pendingPredecessor(db: AppDbOrTx, agent: Agent, required?: Effect
 // Caller holds task, agent and exact effect lease. A cleared dispatch stamp
 // alone cannot exclude a previous send (e.g. cleanup rejection).
 export async function preparePendingPark(
-  tx: AppDbOrTx,
+  tx: Parameters<typeof lockActiveEffectLeaseForCommit>[0],
   task: Task,
   agent: Agent,
   effect: Effect,
@@ -683,6 +684,22 @@ export async function preparePendingPark(
   if (!prior) return "missing";
   const snapshot = await legacyParkedResume(tx, task, prior, effect.runtimeId, true);
   if (!snapshot) return "missing";
+  // History replay can outlast the lease even while we hold its row lock.
+  if (
+    !effect.leaseToken ||
+    (
+      await lockActiveEffectLeaseForCommit(
+        tx,
+        {
+          id: effect.id,
+          leaseToken: effect.leaseToken,
+          attemptState: "claimed",
+        },
+        effect,
+      )
+    ).outcome !== "applied"
+  )
+    return "lost";
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Locked task, exact stopped successor and unsent wake lease.
   await tx.update(agents).set({ executionRepo: snapshot }).where(eq(agents.id, agent.id));
   return "prepared";
