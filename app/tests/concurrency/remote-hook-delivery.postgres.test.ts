@@ -11,6 +11,7 @@ import {
   installRepairIndexes,
   measureRepair,
   reportCoverage,
+  reportAdmission,
   measureDelivery,
   deliveryHistory,
   exhaustionHistory,
@@ -1679,7 +1680,13 @@ describePostgres("remote webhook transport", () => {
       expect(await first.db.$count(tasks)).toBe(1);
     });
 
-    function signedDirect(row: Remote, id: string, payload: JsonObject, event = "issue_comment") {
+    function signedDirect(
+      row: Remote,
+      id: string,
+      payload: JsonObject,
+      event = "issue_comment",
+      db = first.db,
+    ) {
       const { projectId, remoteId } = row.target;
       const request =
         row.target.provider === "github"
@@ -1689,7 +1696,7 @@ describePostgres("remote webhook transport", () => {
         request,
         row.isLegacy ? { kind: "legacy", projectId } : { kind: "remote", projectId, remoteId },
         {
-          db: first.db,
+          db,
           delivery: remoteHookDelivery,
           consumer,
           upgrade: () => {
@@ -11838,46 +11845,309 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
-    it("hosted App intake skips an ineligible same-repository PAT attachment during a Selected edit", async () => {
-      const a = await remote("a", "ra", "shared");
+    it.each(["native", "legacy", "remote"])(
+      "hosted App intake %s skips an ineligible same-repository PAT attachment during a Selected edit",
+      async (kind) => {
+        const a = await remote(
+          "a",
+          kind === "legacy" ? legacyOriginId({ accountId, projectId: "a" }) : "ra",
+          "shared",
+        );
+        const b = await remote("b", "rb", "shared");
+        await installApp(["a"]);
+        const pat = await installPat(b);
+        await activate(a);
+        await activate(b);
+        await first.query(
+          `insert into projects(id,account_id,slug) select 'other-'||n,$1,'other-'||n from generate_series(1,513)n`,
+          [accountId],
+        );
+        await first.query(
+          `insert into project_git_remotes
+       (id,account_id,project_id,repo_url,repo_url_key,git_provider,origin,forge_repo_id,default_branch,name,state)
+       select 'remote-'||n,$1,'other-'||n,'https://github.com/org/shared','github.com/org/shared','github','https://github.com','100','main','origin','attached'
+       from generate_series(1,513)n`,
+          [accountId],
+        );
+        await first.query("create index test_designation on projects(account_id,lower(slug))");
+        await first.query(
+          "analyze projects; analyze project_git_remotes; analyze account_integration_projects",
+        );
+        await installApp([], "other-app", "43");
+        const { gateBeforeCommit } = await import("../helpers/postgres");
+        const gate = gateBeforeCommit(second);
+        const edit = access({ db: gate.db }, "b", 0, true, "other-app");
+        const holder = await env.session("PAT grant");
+        await holder.query("begin");
+        const payload = comment(45, 99, "@unc a implement");
+        const send = () =>
+          kind === "native"
+            ? signedNative("eligible", payload)
+            : signedDirect(a, "eligible", payload);
+        try {
+          await Promise.race([
+            gate.entered,
+            edit.then(() => {
+              throw Error("writer skipped");
+            }),
+          ]);
+          expect(
+            await holder.query(
+              "select project_id from account_integration_projects where project_id='b' and account_integration_id=$1 for update",
+              [pat],
+            ),
+          ).toHaveLength(1);
+          const { result, plans } = await measureRepair(first, "hosted", send);
+          expect(result.status).toBe(200);
+          reportAdmission(plans, "negative-" + kind);
+          reportCoverage(plans, "negative-" + kind);
+          expect(await deliveries()).toHaveLength(1);
+        } finally {
+          await holder.query("rollback");
+          gate.release();
+        }
+        await edit;
+        expect((await send()).status).toBe(200);
+        expect(await deliveries()).toHaveLength(1);
+      },
+    );
+
+    it.each(["overlap", "exhaust", "consume"])("hosted direct NOWAIT %s", async (mode) => {
+      const a = await remote("a", legacyOriginId({ accountId, projectId: "a" }), "shared");
       const b = await remote("b", "rb", "shared");
-      await installApp(["a"]);
-      const pat = await installPat(b);
+      await installApp(["a", "b"]);
       await activate(a);
       await activate(b);
-      await installApp([], "other-app", "43");
-      const { gateBeforeCommit } = await import("../helpers/postgres");
-      const gate = gateBeforeCommit(second);
-      const edit = access({ db: gate.db }, "b", 0, true, "other-app");
-      const holder = await env.session("PAT grant");
-      await holder.query("begin");
-      const payload = comment(45, 99, "@unc implement");
-      try {
-        await Promise.race([
-          gate.entered,
-          edit.then(() => {
-            throw Error("writer skipped");
-          }),
-        ]);
-        expect(
-          await holder.query(
-            "select project_id from account_integration_projects where project_id='b' and account_integration_id=$1 for update",
-            [pat],
-          ),
-        ).toHaveLength(1);
-        expect((await signedNative("eligible", payload)).status).toBe(200);
-        expect(await deliveries()).toHaveLength(1);
-      } finally {
-        await holder.query("rollback");
-        gate.release();
+      const bind = must(consumer.firstBind, "bind");
+      const held = Promise.withResolvers<void>();
+      const refused = Promise.withResolvers<void>();
+      let attempts = 0;
+      const hold = async () => {
+        await second.query("begin");
+        await second.query("select id from project_git_remotes where id='rb' for update");
+      };
+      consumer.firstBind = async (tx, d) => {
+        if (d.input.target.projectId === "b") {
+          held.resolve();
+          await refused.promise;
+          return bind(tx, d);
+        }
+        attempts++;
+        try {
+          const result = await bind(tx, d);
+          return result;
+        } catch (e) {
+          refused.resolve();
+          await other;
+          throw e;
+        }
+      };
+      if (mode === "consume") {
+        const current = consumer;
+        consumer = Object.assign(
+          async (...args: Parameters<typeof current>) => {
+            consumer = current;
+            await hold();
+            return current(...args);
+          },
+          { firstBind: current.firstBind },
+        );
       }
-      await edit;
-      expect(await (await signedNative("eligible", payload)).json()).toEqual({
-        status: "duplicate",
-      });
-      expect(await deliveries()).toHaveLength(1);
+      if (mode === "exhaust") await hold();
+      const other =
+        mode === "overlap"
+          ? signedDirect(
+              b,
+              "other",
+              comment(43, 101, "@unc b implement"),
+              "issue_comment",
+              second.db,
+            )
+          : null;
+      if (other) await held.promise;
+      try {
+        const res = await signedDirect(a, "bound", comment(42, 100, "@unc a implement"));
+        expect(res.status).toBe(other ? 200 : 500);
+        if (other) expect((await other).status).toBe(200);
+      } finally {
+        refused.resolve();
+        if (!other) await second.query("rollback");
+      }
+      if (mode === "consume") {
+        expect(attempts).toBe(1);
+        await recover("bound");
+        expect(attempts).toBe(1);
+      } else expect(attempts).toBeGreaterThan(1);
+      expect(await first.db.$count(webhookDeliveries)).toBe(other ? 2 : mode === "consume" ? 1 : 0);
     });
 
+    function afterTransaction(key: string, run: () => Promise<unknown>) {
+      return new Proxy(first.db, {
+        get(source, prop, receiver): AppDb[keyof AppDb] {
+          if (prop !== "transaction")
+            return Reflect.get(source, prop, receiver) as AppDb[keyof AppDb];
+          return async <T>(body: (tx: never) => Promise<T>) => {
+            const result = await source.transaction((tx) => body(tx as never));
+            if (result && typeof result === "object" && key in result) await run();
+            return result;
+          };
+        },
+      });
+    }
+    it.each(["native", "direct"])("hosted revision commit across %s admission", async (kind) => {
+      const a = await remote("a", "ra", "shared");
+      await remote("b", "rb", "other", "github", "101");
+      await installApp(["a"]);
+      await activate(a);
+      const raw = comment(45, 99, "@unc implement");
+      const send = () =>
+        kind === "native" ? signedNative("revision", raw) : signedDirect(a, "revision", raw);
+      const original = consumer;
+      const edit = () => access(second, "b", 0, true);
+      if (kind === "native") {
+        const installation = must(original.installation, "installation");
+        consumer = Object.assign(original.bind(null), {
+          installation: async (...args: Parameters<typeof installation>) => {
+            await installation(...args);
+            await edit();
+          },
+        });
+      }
+      const response =
+        kind === "native"
+          ? await send()
+          : await signedDirect(
+              a,
+              "revision",
+              raw,
+              "issue_comment",
+              afterTransaction("claimed", edit),
+            );
+      expect(response.status).toBe(kind === "native" ? 500 : 404);
+      expect(await deliveries()).toHaveLength(0);
+      expect(await first.db.$count(webhookDeliveries)).toBe(kind === "native" ? 0 : 1);
+      consumer = original;
+      await send();
+      await send();
+      expect(await first.db.$count(webhookDeliveries)).toBe(1);
+      expect(await deliveries()).toHaveLength(kind === "native" ? 1 : 0);
+    });
+    it.each([100, 10000])("hosted human ownership %i", { timeout: 120000 }, async (size) => {
+      const a = await remote("a", "ra", "shared");
+      await installApp(["a"]);
+      await activate(a);
+      expect((await signedDirect(a, "own", comment(45, 99, "@unc a implement"))).status).toBe(200);
+      await processPending();
+      await first.query(
+        `insert into projects(id,account_id,slug) select 'other-'||n,$1,'other-'||n from generate_series(1,$2::int)n`,
+        [accountId, size],
+      );
+      await first.query(
+        `insert into integration_subjects(account_id,provider,connection_key,subject_key)
+      select $1,'github','other-'||n,'other-'||n from generate_series(1,$2::int)n`,
+        [accountId, size],
+      );
+      await first.query(
+        `insert into task_subscriptions(account_id,project_id,task_id,trigger_provider,loop_revision_id,purpose,followup_row,key_scope,key,acceptance)
+      select account_id,project_id,task_id,'github',loop_revision_id,purpose,followup_row,'legacy-'||n,'other-'||n,acceptance from
+      (select * from task_subscriptions where purpose='continuation' limit 1)s cross join generate_series(1,$1::int)n`,
+        [size],
+      );
+      expect(
+        await first.query(
+          "select count(*)::int n from task_subscriptions where key_scope like 'legacy-%'",
+        ),
+      ).toEqual([{ n: size }]);
+      let id = 100;
+      for (const indexed of ["existing", "isolated", "mixed"]) {
+        // Record default plans on small standalone tables too. A hosted
+        // account also retains unrelated provider and repository history.
+        if (indexed === "mixed") {
+          await first.query(
+            `insert into projects(id,account_id,slug) select 'foreign-'||n,$1,'foreign-'||n from generate_series(1,1000)n`,
+            [accountId],
+          );
+          await first.query(
+            `insert into integration_subjects(account_id,provider,connection_key,subject_key)
+          select $1,'gitlab','foreign-'||n,'other-'||n from generate_series(1,1000)n`,
+            [accountId],
+          );
+          await first.query(`insert into task_subscriptions(account_id,project_id,task_id,trigger_provider,loop_revision_id,purpose,followup_row,key_scope,key,acceptance)
+          select account_id,project_id,task_id,'gitlab',loop_revision_id,purpose,followup_row,'foreign-'||n,'other-'||n,acceptance from
+          (select * from task_subscriptions where purpose='continuation' limit 1)s cross join generate_series(1,1000)n`);
+        }
+
+        if (indexed === "isolated")
+          await first.query(`create index test_designation on projects(account_id,lower(slug));
+        create index test_claim on task_subscriptions(account_id,trigger_provider,key);
+        create index test_subject on integration_subjects(account_id,provider,subject_key)`);
+        await first.query(
+          "analyze projects; analyze integration_subjects; analyze task_subscriptions",
+        );
+        for (const hit of [false, true]) {
+          const raw = comment(hit ? 45 : id, id++, "@unc A implement");
+          const { result, plans } = await measureRepair(first, "hosted", () =>
+            signedDirect(a, "comment-" + id, raw),
+          );
+          expect(result.status).toBe(200);
+          const stats = reportAdmission(plans, ["human", size, indexed, hit].join("-"));
+          if (indexed === "mixed")
+            for (const key of ["projects", "integration_subjects", "task_subscriptions"])
+              expect(stats[key]?.peak, key).toBeLessThanOrEqual(100);
+        }
+      }
+      await first.query("insert into projects(id,account_id,slug) values ('twin',$1,'A')", [
+        accountId,
+      ]);
+      expect((await signedDirect(a, "twin", comment(888, 889, "@unc a implement"))).status).toBe(
+        200,
+      );
+      expect(
+        await first.query(
+          "select access_target#>>'{frozen,routing,designation,status}' status from integration_inbox where access_target#>>'{frozen,routing,designation,status}'='ambiguous'",
+        ),
+      ).toEqual([{ status: "ambiguous" }]);
+    });
+    it(
+      "hosted true fanout freezes every activated winner and matching candidate",
+      { timeout: 180000 },
+      async () => {
+        const a = await remote("a", "ra", "shared");
+        await installApp(["a"]);
+        await activate(a);
+        await first.query(
+          `insert into projects(id,account_id,slug) select 'other-'||n,$1,'other-'||n from generate_series(1,512)n`,
+          [accountId],
+        );
+        await first.query(`insert into project_git_remotes
+       (id,account_id,project_id,repo_url,repo_url_key,git_provider,origin,forge_repo_id,default_branch,name,state,forge_automation)
+       select 'remote-'||n,account_id,'other-'||n,repo_url,repo_url_key,git_provider,origin,forge_repo_id,default_branch,name,state,forge_automation
+       from project_git_remotes cross join generate_series(1,512)n where id='ra'`);
+        await grantApp(Array.from({ length: 512 }, (_, i) => "other-" + (i + 1)));
+        await first.query(`with seed as materialized (
+       select s.*,l.created_by,l.current_revision_id,l.action from project_subscriptions s join project_loops l on l.id=s.loop_id
+       where s.project_id='a' and l.current_revision_id is not null and l.action='create' and 'github.comment.created'=any(s.event_types) limit 1
+      ), copies as (
+       insert into project_loops(account_id,project_id,name,action,current_revision_id,created_by)
+       select account_id,project_id,'copy-'||n,action,current_revision_id,created_by from seed cross join generate_series(1,10000)n returning id
+      )
+      insert into project_subscriptions(account_id,project_id,loop_id,provider,authority_kind,authority_config,connection_key,event_types,payload_schemas)
+      select account_id,project_id,copies.id,provider,authority_kind,authority_config,connection_key,event_types,payload_schemas from copies cross join seed`);
+        const send = () => signedDirect(a, "big", comment(45, 99, "@unc a implement"));
+        expect((await send()).status).toBe(200);
+        expect((await send()).status).toBe(200);
+        const rows = await deliveries();
+        expect(rows).toHaveLength(1);
+        expect(rows[0]?.createProjectId).toBe("a");
+        expect(rows[0]?.candidates.length).toBeGreaterThanOrEqual(10000);
+        expect(
+          await first.query(
+            "select jsonb_array_length(access_target#>'{frozen,routing,destinations}') n from integration_inbox where id=$1",
+            [must(rows[0], "delivery").inboxId],
+          ),
+        ).toEqual([{ n: 513 }]);
+      },
+    );
     it("hosted independent workers settle separate repositories under one installation", async () => {
       const a = await remote("a", "ra", "shared");
       const b = await remote("b", "rb", "other", "github", "101");

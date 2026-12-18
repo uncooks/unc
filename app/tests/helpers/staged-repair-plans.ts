@@ -619,3 +619,35 @@ export async function exhaustionHistory(
   await session.query("analyze integration_subjects;analyze integration_receipts");
   await installRepairIndexes(session);
 }
+
+export function reportAdmission(plans: Measurement[], label: string) {
+  const summary: Record<string, { visits: number; probes: number; blocks: number; peak: number }> =
+    {};
+  for (const { plan } of plans) {
+    const statement = new Map<string, number>();
+    for (const n of nodes(plan)) {
+      const name = n["Relation Name"] ?? n["Index Name"];
+      const loops = n["Actual Loops"];
+      if (!name || !loops || !n["Node Type"].endsWith("Scan")) continue;
+      const stats = (summary[name] ??= { visits: 0, probes: 0, blocks: 0, peak: 0 });
+      const count =
+        loops *
+        (n["Actual Rows"] +
+          (n["Rows Removed by Filter"] ?? 0) +
+          (n["Rows Removed by Index Recheck"] ?? 0));
+      stats.visits += count;
+      stats.blocks += blocks(n);
+      stats.probes += Math.max(loops, Number(Reflect.get(n, "Index Searches")) || 0);
+      statement.set(name, (statement.get(name) ?? 0) + count);
+      stats.peak = Math.max(stats.peak, statement.get(name) ?? 0);
+    }
+  }
+  console.info(
+    "admission",
+    label,
+    plans.length,
+    plans.reduce((n, p) => n + blocks(p.plan), 0),
+    JSON.stringify(summary),
+  );
+  return summary;
+}

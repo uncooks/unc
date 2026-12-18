@@ -1,3 +1,4 @@
+import { withDbRetry } from "@/server/db/retry";
 import { busy, recoverRow, restarting, recordReplayFailure } from "@/server/git/forge-recovery";
 import { asError } from "@/server/tracing";
 import { directTransportId } from "@/server/integrations/forge/tag-identity";
@@ -423,8 +424,12 @@ async function ingest(
   const input = remoteHookRetryEnvelopeSchema.parse(value);
   if (input.source.kind !== "direct")
     throw new Error("Installation delivery requires atomic inbox admission");
-  const admission = await db.transaction((tx) =>
-    claimDirect(tx, input, false, undefined, undefined, consumer.firstBind),
+  const admission = await withDbRetry(
+    () =>
+      db.transaction((tx) =>
+        claimDirect(tx, input, false, undefined, undefined, consumer.firstBind),
+      ),
+    { extraRetryableCodes: new Set(["55P03"]) },
   );
   return "claimed" in admission ? runDirect(db, admission.claimed, consumer) : admission.outcome;
 }

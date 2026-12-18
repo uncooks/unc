@@ -386,7 +386,11 @@ export async function admitFrozenForgeOccurrence(
     kind: forgeAuthorityKind(authority.provider),
     frozen: evidence,
   });
-  assertJsonbSafe(evidence);
+  // Server-generated fanout is not a single untrusted payload.
+  const { destinations, candidates, ...fixed } = evidence.routing;
+  assertJsonbSafe({ ...evidence, routing: fixed });
+  for (const entry of destinations) assertJsonbSafe(entry);
+  for (const entry of candidates) assertJsonbSafe(entry);
   assertJsonbSafe(inbox.payload);
   assertJsonbSafe(inbox.envelope);
   await tx.insert(integrationInbox).values(inbox);

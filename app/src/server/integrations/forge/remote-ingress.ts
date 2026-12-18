@@ -1,3 +1,4 @@
+import { hookWinners } from "@/server/git/remote-hook-winners";
 import { digest } from "@/server/git/legacy-authority";
 import { tagRevision } from "./tag-identity";
 import { consumeTagStage, reserveTagStage, observedTag } from "./tag-stage";
@@ -107,57 +108,25 @@ export async function discoverDestinations(
   >,
   source: ForgeRemoteAuthority,
 ) {
-  const rows = await tx
-    .select({
-      remoteId: projectGitRemotes.id,
-      projectId: projectGitRemotes.projectId,
-      accountId: projectGitRemotes.accountId,
-      provider: projectGitRemotes.gitProvider,
-      repoUrl: projectGitRemotes.repoUrl,
-      origin: projectGitRemotes.origin,
-      forgeRepoId: projectGitRemotes.forgeRepoId,
-      defaultBranch: projectGitRemotes.defaultBranch,
-      slug: projects.slug,
-      forgeAutomation: projectGitRemotes.forgeAutomation,
-      activationEpoch: projectGitRemotes.forgeAutomationEpoch,
-    })
-    .from(projectGitRemotes)
-    .innerJoin(projects, eq(projects.id, projectGitRemotes.projectId))
-    .where(
-      and(
-        eq(projectGitRemotes.accountId, target.accountId),
-        eq(projectGitRemotes.origin, target.origin),
-        eq(projectGitRemotes.gitProvider, target.provider),
-        eq(projectGitRemotes.forgeRepoId, target.forgeRepoId),
-        eq(projectGitRemotes.state, "attached"),
-        isNull(projects.canvasDeletionStartedAt),
-      ),
-    )
-    .orderBy(asc(projectGitRemotes.projectId), asc(projectGitRemotes.id))
-    .limit(513);
+  const { matches, lock } = await hookWinners(tx, target, source.anchor.integrationId);
   const authorized = new Map<string, string>();
   const destinations = new Map<string, ForgeRemoteAuthority>();
-  if (rows.length > 512) return { authorized, destinations, overflow: true };
-  await lockProjectCoverage(
-    tx,
-    target.accountId,
-    rows.map((r) => r.projectId),
-  );
+  const winners = [];
   const expectedKey = connectionOf(source).connectionKey;
-  for (const row of rows) {
-    const authority =
-      row.remoteId === target.remoteId ? source : await prepareForgeRemoteAuthority(tx, row);
+  for (const { row, anchor } of matches) {
+    const authority = await snapshotForgeRemote(tx, row, anchor, { row });
     if (
       !authority ||
       connectionOf(authority).connectionKey !== expectedKey ||
-      authority.anchor.integrationId !== source.anchor.integrationId ||
       !sameRepository(source, authority)
     )
       continue;
+    winners.push({ row, anchor });
     authorized.set(row.projectId, row.slug);
     if (isForgeRemoteActivated(row, authority)) destinations.set(row.projectId, authority);
   }
-  return { authorized, destinations, overflow: false };
+  await lock(winners);
+  return { authorized, destinations };
 }
 
 async function selectCreationProject(
@@ -228,9 +197,7 @@ async function frozenSubscriptions(
         isNull(projectLoops.deletedAt),
       ),
     )
-    .orderBy(asc(projectLoops.priority), asc(projectSubscriptions.id))
-    .limit(2049);
-  if (rows.length > 2048) return [];
+    .orderBy(asc(projectLoops.priority), asc(projectSubscriptions.id));
   return rows.flatMap(({ subscription, loop }) => {
     const destination = destinations.get(subscription.projectId);
     const config = forgeRemoteSubscriptionConfigSchema.safeParse(subscription.authorityConfig);
@@ -266,7 +233,7 @@ async function freezeRouting(
   discovery: Awaited<ReturnType<typeof discoverDestinations>>,
   mode: "bind" | "preview" = "bind",
 ): Promise<Routing> {
-  const { authorized, destinations, overflow } = discovery;
+  const { authorized, destinations } = discovery;
   const payload = forgePayloadSchema.parse(occurrence.payload);
   const slug = "command" in payload ? payload.command?.projectSlug : undefined;
   const eligibleProjectIds = new Set(authorized.keys());
@@ -350,9 +317,13 @@ async function freezeRouting(
     }
   }
 
-  let { createProjectId, projectRefusal } = overflow
-    ? { createProjectId: null, projectRefusal: "too_many_forge_destinations" }
-    : await selectCreationProject(tx, occurrence, source, designation, eligibleProjectIds);
+  let { createProjectId, projectRefusal } = await selectCreationProject(
+    tx,
+    occurrence,
+    source,
+    designation,
+    eligibleProjectIds,
+  );
   const original = await readForgeMutationOrigin(
     tx,
     occurrence,
@@ -709,11 +680,7 @@ export function createForgeRemoteIngress(options?: {
 }): RemoteHookConsumer {
   const writer = options?.stageVerified;
   const dedicated = writer === stageVerified;
-  const installation: NonNullable<RemoteHookConsumer["installation"]> = async (
-    tx,
-    deliveries,
-    overflow,
-  ) => {
+  const installation: NonNullable<RemoteHookConsumer["installation"]> = async (tx, deliveries) => {
     const authorized = new Map<string, string>();
     const destinations = new Map<string, ForgeRemoteAuthority>();
     const resolved = [];
@@ -722,13 +689,12 @@ export function createForgeRemoteIngress(options?: {
       if (!row || !d.automation) throw Error("Missing locked App selection");
       const authority = await snapshotForgeRemote(tx, row, d.automation, { row });
       if (!authority) throw Error("Invalid App authority");
-      if (!overflow) {
-        authorized.set(row.projectId, row.slug);
-        if (isForgeRemoteActivated(row, authority)) destinations.set(row.projectId, authority);
-      }
+
+      authorized.set(row.projectId, row.slug);
+      if (isForgeRemoteActivated(row, authority)) destinations.set(row.projectId, authority);
       resolved.push({ d, authority });
     }
-    const discovery = { authorized, destinations, overflow };
+    const discovery = { authorized, destinations };
     const routes = new Map<string, Routing>();
     for (const { d, authority } of resolved) {
       let tag: FrozenTag | undefined;
