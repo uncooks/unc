@@ -8877,6 +8877,8 @@ describePostgres("account Git PAT authority races", () => {
     [10000, 10000, 10000],
     [100, 10, 100],
     [100, 100, 20],
+    // PG18.7 can scan both full windows with a direct lease limit at this ratio.
+    [100, 100, 10],
   ])(
     "bounded Forge machine ranges isolate %i unrelated rows with %i future deadlines and %i live leases",
     async (size, deadlines, leases) => {
@@ -8908,11 +8910,10 @@ describePostgres("account Git PAT authority races", () => {
           run.stop();
           run.restore();
         }
-        // The next claim uses the saved keyset and the front and recent windows.
         expect(
           await measureDeliveryClaim(
             reader,
-            size + " " + lane + " continuation",
+            size + " " + lane + " re-poll",
             () => job.claim(reader.db, { limit: 1 }),
             0,
           ),
@@ -8960,6 +8961,36 @@ describePostgres("account Git PAT authority races", () => {
     },
     60000,
   );
+  it.each([false, true])(
+    "bounded Forge continues a short request page (expired: %s)",
+    async (expired) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const a = await pinnedFixture();
+      const b = await pinnedFixture("github", { otherToken: true });
+      const first = await armFixtureRequest(a);
+      const second = await armFixtureRequest(b);
+      await deliveryBacklog(writer, accountId, 100, 100, 10);
+      await readyPoll(first, expired);
+      await readyPoll(second, expired);
+      await writer.query(
+        expired
+          ? "update integration_inbox_deliveries set claim_until=to_timestamp(6) where id=$1"
+          : "update integration_inbox_deliveries set due_at=to_timestamp(6) where id=$1",
+        [second],
+      );
+      const lane = expired ? "deliveryLease" : "delivery";
+      const job = requestJobs().job(lane);
+      const claim = () => job.claim(reader.db, { limit: 1 });
+      const [item] = await claim();
+      if (!item) throw Error("missing first poll");
+      expect(item).toMatchObject({ id: first, source: "page" });
+      expect(await executeMachine(job, item)).toEqual({ next: null });
+      expect(
+        await measureDeliveryClaim(reader, lane + " continuation", claim, 1, b.remoteId, first),
+      ).toMatchObject([{ id: second, source: "front" }]);
+    },
+  );
+
   it("bounded Forge reoffers a deferred CI read after claim outside both busy windows", async () => {
     vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const f = await pinnedFixture();

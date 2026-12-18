@@ -315,10 +315,11 @@ export async function deliveryBacklog(
     insert into integration_inbox_deliveries(account_id,inbox_id,machine_kind,due_at,retry_not_before,claim_token,claim_until,status,settled_at,decision)
     select account_id,id,
       case when b=3 then 'ci' when b>3 then 'request' end,
-      case when b in (1,4) then edge end,
-      case when b=4 then now()+interval '1 day' end,
+      -- Equal populations exercise retry floors; uneven ones use ordinary deadlines.
+      case when b=1 or (b=4 and $3=$4) then edge when b=4 then now()+interval '30 seconds' end,
+      case when b=4 and $3=$4 then now()+interval '1 day' end,
       case when b in (2,5) then gen_random_uuid() end,
-      case when b=2 then edge when b=5 then now()+interval '1 day' end,
+      case when b=2 then edge when b=5 then now()+interval '60 seconds' end,
       case when b=3 then 'settled' else 'pending' end::integration_delivery_status,
       case when b=3 then now() end,
       case when b=3 then 'ignored' end::integration_decision
@@ -335,6 +336,7 @@ export async function measureDeliveryClaim<T>(
   claim: () => Promise<T>,
   hits: 0 | 1,
   requestRemote?: string,
+  after?: string,
 ) {
   const { instrumentPostgresPool } = await import("./postgres");
   const recorder = instrumentPostgresPool(session.db.$client, { captureParameters: () => true });
@@ -368,11 +370,16 @@ export async function measureDeliveryClaim<T>(
     expect(nodes(plan).some((n) => n["Node Type"] === "LockRows")).toBe(false);
     expect(visits).toBeLessThanOrEqual(64);
     if (range) {
-      // A fresh job sees only the target in its ascending and descending windows.
-      expect(plan["Actual Rows"]).toBe(2 * hits);
+      if (after) {
+        expect(q.parameters).toContain("front");
+        expect(q.parameters).toContain(after);
+        expect(q.sql).toContain(",id)>(");
+      }
+      const rawRows = (after ? 3 : 2) * hits;
+      expect(plan["Actual Rows"]).toBe(rawRows);
       expect(
         countVisits(scans.filter((n) => n["Relation Name"] === "integration_inbox")),
-      ).toBeLessThanOrEqual(2 * hits);
+      ).toBeLessThanOrEqual(rawRows);
     }
   }
   return result;
