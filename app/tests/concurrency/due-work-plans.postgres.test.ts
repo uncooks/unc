@@ -28,6 +28,7 @@ import { runtimeSlotWakeCandidatesSql } from "@/server/task-state/runtime-slot-w
 import { scaffoldTask } from "../helpers/fixtures";
 import { seedSchedulerRuntime } from "../helpers/scheduler-foundation";
 import {
+  relationCatalog,
   duePlanViolations,
   expectBoundedScans,
   nodes,
@@ -182,17 +183,6 @@ function guardRulesFor(
         }
       : {}),
   };
-}
-
-async function relationCatalog(client: Client): Promise<DuePlanRules["relations"]> {
-  const { rows } = await client.query<{ relation: string; cols: [string, string][] }>(`
-    SELECT (CASE WHEN n.oid = pg_my_temp_schema() THEN 'pg_temp' ELSE n.nspname END) || '.' || t.relname AS relation,
-      json_agg(json_build_array(a.attname, format_type(a.atttypid, NULL)) ORDER BY a.attnum) AS cols
-    FROM pg_class t JOIN pg_namespace n ON n.oid = t.relnamespace
-    JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum > 0 AND NOT a.attisdropped
-    WHERE t.relkind IN ('r','p','m') AND n.nspname NOT IN ('pg_catalog','information_schema')
-    GROUP BY n.oid, n.nspname, t.relname, t.oid`);
-  return new Map(rows.map(({ relation, cols }) => [relation, new Map(cols)]));
 }
 
 interface ForeignKeyIndexRow {
