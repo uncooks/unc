@@ -7,6 +7,7 @@ import {
   machineGrant,
   machineReceiptSchema,
   saveMachineReceipt,
+  needsMachineDelivery,
 } from "./machine-progress";
 import { lockPinnedCiProjection } from "./ci-handoff";
 import { and, arrayContains, eq, isNull, sql } from "drizzle-orm";
@@ -435,7 +436,9 @@ async function serve(db: AppDb, id: string, taskId: string) {
         .select({ id: inbox.id })
         .from(inbox)
         .where(
-          sql`${inbox.accountId}=${input.accountId} AND ${inbox.accessTarget}#>'{frozen,recipients}' @> ${JSON.stringify([{ taskId, disposition: "pending" }])}::jsonb AND (${inbox.createdAt},${inbox.id}) < (${input.createdAt},${input.id}::uuid)`,
+          sql`${inbox.accountId}=${input.accountId}
+            AND ${inbox.accessTarget}#>'{frozen,recipients}' @> '[{"disposition":"pending"}]'::jsonb
+            AND ${inbox.accessTarget}#>'{frozen,recipients}' @> ${JSON.stringify([{ taskId, disposition: "pending" }])}::jsonb AND (${inbox.createdAt},${inbox.id}) < (${input.createdAt},${input.id}::uuid)`,
         )
         .limit(1);
       if (earlier) return null;
@@ -501,7 +504,7 @@ async function serve(db: AppDb, id: string, taskId: string) {
   return !!result;
 }
 
-export async function deliverMachineCi(db: AppDb, id: string) {
+export async function deliverMachineCi(db: AppDb, id: string, scheduled = false) {
   const [row] = await machineTransaction(db, (tx) => readWork(tx, id));
   if (!row) return 0;
   let count = 0;
@@ -512,6 +515,18 @@ export async function deliverMachineCi(db: AppDb, id: string) {
       (await serve(db, id, recipient.taskId))
     )
       count++;
+  if (scheduled)
+    await machineTransaction(db, async (tx) => {
+      const [current] = await readWork(tx, id).for("update", { noWait: true });
+      if (!current) return;
+      const m = machineReceiptSchema.parse(current.inbox.accessTarget.frozen);
+      if (needsMachineDelivery(m)) {
+        await tx
+          .update(work)
+          .set({ dueAt: sql`clock_timestamp()+interval '30 seconds'` })
+          .where(and(eq(work.id, id), sql`${work.dueAt}<=clock_timestamp()`));
+      } else await saveMachineReceipt(tx, current.inbox, current.delivery, m);
+    });
   return count;
 }
 

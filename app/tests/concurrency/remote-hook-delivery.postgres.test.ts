@@ -1,3 +1,7 @@
+import { machineHistory, machinePlans, machineProbes } from "../helpers/machine-plans";
+import { createForgeMachineJobs } from "@/server/integrations/forge/machine-jobs";
+import { createForgeMachine as scheduledMachine } from "@/server/integrations/forge/machine";
+import { executeDueWorkItem as executeMachine } from "@/server/scheduler/due-work";
 import { readEnvelope } from "@/server/git/remote-hook-delivery";
 import {
   expectMailboxRanges,
@@ -5069,6 +5073,304 @@ describePostgres("remote webhook transport", () => {
       ]);
     }
 
+    it.each([100, 10000])(
+      "bounded Forge reached signed release and retention over %i unrelated observations",
+      async (size) => {
+        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+        const { b } = await preparePinnedPrOwner("comment.created", headSha);
+        await publishPinnedPrFollowup(b, "release", true);
+        await first.query(
+          "update project_subscriptions set enabled=false where 'github.tag'=any(event_types)",
+        );
+        const s = scheduler();
+        consumer = s.machine.consumer;
+        expect((await signedDirect(b, "tag", githubTag(), "push")).status).toBe(200);
+        await s.tick("tags");
+        expect((await signedDirect(b, "release", githubRelease(), "release")).status).toBe(200);
+        const { tagEvidenceNeeded, tagObservations } =
+          await import("@/server/integrations/forge/tag-stage");
+        const [tag] = await first.db
+          .select()
+          .from(integrationInbox)
+          .where(eq(integrationInbox.eventType, "github.tag.state"));
+        await machineHistory(first, accountId, size);
+        const [unreferenced] = await first.db
+          .select()
+          .from(integrationInbox)
+          .where(eq(integrationInbox.occurrenceId, "2"));
+        async function inspect() {
+          for (const lane of ["tags", "direct", "facts", "reservations", "delivery"])
+            await s.claim(lane);
+          await second.db.transaction(async (tx) => {
+            expect(await tagObservations(tx, b.target, "absent")).toEqual([]);
+            expect(await tagEvidenceNeeded(tx, must(tag, "signed tag"))).toBe(true);
+            expect(await tagEvidenceNeeded(tx, must(unreferenced, "absent route"))).toBe(false);
+          });
+        }
+        const baseline = await machinePlans(second, inspect);
+        await first.query(machineProbes);
+        const indexed = await machinePlans(second, async () => {
+          await inspect();
+          const before = operations.length;
+          expect(await s.tick("tags")).toHaveLength(1);
+          expect(
+            operations.slice(before).filter((o) => o.op.type === "resolveTagCommit"),
+          ).toHaveLength(2);
+        });
+        console.info("Forge release plans", { size, baseline, indexed });
+        for (const key of ["discovery", "observations", "retention"]) {
+          expect(indexed[key], key).toBeDefined();
+          if (size > 100) expect(indexed[key], key).toBeLessThan(200);
+        }
+      },
+    );
+    function scheduler() {
+      const machine = scheduledMachine(second.db, { upgrade: () => Promise.resolve() });
+      const api = createForgeMachineJobs(second.db, machine);
+      const job = (lane: string) =>
+        must(
+          api.jobs.find((j) => j.name === "forge-pinned-" + lane),
+          lane,
+        );
+      const claim = (lane: string, limit = 4) => job(lane).claim(second.db, { limit });
+      async function tick(lane: string) {
+        const items = await claim(lane);
+        for (const item of items)
+          expect(await executeMachine(job(lane), item)).toEqual({ next: null });
+        return items;
+      }
+      return { job, claim, tick, api, machine };
+    }
+    it("bounded Forge restart reclaims direct and CI leases; tags wait for reconnect", async () => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const healthy = await stageHealthyTagAndCi(true);
+      await first.query(
+        "update webhook_deliveries set next_attempt_at=to_timestamp(1) where status='failed'",
+      );
+      await first.query(
+        "update forge_ci_head_states set claim_token=gen_random_uuid(),claim_until=to_timestamp(1),due_at=null",
+      );
+      const s = scheduler();
+      expect(await s.tick("direct")).toHaveLength(1);
+      expect(await first.query("select status from webhook_deliveries")).toEqual([
+        { status: "done" },
+      ]);
+      const [runtime] = await first.query<{ status: string }>(
+        "select status from runtimes where id=$1",
+        [runtimeId],
+      );
+      await first.query("update runtimes set status='idle' where id=$1", [runtimeId]);
+      for (const lane of [
+        "tags",
+        "ciLease",
+        "ci",
+        "direct",
+        "delivery",
+        "deliveryLease",
+        "reservations",
+        "facts",
+        "parked",
+        "retention",
+      ])
+        expect(await s.claim(lane), lane).toEqual([]);
+      await first.query("update runtimes set status=$2 where id=$1", [
+        runtimeId,
+        must(runtime, "runtime").status,
+      ]);
+      const fresh = scheduler();
+      expect(await fresh.tick("tags")).toHaveLength(1);
+      expect(await fresh.tick("ciLease")).toHaveLength(1);
+      await expectHealthyTagAndCi(healthy);
+      await first.query(
+        "update webhook_deliveries set created_at=now()-interval '25 hours', completed_at=now()-interval '24 hours'",
+      );
+      expect(await fresh.tick("retention")).toHaveLength(1);
+      expect(await first.query("select id from webhook_deliveries")).toHaveLength(0);
+    });
+
+    it("bounded Forge CI admits a later capable account ahead of sleeping readers", async () => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      await stageHealthyTagAndCi();
+      const sleep = await createTestRuntime(first.db, { accountId: "sleeping" });
+      await first.query(
+        "update runtimes set status='idle',capabilities=(select capabilities from runtimes where id=$1) where id=$2",
+        [runtimeId, sleep.runtimeId],
+      );
+      await first.query(
+        `insert into forge_ci_head_states(account_id,provider,host,forge_repo_id,head_sha,authority,project_ids,due_at)
+        select 'sleeping',provider,host,forge_repo_id,md5(n::text)||'12345678',authority,project_ids,to_timestamp(0)
+        from forge_ci_head_states cross join generate_series(1,6)n where account_id=$1`,
+        [accountId],
+      );
+      const s = scheduler();
+      expect(await s.tick("ci")).toHaveLength(1);
+      expect(operations.filter(({ op }) => op.type === "readCommitChecks")).toHaveLength(1);
+      expect(await s.claim("ci")).toEqual([]);
+    });
+
+    it("bounded Forge sleeping signed proofs do not occupy a ready slot", async () => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const { b } = await stageHealthyTagAndCi();
+      const s = scheduler();
+      consumer = s.machine.consumer;
+      for (let n = 0; n < 6; n++) {
+        const tag = "v" + (n + 2);
+        expect(
+          (
+            await signedDirect(
+              b,
+              tag,
+              {
+                ref: "refs/tags/" + tag,
+                after: headSha,
+                project: { id: 100, web_url: b.target.repoUrl },
+                checkout_sha: headSha,
+              },
+              "Tag Push Hook",
+            )
+          ).status,
+        ).toBe(200);
+      }
+      await first.query("update runtimes set status='idle'");
+      expect(await s.claim("tags")).toEqual([]);
+      const [last] = await first.query<{ id: string }>(
+        `update integration_inbox set access_target=jsonb_set(jsonb_set(access_target,'{frozen,failed}','1'),'{frozen,due}','100') where payload->>'tag'='v7' returning id`,
+      );
+      expect(await s.tick("tags")).toMatchObject([{ id: must(last, "expired").id }]);
+      expect(await s.claim("tags")).toEqual([]);
+    });
+    it("bounded Forge discards late discovery after abort and wraps maintenance under arrivals", async () => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      await stageHealthyTagAndCi();
+      await first.query(
+        "update webhook_deliveries set created_at=to_timestamp(4),completed_at=to_timestamp(4)",
+      );
+      await first.query(`insert into webhook_deliveries(id,scope,delivery_id,event,body_sha256,status,created_at,completed_at)
+      select 'old'||n,'app','old'||n,'push',repeat('0',64),'done',to_timestamp(2),to_timestamp(2) from generate_series(1,10000)n`);
+      const s = scheduler();
+      const job = s.job("retention");
+      const held = await second.db.$client.connect();
+      const abort = new AbortController();
+      const late = job.claim(second.db, { limit: 1 }, abort.signal);
+      abort.abort();
+      try {
+        expect(await job.claim(first.db, { limit: 1 })).toEqual([]);
+        await first.query(`insert into webhook_deliveries(id,scope,project_id,remote_id,delivery_id,event,body_sha256,status,created_at,completed_at)
+        select 'behind',scope,project_id,remote_id,'behind',event,body_sha256,status,to_timestamp(1),to_timestamp(1) from webhook_deliveries where scope='remote'`);
+        s.api.committed("retention", "behind");
+      } finally {
+        held.release();
+      }
+      await expect(late).rejects.toThrow();
+      expect(await s.claim("retention", 1)).toMatchObject([{ id: "behind", source: "hint" }]);
+      for (let n = 2; n <= 313; n++) {
+        if (n % 50 === 0)
+          await first.query(
+            "insert into webhook_deliveries(id,scope,delivery_id,event,body_sha256,status,created_at,completed_at) values ($1,'app',$1,'push',repeat('0',64),'done',to_timestamp(6),to_timestamp(6))",
+            ["arrival" + n],
+          );
+        const page = await s.claim("retention");
+        expect(page, n.toString()).toHaveLength(n === 313 ? 1 : 0);
+      }
+      expect(await s.claim("retention")).toMatchObject([{ id: "behind", source: "page" }]);
+    }, 60000);
+    it("bounded Forge offline expired proof settles without a provider", async () => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      await stageHealthyTagAndCi();
+      await first.query("update runtimes set status='idle'");
+      await first.query(
+        "update integration_inbox set access_target=jsonb_set(access_target,'{frozen,failed}','1') where event_type='gitlab.tag.state'",
+      );
+      const reads = operations.length;
+      expect(await scheduler().tick("tags")).toHaveLength(1);
+      expect(operations).toHaveLength(reads);
+      expect(
+        await first.query(
+          "select access_target#>>'{frozen,refusal}' reason from integration_inbox where event_type='gitlab.tag.state'",
+        ),
+      ).toEqual([{ reason: "tag_proof_expired" }]);
+    });
+
+    it.each([100, 10000])(
+      "bounded Forge reservation recovers an orphan only after loss of the pending binding among %i other receipts",
+      async (size) => {
+        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+        await stageHealthyTagAndCi(true);
+        const s = scheduler();
+        expect(await s.tick("reservations")).toHaveLength(0);
+        await first.query(
+          "update webhook_deliveries set status='done', completed_at=clock_timestamp(),last_error='rejected'",
+        );
+        await first.query(
+          `insert into webhook_deliveries(id,scope,project_id,remote_id,delivery_id,event,body_sha256,status,next_attempt_at,retry_repo_snapshot)
+        select 'else'||n,scope,project_id,remote_id,'else'||n,event,body_sha256,'failed',now()+interval '1 hour',
+          jsonb_build_object('forgeRouting',jsonb_build_object('machine',jsonb_build_object('binding',gen_random_uuid())))
+        from webhook_deliveries cross join generate_series(1,$1::int)n where scope='remote'`,
+          [size],
+        );
+        await first.query("analyze webhook_deliveries");
+        const baseline = await machinePlans(second, async () => {
+          expect(await scheduler().claim("reservations")).toHaveLength(1);
+        });
+        await first.query(machineProbes);
+        const indexed = await machinePlans(second, async () => {
+          expect(await s.tick("reservations")).toHaveLength(1);
+        });
+        console.info("Forge binding plans", { size, baseline, indexed });
+        if (size > 100) expect(indexed.discovery).toBeLessThan(200);
+        expect(await s.claim("reservations")).toHaveLength(0);
+        expect(
+          await first.query(
+            "select access_target#>>'{frozen,refusal}' reason from integration_inbox where event_type='gitlab.tag.state'",
+          ),
+        ).toEqual([{ reason: "lost_admission" }]);
+      },
+    );
+
+    it("bounded Forge rechecks a contended middle direct receipt at one free slot", async () => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      await stageHealthyTagAndCi(true);
+      const [row] = await first.query<{ id: string }>(
+        "update webhook_deliveries set next_attempt_at=to_timestamp(5) returning id",
+      );
+      const id = must(row, "direct").id;
+      await first.query(
+        `insert into webhook_deliveries(id,scope,project_id,remote_id,delivery_id,event,body_sha256,status,next_attempt_at)
+      select 'busy'||n,scope,project_id,remote_id,'busy'||n,event,body_sha256,'failed',to_timestamp(case when n<=45 then 1 else 9 end)
+      from webhook_deliveries cross join generate_series(1,90)n where id=$1`,
+        [id],
+      );
+      const s = scheduler();
+      s.api.committed("direct", id);
+      const item = must((await s.claim("direct", 1))[0], "hint");
+      expect(item.id).toBe(id);
+      const locker = await env.session("locked");
+      await locker.query("begin");
+      try {
+        await locker.query("select id from webhook_deliveries where id=$1 for update", [id]);
+        expect(await executeMachine(s.job("direct"), item)).toEqual({ next: null });
+      } finally {
+        await locker.query("rollback");
+      }
+      for (let i = 0; i < 5; i++) {
+        await first.query(
+          `insert into webhook_deliveries(id,scope,project_id,remote_id,delivery_id,event,body_sha256,status,next_attempt_at)
+          select $2,scope,project_id,remote_id,$2,event,body_sha256,'failed',to_timestamp(10)
+          from webhook_deliveries where id=$1`,
+          [id, "fresh" + i],
+        );
+        s.api.committed("direct", "fresh" + i);
+        const [candidate] = await s.claim("direct", 1);
+        if (candidate?.id === id) {
+          expect(candidate.source).toBe("retry");
+          expect(await executeMachine(s.job("direct"), candidate)).toEqual({ next: null });
+          break;
+        }
+      }
+      expect(await first.query("select status from webhook_deliveries where id=$1", [id])).toEqual([
+        { status: "done" },
+      ]);
+    });
     async function stageHealthyTagAndCi(defer = false) {
       const { reconcilePinnedCiDemand } = await import("@/server/integrations/forge/ci-demand");
       const { b, taskId } = await gitlabReleaseOwner();
@@ -5207,11 +5509,13 @@ describePostgres("remote webhook transport", () => {
         "select id from integration_inbox where event_type='gitlab.release.state'",
       );
       expect(await m.tags.claim(must(proof, "proof").id)).toBeUndefined();
+      expect(await scheduler().claim("tags")).toEqual([]);
       await m.tags.drain();
       expect(await wake()).toBe(true);
       await first.query("update project_subscriptions set enabled=false");
       expect(await wake()).toBe(false);
       const reads = operations.length;
+      expect(await scheduler().tick("tags")).toHaveLength(1);
       await m.tags.drain();
       expect(operations).toHaveLength(reads);
       expect(

@@ -120,7 +120,6 @@ async function attemptEvidence(
   prs: Artifact[],
   hints: Artifact[],
   branches: Artifact[],
-  pushes: (typeof gitPushRequests.$inferSelect)[],
 ) {
   const taskId = task.id;
   const [link] = await submittedHeadAttempts(tx, sha, [pin.projectId], taskId);
@@ -157,7 +156,15 @@ async function attemptEvidence(
     if (task.codeTarget) return null;
     const branch = item.snapshotBranch;
     const evidence =
-      pushes.some((p) => p.branch === branch && p.headSha?.toLowerCase() === sha) ||
+      (
+        await tx
+          .select({ id: gitPushRequests.id })
+          .from(gitPushRequests)
+          .where(
+            and(pinnedPush(taskId, pin, branch), sql`lower(${gitPushRequests.headSha})=${sha}`),
+          )
+          .limit(1)
+      ).length > 0 ||
       branches.some((a) => a.refData.branch === branch) ||
       prs.some((a) => a.refData.headBranch === branch);
     return evidence ? { link, designation: null, pr: null } : null;
@@ -250,6 +257,17 @@ export function pinnedMrs(owners: PinnedOwner[]) {
   return [...new Set(numbers)].sort((a, b) => a - b);
 }
 
+function pinnedPush(taskId: string, pin: Coordinates, branch: string) {
+  return and(
+    eq(gitPushRequests.taskId, taskId),
+    eq(gitPushRequests.projectId, pin.projectId),
+    eq(gitPushRequests.state, "succeeded"),
+    eq(gitPushRequests.branch, branch),
+    eq(gitPushRequests.gitProvider, pin.provider),
+    eq(gitPushRequests.forgeRepoId, pin.forgeRepoId),
+    sql`lower(substring(${gitPushRequests.repoUrl} from '^https?://[^/]+'))=${new URL(pin.repoUrl).origin}`,
+  );
+}
 const pushOnPin = sql`p.project_id=r.project_id AND p.state='succeeded'
   AND p.git_provider=r.git_provider AND p.forge_repo_id=r.forge_repo_id
   AND lower(substring(p.repo_url from '^https?://[^/]+'))=lower(substring(r.repo_url from '^https?://[^/]+'))`;
@@ -497,21 +515,6 @@ export async function lockedCiOwners(
     const target = task.codeTarget;
     const matches = !target || sameForgeSource(source, frozenForgeSource(target.repository));
     // Rank before filtering by SHA: a later landing on this branch displaces push-only demand.
-    const pushes = (
-      await tx
-        .select()
-        .from(gitPushRequests)
-        .where(
-          and(
-            eq(gitPushRequests.taskId, task.id),
-            eq(gitPushRequests.projectId, pin.projectId),
-            eq(gitPushRequests.state, "succeeded"),
-            eq(gitPushRequests.gitProvider, pin.provider),
-            eq(gitPushRequests.forgeRepoId, pin.forgeRepoId),
-          ),
-        )
-        .orderBy(desc(gitPushRequests.createdAt), desc(gitPushRequests.id))
-    ).filter((p) => new URL(p.repoUrl).origin === new URL(pin.repoUrl).origin);
     const agentQuery = tx
       .select({ id: agents.id, branch: agents.branchName, current: branchAtHeadSql(sha) })
       .from(agents)
@@ -520,7 +523,14 @@ export async function lockedCiOwners(
     const [agent] = await (display
       ? agentQuery
       : agentQuery.for("share", { of: agents, noWait: true }));
-    const latest = pushes.find((p) => p.branch === agent?.branch);
+    const [latest] = agent?.branch
+      ? await tx
+          .select()
+          .from(gitPushRequests)
+          .where(and(pinnedPush(task.id, pin, agent.branch)))
+          .orderBy(desc(gitPushRequests.createdAt), desc(gitPushRequests.id))
+          .limit(1)
+      : [];
     const branch =
       matches && agent?.current && (!target || target.branch === agent.branch)
         ? agent.branch
@@ -538,7 +548,7 @@ export async function lockedCiOwners(
         ? branchEvidence.filter((a) => a.refData.branch === branch && a.agentId === agent?.id)
         : [];
     const candidate = matches
-      ? await attemptEvidence(tx, task, pin, sha, prs, hints, branchEvidence, pushes)
+      ? await attemptEvidence(tx, task, pin, sha, prs, hints, branchEvidence)
       : null;
     const attempt = candidate?.deferred ? null : candidate;
     if (candidate?.deferred) deferred.push(candidate.link);

@@ -74,6 +74,7 @@ import {
   StaleCiRead,
 } from "./ci-settle";
 
+type Preflight = "access" | "refresh" | "rearm" | "claim" | "scheduled";
 const table = "forge_ci_head_states";
 export interface Claim {
   row: ForgeCiHeadState;
@@ -129,13 +130,7 @@ async function update(tx: Tx, id: string, fields: PgUpdateSetSource<typeof heads
 }
 
 /** Refresh before the generic blocked-work filter, including heads without a due date. */
-async function preflight(
-  tx: Tx,
-  id: string,
-  rearmOnly: boolean,
-  now?: Date,
-  refresh = false,
-): Promise<Claim | null> {
+async function preflight(tx: Tx, id: string, mode: Preflight, now?: Date): Promise<Claim | null> {
   const [sample] = await tx.select().from(heads).where(eq(heads.id, id));
   if (!sample) return null;
   await lockRemoteCoverage(tx, sample.accountId);
@@ -145,15 +140,7 @@ async function preflight(
       ? (await lockedCiOwners(tx, sample, "retain")).liveWitness
       : false;
   const publish = await lockPinnedCiProjection(tx, [sample]);
-  const result = await schedule(
-    tx,
-    sample,
-    owners,
-    liveWitness || retained,
-    rearmOnly,
-    now,
-    refresh,
-  );
+  const result = await schedule(tx, sample, owners, liveWitness || retained, mode, now);
   await publish();
   return result;
 }
@@ -163,16 +150,16 @@ async function schedule(
   sample: ForgeCiHeadState,
   owners: PinnedOwner[],
   liveWitness: boolean,
-  rearmOnly: boolean,
-  now: Date | undefined,
-  refresh: boolean,
+  mode: Preflight,
+  now?: Date,
 ) {
+  const rearmOnly = mode !== "claim" && mode !== "scheduled";
   const { id } = sample;
   const [row] = await tx
     .select()
     .from(heads)
     .where(eq(heads.id, id))
-    .for("update", { skipLocked: true });
+    .for("update", mode === "access" ? { noWait: true } : { skipLocked: true });
   const at = await dueWorkTime(tx, now);
   if (
     !row ||
@@ -193,6 +180,7 @@ async function schedule(
       (!obsoleteClock &&
         row.pendingSince !== null &&
         at.getTime() >= row.pendingSince.getTime() + CI_PENDING_STALL_MS));
+  if (mode === "access" && blocked && stopped && !row.dueAt) return null;
   const interrupted =
     !stopped &&
     row.provider === "gitlab" &&
@@ -204,7 +192,7 @@ async function schedule(
     (row.terminalDemand || (await signedHints(tx, row)).length > 0);
   const outstanding =
     interrupted ||
-    (refresh &&
+    (mode === "refresh" &&
       !stopped &&
       !(
         restarting() &&
@@ -246,7 +234,7 @@ async function schedule(
     return null;
   }
   if (!liveWitness) {
-    if (restarting()) return null;
+    if (restarting() && mode !== "scheduled") return null;
     await update(tx, id, {
       dueAt: null,
       eligibleCheckedAt: null,
@@ -402,7 +390,12 @@ function bindCiClaim({ row, owners, fence }: Claim, phase: "reader" | "resume") 
   });
 }
 
-async function run(db: AppDb, claim: Claim, write: PinnedCiReceiptWriter): Promise<DueWorkOutcome> {
+async function run(
+  db: AppDb,
+  claim: Claim,
+  write: PinnedCiReceiptWriter,
+  scheduled = false,
+): Promise<DueWorkOutcome> {
   const { row, reader, owners, fence } = claim;
   bindCiClaim(claim, "reader");
   const client = () => pinnedCiProvider(db, reader, fence);
@@ -427,6 +420,16 @@ async function run(db: AppDb, claim: Claim, write: PinnedCiReceiptWriter): Promi
           const result = await settlePinnedCi(db, claim, read, client, write);
           read.retry?.();
           settlement.covered = result.covered;
+          // A covered poll still needs the safety read when a later webhook is lost.
+          if (
+            scheduled &&
+            result.covered &&
+            !("retryable" in result.next) &&
+            result.next.next === null &&
+            read.inventory.status === "ok"
+          ) {
+            return { ...result.next, next: new Date(+(await dueWorkTime(db)) + 30000) };
+          }
           return result.next;
         } catch (error) {
           if (error instanceof Error && isRuntimeAbsentError(error))
@@ -604,12 +607,13 @@ async function restoreDemand(
 /** @public Disposable, exclusively owned lane. Not registered with the live scheduler. */
 export function pinnedCiJob(db: AppDb, write: PinnedCiReceiptWriter) {
   return {
-    refresh: (id: string) =>
-      machineTransaction(db, (tx) => preflight(tx, id, true, undefined, true)),
-    rearm: (id: string) => db.transaction((tx) => preflight(tx, id, true)),
+    refresh: (id: string) => machineTransaction(db, (tx) => preflight(tx, id, "refresh")),
+    rearm: (id: string) => db.transaction((tx) => preflight(tx, id, "rearm")),
+    access: (tx: Tx, id: string) => preflight(tx, id, "access"),
+    scheduledClaim: (id: string) => machineTransaction(db, (tx) => preflight(tx, id, "scheduled")),
     claim: (id: string, now?: Date) =>
-      machineTransaction(db, (tx) => preflight(tx, id, false, now)),
-    run: (claim: Claim) => run(db, claim, write),
+      machineTransaction(db, (tx) => preflight(tx, id, "claim", now)),
+    run: (claim: Claim, scheduled = false) => run(db, claim, write, scheduled),
     async complete(claim: Claim, outcome: DueWorkOutcome, group?: RecoveryGroup) {
       if (deferredRead.has(outcome)) return restoreDemand(db, claim, outcome);
       const finish = (tx: Tx) => complete(tx, claim, outcome);

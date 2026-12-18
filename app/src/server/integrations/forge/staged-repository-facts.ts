@@ -699,7 +699,7 @@ async function freezeRecipients(
   return recipients;
 }
 
-export async function recoverMachineFacts(db: AppDb) {
+export async function recoverMachineFacts(db: AppDb, id?: string) {
   const rows = await db
     .select({ id: inbox.id, access: inbox.accessTarget })
     .from(inbox)
@@ -707,6 +707,7 @@ export async function recoverMachineFacts(db: AppDb) {
       and(
         eq(inbox.connectionKey, FORGE_STAGED_FACT_CONNECTION_KEY),
         pending(),
+        id !== undefined ? eq(inbox.id, id) : undefined,
         sql`${inbox.accessTarget}#>'{frozen,machine}' is not null`,
       ),
     )
@@ -734,7 +735,7 @@ export async function recoverMachineFacts(db: AppDb) {
         const copies = JSON.stringify(m.copies);
         const { rows } = await tx.execute(sql`select 1 from webhook_deliveries d
         where d.status <> 'done' and d.retry_gave_up_at is null and
-          d.scope='remote' and d.remote_id=${ref.remoteId} and ${copies}::jsonb ? (d.retry_repo_snapshot#>>'{forgeRouting,machine,binding}') limit 1`);
+          d.scope='remote' and d.remote_id=${ref.remoteId} and (d.retry_repo_snapshot#>>'{forgeRouting,machine,binding}') =any(array(select jsonb_array_elements_text(${copies}::jsonb))) limit 1`);
         if (!rows.length) {
           m.state = "discarded";
           await tx

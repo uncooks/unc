@@ -254,7 +254,7 @@ export async function requestReady(tx: Tx, r: RequestProof) {
   return !!row;
 }
 
-export async function pollRequest(db: AppDb, id: string) {
+export async function pollRequest(db: AppDb, id: string, scheduled = false) {
   const claim = await machineTransaction(db, async (tx) => {
     if (restarting()) {
       const [scope] = await tx
@@ -386,7 +386,12 @@ export async function pollRequest(db: AppDb, id: string) {
         if (!next) throw new CoverageChangedError();
         const successorId = await armRequest(tx, next, true);
         if (!successorId) throw new CoverageChangedError();
-        successor = { id: successorId, request: next };
+        if (scheduled) {
+          if (!isDeepStrictEqual(moved.pin, owner.pin)) throw new CoverageChangedError();
+          const { demandPinnedCi } = await import("./ci-demand");
+          if (!(await demandPinnedCi(tx, { taskId: r.taskId, artifactId: artifact.id, sha })))
+            throw new CoverageChangedError();
+        } else successor = { id: successorId, request: next };
       }
       let core, terminal;
       if (retargeted) {
@@ -557,7 +562,7 @@ export async function pollRequest(db: AppDb, id: string) {
     if (result.core) await publishProjectWebhookResult(db, result.core);
     if (result.terminal)
       await publishProviderTerminalResult(db, result.terminal.input, result.terminal.applied);
-    if (advanced && r.artifactId && !owner.linked) {
+    if (!scheduled && advanced && r.artifactId && !owner.linked) {
       const { demandPinnedCi } = await import("./ci-demand");
       const next = result.successor;
       bindClaim(async (tx) => {
