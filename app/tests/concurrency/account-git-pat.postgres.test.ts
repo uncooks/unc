@@ -13275,7 +13275,7 @@ describePostgres("account Git PAT authority races", () => {
     return { admin, witness, original, stored };
   }
 
-  it("bounded Forge restores only the original undated PAT attachment on All to Selected", async () => {
+  async function migratedPatPollFixture(coverage: "undated" | "refreshed") {
     vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const { db } = writer;
     const { taskId, projectId } = await scaffoldTask(db, {
@@ -13284,6 +13284,14 @@ describePostgres("account Git PAT authority races", () => {
       withWorker: false,
     });
     const { admin, original } = await migratedPat(projectId);
+    if (coverage === "refreshed") {
+      await refreshGitPat(db, admin);
+      const { row } = await snapshot(admin.integrationId);
+      if (!row) throw Error("missing original PAT");
+      expect(gitPatCoverageSchema.parse(row.coverage)[0]?.verifiedAt).toEqual(expect.any(String));
+      admin.lifecycleRevision = row.lifecycleRevision;
+      await setGitPatAccess(db, { ...admin, access: { mode: "all_projects" } });
+    }
     const { remoteId } = original;
     const { consumeRemoteHookChanges } = await import("@/server/git/remote-hook-jobs");
     const { observeRemoteAutomationAnchor } = await import("@/server/git/remote-connection");
@@ -13309,9 +13317,6 @@ describePostgres("account Git PAT authority races", () => {
     });
     expect(await readerFor()).toMatchObject({ integrationId: admin.integrationId });
     expect(await db.transaction((tx) => admitEvidence(tx, { taskId, artifactId, sha }))).toBe(true);
-    const sibling = await pinnedFixture("gitlab", { otherToken: true, head: later, mr: 8 });
-    const siblingPoll = await armFixtureRequest(sibling, later);
-    await consumeRemoteHookChanges(db, 100);
     const deadlines = () =>
       writer.query(
         `select h.due_at is not null ci,d.due_at is not null poll
@@ -13320,6 +13325,48 @@ describePostgres("account Git PAT authority races", () => {
        where i.task_id=$1 and i.connection_key='forge_machine:request:v1' and d.status='pending'`,
         [taskId],
       );
+    const consume = () => consumeRemoteHookChanges(db, 100);
+    return { admin, db, projectId, remoteId, readerFor, deadlines, consume };
+  }
+
+  it("bounded Forge restores refreshed original PAT priority after All leaves two ambiguous readers", async () => {
+    const { admin, db, projectId, remoteId, readerFor, deadlines, consume } =
+      await migratedPatPollFixture("refreshed");
+    await consume();
+    expect(await deadlines()).toEqual([{ ci: true, poll: true }]);
+    await createGitPat(db, {
+      accountId,
+      actorUserId,
+      gitProvider: "gitlab",
+      repoUrls: [GITLAB_REPO],
+      token: await sign(REPLACEMENT, GITLAB_ORIGIN),
+      access: { mode: "selected_projects", projectIds: [projectId] },
+    });
+    expect(await readerFor()).toBeNull();
+    expect(await consume()).toBe(1);
+    expect(await deadlines()).toEqual([{ ci: false, poll: false }]);
+    await setGitPatAccess(db, {
+      ...admin,
+      accessRevision: 1,
+      access: { mode: "selected_projects", projectIds: [projectId] },
+    });
+    expect(
+      await writer.query(
+        "select kind from integration_change_events where integration_id=$1 and consumed_at is null",
+        [admin.integrationId],
+      ),
+    ).toEqual([{ kind: "access_changed:v1:" + JSON.stringify([remoteId]) }]);
+    expect(await consume()).toBe(1);
+    expect(await readerFor()).toMatchObject({ integrationId: admin.integrationId });
+    expect(await deadlines()).toEqual([{ ci: true, poll: true }]);
+  });
+
+  it("bounded Forge restores only the original undated PAT attachment on All to Selected", async () => {
+    const { admin, db, projectId, readerFor, deadlines, consume } =
+      await migratedPatPollFixture("undated");
+    const sibling = await pinnedFixture("gitlab", { otherToken: true, head: later, mr: 8 });
+    const siblingPoll = await armFixtureRequest(sibling, later);
+    await consume();
     expect(await deadlines()).toEqual([{ ci: true, poll: true }]);
     await holder.query("begin");
     try {
@@ -13331,14 +13378,14 @@ describePostgres("account Git PAT authority races", () => {
       ]);
       await setGitPatAccess(db, { ...admin, access: { mode: "all_projects" } });
       expect(await readerFor()).toBeNull();
-      expect(await consumeRemoteHookChanges(db, 100)).toBe(1);
+      expect(await consume()).toBe(1);
       expect(await deadlines()).toEqual([{ ci: false, poll: false }]);
       await setGitPatAccess(db, {
         ...admin,
         accessRevision: 1,
         access: { mode: "selected_projects", projectIds: [projectId] },
       });
-      expect(await consumeRemoteHookChanges(db, 100)).toBe(1);
+      expect(await consume()).toBe(1);
       expect(await deadlines()).toEqual([{ ci: true, poll: true }]);
       expect(await readerFor()).toMatchObject({ integrationId: admin.integrationId });
       expect((await snapshot(admin.integrationId)).grants).toEqual([{ projectId }]);
