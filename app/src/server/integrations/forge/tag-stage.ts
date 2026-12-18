@@ -376,11 +376,15 @@ export async function recoverTagReservations(db: AppDb) {
     sql`${inbox.accessTarget}#>>'{frozen,state}'='reserved' and ${inbox.accessTarget}#>>'{frozen,completion}' is null`,
   );
   for (const row of await db
-    .select({ id: inbox.id, account: inbox.accountId })
+    .select({
+      id: inbox.id,
+      account: inbox.accountId,
+      project: sql<string>`${inbox.accessTarget}#>>'{frozen,target,projectId}'`,
+    })
     .from(inbox)
     .where(reserved)) {
     await recoverRow(db, async (tx) => {
-      if (!(await lockLiveRemoteCoverage(tx, row.account))) return;
+      if (!(await lockLiveRemoteCoverage(tx, row.account, row.project))) return;
       const [orphan] = await tx
         .select()
         .from(inbox)

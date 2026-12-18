@@ -93,3 +93,82 @@ Before opening ingress, replace scalar App fan-out with exactly one atomic route
 
 - Before enabling the new routes, retire project-level repository, default branch, provider ID, PAT metadata, hook and automation writers in setup, onboarding, project settings, App and bot lifecycle, webhook setup and Forge activation. Switch the remaining reads in metadata, credentials, signing, task and linked checkouts, publications, runtime tools, Forge and CI, delivery, cleanup and deletion. Check fixtures too. Keep the original callback path as a signed entry to its original owner only, never as administration proof.
 - Inventory unbound branch rules, hook queues and journals, incomplete project configuration, project secrets, disconnected task pins and historical checkout evidence before retiring scalar columns. Repair from the exact original evidence, not the current default or a replacement token. Preserve original deletion ownership and lease deadlines. A failed hook with an unknown provider result is not permission to send another create or to delete an unproved target.
+
+## Hosted permission boundary — joint release gate
+
+Do not deploy an intermediate routing configuration. Stop the old writers and confirm
+there are no running tasks or unprocessed receipts. Reject the switch if any live
+per-entry path can reach installation-wide project discovery, grant enumeration,
+or exclusive coverage recovery. In particular, retire the scalar App selector
+(`project-fanout`), project webhook ingest and scalar Forge ingress, project replay,
+scalar authority and state-fact batches, and scalar routing-provider normalization
+(`prepareForgeNormalizationContext` / `eligibleForgeProjects`). The legacy
+missing-ID fallback cannot provide bounded discovery. It is not a fallback for
+the repository-aware receiver, including on original callback URLs.
+
+### Live lock and call map
+
+- **Intake.** Verify the App signature and retain the same signing authority at
+  receipt admission. Use `receiveInstallation` inside the single receipt
+  transaction. Discover attached remotes by account, provider, origin and immutable
+  repository ID, prove grants, then lock and compare the selected owners. Normalize
+  and designate from repository participants only. Keep the final reconcile
+  generation write atomic: concurrent receipts can serialize on that installation
+  row, not on all its project grants. Original and remote callback URLs both go to
+  `machine.receive` with the exact legacy or remote target. Direct receipt repair
+  uses the retained owner and routing snapshot, not rediscovery by account slug.
+- **Recovery.** Installation lease expiry, recovery claims, redelivery admission
+  and response settlement use the receipt's live binding and epoch, claim and
+  deadline. Skip busy bindings during claim; account SHARE and integration KEY
+  SHARE protect receipt work. Keep unbound installation serialization. Failed
+  atomic native intake rolls back; it does not enqueue scalar project replay.
+- **Human work.** Delivery, mutation, held decisions, dead letters, FIFO and owed
+  inputs take the original source key before canonical routing locks. Extend the
+  proof for actual selected destinations, task/receipt owners and retained edits.
+  Recheck successful frozen grants after owner waits and before settlement;
+  refusal and exhaustion do not confer permission to create or deliver.
+- **Start and transport.** Base signing reservation, provider read and settlement
+  use the checkout pin. Credential issue and renewal fence installation token
+  requests. Both coordinator dispatch mark and send require the main and linked
+  checkouts plus the original route, retained edits and exact destination.
+  Assignment and mail recheck after task, state and input locks. Provider/reply
+  sends check source and destination after lease checks. Never retain a database
+  transaction while awaiting a provider response.
+- **Machine work.** Fact recovery, tag reservation/restart, proof and settlement
+  use the signed source and actual birth/owner pins. CI head claim, reader,
+  diagnostics, settlement, expiry and review readiness use repository/head
+  participants. Pinned poll and terminal receipt share exact request, destination,
+  lease and repository checks. Pinned mergeability uses scoped fetch, repository
+  runtime dispatch and settlement. Machine receipt enqueue and input send require
+  the current winner and activation epoch; temporary suspension is retryable.
+  Do not impose human frozen-revision equality on machine recipient grants.
+
+The shared prefix takes account deletion SHARE, applicable session gates, shared
+candidate-creation authority, ordered Git definition KEY SHARE and credential
+locks. Each project needs its own shared access key, including for absent grants,
+and exact Selected primary-key probes. A directory Selected edit takes the
+exclusive project key before NO KEY UPDATE on the integration and compares the
+revision. Different projects can progress; a sibling edit can invalidate a human
+anchor, so a lock proof is not a cached revision. Busy discovery retries or
+refuses, never substitutes a broader credential.
+
+### Exclusive owners outside the entry path
+
+- Candidate creation takes the exclusive account candidate key. Definition,
+  binding, installation sync, disable/remove, reconnect, credential rotation,
+  complete access replacement and All-mode complement changes retain their
+  definition or storage fences. They are not single-project Selected edits.
+- Full coverage remains for remote setup and historical probes, default-branch
+  administration, hook registration, dispatch and cleanup, activation and loop
+  metadata publication, and removal/deletion custody (including deletion replies
+  and staged fact cleanup). Keep these separate from live inbox retries.
+- Non-routed execution, push and linked-user credentials, base provisioning,
+  pinned Result publication, lineage and manual/member archive retain their own
+  broader handoffs. Do not route a pinned poll through manual archive or a routed
+  first launch through non-routed credential admission.
+
+Measure reached statements, including normalization and nested winner reads, on
+the matched build. Exercise held unrelated owners and grants, missing-grant
+insertion and same-target revocation in both orders. A broad scan or lock on a
+surviving path blocks release; do not compensate with a project cap, new storage,
+or an extra provider lookup.

@@ -48,6 +48,7 @@ import { lockHistoricalRead, type HistoricalRead } from "./historical-read";
 import { RuntimeGitProvider } from "./provider";
 import type { ForgeOperationOptions } from "./provider-types";
 import {
+  lockProjectCoverage,
   currentRemoteSelection,
   originalReplySelection,
   finishRemoteFence,
@@ -166,6 +167,19 @@ async function issue(
   if (candidate?.kind === "github_app") {
     const credential = await coverageSource(candidate.kind).issueCredential(db, candidate, {
       ...input,
+      mintFence:
+        input.mintFence ??
+        (anchor.projectId && anchor.remoteId && !options?.deletion
+          ? (send) =>
+              db.transaction(async (tx) => {
+                if (!anchor.projectId) throw new CoverageChangedError();
+                await lockProjectCoverage(tx, anchor.accountId, [anchor.projectId], {
+                  nonWaiting: true,
+                });
+                await finishRemoteFence(tx, anchor, undefined, "read", options);
+                send();
+              })
+          : undefined),
       requirePush: input.op === "push",
     });
     return credential;
@@ -680,10 +694,13 @@ export async function lockExecutionCredentialCoverage(
   accountId: string,
   credentials: readonly { anchor: { accountId: string } }[],
   assertSessionGate: () => Promise<void>,
+  routedProjects?: readonly string[],
 ) {
   if (credentials.some(({ anchor }) => anchor.accountId !== accountId))
     throw new CoverageChangedError();
-  if (credentials.length)
+  if (routedProjects)
+    await lockProjectCoverage(tx, accountId, routedProjects, { sessionGate: assertSessionGate });
+  else if (credentials.length)
     await lockRemoteCoverage(tx, accountId, { sessionGate: assertSessionGate });
   else await assertSessionGate();
 }

@@ -8,7 +8,7 @@ import {
 } from "@/server/db/schema";
 import { busy, retired } from "@/server/git/forge-recovery";
 import { RowLockBusyError } from "@/server/db/row-lock-busy";
-import { lockRemoteCoverage } from "@/server/git/remote-connection";
+import { lockProjectCoverage } from "@/server/git/remote-connection";
 import { forgeAuthorityFailureKey, forgeDueAdmission } from "@/server/git/forge-retry";
 import {
   markUnblockPending,
@@ -45,7 +45,7 @@ export async function pinnedHead(tx: AppDbOrTx, id: string, projection = false) 
     return await tx.transaction(async (child) => {
       const [sample] = await child.select().from(heads).where(eq(heads.id, id));
       if (!sample) return null;
-      await lockRemoteCoverage(child, sample.accountId, { nonWaiting: true });
+      await lockProjectCoverage(child, sample.accountId, [], { nonWaiting: true });
       // Coverage holds the account. A disappearing project invalidates the
       // candidate set. Witnesses on surviving sibling projects remain valid.
       const { owners, liveWitness } = await lockedCiOwners(child, sample, "retain").catch(

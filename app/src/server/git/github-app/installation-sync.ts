@@ -1,3 +1,4 @@
+import { lockGitCoverageChange } from "@/server/git/coverage-gates";
 import { readRegisteredForgeApp } from "@/server/e2e/forge-network";
 import {
   installationLockSql,
@@ -944,6 +945,7 @@ async function applyFetched(
     if (row && row.accountId !== input.bind.accountId) return { kind: "bound_elsewhere" };
     await input.bind.authorize?.(tx);
     if (!row) {
+      await lockGitCoverageChange(tx, input.bind.accountId);
       // The first observation cannot precede authorization of its account.
       // An existing binding already settled its observations independently.
       await recordRepositoryObservationsInTransaction(

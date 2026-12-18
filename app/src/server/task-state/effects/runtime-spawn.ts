@@ -1,3 +1,5 @@
+import { lockForgeStart, ForgeStartDenied } from "@/server/integrations/forge/start-authority";
+import { checkRetainedAccess } from "@/server/git/remote-connection";
 import { assertParkDispatch, preparePendingPark } from "@/server/engine/legacy-park";
 import { RetiredParkSiblingError } from "@/server/runtime/command-errors";
 import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
@@ -867,6 +869,7 @@ async function lockRuntimeStartDispatchOwners(
       .select({
         projectId: tasks.projectId,
         goalTaskId: tasks.goalTaskId,
+        provenance: tasks.integrationProvenance,
         accountId: projects.accountId,
       })
       .from(tasks)
@@ -877,14 +880,19 @@ async function lockRuntimeStartDispatchOwners(
     const expiries = input.launch.repoExpiries ?? [];
     const requireCurrentLinkedSlug =
       input.launch.requireCurrentLinkedSlug ?? input.attempt.firstStart === true;
+    const route = input.attempt.firstStart ? scope.provenance?.forgeStart : undefined;
+    const credentials = spawnCredentialAccounts(expiries);
     await lockExecutionCredentialCoverage(
       tx,
       scope.accountId,
-      spawnCredentialAccounts(expiries),
+      credentials,
       async () => {
         await input.authority.assertHeld(tx);
       },
+      route ? credentials.map((c) => c.anchor.projectId) : undefined,
     );
+    const verifyRoute = route && (await lockForgeStart(tx, input.attempt.taskId, route));
+    if (route && !verifyRoute) throw new ForgeStartDenied();
     await lockNormalWorkAccounts(tx, { accountIds: [scope.accountId] });
     await assertCoverageFences(tx, input.launch.coverageFences ?? []);
     // assertHeld above retains the authority gate; capacity still gets its own fresh row lock.
@@ -1077,8 +1085,8 @@ async function lockRuntimeStartDispatchOwners(
         throw new FirstStartSpawnOwnerStaleError(ownerFence.field);
       }
     }
-    const assertBoundCredentials = () =>
-      assertSpawnRepositoryCredentials(
+    const assertBoundCredentials = async () => {
+      await assertSpawnRepositoryCredentials(
         tx,
         task,
         agent.executionRepo,
@@ -1086,6 +1094,14 @@ async function lockRuntimeStartDispatchOwners(
         input.launch.linkedRepoOwners,
         requireCurrentLinkedSlug,
       );
+      if (input.attempt.firstStart && (route || task.integrationProvenance?.forgeStart)) {
+        if (!verifyRoute?.(task)) throw new ForgeStartDenied();
+        await checkRetainedAccess(
+          tx,
+          credentials.map((c) => c.anchor),
+        );
+      }
+    };
     const committedLaunch = input.attempt.effectiveLaunch;
     if (committedLaunch !== undefined) {
       if (committedLaunch.runtimeId !== runtime.id)

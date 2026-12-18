@@ -28,7 +28,7 @@ import type { AppDb } from "@/server/db/client";
 import { artifacts, forgeCiHeadStates as heads, integrationInbox } from "@/server/db/schema";
 import { formatCiCancelledSummary, formatCiFailureHeader } from "@/server/engine/messages";
 import type { CommitChecks } from "@/server/git/provider-types";
-import { lockRemoteCoverage, finishRemoteFence } from "@/server/git/remote-connection";
+import { lockProjectCoverage, finishRemoteFence } from "@/server/git/remote-connection";
 import type { pinnedCiProvider } from "@/server/git/remote-credentials";
 import { publishProjectWebhookResult } from "@/server/git/webhook-ingest";
 import { armTaskDueWork } from "@/server/scheduler/due-work-producers";
@@ -774,7 +774,7 @@ export async function settlePinnedCi(
     owners.length === 1 &&
     (row.provider === "gitlab" || newEpisode) &&
     (await settleResponse(db, async (tx) => {
-      await lockRemoteCoverage(tx, row.accountId);
+      await lockProjectCoverage(tx, row.accountId, [reader.projectId]);
       const locked = await assertCiRead(tx, reader, fence);
       return (await evaluate(tx, locked)).diagnostics;
     }));
@@ -783,7 +783,7 @@ export async function settlePinnedCi(
     : null;
   try {
     const result = await settleResponse(db, async (tx) => {
-      await lockRemoteCoverage(tx, row.accountId);
+      await lockProjectCoverage(tx, row.accountId, [reader.projectId]);
       const current = await assertCiRead(tx, reader, fence, undefined, undefined, true);
       const {
         held,

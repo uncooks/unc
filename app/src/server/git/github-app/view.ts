@@ -101,18 +101,25 @@ async function refreshInstallationCapabilities(
             app: githubAppIdentity(app),
             checkedAt: new Date().toISOString(),
           });
-          await db
-            .update(accountIntegrations)
-            .set({
-              config: sql`jsonb_set(${accountIntegrations.config}, '{capabilities}', ${JSON.stringify(capabilities)}::jsonb)`,
-            })
-            .where(
-              and(
-                eq(accountIntegrations.id, row.id),
-                eq(accountIntegrations.lifecycleRevision, row.lifecycleRevision),
-                eq(accountIntegrations.config, config.data),
-              ),
-            );
+          await db.transaction(async (tx) => {
+            await tx
+              .select({ id: accountIntegrations.id })
+              .from(accountIntegrations)
+              .where(eq(accountIntegrations.id, row.id))
+              .for("update");
+            await tx
+              .update(accountIntegrations)
+              .set({
+                config: sql`jsonb_set(${accountIntegrations.config}, '{capabilities}', ${JSON.stringify(capabilities)}::jsonb)`,
+              })
+              .where(
+                and(
+                  eq(accountIntegrations.id, row.id),
+                  eq(accountIntegrations.lifecycleRevision, row.lifecycleRevision),
+                  eq(accountIntegrations.config, config.data),
+                ),
+              );
+          });
         } catch {
           // Capability diagnostics do not invalidate healthy installation coverage.
         }

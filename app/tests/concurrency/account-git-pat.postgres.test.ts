@@ -8411,6 +8411,83 @@ describePostgres("account Git PAT authority races", () => {
       await writer.query("select id from result_reviews where decision='provider_merge'"),
     ).toEqual([]);
   });
+  async function underSiblingGrant(f: Fixture, run: () => Promise<void>) {
+    const sibling = randomUUID();
+    await f.db.insert(projects).values({ id: sibling, slug: sibling, accountId });
+    await f.db
+      .insert(accountIntegrationProjects)
+      .values({ accountId, projectId: sibling, accountIntegrationId: f.baseline.integrationId });
+    const held = await env.session("unrelated credential grant");
+    await held.query("begin");
+    try {
+      expect(
+        await held.query(
+          "select project_id from account_integration_projects where project_id=$1 for update",
+          [sibling],
+        ),
+      ).toHaveLength(1);
+      await run();
+    } finally {
+      await held.query("rollback");
+    }
+  }
+
+  it("hosted pinned CI signed failure drains through physical input under sibling grant", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture("gitlab");
+    await f.activate();
+    await f.attempt();
+    const send = await signedPipeline(f);
+    expect(await f.db.$count(integrationInbox)).toBe(0);
+    const before = (await f.read()).demandRevision;
+    await underSiblingGrant(f, async () => {
+      expect((await send(15)).status).toBe(200);
+      const m = machine();
+      const { recoverMachineFacts } =
+        await import("@/server/integrations/forge/staged-repository-facts");
+      await recoverMachineFacts(f.db);
+      expect((await f.read()).demandRevision).toBeGreaterThan(before);
+      f.replies.push(pipeline(15, 503, "failure", "tests"));
+      await m.drain();
+      // A revision bump alone must not retire an unchanged machine winner.
+      await writer.query(
+        "update account_integrations set access_revision=access_revision+1 where id=$1",
+        [f.baseline.integrationId],
+      );
+      await consumeMachineInput(f);
+      expect(
+        (await f.db.select().from(integrationInbox))
+          .filter((i) => i.connectionKey === "forge_machine:ci:v1")
+          .map((i) => i.accessTarget.frozen),
+      ).toMatchObject([{ recipients: [{ disposition: "served" }] }]);
+    });
+  });
+
+  it("hosted pinned poll refuses a merged response after revocation", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture();
+    await f.attempt();
+    const poll = await armFixtureRequest(f);
+    const { pollRequest } = await import("@/server/integrations/forge/request-work");
+    f.hooks.merged = true;
+    let revoked = false;
+    f.hooks.after = async () => {
+      f.hooks.after = undefined;
+      await setGitPatAccess(writer.db, {
+        ...f.baseline,
+        access: { mode: "selected_projects", projectIds: [] },
+      });
+      revoked = true;
+    };
+    await pollRequest(reader.db, poll);
+    expect(revoked).toBe(true);
+    const { providerEventReceipts } = await import("@/server/db/schema");
+    expect(await f.db.$count(providerEventReceipts)).toBe(0);
+    expect(
+      await f.db.$count(taskEffects, eq(taskEffects.effectKind, "provider_merge_reconcile")),
+    ).toBe(0);
+  });
+
   it.each(["github", "gitlab"] as const)(
     "pinned CI machine %s binds a terminal poll to one receipt and effect",
     async (provider) => {
@@ -8419,7 +8496,11 @@ describePostgres("account Git PAT authority races", () => {
       await f.attempt();
       f.hooks.merged = true;
       await machine().committed(f.taskId);
-      await machine().drain();
+      await underSiblingGrant(f, () =>
+        machine()
+          .drain()
+          .then(() => undefined),
+      );
       await machine().committed(f.taskId);
       await machine().drain();
       const { providerEventReceipts } = await import("@/server/db/schema");

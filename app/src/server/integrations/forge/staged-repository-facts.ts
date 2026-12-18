@@ -24,7 +24,8 @@ import {
 import { assertAccountDeletionAuthorityHeld } from "@/server/db/account-deletion-authority";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import {
-  assertRemoteCoverageHeld,
+  lockProjectCoverage,
+  assertProjectCoverage,
   lockLiveRemoteCoverage,
   lockRemoteCoverage,
   type RemoteRef,
@@ -166,12 +167,12 @@ async function liveTarget(tx: Tx, target: RemoteHookTarget) {
   );
 }
 
-/** Transport owns authentication, the full account prefix and the exact attachment lock. */
+/** Transport owns authentication, the source coverage prefix and the exact attachment lock. */
 export async function stageForgeRepositoryFact(
   tx: Tx,
   { target, source, occurrence, signedGitlabId, reservation }: RepositoryFactInput,
 ): Promise<"admitted" | "duplicate"> {
-  assertRemoteCoverageHeld(tx, target.accountId);
+  assertProjectCoverage(tx, target.accountId, target.projectId);
   if (!(await liveTarget(tx, target))) throw new Error("Staged Forge fact target changed");
   const payload = payloadForFact(occurrence);
   if (
@@ -337,7 +338,7 @@ async function stagedForgeFactMatchesTaskPin(
   target: RemoteHookTarget,
   taskId: string,
 ): Promise<boolean> {
-  assertRemoteCoverageHeld(tx, target.accountId);
+  assertProjectCoverage(tx, target.accountId, target.projectId);
   const [task] = await tx
     .select({ deliveryCode: tasks.deliveryCode, codeTarget: tasks.codeTarget })
     .from(tasks)
@@ -378,7 +379,7 @@ export async function handoffStagedForgeRepositoryFact(
   }) => Promise<void>,
   options: { taskId?: string } = {},
 ): Promise<boolean> {
-  await lockRemoteCoverage(tx, ref.accountId);
+  await lockProjectCoverage(tx, ref.accountId, [ref.projectId]);
   await lockForgeRemoteTargets(tx, [ref]);
   const select = () =>
     tx
@@ -714,7 +715,7 @@ export async function recoverMachineFacts(db: AppDb) {
   for (const row of rows)
     await recoverRow(db, async (tx) => {
       const ref = frozenSchema.parse(row.access.frozen).target;
-      if (!(await lockLiveRemoteCoverage(tx, ref.accountId))) return;
+      if (!(await lockLiveRemoteCoverage(tx, ref.accountId, ref.projectId))) return;
       try {
         await lockForgeRemoteTargets(tx, [ref]);
       } catch (error) {

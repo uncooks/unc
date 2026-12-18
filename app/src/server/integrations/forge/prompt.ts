@@ -1,3 +1,4 @@
+import { retainAccessRevision } from "@/server/git/remote-connection";
 import { hasRetraction, readHeldOriginal } from "../routing/mutation-origin";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
@@ -70,6 +71,8 @@ async function promptCoordinates(tx: Tx, id: string, i: InboxOccurrence, read: b
     const binding = await bindHeldRoute(tx, i, d);
     if (binding.linkedKey || binding.key !== d.identityKey) return null;
   }
+  retainAccessRevision(tx, c.authority.anchor);
+  retainAccessRevision(tx, c.sourceAuthority.anchor);
   const a = c.authority.anchor;
   const credentialKey =
     "forge-remote:" + proofDigest([a.integrationId, a.lifecycleRevision, a.accessRevision, a.slot]);

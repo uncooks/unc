@@ -68,7 +68,7 @@ export async function mintCoverageInstallationToken(
     const status = error instanceof GithubAppApiError ? error.status : null;
     if (status !== null && [401, 403, 404, 422].includes(status)) {
       const current = await db.transaction(async (tx) => {
-        if (!(await lockCurrentBinding(tx, installationId, input.binding))) return false;
+        if (!(await lockCurrentBinding(tx, installationId, input.binding, "receipt"))) return false;
         await bumpInstallationReconcile(tx, installationId, { inlineReconcile: false });
         return true;
       });
@@ -78,7 +78,9 @@ export async function mintCoverageInstallationToken(
         const minter = getForgeTokenMinter();
         const checkBinding = async () => {
           if (
-            !(await db.transaction((tx) => lockCurrentBinding(tx, installationId, input.binding)))
+            !(await db.transaction((tx) =>
+              lockCurrentBinding(tx, installationId, input.binding, "receipt"),
+            ))
           ) {
             refusal = new CoverageChangedError();
             throw refusal;

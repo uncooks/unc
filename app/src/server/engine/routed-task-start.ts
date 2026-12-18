@@ -1,3 +1,4 @@
+import { checkRetainedAccess } from "@/server/git/remote-connection";
 import { ForgeStartDenied, lockForgeStart } from "@/server/integrations/forge/start-authority";
 import { and, asc, eq, isNotNull, like, lt, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
@@ -255,6 +256,7 @@ export async function startRoutedTask(db: AppDb, taskId: string): Promise<Routed
         .limit(1)
         .for("no key update");
       if (!task || task.autoStartRequestedAt === null) return null;
+      await checkRetainedAccess(tx);
       if (task.integrationProvenance?.forgeStart && !check?.(task)) {
         await clearMarker(tx, task);
         return null;

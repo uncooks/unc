@@ -201,6 +201,33 @@ async function lockRecoveryBindings<T extends Pick<WebhookRecoveryRow, "id" | "s
 ) {
   const ids = candidates.filter((row) => row.scope === "installation").map((row) => row.id);
   if (!ids.length) return candidates;
+  const owners = await tx
+    .select({ id: accounts.id })
+    .from(accounts)
+    .where(
+      and(
+        isNull(accounts.deletionStartedAt),
+        inArray(
+          accounts.id,
+          tx
+            .select({ id: accountIntegrations.accountId })
+            .from(accountIntegrations)
+            .innerJoin(
+              webhookDeliveries,
+              eq(accountIntegrations.externalId, webhookDeliveries.installationId),
+            )
+            .where(
+              and(
+                inArray(webhookDeliveries.id, ids),
+                eq(accountIntegrations.provider, "github_app"),
+              ),
+            ),
+        ),
+      ),
+    )
+    .orderBy(accounts.id)
+    .for("share", { skipLocked: true });
+  if (!owners.length) return candidates.filter((c) => c.scope !== "installation");
   const locked = await tx
     .select({ id: webhookDeliveries.id })
     .from(webhookDeliveries)
@@ -212,11 +239,15 @@ async function lockRecoveryBindings<T extends Pick<WebhookRecoveryRow, "id" | "s
     .where(
       and(
         inArray(webhookDeliveries.id, ids),
+        inArray(
+          accounts.id,
+          owners.map((o) => o.id),
+        ),
         eq(accountIntegrations.provider, "github_app"),
         isNull(accounts.deletionStartedAt),
       ),
     )
-    .for("share", { skipLocked: true });
+    .for("key share", { of: accountIntegrations, skipLocked: true });
   const current = await tx
     .select({ id: webhookDeliveries.id })
     .from(webhookDeliveries)
@@ -357,7 +388,8 @@ export async function runWebhookRecoveryBatch(
       if (row.scope === "installation") {
         if (!row.installationId) return;
         const binding = await currentBinding(tx, row.installationId);
-        if (!binding || !(await lockCurrentBinding(tx, row.installationId, binding))) return;
+        if (!binding || !(await lockCurrentBinding(tx, row.installationId, binding, "receipt")))
+          return;
       }
       const [current] = await tx
         .select()

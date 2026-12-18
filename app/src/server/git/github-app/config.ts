@@ -96,14 +96,21 @@ export function assertGithubAppEnv(): void {
   readGithubAppEnv();
 }
 
-export async function readStoredGithubApp(db: AppDbOrTx): Promise<GithubAppSettingValue | null> {
-  const [row] = await db
+export async function readStoredGithubApp(
+  db: AppDbOrTx,
+  lock = false,
+): Promise<GithubAppSettingValue | null> {
+  const query = db
     .select({ value: instanceSettings.value })
     .from(instanceSettings)
     .where(eq(instanceSettings.key, "github_app"))
     .limit(1);
+  const [row] = await (lock ? query.for("share") : query);
   return row ? githubAppSettingSchema.parse(row.value) : null;
 }
+
+const issuerGeneration = (identity: readonly [GithubAppCredentials["source"], number, string]) =>
+  createHash("sha256").update(JSON.stringify(identity)).digest("hex");
 
 /** In-memory identity of the installation-token issuer; never expose or store it. */
 async function githubAppCredentialGeneration(
@@ -112,9 +119,7 @@ async function githubAppCredentialGeneration(
   options: { noWait?: true } = {},
 ) {
   const env = readGithubAppEnv();
-  const hash = (identity: readonly [GithubAppCredentials["source"], number, string]) =>
-    createHash("sha256").update(JSON.stringify(identity)).digest("hex");
-  if (env) return hash(["env", env.appId, env.privateKey]);
+  if (env) return issuerGeneration(["env", env.appId, env.privateKey]);
   const query = db
     .select({ value: instanceSettings.value })
     .from(instanceSettings)
@@ -124,7 +129,7 @@ async function githubAppCredentialGeneration(
     ? query.for("share", options.noWait ? { noWait: true } : undefined)
     : query);
   const app = row ? githubAppSettingSchema.parse(row.value) : null;
-  return app ? hash(["db", app.appId, app.privateKeyCiphertext]) : null;
+  return app ? issuerGeneration(["db", app.appId, app.privateKeyCiphertext]) : null;
 }
 
 export function readGithubAppCredentialGeneration(db: AppDbOrTx) {
@@ -142,7 +147,24 @@ export async function loadGithubAppCredentials(
   const fromEnv = readGithubAppEnv();
   if (fromEnv) return fromEnv;
   const stored = await readStoredGithubApp(db);
-  if (!stored) return null;
+  return stored ? storedCredentials(stored) : null;
+}
+
+// Read the token issuer generation and webhook key from a single snapshot.
+// Neither the key nor its issuer witness leaves the request.
+export async function readWebhookSigner(db: AppDbOrTx, lock = false) {
+  const env = readGithubAppEnv();
+  if (env) return env;
+  const stored = await readStoredGithubApp(db, lock);
+  return (
+    stored && {
+      ...storedCredentials(stored),
+      generation: issuerGeneration(["db", stored.appId, stored.privateKeyCiphertext]),
+    }
+  );
+}
+
+function storedCredentials(stored: GithubAppSettingValue): GithubAppCredentials {
   return {
     source: "db",
     appId: stored.appId,

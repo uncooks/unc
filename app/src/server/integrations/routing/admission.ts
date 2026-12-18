@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { assertRemoteCoverageHeld } from "@/server/git/remote-connection";
+import { assertProjectCoverage } from "@/server/git/remote-connection";
 import { forgeAuthorityKind, forgeConnectionKey } from "../forge/contracts";
 import {
   forgeRoutingEvidenceSchema,
@@ -331,7 +331,7 @@ export async function admitFrozenForgeOccurrence(
   liveCandidates: CandidateSnapshot[],
 ): Promise<{ duplicate: boolean; conflict: boolean }> {
   const { authority, routing } = forgeRoutingEvidenceSchema.parse(evidence);
-  assertRemoteCoverageHeld(tx, occurrence.accountId);
+  assertProjectCoverage(tx, occurrence.accountId, authority.anchor.projectId);
   const account = await assertAccountDeletionAuthorityHeld(tx, occurrence.accountId);
   if (
     account.deletionStartedAt ||

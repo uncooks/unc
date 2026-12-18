@@ -3570,11 +3570,26 @@ async function pendingInputFinalDispatchFence(
     // assignment against the commit checked out for it.
     if (!(await reviewCheckoutIsCurrent(tx, current.row, review)))
       throw new PendingInputPreDispatchStaleError("Review checkout no longer current");
-    if (verify && !(await verify(tx))) {
-      await retireUnsent(tx, current.row);
-      return false;
-    }
-    if (callerFence) await callerFence(dispatch, claim.deliveryAttemptId, writer);
+    if (verify) {
+      // A caller (e.g. browser authorization) can wait on further owners in
+      // this transaction. Its permission must precede the final Forge check.
+      if (callerFence) {
+        const caller = { authorized: false };
+        await callerFence(
+          () => {
+            caller.authorized = true;
+          },
+          claim.deliveryAttemptId,
+          writer,
+        );
+        if (!caller.authorized) throw new PendingInputPreDispatchStaleError();
+      }
+      if (!(await verify(tx))) {
+        await retireUnsent(tx, current.row);
+        return false;
+      }
+      dispatch();
+    } else if (callerFence) await callerFence(dispatch, claim.deliveryAttemptId, writer);
     else dispatch();
     collect();
     return true;

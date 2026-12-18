@@ -1,11 +1,13 @@
-import { and, asc, eq, isNull } from "drizzle-orm";
+import { isDeepStrictEqual } from "node:util";
+import { CoverageChangedError } from "../coverage-changed-error";
+import { and, asc, eq, isNull, inArray } from "drizzle-orm";
 import { projectGitRemotes as remotes, projects } from "@/server/db/schema";
-import { automationAnchors } from "../remote-connection";
+import { automationAnchors, lockProjectCoverage, retainAccessRevision } from "../remote-connection";
 import type { RemoteHookConsumer, RemoteHookAdmittedDelivery } from "../remote-hook-contracts";
 import { authenticatedWebhookRepository } from "../remote-webhook-receiver";
 import type { VerifiedGithubAppInstallationReceiver } from "./app-webhook";
 
-/** Called once inside the new receipt transaction, with account coverage held. */
+/** Called once inside the new receipt transaction, with Git definitions held. */
 export function createRemoteGithubAppInstallationReceiver({
   consumer,
 }: {
@@ -15,37 +17,44 @@ export function createRemoteGithubAppInstallationReceiver({
     const repository = authenticatedWebhookRepository("github", input.payload);
     if (!repository) return;
     const { installationId, ...envelope } = input;
-    const rows = await tx
-      .select({
-        accountId: remotes.accountId,
-        projectId: remotes.projectId,
-        remoteId: remotes.id,
-        provider: remotes.gitProvider,
-        origin: remotes.origin,
-        repoUrl: remotes.repoUrl,
-        forgeRepoId: remotes.forgeRepoId,
-        defaultBranch: remotes.defaultBranch,
-        slug: projects.slug,
-        forgeAutomation: remotes.forgeAutomation,
-        activationEpoch: remotes.forgeAutomationEpoch,
-      })
-      .from(remotes)
-      .innerJoin(
-        projects,
-        and(eq(projects.id, remotes.projectId), eq(projects.accountId, remotes.accountId)),
-      )
-      .where(
-        and(
-          eq(remotes.state, "attached"),
-          eq(remotes.accountId, binding.accountId),
-          eq(remotes.gitProvider, "github"),
-          eq(remotes.origin, repository.origin),
-          eq(remotes.forgeRepoId, repository.id),
-          isNull(projects.canvasDeletionStartedAt),
-        ),
-      )
-      .orderBy(asc(remotes.projectId), asc(remotes.id))
-      .for("share", { noWait: true });
+    const candidates = (ids?: string[]) =>
+      tx
+        .select({
+          accountId: remotes.accountId,
+          projectId: remotes.projectId,
+          remoteId: remotes.id,
+          provider: remotes.gitProvider,
+          origin: remotes.origin,
+          repoUrl: remotes.repoUrl,
+          forgeRepoId: remotes.forgeRepoId,
+          defaultBranch: remotes.defaultBranch,
+          slug: projects.slug,
+          forgeAutomation: remotes.forgeAutomation,
+          activationEpoch: remotes.forgeAutomationEpoch,
+        })
+        .from(remotes)
+        .innerJoin(
+          projects,
+          and(eq(projects.id, remotes.projectId), eq(projects.accountId, remotes.accountId)),
+        )
+        .where(
+          and(
+            ids ? inArray(remotes.id, ids) : undefined,
+            eq(remotes.state, "attached"),
+            eq(remotes.accountId, binding.accountId),
+            eq(remotes.gitProvider, "github"),
+            eq(remotes.origin, repository.origin),
+            eq(remotes.forgeRepoId, repository.id),
+            isNull(projects.canvasDeletionStartedAt),
+          ),
+        )
+        .orderBy(asc(remotes.projectId), asc(remotes.id));
+    const rows = await candidates();
+    await lockProjectCoverage(
+      tx,
+      binding.accountId,
+      rows.map((r) => r.projectId),
+    );
     const anchors = await automationAnchors(tx, rows);
     const deliveries: RemoteHookAdmittedDelivery[] = [];
     for (const [idx, row] of rows.entries()) {
@@ -86,6 +95,17 @@ export function createRemoteGithubAppInstallationReceiver({
     }
     if (!deliveries.length) return;
     if (!consumer.installation) throw Error("Missing installation inbox writer");
+    const locked = await candidates(deliveries.map((d) => d.input.target.remoteId)).for("share", {
+      noWait: true,
+    });
+    if (
+      !isDeepStrictEqual(
+        locked,
+        deliveries.map((d) => d.selected),
+      )
+    )
+      throw new CoverageChangedError();
     await consumer.installation(tx, deliveries, rows.length > 512);
+    for (const d of deliveries) if (d.automation) retainAccessRevision(tx, d.automation);
   };
 }

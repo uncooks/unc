@@ -99,6 +99,8 @@ import {
   type CiReadFence,
 } from "@/server/integrations/forge/ci-pinned-fence";
 import {
+  lockProjectCoverage,
+  checkRetainedAccess,
   lockRemoteCoverage,
   finishRemoteFence,
   currentRemoteSelection,
@@ -2240,7 +2242,11 @@ const remoteDispatchPolicy = defineDispatchPolicy(
         withLockSite("remote provider dispatch", () =>
           db.transaction(async (tx) => {
             if (restartRead) await boundWait(tx);
-            await lockRemoteCoverage(tx, anchor.accountId, {
+            const scoped =
+              !deletion && !setupActor && !historicalRead && anchor.remoteId
+                ? anchor.projectId
+                : null;
+            const options: Parameters<typeof lockRemoteCoverage>[2] = {
               deletionOwned: !!deletion,
               sessionGate: async () => {
                 if (historicalRead) await lockHistoricalRead(tx, anchor, historicalRead);
@@ -2249,7 +2255,9 @@ const remoteDispatchPolicy = defineDispatchPolicy(
                 await authority.assertHeld(tx);
               },
               nonWaiting: historicalRead || restartRead ? true : undefined,
-            });
+            };
+            if (scoped) await lockProjectCoverage(tx, anchor.accountId, [scoped], options);
+            else await lockRemoteCoverage(tx, anchor.accountId, options);
             await assertProviderRuntime(tx, runtime, anchor.accountId);
             if (
               ciRead &&
@@ -2373,6 +2381,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
               if (!isDeepStrictEqual(forgeCommand.token, envelope))
                 throw new CoverageChangedError();
             }
+            if (scoped) await checkRetainedAccess(tx, [anchor]);
             if (setupActor?.branchEdit && now >= setupActor.branchEdit.deadline)
               throw new CoverageChangedError();
             if (expiresAt !== null && now >= expiresAt) throw new CoverageChangedError();

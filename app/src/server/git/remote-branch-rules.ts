@@ -15,8 +15,9 @@ import {
   SignedCommitsRequiredError,
 } from "./errors";
 import {
+  assertAccessRevisions,
   finishRemoteFence,
-  lockRemoteCoverage,
+  lockProjectCoverage,
   lockRemoteFenceTarget,
   remoteBranchRuleSelection,
   type RemoteAnchor,
@@ -211,7 +212,7 @@ async function reserveSigningObservation(
 ) {
   const { accountId, projectId, remoteId } = settlementTarget(anchor);
   const [reservation] = await db.transaction(async (tx) => {
-    await lockRemoteCoverage(tx, accountId);
+    await lockProjectCoverage(tx, accountId, [projectId]);
     await finishRemoteFence(tx, anchor, undefined, "read", options);
     await tx
       .insert(projectBranchRules)
@@ -231,6 +232,7 @@ async function reserveSigningObservation(
           checkedAt: sql`greatest(date_trunc('milliseconds', clock_timestamp()), ${projectBranchRules.checkedAt} + interval '1 millisecond')`,
         },
       });
+    await assertAccessRevisions(tx, [anchor]);
     return tx
       .select({
         checkedAt: sql<string>`to_char(${projectBranchRules.checkedAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
@@ -259,7 +261,7 @@ async function settleSigningObservation(
   const effective = required ?? reservation.requiresSignedCommits;
 
   return db.transaction(async (tx) => {
-    await lockRemoteCoverage(tx, accountId);
+    await lockProjectCoverage(tx, accountId, [projectId]);
     await finishRemoteFence(tx, anchor, undefined, "read", options);
     const [applied] = await tx
       .update(projectBranchRules)
@@ -278,6 +280,7 @@ async function settleSigningObservation(
       });
     // Only the owner of the current reservation can commit its response.
     if (!applied) throw new CoverageChangedError();
+    await assertAccessRevisions(tx, [anchor]);
     return {
       accountId,
       projectId,
@@ -321,7 +324,7 @@ async function settleOnlineSigningObservation(
     // Provider I/O is outside the reservation and settlement transactions.
     const { required, readError, refusal } = await read();
     const settled = await db.transaction(async (tx) => {
-      await lockRemoteCoverage(tx, accountId);
+      await lockProjectCoverage(tx, accountId, [projectId]);
       await finishRemoteFence(tx, anchor, undefined, "read", options);
       const [applied] =
         required === null
@@ -336,6 +339,7 @@ async function settleOnlineSigningObservation(
                 ),
               )
               .returning({ required: projectBranchRules.requiresSignedCommits });
+      await assertAccessRevisions(tx, [anchor]);
       if (applied) return { applied: true, stored: applied.required };
       const [row] = await tx
         .select({
@@ -476,7 +480,7 @@ export async function refreshRemoteBranchRules(
 
 async function checkSshBranchRules(db: AppDb, ref: RemoteRef, branch: string) {
   const outcome = await db.transaction(async (tx) => {
-    await lockRemoteCoverage(tx, ref.accountId);
+    await lockProjectCoverage(tx, ref.accountId, [ref.projectId]);
     await lockRemoteFenceTarget(tx, ref);
     const scope = await remoteBranchRuleSelection(tx, ref);
     if (scope.anchor) return { scope: { ...scope, anchor: scope.anchor } };

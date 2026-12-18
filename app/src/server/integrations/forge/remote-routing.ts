@@ -10,7 +10,7 @@ import {
   projectSubscriptions,
   tasks,
 } from "@/server/db/schema";
-import { lockRemoteCoverage } from "@/server/git/remote-connection";
+import { retainAccessRevision, lockProjectCoverage } from "@/server/git/remote-connection";
 import { repositoryCoordinates } from "@/server/git/repo-url";
 import type { Tx } from "@/server/task-state/tx";
 import type { AuthorityCheck, InboxDelivery, InboxOccurrence } from "../routing/registry";
@@ -66,8 +66,6 @@ export function frozenForgeDestination(evidence: ForgeRoutingEvidence, projectId
   });
 }
 
-const lockedAccounts = new WeakMap<Tx, Set<string>>();
-
 /** Push learns its conversation from the repository-bound PR read, not from caller input. */
 export function forgeRoutingConversation(inbox: InboxOccurrence, authority: ForgeRemoteAuthority) {
   if (inbox.conversationKey) return inbox.conversationKey;
@@ -90,12 +88,7 @@ export async function lockRemoteRouting(
   const { authority, routing } = evidence;
   if (authority.accountId !== inbox.accountId || authority.provider !== inbox.provider)
     throw new RoutingRefusal("destination_access_revoked");
-  const accounts = lockedAccounts.get(tx) ?? new Set<string>();
-  if (!accounts.has(authority.accountId)) {
-    await lockRemoteCoverage(tx, authority.accountId, options);
-    accounts.add(authority.accountId);
-    lockedAccounts.set(tx, accounts);
-  }
+  await lockProjectCoverage(tx, authority.accountId, [authority.anchor.projectId], options);
   return lockForgeCanonicalRouting(
     tx,
     authority,
@@ -151,6 +144,10 @@ export async function checkFrozenForgeDestination(
     !(await revalidateForgeRemoteAuthority(tx, destination, { activation: "enabled" }))
   )
     return { refused: "forge_automation_not_configured" };
+  if (lock) {
+    retainAccessRevision(tx, evidence.authority.anchor);
+    retainAccessRevision(tx, destination.anchor);
+  }
   if (subscriptionId) {
     const statement = tx
       .select()

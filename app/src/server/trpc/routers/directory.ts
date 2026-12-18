@@ -1,3 +1,5 @@
+import { lockGitCoverageChange } from "@/server/git/coverage-gates";
+import { lockNormalWorkAccounts, lockNormalWorkProjects } from "@/server/db/normal-work-authority";
 import { publishRepositoryGrantLoss } from "@/server/git/repository-grant-loss";
 import { visibleIntegrationProvider } from "@/server/integrations/visible-provider";
 import { listProjectWakeBots } from "@/server/integrations/wake-bot-settings";
@@ -146,6 +148,39 @@ interface AccessProjectInput {
 interface AccessRuleInput {
   mode: "all_projects" | "selected_projects";
   projects: AccessProjectInput[];
+}
+
+// A Selected edit excludes readers of this project, including absence
+// checks. Replacing All with its complement needs the whole definition.
+async function lockProjectAccessEdit(
+  tx: DirectoryTx,
+  original: Awaited<ReturnType<typeof getAccountIntegrationForAdmin>>,
+  input: { accountIntegrationId: string; projectId: string; accessRevision: number },
+) {
+  const git = isCoverageProvider(original.provider);
+  const selected = git && original.accessMode === "selected_projects";
+  if (git) {
+    await lockNormalWorkAccounts(tx, { accountIds: [original.accountId] });
+    if (selected) await lockGitCoverageChange(tx, original.accountId, input.projectId);
+  }
+  const [integration] = await tx
+    .select()
+    .from(accountIntegrations)
+    .where(visibleIntegrationId(input.accountIntegrationId))
+    .limit(1)
+    .for(selected ? "no key update" : "update");
+  if (!integration) {
+    throw new TRPCError({ code: "NOT_FOUND", message: "integration_not_found" });
+  }
+  if (
+    integration.accountId !== original.accountId ||
+    integration.provider !== original.provider ||
+    (git && integration.accessMode !== original.accessMode) ||
+    integration.accessRevision !== input.accessRevision
+  ) {
+    throw new TRPCError({ code: "CONFLICT", message: "integration_access_changed" });
+  }
+  return { integration, selected };
 }
 
 function visibleIntegrationId(id: string) {
@@ -1159,28 +1194,20 @@ export const directoryRouter = router({
       const now = new Date();
       const result = await withRoutingMetadataRetry(() =>
         ctx.db.transaction(async (tx) => {
-          const preparedBindingId = await prepareDirectoryRoutingMetadata(
-            tx,
-            {
-              accountId: original.accountId,
-              provider: original.provider,
-              connectionKey: original.id,
-            },
-            input.projectId,
-            ctx.session.user.id,
-          );
-          const [integration] = await tx
-            .select()
-            .from(accountIntegrations)
-            .where(visibleIntegrationId(input.accountIntegrationId))
-            .limit(1)
-            .for("update");
-          if (!integration) {
-            throw new TRPCError({ code: "NOT_FOUND", message: "integration_not_found" });
-          }
-          if (integration.accessRevision !== input.accessRevision) {
-            throw new TRPCError({ code: "CONFLICT", message: "integration_access_changed" });
-          }
+          const git = isCoverageProvider(original.provider);
+          const preparedBindingId = git
+            ? null
+            : await prepareDirectoryRoutingMetadata(
+                tx,
+                {
+                  accountId: original.accountId,
+                  provider: original.provider,
+                  connectionKey: original.id,
+                },
+                input.projectId,
+                ctx.session.user.id,
+              );
+          const { integration } = await lockProjectAccessEdit(tx, original, input);
           if (integration.provider !== "slack" && input.binding) {
             throw new TRPCError({
               code: "BAD_REQUEST",
@@ -1214,6 +1241,8 @@ export const directoryRouter = router({
             throw new TRPCError({ code: "BAD_REQUEST", message: "project_not_in_account" });
           }
 
+          if (git)
+            await lockNormalWorkProjects(tx, [input.projectId], "share", { nonWaiting: true });
           let bindingId: string | null = existingBinding?.id ?? null;
           let bindingRevision: number | null = existingBinding?.bindingRevision ?? null;
           let bindingSetChanged = false;
@@ -1299,6 +1328,7 @@ export const directoryRouter = router({
                     message: `Slack integration ${integration.id} has no stored installation; reconnect it`,
                   });
                 }
+                if (!preparedBindingId) throw Error("Missing Slack binding preparation");
                 bindingId = preparedBindingId;
                 await tx.insert(projectIntegrations).values({
                   id: bindingId,
@@ -1656,18 +1686,7 @@ export const directoryRouter = router({
       const original = await getAccountIntegrationForAdmin(ctx, input.accountIntegrationId);
       const now = new Date();
       const result = await ctx.db.transaction(async (tx) => {
-        const [integration] = await tx
-          .select()
-          .from(accountIntegrations)
-          .where(visibleIntegrationId(input.accountIntegrationId))
-          .limit(1)
-          .for("update");
-        if (!integration) {
-          throw new TRPCError({ code: "NOT_FOUND", message: "integration_not_found" });
-        }
-        if (integration.accessRevision !== input.accessRevision) {
-          throw new TRPCError({ code: "CONFLICT", message: "integration_access_changed" });
-        }
+        const { integration, selected } = await lockProjectAccessEdit(tx, original, input);
         const slackStorage =
           integration.provider === "slack"
             ? await loadSlackInstallationAdminProjection(tx, integration.id)
@@ -1675,7 +1694,12 @@ export const directoryRouter = router({
         const accountProjects = await tx
           .select({ id: projects.id })
           .from(projects)
-          .where(eq(projects.accountId, integration.accountId))
+          .where(
+            and(
+              eq(projects.accountId, integration.accountId),
+              selected ? eq(projects.id, input.projectId) : undefined,
+            ),
+          )
           .for("share");
         if (!accountProjects.some((project) => project.id === input.projectId)) {
           throw new TRPCError({ code: "BAD_REQUEST", message: "project_not_in_account" });

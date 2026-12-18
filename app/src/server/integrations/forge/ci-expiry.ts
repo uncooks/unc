@@ -5,7 +5,7 @@ import type {
   TasklessExpiryCandidate,
   TasklessExpiryGuards,
 } from "@/server/scheduler/taskless-expiry";
-import { lockRemoteCoverage } from "@/server/git/remote-connection";
+import { lockProjectCoverage } from "@/server/git/remote-connection";
 import { lockedCiOwners } from "./ci-pinned-owners";
 import { eq, sql } from "drizzle-orm";
 import { forgeCiHeadStates } from "@/server/db/schema";
@@ -41,7 +41,7 @@ async function expire(
   const [snapshot] = await tx.select().from(forgeCiHeadStates).where(eq(forgeCiHeadStates.id, id));
   if (!snapshot) return false;
   if (pinned) {
-    await lockRemoteCoverage(tx, snapshot.accountId, { nonWaiting: true });
+    await lockProjectCoverage(tx, snapshot.accountId, [], { nonWaiting: true });
     const { liveWitness, retentionIds } = await lockedCiOwners(tx, snapshot, "retain");
     if (liveWitness || retentionIds.length) return false;
   }

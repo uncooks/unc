@@ -32,8 +32,10 @@ export async function lockFailureRecipientCandidates(
   options?: { noWait?: boolean },
 ) {
   const candidates = new Set(proofs.filter((id): id is string => id != null));
-  const live = new Set((await lockTaskBatch(tx, candidates, options)).map((row) => row.id));
+  const rows = await lockTaskBatch(tx, candidates, options);
+  const live = new Set(rows.map((row) => row.id));
   return {
+    projects: new Map(rows.map((row) => [row.id, row.projectId])),
     /** Null indicates a proof moved; a missing candidate row instead indicates deletion. */
     verify(currentProofs: readonly TaskProof[]): Set<string> | null {
       const confirmed = new Set<string>();

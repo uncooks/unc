@@ -72,6 +72,38 @@ function checkBounds(plans: Measurement[], discovery: boolean, sources = 1, publ
     expect(count, name).toBeLessThanOrEqual(discovery ? 200 * sources : 8);
 }
 
+export function reportCoverage(plans: Measurement[], label: string) {
+  const summary: Record<string, { visits: number; probes: number; blocks: number; peak: number }> =
+    {};
+  for (const { plan } of plans)
+    for (const node of nodes(plan)) {
+      const name = node["Relation Name"];
+      if (
+        !name ||
+        !["account_integration_projects", "projects", "project_git_remotes"].includes(name) ||
+        !node["Actual Loops"]
+      )
+        continue;
+      const stats = (summary[name] ??= { visits: 0, probes: 0, blocks: 0, peak: 0 });
+      const loops = node["Actual Loops"];
+      const visits =
+        loops *
+        (node["Actual Rows"] +
+          (node["Rows Removed by Filter"] ?? 0) +
+          (node["Rows Removed by Index Recheck"] ?? 0));
+      stats.visits += visits;
+      stats.peak = Math.max(stats.peak, visits);
+      stats.probes += Math.max(loops, Number(Reflect.get(node, "Index Searches")) || 0);
+      stats.blocks += blocks(node);
+    }
+  console.info("hosted coverage", label, JSON.stringify(summary));
+  expect(summary.account_integration_projects?.probes).toBeGreaterThan(0);
+  for (const [name, stats] of Object.entries(summary)) {
+    expect(stats.visits, name).toBeLessThanOrEqual(100);
+    expect(stats.probes, name).toBeLessThanOrEqual(100);
+  }
+}
+
 function scans(item: Measurement, relation: string) {
   return nodes(item.plan).filter(
     (n) => n["Relation Name"] === relation && n["Node Type"].endsWith("Scan") && n["Actual Loops"],
@@ -185,6 +217,7 @@ export async function measureRepair<T>(
   run: () => Promise<T>,
   scope: "worker" | "prompt" | "mutation" | "delivery" = "worker",
   grantObserver?: PostgresSession,
+  beforeReceipt?: () => Promise<void>,
 ) {
   const client = await session.db.$client.connect();
   const raw = client.query.bind(client);
@@ -214,6 +247,7 @@ export async function measureRepair<T>(
         SELECT account_integration_id,project_id FROM account_integration_projects
         EXCEPT SELECT * FROM free ORDER BY project_id`);
       observedLocks.push(held);
+      await beforeReceipt?.();
     }
     await raw(nested ? "SAVEPOINT pre_action" : "BEGIN");
     try {
@@ -270,6 +304,7 @@ export async function measureRepair<T>(
       if (
         !/^\s*(select|update|with|insert|delete)/i.test(sql) ||
         (label !== "exhaustion" &&
+          label !== "hosted" &&
           !/integration_inbox|integration_outbox|task_input_mailbox|identity_hold_id|integration_receipts|accounts|advisory/i.test(
             sql,
           ))

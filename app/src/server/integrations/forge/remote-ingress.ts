@@ -13,7 +13,12 @@ import {
   tasks,
 } from "@/server/db/schema";
 import { parseGitlabBotConfig } from "@/server/git/gitlab-bot/config";
-import { assertRemoteCoverageHeld } from "@/server/git/remote-connection";
+import {
+  lockProjectCoverage,
+  lockRemoteFenceTarget,
+  assertAccessRevisions,
+  assertProjectCoverage,
+} from "@/server/git/remote-connection";
 import type {
   RemoteHookAdmittedDelivery,
   RemoteHookConsumer,
@@ -133,6 +138,11 @@ export async function discoverDestinations(
   const authorized = new Map<string, string>();
   const destinations = new Map<string, ForgeRemoteAuthority>();
   if (rows.length > 512) return { authorized, destinations, overflow: true };
+  await lockProjectCoverage(
+    tx,
+    target.accountId,
+    rows.map((r) => r.projectId),
+  );
   const expectedKey = connectionOf(source).connectionKey;
   for (const row of rows) {
     const authority =
@@ -447,7 +457,7 @@ async function firstBind(
     discovery: Awaited<ReturnType<typeof discoverDestinations>>;
   },
 ): Promise<ForgeRoutingSnapshot> {
-  assertRemoteCoverageHeld(tx, input.target.accountId);
+  assertProjectCoverage(tx, input.target.accountId, input.target.projectId);
   const authority =
     selected?.authority ??
     (automation ? await prepareForgeRemoteAuthority(tx, input.target, automation) : null);
@@ -615,7 +625,7 @@ async function consume(
   { input, automation, selected }: RemoteHookAdmittedDelivery,
 ): ReturnType<RemoteHookConsumer> {
   const { target, forgeRouting: snapshot } = input;
-  assertRemoteCoverageHeld(tx, target.accountId);
+  assertProjectCoverage(tx, target.accountId, target.projectId);
   if (!snapshot) return "rejected";
   const { admitted: factsAdmitted, hasFacts } = await stageFacts(
     tx,
@@ -640,16 +650,24 @@ async function consume(
   let hasAttempts = hasFacts;
   const connection = connectionOf(source);
   const liveProjects = new Map<string, boolean>();
+  if (!selected)
+    await lockProjectCoverage(
+      tx,
+      source.accountId,
+      snapshot.occurrences.flatMap((o) => o.routing.destinations.map((d) => d.anchor.projectId)),
+    );
   for (const { routing, ...occurrence } of snapshot.occurrences) {
     hasAttempts = true;
     if (!selected)
       for (const destination of routing.destinations) {
         const { projectId } = destination.anchor;
-        if (!liveProjects.has(projectId))
+        if (!liveProjects.has(projectId)) {
+          await lockRemoteFenceTarget(tx, destination.anchor);
           liveProjects.set(
             projectId,
             await revalidateForgeRemoteAuthority(tx, destination, { activation: "enabled" }),
           );
+        }
       }
     // Keep the original route evidence for owner checks and retirement; a
     // disappeared candidate can never gain permission by waiting for recovery.
@@ -673,6 +691,15 @@ async function consume(
     if (result.conflict) throw new WebhookDeliveryConflictError();
     admitted ||= !result.duplicate;
   }
+  if (!selected && admitted)
+    await assertAccessRevisions(tx, [
+      source.anchor,
+      ...snapshot.occurrences.flatMap((o) =>
+        o.routing.destinations
+          .filter((d) => liveProjects.get(d.anchor.projectId))
+          .map((d) => d.anchor),
+      ),
+    ]);
   return admitted || !hasAttempts ? "admitted" : "duplicate";
 }
 
