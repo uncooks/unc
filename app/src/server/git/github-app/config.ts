@@ -154,7 +154,7 @@ export async function loadGithubAppCredentials(
 // Neither the key nor its issuer witness leaves the request.
 export async function readWebhookSigner(db: AppDbOrTx, lock = false) {
   const env = readGithubAppEnv();
-  if (env) return env;
+  if (env) return { ...env, generation: issuerGeneration(["env", env.appId, env.privateKey]) };
   const stored = await readStoredGithubApp(db, lock);
   return (
     stored && {

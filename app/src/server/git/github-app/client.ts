@@ -215,7 +215,7 @@ export interface InstallationTokenOptions {
   /** Caller-specific proof: this mint cannot share a request or result. */
   mintFence?: SendFence;
   /** Ordinary scope: only the cache miss owner authorizes each physical POST. */
-  mintOnMiss?: SendFence;
+  mintOnMiss?: (send: () => void, generation?: string) => Promise<void>;
   /** Local cache partition only, never sent to GitHub. */
   binding?: import("./installation-binding").InstallationBinding;
   fresh?: boolean;

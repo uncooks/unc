@@ -169,12 +169,17 @@ async function issue(
       ...input,
       mintOnMiss:
         !input.mintFence && anchor.projectId && anchor.remoteId && !options?.deletion
-          ? (send) =>
+          ? (send, generation) =>
               db.transaction(async (tx) => {
                 if (!anchor.projectId) throw new CoverageChangedError();
                 await lockProjectCoverage(tx, anchor.accountId, [anchor.projectId], {
                   nonWaiting: true,
                 });
+                if (
+                  generation !== undefined &&
+                  (await lockGithubAppCredentialGeneration(tx, { noWait: true })) !== generation
+                )
+                  throw new CoverageChangedError();
                 await finishRemoteFence(tx, anchor, undefined, "read", options);
                 send();
               })

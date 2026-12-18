@@ -18832,6 +18832,7 @@ describePostgres("account Git PAT authority races", () => {
     status: (count: number) => number,
     run: (posts: () => number) => Promise<void>,
     prepare?: (attempt: number) => Promise<void>,
+    stored = false,
   ) {
     let posts = 0,
       attempts = 0;
@@ -18864,9 +18865,13 @@ describePostgres("account Git PAT authority races", () => {
         privateHostAllowlist: [{ hostname: local, cidrs: ["127.0.0.0/8"] }],
       }),
     );
-    const minter = new InAppForgeTokenMinter({
-      loadCredentials: () => Promise.resolve(FAKE_GITHUB_APP_CREDENTIALS),
-    });
+    const minter = new InAppForgeTokenMinter(
+      stored
+        ? { db: reader.db }
+        : {
+            loadCredentials: () => Promise.resolve(FAKE_GITHUB_APP_CREDENTIALS),
+          },
+    );
     const mint = vi
       .spyOn(getForgeTokenMinter(), "mintInstallationToken")
       .mockImplementation(minter.mintInstallationToken.bind(minter));
@@ -18884,6 +18889,35 @@ describePostgres("account Git PAT authority races", () => {
       server.close();
     }
   }
+
+  it.each(["remove", "rotate", "replace", "skew"])("hosted stored issuer %s", async (mode) => {
+    const ref = await attachRemote();
+    await app("90");
+    await storeIssuer();
+    await withMintServer(
+      (n) => (mode === "skew" && n === 1 ? 401 : 200),
+      async (posts) => {
+        const prepare = () => prepareRemoteCredential(reader.db, ref, "fetch");
+        await expect(prepare()).rejects.toThrow();
+        expect(posts()).toBe(mode === "skew" ? 1 : 0);
+        if (mode === "rotate") {
+          await prepare();
+          await prepare();
+          expect(posts()).toBe(1);
+        }
+      },
+      async (attempt) => {
+        if (attempt !== (mode === "skew" ? 2 : 1)) return;
+        await writer.db.delete(instanceSettings).where(eq(instanceSettings.key, "github_app"));
+        if (mode === "rotate" || mode === "replace") await storeIssuer();
+        if (mode === "replace")
+          await writer.query(
+            "update instance_settings set value=jsonb_set(value,'{appId}','12345') where key='github_app'",
+          );
+      },
+      true,
+    );
+  });
 
   it("hosted App credentials coalesce a scoped mint and cache the skew retry", async () => {
     const ref = await attachRemote();

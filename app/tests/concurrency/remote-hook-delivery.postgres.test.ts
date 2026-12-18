@@ -12412,6 +12412,91 @@ describePostgres("remote webhook transport", () => {
       expect(await first.db.$count(taskInputMailbox)).toBe(0);
     });
 
+    it.each(["revoke", "late", "replace", "diagnosis", "busy", "control"])(
+      "hosted blocked Start %s",
+      async (mode) => {
+        const source = await remote("a", "ra", "shared");
+        const dest = await remote("b", "rb", "shared");
+        await remote("c", "rc", "unrelated", "github", "101");
+        await installApp(["a", "b", "c"]);
+        await activate(source);
+        const binding = await activate(dest);
+        expect(
+          (await signedDirect(source, "blocked", comment(65, 356, "@unc b implement owner")))
+            .status,
+        ).toBe(200);
+        await processPending();
+        const task = await assertCreated(binding);
+        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+        const [runtime] = await first.query<{ adapters: string }>(
+          "select available_adapters::text adapters from runtimes where id=$1",
+          [task.runtimeId],
+        );
+        await first.query("update runtimes set available_adapters='[]' where id=$1", [
+          task.runtimeId,
+        ]);
+        const close = await import("@/server/engine/close-transition");
+        const { registerRootFinalCheck } = await import("@/server/task-state/card-cursor-intents");
+        const claim = close.claimTaskCloseTransition;
+        let late = false;
+        const spy = vi
+          .spyOn(close, "claimTaskCloseTransition")
+          .mockImplementationOnce(async (db, id, input) => {
+            if (mode === "revoke" || mode === "replace") await access(second, "a", 0, false);
+            if (mode === "replace")
+              await second.query(
+                "update tasks set auto_start_requested_at=auto_start_requested_at+interval '1 minute' where id=$1",
+                [id],
+              );
+            if (mode === "diagnosis")
+              await second.query("update runtimes set available_adapters=$1 where id=$2", [
+                must(runtime, "runtime").adapters,
+                task.runtimeId,
+              ]);
+            if (mode === "busy") {
+              await second.query("begin");
+              await second.query("select id from project_git_remotes where id='ra' for update");
+            }
+            return claim(db, id, {
+              ...input,
+              beforeTaskLock: async (tx) => {
+                await input.beforeTaskLock?.(tx);
+                if (mode === "late")
+                  registerRootFinalCheck(tx, async (writer) => {
+                    const [state] = await writer
+                      .select()
+                      .from(taskStates)
+                      .where(eq(taskStates.taskId, id));
+                    expect(state?.phase).toBe("closed");
+                    await access(second, "c", 0, false);
+                    late = true;
+                  });
+              },
+            });
+          });
+        const effects = await first.db.$count(taskEffects);
+        try {
+          expect(await startRoutedTask(first.db, task.id)).toBe(
+            mode === "control" ? "failed" : mode === "busy" ? "waiting" : "skipped",
+          );
+          expect(spy).toHaveBeenCalledOnce();
+        } finally {
+          spy.mockRestore();
+          if (mode === "busy") await second.query("rollback");
+        }
+        expect(late).toBe(mode === "late");
+        const [live] = await first.db.select().from(tasks).where(eq(tasks.id, task.id));
+        const [state] = await first.db
+          .select()
+          .from(taskStates)
+          .where(eq(taskStates.taskId, task.id));
+        expect(state?.phase).toBe(mode === "control" ? "closed" : "setup");
+        expect(live?.autoStartRequestedAt === null).toBe(
+          ["control", "revoke", "late"].includes(mode),
+        );
+        if (mode !== "control") expect(await first.db.$count(taskEffects)).toBe(effects);
+      },
+    );
     it.each(["launch", "armed", "marked", "regranted"] as const)(
       "hosted routed spawn: %s",
       async (mode) => {

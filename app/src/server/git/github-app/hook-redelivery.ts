@@ -33,7 +33,6 @@ export function createAppHookRedeliverer(
     op: "getDelivery" | "redeliver",
     send: () => void,
   ) => {
-    const path = { slow: false };
     const gate = await forgeDueAdmission(
       db,
       "webhook_deliveries",
@@ -43,21 +42,15 @@ export function createAppHookRedeliverer(
       undefined,
       {
         leaseToken: row.recoveryClaimToken,
-        onSlowPath: () => {
-          path.slow = true;
-        },
       },
     );
     if (!gate || gate.blocked || gate.pendingUnblock) return gate;
-    // The healthy observation includes the live binding and claim. Cause admission
-    // can wait after that observation, even if a concurrent clear makes it healthy.
-    if (path.slow) {
-      await db.transaction(async (tx) => {
-        if (!(await lockRecoveryReceipt(tx, row)))
-          throw new ExternalAdmissionSupersededError("owner");
-        send();
-      });
-    } else send();
+    await db.transaction(async (tx) => {
+      if (!(await lockRecoveryReceipt(tx, row)))
+        throw new ExternalAdmissionSupersededError("owner");
+      send();
+    });
+
     return gate;
   };
   const db = deps.db;
