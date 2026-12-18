@@ -4,6 +4,7 @@ import {
   episodes,
   proofOwners,
   currentProof,
+  settledScalarClock,
   type CiHint,
 } from "./ci-gitlab";
 import { CI_KEY } from "./machine-inbox";
@@ -253,9 +254,10 @@ export async function mergeCiHeadDemand(
       ]
         .sort()
         .slice(0, 2),
+      // Only the locked pre-demand revision can prove a scalar poll has ended.
       ...(lane === "pinned" &&
       current.provider === "gitlab" &&
-      current.pendingFingerprint === "missing_commit"
+      (current.pendingFingerprint === "missing_commit" || settledScalarClock(current))
         ? { pendingFingerprint: null, pendingSince: null }
         : {}),
       demandRevision: current.demandRevision + 1,

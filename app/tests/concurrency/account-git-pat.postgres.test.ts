@@ -5953,15 +5953,26 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
 
-  it.each(["pending", "passed"] as const)(
-    "pinned CI inherits only unresolved scalar clocks on repeated inventory (%s)",
-    async (devHook) => {
+  it.each([
+    ["pending", false],
+    ["pending", true],
+    ["passed", false],
+  ] as const)(
+    "pinned CI inherits only unresolved scalar clocks on repeated inventory (%s, fresh demand: %s)",
+    async (devHook, fresh) => {
       const now = Date.now();
       const start = now - 24 * 60 * 60_000;
       const advance = await installRecoveryClock(start);
       try {
         const f = await pinnedFixture("gitlab", { legacy: true, devHook });
         const before = await f.read();
+        if (fresh) {
+          expect(await f.demand()).toBe(true);
+          expect(await f.read()).toMatchObject({
+            pendingSince: before.pendingSince,
+            pendingFingerprint: before.pendingFingerprint,
+          });
+        }
         if (devHook === "pending")
           await writer.query("update forge_ci_head_states set due_at=$1", [new Date(now)]);
         vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
@@ -5978,6 +5989,74 @@ describePostgres("account Git PAT authority races", () => {
         await machine().refresh();
         await machine().drain();
         expect(f.mrReads).toEqual([7]);
+      } finally {
+        await reader.query("RESET search_path");
+      }
+    },
+  );
+
+  it.each(["artifact", "observation", "result"] as const)(
+    "pinned CI fresh %s demand retires a settled scalar lagging clock before the first exact read",
+    async (source) => {
+      const first = Date.now() - 120_000;
+      const start = first - 25 * 60 * 60_000;
+      const advance = await installRecoveryClock(start);
+      try {
+        const f = await pinnedFixture("gitlab", { legacy: true, devHook: "lagging-pass" });
+        const before = await f.read();
+        expect(before).toMatchObject({
+          inventoryStatus: "passed",
+          coveredDemandRevision: before.demandRevision,
+          dueAt: null,
+          pendingSince: new Date(start),
+          pendingFingerprint: "lagging",
+        });
+        expect(await f.pr()).toMatchObject({ ci_tests: "success", ciRun: { pipelineId: 71 } });
+        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+        await f.activate();
+        const m = machine();
+        await advance(first);
+        if (source === "artifact") expect(await f.demand()).toBe(true);
+        else if (source === "observation") await exactRefresh(f);
+        else await f.attempt();
+        const armed = await f.read();
+        expect(armed.demandRevision).toBeGreaterThan(before.demandRevision);
+        f.replies.push(pipeline(70));
+        const c = await f.claim();
+        await m.ci.complete(c, await m.ci.run(c));
+        const poll = await f.read();
+        expect(poll).toMatchObject({
+          pendingFingerprint: "exact:lagging",
+          pendingSince: new Date(first),
+          dueAt: new Date(first + 120_000),
+        });
+        expect(armed).toMatchObject({ pendingFingerprint: null, pendingSince: null });
+        await m.restart();
+        expect(f.mrReads).toEqual([7]);
+        expect((await f.read()).dueAt).toEqual(poll.dueAt);
+        await advance(first + 120_000);
+        f.replies.push(pipeline(71, 503, "failure", "tests"));
+        await m.drain();
+        expect(f.mrReads).toEqual([7, 7]);
+        expect(await f.read()).toMatchObject({
+          pendingFingerprint: null,
+          pendingSince: null,
+          dueAt: null,
+        });
+        expect(await f.pr()).toMatchObject({
+          ci_tests: "failure",
+          gitlabCiProof: { status: "failed" },
+        });
+        await consumeMachineInput(f);
+        await m.restart();
+        expect(
+          (await f.db.select().from(integrationInbox))
+            .filter((i) => i.connectionKey === "forge_machine:ci:v1")
+            .map((i) => i.accessTarget.frozen),
+        ).toMatchObject([{ recipients: [{ disposition: "served" }] }]);
+        expect(
+          (await f.db.select().from(pendingAgentInputs)).filter((i) => i.integrationDeliveryId),
+        ).toHaveLength(0);
       } finally {
         await reader.query("RESET search_path");
       }
@@ -6108,6 +6187,10 @@ describePostgres("account Git PAT authority races", () => {
       expect(after?.gitlabCiProof).toEqual(held?.gitlabCiProof);
       expect(await b.read()).toMatchObject({ dueAt: null, terminalDemand: terminal });
       expect(await b.demand()).toBe(true);
+      expect(await b.read()).toMatchObject({
+        pendingSince: stopped.pendingSince,
+        pendingFingerprint: stopped.pendingFingerprint,
+      });
       b.replies.push(pipeline(14), pipeline(19));
       expect(await b.run()).toMatchObject({ dueAt: null, terminalDemand: false });
       expect((await b.pr())?.gitlabCiProof).toMatchObject({ status: "passed" });
@@ -9319,7 +9402,7 @@ describePostgres("account Git PAT authority races", () => {
       unsupported?: boolean;
       otherToken?: boolean;
       skipDemand?: boolean;
-      devHook?: "stopped" | "passed" | "pending";
+      devHook?: "stopped" | "passed" | "pending" | "lagging-pass";
       mr?: number;
     } = {},
   ) {
@@ -9402,28 +9485,30 @@ describePostgres("account Git PAT authority races", () => {
             });
           const checks = vi
             .spyOn(RuntimeGitProvider.prototype, "readCommitChecks")
-            .mockResolvedValueOnce(readCommitChecksValueSchema.parse(devPending()))
-            .mockResolvedValueOnce(
-              readCommitChecksValueSchema.parse(pipeline(71, 502, "success", "tests")),
-            );
+            .mockResolvedValueOnce(readCommitChecksValueSchema.parse(devPending()));
+          if (opts.devHook === "lagging-pass")
+            checks.mockResolvedValueOnce(readCommitChecksValueSchema.parse(pipeline(70)));
+          checks.mockResolvedValueOnce(
+            readCommitChecksValueSchema.parse(pipeline(71, 502, "success", "tests")),
+          );
           try {
             const job = createForgeCiHeadJob(reader.db);
             async function poll() {
+              await writer.query("update forge_ci_head_states set due_at=to_timestamp(0)");
               const [claim] = await job.claim(reader.db, { limit: 1 });
               if (!claim) throw Error("missing scalar claim");
               await job.complete(claim, await job.run(claim));
               return read();
             }
-            await writer.query("update forge_ci_head_states set due_at=to_timestamp(0)");
             const pending = await poll();
             expect(pending.inventoryStatus).toBe("pending");
             expect(pending.pendingSince).toBeInstanceOf(Date);
             expect(pending.dueAt).toBeInstanceOf(Date);
             if (opts.devHook === "pending") return pending;
-            await writer.query("update forge_ci_head_states set due_at=to_timestamp(0)");
+            const prior = opts.devHook === "lagging-pass" ? await poll() : pending;
             const passed = await poll();
-            expect(passed.pendingSince).toEqual(pending.pendingSince);
-            expect(passed.pendingFingerprint).toBe(pending.pendingFingerprint);
+            expect(passed.pendingSince).toEqual(prior.pendingSince);
+            expect(passed.pendingFingerprint).toBe(prior.pendingFingerprint);
             return passed;
           } finally {
             target.mockRestore();
