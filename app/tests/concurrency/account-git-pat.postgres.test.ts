@@ -6113,6 +6113,33 @@ describePostgres("account Git PAT authority races", () => {
       expect(armed.pendingAttempts).toEqual([{ ...link, projectId: f.projectId }]);
       expect(armed.dueAt).toBeInstanceOf(Date);
       await settleHeldPair(f, reverse);
+      const catchUp = await receipts();
+      expect(catchUp).toMatchObject([baseline, { links: [link] }]);
+      expect(await state(current.attemptId)).toBe("submitted");
+      expect(await current.request()).toBe(true);
+      expect((await f.read()).pendingAttempts).toEqual([]);
+      await settleHeldPair(f, reverse);
+      expect(await receipts()).toEqual(catchUp);
+
+      // Restart drains unclaimed deliveries. Keep the attempt live through replay.
+      const token = randomUUID();
+      const claimed = await writer.query(
+        `update integration_inbox_deliveries d set claim_token=$1,claim_until=now()+interval '1 day'
+         from integration_inbox i where i.id=d.inbox_id and d.status='pending'
+           and i.connection_key='forge_machine:ci:v1' and i.payload#>'{settlement,attempts}'=$2::jsonb
+         returning d.id`,
+        [token, JSON.stringify([link])],
+      );
+      expect(claimed).toHaveLength(1);
+      await m.restart();
+      expect(await state(current.attemptId)).toBe("submitted");
+      expect((await f.read()).pendingAttempts).toEqual([]);
+      expect(await receipts()).toEqual(catchUp);
+      expect(await inputs()).toEqual([]);
+      await writer.query(
+        "update integration_inbox_deliveries set claim_token=null,claim_until=null where claim_token=$1",
+        [token],
+      );
       await m.drain();
       expect(await inputs()).toEqual([f.taskId]);
       expect(await state(current.attemptId)).toBe("changes_requested");
@@ -9888,7 +9915,7 @@ describePostgres("account Git PAT authority races", () => {
             .insert(resultAttemptPublications)
             .values({ ...publication, publicationCommandId: "result-publication:" + attemptId });
         });
-      return { attemptId, publish };
+      return { attemptId, publish, request: current.request };
     }
     const publishAutomation = (revise?: string, branch?: string) =>
       enableCiAutomation(
