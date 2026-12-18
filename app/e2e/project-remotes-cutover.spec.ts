@@ -11,7 +11,12 @@ import {
 } from "./helpers/fake-runtime";
 import { installUserSocketController, type UserSocketController } from "./helpers/ws-reconnect";
 import { loginViaApi, signInThroughForm } from "./helpers/login";
-import { E2E_INSTANCE_ADMIN_EMAIL, openVerificationLink } from "./helpers/seed-auth-user";
+import {
+  E2E_INSTANCE_ADMIN_EMAIL,
+  openVerificationLink,
+  readInvitationToken,
+  seedAuthUserAndOrg,
+} from "./helpers/seed-auth-user";
 import { openAccountSettings, openOrgSettings } from "./helpers/sidebar";
 import { createForgeWorkflows } from "./helpers/remote-fixtures";
 import { createTrpcClient } from "./helpers/trpc-client";
@@ -317,6 +322,7 @@ const onboardingCreateCall = z.object({
 interface Journey {
   accountId: string;
   projectId: string;
+  onboardingPatId: string;
 }
 let journey: Journey | null = null;
 let runtime: FakeRuntime | null = null;
@@ -750,7 +756,7 @@ test(`first-run ${variant} completes once`, async ({ page, request }) => {
   for (const secret of [ONBOARDING_PAT, envelopeCt, URL_SECRET])
     expect(finalStorage).not.toContain(secret);
 
-  journey = { accountId, projectId };
+  journey = { accountId, projectId, onboardingPatId: patId };
 });
 
 test("onboarding verification reached the runtime: the Git bypass is off", () => {
@@ -1246,7 +1252,7 @@ function watchAccess(page: Page) {
   };
 }
 
-test("a second session changes access while creation, detail and list stay open", async ({
+test("a second admin changes access and deletes a granted project while readers stay open", async ({
   page,
   browser,
 }) => {
@@ -1254,27 +1260,54 @@ test("a second session changes access while creation, detail and list stay open"
   test.setTimeout(CASE_TIMEOUT_MS);
   if (!historyPin || !grantedProject) throw new Error("Missing grant fixture");
   const {
-    journey: { accountId },
+    journey: { accountId, onboardingPatId },
   } = requireJourney();
   const integrationId = historyPin.integrationId;
   const target = { accountId, integrationId };
-  const credentials = { email: E2E_INSTANCE_ADMIN_EMAIL, password: PASSWORD };
-  const writerPage = await browser.newPage();
-  await loginViaApi(writerPage, credentials);
+  await loginViaApi(page, { email: E2E_INSTANCE_ADMIN_EMAIL, password: PASSWORD });
+  const reader = await signedInClient(page);
+  const writerPage = await browser.newPage({ baseURL: appBaseURL() });
+  const admin = await seedAuthUserAndOrg(writerPage.request, {
+    email: "grant-admin@e2e.example.com",
+    password: PASSWORD,
+    handle: "grant-admin",
+    organizationHandle: "grant-admin-org",
+  });
+  await reader.invitation.create.mutate(
+    { accountId, identifier: admin.email, role: "admin" },
+    deadline(),
+  );
+  await loginViaApi(writerPage, admin);
   const writer = await signedInClient(writerPage);
+  await writer.invitation.accept.mutate(
+    { token: await readInvitationToken(admin.email) },
+    deadline(),
+  );
+  expect(await writer.account.listMine.query(undefined, deadline())).toContainEqual(
+    expect.objectContaining({ id: accountId, role: "admin" }),
+  );
+  const readerUser = await reader.user.getSelf.query(undefined, deadline());
+  const writerUser = await writer.user.getSelf.query(undefined, deadline());
+  if (!readerUser || !writerUser) throw new Error("Missing signed-in admin");
+  expect(writerUser.id).not.toBe(readerUser.id);
   await writerPage.close();
-  await loginViaApi(page, credentials);
   const detail = await page.context().newPage();
   const list = await page.context().newPage();
-  const readers = [page, detail, list];
+  const unrelated = await page.context().newPage();
+  const readers = [page, detail, list, unrelated];
   const ready = readers.map(watchAccess);
   const requests = readers.map(recordRequests);
   const row = "settings-integration-row-" + integrationId;
-  for (const settings of [detail, list]) {
+  for (const settings of [detail, list, unrelated]) {
     await settings.goto("/home");
     await openOrgSettings(settings, ORG_HANDLE, "integrations");
     await expect(settings.getByTestId(row)).toBeVisible();
   }
+  await unrelated.getByTestId(`settings-integration-row-${onboardingPatId}`).click();
+  const otherGrant = unrelated
+    .getByTestId("settings-git_pat-project-access")
+    .getByRole("checkbox", { name: ONBOARDING_SLUG });
+  await expect(otherGrant).toBeChecked();
   await detail.getByTestId(row).click();
   const access = detail.getByTestId("settings-git_pat-project-access");
   await expect(access.getByText("All projects", { exact: true })).toHaveAttribute(
@@ -1299,12 +1332,49 @@ test("a second session changes access while creation, detail and list stay open"
       { ...(await baseline()), access: { mode: "selected_projects", projectIds } },
       deadline(),
     );
-  await narrow([grantedProject]);
+  const projects = await writer.project.listForAccount.query({ accountId }, deadline());
+  const disposable = projects.find((p) => p.slug === "grant-b");
+  const covered = projects.find((p) => p.slug === "covered");
+  if (!disposable || !covered) throw new Error("Missing grant fixtures");
+  await narrow([grantedProject, disposable.id]);
   await expect(page.getByTestId("new-project-coverage-blocked")).toBeVisible();
   await expect(page.getByTestId("new-project-coverage")).toHaveCount(0);
   await expect(page.getByTestId("new-project-repo")).toBeFocused();
   await expect(access.getByRole("checkbox", { name: "grant-a" })).toBeChecked();
+  const disposableGrant = access.getByRole("checkbox", { name: "grant-b" });
+  await expect(disposableGrant).toBeChecked();
   await expect(access.getByRole("checkbox", { name: "covered" })).not.toBeChecked();
+  for (const check of verify) await check(accountId, integrationId, 1);
+
+  // Hold deletion between its two commits so the unavailable grant is observable.
+  const deletion = { accountId, projectId: disposable.id };
+  const { leaseId } = await writer.e2e.holdProjectDispatchLease.mutate(
+    { ...deletion, leaseMs: 600000 },
+    deadline(),
+  );
+  const otherReads = recordRequests(unrelated);
+  const expectUnrelatedUnchanged = async () => {
+    await expect(otherGrant).toBeChecked();
+    await expect(unrelated.getByTestId("settings-git-pat-unavailable-grants")).toHaveCount(0);
+    expect(otherReads.flatMap((r) => r.procedures)).not.toContain("accountGitPat.get");
+  };
+  expect(
+    await writer.project.deleteForAccount.mutate({ accountId, id: disposable.id }, deadline()),
+  ).toEqual({ status: "deleting" });
+  const unavailable = detail.getByTestId("settings-git-pat-unavailable-grants");
+  await expect(unavailable).toContainText("grant-b");
+  await expect(detail.getByTestId("settings-git-pat-edit")).toBeDisabled();
+  await expectUnrelatedUnchanged();
+  await writer.e2e.releaseProjectDispatchLease.mutate({ ...deletion, leaseId }, deadline());
+  expect(await writer.e2e.runProjectDeletionCompletion.mutate(deletion, deadline())).toEqual({
+    ran: true,
+    deleted: true,
+  });
+  await expect(unavailable).toHaveCount(0);
+  await expect(disposableGrant).toHaveCount(0);
+  await expect(access.getByRole("checkbox", { name: "grant-a" })).toBeChecked();
+  await expect(detail.getByTestId("settings-git-pat-edit")).toBeEnabled();
+  await expectUnrelatedUnchanged();
   for (const check of verify) await check(accountId, integrationId, 1);
 
   await detail.getByTestId("settings-git-pat-edit").click();
@@ -1324,10 +1394,6 @@ test("a second session changes access while creation, detail and list stay open"
     },
     { times: 1 },
   );
-  const covered = (await writer.project.listForAccount.query({ accountId })).find(
-    (p) => p.slug === "covered",
-  );
-  if (!covered) throw new Error("Missing covered project");
   await narrow([grantedProject, covered.id]);
   await held.promise;
   await expect(draft).toHaveValue(R1);
