@@ -83,6 +83,7 @@ pub(super) struct Start {
     ready: watch::Sender<Option<bool>>,
     decision: watch::Sender<Option<bool>>,
     spawned: std::sync::Mutex<Option<Signal>>,
+    pub(super) claude: std::sync::Mutex<Option<crate::adapter::claude::ResumeProbe>>,
 }
 
 impl Start {
@@ -91,6 +92,7 @@ impl Start {
             ready: watch::channel(None).0,
             decision: watch::channel(None).0,
             spawned: Default::default(),
+            claude: Default::default(),
         })
     }
 

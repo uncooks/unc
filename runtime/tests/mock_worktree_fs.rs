@@ -1971,15 +1971,25 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
     );
 
     // Exercise the real Claude snapshot/rewrite path without provider access.
-    // The local PTY peer only keeps the process alive; Git and JSONL are real.
+    // The PTY peer runs the launch hook before reading input; Git and JSONL are real.
     let bin = fixture.path().join("bin");
     fs::create_dir(&bin).unwrap();
     let claude = bin.join("claude");
-    fs::write(
-        &claude,
-        "#!/bin/bash\nwhile IFS= read -r line; do :; done\n",
-    )
-    .unwrap();
+    fs::write(&claude, r#"#!/usr/bin/env node
+const args = process.argv;
+const settings = require(args[args.indexOf("--settings")+1]);
+const id = args[args.indexOf("--resume")+1];
+const cwd = process.cwd();
+for (const entry of settings.hooks.SessionStart ?? []) {
+    if (entry.matcher !== "resume") continue;
+    const input = JSON.stringify({
+        hook_event_name: "SessionStart", source: "resume", session_id: id, cwd,
+        transcript_path: process.env.CLAUDE_CONFIG_DIR+"/projects/"+cwd.replace(/[\/._]/g, "-")+"/"+id+".jsonl"
+    });
+    require("child_process").execSync(entry.hooks[0].command, {input});
+}
+process.stdin.resume();
+"#).unwrap();
     fs::set_permissions(&claude, fs::Permissions::from_mode(0o700)).unwrap();
     let claude_spawn =
         |id: &AgentId, branch: &str, session: &str, generation, incarnation, fork_source| {
@@ -2012,7 +2022,7 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
                 *adapter = "claude".into();
                 spawn.env.insert(
                     "PATH".into(),
-                    format!("{}:/usr/bin:/bin", bin.display()).into(),
+                    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()).into(),
                 );
                 spawn.execution_generation = Some(generation);
                 spawn.spawn_incarnation_id = Some(incarnation);

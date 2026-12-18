@@ -396,6 +396,82 @@ fn validate_owned_guardrail_settings(
     Ok(())
 }
 
+/// A single launch's SessionStart event, independent of user input and
+/// of transcript content that predates the child. Never change profile or
+/// permission settings to make the hook run.
+pub(crate) struct ResumeProbe {
+    listener: tokio::net::UnixListener,
+    _socket_dir: tempfile::TempDir,
+    _settings: tempfile::NamedTempFile,
+}
+
+impl ResumeProbe {
+    pub(crate) fn attach(scratch: &Path, args: &mut [String]) -> std::io::Result<Self> {
+        use std::io::{Error, Write};
+        let invalid = || Error::other("Claude resume settings unavailable");
+        let index = args
+            .iter()
+            .position(|s| s == "--settings")
+            .ok_or_else(invalid)?
+            + 1;
+        let arg = args.get_mut(index).ok_or_else(invalid)?;
+        let original = scratch.join(GUARDRAIL_SETTINGS_FILENAME);
+        if Path::new(arg) != original {
+            return Err(invalid());
+        }
+        let mut settings: serde_json::Value = serde_json::from_slice(&std::fs::read(original)?)?;
+        let hooks = settings["hooks"].as_object_mut().ok_or_else(invalid)?;
+        let entries = hooks
+            .entry("SessionStart")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(invalid)?;
+        let dir = tempfile::tempdir()?;
+        let socket = dir.path().join("start");
+        let listener = tokio::net::UnixListener::bind(&socket)?;
+        let node = shell_quote(harness_node().unwrap_or("node"));
+        let script = "process.stdin.pipe(require('node:net').connect(process.argv[1]))";
+        let command = format!(
+            "{node} -e {} {}",
+            shell_quote(script),
+            shell_quote(socket.to_str().ok_or_else(invalid)?)
+        );
+        entries.push(
+            json!({"matcher":"resume","hooks":[{"type":"command","command":command,"timeout":5}]}),
+        );
+        let mut file = tempfile::Builder::new()
+            .suffix(".json")
+            .tempfile_in(scratch)?;
+        file.write_all(&serde_json::to_vec(&settings)?)?;
+        *arg = file.path().to_str().ok_or_else(invalid)?.to_owned();
+        Ok(Self {
+            listener,
+            _socket_dir: dir,
+            _settings: file,
+        })
+    }
+
+    pub(crate) async fn established(&self, cwd: &Path, id: &str) -> bool {
+        use tokio::io::AsyncReadExt;
+        let Ok((stream, _)) = self.listener.accept().await else {
+            return false;
+        };
+        let mut bytes = Vec::new();
+        if stream.take(65537).read_to_end(&mut bytes).await.is_err() || bytes.len() > 65536 {
+            return false;
+        }
+        let Ok(event) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+            return false;
+        };
+        let transcript = super::claude_jsonl::jsonl_path_for(cwd, id);
+        event["hook_event_name"] == "SessionStart"
+            && event["source"] == "resume"
+            && event["session_id"] == id
+            && event["cwd"].as_str().map(Path::new) == Some(cwd)
+            && event["transcript_path"].as_str().map(Path::new) == Some(transcript.as_path())
+    }
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct ClaudeAdapter;
 

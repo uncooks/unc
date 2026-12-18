@@ -2172,6 +2172,8 @@ pub struct RuntimeEngine {
     #[cfg(test)]
     http_review_script: Arc<std::sync::Mutex<Option<String>>>,
     #[cfg(test)]
+    expire_next_install: Arc<AtomicBool>,
+    #[cfg(test)]
     linked_store_lock_blocked: Arc<[tokio::sync::Notify; 3]>,
     #[cfg(test)]
     prewarm_mock: bool,
@@ -3640,6 +3642,8 @@ impl RuntimeEngine {
             fail_next_launch: Arc::default(),
             #[cfg(test)]
             http_review_script: Arc::default(),
+            #[cfg(test)]
+            expire_next_install: Arc::default(),
             #[cfg(test)]
             linked_store_lock_blocked: Arc::default(),
             #[cfg(test)]
@@ -14209,11 +14213,12 @@ async fn perform_spawn_inner(
         } => review_head_sha.clone(),
         _ => None,
     });
-    // AgentSpawned consumes the parked predecessor. A listening app-server
-    // does not yet prove that Codex accepted the requested thread.
-    let parked_codex = adapter.name() == "codex"
-        && session_resume_policy == crate::types::SessionResumePolicy::RequiredPark;
-    let review_start = (review_target.is_some() || parked_codex).then(review::Start::new);
+    // A listening app-server or a spawned PTY does not prove a resume.
+    let required = session_resume_policy == crate::types::SessionResumePolicy::RequiredPark;
+    let parked_claude = required && adapter.name() == "claude";
+    let review_start =
+        (review_target.is_some() || parked_claude || (required && adapter.name() == "codex"))
+            .then(review::Start::new);
     if review_target.is_none() {
         engine
             .begin_session_attempt(
@@ -15627,9 +15632,32 @@ async fn perform_spawn_inner(
             .await
             .unwrap_or(crate::sandbox::Restriction::Failed)
     };
+    let args = if parked_claude {
+        let scratch = runtime_dir.clone();
+        let (args, probe) =
+            spawn_filesystem_phase(&filesystem_ops, &filesystem_notify, move || {
+                let mut args = args;
+                let probe = crate::adapter::claude::ResumeProbe::attach(&scratch, &mut args)?;
+                Ok((args, probe))
+            })
+            .await?;
+        *review_start.as_ref().unwrap().claude.lock().unwrap() = Some(probe);
+        args
+    } else {
+        args
+    };
     #[cfg(test)]
     let (adapter, program, args, session_id) =
         match engine.http_review_script.lock().unwrap().take() {
+            Some(script) if parked_claude => (
+                adapter,
+                "/bin/bash".to_owned(),
+                ["-c".into(), script, "claude".into()]
+                    .into_iter()
+                    .chain(args)
+                    .collect(),
+                session_id,
+            ),
             Some(script) if adapter.name() == "codex" => (
                 adapter,
                 "/bin/bash".to_owned(),
@@ -15647,6 +15675,12 @@ async fn perform_spawn_inner(
             }
             None => (adapter, program, args, session_id),
         };
+    #[cfg(test)]
+    let deadline = if engine.expire_next_install.swap(false, Ordering::SeqCst) {
+        std::time::Instant::now()
+    } else {
+        deadline
+    };
     let mut signal_tx = signal_tx;
     signal_tx.review_start = review_start.clone();
     let outcome = match adapter.spawn_mode() {
@@ -15770,6 +15804,7 @@ async fn perform_spawn_inner(
             .instrument(agent_span);
             let start = review_start.clone();
             let keep = keep_worktree_on_cancel.clone();
+            let stop_requested = cancel.clone();
             let join = tokio::spawn(async move {
                 supervisor.await;
                 let installed = match start {
@@ -15780,6 +15815,20 @@ async fn perform_spawn_inner(
                     tracing::error!(agent = %completion_agent_id, "supervisor ended without a terminal outcome");
                     return;
                 };
+                let terminal_signal =
+                    if parked_claude && !installed && !stop_requested.load(Ordering::SeqCst) {
+                        Signal::SpawnFailed {
+                            agent_id: completion_agent_id.clone(),
+                            execution_generation,
+                            spawn_incarnation_id: completion_incarnation,
+                            error: "Claude resume could not be verified".into(),
+                            error_class: Some(crate::types::ErrorClass::Permanent),
+                            failed_repo_url: None,
+                        }
+                        .into()
+                    } else {
+                        terminal_signal
+                    };
                 completion_engine
                     .finish_terminal_signal(
                         if installed {

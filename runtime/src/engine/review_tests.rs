@@ -1111,6 +1111,7 @@ async fn publish_legacy_park(
     path: &std::path::Path,
     bare: &std::path::Path,
     session_id: Option<String>,
+    claude: bool,
 ) {
     let roots = engine.cleanup_roots.as_ref().unwrap();
     let exit = Signal::AgentExited {
@@ -1156,7 +1157,7 @@ async fn publish_legacy_park(
         ),
         crate::ws_client::DurableLiveSessionFacts {
             session_id,
-            codex_rollout: Some(
+            codex_rollout: (!claude).then(|| {
                 RuntimeEngine::durable_relative_path(
                     &roots.codex_home,
                     rollout(engine)
@@ -1164,8 +1165,8 @@ async fn publish_legacy_park(
                         .unwrap(),
                     None,
                 )
-                .unwrap(),
-            ),
+                .unwrap()
+            }),
         },
     )
     .unwrap();
@@ -1195,8 +1196,15 @@ async fn parked_codex_installs_only_after_exact_resume() {
     legacy_wake(ParkedWake::Codex).await;
 }
 
+#[tokio::test]
+async fn parked_claude_installs_only_after_exact_resume() {
+    let _guard = claude_config_guard_for_test();
+    legacy_wake(ParkedWake::Claude).await;
+}
+
 #[derive(PartialEq)]
 enum ParkedWake {
+    Claude,
     Plan,
     Ordinary,
     Detached,
@@ -1211,6 +1219,7 @@ async fn legacy_wake(kind: ParkedWake) {
     let ordinary = kind != ParkedWake::Plan;
     let detach = kind == ParkedWake::Detached;
     let codex = kind == ParkedWake::Codex;
+    let claude = kind == ParkedWake::Claude;
     let root = tempfile::tempdir().unwrap();
     let repos = root.path().join("repos");
     let (forge, head) = crate::blocking::run_blocking(|| {
@@ -1261,7 +1270,16 @@ async fn legacy_wake(kind: ParkedWake) {
             .unwrap(),
     );
     let park = Uuid::from_u128(42);
-    publish_legacy_park(&engine, &store, &id, park, &path, &bare, None).await;
+    let transcript = crate::adapter::claude_jsonl::jsonl_path_for(&path, "sess-1");
+    if claude {
+        fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        fs::write(
+            &transcript,
+            format!("{}\n", serde_json::json!({"sessionId":"sess-1","cwd":path})),
+        )
+        .unwrap();
+    }
+    publish_legacy_park(&engine, &store, &id, park, &path, &bare, None, claude).await;
     let (_peer, _) =
         crate::ws_client::review_ack_peer(root.path(), engine.clone(), store.clone()).await;
     let mut signals = engine.subscribe_signals();
@@ -1269,7 +1287,7 @@ async fn legacy_wake(kind: ParkedWake) {
     let binding = repo_binding_for_command(&url, &owner).unwrap();
     let case = Box::pin(async {
         let mut predecessor = park;
-        let attempts = if codex {
+        let attempts = if codex || claude {
             vec![
                 (TOKEN, true, Some(ParkedReply::Reject)),
                 (TOKEN, true, Some(ParkedReply::WrongThread)),
@@ -1283,7 +1301,11 @@ async fn legacy_wake(kind: ParkedWake) {
                 (TOKEN, false, None),
             ]
         };
-        for (token, handoff, reply) in attempts {
+        let mut attempts = attempts;
+        if claude {
+            attempts.insert(1, (TOKEN, true, Some(ParkedReply::Reject)));
+        }
+        for (index, (token, handoff, reply)) in attempts.into_iter().enumerate() {
             loop {
                 let record = store
                     .exited_agent((id.0.clone(), Some(1), Some(predecessor)))
@@ -1294,7 +1316,7 @@ async fn legacy_wake(kind: ParkedWake) {
                         && r.service_disposition == ExitedAgentDisposition::Cleaned
                 }) {
                     assert!(ack.envelope_json.is_none());
-                    if ordinary && predecessor == park {
+                    if ordinary && !claude && predecessor == park {
                         assert!(ack.live_session_facts.session_id.is_none());
                         let roots = engine.cleanup_roots.as_ref().unwrap();
                         session_paths::verify_parked_session(
@@ -1322,7 +1344,7 @@ async fn legacy_wake(kind: ParkedWake) {
                 tokio::task::yield_now().await;
             }
             drop(engine.claim_agent_operation(&id).await);
-            if codex && handoff && predecessor != park {
+            if (claude || codex) && handoff && predecessor != park {
                 let retained = store.legacy_review(id.0.clone()).await.unwrap().unwrap();
                 assert_eq!(retained.spawn_incarnation_id, Some(park));
                 let proof = store.review_proof(id.0.clone()).await.unwrap().unwrap();
@@ -1368,7 +1390,33 @@ async fn legacy_wake(kind: ParkedWake) {
             else {
                 unreachable!()
             };
-            if let Some(reply) = reply {
+            if claude && handoff {
+                *adapter = "claude".into();
+                *session_id = Some("sess-1".into());
+                *session_resume_policy = crate::types::SessionResumePolicy::Provisional;
+                let script = match index {
+                    0 => "echo broken; exit 42".to_string(),
+                    1 => {
+                        // A suppressed hook never connects. Expire the installer
+                        // without advancing the clock for Git or the CLI.
+                        engine.expire_next_install.store(true, Ordering::SeqCst);
+                        "exec tail -f /dev/null".to_string()
+                    }
+                    _ => {
+                        let input = serde_json::json!({"hook_event_name":"SessionStart","source":"resume","session_id":if reply==Some(ParkedReply::Accept) {"sess-1"} else {"wrong"},"cwd":path,"transcript_path":transcript});
+                        format!(
+                            r#"set -e
+while [[ "$1" != "--resume" ]]; do shift; done
+[[ "$2" = "sess-1" ]]
+while [[ "$1" != "--settings" ]]; do shift; done
+cmd=$(node -p "require(process.argv[1]).hooks.SessionStart[0].hooks[0].command" "$2")
+echo '{input}' | sh -c "$cmd"
+exec tail -f /dev/null"#
+                        )
+                    }
+                };
+                *engine.http_review_script.lock().unwrap() = Some(script);
+            } else if let Some(reply) = reply {
                 *adapter = "codex".into();
                 *session_id = Some("sess-1".into());
                 *session_resume_policy = crate::types::SessionResumePolicy::Provisional;
@@ -1410,12 +1458,16 @@ async fn legacy_wake(kind: ParkedWake) {
                 .await
                 .unwrap();
             let mut established = false;
+            let mut installed = false;
             loop {
                 match signals.recv().await.unwrap() {
                     Signal::SessionStarted { session_id, .. } if reply.is_some() => {
                         assert_eq!(reply, Some(ParkedReply::Accept));
                         assert_eq!(session_id, "sess-1");
                         established = true;
+                        if installed {
+                            break;
+                        }
                     }
                     Signal::SpawnFailed {
                         error_class,
@@ -1424,6 +1476,12 @@ async fn legacy_wake(kind: ParkedWake) {
                         ..
                     } => {
                         if let Some(reply) = reply {
+                            if claude {
+                                assert_ne!(reply, ParkedReply::Accept, "{error}");
+                                assert_eq!(error, "Claude resume could not be verified");
+                                assert_eq!(error_class, Some(ErrorClass::Permanent));
+                                break;
+                            }
                             let expected = match reply {
                                 ParkedReply::Reject => "no rollout found",
                                 ParkedReply::WrongThread => "different thread",
@@ -1445,7 +1503,9 @@ async fn legacy_wake(kind: ParkedWake) {
                     Signal::AgentSpawned { worktree_path, .. } => {
                         if reply.is_some() {
                             assert_eq!(reply, Some(ParkedReply::Accept));
-                            assert!(established);
+                            if !claude {
+                                assert!(established);
+                            }
                         }
                         assert!(!detach || handoff);
                         assert_eq!(token, TOKEN);
@@ -1459,7 +1519,10 @@ async fn legacy_wake(kind: ParkedWake) {
                                 .origin_url,
                             frozen
                         );
-                        break;
+                        installed = true;
+                        if !claude || !handoff || established {
+                            break;
+                        }
                     }
                     _ => {}
                 }
@@ -1563,6 +1626,7 @@ async fn legacy_review_transition(transition: Attempt) {
         &path,
         &bare,
         Some("sess-1".into()),
+        false,
     )
     .await;
     let (_peer, ack_gate) =
