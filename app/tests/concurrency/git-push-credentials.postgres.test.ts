@@ -1,4 +1,3 @@
-import { RuntimeGitProvider } from "@/server/git/provider";
 import { credentialAccountTokenRef } from "@/server/app-secrets/credential-accounts";
 import { encryptAppSecret } from "@/server/app-secrets";
 import { getForgeUserToken } from "@/server/auth/forge-user-token";
@@ -936,6 +935,8 @@ describePostgres("Git push credential row locking", () => {
         project: must(project, "missing project"),
         task: must(task, "missing task"),
       };
+      // Load the provider after the runtime connection mock resolves its module graph.
+      const { RuntimeGitProvider } = await import("@/server/git/provider");
       const probe = vi
         .spyOn(RuntimeGitProvider.prototype, "probe")
         .mockResolvedValue({ gitProvider: "github", defaultBranch: "main", repoId: "7" });
