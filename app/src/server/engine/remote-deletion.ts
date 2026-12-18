@@ -146,7 +146,7 @@ export function createRemoteDeletion<Work, Proof>(
         if (
           await db.transaction(async (tx) => {
             await prefix(tx, claim);
-            return residualHookCustody(tx, [input.projectId]);
+            return residualHookCustody(tx, [input.projectId], true);
           })
         )
           return { settled: false, notBefore: null };

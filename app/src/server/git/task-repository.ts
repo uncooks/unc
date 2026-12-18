@@ -1,4 +1,3 @@
-import { projectUpgradeHeld } from "@/server/git/upgrade-state";
 import { TRPCError } from "@trpc/server";
 import { eq, desc, sql, and, type SQL, type SQLWrapper } from "drizzle-orm";
 import { isDeepStrictEqual } from "node:util";
@@ -34,7 +33,6 @@ export async function taskRepositoryMode(tx: Tx, projectId: string) {
     .where(eq(remotes.projectId, projectId))
     .orderBy(desc(eq(remotes.state, "attached")))
     .limit(1);
-  if (await projectUpgradeHeld(tx, projectId)) return "history";
   return !row ? "legacy" : row.state === "attached" ? "attached" : "history";
 }
 
@@ -72,8 +70,7 @@ function legacyTaskRowLaunchAllowedSql(task: SQL) {
 
 /** Reuse the gate when the demand arm has already loaded the task row. */
 export function taskRowRepositoryLaunchAllowedSql(task: SQL) {
-  const held = sql`(select gu.git_upgrade is not null from projects gu where gu.id=${task}.project_id) is true`;
-  return sql<boolean>`not ${held} and ${taskRepositoryExecutionEnabled() ? sql`true` : legacyTaskRowLaunchAllowedSql(task)}`;
+  return sql<boolean>`${taskRepositoryExecutionEnabled() ? sql`true` : legacyTaskRowLaunchAllowedSql(task)}`;
 }
 
 /** @public Shared claim/demand gate; validated selection still owns each converted send. */
@@ -135,7 +132,6 @@ export function repositoryFactsSelection() {
   return {
     id: projects.id,
     repoUrl: projects.repoUrl,
-    held: sql<boolean>`${projects.gitUpgrade} is not null`,
     hasRemotes: sql<boolean>`exists(select 1 from ${remotes} where project_id=projects.id)`,
   };
 }
@@ -152,7 +148,7 @@ export type RepositoryFacts = NonNullable<Awaited<ReturnType<typeof repositoryFa
 
 export async function projectHasRepositoryRows(db: AppDbOrTx, projectId: string): Promise<boolean> {
   const facts = await repositoryFacts(db, projectId);
-  return facts !== undefined && (facts.held || facts.hasRemotes);
+  return facts?.hasRemotes ?? false;
 }
 
 async function executionProject(db: AppDbOrTx, projectId: string, project?: ExecutionProject) {
@@ -178,7 +174,6 @@ export async function readTaskExecutionRepository(
   if (task.remoteId === null) {
     const facts =
       freshFacts?.id === task.projectId ? freshFacts : await repositoryFacts(db, task.projectId);
-    if (facts?.held) throw new TaskRepositoryExecutionHeld();
     if (!needsGit) return { kind: "scratch" };
     if (!facts) throw new TaskRepositoryUnavailable();
     if (facts.hasRemotes) {
@@ -190,7 +185,6 @@ export async function readTaskExecutionRepository(
     return { kind: "legacy" };
   }
   if (!taskRepositoryExecutionEnabled()) throw new TaskRepositoryExecutionHeld();
-  if (await projectUpgradeHeld(db, task.projectId)) throw new TaskRepositoryExecutionHeld();
   return readTaskRepositoryIdentity(db, task, project);
 }
 

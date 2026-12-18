@@ -1,5 +1,5 @@
 import { and, eq, sql } from "drizzle-orm";
-import { projectBranchRules, remoteBranchRules, type GitProvider } from "@/server/db/schema";
+import { projectBranchRules, type GitProvider } from "@/server/db/schema";
 import { sameRepositoryUrl } from "./repo-url";
 import {
   GITHUB_APP_ADMINISTRATION_READ_REQUIRED,
@@ -21,7 +21,7 @@ function signedCommitProblemsSql(
         concat('Branch ', owner.default_branch, ${SIGNED_COMMITS_SETTINGS_SUFFIX}::text) AS message
       FROM project_branch_rules rules
       JOIN projects owner ON owner.id = rules.project_id
-      WHERE rules.project_id = ${target.projectId}
+      WHERE rules.remote_id IS NULL AND rules.project_id = ${target.projectId}
         AND rules.repo_url = ${target.repoUrl}
         AND rules.git_provider = ${target.provider}
         AND rules.branch = owner.default_branch
@@ -52,15 +52,15 @@ async function hasRemoteSignedCommitRule(
   target: { projectId: string; remoteId: string; forgeRepoId: string; defaultBranch: string },
 ) {
   const [rule] = await db
-    .select({ remoteId: remoteBranchRules.remoteId })
-    .from(remoteBranchRules)
+    .select({ remoteId: projectBranchRules.remoteId })
+    .from(projectBranchRules)
     .where(
       and(
-        eq(remoteBranchRules.projectId, target.projectId),
-        eq(remoteBranchRules.remoteId, target.remoteId),
-        eq(remoteBranchRules.forgeRepoId, target.forgeRepoId),
-        eq(remoteBranchRules.branch, target.defaultBranch),
-        eq(remoteBranchRules.requiresSignedCommits, true),
+        eq(projectBranchRules.projectId, target.projectId),
+        eq(projectBranchRules.remoteId, target.remoteId),
+        sql`exists(select from project_git_remotes r where r.id=${projectBranchRules.remoteId} and r.forge_repo_id=${target.forgeRepoId})`,
+        eq(projectBranchRules.branch, target.defaultBranch),
+        eq(projectBranchRules.requiresSignedCommits, true),
       ),
     );
   return rule !== undefined;
@@ -95,7 +95,7 @@ export const signedCommitProblemSource: ProjectProblemSource = {
         END AS message
       FROM project_branch_rules rules
       JOIN projects owner ON owner.id = rules.project_id
-      WHERE rules.project_id = ${target.projectId}
+      WHERE rules.remote_id IS NULL AND rules.project_id = ${target.projectId}
         AND rules.repo_url = ${target.repoUrl}
         AND rules.git_provider = ${target.provider}
         AND rules.branch = owner.default_branch

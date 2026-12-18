@@ -321,25 +321,16 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
         VerifyGitPatRepository {
             bot: None,
             expected_repository_id,
-            cutover_expiry,
         } => {
             let mut observed = None;
-            let mut deadline = None;
             let result = super::pat::github(
                 t,
                 expected_repository_id.as_deref(),
                 super::pat::GITHUB_PUBLIC_PROOF_ENABLED,
                 &mut observed,
-                (cutover_expiry == Some(true)).then_some(&mut deadline),
             )
             .await;
-            Ok(result.unwrap_or_else(|denial| {
-                let mut value = super::pat::denied_value(denial, observed);
-                if let Some(expiry) = deadline {
-                    value["cutoverExpiresAt"] = expiry;
-                }
-                value
-            }))
+            Ok(result.unwrap_or_else(|denial| super::pat::denied_value(denial, observed)))
         }
         Probe {
             expected_repository_id: Some(expected),

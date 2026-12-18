@@ -1,3 +1,4 @@
+import { readEnvelope } from "@/server/git/remote-hook-delivery";
 import { checkpoint as replyCheckpoint } from "@/server/integrations/forge/reply-fence";
 import { checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { repositoryServingRuntimeSql } from "@/server/runtime/repository-reach";
@@ -425,8 +426,10 @@ describePostgres("remote webhook transport", () => {
       .select()
       .from(webhookDeliveries)
       .where(eq(webhookDeliveries.deliveryId, lost.deliveryId));
-    expect(rejected).toMatchObject({ status: "done", remoteOutcome: "rejected" });
-    expect(rejected?.remoteRetry?.automationWitness?.integrationId).toBe("installation");
+    expect(rejected).toMatchObject({ status: "done", lastError: "rejected" });
+    expect(rejected && readEnvelope(rejected).automationWitness?.integrationId).toBe(
+      "installation",
+    );
   });
 
   it("holds the remote retirement fence through replay, then rejects late enqueue", async () => {
@@ -2846,7 +2849,12 @@ describePostgres("remote webhook transport", () => {
           };
           await sweep();
           expect(await first.db.$count(integrationSubjects)).toBe(1);
-          if (retry) await recover("refused-copy");
+          if (retry)
+            await recover(
+              provider === "github"
+                ? "refused-copy"
+                : "gitlab-local:" + digest([generation, "refused-copy"]),
+            );
           await processPending(second.db);
           await runPrompt();
           expect(
@@ -3730,17 +3738,18 @@ describePostgres("remote webhook transport", () => {
           const key = "gitlab-local:" + digest([generation, id]);
           const failed = await receipt(key);
           expect(failed.status).toBe("failed");
-          expect(failed.remoteRetry).toMatchObject({
+          expect(readEnvelope(failed)).toMatchObject({
             deliveryId: id,
             signedGitlabMessage: true,
             source: raw.source,
           });
-          expect(failed.remoteRetry?.forgeRouting).toBeDefined();
+          expect(readEnvelope(failed).forgeRouting).toBeDefined();
           expect((await send()).status).toBe(500);
           const retryable = await receipt(key);
           expect(retryable).toMatchObject({
             id: failed.id,
-            remoteRetry: failed.remoteRetry,
+            retryRepoSnapshot: failed.retryRepoSnapshot,
+            retryFence: failed.retryFence,
             retryAttempts: 2,
           });
           const admission = vi.fn(live);
@@ -3755,14 +3764,15 @@ describePostgres("remote webhook transport", () => {
           } else await recover(key);
           expect(await receipt(key)).toMatchObject({
             id: failed.id,
-            remoteRetry: failed.remoteRetry,
-            remoteOutcome: "admitted",
+            retryRepoSnapshot: failed.retryRepoSnapshot,
+            retryFence: failed.retryFence,
+            lastError: null,
           });
           expect(await (await send()).json()).toEqual({ status: "duplicate" });
           expect(firstBind).toHaveBeenCalledTimes(1);
           expect(admission).toHaveBeenCalledTimes(1);
           const admitted = must(admission.mock.calls[0], "admission")[1];
-          expect(admitted.input).toEqual(failed.remoteRetry);
+          expect(admitted.input).toEqual(readEnvelope(failed));
           expect(admitted.automation).toEqual(
             must(firstBind.mock.calls[0], "binding")[1].automation,
           );
@@ -3778,8 +3788,8 @@ describePostgres("remote webhook transport", () => {
             await expireRemoteHookDeliveries(first.db, {
               now: new Date(Date.now() + 26 * 3600000),
             }),
-          ).toBe(1);
-          expect(await receipt(id)).toEqual(history);
+          ).toBe(2);
+          expect(await first.db.$count(webhookDeliveries)).toBe(0);
         },
       );
     });
@@ -4880,7 +4890,7 @@ describePostgres("remote webhook transport", () => {
         const before = await reservation();
         expect(before).toMatchObject([
           {
-            id: journal.remoteRetry?.forgeRouting?.machine?.binding,
+            id: readEnvelope(journal).forgeRouting?.machine?.binding,
             access_target: { frozen: { state: "reserved", completion: null } },
           },
         ]);
@@ -5709,8 +5719,10 @@ describePostgres("remote webhook transport", () => {
             })
             .where(eq(tasks.id, taskId));
         }
+        const [reviewed] = await first.db.select().from(tasks).where(eq(tasks.id, taskId));
         await deferredPostCommitWork.run([], () =>
           taskOrchestrationRouter.createCaller(browserContext()).startTask({
+            expectedCardChangeSeq: must(reviewed?.cardChangeSeq, "reviewed task"),
             projectId: b.target.projectId,
             taskId,
             runtimeId,
@@ -6526,6 +6538,7 @@ describePostgres("remote webhook transport", () => {
         const start = () =>
           caller.startTask({
             projectId: "a",
+            expectedCardChangeSeq: must(task.cardChangeSeq, "reviewed task"),
             taskId: task.id,
             runtimeId,
             adapterType: "claude",
@@ -7526,9 +7539,9 @@ describePostgres("remote webhook transport", () => {
             });
             expect(
               await env.readCommitted(
-                "select manual_block from project_hook_cleanups where remote_id='rc' and deletion_request_id='c'",
+                "select outcome from project_hook_cleanups where remote_id='rc' and deletion_request_id='c'",
               ),
-            ).toMatchObject([{ manual_block: { generation: expect.any(String) as string } }]);
+            ).toMatchObject([{ outcome: "gave_up" }]);
             if (waiting)
               expect(
                 (await first.db.select().from(tasks).where(eq(tasks.id, task.id)))[0]
@@ -7542,7 +7555,7 @@ describePostgres("remote webhook transport", () => {
             "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
           );
           expect(await caller.deleteForAccount({ accountId, id: "c" })).toMatchObject({
-            status: "deleting",
+            status: "deleted",
           });
           expect(await first.db.$count(pendingAgentInputs)).toBe(0);
           const [remaining] = await first.db.select().from(tasks).where(eq(tasks.id, task.id));
@@ -8102,11 +8115,6 @@ describePostgres("remote webhook transport", () => {
             status: "unconfirmed",
             reconcileRetryAfter: expect.any(Date) as Date,
           });
-          const scope = { accountId, projectId: "a", requestId: "a" };
-          const hooks = createRemoteAutomation(first.db).deletion.procedures.hooks.createCaller(
-            browserContext(),
-          );
-          const manual = parked ? await hooks.deletionHookStatus(scope) : [];
           if (!parked)
             expect(
               await second.query(
@@ -8114,9 +8122,6 @@ describePostgres("remote webhook transport", () => {
               ),
             ).toEqual([{ backed_off: true }]);
           if (parked) {
-            expect(manual).toMatchObject([
-              { remoteId: "ra", block: { code: "cleanup_unconfirmed" } },
-            ]);
             expect(
               await second.query(`select due_at=retry_not_before and due_at=greatest(o.reconcile_retry_after,o.provider_dispatch_lease_until) as first
             from hard_deletion_requests d cross join (select reconcile_retry_after, provider_dispatch_lease_until from integration_outbox) o where d.id='a'`),
@@ -8209,24 +8214,6 @@ describePostgres("remote webhook transport", () => {
           });
           await first.query("update integration_outbox set provider_dispatch_lease_until=null");
           if (parked) {
-            expect(await hooks.deletionHookStatus(scope)).toEqual(manual);
-            expect(
-              await second.query(
-                "select due_at=retry_not_before and due_at>clock_timestamp()+interval '50 minutes' as parked from hard_deletion_requests where id='a'",
-              ),
-            ).toEqual([{ parked: true }]);
-            const child = manual[0];
-            if (!child?.block || !("cleanupId" in child))
-              throw new Error("Missing parked generation");
-            await hooks.acknowledgeDeletionHook({
-              ...scope,
-              kind: "cleanup",
-              remoteId: "ra",
-              cleanupId: child.cleanupId,
-              generation: child.block.generation,
-              evidence: "Verified manual removal",
-            });
-            expect(operations.some((x) => x.op.type === "deleteWebhook")).toBe(false);
           } else
             await first.query(
               "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1)",
@@ -9512,7 +9499,10 @@ describePostgres("remote webhook transport", () => {
         remoteId: source.target.remoteId,
         status: "failed",
       });
-      const snapshots = must(bound.remoteRetry?.forgeRouting, "frozen direct snapshot").occurrences;
+      const snapshots = must(
+        readEnvelope(bound).forgeRouting,
+        "frozen direct snapshot",
+      ).occurrences;
       expect(snapshots.find(({ envelope }) => envelope.type === "github.pr.updated")).toMatchObject(
         {
           routing: { createProjectId: source.target.projectId },

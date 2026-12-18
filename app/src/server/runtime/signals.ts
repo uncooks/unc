@@ -1,5 +1,4 @@
 import { settleTransportReceipt } from "@/server/engine/input-transport";
-import { maintenanceMode } from "./maintenance";
 import { LifecycleCorruptionError } from "@/server/lifecycle/reducer";
 import type { AgentResourceUsage } from "@/lib/agent-resource-usage";
 import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
@@ -9502,8 +9501,6 @@ async function closeRuntimeSessionSteps(
   const { signal } = options;
   if (authority)
     markRuntimeUnready(runtimeId, authority.connectionId, authority.activeConnectionSeq);
-
-  if (maintenanceMode() && authority) return releaseRuntimeLease(db, runtimeId, authority, signal);
 
   // These in-memory effects are runtime-keyed too: a stale socket must not
   // reject a replacement's waiters. Hold durable

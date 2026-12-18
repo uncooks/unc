@@ -1,3 +1,4 @@
+import { scalarHookOwner } from "@/server/git/forge-due-sql";
 import {
   runForgeDueUnit,
   forgeDueCall,
@@ -346,7 +347,11 @@ async function cleanupProjectHookInner(
 export function createProjectHookReconcileJob(
   db: AppDb,
 ): DueWorkJob<{ row: HookReconcile; now?: Date }> {
-  const claim = defineDueClaim({ ...projectHookReconcileColumns, name: "project-hook-reconcile" });
+  const claim = defineDueClaim({
+    ...projectHookReconcileColumns,
+    name: "project-hook-reconcile",
+    extraPredicate: sql`${projectHookReconciles.remoteId} is null and ${scalarHookOwner(sql`${projectHookReconciles.projectId}`)}`,
+  });
   return {
     planCases: () => claim.planCases(),
     name: "project-hook-reconcile",

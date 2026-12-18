@@ -49,6 +49,11 @@ const pushPermissions = sql.join(
 // maximum would hide a tie or a native grant displacing a valid PAT.
 // This is a negative fence: dispatch also validates the full selected envelope.
 export function matchesAutomationWinnerSql(pin: SQL) {
+  // Use the canonical JSON array bytes of legacyOriginId and legacyPatId.
+  const original = sql`(c.kind='pat' and i.access_mode='selected_projects'
+    and t.remote_id=encode(sha256(convert_to(concat('["legacy-origin-v1",',to_json(t.account_id),',',to_json(t.project_id),']'),'UTF8')),'hex')
+    and i.id=encode(sha256(convert_to(concat('["legacy-pat-v1",',to_json(t.account_id),',',to_json(t.project_id),',',
+      to_json(t.remote_id),',',to_json(s.id),',',to_json(to_char(s.updated_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')),']'),'UTF8')),'hex'))`;
   return sql`(select count(*)=1 and bool_and(winner.anchor = (${pin} - 'defaultBranch'))
     from (
       select jsonb_build_object(
@@ -91,6 +96,7 @@ export function matchesAutomationWinnerSql(pin: SQL) {
         and s.ciphertext is not null
         and case when c.kind='pat' then
           i.config#>>'{verifiedSecret,id}'=s.id and i.config#>>'{verifiedSecret,updatedAt}'=stamp
+          and (entry->>'verifiedAt' is not null or (${original} and jsonb_array_length(i.coverage)=1 and entry->>'repoUrl'=t.repo_url))
           and entry->>'forgeRepoId'=t.forge_repo_id and entry->>'repoUrlKey'=t.url_key
         else i.config#>>'{writeEvidence,canPush}'='true'
           and i.config#>>'{writeEvidence,secretId}'=s.id and i.config#>>'{writeEvidence,updatedAt}'=stamp
@@ -99,6 +105,6 @@ export function matchesAutomationWinnerSql(pin: SQL) {
           and (entry->>'kind'='group' or entry->>'projectId'=t.forge_repo_id)
         end
       end
-      order by c.specificity desc fetch first 1 row with ties
+      order by c.specificity desc, ${original} desc nulls last fetch first 1 row with ties
     ) winner)`;
 }

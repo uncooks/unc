@@ -6,7 +6,6 @@ import {
   lockCurrentBinding,
   type InstallationBinding,
 } from "./installation-binding";
-import type { ObserverHooks } from "../observer-scan";
 import { forgeDueSuppressedSql } from "../forge-due-sql";
 import { forgeDueCall, captureForgeDueEvidence, forgeOptionalRead } from "../forge-retry";
 import { bumpCredentialEpoch, clearExternalFailureCauses } from "@/server/external-failure";
@@ -15,10 +14,7 @@ import { getForgeTokenMinter } from "../forge-token-minter";
 import { and, eq, sql, getColumns } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
-import {
-  githubAppCoverageEntries,
-  githubAppInstallationConfigSchema,
-} from "@/server/db/json-types";
+import { githubAppCoverageEntries } from "@/server/db/json-types";
 import type {
   AccountIntegrationCoverageEntry,
   GithubAppCoverageEntry,
@@ -109,7 +105,6 @@ export interface SyncReceiptHooks {
 export type SyncTrigger = "bind" | "lifecycle" | "refresh";
 
 export interface SyncInstallationInput {
-  observer?: ObserverHooks;
   installationId: number;
   trigger: SyncTrigger;
   /** Bind mode: insert or rebind the row for this account. */
@@ -337,7 +332,6 @@ async function fetchState(
   integration: Snapshot["row"],
   credentialGeneration: string,
   input: SyncInstallationInput,
-  observer?: ObserverHooks,
 ): Promise<Fetched> {
   const check = async (tx: SyncTx) => {
     if (integration) await lockAccountNotDeleting(tx, integration.accountId);
@@ -387,15 +381,6 @@ async function fetchState(
     "getInstallation",
   );
   if (!installation) return { gone: true };
-  if (
-    observer &&
-    (installation.id !== installationId ||
-      installation.suspensionExplicit === false ||
-      installation.suspendedAt !== null ||
-      !installation.permissions)
-  ) {
-    throw new InstallationSyncError("github");
-  }
   // Diagnostic failures never disable otherwise healthy repository coverage.
   let app: GithubAppMetadata | null = null;
   try {
@@ -461,7 +446,7 @@ async function fetchState(
     coverage: await forgeDueCall(
       async () => {
         await beforeSend();
-        return listInstallationRepositories(installationId, deps, repositoryObservations, observer);
+        return listInstallationRepositories(installationId, deps, repositoryObservations);
       },
       () => true,
       undefined,
@@ -578,16 +563,14 @@ async function settleInstallationObservations(
   binding: Snapshot["row"],
   credentialGeneration: string | null,
   observations: readonly RepositoryObservation[],
-  accounted = true,
 ) {
-  await input.observer?.observe(observations, accounted);
   if (
     !binding ||
     (input.bind && input.bind.accountId !== binding.accountId) ||
     !observations.length
   )
     return;
-  const committed = await db.transaction(async (tx) => {
+  await db.transaction(async (tx) => {
     if (
       (await lockBoundInstallation(
         tx,
@@ -604,11 +587,9 @@ async function settleInstallationObservations(
     )
       return;
     const assertFresh = await lockWriteLease(tx, input);
-    await input.observer?.before(tx);
     await writeObservations(tx, binding.accountId, observations, assertFresh);
     return true;
   });
-  if (input.observer && !committed) throw new InstallationSyncError("conflict");
 }
 
 async function bumpAndEmit(
@@ -725,7 +706,6 @@ export async function syncInstallation(
           snapshot.row,
           credentialGeneration,
           input,
-          input.observer,
         );
       } catch (error) {
         if (error instanceof LostInstallationClaim) throw error;
@@ -736,7 +716,6 @@ export async function syncInstallation(
             snapshot.row,
             credentialGeneration,
             error.repositoryObservations,
-            error.accounted,
           );
         // Credential loading can fail before any provider I/O. Attribute a failed
         // attempt to GitHub only while the issuer that authorized it is still live.
@@ -784,7 +763,7 @@ export async function syncInstallation(
       }
     }
     await input.hooks?.afterFetch?.();
-    if ((input.observer || input.bind || input.receipt) && fetched && !fetched.gone)
+    if ((input.bind || input.receipt) && fetched && !fetched.gone)
       await settleInstallationObservations(
         db,
         input,
@@ -800,7 +779,7 @@ export async function syncInstallation(
         fetched,
         credentialGeneration,
         attempt < INSTALLATION_SYNC_ATTEMPTS - 1,
-        !input.observer && !input.bind && !input.receipt && fetched && !fetched.gone
+        !input.bind && !input.receipt && fetched && !fetched.gone
           ? fetched.repositoryObservations
           : [],
       );
@@ -809,7 +788,6 @@ export async function syncInstallation(
       else discard();
       return outcome;
     } catch (error) {
-      if (input.observer) throw error;
       if (error instanceof CapabilityContention)
         held = { snapshot, fetched, credentialGeneration, restore: captureForgeDueEvidence() };
       discard();
@@ -904,11 +882,6 @@ async function commitFetched(
     }
     const contended = capabilitiesChanged(snapshot, row);
     if (contended && (retryContention || input.bind)) throw new CapabilityContention();
-    if (input.observer) {
-      if (!fetched || fetched.gone || !fetched.coverage || contended)
-        throw new InstallationSyncError("conflict");
-      await input.observer.before(tx);
-    }
     const outcome = await applyFetched(tx, input, row, fetched, !contended);
     if (contended)
       await bumpInstallationReconcile(tx, String(input.installationId), {
@@ -922,21 +895,6 @@ async function commitFetched(
       );
     }
     if (outcome.kind === "bound") await retireInstallationDemand(tx, String(input.installationId));
-    if (input.observer && outcome.kind === "synced" && !outcome.suspended) {
-      const current = await lockRow(tx, input.installationId);
-      const capabilities = githubAppInstallationConfigSchema.safeParse(current?.config).data
-        ?.capabilities;
-      if (
-        !fetched ||
-        fetched.gone ||
-        !capabilities ||
-        !isDeepStrictEqual(capabilities.permissions, fetched.installation.permissions) ||
-        (capabilities.permissionsCheckedAt ?? capabilities.checkedAt) !==
-          fetched.capabilities.checkedAt
-      )
-        throw new InstallationSyncError("conflict");
-      await input.observer.after(tx, "complete");
-    }
     if (input.receipt) await input.receipt.complete(tx);
     else await assertFresh?.();
     return outcome;

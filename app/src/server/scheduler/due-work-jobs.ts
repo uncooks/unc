@@ -1,3 +1,4 @@
+import { scalarHookOwner } from "@/server/git/forge-due-sql";
 import { withDbRetry as retryInstallationCompletion } from "@/server/db/retry";
 import { lockLiveInstallationClaim, liveDeadline } from "@/server/git/github-app/reconcile-pending";
 import {
@@ -724,7 +725,7 @@ export function createProjectWebhookReconcileJob(db: AppDb) {
     id: (r) => r.projectId,
     token: (r) => r.claimToken,
     predicate: (now) =>
-      repositoryRuntimeNotHeldSql(repositoryReachAccounts.projectWebhookReconcile, now),
+      sql`${scalarHookOwner(sql`${projectWebhookReconciles.projectId}`)} and ${repositoryRuntimeNotHeldSql(repositoryReachAccounts.projectWebhookReconcile, now)}`,
     pollMs: 5000,
     concurrency: 2,
     leaseMs: 120_000,

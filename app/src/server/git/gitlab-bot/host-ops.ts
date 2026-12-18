@@ -25,19 +25,14 @@ export interface GitlabBotProject {
 /** Host-scoped GitLab calls, run by a connected runtime. */
 export interface GitlabHostOps {
   identity(): Promise<GitlabBotIdentity>;
-  coverage(
-    userId: string,
-    strict?: boolean,
-  ): Promise<
+  coverage(userId: string): Promise<
     | {
-        paginationComplete?: true;
         memberships: GitlabBotMembership[];
         writeEvidence?: { canPush: boolean; tokenExpiresAt: string | null };
         repositoryObservations?: RepositoryObservation[];
       }
     | {
         denied: "transient" | "unverified";
-        observationsAccounted?: true;
         repositoryObservations: RepositoryObservation[];
       }
   >;
@@ -72,7 +67,7 @@ export function gitlabHostOps(db: AppDbOrTx, input: GitlabHostOpsInput): GitlabH
   const provider = createGitlabHostProvider(db, input);
   return {
     identity: () => provider.gitlabBotIdentity(),
-    coverage: (userId, strict) => provider.gitlabBotCoverageResult(userId, strict),
+    coverage: (userId) => provider.gitlabBotCoverageResult(userId),
     projects: (request) => provider.gitlabBotProjects(request),
     lookup: (path) => provider.gitlabProjectLookup(path),
   };
@@ -111,23 +106,18 @@ export interface GitlabBotProbe {
 /** Identity, bot check, then direct memberships. Nothing is stored. */
 export async function probeGitlabBot(
   ops: GitlabHostOps,
-  observe?: (observations: readonly RepositoryObservation[], accounted?: boolean) => void,
-  strict = false,
+  observe?: (observations: readonly RepositoryObservation[]) => void,
 ): Promise<GitlabBotProbe> {
   const identity = await ops.identity();
   if (!identity.bot) throw new GitlabNotABotError();
-  const result = await ops.coverage(identity.userId, strict);
-  if (strict && "denied" in result && result.observationsAccounted)
-    observe?.(result.repositoryObservations, true);
-  else if (result.repositoryObservations?.length) observe?.(result.repositoryObservations);
+  const result = await ops.coverage(identity.userId);
+  if (result.repositoryObservations?.length) observe?.(result.repositoryObservations);
   if ("denied" in result)
     throw new GitProviderError(
       "Incomplete bot coverage evidence",
       result.denied === "transient" ? 503 : null,
       result.denied,
     );
-  if (strict && (!result.paginationComplete || !result.writeEvidence))
-    throw new GitProviderError("Incomplete enumeration", null, "unverified");
   const { memberships, writeEvidence } = result;
   const namespaces = memberships
     .map((entry) => ({ ...entry, path: entry.path.toLowerCase() }))

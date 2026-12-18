@@ -5,7 +5,9 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { config as loadEnv } from "dotenv";
 import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
+import { migrate } from "drizzle-orm/pg-core/async/session";
+import { readMigrationFiles } from "drizzle-orm/migrator";
+import { sql } from "drizzle-orm";
 import { Client } from "pg";
 import { assertAppSecretsKeyring, AppSecretError } from "../src/server/app-secrets";
 import { assertMasterKeyAvailable, KbsUnavailableError } from "../src/server/kbs/master-key";
@@ -100,7 +102,37 @@ export async function runMigrations(options: MigrationRunnerOptions = {}): Promi
     locked = true;
     await testLockBarrier();
     const db = drizzle({ client, relations: appRelations });
-    await migrate(db, { migrationsFolder });
+    const config = { migrationsFolder };
+    const files = readMigrationFiles(config);
+    const start = files.findIndex((file) => file.name.endsWith("_repository_owners"));
+    if (start < 0) {
+      if (!options.migrationsFolder) throw new MigrationRunnerError("Repository migration missing");
+      await migrate(files, db, config);
+    } else {
+      // The PAT enum must commit before use. Drizzle owns the entire journal.
+      await migrate(files.slice(0, start), db, config);
+      const end = files.findIndex((file) => file.name.endsWith("_remote_forge_seed_scopes"));
+      if (end <= start) throw new MigrationRunnerError("Repository notifications missing");
+      const applied = await client.query(
+        "select 1 from drizzle.__drizzle_migrations where name=$1",
+        [files[start]?.name],
+      );
+      if (!applied.rowCount) {
+        const { convertRepositories } = await import("./convert-repositories");
+        await db.transaction(async (tx) => {
+          const pending =
+            await tx.execute(sql`select 1 from webhook_deliveries where status='claimed'
+            or (status='failed' and retry_gave_up_at is null)
+            or (recovery_claim_token is not null and recovery_claim_until > clock_timestamp()) limit 1`);
+          if (pending.rows.length)
+            throw new MigrationRunnerError("Drain webhook deliveries before migrating.");
+          await migrate(files.slice(0, end), tx, config);
+          await convertRepositories(tx);
+          await migrate(files.slice(0, end + 1), tx, config);
+        });
+      }
+      await migrate(files, db, config);
+    }
     await finalizeTaskAttachmentOrigins(client, () => {
       try {
         return getUrlPolicy();
@@ -110,21 +142,6 @@ export async function runMigrations(options: MigrationRunnerOptions = {}): Promi
         );
       }
     });
-    if (!options.migrationsFolder) {
-      const { migrateStoppedGit } = await import("../src/server/git/upgrade-convert");
-      try {
-        const receipt = await db.transaction(migrateStoppedGit);
-        if (receipt.converted)
-          console.info(
-            "Git conversion saved; ordinary ingress held. Start matched peers for automatic connection checks.",
-          );
-      } catch (error) {
-        if (dbErrorSummary(error)) throw error;
-        throw new MigrationRunnerError(
-          "Git conversion incomplete. Keep writers stopped, check matched keys and source data, then retry.",
-        );
-      }
-    }
   } finally {
     try {
       if (locked) await client.query("SELECT pg_advisory_unlock($1::bigint)", [MIGRATION_LOCK]);

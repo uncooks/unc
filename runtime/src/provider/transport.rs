@@ -568,24 +568,6 @@ impl Transport {
         self.read_response(response, logs).await
     }
 
-    /// Held inventory needs the refusal status, never an error body.
-    pub(super) async fn inventory_page(&self, path: &str, query: &[(&str, &str)]) -> Result<Reply> {
-        let response = self
-            .send(Method::GET, path, query, None, true, None)
-            .await?;
-        let status = response.status();
-        if status.is_client_error() || status.is_server_error() {
-            return Ok(Reply {
-                provider: self.provider,
-                status,
-                headers: response.headers().clone(),
-                bytes: Vec::new(),
-                truncated: false,
-            });
-        }
-        self.read_response(response, false).await
-    }
-
     pub(super) fn is_classic_github_pat(&self) -> bool {
         self.token
             .as_str()

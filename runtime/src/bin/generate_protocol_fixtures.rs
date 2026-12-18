@@ -615,7 +615,6 @@ fn provider_operations() -> Vec<unc_runtime::types::ProviderOperation> {
         },
         GitlabBotIdentity,
         GitlabBotCoverage {
-            cutover_pagination: None,
             include_evidence: Some(true),
             user_id: "4242".into(),
         },
@@ -877,7 +876,6 @@ fn verification_provider_cases() -> impl Iterator<Item = Value> {
             ("https://github.com/owner/repo", sealed("git-token"))
         };
         let op = ProviderOperation::VerifyGitPatRepository {
-            cutover_expiry: None,
             bot:None,
             expected_repository_id,
         };

@@ -2092,96 +2092,6 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     });
   }
 
-  async function finishLease(
-    f: RemoteFixtures,
-    project: { id: string },
-    b: string,
-    retirement: Locator,
-    canRetry: boolean,
-  ) {
-    await expect(retirement).toContainText("Recovery pending. Check again after");
-    await expect(retirement).toContainText("2099");
-    await expect(
-      retirement.getByRole("button", { name: "Retry with original registrar" }),
-    ).toHaveCount(0);
-    await expect(retirement.getByRole("button", { name: "Verify manually" })).toHaveCount(0);
-    const waiting = f.remotesOf(project.id).find((row) => row.id === b)?.cleanup;
-    if (waiting?.kind !== "manual" || !("recovery" in waiting) || !waiting.recovery)
-      throw new Error("Missing recovery lease");
-    f.hookCleanup(project.id, "second", {
-      ...waiting,
-      recovery: { ...waiting.recovery, notBefore: null, canRetry, canAcknowledge: true },
-    });
-    await retirement.getByRole("button", { name: "Check again" }).click();
-  }
-
-  test("attachment recovery accepts each first eligible press with the same blocker in both reads", async ({
-    page,
-  }) => {
-    const f = await start(page);
-    f.surfaces.hooks = true;
-    const project = await realProject(page, "lease");
-    f.seedRemote(project, { name: "origin", repoUrl: repoUrl("first") });
-    const b = f.seedRemote(project, {
-      name: "second",
-      repoUrl: "https://gitlab.com/group/leased",
-      state: "retiring",
-    });
-    const owner = { kind: "cleanup" as const, cleanupId: "leased" };
-    const generation = crypto.randomUUID();
-    f.hookCleanup(project.id, "second", {
-      kind: "manual",
-      block: { code: "credential_unavailable", generation },
-      owner,
-      recovery: {
-        provider: "gitlab",
-        host: "gitlab.com",
-        repositoryId: "9101",
-        registrar: "git_pat",
-        integrationId: "original",
-        hookId: "987",
-        marker: null,
-        canRetry: false,
-        canAcknowledge: false,
-        notBefore: new Date("2099-01-02T03:04:05Z"),
-      },
-    });
-    await openSettings(page, project.id, "desktop");
-    const retirement = page.getByTestId("project-remote-retirement");
-    const lastStatus = () =>
-      f
-        .callsTo("projectRemotes.hookStatus")
-        .filter((c) => JSON.stringify(c.input).includes(b))
-        .at(-1)?.outcome;
-    const waiting = (id: string) =>
-      expect.poll(lastStatus).toMatchObject({
-        kind: "result",
-        data: {
-          manualBlock: { owner, generation: id },
-          recovery: { canRetry: false, canAcknowledge: false },
-        },
-      });
-    await waiting(generation);
-    await finishLease(f, project, b, retirement, true);
-    await retirement.getByRole("button", { name: "Retry with original registrar" }).click();
-    await expect(retirement).toContainText("Callback changed");
-    expect(inputsOf(f, "projectRemotes.retryHook")).toEqual([
-      expect.objectContaining({ remoteId: b, owner, generation }),
-    ]);
-    const changed = f.remotesOf(project.id).find((row) => row.id === b)?.cleanup;
-    if (changed?.kind !== "manual") throw new Error("Missing callback blocker");
-    await waiting(changed.block.generation);
-    await finishLease(f, project, b, retirement, false);
-    await retirement.getByRole("button", { name: "Verify manually" }).click();
-    await retirement.getByLabel("Verification evidence").fill("Confirmed removal 987");
-    await retirement.getByRole("button", { name: "Acknowledge cleanup" }).click();
-    await expect(retirement.getByRole("button", { name: "Finish removal" })).toBeEnabled();
-    expect(inputsOf(f, "projectRemotes.acknowledgeHook")).toEqual([
-      expect.objectContaining({ remoteId: b, owner, generation: changed.block.generation }),
-    ]);
-    expect(f.callsTo("projectRemotes.registerHook")).toHaveLength(0);
-  });
-
   for (const entry of ["inline", "Manage"] as const) {
     test(`attachment Forge permission retry keeps the ${entry} Change draft and never writes`, async ({
       page,
@@ -2357,56 +2267,6 @@ test.describe("Project settings — project remotes on the fixture contract", ()
     ).toBeVisible();
     await expect(panel).toHaveCount(0);
     expect(f.callsTo("projectRemotes.registerHook")).toHaveLength(0);
-  });
-
-  test("attachment recovery keeps unknown GitHub blocked and interrupted replacement unconfirmed", async ({
-    page,
-  }) => {
-    const f = await start(page);
-    f.surfaces.hooks = true;
-    const project = await realProject(page, "blocked");
-    const id = f.seedRemote(project, { name: "origin", repoUrl: repoUrl("orphan") });
-    const hook = f.hook(project.id, id);
-    hook.source = null;
-    hook.isSet = false;
-    hook.manualBlock = {
-      generation: crypto.randomUUID(),
-      code: "registration_unconfirmed",
-      owner: { kind: "registration", attemptId: crypto.randomUUID() },
-    };
-    hook.recovery = {
-      provider: "github",
-      registrar: "git_pat",
-      integrationId: "original",
-      repositoryId: "432",
-      host: "github.com",
-      hookId: null,
-      marker: null,
-      canRetry: false,
-      canAcknowledge: false,
-      notBefore: null,
-    };
-    await openSettings(page, project.id, "desktop");
-    const section = await remotesSection(page);
-    await expect(section).toContainText("Absence from the hook list is not proof");
-    await expect(section.getByRole("button", { name: "Verify manually" })).toHaveCount(0);
-    hook.manualBlock = null;
-    hook.recovery = null;
-    hook.isSet = true;
-    hook.source = "remote";
-    hook.canRegister = true;
-    hook.replacementPending = true;
-    await section.getByRole("button", { name: "Check again" }).click();
-    const setup = section.getByTestId("settings-webhook-setup");
-    await expect(setup).toHaveText("Re-register");
-    f.failAfterCommit("registerHook", "error");
-    await setup.click();
-    await expect(section).toContainText("Change not confirmed");
-    await expect(section).toContainText("Replacement pending");
-    await expect(section).toContainText("Registered");
-    await expect(page.getByText("Webhook registered", { exact: true })).toHaveCount(0);
-    await expect(setup).toHaveCount(0);
-    expect(f.callsTo("projectRemotes.acknowledgeHook")).toHaveLength(0);
   });
 
   test("attachment contract blocks a retained scalar Configure on partial switch", async ({
@@ -2594,98 +2454,12 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       firstCheck.release();
       await warm.arrived;
       await expect(retirement).toContainText("Hook cleanup pending");
-      const owner = { kind: "cleanup" as const, cleanupId: "actual-blocker" };
-      const generation = crypto.randomUUID();
-      hook.manualBlock = {
-        generation: crypto.randomUUID(),
-        owner: { kind: "cleanup", cleanupId: "different-owner" },
-        code: "cleanup_unconfirmed",
-      };
-      if (!status.repositoryId) throw new Error("Missing repository ID");
-      f.hookCleanup(project.id, "second", {
-        kind: "manual",
-        block: { code: "credential_unavailable", generation },
-        owner,
-        recovery: {
-          provider: "gitlab",
-          host: "gitlab.com",
-          repositoryId: status.repositoryId,
-          registrar: "git_pat",
-          integrationId: "original",
-          hookId: "987",
-          marker: null,
-          canRetry: false,
-          canAcknowledge: false,
-          notBefore: new Date("2099-01-02T03:04:05Z"),
-        },
-      });
-      const secondCheck = f.hold("removalPreflight");
-      const secondSignal = f.mark();
-      await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
-      await secondCheck.arrived;
       warm.release();
-      secondCheck.release();
-      await expect(retirement).toContainText("actual-blocker");
-      await expect(retirement).not.toContainText("different-owner");
-      // Finish the signal's batched refetch before simulating lease expiry.
-      await expect
-        .poll(() => callsFor(f, "projectRemotes.get", project.id, secondSignal)[0]?.outcome?.kind)
-        .toBe("result");
-      await finishLease(f, project, b, retirement, true);
-      const retry = retirement.getByRole("button", { name: "Retry with original registrar" });
-      await expect(retry).toBeEnabled();
-      await retry.press("Enter");
-      await expect(retirement).toContainText("Callback changed");
-      await finishLease(f, project, b, retirement, false);
-      await retirement.getByRole("button", { name: "Verify manually" }).press("Enter");
-      const evidence = retirement.getByLabel("Verification evidence");
-      await evidence.click();
-      await page.keyboard.type("Audit reference 42");
-      await expect(evidence).toBeFocused();
-      const background = f.mark();
-      const unchanged = f.hold("removalPreflight");
+      f.hookCleanup(project.id, "second", { kind: "settled" });
       await publishUserSignal(page, { kind: "projectChanged", projectId: project.id });
-      await unchanged.arrived;
-      const acknowledge = retirement.getByRole("button", { name: "Acknowledge cleanup" });
-      await expect(acknowledge).toBeDisabled();
-      await expect(evidence).toHaveValue("Audit reference 42");
-      await expect(evidence).toBeFocused();
-      unchanged.release();
-      await expect(acknowledge).toBeEnabled();
-      await expect(evidence).toHaveValue("Audit reference 42");
-      await expect(evidence).toBeFocused();
-      await page.keyboard.press("3");
-      await expect(evidence).toHaveValue("Audit reference 423");
-      await expect
-        .poll(() => callsFor(f, "projectRemotes.get", project.id, background)[0]?.outcome?.kind)
-        .toBe("result");
-      await expect(evidence).toBeFocused();
-      const old = f.remotesOf(project.id).find((row) => row.id === b)?.cleanup;
-      if (old?.kind !== "manual") throw new Error("Missing manual recovery");
-      f.hookCleanup(project.id, "second", {
-        ...old,
-        block: { ...old.block, generation: crypto.randomUUID() },
-      });
-      await retirement.getByRole("button", { name: "Acknowledge cleanup" }).click();
-      await expect(retirement.getByLabel("Verification evidence")).toHaveCount(0);
-      expect(f.callsTo("projectRemotes.acknowledgeHook")).toHaveLength(0);
-      await retirement.getByRole("button", { name: "Verify manually" }).press("Enter");
-      await expect(retirement.getByLabel("Verification evidence")).toHaveValue("");
-      await retirement.getByLabel("Verification evidence").fill("Updated audit reference");
-      await retirement.evaluate((el) => {
-        el.scrollIntoView({ block: "center" });
-      });
-      await expect(acknowledge).toBeEnabled();
-      await shot(page, "manual-cleanup", viewport);
-      await retirement.getByRole("button", { name: "Acknowledge cleanup" }).press("Enter");
+      await expect(retirement).toContainText("Hook cleanup complete");
       await retirement.getByRole("button", { name: "Finish removal" }).press("Enter");
       await expect(section).toContainText("Delivered by GitHub App");
-      expect(inputsOf(f, "projectRemotes.retryHook")).toEqual([
-        expect.objectContaining({ remoteId: b, generation, owner }),
-      ]);
-      expect(inputsOf(f, "projectRemotes.acknowledgeHook")).toEqual([
-        expect.objectContaining({ remoteId: b, owner }),
-      ]);
       expect(inputsOf(f, "projectRemotes.registerHook")).toHaveLength(1);
       expect(inputsOf(f, "project.setupWebhook")).toEqual([]);
       expect(inputsOf(f, "project.connectForgeAutomation")).toEqual([]);
@@ -3346,19 +3120,10 @@ test.describe("Project settings — project remotes on the fixture contract", ()
       const retiring = section.getByTestId("project-remote-retirement");
       await expect(retiring).toContainText("Hook cleanup pending");
       await expect(retiring).toContainText("2031");
-      const generation = crypto.randomUUID();
-      f.hookCleanup(project.id, "origin", {
-        kind: "manual",
-        block: { code: "callback_changed", generation },
-        owner: { kind: "cleanup", cleanupId: "hook-owner" },
-      });
       // Settings consumes the deep link. Reload the page and reopen the same project.
       await page.reload();
       await openSettings(page, project.id, viewport);
-      await expect(retiring).toContainText("Manual review required");
-      for (const text of [generation, "callback_changed", "hook-owner"])
-        await expect(retiring).toContainText(text);
-      await expect(retiring.getByRole("button")).toHaveCount(1);
+      await expect(retiring).toContainText("Hook cleanup pending");
       const check = retiring.getByRole("button", { name: "Check again" });
       f.refuseNext("get", "INTERNAL_SERVER_ERROR", "Could not read settings.");
       await check.click();

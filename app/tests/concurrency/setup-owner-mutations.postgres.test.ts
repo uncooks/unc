@@ -5,7 +5,6 @@ import { resolvePreparedNewAgentExecutionTarget } from "@/server/engine/agent-ex
 import { projectRepoSelection } from "@/server/engine/repo";
 import {
   attachTestRemote,
-  repositoryPreflight,
   insertPendingEffect,
   loadBaselineLifecycleEvent,
 } from "../helpers/postgres-task-state";
@@ -1108,9 +1107,7 @@ describePostgres("setup task owner mutation authority", () => {
     const remote = await attachTestRemote(seeder, fixture);
     const input = { projectId, workflowId, brief: "Converted draft", draftId: crypto.randomUUID() };
     const draft = await browser.createQuick(input);
-    const before = await repositoryPreflight(seeder);
     await seeder.query("UPDATE tasks SET base_branch=NULL WHERE id=$1", [draft.id]);
-    expect((await repositoryPreflight(seeder)).missing_bases).toBe(before.missing_bases + 1);
     await seeder.query("UPDATE project_git_remotes SET default_branch='changed' WHERE id=$1", [
       remote.id,
     ]);
@@ -1118,7 +1115,6 @@ describePostgres("setup task owner mutation authority", () => {
       draft.id,
       remote.defaultBranch,
     ]);
-    expect((await repositoryPreflight(seeder)).missing_bases).toBe(before.missing_bases);
     await seeder.db.transaction(async (tx) => {
       await retireProjectRemote(tx, remote, "retiring");
       await retireProjectRemote(tx, remote, "retired");

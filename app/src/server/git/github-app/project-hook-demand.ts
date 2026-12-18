@@ -13,7 +13,9 @@ export async function armProjectHookReconcile(tx: AppDbOrTx, projectIds: readonl
   const owners = await tx
     .select({ id: projects.id })
     .from(projects)
-    .where(inArray(projects.id, ids))
+    .where(
+      sql`${inArray(projects.id, ids)} and not exists(select from project_git_remotes r where r.project_id=${projects.id})`,
+    )
     .orderBy(projects.id)
     .for("no key update");
   if (owners.length === 0) return;
@@ -28,6 +30,7 @@ export async function armProjectHookReconcile(tx: AppDbOrTx, projectIds: readonl
     )
     .onConflictDoUpdate({
       target: projectHookReconciles.projectId,
+      targetWhere: sql`remote_id is null`,
       set: {
         demandGeneration: sql`${projectHookReconciles.demandGeneration} + 1`,
         dueAt: dbNow(),

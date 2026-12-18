@@ -2,7 +2,6 @@ import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { replyDeletionDemand } from "@/server/integrations/forge/deletion-replies";
 import { accountDeletionProcedure } from "@/server/trpc/routers/account";
 import { projectDeletionProcedure } from "@/server/trpc/routers/project";
-import { deletionHooks } from "@/server/trpc/routers/deletion-hooks";
 import { router } from "@/server/trpc/init";
 import type { HardDeletionInput } from "@/server/engine/hard-deletion";
 import { projects } from "@/server/db/schema";
@@ -27,7 +26,7 @@ import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import type { Tx } from "@/server/task-state/tx";
 import { createProjectRemotesRouter } from "@/server/trpc/routers/project-remotes";
 import { bumpInstallationReconcile } from "./github-app/reconcile-pending";
-import { inspectOriginalHook } from "./backfill-hook";
+
 import { cleanup, registration } from "./remote-lifecycle";
 import { resolveRemoteHookCleanupWitness } from "./remote-hook-dispatch";
 import { recoverHookJournals } from "./remote-hook-cleanup";
@@ -52,7 +51,7 @@ async function hookDemand(tx: Tx, runtimeId: string, now: Date, quiet: boolean) 
   }>(sql`
     with demand as (
       select remote_id, null::text request, claim_until > ${now} busy
-        from remote_hook_reconciles where due_at is not null or claim_token is not null
+        from project_hook_reconciles where remote_id is not null and (due_at is not null or claim_token is not null)
       union all select remote_id,deletion_request_id, greatest(claim_until,provider_dispatch_lease_until) > ${now}
         from project_hook_cleanups where remote_id is not null and (completed_at is null or provider_dispatch_lease_until > ${now})
       union all select remote_id,null::text,true from project_webhook_registrations
@@ -60,7 +59,7 @@ async function hookDemand(tx: Tx, runtimeId: string, now: Date, quiet: boolean) 
     )
     select r.account_id "accountId",r.project_id "projectId",r.id "remoteId",d.request,d.busy
     from demand d join project_git_remotes r on r.id=d.remote_id join projects p on p.id=r.project_id
-    where ((p.git_upgrade is null or d.request is not null) and ${repositoryServingRuntimeSql(sql`r.account_id`, null, now, capability)}=${runtimeId})
+    where (${repositoryServingRuntimeSql(sql`r.account_id`, null, now, capability)}=${runtimeId})
       or (${quiet} and d.busy and exists (select from runtimes sender
           where sender.id=${runtimeId} and ${runtimeInAccountSql("sender", sql`r.account_id`)}
           and ${capability}=any(sender.capabilities)))
@@ -108,7 +107,7 @@ const permissions: DueWorkPassJob = {
     }),
 };
 
-/** @public Construct after stopped-writer verification. Does not install any job or route. */
+/** @public Construct only at the joint switch. Does not install any job or route. */
 export function createRemoteAutomation<W, P>(db: AppDb, owner?: RemoteDeletionOwner<W, P>) {
   return owner === undefined
     ? composeAutomation(db, repositoryDeletionOwner(db))
@@ -123,10 +122,9 @@ function composeAutomation<W, P>(db: AppDb, owner: RemoteDeletionOwner<W, P>) {
   const procedures = {
     project: router({ deleteForAccount: projectDeletionProcedure(removeTenant) }),
     account: router({ delete: accountDeletionProcedure(removeTenant) }),
-    hooks: router(deletionHooks),
   };
   const reconcile = createRemoteHookReconcileJob(db, { cleanup, registration });
-  const remove = createRemoteHookCleanupJob(db, cleanup.worker, witness);
+  const remove = createRemoteHookCleanupJob(db, cleanup.worker);
   const idle = repositoryIdlePoll(hookDemand);
   return {
     router: createProjectRemotesRouter((tx, ref) => owner.pending(tx, ref)),
@@ -134,7 +132,6 @@ function composeAutomation<W, P>(db: AppDb, owner: RemoteDeletionOwner<W, P>) {
     registration,
     cleanup,
     idle,
-    inspectOriginalHook,
     seed: (accountId: string) => db.transaction((tx) => seedRemoteHookReconciles(tx, accountId)),
     catchUp: {
       forge: createSeedCatchUp(db, "remote-forge"),
@@ -144,7 +141,7 @@ function composeAutomation<W, P>(db: AppDb, owner: RemoteDeletionOwner<W, P>) {
       journal,
       permissions,
       installation: createGithubAppInstallationReconcileJob(db),
-      changes: createRemoteHookChangeConsumerJob(witness),
+      changes: createRemoteHookChangeConsumerJob(),
       expiry: createRemoteHookCleanupExpiryJob(),
       reconcile: {
         ...reconcile,

@@ -117,7 +117,22 @@ export const descriptor = (table: string) => {
 };
 export const physical = (d: Descriptor, name: string) =>
   sql.raw(`${getTableName(d.table)}.${name}`);
-export const idColumn = (d: Descriptor) => physical(d, d.id ?? "id");
+export function scalarHookOwner(project: SQL) {
+  return sql`not exists(select from project_git_remotes scalar_remote where scalar_remote.project_id=${project})`;
+}
+export const idColumn = (d: Descriptor) => {
+  const id = physical(d, d.id ?? "id");
+  const table = getTableName(d.table);
+  if (
+    table === "project_hook_reconciles" ||
+    table === "project_webhook_reconciles" ||
+    table === "project_hook_cleanups"
+  ) {
+    const project = physical(d, "project_id");
+    return sql`case when ${scalarHookOwner(project)} ${table === "project_webhook_reconciles" ? sql.empty() : sql`and ${physical(d, "remote_id")} is null`} then ${id} end`;
+  }
+  return id;
+};
 export const projectColumn = (d: Descriptor): SQL =>
   d.task
     ? sql`coalesce(${physical(d, d.project ?? "project_id")}, (SELECT project_id FROM tasks WHERE tasks.id = ${physical(d, d.task)}))`
@@ -150,13 +165,15 @@ export function ownerQuery(
     ? sql`coalesce(${column(d.project ?? "project_id")}, (SELECT project_id FROM tasks WHERE tasks.id = ${column(d.task)}))`
     : column(d.project ?? "project_id");
   const scalarOwner =
-    table === "project_hook_cleanups"
-      ? sql` AND ${column("remote_id")} IS NULL`
-      : table === "webhook_deliveries"
-        ? sql` AND ${column("scope")} <> 'remote' and ${liveRecoveryBinding(sql`forge_owner_source`)}`
-        : table === "provider_event_receipts"
-          ? sql` AND NOT ${pinnedArchiveReceiptSql(column("id"), column("task_id"))}`
-          : sql``;
+    table === "project_hook_cleanups" || table === "project_hook_reconciles"
+      ? sql` AND ${column("remote_id")} IS NULL and ${scalarHookOwner(project)}`
+      : table === "project_webhook_reconciles"
+        ? sql` and ${scalarHookOwner(project)}`
+        : table === "webhook_deliveries"
+          ? sql` AND ${column("scope")} <> 'remote' and ${liveRecoveryBinding(sql`forge_owner_source`)}`
+          : table === "provider_event_receipts"
+            ? sql` AND NOT ${pinnedArchiveReceiptSql(column("id"), column("task_id"))}`
+            : sql``;
   const from = sql`FROM ${ownerInScope ? sql`(SELECT ${d.table}.*)` : d.table} AS forge_owner_source
     ${ownerInScope ? sql`WHERE TRUE` : sql`WHERE ${column(d.id ?? "id")} = ${id}`}${scalarOwner}`;
   if (keysOnly) {

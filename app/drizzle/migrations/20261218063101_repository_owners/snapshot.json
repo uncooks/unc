@@ -1,9 +1,9 @@
 {
   "version": "8",
   "dialect": "postgres",
-  "id": "530459ae-ac6c-4054-bfca-aca7fb68abe0",
+  "id": "001a8676-819b-44c9-af71-b5b6a7d14423",
   "prevIds": [
-    "08955669-0839-4503-87e8-24aef70ed777"
+    "71459c2e-3ab8-4d2b-b331-2b155dbd7257"
   ],
   "ddl": [
     {
@@ -980,18 +980,6 @@
     },
     {
       "isRlsEnabled": false,
-      "name": "remote_branch_rules",
-      "entityType": "tables",
-      "schema": "public"
-    },
-    {
-      "isRlsEnabled": false,
-      "name": "remote_hook_reconciles",
-      "entityType": "tables",
-      "schema": "public"
-    },
-    {
-      "isRlsEnabled": false,
       "name": "replica_publication_recoveries",
       "entityType": "tables",
       "schema": "public"
@@ -1509,12 +1497,6 @@
     {
       "isRlsEnabled": false,
       "name": "webhook_effect_stages",
-      "entityType": "tables",
-      "schema": "public"
-    },
-    {
-      "isRlsEnabled": false,
-      "name": "webhook_installation_targets",
       "entityType": "tables",
       "schema": "public"
     },
@@ -21768,6 +21750,19 @@
     {
       "type": "text",
       "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "remote_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "project_branch_rules"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
       "notNull": true,
       "dimensions": 0,
       "default": null,
@@ -22130,6 +22125,19 @@
       "table": "project_git_remotes"
     },
     {
+      "type": "uuid",
+      "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "repository_conflict_revision",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "project_git_remotes"
+    },
+    {
       "type": "text",
       "typeSchema": null,
       "notNull": true,
@@ -22481,32 +22489,6 @@
       "table": "project_hook_cleanups"
     },
     {
-      "type": "jsonb",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "manual_block",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "project_hook_cleanups"
-    },
-    {
-      "type": "jsonb",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "manual_resolution",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "project_hook_cleanups"
-    },
-    {
       "type": "text",
       "typeSchema": null,
       "notNull": true,
@@ -22765,6 +22747,19 @@
       "entityType": "columns",
       "schema": "public",
       "table": "project_hook_cleanups"
+    },
+    {
+      "type": "text",
+      "typeSchema": null,
+      "notNull": false,
+      "dimensions": 0,
+      "default": null,
+      "generated": null,
+      "identity": null,
+      "name": "remote_id",
+      "entityType": "columns",
+      "schema": "public",
+      "table": "project_hook_reconciles"
     },
     {
       "type": "text",
@@ -24951,32 +24946,6 @@
       "table": "project_webhook_registrations"
     },
     {
-      "type": "jsonb",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "manual_block",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "project_webhook_registrations"
-    },
-    {
-      "type": "jsonb",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "manual_resolution",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "project_webhook_registrations"
-    },
-    {
       "type": "text",
       "typeSchema": null,
       "notNull": true,
@@ -26028,266 +25997,6 @@
       "entityType": "columns",
       "schema": "public",
       "table": "provider_scopes"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "project_id",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "remote_branch_rules"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "remote_id",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "remote_branch_rules"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "forge_repo_id",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "remote_branch_rules"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "branch",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "remote_branch_rules"
-    },
-    {
-      "type": "boolean",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "requires_signed_commits",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "remote_branch_rules"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "read_error",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "remote_branch_rules"
-    },
-    {
-      "type": "timestamp with time zone",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "checked_at",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "remote_branch_rules"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "remote_id",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "remote_hook_reconciles"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "project_id",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "remote_hook_reconciles"
-    },
-    {
-      "type": "bigint",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": "0",
-      "generated": null,
-      "identity": null,
-      "name": "demand_generation",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "remote_hook_reconciles"
-    },
-    {
-      "type": "timestamp with time zone",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "due_at",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "remote_hook_reconciles"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "claim_token",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "remote_hook_reconciles"
-    },
-    {
-      "type": "timestamp with time zone",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "claim_until",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "remote_hook_reconciles"
-    },
-    {
-      "type": "integer",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": "0",
-      "generated": null,
-      "identity": null,
-      "name": "retry_attempts",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "remote_hook_reconciles"
-    },
-    {
-      "type": "timestamp with time zone",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "retry_first_failed_at",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "remote_hook_reconciles"
-    },
-    {
-      "type": "timestamp with time zone",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "retry_not_before",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "remote_hook_reconciles"
-    },
-    {
-      "type": "timestamp with time zone",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "retry_gave_up_at",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "remote_hook_reconciles"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "retry_last_error",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "remote_hook_reconciles"
-    },
-    {
-      "type": "timestamp with time zone",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": "now()",
-      "generated": null,
-      "identity": null,
-      "name": "created_at",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "remote_hook_reconciles"
-    },
-    {
-      "type": "timestamp with time zone",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": "now()",
-      "generated": null,
-      "identity": null,
-      "name": "updated_at",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "remote_hook_reconciles"
     },
     {
       "type": "text",
@@ -43254,45 +42963,6 @@
       "table": "webhook_deliveries"
     },
     {
-      "type": "jsonb",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "remote_retry",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "webhook_deliveries"
-    },
-    {
-      "type": "jsonb",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "installation_fanout",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "webhook_deliveries"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "remote_outcome",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "webhook_deliveries"
-    },
-    {
       "type": "timestamp with time zone",
       "typeSchema": null,
       "notNull": false,
@@ -43434,240 +43104,6 @@
       "entityType": "columns",
       "schema": "public",
       "table": "webhook_effect_stages"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "receipt_id",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "webhook_installation_targets"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "installation_id",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "webhook_installation_targets"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "remote_id",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "webhook_installation_targets"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "account_id",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "webhook_installation_targets"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "project_id",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "webhook_installation_targets"
-    },
-    {
-      "type": "jsonb",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "target",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "webhook_installation_targets"
-    },
-    {
-      "type": "jsonb",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "source",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "webhook_installation_targets"
-    },
-    {
-      "type": "jsonb",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "source_witness",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "webhook_installation_targets"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "outcome",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "webhook_installation_targets"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "claim_token",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "webhook_installation_targets"
-    },
-    {
-      "type": "timestamp with time zone",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "claim_until",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "webhook_installation_targets"
-    },
-    {
-      "type": "integer",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": "0",
-      "generated": null,
-      "identity": null,
-      "name": "retry_attempts",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "webhook_installation_targets"
-    },
-    {
-      "type": "timestamp with time zone",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "retry_first_failed_at",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "webhook_installation_targets"
-    },
-    {
-      "type": "timestamp with time zone",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "retry_not_before",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "webhook_installation_targets"
-    },
-    {
-      "type": "text",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "retry_last_error",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "webhook_installation_targets"
-    },
-    {
-      "type": "timestamp with time zone",
-      "typeSchema": null,
-      "notNull": false,
-      "dimensions": 0,
-      "default": null,
-      "generated": null,
-      "identity": null,
-      "name": "completed_at",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "webhook_installation_targets"
-    },
-    {
-      "type": "timestamp with time zone",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": "now()",
-      "generated": null,
-      "identity": null,
-      "name": "created_at",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "webhook_installation_targets"
-    },
-    {
-      "type": "timestamp with time zone",
-      "typeSchema": null,
-      "notNull": true,
-      "dimensions": 0,
-      "default": "now()",
-      "generated": null,
-      "identity": null,
-      "name": "updated_at",
-      "entityType": "columns",
-      "schema": "public",
-      "table": "webhook_installation_targets"
     },
     {
       "type": "text",
@@ -51503,6 +50939,34 @@
       "nameExplicit": true,
       "columns": [
         {
+          "value": "identity_expires_at",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        },
+        {
+          "value": "id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        }
+      ],
+      "isUnique": false,
+      "where": "\"identity_key\" LIKE 'forge-hold:%' AND \"status\" IN ('pending','held','awaiting_identity') AND \"input_rearmed_at\" IS NULL AND \"task_id\" IS NULL AND \"identity_expires_at\" IS NOT NULL",
+      "with": "",
+      "method": "btree",
+      "concurrently": false,
+      "name": "integration_inbox_deliveries_hold_expiry_idx",
+      "entityType": "indexes",
+      "schema": "public",
+      "table": "integration_inbox_deliveries"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        {
           "value": "identity_group_id",
           "isExpression": false,
           "asc": true,
@@ -54883,6 +54347,62 @@
       "nameExplicit": true,
       "columns": [
         {
+          "value": "remote_id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        },
+        {
+          "value": "branch",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "with": "",
+      "method": "btree",
+      "concurrently": false,
+      "name": "project_branch_rules_remote_uidx",
+      "entityType": "indexes",
+      "schema": "public",
+      "table": "project_branch_rules"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        {
+          "value": "project_id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        },
+        {
+          "value": "branch",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        }
+      ],
+      "isUnique": true,
+      "where": "\"remote_id\" IS NULL",
+      "with": "",
+      "method": "btree",
+      "concurrently": false,
+      "name": "project_branch_rules_unbound_uidx",
+      "entityType": "indexes",
+      "schema": "public",
+      "table": "project_branch_rules"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        {
           "value": "project_id",
           "isExpression": false,
           "asc": true,
@@ -55296,6 +54816,48 @@
       "nameExplicit": true,
       "columns": [
         {
+          "value": "remote_id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        }
+      ],
+      "isUnique": true,
+      "where": null,
+      "with": "",
+      "method": "btree",
+      "concurrently": false,
+      "name": "project_hook_reconciles_remote_uidx",
+      "entityType": "indexes",
+      "schema": "public",
+      "table": "project_hook_reconciles"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        {
+          "value": "project_id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        }
+      ],
+      "isUnique": true,
+      "where": "\"remote_id\" IS NULL",
+      "with": "",
+      "method": "btree",
+      "concurrently": false,
+      "name": "project_hook_reconciles_unbound_uidx",
+      "entityType": "indexes",
+      "schema": "public",
+      "table": "project_hook_reconciles"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        {
           "value": "created_at",
           "isExpression": false,
           "asc": true,
@@ -55331,7 +54893,7 @@
           "opclass": null
         },
         {
-          "value": "project_id",
+          "value": "remote_id",
           "isExpression": false,
           "asc": true,
           "nullsFirst": false,
@@ -56355,55 +55917,6 @@
       "entityType": "indexes",
       "schema": "public",
       "table": "provider_event_receipts"
-    },
-    {
-      "nameExplicit": true,
-      "columns": [
-        {
-          "value": "greatest(\"due_at\", coalesce(\"retry_not_before\", \"due_at\"))",
-          "isExpression": true,
-          "asc": true,
-          "nullsFirst": false,
-          "opclass": null
-        },
-        {
-          "value": "remote_id",
-          "isExpression": false,
-          "asc": true,
-          "nullsFirst": false,
-          "opclass": null
-        }
-      ],
-      "isUnique": false,
-      "where": "\"due_at\" IS NOT NULL AND \"claim_token\" IS NULL AND \"retry_gave_up_at\" IS NULL",
-      "with": "",
-      "method": "btree",
-      "concurrently": false,
-      "name": "remote_hook_reconciles_due_idx",
-      "entityType": "indexes",
-      "schema": "public",
-      "table": "remote_hook_reconciles"
-    },
-    {
-      "nameExplicit": true,
-      "columns": [
-        {
-          "value": "claim_until",
-          "isExpression": false,
-          "asc": true,
-          "nullsFirst": false,
-          "opclass": null
-        }
-      ],
-      "isUnique": false,
-      "where": "\"claim_until\" IS NOT NULL",
-      "with": "",
-      "method": "btree",
-      "concurrently": false,
-      "name": "remote_hook_reconciles_claim_idx",
-      "entityType": "indexes",
-      "schema": "public",
-      "table": "remote_hook_reconciles"
     },
     {
       "nameExplicit": true,
@@ -62532,6 +62045,41 @@
           "asc": true,
           "nullsFirst": false,
           "opclass": null
+        },
+        {
+          "value": "id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        }
+      ],
+      "isUnique": false,
+      "where": "\"presentation\"->'obligation' IS NOT NULL AND \"drained_at\" IS NULL AND \"due_at\" IS NULL AND \"retry_gave_up_at\" IS NULL",
+      "with": "",
+      "method": "btree",
+      "concurrently": false,
+      "name": "task_input_mailbox_repair_idx",
+      "entityType": "indexes",
+      "schema": "public",
+      "table": "task_input_mailbox"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        {
+          "value": "sequence",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
+        },
+        {
+          "value": "id",
+          "isExpression": false,
+          "asc": true,
+          "nullsFirst": false,
+          "opclass": null
         }
       ],
       "isUnique": false,
@@ -65595,34 +65143,6 @@
       "entityType": "indexes",
       "schema": "public",
       "table": "webhook_deliveries"
-    },
-    {
-      "nameExplicit": true,
-      "columns": [
-        {
-          "value": "remote_id",
-          "isExpression": false,
-          "asc": true,
-          "nullsFirst": false,
-          "opclass": null
-        },
-        {
-          "value": "receipt_id",
-          "isExpression": false,
-          "asc": true,
-          "nullsFirst": false,
-          "opclass": null
-        }
-      ],
-      "isUnique": false,
-      "where": "\"outcome\" IS NULL",
-      "with": "",
-      "method": "btree",
-      "concurrently": false,
-      "name": "webhook_installation_targets_remote_pending_idx",
-      "entityType": "indexes",
-      "schema": "public",
-      "table": "webhook_installation_targets"
     },
     {
       "nameExplicit": true,
@@ -70336,6 +69856,25 @@
       "table": "project_branch_rules"
     },
     {
+      "nameExplicit": true,
+      "columns": [
+        "project_id",
+        "remote_id"
+      ],
+      "schemaTo": "public",
+      "tableTo": "project_git_remotes",
+      "columnsTo": [
+        "project_id",
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "name": "project_branch_rules_remote_owner_fk",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "project_branch_rules"
+    },
+    {
       "nameExplicit": false,
       "columns": [
         "project_id"
@@ -70456,6 +69995,25 @@
       "onUpdate": "NO ACTION",
       "onDelete": "CASCADE",
       "name": "project_hook_reconciles_project_id_projects_id_fkey",
+      "entityType": "fks",
+      "schema": "public",
+      "table": "project_hook_reconciles"
+    },
+    {
+      "nameExplicit": true,
+      "columns": [
+        "project_id",
+        "remote_id"
+      ],
+      "schemaTo": "public",
+      "tableTo": "project_git_remotes",
+      "columnsTo": [
+        "project_id",
+        "id"
+      ],
+      "onUpdate": "NO ACTION",
+      "onDelete": "CASCADE",
+      "name": "project_hook_reconciles_remote_owner_fk",
       "entityType": "fks",
       "schema": "public",
       "table": "project_hook_reconciles"
@@ -71199,44 +70757,6 @@
       "entityType": "fks",
       "schema": "public",
       "table": "provider_scopes"
-    },
-    {
-      "nameExplicit": true,
-      "columns": [
-        "project_id",
-        "remote_id"
-      ],
-      "schemaTo": "public",
-      "tableTo": "project_git_remotes",
-      "columnsTo": [
-        "project_id",
-        "id"
-      ],
-      "onUpdate": "NO ACTION",
-      "onDelete": "CASCADE",
-      "name": "remote_branch_rules_remote_owner_fk",
-      "entityType": "fks",
-      "schema": "public",
-      "table": "remote_branch_rules"
-    },
-    {
-      "nameExplicit": true,
-      "columns": [
-        "project_id",
-        "remote_id"
-      ],
-      "schemaTo": "public",
-      "tableTo": "project_git_remotes",
-      "columnsTo": [
-        "project_id",
-        "id"
-      ],
-      "onUpdate": "NO ACTION",
-      "onDelete": "CASCADE",
-      "name": "remote_hook_reconciles_remote_owner_fk",
-      "entityType": "fks",
-      "schema": "public",
-      "table": "remote_hook_reconciles"
     },
     {
       "nameExplicit": false,
@@ -75691,63 +75211,6 @@
     {
       "nameExplicit": false,
       "columns": [
-        "project_id"
-      ],
-      "schemaTo": "public",
-      "tableTo": "projects",
-      "columnsTo": [
-        "id"
-      ],
-      "onUpdate": "NO ACTION",
-      "onDelete": "SET NULL",
-      "name": "webhook_installation_targets_project_id_projects_id_fkey",
-      "entityType": "fks",
-      "schema": "public",
-      "table": "webhook_installation_targets"
-    },
-    {
-      "nameExplicit": true,
-      "columns": [
-        "receipt_id",
-        "installation_id"
-      ],
-      "schemaTo": "public",
-      "tableTo": "webhook_deliveries",
-      "columnsTo": [
-        "id",
-        "installation_id"
-      ],
-      "onUpdate": "NO ACTION",
-      "onDelete": "CASCADE",
-      "name": "webhook_installation_targets_receipt_owner_fk",
-      "entityType": "fks",
-      "schema": "public",
-      "table": "webhook_installation_targets"
-    },
-    {
-      "nameExplicit": true,
-      "columns": [
-        "account_id",
-        "project_id",
-        "remote_id"
-      ],
-      "schemaTo": "public",
-      "tableTo": "project_git_remotes",
-      "columnsTo": [
-        "account_id",
-        "project_id",
-        "id"
-      ],
-      "onUpdate": "NO ACTION",
-      "onDelete": "NO ACTION",
-      "name": "webhook_installation_targets_remote_owner_fk",
-      "entityType": "fks",
-      "schema": "public",
-      "table": "webhook_installation_targets"
-    },
-    {
-      "nameExplicit": false,
-      "columns": [
         "actor_user_id"
       ],
       "schemaTo": "public",
@@ -76151,17 +75614,6 @@
     },
     {
       "columns": [
-        "project_id",
-        "branch"
-      ],
-      "nameExplicit": false,
-      "name": "project_branch_rules_pkey",
-      "entityType": "pks",
-      "schema": "public",
-      "table": "project_branch_rules"
-    },
-    {
-      "columns": [
         "id"
       ],
       "nameExplicit": true,
@@ -76214,17 +75666,6 @@
       "entityType": "pks",
       "schema": "public",
       "table": "project_wake_bots"
-    },
-    {
-      "columns": [
-        "remote_id",
-        "branch"
-      ],
-      "nameExplicit": false,
-      "name": "remote_branch_rules_pkey",
-      "entityType": "pks",
-      "schema": "public",
-      "table": "remote_branch_rules"
     },
     {
       "columns": [
@@ -76447,17 +75888,6 @@
       "entityType": "pks",
       "schema": "public",
       "table": "user_task_up_next"
-    },
-    {
-      "columns": [
-        "receipt_id",
-        "remote_id"
-      ],
-      "nameExplicit": false,
-      "name": "webhook_installation_targets_pkey",
-      "entityType": "pks",
-      "schema": "public",
-      "table": "webhook_installation_targets"
     },
     {
       "columns": [
@@ -77372,16 +76802,6 @@
     },
     {
       "columns": [
-        "project_id"
-      ],
-      "nameExplicit": false,
-      "name": "project_hook_reconciles_pkey",
-      "schema": "public",
-      "table": "project_hook_reconciles",
-      "entityType": "pks"
-    },
-    {
-      "columns": [
         "id"
       ],
       "nameExplicit": false,
@@ -77508,16 +76928,6 @@
       "name": "provider_scopes_pkey",
       "schema": "public",
       "table": "provider_scopes",
-      "entityType": "pks"
-    },
-    {
-      "columns": [
-        "remote_id"
-      ],
-      "nameExplicit": false,
-      "name": "remote_hook_reconciles_pkey",
-      "schema": "public",
-      "table": "remote_hook_reconciles",
       "entityType": "pks"
     },
     {
@@ -79327,18 +78737,6 @@
     {
       "nameExplicit": true,
       "columns": [
-        "id",
-        "installation_id"
-      ],
-      "nullsNotDistinct": false,
-      "name": "webhook_deliveries_installation_owner_uidx",
-      "entityType": "uniques",
-      "schema": "public",
-      "table": "webhook_deliveries"
-    },
-    {
-      "nameExplicit": true,
-      "columns": [
         "wireframe_id",
         "version"
       ],
@@ -80853,7 +80251,7 @@
       "table": "project_git_remotes"
     },
     {
-      "value": "(\"webhook_callback_url\" IS NULL AND \"webhook_registrar_kind\" IS NULL\n          AND \"webhook_credential_witness\" IS NULL AND \"webhook_installed_generation\" IS NULL)\n        OR (\"webhook_callback_url\" IS NOT NULL AND \"webhook_registrar_kind\" IS NOT NULL\n          AND \"webhook_registrar_kind\" IN ('git_pat', 'gitlab_bot') AND \"webhook_integration_id\" IS NOT NULL\n          AND (\"webhook_registrar_kind\" <> 'gitlab_bot' OR \"git_provider\" = 'gitlab')\n          AND \"webhook_installed_generation\" IS NOT NULL AND \"webhook_secret_ciphertext\" IS NOT NULL\n          AND (\"webhook_credential_witness\"->>'kind' = \"webhook_registrar_kind\"\n            AND \"webhook_credential_witness\"->>'integrationId' = \"webhook_integration_id\") IS TRUE)",
+      "value": "(\"webhook_callback_url\" IS NULL AND \"webhook_registrar_kind\" IS NULL\n          AND \"webhook_credential_witness\" IS NULL AND \"webhook_installed_generation\" IS NULL)\n        OR (\"webhook_callback_url\" IS NOT NULL AND \"webhook_registrar_kind\" IS NULL\n          AND \"webhook_credential_witness\" IS NULL AND \"webhook_installed_generation\" IS NOT NULL\n          AND \"webhook_secret_ciphertext\" IS NOT NULL AND \"webhook_id\" IS NOT NULL)\n        OR (\"webhook_callback_url\" IS NOT NULL AND \"webhook_registrar_kind\" IS NOT NULL\n          AND \"webhook_registrar_kind\" IN ('git_pat', 'gitlab_bot') AND \"webhook_integration_id\" IS NOT NULL\n          AND (\"webhook_registrar_kind\" <> 'gitlab_bot' OR \"git_provider\" = 'gitlab')\n          AND \"webhook_installed_generation\" IS NOT NULL AND \"webhook_secret_ciphertext\" IS NOT NULL\n          AND (\"webhook_credential_witness\"->>'kind' = \"webhook_registrar_kind\"\n            AND \"webhook_credential_witness\"->>'integrationId' = \"webhook_integration_id\") IS TRUE)",
       "name": "project_git_remotes_webhook_evidence_check",
       "entityType": "checks",
       "schema": "public",
@@ -80874,14 +80272,14 @@
       "table": "project_hook_cleanups"
     },
     {
-      "value": "(\"remote_id\" IS NULL AND \"remote_project_id\" IS NULL AND \"forge_repo_id\" IS NULL\n          AND \"callback_url\" IS NULL AND \"credential_witness\" IS NULL AND \"installed_generation\" IS NULL\n          AND \"manual_block\" IS NULL AND \"manual_resolution\" IS NULL)\n        OR (\"remote_id\" IS NOT NULL AND \"remote_project_id\" IS NOT NULL\n          AND (\"project_id\" IS NULL OR \"project_id\" = \"remote_project_id\")\n          AND \"forge_repo_id\" IS NOT NULL AND \"forge_repo_id\" ~ '^[1-9][0-9]{0,19}$'\n          AND \"callback_url\" IS NOT NULL AND \"credential_witness\" IS NOT NULL)",
+      "value": "(\"remote_id\" IS NULL AND \"remote_project_id\" IS NULL AND \"forge_repo_id\" IS NULL\n          AND \"callback_url\" IS NULL AND \"credential_witness\" IS NULL AND \"installed_generation\" IS NULL)\n        OR (\"remote_id\" IS NOT NULL AND \"remote_project_id\" IS NOT NULL\n          AND (\"project_id\" IS NULL OR \"project_id\" = \"remote_project_id\")\n          AND \"forge_repo_id\" IS NOT NULL AND \"forge_repo_id\" ~ '^[1-9][0-9]{0,19}$'\n          AND \"callback_url\" IS NOT NULL AND (\"credential_witness\" IS NOT NULL\n            OR (\"outcome\" IS NOT DISTINCT FROM 'gave_up' AND \"completed_at\" IS NOT NULL)))",
       "name": "project_hook_cleanups_remote_shape_check",
       "entityType": "checks",
       "schema": "public",
       "table": "project_hook_cleanups"
     },
     {
-      "value": "\"outcome\" IS NULL OR \"outcome\" IN ('deleted', 'cancelled', 'gave_up')\n        OR (\"outcome\" = 'manual_resolved' AND \"manual_resolution\" IS NOT NULL)",
+      "value": "\"outcome\" IS NULL OR \"outcome\" IN ('deleted', 'cancelled', 'gave_up')",
       "name": "project_hook_cleanups_outcome_check",
       "entityType": "checks",
       "schema": "public",
@@ -81007,7 +80405,7 @@
       "table": "project_webhook_reconciles"
     },
     {
-      "value": "(\"remote_id\" IS NULL AND \"forge_repo_id\" IS NULL AND \"callback_url\" IS NULL\n          AND \"credential_witness\" IS NULL AND \"expected_installed_generation\" IS NULL\n          AND \"manual_block\" IS NULL AND \"manual_resolution\" IS NULL)\n        OR (\"remote_id\" IS NOT NULL AND \"forge_repo_id\" IS NOT NULL AND \"forge_repo_id\" ~ '^[1-9][0-9]{0,19}$'\n          AND \"callback_url\" IS NOT NULL AND \"credential_witness\" IS NOT NULL)",
+      "value": "(\"remote_id\" IS NULL AND \"forge_repo_id\" IS NULL AND \"callback_url\" IS NULL\n          AND \"credential_witness\" IS NULL AND \"expected_installed_generation\" IS NULL)\n        OR (\"remote_id\" IS NOT NULL AND \"forge_repo_id\" IS NOT NULL AND \"forge_repo_id\" ~ '^[1-9][0-9]{0,19}$'\n          AND \"callback_url\" IS NOT NULL AND \"credential_witness\" IS NOT NULL)",
       "name": "project_webhook_registrations_remote_shape_check",
       "entityType": "checks",
       "schema": "public",
@@ -81089,34 +80487,6 @@
       "entityType": "checks",
       "schema": "public",
       "table": "provider_scopes"
-    },
-    {
-      "value": "\"forge_repo_id\" ~ '^[1-9][0-9]{0,19}$'",
-      "name": "remote_branch_rules_repo_id_check",
-      "entityType": "checks",
-      "schema": "public",
-      "table": "remote_branch_rules"
-    },
-    {
-      "value": "\"retry_attempts\" >= 0",
-      "name": "remote_hook_reconciles_retry_check",
-      "entityType": "checks",
-      "schema": "public",
-      "table": "remote_hook_reconciles"
-    },
-    {
-      "value": "(\"claim_token\" IS NULL) = (\"claim_until\" IS NULL)",
-      "name": "remote_hook_reconciles_claim_pair_check",
-      "entityType": "checks",
-      "schema": "public",
-      "table": "remote_hook_reconciles"
-    },
-    {
-      "value": "\"demand_generation\" BETWEEN 0 AND 9007199254740991",
-      "name": "remote_hook_reconciles_generation_check",
-      "entityType": "checks",
-      "schema": "public",
-      "table": "remote_hook_reconciles"
     },
     {
       "value": "\"provider\" IN ('github', 'gitlab')",
@@ -82120,13 +81490,6 @@
       "table": "webhook_deliveries"
     },
     {
-      "value": "(\"remote_retry\" IS NULL OR (\"scope\" = 'remote' AND \"remote_retry\"->>'version' = '1'))\n        AND (\"installation_fanout\" IS NULL OR (\"scope\" = 'installation' AND \"installation_fanout\"->>'version' = '1'))\n        AND (\"remote_outcome\" IS NULL OR (\"status\" = 'done' AND (\"scope\" = 'remote' OR \"installation_fanout\" IS NOT NULL)\n          AND \"remote_outcome\" IN ('admitted', 'duplicate', 'rejected', 'deletion_cancelled', 'exhausted')))",
-      "name": "webhook_deliveries_remote_evidence_check",
-      "entityType": "checks",
-      "schema": "public",
-      "table": "webhook_deliveries"
-    },
-    {
       "value": "(\"status\" = 'claimed' AND \"claim_token\" IS NOT NULL AND \"lease_until\" IS NOT NULL)\n        OR (\"status\" = 'done' AND \"completed_at\" IS NOT NULL)\n        OR \"status\" = 'failed'",
       "name": "webhook_deliveries_status_check",
       "entityType": "checks",
@@ -82139,20 +81502,6 @@
       "entityType": "checks",
       "schema": "public",
       "table": "webhook_deliveries"
-    },
-    {
-      "value": "(\"target\"->>'remoteId' = \"remote_id\" AND \"target\"->>'accountId' = \"account_id\"\n        AND (\"project_id\" IS NULL OR \"target\"->>'projectId' = \"project_id\")\n        AND \"source\"->>'kind' = 'installation' AND \"source\"->>'installationId' = \"installation_id\"\n        AND (\"source_witness\" IS NULL OR (\"source_witness\"->>'kind' = 'installation'\n          AND \"source_witness\"->>'installationId' = \"installation_id\"\n          AND \"source_witness\"->>'integrationId' = \"source\"->>'integrationId'))) IS TRUE",
-      "name": "webhook_installation_targets_identity_check",
-      "entityType": "checks",
-      "schema": "public",
-      "table": "webhook_installation_targets"
-    },
-    {
-      "value": "(\"claim_token\" IS NULL) = (\"claim_until\" IS NULL)\n        AND \"retry_attempts\" >= 0 AND (\"outcome\" IS NULL) = (\"completed_at\" IS NULL)\n        AND (\"project_id\" IS NOT NULL OR \"outcome\" IS NOT NULL)\n        AND (\"outcome\" IS NULL OR (\"claim_token\" IS NULL\n          AND \"outcome\" IN ('admitted', 'duplicate', 'rejected', 'deletion_cancelled', 'exhausted')))",
-      "name": "webhook_installation_targets_progress_check",
-      "entityType": "checks",
-      "schema": "public",
-      "table": "webhook_installation_targets"
     },
     {
       "value": "\"version\" > 0",

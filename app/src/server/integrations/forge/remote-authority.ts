@@ -1,4 +1,3 @@
-import { projectUpgradeHeld } from "@/server/git/upgrade-state";
 import { isDeepStrictEqual } from "node:util";
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import { applicableForgeAutomation, forgeAutomationSchema } from "@/lib/forge-automation";
@@ -13,7 +12,6 @@ import {
   assertRemoteCoverageHeld,
   currentRemoteSelection,
   lockRemoteCoverage,
-  readBackfillAutomationAnchor,
   requireRemoteSelection,
   type RemoteAnchor,
   type RemoteRef,
@@ -162,7 +160,6 @@ export async function prepareForgeRemoteAuthority(
       expectedAnchor.purpose !== "automation")
   )
     return null;
-  if (await projectUpgradeHeld(db, ref.projectId)) return null;
   try {
     const { anchor } = expectedAnchor
       ? await currentRemoteSelection(db, expectedAnchor, options)
@@ -172,12 +169,6 @@ export async function prepareForgeRemoteAuthority(
     if (error instanceof CoverageChangedError) return null;
     throw error;
   }
-}
-
-/** Derive reproducible offline copies using the manifest's verified time, not live permissions. */
-export async function prepareBackfillForgeAuthority(tx: Tx, ref: RemoteRef, verifiedAt: string) {
-  const anchor = await readBackfillAutomationAnchor(tx, ref, verifiedAt);
-  return anchor && snapshotForgeRemote(tx, ref, anchor);
 }
 
 export async function snapshotForgeRemote(

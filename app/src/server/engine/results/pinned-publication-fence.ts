@@ -9,7 +9,7 @@ import { assertNormalProviderDispatch } from "@/server/db/provider-dispatch-leas
 import {
   agents,
   gitPushRequests,
-  remoteBranchRules,
+  projectBranchRules,
   resultAttempts,
   resultItems,
   taskResults,
@@ -458,15 +458,15 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
     return refuse();
   const signed = await tx
     .select()
-    .from(remoteBranchRules)
+    .from(projectBranchRules)
     .where(
       and(
-        eq(remoteBranchRules.remoteId, remote.id),
-        inArray(remoteBranchRules.branch, [o.baseBranch, o.headBranch]),
+        eq(projectBranchRules.remoteId, remote.id),
+        inArray(projectBranchRules.branch, [o.baseBranch, o.headBranch]),
       ),
     )
     .for("share");
-  if (signed.some((r) => r.forgeRepoId !== anchor.forgeRepoId || r.requiresSignedCommits))
+  if (signed.some((r) => r.gitProvider !== anchor.provider || r.requiresSignedCommits))
     return refuse();
   const review =
     push.credentialFence && "review" in push.credentialFence ? push.credentialFence.review : null;

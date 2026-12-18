@@ -94,9 +94,5 @@ export async function checkHookActor(
   });
   if (!canRecover(actor.role)) throw new TRPCError({ code: "FORBIDDEN" });
   const locked = await lockRemoteSettings(tx, ref, settings.version, dispatch);
-  if (
-    locked.project.gitUpgrade ||
-    !locked.rows.some((r) => r.id === ref.remoteId && r.state === "attached")
-  )
-    stale();
+  if (!locked.rows.some((r) => r.id === ref.remoteId && r.state === "attached")) stale();
 }

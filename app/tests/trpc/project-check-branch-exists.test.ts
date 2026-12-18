@@ -1,3 +1,4 @@
+import { sql } from "drizzle-orm";
 import * as providerModule from "@/server/git/provider";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import { useFakeContentionClock, LOCK_TIMEOUT_POLICY_ATTEMPTS } from "../helpers/contention-clock";
@@ -42,7 +43,7 @@ import {
   accountIntegrationProjects,
   accountIntegrations,
   projects,
-  remoteBranchRules,
+  projectBranchRules,
   tasks,
 } from "@/server/db/schema";
 import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
@@ -757,10 +758,11 @@ describe("project.checkBranchExists scoped branch policy", () => {
       // A signing rule retained for the exact branch wins over an undecided read.
       f.serve("no_rules");
       f.runtime.sent = [];
-      await db.insert(remoteBranchRules).values({
+      await db.insert(projectBranchRules).values({
         projectId: f.projectId,
         remoteId: f.b.id,
-        forgeRepoId: f.forgeRepoId,
+        repoUrl: sql`(select repo_url from project_git_remotes where id=${f.b.id})`,
+        gitProvider: sql`(select git_provider from project_git_remotes where id=${f.b.id})`,
         branch: "feat/x-y",
         requiresSignedCommits: true,
         checkedAt: new Date(),
@@ -1123,10 +1125,11 @@ describe("project.checkBranchExists scoped branch policy", () => {
       ok: false,
       error: { class: "deadline", message: "Provider operation deadline exceeded" },
     });
-    await db.insert(remoteBranchRules).values({
+    await db.insert(projectBranchRules).values({
       projectId: f.projectId,
       remoteId: f.b.id,
-      forgeRepoId: f.forgeRepoId,
+      repoUrl: sql`(select repo_url from project_git_remotes where id=${f.b.id})`,
+      gitProvider: sql`(select git_provider from project_git_remotes where id=${f.b.id})`,
       branch: "main",
       requiresSignedCommits: true,
       checkedAt: new Date(),
@@ -1231,9 +1234,9 @@ describe("project.checkBranchExists scoped branch policy", () => {
     expect(healthy).toEqual(verdict(false));
     expect(
       await db
-        .select({ branch: remoteBranchRules.branch })
-        .from(remoteBranchRules)
-        .where(eq(remoteBranchRules.remoteId, f.b.id)),
+        .select({ branch: projectBranchRules.branch })
+        .from(projectBranchRules)
+        .where(eq(projectBranchRules.remoteId, f.b.id)),
     ).toEqual([{ branch: "main" }]);
   });
 });

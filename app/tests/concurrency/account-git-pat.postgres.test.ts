@@ -118,7 +118,7 @@ import {
   pendingAgentInputs,
   projectHookReconciles,
   projects,
-  remoteBranchRules,
+  projectBranchRules,
   instanceSettings,
   roles,
   runtimes,
@@ -152,8 +152,8 @@ import {
   setGitPatAccess,
 } from "@/server/git/pat-lifecycle";
 import { getAccountGitPat, previewAccountGitPatImpact } from "@/server/git/pat-projections";
-import { digest, originalPatAuthority, originalWebhookRemote } from "@/server/git/legacy-authority";
-import { offlineBackfill } from "@/server/git/offline-backfill";
+import { originalPatAuthority, originalWebhookRemote } from "@/server/git/legacy-authority";
+import { convertRepositories } from "../../scripts/convert-repositories";
 import { patSecretTimestamp, verifiedPatCoverage } from "@/server/git/pat-storage";
 import {
   insertProjectRemote,
@@ -473,7 +473,12 @@ describePostgres("SSH final permission against repository replacement and signed
   });
 
   async function sshFixture(
-    options: { pinUrl?: string; gitProvider?: "github" | "gitlab"; convert?: true } = {},
+    options: {
+      pinUrl?: string;
+      gitProvider?: "github" | "gitlab";
+      convert?: true;
+      missingBase?: true;
+    } = {},
   ) {
     const gitProvider = options.gitProvider ?? "github";
     const s = await scaffoldTask(seed.db, {
@@ -495,7 +500,12 @@ describePostgres("SSH final permission against repository replacement and signed
       .where(eq(runtimes.id, runtimeId));
     await seed.db
       .update(projects)
-      .set({ repoUrl: REPO, gitProvider, forgeRepoId: "41", defaultBranch: "main" })
+      .set({
+        repoUrl: REPO,
+        gitProvider,
+        forgeRepoId: options.convert && options.pinUrl ? "42" : "41",
+        defaultBranch: "main",
+      })
       .where(eq(projects.id, s.projectId));
     await seed.db.delete(secrets).where(eq(secrets.scopeId, s.projectId));
     const repoUrl = options.pinUrl ?? REPO;
@@ -524,7 +534,12 @@ describePostgres("SSH final permission against repository replacement and signed
     const owner = { accountId: s.accountId, projectId: s.projectId };
     const repo = { repoUrl, origin: new URL(repoUrl).origin, gitProvider, forgeRepoId: "41" };
     const remote = options.convert
-      ? await convertCheckout(owner, s.taskId, runtimeId, repo)
+      ? await convertCheckout(
+          owner,
+          s.taskId,
+          runtimeId,
+          options.missingBase ? null : "maintenance/v1",
+        )
       : await seed.db.transaction((tx) =>
           insertProjectRemote(tx, { ...owner, ...repo, state: "attached", defaultBranch: "main" }),
         );
@@ -546,30 +561,16 @@ describePostgres("SSH final permission against repository replacement and signed
     owner: { accountId: string; projectId: string },
     taskId: string,
     runtimeId: string,
-    repo: { repoUrl: string; origin: string; gitProvider: string; forgeRepoId: string },
+    baseBranch: string | null,
   ) {
     await seed.db
       .update(tasks)
-      .set({ runtimeId, baseBranch: "maintenance/v1", dirty: true })
+      .set({ runtimeId, baseBranch, dirty: true })
       .where(eq(tasks.id, taskId));
     await seed.db
       .delete(projectHookReconciles)
       .where(eq(projectHookReconciles.projectId, owner.projectId));
-    const verifiedAt = new Date().toISOString();
-    const manifest = {
-      snapshotId: "retained",
-      snapshotAt: verifiedAt,
-      projects: [
-        {
-          ...owner,
-          current: { ...repo, verifiedAt, webhookId: null, pat: null },
-          code: [{ ...repo, taskId, defaultBranch: "main", settled: false }],
-        },
-      ],
-    };
-    const { baseline } = await offlineBackfill(seed.db, manifest, { mode: "preflight" });
-    await offlineBackfill(seed.db, manifest, { mode: "apply", baseline, cutoverReady: true });
-    await offlineBackfill(seed.db, manifest, { mode: "verify", baseline });
+    await seed.db.transaction(convertRepositories);
     const remote = await originalWebhookRemote(seed.db, owner);
     if (!remote) throw new Error("Missing converted repository");
     return remote;
@@ -1006,10 +1007,11 @@ describePostgres("SSH final permission against repository replacement and signed
   });
   async function seedRule(f: SshFixture, existing: "false" | "absent") {
     if (existing === "false")
-      await seed.db.insert(remoteBranchRules).values({
+      await seed.db.insert(projectBranchRules).values({
         projectId: f.projectId,
         remoteId: f.remote.id,
-        forgeRepoId: "41",
+        repoUrl: sql`(select repo_url from project_git_remotes where id=${f.remote.id})`,
+        gitProvider: sql`(select git_provider from project_git_remotes where id=${f.remote.id})`,
         branch: "main",
         requiresSignedCommits: false,
         checkedAt: new Date(),
@@ -1030,7 +1032,7 @@ describePostgres("SSH final permission against repository replacement and signed
 
   async function readRule(f: SshFixture) {
     const [rule] = await env.readCommitted<{ requires_signed_commits: boolean }>(
-      `SELECT requires_signed_commits FROM remote_branch_rules
+      `SELECT requires_signed_commits FROM project_branch_rules
        WHERE project_id = $1 AND remote_id = $2 AND forge_repo_id = '41' AND branch = 'main'`,
       [f.projectId, f.remote.id],
     );
@@ -1942,6 +1944,45 @@ describePostgres("SSH final permission against repository replacement and signed
     return { ...f, observer };
   }
 
+  it.each(["retired", "unbound"] as const)(
+    "isolates %s checkout without reserving the new default",
+    async (mode) => {
+      const f = await sshFixture({
+        convert: true,
+        pinUrl: OTHER_REPO,
+        ...(mode === "unbound" ? { missingBase: true as const } : {}),
+      });
+      const { db } = seed;
+      const [task] = await db.select().from(tasks).where(eq(tasks.id, f.taskId));
+      if (!task) throw Error("Missing retained task");
+      const history = await db
+        .select()
+        .from(projectGitRemotes)
+        .where(eq(projectGitRemotes.state, "retired"));
+      if (mode === "retired") {
+        expect(history).toMatchObject([
+          { repoUrl: OTHER_REPO, forgeRepoId: "41", isDefault: false },
+        ]);
+        expect(task).toMatchObject({ remoteId: history[0]?.id, baseBranch: "maintenance/v1" });
+      } else {
+        expect(history).toEqual([]);
+        expect(task.remoteId).toBeNull();
+      }
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const { readTaskExecutionRepository } = await import("@/server/git/task-repository");
+      await expect(readTaskExecutionRepository(db, task)).rejects.toThrow(
+        "Task repository or base branch is unavailable",
+      );
+      expect(
+        await db.transaction(async (tx) => {
+          await lockRemoteCoverage(tx, f.accountId);
+          return removalBlockers(tx, await lockRemoteSettings(tx, f), f.remote);
+        }),
+      ).toEqual([]);
+      expect(await db.$count(projectGitRemotes, eq(projectGitRemotes.state, "attached"))).toBe(1);
+    },
+  );
+
   it("pinned token resumes a converted custom-base checkout through renewal and landing", async () => {
     const f = await sshFixture({ convert: true });
     await createObserver(f, true);
@@ -2158,10 +2199,11 @@ describePostgres("SSH final permission against repository replacement and signed
       const start = await startCoordinatorPush(seed.db, { taskId: f.taskId, origin: "auto" });
       if (!start.started) throw new Error(start.reason);
       atStartBoundary = async (args) => {
-        await writer.db.insert(remoteBranchRules).values({
+        await writer.db.insert(projectBranchRules).values({
           projectId: f.projectId,
           remoteId: f.remote.id,
-          forgeRepoId: "41",
+          repoUrl: sql`(select repo_url from project_git_remotes where id=${f.remote.id})`,
+          gitProvider: sql`(select git_provider from project_git_remotes where id=${f.remote.id})`,
           branch,
           requiresSignedCommits: true,
           checkedAt: new Date(),
@@ -2394,7 +2436,7 @@ describePostgres("SSH final permission against repository replacement and signed
         if (change === "signed") {
           await seedRule(f, "false");
           await writer.query(
-            "UPDATE remote_branch_rules SET requires_signed_commits=true WHERE remote_id=$1",
+            "UPDATE project_branch_rules SET requires_signed_commits=true WHERE remote_id=$1",
             [f.remote.id],
           );
         }
@@ -8865,31 +8907,8 @@ describePostgres("account Git PAT authority races", () => {
       .from(secrets)
       .where(eq(secrets.scopeId, projectId));
     if (!stored) throw new Error("Missing legacy PAT");
-    const { id, kid, bindPurpose, bindTarget, bindLabel, ciphertext, last4 } = stored.secret;
-    const verifiedAt = new Date().toISOString();
-    const pat = {
-      slot: "project/git_token",
-      secretId: id,
-      updatedAt: stored.stamp,
-      sealedDigest: digest([kid, bindPurpose, bindTarget, bindLabel, ciphertext, last4]),
-      owner: { login: "operator", email: null },
-      expiresAt: null,
-      membershipExpiresAt: new Date(Date.now() + 86400000).toISOString(),
-      tokenRepository: true,
-      tokenWrite: true,
-      principalPush: true,
-    };
-    const current = { ...repository, origin: GITLAB_ORIGIN, verifiedAt, webhookId: null, pat };
-    const manifest = {
-      snapshotId: "backup",
-      snapshotAt: verifiedAt,
-      projects: [
-        { accountId, projectId, current, code: [] },
-        { accountId, projectId: OTHER_PROJECT, current: null, code: [] },
-      ],
-    };
-    const { baseline } = await offlineBackfill(db, manifest, { mode: "preflight" });
-    await offlineBackfill(db, manifest, { mode: "apply", baseline, cutoverReady: true });
+    const { id } = stored.secret;
+    await db.transaction(convertRepositories);
     const witness = {
       accountId,
       projectId,
@@ -9838,10 +9857,12 @@ describePostgres("account Git PAT authority races", () => {
       const takeover = scenario === "pat-takeover";
       const retryAccess = takeover || portRetry;
       let refusePublisher = retryAccess;
+      let rolloverPat: Baseline | undefined;
       if (gh && !takeover && !linkedBlock) await app("99");
       else if (port) await seedRecoveryGroupBot(new URL(transport).host);
       else {
         const pat = await create(provider);
+        if (scalar) rolloverPat = pat;
         await setGitPatAccess(writer.db, {
           ...pat,
           access: { mode: "selected_projects", projectIds: [projectId] },
@@ -10020,6 +10041,15 @@ describePostgres("account Git PAT authority races", () => {
           state: "attached" as const,
         };
         const b = await db.transaction((tx) => insertProjectRemote(tx, target));
+        if (scalar) {
+          const { legacyOriginId } = await import("@/server/git/legacy-authority");
+          const original = legacyOriginId({ projectId, accountId });
+          await db
+            .update(projectGitRemotes)
+            .set({ id: original })
+            .where(eq(projectGitRemotes.id, b.id));
+          b.id = original;
+        }
         const a = await db.transaction((tx) =>
           insertProjectRemote(tx, {
             ...target,
@@ -12322,10 +12352,216 @@ describePostgres("account Git PAT authority races", () => {
                 await import("@/server/task-state/effects/runtime-spawn");
               const { appendAndProjectAgentLifecycle } =
                 await import("@/server/lifecycle/projector");
-              const [parent] = await claimEffects(db, {
-                kinds: ["conversation_branch_rollover"],
-                limit: 1,
-              });
+              let claimedParent;
+              if (scalar) {
+                const { consumeRemoteHookChanges } = await import("@/server/git/remote-hook-jobs");
+                const { ROLLOVER_REPOSITORY_ERROR } =
+                  await import("@/server/engine/results/conversation-branch-rollover-query");
+                const { createFakeGithubApp, stubFakeGithubAppEnv } =
+                  await import("../helpers/fake-github-app");
+                const { syncInstallation } =
+                  await import("@/server/git/github-app/installation-sync");
+                const github = createFakeGithubApp();
+                if (gh) stubFakeGithubAppEnv(vi.stubEnv);
+                const grant = async (present: boolean) => {
+                  if (gh) {
+                    github.install(99, {
+                      login: "team",
+                      type: "Organization",
+                      selection: "selected",
+                      repos: present
+                        ? [{ id: 41, fullName: "team/app" }]
+                        : [{ id: 123, fullName: "team/unrelated" }],
+                    });
+                    github.setIntercept(({ path }) =>
+                      path === "/app/installations/99"
+                        ? Response.json({
+                            id: 99,
+                            account: { login: "team", type: "Organization" },
+                            target_type: "Organization",
+                            repository_selection: "selected",
+                            suspended_at: null,
+                            permissions: {
+                              metadata: "read",
+                              contents: "write",
+                              workflows: "write",
+                              pull_requests: "write",
+                            },
+                          })
+                        : undefined,
+                    );
+                    expect(
+                      await syncInstallation(writer.db, {
+                        installationId: 99,
+                        trigger: "lifecycle",
+                        github: github.deps,
+                      }),
+                    ).toMatchObject({ kind: "synced", changed: true });
+                    if (present) {
+                      const result = await snapshot("99");
+                      expect(result.row).toMatchObject({
+                        coverage: [{ repoId: "41" }],
+                        config: { capabilities: { permissions: { contents: "write" } } },
+                      });
+                    }
+                  } else {
+                    if (!rolloverPat) throw Error("Missing rollover PAT");
+                    const { row } = await snapshot(rolloverPat.integrationId);
+                    if (!row) throw Error("Missing access owner");
+                    await setGitPatAccess(writer.db, {
+                      ...rolloverPat,
+                      accessRevision: row.accessRevision,
+                      lifecycleRevision: row.lifecycleRevision,
+                      access: {
+                        mode: "selected_projects",
+                        projectIds: [present ? projectId : PROJECT],
+                      },
+                    });
+                  }
+                };
+                // A scalar acceptance contains the route, base and replacement IDs, not a remote.
+                const [saved] = await db
+                  .update(taskEffects)
+                  .set({ payload: sql`payload-'pinned'` })
+                  .where(
+                    and(
+                      eq(taskEffects.taskId, taskId),
+                      eq(taskEffects.effectKind, "conversation_branch_rollover"),
+                    ),
+                  )
+                  .returning();
+                if (!saved) throw Error("Missing acceptance");
+                const { convertPins, validateRoot } = await import("../../scripts/convert-pins");
+                await db.update(tasks).set({ remoteId: null }).where(eq(tasks.id, taskId));
+                const migrate = () =>
+                  db.transaction((tx) =>
+                    convertPins(
+                      tx,
+                      accountId,
+                      projectId,
+                      validateRoot(target, target.defaultBranch, projectId),
+                    ),
+                  );
+                // A dangling push lease is conflicting evidence; restore the matching request before conversion.
+                await migrate();
+                expect(
+                  await writer.query("select remote_id from tasks where id=$1", [taskId]),
+                ).toEqual([{ remote_id: null }]);
+                if (!landing) throw Error("Missing rollover push evidence");
+                await db.insert(gitPushRequests).values(landing);
+                await migrate();
+                expect(
+                  await writer.query("select remote_id,base_branch from tasks where id=$1", [
+                    taskId,
+                  ]),
+                ).toEqual([{ remote_id: b.id, base_branch: baseBranch }]);
+                const read = async () =>
+                  (
+                    await writer.db.select().from(taskEffects).where(eq(taskEffects.id, saved.id))
+                  )[0];
+                const claim = () => claimEffects(db, { effectIds: [saved.id], limit: 1 });
+                await consumeRemoteHookChanges(writer.db, 100);
+                await grant(false);
+                await consumeRemoteHookChanges(writer.db, 100);
+                const [blocked] = await claim();
+                if (!blocked) throw Error("Missing original effect");
+                expect(await handleConversationBranchRollover(db, blocked)).toMatchObject({
+                  outcome: "settled",
+                });
+                expect(await read()).toMatchObject({
+                  state: "dead",
+                  payload: saved.payload,
+                  lastError: ROLLOVER_REPOSITORY_ERROR,
+                  retryGaveUpAt: null,
+                });
+                await writer.query(
+                  "update project_git_remotes set default_branch='changed' where id=$1",
+                  [b.id],
+                );
+                expect(await claim()).toEqual([]);
+                await grant(true);
+                await consumeRemoteHookChanges(holder.db, 100);
+                expect(await read()).toMatchObject({
+                  state: "pending",
+                  payload: saved.payload,
+                  lastError: null,
+                });
+                expect(await consumeRemoteHookChanges(writer.db, 100)).toBe(0);
+                // Park while the consumer waits for the task after the grant is restored.
+                if (!gh) {
+                  await grant(false);
+                  await consumeRemoteHookChanges(writer.db, 100);
+                  const [current] = await claim();
+                  if (!current) throw Error("Missing rollover");
+                  const lease = await import("@/server/task-state/effects/lease");
+                  const original = lease.killEffect;
+                  const entered = Promise.withResolvers<null>();
+                  const release = Promise.withResolvers<null>();
+                  using interception = vi
+                    .spyOn(lease, "killEffect")
+                    .mockImplementationOnce(async (...args) => {
+                      entered.resolve(null);
+                      await release.promise;
+                      return original(...args);
+                    });
+                  const park = handleConversationBranchRollover(db, current);
+                  await Promise.race([
+                    entered.promise,
+                    park.then(() => {
+                      throw Error("Rollover did not park");
+                    }),
+                  ]);
+                  let event;
+                  try {
+                    await grant(true);
+                    event = consumeRemoteHookChanges(holder.db, 100);
+                    expect(await env.waitUntilBlocked(holder, { operation: event })).toContain(
+                      reader.pid,
+                    );
+                  } finally {
+                    release.resolve(null);
+                    await park;
+                    await event;
+                  }
+                  expect(interception).toHaveBeenCalledOnce();
+                  expect(await read()).toMatchObject({
+                    state: "pending",
+                    payload: saved.payload,
+                    lastError: null,
+                  });
+                }
+                // The consumer discovers pending work; a concurrent claim wins before its task lock.
+                await grant(false);
+                await grant(true);
+                await holder.query("begin");
+                let pending;
+                try {
+                  await holder.query("select id from tasks where id=$1 for no key update", [
+                    taskId,
+                  ]);
+                  pending = consumeRemoteHookChanges(writer.db, 100);
+                  expect(await env.waitUntilBlocked(writer, { operation: pending })).toContain(
+                    holder.pid,
+                  );
+                  const [raced] = await claim();
+                  if (!raced) throw Error("Missing concurrent claim");
+                  expect(raced.payload).toEqual(saved.payload);
+                  await holder.query("commit");
+                  await pending;
+                  expect(await read()).toMatchObject({
+                    state: "leased",
+                    leaseToken: raced.leaseToken,
+                  });
+                  expect(await claim()).toEqual([]);
+                  claimedParent = raced;
+                } finally {
+                  await holder.query("rollback");
+                  await pending;
+                }
+              }
+              const parent =
+                claimedParent ??
+                (await claimEffects(db, { kinds: ["conversation_branch_rollover"], limit: 1 }))[0];
               if (!parent) throw new Error("Missing rollover");
               const payload = conversationBranchRolloverPayloadSchema.parse(parent.payload);
               expect(payload).toMatchObject({
@@ -12333,7 +12569,7 @@ describePostgres("account Git PAT authority races", () => {
                 repoUrl,
                 gitProvider: provider,
                 baseBranch,
-                pinned: { remoteId: b.id, verifiedOwner },
+                ...(scalar ? {} : { pinned: { remoteId: b.id, verifiedOwner } }),
               });
               expect(payload.participants).toHaveLength(1);
               const [participant] = payload.participants;
@@ -15884,10 +16120,11 @@ describePostgres("account Git PAT authority races", () => {
     try {
       await expect(f.save()).resolves.toEqual({ blockers: [] });
       expect(await f.read()).toEqual(before);
-      await writer.db.insert(remoteBranchRules).values({
+      await writer.db.insert(projectBranchRules).values({
         projectId: PROJECT,
         remoteId: f.ref.remoteId,
-        forgeRepoId: "41",
+        repoUrl: sql`(select repo_url from project_git_remotes where id=${f.ref.remoteId})`,
+        gitProvider: sql`(select git_provider from project_git_remotes where id=${f.ref.remoteId})`,
         branch: "main",
         requiresSignedCommits: true,
         checkedAt: new Date(),
@@ -15958,10 +16195,11 @@ describePostgres("account Git PAT authority races", () => {
             });
             break;
           case "signed":
-            await writer.db.insert(remoteBranchRules).values({
+            await writer.db.insert(projectBranchRules).values({
               projectId: PROJECT,
               remoteId: f.ref.remoteId,
-              forgeRepoId: "41",
+              repoUrl: sql`(select repo_url from project_git_remotes where id=${f.ref.remoteId})`,
+              gitProvider: sql`(select git_provider from project_git_remotes where id=${f.ref.remoteId})`,
               branch: "stable/v2",
               requiresSignedCommits: true,
               checkedAt: new Date(),

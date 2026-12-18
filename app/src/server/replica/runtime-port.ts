@@ -8,7 +8,6 @@ export interface RuntimePresence {
   activeConnectionSeq: number;
   capabilities: string[];
   ready: boolean;
-  maintenanceRun?: string;
 }
 export interface RuntimeRelayRequest {
   runtimeId: string;

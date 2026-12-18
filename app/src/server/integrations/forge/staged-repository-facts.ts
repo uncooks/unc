@@ -707,7 +707,7 @@ export async function recoverMachineFacts(db: AppDb) {
         const copies = JSON.stringify(m.copies);
         const { rows } = await tx.execute(sql`select 1 from webhook_deliveries d
         where d.status <> 'done' and d.retry_gave_up_at is null and
-          d.scope='remote' and d.remote_id=${ref.remoteId} and ${copies}::jsonb ? (d.remote_retry#>>'{forgeRouting,machine,binding}') limit 1`);
+          d.scope='remote' and d.remote_id=${ref.remoteId} and ${copies}::jsonb ? (d.retry_repo_snapshot#>>'{forgeRouting,machine,binding}') limit 1`);
         if (!rows.length) {
           m.state = "discarded";
           await tx

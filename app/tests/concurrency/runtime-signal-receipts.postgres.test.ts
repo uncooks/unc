@@ -54,12 +54,7 @@ import {
   verifyAgentLifecycleProjection,
 } from "@/server/lifecycle/projector";
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
-import {
-  authorityForRuntime,
-  rejectPendingCommandsForRuntime,
-  localReadySessions,
-  resetRuntimeConnectionsForTests,
-} from "@/server/runtime/connection";
+import { localReadySessions, resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
 import { pauseTaskExecution } from "@/server/engine/task-pause";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { runRuntimePass } from "@/server/scheduler/runtime-pass";
@@ -136,7 +131,6 @@ import {
 } from "@/server/db/schema";
 import { setTestDb, type AppDb } from "@/server/db/client";
 import {
-  closeRuntimeSession,
   handleRuntimeSignal,
   maybeProbeClaudeUsage,
   triggerClaudeUsageProbe,
@@ -2227,7 +2221,7 @@ describePostgres("ordered runtime signal receipt interleavings", () => {
     };
   }
 
-  it("retains queued work through socket loss and graceful maintenance shutdown until normal replay", async () => {
+  it("replays queued work at startup", async () => {
     const f = await fixture("working", false, "running", false, 1234, ulid());
     const pool = env.pool(8);
     const db = withDispatchCollection(drizzle({ client: pool, relations: appRelations }));
@@ -2277,8 +2271,6 @@ describePostgres("ordered runtime signal receipt interleavings", () => {
     });
     const before = await retained();
     expect(before.rejections).toEqual([]);
-    const run = crypto.randomUUID();
-    vi.stubEnv("UNC_OBSERVER_RUN", run);
     const identity = {
       agentId: String(coordinator.id),
       executionGeneration: 0,
@@ -2295,129 +2287,95 @@ describePostgres("ordered runtime signal receipt interleavings", () => {
     });
     setTestDb(db);
     try {
-      for (const mode of ["activation", "fenced", undefined]) {
-        vi.stubEnv("UNC_GIT_MAINTENANCE", mode);
-        const closed = Promise.withResolvers<undefined>();
-        const server = await startRuntimeWsTestServer({
-          afterSocketClosed: () => {
-            closed.resolve(undefined);
-          },
-        });
-        const ws = new WebSocket(`ws://127.0.0.1:${String(server.port)}/ws/runtime`);
-        const commands: string[] = [];
-        const acks: string[] = [];
-        const rejects: string[] = [];
-        ws.on("message", (raw) => {
-          const frame = JSON.parse(
-            Buffer.isBuffer(raw)
-              ? raw.toString("utf8")
-              : Buffer.from(raw as ArrayBuffer).toString("utf8"),
-          ) as { kind?: string; commandId?: string };
-          const ack = signalAckSchema.safeParse(frame);
-          if (ack.success) acks.push(ack.data.signalId);
-          const rejected = signalRejectSchema.safeParse(frame);
-          if (rejected.success) rejects.push(rejected.data.signalId);
-          const command = controlPlaneToRuntimeMessageSchema.safeParse(frame);
-          if (command.success) commands.push(command.data.command.type);
-          if (frame.kind === "command")
-            ws.send(
-              JSON.stringify({
-                v: RUNTIME_PROTOCOL_VERSION,
-                kind: "commandAck",
-                commandId: frame.commandId,
-                accepted: true,
-              }),
-            );
-        });
-        try {
-          await new Promise<void>((resolve, reject) => {
-            ws.once("open", resolve);
-            ws.once("error", reject);
-          });
-          const connectionId = crypto.randomUUID();
+      const server = await startRuntimeWsTestServer();
+      const ws = new WebSocket(`ws://127.0.0.1:${String(server.port)}/ws/runtime`);
+      const commands: string[] = [];
+      const acks: string[] = [];
+      const rejects: string[] = [];
+      ws.on("message", (raw) => {
+        const frame = JSON.parse(
+          Buffer.isBuffer(raw)
+            ? raw.toString("utf8")
+            : Buffer.from(raw as ArrayBuffer).toString("utf8"),
+        ) as { kind?: string; commandId?: string };
+        const ack = signalAckSchema.safeParse(frame);
+        if (ack.success) acks.push(ack.data.signalId);
+        const rejected = signalRejectSchema.safeParse(frame);
+        if (rejected.success) rejects.push(rejected.data.signalId);
+        const command = controlPlaneToRuntimeMessageSchema.safeParse(frame);
+        if (command.success) commands.push(command.data.command.type);
+        if (frame.kind === "command")
           ws.send(
-            JSON.stringify(
-              signalEnvelope({
-                type: "Handshake",
-                store: { encrypted: true, tokenKid: kid },
-                runtimeId,
-                apiKey: key,
-                connectionId,
-                instanceId: TEST_RUNTIME_INSTANCE_ID,
-                version: "test",
-                capabilities: [],
-                availableAdapters: [
-                  { id: "claude", name: "Claude", models: [{ efforts: [], id: "opus" }] },
-                ],
+            JSON.stringify({
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck",
+              commandId: frame.commandId,
+              accepted: true,
+            }),
+          );
+      });
+      try {
+        await new Promise<void>((resolve, reject) => {
+          ws.once("open", resolve);
+          ws.once("error", reject);
+        });
+        const connectionId = crypto.randomUUID();
+        ws.send(
+          JSON.stringify(
+            signalEnvelope({
+              type: "Handshake",
+              store: { encrypted: true, tokenKid: kid },
+              runtimeId,
+              apiKey: key,
+              connectionId,
+              instanceId: TEST_RUNTIME_INSTANCE_ID,
+              version: "test",
+              capabilities: [],
+              availableAdapters: [
+                { id: "claude", name: "Claude", models: [{ efforts: [], id: "opus" }] },
+              ],
+            }),
+          ),
+        );
+        await ws.waitForAdmission();
+        ws.send(
+          JSON.stringify(
+            signalEnvelope(
+              activeAgentsSignal([{ ...identity, state: "working", pid: 1234 }], connectionId, {
+                streamEpoch,
+                stateSequenceHighWater: 8,
               }),
             ),
-          );
-          await ws.waitForAdmission();
-          ws.send(
-            JSON.stringify(
-              signalEnvelope(
-                activeAgentsSignal([{ ...identity, state: "working", pid: 1234 }], connectionId, {
-                  streamEpoch,
-                  stateSequenceHighWater: 8,
-                }),
-              ),
-            ),
-          );
-          await socketCheckpoint(ws);
-          await server.settle();
-          ws.send(JSON.stringify(queued));
-          ws.send(JSON.stringify(invalid));
-          await socketCheckpoint(ws);
-          await server.settle();
-          const [current] = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
-          expect(current).toMatchObject({
-            activeConnectionId: connectionId,
-            storeKeyKid: kid,
-            storeEncrypted: true,
-          });
-          expect(current?.connectedAt).toEqual(mode ? null : expect.any(Date));
-          const [keyState] = await db.select().from(accountKeys).where(eq(accountKeys.id, kid));
-          expect(keyState?.resealDueAt).toEqual(mode ? null : expect.any(Date));
-          const [role] = await db.select().from(roles).where(eq(roles.id, coordinatorRoleId));
-          expect(role?.agent.model).toBe(mode ? "sonnet" : "opus");
-          if (!mode) {
-            expect(acks).toContain(queued.signalId);
-            expect(rejects).toContain(invalid.signalId);
-            expect(commands.filter((c) => c === "SendInput")).toHaveLength(1);
-            const replayed = await retained();
-            expect(replayed.cursor[0]?.sequence).toBe(9);
-            expect(replayed.rejections).toMatchObject([
-              { runtimeId, signalId: invalid.signalId, rejectionCount: 1 },
-            ]);
-            break;
-          }
-          const ready = (runId?: string) =>
-            localReadySessions(runId).filter(
-              (row) => row.runtimeId === runtimeId && row.connectionId === connectionId,
-            );
-          expect(ready()).toEqual([]);
-          expect(ready(run)).toHaveLength(mode === "activation" ? 1 : 0);
-          expect(acks).not.toContain(invalid.signalId);
-          expect(rejects).not.toContain(invalid.signalId);
-          expect(acks).not.toContain(queued.signalId);
-          expect(commands).toEqual([]);
-          if (mode === "fenced") {
-            const authority = must(authorityForRuntime(runtimeId), "graceful close");
-            rejectPendingCommandsForRuntime(runtimeId);
-            expect(await closeRuntimeSession(db, runtimeId, authority)).toBe("released");
-          }
-          ws.terminate();
-          await closed.promise;
-          expect(ready(run)).toEqual([]);
-          expect(
-            (await db.select().from(runtimes).where(eq(runtimes.id, runtimeId)))[0]
-              ?.activeConnectionId,
-          ).toBeNull();
-          expect(await retained()).toEqual(before);
-        } finally {
-          ws.terminate();
-          await server.close();
-        }
+          ),
+        );
+        await socketCheckpoint(ws);
+        await server.settle();
+        ws.send(JSON.stringify(queued));
+        ws.send(JSON.stringify(invalid));
+        await socketCheckpoint(ws);
+        await server.settle();
+        const [current] = await db.select().from(runtimes).where(eq(runtimes.id, runtimeId));
+        expect(current).toMatchObject({
+          activeConnectionId: connectionId,
+          storeKeyKid: kid,
+          storeEncrypted: true,
+        });
+        expect(current?.connectedAt).toEqual(expect.any(Date));
+        const [keyState] = await db.select().from(accountKeys).where(eq(accountKeys.id, kid));
+        expect(keyState?.resealDueAt).toEqual(expect.any(Date));
+        const [role] = await db.select().from(roles).where(eq(roles.id, coordinatorRoleId));
+        expect(role?.agent.model).toBe("opus");
+        expect(acks).toContain(queued.signalId);
+        expect(rejects).toContain(invalid.signalId);
+        expect(commands.filter((c) => c === "SendInput")).toHaveLength(1);
+        const replayed = await retained();
+        expect(replayed.cursor[0]?.sequence).toBe(9);
+        expect(replayed.rejections).toMatchObject([
+          { runtimeId, signalId: invalid.signalId, rejectionCount: 1 },
+        ]);
+      } finally {
+        ws.terminate();
+        await server.close();
       }
     } finally {
       vi.unstubAllEnvs();

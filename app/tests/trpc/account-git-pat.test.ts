@@ -23,7 +23,7 @@ import {
   tasks,
   onboardingProgress,
   projectWebhookReconciles,
-  remoteHookReconciles,
+  projectHookReconciles,
   projectWebhookRegistrations,
   projectHookCleanups,
   secrets,
@@ -464,9 +464,9 @@ describe("account Git PAT administration", () => {
       revision: 7,
       completedAt: null,
     });
-    expect(await db.select().from(remoteHookReconciles)).toEqual([]);
+    expect(await db.select().from(projectHookReconciles)).toEqual([]);
     const created = await api.createOnboarding(save);
-    expect(await db.select().from(remoteHookReconciles)).toMatchObject([
+    expect(await db.select().from(projectHookReconciles)).toMatchObject([
       { projectId: created.id, demandGeneration: 1 },
     ]);
     const [integration] = await rows();
@@ -489,7 +489,6 @@ describe("account Git PAT administration", () => {
     const api = projectRemotesRouter.createCaller(ctx);
     const ref = { accountId, projectId: p1, remoteId: a.id };
     const id = crypto.randomUUID();
-    const generation = crypto.randomUUID();
     const base = {
       ...ref,
       remoteProjectId: p1,
@@ -523,136 +522,10 @@ describe("account Git PAT administration", () => {
       ...base,
       registrationId: id,
       hookId: id,
-      manualBlock: { generation, code: "registration_unconfirmed" },
     });
-    const { recovery, version } = await api.hookStatus(ref);
-    expect(recovery).toMatchObject({
-      hookId: null,
-      marker: null,
-      integrationId: "exact-registrar",
-    });
-    const request = {
-      ...ref,
-      version,
-      owner: { kind: "cleanup" as const, cleanupId: id },
-      generation,
-      evidence: "admin note",
-    };
-    const before = await db.select().from(projectHookCleanups);
-    await expect(api.acknowledgeHook(request)).rejects.toThrow();
-    expect(await db.select().from(projectHookCleanups)).toEqual(before);
-    expect(await db.select().from(remoteHookReconciles)).toEqual([]);
-    await db.update(projectHookCleanups).set({ registrationId: null, hookId: "known" });
-    const until = new Date("2099-01-02T03:04:05.000Z");
-    await db.update(projectHookCleanups).set({
-      manualBlock: { generation, code: "callback_changed" },
-      providerDispatchLeaseUntil: until,
-    });
-    expect((await api.hookStatus(ref)).recovery).toMatchObject({
-      hookId: "known",
-      canRetry: false,
-      canAcknowledge: false,
-      notBefore: until,
-    });
-    await expect(api.acknowledgeHook(request)).rejects.toThrow();
-    await db.update(projectHookCleanups).set({ providerDispatchLeaseUntil: new Date(1) });
-    expect((await api.hookStatus(ref)).recovery).toMatchObject({
-      canRetry: false,
-      canAcknowledge: true,
-      notBefore: null,
-    });
-    expect((await api.hookStatus(ref)).recovery?.hookId).toBe("known");
-    expect(await api.acknowledgeHook(request)).toEqual({ resolved: true });
+    expect((await api.hookStatus(ref)).registrationPending).toBe(true);
+    expect(JSON.stringify(await api.hookStatus(ref))).not.toContain("private-callback");
   });
-
-  it.each([null, "9821"])(
-    "requires operator proof only for unknown GitHub creates: %s",
-    async (webhookId) => {
-      await seedProject(p1);
-      const remote = await attach(p1, "42");
-      const api = projectRemotesRouter.createCaller(ctx);
-      const viewer = (await otherActor(true)).remotes;
-      const ref = { accountId, projectId: p1, remoteId: remote.id };
-      const id = crypto.randomUUID();
-      const generation = crypto.randomUUID();
-      await db.insert(projectWebhookRegistrations).values({
-        id,
-        projectId: p1,
-        remoteId: remote.id,
-        provider: "github",
-        repoUrl: alpha,
-        forgeRepoId: "42",
-        state: "unknown",
-        webhookId,
-        credentialWitness: {
-          kind: "git_pat",
-          integrationId: "original-pat",
-          lifecycleRevision: 0,
-          accessRevision: 0,
-          slot: {
-            secretId: "private-slot",
-            updatedAt: new Date().toISOString(),
-            kid: "private-key",
-          },
-        },
-        callbackUrl: "https://unc.test/api/webhooks/private-callback",
-        manualBlock: { generation, code: "registration_unconfirmed" },
-      });
-      const status = await api.hookStatus(ref);
-      expect(status.recovery).toMatchObject({
-        integrationId: "original-pat",
-        repositoryId: "42",
-        hookId: webhookId,
-        marker: null,
-      });
-      expect(JSON.stringify(status)).not.toContain("private-");
-      expect(await viewer.hookStatus(ref)).toMatchObject({
-        manualBlock: null,
-        recovery: null,
-        canManage: false,
-        canRegister: false,
-      });
-      const owner = { kind: "registration" as const, attemptId: id };
-      const request = { ...ref, owner, version: status.version, generation, evidence: "verified" };
-      const snapshot = async () =>
-        Promise.all([
-          db.select().from(projectWebhookRegistrations),
-          db.select().from(remoteHookReconciles),
-          db.select().from(projectGitRemotes),
-        ]);
-      const before = await snapshot();
-      await expect(viewer.acknowledgeHook(request)).rejects.toThrow();
-      await expect(
-        api.acknowledgeHook({ ...request, generation: crypto.randomUUID() }),
-      ).rejects.toThrow();
-      if (!webhookId) await expect(api.acknowledgeHook(request)).rejects.toThrow();
-      expect(await snapshot()).toEqual(before);
-      if (webhookId) await api.acknowledgeHook(request);
-      else {
-        const { registration } = await import("@/server/git/remote-lifecycle");
-        const verified = {
-          ...ref,
-          ...owner,
-          actorUserId,
-          generation,
-          evidence: "provider audit 421: original-pat creation rejected before creation",
-        };
-        expect(
-          await registration.acknowledgeManualResolution(db, {
-            ...verified,
-            generation: crypto.randomUUID(),
-          }),
-        ).toBe(false);
-        expect(await registration.acknowledgeManualResolution(db, verified)).toBe(true);
-      }
-      expect(await db.select().from(projectWebhookRegistrations)).toMatchObject([
-        { state: "retired", manualResolution: { generation, actorUserId } },
-      ]);
-      expect(await db.select().from(remoteHookReconciles)).toMatchObject([
-        { remoteId: remote.id, demandGeneration: 1 },
-      ]);
-    },
-  );
 
   it.each(["tie", "missing", "unsent"])(
     "recovers an idle GitLab registration journal after restart: %s",
@@ -677,7 +550,7 @@ describe("account Git PAT administration", () => {
       const remoteId = view.defaultRemoteId ?? "";
       const ref = { accountId, projectId, remoteId };
       const { credentialWitness, target } = await remoteHookDispatch.prepare(db, ref);
-      await db.update(remoteHookReconciles).set({ dueAt: null });
+      await db.update(projectHookReconciles).set({ dueAt: null });
       const id = crypto.randomUUID();
       vi.stubEnv("UNC_PUBLIC_URL", "https://unc.test");
       const entered = Promise.withResolvers<boolean>();
@@ -738,28 +611,12 @@ describe("account Git PAT administration", () => {
           ...pat,
           token: await token("second-token", gitlabOrigin),
         });
+      if (mode === "missing") {
+        expect(await recoverHookJournals(db, 1)).toBe(false);
+        await db.update(accountIntegrations).set({ disabledAt: null, disabledReason: null });
+      }
       expect(await recoverHookJournals(db, 1)).toBe(true);
       expect(await recoverHookJournals(db, 1)).toBe(false);
-      if (mode === "missing") {
-        const { manualBlock } = await api.hookStatus(ref);
-        if (!manualBlock) throw new Error("Missing manual recovery");
-        const retry = {
-          ...ref,
-          owner: manualBlock.owner,
-          generation: manualBlock.generation,
-          version: view.version,
-        };
-        await expect(api.retryHook(retry)).rejects.toThrow();
-        expect((await api.remove({ ...ref, version: view.version })).retirement?.kind).toBe(
-          "manual",
-        );
-        await db
-          .update(accountIntegrations)
-          .set({ disabledAt: null, disabledReason: null, accessRevision: 2 });
-        const { version } = await api.hookStatus(ref);
-        await api.retryHook({ ...retry, version });
-        await expect(api.retryHook({ ...retry, version })).rejects.toThrow();
-      }
       dispatch.mockRestore();
       if (sending) {
         interrupted.reject(new Error("lost acknowledgement"));
@@ -778,47 +635,11 @@ describe("account Git PAT administration", () => {
         expect(await api.hookStatus(ref)).toMatchObject({
           registrationPending: true,
           canRegister: false,
-          manualBlock: null,
         });
       if (mode === "unsent")
         expect(await api.hookStatus(ref)).toMatchObject({ registrationPending: false });
       if (mode === "tie") await expect(remoteHookDispatch.prepare(db, ref)).rejects.toThrow();
       if (mode === "missing") {
-        const generation = crypto.randomUUID();
-        const claimUntil = new Date("2099-01-02T03:04:05.000Z");
-        const leaseUntil = new Date("2099-01-02T03:04:06.000Z");
-        const { version } = await api.hookStatus(ref);
-        const request = {
-          ...ref,
-          version,
-          generation,
-          owner: { kind: "cleanup" as const, cleanupId: work[0]?.id ?? "" },
-        };
-        await db.update(projectHookCleanups).set({
-          manualBlock: { generation, code: "credential_unavailable" },
-          claimToken: crypto.randomUUID(),
-          claimUntil,
-          providerDispatchLeaseUntil: leaseUntil,
-        });
-        const preflight = async () => (await api.removalPreflight({ ...ref, version })).retirement;
-        const blocked = { canRetry: false, canAcknowledge: false, notBefore: leaseUntil };
-        expect(await preflight()).toMatchObject({
-          kind: "manual",
-          owner: request.owner,
-          recovery: blocked,
-        });
-        expect((await api.hookStatus(ref)).recovery).toMatchObject(blocked);
-        await expect(api.retryHook(request)).rejects.toThrow();
-        await expect(api.acknowledgeHook({ ...request, evidence: "Too early" })).rejects.toThrow();
-        await db.update(projectHookCleanups).set({ providerDispatchLeaseUntil: new Date(1) });
-        expect(await preflight()).toMatchObject({
-          recovery: { ...blocked, notBefore: claimUntil },
-        });
-        await db.update(projectHookCleanups).set({ claimUntil: new Date(1) });
-        expect(await preflight()).toMatchObject({
-          recovery: { canRetry: true, canAcknowledge: true, notBefore: null },
-        });
-        await expect(api.retryHook(request)).resolves.toEqual({ queued: true });
         const { createRemoteAutomation } = await import("@/server/git/remote-automation");
         const { jobs } = createRemoteAutomation(db, {
           pending: () => Promise.resolve(false),
@@ -1098,10 +919,6 @@ describe("account Git PAT administration", () => {
     await db.execute(
       sql`insert into project_hook_reconciles(project_id,due_at) values (${p1},date_trunc('milliseconds', now()))`,
     );
-    await expect(api.add({ ...(await current()), preview: first })).rejects.toThrow(
-      /hook reconcile/,
-    );
-    await db.execute(sql`delete from project_hook_reconciles where project_id=${p1}`);
     const replacement = await api.add({ ...(await current()), preview: first });
     expect(replacement.remoteId).not.toBe(a.remoteId);
     expect(

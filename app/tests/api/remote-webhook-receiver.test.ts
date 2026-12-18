@@ -456,7 +456,7 @@ describe("verified GitHub installation adapter", () => {
     );
     expect(res.status).toBe(500);
     const [row] = await db.select().from(webhookDeliveries);
-    expect(row?.remoteRetry).toMatchObject({
+    expect({ ...row?.retryRepoSnapshot, ...row?.retryFence }).toMatchObject({
       forgeRouting: snapshot,
       automationWitness: { integrationId: "github-installation", slot: null },
     });
@@ -479,6 +479,6 @@ describe("verified GitHub installation adapter", () => {
     await recoverRemoteHookDeliveries(db, bound, { now: new Date(Date.now() + 60 * 60_000) });
     expect(firstBind).toHaveBeenCalledOnce();
     expect(consume).toHaveBeenCalledTimes(2);
-    expect((await db.select().from(webhookDeliveries))[0]?.remoteOutcome).toBe("admitted");
+    expect((await db.select().from(webhookDeliveries))[0]?.lastError).toBeNull();
   });
 });

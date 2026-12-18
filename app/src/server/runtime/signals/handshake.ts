@@ -1,4 +1,3 @@
-import { maintenanceMode } from "../maintenance";
 import { claimRuntimeAdmissionRow } from "@/server/runtime/runtime-row-lock";
 import { clearedToolchainsInstall } from "@/server/runtime/toolchains-install-status";
 import { sendConfigureToolchains } from "@/server/runtime/toolchains-sync";
@@ -474,7 +473,6 @@ export async function handleAdmissionProof(
       (await runtimeKeySetDigest(tx, signal.runtimeId)) !== pending.fingerprint
     )
       throw new StaleAdmissionError();
-    const ordinary = !maintenanceMode();
     const everConnected = await tx
       .select({ id: runtimes.id })
       .from(runtimes)
@@ -510,8 +508,7 @@ export async function handleAdmissionProof(
           ? { drainingInstanceId: signal.instanceId }
           : {}),
         connectionLeaseAt: sql`date_trunc('milliseconds', now())`,
-        // Only ordinary admission consumes the first-runtime role setup marker.
-        ...(ordinary ? { connectedAt: new Date() } : {}),
+        connectedAt: new Date(),
         availableAdapters: signal.availableAdapters,
         capabilities: [...(signal.capabilities ?? [])],
         cpuCores: signal.capacity?.cpuCores ?? null,
@@ -527,10 +524,10 @@ export async function handleAdmissionProof(
     if (takeoverRows.length === 0 || ctx.isSocketValid?.() === false)
       throw new AdmissionFailedError();
     await persistRuntimeStoreReport(tx, signal.runtimeId, accountId, signal.store);
-    if (ordinary) await armAccountKeyReseal(tx, accountId);
+    await armAccountKeyReseal(tx, accountId);
     return {
       activeConnectionSeq,
-      isFirstEverHandshake: ordinary && everConnected.length === 0,
+      isFirstEverHandshake: everConnected.length === 0,
       priorAsleep: isRuntimeAsleep(prior?.status) ? prior.status : null,
     };
   });

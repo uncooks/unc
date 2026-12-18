@@ -1,3 +1,16 @@
+import {
+  activeConversationBranchRollover,
+  ROLLOVER_REPOSITORY_ERROR,
+} from "./conversation-branch-rollover-query";
+import { killEffect } from "@/server/task-state/effects/lease";
+import { rearmEffect } from "@/server/task-state/effects/rearm";
+import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
+import { TaskRepositoryUnavailable } from "@/server/git/task-repository";
+import { CoverageChangedError } from "@/server/git/coverage-changed-error";
+import { requireRemoteSelection } from "@/server/git/remote-connection";
+import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
+import { projectGitRemotes } from "@/server/db/schema";
+import { inArray, or } from "drizzle-orm";
 import { isDeepStrictEqual } from "node:util";
 import { readTaskExecutionRepository } from "@/server/git/task-repository";
 import { automaticRestartBudget } from "@/server/engine/idle-agent-rest";
@@ -314,17 +327,15 @@ export async function handleConversationBranchRollover(
           .from(projects)
           .where(eq(projects.id, task.projectId))
           .limit(1);
-        if (!project || (payload.pinned?.remoteId ?? null) !== task.remoteId) return finish();
-        const repository = await rolloverRepository(ownerTx, task, project);
-        if (
-          !repository ||
-          repository.repoUrl !== payload.repoUrl ||
-          repository.gitProvider !== payload.gitProvider ||
-          (payload.pinned &&
-            (repository.baseBranch !== payload.baseBranch ||
-              !isDeepStrictEqual(repository.pinned, payload.pinned)))
-        )
-          return finish();
+        if (!project || !(await readyRepository(ownerTx, task, project, payload))) {
+          const killed = await killEffect(
+            ownerTx,
+            { id: effect.id, leaseToken: effect.leaseToken ?? "" },
+            ROLLOVER_REPOSITORY_ERROR,
+          );
+          effectRowsChanged = killed.outcome !== "lost_lease";
+          return result({ outcome: effectRowsChanged ? "settled" : "lost_lease" });
+        }
         const replay = await loadTaskLifecycleReplay(ownerTx, task.id);
         const accepted = replay.orderedEvents.find((row) => row.id === payload.acceptanceEventId);
         if (
@@ -694,4 +705,168 @@ export async function handleConversationBranchRollover(
     ),
     [effect.taskId],
   );
+}
+
+// No credential locks here: the task lock orders this fresh read against
+// the post-commit change consumer, even if discovery saw a pending effect.
+async function readyRepository(
+  tx: Tx,
+  task: typeof tasks.$inferSelect,
+  project: typeof projects.$inferSelect,
+  payload: ReturnType<typeof conversationBranchRolloverPayloadSchema.parse>,
+  changed?: readonly string[],
+) {
+  try {
+    const repository = await rolloverRepository(tx, task, project);
+    if (
+      !repository ||
+      repository.repoUrl !== payload.repoUrl ||
+      repository.gitProvider !== payload.gitProvider ||
+      repository.baseBranch !== payload.baseBranch ||
+      (payload.pinned && !isDeepStrictEqual(repository.pinned, payload.pinned))
+    )
+      return false;
+    if (!repository.pinned) return !changed;
+    const { anchor } = await requireRemoteSelection(tx, repository.pinned);
+    return !changed || changed.includes(anchor.integrationId);
+    // oxlint-disable-next-line unc/no-swallowed-tx-catch -- Only explicit repository refusals park; propagate database errors.
+  } catch (error) {
+    if (error instanceof TaskRepositoryUnavailable || error instanceof CoverageChangedError)
+      return false;
+    throw error;
+  }
+}
+
+export async function repairRollover(tx: Tx, taskId: string, changed?: readonly string[]) {
+  const effect = await activeConversationBranchRollover(tx, taskId);
+  if (
+    effect?.state !== "dead" ||
+    effect.lastError !== ROLLOVER_REPOSITORY_ERROR ||
+    effect.retryGaveUpAt
+  )
+    return;
+  const payload = conversationBranchRolloverPayloadSchema.parse(effect.payload);
+  const [owner] = await tx
+    .select({ task: tasks, project: projects })
+    .from(tasks)
+    .innerJoin(projects, eq(tasks.projectId, projects.id))
+    .where(eq(tasks.id, taskId));
+  if (!owner) return;
+  const { task, project } = owner;
+  if (
+    !task.remoteId ||
+    task.runtimeId !== payload.runtimeId ||
+    task.codeTarget ||
+    task.deliveryCode !== "required" ||
+    task.resultRequirement !== "optional" ||
+    task.executionPolicy.retention !== "conversation" ||
+    !(await readyRepository(tx, task, project, payload, changed))
+  )
+    return;
+  const replay = await loadTaskLifecycleReplay(tx, taskId);
+  const accepted = replay.orderedEvents.find((e) => e.id === payload.acceptanceEventId);
+  if (
+    !accepted ||
+    !replay.appliedEventIds.has(accepted.id) ||
+    accepted.payload.type !== "ResultAccepted" ||
+    accepted.payload.resultId !== payload.resultId ||
+    accepted.payload.attemptId !== payload.attemptId ||
+    accepted.payload.reviewId !== payload.reviewId
+  )
+    return;
+  const rows = await tx.select().from(agents).where(eq(agents.taskId, taskId));
+  for (const participant of payload.participants) {
+    const agent = rows.find((a) => a.id === participant.agentId);
+    if (
+      !agent ||
+      (!exactParticipant(agent, participant) &&
+        !exactReplacement(agent, participant, payload.runtimeId))
+    )
+      return;
+  }
+  const [rearmed] = await rearmEffect(tx, effect.id, {
+    predicate: and(
+      eq(taskEffects.effectKind, "conversation_branch_rollover"),
+      eq(taskEffects.state, "dead"),
+      eq(taskEffects.originCycle, effect.originCycle),
+      eq(taskEffects.lastError, ROLLOVER_REPOSITORY_ERROR),
+    ),
+    changes: { lastError: null },
+  });
+  if (rearmed) await declareTaskEntitySources(tx, taskId, ["task_effects"]);
+}
+
+interface Signal {
+  accountId: string;
+  integrationId: string;
+  kind: string;
+}
+export async function repairRepositoryRollovers(
+  db: AppDb,
+  tx: Tx,
+  signal: readonly Signal[] | { remoteId: string },
+) {
+  const events =
+    "remoteId" in signal
+      ? null
+      : signal.filter((e) => ["bound", "synced", "lifecycle", "access_changed"].includes(e.kind));
+  if (!events?.length && !("remoteId" in signal)) return;
+  const candidates = await tx
+    .select({ task: tasks, project: projects })
+    .from(tasks)
+    .innerJoin(projects, eq(projects.id, tasks.projectId))
+    .innerJoin(projectGitRemotes, eq(projectGitRemotes.id, tasks.remoteId))
+    .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
+    .innerJoin(
+      taskEffects,
+      and(eq(taskEffects.taskId, tasks.id), eq(taskEffects.originCycle, taskStates.cycle)),
+    )
+    .where(
+      and(
+        eq(projectGitRemotes.state, "attached"),
+        eq(taskEffects.effectKind, "conversation_branch_rollover"),
+        or(
+          inArray(taskEffects.state, ["pending", "leased"]),
+          and(eq(taskEffects.state, "dead"), eq(taskEffects.lastError, ROLLOVER_REPOSITORY_ERROR)),
+        ),
+        "remoteId" in signal
+          ? eq(tasks.remoteId, signal.remoteId)
+          : inArray(
+              projects.accountId,
+              signal.map((e) => e.accountId),
+            ),
+      ),
+    )
+    .orderBy(...parentFirstTaskOrder);
+  const owners = new Map<string, string[] | undefined>();
+  for (const { task, project } of candidates) {
+    if (!task.remoteId) continue;
+    const changed = events
+      ?.filter((e) => e.accountId === project.accountId)
+      .map((e) => e.integrationId);
+    if (changed) {
+      try {
+        const { anchor } = await requireRemoteSelection(tx, {
+          projectId: project.id,
+          accountId: project.accountId,
+          remoteId: task.remoteId,
+        });
+        if (!changed.includes(anchor.integrationId)) continue;
+      } catch (error) {
+        if (error instanceof CoverageChangedError) continue;
+        throw error;
+      }
+    }
+    owners.set(task.id, changed);
+  }
+  if (!owners.size) return;
+  const ids = [...owners.keys()];
+  const boundary = productionTaskEntityMutationBoundary(db);
+  const commit = await boundary.mutateBatchInTransaction(tx, ids, async (ownerTx) => {
+    for (const id of ids) await repairRollover(ownerTx, id, owners.get(id));
+    return { value: undefined, targets: ids.map((taskId) => ({ taskId, sources: [] })) };
+  });
+  boundary.publishAfterCommit(tx, commit, ids, "rollover-repository-repair", async () => {
+    /* Published by the entity boundary. */
+  });
 }

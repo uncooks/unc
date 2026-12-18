@@ -51,6 +51,7 @@ export async function refreshBranchRules(
       })
       .onConflictDoUpdate({
         target: [projectBranchRules.projectId, projectBranchRules.branch],
+        targetWhere: sql`remote_id is null`,
         set: {
           repoUrl,
           gitProvider,
@@ -112,7 +113,10 @@ export async function refreshBranchRules(
       .set({ requiresSignedCommits: required, readError })
       .where(
         and(
-          eq(projectBranchRules.projectId, projectId),
+          and(
+            eq(projectBranchRules.projectId, projectId),
+            sql`${projectBranchRules.remoteId} is null`,
+          ),
           eq(projectBranchRules.branch, branchName),
           eq(projectBranchRules.repoUrl, repoUrl),
           eq(projectBranchRules.gitProvider, gitProvider),
@@ -125,7 +129,10 @@ export async function refreshBranchRules(
     .from(projectBranchRules)
     .where(
       and(
-        eq(projectBranchRules.projectId, projectId),
+        and(
+          eq(projectBranchRules.projectId, projectId),
+          sql`${projectBranchRules.remoteId} is null`,
+        ),
         eq(projectBranchRules.branch, branchName),
         eq(projectBranchRules.repoUrl, repoUrl),
         eq(projectBranchRules.gitProvider, gitProvider),
@@ -156,7 +163,9 @@ export async function refreshProjectBranchRules(
   const facts = await db
     .select({ branch: projectBranchRules.branch })
     .from(projectBranchRules)
-    .where(eq(projectBranchRules.projectId, projectId));
+    .where(
+      and(eq(projectBranchRules.projectId, projectId), sql`${projectBranchRules.remoteId} is null`),
+    );
   for (const branch of new Set([project.defaultBranch, ...facts.map((fact) => fact.branch)]))
     await refreshBranchRules(db, projectId, branch, actor);
 }

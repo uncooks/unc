@@ -1,4 +1,3 @@
-import { maintenanceMode } from "@/server/runtime/maintenance";
 import { registerSchedulerDueWorkJobs } from "./due-work-jobs";
 import { startSchedulerWorker } from "./worker";
 import { startDueWorkRunner } from "./due-work";
@@ -10,7 +9,6 @@ import { sanitizeEffectDiagnostic } from "@/server/task-state/effects/sanitize";
 
 /** Runtime passes and independent DB due jobs start on every replica. */
 export function startScheduler(): { stop: () => Promise<void> } {
-  if (maintenanceMode()) return { stop: () => Promise.resolve() };
   const db = getDb();
   const worker = startSchedulerWorker(db, {
     onRetry(error, runtimeId) {

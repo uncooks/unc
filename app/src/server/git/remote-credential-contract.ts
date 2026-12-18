@@ -10,7 +10,7 @@ export const remoteAnchorSchema = z.strictObject({
   provider: z.enum(["github", "gitlab"]),
   forgeRepoId: forgeWireIdSchema.nullable(),
   defaultBranch: z.string().nullable(),
-  purpose: z.enum(["automation", "webhook_admin", "recovery", "publication", "held_signing"]),
+  purpose: z.enum(["automation", "webhook_admin", "recovery", "publication"]),
   kind: z.enum(["github_app", "gitlab_bot", "pat"]),
   integrationId: z.string(),
   lifecycleRevision: z.number().int(),

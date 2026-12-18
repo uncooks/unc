@@ -1,9 +1,10 @@
+import { sql } from "drizzle-orm";
 import { and, eq } from "drizzle-orm";
 import {
   accountIntegrations,
   events,
   projectGitRemotes,
-  remoteBranchRules,
+  projectBranchRules,
   tasks,
 } from "@/server/db/schema";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -284,16 +285,17 @@ describe("pinned base branch policy", () => {
     const branch = "release/v2";
     const target = { ...selected, baseBranch: branch };
     const provision = { ...recipe, branch };
-    await db.insert(remoteBranchRules).values({
+    await db.insert(projectBranchRules).values({
       projectId: project.id,
       remoteId: siblingId,
-      forgeRepoId: "20",
+      repoUrl: sql`(select repo_url from project_git_remotes where id=${siblingId})`,
+      gitProvider: sql`(select git_provider from project_git_remotes where id=${siblingId})`,
       branch,
       requiresSignedCommits: true,
       checkedAt: new Date(),
     });
     const observations = () =>
-      db.select().from(remoteBranchRules).where(eq(remoteBranchRules.branch, branch));
+      db.select().from(projectBranchRules).where(eq(projectBranchRules.branch, branch));
 
     expect(await observations()).toMatchObject([{ remoteId: siblingId }]);
     mockRules.mockResolvedValueOnce({ requiresSignedCommits: true });
@@ -321,7 +323,7 @@ describe("pinned base branch policy", () => {
         expect.objectContaining({ remoteId: siblingId, requiresSignedCommits: true }),
         expect.objectContaining({
           remoteId: selected.ref.remoteId,
-          forgeRepoId: "19",
+          repoUrl: "https://github.com/o/b",
           requiresSignedCommits: false,
         }),
       ]),
@@ -334,18 +336,19 @@ describe("pinned base branch policy", () => {
   it("creates a missing branch only after its own fresh, committed clear", async () => {
     const rules = () =>
       db
-        .select({ required: remoteBranchRules.requiresSignedCommits })
-        .from(remoteBranchRules)
+        .select({ required: projectBranchRules.requiresSignedCommits })
+        .from(projectBranchRules)
         .where(
           and(
-            eq(remoteBranchRules.remoteId, selected.ref.remoteId),
-            eq(remoteBranchRules.branch, "topic"),
+            eq(projectBranchRules.remoteId, selected.ref.remoteId),
+            eq(projectBranchRules.branch, "topic"),
           ),
         );
-    await db.insert(remoteBranchRules).values({
+    await db.insert(projectBranchRules).values({
       projectId: project.id,
       remoteId: selected.ref.remoteId,
-      forgeRepoId: "19",
+      repoUrl: sql`(select repo_url from project_git_remotes where id=${selected.ref.remoteId})`,
+      gitProvider: sql`(select git_provider from project_git_remotes where id=${selected.ref.remoteId})`,
       branch: "topic",
       requiresSignedCommits: true,
       checkedAt: new Date(),
@@ -418,7 +421,7 @@ describe("pinned base branch policy", () => {
       await rejected;
     }
     expect(mockRules).toHaveBeenCalledTimes(3);
-    expect(await db.select().from(remoteBranchRules)).toMatchObject([
+    expect(await db.select().from(projectBranchRules)).toMatchObject([
       { branch: "topic", requiresSignedCommits: true },
     ]);
     expect(mockCheckBranch).not.toHaveBeenCalled();
@@ -435,7 +438,7 @@ describe("pinned base branch policy", () => {
     });
     await expect(checkSelectedBaseBranch(db, selected)).resolves.toEqual({ exists: true });
     expect(mockCheckBranch).toHaveBeenCalledExactlyOnceWith("topic");
-    expect(await db.select().from(remoteBranchRules)).toMatchObject([
+    expect(await db.select().from(projectBranchRules)).toMatchObject([
       { branch: "topic", requiresSignedCommits: false },
     ]);
   });

@@ -11,7 +11,7 @@ import {
   projectHookCleanups,
   projects,
   projectWebhookRegistrations,
-  remoteHookReconciles,
+  projectHookReconciles,
 } from "@/server/db/schema";
 import {
   providerDispatchLeaseSchema,
@@ -153,13 +153,11 @@ async function lockHookAdmission(
     .select({
       accountId: projects.accountId,
       deletionStartedAt: projects.canvasDeletionStartedAt,
-      hold: projects.gitUpgrade,
     })
     .from(projects)
     .where(eq(projects.id, target.projectId))
     .for("share", { noWait: true });
-  if (project && (project.accountId !== target.accountId || (!deletionOwned && project.hold)))
-    stale();
+  if (project && project.accountId !== target.accountId) stale();
   if (!deletionOwned && project?.deletionStartedAt) stale();
 
   const [remote] = await tx
@@ -186,11 +184,11 @@ async function lockHookAdmission(
       if (remote.webhookCutoverIntegrationId !== restore.marker) stale();
       const [demand] = await tx
         .select()
-        .from(remoteHookReconciles)
+        .from(projectHookReconciles)
         .where(
           and(
-            eq(remoteHookReconciles.projectId, target.projectId),
-            eq(remoteHookReconciles.remoteId, target.remoteId),
+            eq(projectHookReconciles.projectId, target.projectId),
+            eq(projectHookReconciles.remoteId, target.remoteId),
           ),
         )
         .for("share", { noWait: true });
@@ -213,8 +211,6 @@ async function lockHookAdmission(
         callbackUrl: projectWebhookRegistrations.callbackUrl,
         expectedWebhookId: projectWebhookRegistrations.expectedWebhookId,
         expectedInstalledGeneration: projectWebhookRegistrations.expectedInstalledGeneration,
-        manualBlock: projectWebhookRegistrations.manualBlock,
-        manualResolution: projectWebhookRegistrations.manualResolution,
         credentialWitness: projectWebhookRegistrations.credentialWitness,
         webhookId: projectWebhookRegistrations.webhookId,
         purpose: projectWebhookRegistrations.purpose,
@@ -237,8 +233,6 @@ async function lockHookAdmission(
       attempt.callbackUrl !== fence.callback.url ||
       attempt.expectedWebhookId !== fence.expectedHookId ||
       attempt.expectedInstalledGeneration !== fence.expectedInstalledGeneration ||
-      attempt.manualBlock !== null ||
-      attempt.manualResolution !== null ||
       !attempt.credentialWitness
     )
       stale();
@@ -358,8 +352,6 @@ async function lockHookAdmission(
     cleanup.forgeRepoId !== target.forgeRepoId ||
     cleanup.callbackUrl !== fence.callback.url ||
     cleanup.completedAt !== null ||
-    cleanup.manualBlock != null ||
-    cleanup.manualResolution != null ||
     cleanup.retryGaveUpAt !== null ||
     cleanup.claimToken !== fence.claimToken ||
     cleanup.deletionRequestId !== fence.deletionRequestId ||
@@ -443,24 +435,7 @@ async function lockHookAdmission(
     ),
   );
   if (!isDeepStrictEqual(current.credentialWitness, fence.credentialWitness)) {
-    if (phase !== "prepare") throw new CoverageChangedError();
-    // Admission locks protect the current integration's repository coverage and
-    // grant. The CAS changes only this claim's same-registrar witness.
-    const [renewed] = await tx
-      .update(projectHookCleanups)
-      .set({
-        credentialWitness: current.credentialWitness,
-        updatedAt: sql`clock_timestamp()`,
-      })
-      .where(
-        and(
-          eq(projectHookCleanups.id, fence.cleanupId),
-          eq(projectHookCleanups.claimToken, fence.claimToken),
-          sql`${projectHookCleanups.credentialWitness} = ${JSON.stringify(fence.credentialWitness)}::jsonb`,
-        ),
-      )
-      .returning({ id: projectHookCleanups.id });
-    if (!renewed) stale();
+    throw new CoverageChangedError();
   }
   return {
     fence: { ...fence, credentialWitness: current.credentialWitness },
@@ -752,13 +727,7 @@ export async function resolveRemoteHookCleanupWitness(
     origin: URL.parse(row.repoUrl)?.origin,
     forgeRepoId: row.forgeRepoId,
   });
-  if (
-    !credential.success ||
-    !target.success ||
-    row.completedAt !== null ||
-    row.manualResolution != null
-  )
-    return null;
+  if (!credential.success || !target.success || row.completedAt !== null) return null;
   const selection = await frozenRemoteHookSelection(
     db,
     target.data,
@@ -766,5 +735,7 @@ export async function resolveRemoteHookCleanupWitness(
     row.projectId,
     row.deletionRequestId !== null,
   );
-  return selection ? remoteHookWitness(selection.anchor) : null;
+  return selection && isDeepStrictEqual(remoteHookWitness(selection.anchor), credential.data)
+    ? credential.data
+    : null;
 }

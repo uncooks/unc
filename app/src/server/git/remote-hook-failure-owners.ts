@@ -6,7 +6,7 @@ import {
   projectGitRemotes as remotes,
   projectHookCleanups as cleanups,
   projects,
-  remoteHookReconciles as reconciles,
+  projectHookReconciles as reconciles,
 } from "@/server/db/schema";
 import { dbNow } from "@/server/db/sql-clock";
 import { linkBlockedWork } from "@/server/external-failure/cause";
@@ -61,7 +61,7 @@ export function isRemoteHookFailureCause(cause: ExternalCause) {
 }
 
 export function isRemoteHookFailureLink(link: BlockedExternalWork) {
-  return link.workKind === "remote_hook_reconciles" || link.workKind === "remote_hook_cleanups";
+  return link.workKind === "remote_hook_reconcile" || link.workKind === "remote_hook_cleanups";
 }
 
 function matches(
@@ -170,7 +170,7 @@ export async function settleOutstandingRemoteHookFailure(tx: AppDbOrTx, cause: E
       await linkBlockedWork(
         tx,
         cause.id,
-        { workKind: "remote_hook_reconciles", workId: row.id, projectId: scope.projectId },
+        { workKind: "remote_hook_reconcile", workId: scope.remoteId, projectId: scope.projectId },
         cause.blockedAt ?? new Date(),
       );
     return;
@@ -237,7 +237,7 @@ export async function lockRemoteHookFailureOwners(
       skipped.push(link);
       continue;
     }
-    if (link.workKind === "remote_hook_reconciles") {
+    if (link.workKind === "remote_hook_reconcile") {
       if (link.workId !== scope.remoteId) {
         locked.push(link);
         continue;
@@ -297,7 +297,7 @@ export async function unblockRemoteHookFailureOwners(
     const [cause] = await causeById(tx, link.causeId);
     const scope = cause && scopeOf(cause);
     if (!scope) continue;
-    if (link.workKind === "remote_hook_reconciles") {
+    if (link.workKind === "remote_hook_reconcile") {
       if (link.workId !== scope.remoteId || !(await currentReconcileKey(tx, scope, cause)))
         continue;
       const [row] = await tx
@@ -327,13 +327,7 @@ export async function unblockRemoteHookFailureOwners(
         })
         .from(cleanups)
         .where(eq(cleanups.id, link.workId));
-      if (
-        !row ||
-        !cleanupMatches(row.row, scope, cause) ||
-        row.row.manualBlock ||
-        row.row.manualResolution
-      )
-        continue;
+      if (!row || !cleanupMatches(row.row, scope, cause)) continue;
       if (row.live) {
         await markUnblockPending(tx, [link]);
         continue;

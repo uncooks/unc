@@ -396,6 +396,8 @@ export const TASK_ENTITY_LAZY_SLICE_DEPENDENCIES = {
     "reducer",
   ],
   taskMeta: [
+    "task_effects",
+    "reducer",
     "tasks",
     "tasks.goal_policy",
     "task_channels",

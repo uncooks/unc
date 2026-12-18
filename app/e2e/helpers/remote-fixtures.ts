@@ -198,8 +198,6 @@ function remoteProcedure(name: string): RemoteProcedure | null {
     "forgeAutomation",
     "hookStatus",
     "registerHook",
-    "retryHook",
-    "acknowledgeHook",
     "connectForgeAutomation",
     "disconnectForgeAutomation",
     "setForgeRoutingDefault",
@@ -1017,8 +1015,6 @@ export class RemoteFixtures {
       registrationPending: false,
       replacementPending: false,
       failure: null,
-      manualBlock: null,
-      recovery: null,
     };
     status.version = this.version(project);
     this.hooks.set(remoteId, status);
@@ -1069,15 +1065,6 @@ export class RemoteFixtures {
   private readonly handlers: Handlers = {
     hookStatus: ({ projectId, remoteId }) => {
       const status = this.hook(projectId, remoteId);
-      const { cleanup } = this.removalTarget(this.requireProject(projectId), remoteId);
-      // A test may explicitly select a different unresolved operation for hookStatus.
-      if (cleanup?.kind === "manual" && !status.manualBlock && status.canManage) {
-        return Promise.resolve({
-          ...status,
-          manualBlock: { ...cleanup.block, owner: cleanup.owner },
-          recovery: "recovery" in cleanup ? cleanup.recovery : null,
-        });
-      }
       return Promise.resolve(status);
     },
     registerHook: ({ projectId, remoteId, version }) => {
@@ -1088,43 +1075,6 @@ export class RemoteFixtures {
       status.registrationPending = true;
       status.canRegister = false;
       return Promise.resolve({ outcome: "pending" });
-    },
-    retryHook: ({ projectId, remoteId, owner, generation, version }) => {
-      const row = this.removalTarget(this.settingsAt(projectId, version), remoteId);
-      const block = row.cleanup;
-      if (
-        block?.kind !== "manual" ||
-        block.block.generation !== generation ||
-        JSON.stringify(block.owner) !== JSON.stringify(owner)
-      )
-        throw new Refusal("CONFLICT", SETUP_CHANGED_MESSAGE);
-      row.cleanup = {
-        ...block,
-        ...("recovery" in block && block.recovery
-          ? {
-              recovery: {
-                ...block.recovery,
-                canRetry: false,
-                canAcknowledge: false,
-                notBefore: new Date("2099-01-02T03:04:05Z"),
-              },
-            }
-          : {}),
-        block: { generation: crypto.randomUUID(), code: "callback_changed" },
-      };
-      return Promise.resolve({ queued: true });
-    },
-    acknowledgeHook: ({ projectId, remoteId, owner, generation, version }) => {
-      const row = this.removalTarget(this.settingsAt(projectId, version), remoteId);
-      const block = row.cleanup;
-      if (
-        block?.kind !== "manual" ||
-        block.block.generation !== generation ||
-        JSON.stringify(block.owner) !== JSON.stringify(owner)
-      )
-        throw new Refusal("CONFLICT", SETUP_CHANGED_MESSAGE);
-      row.cleanup = { kind: "settled" };
-      return Promise.resolve({ resolved: true });
     },
     forgeAutomation: ({ projectId, remoteId }) =>
       Promise.resolve(this.automation(projectId, remoteId)),
@@ -1217,7 +1167,7 @@ export class RemoteFixtures {
       const target = this.removalTarget(project, remoteId);
       const status = target.state === "retiring" ? target.cleanup : null;
       return Promise.resolve({
-        retirement: status?.kind === "manual" ? { recovery: null, ...status } : (status ?? null),
+        retirement: status ?? null,
         blockers: this.blockers(project, target),
       });
     },

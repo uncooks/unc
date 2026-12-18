@@ -11,14 +11,11 @@ import {
   projectHookCleanups,
   projects,
   projectWebhookRegistrations,
-  remoteHookReconciles,
+  projectHookReconciles,
   secrets,
 } from "@/server/db/schema";
 import { patSecretTimestamp } from "@/server/git/pat-storage";
-import {
-  remoteHookDispatch,
-  resolveRemoteHookCleanupWitness,
-} from "@/server/git/remote-hook-dispatch";
+import { remoteHookDispatch } from "@/server/git/remote-hook-dispatch";
 import { createRemoteHookCleanup } from "@/server/git/remote-hook-cleanup";
 import { remoteHookDelivery } from "@/server/git/remote-hook-delivery";
 import * as hookFailure from "@/server/git/remote-hook-failure";
@@ -257,7 +254,7 @@ describe("remote hook dispatch", () => {
           credentialWitness: pa.credentialWitness,
           restore,
         };
-        await db.insert(remoteHookReconciles).values({
+        await db.insert(projectHookReconciles).values({
           remoteId: a.remoteId,
           projectId,
           claimToken: restore.claimToken,
@@ -294,9 +291,9 @@ describe("remote hook dispatch", () => {
           mutationUnsent: true,
         });
         await db
-          .update(remoteHookReconciles)
+          .update(projectHookReconciles)
           .set({ demandGeneration: 7 })
-          .where(eq(remoteHookReconciles.remoteId, a.remoteId));
+          .where(eq(projectHookReconciles.remoteId, a.remoteId));
         await expect(
           remoteHookDispatch.send(db, {
             fence: { ...fence, restore: undefined },
@@ -451,9 +448,7 @@ describe("remote hook dispatch", () => {
           ).resolves.toMatchObject({
             kind: "pending",
           });
-          const job = createRemoteHookCleanupJob(db, service.worker, {
-            resolveCleanupWitness: resolveRemoteHookCleanupWitness,
-          });
+          const job = createRemoteHookCleanupJob(db, service.worker);
           const [marker] = await job.claim(db, { limit: 1 });
           if (!marker?.row.claimToken) throw new Error("Missing transferred marker claim");
           expect(marker.row).toMatchObject({
@@ -577,6 +572,14 @@ describe("remote hook dispatch", () => {
           executeDispatchPolicy({ db, authority, command: forgeCommand }, forgePolicy, forgeReplay),
         ).rejects.toMatchObject({ name: "CoverageChangedError" });
         expect(forgeReplay).not.toHaveBeenCalled();
+        await expect(
+          remoteHookDispatch.send(db, { fence: cleanup, operation: del }),
+        ).rejects.toMatchObject({ name: "CoverageChangedError" });
+        expect(received).toEqual(beforeClaimLoss);
+        await db
+          .update(accountIntegrations)
+          .set({ accessRevision: cleanup.credentialWitness.accessRevision })
+          .where(eq(accountIntegrations.id, pat.id));
         reply = {
           ok: false,
           error: { class: "invalid", message: HOOK_CALLBACK_MISMATCH, unsent: true },
@@ -598,7 +601,10 @@ describe("remote hook dispatch", () => {
           .select({ witness: projectHookCleanups.credentialWitness })
           .from(projectHookCleanups)
           .where(eq(projectHookCleanups.id, cleanup.cleanupId));
-        expect(renewed?.witness).toMatchObject({ integrationId: pat.id, accessRevision: 7 });
+        expect(renewed?.witness).toMatchObject({
+          integrationId: pat.id,
+          accessRevision: cleanup.credentialWitness.accessRevision,
+        });
         if (provider === "gitlab" && renewed?.witness) {
           let deletionClaim = crypto.randomUUID();
           const service = createRemoteHookCleanup({
@@ -622,9 +628,7 @@ describe("remote hook dispatch", () => {
           const { requestHardDeletion } = await import("@/server/engine/hard-deletion");
           const criteria = eq(projectHookCleanups.id, cleanup.cleanupId);
           const expired = sql`clock_timestamp()-interval '1 second'`;
-          const job = createRemoteHookCleanupJob(db, service.worker, {
-            resolveCleanupWitness: resolveRemoteHookCleanupWitness,
-          });
+          const job = createRemoteHookCleanupJob(db, service.worker);
           await db.transaction(async (tx) => {
             await lockAccountDeletionAuthority(tx, accountId);
             await service.recordTarget(tx, {
@@ -682,14 +686,16 @@ describe("remote hook dispatch", () => {
             outcome: null,
             completedAt: null,
             retryAttempts: 0,
-            manualBlock: null,
           });
           expect(released?.providerDispatchLeaseUntil).toBeInstanceOf(Date);
           expect(released?.retryNotBefore).toBeInstanceOf(Date);
           const delayed = eq(projectHookCleanups.id, late.row.id);
           await db
             .update(projectHookCleanups)
-            .set({ claimUntil: expired, providerDispatchLeaseUntil: expired })
+            .set({
+              claimUntil: expired,
+              providerDispatchLeaseUntil: sql`clock_timestamp()+interval '1 minute'`,
+            })
             .where(delayed);
           await pass();
           expect((await db.select().from(projectHookCleanups).where(delayed))[0]).toMatchObject({
@@ -697,6 +703,10 @@ describe("remote hook dispatch", () => {
             deletionRequestId: projectId,
             claimToken: late.row.claimToken,
           });
+          await db
+            .update(projectHookCleanups)
+            .set({ providerDispatchLeaseUntil: expired })
+            .where(delayed);
           await job.complete(late, success);
           expect((await db.select().from(projectHookCleanups).where(delayed))[0]?.outcome).toBe(
             "deleted",
@@ -910,9 +920,7 @@ describe("remote hook dispatch", () => {
             dispatch: remoteHookDispatch,
             admission: remoteHookDelivery,
           });
-          const jobs = createRemoteHookCleanupJob(db, service.worker, {
-            resolveCleanupWitness: resolveRemoteHookCleanupWitness,
-          });
+          const jobs = createRemoteHookCleanupJob(db, service.worker);
           const [first] = await jobs.claim(db, { limit: 1 });
           if (!first) throw new Error("Missing App cleanup claim");
           const originalGate = hookFailure.gateRemoteHookFailure;

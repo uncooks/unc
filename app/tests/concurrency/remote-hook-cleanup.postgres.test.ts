@@ -1,7 +1,3 @@
-import { router } from "@/server/trpc/init";
-import { deletionHooks } from "@/server/trpc/routers/deletion-hooks";
-import { taskActionsContext } from "../helpers/action-envelope";
-import * as transport from "@/server/git/remote-hook-dispatch";
 import { randomUUID } from "node:crypto";
 import { and, eq, isNull, ne, sql } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -14,7 +10,7 @@ import {
   hardDeletionRequests,
   projectGitRemotes,
   projectHookCleanups,
-  remoteHookReconciles,
+  projectHookReconciles,
   projectWebhookRegistrations,
   projects,
   runtimes,
@@ -34,7 +30,6 @@ import {
   cancelRestoredRemoteHookCleanup,
   createRemoteHookCleanup,
   remoteHooksSettledForDeletion,
-  retryRemoteHookCleanup,
 } from "@/server/git/remote-hook-cleanup";
 import type {
   RemoteHookCleanupTarget,
@@ -149,7 +144,7 @@ describePostgres("remote hook cleanup and retirement", () => {
           .update(webhookDeliveries)
           .set({
             status: "done",
-            remoteOutcome: "deletion_cancelled",
+            lastError: "deletion_cancelled",
             completedAt: dbNow(),
           })
           .where(
@@ -288,9 +283,7 @@ describePostgres("remote hook cleanup and retirement", () => {
         await lockAccountDeletionAuthority(tx, accountId);
         await service.recordTarget(tx, { ...a, installedGeneration: null });
       });
-      const job = createRemoteHookCleanupJob(db, service.worker, {
-        resolveCleanupWitness: () => Promise.resolve(null),
-      });
+      const job = createRemoteHookCleanupJob(db, service.worker);
       const [item] = await job.claim(db, { limit: 1 });
       if (!item) throw new Error("Missing compensation");
       const result = await job.run(item);
@@ -301,13 +294,13 @@ describePostgres("remote hook cleanup and retirement", () => {
       });
       if (mode !== "live") {
         expect(await job.claim(db, { limit: 1 })).toEqual([]);
-        expect((await readCleanupForA())?.manualBlock?.code).toBe("cleanup_unconfirmed");
+        expect((await readCleanupForA())?.retryLastError).toBe("deletion_dispatch_unknown");
       }
       if (mode === "project") await seedHardDeletion();
       if (mode === "account") await db.update(accounts).set({ deletionStartedAt: dbNow() });
       await job.complete(item, result);
-      expect(await readCleanupForA()).toMatchObject({ outcome: "deleted", manualBlock: null });
-      const demands = await db.select().from(remoteHookReconciles);
+      expect(await readCleanupForA()).toMatchObject({ outcome: "deleted" });
+      const demands = await db.select().from(projectHookReconciles);
       if (mode === "expired" || mode === "live")
         expect(demands).toMatchObject([{ remoteId: "a", dueAt: expect.any(Date) as Date }]);
       else expect(demands).toEqual([]);
@@ -375,7 +368,15 @@ describePostgres("remote hook cleanup and retirement", () => {
       expect(attempts).toHaveLength(1);
       return;
     }
+    await db
+      .update(projectHookCleanups)
+      .set({ providerDispatchLeaseUntil: sql`clock_timestamp()+interval '3 minutes'` })
+      .where(cleanupForA());
     expect((await pass()).settled).toBe(false);
+    await db
+      .update(projectHookCleanups)
+      .set({ providerDispatchLeaseUntil: new Date(2) })
+      .where(cleanupForA());
     if (mode === "before-clock-replaced") {
       expect((await readCleanupForA())?.outcome).toBeNull();
       expect(attempts).toHaveLength(1);
@@ -446,7 +447,7 @@ describePostgres("remote hook cleanup and retirement", () => {
           .set({
             ...(mode.startsWith("adopted") ? { claimUntil: new Date(3) } : {}),
             providerDispatchStartedAt: new Date(Date.now() - 2000),
-            providerDispatchLeaseUntil: new Date(Date.now() - 1000),
+            providerDispatchLeaseUntil: sql`clock_timestamp()+interval '3 minutes'`,
           })
           .where(cleanupForA());
         if (mode.startsWith("adopted"))
@@ -479,7 +480,7 @@ describePostgres("remote hook cleanup and retirement", () => {
       try {
         expect(await direct.remove({ ...input, target })).toEqual({ status: "deleting" });
         if (mode.startsWith("adopted"))
-          expect((await readCleanupForA())?.deletionRequestId).toBe(accountId);
+          expect((await readCleanupForA())?.deletionRequestId).toBe(projectId);
         expect((await readCleanupForA())?.outcome).toBe(
           mode.endsWith("unknown") ? null : "deleted",
         );
@@ -488,8 +489,9 @@ describePostgres("remote hook cleanup and retirement", () => {
           .update(projectHookCleanups)
           .set({ claimUntil: new Date(Date.now() - 1) })
           .where(sql`claim_token is not null`);
+        await db.update(projectHookCleanups).set({ providerDispatchLeaseUntil: new Date(2) });
         expect(await direct.remove({ ...input, target: next })).toEqual({
-          status: mode.endsWith("unknown") ? "deleting" : "deleted",
+          status: "deleted",
         });
         expect(send).toHaveBeenCalledTimes(1);
       } finally {
@@ -588,6 +590,10 @@ describePostgres("remote hook cleanup and retirement", () => {
       expect(send).not.toHaveBeenCalled();
       return;
     }
+    if (mode !== "unsent" && mode !== "positive-before-adoption")
+      await db
+        .update(projectHookCleanups)
+        .set({ providerDispatchLeaseUntil: sql`clock_timestamp()+interval '3 minutes'` });
     expect(await direct.remove(input)).toEqual({
       status: mode === "unsent" || mode === "positive-before-adoption" ? "deleted" : "deleting",
     });
@@ -595,34 +601,18 @@ describePostgres("remote hook cleanup and retirement", () => {
       expect(send).toHaveBeenCalledTimes(1);
       return;
     }
+    await db.update(projectHookCleanups).set({ providerDispatchLeaseUntil: new Date(2) });
     if (mode === "positive-after-adoption") {
-      expect((await readCleanupForA())?.deletionRequestId).toBe(projectId);
+      expect((await readCleanupForA())?.deletionRequestId).toBeNull();
       await service.worker.complete(db, claimed, result, now);
     }
-    if (!positive)
-      for (const verified of [false, true]) {
-        if (verified) {
-          const row = await readCleanupForA();
-          if (!row?.manualBlock) throw new Error("Missing manual generation");
-          await router(deletionHooks)
-            .createCaller(taskActionsContext(db, "owner", accountId))
-            .acknowledgeDeletionHook({
-              accountId,
-              projectId,
-              requestId: projectId,
-              remoteId: "a",
-              kind: "cleanup",
-              cleanupId: row.id,
-              generation: row.manualBlock.generation,
-              evidence: "Verified manual removal",
-            });
-        }
-        await db.update(hardDeletionRequests).set({ dueAt: new Date(1), retryNotBefore: null });
-        const [job] = await direct.job.claim(db, { limit: 1 });
-        if (!job) throw new Error("Expected resumed deletion");
-        await direct.job.complete(job, await direct.job.run(job));
-        expect(Boolean(await readDeletionRequest())).toBe(!verified);
-      }
+    if (!positive) {
+      await db.update(hardDeletionRequests).set({ dueAt: new Date(1), retryNotBefore: null });
+      const [job] = await direct.job.claim(db, { limit: 1 });
+      if (!job) throw new Error("Expected resumed deletion");
+      await direct.job.complete(job, await direct.job.run(job));
+      expect(Boolean(await readDeletionRequest())).toBe(false);
+    }
     if (mode === "positive-after-adoption") {
       await db.update(hardDeletionRequests).set({ retryNotBefore: null });
       expect(await direct.remove(input)).toMatchObject({ status: "deleted" });
@@ -644,7 +634,6 @@ describePostgres("remote hook cleanup and retirement", () => {
     expect(failed).toMatchObject({
       completedAt: null,
       retryLastError: "hook_admin_denied",
-      manualBlock: { code: "credential_unavailable" },
       credentialWitness,
     });
     const [pointer] = await owner.db
@@ -656,17 +645,11 @@ describePostgres("remote hook cleanup and retirement", () => {
     deleteError = null;
     await tick("b");
     expect(attempts.map(({ operation }) => operation.expectedRepositoryId)).toEqual(["71", "72"]);
-    const id = failed?.id ?? "";
-    expect(await owner.db.transaction((tx) => retryRemoteHookCleanup(tx, b.target, id))).toBe(
-      false,
-    );
-    expect(await owner.db.transaction((tx) => retryRemoteHookCleanup(tx, a.target, id))).toBe(true);
-    await tick("a");
+    expect(failed?.retryGaveUpAt).toBeInstanceOf(Date);
     expect(await owner.db.transaction((tx) => service.beginRetirement(tx, a.target))).toEqual({
       kind: "settled",
     });
     expect(attempts.map(({ fence }) => fence.credentialWitness.integrationId)).toEqual([
-      "bot-original",
       "bot-original",
       "bot-original",
     ]);
@@ -685,7 +668,6 @@ describePostgres("remote hook cleanup and retirement", () => {
       credentialWitness,
       deletionRequestId: input.requestId,
       forgeRepoId: a.target.forgeRepoId,
-      manualBlock: null,
       outcome: null,
       retryAttempts: 1,
       retryLastError: "hook_rate_limited",
@@ -867,7 +849,7 @@ describePostgres("remote hook cleanup and retirement", () => {
         .update(webhookDeliveries)
         .set({
           status: "done",
-          remoteOutcome: "admitted",
+          lastError: null,
           completedAt: dbNow(),
         })
         .where(eq(webhookDeliveries.id, "failed"));
@@ -917,10 +899,7 @@ describePostgres("remote hook cleanup and retirement", () => {
       .select()
       .from(projectHookCleanups)
       .where(eq(projectHookCleanups.remoteId, "a"));
-    expect(row?.manualBlock?.code).toBe("callback_changed");
-    expect(
-      await owner.db.transaction((tx) => retryRemoteHookCleanup(tx, a.target, row?.id ?? "")),
-    ).toBe(false);
+    expect(row?.dueAt).toBeNull();
   });
 
   it("resumes retirement by polling after an interrupted registration lease expires", async () => {
@@ -951,12 +930,11 @@ describePostgres("remote hook cleanup and retirement", () => {
     await owner.db.transaction((tx) => service.retirementStatus(tx, ref));
     expect(await cleanupRows()).toEqual([]);
     await owner.db.transaction((tx) => service.beginRetirement(tx, ref));
-    await tick(ref.remoteId);
     expect(await owner.db.transaction((tx) => service.retirementStatus(tx, ref))).toEqual({
       kind: "pending",
       notBefore: lease?.until,
     });
-    expect((await cleanupRows()).map((row) => row.hookId)).toEqual([a.hookId]);
+    expect(await cleanupRows()).toEqual([]);
 
     // The dispatcher disappears without settling the registration; only its lease expires.
     await owner.db
@@ -967,6 +945,7 @@ describePostgres("remote hook cleanup and retirement", () => {
       kind: "pending",
       notBefore: null,
     });
+    await tick(ref.remoteId, a.hookId);
     await owner.db.transaction((tx) => service.retirementStatus(tx, ref));
     expect((await cleanupRows()).filter((row) => !row.completedAt)).toMatchObject([
       { registrationId: attemptId, hookId: `registration:${attemptId}` },
@@ -1021,12 +1000,9 @@ describePostgres("remote hook cleanup and retirement", () => {
       dueAt: null,
       registrationId: attemptId,
       retryLastError: "hook_registration_unconfirmed",
-      manualBlock: { code: "registration_unconfirmed" },
     });
     expect(await owner.db.transaction((tx) => service.retirementStatus(tx, a.target))).toEqual({
-      kind: "manual",
-      block: row?.manualBlock,
-      owner: { kind: "cleanup", cleanupId: row?.id },
+      kind: "settled",
     });
     expect(attempts.map(({ operation }) => operation.type)).toEqual([
       "deleteWebhook",
@@ -1083,63 +1059,7 @@ describePostgres("remote hook cleanup and retirement", () => {
         });
       }
       await pass();
-      const api = router(deletionHooks);
-      const caller = api.createCaller(taskActionsContext(db, "owner", accountId));
-      const [status] = await caller.deletionHookStatus(input);
-      if (!status?.block || !("cleanupId" in status)) throw new Error("Missing parked cleanup");
-      const key = {
-        ...input,
-        remoteId: "a",
-        kind: "cleanup" as const,
-        cleanupId: status.cleanupId,
-        generation: status.block.generation,
-      };
-      await expect(
-        api.createCaller(taskActionsContext(db, "other", accountId)).deletionHookStatus(input),
-      ).rejects.toThrow();
-      await expect(
-        caller.acknowledgeDeletionHook({ ...key, generation: randomUUID(), evidence: "verified" }),
-      ).rejects.toThrow();
-      const held = await pass();
-      expect(held.settled).toBe(false);
-      expect(held.notBefore?.getTime()).toBeGreaterThan(Date.now() + 3000000);
-      deleteError = null;
-      await db.transaction((tx) =>
-        service.recordTarget(tx, { ...a, hookId: "29", installedGeneration: null }),
-      );
-      await db
-        .update(projectHookCleanups)
-        .set({
-          id: "ffffffff-ffff-ffff-ffff-ffffffffffff",
-          retryNotBefore: dbNowPlus(sql`interval '10 minutes'`),
-        })
-        .where(eq(projectHookCleanups.hookId, "29"));
-      expect((await pass()).notBefore?.getTime()).toBeLessThan(Date.now() + 700000);
-      await db
-        .update(projectHookCleanups)
-        .set({ retryNotBefore: null })
-        .where(eq(projectHookCleanups.hookId, "29"));
-      expect((await pass()).settled).toBe(false);
-      expect((await caller.deletionHookStatus(input))[0]).toEqual(status);
-      expect(attempts.at(-1)?.operation).toMatchObject({ webhookId: "29" });
-      if (mode === "unknown") {
-        await expect(caller.retryDeletionHook(key)).rejects.toThrow();
-        await caller.acknowledgeDeletionHook({ ...key, evidence: "verified removal" });
-        expect(attempts).toHaveLength(1);
-      } else {
-        const resolve = vi
-          .spyOn(transport, "resolveRemoteHookCleanupWitness")
-          .mockResolvedValue(credentialWitness);
-        try {
-          await caller.retryDeletionHook(key);
-        } finally {
-          resolve.mockRestore();
-        }
-        if (mode === "marker") {
-          recovered = "51";
-          expect((await pass()).settled).toBe(false);
-        }
-      }
+      if (mode === "unknown") expect(attempts).toHaveLength(0);
       expect((await pass()).settled).toBe(true);
     },
   );
@@ -1290,14 +1210,22 @@ describePostgres("remote hook cleanup and retirement", () => {
       .select()
       .from(webhookDeliveries)
       .where(eq(webhookDeliveries.id, "pending"));
-    expect(delivery?.remoteOutcome).toBe("deletion_cancelled");
+    expect(delivery?.lastError).toBe("deletion_cancelled");
     await owner.db
       .update(projectWebhookRegistrations)
       .set({ providerDispatchLeaseUntil: dbNowMinus(sql`interval '1 second'`) })
       .where(eq(projectWebhookRegistrations.id, attemptId));
     recovered = "39";
     expect((await service.teardownForDeletion(owner.db, input)).settled).toBe(false);
-    expect(attempts.at(-1)?.operation).toMatchObject({
+    expect((await service.teardownForDeletion(owner.db, input)).settled).toBe(false);
+    expect(attempts.map(({ operation }) => operation.type).sort()).toEqual([
+      "deleteWebhook",
+      "deleteWebhook",
+      "findWebhookRegistration",
+    ]);
+    expect(
+      attempts.find((a) => a.operation.type === "findWebhookRegistration")?.operation,
+    ).toMatchObject({
       type: "findWebhookRegistration",
       registrationId: attemptId,
       expectedRepositoryId: "71",

@@ -207,11 +207,8 @@ fn observed_repository(
 pub(super) fn gitlab_observation(
     t: &Transport,
     project: &Value,
-    strict: bool,
 ) -> Proof<Option<RepositoryObservation>> {
-    // Held inventories also attest routes reached via group membership.
-    // The held page checks direct membership classification independently.
-    if !strict {
+    {
         let access = &project["permissions"]["project_access"];
         if access.is_null() || access["access_level"] == 0 {
             return Ok(None);
@@ -286,7 +283,6 @@ pub(super) async fn github(
     expected: Option<&str>,
     public_proof: bool,
     observed: &mut Option<RepositoryObservation>,
-    deadline: Option<&mut Option<Value>>,
 ) -> Proof<Value> {
     if !t.is_classic_github_pat() {
         return Err(Denial::Unverified);
@@ -304,21 +300,6 @@ pub(super) async fn github(
         .as_ref()
         .map_err(|_| Denial::Unverified)
         .and_then(|repo| verified_repository(t, repo, expected, "html_url", "full_name", observed));
-    if let Some(deadline) = deadline {
-        for response in [&user, &reply] {
-            let count = response
-                .headers
-                .get_all("github-authentication-token-expiration")
-                .iter()
-                .count();
-            if count > 1 || (count == 1 && github_expiry(response).is_none()) {
-                return Err(Denial::Unverified);
-            }
-        }
-        *deadline = Some(json!(
-            expires_at.map(|time| time.to_rfc3339_opts(SecondsFormat::Secs, true))
-        ));
-    }
     if expires_at.is_some_and(|date| date <= Utc::now()) {
         return Err(Denial::CredentialRejected);
     }
