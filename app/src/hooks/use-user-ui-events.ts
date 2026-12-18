@@ -68,6 +68,7 @@ export function useUserUiEvents(
   onResync?: () => Promise<void>,
   recoverTaskCard?: TaskCardRecovery,
   onVisible?: () => Promise<void> | undefined,
+  onSubscribed?: () => Promise<void>,
 ) {
   const [connectionState, setConnectionState] = useState<RealtimeConnectionState>("idle");
   const dispatchRef = useRef(dispatch);
@@ -87,6 +88,10 @@ export function useUserUiEvents(
   useEffect(() => {
     onVisibleRef.current = onVisible;
   }, [onVisible]);
+  const onSubscribedRef = useRef(onSubscribed);
+  useEffect(() => {
+    onSubscribedRef.current = onSubscribed;
+  }, [onSubscribed]);
   const journalHeadsRef = useRef<JournalHeadsRequester | null>(null);
 
   useEffect(() => {
@@ -130,6 +135,16 @@ export function useUserUiEvents(
     const deferredRecovery = new Map<string, MalformedTaskCardScope>();
     const deferredLists = new Set<string>();
     let needsResync = false;
+    let subscription: "waiting" | "deferred" | "caughtUp" = "waiting";
+    const catchUpSubscription = () => {
+      if (document.visibilityState === "hidden") {
+        subscription = "deferred";
+        return;
+      }
+      subscription = "caughtUp";
+      const work = onSubscribedRef.current?.();
+      if (work) void sync.track(work);
+    };
     const stopReset = onClientCacheReset(() => {
       deferredRecovery.clear();
       deferredLists.clear();
@@ -186,6 +201,7 @@ export function useUserUiEvents(
         report("reconnecting");
       },
       onOpen: (isInitial) => {
+        subscription = "waiting";
         journalHeads.onOpen();
         // On a reconnect (not the initial mount, whose queries fetch on their
         // own — unless its socket stalled, which the channel reports as a
@@ -211,6 +227,7 @@ export function useUserUiEvents(
           (route === "dispatched" || route === "journalHeads")
         ) {
           setRepositorySocket(channel?.socket() ?? null);
+          if (subscription === "waiting") catchUpSubscription();
         }
       },
       onDisconnect: (code) => {
@@ -260,6 +277,7 @@ export function useUserUiEvents(
       if (shouldReconnectOnVisible({ msSinceLastFrame, socketState })) {
         channel.forceReconnect();
       } else if (socketState === "open") {
+        if (subscription === "deferred") catchUpSubscription();
         // A replacement handshake consumes deferred lists via resync on open.
         if (needsResync) resync();
         else {

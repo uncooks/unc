@@ -1530,6 +1530,7 @@ describe("connection edge during visibility catch-up", () => {
         primary = "B";
         ready = false;
         socket.onOpen?.(false);
+        f.send({ type: "taskChanged", ...scope });
         await settle();
         expect(creation().ready).toBe(false);
         expect(tokens()[0]?.status).toBe("unhealthy");
@@ -1543,8 +1544,51 @@ describe("connection edge during visibility catch-up", () => {
     },
   );
 
+  it.each([true, false])(
+    "catches up committed grant loss between open and subscription (initial: %s)",
+    async (initial) => {
+      const f = providerHarness();
+      const socket = must(mocks.options, "user socket");
+      f.visible();
+      if (!initial) {
+        f.send({ type: "taskChanged", ...scope });
+        socket.onDisconnect(null);
+      }
+      const accountId = "a";
+      let ready = true;
+      const keys = [
+        getQueryKey(
+          trpc.projectRemotes.coverage,
+          { accountId, repoUrl: "https://github.com/org/repo" },
+          "query",
+        ),
+        getQueryKey(trpc.accountGitPat.list, { accountId }, "query"),
+        getQueryKey(trpc.accountGitPat.get, { accountId, integrationId: "pat" }, "query"),
+      ];
+      const read = vi.fn(() => Promise.resolve(ready));
+      for (const queryKey of keys) {
+        const observer = new QueryObserver(f.queryClient, {
+          queryKey,
+          initialData: true,
+          queryFn: read,
+        });
+        cleanups.push(observer.subscribe(() => undefined));
+      }
+      if (!initial) socket.onOpen?.(false);
+      socket.onMessage(WS_KEEPALIVE_FRAME);
+      await settle();
+      expect(read).not.toHaveBeenCalled();
+      ready = false;
+      f.send({ type: "taskChanged", ...scope });
+      await settle();
+      expect(keys.map((key) => f.queryClient.getQueryData(key))).toEqual([false, false, false]);
+      expect(read).toHaveBeenCalledTimes(3);
+    },
+  );
+
   it("replaces cold account coverage and matching PAT reads without touching other scopes", async () => {
     const f = providerHarness();
+    f.send({ type: "taskChanged", ...scope });
     f.visible();
     const accountId = "a",
       integrationId = "pat";
@@ -1587,6 +1631,7 @@ describe("connection edge during visibility catch-up", () => {
 
   it("stales a closed token list without fetching, even with an older response pending", async () => {
     const f = providerHarness();
+    f.send({ type: "taskChanged", ...scope });
     f.visible();
     const accountId = "a";
     const queryKey = getQueryKey(trpc.accountGitPat.list, { accountId }, "query");
@@ -1615,6 +1660,7 @@ describe("connection edge during visibility catch-up", () => {
 
   it("refreshes only affected PAT grants through deletion and final removal", async () => {
     const f = providerHarness();
+    f.send({ type: "taskChanged", ...scope });
     f.visible();
     const accountId = "a",
       projectId = "p";
@@ -1657,6 +1703,8 @@ describe("connection edge during visibility catch-up", () => {
 
   it("refreshes retirement cleanup on each project signal even during a pending settings read", async () => {
     const f = providerHarness();
+    f.visible();
+    f.send({ type: "taskChanged", ...scope });
     const { projectId } = scope;
     const view = f.holdRead(
       getQueryKey(trpc.projectRemotes.get, { projectId, accountId: "account" }, "query"),
@@ -1669,7 +1717,6 @@ describe("connection edge during visibility catch-up", () => {
         return Promise.resolve();
       }),
     );
-    f.visible();
     f.send({ type: "projectChanged", projectId, slug: "project" });
     await vi.advanceTimersByTimeAsync(200);
     expect(view.read).toHaveBeenCalledOnce();
@@ -1682,7 +1729,12 @@ describe("connection edge during visibility catch-up", () => {
     watchRetirement(f.queryClient, projectId, closed)();
     socket.onDisconnect(null);
     socket.onOpen?.(false);
-    expect(answers).toEqual(["pending", "complete", "complete"]);
+    socket.onMessage(WS_KEEPALIVE_FRAME);
+    expect(answers).toEqual(["pending", "complete"]);
+    cleanup = "settled during handshake";
+    f.send({ type: "taskChanged", ...scope });
+    f.send({ type: "taskChanged", ...scope });
+    expect(answers).toEqual(["pending", "complete", "settled during handshake"]);
     expect(closed).not.toHaveBeenCalled();
     view.release();
     await vi.advanceTimersByTimeAsync(200);

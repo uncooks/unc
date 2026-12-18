@@ -1438,6 +1438,14 @@ describe("GitHub App capability snapshots across replicas", () => {
       expect(signals()).toEqual([{ type: "repositoryCoverageChanged", accountId: row.accountId }]);
       await sync();
       expect(signals()).toHaveLength(1);
+      // A focused form can still display the grant after its 24h deadline.
+      const expired = "2001-01-01T00:00:00Z";
+      await db
+        .update(accountIntegrations)
+        .set({
+          config: sql`jsonb_set(${accountIntegrations.config}, '{capabilities,permissionsCheckedAt}', to_jsonb(${expired}::text))`,
+        })
+        .where(eq(accountIntegrations.id, row.id));
       permissions = { contents: "read", metadata: "read" };
       const pause = hold("/app/installations/42");
       const pending = view();
