@@ -328,7 +328,7 @@ const QUERY_CHANNELS = {
     "Slack-name hydration owns this query; an unnamed id re-asks on a bounded 15s timer.",
   ),
   "task.snapshot": entity,
-  "task.taskMetaSlice": lazySlice("taskMeta"),
+  "task.taskMetaSlice": lazySlice("taskMeta or rollover"),
   "task.channels.list": lazySlice("taskMeta"),
   "task.todoSlice": lazySlice("todos"),
   "task.uncoverSlice": lazySlice("uncover"),

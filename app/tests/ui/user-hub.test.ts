@@ -19,7 +19,7 @@ import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import type { WebSocket } from "ws";
 import type { AppDb } from "@/server/db/client";
-import type { UserSignal } from "@/lib/user-event-wire";
+import { parseUserSignalJson, type UserSignal } from "@/lib/user-event-wire";
 import { setUserSignalFanoutAdmissionForTests } from "@/server/ui/membership-authority";
 import {
   registerUserSubscriber as registerUserSubscriberWithIdentity,
@@ -120,7 +120,7 @@ describe("user-hub", () => {
         expect(same.sentMessages).toEqual([]);
       });
       await publishProjectListChanged(db, accountId, projectId);
-      expect(same.sentMessages.map((x) => JSON.parse(x))).toEqual([
+      expect(same.sentMessages.map(parseUserSignalJson)).toEqual([
         { type: "repositoryCoverageChanged", accountId, patId: change.integrationId },
         { type: "projectListChanged" },
         { type: "projectDeletionChanged", accountId, projectId },

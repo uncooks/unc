@@ -1030,7 +1030,7 @@ async function applyFetched(
       .update(accountIntegrations)
       .set({ config, healthCheckedAt: new Date(), updatedAt: new Date() })
       .where(eq(accountIntegrations.id, row.id));
-    if (pushAdmissionChanged(previous?.capabilities, config.capabilities))
+    if (pushAdmissionChanged(previous.capabilities, config.capabilities))
       deferRepositoryCoverageChanged(row.accountId);
   }
   return {
