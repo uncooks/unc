@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { remoteCandidateJoins } from "@/server/git/remote-automation-winner";
+import { patAttachmentEntrySql, remoteCandidateJoins } from "@/server/git/remote-automation-winner";
 import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import { deferPublication } from "@/server/task-state/effects/deferred-dispatch";
 import { and, eq, isNull, sql } from "drizzle-orm";
@@ -83,7 +83,10 @@ export async function captureGrantChange(tx: Tx, account: string, integration: s
         select account_id,project_id,id remote_id,repo_url,origin,git_provider provider,
           repo_url_key url_key,forge_repo_id
         from project_git_remotes where account_id=${account} and state='attached' and forge_repo_id is not null
-      ) t ${remoteCandidateJoins(integration)} where c.integration_id=${integration}`);
+      ) t ${remoteCandidateJoins(integration)} where c.integration_id=${integration}
+        and (c.kind<>'pat' or exists (
+          select from jsonb_array_elements(i.coverage) entry where ${patAttachmentEntrySql}
+        ))`);
     return new Set(rows.rows.map((r) => r.remote_id));
   };
   const previous = await eligible();

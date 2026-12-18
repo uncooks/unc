@@ -71,12 +71,18 @@ export function gitlabReaderSql(remote: SQL) {
   ) t cross join lateral (${rankedAutomationSql()}) winner)`;
 }
 
-function rankedAutomationSql() {
-  // Use the canonical JSON array bytes of legacyOriginId and legacyPatId.
-  const original = sql`(c.kind='pat' and i.access_mode='selected_projects'
+// Use the canonical JSON array bytes of legacyOriginId and legacyPatId.
+const original = sql`(c.kind='pat' and i.access_mode='selected_projects'
     and t.remote_id=encode(sha256(convert_to(concat('["legacy-origin-v1",',to_json(t.account_id),',',to_json(t.project_id),']'),'UTF8')),'hex')
     and i.id=encode(sha256(convert_to(concat('["legacy-pat-v1",',to_json(t.account_id),',',to_json(t.project_id),',',
       to_json(t.remote_id),',',to_json(s.id),',',to_json(to_char(s.updated_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')),']'),'UTF8')),'hex'))`;
+
+// After remoteCandidateJoins, an undated PAT is usable only on its original
+// attachment with an explicit grant, even if All also matches the URL key.
+export const patAttachmentEntrySql = sql`(entry->>'verifiedAt' is not null or (${original} and jsonb_array_length(i.coverage)=1 and entry->>'repoUrl'=${endpointSql(sql`t.repo_url`, sql`t.origin`)}))
+          and entry->>'forgeRepoId'=t.forge_repo_id and entry->>'repoUrlKey'=t.url_key`;
+
+function rankedAutomationSql() {
   return sql`select jsonb_build_object(
         'accountId',t.account_id, 'projectId',t.project_id, 'remoteId',t.remote_id,
         'repoUrl',${endpointSql(sql`t.repo_url`, sql`t.origin`)}, 'provider',t.provider, 'forgeRepoId',t.forge_repo_id,
@@ -117,8 +123,7 @@ function rankedAutomationSql() {
         and s.ciphertext is not null
         and case when c.kind='pat' then
           i.config#>>'{verifiedSecret,id}'=s.id and i.config#>>'{verifiedSecret,updatedAt}'=stamp
-          and (entry->>'verifiedAt' is not null or (${original} and jsonb_array_length(i.coverage)=1 and entry->>'repoUrl'=${endpointSql(sql`t.repo_url`, sql`t.origin`)}))
-          and entry->>'forgeRepoId'=t.forge_repo_id and entry->>'repoUrlKey'=t.url_key
+          and ${patAttachmentEntrySql}
         else i.config#>>'{writeEvidence,canPush}'='true'
           and i.config#>>'{writeEvidence,secretId}'=s.id and i.config#>>'{writeEvidence,updatedAt}'=stamp
           and entry->>'kind'=c.label_parts->>'namespaceKind' and entry->>'path'=c.label_parts->>'path'

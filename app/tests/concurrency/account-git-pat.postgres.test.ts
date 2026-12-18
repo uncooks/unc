@@ -13227,9 +13227,8 @@ describePostgres("account Git PAT authority races", () => {
     });
   }
 
-  it("refreshes migrated coverage without widening grants and fences legacy witnesses on replacement", async () => {
+  async function migratedPat(projectId: string) {
     const { db } = writer;
-    const projectId = PROJECT;
     const repository = { repoUrl: GITLAB_REPO, gitProvider: "gitlab" as const, forgeRepoId: "41" };
     await db
       .update(projects)
@@ -13273,6 +13272,86 @@ describePostgres("account Git PAT authority races", () => {
       lifecycleRevision: 0,
       accessRevision: 0,
     };
+    return { admin, witness, original, stored };
+  }
+
+  it("bounded Forge restores only the original undated PAT attachment on All to Selected", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const { db } = writer;
+    const { taskId, projectId } = await scaffoldTask(db, {
+      accountId,
+      userId: actorUserId,
+      withWorker: false,
+    });
+    const { admin, original } = await migratedPat(projectId);
+    const { remoteId } = original;
+    const { consumeRemoteHookChanges } = await import("@/server/git/remote-hook-jobs");
+    const { observeRemoteAutomationAnchor } = await import("@/server/git/remote-connection");
+    const { admitEvidence } = await import("@/server/integrations/forge/ci-demand");
+    const readerFor = () => observeRemoteAutomationAnchor(db, { accountId, projectId, remoteId });
+    await db.update(tasks).set({ remoteId, baseBranch: "main" }).where(eq(tasks.id, taskId));
+    const artifactId = randomUUID();
+    await db.insert(artifacts).values({
+      id: artifactId,
+      taskId,
+      projectId,
+      type: "pr",
+      seq: 1,
+      prUrl: GITLAB_REPO + "/-/merge_requests/7",
+      prNumber: 7,
+      refData: {
+        headSha: sha,
+        headBranch: "b1",
+        providerTargetBranch: "main",
+        providerId: "501",
+        repository: { provider: "gitlab", host: new URL(GITLAB_REPO).host, forgeRepoId: "41" },
+      },
+    });
+    expect(await readerFor()).toMatchObject({ integrationId: admin.integrationId });
+    expect(await db.transaction((tx) => admitEvidence(tx, { taskId, artifactId, sha }))).toBe(true);
+    const sibling = await pinnedFixture("gitlab", { otherToken: true, head: later, mr: 8 });
+    const siblingPoll = await armFixtureRequest(sibling, later);
+    await consumeRemoteHookChanges(db, 100);
+    const deadlines = () =>
+      writer.query(
+        `select h.due_at is not null ci,d.due_at is not null poll
+       from integration_inbox i join integration_inbox_deliveries d on d.inbox_id=i.id
+       join forge_ci_head_states h on h.head_sha=i.payload->>'sha' and h.account_id=i.account_id
+       where i.task_id=$1 and i.connection_key='forge_machine:request:v1' and d.status='pending'`,
+        [taskId],
+      );
+    expect(await deadlines()).toEqual([{ ci: true, poll: true }]);
+    await holder.query("begin");
+    try {
+      await holder.query("select id from forge_ci_head_states where id=$1 for update", [
+        sibling.id,
+      ]);
+      await holder.query("select id from integration_inbox_deliveries where id=$1 for update", [
+        siblingPoll,
+      ]);
+      await setGitPatAccess(db, { ...admin, access: { mode: "all_projects" } });
+      expect(await readerFor()).toBeNull();
+      expect(await consumeRemoteHookChanges(db, 100)).toBe(1);
+      expect(await deadlines()).toEqual([{ ci: false, poll: false }]);
+      await setGitPatAccess(db, {
+        ...admin,
+        accessRevision: 1,
+        access: { mode: "selected_projects", projectIds: [projectId] },
+      });
+      expect(await consumeRemoteHookChanges(db, 100)).toBe(1);
+      expect(await deadlines()).toEqual([{ ci: true, poll: true }]);
+      expect(await readerFor()).toMatchObject({ integrationId: admin.integrationId });
+      expect((await snapshot(admin.integrationId)).grants).toEqual([{ projectId }]);
+    } finally {
+      await holder.query("rollback");
+    }
+  });
+
+  it("refreshes migrated coverage without widening grants and fences legacy witnesses on replacement", async () => {
+    const { db } = writer;
+    const projectId = PROJECT;
+    const { admin, witness, original, stored } = await migratedPat(projectId);
+    const { integrationId } = original;
     await refreshGitPat(db, admin);
     expect(await originalPatAuthority(db, witness)).toEqual(original);
     expect(await gitlabCandidates("41")).toMatchObject([
