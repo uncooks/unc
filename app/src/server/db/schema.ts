@@ -12369,6 +12369,7 @@ export const integrationInboxDeliveries = pgTable(
     destinationProjectId: text("destination_project_id").references(() => projects.id, {
       onDelete: "set null",
     }),
+    machineKind: text("machine_kind").$type<"request" | "ci">(),
     status: integrationDeliveryStatusEnum("status").notNull().default("pending"),
     holdUntil: routingTimestamp("hold_until"),
     routingTrace: jsonb("routing_trace")
@@ -12576,6 +12577,16 @@ export const integrationInboxDeliveries = pgTable(
       "integration_inbox_deliveries_identity_fields_check",
       sql`NOT ${t.identityHoldActive} OR (${t.identityKey} IS NOT NULL AND ${t.identityExpiresAt} IS NOT NULL)`,
     ),
+    index("integration_inbox_deliveries_machine_due_idx")
+      .on(effectiveDueAtSql(t.dueAt, t.retryNotBefore), t.id)
+      .where(
+        sql`${t.status} = 'pending' AND ${t.machineKind} IN ('request','ci') AND ${t.dueAt} IS NOT NULL AND ${t.claimToken} IS NULL AND ${t.retryGaveUpAt} IS NULL`,
+      ),
+    index("integration_inbox_deliveries_machine_lease_idx")
+      .on(t.claimUntil, t.id)
+      .where(
+        sql`${t.status} = 'pending' AND ${t.machineKind} = 'request' AND ${t.claimToken} IS NOT NULL AND ${t.claimUntil} IS NOT NULL`,
+      ),
     index("integration_inbox_deliveries_due_idx")
       .on(effectiveDueAtSql(t.dueAt, t.retryNotBefore), t.id)
       .where(

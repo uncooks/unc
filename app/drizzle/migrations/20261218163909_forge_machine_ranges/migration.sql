@@ -1,0 +1,3 @@
+ALTER TABLE "integration_inbox_deliveries" ADD COLUMN "machine_kind" text;--> statement-breakpoint
+CREATE INDEX "integration_inbox_deliveries_machine_due_idx" ON "integration_inbox_deliveries" (greatest("due_at", coalesce("retry_not_before", "due_at")),"id") WHERE "status" = 'pending' AND "machine_kind" IN ('request','ci') AND "due_at" IS NOT NULL AND "claim_token" IS NULL AND "retry_gave_up_at" IS NULL;--> statement-breakpoint
+CREATE INDEX "integration_inbox_deliveries_machine_lease_idx" ON "integration_inbox_deliveries" ("claim_until","id") WHERE "status" = 'pending' AND "machine_kind" = 'request' AND "claim_token" IS NOT NULL AND "claim_until" IS NOT NULL;
