@@ -24,6 +24,7 @@ import { z } from "zod";
 import {
   defineDispatchPolicy,
   executeDispatchPolicy,
+  type DispatchPolicy,
   type RuntimeOwnerCheck,
 } from "@/server/runtime/dispatch-policy";
 import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
@@ -39,6 +40,7 @@ import {
 } from "@/server/git/remote-connection";
 import { assertCoverageFence } from "@/server/git/connection";
 
+import { lockNormalWorkAccounts } from "@/server/db/normal-work-authority";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { acquireRowLocks } from "@/server/db/row-lock-busy";
 import { lockProjectRow } from "@/server/engine/project-row-lock";
@@ -358,6 +360,7 @@ export async function sendRepoRuntimeCommand(
             options.coverageFence,
             options.userCredential,
             options.lockOwners,
+            options.lockOwners?.policy,
             repositoryAccess,
             pinnedAccess,
             dispatch,
@@ -411,6 +414,8 @@ registerRuntimePolicyError(
   "ProjectRepositoryMismatchError",
   ProjectRepositoryMismatchError.prototype,
 );
+export const PASSIVE_FETCH_OWNER = "repo-fetch-owner";
+
 const repoDispatchPolicy = defineDispatchPolicy(
   "repo-runtime",
   z.object({
@@ -483,6 +488,7 @@ const repoDispatchPolicy = defineDispatchPolicy(
       owners
         ? (tx) => executeDispatchPolicy({ db, authority, writer: tx }, owners).then(() => undefined)
         : undefined,
+      owners,
       repositoryAccess,
       pinnedAccess,
       dispatch,
@@ -500,6 +506,7 @@ async function runRepoRuntimeDispatchFence(
   coverageFence: RepoRuntimeDispatchOptions["coverageFence"],
   userCredential: RepoRuntimeDispatchOptions["userCredential"],
   lockOwners: RepoRuntimeDispatchOptions["lockOwners"],
+  ownerPolicy: DispatchPolicy | undefined,
   repositoryAccess: RepoAccess | undefined,
   pinnedAccess: PinnedAccess | undefined,
   dispatch: () => void,
@@ -609,6 +616,16 @@ async function runRepoRuntimeDispatchFence(
       return;
     }
     const witness = pinnedAccess?.credential?.witness;
+    // Passive legacy fetches have no remote coverage witness. Admit the
+    // account before the socket gate, not in the later task owner callback.
+    if (!witness && ownerPolicy?.kind === PASSIVE_FETCH_OWNER) {
+      await db.transaction(async (tx) => {
+        await lockNormalWorkAccounts(tx, { projectIds: [target.projectId] });
+        await authority.assertHeld(tx);
+        await lockOwnersAndSend(tx);
+      });
+      return;
+    }
     const sent = witness
       ? await db.transaction(async (tx) => {
           await lockRemoteCoverage(tx, witness.anchor.accountId, {

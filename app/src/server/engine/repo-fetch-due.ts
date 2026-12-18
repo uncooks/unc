@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { defineDispatchOwnerPolicy } from "@/server/runtime/dispatch-policy";
 import { and, eq } from "drizzle-orm";
+import { assertAccountNotDeletingAuthorityHeld } from "@/server/db/account-deletion-authority";
 import { projectAccessSql } from "@/server/db/normal-work-authority";
 import type { AppDb } from "@/server/db/client";
 import { agents, projects, roles, tasks, taskStates } from "@/server/db/schema";
@@ -29,7 +30,11 @@ import {
 import { EXECUTION_REPO_INVALIDATED } from "@/server/engine/agent-execution-repo";
 import { projectRepoSelection, hasRepo } from "@/server/engine/repo";
 import { fetchRepoCommand } from "@/server/runtime/commands";
-import { resolveRepoRuntimeTarget, sendRepoRuntimeCommand } from "@/server/engine/repo-runtime";
+import {
+  PASSIVE_FETCH_OWNER,
+  resolveRepoRuntimeTarget,
+  sendRepoRuntimeCommand,
+} from "@/server/engine/repo-runtime";
 import { withRepoFetchThrottle } from "@/server/engine/repo-fetch-throttle";
 import { verifyFetchRepository } from "@/server/engine/repo-fetch";
 
@@ -113,7 +118,7 @@ async function eligibleExecution(db: AppDbOrTx, runtimeId: string, hint: FetchHi
     !(task.baseBranch ?? project.defaultBranch)
   )
     return null;
-  return { agent, task, repository, pinned: null };
+  return { agent, task, repository, pinned: null, accountId: project.accountId };
 }
 
 /** Best-effort supervisor fetch with no task publication or reconcile side effects. */
@@ -218,7 +223,7 @@ export async function handleRepoFetchDue(
 }
 
 const repoFetchOwnerPolicy = defineDispatchOwnerPolicy(
-  "repo-fetch-owner",
+  PASSIVE_FETCH_OWNER,
   z.object({
     runtimeId: z.string(),
     projectId: z.string(),
@@ -280,6 +285,8 @@ const repoFetchOwnerPolicy = defineDispatchOwnerPolicy(
       !sameVerifiedGitRepository(repository, current.repository)
     )
       throw new Error("Repository fetch execution changed before dispatch");
+    if (!probe && !current.pinned)
+      await assertAccountNotDeletingAuthorityHeld(tx, current.accountId);
     if (
       !current.pinned &&
       hashTaskStatePayload(await currentCredentialAuthority(tx, projectId)) !==

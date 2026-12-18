@@ -1,6 +1,7 @@
 import {
   markProjectHardDeletionStarted,
   startProjectHardDeletion,
+  startAccountHardDeletion,
 } from "@/server/engine/hard-delete";
 import { z } from "zod";
 import { tasks } from "@/server/db/schema";
@@ -78,7 +79,7 @@ import {
 } from "../helpers/runtime-signal";
 import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
-import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
+import { socketCheckpoint, startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
 import { socketOwnerTestReplicas } from "../helpers/replica";
 
 describe("runtime command dispatch", () => {
@@ -1201,6 +1202,8 @@ describe("runtime command dispatch", () => {
     "before hint",
     "before probe",
     "after probe",
+    "PAT after probe",
+    "stop after probe",
     "rollback",
     "normal",
   ] as const)("guards both legacy refresh sends during project deletion: %s", async (scenario) => {
@@ -1251,7 +1254,11 @@ describe("runtime command dispatch", () => {
             }),
           );
         };
-        if (scenario === "after probe" && command.type === "ProviderOp") {
+        if (
+          !acknowledgeProbe &&
+          scenario.endsWith("after probe") &&
+          command.type === "ProviderOp"
+        ) {
           acknowledgeProbe = reply;
           releaseProbe();
         } else reply();
@@ -1296,12 +1303,22 @@ describe("runtime command dispatch", () => {
         );
         expect(sent).toHaveLength(0);
       }
-      if (scenario === "after probe") {
+      if (scenario.endsWith("after probe")) {
         const pending = refresh();
         await probeReceived;
-        await startDeletion();
+        if (scenario === "PAT after probe")
+          await seedProjectGitToken(db, { accountId, projectId, plaintext: "fixture-rotation" });
+        else if (scenario === "stop after probe")
+          await db.update(agents).set({ pid: null }).where(eq(agents.id, coordinator.id));
+        else await startDeletion();
         must(acknowledgeProbe, "missing probe ACK")();
-        await expect(pending).rejects.toThrow("execution changed");
+        await expect(pending).rejects.toThrow(
+          scenario === "PAT after probe" ? "credential changed" : "execution changed",
+        );
+        await socketCheckpoint(socket);
+        expect(sent.map((c) => c.type)).toEqual(["ProviderOp"]);
+        if (scenario === "stop after probe") return;
+        if (scenario === "PAT after probe") sent.length = 0;
       }
       if (scenario === "before hint") await startDeletion();
       if (scenario === "before hint" || scenario === "before probe" || scenario === "after probe") {
@@ -1327,6 +1344,100 @@ describe("runtime command dispatch", () => {
       await destroyTestDatabase(pglite);
     }
   });
+
+  async function pin(
+    db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
+    authority: NonNullable<ReturnType<typeof authorityForRuntime>>,
+    s: Awaited<ReturnType<typeof scaffoldVerifiedGitTask>>,
+  ) {
+    const { runtimeId } = authority;
+    const { accountId, projectId, taskId, coordinator } = s;
+    const remote = await db.transaction((tx) =>
+      insertProjectRemote(tx, {
+        accountId,
+        projectId,
+        repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+        gitProvider: "github",
+        origin: "https://github.com",
+        forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+        defaultBranch: "main",
+        state: "attached",
+      }),
+    );
+    const [task] = await db
+      .update(tasks)
+      .set({ runtimeId, remoteId: remote.id, baseBranch: "main" })
+      .where(eq(tasks.id, taskId))
+      .returning();
+    const hint = {
+      type: "RepoFetchDue" as const,
+      agentId: String(coordinator.id),
+      executionGeneration: 2,
+      spawnIncarnationId: crypto.randomUUID(),
+    };
+    await db
+      .update(agents)
+      .set({
+        runtimeId,
+        executionGeneration: 2,
+        turnIncarnationId: hint.spawnIncarnationId,
+        pid: 42,
+        state: "idle",
+      })
+      .where(eq(agents.id, coordinator.id));
+    return {
+      remote,
+      task: must(task, "missing task"),
+      hint,
+      run: () => handleRepoFetchDue(db, authority, hint),
+    };
+  }
+
+  it.each(["account", "project"])(
+    "refuses a prepared pinned refresh after %s deletion starts",
+    async (scope) => {
+      const { db, pglite } = await createTestDatabase();
+      const server = await startRuntimeWsTestServer();
+      let ws: WebSocket | undefined;
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const prepare = remoteCredentials.prepareExecutionFetchCredential;
+      const barrier = vi.spyOn(remoteCredentials, "prepareExecutionFetchCredential");
+      try {
+        const fixture = await scaffoldVerifiedGitTask(db, { withWorker: false });
+        const { accountId, projectId } = fixture;
+        const { runtimeId, apiKey } = await createTestRuntime(db, { accountId });
+        const socket = await connect(server.port, runtimeId, apiKey, ["pinned-lineage-v1"]);
+        ws = socket;
+        const authority = must(authorityForRuntime(runtimeId), "missing authority");
+        markRuntimeReady(runtimeId, authority.connectionId, authority.activeConnectionSeq);
+        const owner = await pin(db, authority, fixture);
+        await seedPinnedGithubCredential(db, accountId, [owner.remote]);
+        const sent: string[] = [];
+        socket.on("message", (raw) => {
+          const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(wsRawToUtf8(raw)));
+          if (parsed.success) sent.push(parsed.data.command.type);
+        });
+        barrier.mockImplementationOnce(async (...args) => {
+          const credential = await prepare(...args);
+          if (scope === "account") await startAccountHardDeletion(db, accountId);
+          else await startProjectHardDeletion(db, [projectId]);
+          return credential;
+        });
+        await expect(owner.run()).rejects.toThrow(
+          scope === "account" ? "Account is being deleted" : "Repository connection changed",
+        );
+        expect(barrier).toHaveBeenCalledOnce();
+        await socketCheckpoint(socket);
+        expect(sent).not.toContain("FetchRepo");
+      } finally {
+        barrier.mockRestore();
+        vi.unstubAllEnvs();
+        ws?.terminate();
+        await server.close();
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it("isolates passive fetch owners and request heads while retaining physical ownership after timeout", async () => {
     const { db, pglite } = await createTestDatabase();
@@ -1358,55 +1469,13 @@ describe("runtime command dispatch", () => {
           }),
         );
       };
-      async function pin(s: typeof first) {
-        const { projectId, taskId, coordinator } = s;
-        const remote = await db.transaction((tx) =>
-          insertProjectRemote(tx, {
-            accountId,
-            projectId,
-            repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
-            gitProvider: "github",
-            origin: "https://github.com",
-            forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
-            defaultBranch: "main",
-            state: "attached",
-          }),
-        );
-        const [task] = await db
-          .update(tasks)
-          .set({ runtimeId, remoteId: remote.id, baseBranch: "main" })
-          .where(eq(tasks.id, taskId))
-          .returning();
-        const hint = {
-          type: "RepoFetchDue" as const,
-          agentId: String(coordinator.id),
-          executionGeneration: 2,
-          spawnIncarnationId: crypto.randomUUID(),
-        };
-        await db
-          .update(agents)
-          .set({
-            runtimeId,
-            executionGeneration: 2,
-            turnIncarnationId: hint.spawnIncarnationId,
-            pid: 42,
-            state: "idle",
-          })
-          .where(eq(agents.id, coordinator.id));
-        return {
-          remote,
-          task: must(task, "missing task"),
-          hint,
-          run: () => handleRepoFetchDue(db, authority, hint),
-        };
-      }
       await updateTaskPolicy(db, second.taskId, { kind: "manager" });
       await db
         .update(agents)
         .set({ wireName: "manager" })
         .where(eq(agents.id, second.coordinator.id));
-      const a = await pin(first);
-      const b = await pin(second);
+      const a = await pin(db, authority, first);
+      const b = await pin(db, authority, second);
       await seedPinnedGithubCredential(db, accountId, [a.remote]);
       const target = await resolveRepoRuntimeTarget(db, a.task);
       const selected = await readTaskExecutionRepository(db, a.task);
