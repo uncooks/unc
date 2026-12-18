@@ -2,8 +2,8 @@ import { recoverHookJournals, createRemoteHookCleanup } from "@/server/git/remot
 import { remoteHookDelivery } from "@/server/git/remote-hook-delivery";
 import { remoteHookDispatch } from "@/server/git/remote-hook-dispatch";
 import * as userSignals from "@/server/engine/user-signals";
-import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
-import { remoteSurfaces } from "@/server/trpc/routers/remote-cutover";
+import { createRepositoryRoot } from "@/server/trpc/repository-root";
+import { remoteSurfaces, REMOTE_SURFACE_GROUPS } from "@/server/trpc/routers/remote-cutover";
 import { onboardingDraftSchema } from "@/lib/onboarding";
 import { and, eq, sql } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
@@ -99,7 +99,8 @@ describe("account Git PAT administration", () => {
   let db: TestDb;
   let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
   let ctx: Awaited<ReturnType<typeof createTRPCContext>>;
-  let caller: ReturnType<typeof appRouter.createCaller>;
+  let candidate: ReturnType<typeof createRepositoryRoot>["router"];
+  let caller: ReturnType<typeof candidate.createCaller>;
   let accountId: string;
   let actorUserId: string;
   let send: Mock<typeof commands.sendRuntimeCommand>;
@@ -118,7 +119,8 @@ describe("account Git PAT administration", () => {
     accountId = signed.organizationId;
     actorUserId = signed.userId;
     ctx = await createTRPCContext(signed.headers);
-    caller = appRouter.createCaller(ctx);
+    candidate = createRepositoryRoot(db).router;
+    caller = candidate.createCaller(ctx);
     probeId = undefined;
     evidence = new Map([
       [alpha, proof(alpha, "42")],
@@ -269,8 +271,8 @@ describe("account Git PAT administration", () => {
       });
     }
     return {
-      caller: appRouter.createCaller(await createTRPCContext(user.headers)),
-      remotes: projectRemotesRouter.createCaller(await createTRPCContext(user.headers)),
+      caller: candidate.createCaller(await createTRPCContext(user.headers)),
+      remotes: candidate.createCaller(await createTRPCContext(user.headers)).projectRemotes,
       organizationId: user.organizationId,
     };
   }
@@ -307,8 +309,52 @@ describe("account Git PAT administration", () => {
     }
   });
 
+  it("refuses uncovered and tied saves and protects both deletion boundaries", async () => {
+    await connect();
+    await seedProject(p1);
+    const api = caller.projectRemotes;
+    const target = { accountId, projectId: p1 };
+    const all = { mode: "all_projects" as const };
+    const { integrationId } = await caller.accountGitPat.create({
+      ...(await input()),
+      access: all,
+    });
+    const preview = await api.probe({ accountId, repoUrl: alpha });
+    const create = { accountId, slug: "refused", preview };
+    const add = {
+      ...target,
+      version: (await api.get(target)).version,
+      preview: await api.probe({ ...target, repoUrl: alpha }),
+    };
+    const viewer = await otherActor(true);
+    await expect(viewer.caller.project.deleteForAccount({ accountId, id: p1 })).rejects.toThrow();
+    await expect(viewer.caller.account.delete({ accountId })).rejects.toThrow();
+    await db.update(members).set({ role: "admin" }).where(eq(members.id, "ordinary-member"));
+    await expect(viewer.caller.account.delete({ accountId })).rejects.toThrow();
+    await expect(
+      viewer.caller.project.deleteForAccount({
+        accountId,
+        id: p1,
+        forceAbandonSlackCanvases: true,
+      }),
+    ).rejects.toThrow();
+    const refuse = async (error: RegExp) => {
+      await expect(api.createForAccount(create)).rejects.toThrow(error);
+      await expect(api.add(add)).rejects.toThrow(error);
+      expect(await api.list({ accountId })).toMatchObject([{ remotes: [] }]);
+    };
+    await caller.accountGitPat.setAccess({
+      ...(await baseline(integrationId)),
+      access: { mode: "selected_projects", projectIds: [] },
+    });
+    await refuse(/Integrations/i);
+    await caller.accountGitPat.setAccess({ ...(await baseline(integrationId)), access: all });
+    await caller.accountGitPat.create({ ...(await input()), access: all });
+    await refuse(/More than one/);
+  });
+
   it("uses only All on ordinary create, rejects credential fields and projects safe pinned defaults", async () => {
-    const api = projectRemotesRouter.createCaller(ctx);
+    const api = caller.projectRemotes;
     const target = { accountId, repoUrl: alpha };
     const request = { accountId, slug: "example" };
     const withToken = { ...request, gitToken: await token() };
@@ -353,7 +399,7 @@ describe("account Git PAT administration", () => {
 
   it("rejects a preview moved across GitLab origins even with identical immutable IDs", async () => {
     await connect();
-    const api = projectRemotesRouter.createCaller(ctx);
+    const api = caller.projectRemotes;
     const second = "https://another.gitlab.test/Team/Subgroup/Alpha";
     evidence.set(second, proof(second, "45", "gitlab"));
     for (const repo of [nested, second]) {
@@ -375,7 +421,7 @@ describe("account Git PAT administration", () => {
   });
 
   it("permits no Git without a runtime, consumes skip once and leaves seeds unpinned", async () => {
-    const api = projectRemotesRouter.createCaller(ctx);
+    const api = caller.projectRemotes;
     await api.createForAccount({ accountId, slug: "notes" });
     await db.insert(onboardingProgress).values({
       userId: actorUserId,
@@ -398,7 +444,7 @@ describe("account Git PAT administration", () => {
 
   it("honors flushed Skip → Back draft, distinguishes runtime and PAT failures, and binds both verifications to preview", async () => {
     vi.stubEnv("UNC_E2E_REAL_GIT", "1");
-    const api = projectRemotesRouter.createCaller(ctx);
+    const api = caller.projectRemotes;
     const gitToken = await token();
     const draft = onboardingDraftSchema.parse({
       source: "pat",
@@ -434,6 +480,16 @@ describe("account Git PAT administration", () => {
     const preview = await api.probeOnboarding({ ...git, revision: 7, step: "project" });
     expect(preview).toEqual(chosen);
     const save = { accountId, revision: 7, slug: "first", gitToken, preview };
+    await expect(api.createOnboarding({ ...save, revision: 6 })).rejects.toThrow();
+    async function unchanged() {
+      await assertEmpty();
+      for (const table of [projects, projectGitRemotes, projectHookReconciles])
+        expect(await db.select().from(table)).toEqual([]);
+      expect(await db.select().from(onboardingProgress)).toMatchObject([
+        { revision: 7, completedAt: null },
+      ]);
+    }
+    await unchanged();
     send.mockClear();
     await expect(
       api.createOnboarding({ ...save, preview: { ...preview, repoUrl: beta, forgeRepoId: "43" } }),
@@ -446,25 +502,14 @@ describe("account Git PAT administration", () => {
     await expect(api.createOnboarding(save)).rejects.toThrow();
     probeId = "42";
     await expect(api.createOnboarding(save)).rejects.toThrow("git_pat_changed");
-    await assertEmpty();
-    expect(await api.list({ accountId })).toEqual([]);
-    expect((await db.select().from(onboardingProgress))[0]).toMatchObject({
-      revision: 7,
-      completedAt: null,
-    });
+    await unchanged();
     evidence.set(alpha, proof(alpha, "42"));
     await db.execute(
       sql`alter table account_integration_projects add constraint block_grant check(false)`,
     );
     await expect(api.createOnboarding(save)).rejects.toThrow();
     await db.execute(sql`alter table account_integration_projects drop constraint block_grant`);
-    await assertEmpty();
-    expect(await api.list({ accountId })).toEqual([]);
-    expect((await db.select().from(onboardingProgress))[0]).toMatchObject({
-      revision: 7,
-      completedAt: null,
-    });
-    expect(await db.select().from(projectHookReconciles)).toEqual([]);
+    await unchanged();
     const created = await api.createOnboarding(save);
     expect(await db.select().from(projectHookReconciles)).toMatchObject([
       { projectId: created.id, demandGeneration: 1 },
@@ -479,6 +524,11 @@ describe("account Git PAT administration", () => {
     expect((await db.select().from(secrets)).filter((s) => s.scope === "project")).toEqual([]);
     expectNoEnvelope(await api.list({ accountId }), gitToken.envelope);
     await expect(api.createOnboarding(save)).rejects.toThrow();
+    expect(await api.list({ accountId })).toMatchObject([
+      { remotes: [{ name: "origin", isDefault: true, repoUrl: alpha }] },
+    ]);
+    expect(await rows()).toHaveLength(1);
+    expect(await db.select().from(accountIntegrationProjects)).toHaveLength(1);
   });
 
   it("isolates pending compensation, known cleanup and GitHub registration placeholders", async () => {
@@ -486,7 +536,7 @@ describe("account Git PAT administration", () => {
     await seedProject(p2);
     const a = await attach(p1, "42"),
       b = await attach(p2, "42");
-    const api = projectRemotesRouter.createCaller(ctx);
+    const api = caller.projectRemotes;
     const ref = { accountId, projectId: p1, remoteId: a.id };
     const id = crypto.randomUUID();
     const base = {
@@ -531,7 +581,7 @@ describe("account Git PAT administration", () => {
     "recovers an idle GitLab registration journal after restart: %s",
     async (mode) => {
       await connect();
-      const api = projectRemotesRouter.createCaller(ctx);
+      const api = caller.projectRemotes;
       const pat = {
         ...(await input([nested], "gitlab")),
         access: { mode: "all_projects" as const },
@@ -674,7 +724,7 @@ describe("account Git PAT administration", () => {
   it.each(["github", "gitlab"] as const)(
     "checks only the selected %s branch and preserves task pins",
     async (gitProvider) => {
-      const api = projectRemotesRouter.createCaller(ctx);
+      const api = caller.projectRemotes;
       const [a, b] =
         gitProvider === "github" ? ([alpha, beta] as const) : ([nested, nested + "-b"] as const);
       evidence.set(a, proof(a, "42", gitProvider));
@@ -791,7 +841,7 @@ describe("account Git PAT administration", () => {
   );
 
   it("adds same-branch remotes with stale, access and identity fences, then removes to zero and reuses origin", async () => {
-    const api = projectRemotesRouter.createCaller(ctx);
+    const api = caller.projectRemotes;
     const target = { accountId, projectId: p1 };
     await seedProject(p1);
     await seedAccount(db, { id: foreignAccountId, slug: "foreign" });
@@ -2320,7 +2370,7 @@ describe("account Git PAT administration", () => {
     expect(
       Object.keys(appRouter._def.procedures).filter((path) => path.startsWith("projectRemotes.")),
     ).toEqual([]);
-    expect(await caller.remoteCutover.surfaces()).toEqual({
+    expect(await appRouter.createCaller(ctx).remoteCutover.surfaces()).toEqual({
       remotes: false,
       removal: false,
       recovery: false,
@@ -2329,13 +2379,9 @@ describe("account Git PAT administration", () => {
       forge: false,
     });
     // A fully mounted contract reports every group; a partial mount reports only whole groups.
-    const mounted = Object.fromEntries(
-      Object.keys(projectRemotesRouter._def.procedures).map((name) => [
-        `projectRemotes.${name}`,
-        {},
-      ]),
-    );
-    expect(remoteSurfaces(mounted)).toEqual({
+    const mounted = candidate._def.procedures;
+    const complete = await caller.remoteCutover.surfaces();
+    expect(complete).toEqual({
       remotes: true,
       removal: true,
       recovery: true,
@@ -2343,28 +2389,21 @@ describe("account Git PAT administration", () => {
       hooks: true,
       forge: true,
     });
-    const withoutRecovery = Object.fromEntries(
-      Object.entries(mounted).filter(([path]) => path !== "projectRemotes.reverify"),
+    const paths = Object.keys(mounted).filter((path) => path.startsWith("projectRemotes."));
+    expect(paths.toSorted()).toEqual(
+      Object.values(REMOTE_SURFACE_GROUPS)
+        .flat()
+        .map((name) => "projectRemotes." + name)
+        .toSorted(),
     );
-    expect(remoteSurfaces(withoutRecovery)).toEqual({
-      remotes: true,
-      removal: true,
-      recovery: false,
-      branchEditing: true,
-      hooks: true,
-      forge: true,
-    });
-    const partial = Object.fromEntries(
-      Object.entries(mounted).filter(([path]) => path !== "projectRemotes.remove"),
-    );
-    expect(remoteSurfaces(partial)).toEqual({
-      remotes: true,
-      removal: false,
-      recovery: true,
-      branchEditing: true,
-      hooks: true,
-      forge: true,
-    });
+    for (const [group, names] of Object.entries(REMOTE_SURFACE_GROUPS)) {
+      for (const name of names) {
+        const partial = Object.fromEntries(
+          Object.entries(mounted).filter(([path]) => path !== "projectRemotes." + name),
+        );
+        expect(remoteSurfaces(partial)).toEqual({ ...complete, [group]: false });
+      }
+    }
     const statuses: number[] = [];
     const client = createTRPCClient<AppRouter>({
       links: [

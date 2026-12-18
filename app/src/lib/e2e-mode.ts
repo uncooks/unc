@@ -42,3 +42,8 @@ export function assertKnownE2eDbMode(env: E2eEnv = process.env): void {
     `E2E_DB=${JSON.stringify(value)} is not a known e2e mode. Use ${E2E_DB_MODES.join(" or ")}, or leave it unset.`,
   );
 }
+
+/** One pristine Playwright server exercises the unmounted repository composition. */
+export function repositoryCutoverFixture() {
+  return e2eFixturesEnabled() && process.env.UNC_E2E_REMOTE_SCENARIO === "cutover";
+}

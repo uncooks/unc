@@ -46,7 +46,7 @@ import { uploadRouter } from "@/server/trpc/routers/upload";
 import { userRouter } from "@/server/trpc/routers/user";
 import { workflowRouter } from "@/server/trpc/routers/workflow";
 import { wireframeRouter } from "@/server/trpc/routers/wireframe";
-import { remoteCutoverRouter } from "@/server/trpc/routers/remote-cutover";
+import { createRemoteCutoverRouter } from "@/server/trpc/routers/remote-cutover";
 import type { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
 
 /** Procedures served over `/api/trpc`. */
@@ -98,7 +98,9 @@ const served = {
   image: imageRouter,
   upload: uploadRouter,
   upNext: upNextRouter,
-  remoteCutover: remoteCutoverRouter,
+  remoteCutover: createRemoteCutoverRouter(
+    (): Readonly<Record<string, object>> => appRouter._def.procedures,
+  ),
 };
 
 export const appRouter = router(served);

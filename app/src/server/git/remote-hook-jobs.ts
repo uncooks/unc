@@ -388,7 +388,10 @@ async function claimReconciles(db: AppDb, limit: number, now?: Date) {
   });
 }
 
-async function claimCleanup(db: AppDb, limit: number, now?: Date) {
+export async function claimRemoteHookCleanups(
+  db: AppDb,
+  { limit, now, target }: { limit: number; now?: Date; target?: RemoteRef },
+) {
   return db.transaction(async (tx) => {
     const at = await dueWorkTime(tx, now);
     const rows = await tx
@@ -403,6 +406,9 @@ async function claimCleanup(db: AppDb, limit: number, now?: Date) {
       .innerJoin(accounts, eq(accounts.id, cleanups.accountId))
       .where(
         and(
+          target && eq(cleanups.accountId, target.accountId),
+          target && eq(cleanups.projectId, target.projectId),
+          target && eq(cleanups.remoteId, target.remoteId),
           inArray(remotes.state, ["attached", "retiring"]),
           isNull(projects.canvasDeletionStartedAt),
           isNull(accounts.deletionStartedAt),
@@ -978,7 +984,7 @@ export function createRemoteHookCleanupJob(
     pollMs: 1_000,
     concurrency: 2,
     planCases: () => [],
-    claim: (connection, { limit, now }) => claimCleanup(connection, limit, now),
+    claim: claimRemoteHookCleanups,
     async run({ row, now, expired }) {
       try {
         if (await retainBeforeCleanup(db, row)) return { next: null };
