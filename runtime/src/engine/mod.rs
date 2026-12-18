@@ -14209,7 +14209,11 @@ async fn perform_spawn_inner(
         } => review_head_sha.clone(),
         _ => None,
     });
-    let review_start = review_target.as_ref().map(|_| review::Start::new());
+    // AgentSpawned consumes the parked predecessor. A listening app-server
+    // does not yet prove that Codex accepted the requested thread.
+    let parked_codex = adapter.name() == "codex"
+        && session_resume_policy == crate::types::SessionResumePolicy::RequiredPark;
+    let review_start = (review_target.is_some() || parked_codex).then(review::Start::new);
     if review_target.is_none() {
         engine
             .begin_session_attempt(
@@ -15626,6 +15630,12 @@ async fn perform_spawn_inner(
     #[cfg(test)]
     let (adapter, program, args, session_id) =
         match engine.http_review_script.lock().unwrap().take() {
+            Some(script) if adapter.name() == "codex" => (
+                adapter,
+                "/bin/bash".to_owned(),
+                vec!["-c".into(), script],
+                session_id,
+            ),
             Some(script) => {
                 std::fs::write(runtime_dir.join("opencode-command-policy.json"), "[]")?;
                 (

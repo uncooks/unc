@@ -5546,7 +5546,7 @@ async fn sleep_until_optional(at: Option<Instant>) {
 // ============================================================================
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::types::{DeliveryDisposition, DeliveryDispositionEntry, McpServerEntry};
     use std::collections::HashMap;
@@ -8123,6 +8123,37 @@ mod tests {
         rollout_dir: std::path::PathBuf,
         mode: FakeAppServerMode,
     ) -> FakeAppServer {
+        start_fake_app_server(rollout_dir, mode, false).await
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub(crate) enum ParkedReply {
+        Reject,
+        WrongThread,
+        Accept,
+    }
+
+    pub(crate) async fn parked_app_server(
+        rollout_dir: std::path::PathBuf,
+        reply: ParkedReply,
+    ) -> String {
+        let mode = if reply == ParkedReply::WrongThread {
+            FakeAppServerMode::WrongThread
+        } else {
+            FakeAppServerMode::Normal
+        };
+        let server = start_fake_app_server(rollout_dir, mode, true).await;
+        if reply == ParkedReply::Accept {
+            server.threads.lock().unwrap().insert("sess-1".into());
+        }
+        server.base_url
+    }
+
+    async fn start_fake_app_server(
+        rollout_dir: std::path::PathBuf,
+        mode: FakeAppServerMode,
+        probe: bool,
+    ) -> FakeAppServer {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let threads = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
@@ -8130,6 +8161,19 @@ mod tests {
         let server_threads = threads.clone();
         let server_connections = connections.clone();
         tokio::spawn(async move {
+            if probe {
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut http = BufReader::new(stream);
+                let mut line = String::new();
+                while http.read_line(&mut line).await.unwrap() != 0 && line != "\r\n" {
+                    line.clear();
+                }
+                http.get_mut()
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
             while let Ok((stream, _)) = listener.accept().await {
                 let connection = server_connections.fetch_add(1, Ordering::SeqCst) + 1;
                 let threads = server_threads.clone();

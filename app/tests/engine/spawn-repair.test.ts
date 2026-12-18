@@ -898,14 +898,40 @@ describe("legacy parked resume", () => {
           coverage: [{ repoId: "17", key: "o/pinned", fullName: "o/pinned" }],
         });
         const sha = fullGitShaSchema.parse("a".repeat(40));
+        const failParkedLaunch = async (
+          witness: typeof spawnCredentialWitnesses.$inferSelect,
+          failure: {
+            error: string;
+            errorClass: "permanent" | "auth_rejected";
+            failedRepoUrl?: string;
+          },
+        ) => {
+          const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+          const { identifiedRuntimeSignal, testSignalContext, TEST_STREAM_EPOCH } =
+            await import("../helpers/runtime-signal");
+          const authority = sessionAuthority(rt.id, "spawn-repair-connection", 1);
+          await setRuntimeStateStream(db, rt.id, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
+          await handleRuntimeSignal(
+            identifiedRuntimeSignal({
+              type: "SpawnFailed",
+              agentId: String(id),
+              executionGeneration: witness.generation,
+              spawnIncarnationId: witness.incarnation,
+              ...failure,
+            }),
+            testSignalContext({
+              runtimeId: rt.id,
+              connectionId: authority.connectionId,
+              signalId: crypto.randomUUID(),
+              sessionAuthority: authority,
+            }),
+          );
+        };
         const reissue = async (
           witness: typeof spawnCredentialWitnesses.$inferSelect | undefined,
           childId: string,
         ) => {
           if (!witness) throw new Error("Missing parked credential witness");
-          const { handleRuntimeSignal } = await import("@/server/runtime/signals");
-          const { identifiedRuntimeSignal, testSignalContext, TEST_STREAM_EPOCH } =
-            await import("../helpers/runtime-signal");
           const expiresAt = new Date(0).toISOString();
           const expiry = witness.repoExpiries[0];
           if (!expiry?.remote) throw new Error("Missing main credential");
@@ -915,25 +941,11 @@ describe("legacy parked resume", () => {
             .update(spawnCredentialWitnesses)
             .set({ repoExpiries: witness.repoExpiries })
             .where(eq(spawnCredentialWitnesses.commandId, witness.commandId));
-          const authority = sessionAuthority(rt.id, "spawn-repair-connection", 1);
-          await setRuntimeStateStream(db, rt.id, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
-          await handleRuntimeSignal(
-            identifiedRuntimeSignal({
-              type: "SpawnFailed",
-              agentId: String(id),
-              executionGeneration: witness.generation,
-              spawnIncarnationId: witness.incarnation,
-              error: "history clone rejected",
-              errorClass: "auth_rejected",
-              failedRepoUrl: effectiveRepoUrl,
-            }),
-            testSignalContext({
-              runtimeId: rt.id,
-              connectionId: authority.connectionId,
-              signalId: crypto.randomUUID(),
-              sessionAuthority: authority,
-            }),
-          );
+          await failParkedLaunch(witness, {
+            error: "history clone rejected",
+            errorClass: "auth_rejected",
+            failedRepoUrl: effectiveRepoUrl,
+          });
           const [retry] = await spawnChildren(db, f.taskId);
           expect(retry).toMatchObject({ state: "pending", attemptState: null });
           expect(retry?.spawnIncarnationId).not.toBe(witness.incarnation);
@@ -1265,8 +1277,20 @@ describe("legacy parked resume", () => {
           const sessionId = crypto.randomUUID();
           if (mode === "provisional") {
             await db
+              .update(runtimes)
+              .set({
+                availableAdapters: [
+                  { id: "codex", name: "Codex", models: [{ id: "gpt-5.5", efforts: [] }] },
+                ],
+              })
+              .where(eq(runtimes.id, rt.id));
+            await db
               .update(agents)
-              .set({ sessionId, sessionProvisional: true })
+              .set({
+                sessionId,
+                sessionProvisional: true,
+                agentConfig: { type: "codex", model: "gpt-5.5" },
+              })
               .where(eq(agents.id, target));
           }
           if (mode.startsWith("pr-") || mode === "no-id")
@@ -1400,11 +1424,36 @@ describe("legacy parked resume", () => {
               },
             },
           });
-          if (mode === "provisional")
+          if (mode === "provisional") {
             expect(sent.mock.calls[0]?.[0]).toMatchObject({
+              adapterType: "codex",
               sessionId,
               sessionResumePolicy: "required",
             });
+            if (!witness) throw new Error("Missing parked credential witness");
+            await failParkedLaunch(witness, {
+              error: "codex session establish: thread/resume returned a different thread",
+              errorClass: "permanent",
+            });
+            const [failed] = await db.select().from(agents).where(eq(agents.id, id));
+            expect(failed).toMatchObject({
+              state: "errored",
+              sessionId,
+              executionRepo: { legacyPark: { spawnIncarnationId: prior, localBranch: { branch } } },
+            });
+            await dispatchManualAgentSpawn(db, {
+              agentId: id,
+              taskId: f.taskId,
+              executionGeneration: witness.generation,
+            });
+            expect(sent.mock.calls[1]?.[0]).toMatchObject({
+              type: "SpawnAgent",
+              adapterType: "codex",
+              sessionId,
+              sessionResumePolicy: "required",
+              gitConfig: { legacyPark: { spawnIncarnationId: prior, localBranch: { branch } } },
+            });
+          }
           if (mode === "joint") {
             const retry = await reissue(witness, child.id);
             expect(sent.mock.calls[1]?.[0]).toMatchObject({

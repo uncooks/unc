@@ -1110,6 +1110,7 @@ async fn publish_legacy_park(
     token: Uuid,
     path: &std::path::Path,
     bare: &std::path::Path,
+    session_id: Option<String>,
 ) {
     let roots = engine.cleanup_roots.as_ref().unwrap();
     let exit = Signal::AgentExited {
@@ -1154,7 +1155,7 @@ async fn publish_legacy_park(
                 .unwrap(),
         ),
         crate::ws_client::DurableLiveSessionFacts {
-            session_id: Some("sess-1".into()),
+            session_id,
             codex_rollout: Some(
                 RuntimeEngine::durable_relative_path(
                     &roots.codex_home,
@@ -1179,20 +1180,37 @@ async fn publish_legacy_park(
 
 #[tokio::test]
 async fn legacy_plan_wake_attributes_history_clone_auth_and_retries_in_place() {
-    legacy_plan_wake(false, false).await;
+    legacy_wake(ParkedWake::Plan).await;
 }
 
 #[tokio::test]
 async fn legacy_ordinary_wake_reopens_only_the_assigned_branch() {
-    for detach in [false, true] {
-        legacy_plan_wake(true, detach).await;
+    for kind in [ParkedWake::Ordinary, ParkedWake::Detached] {
+        legacy_wake(kind).await;
     }
 }
 
-async fn legacy_plan_wake(ordinary: bool, detach: bool) {
+#[tokio::test]
+async fn parked_codex_installs_only_after_exact_resume() {
+    legacy_wake(ParkedWake::Codex).await;
+}
+
+#[derive(PartialEq)]
+enum ParkedWake {
+    Plan,
+    Ordinary,
+    Detached,
+    Codex,
+}
+
+async fn legacy_wake(kind: ParkedWake) {
+    use crate::adapter::codex::tests::{parked_app_server, ParkedReply};
     use crate::git_transport::test_forge::{seed_repo, ForgeOptions, TestForge, TOKEN};
     const EXPIRED: &str = "ghs_expired_installation";
     const RUNTIME: &str = "01TEST00000000000000000000";
+    let ordinary = kind != ParkedWake::Plan;
+    let detach = kind == ParkedWake::Detached;
+    let codex = kind == ParkedWake::Codex;
     let root = tempfile::tempdir().unwrap();
     let repos = root.path().join("repos");
     let (forge, head) = crate::blocking::run_blocking(|| {
@@ -1243,7 +1261,7 @@ async fn legacy_plan_wake(ordinary: bool, detach: bool) {
             .unwrap(),
     );
     let park = Uuid::from_u128(42);
-    publish_legacy_park(&engine, &store, &id, park, &path, &bare).await;
+    publish_legacy_park(&engine, &store, &id, park, &path, &bare, None).await;
     let (_peer, _) =
         crate::ws_client::review_ack_peer(root.path(), engine.clone(), store.clone()).await;
     let mut signals = engine.subscribe_signals();
@@ -1251,7 +1269,21 @@ async fn legacy_plan_wake(ordinary: bool, detach: bool) {
     let binding = repo_binding_for_command(&url, &owner).unwrap();
     let case = Box::pin(async {
         let mut predecessor = park;
-        for (token, handoff) in [(EXPIRED, true), (TOKEN, true), (TOKEN, false)] {
+        let attempts = if codex {
+            vec![
+                (TOKEN, true, Some(ParkedReply::Reject)),
+                (TOKEN, true, Some(ParkedReply::WrongThread)),
+                (TOKEN, true, Some(ParkedReply::Accept)),
+                (TOKEN, false, None),
+            ]
+        } else {
+            vec![
+                (EXPIRED, true, None),
+                (TOKEN, true, None),
+                (TOKEN, false, None),
+            ]
+        };
+        for (token, handoff, reply) in attempts {
             loop {
                 let record = store
                     .exited_agent((id.0.clone(), Some(1), Some(predecessor)))
@@ -1263,12 +1295,11 @@ async fn legacy_plan_wake(ordinary: bool, detach: bool) {
                 }) {
                     assert!(ack.envelope_json.is_none());
                     if ordinary && predecessor == park {
-                        let mut record = ack.clone();
-                        record.live_session_facts.session_id = None;
+                        assert!(ack.live_session_facts.session_id.is_none());
                         let roots = engine.cleanup_roots.as_ref().unwrap();
                         session_paths::verify_parked_session(
                             roots,
-                            &record.live_session_facts,
+                            &ack.live_session_facts,
                             &path,
                             session_paths::ParkedSessionSource::Codex,
                             "sess-1",
@@ -1276,7 +1307,7 @@ async fn legacy_plan_wake(ordinary: bool, detach: bool) {
                         .unwrap();
                         assert!(session_paths::verify_parked_session(
                             roots,
-                            &record.live_session_facts,
+                            &ack.live_session_facts,
                             &path,
                             session_paths::ParkedSessionSource::Codex,
                             "stale"
@@ -1291,6 +1322,14 @@ async fn legacy_plan_wake(ordinary: bool, detach: bool) {
                 tokio::task::yield_now().await;
             }
             drop(engine.claim_agent_operation(&id).await);
+            if codex && handoff && predecessor != park {
+                let retained = store.legacy_review(id.0.clone()).await.unwrap().unwrap();
+                assert_eq!(retained.spawn_incarnation_id, Some(park));
+                let proof = store.review_proof(id.0.clone()).await.unwrap().unwrap();
+                assert!(!proof.installed);
+                assert_eq!(proof.execution.key.incarnation, park);
+                assert!(!engine.agents.read().await.contains_key(&id));
+            }
             if !handoff {
                 assert!(store.legacy_review(id.0.clone()).await.unwrap().is_none());
                 let proof = store.review_proof(id.0.clone()).await.unwrap().unwrap();
@@ -1321,11 +1360,23 @@ async fn legacy_plan_wake(ordinary: bool, detach: bool) {
             let Command::SpawnAgent {
                 spawn,
                 git: command_git,
+                adapter,
+                session_id,
+                session_resume_policy,
                 ..
             } = &mut command
             else {
                 unreachable!()
             };
+            if let Some(reply) = reply {
+                *adapter = "codex".into();
+                *session_id = Some("sess-1".into());
+                *session_resume_policy = crate::types::SessionResumePolicy::Provisional;
+                let base = parked_app_server(root.path().join("codex/sessions"), reply).await;
+                *engine.http_review_script.lock().unwrap() = Some(format!(
+                    "echo 'readyz: {base}/readyz'; exec tail -f /dev/null"
+                ));
+            }
             spawn.assigned_branch_only = ordinary;
             spawn.legacy_park = handoff.then(|| crate::types::LegacyPark {
                 wake_generation: None,
@@ -1358,14 +1409,29 @@ async fn legacy_plan_wake(ordinary: bool, detach: bool) {
                 .review_command(command)
                 .await
                 .unwrap();
+            let mut established = false;
             loop {
                 match signals.recv().await.unwrap() {
+                    Signal::SessionStarted { session_id, .. } if reply.is_some() => {
+                        assert_eq!(reply, Some(ParkedReply::Accept));
+                        assert_eq!(session_id, "sess-1");
+                        established = true;
+                    }
                     Signal::SpawnFailed {
                         error_class,
                         failed_repo_url,
                         error,
                         ..
                     } => {
+                        if let Some(reply) = reply {
+                            let expected = match reply {
+                                ParkedReply::Reject => "no rollout found",
+                                ParkedReply::WrongThread => "different thread",
+                                ParkedReply::Accept => panic!("exact resume failed: {error}"),
+                            };
+                            assert!(error.contains(expected), "{error}");
+                            break;
+                        }
                         if detach && !handoff {
                             break;
                         }
@@ -1377,6 +1443,10 @@ async fn legacy_plan_wake(ordinary: bool, detach: bool) {
                         break;
                     }
                     Signal::AgentSpawned { worktree_path, .. } => {
+                        if reply.is_some() {
+                            assert_eq!(reply, Some(ParkedReply::Accept));
+                            assert!(established);
+                        }
                         assert!(!detach || handoff);
                         assert_eq!(token, TOKEN);
                         assert_eq!(worktree_path.as_ref(), Some(&path));
@@ -1412,7 +1482,7 @@ async fn legacy_plan_wake(ordinary: bool, detach: bool) {
                 Box::pin(restarted.stop_all_agents()).await;
             }
             assert_eq!(fs::read(path.join("notes")).unwrap(), b"keep");
-            if token == TOKEN && handoff {
+            if token == TOKEN && handoff && reply.is_none_or(|r| r == ParkedReply::Accept) {
                 fs::write(path.join("plan-notes"), "second wake").unwrap();
                 engine
                     .review_command(Command::StopAgent {
@@ -1485,7 +1555,16 @@ async fn legacy_review_transition(transition: Attempt) {
     } else {
         1
     });
-    publish_legacy_park(&engine, &store, &id, token, &path, &bare).await;
+    publish_legacy_park(
+        &engine,
+        &store,
+        &id,
+        token,
+        &path,
+        &bare,
+        Some("sess-1".into()),
+    )
+    .await;
     let (_peer, ack_gate) =
         crate::ws_client::review_ack_peer(root.path(), engine.clone(), store.clone()).await;
     git(&origin, &["commit", "--allow-empty", "-m", "published"]);
