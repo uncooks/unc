@@ -21,7 +21,14 @@ import {
   readCurrentProject,
   readMoveDestination,
   setDefaultRemote,
+  watchRetirement,
 } from "@/lib/project-remote-writes";
+import {
+  defaultRepositoryPair,
+  repositoryAccessProblem,
+  savedRepositoryPair,
+  type RepositorySetup,
+} from "@/lib/task-repository-pair";
 import { catchUpRepositoryReads, UserUiEventsProvider } from "@/contexts/user-ui-events";
 import { startHistoricalBranchOpen } from "@/lib/historical-branch-open";
 import { TaskEntityCache } from "@/lib/task-entity-cache";
@@ -1315,6 +1322,185 @@ describe("connection edge during visibility catch-up", () => {
     expect(otherLibrary.read).not.toHaveBeenCalled();
     library.release();
     await settle();
+  });
+
+  it.each(["project signals", "socket reopen"])(
+    "updates mounted repository settings and task choices through %s",
+    async (source) => {
+      const f = providerHarness();
+      f.visible();
+      await settle();
+      const { projectId } = scope;
+      const account = { accountId: "account" };
+      const owner = { ...account, projectId };
+      const target = { ...owner, remoteId: "A" };
+      const url = { ...account, repoUrl: "https://github.com/org/A" };
+      const signal = () => {
+        f.send({ type: "projectChanged", projectId, slug: "project" });
+      };
+      const socket = must(mocks.options, "user socket");
+      function mount<T extends object>(queryKey: QueryKey, read: () => T) {
+        f.queryClient.setQueryData(queryKey, read());
+        const observer = new QueryObserver(f.queryClient, {
+          queryKey,
+          queryFn: () => Promise.resolve(read()),
+        });
+        cleanups.push(observer.subscribe(() => undefined));
+        return () => must(observer.getCurrentResult().data, "mounted repository answer");
+      }
+
+      let primary = "A";
+      let ready = true;
+      let label = "PAT";
+      const remotes = () =>
+        ["A", "B"].map((id) => ({
+          id,
+          name: id,
+          isDefault: primary === id,
+          defaultBranch: id === "A" ? "main" : "trunk",
+          ready: id !== "A" || ready,
+          problem: null,
+          webUrl: "https://github.com/org/" + id,
+        }));
+      const view = () => ({ projectId, defaultRemoteId: primary, remotes: remotes() });
+      const setup = (pinned: boolean): RepositorySetup => ({
+        legacy: false,
+        local: false,
+        fixed: false,
+        cardChangeSeq: 3,
+        baseProvision: null,
+        identity: {
+          kind: "regular",
+          deliveryCode: pinned ? "required" : "not_required",
+          workflowId: null,
+        },
+        remoteId: pinned ? "A" : null,
+        baseBranch: pinned ? "release" : null,
+        remotes: remotes(),
+      });
+      const list = mount(getQueryKey(trpc.projectRemotes.list, account, "query"), () => [view()]);
+      const detail = mount(getQueryKey(trpc.projectRemotes.get, owner, "query"), view);
+      const choice = mount(getQueryKey(trpc.task.repositorySetup, scope, "query"), () =>
+        setup(false),
+      );
+      const pin = mount(
+        getQueryKey(trpc.task.repositorySetup, { projectId, taskId: "pinned" }, "query"),
+        () => setup(true),
+      );
+      const coverage = mount(
+        getQueryKey(trpc.projectRemotes.coverage, { ...url, projectId }, "query"),
+        () => ({ ready, label: ready ? label : null }),
+      );
+      const hook = mount(getQueryKey(trpc.projectRemotes.hookStatus, target, "query"), () => ({
+        canRegister: ready,
+      }));
+      const forge = mount(
+        getQueryKey(trpc.projectRemotes.forgeAutomation, target, "query"),
+        () => ({ status: { ready } }),
+      );
+      function expectSettings(id: string) {
+        expect(list()[0]?.remotes.find((r) => r.isDefault)?.id).toBe(id);
+        expect(detail().defaultRemoteId).toBe(id);
+      }
+      function expectChoice(id: string) {
+        expect(defaultRepositoryPair(choice())?.remoteId).toBe(id);
+        expect(savedRepositoryPair(pin())).toEqual({ remoteId: "A", baseBranch: "release" });
+      }
+      function expectAccess(allowed: boolean) {
+        expect(coverage().ready).toBe(allowed);
+        expect(repositoryAccessProblem(pin(), pin().remoteId)).toBe(allowed ? null : "not_ready");
+        expect(hook().canRegister).toBe(allowed);
+        expect(forge().status.ready).toBe(allowed);
+      }
+      expectSettings("A");
+      expectChoice("A");
+      expectAccess(true);
+
+      if (source === "project signals") {
+        const other = mount(
+          getQueryKey(trpc.task.repositorySetup, { projectId: "other", taskId: "other" }, "query"),
+          () => setup(false),
+        );
+        // A concurrent credential change is visible on the write's scoped coverage read.
+        expect(coverage().label).toBe("PAT");
+        label = "GitHub App";
+        primary = "B";
+        await expect(
+          setDefaultRemote(trpc.useUtils(), { ...owner, remoteId: "B", version: "v1" }),
+        ).resolves.toEqual({ kind: "done" });
+        expectSettings("B");
+        expect(coverage().label).toBe("GitHub App");
+        expectChoice("A");
+        signal();
+        await vi.advanceTimersByTimeAsync(200);
+        expectChoice("B");
+        expectAccess(true);
+        ready = false;
+        signal();
+        await vi.advanceTimersByTimeAsync(200);
+        expect(defaultRepositoryPair(other())?.remoteId).toBe("A");
+      } else {
+        const integrationId = "token";
+        let recovery = false;
+        const creation = mount(getQueryKey(trpc.projectRemotes.coverage, url, "query"), () => ({
+          ready,
+        }));
+        const tokens = mount(getQueryKey(trpc.accountGitPat.list, account, "query"), () => [
+          { id: integrationId, status: ready ? "verified" : "unhealthy" },
+        ]);
+        const token = mount(
+          getQueryKey(trpc.accountGitPat.get, { ...account, integrationId }, "query"),
+          () => ({ grantedProjectIds: ready ? [projectId] : [] }),
+        );
+        const surfaces = mount(
+          getQueryKey(trpc.remoteCutover.surfaces, undefined, "query"),
+          () => ({ recovery }),
+        );
+        expect(creation().ready).toBe(true);
+        expect(tokens()[0]?.status).toBe("verified");
+        expect(token().grantedProjectIds).toEqual([projectId]);
+        expect(surfaces().recovery).toBe(false);
+        socket.onDisconnect(null);
+        recovery = true;
+        primary = "B";
+        ready = false;
+        socket.onOpen?.(false);
+        await settle();
+        expect(creation().ready).toBe(false);
+        expect(tokens()[0]?.status).toBe("unhealthy");
+        expect(token().grantedProjectIds).toEqual([]);
+        expect(surfaces().recovery).toBe(true);
+      }
+      expectSettings("B");
+      expectChoice("B");
+      expectAccess(false);
+    },
+  );
+
+  it("refreshes retirement cleanup on each project signal even during a pending settings read", async () => {
+    const f = providerHarness();
+    const { projectId } = scope;
+    const view = f.holdRead(
+      getQueryKey(trpc.projectRemotes.get, { projectId, accountId: "account" }, "query"),
+    );
+    let cleanup = "pending";
+    const answers: string[] = [];
+    cleanups.push(
+      watchRetirement(f.queryClient, projectId, () => {
+        answers.push(cleanup);
+        return Promise.resolve();
+      }),
+    );
+    f.visible();
+    f.send({ type: "projectChanged", projectId, slug: "project" });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(view.read).toHaveBeenCalledOnce();
+    expect(answers).toEqual(["pending"]);
+    cleanup = "complete";
+    f.send({ type: "projectChanged", projectId, slug: "project" });
+    expect(answers).toEqual(["pending", "complete"]);
+    view.release();
+    await vi.advanceTimersByTimeAsync(200);
   });
 
   it("advances the repository signal on receipt and resets that project's repository reads", async () => {

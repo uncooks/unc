@@ -17,6 +17,7 @@ import {
   type TemplateFieldEditorProps,
 } from "@/components/template-field-editor";
 import { ProjectSettingsRepository } from "@/components/project-settings-repository";
+import { StaleRepositoryFormError, useCutoverFence } from "@/hooks/use-remote-surfaces";
 import { ProjectSettingsLinks } from "@/components/project-settings-links";
 import { ProjectSettingsRuleSections } from "@/components/project-settings-rules";
 import { GitlabInstanceSubview } from "@/components/settings/gitlab-instance-settings";
@@ -96,6 +97,7 @@ interface ProjectFixture {
 type PrivateHosts = inferRouterOutputs<AppRouter>["instanceAdmin"]["privateForgeHosts"]["get"];
 type PrivateHostsInput = inferRouterInputs<AppRouter>["instanceAdmin"]["privateForgeHosts"]["set"];
 const fake = vi.hoisted(() => ({
+  servingRemotes: false,
   privateHosts: { rules: [], source: "default" } as PrivateHosts,
   savePrivateHosts: vi.fn<(input: PrivateHostsInput) => Promise<PrivateHosts>>(),
   description: "Initial description",
@@ -246,7 +248,7 @@ vi.mock("@/components/providers", () => {
         role: { list: query },
         task: { projectSetupSlice: query },
         directory: { listAccountIntegrations: query },
-        // Every scalar save first reads the served contract, which keeps the legacy rows.
+        // Every scalar save first checks the served contract independently of the mounted read.
         remoteCutover: {
           surfaces: { fetch: () => Promise.resolve(), setData: vi.fn(), getData: () => undefined },
         },
@@ -254,12 +256,17 @@ vi.mock("@/components/providers", () => {
           remoteCutover: {
             surfaces: {
               query: () =>
-                Promise.resolve({ remotes: false, removal: false, branchEditing: false }),
+                Promise.resolve({
+                  remotes: fake.servingRemotes,
+                  removal: false,
+                  branchEditing: false,
+                }),
             },
           },
         },
       }),
       project: {
+        managerHome: { _def: () => ({ path: ["project", "managerHome"] }) },
         get: {
           _def: () => ({ path: ["project", "get"] }),
           useQuery: () => ({ data: queryClient.getQueryData(projectKey) }),
@@ -479,6 +486,7 @@ const tick = () => vi.advanceTimersByTimeAsync(0);
 beforeEach(() => {
   vi.useFakeTimers();
   vi.clearAllMocks();
+  fake.servingRemotes = false;
   fake.description = "Initial description";
   fake.slug = "project-1";
   fake.repoUrl = null;
@@ -502,6 +510,16 @@ afterEach(() => {
   queryClient.clear();
   vi.unstubAllGlobals();
   vi.useRealTimers();
+});
+
+it("blocks a retained scalar form when dispatch discovers remotes before the mounted read", async () => {
+  const render = harness.mount();
+  const fence = () => render(() => useCutoverFence("remotes", false));
+  const opened = fence();
+  expect(opened.stale).toBe(false);
+  fake.servingRemotes = true;
+  await expect(opened.ensure()).rejects.toBeInstanceOf(StaleRepositoryFormError);
+  expect(fence().stale).toBe(true);
 });
 
 function inlineView(id: string, settings: () => ReactNode) {
