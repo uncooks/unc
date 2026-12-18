@@ -8872,12 +8872,17 @@ describePostgres("account Git PAT authority races", () => {
     expect(await machineTick("deliveryLease")).toHaveLength(0);
   });
 
-  it.each([100, 10000])(
-    "bounded Forge machine ranges isolate %i unrelated rows per backlog",
-    async (size) => {
+  it.each([
+    [100, 100, 100],
+    [10000, 10000, 10000],
+    [100, 10, 100],
+    [100, 100, 20],
+  ])(
+    "bounded Forge machine ranges isolate %i unrelated rows with %i future deadlines and %i live leases",
+    async (size, deadlines, leases) => {
       vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const f = await pinnedFixture();
-      await deliveryBacklog(writer, accountId, size);
+      await deliveryBacklog(writer, accountId, size, deadlines, leases);
       async function probe(lane: "delivery" | "deliveryLease", label: string, id?: string) {
         const job = requestJobs().job(lane);
         const items = await measureDeliveryClaim(
@@ -8903,6 +8908,15 @@ describePostgres("account Git PAT authority races", () => {
           run.stop();
           run.restore();
         }
+        // The next claim uses the saved keyset and the front and recent windows.
+        expect(
+          await measureDeliveryClaim(
+            reader,
+            size + " " + lane + " continuation",
+            () => job.claim(reader.db, { limit: 1 }),
+            0,
+          ),
+        ).toEqual([]);
         console.info("Forge delivery execution", {
           size,
           lane,

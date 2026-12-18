@@ -295,7 +295,13 @@ export async function probeGitlabOwners(
 
 // Bracket the target (second 5) in both shared orders. Include machine
 // history on both sides of the partial-index predicates and clock cutoffs.
-export async function deliveryBacklog(db: PostgresSession, account: string, size: number) {
+export async function deliveryBacklog(
+  db: PostgresSession,
+  account: string,
+  size: number,
+  deadlines: number,
+  leases: number,
+) {
   await db.query(
     `with history as (
       insert into integration_inbox(account_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
@@ -304,6 +310,7 @@ export async function deliveryBacklog(db: PostgresSession, account: string, size
         bucket||':'||n,'hash','fresh','other','{}','{}','{}',
         case when bucket<=2 then '{}'::jsonb else '{"frozen":{"mode":"pinned_machine"}}'::jsonb end,now()
       from generate_series(1,$2::int)n cross join generate_series(1,5)bucket
+      where n<=case bucket when 4 then $3::int when 5 then $4::int else $2 end
       returning id,account_id,occurrence_id)
     insert into integration_inbox_deliveries(account_id,inbox_id,machine_kind,due_at,retry_not_before,claim_token,claim_until,status,settled_at,decision)
     select account_id,id,
@@ -317,9 +324,9 @@ export async function deliveryBacklog(db: PostgresSession, account: string, size
       case when b=3 then 'ignored' end::integration_decision
     from (select *,split_part(occurrence_id,':',1)::int b,
       to_timestamp(case when split_part(occurrence_id,':',2)::int<=$2/2 then 1 else 9 end) edge from history) d`,
-    [account, size],
+    [account, size, deadlines, leases],
   );
-  await db.query("analyze integration_inbox; analyze integration_inbox_deliveries");
+  await db.query("vacuum (analyze) integration_inbox, integration_inbox_deliveries");
 }
 
 export async function measureDeliveryClaim<T>(

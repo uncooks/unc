@@ -151,8 +151,11 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
               : sql``;
   const page = (source: Candidate["source"], condition: SQL, reverse = false, limit = 32) => {
     const order = reverse ? sql`desc` : sql`asc`;
+    // A scalar limit favors low startup cost on uneven machine clocks,
+    // where PG18 can otherwise filter the entire shared range before sorting.
+    const cap = table === delivery ? sql`(select ${limit}::int)` : limit;
     return sql`(select ${source}::text as source,id,${key} as sort_key${fields} from ${table}
- where ${predicate} and ${condition} order by ${key} ${order},id ${order} limit ${limit})`;
+ where ${predicate} and ${condition} order by ${key} ${order},id ${order} limit ${cap})`;
   };
   const recent = page("recent", sql`true`, true, lane === "retention" ? 1 : 32);
   const sampling = lane === "parked" ? sql`with recent_heads as materialized (${recent})` : sql``;
