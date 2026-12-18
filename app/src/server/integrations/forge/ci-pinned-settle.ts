@@ -1,6 +1,7 @@
 import {
   episodes,
   gitlabBaseline,
+  settledScalarClock,
   proofOwners,
   saveProof,
   devWitnesses,
@@ -1087,10 +1088,14 @@ export async function settlePinnedCi(
               : read.status === "ok"
                 ? ciInventoryFingerprint(read.items)
                 : "unknown";
+        const fingerprint = gitlab ? "exact:" + key : key;
+        // Carry elapsed time across the first exact read only if the same
+        // scalar poll is still unresolved. Subsequent reads compare exact keys.
+        const inherit = gitlab && row.pendingFingerprint === key && !settledScalarClock(row);
         next = await scheduleUnsettledHead(
           tx,
-          row,
-          key,
+          inherit ? { ...row, pendingFingerprint: fingerprint } : row,
+          fingerprint,
           row.terminalDemand || remaining.length ? CI_TERMINAL_DEBOUNCE_MS : CI_PENDING_SAFETY_MS,
           current.owners.length > 0,
         );

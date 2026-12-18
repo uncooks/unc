@@ -16,6 +16,24 @@ import { FORGE_STAGED_FACT_CONNECTION_KEY as STAGED } from "./staged-fact-namesp
 type Head = typeof heads.$inferSelect;
 type Db = Tx | AppDb;
 
+// Scalar settlement leaves its last poll key in place. Exact polls have a
+// separate key space: a covered aggregate can still have a stalled sibling.
+export function settledScalarClock(h: Head) {
+  return (
+    h.provider === "gitlab" &&
+    h.pendingSince !== null &&
+    h.pendingFingerprint !== null &&
+    /^(?:[a-f0-9]{64}|lagging|empty_terminal)$/.test(h.pendingFingerprint) &&
+    h.coveredDemandRevision === h.demandRevision &&
+    !h.terminalDemand &&
+    !h.settledDemand &&
+    (h.inventoryStatus === "passed" ||
+      h.inventoryStatus === "failed" ||
+      h.inventoryStatus === "cancelled" ||
+      h.inventoryStatus === "empty")
+  );
+}
+
 export function devWitnesses(witnesses: Head["prWitnesses"]) {
   return witnesses
     .filter((w) => w.prNumber > 0)
