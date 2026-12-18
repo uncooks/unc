@@ -25,7 +25,7 @@ import {
   secrets,
   type GitProvider,
 } from "@/server/db/schema";
-import { emitIntegrationChange } from "@/server/integrations/change-events";
+import { captureGrantChange, emitIntegrationChange } from "@/server/integrations/change-events";
 import { assertRuntimeIoOutsideTransaction } from "@/server/db/transaction-scope";
 import { lockAccountKeyGenerations } from "@/server/kbs/account-custody";
 import { SECRET_NAMES, putSealedSecret } from "@/server/kbs/secrets-store";
@@ -863,6 +863,7 @@ export async function setGitPatAccess(db: AppDb, input: StoredPatInput & { acces
       projectIds.every((id) => current.has(id))
     )
       return [];
+    const grantChange = await captureGrantChange(tx, accountId, integrationId);
     const retained = new Set(projectIds);
     const previous =
       row.accessMode === "all_projects"
@@ -884,7 +885,7 @@ export async function setGitPatAccess(db: AppDb, input: StoredPatInput & { acces
       accountId,
       integrationId,
       provider: "git_pat",
-      kind: "access_changed",
+      kind: await grantChange(),
       lifecycleRevision: row.lifecycleRevision,
       accessRevision: row.accessRevision + 1,
     });

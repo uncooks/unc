@@ -1,3 +1,4 @@
+import { changedRemotes } from "@/server/integrations/change-events";
 import { boundWait, busy } from "./forge-recovery";
 import { hookEndpoint } from "./legacy-authority";
 import { and, asc, eq, gt, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
@@ -172,11 +173,18 @@ export function seedRemoteHookReconciles(tx: Tx, accountId: string): Promise<num
   return armAccountRemoteHooks(tx, accountId);
 }
 
-async function armAccountRemoteHooks(tx: Tx, accountId: string, affected?: SQL) {
+async function armAccountRemoteHooks(tx: Tx, accountId: string, affected?: SQL, scope?: SQL) {
   const owners = await tx
     .select({ id: projects.id })
     .from(projects)
-    .where(and(eq(projects.accountId, accountId), isNull(projects.canvasDeletionStartedAt)))
+    .where(
+      and(
+        eq(projects.accountId, accountId),
+        isNull(projects.canvasDeletionStartedAt),
+        scope &&
+          sql`exists(select from project_git_remotes where project_id=${projects.id} and ${scope})`,
+      ),
+    )
     .orderBy(asc(projects.id))
     .for("share");
   if (!owners.length) return 0;
@@ -246,7 +254,11 @@ const changeCursor = new WeakMap<AppDb, number>();
 export async function consumeRemoteHookChanges(db: AppDb, limit: number): Promise<number> {
   const next = async (after: number) =>
     db
-      .select({ account: integrationChangeEvents.accountId, id: integrationChangeEvents.id })
+      .select({
+        account: integrationChangeEvents.accountId,
+        id: integrationChangeEvents.id,
+        kind: integrationChangeEvents.kind,
+      })
       .from(integrationChangeEvents)
       .where(
         and(
@@ -261,9 +273,20 @@ export async function consumeRemoteHookChanges(db: AppDb, limit: number): Promis
   let page = await next(cursor);
   if (!page.length && cursor) page = await next(0);
   let count = 0;
-  for (const account of new Set(page.map((e) => e.account))) {
+  // Scoped edits retry independently even when one account owns the entire page.
+  const groups = new Map<string, typeof page>();
+  for (const row of page) {
+    const key = changedRemotes(row.kind) ? `event:${row.id}` : `account:${row.account}`;
+    const group = groups.get(key);
+    if (group) group.push(row);
+    else groups.set(key, [row]);
+  }
+  for (const group of groups.values()) {
     try {
-      count += await consumeAccountChanges(db, account, limit - count);
+      count += await consumeAccountChanges(
+        db,
+        group.map((e) => e.id),
+      );
     } catch (error) {
       if (!busy(error)) throw error;
     }
@@ -273,7 +296,7 @@ export async function consumeRemoteHookChanges(db: AppDb, limit: number): Promis
   return count;
 }
 
-async function consumeAccountChanges(db: AppDb, accountId: string, limit: number) {
+async function consumeAccountChanges(db: AppDb, eventIds: number[]) {
   return db.transaction(async (tx) => {
     // Hook and rollover writers share this account's retry boundary.
     await boundWait(tx);
@@ -287,15 +310,15 @@ async function consumeAccountChanges(db: AppDb, accountId: string, limit: number
       .from(integrationChangeEvents)
       .where(
         and(
-          eq(integrationChangeEvents.accountId, accountId),
+          inArray(integrationChangeEvents.id, eventIds),
           inArray(integrationChangeEvents.provider, [...changeProviders]),
           isNull(integrationChangeEvents.consumedAt),
         ),
       )
       .orderBy(asc(integrationChangeEvents.id))
-      .limit(limit)
       .for("update", { skipLocked: true });
-    if (rows.length === 0) return 0;
+    if (!rows[0]) return 0;
+    const remoteIds = changedRemotes(rows[0].kind);
     for (const id of [...new Set(rows.map(({ accountId }) => accountId))].sort()) {
       // Compatible with PAT slot mutation and Cutover's account → project lock order.
       const [account] = await tx
@@ -307,15 +330,33 @@ async function consumeAccountChanges(db: AppDb, accountId: string, limit: number
         const integrationIds = rows
           .filter((event) => event.accountId === id)
           .map((event) => event.integrationId);
-        const { integrationAccessChanged } =
+        const { integrationAccessChanged, grantAccessChanged } =
           await import("@/server/integrations/forge/machine-access");
-        await integrationAccessChanged(tx, id, integrationIds);
-        await armAccountRemoteHooks(tx, id, affectedByChanges(integrationIds));
+        if (remoteIds) {
+          await grantAccessChanged(tx, id, remoteIds);
+          if (remoteIds.length) {
+            const scope = sql`${remotes.id} in (select jsonb_array_elements_text(${JSON.stringify(remoteIds)}::jsonb))`;
+            await armAccountRemoteHooks(
+              tx,
+              id,
+              and(scope, affectedByChanges(integrationIds)),
+              scope,
+            );
+          }
+        } else {
+          await integrationAccessChanged(tx, id, integrationIds);
+          await armAccountRemoteHooks(tx, id, affectedByChanges(integrationIds));
+        }
       }
     }
     const { repairRepositoryRollovers } =
       await import("../engine/results/conversation-branch-rollover");
-    await repairRepositoryRollovers(db, tx, rows);
+    await repairRepositoryRollovers(
+      db,
+      tx,
+      remoteIds ? rows.map((row) => ({ ...row, kind: "access_changed" })) : rows,
+      remoteIds,
+    );
     await tx
       .update(integrationChangeEvents)
       .set({ consumedAt: dbNow() })

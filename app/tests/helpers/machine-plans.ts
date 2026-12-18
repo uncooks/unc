@@ -84,7 +84,8 @@ export async function machinePlans(session: PostgresSession, run: () => Promise<
         const selection = q.slice(q.indexOf("(") + 1, q.indexOf(") update forge_ci_head_states"));
         return explain(selection, args[1], "placement").then(invoke);
       }
-      if (!/^\s*(select|with raw as materialized|with pins as)/i.test(q)) return invoke();
+      if (!/^\s*(select|with raw as materialized|with affected as|with pins as)/i.test(q))
+        return invoke();
       const key = /with pins as/i.test(q)
         ? q.includes("and lower(g.head_sha)=")
           ? "headWitness"

@@ -652,7 +652,7 @@ export function connectRemoteForgeAutomation(
         if (!updated) remoteForgeChanged();
         const { accessChanged } = await import("./machine-access");
         await accessChanged(tx, {
-          accountId,
+          ...ref,
           provider: frozen.provider,
           host: frozen.repository.host,
           forgeRepoId: frozen.repository.id,

@@ -1557,6 +1557,7 @@ export type IntegrationChangeKind =
   | "synced"
   | "sync_failed"
   | "access_changed"
+  | `access_changed:v1:${string}`
   | "uninstalled"
   | "removed";
 

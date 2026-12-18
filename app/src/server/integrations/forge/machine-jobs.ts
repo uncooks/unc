@@ -1,7 +1,6 @@
 import { z } from "zod";
-import { accessChanged, placeableAccount } from "./machine-access";
+import { accessChanged, placeableAccount, type Attachment } from "./machine-access";
 import type { AppDb } from "@/server/db/client";
-import { forgeCiHeadStates as heads } from "@/server/db/schema";
 import { restartBatch, restartItem } from "@/server/git/forge-recovery";
 import { retryDirectById } from "@/server/git/remote-hook-delivery";
 import type { DueWorkJob } from "@/server/scheduler/due-work";
@@ -143,11 +142,6 @@ type Evidence = { taskId: string; sha: string } & (
   | { attemptId: string }
   | { artifactId: string }
 );
-type Repository = Pick<
-  typeof heads.$inferSelect,
-  "provider" | "accountId" | "host" | "forgeRepoId"
->;
-
 /** @public Exclusive scheduler composition. Construct once per database; no registration here. */
 export function createForgeMachineJobs(db: AppDb, machine: Machine) {
   const { ci, tags } = machine;
@@ -238,7 +232,7 @@ export function createForgeMachineJobs(db: AppDb, machine: Machine) {
       );
     },
     // The caller must not acknowledge the integration change until this finishes.
-    async accessChanged(tx: Tx, r: Repository) {
+    async accessChanged(tx: Tx, r: Attachment) {
       await accessChanged(tx, r, (id) => defer("ci", id));
     },
     // Producer supplies exactly one committed witness. A refusal must not be

@@ -19,7 +19,7 @@ import { TOOLCHAINS_PREPARING_MAX } from "@/server/runtime/toolchains-install-st
 import { taskStateDbNow } from "@/server/task-state/time";
 import { runtimeConnectedSql } from "@/server/runtime/presence";
 import { requestTaskDispatch } from "@/server/engine/scheduler-dispatch";
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
 import {
@@ -810,6 +810,7 @@ export async function repairRepositoryRollovers(
   db: AppDb,
   tx: Tx,
   signal: readonly Signal[] | { remoteId: string },
+  remoteIds?: string[],
 ) {
   const events =
     "remoteId" in signal
@@ -834,6 +835,8 @@ export async function repairRepositoryRollovers(
           inArray(taskEffects.state, ["pending", "leased"]),
           and(eq(taskEffects.state, "dead"), eq(taskEffects.lastError, ROLLOVER_REPOSITORY_ERROR)),
         ),
+        remoteIds &&
+          sql`${tasks.remoteId} in (select jsonb_array_elements_text(${JSON.stringify(remoteIds)}::jsonb))`,
         "remoteId" in signal
           ? eq(tasks.remoteId, signal.remoteId)
           : inArray(
