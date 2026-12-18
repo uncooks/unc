@@ -9,7 +9,7 @@ import {
 } from "@/server/task-state/effects/deferred-dispatch";
 import * as connectionModule from "@/server/runtime/connection";
 import * as commandsModule from "@/server/runtime/commands";
-import { checkedSpyOn, acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import { checkedSpyOn, runSendBoundary } from "../helpers/runtime-command-mocks";
 import { setRuntimeStateStream } from "../helpers/runtime-fixtures";
 import { resumeTaskFromFailed } from "@/server/engine/review";
 import {
@@ -61,6 +61,7 @@ import { describe, it, expect, beforeEach, vi } from "vitest";
 import { eq, and, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
+import { waitFor } from "../helpers/assert";
 import { makeGate, awaitGateBeforeSettle } from "../helpers/db-gate";
 import { mockFixtureGitProbe, seedVerifiedGitAgents } from "../helpers/verified-git-execution";
 import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
@@ -226,9 +227,15 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
       const dispatched: Parameters<typeof sendRuntimeCommand>[] = [];
       vi.mocked(sendRuntimeCommand)
         .mockImplementation(async (...args) => {
-          const ack = await acceptRuntimeCommand(...args);
-          dispatched.push(args);
-          return ack;
+          await runSendBoundary(args, () => {
+            dispatched.push(args);
+          });
+          return {
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: args[4] ?? "test",
+            accepted: true,
+          };
         })
         .mockImplementationOnce((_runtimeId, command) => {
           expect(command.type).toBe("SendInput");
@@ -437,6 +444,7 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
     async (reset) => {
       const { db, pglite } = await createTestDatabase();
       const gate = makeGate();
+      let resetWrite: Promise<void> | undefined;
       let refire:
         | ReturnType<typeof import("@/server/runtime/signals").handleRuntimeSignal>
         | undefined;
@@ -509,13 +517,22 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
         vi.mocked(authorityForRuntime).mockReturnValue(session);
         const sent: Parameters<typeof sendRuntimeCommand>[1][] = [];
         vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
-          const ack = await acceptRuntimeCommand(...args);
-          sent.push(args[1]);
+          if (args[6]?.policy?.kind !== "runtime-stop") throw new Error("Missing stop policy");
+          const before = sent.length;
+          await runSendBoundary(args, () => {
+            sent.push(args[1]);
+          });
+          if (sent.length !== before + 1) throw new Error("Expected one fenced teardown write");
           if (args[1].type === "StopAgent") {
             gate.arrive();
             await gate.released;
           }
-          return ack;
+          return {
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: args[4] ?? "test",
+            accepted: true,
+          };
         });
         refire = handleRuntimeSignal(
           identifiedRuntimeSignal({
@@ -534,8 +551,9 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
           expectedSpawnIncarnationId: TEST_EXECUTION_IDENTITY.spawnIncarnationId,
         });
         if (reset) {
-          // This update must commit while the ACK is still held.
-          await db
+          // Bound the lock probe so a blocked write cannot strand the held ACK.
+          let settled = false;
+          resetWrite = db
             .update(agents)
             .set({
               executionGeneration: sql`${agents.executionGeneration} + 1`,
@@ -544,7 +562,13 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
               pid: 9876,
               sessionId: "fresh-replacement",
             })
-            .where(eq(agents.id, coordinatorAgentId));
+            .where(eq(agents.id, coordinatorAgentId))
+            .then(() => undefined);
+          void Promise.allSettled([resetWrite]).then(() => {
+            settled = true;
+          });
+          await waitFor(() => settled, { message: "Reset blocked behind the StopAgent ACK" });
+          await resetWrite;
         }
         gate.release();
         await refire;
@@ -577,7 +601,7 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
         });
       } finally {
         gate.release();
-        await refire?.catch(() => undefined);
+        await Promise.allSettled([refire, resetWrite]);
         await destroyTestDatabase(pglite);
       }
     },

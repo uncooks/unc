@@ -40,7 +40,8 @@ import { cleanupTaskWorktreeEffect, cleanupTaskWorktrees } from "@/server/engine
 import { sweepWorktrees } from "@/server/engine/worktree-sweep";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
-import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
+import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { repairRecycleWedgedCleanups } from "@/server/engine/recycle-wedged-cleanup-repair";
 
 /** Ack every StopAgent the way a runtime does when a later execution of the
@@ -558,14 +559,20 @@ describe("permanent session retirement", () => {
       if (!child) throw new Error("Missing purge child");
       const writes: {
         command: Parameters<typeof sendRuntimeCommand>[1];
-        id: string | undefined;
+        id: string;
       }[] = [];
       vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
-        const ack = await acceptRuntimeCommand(...args);
-        writes.push({ command: args[1], id: args[4] });
+        const commandId = args[4];
+        if (!commandId || args[6]?.policy?.kind !== "session-purge")
+          throw new Error("Missing session purge dispatch policy or command ID");
+        const before = writes.length;
+        await runSendBoundary(args, () => {
+          writes.push({ command: args[1], id: commandId });
+        });
+        if (writes.length !== before + 1) throw new Error("Expected one fenced purge write");
         if (writes.length === 1)
-          throw new CommandAckRejectedError("blocked", "Pinned session is temporarily unavailable");
-        return ack;
+          throw new CommandAckRejectedError(commandId, "Pinned session is temporarily unavailable");
+        return { v: RUNTIME_PROTOCOL_VERSION, kind: "commandAck", commandId, accepted: true };
       });
       const sweep = async () => {
         const effectIds = [child.id];
