@@ -10,11 +10,23 @@ interface Position {
   key: string;
 }
 
-// Read each child against the page keys as one set. Even ORDER BY / LIMIT
-// can repeat a small-table sequential scan for every correlated outer row.
-export const remoteInboxIds = (source: SQL) => sql`SELECT id FROM integration_inbox
-  WHERE id=ANY(ARRAY(SELECT inbox_id FROM ${source}))
-    AND access_target#>>'{frozen,mode}'='remote_ingress'`;
+// A single candidate can use a direct seek. On competing pages, avoid
+// repeating a small-table scan per candidate: use the bounded snapshot
+// only if complete. Otherwise spend at most one seek per page key.
+export const completeChild = (child: SQL) =>
+  sql`EXISTS (SELECT FROM page OFFSET 1) AND (SELECT count(*) FROM ${child})<100`;
+
+export const remoteInbox = (id: SQL) => sql`(SELECT id=${id}
+    AND access_target#>>'{frozen,mode}'='remote_ingress'
+  FROM integration_inbox WHERE id>=${id} ORDER BY id LIMIT 1)`;
+
+export const remoteInboxIds = (source: SQL) => sql`
+  WITH sample AS MATERIALIZED (
+    SELECT id,access_target#>>'{frozen,mode}' AS mode FROM integration_inbox LIMIT 100)
+  SELECT inbox_id FROM ${source} s WHERE CASE WHEN ${completeChild(sql`sample`)}
+    THEN s.inbox_id IN (SELECT id FROM sample WHERE mode='remote_ingress')
+    ELSE ${remoteInbox(sql`s.inbox_id`)}
+  END`;
 
 /** Limit the indexed range before any cross-table checks. A short tail
  * can wrap once within the same budget, even if the cursor row disappeared. */
@@ -33,34 +45,38 @@ export function stagedRepairPage(source: {
   return async (db: AppDb, limit: number, signal?: AbortSignal) => {
     const start = positions.get(db);
     const ids: string[] = [];
-    let remaining = 100;
     let next: Position | undefined;
-    for (const wrap of [false, true]) {
-      if (!remaining || ids.length >= limit || (wrap && !start)) break;
-      signal?.throwIfAborted();
-      const range = !start
-        ? sql``
-        : wrap
-          ? sql`AND (${order}) <= (${bound(start)})`
-          : sql`AND (${order}) > (${bound(start)})`;
-      const { rows } = await db.execute<{ id: string; key: string; eligible: boolean }>(sql`
-        WITH page AS MATERIALIZED (
-          SELECT id, ${source.fields}, ${key ?? sql`id`} AS sort_key FROM ${table}
-          WHERE ${predicate} ${range} ORDER BY ${order} LIMIT ${remaining})
-        ${source.children ?? sql.empty()}
-        SELECT page.id, page.sort_key::text AS key, (${eligible}) AS eligible
-        FROM page
-        ORDER BY page.sort_key, page.id`);
-      for (const row of rows) {
-        next = { id: row.id, key: row.key };
-        remaining--;
-        if (row.eligible) ids.push(row.id);
-        if (ids.length >= limit) break;
-      }
+    signal?.throwIfAborted();
+    const fields = sql`id, ${source.fields}, ${key ?? sql`id`} AS sort_key`;
+    // Tail and wrap share one snapshot and one eligibility pass. The
+    // wrap never opens if the tail has filled the page.
+    const ranges = start
+      ? sql`tail AS MATERIALIZED (
+          SELECT ${fields} FROM ${table}
+          WHERE ${predicate} AND (${order}) > (${bound(start)})
+          ORDER BY ${order} LIMIT 100),
+        page AS MATERIALIZED (
+          SELECT *,false AS wrapped FROM tail UNION ALL
+          (SELECT ${fields},true AS wrapped FROM ${table}
+            WHERE ${predicate} AND (${order}) <= (${bound(start)})
+            ORDER BY ${order} LIMIT (100-(SELECT count(*) FROM tail))))`
+      : sql`page AS MATERIALIZED (
+          SELECT ${fields},false AS wrapped FROM ${table}
+          WHERE ${predicate} ORDER BY ${order} LIMIT ${100})`;
+    const { rows } = await db.execute<{ id: string; key: string; eligible: boolean }>(sql`
+      WITH ${ranges}
+      ${source.children ?? sql.empty()}
+      SELECT page.id, page.sort_key::text AS key, (${eligible}) AS eligible
+      FROM page
+      ORDER BY page.wrapped, page.sort_key, page.id`);
+    for (const row of rows) {
+      next = { id: row.id, key: row.key };
+      if (row.eligible) ids.push(row.id);
+      if (ids.length >= limit) break;
     }
     signal?.throwIfAborted();
     if (positions.get(db) === start) {
-      if (next && (!remaining || ids.length >= limit)) positions.set(db, next);
+      if (next && (rows.length === 100 || ids.length >= limit)) positions.set(db, next);
       else positions.delete(db);
     }
     return ids;

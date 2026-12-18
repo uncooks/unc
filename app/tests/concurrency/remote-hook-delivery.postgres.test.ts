@@ -7281,7 +7281,8 @@ describePostgres("remote webhook transport", () => {
         }
         await expect(stale).rejects.toThrow();
         const resumed = (await measureRepair(second, source + " resume", poll)).pages.get(source);
-        expect(resumed).toHaveLength(2);
+        expect(resumed).toHaveLength(1);
+        expect(resumed?.[0]?.plan["Actual Rows"]).toBe(100);
         expect(resumed?.[0]?.binds).toContain("00000000-0000-0000-0000-000000000200");
         const restart = create(first.db);
         const fresh = (
@@ -7382,6 +7383,123 @@ describePostgres("remote webhook transport", () => {
         // A raw page can outlive most of its delivery and inbox history.
         await first.query("delete from integration_inbox where occurrence_id::int>10");
         await compete("fallback", 10);
+      },
+    );
+
+    it.each([12, 150, 151, 250, 500, 10000])(
+      "staged recovery bounds first and wrapped mail and live arms with %i children",
+      async (size) => {
+        const history = await repairHistory(10001);
+        const { seedProjectFixture, insertTaskWithBaselineState } =
+          await import("../helpers/postgres-task-state");
+        const project = await seedProjectFixture(first);
+        const owners = [history.taskId];
+        for (let number = 1; number < 12; number++)
+          owners.push(await insertTaskWithBaselineState(first, project, { number }));
+        // Keep real owners. Clone the migrated child indexes on the worker
+        // connection to add unrelated states without 10k task lifecycles.
+        await second.query(`create temp table task_states (like public.task_states including all);
+          insert into task_states select * from public.task_states;
+          create temp table pending_agent_inputs (like public.pending_agent_inputs including all)`);
+        await second.query(
+          `insert into task_states(task_id,lifecycle_version,cycle,phase,plan_gate,assess_mode,
+           phase_changed_at,last_lifecycle_event_id,last_lifecycle_subject_kind)
+           select lpad(n::text,26,'0'),1,1,'setup','auto','auto',now(),'x','task'
+           from generate_series(13,$1::int) n`,
+          [size],
+        );
+        await first.query(
+          `update task_input_mailbox m set task_id=$1::jsonb->>(
+             case when i.occurrence_id::int=1 then 11 when i.occurrence_id::int<=75 then 1 else 2+i.occurrence_id::int%9 end),
+           sequence=i.occurrence_id::int,presentation='{"obligation":{}}'
+           from integration_inbox i where m.delivery_id=i.id and i.occurrence_id::int<=105`,
+          [JSON.stringify(owners)],
+        );
+        await first.query(
+          `update integration_inbox set access_target='{"frozen":{"mode":"remote_ingress"}}' where occurrence_id::int<=105`,
+        );
+        await installRepairIndexes(first);
+        const db = second.db;
+        const job = createStagedForgeMailboxJob(db);
+        const setup = size === 12 || size === 151;
+        const poll = async (name: "first" | "wrap" | "single") => {
+          await second.query("analyze task_states; analyze pending_agent_inputs");
+          const reached = await measureRepair(second, "10000 fanout " + size + " " + name, () =>
+            job.claim(db, { limit: 1 }),
+          );
+          const pages = must(reached.pages.get("mail"), "mail pages");
+          expect(pages).toHaveLength(1);
+          const page = must(pages[0], "page");
+          expect(page.plan["Actual Rows"]).toBe(100);
+          const scans = nodes(page.plan).filter((node) => node["Actual Loops"] > 0);
+          expect(scans.some((node) => node["Relation Name"] === "task_states")).toBe(true);
+          if (!setup || name === "single" || (name === "wrap" && size === 12))
+            expect(scans.some((node) => node["Relation Name"] === "pending_agent_inputs")).toBe(
+              true,
+            );
+          if (name === "wrap") {
+            expect(page.binds).toContain("100");
+            const append = must(
+              nodes(page.plan).find(
+                (n) => n["Node Type"] === "Append" && n["Subplan Name"] === "CTE page",
+              ),
+              "combined page",
+            );
+            expect(append.Plans?.map((n) => n["Actual Rows"])).toEqual([5, 95]);
+          }
+          return reached;
+        };
+        const unrelated = async (count: number) => {
+          await second.query(
+            `insert into pending_agent_inputs(id,task_id,target_agent_id,payload,kind,integration_delivery_id)
+            select n::text,$1,1,'other','integration_delivery',gen_random_uuid() from generate_series(1,$2::int)n`,
+            [history.taskId, count],
+          );
+        };
+        if (setup) {
+          await second.query("update task_states set phase='setup'");
+          await unrelated(size);
+        } else {
+          await second.query("update task_states set phase='plan'");
+          await second.query(`insert into pending_agent_inputs(id,task_id,target_agent_id,payload,kind,integration_delivery_id)
+            select id::text,task_id,1,'existing','integration_delivery',delivery_id from task_input_mailbox where sequence>0`);
+          await unrelated(size - 105);
+        }
+        expect((await poll("first")).result).toEqual([]);
+        // Repeat the all-setup 5+95 miss before opening just one slot.
+        const single = size === 151;
+        if (single) {
+          expect((await poll("wrap")).result).toEqual([]);
+          await second.query("update task_states set phase='plan' where task_id=$1", [
+            must(owners[11], "single owner"),
+          ]);
+        } else {
+          await second.query("update task_states set phase='plan'; truncate pending_agent_inputs");
+          await unrelated(size);
+        }
+        const wrapped = await poll(single ? "single" : "wrap");
+        expect(wrapped.result).toHaveLength(1);
+        const updates = wrapped.plans.filter((p) =>
+          /UPDATE task_input_mailbox m SET due_at/i.test(p.sql),
+        );
+        expect(updates).toHaveLength(single ? 1 : 32);
+        for (const update of updates) {
+          for (const child of ["pending_agent_inputs", "task_states"])
+            expect(
+              nodes(update.plan).some((n) => n["Relation Name"] === child && n["Actual Loops"] > 0),
+              child,
+            ).toBe(true);
+        }
+        expect(
+          await first.query(
+            "select sequence::int from task_input_mailbox where due_at is not null or claim_token is not null order by sequence",
+          ),
+        ).toEqual(
+          (single
+            ? [1]
+            : [...Array.from({ length: 27 }, (_, i) => i + 1), 101, 102, 103, 104, 105]
+          ).map((sequence) => ({ sequence })),
+        );
       },
     );
 

@@ -232,7 +232,7 @@ export async function measureRepair<T>(
         checkBounds([item], false);
     }
     for (const items of pages.values()) {
-      expect(items.length).toBeLessThanOrEqual(2);
+      expect(items).toHaveLength(1);
       expect(items.reduce((n, q) => n + q.plan["Actual Rows"], 0)).toBeLessThanOrEqual(100);
       checkBounds(items, true);
     }

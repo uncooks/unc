@@ -1,5 +1,11 @@
 import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
-import { remoteInboxIds, repairCandidate, stagedRepairPage } from "./staged-repair";
+import {
+  completeChild,
+  remoteInbox,
+  remoteInboxIds,
+  repairCandidate,
+  stagedRepairPage,
+} from "./staged-repair";
 import {
   deferUnresolvedScalarPrefix,
   retireParkedInput,
@@ -1030,19 +1036,38 @@ const stagedMailMode = (deliveryId: SQL) => sql`(SELECT i.access_target#>>'{froz
   FROM integration_inbox i WHERE i.id=(SELECT d.inbox_id FROM integration_inbox_deliveries d WHERE d.id=${deliveryId}))`;
 
 const unarmed = sql`drained_at IS NULL AND due_at IS NULL AND retry_gave_up_at IS NULL`;
-// Key before filtering status: a sparse settled index can still contain
-// a full history of dead entries after retention removes the originals.
-const deliveryPage = sql`, originals AS MATERIALIZED (
-  SELECT id,inbox_id,status FROM integration_inbox_deliveries
-  WHERE id=ANY(ARRAY(SELECT delivery_id FROM page)))`;
+// Verify equality on the result, not before ordering: an exact filter
+// can cost out the index even on a single locked recheck.
+const readyTask = (task: SQL) => sql`(SELECT task_id=${task} AND phase NOT IN ('setup','closed')
+  FROM task_states WHERE task_id>=${task} ORDER BY task_id LIMIT 1)`;
+// Only skip another task's input for the same delivery. Stop at the
+// first greater delivery key even when there is no matching input.
+const pendingInput = (row: SQL) => sql`(SELECT integration_delivery_id=${row}.delivery_id
+  FROM pending_agent_inputs
+  WHERE integration_delivery_id>=${row}.delivery_id
+    AND (integration_delivery_id IS DISTINCT FROM ${row}.delivery_id OR task_id=${row}.task_id)
+  ORDER BY integration_delivery_id LIMIT 1) IS TRUE`;
+const deliveryPage = sql`,
+  states AS MATERIALIZED (SELECT task_id,phase FROM task_states LIMIT 100),
+  inputs AS MATERIALIZED (SELECT task_id,integration_delivery_id FROM pending_agent_inputs LIMIT 100),
+  deliveries AS MATERIALIZED (SELECT id,inbox_id,status FROM integration_inbox_deliveries LIMIT 100),
+  originals AS MATERIALIZED (
+    SELECT id AS delivery_id,inbox_id FROM deliveries
+    WHERE ${completeChild(sql`deliveries`)} AND status='settled' AND id IN (SELECT delivery_id FROM page)
+    UNION ALL
+    SELECT delivery_id,(SELECT CASE WHEN id=page.delivery_id AND status='settled' THEN inbox_id END
+      FROM integration_inbox_deliveries WHERE id>=page.delivery_id ORDER BY id LIMIT 1)
+    FROM page WHERE NOT (${completeChild(sql`deliveries`)}))`;
 const eligibleMail = sql`page.claim_token IS NULL
-  AND page.task_id IN (SELECT task_id FROM task_states
-    WHERE task_id=ANY(ARRAY(SELECT task_id FROM page)) AND phase NOT IN ('setup','closed'))
-  AND page.delivery_id IN (SELECT id FROM originals
-    WHERE status='settled' AND (inbox_id IN (${remoteInboxIds(sql`originals`)})) IS TRUE)
-  AND (page.task_id,page.delivery_id) NOT IN (
-    SELECT task_id,integration_delivery_id FROM pending_agent_inputs
-    WHERE integration_delivery_id=ANY(ARRAY(SELECT delivery_id FROM page)))`;
+  AND CASE WHEN ${completeChild(sql`states`)}
+    THEN page.task_id IN (SELECT task_id FROM states WHERE phase NOT IN ('setup','closed'))
+    ELSE ${readyTask(sql`page.task_id`)} END
+  AND page.delivery_id IN (SELECT delivery_id FROM originals
+    WHERE (inbox_id IN (${remoteInboxIds(sql`originals`)})) IS TRUE)
+  AND NOT CASE WHEN ${completeChild(sql`inputs`)}
+    THEN (page.task_id,page.delivery_id) IN (
+      SELECT task_id,integration_delivery_id FROM inputs WHERE integration_delivery_id IS NOT NULL)
+    ELSE ${pendingInput(sql`page`)} END`;
 
 const mailPage = stagedRepairPage({
   table: sql`task_input_mailbox`,
@@ -1072,11 +1097,10 @@ async function armStagedMail(db: AppDb, signal?: AbortSignal) {
       await tx.execute(sql`UPDATE task_input_mailbox m SET due_at=${dbNow()}
         WHERE m.id=${id}
         AND ${unarmed} AND m.claim_token IS NULL
-        AND (SELECT phase NOT IN ('setup','closed') FROM task_states WHERE task_id=m.task_id)
-        AND (SELECT status='settled' AND (SELECT access_target#>>'{frozen,mode}'='remote_ingress'
-          FROM integration_inbox WHERE id=d.inbox_id) FROM integration_inbox_deliveries d WHERE d.id=m.delivery_id)
-        AND NOT EXISTS (SELECT FROM pending_agent_inputs p
-          WHERE p.integration_delivery_id=m.delivery_id AND p.task_id=m.task_id)`);
+        AND ${readyTask(sql`m.task_id`)}
+        AND (SELECT d.id=m.delivery_id AND d.status='settled' AND ${remoteInbox(sql`d.inbox_id`)}
+          FROM integration_inbox_deliveries d WHERE d.id>=m.delivery_id ORDER BY d.id LIMIT 1)
+        AND NOT (${pendingInput(sql`m`)})`);
     });
 }
 
