@@ -46,6 +46,7 @@ import {
   agentTooltipHasBody,
   ArtifactRow,
   taskSidebarGitSection,
+  SidebarCommitRows,
   ChildTaskRow,
   childTaskArtifactTargetId,
   childTaskLink,
@@ -977,6 +978,27 @@ describe("historical branch row", () => {
     expect(html).not.toContain("<a");
     expect(html).not.toContain("aria-busy");
     expect(html).not.toContain("animate-spin");
+  });
+
+  it("keeps local commit buttons when a conflict leaves only commit history", () => {
+    const commit: SidebarArtifact = { ...branch, type: "commit", id: "stored", title: "Fix" };
+    const git = partitionArtifacts([commit]).git;
+    expect(taskSidebarGitSection({ hasCodeRepo: false, git })).toMatchObject({ kind: "history" });
+    expect(
+      taskSidebarGitSection({ hasCodeRepo: false, git: partitionArtifacts([]).git }),
+    ).toBeNull();
+    const html = renderToStaticMarkup(
+      createElement(SidebarCommitRows, {
+        commits: git.commits,
+        expanded: false,
+        onToggle: vi.fn(),
+        onSelect: vi.fn(),
+        onCommitClick: vi.fn(),
+      }),
+    );
+    expect(html).toContain("<button");
+    expect(html).toContain('data-artifact-id="stored"');
+    expect(html).not.toContain("href=");
   });
 
   it("keeps PR and branch history after the last remote retires", () => {

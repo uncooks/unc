@@ -1164,7 +1164,7 @@ function repoWebBase(repoUrl: string): string {
   return repoUrl.replace(/\.git$/i, "").replace(/\/$/, "");
 }
 
-/** PR and pushed-branch history survive loss of checkout eligibility. */
+/** Stored Git history survives loss of checkout eligibility. */
 export function taskSidebarGitSection(input: {
   hasCodeRepo: boolean;
   git: PartitionedArtifacts["git"];
@@ -1174,7 +1174,7 @@ export function taskSidebarGitSection(input: {
   | null {
   if (input.hasCodeRepo) return { kind: "full" };
   const { branch, pr } = input.git;
-  return branch || pr ? { kind: "history", branch, pr } : null;
+  return branch || pr || input.git.commits.length > 0 ? { kind: "history", branch, pr } : null;
 }
 
 /**
@@ -2701,15 +2701,25 @@ function TaskRightSidebar() {
     const target = childTaskArtifactTargetId(a.refData);
     return target === null || !listedChildIds.has(target);
   });
-  // Newest commit first. `partitionArtifacts` keeps the chronological order the
-  // commit history reads in; this section is read from the latest work back.
-  const commitsNewestFirst = [...partitioned.git.commits].reverse();
+  const commitRows = (
+    <SidebarCommitRows
+      commits={partitioned.git.commits}
+      expanded={commitsExpanded}
+      onToggle={() => {
+        setCommitsExpanded((v) => !v);
+      }}
+      onSelect={openArtifact}
+      onCommitClick={(artifactId) => {
+        if (diffDrawerCtx && projectId && taskId) {
+          diffDrawerCtx.openCommit({ projectId, taskId, artifactId });
+        }
+      }}
+    />
+  );
   // The Git title's Task review counts the task's commits unfiltered, like
   // `coordinatorChanges`: the chat filter only narrows what the rows show.
   const taskHasCommits =
     partitionArtifacts(visibleSidebarArtifacts(artifactList)).git.commits.length > 0;
-  const headCommits = commitsNewestFirst.slice(0, SIDEBAR_SECTION_HEAD);
-  const tailCommits = commitsNewestFirst.slice(SIDEBAR_SECTION_HEAD);
   const filteredTodos = (todoData ?? [])
     .filter((t) => !(t.kind === "question" && t.targetType === "user"))
     .filter((t) => {
@@ -3514,7 +3524,7 @@ function TaskRightSidebar() {
           );
         })()}
 
-      {/* Git actions/artifacts only apply to code deliverables backed by a repository. */}
+      {/* Only a bound code task gets live Git controls. */}
       {!!data && gitSection?.kind === "full" && (
         <section>
           <div className="flex items-center justify-between mb-1.5">
@@ -3790,46 +3800,7 @@ function TaskRightSidebar() {
                 historicalBranchOwner={projectId && taskId ? { projectId, taskId } : null}
               />
             )}
-            {headCommits.map((a) => (
-              <ArtifactRow
-                key={a.id}
-                artifact={a}
-                onSelect={openArtifact}
-                onCommitClick={(artifactId) => {
-                  if (diffDrawerCtx && projectId && taskId) {
-                    diffDrawerCtx.openCommit({ projectId, taskId, artifactId });
-                  }
-                }}
-                gitProvider={projectGit?.gitProvider ?? null}
-                repoUrl={projectGit?.repoUrl ?? null}
-              />
-            ))}
-            {/* Between head and tail: expanding adds older commits BELOW
-                      the row you clicked, never above it. */}
-            <SectionMoreRow
-              testId="sidebar-commits-more"
-              noun="older"
-              hiddenCount={tailCommits.length}
-              open={commitsExpanded}
-              onToggle={() => {
-                setCommitsExpanded((v) => !v);
-              }}
-            />
-            {commitsExpanded &&
-              tailCommits.map((a) => (
-                <ArtifactRow
-                  key={a.id}
-                  artifact={a}
-                  onSelect={openArtifact}
-                  onCommitClick={(artifactId) => {
-                    if (diffDrawerCtx && projectId && taskId) {
-                      diffDrawerCtx.openCommit({ projectId, taskId, artifactId });
-                    }
-                  }}
-                  gitProvider={projectGit?.gitProvider ?? null}
-                  repoUrl={projectGit?.repoUrl ?? null}
-                />
-              ))}
+            {commitRows}
           </div>
         </section>
       )}
@@ -3859,6 +3830,7 @@ function TaskRightSidebar() {
                 historicalBranchOwner={projectId && taskId ? { projectId, taskId } : null}
               />
             )}
+            {commitRows}
           </div>
         </section>
       )}
@@ -4966,6 +4938,46 @@ type ArtifactRowLinks = Pick<
   ComponentProps<typeof ArtifactRow>,
   "onSelect" | "onOpenViewer" | "gitProvider" | "repoUrl"
 >;
+
+/** Local diffs need only the stored artifact. External opens are verified by the drawer. */
+export function SidebarCommitRows({
+  commits,
+  expanded,
+  onToggle,
+  onSelect,
+  onCommitClick,
+}: {
+  commits: SidebarArtifact[];
+  expanded: boolean;
+  onToggle: () => void;
+} & Pick<ComponentProps<typeof ArtifactRow>, "onSelect" | "onCommitClick">) {
+  // The partition is chronological; leave the latest work above the disclosure.
+  const newestFirst = [...commits].reverse();
+  const older = newestFirst.slice(SIDEBAR_SECTION_HEAD);
+  const renderCommit = (artifact: SidebarArtifact) => (
+    <ArtifactRow
+      key={artifact.id}
+      artifact={artifact}
+      onSelect={onSelect}
+      onCommitClick={onCommitClick}
+      gitProvider={null}
+      repoUrl={null}
+    />
+  );
+  return (
+    <>
+      {newestFirst.slice(0, SIDEBAR_SECTION_HEAD).map(renderCommit)}
+      <SectionMoreRow
+        testId="sidebar-commits-more"
+        noun="older"
+        hiddenCount={older.length}
+        open={expanded}
+        onToggle={onToggle}
+      />
+      {expanded && older.map(renderCommit)}
+    </>
+  );
+}
 
 /** A stored-file section (Screenshots, Files): the tail folds past five rows. */
 export function SidebarFileArtifactsSection({

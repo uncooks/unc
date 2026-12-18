@@ -20,6 +20,7 @@ const harness = await vi.hoisted(async () => {
   return shallowHooks();
 });
 const fakes = vi.hoisted(() => ({
+  openCommit: vi.fn(),
   update: vi.fn(),
   setTaskKind: vi.fn(),
   setWorkflowId: vi.fn(),
@@ -105,7 +106,9 @@ vi.mock("@/hooks/use-task-entity-cache", () => ({
 }));
 vi.mock("@/hooks/use-task-heavy-slices", () => ({
   useTaskHeavySlices: () => ({
+    repository: sidebarBound ? { bound: true } : null,
     data: {
+      artifacts: sidebarArtifacts,
       task,
       workflowList: workflows,
       taskState: { phase, availableActions: [] },
@@ -146,7 +149,9 @@ vi.mock("@/components/ui/sidebar", () => ({
   useRightSidebar: () => ({ setAvailable: vi.fn(), selectedSubagent: null }),
 }));
 vi.mock("@/contexts/unc-link", () => ({ useUncLink: () => null }));
-vi.mock("@/contexts/diff-drawer", () => ({ useDiffDrawerContext: () => null }));
+vi.mock("@/contexts/diff-drawer", () => ({
+  useDiffDrawerContext: () => ({ openCommit: fakes.openCommit }),
+}));
 vi.mock("@/contexts/task-ui-events", () => ({
   useTaskUiEventsContext: () => ({ events: [], filterAgentId: null }),
 }));
@@ -297,7 +302,12 @@ vi.mock("@/components/providers", () => {
   };
 });
 
-import { AppSidebarRight, GoalModeSections } from "@/components/app-sidebar-right";
+import {
+  AppSidebarRight,
+  GoalModeSections,
+  SidebarCommitRows,
+  type SidebarArtifact,
+} from "@/components/app-sidebar-right";
 import { trpc } from "@/components/providers";
 import { TaskSetupView } from "@/components/task-setup-view";
 import {
@@ -499,6 +509,8 @@ const initial = {
   startMode: "plan" as "plan" | "direct",
 };
 let task = initial;
+let sidebarBound = true;
+let sidebarArtifacts: SidebarArtifact[] = [];
 let replacementStart: { branch: string; headSha: string } | null = null;
 let goalChildCoordinatorConfig: AgentConfig | null = null;
 let loadedWorkflows = workflows;
@@ -638,6 +650,8 @@ beforeEach(() => {
   Object.assign(route, scope);
   access.canEditSettings = true;
   task = { ...initial, workerAgentOverrides: {} };
+  sidebarBound = true;
+  sidebarArtifacts = [];
   replacementStart = null;
   goalChildCoordinatorConfig = null;
   loadedWorkflows = workflows;
@@ -5766,6 +5780,37 @@ describe("repository pair in a project with remotes", () => {
     await ui.settle();
     expect(fakes.update.mock.calls).toEqual([[{ ...scope, baseBranch: "develop" }]]);
   });
+});
+
+it("keeps the task commit drawer after a pin conflict despite a healthy project default", () => {
+  phase = "execute";
+  task = { ...task, deliveryCode: "required" };
+  sidebarArtifacts = [
+    {
+      id: "stored",
+      type: "commit",
+      title: "Fix",
+      refData: { sha: "a".repeat(40) },
+      prNumber: null,
+      prUrl: null,
+      seq: 1,
+      agentId: 1,
+      createdAt: new Date(),
+    },
+  ];
+  const frame = harness.mount();
+  const rows = () => {
+    const view = frame(() => callChild(AppSidebarRight()));
+    return jsxNodes<ComponentProps<typeof SidebarCommitRows> & { children?: ReactNode }>(view).find(
+      ({ type }) => type === SidebarCommitRows,
+    )?.props;
+  };
+  expect(rows()?.commits).toEqual(sidebarArtifacts);
+  sidebarBound = false;
+  const retained = rows();
+  expect(retained?.commits).toEqual(sidebarArtifacts);
+  retained?.onCommitClick?.("stored");
+  expect(fakes.openCommit).toHaveBeenCalledExactlyOnceWith({ ...scope, artifactId: "stored" });
 });
 
 describe("sidebar validation effort", () => {
