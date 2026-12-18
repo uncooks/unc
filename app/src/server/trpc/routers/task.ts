@@ -55,12 +55,14 @@ import { ulid } from "ulid";
 import {
   artifacts,
   events,
+  members,
   plans,
   projectTaskCardCounters,
   projectLoops,
   projectSubscriptions,
   projects,
   resultAttempts,
+  taskParticipants,
   taskPlanCycleClaims,
   taskResults,
   taskStates,
@@ -130,7 +132,11 @@ import {
   type CreateTaskWithLifecycleInput,
 } from "@/server/task-state/create";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
-import { commitTaskCardMutation } from "@/server/task-state/card-publication";
+import {
+  commitOptionalTaskCardMutation,
+  commitTaskCardMutation,
+} from "@/server/task-state/card-publication";
+import { OwnerContext } from "@/server/task-state/owner-context";
 import {
   armCommitArtifactReconcileForBaseChange,
   reconcileBaseBranch,
@@ -1589,6 +1595,115 @@ const taskCrudRouter = router({
         },
       );
       return updated;
+    }),
+
+  /**
+   * Reassign a setup task's owner: the account member it runs as. Moves
+   * `tasks.created_by` and the `owner` participant row together; the previous
+   * owner stays a participant. Same reach as the other setup identity edits:
+   * any member who can see the task, only while it is in setup.
+   *
+   * Lock order is the new owner's membership (`FOR SHARE`), then the task — the
+   * order `member.remove` takes — so a concurrent removal either commits first
+   * and the reassignment is refused, or waits for it.
+   */
+  setOwner: protectedProcedure
+    .input(
+      z.object({
+        projectId: z.string().min(1),
+        taskId: z.string().min(1),
+        userId: z.string().min(1),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      const actorId = ctx.session.user.id;
+      const project = await getProjectForUser(ctx.db, actorId, input.projectId);
+      const visible = and(
+        taskVisibleToUserSql(actorId),
+        eq(tasks.id, input.taskId),
+        eq(tasks.projectId, input.projectId),
+      );
+      const [existing] = await ctx.db.select({ id: tasks.id }).from(tasks).where(visible).limit(1);
+      if (!existing) throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+      const result = await commitOptionalTaskCardMutation(
+        ctx.db,
+        {
+          taskId: input.taskId,
+          projectId: input.projectId,
+          writerKind: "task",
+          entitySources: ["tasks.created_by", "task_participants"],
+          signals: [{ tag: "taskChanged" }, { tag: "taskListChanged" }],
+          beforeTaskLock: async (tx) => {
+            const [member] = await tx
+              .select({ id: members.id })
+              .from(members)
+              .where(
+                and(
+                  eq(members.organizationId, project.accountId),
+                  eq(members.userId, input.userId),
+                ),
+              )
+              .limit(1)
+              .for("share");
+            if (!member)
+              throw new TRPCError({
+                code: "BAD_REQUEST",
+                message: "The new owner is not a member of this organization",
+              });
+          },
+        },
+        async (tx) => {
+          const [task] = await tx.select().from(tasks).where(visible).limit(1).for(TASK_ROW_LOCK);
+          if (!task) throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+          const state = await resolveTaskState(tx, task.id);
+          if (state?.phase !== "setup") {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: `Task is in ${state?.phase ?? "an unknown phase"}; its owner can only change during setup`,
+            });
+          }
+          if (
+            !canEditTaskIdentity({
+              kind: task.kind,
+              phase: state.phase,
+              goalTaskId: task.goalTaskId,
+              parentTaskId: task.parentTaskId,
+              integrationOriginChannelKey: task.integrationOriginChannelKey,
+            })
+          ) {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: `Cannot change the owner of this ${task.kind} task`,
+            });
+          }
+          if (task.createdBy === input.userId) return { changed: false, value: undefined };
+          await tx.update(tasks).set({ createdBy: input.userId }).where(eq(tasks.id, task.id));
+          OwnerContext.bound(tx)?.patch(tx, "task", task.id, { createdBy: input.userId });
+          await tx
+            .insert(taskParticipants)
+            .values({ taskId: task.id, userId: input.userId, role: "owner" })
+            .onConflictDoUpdate({
+              target: [taskParticipants.taskId, taskParticipants.userId],
+              set: { role: "owner" },
+            });
+          await tx
+            .update(taskParticipants)
+            .set({ role: "participant" })
+            .where(
+              and(
+                eq(taskParticipants.taskId, task.id),
+                eq(taskParticipants.userId, task.createdBy),
+              ),
+            );
+          await recordHumanTaskAction(tx, {
+            taskId: task.id,
+            userId: actorId,
+            task: { id: task.id, createdBy: input.userId },
+          });
+          return { changed: true, value: undefined };
+        },
+      );
+      return { changed: result.changed };
     }),
 
   /**

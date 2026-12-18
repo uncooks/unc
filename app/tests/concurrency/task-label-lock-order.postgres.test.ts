@@ -4,6 +4,9 @@
  * stops at a known point: whichever writer reaches the label first wins, the
  * other waits on the label, and neither deadlocks. The task ends unlabeled
  * with every committed change on its card journal.
+ *
+ * `task.setOwner` takes the new owner's membership FOR SHARE before the task,
+ * so a membership removal that holds the row first makes it wait, then refuse.
  */
 import { afterAll, beforeAll, expect, it } from "vitest";
 import { taskRouter } from "@/server/trpc/routers/task";
@@ -160,5 +163,45 @@ describePostgres("task label lock order", () => {
     expect(after.labelId).toBeNull();
     expect(after.journal).toBe(before.journal + 1);
     await Promise.all([holder.end(), setter.end(), deleter.end()]);
+  }, 120_000);
+
+  it("a setOwner that reaches a membership being removed waits, then refuses the new owner", async () => {
+    taskNumber += 1;
+    const taskId = await insertTaskWithBaselineState(seed, fixture, {
+      number: taskNumber,
+      slug: `owner-race-${String(taskNumber)}`,
+    });
+    const peerId = `peer-${crypto.randomUUID()}`;
+    const memberId = `member-${peerId}`;
+    await seed.query(`INSERT INTO users (id, name, email) VALUES ($1, $1, $2)`, [
+      peerId,
+      `${peerId}@example.com`,
+    ]);
+    await seed.query(
+      `INSERT INTO members (id, organization_id, user_id, role, created_at)
+       VALUES ($1, $2, $3, 'member', now())`,
+      [memberId, fixture.accountId, peerId],
+    );
+    const remover = await env.session("member removal");
+    const setter = await env.session("setOwner");
+
+    await remover.query("BEGIN");
+    await remover.query("SELECT id FROM members WHERE id = $1 FOR UPDATE", [memberId]);
+    const setRun = taskRouter
+      .createCaller(ctxFor(setter, fixture))
+      .setOwner({ projectId: fixture.projectId, taskId, userId: peerId });
+    await env.waitUntilBlocked(setter);
+    const setRejected = expect(setRun).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await remover.query("DELETE FROM members WHERE id = $1", [memberId]);
+    await remover.query("COMMIT");
+    await setRejected;
+
+    expect(
+      await env.readCommitted<{ created_by: string }>(
+        `SELECT created_by FROM tasks WHERE id = $1`,
+        [taskId],
+      ),
+    ).toEqual([{ created_by: fixture.userId }]);
+    await Promise.all([remover.end(), setter.end()]);
   }, 120_000);
 });

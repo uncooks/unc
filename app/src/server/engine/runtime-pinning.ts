@@ -483,8 +483,8 @@ export function runtimeMatchesTaskOwner(
 }
 
 /**
- * A task's immutable placement owner, when the caller already read it;
- * `accountId` is its project's account.
+ * A task's placement owner, when the caller already read it; `accountId` is
+ * its project's account. The owner changes only during setup.
  */
 export type TaskOwnership = { id: string; accountId?: string } & Pick<
   typeof tasks.$inferSelect,
