@@ -50,10 +50,8 @@ export function remoteSurfaces(procedures: Readonly<Record<string, object>>): Re
  * UI, not a write fence: retiring the scalar Git procedures at the same offline
  * switch is what fences writes.
  */
-export const remoteCutoverRouter = router({
-  surfaces: protectedProcedure.query(async (): Promise<RemoteSurfaces> => {
-    // Lazy: the served router imports this one.
-    const { appRouter } = await import("@/server/trpc/router");
-    return remoteSurfaces(appRouter._def.procedures);
-  }),
-});
+export function createRemoteCutoverRouter(procedures: () => Readonly<Record<string, object>>) {
+  return router({
+    surfaces: protectedProcedure.query(() => remoteSurfaces(procedures())),
+  });
+}

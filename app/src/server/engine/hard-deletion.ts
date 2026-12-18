@@ -557,26 +557,41 @@ export function createHardDeletionCompletionJob(
   db: AppDb,
   remoteHooks?: RemoteHookHardDeletion,
   bind?: (row: HardDeletionRequestRow) => RemoteHookHardDeletion,
-): DueWorkJob<{ row: HardDeletionRequestRow; now?: Date }> {
-  const claim = defineDueClaim({
-    ...hardDeletionRequestColumns,
-    name: "hard-deletion-completion",
-    extraPredicate: bind
-      ? and(
-          isNull(hardDeletionRequests.blockedReason),
+) {
+  const defineClaim = (target?: HardDeletionTarget) =>
+    defineDueClaim({
+      ...hardDeletionRequestColumns,
+      name: "hard-deletion-completion",
+      extraPredicate: and(
+        isNull(hardDeletionRequests.blockedReason),
+        bind &&
           sql`(${hardDeletionRequests.kind}='account' OR NOT EXISTS (SELECT FROM accounts a WHERE a.id=${hardDeletionRequests.accountId} and a.deletion_started_at is not null))`,
-        )
-      : isNull(hardDeletionRequests.blockedReason),
-  });
+        target && eq(hardDeletionRequests.accountId, target.accountId),
+        target && eq(hardDeletionRequests.kind, target.kind),
+        target &&
+          eq(
+            hardDeletionRequests.id,
+            target.kind === "account" ? target.accountId : target.projectId,
+          ),
+      ),
+    });
+  const claim = defineClaim();
   return {
     planCases: () => claim.planCases(),
     name: "hard-deletion-completion",
     pollMs: 2000,
     concurrency: 2,
-    claim: async (connection, { limit, now }) =>
-      (await claimDueRows(connection, claim, { limit, now, leaseMs: COMPLETION_LEASE_MS })).map(
-        (row) => ({ row, now }),
-      ),
+    claim: async (
+      connection,
+      { limit, now, target }: { limit: number; now?: Date; target?: HardDeletionTarget },
+    ) =>
+      (
+        await claimDueRows(connection, target ? defineClaim(target) : claim, {
+          limit,
+          now,
+          leaseMs: COMPLETION_LEASE_MS,
+        })
+      ).map((row) => ({ row, now })),
     run: ({ row }) => completeHardDeletionRequest(db, row, bind ? bind(row) : remoteHooks),
     complete: async ({ row, now }, outcome) => {
       if (bind) return;
@@ -588,7 +603,7 @@ export function createHardDeletionCompletionJob(
         outcome,
       });
     },
-  };
+  } satisfies DueWorkJob<{ row: HardDeletionRequestRow; now?: Date }>;
 }
 
 /** Pending request states for list reads, keyed by project or account id. */

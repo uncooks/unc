@@ -1,3 +1,4 @@
+import { remoteHookDelivery } from "./remote-hook-delivery";
 import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
 import { replyDeletionDemand } from "@/server/integrations/forge/deletion-replies";
 import { accountDeletionProcedure } from "@/server/trpc/routers/account";
@@ -127,7 +128,9 @@ function composeAutomation<W, P>(db: AppDb, owner: RemoteDeletionOwner<W, P>) {
   const remove = createRemoteHookCleanupJob(db, cleanup.worker);
   const idle = repositoryIdlePoll(hookDemand);
   return {
-    router: createProjectRemotesRouter((tx, ref) => owner.pending(tx, ref)),
+    router: createProjectRemotesRouter(
+      async (tx, ref) => (await remoteHookDelivery.hasPending(tx, ref)) || owner.pending(tx, ref),
+    ),
     deletion: { ...deletion, procedures },
     registration,
     cleanup,

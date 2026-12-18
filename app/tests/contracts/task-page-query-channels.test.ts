@@ -38,6 +38,16 @@ const resource = (reason: string): QueryChannel => ({ category: "non-task-resour
  * timer, or local owner responsible for changing an already-open view.
  */
 const QUERY_CHANNELS = {
+  // A different admin's projectChanged signals don't refresh PAT grants or remove list rows.
+  "accountGitPat.get": resource(
+    "Token detail refetches on open, confirms after local writes and retries, and refetches on /ws/user reconnect.",
+  ),
+  "accountGitPat.list": resource(
+    "Integrations updates or invalidates the account list after local token changes; /ws/user reconnect refetches it.",
+  ),
+  "accountGitPat.previewImpact": resource(
+    "Access and repository editors fetch fresh impact for each proposed selection before confirmation.",
+  ),
   "accountGithubApp.installStatus": resource(
     "Onboarding and installation settings refetch on remount after create, link and install redirects.",
   ),
@@ -65,6 +75,36 @@ const QUERY_CHANNELS = {
   ),
   "project.repositoryCoverage": resource(
     "Repository forms change the query key after the typed URL settles for 400ms.",
+  ),
+  "projectRemotes.coverage": live(
+    "Repository forms re-key by URL and refetch on mount, focus, Retry and verification denial.",
+    "Without a user socket, onboarding refreshes on GitLab bot setup, GitHub App return, successful Connect in the existing-installation chooser and browser connectivity recovery.",
+    "projectListChanged and /ws/user reconnect cover both scopes.",
+    "Remote write settlement and ordinary projectChanged refresh only project-scoped URLs, not New Project.",
+  ),
+  "projectRemotes.get": live(
+    "Remote settings settle writes by invalidation or a confirmed readback for the project.",
+    "projectChanged, projectListChanged and /ws/user reconnect",
+  ),
+  "projectRemotes.list": live(
+    "Project creation and remote write settlement invalidate the account list.",
+    "projectChanged, projectListChanged and /ws/user reconnect",
+  ),
+  "projectRemotes.hookStatus": live(
+    "Webhook actions and Check again publish the confirmed remote status.",
+    "Ordinary projectChanged, projectListChanged, runtimeChanged, workflowChanged, roleChanged and /ws/user reconnect",
+  ),
+  "projectRemotes.forgeAutomation": live(
+    "Forge actions invalidate account peers and confirm the selected remote's status.",
+    "Ordinary projectChanged, projectListChanged, runtimeChanged, workflowChanged, roleChanged and /ws/user reconnect",
+  ),
+  "projectRemotes.removalPreflight": live(
+    "The dialog checks on open, recovery and Check again; only retiring rows watch ordinary projectChanged and projectListChanged.",
+    "The answer is dialog state, not a cached query refreshed on reconnect.",
+  ),
+  // Remove with the last procedure-selection caller at activation.
+  "remoteCutover.surfaces": resource(
+    "Forms read the served groups on mount, focus, Retry and reconnect, recheck before dispatch and invalidate on missing procedures.",
   ),
   "account.listDeletionOutcomes": resource("Account settings fetch deletion outcomes on mount."),
   "project.listDeletionOutcomes": resource(
@@ -274,6 +314,10 @@ const QUERY_CHANNELS = {
   "task.loadPreviousSession": resource("The chat view fetches an explicit prior session."),
   "task.planSlice": lazySlice("plans"),
   "task.projectSetupSlice": lazySlice("projectSetup"),
+  "task.repositorySetup": live(
+    "A newer card revision invalidates the task's setup; the editor rechecks on conflict, Retry and before guarded actions.",
+    "projectChanged resets the project's reads (identity conflict only invalidates); projectListChanged and /ws/user reconnect reset all.",
+  ),
   "task.relatedChain": resource(
     "Related-chain views fetch this when the loaded task rows miss an ancestor.",
   ),

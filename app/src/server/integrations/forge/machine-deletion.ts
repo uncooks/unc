@@ -16,11 +16,13 @@ import { forgeCiPayloadSchema } from "./contracts";
 import { MACHINE_MODE, REQUEST_KEY } from "./machine-inbox";
 import {
   machineReceiptSchema,
+  needsMachineDelivery,
   saveMachineReceipt,
   validQueue,
   machineGuard,
 } from "./machine-progress";
 import { requestSchema } from "./request-fence";
+import { tagEvidenceNeededSql, tagStages } from "./tag-stage";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "./staged-fact-namespace";
 
 export async function drainMachine(tx: Tx, account: string, ids: string[]) {
@@ -182,7 +184,10 @@ export async function drainMachine(tx: Tx, account: string, ids: string[]) {
       .where(eq(inbox.id, i.id));
     await tx
       .update(work)
-      .set({ candidates, ...(!finished ? { dueAt: sql`clock_timestamp()` } : {}) })
+      .set({
+        candidates,
+        ...(!finished ? { dueAt: needsMachineDelivery(m) ? sql`clock_timestamp()` : null } : {}),
+      })
       .where(eq(work.id, d.id));
   }
   for (const head of affected) {
@@ -237,14 +242,17 @@ export async function machineSettled(tx: Tx, account: string, ids: string[]) {
         sql`${inbox.accessTarget}#>>'{frozen,completion,kind}'='handed_off' and exists(select from forge_ci_head_states h where h.account_id=${account} and h.id::text=${inbox.accessTarget}#>>'{frozen,machine,ciHint,head}')`,
       ),
     );
-  await tx
-    .delete(inbox)
-    .where(
-      and(
-        eq(inbox.accountId, account),
-        eq(inbox.connectionKey, FORGE_STAGED_FACT_CONNECTION_KEY),
-        inArray(sql`${inbox.accessTarget}#>>'{frozen,target,projectId}'`, ids),
-      ),
-    );
+  await tx.delete(inbox).where(
+    and(
+      eq(inbox.accountId, account),
+      eq(inbox.connectionKey, FORGE_STAGED_FACT_CONNECTION_KEY),
+      inArray(sql`${inbox.accessTarget}#>>'{frozen,target,projectId}'`, ids),
+      // A cancelled birth can still prove a surviving signed copy. Expiry owns it
+      // until that dependency ends; cancellation grants no delivery authority.
+      sql`(${tagStages}
+             and ${inbox.accessTarget}#>>'{frozen,completion}' is not null
+             and ${tagEvidenceNeededSql(sql`integration_inbox.id`)}) is not true`,
+    ),
+  );
   return true;
 }

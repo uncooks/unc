@@ -4,7 +4,7 @@ import type { AppDb } from "@/server/db/client";
 import { lockLiveRemoteCoverage } from "@/server/git/remote-connection";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { integrationInbox as inbox } from "@/server/db/schema";
 import { digest } from "@/server/git/legacy-authority";
 import {
@@ -370,7 +370,7 @@ export async function consumeTagStage(
   return s.refusal === "duplicate" ? "duplicate" : "admitted";
 }
 
-export async function recoverTagReservations(db: AppDb) {
+export async function recoverTagReservations(db: AppDb, id?: string) {
   const reserved = and(
     tagStages,
     sql`${inbox.accessTarget}#>>'{frozen,state}'='reserved' and ${inbox.accessTarget}#>>'{frozen,completion}' is null`,
@@ -378,7 +378,7 @@ export async function recoverTagReservations(db: AppDb) {
   for (const row of await db
     .select({ id: inbox.id, account: inbox.accountId })
     .from(inbox)
-    .where(reserved)) {
+    .where(and(reserved, id !== undefined ? eq(inbox.id, id) : undefined))) {
     await recoverRow(db, async (tx) => {
       if (!(await lockLiveRemoteCoverage(tx, row.account))) return;
       const [orphan] = await tx
@@ -433,18 +433,22 @@ export async function tagEvidenceNeeded(tx: Tx, row: typeof inbox.$inferSelect) 
     ].includes(row.eventType)
   )
     return false;
-  const result = await tx.execute(sql`
+  const result = await tx.execute(sql`select 1 where ${tagEvidenceNeededSql(sql`${row.id}`)}`);
+  return result.rows.length > 0;
+}
+
+export function tagEvidenceNeededSql(id: SQL) {
+  return sql`exists (
  select from integration_inbox original join integration_inbox s on s.account_id=original.account_id and s.provider=original.provider and s.connection_key=original.connection_key
  and s.access_target#>>'{frozen,target,origin}'=original.access_target#>>'{frozen,target,origin}'
  and s.access_target#>>'{frozen,target,forgeRepoId}'=original.access_target#>>'{frozen,target,forgeRepoId}'
  and s.payload->>'tag'=original.payload->>'tag'
- where original.id=${row.id} and (
+ where original.id=${id} and (
  s.access_target#>>'{frozen,completion}' is null
  or (s.id<>original.id and s.access_target#>>'{frozen,birth}'=original.id::text and (s.access_target#>>'{frozen,completion,retainThroughMs}')::numeric>extract(epoch from clock_timestamp())*1000)
  or exists(select from integration_inbox routed join integration_inbox_deliveries d on routed.id=d.inbox_id
  where routed.access_target#>>'{frozen,routing,tagProof,binding}'=s.id::text and
  (d.status<>'settled' or exists(select from task_input_mailbox m where m.task_id=d.task_id and
  (m.delivery_id=d.id or m.presentation#>>'{obligation,originalId}'=d.id::text) and
- (m.drained_at is null or exists(select from pending_agent_inputs p where p.task_id=m.task_id and p.integration_delivery_id=m.delivery_id)))))) limit 1`);
-  return result.rows.length > 0;
+ (m.drained_at is null or exists(select from pending_agent_inputs p where p.task_id=m.task_id and p.integration_delivery_id=m.delivery_id)))))) )`;
 }

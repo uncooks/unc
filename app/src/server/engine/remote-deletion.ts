@@ -1,3 +1,4 @@
+import { guardTagBirthsBeforeProjectCascade } from "../integrations/forge/staged-repository-facts";
 import { randomUUID } from "node:crypto";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
@@ -163,6 +164,14 @@ export function createRemoteDeletion<Work, Proof>(
           !(await owner.settled(tx, claim))
         )
           return false;
+        // Surviving signed copies must still see the departing task's evidence.
+        if (target.kind === "project")
+          await guardTagBirthsBeforeProjectCascade(tx, {
+            accountId: target.accountId,
+            projectId: target.projectId,
+            requestId: claim.requestId,
+            claimToken: claim.token,
+          });
         await current(tx, claim);
         return true;
       },
