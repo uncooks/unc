@@ -1991,11 +1991,11 @@ describe("runtime process effect dispatch", () => {
     const [beforeTask] = await db.select().from(tasks).where(eq(tasks.id, f.scaffold.taskId));
     const streamEpoch = crypto.randomUUID();
     await setRuntimeStateStream(db, f.runtime.runtimeId, { epoch: streamEpoch, sequence: 0 });
-    const context = () =>
+    const context = (authority = f.authority) =>
       testSignalContext({
         runtimeId: f.runtime.runtimeId,
-        connectionId: f.authority.connectionId,
-        sessionAuthority: f.authority,
+        connectionId: authority.connectionId,
+        sessionAuthority: authority,
         signalId: ulid(),
       });
     setTestDb(db);
@@ -2021,20 +2021,45 @@ describe("runtime process effect dispatch", () => {
             .where(eq(taskAgentResumeOwners.id, f.ownerId))
         )[0]?.stopProvenAt,
       ).toBeNull();
-      await handleRuntimeSignal(
-        {
-          type: "AgentExited",
-          agentId: String(f.scaffold.coordinator.id),
-          executionGeneration: 7,
-          spawnIncarnationId: f.effect.spawnIncarnationId ?? "missing",
-          streamEpoch,
-          stateSequence: 2,
-          exitCode: 137,
-          signal: null,
-          exitReason: "error",
-        },
-        context(),
+      const exit = {
+        type: "AgentExited",
+        agentId: String(f.scaffold.coordinator.id),
+        executionGeneration: 7,
+        spawnIncarnationId: f.effect.spawnIncarnationId ?? "missing",
+        streamEpoch,
+        stateSequence: 2,
+        exitCode: 137,
+        signal: null,
+        exitReason: "error",
+      } as const;
+      const stop = async () =>
+        (await db.select().from(taskEffects).where(eq(taskEffects.id, f.effect.id)))[0];
+      const current = sessionAuthority(
+        f.runtime.runtimeId,
+        f.authority.connectionId,
+        f.authority.activeConnectionSeq + 1,
       );
+      await connectTestRuntime(db, f.runtime.runtimeId, { session: current });
+      runtimeMocks.authority = current;
+      // The execution and connection id match; only the session sequence changed.
+      const outstanding = await stop();
+      expect(outstanding).toMatchObject({ state: "pending" });
+      await handleRuntimeSignal(exit, context());
+      expect(await stop()).toEqual(outstanding);
+      expect(
+        (
+          await db
+            .select()
+            .from(taskAgentResumeOwners)
+            .where(eq(taskAgentResumeOwners.id, f.ownerId))
+        )[0]?.stopProvenAt,
+      ).toBeNull();
+      const retained = await db.execute<{ id: number }>(
+        runtimeCommittedAgentIdsSql({ runtimeId: f.runtime.runtimeId }),
+      );
+      expect(retained.rows.map((row) => row.id)).toContain(f.scaffold.coordinator.id);
+      await handleRuntimeSignal(exit, context(current));
+      expect(await stop()).toMatchObject({ state: "succeeded", attemptState: "acked" });
       expect(
         (
           await db
@@ -2643,6 +2668,7 @@ describe("runtime process effect dispatch", () => {
         authority,
         effect.id,
         expect.any(Function),
+        undefined,
       );
       const [settled] = await db.select().from(taskEffects).where(eq(taskEffects.id, effect.id));
       expect(settled).toMatchObject({ state: "succeeded", attemptState: "acked" });

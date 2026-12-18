@@ -36,10 +36,13 @@ import * as prHooks from "@/server/git/pr-hooks";
 import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { InstallationTokenCache } from "@/server/git/github-app/installation-token-cache";
 import * as gitCredentials from "@/server/git/credentials";
-import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
+import {
+  seedPinnedGithubCredential,
+  seedVerifiedGitCoordinator,
+} from "../helpers/verified-git-execution";
 import { resolveGitCredential, setGitCredentialResolverForTests } from "@/server/git/credentials";
 import { handleRepoFetchDue, REPO_FETCH_DUE_DEADLINE_MS } from "@/server/engine/repo-fetch-due";
-import { insertProjectRemote } from "@/server/git/project-remotes";
+import { insertProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
 import { createGitProviderForProject } from "@/server/git/provider";
 import { buildSpawnGitConfig, projectGitRoute, projectRepoSelection } from "@/server/engine/repo";
 import { sendTaskFetchRepo } from "@/server/engine/repo-fetch";
@@ -3224,7 +3227,12 @@ async function fetchFixture(db: AppDb, existing?: Awaited<ReturnType<typeof setu
       executionProjectId: s.projectId,
     })
     .where(eq(agents.id, s.coordinator.id));
-  return { ...s, hint, executionRepo };
+  return {
+    ...s,
+    hint,
+    executionRepo,
+    source: sessionAuthority(s.runtimeId, `test:${s.runtimeId}`, 1),
+  };
 }
 
 describe("supervisor fetch hints", () => {
@@ -3272,7 +3280,7 @@ describe("supervisor fetch hints", () => {
           await db.update(projects).set({ repoUrl: null }).where(eq(projects.id, s.projectId));
         const resolver = vi.fn(() => Promise.reject(new Error("No fetch authority")));
         setGitCredentialResolverForTests(resolver);
-        await handleRepoFetchDue(db, s.runtimeId, s.hint);
+        await handleRepoFetchDue(db, s.source, s.hint);
         expect(resolver).not.toHaveBeenCalled();
         expect(sendRuntimeCommand).not.toHaveBeenCalled();
       } finally {
@@ -3282,6 +3290,7 @@ describe("supervisor fetch hints", () => {
   );
 
   it.each([
+    "session",
     "generation",
     "incarnation",
     "runtime",
@@ -3329,7 +3338,13 @@ describe("supervisor fetch hints", () => {
         Promise.reject(new Error("Ineligible execution resolved credentials")),
       );
       setGitCredentialResolverForTests(resolver);
-      await handleRepoFetchDue(db, reason === "runtime" ? "other-runtime" : s.runtimeId, s.hint);
+      const source =
+        reason === "runtime"
+          ? sessionAuthority("other-runtime", "wrong", 1)
+          : reason === "session"
+            ? sessionAuthority(s.runtimeId, s.source.connectionId, 2)
+            : s.source;
+      await handleRepoFetchDue(db, source, s.hint);
       expect(resolver).not.toHaveBeenCalled();
       expect(sendRuntimeCommand).not.toHaveBeenCalled();
     } finally {
@@ -3350,12 +3365,12 @@ describe("supervisor fetch hints", () => {
         const before = await db.select().from(taskEffects);
         const now = Date.now();
         clock.mockReturnValue(now);
-        await handleRepoFetchDue(db, s.runtimeId, s.hint);
+        await handleRepoFetchDue(db, s.source, s.hint);
         clock.mockReturnValue(now + 54_999);
-        await handleRepoFetchDue(db, s.runtimeId, s.hint);
+        await handleRepoFetchDue(db, s.source, s.hint);
         expect(sendRuntimeCommand).toHaveBeenCalledTimes(1);
         clock.mockReturnValue(now + 55_000);
-        await handleRepoFetchDue(db, s.runtimeId, s.hint);
+        await handleRepoFetchDue(db, s.source, s.hint);
         expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, body]) => body)).toMatchObject([
           {
             type: "FetchRepo",
@@ -3401,14 +3416,134 @@ describe("supervisor fetch hints", () => {
         await acceptRuntimeCommand(...args);
         throw new CommandAckRejectedError("test", "fetch failed");
       });
-      await expect(handleRepoFetchDue(db, s.runtimeId, s.hint)).rejects.toThrow("fetch failed");
-      await handleRepoFetchDue(db, s.runtimeId, s.hint);
+      await expect(handleRepoFetchDue(db, s.source, s.hint)).rejects.toThrow("fetch failed");
+      await handleRepoFetchDue(db, s.source, s.hint);
       expect(sendRuntimeCommand).toHaveBeenCalledTimes(2);
       expect(resolver).toHaveBeenCalledTimes(2);
       expect(vi.mocked(sendRuntimeCommand).mock.lastCall?.[1]).toMatchObject({
         gitToken: next.envelope,
       });
     } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("rejects a replaced legacy PAT at send and immediately retries with its successor", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await fetchFixture(db);
+      let replacement: Awaited<ReturnType<typeof seedProjectGitToken>> | undefined;
+      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+        replacement = await seedProjectGitToken(db, {
+          accountId: s.accountId,
+          projectId: s.projectId,
+          plaintext: "fixture-replacement",
+        });
+        return acceptRuntimeCommand(...args);
+      });
+      await expect(handleRepoFetchDue(db, s.source, s.hint)).rejects.toThrow("credential changed");
+      expect(acceptedCommands("FetchRepo")).toHaveLength(0);
+      await handleRepoFetchDue(db, s.source, s.hint);
+      expect(acceptedCommands("FetchRepo")[0]?.[1]).toMatchObject({
+        gitToken: replacement?.envelope,
+      });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it.each([
+    "pin",
+    "retirement",
+    "grant",
+    "closed",
+    "paused",
+    "invalidation",
+    "replacement",
+    "read-only",
+    "validator",
+  ] as const)("rechecks pinned %s after preparation before actual dispatch", async (change) => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const s = await fetchFixture(db);
+      const remote = await db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          accountId: s.accountId,
+          projectId: s.projectId,
+          gitProvider: s.executionRepo.gitProvider,
+          repoUrl: s.executionRepo.repoUrl,
+          origin: s.executionRepo.verifiedOwner.forgeOrigin,
+          defaultBranch: "main",
+          state: "attached",
+          forgeRepoId: s.executionRepo.verifiedOwner.repositoryId,
+        }),
+      );
+      await db
+        .update(tasks)
+        .set({ remoteId: remote.id, baseBranch: "main" })
+        .where(eq(tasks.id, s.taskId));
+      const grant = await seedPinnedGithubCredential(db, s.accountId, [remote]);
+      const scalar = vi.fn(() => Promise.reject(new Error("unexpected scalar resolution")));
+      setGitCredentialResolverForTests(scalar);
+      const sent = vi.fn();
+      let reachedFence = false;
+      vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
+        if (change === "pin")
+          await db.update(tasks).set({ baseBranch: "other" }).where(eq(tasks.id, s.taskId));
+        if (change === "retirement")
+          await db.transaction((tx) => retireProjectRemote(tx, remote, "retiring"));
+        if (change === "grant")
+          await db
+            .update(accountIntegrations)
+            .set({ coverage: [] })
+            .where(eq(accountIntegrations.id, grant));
+        if (change === "closed")
+          await db
+            .update(taskStates)
+            .set({
+              phase: "closed",
+              outcome: "success",
+              closureCause: "user",
+              finishedAt: new Date(),
+            })
+            .where(eq(taskStates.taskId, s.taskId));
+        if (change === "paused")
+          await db
+            .update(taskStates)
+            .set({ pausedAt: new Date(), pausedBy: s.userId })
+            .where(eq(taskStates.taskId, s.taskId));
+        if (change === "invalidation")
+          await db
+            .update(agents)
+            .set({ errorType: "execution_repo_invalidated" })
+            .where(eq(agents.id, s.coordinator.id));
+        if (change === "replacement")
+          await db
+            .update(agents)
+            .set({ turnIncarnationId: crypto.randomUUID() })
+            .where(eq(agents.id, s.coordinator.id));
+        if (change === "read-only")
+          await db
+            .update(agents)
+            .set({ executionRepo: { ...s.executionRepo, readOnly: true } })
+            .where(eq(agents.id, s.coordinator.id));
+        if (change === "validator")
+          await db
+            .update(roles)
+            .set({ isValidator: true })
+            .where(eq(roles.id, s.coordinatorRoleId));
+        reachedFence = true;
+        await runSendBoundary(args, sent);
+        throw new Error("unexpected send");
+      });
+      await expect(handleRepoFetchDue(db, s.source, s.hint)).rejects.toThrow();
+      expect(sendRuntimeCommand).toHaveBeenCalledTimes(1);
+      expect(reachedFence).toBe(true);
+      expect(sent).not.toHaveBeenCalled();
+      expect(scalar).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
       await destroyTestDatabase(pglite);
     }
   });
@@ -3424,14 +3559,14 @@ describe("supervisor fetch hints", () => {
           .where(eq(agents.id, s.coordinator.id));
         return acceptRuntimeCommand(...args);
       });
-      await expect(handleRepoFetchDue(db, s.runtimeId, s.hint)).rejects.toThrow(
+      await expect(handleRepoFetchDue(db, s.source, s.hint)).rejects.toThrow(
         "Repository fetch execution changed before dispatch",
       );
       await db
         .update(agents)
         .set({ executionGeneration: 2 })
         .where(eq(agents.id, s.coordinator.id));
-      await handleRepoFetchDue(db, s.runtimeId, s.hint);
+      await handleRepoFetchDue(db, s.source, s.hint);
       expect(sendRuntimeCommand).toHaveBeenCalledTimes(2);
     } finally {
       await destroyTestDatabase(pglite);
@@ -3446,33 +3581,25 @@ describe("supervisor fetch hints", () => {
         const first = await fetchFixture(db);
         const second = await fetchFixture(db, first);
         expect(second.executionRepo.repoUrl).toBe(first.executionRepo.repoUrl);
-        const credential = await resolveGitCredential(db, {
-          projectId: first.projectId,
-          op: "fetch",
-          actor: null,
-        });
-        setGitCredentialResolverForTests((_db, request) =>
-          "projectId" in request &&
-          request.projectId === first.projectId &&
-          failure === "credential"
-            ? Promise.reject(new Error("project credential rejected"))
-            : Promise.resolve(credential),
-        );
+        if (failure === "credential")
+          setGitCredentialResolverForTests(() =>
+            Promise.reject(new Error("project credential rejected")),
+          );
         if (failure === "execution") first.hint.executionGeneration += 1;
         if (failure === "credential")
-          await expect(handleRepoFetchDue(db, first.runtimeId, first.hint)).rejects.toThrow(
+          await expect(handleRepoFetchDue(db, first.source, first.hint)).rejects.toThrow(
             "project credential rejected",
           );
-        else await handleRepoFetchDue(db, first.runtimeId, first.hint);
-        await handleRepoFetchDue(db, second.runtimeId, second.hint);
+        else await handleRepoFetchDue(db, first.source, first.hint);
+        setGitCredentialResolverForTests(null);
+        await handleRepoFetchDue(db, second.source, second.hint);
         expect(sendRuntimeCommand).toHaveBeenCalledTimes(1);
         expect(vi.mocked(sendRuntimeCommand).mock.lastCall?.[1]).toMatchObject({
           type: "FetchRepo",
           agentId: second.hint.agentId,
         });
-        setGitCredentialResolverForTests(() => Promise.resolve(credential));
         first.hint.executionGeneration = 2;
-        await handleRepoFetchDue(db, first.runtimeId, first.hint);
+        await handleRepoFetchDue(db, first.source, first.hint);
         expect(sendRuntimeCommand).toHaveBeenCalledTimes(2);
       } finally {
         await destroyTestDatabase(pglite);
@@ -3624,7 +3751,7 @@ describe("coverage-backed pushes and fetches", () => {
       const f = await fetchFixture(db);
       const { fake, integrationId } = await coverWithFake(db, f);
       fake.afterIssue = () => bumpFakeAccessRevision(db, integrationId);
-      await expect(handleRepoFetchDue(db, f.runtimeId, f.hint)).rejects.toThrow(
+      await expect(handleRepoFetchDue(db, f.source, f.hint)).rejects.toThrow(
         CONNECTION_CHANGED_MESSAGE,
       );
       expect(acceptedCommands("FetchRepo")).toHaveLength(0);
