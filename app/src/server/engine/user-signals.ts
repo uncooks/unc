@@ -701,14 +701,19 @@ export async function publishProjectListChanged(
 ): Promise<void> {
   try {
     await publishUserSignal(db, accountId, { type: "projectListChanged" });
-    if (deletingProjectId)
-      await publishUserSignal(db, accountId, {
-        type: "projectDeletionChanged",
-        accountId,
-        projectId: deletingProjectId,
-      });
   } catch (err) {
     console.error("[user-signals] publishProjectListChanged failed:", err);
+  }
+
+  if (!deletingProjectId) return;
+  try {
+    await publishUserSignal(db, accountId, {
+      type: "projectDeletionChanged",
+      accountId,
+      projectId: deletingProjectId,
+    });
+  } catch (err) {
+    console.error("[user-signals] publishProjectDeletionChanged failed:", err);
   }
 }
 

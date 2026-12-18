@@ -132,6 +132,28 @@ describe("user-hub", () => {
     }
   });
 
+  it("still refreshes PAT grants when list replication fails after local delivery", async () => {
+    const accountId = "acc-1";
+    const projectId = "project-1";
+    const ws = new MockWebSocket();
+    registerTestUserSubscriber(accountId, asWs(ws));
+    const publish = vi
+      .spyOn(browserPublications(), "publish")
+      .mockRejectedValueOnce(new Error("replica unavailable"));
+    const log = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    try {
+      await publishProjectListChanged(admissionOnlyDb, accountId, projectId);
+      expect(ws.sentMessages.map(parseUserSignalJson)).toEqual([
+        { type: "projectListChanged" },
+        { type: "projectDeletionChanged", accountId, projectId },
+      ]);
+      expect(publish).toHaveBeenCalledTimes(2);
+    } finally {
+      log.mockRestore();
+      publish.mockRestore();
+    }
+  });
+
   it("registerUserSubscriber creates set on first call and returns unsubscribe", () => {
     const accountId = "acc-1";
     const ws = new MockWebSocket();
