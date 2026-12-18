@@ -18478,6 +18478,7 @@ describePostgres("account Git PAT authority races", () => {
                 headBranch: source.headBranch,
                 headSha: source.headSha,
                 repository: { provider, host: host, forgeRepoId: "41" },
+                ...(adopt && { gitlabCiScope: { status: "failure", failures: ["build"] } }),
                 ...(port &&
                   scenario === "journal-adopt" && {
                     ci_build: "running",
@@ -18569,6 +18570,13 @@ describePostgres("account Git PAT authority races", () => {
           const artifactFrames = () =>
             view?.frames.filter((frame) => frame.lazySlices.includes("artifacts"));
           const ready = await publish();
+          if (adopt) {
+            expect(view?.initial?.ciOutcomeHandoff).toBeNull();
+            expect(view?.frames.at(-1)).toMatchObject({
+              toVersion: (await view?.fresh())?.version,
+              entity: { ciOutcomeHandoff: { stage: "preparing", headSha: source.headSha } },
+            });
+          }
           if (port) {
             expect(
               await writer.query(

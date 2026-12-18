@@ -1028,8 +1028,9 @@ export async function upsertRequestArtifact(
       if (!designation) await recordTaskCardUpsert(tx, reservation.card);
       return "advanced" as const;
     }
-    await adopted(existing.id);
+    // CI-only changes need a live cursor, not the unused artifact reservation.
     if (!designation) await cancelTaskCardMutation(tx, reservation.card);
+    await adopted(existing.id);
     return null;
   }
   const id = ulid();
