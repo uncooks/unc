@@ -9272,23 +9272,90 @@ describePostgres("account Git PAT authority races", () => {
     expect(await pollState(id)).toMatchObject({ status: "settled", due: null, token: null });
   });
 
+  async function mergeableAppPoll() {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture("github", { appReader: true });
+    mockAppMint();
+    await writer.query("delete from account_integration_projects where account_integration_id=$1", [
+      f.baseline.integrationId,
+    ]);
+    const id = await armFixtureRequest(f);
+    f.hooks.mergeable = true;
+    expect(await machineTick("delivery")).toMatchObject([{ id }]);
+    f.sends.length = 0;
+    await readyPoll(id);
+    const before = await pollState(id);
+    expect(before.verdict).toBe("mergeable");
+    return { f, id, before };
+  }
+
+  it.each(["first dispatch", "401 refresh", "settlement"])(
+    "bounded Forge request App receipt contention at %s",
+    async (stage) => {
+      const { f, id, before } = await mergeableAppPoll();
+      const lockReceipt = async () => {
+        await holder.query("select id from integration_inbox_deliveries where id=$1 for update", [
+          id,
+        ]);
+      };
+      if (stage === "401 refresh") f.hooks.requestError = "unauthorized";
+      let attempts = 0;
+      f.hooks.before = async () => {
+        attempts++;
+        if (stage === "first dispatch" || (stage === "401 refresh" && attempts === 2))
+          await lockReceipt();
+      };
+      if (stage === "settlement") f.hooks.after = lockReceipt;
+
+      // Hold the real receipt until the DB-only disposition has encountered the lock.
+      const retry = makeGate();
+      using pause = vi.spyOn(contentionRetryClock, "sleep").mockImplementation(() => {
+        retry.arrive();
+        return retry.released;
+      });
+      const [start] = await writer.query<{ at: string }>("select clock_timestamp()::text as at");
+      if (!start) throw Error("missing poll start");
+      await holder.query("begin");
+      const pending = machineTick("delivery");
+      try {
+        await awaitGateBeforeSettle(retry, pending, "receipt disposition");
+        expect(pause).toHaveBeenCalledOnce();
+        expect((await pollState(id)).token).toBeTruthy();
+      } finally {
+        await holder.query("rollback");
+        retry.release();
+        await pending;
+      }
+      expect(attempts).toBe(stage === "401 refresh" ? 2 : 1);
+      const state = await pollState(id);
+      if (stage === "first dispatch") {
+        expect(f.sends).toEqual([]);
+        expect(state).toEqual(before);
+        return;
+      }
+      expect(f.sends).toEqual(["getPullRequest"]);
+      expect(state).toMatchObject({ token: null, lease: null, future: true, status: "pending" });
+      if (stage === "401 refresh") {
+        expect(state.verdict).toBe("checking");
+        expect(state.observed).toBe(before.observed);
+        expect(
+          await writer.query(
+            `select due_at - interval '30 seconds' between $2::timestamptz and clock_timestamp() as retried
+           from integration_inbox_deliveries where id=$1`,
+            [id, start.at],
+          ),
+        ).toEqual([{ retried: true }]);
+      } else {
+        expect(state.verdict).toBe("mergeable");
+        expect(state.observed).not.toBe(before.observed);
+      }
+    },
+  );
+
   it.each(["retirement", "401"])(
     "bounded Forge request App %s at the credential boundary",
     async (mode) => {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
-      const f = await pinnedFixture("github", { appReader: true });
-      mockAppMint();
-      await writer.query(
-        "delete from account_integration_projects where account_integration_id=$1",
-        [f.baseline.integrationId],
-      );
-      const id = await armFixtureRequest(f);
-      f.hooks.mergeable = true;
-      expect(await machineTick("delivery")).toMatchObject([{ id }]);
-      f.sends.length = 0;
-      await readyPoll(id);
-      const before = await pollState(id);
-      expect(before.verdict).toBe("mergeable");
+      const { f, id, before } = await mergeableAppPoll();
       const credentials = await import("@/server/git/credentials");
       const validate = credentials.validateGitCredentialEnvelope;
       using check = vi.spyOn(credentials, "validateGitCredentialEnvelope");

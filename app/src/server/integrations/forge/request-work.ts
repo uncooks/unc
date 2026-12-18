@@ -682,13 +682,14 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
     if (restarting() && committed) throw error;
     const authorityRefused =
       scheduled &&
-      !responded &&
       ((error instanceof CoverageChangedError && error.mutationUnsent) ||
         error instanceof CredentialKeyRetiredError);
+    // A busy refresh fence certifies only the second attempt unsent, not the poll.
     if (
-      restartDeferral(error) ||
-      authorityRefused ||
-      (scheduled && !responded && error instanceof Error && isRuntimeAbsentError(error))
+      (!scheduled || !responded) &&
+      (restartDeferral(error) ||
+        authorityRefused ||
+        (scheduled && error instanceof Error && isRuntimeAbsentError(error)))
     ) {
       const restore = async (tx: Tx) => {
         if (!scheduled) await guard(tx);
