@@ -18885,6 +18885,69 @@ describePostgres("account Git PAT authority races", () => {
     }
   }
 
+  it("hosted App credentials coalesce a scoped mint and cache the skew retry", async () => {
+    const ref = await attachRemote();
+    await app("90");
+    await withMintServer(
+      (n) => (n === 1 ? 401 : 200),
+      async (posts) => {
+        const prepare = (db: AppDb) => prepareRemoteCredential(db, ref, "fetch");
+        const [initial] = await Promise.all([prepare(reader.db), prepare(writer.db)]);
+        expect(posts()).toBe(2);
+        await prepare(reader.db);
+        expect(posts()).toBe(2);
+        await renewRemoteCredential(reader.db, initial);
+        await prepare(reader.db);
+        expect(posts()).toBe(3);
+      },
+    );
+  });
+
+  it.each(["project", "definition", "skew retry"])(
+    "hosted App provider reports unsent contention at %s mint fence",
+    async (mode) => {
+      const ref = await attachRemote();
+      await app("90");
+      const { runtimeId } = await createTestRuntime(writer.db, { accountId });
+      await connectTestRuntime(writer.db, runtimeId, {
+        session: registerStubRuntimeSocket(runtimeId, ["repository-bound-reads-v1"]),
+      });
+      const provider = await createRemoteProvider(reader.db, ref);
+      const retry = mode === "skew retry";
+      const { lockGitCoverageChange } = await import("@/server/git/coverage-gates");
+      const gate = makeGate();
+      await withMintServer(
+        (n) => (retry && n === 1 ? 401 : 200),
+        async (posts) => {
+          const running = provider.branchRules("main");
+          try {
+            await awaitGateBeforeSettle(gate, running, "ordinary mint DNS");
+            await holder.db.transaction(async (tx) => {
+              if (mode === "definition")
+                await tx.execute(sql`select id from account_integrations where id='90' for update`);
+              else await lockGitCoverageChange(tx, accountId, PROJECT);
+              gate.release();
+              await expect(running).rejects.toMatchObject({
+                name: "UnsentDispatchContentionError",
+                contentionKind: "55P03",
+              });
+            });
+          } finally {
+            gate.release();
+          }
+          expect(posts()).toBe(retry ? 1 : 0);
+          expect(sendRuntimeCommand).not.toHaveBeenCalled();
+          expect(await writer.db.$count(externalFailureCauses)).toBe(0);
+        },
+        async (attempt) => {
+          if (attempt !== (retry ? 2 : 1)) return;
+          gate.arrive();
+          await gate.released;
+        },
+      );
+    },
+  );
+
   const reload = {
     code: "CONFLICT",
     message: "Repository setup changed. Reload and verify again.",

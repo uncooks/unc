@@ -167,9 +167,8 @@ async function issue(
   if (candidate?.kind === "github_app") {
     const credential = await coverageSource(candidate.kind).issueCredential(db, candidate, {
       ...input,
-      mintFence:
-        input.mintFence ??
-        (anchor.projectId && anchor.remoteId && !options?.deletion
+      mintOnMiss:
+        !input.mintFence && anchor.projectId && anchor.remoteId && !options?.deletion
           ? (send) =>
               db.transaction(async (tx) => {
                 if (!anchor.projectId) throw new CoverageChangedError();
@@ -179,7 +178,7 @@ async function issue(
                 await finishRemoteFence(tx, anchor, undefined, "read", options);
                 send();
               })
-          : undefined),
+          : undefined,
       requirePush: input.op === "push",
     });
     return credential;

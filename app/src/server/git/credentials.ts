@@ -57,6 +57,7 @@ export type GitCredentialOperation =
   | "push";
 export interface GitCredentialIssueInput {
   mintFence?: import("@/server/network/public-fetch").SendFence;
+  mintOnMiss?: import("@/server/network/public-fetch").SendFence;
   targetKind?: "issue" | "pr";
   op: GitCredentialOp;
   actor: GitActor;

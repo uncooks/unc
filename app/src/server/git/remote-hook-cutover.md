@@ -111,7 +111,9 @@ the repository-aware receiver, including on original callback URLs.
 - **Intake.** Verify the App signature and retain the same signing authority at
   receipt admission. Use `receiveInstallation` inside the single receipt
   transaction. Discover attached remotes by account, provider, origin and immutable
-  repository ID, prove grants, then lock and compare the selected owners. Normalize
+  repository ID. Resolve winners before taking project gates: a PAT-only
+  attachment of the same repository is not an App recipient. Lock the selected
+  grants and owners and recheck those exact winners before writing. Normalize
   and designate from repository participants only. Keep the final reconcile
   generation write atomic: concurrent receipts can serialize on that installation
   row, not on all its project grants. Original and remote callback URLs both go to
@@ -129,7 +131,10 @@ the repository-aware receiver, including on original callback URLs.
   refusal and exhaustion do not confer permission to create or deliver.
 - **Start and transport.** Base signing reservation, provider read and settlement
   use the checkout pin. Credential issue and renewal fence installation token
-  requests. Both coordinator dispatch mark and send require the main and linked
+  requests. Ordinary App mints share the binding-scoped cache and fence each
+  cache-miss POST, including clock-skew retries. Per-reader and settings proofs
+  cannot share mints. Local pre-send contention is not a provider failure.
+  Both coordinator dispatch mark and send require the main and linked
   checkouts plus the original route, retained edits and exact destination.
   Assignment and mail recheck after task, state and input locks. Provider/reply
   sends check source and destination after lease checks. Never retain a database

@@ -1,3 +1,4 @@
+import { isLockContention } from "@/server/task-state/effects/lock-contention";
 import { appEpoch, lockCurrentBinding, type InstallationBinding } from "./installation-binding";
 import { githubAppCandidatesSql } from "../connection-candidates";
 import { and, eq } from "drizzle-orm";
@@ -37,23 +38,12 @@ export async function mintCoverageInstallationToken(
     permissions: GithubAppPermissions;
     operation: GitCredentialOperation | null;
     mintFence?: InstallationTokenOptions["mintFence"];
+    mintOnMiss?: InstallationTokenOptions["mintOnMiss"];
     fresh?: boolean;
     requirePush?: boolean;
   },
 ): Promise<InstallationToken> {
-  const { installationId, operation, mintFence } = input;
-  // publicFetch sanitizes transport failures. Preserve only our local authority refusal.
-  let refusal: CoverageChangedError | undefined;
-  const guard: InstallationTokenOptions["mintFence"] = mintFence
-    ? async (send) => {
-        try {
-          await mintFence(send);
-        } catch (error) {
-          if (error instanceof CoverageChangedError) refusal = error;
-          throw error;
-        }
-      }
-    : undefined;
+  const { installationId, operation } = input;
   let token: InstallationToken;
   try {
     token = await getForgeTokenMinter().mintInstallationToken(Number(installationId), {
@@ -61,10 +51,15 @@ export async function mintCoverageInstallationToken(
       repositoryIds: [input.repoId],
       permissions: input.permissions,
       fresh: input.fresh,
-      ...(guard && { mintFence: guard }),
+      mintFence: input.mintFence,
+      mintOnMiss: input.mintOnMiss,
     });
   } catch (error) {
-    if (refusal) throw refusal;
+    if (
+      error instanceof CoverageChangedError ||
+      (error instanceof Error && isLockContention(error))
+    )
+      throw error;
     const status = error instanceof GithubAppApiError ? error.status : null;
     if (status !== null && [401, 403, 404, 422].includes(status)) {
       const current = await db.transaction(async (tx) => {
@@ -76,6 +71,7 @@ export async function mintCoverageInstallationToken(
       if (operation === "branch_rules" && (status === 403 || status === 422)) {
         // The installation read distinguishes a permission upgrade from other mint refusals.
         const minter = getForgeTokenMinter();
+        let refusal: CoverageChangedError | undefined;
         const checkBinding = async () => {
           if (
             !(await db.transaction((tx) =>
@@ -221,6 +217,7 @@ export const githubAppCoverageSource: CoverageSource = {
       fresh: input.fresh,
       requirePush: input.requirePush,
       mintFence: input.mintFence,
+      mintOnMiss: input.mintOnMiss,
     });
     const key = await (await brokerFor(db, integration.accountId)).publicKey(integration.accountId);
     return {

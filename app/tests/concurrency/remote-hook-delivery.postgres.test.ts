@@ -11696,6 +11696,46 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
+    it("hosted App intake skips an ineligible same-repository PAT attachment during a Selected edit", async () => {
+      const a = await remote("a", "ra", "shared");
+      const b = await remote("b", "rb", "shared");
+      await installApp(["a"]);
+      const pat = await installPat(b);
+      await activate(a);
+      await activate(b);
+      await installApp([], "other-app", "43");
+      const { gateBeforeCommit } = await import("../helpers/postgres");
+      const gate = gateBeforeCommit(second);
+      const edit = access({ db: gate.db }, "b", 0, true, "other-app");
+      const holder = await env.session("PAT grant");
+      await holder.query("begin");
+      const payload = comment(45, 99, "@unc implement");
+      try {
+        await Promise.race([
+          gate.entered,
+          edit.then(() => {
+            throw Error("writer skipped");
+          }),
+        ]);
+        expect(
+          await holder.query(
+            "select project_id from account_integration_projects where project_id='b' and account_integration_id=$1 for update",
+            [pat],
+          ),
+        ).toHaveLength(1);
+        expect((await signedNative("eligible", payload)).status).toBe(200);
+        expect(await deliveries()).toHaveLength(1);
+      } finally {
+        await holder.query("rollback");
+        gate.release();
+      }
+      await edit;
+      expect(await (await signedNative("eligible", payload)).json()).toEqual({
+        status: "duplicate",
+      });
+      expect(await deliveries()).toHaveLength(1);
+    });
+
     it("hosted independent workers settle separate repositories under one installation", async () => {
       const a = await remote("a", "ra", "shared");
       const b = await remote("b", "rb", "other", "github", "101");

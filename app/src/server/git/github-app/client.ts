@@ -1,3 +1,5 @@
+import { createSendWitness, isLockContention } from "@/server/task-state/effects/lock-contention";
+import { CoverageChangedError } from "../coverage-changed-error";
 import { createPrivateKey } from "node:crypto";
 import { SignJWT } from "jose";
 import { z } from "zod";
@@ -210,7 +212,10 @@ export interface GithubAppHookDeliveryPage {
 }
 
 export interface InstallationTokenOptions {
+  /** Caller-specific proof: this mint cannot share a request or result. */
   mintFence?: SendFence;
+  /** Ordinary scope: only the cache miss owner authorizes each physical POST. */
+  mintOnMiss?: SendFence;
   /** Local cache partition only, never sent to GitHub. */
   binding?: import("./installation-binding").InstallationBinding;
   fresh?: boolean;
@@ -407,18 +412,40 @@ export class GithubAppClient {
       ...(options.repositoryIds ? { repository_ids: [...options.repositoryIds] } : {}),
       ...(options.permissions ? { permissions: { ...options.permissions } } : {}),
     };
-    const parsed = installationTokenSchema.parse(
-      (
-        await this.requestAsAppWithHeaders(
-          "installation token",
-          "POST",
-          `/app/installations/${String(installationId)}/access_tokens`,
-          body,
-          undefined,
-          options.mintFence,
-        )
-      ).json,
-    );
+    const fence = options.mintFence ?? options.mintOnMiss;
+    // publicFetch sanitizes transport errors. Recover pre-send local refusals
+    // inside the shared mint so every waiter sees the same retry classification.
+    let refusal: Error | undefined;
+    const guard: SendFence | undefined = fence
+      ? async (send) => {
+          const witness = createSendWitness();
+          try {
+            await fence(() => {
+              witness.sendStarted = true;
+              send();
+            });
+          } catch (error) {
+            if (
+              !witness.sendStarted &&
+              error instanceof Error &&
+              (error instanceof CoverageChangedError || isLockContention(error))
+            )
+              refusal = error;
+            throw error;
+          }
+        }
+      : undefined;
+    const response = await this.requestAsAppWithHeaders(
+      "installation token",
+      "POST",
+      `/app/installations/${String(installationId)}/access_tokens`,
+      body,
+      undefined,
+      guard,
+    ).catch((error: Error) => {
+      throw refusal ?? error;
+    });
+    const parsed = installationTokenSchema.parse(response.json);
     return {
       token: parsed.token,
       expiresAt: new Date(parsed.expires_at),
