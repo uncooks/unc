@@ -443,7 +443,11 @@ async function runPipeline(
 }
 
 async function publishDeletionListChanged(db: AppDb, target: HardDeletionInput["target"]) {
-  await publishProjectListChanged(db, target.accountId);
+  await publishProjectListChanged(
+    db,
+    target.accountId,
+    target.kind === "project" ? target.projectId : undefined,
+  );
   if (target.kind === "project") await publishNoticesToConnectedMembers(db, target.accountId);
 }
 
@@ -467,7 +471,7 @@ export async function deleteOrAcceptHardDeletion(
   }
   try {
     if (remoteHooks?.deletionClaim && input.target.kind === "project")
-      await publishProjectListChanged(db, input.target.accountId);
+      await publishProjectListChanged(db, input.target.accountId, input.target.projectId);
     await runPipeline(db, accepted, false, remoteHooks);
   } catch (error) {
     const disposition = classifyHardDeletionError(asError(error), !!remoteHooks?.deletionClaim);
@@ -977,7 +981,7 @@ async function runProjectDeletion(
     // The committed access fence already drops the project from `project.list`;
     // clients must hear it before cleanup, or a mounted sidebar keeps reading it.
     if (!input.remoteHooks?.deletionClaim || input.claimed)
-      await publishProjectListChanged(db, input.accountId);
+      await publishProjectListChanged(db, input.accountId, input.projectId);
     cardDeletionToken = await beginResultCardDeletion(db, [input.projectId], {
       takeOver: input.claimed,
     });

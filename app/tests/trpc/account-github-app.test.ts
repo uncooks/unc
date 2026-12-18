@@ -1,3 +1,4 @@
+import * as hub from "@/server/ui/user-hub";
 import type { JsonValue } from "@/lib/json-value";
 import { registerForgeE2eOrigin } from "@/server/e2e/forge-network";
 import { clearGithubAppMetadataCache, githubAppPublicView } from "@/server/git/github-app/view";
@@ -1422,6 +1423,49 @@ describe("GitHub App capability snapshots across replicas", () => {
     await linkGithub(userId, "gho_owner");
     await setup(await stateFor());
   }
+
+  it("publishes only committed push admission changes from diagnostics and unchanged-coverage sync", async () => {
+    await bind();
+    const row = await installation();
+    const publish = vi.spyOn(hub, "publishUserSignal");
+    const signals = () =>
+      publish.mock.calls.flatMap(([, , signal]) =>
+        signal.type === "repositoryCoverageChanged" ? [signal] : [],
+      );
+    try {
+      permissions = { contents: "write", workflows: "write", metadata: "read" };
+      await sync();
+      expect(signals()).toEqual([{ type: "repositoryCoverageChanged", accountId: row.accountId }]);
+      await sync();
+      expect(signals()).toHaveLength(1);
+      // A focused form can still display the grant after its 24h deadline.
+      const expired = "2001-01-01T00:00:00Z";
+      await db
+        .update(accountIntegrations)
+        .set({
+          config: sql`jsonb_set(${accountIntegrations.config}, '{capabilities,permissionsCheckedAt}', to_jsonb(${expired}::text))`,
+        })
+        .where(eq(accountIntegrations.id, row.id));
+      permissions = { contents: "read", metadata: "read" };
+      const pause = hold("/app/installations/42");
+      const pending = view();
+      await pause.reached;
+      await db
+        .update(accountIntegrations)
+        .set({ lifecycleRevision: row.lifecycleRevision + 1 })
+        .where(eq(accountIntegrations.id, row.id));
+      pause.release();
+      await pending;
+      expect(signals()).toHaveLength(1);
+      await view();
+      expect(signals()).toHaveLength(2);
+      await view();
+      expect(signals()).toHaveLength(2);
+      expect((await installation()).lifecycleRevision).toBe(row.lifecycleRevision + 1);
+    } finally {
+      publish.mockRestore();
+    }
+  });
 
   it("keeps instance metadata on the launcher and pairs installation diagnostics by ID", async () => {
     await bind();

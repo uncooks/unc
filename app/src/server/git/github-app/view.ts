@@ -4,7 +4,8 @@ import { createHash } from "node:crypto";
 import type { AppDb } from "@/server/db/client";
 import { accountIntegrations, instanceSettings } from "@/server/db/schema";
 import { githubAppInstallationConfigSchema } from "@/server/db/json-types";
-import { githubAppIdentity, nextCapabilitySnapshot } from "./capabilities";
+import { deferRepositoryCoverageChanged } from "@/server/integrations/change-events";
+import { githubAppIdentity, nextCapabilitySnapshot, pushAdmissionChanged } from "./capabilities";
 import { loadGithubAppCredentials } from "./config";
 import { GithubAppClient, type GithubAppClientDeps, type GithubAppMetadata } from "./client";
 import { readGithubAppEnv, readStoredGithubApp } from "./config";
@@ -107,7 +108,7 @@ async function refreshInstallationCapabilities(
               .from(accountIntegrations)
               .where(eq(accountIntegrations.id, row.id))
               .for("update");
-            await tx
+            const [written] = await tx
               .update(accountIntegrations)
               .set({
                 config: sql`jsonb_set(${accountIntegrations.config}, '{capabilities}', ${JSON.stringify(capabilities)}::jsonb)`,
@@ -118,7 +119,10 @@ async function refreshInstallationCapabilities(
                   eq(accountIntegrations.lifecycleRevision, row.lifecycleRevision),
                   eq(accountIntegrations.config, config.data),
                 ),
-              );
+              )
+              .returning({ accountId: accountIntegrations.accountId });
+            if (written && pushAdmissionChanged(config.data.capabilities, capabilities))
+              deferRepositoryCoverageChanged(written.accountId);
           });
         } catch {
           // Capability diagnostics do not invalidate healthy installation coverage.

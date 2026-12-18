@@ -67,6 +67,16 @@ export const runtimeUsageSnapshotWireSchema = z
   .strict();
 
 export const userSignalSchema = z.discriminatedUnion("type", [
+  z.strictObject({
+    type: z.literal("repositoryCoverageChanged"),
+    accountId: z.string().min(1),
+    patId: z.string().min(1).optional(),
+  }),
+  z.strictObject({
+    type: z.literal("projectDeletionChanged"),
+    accountId: z.string().min(1),
+    projectId: z.string().min(1),
+  }),
   z.object({ type: z.literal("projectListChanged") }).strict(),
   z.object({ type: z.literal("documentChanged"), projectId: z.string() }).strict(),
   z

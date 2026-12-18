@@ -17,6 +17,7 @@ import {
   useQueryClient,
   hashKey,
   partialMatchKey,
+  type Query,
   type QueryClient,
   type QueryFilters,
   type QueryKey,
@@ -187,6 +188,64 @@ function taskListInputFromQueryKey(queryKey: QueryKey): TaskListQueryInput | und
 function searchInputFromQueryKey(queryKey: QueryKey): SearchEverythingInput | undefined {
   const second = queryKey[1] as { input?: SearchEverythingInput } | undefined;
   return second?.input;
+}
+
+/** Cancel before invalidating: cold readers otherwise join stale work and
+ * unobserved warm reads can clear the invalidation after a dialog closes. */
+function replaceCredentialRead(query: Query) {
+  if (query.state.fetchStatus !== "idle") void query.cancel({ revert: true });
+  return true;
+}
+
+function accountCredentialKey(key: QueryKey, keys: readonly QueryKey[]) {
+  if (!keys.some((head) => partialMatchKey(key, head))) return false;
+  const input = (key[1] as { input?: { projectId?: string } } | undefined)?.input;
+  return !input?.projectId;
+}
+
+function refreshCredentialReads(
+  client: QueryClient,
+  signal: Extract<UserSignal, { type: "repositoryCoverageChanged" | "projectDeletionChanged" }>,
+) {
+  const account = { accountId: signal.accountId };
+  if (signal.type === "projectDeletionChanged") {
+    const id = signal.projectId;
+    // Snapshot matches before cancellation reverts the in-flight query state.
+    const affected = new Set(
+      client.getQueryCache().findAll({
+        queryKey: getQueryKey(trpc.accountGitPat.get, account, "query"),
+        predicate(query) {
+          const detail = query.state.data as
+            | inferRouterOutputs<AppRouter>["accountGitPat"]["get"]
+            | undefined;
+          if (
+            detail &&
+            query.state.fetchStatus === "idle" &&
+            !detail.grantedProjectIds.includes(id) &&
+            !detail.unavailableGrants.some((row) => row.projectId === id) &&
+            !detail.impact.some((row) => row.projectId === id)
+          )
+            return false;
+          return true;
+        },
+      }),
+    );
+    return client.invalidateQueries({
+      predicate: (query) => affected.has(query) && replaceCredentialRead(query),
+    });
+  }
+  const keys = [getQueryKey(trpc.projectRemotes.coverage, account, "query")];
+  if (signal.patId) {
+    keys.push(
+      getQueryKey(trpc.accountGitPat.list, account, "query"),
+      getQueryKey(trpc.accountGitPat.get, { ...account, integrationId: signal.patId }, "query"),
+    );
+  }
+  return client.invalidateQueries({
+    predicate(query) {
+      return accountCredentialKey(query.queryKey, keys) && replaceCredentialRead(query);
+    },
+  });
 }
 
 const REPOSITORY_READ_PATHS = new Set([
@@ -1090,6 +1149,10 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       // must be dropped now, not one render later.
       if (isRealtimeShutdown()) return;
       switch (signal.type) {
+        case "repositoryCoverageChanged":
+        case "projectDeletionChanged":
+          void trackResourceRead(observeClientWork(refreshCredentialReads(queryClient, signal)));
+          break;
         case "projectListChanged":
           // Before the batch: a read answered after this point may predate it.
           invalidateUploadLinks();
@@ -1326,6 +1389,28 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
   // - everything else `/ws/user` drives (search.everything,
   //   role/workflow/runtime lists, goal children, …) has no delta mechanism
   //   and is invalidated broadly.
+  // Transport open precedes membership registration. Wait for a hub frame
+  // before reading state whose only notification can fall in that gap.
+  const credentialReads = useMemo(
+    () => [
+      getQueryKey(trpc.projectRemotes.coverage),
+      getQueryKey(trpc.accountGitPat.list),
+      getQueryKey(trpc.accountGitPat.get),
+    ],
+    [],
+  );
+  const onSubscribed = useCallback(async () => {
+    await Promise.allSettled([
+      observeClientWork(refreshRetirements(queryClient)),
+      observeClientWork(
+        queryClient.invalidateQueries({
+          predicate: (query) =>
+            accountCredentialKey(query.queryKey, credentialReads) && replaceCredentialRead(query),
+        }),
+      ),
+    ]);
+  }, [queryClient, credentialReads]);
+
   const onResync = useCallback(async () => {
     const generation = clientCacheGeneration();
     // A failure in one family must not stop waiting for the other.
@@ -1337,6 +1422,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       observeClientWork(
         utils.invalidate(undefined, {
           predicate: (query) => {
+            if (accountCredentialKey(query.queryKey, credentialReads)) return false;
             // Reconnect also consumes deferred task-list notices.
             if (partialMatchKey(query.queryKey, MANAGER_HOME_QUERY_PATH_HEAD))
               return replaceColdRead.predicate(query);
@@ -1352,7 +1438,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
     ]);
     if (isClientCacheGeneration(generation))
       await getTaskSliceInvalidationCoalescer(queryClient).whenIdle();
-  }, [queryClient, utils]);
+  }, [queryClient, utils, credentialReads]);
 
   const recoverTaskCard = useCallback(
     async (scope: MalformedTaskCardScope) => {
@@ -1374,6 +1460,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
     onResync,
     recoverTaskCard,
     onVisible,
+    onSubscribed,
   );
   useEffect(() => {
     if (connectionState !== "open" || shutdown) return;

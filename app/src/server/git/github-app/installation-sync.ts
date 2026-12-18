@@ -25,9 +25,12 @@ import type {
   IntegrationChangeKind,
 } from "@/server/db/json-types";
 import { accounts, accountIntegrations, githubAppInstallationReconciles } from "@/server/db/schema";
-import { emitIntegrationChange } from "@/server/integrations/change-events";
+import {
+  emitIntegrationChange,
+  deferRepositoryCoverageChanged,
+} from "@/server/integrations/change-events";
 import type { GithubAppInstallation, GithubAppMetadata } from "./client";
-import { githubAppIdentity, nextCapabilitySnapshot } from "./capabilities";
+import { githubAppIdentity, nextCapabilitySnapshot, pushAdmissionChanged } from "./capabilities";
 import { isDeepStrictEqual } from "node:util";
 import type { JsonValue } from "@/lib/json-value";
 import {
@@ -1029,6 +1032,8 @@ async function applyFetched(
       .update(accountIntegrations)
       .set({ config, healthCheckedAt: new Date(), updatedAt: new Date() })
       .where(eq(accountIntegrations.id, row.id));
+    if (pushAdmissionChanged(previous.capabilities, config.capabilities))
+      deferRepositoryCoverageChanged(row.accountId);
   }
   return {
     kind: "synced",

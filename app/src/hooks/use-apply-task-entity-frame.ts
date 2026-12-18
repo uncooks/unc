@@ -99,6 +99,7 @@ const TASK_ENTITY_SLICE_QUERY_PATHS: Record<TaskEntityLazySlice, readonly SliceQ
   // Both reads depend on task_channels. The roster stays viewer-filtered and
   // uses its own tRPC query rather than exposing channel rows in the frame.
   taskMeta: ["task.taskMetaSlice", CHANNEL_ROSTER_PATH],
+  rollover: ["task.taskMetaSlice"],
   runtime: ["task.runtimeSlice"],
   goal: ["task.goalSlice"],
   documents: ["task.documentsSlice"],

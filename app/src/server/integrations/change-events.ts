@@ -1,3 +1,4 @@
+import { deferPublication } from "@/server/task-state/effects/deferred-dispatch";
 import { and, eq, isNull } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import type { IntegrationChangeKind } from "@/server/db/json-types";
@@ -5,6 +6,18 @@ import { integrationChangeEvents, type IntegrationProvider } from "@/server/db/s
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 
 type Tx = Parameters<Parameters<AppDb["transaction"]>[0]>[0];
+
+/** The PAT id is already public to account members through the token list. */
+export function deferRepositoryCoverageChanged(accountId: string, patId?: string) {
+  deferPublication("repository coverage", async (db) => {
+    const { publishUserSignal } = await import("@/server/ui/user-hub");
+    await publishUserSignal(db, accountId, {
+      type: "repositoryCoverageChanged",
+      accountId,
+      ...(patId ? { patId } : {}),
+    });
+  });
+}
 
 export interface IntegrationChange {
   accountId: string;
@@ -27,8 +40,13 @@ export async function emitIntegrationChange(tx: Tx, change: IntegrationChange): 
     change.provider === "github_app" ||
     change.provider === "gitlab_bot" ||
     change.provider === "git_pat"
-  )
+  ) {
     wakeDueWorkJobs(["remote-hook-change-consumer"]);
+    deferRepositoryCoverageChanged(
+      change.accountId,
+      change.provider === "git_pat" ? change.integrationId : undefined,
+    );
+  }
 }
 
 /** One pending change of a provider, so its consumer's idle poll opens no transaction. */

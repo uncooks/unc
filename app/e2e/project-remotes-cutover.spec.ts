@@ -9,8 +9,14 @@ import {
   type FakeProviderOpResults,
   type FakeRuntime,
 } from "./helpers/fake-runtime";
-import { signInThroughForm } from "./helpers/login";
-import { E2E_INSTANCE_ADMIN_EMAIL, openVerificationLink } from "./helpers/seed-auth-user";
+import { installUserSocketController, type UserSocketController } from "./helpers/ws-reconnect";
+import { loginViaApi, signInThroughForm } from "./helpers/login";
+import {
+  E2E_INSTANCE_ADMIN_EMAIL,
+  openVerificationLink,
+  readInvitationToken,
+  seedAuthUserAndOrg,
+} from "./helpers/seed-auth-user";
 import { openAccountSettings, openOrgSettings } from "./helpers/sidebar";
 import { createForgeWorkflows } from "./helpers/remote-fixtures";
 import { createTrpcClient } from "./helpers/trpc-client";
@@ -316,6 +322,7 @@ const onboardingCreateCall = z.object({
 interface Journey {
   accountId: string;
   projectId: string;
+  onboardingPatId: string;
 }
 let journey: Journey | null = null;
 let runtime: FakeRuntime | null = null;
@@ -458,6 +465,7 @@ async function removeRemote(
   client: TrpcClient,
   ref: { accountId: string; projectId: string; remoteId: string },
   name: string,
+  socket?: UserSocketController,
 ) {
   await client.e2e.runRemoteCleanup.mutate({ ...ref, phase: "registered" });
   // Cancellation commits before its terminal effects drain. The dialog checks once on open.
@@ -479,8 +487,28 @@ async function removeRemote(
   await expect(
     client.e2e.runRemoteCleanup.mutate({ ...ref, remoteId: "absent", phase: "retiring" }),
   ).rejects.toThrow("Expected retiring hook");
-  await client.e2e.runRemoteCleanup.mutate({ ...ref, phase: "retiring" });
-  await retirement.getByRole("button", { name: "Check again" }).click();
+  if (socket) {
+    await expect(retirement).toContainText("Hook cleanup pending");
+    const resume = Promise.withResolvers<undefined>();
+    await socket.disconnect(resume.promise);
+    try {
+      await client.e2e.runRemoteCleanup.mutate({ ...ref, phase: "retiring" });
+      await expect(retirement).toContainText("Hook cleanup pending");
+    } finally {
+      resume.resolve(undefined);
+    }
+    const mark = commandLog.length;
+    const recovery = recordRequests(page);
+    await socket.waitForAutoReconnect();
+    await expect(retirement).toContainText("Hook cleanup complete.");
+    const reads = recovery.flatMap((r) => r.procedures);
+    expect(reads).toContain("projectRemotes.removalPreflight");
+    expect(reads).not.toContain("projectRemotes.remove");
+    expect(commandLog.slice(mark)).toEqual([]);
+  } else {
+    await client.e2e.runRemoteCleanup.mutate({ ...ref, phase: "retiring" });
+    await retirement.getByRole("button", { name: "Check again" }).click();
+  }
   await expect(retirement).toContainText("Hook cleanup complete.");
   await retirement.getByRole("button", { name: "Finish removal" }).click();
   await expect(retirement).toBeHidden();
@@ -728,7 +756,7 @@ test(`first-run ${variant} completes once`, async ({ page, request }) => {
   for (const secret of [ONBOARDING_PAT, envelopeCt, URL_SECRET])
     expect(finalStorage).not.toContain(secret);
 
-  journey = { accountId, projectId };
+  journey = { accountId, projectId, onboardingPatId: patId };
 });
 
 test("onboarding verification reached the runtime: the Git bypass is off", () => {
@@ -1082,6 +1110,7 @@ test("edit branch, remove the last remote and create with All coverage", async (
   const owner = { accountId, projectId: grantedProject };
   const before = await client.projectRemotes.get.query(owner, deadline());
 
+  const socket = await installUserSocketController(page);
   let section = await openRemotes(page, grantedProject);
   const branch = section.getByTestId("project-remote-branch-input");
   await expect(branch).toHaveValue("main");
@@ -1122,7 +1151,7 @@ test("edit branch, remove the last remote and create with All coverage", async (
     projectId: grantedProject,
     taskId: historyPin.finalTask,
   });
-  await removeRemote(page, client, { ...owner, remoteId: before.defaultRemoteId }, SECOND);
+  await removeRemote(page, client, { ...owner, remoteId: before.defaultRemoteId }, SECOND, socket);
   await expect(
     (await openRemotes(page, grantedProject)).getByTestId("project-repo-less-note"),
   ).toBeVisible();
@@ -1174,4 +1203,218 @@ test("edit branch, remove the last remote and create with All coverage", async (
     [{ name: "origin", repoUrl: R3, forgeRepoId: "203", isDefault: true }],
     selectedPatId,
   );
+});
+
+/** Count only the subscribed socket that belongs to this page load. */
+function watchAccess(page: Page) {
+  let generation = 0,
+    subscribed = 0;
+  const changes: JsonValue[] = [];
+  page.on("websocket", (socket) => {
+    if (new URL(socket.url()).pathname !== "/ws/user") return;
+    const id = ++generation;
+    socket.on("framereceived", ({ payload }) => {
+      const value = parseJson(String(payload));
+      if (!value || typeof value !== "object" || Array.isArray(value)) return;
+      if (value.type === "noticesChanged") subscribed = id;
+      if (value.type === "repositoryCoverageChanged") changes.push(value);
+    });
+    socket.on("close", () => {
+      if (subscribed === id) subscribed = 0;
+    });
+  });
+  return async () => {
+    await expect.poll(() => subscribed > 0 && subscribed === generation).toBe(true);
+    const start = generation;
+    await page.evaluate(() => {
+      document.documentElement.dataset.focusChanges = "0";
+      const changed = () => {
+        document.documentElement.dataset.focusChanges = "1";
+      };
+      window.addEventListener("focus", changed);
+      window.addEventListener("blur", changed);
+      document.addEventListener("visibilitychange", changed);
+    });
+    return async (accountId: string, patId: string, count: number) => {
+      expect(generation).toBe(start);
+      expect(subscribed).toBe(start);
+      await expect
+        .poll(() => changes)
+        .toEqual(
+          Array.from({ length: count }, () => ({
+            type: "repositoryCoverageChanged",
+            accountId,
+            patId,
+          })),
+        );
+      expect(await page.evaluate(() => document.documentElement.dataset.focusChanges)).toBe("0");
+    };
+  };
+}
+
+test("a second admin changes access and deletes a granted project while readers stay open", async ({
+  page,
+  browser,
+}) => {
+  test.skip(variant !== "pat-desktop", "requires the completed desktop PAT journey");
+  test.setTimeout(CASE_TIMEOUT_MS);
+  if (!historyPin || !grantedProject) throw new Error("Missing grant fixture");
+  const {
+    journey: { accountId, onboardingPatId },
+  } = requireJourney();
+  const integrationId = historyPin.integrationId;
+  const target = { accountId, integrationId };
+  await loginViaApi(page, { email: E2E_INSTANCE_ADMIN_EMAIL, password: PASSWORD });
+  const reader = await signedInClient(page);
+  const writerPage = await browser.newPage({ baseURL: appBaseURL() });
+  const admin = await seedAuthUserAndOrg(writerPage.request, {
+    email: "grant-admin@e2e.example.com",
+    password: PASSWORD,
+    handle: "grant-admin",
+    organizationHandle: "grant-admin-org",
+  });
+  await reader.invitation.create.mutate(
+    { accountId, identifier: admin.email, role: "admin" },
+    deadline(),
+  );
+  await loginViaApi(writerPage, admin);
+  const writer = await signedInClient(writerPage);
+  await writer.invitation.accept.mutate(
+    { token: await readInvitationToken(admin.email) },
+    deadline(),
+  );
+  expect(await writer.account.listMine.query(undefined, deadline())).toContainEqual(
+    expect.objectContaining({ id: accountId, role: "admin" }),
+  );
+  const readerUser = await reader.user.getSelf.query(undefined, deadline());
+  const writerUser = await writer.user.getSelf.query(undefined, deadline());
+  if (!readerUser || !writerUser) throw new Error("Missing signed-in admin");
+  expect(writerUser.id).not.toBe(readerUser.id);
+  await writerPage.close();
+  const detail = await page.context().newPage();
+  const list = await page.context().newPage();
+  const unrelated = await page.context().newPage();
+  const readers = [page, detail, list, unrelated];
+  const ready = readers.map(watchAccess);
+  const requests = readers.map(recordRequests);
+  const row = "settings-integration-row-" + integrationId;
+  for (const settings of [detail, list, unrelated]) {
+    await settings.goto("/home");
+    await openOrgSettings(settings, ORG_HANDLE, "integrations");
+    await expect(settings.getByTestId(row)).toBeVisible();
+  }
+  await unrelated.getByTestId(`settings-integration-row-${onboardingPatId}`).click();
+  const otherGrant = unrelated
+    .getByTestId("settings-git_pat-project-access")
+    .getByRole("checkbox", { name: ONBOARDING_SLUG });
+  await expect(otherGrant).toBeChecked();
+  await detail.getByTestId(row).click();
+  const access = detail.getByTestId("settings-git_pat-project-access");
+  await expect(access.getByText("All projects", { exact: true })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  await openNewProject(page);
+  await page.getByTestId("new-project-repo").fill(R3);
+  await expect(page.getByTestId("new-project-coverage")).toBeVisible();
+  await page.getByTestId("new-project-repo").focus();
+  const verify = await Promise.all(ready.map((start) => start()));
+  const mark = commandLog.length;
+  const baseline = async () => {
+    const { lifecycleRevision, accessRevision } = await writer.accountGitPat.get.query(
+      target,
+      deadline(),
+    );
+    return { ...target, lifecycleRevision, accessRevision };
+  };
+  const narrow = async (projectIds: string[]) =>
+    writer.accountGitPat.setAccess.mutate(
+      { ...(await baseline()), access: { mode: "selected_projects", projectIds } },
+      deadline(),
+    );
+  const projects = await writer.project.listForAccount.query({ accountId }, deadline());
+  const disposable = projects.find((p) => p.slug === "grant-b");
+  const covered = projects.find((p) => p.slug === "covered");
+  if (!disposable || !covered) throw new Error("Missing grant fixtures");
+  await narrow([grantedProject, disposable.id]);
+  await expect(page.getByTestId("new-project-coverage-blocked")).toBeVisible();
+  await expect(page.getByTestId("new-project-coverage")).toHaveCount(0);
+  await expect(page.getByTestId("new-project-repo")).toBeFocused();
+  await expect(access.getByRole("checkbox", { name: "grant-a" })).toBeChecked();
+  const disposableGrant = access.getByRole("checkbox", { name: "grant-b" });
+  await expect(disposableGrant).toBeChecked();
+  await expect(access.getByRole("checkbox", { name: "covered" })).not.toBeChecked();
+  for (const check of verify) await check(accountId, integrationId, 1);
+
+  // Hold deletion between its two commits so the unavailable grant is observable.
+  const deletion = { accountId, projectId: disposable.id };
+  const { leaseId } = await writer.e2e.holdProjectDispatchLease.mutate(
+    { ...deletion, leaseMs: 600000 },
+    deadline(),
+  );
+  const otherReads = recordRequests(unrelated);
+  const expectUnrelatedUnchanged = async () => {
+    await expect(otherGrant).toBeChecked();
+    await expect(unrelated.getByTestId("settings-git-pat-unavailable-grants")).toHaveCount(0);
+    expect(otherReads.flatMap((r) => r.procedures)).not.toContain("accountGitPat.get");
+  };
+  expect(
+    await writer.project.deleteForAccount.mutate({ accountId, id: disposable.id }, deadline()),
+  ).toEqual({ status: "deleting" });
+  const unavailable = detail.getByTestId("settings-git-pat-unavailable-grants");
+  await expect(unavailable).toContainText("grant-b");
+  await expect(detail.getByTestId("settings-git-pat-edit")).toBeDisabled();
+  await expectUnrelatedUnchanged();
+  await writer.e2e.releaseProjectDispatchLease.mutate({ ...deletion, leaseId }, deadline());
+  expect(await writer.e2e.runProjectDeletionCompletion.mutate(deletion, deadline())).toEqual({
+    ran: true,
+    deleted: true,
+  });
+  await expect(unavailable).toHaveCount(0);
+  await expect(disposableGrant).toHaveCount(0);
+  await expect(access.getByRole("checkbox", { name: "grant-a" })).toBeChecked();
+  await expect(detail.getByTestId("settings-git-pat-edit")).toBeEnabled();
+  await expectUnrelatedUnchanged();
+  for (const check of verify) await check(accountId, integrationId, 1);
+
+  await detail.getByTestId("settings-git-pat-edit").click();
+  const draft = detail.getByTestId("settings-git-pat-repo-url").first();
+  await draft.fill(R1);
+  const held = Promise.withResolvers<undefined>(),
+    release = Promise.withResolvers<undefined>(),
+    returned = Promise.withResolvers<undefined>();
+  await detail.route(
+    (url) => trpcProcedures(url.href).includes("accountGitPat.get"),
+    async (route) => {
+      const response = await route.fetch();
+      held.resolve(undefined);
+      await release.promise;
+      await route.fulfill({ response });
+      returned.resolve(undefined);
+    },
+    { times: 1 },
+  );
+  await narrow([grantedProject, covered.id]);
+  await held.promise;
+  await expect(draft).toHaveValue(R1);
+  await detail.getByTestId("settings-git-pat-edit-submit").click();
+  await expect(detail.getByTestId("settings-git-pat-stale")).toBeVisible();
+  await expect(draft).toHaveValue(R1);
+  await writer.accountGitPat.remove.mutate(await baseline(), deadline());
+  await expect(list.getByTestId(row)).toHaveCount(0);
+  // Identical queries are serialized on the wire. Let the response from
+  // before removal arrive after every reader has received the removal hint.
+  for (const check of verify) await check(accountId, integrationId, 3);
+  release.resolve(undefined);
+  await returned.promise;
+  // The detail stays mounted behind its repository editor. Neither keeps the token.
+  await expect(detail.getByTestId("settings-git-pat-unavailable")).toHaveCount(2);
+  await expect(
+    detail.getByTestId("settings-subview-content").getByTestId("settings-git-pat-unavailable"),
+  ).toBeVisible();
+  await expect(detail.getByTestId("settings-git-pat-coverage")).toHaveCount(0);
+  const calls = requests.flat(1).flatMap((r) => r.procedures);
+  expect(calls).not.toContain("accountGitPat.editRepositories");
+  expect(calls).not.toContain("projectRemotes.probe");
+  expect(commandLog.slice(mark)).toEqual([]);
 });

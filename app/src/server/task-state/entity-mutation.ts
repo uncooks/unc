@@ -278,10 +278,22 @@ function snapshotOf(
  * and the next part change replaces from a fresh read.
  */
 /** The lazy slices a frame names once its agent patch carries the usage rows. */
-function frameLazySlices(impact: TaskEntityDependencyImpact): readonly TaskEntityLazySlice[] {
-  return impact.lazySlices.includes("agents")
-    ? impact.lazySlices
-    : impact.lazySlices.filter((slice) => slice !== "usage");
+function frameLazySlices(
+  impact: TaskEntityDependencyImpact,
+  sources: readonly TaskEntityDependencySource[],
+  changes: Partial<TaskEntityRecomputeFields>,
+): readonly TaskEntityLazySlice[] {
+  return impact.lazySlices.filter((slice) => {
+    if (slice === "usage") return impact.lazySlices.includes("agents");
+    // taskMeta already covers the warning. Other reducer changes (e.g.
+    // pausing) cannot change which cycle's refusal is visible.
+    if (slice === "rollover")
+      return (
+        !impact.lazySlices.includes("taskMeta") &&
+        (sources.includes("task_effects.rollover") || "phase" in changes || "cycle" in changes)
+      );
+    return true;
+  });
 }
 
 /** A cursor covers changes whose dependency sources are not known here. */
@@ -775,7 +787,7 @@ export class TaskEntityMutationBoundary {
             }
           }
         }
-        const lazySlices = frameLazySlices(impact);
+        const lazySlices = frameLazySlices(impact, sources, entityChanges);
         const actions = impact.actionsChanged ? (["task.actions"] as const) : [];
         installs.push(
           this.#prepareInstall(
@@ -941,7 +953,7 @@ export class TaskEntityMutationBoundary {
         })),
       );
       const installs: TaskEntityMutationInstall[] = [];
-      for (const { target, before, impact: initialImpact } of prepared) {
+      for (const { target, before, impact: initialImpact, sources } of prepared) {
         let impact = initialImpact;
         const recomputed = postImages.get(target.taskId) ?? null;
         if (recomputed === null)
@@ -978,7 +990,7 @@ export class TaskEntityMutationBoundary {
               impact,
               recomputed.agentParts ?? undefined,
             );
-        const lazySlices = frameLazySlices(impact);
+        const lazySlices = frameLazySlices(impact, sources, entityChanges);
         const changed =
           (target.deferred && initialImpact.agentParts.length > 0) ||
           Object.keys(entityChanges).length > 0 ||

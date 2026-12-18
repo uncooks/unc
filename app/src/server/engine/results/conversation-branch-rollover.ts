@@ -334,6 +334,8 @@ export async function handleConversationBranchRollover(
             ROLLOVER_REPOSITORY_ERROR,
           );
           effectRowsChanged = killed.outcome !== "lost_lease";
+          if (effectRowsChanged)
+            await declareTaskEntitySources(ownerTx, effect.taskId, ["task_effects.rollover"]);
           return result({ outcome: effectRowsChanged ? "settled" : "lost_lease" });
         }
         const replay = await loadTaskLifecycleReplay(ownerTx, task.id);
@@ -795,7 +797,8 @@ export async function repairRollover(tx: Tx, taskId: string, changed?: readonly 
     ),
     changes: { lastError: null },
   });
-  if (rearmed) await declareTaskEntitySources(tx, taskId, ["task_effects"]);
+  if (rearmed)
+    await declareTaskEntitySources(tx, taskId, ["task_effects", "task_effects.rollover"]);
 }
 
 interface Signal {

@@ -1,3 +1,4 @@
+import { hasPushPermissions } from "./operation-permissions";
 import type {
   AccountIntegrationConfig,
   GithubAppCapabilities,
@@ -132,6 +133,20 @@ export function githubAppEventAvailability(
       checkedAt,
     };
   return { state: "available", reasonCode: null, message: null, checkedAt };
+}
+
+export function pushAdmissionChanged(
+  before: GithubAppCapabilities | undefined,
+  after: GithubAppCapabilities | undefined,
+) {
+  // An open form may still show a grant observed before its snapshot expired.
+  if (hasPushPermissions(before?.permissions) && !hasPushPermissions(after?.permissions))
+    return true;
+  const now = Date.now();
+  return (
+    hasPushPermissions(freshInstallationPermissions(before, now)) !==
+    hasPushPermissions(freshInstallationPermissions(after, now))
+  );
 }
 
 export function freshInstallationPermissions(

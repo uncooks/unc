@@ -22,7 +22,14 @@ import { describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import type { TestDb } from "../helpers/db";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { scaffoldTask } from "../helpers/fixtures";
+import { handleConversationBranchRollover } from "@/server/engine/results/conversation-branch-rollover";
+import { ROLLOVER_REPOSITORY_ERROR } from "@/server/engine/results/conversation-branch-rollover-query";
+import {
+  applyTaskOwnerMutations,
+  taskEntitySourcesForOwnerMutations,
+  type TaskOwnerMutation,
+} from "@/server/task-state/owner-mutations";
+import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
 import {
   agents,
   events,
@@ -31,6 +38,7 @@ import {
   members,
   runtimes,
   taskEffects,
+  taskStates,
   tasks,
   users,
   taskChannels,
@@ -123,6 +131,146 @@ describe("versioned task heavy slices", () => {
       }
     },
   );
+
+  it("publishes rollover refusal and reducer visibility without refreshing channels on effect settlement", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const publish = vi.spyOn(entityPublication, "publishTaskEntityMutationFrame");
+    try {
+      const f = await scaffoldTask(db, { withWorker: false });
+      const { taskId, accountId, projectId } = f;
+      const { runtimeId } = await createTestRuntime(db, { accountId });
+      await updateTaskPolicy(db, taskId, {
+        kind: "collab",
+        deliveryCode: "required",
+        resultRequirement: "optional",
+        runtimeId,
+      });
+      const caller = taskHeavySlicesRouter.createCaller(ctxFor(db, f.userId, accountId));
+      const read = async () => (await caller.taskMetaSlice({ taskId, projectId })).rolloverRefusal;
+      const slices = () => publish.mock.calls.flatMap(([, frame]) => frame.lazySlices);
+      const ownerId = ulid();
+      await db.insert(taskEffects).values({
+        id: ownerId,
+        originKey: "input:" + ownerId,
+        taskId,
+        effectKind: "runtime_input",
+        target: ownerId,
+        state: "pending",
+        originCycle: 1,
+        runtimeId,
+        agentId: String(f.coordinator.id),
+        executionGeneration: 0,
+      });
+      const input: TaskOwnerMutation = {
+        ownerKind: "runtime_input_settle",
+        ownerId,
+        expected: { state: "pending", leaseToken: null },
+        changes: { state: "ambiguous", lastError: "input", ambiguityDetail: { reason: "test" } },
+      };
+      const boundary = productionTaskEntityMutationBoundary(db);
+      expect(await read()).toBeNull();
+      publish.mockClear();
+      await boundary.settle(
+        db.transaction((tx) =>
+          boundary.mutateInTransaction(tx, taskId, async (owner) => {
+            await applyTaskOwnerMutations(owner, { id: taskId }, [input]);
+            return { value: null, sources: taskEntitySourcesForOwnerMutations([input]) };
+          }),
+        ),
+        [taskId],
+      );
+      expect(
+        publish.mock.calls.some(([, frame]) => frame.entity?.hasAmbiguousRuntimeInputEffect),
+      ).toBe(true);
+      expect(slices()).not.toContain("taskMeta");
+      expect(slices()).not.toContain("rollover");
+      expect(await read()).toBeNull();
+
+      const [effect] = await db.transaction((tx) =>
+        armOriginKeyEffects(
+          tx,
+          { taskId, originCycle: 1, originKey: stableTaskEffectOriginKey("test_rollover", ulid()) },
+          preallocateEffectIntents([
+            {
+              kind: "conversation_branch_rollover",
+              target: ulid(),
+              payload: {
+                runtimeId,
+                participants: [],
+                repoUrl: "https://github.com/other/repo",
+                gitProvider: "github",
+                baseBranch: "main",
+                resultId: ulid(),
+                attemptId: ulid(),
+                reviewId: ulid(),
+                acceptanceEventId: ulid(),
+                mergeSha: "abcd123",
+                acceptedHeadSha: "abcd123",
+              },
+            },
+          ]),
+        ),
+      );
+      if (!effect) throw new Error("Missing rollover");
+      const [leased] = await db
+        .update(taskEffects)
+        .set({ state: "leased", leaseToken: ulid(), leaseExpiresAt: new Date(Date.now() + 60000) })
+        .where(eq(taskEffects.id, effect.id))
+        .returning();
+      if (!leased) throw new Error("Missing lease");
+      publish.mockClear();
+      await handleConversationBranchRollover(db, leased);
+      expect(await read()).toBe(ROLLOVER_REPOSITORY_ERROR);
+      expect(slices()).toContain("rollover");
+      expect(slices()).not.toContain("taskMeta");
+
+      for (const [changes, expected] of [
+        [{ phase: "setup" }, null],
+        [{ phase: "execute" }, ROLLOVER_REPOSITORY_ERROR],
+        [{ cycle: 2 }, null],
+      ] as const) {
+        publish.mockClear();
+        await boundary.settle(
+          db.transaction((tx) =>
+            boundary.mutateInTransaction(tx, taskId, async (owner) => {
+              await owner.update(taskStates).set(changes).where(eq(taskStates.taskId, taskId));
+              return { value: null, sources: ["reducer"] };
+            }),
+          ),
+          [taskId],
+        );
+        expect(await read()).toBe(expected);
+        expect(slices()).toContain("rollover");
+        expect(slices()).not.toContain("taskMeta");
+      }
+      publish.mockClear();
+      await boundary.settle(
+        db.transaction((tx) =>
+          boundary.mutateInTransaction(tx, taskId, async (owner) => {
+            await owner.update(taskStates).set({ cycle: 1 }).where(eq(taskStates.taskId, taskId));
+            await owner.insert(taskChannels).values({
+              taskId,
+              provider: "slack",
+              kind: "thread",
+              logicalKey: "combined",
+              coordinates: {},
+            });
+            return { value: null, sources: ["reducer", "task_channels"] };
+          }),
+        ),
+        [taskId],
+      );
+      expect(await caller.taskMetaSlice({ taskId, projectId })).toMatchObject({
+        rolloverRefusal: ROLLOVER_REPOSITORY_ERROR,
+        hasExternalThreads: true,
+      });
+      expect(slices()).toContain("taskMeta");
+      expect(slices()).not.toContain("rollover");
+    } finally {
+      publish.mockRestore();
+      await destroyTestDatabase(pglite);
+    }
+  });
 
   it("projects one visible task pair through edits without reading project Git columns", async () => {
     const { db, pglite } = await createTestDatabase();
