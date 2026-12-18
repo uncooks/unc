@@ -221,8 +221,21 @@ export function useTaskRepositorySetup(input: {
   const readSignal = useCallback(() => readRepositorySignal(projectId), [projectId]);
   /** The setup in the cache now, which a render may not show yet. */
   const readCached = useCallback(() => utils.task.repositorySetup.getData(key), [key, utils]);
+  // A conflict refresh invalidates only local readiness. Check the exact
+  // cached answer at activation too, before React updates the editor.
+  const fileLinkCurrent = useCallback(() => {
+    const state = client.getQueryState(queryKey);
+    return (
+      !isHeld() &&
+      state?.status === "success" &&
+      !state.isInvalidated &&
+      state.fetchStatus === "idle" &&
+      state.data === data
+    );
+  }, [client, queryKey, isHeld, data]);
 
   return {
+    fileLinkCurrent,
     data,
     current,
     confirmed,

@@ -26,6 +26,7 @@ import { catchUpRepositoryReads, UserUiEventsProvider } from "@/contexts/user-ui
 import { startHistoricalBranchOpen } from "@/lib/historical-branch-open";
 import { TaskEntityCache } from "@/lib/task-entity-cache";
 import { readRepositorySignal } from "@/lib/repository-signal-generation";
+import { uploadLinkCurrent, uploadRevision } from "@/lib/upload-link-authority";
 import { RepositoryTreeBudget } from "@/lib/repository-tree-budget";
 import { getSyncStatus, registerSyncSource } from "@/lib/sync-status";
 import { ConnectionEdge } from "@/components/connection-edge";
@@ -57,6 +58,7 @@ const mocks = vi.hoisted(() => ({
   reconnect: vi.fn(),
   dispose: vi.fn(),
   lastFrame: vi.fn(() => Date.now()),
+  readyState: 1,
   policyClose: vi.fn(),
   queryClient: vi.fn<() => QueryClient>(),
   taskEntities: vi.fn<() => TaskEntityCache>(),
@@ -132,12 +134,18 @@ vi.mock("react", async (original) => ({
 vi.mock("@/lib/ws-channel", () => ({
   createWsChannel: (options: WsChannelOptions<WebSocket>) => {
     mocks.options = options;
+    const socket = {
+      get readyState() {
+        return mocks.readyState;
+      },
+      send: mocks.send,
+    };
     return {
       start: vi.fn(),
       forceReconnect: mocks.reconnect,
       dispose: mocks.dispose,
       lastFrameAt: mocks.lastFrame,
-      socket: () => ({ readyState: 1, send: mocks.send }),
+      socket: () => socket,
     };
   },
 }));
@@ -192,7 +200,8 @@ beforeEach(() => {
     "window",
     Object.assign(new EventTarget(), { location: { protocol: "https:", host: "unc.test" } }),
   );
-  vi.stubGlobal("WebSocket", { OPEN: 1 });
+  vi.stubGlobal("WebSocket", { CONNECTING: 0, OPEN: 1 });
+  mocks.readyState = WebSocket.OPEN;
   cleanups = [];
 });
 afterEach(() => {
@@ -235,12 +244,14 @@ describe("user socket visibility catch-up", () => {
     f.visible();
     await settle();
     expect(f.recover).toHaveBeenCalledExactlyOnceWith({ projectId: "p", taskId: "t" });
-    expect(f.resync).toHaveBeenCalledOnce();
+    expect(f.dispatch).toHaveBeenCalledExactlyOnceWith({ type: "taskListChanged", projectId: "p" });
+    expect(f.resync).not.toHaveBeenCalled();
     expect(mocks.reconnect).not.toHaveBeenCalled();
     f.visible();
     await settle();
     expect(f.recover).toHaveBeenCalledOnce();
-    expect(f.resync).toHaveBeenCalledOnce();
+    expect(f.dispatch).toHaveBeenCalledOnce();
+    expect(f.resync).not.toHaveBeenCalled();
   });
 
   it("routes entity frames to the shared coalescer even while hidden", () => {
@@ -272,6 +283,24 @@ describe("user socket visibility catch-up", () => {
     await settle();
     expect(f.resync).toHaveBeenCalledOnce();
     expect(f.recover).toHaveBeenCalledExactlyOnceWith({ projectId: "p", taskId: "t" });
+  });
+
+  it("leaves hidden list notices for reconnect catch-up when returning mid-handshake", () => {
+    const f = SocketHarness();
+    f.send({ type: "taskListChanged", projectId: "p" });
+    f.options.onDisconnect(null);
+    mocks.readyState = WebSocket.CONNECTING;
+    f.options.onConnecting?.(false);
+    f.visible();
+    expect(mocks.reconnect).not.toHaveBeenCalled();
+    expect(f.dispatch).not.toHaveBeenCalled();
+    expect(f.resync).not.toHaveBeenCalled();
+    mocks.readyState = WebSocket.OPEN;
+    f.options.onOpen?.(false);
+    expect(f.resync).toHaveBeenCalledOnce();
+    f.visible();
+    expect(f.dispatch).not.toHaveBeenCalled();
+    expect(f.resync).toHaveBeenCalledOnce();
   });
 
   it("uses reconnect-open resync when the socket is silent and retains policy-close handling", () => {
@@ -321,6 +350,7 @@ describe("connection edge during visibility catch-up", () => {
     const entity = taskEntityFixture(scope.taskId, { version: 3 });
     const cache = new TaskEntityCache();
     cache.hydrateEntity(scope.taskId, entity);
+    const failedSearch = vi.fn();
     const fetchedEntity = vi.fn(() => ({ ...entity, version: 4 }));
     const client = createTRPCClient<AppRouter>({
       links: [
@@ -350,6 +380,7 @@ describe("connection edge during visibility catch-up", () => {
                 observer.complete();
                 return;
               }
+              if (op.path === "search.taskGroups") failedSearch();
               if (op.path !== "task.entity") {
                 observer.error(new TRPCClientError<AppRouter>(`Unexpected RPC: ${op.path}`));
                 return;
@@ -407,6 +438,7 @@ describe("connection edge during visibility catch-up", () => {
     }
     return {
       holdRead,
+      failedSearch,
       queryClient,
       fetchedEntity,
       version: () => cache.effectiveVersion(scope.taskId),
@@ -423,6 +455,86 @@ describe("connection edge during visibility catch-up", () => {
   const expectEdge = (status: "live" | "updating" | "disconnected") => {
     expect(renderToStaticMarkup(ConnectionEdge())).toContain(`data-state="${status}"`);
   };
+
+  const draft = (projectId: string) => ({ projectId, isDraft: true, taskId: null });
+
+  it.each(["healthy", "reconnecting"])(
+    "replaces a pending first Manager home read on %s tab return and waits for the fresh Tasks step",
+    async (connection) => {
+      const f = providerHarness();
+      const { projectId } = scope;
+      const before = Promise.withResolvers<boolean>();
+      const after = Promise.withResolvers<boolean>();
+      const read = vi.fn(() => after.promise).mockReturnValueOnce(before.promise);
+      const home = new QueryObserver(f.queryClient, {
+        queryKey: getQueryKey(trpc.project.managerHome, { projectId }, "query"),
+        queryFn: read,
+      });
+      cleanups.push(home.subscribe(() => undefined));
+      expect(read).toHaveBeenCalledOnce();
+      f.send({ type: "taskListChanged", projectId });
+      const socket = must(mocks.options, "user socket");
+      if (connection === "reconnecting") {
+        socket.onDisconnect(null);
+        mocks.readyState = WebSocket.CONNECTING;
+        socket.onConnecting?.(false);
+      }
+      f.visible();
+      if (connection === "reconnecting") {
+        await settle();
+        expect(read).toHaveBeenCalledOnce();
+        mocks.readyState = WebSocket.OPEN;
+        socket.onOpen?.(false);
+      }
+      await settle();
+      expect(read).toHaveBeenCalledTimes(2);
+      before.resolve(false);
+      await settle();
+      expect(home.getCurrentResult().data).toBeUndefined();
+      expectEdge("updating");
+      after.resolve(true);
+      await settle();
+      expect(home.getCurrentResult().data).toBe(true);
+      expectEdge("live");
+    },
+  );
+
+  it("revokes only matching drafts and tracks deferred list reads through search failure", async () => {
+    const f = providerHarness();
+    f.send({ type: "runtimeChanged" });
+    const { projectId } = scope;
+    const done = f.holdRead(getQueryKey(trpc.task.listDone, { projectId }, "query"));
+    const home = f.holdRead(getQueryKey(trpc.project.managerHome, { projectId }, "query"));
+    f.holdRead(getQueryKey(trpc.search.everything, { query: "needle", projectId }, "query"));
+    const unaffected = [
+      draft("other"),
+      { ...scope, isDraft: false },
+      { ...scope, projectId: "other", isDraft: false },
+      { ...draft(projectId), isDraft: false },
+    ];
+    const revisions = unaffected.map(uploadRevision);
+    const issued = uploadRevision();
+    f.send({ type: "taskListChanged", projectId });
+    expect(uploadRevision()).toBe(issued);
+    expect(uploadLinkCurrent(draft(projectId), issued)).toBe(false);
+    expect(done.read).not.toHaveBeenCalled();
+    f.visible();
+    await settle();
+    expect(f.failedSearch).toHaveBeenCalledOnce();
+    expect(done.read).toHaveBeenCalledOnce();
+    expectEdge("updating");
+    done.release();
+    await settle();
+    expect(home.read).toHaveBeenCalledOnce();
+    expectEdge("updating");
+    home.release();
+    await settle();
+    expectEdge("live");
+    f.visible();
+    expectEdge("live");
+    expect(unaffected.map(uploadRevision)).toEqual(revisions);
+    expect(done.read).toHaveBeenCalledOnce();
+  });
 
   it("keeps amber on tab return until a hidden validation-effort frame's taskMetaSlice lands", async () => {
     const f = providerHarness();
@@ -964,6 +1076,39 @@ describe("connection edge during visibility catch-up", () => {
     },
   );
 
+  it("revokes upload links on conflict without running a branch check or file read on a healthy sibling", async () => {
+    const f = providerHarness();
+    const projectId = scope.projectId;
+    const check = f.holdRead(
+      getQueryKey(trpc.project.checkBranchExists, { projectId, branch: "main" }, "query"),
+    );
+    const files = f.holdRead(getQueryKey(trpc.project.listRepoFiles, { projectId }, "query"));
+    const setup = f.holdRead(getQueryKey(trpc.task.repositorySetup, scope, "query"));
+    const readiness = f.holdRead(getQueryKey(trpc.project.get, { id: projectId }, "query"));
+    const commits = f.holdRead(getQueryKey(trpc.task.artifactSlice, scope, "query"));
+    f.visible();
+    f.send({ type: "runtimeChanged" });
+    const before = uploadRevision(draft(projectId));
+    expect(uploadLinkCurrent(draft(projectId), before)).toBe(true);
+    const other = uploadRevision(draft("other-project"));
+    const checksBefore = readRepositorySignal(projectId);
+    f.send({ type: "projectChanged", projectId, slug: "project", repositoryConflict: true });
+    expect(uploadRevision(draft(projectId))).toBeGreaterThan(before);
+    expect(uploadLinkCurrent(draft(projectId), before)).toBe(false);
+    expect(uploadRevision(draft("other-project"))).toBe(other);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(setup.read).toHaveBeenCalledOnce();
+    expect(readiness.read).toHaveBeenCalledOnce();
+    expect(commits.read).toHaveBeenCalledOnce();
+    expect(readRepositorySignal(projectId)).toBe(checksBefore);
+    expect(check.read).not.toHaveBeenCalled();
+    expect(files.read).not.toHaveBeenCalled();
+    setup.release();
+    readiness.release();
+    commits.release();
+    await settle();
+  });
+
   it("refreshes coverage and default branch checks at once and task pins once with the project's reset on projectChanged", async () => {
     const f = providerHarness();
     const projectId = scope.projectId;
@@ -1041,8 +1186,11 @@ describe("connection edge during visibility catch-up", () => {
       ).outcome;
     expect(await click()).toBe("stale");
     f.send({ type: "runtimeChanged" });
+    const revision = uploadRevision(draft(scope.projectId));
+    expect(uploadLinkCurrent(draft(scope.projectId), revision)).toBe(true);
     expect(await click()).toBe("navigated");
     socket.onDisconnect(null);
+    expect(uploadLinkCurrent(draft(scope.projectId), revision)).toBe(false);
     expect(await click()).toBe("stale");
     socket.onConnecting?.(false);
     socket.onOpen?.(false);
@@ -1051,6 +1199,10 @@ describe("connection edge during visibility catch-up", () => {
     expect(reserve).toHaveBeenCalledOnce();
     expect(resolve).toHaveBeenCalledOnce();
     f.send({ type: "runtimeChanged" });
+    expect(uploadLinkCurrent(draft(scope.projectId), revision)).toBe(false);
+    expect(uploadLinkCurrent(draft(scope.projectId), uploadRevision(draft(scope.projectId)))).toBe(
+      true,
+    );
     expect(await click()).toBe("navigated");
     expect(navigate).toHaveBeenCalledTimes(2);
   });
@@ -1190,6 +1342,10 @@ describe("connection edge during visibility catch-up", () => {
       { projectId: "other-project" },
       "query",
     );
+    const upload = getQueryKey(trpc.upload.viewer, { id: "upload" }, "query");
+    const otherUpload = getQueryKey(trpc.upload.viewer, { id: "other-upload" }, "query");
+    queryClient.setQueryData(upload, own);
+    queryClient.setQueryData(otherUpload, { projectId: "other-project" });
     for (const key of [...reads, otherProject]) queryClient.setQueryData(key, { cached: true });
     const before = readRepositorySignal(scope.projectId);
     const otherBefore = readRepositorySignal("other-project");
@@ -1211,12 +1367,15 @@ describe("connection edge during visibility catch-up", () => {
       isInvalidated: true,
     });
     expect(queryClient.getQueryData(otherProject)).toEqual({ cached: true });
+    expect(queryClient.getQueryData(upload)).toBeUndefined();
+    expect(queryClient.getQueryData(otherUpload)).toEqual({ projectId: "other-project" });
 
     f.send({ type: "projectListChanged" });
     expect(readRepositorySignal("other-project")).toBe(otherBefore + 1);
     expect(readRepositorySignal(scope.projectId)).toBe(before + 2);
     await vi.advanceTimersByTimeAsync(200);
     expect(queryClient.getQueryData(otherProject)).toBeUndefined();
+    expect(queryClient.getQueryData(otherUpload)).toBeUndefined();
     await settle();
   });
 
@@ -1237,6 +1396,7 @@ describe("connection edge during visibility catch-up", () => {
     const queryClient = new QueryClient();
     const reads = [
       getQueryKey(trpc.task.repositorySetup, { ...scope }, "query"),
+      getQueryKey(trpc.upload.viewer, { id: "upload" }, "query"),
       getQueryKey(trpc.project.listRepoFiles, { projectId: "other-project" }, "query"),
     ];
     const kept = getQueryKey(trpc.task.taskMetaSlice, scope, "query");

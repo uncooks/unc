@@ -3,6 +3,7 @@ import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { projectGitRemotes as remotes, tasks, type GitProvider } from "@/server/db/schema";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
+import { deferPublication } from "@/server/task-state/effects/deferred-dispatch";
 import type { Tx } from "@/server/task-state/tx";
 import { effectiveGitRepoUrl, repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
 import { canonicalVerifiedForgeOrigin } from "./verified-repository-owner";
@@ -119,6 +120,7 @@ export async function recordRepositoryObservationsInTransaction(
   if (!byKey.size) return 0;
   const rows = await tx
     .select({
+      projectId: remotes.projectId,
       id: remotes.id,
       origin: remotes.origin,
       gitProvider: remotes.gitProvider,
@@ -146,6 +148,14 @@ export async function recordRepositoryObservationsInTransaction(
       .update(remotes)
       .set({ repositoryConflictRevision: randomUUID() })
       .where(eq(remotes.id, row.id));
+  }
+  // One observation can invalidate open file links in multiple projects.
+  // Refresh only after the conflict revisions are visible to readers.
+  for (const projectId of new Set(conflicts.map((row) => row.projectId))) {
+    deferPublication("repository conflict " + projectId, async (db) => {
+      const { publishProjectChanged } = await import("@/server/engine/user-signals");
+      await publishProjectChanged(db, projectId, true);
+    });
   }
   return conflicts.length;
 }

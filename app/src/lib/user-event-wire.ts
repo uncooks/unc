@@ -79,7 +79,14 @@ export const userSignalSchema = z.discriminatedUnion("type", [
   z.object({ type: z.literal("loopChanged"), projectId: z.string() }).strict(),
   z.object({ type: z.literal("promptRuleChanged"), projectId: z.string() }).strict(),
   z.object({ type: z.literal("projectModelChanged"), projectId: z.string() }).strict(),
-  z.object({ type: z.literal("projectChanged"), projectId: z.string(), slug: z.string() }).strict(),
+  z
+    .object({
+      type: z.literal("projectChanged"),
+      projectId: z.string(),
+      slug: z.string(),
+      repositoryConflict: z.literal(true).optional(),
+    })
+    .strict(),
   z.object({ type: z.literal("taskChanged"), projectId: z.string(), taskId: z.string() }).strict(),
   z.object({ type: z.literal("todoChanged"), projectId: z.string(), taskId: z.string() }).strict(),
   z.object({ type: z.literal("agentChanged"), projectId: z.string(), taskId: z.string() }).strict(),

@@ -35,6 +35,7 @@ export function MarkdownView({
   taskId,
   repoUrl,
   defaultBranch,
+  uploadLinkCurrent,
 }: {
   value: string;
   className?: string;
@@ -48,6 +49,7 @@ export function MarkdownView({
   taskId?: string | null;
   repoUrl?: string | null;
   defaultBranch?: string | null;
+  uploadLinkCurrent?: () => boolean;
 }) {
   // The bounded browser cache reuses parsed prose across task remounts. This
   // per-row memo also keeps live updates elsewhere from touching the DOM.
@@ -70,6 +72,7 @@ export function MarkdownView({
     taskId,
     repoUrl,
     defaultBranch,
+    uploadLinkCurrent,
   });
   // Task pills into another project name its slug. The project is the one
   // links resolve against (the prop, else the route's); without one there is

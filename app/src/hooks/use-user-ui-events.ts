@@ -20,6 +20,7 @@ import {
   onClientCacheReset,
 } from "@/lib/client-cache/generation";
 import { handlePolicyClose } from "@/lib/auth-redirect";
+import { invalidateDraftUploads, setUploadSocket } from "@/lib/upload-link-authority";
 import { setHistoricalCommitSocket } from "@/lib/historical-branch-open";
 import {
   KEEPALIVE_SILENCE_TOLERANCE_MS,
@@ -100,7 +101,7 @@ export function useUserUiEvents(
     const sync = registerSyncSource("user");
     const report = (state: RealtimeConnectionState) => {
       // A lost or replaced socket can miss repository and access changes.
-      if (state === "reconnecting") setHistoricalCommitSocket(null);
+      if (state === "reconnecting") setRepositorySocket(null);
       setConnectionState(state);
       sync.report(state);
     };
@@ -127,9 +128,11 @@ export function useUserUiEvents(
     });
 
     const deferredRecovery = new Map<string, MalformedTaskCardScope>();
+    const deferredLists = new Set<string>();
     let needsResync = false;
     const stopReset = onClientCacheReset(() => {
       deferredRecovery.clear();
+      deferredLists.clear();
       needsResync = false;
     });
     const resync = () => {
@@ -138,6 +141,7 @@ export function useUserUiEvents(
         needsResync = true;
         return;
       }
+      deferredLists.clear();
       needsResync = false;
       const work = onResyncRef.current?.();
       if (work) void sync.track(work);
@@ -152,13 +156,14 @@ export function useUserUiEvents(
     };
     const dispatchVisible = (signal: UserSignal) => {
       if (!active || !isClientCacheGeneration(generation)) return;
+      if (signal.type === "taskListChanged") invalidateDraftUploads(signal.projectId);
       if (document.visibilityState === "hidden") {
         if (signal.type === "taskCardChanged") {
           recover({ projectId: signal.projectId, taskId: signal.taskId });
           return;
         }
         if (signal.type === "taskListChanged") {
-          needsResync = true;
+          deferredLists.add(signal.projectId);
           return;
         }
       }
@@ -189,7 +194,7 @@ export function useUserUiEvents(
         // fresh state so e.g. a pending ask_user question surfaces without a
         // manual page reload.
         if (!isInitial) {
-          setHistoricalCommitSocket(null);
+          setRepositorySocket(null);
           resync();
         }
         report(recoveryController.hasPending() ? "recovering" : "open");
@@ -205,7 +210,7 @@ export function useUserUiEvents(
           isClientCacheGeneration(generation) &&
           (route === "dispatched" || route === "journalHeads")
         ) {
-          setHistoricalCommitSocket(channel?.socket() ?? null);
+          setRepositorySocket(channel?.socket() ?? null);
         }
       },
       onDisconnect: (code) => {
@@ -249,17 +254,22 @@ export function useUserUiEvents(
           ),
         );
       }
-      const visibleWork = onVisibleRef.current?.();
-      if (visibleWork) void sync.track(visibleWork);
       deferredRecovery.clear();
       const msSinceLastFrame = Date.now() - channel.lastFrameAt();
-      if (
-        shouldReconnectOnVisible({ msSinceLastFrame, socketState: readyStateOf(channel.socket()) })
-      ) {
+      const socketState = readyStateOf(channel.socket());
+      if (shouldReconnectOnVisible({ msSinceLastFrame, socketState })) {
         channel.forceReconnect();
-      } else if (needsResync) {
-        resync();
+      } else if (socketState === "open") {
+        // A replacement handshake consumes deferred lists via resync on open.
+        if (needsResync) resync();
+        else {
+          for (const projectId of deferredLists)
+            dispatchRef.current({ type: "taskListChanged", projectId });
+          deferredLists.clear();
+        }
       }
+      const visibleWork = onVisibleRef.current?.();
+      if (visibleWork) void sync.track(visibleWork);
     };
 
     const onOnline = () => {
@@ -274,7 +284,7 @@ export function useUserUiEvents(
 
     return () => {
       active = false;
-      setHistoricalCommitSocket(null);
+      setRepositorySocket(null);
       sync.dispose();
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("online", onOnline);
@@ -297,4 +307,9 @@ export function useUserUiEvents(
   );
 
   return { connectionState, requestJournalHeads };
+}
+
+function setRepositorySocket(socket: WebSocket | null) {
+  setHistoricalCommitSocket(socket);
+  setUploadSocket(socket);
 }

@@ -33,6 +33,7 @@ interface CustomLinkInterceptorOptions {
   defaultBranch?: string | null;
   /** Where file references open; overrides `repoUrl` and `defaultBranch`. */
   fileLinks?: RepositoryFileLinks;
+  uploadLinkCurrent?: () => boolean;
 }
 
 interface CustomLinkInterceptorResult {
@@ -99,6 +100,7 @@ interface OpenCustomLinkScope {
    * `defaultBranch`.
    */
   fileLinks?: RepositoryFileLinks;
+  uploadLinkCurrent?: () => boolean;
 }
 
 export type OpenCustomLink = (
@@ -118,6 +120,7 @@ export function useOpenCustomLink({
   repoUrl,
   defaultBranch,
   fileLinks,
+  uploadLinkCurrent,
 }: OpenCustomLinkScope): {
   effectiveProjectId?: string;
   effectiveTaskId?: string;
@@ -301,10 +304,10 @@ export function useOpenCustomLink({
             if (scopedUrl) window.open(scopedUrl, "_blank", "noopener,noreferrer");
             return;
           }
-          // Null for a repo-less project. This was a deliberate no-op — better
-          // than linking to a repository that does not exist — but under the
-          // invariant above, saying so beats saying nothing: collab projects are
-          // repo-less by design, so this is a reachable dead click.
+          if (uploadLinkCurrent && (!uploadLinkCurrent() || !repoUrl || !defaultBranch)) {
+            toast.error("This upload’s repository link is unavailable", { description: href });
+            return;
+          }
           const blobUrl = resolveFileLinkUrl({ repoUrl, defaultBranch, path: link.path });
           if (blobUrl) {
             window.open(blobUrl, "_blank", "noopener,noreferrer");
@@ -321,6 +324,7 @@ export function useOpenCustomLink({
       documentDiff,
       fileDialog,
       fileLinks,
+      uploadLinkCurrent,
       effectiveProjectId,
       effectiveTaskId,
       openProjectSettings,
@@ -350,6 +354,7 @@ export function useCustomLinkInterceptor({
   repoUrl,
   defaultBranch,
   fileLinks,
+  uploadLinkCurrent,
 }: CustomLinkInterceptorOptions): CustomLinkInterceptorResult {
   const { effectiveProjectId, effectiveTaskId, openCustomLink } = useOpenCustomLink({
     projectId,
@@ -357,6 +362,7 @@ export function useCustomLinkInterceptor({
     repoUrl,
     defaultBranch,
     fileLinks,
+    uploadLinkCurrent,
   });
   const longPressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const suppressNextClickHrefRef = useRef<string | null>(null);

@@ -10,9 +10,17 @@ import {
   tasks,
   uploads,
 } from "@/server/db/schema";
+import { readProjectRemote } from "@/server/git/project-remotes";
+import { GitProviderError } from "@/server/git/errors";
+import {
+  mountedMetadataMode,
+  projectRepositoryMetadata,
+} from "@/server/git/project-repository-metadata";
+import { taskRepositoryFromRemote, TaskRepositoryUnavailable } from "@/server/git/task-repository";
+import { remoteWebUrl } from "@/server/trpc/task-repository-read";
 import { getProjectForUser } from "@/server/trpc/access";
 import { projectAccessSql } from "@/server/db/normal-work-authority";
-import { uploadTaskVisibleToUserSql } from "@/server/db/task-visibility";
+import { taskVisibleToUserSql, uploadTaskVisibleToUserSql } from "@/server/db/task-visibility";
 import { deleteUploads } from "@/server/storage/uploads";
 import { protectedProcedure, router } from "@/server/trpc/init";
 
@@ -33,30 +41,93 @@ export const uploadRouter = router({
   viewer: protectedProcedure
     .input(z.object({ id: z.string().min(1) }))
     .query(async ({ ctx, input }) => {
-      const [row] = await ctx.db
-        .select({
-          id: uploads.id,
-          filename: uploads.filename,
-          mimeType: uploads.mimeType,
-          projectId: uploads.projectId,
-          taskId: uploads.taskId,
-          repoUrl: projects.repoUrl,
-          defaultBranch: projects.defaultBranch,
-          baseBranch: tasks.baseBranch,
-        })
-        .from(uploads)
-        .innerJoin(projects, eq(projects.id, uploads.projectId))
-        .innerJoin(
-          members,
-          and(
-            eq(members.organizationId, projects.accountId),
-            eq(members.userId, ctx.session.user.id),
-          ),
-        )
-        .leftJoin(tasks, and(eq(tasks.id, uploads.taskId), eq(tasks.projectId, uploads.projectId)))
-        .where(and(eq(uploads.id, input.id), projectAccessSql(uploads.projectId)))
-        .limit(1);
-      if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Upload not found" });
+      const row = await ctx.db.transaction(
+        async (tx) => {
+          const [record] = await tx
+            .select({
+              id: uploads.id,
+              filename: uploads.filename,
+              mimeType: uploads.mimeType,
+              projectId: uploads.projectId,
+              isDraft: sql<boolean>`${uploads.taskId} is null`,
+              task: {
+                id: tasks.id,
+                projectId: tasks.projectId,
+                remoteId: tasks.remoteId,
+                baseBranch: tasks.baseBranch,
+                goalTaskId: tasks.goalTaskId,
+                deliveryCode: tasks.deliveryCode,
+                codeTarget: tasks.codeTarget,
+              },
+              accountId: projects.accountId,
+            })
+            .from(uploads)
+            .innerJoin(projects, eq(projects.id, uploads.projectId))
+            .innerJoin(
+              members,
+              and(
+                eq(members.organizationId, projects.accountId),
+                eq(members.userId, ctx.session.user.id),
+              ),
+            )
+            .leftJoin(
+              tasks,
+              and(
+                eq(tasks.id, uploads.taskId),
+                eq(tasks.projectId, uploads.projectId),
+                taskVisibleToUserSql(ctx.session.user.id),
+              ),
+            )
+            .where(and(eq(uploads.id, input.id), projectAccessSql(uploads.projectId)))
+            .limit(1);
+          if (!record) throw new TRPCError({ code: "NOT_FOUND", message: "Upload not found" });
+          const { task, accountId, ...upload } = record;
+          const file = { ...upload, taskId: task?.id ?? null };
+          const baseBranch = task?.baseBranch ?? null;
+          const inert = { ...file, baseBranch, repoUrl: null, defaultBranch: baseBranch };
+          // A file can be shared within the project even when its task is private.
+          // Never replace a missing task pin with a project default.
+          if (file.isDraft) {
+            const metadata = (
+              await projectRepositoryMetadata(tx, [file.projectId], mountedMetadataMode)
+            ).get(file.projectId);
+            if (
+              !metadata ||
+              metadata.conflicted ||
+              !metadata.summary.repoUrl ||
+              !metadata.summary.defaultBranch
+            )
+              return inert;
+            return {
+              ...file,
+              baseBranch,
+              repoUrl: remoteWebUrl(metadata.summary.repoUrl),
+              defaultBranch: metadata.summary.defaultBranch,
+            };
+          }
+          if (!task?.remoteId || !baseBranch || task.goalTaskId !== null) return inert;
+          const remote = await readProjectRemote(tx, {
+            accountId,
+            projectId: file.projectId,
+            id: task.remoteId,
+          });
+          if (remote?.repositoryConflictRevision !== null) return inert;
+          try {
+            const pinned = taskRepositoryFromRemote(task, remote);
+            return {
+              ...file,
+              baseBranch,
+              repoUrl: remoteWebUrl(pinned.savedUrl),
+              defaultBranch: pinned.baseBranch,
+            };
+          } catch (error) {
+            if (error instanceof TaskRepositoryUnavailable || error instanceof GitProviderError)
+              return inert;
+            throw error;
+          }
+        },
+        { isolationLevel: "repeatable read", accessMode: "read only" },
+      );
       const mimeType = normalizedMimeType(row.mimeType);
       const classified = classifyPresentedFile({
         filename: row.filename,
@@ -75,7 +146,6 @@ export const uploadRouter = router({
       return {
         ...row,
         type,
-        defaultBranch: row.baseBranch ?? row.defaultBranch,
         previewTtlSeconds: 0,
       };
     }),
