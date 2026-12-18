@@ -147,7 +147,10 @@ export async function convertedPushOwner(
     .where(eq(gitPushRequests.ownerEffectId, row.ownerEffectId));
   const attempts = lock ? await chain.for("share") : await chain;
   const current = persistedPush(owner.effect, attempts)?.current;
-  if (!current || !isDeepStrictEqual(current, row) || !(await latestRequest(db, row))) return null;
+  if (!current || !isDeepStrictEqual(current, row)) return null;
+  // A later reservation supersedes write authority, not independent evidence
+  // of the parked checkout from a confirmed push on the same generation.
+  if (purpose !== "park" && !(await latestRequest(db, row))) return null;
   if (
     effect.executionGeneration === null &&
     agentGeneration !== 0 &&

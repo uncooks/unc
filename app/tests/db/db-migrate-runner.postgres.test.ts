@@ -305,12 +305,14 @@ describePostgres("migration runner", () => {
           select push,task,'legacy','runtime',coalesce(a.id,99),'https://github.com/team/legacy','github',case when push='new' then '43' else '42' end,base,'work','manual',60,now(),now(),'succeeded',repeat('a',40)
           from (values ('saved','inherited','main'),('missing','push-only','main'),('later','reset','main'),('old','conflicting','main'),('new','conflicting','main')) t(push,task,base) left join agents a on a.task_id=t.task;
           insert into runtimes(id,account_id,name,api_key_hash,status) values('runtime','account','runtime','fixture','offline');
-          update agents set runtime_id='runtime',turn_incarnation_id=gen_random_uuid(),worktree_path='/data/worktrees/team-legacy/'||id where task_id='inherited';
-          update tasks set runtime_id='runtime' where id='inherited';
+          update agents set runtime_id='runtime',turn_incarnation_id=gen_random_uuid(),worktree_path='/data/worktrees/team-legacy/'||id where task_id in ('inherited','before');
+          update tasks set runtime_id='runtime' where id in ('inherited','before');
           insert into events(id,task_id,event_type,source,payload,lifecycle_subject_kind,lifecycle_task_id)
-            values(repeat('0',26),'inherited','task_created','system','{}','task','inherited');
+            values(repeat('0',26),'inherited','task_created','system','{}','task','inherited'),
+                  (repeat('1',26),'before','task_created','system','{}','task','before');
           insert into task_states(task_id,lifecycle_version,cycle,phase,plan_gate,assess_mode,phase_changed_at,last_lifecycle_event_id,last_lifecycle_subject_kind)
-            values('inherited',1,1,'execute','none','none',now(),repeat('0',26),'task');
+            values('inherited',1,1,'execute','none','none',now(),repeat('0',26),'task'),
+                  ('before',1,1,'execute','none','none',now(),repeat('1',26),'task');
           insert into task_effects(id,task_id,effect_kind,target,origin_cycle,payload)
             values('push-effect','inherited','git_push','saved',1,'{"autoRetry":1,"retryOf":"saved","pushId":"${retryPushId("push-effect", 1)}"}');
           update git_push_requests set origin='auto',owner_effect_id='push-effect',state='failed',head_sha=null,error_class='transient',send_attempts=1 where id='saved';
@@ -318,6 +320,13 @@ describePostgres("migration runner", () => {
           insert into git_push_requests(id,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,timeout_seconds,deadline_at,completed_at,state,head_sha)
           select 'after-edit',a.task_id,p.id,'runtime',a.id,p.repo_url,p.git_provider,p.forge_repo_id,p.default_branch,'work','manual',60,now(),now(),'succeeded',repeat('a',40)
           from agents a join projects p on p.id=a.execution_project_id where a.task_id='before';
+          insert into task_effects(id,task_id,effect_kind,target,origin_cycle,payload,state)
+            values('completed','before','git_push','after-edit',1,'{"pushId":"after-edit"}','succeeded'),
+                  ('subsequent','before','git_push','failed-check',1,'{"pushId":"failed-check"}','succeeded');
+          update git_push_requests set owner_effect_id='completed',send_attempts=1 where id='after-edit';
+          insert into git_push_requests(id,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,timeout_seconds,deadline_at,completed_at,state,send_attempts,owner_effect_id,created_at)
+          select 'failed-check',task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,timeout_seconds,deadline_at + interval '2 seconds',completed_at + interval '2 seconds','failed',1,'subsequent',created_at + interval '1 second'
+          from git_push_requests where id='after-edit';
         `);
         await client.query(
           `
@@ -336,7 +345,7 @@ describePostgres("migration runner", () => {
             'type','GitPush','pushId',id,'agentId',coordinator_agent_id::text,'repoUrl',repo_url,
             'branch',branch,'prePushHookTimeoutSecs',timeout_seconds,'gitToken',$1::jsonb,
             'authScheme','github_token','credentialExpiresAt',null)
-          where id=$2`,
+          where id in ($2,'after-edit','failed-check')`,
           [JSON.stringify(envelope), retryPushId("push-effect", 1)],
         );
         await client.query(
@@ -483,28 +492,26 @@ describePostgres("migration runner", () => {
             if (selection.kind !== "pinned") throw Error("Missing inherited base");
             expect(selection).toMatchObject({ ref, baseBranch: "main", repoUrl });
             await assertPinnedRepositoryReady(db, selection);
-            if (id === "inherited") {
-              const { legacyParkedResume } = await import("@/server/engine/legacy-park");
-              const [agent] = await db.select().from(agents).where(eq(agents.taskId, id));
-              if (!agent) throw Error("Missing parked coordinator");
-              expect(await legacyParkedResume(db, task, agent, "runtime")).toMatchObject({
-                verifiedOwner: selection.verifiedOwner,
-                legacyPark: {
-                  worktreePath: agent.worktreePath,
-                  spawnIncarnationId: agent.turnIncarnationId,
-                  localBranch: { branch: "work" },
-                  publishedHeads: [],
-                },
-              });
-              for (const mismatch of [
-                { branchName: "other" },
-                { executionGeneration: 1 },
-                { turnIncarnationId: null },
-              ])
-                expect(
-                  await legacyParkedResume(db, task, { ...agent, ...mismatch }, "runtime"),
-                ).toBeNull();
-            }
+            const { legacyParkedResume } = await import("@/server/engine/legacy-park");
+            const [agent] = await db.select().from(agents).where(eq(agents.taskId, id));
+            if (!agent) throw Error("Missing parked coordinator");
+            expect(await legacyParkedResume(db, task, agent, "runtime")).toMatchObject({
+              verifiedOwner: selection.verifiedOwner,
+              legacyPark: {
+                worktreePath: agent.worktreePath,
+                spawnIncarnationId: agent.turnIncarnationId,
+                localBranch: { branch: "work" },
+                publishedHeads: [],
+              },
+            });
+            for (const mismatch of [
+              { branchName: "other" },
+              { executionGeneration: 1 },
+              { turnIncarnationId: null },
+            ])
+              expect(
+                await legacyParkedResume(db, task, { ...agent, ...mismatch }, "runtime"),
+              ).toBeNull();
           }
         } finally {
           vi.unstubAllEnvs();
