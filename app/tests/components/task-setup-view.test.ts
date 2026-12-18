@@ -5833,9 +5833,13 @@ it.each(["missing pin witness", "legacy repoint"])(
         .filter(({ type }) => type === ArtifactRow)
         .map((row) => row.props);
     if (scenario === "legacy repoint") {
-      sidebarRepository = { ...pinnedRepository, forgeRepoId: null };
+      sidebarRepository = {
+        ...pinnedRepository,
+        repoUrl: "http://github.com/o/r.git",
+        forgeRepoId: null,
+      };
       expect(rows(render())).toMatchObject([{ artifact: { id: "pr" }, prStatus: { mark: "red" } }]);
-      sidebarRepository = { ...sidebarRepository, repoUrl: "https://github.com/o/replacement" };
+      sidebarRepository = { ...sidebarRepository, repoUrl: "http://github.com/o/replacement" };
     }
     const view = render();
     expect(rows(view)).toMatchObject([

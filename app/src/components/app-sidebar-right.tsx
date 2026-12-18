@@ -1,6 +1,6 @@
 "use client";
 
-import { samePullRequestPath } from "@/lib/git-endpoint";
+import { effectiveGitEndpoint, samePullRequestPath } from "@/lib/git-endpoint";
 import { useToolchainsPreparing } from "@/hooks/use-toolchains-preparing";
 
 import { getVerifiedSealingKey } from "@/lib/kbs-account-key";
@@ -1161,7 +1161,7 @@ export function partitionArtifacts(arts: SidebarArtifact[]): PartitionedArtifact
 }
 
 function repoWebBase(repoUrl: string): string {
-  return repoUrl.replace(/\.git$/i, "").replace(/\/$/, "");
+  return repoUrl.replace(/\/+$/, "").replace(/\.git$/i, "");
 }
 
 /** Stored Git history survives loss of checkout eligibility. */
@@ -2694,7 +2694,12 @@ function TaskRightSidebar() {
   const livePr =
     partitioned.git.pr &&
     projectGit &&
-    boundPr(partitioned.git.pr, projectGit.gitProvider, projectGit.repoUrl, projectGit.forgeRepoId)
+    boundPrRepository(
+      partitioned.git.pr,
+      projectGit.gitProvider,
+      projectGit.repoUrl,
+      projectGit.forgeRepoId,
+    )
       ? partitioned.git.pr
       : null;
   const gitSection = taskSidebarGitSection({ hasCodeRepo, git: partitioned.git });
@@ -5058,28 +5063,27 @@ function ChildTaskArtifactRow({
   return <ArtifactRow {...row} artifact={artifact} demoted cancelled={cancelled} id={id} />;
 }
 
-function boundPr(
+function boundPrRepository(
   artifact: Pick<SidebarArtifact, "type" | "prUrl" | "refData">,
   provider: GitProvider | null,
   repoUrl: string | null,
   id?: string | null,
-) {
-  if (artifact.type !== "pr" || !provider || !repoUrl || !artifact.prUrl) return false;
+): string | null {
+  if (artifact.type !== "pr" || !provider || !repoUrl || !artifact.prUrl) return null;
   try {
-    const repo = new URL(repoUrl);
+    const repo = effectiveGitEndpoint(repoUrl);
     const pr = new URL(artifact.prUrl);
-    if (pr.username || pr.password || !samePullRequestPath(pr, repo, provider)) return false;
+    if (pr.username || pr.password || !samePullRequestPath(pr, repo, provider)) return null;
     const source = artifact.refData.repository;
-    if (source == null) return id == null;
+    if (source == null) return id == null ? repo.href : null;
     if (typeof source !== "object" || !("provider" in source) || source.provider !== provider)
-      return false;
-    if (!("host" in source)) return id == null;
-    return (
-      source.host === repo.host &&
-      (id == null || ("forgeRepoId" in source && source.forgeRepoId === id))
-    );
+      return null;
+    if (!("host" in source)) return id == null ? repo.href : null;
+    if (source.host !== repo.host) return null;
+    if (id != null && (!("forgeRepoId" in source) || source.forgeRepoId !== id)) return null;
+    return repo.href;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -5226,7 +5230,7 @@ export function ArtifactRow({
   const isViewerArtifact = rowAction === "viewer";
   const hasDrawer = rowAction === "drawer" && artifactDrawerTarget(artifact) !== null;
 
-  const bound = boundPr(artifact, gitProvider, repoUrl, forgeRepoId);
+  const bound = boundPrRepository(artifact, gitProvider, repoUrl, forgeRepoId);
   const prStatus = bound ? status : undefined;
   const ciProgress = bound ? progress : null;
   const ciHandoff = bound ? handoff : null;
@@ -5234,7 +5238,7 @@ export function ArtifactRow({
 
   // The PR and CI destinations are sibling links within the shared tooltip trigger.
   const prDotHref =
-    gitProvider && repoUrl && prStatus ? ciRunHref(gitProvider, repoUrl, artifact.refData) : null;
+    gitProvider && bound && prStatus ? ciRunHref(gitProvider, bound, artifact.refData) : null;
   const ciTitle =
     gitProvider === "gitlab"
       ? ciProgress?.pipelineId != null

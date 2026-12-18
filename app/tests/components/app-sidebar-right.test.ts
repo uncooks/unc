@@ -1104,10 +1104,11 @@ describe("PR row CI progress", () => {
     prEvent?: "merged" | "closed",
     forgeRepoId?: string | null,
     repoUrl = REPO,
+    prUrl = MR_URL,
   ) {
     return renderToStaticMarkup(
       createElement(ArtifactRow, {
-        artifact: { id: "pr-1", type: "pr", title: "CI", prNumber: 1, prUrl: MR_URL, refData },
+        artifact: { id: "pr-1", type: "pr", title: "CI", prNumber: 1, prUrl, refData },
         onSelect: vi.fn(),
         gitProvider,
         repoUrl,
@@ -1117,6 +1118,32 @@ describe("PR row CI progress", () => {
       }),
     );
   }
+
+  it("links legacy GitHub PRs and checks through the effective HTTPS endpoint", () => {
+    const pr = "https://github.com/acme/platform/pull/1";
+    const html = renderRow(
+      { headSha: "abc123", ci_test: "success" },
+      "github",
+      undefined,
+      null,
+      "http://github.com/acme/platform.git",
+      pr,
+    );
+    expect(html).toContain(`href="${pr}"`);
+    expect(html).toContain('href="https://github.com/acme/platform/commit/abc123/checks"');
+  });
+
+  it("preserves an explicit HTTP port for GitLab PRs and CI", () => {
+    const saved = "http://gitlab.example.test:80/fixture/repository.git";
+    const base = "https://gitlab.example.test:80/fixture/repository";
+    const pr = base + "/-/merge_requests/1";
+    const html = renderRow(runningRefData, "gitlab", undefined, null, saved, pr);
+    expect(html).toContain(`href="${pr}"`);
+    expect(html).toContain(`href="${base}/-/pipelines/700"`);
+    expect(renderRow(runningRefData, "gitlab", undefined, null, saved)).not.toMatch(
+      /href=|pr-ci-dot|pr-ci-status-line|data-status=/,
+    );
+  });
 
   it("keeps legacy CI inert after a repository or provider change", () => {
     for (const history of [
