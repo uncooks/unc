@@ -1,3 +1,4 @@
+import { agentResourceUsageSchema } from "@/lib/agent-resource-usage";
 import { wireFeedbackRequestSchema } from "@/lib/feedback";
 import { toolchainsErrorTailSchema } from "@/lib/toolchains-error-tail";
 import {
@@ -98,6 +99,16 @@ export const MCP_STDIO_CAPABILITY = "mcp-stdio-v1" as const;
 export const SPAWN_CONTINUE_INPUT_CAPABILITY = "spawn-continue-input-v1" as const;
 
 export const TOOLCHAINS_CAPABILITY = "toolchains-v1" as const;
+
+/**
+ * The runtime knows the `PruneBranches` command. A runtime without it would
+ * fail to decode the whole frame, so the command never goes out without it.
+ */
+export const PRUNE_BRANCHES_CAPABILITY = "prune_branches_v1" as const;
+/** At most this many repo entries in one `PruneBranches` keep set. */
+export const PRUNE_BRANCHES_MAX_REPOS = 1_000;
+/** At most this many branch names across all repo entries of one `PruneBranches`. */
+export const PRUNE_BRANCHES_MAX_KEEP_BRANCHES = 50_000;
 
 /** Feature availability varies by runtime host. */
 export const HOST_RUNTIME_CAPABILITIES: readonly string[] = [
@@ -1781,6 +1792,45 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
       checkPaths: z.array(pathStringSchema).min(1).max(LIST_WORKTREES_MAX_CHECK_PATHS).optional(),
     })
     .strict(),
+  // Delete local branches (`refs/heads/*`) of the runtime's bare clones. `repos`
+  // is the KEEP set, grouped by repo URL: the branch names that must survive.
+  // The runtime inventories its clones itself, treats a clone without an entry
+  // as having an empty keep set, and applies further safety rules of its own
+  // before deleting anything. Names are bare branch names, not `refs/heads/…`.
+  // Answered in the ack `result` (`pruneBranchesResultSchema`).
+  z
+    .object({
+      type: z.literal("PruneBranches"),
+      repos: z
+        .array(
+          z
+            .object({
+              repoUrl: z.string().min(1).max(4096),
+              keepBranches: z
+                .array(z.string().min(1).max(512))
+                .max(PRUNE_BRANCHES_MAX_KEEP_BRANCHES),
+            })
+            .strict(),
+        )
+        .max(PRUNE_BRANCHES_MAX_REPOS),
+    })
+    .strict()
+    .superRefine((command, ctx) => {
+      // A repeated repo URL would leave the runtime to pick one entry's keep set.
+      if (new Set(command.repos.map((repo) => repo.repoUrl)).size !== command.repos.length) {
+        ctx.addIssue({ code: "custom", message: "PruneBranches repeats a repo URL" });
+      }
+      const names = command.repos.reduce((total, repo) => total + repo.keepBranches.length, 0);
+      if (names > PRUNE_BRANCHES_MAX_KEEP_BRANCHES) {
+        ctx.addIssue({
+          code: "too_big",
+          maximum: PRUNE_BRANCHES_MAX_KEEP_BRANCHES,
+          origin: "array",
+          inclusive: true,
+          message: "PruneBranches keep set exceeds its total branch budget",
+        });
+      }
+    }),
   // Read-only snapshot of one agent's worktree, answered in the ack `result`.
   // The commit-claim gate (`mcp/commit-claim-gate.ts`) needs the LIVE tree, not
   // the control plane's ~2s-stale view of it, to judge a done-claim.
@@ -2545,6 +2595,19 @@ export function parseWorktreePathCheckResult(
 }
 
 export type WorktreeEntry = ListWorktreesResult["entries"][number];
+
+/** Shape of `CommandAck.result` for a `PruneBranches` command. */
+export const pruneBranchesResultSchema = z
+  .object({
+    /** Local branches the runtime deleted. */
+    deleted: z.number().int().nonnegative(),
+    /** Local branches the runtime tried and failed to delete. */
+    failed: z.number().int().nonnegative(),
+    /** Clones the runtime left untouched as a whole. */
+    reposSkipped: z.number().int().nonnegative(),
+  })
+  .strict();
+export type PruneBranchesResult = z.infer<typeof pruneBranchesResultSchema>;
 
 const modelEntrySchema = z
   .object({
@@ -3418,8 +3481,34 @@ const runtimeSignalOptionsExceptSpawnFailed = [
       spawnIncarnationId: z.uuid().optional(),
       turnEpoch: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
       startedDeliveryId: z.uuid().optional(),
+      rssBytes: agentResourceUsageSchema.shape.rssBytes.optional(),
+      cpuPercent: agentResourceUsageSchema.shape.cpuPercent.unwrap().optional(),
+      resourceRefresh: z.literal(true).optional(),
     })
-    .strict(),
+    .strict()
+    .superRefine((signal, ctx) => {
+      if (signal.cpuPercent !== undefined && signal.rssBytes === undefined) {
+        ctx.addIssue({ code: "custom", path: ["rssBytes"], message: "required with cpuPercent" });
+      }
+      if (!signal.resourceRefresh) return;
+      for (const field of [
+        "rssBytes",
+        "executionGeneration",
+        "spawnIncarnationId",
+        "turnEpoch",
+        "streamEpoch",
+        "stateSequence",
+      ] as const) {
+        if (signal[field] === undefined)
+          ctx.addIssue({ code: "custom", path: [field], message: "required for resourceRefresh" });
+      }
+      if (signal.startedDeliveryId !== undefined)
+        ctx.addIssue({
+          code: "custom",
+          path: ["startedDeliveryId"],
+          message: "not allowed for resourceRefresh",
+        });
+    }),
   z
     .object({
       type: z.literal("InputSent"),

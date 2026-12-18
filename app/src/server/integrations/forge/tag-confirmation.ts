@@ -151,6 +151,7 @@ async function runForgeTagConfirmationInner(
         repoId: authority.repository.id,
         repoUrl: authority.repository.url,
         headSha: commitSha,
+        tagName: row.tag,
       };
       let owner = await resolveCodeOwnership(tx, input);
       if (owner.kind === "owner") {

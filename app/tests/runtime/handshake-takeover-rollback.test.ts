@@ -160,6 +160,8 @@ describe("post-CAS rollback of an abandoned handshake takeover", () => {
           accountId: crypto.randomUUID(),
           availableAdapters: CLAUDE_OPUS,
         });
+        const usageProbeBlockedAt = new Date("2030-01-02T09:00:00Z");
+        await db.update(runtimes).set({ usageProbeBlockedAt }).where(eq(runtimes.id, runtimeId));
 
         const peerA = await openPeer(port);
         setTestDb(pauseAfterTakeover(db, gate));
@@ -198,6 +200,8 @@ describe("post-CAS rollback of an abandoned handshake takeover", () => {
         // Monotonicity is load-bearing: resetting the sequence would let a
         // delayed stale handshake win a later CAS.
         expect(final.activeConnectionSeq).toBe(seqAtWin);
+        // Only a session that reaches readiness lifts the usage-probe block.
+        expect(final.usageProbeBlockedAt).toEqual(usageProbeBlockedAt);
         expect(isRuntimeConnected(runtimeId)).toBe(false);
         expect(getConnectedRuntimeIds()).not.toContain(runtimeId);
       } finally {

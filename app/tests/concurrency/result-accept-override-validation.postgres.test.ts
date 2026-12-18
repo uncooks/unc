@@ -1,3 +1,4 @@
+import { formatTaskRef } from "@/lib/unc-ref";
 import { updateTaskPolicy } from "../helpers/fixtures";
 /* eslint-disable @typescript-eslint/no-restricted-types -- settled race results stay untyped at the test boundary */
 import { and, eq, sql } from "drizzle-orm";
@@ -481,6 +482,12 @@ describePostgres("Result decisions override running validation", () => {
 
   it.each(ORDERS)("serializes Request changes with the round's settlement, %s", async (order) => {
     const f = await runningRound();
+    const source = await scaffoldTask(seed.db, {
+      accountId: f.task.accountId,
+      userId: f.task.userId,
+      withWorker: false,
+    });
+    const feedback = `Rework this using ${formatTaskRef(source.projectSlug, 1)} while the review runs.`;
     const [requested, completed] = await race(
       () =>
         requestResultChanges(decider.db, {
@@ -488,7 +495,9 @@ describePostgres("Result decisions override running validation", () => {
           resultId: f.result.resultId,
           attemptId: f.result.attemptId,
           actorUserId: f.task.userId,
-          feedback: "Rework this while the review runs.",
+          feedback,
+          authorControlledFeedback: feedback,
+          grantsDocuments: true,
           commandId: `changes-race:${f.result.attemptId}`,
         }),
       () => completePass(f),
@@ -502,8 +511,14 @@ describePostgres("Result decisions override running validation", () => {
       [f.result.attemptId],
     );
     expect(attempt?.state).toBe("changes_requested");
-    // Request changes commits a task-locked precheck before its decision
-    // transaction, so the completion can commit between them in either order.
+    const refs = await env.readCommitted<{
+      retention_source_task_id: string;
+      independent: boolean;
+    }>(
+      "SELECT retention_source_task_id, independent FROM task_attachments WHERE task_id = $1 AND kind = 'task'",
+      [f.task.taskId],
+    );
+    expect(refs).toEqual([{ retention_source_task_id: source.taskId, independent: true }]);
     const round = await roundStatus(f.roundId);
     if (completed.status === "rejected") {
       expect(round?.status).toBe("cancelled");

@@ -9,7 +9,7 @@ import {
 import { RowLockBusyError } from "@/server/db/row-lock-busy";
 import {
   documents,
-  taskDocumentAttachments,
+  taskAttachments,
   integrationActionReceipts,
   projectArtifactSerials,
   projectSerials,
@@ -201,11 +201,14 @@ describePostgres("entity serial writers against project deletion", () => {
           .from(documents)
           .where(eq(documents.id, document.id));
         if (!stored?.currentRevisionId) throw new Error("Document revision missing");
-        await seeder.db.insert(taskDocumentAttachments).values({
+        await seeder.db.insert(taskAttachments).values({
           id: referenceId,
           accountId: doomed.accountId,
-          documentProjectId: doomed.projectId,
+          sourceProjectId: doomed.projectId,
           documentId: document.id,
+          kind: "document",
+          independent: true,
+          agentAccess: "read",
           taskProjectId: survivor.projectId,
           taskId: survivor.taskId,
           role: "reference",
@@ -225,8 +228,7 @@ describePostgres("entity serial writers against project deletion", () => {
       const clock = useFakeContentionClock();
       let holding = false;
       async function referenceAndDue() {
-        const table =
-          kind === "receipt" ? "integration_action_receipts" : "task_document_attachments";
+        const table = kind === "receipt" ? "integration_action_receipts" : "task_attachments";
         return env.readCommitted<{ referenced: boolean; due: boolean }>(
           `SELECT EXISTS(SELECT FROM ${table} WHERE id = $1) AS referenced,
                 task_data_retention_due_at IS NOT NULL AS due FROM tasks WHERE id = $2`,

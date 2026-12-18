@@ -21,6 +21,9 @@ pub(super) enum LaneKey {
     Integration(String),
     /// Refresh-only work must not occupy the coordinator's command lane.
     BoundedFetch(String),
+    /// Long housekeeping over every clone, kept off the global lane so CLI
+    /// auth and worktree listing never wait behind it.
+    Maintenance,
 }
 
 /// Lanes a command occupies. A fork also occupies its source agent's lane,
@@ -30,6 +33,7 @@ pub(super) fn command_lane_keys(command: &WireCommand) -> Vec<LaneKey> {
     match command {
         WireCommand::RewrapAccountSecrets { .. } => vec![LaneKey::Global],
         WireCommand::PrepareRepo { .. } => vec![LaneKey::Global],
+        WireCommand::PruneBranches { .. } => vec![LaneKey::Maintenance],
         WireCommand::FetchRepo {
             repo_url,
             deadline_ms: Some(_),
@@ -322,6 +326,22 @@ mod tests {
             })),
             [agent("a")]
         );
+    }
+
+    #[test]
+    fn prune_branches_runs_on_the_maintenance_lane() {
+        let keys = lane_keys(serde_json::json!({
+            "type": "PruneBranches",
+            "repos": [{ "repoUrl": "https://forge/repo", "keepBranches": ["main"] }],
+        }));
+        assert_eq!(keys, [LaneKey::Maintenance]);
+        let mut lanes = LaneScheduler::new();
+        lanes.push(keys.clone(), "prune");
+        lanes.push(vec![LaneKey::Global], "auth");
+        lanes.push(keys, "next-prune");
+        assert_eq!(labels(lanes.take_ready()), ["prune", "auth"]);
+        lanes.release(&[LaneKey::Maintenance]);
+        assert_eq!(labels(lanes.take_ready()), ["next-prune"]);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { MAX_RUNTIME_AGENTS } from "@/lib/runtime-limits";
 import { releaseApprovedPlan as releaseApprovedPlanInternal } from "@/server/engine/plan";
 import { e2eFixturesEnabled } from "@/lib/e2e-mode";
@@ -1412,6 +1413,7 @@ export const e2eRouter = router({
           // Preview controls show only for a live process on a connected runtime.
           runtimeId: input.runtimeId,
           pid: 4242,
+          ...clearResourceUsageOnProcessChange({ pid: 4242 }),
         })
         .where(eq(agents.taskId, task.id))
         .returning({ id: agents.id });
@@ -1974,7 +1976,7 @@ export const e2eRouter = router({
             targetAgentId: coordinator.id,
             kind: input.kind,
             payload: input.text,
-            dispatchGuard: { kind: "nudge", nudgeKind: input.kind, consultationOnly: true },
+            dispatchGuard: { kind: "nudge", nudgeKind: input.kind },
           },
           { emit: { kind: input.kind } },
         ),
@@ -3195,6 +3197,8 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         /** The authoring agent (`agent`) or the recipient (`user`). */
         agentId: z.number().int().positive().optional(),
         text: z.string().min(1).max(10_000),
+        /** `agent` only: the response it finalizes, superseding that response's deltas. */
+        responseId: z.number().int().nonnegative().optional(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
@@ -3213,7 +3217,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
           payload: {
             type: "AgentMessage",
             agentId: wireAgentId,
-            responseId: Date.now(),
+            responseId: input.responseId ?? Date.now(),
             text: input.text,
           },
         });
@@ -3594,7 +3598,13 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       }
       const updated = await ctx.db
         .update(agents)
-        .set({ state: "unknown", runtimeId: null, pid: null, worktreePath: "" })
+        .set({
+          state: "unknown",
+          runtimeId: null,
+          pid: null,
+          worktreePath: "",
+          ...clearResourceUsageOnProcessChange({ pid: null }),
+        })
         .where(eq(agents.taskId, input.taskId))
         .returning({ id: agents.id });
       await ctx.db
@@ -6961,6 +6971,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         ctx.db
           .select({
             id: integrationOutbox.id,
+            op: integrationOutbox.op,
             idempotencyKey: integrationOutbox.idempotencyKey,
             externalMessageId: integrationOutbox.providerMessageId,
             status: integrationOutbox.status,
@@ -7008,6 +7019,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
           .map(({ id }) => ({ id })),
         outboundReservations: reservations.map((row) => ({
           id: row.id,
+          op: row.op,
           idempotencyKey: row.idempotencyKey,
           purpose: outboundPurpose(row.idempotencyKey),
           status:

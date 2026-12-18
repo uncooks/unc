@@ -10,7 +10,10 @@ import {
   attachTaskRefAckTimeoutMs,
   taskRefSourcePathSuffix,
 } from "@/server/engine/task-ref-attach";
-import { agents, artifacts } from "@/server/db/schema";
+import { agents, artifacts, taskAttachments } from "@/server/db/schema";
+import { formatArtifactRef } from "@/lib/unc-ref";
+import { verifyArtifactReadToken } from "@/server/engine/artifact-file";
+import { assertRefReadableInTransaction } from "@/server/engine/ref-read-scope";
 import { attachTaskRefCommand } from "@/server/runtime/commands";
 import { resetRuntimeConnectionsForTests } from "@/server/runtime/connection";
 import {
@@ -19,7 +22,7 @@ import {
   runtimeCommandBodySchema,
 } from "@/server/runtime/protocol";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
-import { scaffoldTask } from "../helpers/fixtures";
+import { buildMcpSession, scaffoldTask } from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { signalEnvelope } from "../helpers/runtime-signal";
 import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
@@ -182,6 +185,89 @@ async function seedArtifact(db: TestDb) {
 }
 
 describe("attachArtifactRefToRuntime", () => {
+  it("dispatches a scoped URL and refuses to mint again from a revoked proof", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const { port, close } = await startRuntimeWsTestServer();
+    try {
+      const { scaffold: source, runtime } = await seedArtifact(db);
+      const holder = await scaffoldTask(db, {
+        accountId: source.accountId,
+        userId: source.userId,
+        withWorker: false,
+        withRuntime: { coordinatorRuntimeId: runtime.runtimeId },
+      });
+      await db
+        .update(agents)
+        .set({ turnIncarnationId: INCARNATION })
+        .where(eq(agents.id, holder.coordinator.id));
+      await db.insert(taskAttachments).values({
+        id: "mirror-grant",
+        kind: "artifact",
+        independent: true,
+        artifactId: "artifact-row-41",
+        accountId: holder.accountId,
+        taskProjectId: holder.projectId,
+        taskId: holder.taskId,
+        sourceProjectId: source.projectId,
+        retentionSourceTaskId: source.taskId,
+      });
+      const ref = formatArtifactRef(source.projectSlug, 41);
+      const session = buildMcpSession(holder, "coordinator", { runtimeId: runtime.runtimeId });
+      const readProof = await assertRefReadableInTransaction(db, session, ref);
+      const opts = {
+        callingAgentId: holder.coordinator.id,
+        callingTaskId: holder.taskId,
+        callingRuntimeId: runtime.runtimeId,
+        expectedExecutionGeneration: 0,
+        sourceProjectId: source.projectId,
+        sourceProjectSlug: source.projectSlug,
+        seq: 41,
+        readProof,
+      };
+      const ws = await connect(port, runtime.runtimeId, runtime.apiKey, []);
+      const expected = `/tmp/task/${source.projectSlug}/artifact/41/settings-after-save.png`;
+      const dispatchedUrls: string[] = [];
+      ws.on("message", (raw) => {
+        const envelope = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(wsRawToUtf8(raw)));
+        if (!envelope.success || envelope.data.command.type !== "AttachTaskRef") return;
+        dispatchedUrls.push(envelope.data.command.url);
+        ws.send(
+          JSON.stringify({
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: envelope.data.commandId,
+            accepted: true,
+            result: { path: expected },
+          }),
+        );
+      });
+
+      await expect(attachArtifactRefToRuntime(db, opts)).resolves.toBe(expected);
+      expect(dispatchedUrls).toHaveLength(1);
+      const [url] = dispatchedUrls;
+      if (!url) throw new Error("Missing dispatch URL");
+      const token = new URL(url).searchParams.get("token") ?? "";
+      await expect(verifyArtifactReadToken(token)).resolves.toMatchObject({
+        artifactId: "artifact-row-41",
+        scope: {
+          taskId: holder.taskId,
+          agentId: holder.coordinator.id,
+          attachmentId: "mirror-grant",
+          spawnIncarnationId: INCARNATION,
+          sourceProjectId: source.projectId,
+          sourceRef: ref,
+        },
+      });
+      await db.delete(taskAttachments).where(eq(taskAttachments.id, "mirror-grant"));
+      await expect(attachArtifactRefToRuntime(db, opts)).rejects.toThrow("artifact is unavailable");
+      expect(dispatchedUrls).toHaveLength(1);
+      ws.close();
+    } finally {
+      await close();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
   it("rejects an oversized artifact before dispatch", async () => {
     const { db, pglite } = await createTestDatabase();
     try {

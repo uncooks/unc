@@ -1,13 +1,12 @@
-import { markTaskOwnerAcquisition } from "@/server/task-state/entry-lock-order";
+import { lockTaskBatch, parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import { acquireGoalChildEntry } from "./goal-child-entry";
-import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import { TRPCError } from "@trpc/server";
 import { eq, inArray } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { projects, taskStates, tasks } from "@/server/db/schema";
 import { finalizeCancel } from "@/server/engine/goal-terminal-cascade";
-import { prelockCancelRoundOwnerTasks } from "@/server/engine/validation-rounds";
+import { readCancelRoundOwnerTaskIds } from "@/server/engine/validation-rounds";
+import { NormalWorkPreparationChangedError } from "@/server/db/normal-work-authority";
 import {
   notificationPublicationKeys,
   publishNotificationSnapshots,
@@ -35,9 +34,9 @@ export function foldInLifecycleCommandId(commandId: string): string {
 
 /** Refuse a fold-in whose follow-up is not a related task of `parentTaskId`. */
 export async function assertFoldInTarget(
-  db: AppDb,
+  db: Tx,
   input: { projectId: string; parentTaskId: string; followUpTaskId: string },
-): Promise<{ goalTaskId: string | null }> {
+) {
   if (input.followUpTaskId === input.parentTaskId) {
     throw new TRPCError({ code: "BAD_REQUEST", message: "A task cannot fold into itself" });
   }
@@ -46,6 +45,7 @@ export async function assertFoldInTarget(
       projectId: tasks.projectId,
       relatedTaskId: tasks.relatedTaskId,
       goalTaskId: tasks.goalTaskId,
+      parentTaskId: tasks.parentTaskId,
     })
     .from(tasks)
     .where(eq(tasks.id, input.followUpTaskId))
@@ -59,7 +59,40 @@ export async function assertFoldInTarget(
       message: "Only a follow-up of this task can be folded into it",
     });
   }
-  return { goalTaskId: followUp.goalTaskId };
+  return {
+    projectId: input.projectId,
+    goalTaskId: followUp.goalTaskId,
+    goalParentTaskId: followUp.parentTaskId,
+    validatorTaskIds: await readCancelRoundOwnerTaskIds(db, input.followUpTaskId),
+  };
+}
+
+type FoldInTarget = Awaited<ReturnType<typeof assertFoldInTarget>>;
+
+/**
+ * Enter the follow-up's parent state before fencing its child row. Owners
+ * ordered before the parent must precede that entry, including citation sources.
+ */
+export async function prelockFoldInParentInTransaction(
+  tx: Tx,
+  taskIds: readonly string[],
+  followUpTaskId: string,
+  { goalParentTaskId }: FoldInTarget,
+): Promise<void> {
+  if (goalParentTaskId === null) return;
+  const ordered = await tx
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(inArray(tasks.id, [...taskIds]))
+    .orderBy(...parentFirstTaskOrder);
+  const parentIndex = ordered.findIndex(({ id }) => id === goalParentTaskId);
+  if (parentIndex < 0 || ordered.findIndex(({ id }) => id === followUpTaskId) <= parentIndex)
+    throw new NormalWorkPreparationChangedError();
+  await lockTaskBatch(
+    tx,
+    ordered.slice(0, parentIndex).map(({ id }) => id),
+  );
+  await acquireGoalChildEntry(tx, followUpTaskId, goalParentTaskId);
 }
 
 export interface FoldInClose {
@@ -70,11 +103,9 @@ export interface FoldInClose {
 }
 
 /**
- * Close the follow-up inside the caller's chat admission transaction, as its
- * first step. The close allocates the project card cursor, which stays held
- * until commit, so every task row the admission needs (the parent's and the
- * follow-up's, goal first) is locked before it. A follow-up that already
- * closed abandoned (archived meanwhile) is left as it is; one that started is
+ * Close the follow-up after the chat root locks the complete owner batch.
+ * The close allocates the project card cursor, which stays held until commit.
+ * An abandoned follow-up is left as it is; one that started is
  * refused, which rolls the whole admission back.
  */
 export async function closeFoldedFollowUpInTransaction(
@@ -82,39 +113,38 @@ export async function closeFoldedFollowUpInTransaction(
   input: {
     parentTaskId: string;
     followUpTaskId: string;
-    goalTaskId: string | null;
+    target: FoldInTarget;
     commandId: string;
   },
 ): Promise<FoldInClose> {
-  const [discovered] = await tx
-    .select({ parentTaskId: tasks.parentTaskId })
-    .from(tasks)
-    .where(eq(tasks.id, input.followUpTaskId));
-  await acquireGoalChildEntry(tx, input.followUpTaskId, discovered?.parentTaskId ?? null);
-  await prelockCancelRoundOwnerTasks(tx, input.followUpTaskId);
   const owners = [input.parentTaskId, input.followUpTaskId].sort();
-  for (const id of owners) markTaskOwnerAcquisition(tx, id);
   const lockedTasks = await tx
-    .select({ id: tasks.id, goalTaskId: tasks.goalTaskId, parentTaskId: tasks.parentTaskId })
+    .select({
+      id: tasks.id,
+      projectId: tasks.projectId,
+      relatedTaskId: tasks.relatedTaskId,
+      goalTaskId: tasks.goalTaskId,
+      parentTaskId: tasks.parentTaskId,
+    })
     .from(tasks)
-    .where(inArray(tasks.id, owners))
-    .orderBy(...parentFirstTaskOrder)
-    .for(TASK_ROW_LOCK);
+    .where(inArray(tasks.id, owners));
   const lockedFollowUp = lockedTasks.find((task) => task.id === input.followUpTaskId);
-  if (lockedFollowUp?.parentTaskId !== discovered?.parentTaskId)
-    throw new TRPCError({ code: "CONFLICT", message: "Follow-up parent relation changed" });
-  if (lockedFollowUp?.goalTaskId !== input.goalTaskId) {
-    const goalLabel = (goalTaskId: string | null | undefined) =>
-      goalTaskId ? `goal ${goalTaskId}` : "no goal";
-    throw new TRPCError({
-      code: "CONFLICT",
-      message: `Follow-up goal relation changed: the follow-up now belongs to ${goalLabel(lockedFollowUp?.goalTaskId)}, not ${goalLabel(input.goalTaskId)}`,
-    });
+  if (
+    !lockedFollowUp ||
+    lockedFollowUp.projectId !== input.target.projectId ||
+    lockedFollowUp.relatedTaskId !== input.parentTaskId ||
+    lockedFollowUp.parentTaskId !== input.target.goalParentTaskId ||
+    lockedFollowUp.goalTaskId !== input.target.goalTaskId
+  ) {
+    throw new NormalWorkPreparationChangedError();
   }
+  const validatorTaskIds = await readCancelRoundOwnerTaskIds(tx, input.followUpTaskId);
+  if (validatorTaskIds.some((id) => !input.target.validatorTaskIds.includes(id)))
+    throw new NormalWorkPreparationChangedError();
   const states = await tx
     .select({ taskId: taskStates.taskId, phase: taskStates.phase, outcome: taskStates.outcome })
     .from(taskStates)
-    .where(inArray(taskStates.taskId, owners))
+    .where(inArray(taskStates.taskId, [...owners, ...validatorTaskIds]))
     .orderBy(taskStates.taskId)
     .for("update");
   const state = states.find((row) => row.taskId === input.followUpTaskId);

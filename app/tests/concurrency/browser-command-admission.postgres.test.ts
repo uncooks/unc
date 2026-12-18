@@ -1,3 +1,4 @@
+import { formatTaskRef } from "@/lib/unc-ref";
 import { seedManagerWorkflow } from "@/server/engine/manager-workflow";
 import { agents, events, pendingAgentInputs, projects, taskEffects } from "@/server/db/schema";
 import { createTestRuntime, connectTestRuntime } from "../helpers/runtime-fixtures";
@@ -616,83 +617,105 @@ describePostgres("browser command duplicate admission", () => {
       ),
     ).toHaveLength(1);
   }, 60_000);
-  it("fold-in waits for a parent card writer before it takes the project card counter", async () => {
-    taskNumber += 1;
-    const fixture = await scaffoldTask(seed.db, {
-      taskNumber,
-      taskSlug: `fold-in-parent-${String(taskNumber)}`,
-      taskStatus: "running",
-      coordinatorState: "idle",
-      withWorker: false,
-    });
-    taskNumber += 1;
-    const followUpId = ulid();
-    await createTaskWithLifecycle(seed.db, {
-      task: withTaskExecutionPolicy({
-        id: followUpId,
-        projectId: fixture.projectId,
-        workflowId: fixture.workflowId,
-        number: taskNumber,
-        relatedTaskId: fixture.taskId,
-        slug: `fold-in-parent-follow-up-${String(taskNumber)}`,
-        title: "Follow-up",
-        content: "Follow-up work",
-        createdBy: fixture.userId,
-        deliveryCode: "required",
-        resultRequirement: "required",
-        requirePlanApproval: true,
-      }),
-      commandId: ulid(),
-      ingress: "mcp_agent",
-      receipt: { scope: "task", scopeId: fixture.taskId },
-    });
-    const commandId = `command-${ulid()}`;
-    // The holder plays a parent card writer: parent row first, then the
-    // project card counter, the canonical order.
-    await holder.query("BEGIN");
-    await holder.query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", [fixture.taskId]);
-    let runs: Promise<PromiseSettledResult<object>[]> | undefined;
-    try {
-      const foldIn = caller(first, fixture).sendCoordinatorInput({
-        projectId: fixture.projectId,
-        taskId: fixture.taskId,
-        commandId,
-        text: "Fold it in",
-        foldInTaskId: followUpId,
+  it.each(["parent", "citation"] as const)(
+    "fold-in waits on the %s before it takes the project card counter",
+    async (blockedOn) => {
+      taskNumber += 1;
+      const source = await scaffoldTask(seed.db, { taskNumber, withWorker: false });
+      taskNumber += 1;
+      const fixture = await scaffoldTask(seed.db, {
+        accountId: source.accountId,
+        userId: source.userId,
+        taskNumber,
+        taskSlug: `fold-in-parent-${String(taskNumber)}`,
+        taskStatus: "running",
+        coordinatorState: "idle",
+        withWorker: false,
       });
-      runs = Promise.allSettled([foldIn]);
-      expect(await env.waitUntilBlocked(first)).toContain(holder.pid);
-      // The fold-in waits on the parent without holding the counter, so the
-      // writer takes it at once instead of deadlocking.
-      await holder.query("SET LOCAL lock_timeout = '5s'");
-      const counter = await holder.query(
-        "SELECT seq FROM project_task_card_counters WHERE project_id = $1 FOR UPDATE",
-        [fixture.projectId],
-      );
-      expect(counter).toHaveLength(1);
-      await holder.query("COMMIT");
-    } finally {
-      await holder.query("ROLLBACK");
-      if (runs) await runs;
-    }
-    const [foldIn] = await must(runs, "fold-in did not start");
-    if (foldIn?.status !== "fulfilled")
-      throw new Error("fold-in did not commit", {
-        cause: foldIn?.status === "rejected" ? foldIn.reason : undefined,
+      taskNumber += 1;
+      const followUpId = ulid();
+      await createTaskWithLifecycle(seed.db, {
+        task: withTaskExecutionPolicy({
+          id: followUpId,
+          projectId: fixture.projectId,
+          workflowId: fixture.workflowId,
+          number: taskNumber,
+          relatedTaskId: fixture.taskId,
+          slug: `fold-in-parent-follow-up-${String(taskNumber)}`,
+          title: "Follow-up",
+          content: "Follow-up work",
+          createdBy: fixture.userId,
+          deliveryCode: "required",
+          resultRequirement: "required",
+          requirePlanApproval: true,
+        }),
+        commandId: ulid(),
+        ingress: "mcp_agent",
+        receipt: { scope: "task", scopeId: fixture.taskId },
       });
-    expect(
-      await env.readCommitted<{ phase: string; outcome: string | null }>(
-        "SELECT phase, outcome FROM task_states WHERE task_id = $1",
-        [followUpId],
-      ),
-    ).toEqual([{ phase: "closed", outcome: "abandoned" }]);
-    expect(
-      await env.readCommitted(
-        "SELECT id FROM events WHERE task_id = $1 AND dedupe_key = $2 AND event_type = 'UserChat'",
-        [fixture.taskId, `composer-input:${fixture.userId}:${commandId}`],
-      ),
-    ).toHaveLength(1);
-  }, 60_000);
+      const commandId = `command-${ulid()}`;
+      // The holder plays a parent card writer: parent row first, then the
+      // project card counter, the canonical order.
+      await holder.query("BEGIN");
+      await holder.query("SELECT id FROM tasks WHERE id = $1 FOR UPDATE", [
+        blockedOn === "parent" ? fixture.taskId : source.taskId,
+      ]);
+      let runs: Promise<PromiseSettledResult<object>[]> | undefined;
+      try {
+        const foldIn = caller(first, fixture).sendCoordinatorInput({
+          projectId: fixture.projectId,
+          taskId: fixture.taskId,
+          commandId,
+          text: `Fold it in with ${formatTaskRef(source.projectSlug, source.taskNumber)}`,
+          foldInTaskId: followUpId,
+        });
+        runs = Promise.allSettled([foldIn]);
+        expect(await env.waitUntilBlocked(first)).toContain(holder.pid);
+        // A foreign source earlier in the owner batch is fenced before both
+        // the parent and the counter. Verify neither is held by the chat yet.
+        if (blockedOn === "citation")
+          expect(
+            await holder.query("SELECT id FROM tasks WHERE id = $1 FOR NO KEY UPDATE NOWAIT", [
+              fixture.taskId,
+            ]),
+          ).toHaveLength(1);
+        await holder.query("SET LOCAL lock_timeout = '5s'");
+        const counter = await holder.query(
+          "SELECT seq FROM project_task_card_counters WHERE project_id = $1 FOR UPDATE",
+          [fixture.projectId],
+        );
+        expect(counter).toHaveLength(1);
+        await holder.query("COMMIT");
+      } finally {
+        await holder.query("ROLLBACK");
+        if (runs) await runs;
+      }
+      const [foldIn] = await must(runs, "fold-in did not start");
+      if (foldIn?.status !== "fulfilled")
+        throw new Error("fold-in did not commit", {
+          cause: foldIn?.status === "rejected" ? foldIn.reason : undefined,
+        });
+      expect(
+        await env.readCommitted<{ phase: string; outcome: string | null }>(
+          "SELECT phase, outcome FROM task_states WHERE task_id = $1",
+          [followUpId],
+        ),
+      ).toEqual([{ phase: "closed", outcome: "abandoned" }]);
+      expect(
+        await env.readCommitted(
+          "SELECT id FROM events WHERE task_id = $1 AND dedupe_key = $2 AND event_type = 'UserChat'",
+          [fixture.taskId, `composer-input:${fixture.userId}:${commandId}`],
+        ),
+      ).toHaveLength(1);
+      expect(
+        await env.readCommitted(
+          "SELECT retention_source_task_id FROM task_attachments WHERE task_id = $1 AND independent AND revoked_at IS NULL AND NOT origin_pending",
+          [fixture.taskId],
+        ),
+      ).toEqual([{ retention_source_task_id: source.taskId }]);
+    },
+    60_000,
+  );
 
   async function managerProject() {
     taskNumber += 1;

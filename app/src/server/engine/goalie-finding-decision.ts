@@ -1,9 +1,11 @@
 import {
-  attachParentAgentDocumentRefsInTransaction,
-  prepareParentAgentDocumentRefsInTransaction,
+  applyParentAgentTaskRefsInTransaction,
+  parentAgentTaskCitationsChanged,
+  validateParentAgentTaskRefsInTransaction,
   publishParentAgentDocumentGrants,
   type ParentAgentDocumentGrants,
-  type ParentAgentDocumentRefs,
+  type ParentAgentTaskRefAdmission,
+  type PreparedParentAgentTaskRefs,
 } from "@/server/engine/parent-agent-document-refs";
 import { getTransactionParent } from "@/server/db/transaction-scope";
 import { loadChildAdmission } from "./child-admissions";
@@ -56,6 +58,11 @@ async function readParentTaskRef(tx: Tx, taskId: string): Promise<string> {
   return formatTaskRef(row.projectSlug, row.number);
 }
 
+/** Match the normalized decision text consumed by the secondary citation check. */
+export function findingDecisionMarkdown(answer?: string, comment?: string): string {
+  return [comment?.trim(), answer?.trim()].filter(Boolean).join("\n\n");
+}
+
 export interface GoalieFindingDecisionInput {
   beforeTaskLock?: (tx: Tx) => Promise<void>;
   parentAuthority?: CollabParentAcceptance;
@@ -69,8 +76,7 @@ export interface GoalieFindingDecisionInput {
   /** A note on an answer, or the reason for a rejection. */
   comment?: string;
   commandId: string;
-  /** A collab coordinator's decision attaches the cross-project documents it cites. */
-  parentDocumentRefs?: ParentAgentDocumentRefs;
+  prepareParentTaskRefs?: (tx: Tx) => Promise<PreparedParentAgentTaskRefs | undefined>;
 }
 
 /**
@@ -99,11 +105,11 @@ async function liveRecipientTaskId(
   );
 }
 
-/** Read-only: the project of the child that answers for a finding now. */
-export async function findingRecipientProjectId(
+/** Read-only: the child that answers for a finding now. */
+export async function findFindingRecipient(
   db: AppDb | Tx,
   findingId: string,
-): Promise<string | null> {
+): Promise<{ taskId: string; projectId: string } | null> {
   const [finding] = await db
     .select({
       lineageRootFindingId: validationFindings.lineageRootFindingId,
@@ -120,7 +126,7 @@ export async function findingRecipientProjectId(
     .from(tasks)
     .where(eq(tasks.id, recipientTaskId))
     .limit(1);
-  return recipient?.projectId ?? null;
+  return recipient ? { taskId: recipientTaskId, projectId: recipient.projectId } : null;
 }
 
 interface CollabFindingPrefix {
@@ -198,7 +204,17 @@ export async function recordGoalieFindingDecision(
   let documentGrants: ParentAgentDocumentGrants | null = null;
   const outcome = await db.transaction(async (tx) => {
     documentGrants = null;
-    await prepareParentAgentDocumentRefsInTransaction(tx, input.parentDocumentRefs, db);
+    const [committed] = await tx
+      .select({ id: findingDecisions.id })
+      .from(findingDecisions)
+      .where(
+        and(
+          eq(findingDecisions.commandScopeTaskId, discovered.owningTaskId),
+          eq(findingDecisions.commandId, input.commandId),
+        ),
+      )
+      .limit(1);
+    const parentTaskRefs = committed ? undefined : await input.prepareParentTaskRefs?.(tx);
     const collabPrefix = input.parentAuthority
       ? await prelockCollabFindingDecisionAuthorities(tx, input.findingId, input.parentAuthority)
       : null;
@@ -273,16 +289,6 @@ export async function recordGoalieFindingDecision(
       throw new McpToolError("finding ownership moved while the decision was prepared; retry");
     }
 
-    const [committed] = await tx
-      .select({ id: findingDecisions.id })
-      .from(findingDecisions)
-      .where(
-        and(
-          eq(findingDecisions.commandScopeTaskId, discovered.owningTaskId),
-          eq(findingDecisions.commandId, input.commandId),
-        ),
-      )
-      .limit(1);
     const answer =
       input.decision === "answer"
         ? await ownerAnswerText(tx, input.findingId, {
@@ -290,30 +296,43 @@ export async function recordGoalieFindingDecision(
             ...(input.answer === undefined ? {} : { answer: input.answer }),
           })
         : undefined;
-    const decide = () =>
-      decideFinding(tx, {
-        findingId: input.findingId,
-        commandId: input.commandId,
-        actor: {
-          kind: input.parentAuthority ? "collab_parent" : "goalie",
-          agentId: input.goalieAgentId,
+    const decide = (proof?: ParentAgentTaskRefAdmission) =>
+      decideFinding(
+        tx,
+        {
+          findingId: input.findingId,
+          commandId: input.commandId,
+          actor: {
+            kind: input.parentAuthority ? "collab_parent" : "goalie",
+            agentId: input.goalieAgentId,
+          },
+          decision: input.decision,
+          ...(answer === undefined ? {} : { authorizedChange: answer }),
+          ...(input.comment === undefined ? {} : { comment: input.comment }),
         },
-        decision: input.decision,
-        ...(answer === undefined ? {} : { authorizedChange: answer }),
-        ...(input.comment === undefined ? {} : { comment: input.comment }),
-      });
+        undefined,
+        proof,
+      );
     if (committed) {
       await decide();
       return { replayed: true as const };
     }
 
-    const ownerDecisionInputs = await lockFindingOwnerDecisionInputs(tx, input.findingId);
-    await decide();
-    documentGrants = await attachParentAgentDocumentRefsInTransaction(
+    if (
+      input.prepareParentTaskRefs &&
+      parentAgentTaskCitationsChanged(parentTaskRefs, [
+        findingDecisionMarkdown(answer, input.comment),
+      ])
+    )
+      throw new McpToolError("finding decision citations changed; retry");
+    const admission = await validateParentAgentTaskRefsInTransaction(
       tx,
-      input.parentDocumentRefs,
+      parentTaskRefs,
       recipientTaskId,
     );
+    const ownerDecisionInputs = await lockFindingOwnerDecisionInputs(tx, input.findingId);
+    await decide(admission);
+    documentGrants = await applyParentAgentTaskRefsInTransaction(tx, admission);
     await withdrawFindingOwnerNotifications(tx, {
       findingId: input.findingId,
       inputs: ownerDecisionInputs,

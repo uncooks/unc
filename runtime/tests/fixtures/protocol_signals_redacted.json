@@ -131,7 +131,9 @@
     "ordinal": 42,
     "signal": {
       "agentId": "1",
+      "cpuPercent": 37.5,
       "executionGeneration": 7,
+      "rssBytes": 432013312,
       "spawnIncarnationId": "6ba7b810-9dad-41d1-80b4-00c04fd430c8",
       "state": {
         "newState": "working"

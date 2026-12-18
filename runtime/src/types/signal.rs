@@ -242,6 +242,9 @@ pub enum Signal {
         /// existing transition rather than a second signal, so there is no
         /// ordering race between "turn started" and "input this names".
         started_delivery_id: Option<String>,
+        rss_bytes: Option<u64>,
+        cpu_percent: Option<f64>,
+        resource_refresh: Option<bool>,
     },
     InputSent {
         agent_id: AgentId,
@@ -516,6 +519,27 @@ pub enum Signal {
 
 impl Signal {
     pub fn validate_durable_execution_identity(&self) -> Result<(), &'static str> {
+        if let Self::AgentStateChanged {
+            execution_generation,
+            spawn_incarnation_id,
+            turn_epoch,
+            started_delivery_id,
+            rss_bytes,
+            cpu_percent,
+            resource_refresh,
+            ..
+        } = self
+        {
+            crate::wire::validate_agent_resource_sample(
+                *rss_bytes,
+                *cpu_percent,
+                *resource_refresh,
+                execution_generation.is_some()
+                    && spawn_incarnation_id.is_some()
+                    && turn_epoch.is_some(),
+                started_delivery_id.is_some(),
+            )?;
+        }
         if let Self::SpawnProgress {
             execution_generation,
             ..

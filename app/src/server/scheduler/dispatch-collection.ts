@@ -32,6 +32,7 @@ import {
 } from "./due-work-producers";
 import {
   installTransactionSqlSeal,
+  registerReleasedSavepoint,
   registerTransactionParent,
   withTransactionScope,
 } from "@/server/db/transaction-scope";
@@ -459,11 +460,13 @@ export function withDispatchCollection<T extends AppDbOrTx>(db: T): T {
     // commit is its own publication group with its own recovery marker.
     const batch = parent ? undefined : createPublicationBatch({ uncommitted: true });
     let effects: CommitEffects | undefined;
+    let nestedTx: Tx | undefined;
     const run = () =>
       withTransactionScope(() =>
         transaction(async (tx) => {
           // Chronology survives savepoints even before any goal entry is acquired.
           if (parent) {
+            nestedTx = tx;
             registerTransactionParent(db as Tx, tx);
             inheritTaskOwnerAcquisitions(db as Tx, tx);
           }
@@ -554,6 +557,7 @@ export function withDispatchCollection<T extends AppDbOrTx>(db: T): T {
           throw error;
         })
         .then(async (result) => {
+          if (nestedTx) registerReleasedSavepoint(nestedTx);
           if (batch) {
             commitPublicationBatch(batch);
             seedPublicationBatchMemo(batch, collection.memoSeeds);

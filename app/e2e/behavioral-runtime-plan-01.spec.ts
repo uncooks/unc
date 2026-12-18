@@ -327,7 +327,7 @@ test("PLAN-01 Planning with the user in the loop", async ({ page, browser }, tes
             "Keep the test boundary explicit.",
             bobId,
           );
-          await page.getByRole("button", { name: "Comment", exact: true }).click();
+          await page.getByRole("button", { name: "Send", exact: true }).click();
           const notice = await observer.waitForPrompt("coordinator", COMMENT);
           expect(notice.promptText).toContain("The plan is NOT rejected");
           expect(notice.promptText).toContain(`user://${encodeURIComponent(bobId)}`);

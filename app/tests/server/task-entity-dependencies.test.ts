@@ -78,6 +78,7 @@ describe("task entity dependency inversion", () => {
       "retryNotBefore",
       "lastErrorKind",
       "lastErrorMessage",
+      "resourceUsage",
       "devServerUrl",
       "playwrightSessions",
       "runningMs",
@@ -285,7 +286,7 @@ describe("task entity dependency inversion", () => {
     ["documents", ["documents"]],
     ["document_changelog", ["documents"]],
     ["document_proposals", ["documents"]],
-    ["task_document_attachments", ["documents"]],
+    ["task_attachments", ["documents"]],
   ] as const)("maps %s to its exact lazy slices", (source, lazySlices) => {
     expect(taskEntityImpactForSources([source]).lazySlices).toEqual(lazySlices);
   });
@@ -337,7 +338,7 @@ describe("task entity dependency inversion", () => {
       "document_revisions",
       "document_changelog",
       "document_proposals",
-      "task_document_attachments",
+      "task_attachments",
       "reducer",
     ]);
     expect(TASK_ENTITY_LAZY_SLICE_DEPENDENCIES.projectSetup).toEqual([]);

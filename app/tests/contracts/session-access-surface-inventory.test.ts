@@ -170,6 +170,7 @@ const readers: Record<string, string[]> = {
   "src/app/layout.tsx": ["getSessionCached", "getViewerCached"],
   "src/app/login/complete/page.tsx": ["getSession"],
   "src/app/login/page.tsx": ["getSession"],
+  "src/app/not-found.tsx": ["getSessionCached"],
   "src/app/onboarding/page.tsx": ["useSession"],
   "src/lib/auth-redirect.ts": ["getSession"],
   "src/server/auth/access-gate.ts": ["getSession"],

@@ -127,19 +127,35 @@ function StepRailItem({ current, index }: { current: number; index: number }) {
       window.removeEventListener("resize", scroll);
     };
   }, [active]);
-  const Icon = current > index ? Check : (STEPS[index]?.icon ?? GitBranch);
+  const state = active ? "current" : current > index ? "done" : "upcoming";
+  const Icon = STEPS[index]?.icon ?? GitBranch;
   const props = {
     "aria-current": active ? ("step" as const) : undefined,
     "data-testid": `onboarding-step-${index + 1}`,
-    "data-state": active ? "current" : current > index ? "done" : "upcoming",
+    "data-state": state,
     className: cn(
       "flex min-h-8 shrink-0 items-center gap-2 rounded-8 px-2.5 py-1.5 text-left text-14",
-      active ? "bg-[var(--sel)] text-t1" : "text-t3",
+      state === "current" && "bg-[var(--sel)] text-t1",
+      state === "done" && "text-t2",
+      state === "upcoming" && "text-t3",
     ),
   };
   const content = (
     <>
-      <Icon className={cn("size-4 shrink-0", current >= index && "text-primary")} />
+      <span
+        className={cn(
+          "flex size-5 shrink-0 items-center justify-center rounded-[var(--radius-6)]",
+          state === "done" && "bg-[var(--tone-active-soft)] text-[var(--tone-active)]",
+          state === "current" && "bg-[var(--tint)] text-t1",
+          state === "upcoming" && "text-t3",
+        )}
+      >
+        {state === "done" ? (
+          <Check className="size-3.5" aria-label="Done" />
+        ) : (
+          <Icon className="size-3.5" />
+        )}
+      </span>
       <span>{STEPS[index]?.label}</span>
     </>
   );

@@ -420,7 +420,7 @@ describePostgres("ordered runtime signal receipt interleavings", () => {
     },
   );
 
-  it.each(["due", "volume", "volume exhaustion"] as const)(
+  it.each(["due", "volume", "volume exhaustion", "unblock"] as const)(
     "retries the opportunistic usage %s write without a driver error",
     async (operation) => {
       const f = await fixture("working");
@@ -435,15 +435,22 @@ describePostgres("ordered runtime signal receipt interleavings", () => {
             seq: number;
             dueAt: Date | null;
             taskId: string | null;
+            blockedAt: Date | null;
           }>(
             `SELECT events_since_last_usage_probe AS events, usage_probe_seq::int AS seq,
-                    usage_probe_due_at AS "dueAt", usage_probe_task_id AS "taskId"
+                    usage_probe_due_at AS "dueAt", usage_probe_task_id AS "taskId",
+                    usage_probe_blocked_at AS "blockedAt"
                FROM runtimes WHERE id=$1`,
             [f.runtimeId],
           )
         )[0];
+      if (operation === "unblock")
+        await session.db
+          .update(runtimes)
+          .set({ usageProbeBlockedAt: new Date() })
+          .where(eq(runtimes.id, f.runtimeId));
       const initial = await state();
-      for (let i = 0; operation !== "due" && i < 9; ++i) await probe();
+      for (let i = 0; operation.startsWith("volume") && i < 9; ++i) await probe();
       const holder = await env.session("opportunistic usage row holder");
       const trace = instrumentPostgresPool(session.db.$client);
       const lock = vi.spyOn(rowLocks, "acquireRowLocks");
@@ -477,7 +484,9 @@ describePostgres("ordered runtime signal receipt interleavings", () => {
             sql.includes(
               operation === "due"
                 ? 'update "runtimes" set "usage_probe_due_at"'
-                : 'update "runtimes" set "events_since_last_usage_probe"',
+                : operation === "unblock"
+                  ? 'update "runtimes" set "usage_probe_blocked_at"'
+                  : 'update "runtimes" set "events_since_last_usage_probe"',
             );
           const skipped = () => rolledBackSkip(trace.queries, claim);
           await waitFor(() => skipped() !== undefined);
@@ -515,6 +524,10 @@ describePostgres("ordered runtime signal receipt interleavings", () => {
           } else {
             expect(resumed?.dueAt).toEqual(initial?.dueAt);
             expect(resumed?.taskId).toBe(initial?.taskId);
+          }
+          if (operation === "unblock") {
+            expect(initial?.blockedAt).toBeInstanceOf(Date);
+            expect(resumed?.blockedAt).toBeNull();
           }
           expect(trace.queries.filter((query) => query.errorCode !== undefined)).toEqual([]);
         } finally {
@@ -1784,6 +1797,62 @@ describePostgres("ordered runtime signal receipt interleavings", () => {
       if (type === "AgentExited") expect(agent?.state).toBe("unknown");
     }, 60_000);
   }
+
+  it("keeps a sample from the exact process that is stopping for a task pause", async () => {
+    const f = await fixture("working", false, "running", false, 1234);
+    const taskId = f.scaffold.taskId;
+    const agentId = f.scaffold.coordinator.id;
+    expect(
+      await pauseTaskExecution(session.db, {
+        taskId,
+        userId: f.scaffold.userId,
+        commandId: `pause-with-sample:${ulid()}`,
+      }),
+    ).toMatchObject({ paused: true });
+    const signalId = crypto.randomUUID();
+    const signal = {
+      type: "AgentStateChanged",
+      streamEpoch: f.streamEpoch,
+      stateSequence: 1,
+      agentId: String(agentId),
+      executionGeneration: 0,
+      spawnIncarnationId: f.spawnIncarnationId,
+      turnEpoch: f.turnEpoch,
+      state: { newState: "working" },
+      rssBytes: 512,
+      cpuPercent: 0,
+    } as const;
+    expect(
+      await handleRuntimeSignal(
+        signal,
+        receiptContext({
+          runtimeId: f.runtimeId,
+          connectionId: f.connectionId,
+          signalId,
+          sessionAuthority: f.authority,
+          isSessionAuthoritative: () => true,
+        }),
+      ),
+    ).toMatchObject({ ack: "completed" });
+    const [row] = await session.db.select().from(agents).where(eq(agents.id, agentId));
+    expect(row).toMatchObject({
+      pid: 1234,
+      resourceUsage: { rssBytes: 512, cpuPercent: 0 },
+      runtimeStreamSequence: 1,
+    });
+    const [fact] = await session.db
+      .select()
+      .from(events)
+      .where(
+        and(eq(events.taskId, taskId), eq(events.dedupeKey, `runtime-signal:${signalId}:agent`)),
+      );
+    expect(fact?.eventType).toBe("AgentLifecycleStateChanged");
+    const presentation = await session.db
+      .select()
+      .from(events)
+      .where(and(eq(events.taskId, taskId), eq(events.eventType, "AgentStateChanged")));
+    expect(presentation).toHaveLength(0);
+  });
 
   it("parks a replay behind in-flight nonordered work and commits transcript, usage, and completion once", async () => {
     const f = await fixture();

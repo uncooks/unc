@@ -265,6 +265,7 @@ export function useOpenCustomLink({
                 roleLink.openRoleLink(match.roleId, {
                   projectId: effectiveProjectId,
                   taskId: taskIdForAgent,
+                  wireName: match.wireName,
                 });
                 return;
               }

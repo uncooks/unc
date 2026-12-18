@@ -51,13 +51,17 @@ export async function addPlanRegionComment(
   if (mentionUserId) {
     await editor.press("End");
     await editor.pressSequentially(" @");
-    await page.getByTestId(`mention-user-${mentionUserId}`).click();
+    // The Plan tray's general comment keeps its own mention list mounted: take the card's.
+    await scope
+      .getByTestId("anchored-comment-popover")
+      .getByTestId(`mention-user-${mentionUserId}`)
+      .click();
     await expect(
       editor.locator(`a[href="user://${encodeURIComponent(mentionUserId)}"]`),
     ).toBeVisible();
   }
   await savePlanRegionComment(scope);
-  await expect(scope.getByRole("button", { name: "Comment", exact: true })).toBeVisible();
+  await expect(scope.getByRole("button", { name: "Send", exact: true })).toBeVisible();
 }
 
 export async function rejectPlanWithComment(
@@ -69,4 +73,51 @@ export async function rejectPlanWithComment(
   const reject = page.getByRole("button", { name: "Reject", exact: true });
   await expect(reject).toBeEnabled();
   await reject.click();
+}
+
+/** Natively selects the diagram label text node reading exactly `text` inside `scope`. */
+export async function selectDiagramLabel(scope: Locator, text: string): Promise<void> {
+  await scope.evaluate((root, label) => {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      if (node.textContent?.trim() !== label) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      const selection = window.getSelection();
+      selection?.removeAllRanges();
+      selection?.addRange(range);
+      return;
+    }
+    throw new Error(`no label ${label}`);
+  }, text);
+}
+
+/** Viewport centre of the painted comment highlight reading `text` inside `scope`. */
+export async function diagramLabelHighlight(
+  scope: Locator,
+  text: string,
+): Promise<{ x: number; y: number } | null> {
+  return scope.evaluate((root, label) => {
+    for (const [name, highlight] of CSS.highlights) {
+      if (name.endsWith("-hover") || name.endsWith("-active")) continue;
+      for (const value of highlight) {
+        const range = value as Range;
+        if (range.toString().trim() !== label || !root.contains(range.startContainer)) continue;
+        const rect = range.getBoundingClientRect();
+        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+      }
+    }
+    return null;
+  }, text);
+}
+
+/** Expands the drawn diagram inside `host` and returns its dialog. */
+export async function openDiagramDialog(page: Page, host: Locator): Promise<Locator> {
+  const inline = host.locator(".md-diagram");
+  await expect(inline.locator(".md-diagram-scroll > svg")).toBeVisible({ timeout: 20_000 });
+  await inline.hover();
+  await inline.getByTestId("diagram-expand").click();
+  const dialog = page.getByTestId("diagram-dialog");
+  await expect(dialog.getByTestId("diagram-dialog-canvas").locator(":scope > svg")).toBeVisible();
+  return dialog;
 }

@@ -25,6 +25,7 @@ pub mod playwright;
 pub mod pre_push_hook;
 pub mod preview_tunnel;
 pub mod priority;
+mod proc_stat;
 pub mod process_hardening;
 pub mod provider;
 pub mod pty;

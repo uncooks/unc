@@ -5,13 +5,13 @@ import { trpc } from "@/components/providers";
 import { useRouteEntities } from "@/contexts/route-entities";
 import { useWorkflowLinkContext } from "@/contexts/workflow-link";
 import { useSettingsModal } from "@/contexts/settings-modal";
-import { Drawer, DrawerContent, DrawerHeader, DrawerTitle } from "@/components/ui/drawer";
+import { Drawer } from "@/components/ui/drawer";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { SkeletonRows } from "@/components/ui/skeleton";
 import { useRoleLinkContext } from "@/contexts/role-link";
-
-const drawerContentClass =
-  "flex h-[100dvh] max-h-[100dvh] min-h-0 flex-col gap-0 rounded-none border-0 border-l border-line bg-content p-0 shadow-lg outline-none";
+import { RefDrawerContent } from "@/components/ref-header/ref-drawer-content";
+import { RefHeader } from "@/components/ref-header/ref-header";
+import { UNC_REF_DRAWER_CONTENT_CLASS } from "@/components/unc-ref-state";
 
 function WorkflowLinkDrawer({
   workflowId,
@@ -37,12 +37,18 @@ function WorkflowLinkDrawer({
         if (!o) onClose();
       }}
     >
-      <DrawerContent className={drawerContentClass}>
-        <DrawerHeader className="shrink-0 border-b border-line px-4 py-4 text-left">
-          <DrawerTitle className="flex flex-wrap items-center gap-2">
-            <span className="min-w-0 flex-1 truncate">{workflow ? workflow.name : "Workflow"}</span>
-          </DrawerTitle>
-        </DrawerHeader>
+      <RefDrawerContent
+        className={UNC_REF_DRAWER_CONTENT_CLASS}
+        header={
+          <RefHeader
+            surface="drawer"
+            kind="workflow"
+            kindLabel="Workflow"
+            title={workflow?.name}
+            refValue={null}
+          />
+        }
+      >
         <ScrollArea className="min-h-0 flex-1">
           <div className="flex flex-col gap-4 px-4 py-4 text-sm">
             {!workflow ? (
@@ -105,7 +111,7 @@ function WorkflowLinkDrawer({
             )}
           </div>
         </ScrollArea>
-      </DrawerContent>
+      </RefDrawerContent>
     </Drawer>
   );
 }

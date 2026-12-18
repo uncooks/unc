@@ -1,5 +1,7 @@
 import { storeTestBlob } from "../helpers/upload-storage";
 import { uploads } from "@/server/db/schema";
+import { formatTaskRef } from "@/lib/unc-ref";
+import { activeTaskAttachmentSql } from "@/server/db/task-attachment-rows";
 
 import { deferredPostCommitWork } from "@/server/task-state/effects/deferred-dispatch";
 import { resolveTaskState } from "@/server/task-state/resolve";
@@ -22,6 +24,7 @@ import {
   pendingAgentInputs,
   projects,
   roles,
+  taskAttachments,
   taskEffects,
   workflows,
   tasks,
@@ -31,7 +34,7 @@ import { appRouter } from "@/server/trpc/router";
 import { ensureManagerTask } from "@/server/engine/manager-provisioning";
 import { must } from "../helpers/assert";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { signUpAndCreateOrganization } from "../helpers/fixtures";
+import { scaffoldTask, signUpAndCreateOrganization } from "../helpers/fixtures";
 
 vi.mock("@/server/git/validate-project-credentials", async (original) => ({
   ...(await original<typeof import("@/server/git/validate-project-credentials")>()),
@@ -251,6 +254,41 @@ describe("task.createManager", () => {
       }
     },
   );
+
+  it("commits a Manager setup citation once across create replay", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { caller, accountId, userId } = await adminCaller(db);
+      const { project } = await createProject(db, caller, accountId);
+      const source = await scaffoldTask(db, { accountId, userId, withWorker: false });
+      const input = {
+        projectId: project.id,
+        commandId: crypto.randomUUID(),
+        brief: `Review ${formatTaskRef(source.projectSlug, source.taskNumber)}`,
+      };
+      const created = await caller.task.createManager(input);
+      const replay = await caller.task.createManager(input);
+      expect(replay.taskId).toBe(created.taskId);
+      expect(
+        await db
+          .select({
+            kind: taskAttachments.kind,
+            source: taskAttachments.retentionSourceTaskId,
+            setup: taskAttachments.setup,
+            independent: taskAttachments.independent,
+          })
+          .from(taskAttachments)
+          .where(
+            and(
+              eq(taskAttachments.taskId, created.taskId),
+              activeTaskAttachmentSql(taskAttachments),
+            ),
+          ),
+      ).toEqual([{ kind: "task", source: source.taskId, setup: true, independent: false }]);
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
 
   it("refuses a changed brief under a reused command id without mutating the creation", async () => {
     const { db, pglite } = await createTestDatabase();

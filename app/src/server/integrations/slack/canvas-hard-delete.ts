@@ -5,7 +5,7 @@ import {
 } from "@/server/engine/retention/aggregate-authority";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import { isDeepStrictEqual } from "node:util";
-import { and, asc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, not, or, sql } from "drizzle-orm";
 import {
   accountIntegrations,
   canvasImportRequests,
@@ -23,7 +23,7 @@ import {
   slackCanvasPublicationDocuments,
   slackCanvasPublishRequests,
   taskChannels,
-  taskDocumentAttachments,
+  taskAttachments,
   taskSubscriptions,
   tasks,
 } from "@/server/db/schema";
@@ -82,9 +82,15 @@ async function discover(db: SyncDb, scope: HardDeleteScope) {
       ),
     );
   const attachmentIds = db
-    .select({ documentId: taskDocumentAttachments.documentId })
-    .from(taskDocumentAttachments)
-    .where(idsMatch(deletingTaskIds, taskDocumentAttachments.taskId));
+    .select({ documentId: taskAttachments.documentId })
+    .from(taskAttachments)
+    .where(
+      and(
+        idsMatch(deletingTaskIds, taskAttachments.taskId),
+        eq(taskAttachments.kind, "document"),
+        not(taskAttachments.originPending),
+      ),
+    );
   const scopedDocuments = await db
     .select()
     .from(documents)
@@ -249,6 +255,7 @@ async function discover(db: SyncDb, scope: HardDeleteScope) {
   const projectIds = unique(
     [
       ...scope.projectIds,
+      ...(scope.authorityProjectIds ?? []),
       ...scopedTasks.map((row) => row.projectId),
       ...scopedDocuments.map((row) => row.projectId),
       ...bindings.map((row) => row.projectId),

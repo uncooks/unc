@@ -165,7 +165,7 @@ export interface FakeSlackOptions {
   canvasContents?: Record<string, FakeSlackCanvasContent>;
   /** Pause `files.info` before its answer, the gate a race test parks a sweep on. */
   onCanvasFilesInfo?: (file: string) => Promise<void>;
-  /** Script reaction failures in call order; undefined entries succeed. */
+  /** Runs after a reaction call applies. */
   afterReaction?: (call: {
     method: "add" | "remove";
     channel: string;
@@ -177,6 +177,7 @@ export interface FakeSlackOptions {
     thread_ts: string;
     status: string;
   }) => Promise<void>;
+  /** Script reaction failures in call order; undefined entries succeed and `rate_limited` is an HTTP 429. */
   reactionsAddErrors?: (string | undefined)[];
   reactionsRemoveErrors?: (string | undefined)[];
   /**
@@ -1049,6 +1050,8 @@ export function createFakeSlackClient(options: FakeSlackOptions = {}): FakeSlack
     async reactionsAdd(opts) {
       calls.push({ method: "reactions.add", args: opts });
       const code = options.reactionsAddErrors?.[reactionAddIndex++];
+      if (code === "rate_limited")
+        return Promise.reject(new SlackApiError("reactions.add", code, 429, 1000));
       if (code && code !== "already_reacted")
         return Promise.reject(new SlackApiError("reactions.add", code));
       const key = `${opts.channel}:${opts.timestamp}`;
@@ -1078,6 +1081,8 @@ export function createFakeSlackClient(options: FakeSlackOptions = {}): FakeSlack
     async reactionsRemove(opts) {
       calls.push({ method: "reactions.remove", args: opts });
       const code = options.reactionsRemoveErrors?.[reactionRemoveIndex++];
+      if (code === "rate_limited")
+        return Promise.reject(new SlackApiError("reactions.remove", code, 429, 1000));
       if (code && code !== "no_reaction" && code !== "not_reacted") {
         return Promise.reject(new SlackApiError("reactions.remove", code));
       }

@@ -7,13 +7,7 @@ import {
   offeredTypes,
   workflowChoiceApplicable,
 } from "@/lib/task-identity-options";
-import {
-  Children,
-  isValidElement,
-  useLayoutEffect,
-  type ReactElement,
-  type ReactNode,
-} from "react";
+import { Children, isValidElement, type ReactElement, type ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { DocumentDiffCommentDraft } from "@/lib/document-diff-client";
 import {
@@ -76,6 +70,10 @@ vi.mock("react", async (importOriginal) => {
     useRef: <T>(initial: T) => ({ current: initial }),
     useId: () => mocks.ids.shift() ?? "instance",
     useImperativeHandle: vi.fn(),
+    useSyncExternalStore: <T>(
+      _subscribe: (listener: () => void) => () => void,
+      getSnapshot: () => T,
+    ) => getSnapshot(),
     useMemo: <T>(factory: () => T) => factory(),
     useCallback: <T>(callback: T) => callback,
     useEffect: (effect: () => (() => void) | undefined, deps?: readonly object[]) => {
@@ -87,6 +85,21 @@ vi.mock("react", async (importOriginal) => {
     useInsertionEffect: vi.fn(),
   };
 });
+
+const commandDrafts = await vi.hoisted(async () => {
+  const { CommandDraftStore } = await import("@/lib/command-drafts");
+  return new CommandDraftStore();
+});
+
+vi.mock("@/components/command-draft-provider", () => ({
+  useCommandDraftStore: () => commandDrafts,
+  useCommandDraftState: (owner: string, field: string, initial: string) => [
+    commandDrafts.get(owner)[field] ?? initial,
+    (text: string) => {
+      commandDrafts.set(owner, field, text);
+    },
+  ],
+}));
 
 vi.mock("@/hooks/use-async-control", () => ({
   useAsyncWrite: () => ({
@@ -247,11 +260,7 @@ import {
   type DocumentDiffReviewSubmitter,
 } from "@/components/document-diff-review-view";
 import { CommentBar, type CommentBarProps } from "@/components/comments/comment-bar";
-import {
-  SurfaceNoteField,
-  type SurfaceNoteFieldProps,
-} from "@/components/comments/surface-note-field";
-import type { MilkdownComposerHandle } from "@/components/milkdown-editor";
+import { type SurfaceNoteFieldProps } from "@/components/comments/surface-note-field";
 import { CommentProseProvider } from "@/components/inline-comment";
 import { DocumentRevisionView } from "@/components/document-revision-view";
 import { CreateTaskFromCommentsDialog } from "@/components/create-task-from-comments-dialog";
@@ -335,6 +344,7 @@ const STANDARD_WORKFLOW = {
 let owner: ReturnType<typeof memoryOwnership>;
 
 beforeEach(() => {
+  commandDrafts.reset();
   vi.clearAllMocks();
   mocks.mutateAsync.mockImplementation(() => Promise.resolve({ ok: true }));
   mocks.quickWorkflows = [{ ...STANDARD_WORKFLOW }];
@@ -439,17 +449,17 @@ describe("document diff comment uploads", () => {
     quote: "line",
     body,
   });
-  const host = (feedback = "") =>
-    render(
-      () =>
-        DocumentDiffReview({
-          projectId: "project",
-          taskId: "task",
-          expanded: false,
-          diff: { target: { kind: "revision_diff", documentRef: "unc://p/document/1-2" } } as never,
-        }),
-      [feedback],
+  const host = (feedback = "") => {
+    commandDrafts.set("document-diff:task:instance", "feedback", feedback);
+    return render(() =>
+      DocumentDiffReview({
+        projectId: "project",
+        taskId: "task",
+        expanded: false,
+        diff: { target: { kind: "revision_diff", documentRef: "unc://p/document/1-2" } } as never,
+      }),
     );
+  };
 
   it("deletes only uploads no sent or held comment cites", async () => {
     const tree = host();
@@ -477,22 +487,14 @@ describe("document diff comment uploads", () => {
   });
 
   it("flushes the overall note when switching away from the commenting body", () => {
+    const drafts = commandDrafts;
+    const owner = "rendered-document-diff";
+    drafts.set(owner, "feedback", "Earlier text");
     const submitter: DocumentDiffReviewSubmitter = {
+      owner,
       pending: false,
       note: "Review feedback only.",
-      feedback: {
-        value: "Earlier text",
-        onChange: vi.fn(),
-        composerRef: {
-          current: {
-            getMarkdown: () => "Earlier text and final keys",
-            roundTrip: (text) => text,
-            focus: vi.fn(),
-            clear: vi.fn(),
-            insertParagraphAtStart: () => false,
-          } satisfies MilkdownComposerHandle,
-        },
-      },
+      discardLateUploads: vi.fn(),
       submit: vi.fn().mockResolvedValue(true),
     };
     const tree = render(() =>
@@ -530,20 +532,26 @@ describe("document diff comment uploads", () => {
     );
     const element = (find(tree, CommentBar) as CommentBarProps).surfaceNote;
     if (!isValidElement(element)) throw new Error("missing surface note");
-    // The field's ancestor cleanup runs before the editor detaches its handle.
-    interface NoteProps {
-      draft: DocumentDiffReviewSubmitter["feedback"];
-      onSubmit: (text: string) => void;
-      disabled: boolean;
-    }
-    const note = element as ReactElement<NoteProps>;
-    vi.mocked(useLayoutEffect).mockClear();
-    const field = (note.type as (props: NoteProps) => ReactNode)(note.props);
-    const cleanups = vi.mocked(useLayoutEffect).mock.calls.map(([setup]) => setup());
-    for (const cleanup of cleanups) if (typeof cleanup === "function") cleanup();
-    expect(submitter.feedback.onChange).toHaveBeenCalledWith("Earlier text and final keys");
-    // The field's Mod-Enter carries the text it flushed, not the debounced state.
-    (find(field, SurfaceNoteField) as SurfaceNoteFieldProps).onSubmit?.("Immediate send");
+    const note = (element as ReactElement<SurfaceNoteFieldProps>).props;
+    const binding = note.noteBinding;
+    if (!binding) throw new Error("Missing shared note binding");
+    let markdown = "";
+    const editor = {
+      read: () => markdown,
+      refresh: (text: string) => {
+        markdown = text;
+      },
+    };
+    const cleanup = binding.mount(editor);
+    markdown = "Earlier text and final keys";
+    cleanup();
+    expect(drafts.get(owner).feedback).toBe("Earlier text and final keys");
+
+    // The field's Mod-Enter carries the live text, not the debounced state.
+    const unmount = binding.mount(editor);
+    markdown = "Immediate send";
+    note.onSubmit?.(markdown);
+    unmount();
     expect(submitter.submit).toHaveBeenCalledWith([], "Immediate send", expect.any(Function));
   });
 
@@ -613,6 +621,7 @@ describe("create task from document comments uploads", () => {
     { id: "two", quote: "Outro", body: `And ${uploadPill(UPLOAD_B)}` },
   ];
   const view = (note = "") => {
+    commandDrafts.set("document-revision:instance", "note", note);
     const outer = render(() =>
       DocumentRevisionView({
         projectId: "project",
@@ -630,13 +639,14 @@ describe("create task from document comments uploads", () => {
       }),
     ) as ReactElement<Props>;
     const loaded = outer.type as (props: Props) => ReactNode;
-    return render(() => loaded(outer.props), [comments, null, false, note]);
+    return render(() => loaded(outer.props), [comments, null, false]);
   };
 
   const registerNoteHold = () => {
-    const registration = mocks.effects.find(({ deps }) => deps?.length === 2);
-    if (!registration) throw new Error("Document revision did not register its live note");
-    return registration.effect();
+    const cleanups = mocks.effects.map(({ effect }) => effect());
+    return () => {
+      for (const cleanup of cleanups) if (typeof cleanup === "function") cleanup();
+    };
   };
 
   it("deletes the upload the user removed from the brief, once the task exists", async () => {
@@ -703,7 +713,7 @@ describe("create task from document comments uploads", () => {
       dialog.trackSubmit(`Brief ${uploadPill(UPLOAD_A)}`, () => Promise.resolve(true)),
     ).resolves.toBe(true);
     expect(owner.deleted()).toEqual([UPLOAD_B, UPLOAD_C]);
-    release?.();
+    release();
   });
 
   it("holds an unconsumed note's uploads until its own create", async () => {
@@ -721,7 +731,7 @@ describe("create task from document comments uploads", () => {
     ).resolves.toBe(true);
     expect(owner.deleted()).toEqual([]);
     expect(owner.ownership.owned()).toContain(UPLOAD_C);
-    release?.();
+    release();
   });
 });
 

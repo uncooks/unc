@@ -1,5 +1,6 @@
 pub mod agent_supervisor;
 mod artifact_upload;
+mod branch_prune;
 pub mod exit_status;
 mod fork_capture;
 mod git_push_renewal;
@@ -1839,6 +1840,8 @@ pub struct RuntimeEngine {
     #[cfg(test)]
     spawn_git_gate: Arc<std::sync::Mutex<Option<Arc<crate::blocking::DelayGate>>>>,
     #[cfg(test)]
+    prune_seams: Arc<std::sync::Mutex<Option<branch_prune::PruneSeams>>>,
+    #[cfg(test)]
     spawn_setup_gate: AgentDelayGate,
     #[cfg(test)]
     predecessor_stop_gate: AgentDelayGate,
@@ -3174,6 +3177,8 @@ impl RuntimeEngine {
             worktree_cleanups_pruned_at: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             spawn_git_gate: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            prune_seams: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             spawn_setup_gate: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
@@ -7763,6 +7768,7 @@ impl RuntimeEngine {
             Command::ListRetainedMetadata { page_size, cursor } => {
                 self.retained_metadata_page(page_size, cursor).await
             }
+            Command::PruneBranches { repos } => self.prune_branches(repos).await,
             Command::ReconcileRetainedMetadata { entry, scope } => {
                 let engine = self.clone();
                 tokio::spawn(async move { engine.reconcile_retained(entry, scope).await })
@@ -9439,35 +9445,39 @@ impl RuntimeEngine {
                 let signal_tx = self.signal_tx.clone();
                 let command_id = command_id.map(str::to_owned);
                 tokio::spawn(async move {
-                    let error = match crate::adapter::claude_usage_probe::run_probe(&cwd).await {
-                        Ok(outcome) if !outcome.parsed.is_empty() => {
-                            let _ = signal_tx
-                                .send(Signal::ClaudeUsageReport {
-                                    five_hour: outcome.parsed.five_hour.map(Into::into),
-                                    seven_day: outcome.parsed.seven_day.map(Into::into),
-                                    seven_day_sonnet: outcome
-                                        .parsed
-                                        .seven_day_sonnet
-                                        .map(Into::into),
-                                    captured_at: std::time::SystemTime::now(),
-                                })
-                                .await;
-                            return;
-                        }
-                        Ok(outcome) => outcome.empty_diagnostic(),
-                        Err(error) => format!("Claude usage probe failed: {error}"),
-                    };
+                    let (cause, error) =
+                        match crate::adapter::claude_usage_probe::run_probe(&cwd).await {
+                            Ok(outcome) if !outcome.parsed.is_empty() => {
+                                let _ = signal_tx
+                                    .send(Signal::ClaudeUsageReport {
+                                        five_hour: outcome.parsed.five_hour.map(Into::into),
+                                        seven_day: outcome.parsed.seven_day.map(Into::into),
+                                        seven_day_sonnet: outcome
+                                            .parsed
+                                            .seven_day_sonnet
+                                            .map(Into::into),
+                                        captured_at: std::time::SystemTime::now(),
+                                    })
+                                    .await;
+                                return;
+                            }
+                            Ok(outcome) => (outcome.failure_cause(), outcome.empty_diagnostic()),
+                            Err(error) => (
+                                RuntimeFailureCause::Unknown,
+                                format!("Claude usage probe failed: {error}"),
+                            ),
+                        };
                     if let Some(command_id) = command_id {
                         signal_tx
                             .report_operation_failure(RuntimeOperationFailure::new(
                                 RuntimeOperation::UsageProbe,
                                 RuntimeFailureScope::Command { command_id },
-                                RuntimeFailureCause::Unknown,
+                                cause,
                                 error,
                             ))
                             .await;
                     } else {
-                        tracing::warn!(error = %crate::types::failure_diagnostic(&error, 2048), "Claude usage probe failed");
+                        tracing::warn!(?cause, error = %crate::types::failure_diagnostic(&error, 2048), "Claude usage probe failed");
                     }
                 });
                 Ok(None)
@@ -12603,7 +12613,16 @@ async fn perform_spawn_inner(
             progress: operation_progress,
         };
         let checkout_progress = progress_tx.clone();
+        let spawn_clone = repo::normalize_repo_name(&gc.repo_url);
+        let spawn_branch = replacement_branch.map(str::to_owned);
         let preparation_future = async {
+            // Registered before the repo lock is awaited: a prune chunk holding
+            // the lock either sees the branch before it deletes anything or has
+            // finished deleting before the registration lands.
+            let spawn_registration = match spawn_branch.as_deref() {
+                Some(branch) => Some(repo_locks.spawned().register(&spawn_clone, branch).await),
+                None => None,
+            };
             let repo_guard = repo_locks.acquire(&gc.repo_url).await;
             let git_phase = phase.clone();
             let clone_repos_dir = repos_dir.clone();
@@ -12622,6 +12641,8 @@ async fn perform_spawn_inner(
             let result = git_blocking_phase(move || {
             let mut warnings = Vec::new();
             let _repo_guard = repo_guard;
+            // Released when the git job exits, even after its caller is gone.
+            let _spawn_registration = spawn_registration;
             let _filesystem_op = filesystem_op;
             #[cfg(test)]
             if let Some(gate) = git_gate { gate.wait(); }
@@ -13222,7 +13243,7 @@ async fn perform_spawn_inner(
             let hb = Duration::from_secs(spawn.inactivity_idle_secs.max(1));
             let (sup_tx, sup_rx) = mpsc::unbounded_channel();
             let pid = session.child.id().unwrap_or(0);
-            crate::priority::register_harness(pid, program.as_str());
+            let start_time = crate::priority::register_harness(pid, program.as_str());
             let panic_guard_pgid = verify_process_group_leader(pid, pid).await;
             let initial_record = AgentRecord {
                 id: agent_id.clone(),
@@ -13242,6 +13263,13 @@ async fn perform_spawn_inner(
             let (status_tx, status_rx) = watch::channel(initial_record);
 
             let (supervisor_signal, mut terminal_rx) = signal_tx.capture_terminal();
+            let supervisor_signal = supervisor_signal.with_agent_resource_root(
+                agent_id.clone(),
+                execution_generation,
+                spawn.spawn_incarnation_id,
+                pid,
+                start_time,
+            );
             let (repository_flush_tx, repository_flush_rx) = mpsc::unbounded_channel();
             let sig = supervisor_signal.clone();
             let id = agent_id.clone();
@@ -13398,7 +13426,7 @@ async fn perform_spawn_inner(
 
             let (sup_tx, sup_rx) = mpsc::unbounded_channel();
             let pid = child.id().unwrap_or(0);
-            crate::priority::register_harness(pid, program.as_str());
+            let start_time = crate::priority::register_harness(pid, program.as_str());
             // Phase two, now that the child exists. If the record cannot be
             // completed, or its reservation has been cleared under us, the
             // child is killed and reaped rather than left running behind a
@@ -13435,6 +13463,13 @@ async fn perform_spawn_inner(
             let (status_tx, status_rx) = watch::channel(initial_record);
 
             let (supervisor_signal, mut terminal_rx) = signal_tx.capture_terminal();
+            let supervisor_signal = supervisor_signal.with_agent_resource_root(
+                agent_id.clone(),
+                execution_generation,
+                spawn.spawn_incarnation_id,
+                pid,
+                start_time,
+            );
             let (repository_flush_tx, repository_flush_rx) = mpsc::unbounded_channel();
             let sig = supervisor_signal.clone();
             let id = agent_id.clone();

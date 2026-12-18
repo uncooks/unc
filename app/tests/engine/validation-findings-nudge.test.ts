@@ -43,10 +43,12 @@ import { TEST_EXECUTION_IDENTITY } from "../helpers/runtime-signal";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
-import { seedSubmittedResult } from "../helpers/result-fixtures";
+import { seedSubmittedResult, seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import {
+  reopenFindingWithOwnerComment,
   seedDeliveredResultValidationRound,
   seedReportedFinding,
+  seedSettledRoundFinding,
   seedValidationFinding,
   type DeliveredValidationRoundFixture,
   type SeedValidationFindingInput,
@@ -148,19 +150,22 @@ function findNudges(db: TestDb, taskId: string): Promise<{ id: string }[]> {
 
 describe("maybeFireUnaddressedValidationFindingsNudge", () => {
   it.each([
-    ["plan", false],
-    ["result", false],
-    ["plan", true],
-    ["result", true],
+    ["plan", false, "MAJOR"],
+    ["result", false, "MAJOR"],
+    ["plan", true, "MAJOR"],
+    ["result", true, "MAJOR"],
+    ["plan", false, "MINOR"],
+    ["result", false, "MINOR"],
+    ["plan", true, "MINOR"],
   ] as const)(
-    "delivers the %s reminder once to an idle coordinator without interrupting (retained: %s)",
-    async (kind, retained) => {
+    "delivers the %s reminder once to an idle coordinator without interrupting (retained: %s, %s)",
+    async (kind, retained, severity) => {
       const { db, pglite } = await createTestDatabase();
       try {
         let fixture: RoundFixture;
         if (kind === "result") {
           fixture = await seedDeliveredRound(db);
-          await seedOpenFinding(db, fixture, { severity: "MAJOR" });
+          await seedOpenFinding(db, fixture, { severity });
         } else {
           const scaffold = await scaffoldTask(db, {
             taskStatus: "planning",
@@ -182,7 +187,7 @@ describe("maybeFireUnaddressedValidationFindingsNudge", () => {
           });
           const passId = opened.validations[0]?.validationId;
           if (!passId) throw new Error("validation pass missing");
-          await seedValidationFinding(db, scaffold, { validationId: passId, severity: "MAJOR" });
+          await seedValidationFinding(db, scaffold, { validationId: passId, severity });
           await settleRoundIfTerminal(db, {
             validationId: passId,
             status: "completed",
@@ -301,6 +306,151 @@ describe("maybeFireUnaddressedValidationFindingsNudge", () => {
             ),
           );
         expect(emitted).toHaveLength(1);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it.each([
+    ["result", false],
+    ["plan", false],
+    ["result", true],
+  ] as const)(
+    "reminds a clean replacement %s round of the earlier finding an owner comment reopened (retained: %s)",
+    async (kind, retained) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s = await scaffoldTask(db, {
+          taskStatus: kind === "plan" ? "planning" : "running",
+          requirePlanApproval: true,
+          coordinatorState: "idle",
+        });
+        let earlier: Awaited<ReturnType<typeof seedSettledRoundFinding>>;
+        let target: Parameters<typeof openRound>[1]["target"];
+        if (kind === "result") {
+          const result = await seedSubmittedResultV2(db, s.taskId, { attemptNumber: 2 });
+          const attemptOne = result.attemptIds[0];
+          if (!attemptOne || attemptOne === result.attemptId) throw new Error("attempt 1 missing");
+          earlier = await seedSettledRoundFinding(db, s, {
+            target: { targetKind: "result", resultId: result.resultId, attemptId: attemptOne },
+            severity: "MINOR",
+          });
+          target = {
+            kind: "result",
+            taskId: s.taskId,
+            resultId: result.resultId,
+            attemptId: result.attemptId,
+          };
+        } else {
+          const planOne = ulid();
+          await installExactCurrentPlanSnapshot(db, {
+            taskId: s.taskId,
+            planId: planOne,
+            content: "Plan one",
+          });
+          earlier = await seedSettledRoundFinding(db, s, {
+            target: { targetKind: "plan", planId: planOne },
+            severity: "MAJOR",
+          });
+          await db
+            .update(plans)
+            .set({ isCurrent: false, approvalStatus: "rejected" })
+            .where(eq(plans.id, planOne));
+          const planTwo = ulid();
+          await installExactCurrentPlanSnapshot(db, {
+            taskId: s.taskId,
+            planId: planTwo,
+            content: "Plan two",
+          });
+          target = { kind: "plan", taskId: s.taskId, planId: planTwo };
+        }
+        await reopenFindingWithOwnerComment(db, s, earlier.findingId, "fixed");
+        const runtime = await createTestRuntime(db, { accountId: s.accountId });
+        await connectTestRuntime(db, runtime.runtimeId);
+        await db
+          .update(agents)
+          .set({
+            runtimeId: runtime.runtimeId,
+            state: "idle",
+            pid: 42,
+            executionGeneration: TEST_EXECUTION_IDENTITY.executionGeneration,
+            turnIncarnationId: TEST_EXECUTION_IDENTITY.spawnIncarnationId,
+            turnEpoch: TEST_EXECUTION_IDENTITY.turnEpoch,
+          })
+          .where(eq(agents.id, s.coordinator.id));
+        if (retained) await updateTaskPolicy(db, s.taskId, { kind: "collab" });
+        const actual = await vi.importActual<typeof import("@/server/runtime/connection")>(
+          "@/server/runtime/connection",
+        );
+        vi.mocked(authorityForRuntime).mockImplementation(
+          currentRuntimeConnectionMock(actual).authorityForRuntime,
+        );
+        const quiesce = async () => {
+          const [coordinator] = await db
+            .select()
+            .from(agents)
+            .where(eq(agents.id, s.coordinator.id));
+          if (!coordinator) throw new Error("coordinator missing");
+          if (retained) await handleTaskQuiescence(db, s.taskId);
+          else await maybeFireUnaddressedValidationFindingsNudge(db, s.taskId, coordinator);
+        };
+
+        const opened = await openRound(db, {
+          target,
+          requester: { kind: "system", validatorOwnerTaskId: s.taskId },
+          passes: [{ roleSlug: earlier.validator.roleName, assignment: "Review the replacement" }],
+        });
+        const passId = opened.validations[0]?.validationId;
+        if (!passId) throw new Error("validation pass missing");
+        await quiesce();
+        expect(await findNudges(db, s.taskId)).toEqual([]);
+
+        await settleRoundIfTerminal(db, {
+          validationId: passId,
+          status: "completed",
+          summary: "Clean",
+        });
+        if (kind === "plan") {
+          const [plan] = await db
+            .select({ approvalStatus: plans.approvalStatus })
+            .from(plans)
+            .where(eq(plans.id, target.kind === "plan" ? target.planId : ""));
+          expect(plan?.approvalStatus).toBe("rejected");
+        } else {
+          const [attempt] = await db
+            .select({ state: resultAttempts.state })
+            .from(resultAttempts)
+            .where(eq(resultAttempts.id, target.kind === "result" ? target.attemptId : ""));
+          expect(attempt?.state).toBe("changes_requested");
+        }
+        // The settlement is still owed to the coordinator: no reminder jumps it.
+        await db.update(agents).set({ state: "idle" }).where(eq(agents.id, s.coordinator.id));
+        await quiesce();
+        expect(await findNudges(db, s.taskId)).toEqual([]);
+
+        await db
+          .delete(pendingAgentInputs)
+          .where(
+            eq(pendingAgentInputs.notificationId, `validation-round:${opened.roundId}:settlement`),
+          );
+        await quiesce();
+        const reminders = await db
+          .select({ dedupeKey: events.dedupeKey, payload: events.payload })
+          .from(events)
+          .where(
+            and(
+              eq(events.taskId, s.taskId),
+              eq(events.eventType, "SystemInput"),
+              sql`${events.payload}->>'kind' IN ('plan_validation_findings_nudge', 'result_validation_findings_nudge')`,
+            ),
+          );
+        expect(reminders).toEqual([
+          expect.objectContaining({
+            dedupeKey: `validation-findings-nudge:${opened.roundId}`,
+          }),
+        ]);
+        expect(JSON.stringify(reminders[0]?.payload)).toContain(earlier.ref);
       } finally {
         await destroyTestDatabase(pglite);
       }

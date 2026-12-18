@@ -1041,6 +1041,13 @@ export interface OutboxHandlerContext extends ProviderAttemptOptions {
   db: AppDb;
   signal: AbortSignal;
   checkpoint(value: JsonValue): Promise<void>;
+  /**
+   * Register best-effort local bookkeeping the processor runs once provider I/O
+   * ends, outside its deadline under a short budget of its own and before
+   * settlement, while the claim is still held. Failures and overruns are
+   * ignored. Absent when a caller dispatches without the processor.
+   */
+  beforeSettle?(work: () => Promise<void>): void;
 }
 export interface OutboxReconcileContext extends ProviderAttemptOptions {
   dispatchLease?: ProviderDispatchLease;

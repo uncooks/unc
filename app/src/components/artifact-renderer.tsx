@@ -3,8 +3,9 @@
 import { keepPreviousData } from "@tanstack/react-query";
 import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode, RefObject, SyntheticEvent } from "react";
-import { Download, ExternalLink, Maximize2, Shrink } from "lucide-react";
+import { Download } from "lucide-react";
 import { ZoomPan } from "@/components/zoom-pan";
+import { VIEWER_DIALOG_BODY_CLASS, viewerDialogClass } from "@/components/viewer-dialog-size";
 import type { ArtifactType } from "@/server/db/schema";
 import { cn } from "@/lib/utils";
 import {
@@ -23,10 +24,9 @@ import { MarkdownView } from "@/components/markdown-view";
 import { ArtifactTypeIcon } from "@/components/artifact-type-icon";
 import { trpc } from "@/components/providers";
 import { usePageScope } from "@/contexts/page-scope";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
-import { Button, buttonVariants } from "@/components/ui/button";
+import { Dialog, DialogContent } from "@/components/ui/dialog";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { CopyableRef } from "@/components/copyable-ref";
+import { RefHeader, RefHeaderAction } from "@/components/ref-header/ref-header";
 import {
   ArtifactCommentSurface,
   ArtifactImageReview,
@@ -61,8 +61,9 @@ export interface ResolvedArtifact {
  * - video/audio  → native media controls (the file route serves byte ranges)
  * - file         → direct download affordance
  *
- * The header carries the ref, Open in new tab (inline previews only),
- * Download and a maximize toggle. A task-owned Markdown, text or screenshot
+ * The header carries the ref (the href it was opened from, until the artifact
+ * resolves), Open in new tab (inline previews only), Download and a maximize
+ * toggle. A task-owned Markdown, text or screenshot
  * artifact takes comments sent to its task's chat. Arrow keys step through the
  * owner task's stored-file artifacts: Left/Up older, Right/Down newer. Pending
  * uploads and sends keep the dialog, and its artifact, in place.
@@ -72,6 +73,7 @@ export function ArtifactDialog({
   open,
   onOpenChange,
   unresolved,
+  requestedRef,
   guardRef,
 }: {
   artifact: ResolvedArtifact | null;
@@ -80,6 +82,11 @@ export function ArtifactDialog({
   /** Reference resolution stays in this modal before an artifact id is known. */
   unresolved?: ReactNode;
   /**
+   * The href this dialog was opened from. It names the artifact until the
+   * artifact's own ref is known: a dialog never reads a drawer's requested href.
+   */
+  requestedRef?: string | null;
+  /**
    * Filled with a check a host runs before replacing `artifact` with `next`.
    * False keeps the shown artifact: an upload or send in flight holds it, and
    * unsent comments stay mounted while `next` opens in a new tab.
@@ -87,6 +94,7 @@ export function ArtifactDialog({
   guardRef?: RefObject<((next: ResolvedArtifact) => boolean) | null>;
 }) {
   const [maximized, setMaximized] = useState(false);
+  const popupRef = useRef<HTMLDivElement>(null);
   const commentGate = useRef<ArtifactCommentGate | null>(null);
   // A step through the owner task's artifacts overrides the host's artifact
   // until the host names another one or the dialog opens again.
@@ -221,6 +229,10 @@ export function ArtifactDialog({
     if (!direction || !shown || !baseKey) return;
     if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
     const target = event.target;
+    // React bubbles keys through portals: a dialog opened from inside this
+    // one (an expanded diagram) is a React child but not a DOM one, and its
+    // arrows must not step the artifact out from under it.
+    if (!(target instanceof Node) || !event.currentTarget.contains(target)) return;
     if (
       target instanceof HTMLElement &&
       (target.isContentEditable ||
@@ -239,107 +251,104 @@ export function ArtifactDialog({
     setStepped({ baseKey, artifact: next });
   };
 
+  // Unresolved until the viewer metadata names the artifact: the requested
+  // href stands in. An upload, or an artifact without a sequence number, has
+  // no ref at all.
+  const identity: string | null | undefined =
+    artifactRef ?? (isUpload || artifactMetadata.data ? null : undefined);
+  const seqFact =
+    identity === undefined && !requestedRef && shown?.seq != null ? (
+      <span className="font-mono">#{shown.seq}</span>
+    ) : null;
+  // An untitled artifact is named by its kind label alone.
+  const shownTitle = viewerArtifact?.title ?? shown?.title;
+  const title = shownTitle === "" ? undefined : shownTitle;
+
   return (
     <Dialog open={open} onOpenChange={changeOpen}>
       <DialogContent
+        ref={popupRef}
+        // The popup, not its first control: a header control's tooltip opens on
+        // keyboard focus and would take the first Escape.
+        initialFocus={popupRef}
         data-comment-host
         onKeyDown={step}
+        showCloseButton={false}
         className={cn(
-          "flex flex-col gap-3",
-          canMaximize
-            ? cn(
-                // Mobile: edge-to-edge full screen (no wasted margins).
-                "h-[100dvh] max-h-[100dvh] w-screen max-w-[100vw] rounded-none p-3",
-                // >= sm: a large floating card, height-capped so any aspect ratio fits.
-                "sm:h-[80vh] sm:max-h-[80vh] sm:w-[90vw] sm:max-w-[80rem] sm:rounded-xl sm:p-4",
-                // Maximized (desktop only — mobile is already full screen).
-                maximized && "sm:h-[96vh] sm:max-h-[96vh] sm:w-[96vw] sm:max-w-none",
-              )
-            : "sm:max-w-lg",
+          "flex flex-col gap-0 p-0",
+          canMaximize ? viewerDialogClass(maximized) : "sm:max-w-lg",
         )}
       >
-        {/* Grouped with the built-in close button in the top-right corner. */}
-        <div className="absolute top-2 right-10 flex items-center gap-1">
-          {file && shownType !== null && artifactHasInlineViewer(shownType) && (
-            <a
-              href={file.src}
-              target="_blank"
-              rel="noopener noreferrer"
-              className={buttonVariants({ variant: "ghost", size: "icon-sm" })}
-              title="Open in new tab"
-              aria-label="Open in new tab"
-            >
-              <ExternalLink />
-            </a>
+        <RefHeader
+          surface="dialog"
+          kind="artifact"
+          kindLabel="Artifact"
+          title={title}
+          lead={
+            shownType && title !== undefined ? (
+              <ArtifactTypeIcon type={shownType} className="size-4 shrink-0 text-t2" />
+            ) : undefined
+          }
+          refValue={identity}
+          requestedRef={requestedRef ?? null}
+          facts={seqFact}
+          actions={
+            file ? (
+              <>
+                {shownType !== null && artifactHasInlineViewer(shownType) ? (
+                  <RefHeaderAction label="Open in new tab" href={file.src} external />
+                ) : null}
+                <RefHeaderAction
+                  label="Download"
+                  icon={<Download className="size-3.5" aria-hidden="true" />}
+                  href={`${file.src}?download=1`}
+                  download={file.downloadName}
+                />
+              </>
+            ) : null
+          }
+          expand={
+            canMaximize
+              ? {
+                  mode: "maximize",
+                  expanded: maximized,
+                  onToggle: () => {
+                    setMaximized((m) => !m);
+                  },
+                  // A phone's dialog already fills the screen.
+                  className: "max-sm:hidden",
+                }
+              : false
+          }
+        />
+        <div className={VIEWER_DIALOG_BODY_CLASS}>
+          {!shown && unresolved}
+          {shown && (!metadata.data || (needsTask && !taskMeta.data)) && (
+            <p className="text-sm text-t3">
+              {metadata.isError
+                ? "Could not open this artifact."
+                : metadata.isSuccess
+                  ? metadata.data === null
+                    ? "Artifact not found."
+                    : taskMeta.isError
+                      ? "Could not load this artifact's task."
+                      : "Loading artifact…"
+                  : "Loading artifact…"}
+            </p>
           )}
-          {file && (
-            <a
-              href={`${file.src}?download=1`}
-              download={file.downloadName}
-              className={buttonVariants({ variant: "ghost", size: "icon-sm" })}
-              title="Download"
-              aria-label="Download"
-            >
-              <Download />
-            </a>
-          )}
-          {canMaximize && (
-            // Hidden on mobile, where the dialog already fills the screen.
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon-sm"
-              className="hidden sm:inline-flex"
-              onClick={() => {
-                setMaximized((m) => !m);
+          {open && viewerArtifact && viewerScope && (
+            <ArtifactDialogBody
+              key={`${viewerArtifact.source ?? "artifact"}:${viewerArtifact.id}`}
+              artifact={viewerArtifact}
+              scope={viewerScope}
+              artifactRef={artifactRef}
+              commentGate={commentGate}
+              onSent={() => {
+                changeOpen(false);
               }}
-              title={maximized ? "Restore" : "Maximize"}
-              aria-label={maximized ? "Restore" : "Maximize"}
-            >
-              {maximized ? <Shrink /> : <Maximize2 />}
-            </Button>
+            />
           )}
         </div>
-        <DialogHeader>
-          <DialogTitle className="flex min-w-0 items-center gap-2 pr-28 sm:pr-36">
-            {shownType && <ArtifactTypeIcon type={shownType} className="size-4 shrink-0" />}
-            <span className="truncate">{viewerArtifact?.title ?? shown?.title ?? "Artifact"}</span>
-            {artifactRef ? (
-              <CopyableRef value={artifactRef} className="shrink text-xs font-normal" />
-            ) : (
-              shown?.seq != null &&
-              !artifactMetadata.data && (
-                <span className="shrink-0 text-xs font-normal text-t3">#{shown.seq}</span>
-              )
-            )}
-          </DialogTitle>
-        </DialogHeader>
-        {!shown && unresolved}
-        {shown && (!metadata.data || (needsTask && !taskMeta.data)) && (
-          <p className="text-sm text-t3">
-            {metadata.isError
-              ? "Could not open this artifact."
-              : metadata.isSuccess
-                ? metadata.data === null
-                  ? "Artifact not found."
-                  : taskMeta.isError
-                    ? "Could not load this artifact's task."
-                    : "Loading artifact…"
-                : "Loading artifact…"}
-          </p>
-        )}
-        {open && viewerArtifact && viewerScope && (
-          <ArtifactDialogBody
-            key={`${viewerArtifact.source ?? "artifact"}:${viewerArtifact.id}`}
-            artifact={viewerArtifact}
-            scope={viewerScope}
-            artifactRef={artifactRef}
-            commentGate={commentGate}
-            onSent={() => {
-              changeOpen(false);
-            }}
-          />
-        )}
       </DialogContent>
     </Dialog>
   );

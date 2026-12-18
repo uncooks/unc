@@ -1,16 +1,18 @@
 import { schedulerAdmissionSchema } from "./admission-context";
 import { defineDispatchPolicy } from "@/server/runtime/dispatch-policy";
 import { schedulerAdmissionFromWitness } from "./admission";
-import { derivedWireCommandId } from "@/server/runtime/derived-command-id";
-import { and, desc, eq, gt, inArray, lt, ne, or, sql } from "drizzle-orm";
+import { usageProbeCommandId } from "@/server/runtime/derived-command-id";
+import { and, desc, eq, gt, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { agents, projects, runtimes, tasks } from "@/server/db/schema";
 import { LIVE_AGENT_STATES } from "@/server/task-state/runtime-capacity";
 import {
+  CommandAckRejectedError,
   listWorktreesCommand,
   queryClaudeUsageCommand,
   sendRuntimeCommand,
 } from "@/server/runtime/commands";
+import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
 import {
   LIST_WORKTREES_MAX_CHECK_PATHS,
   parseWorktreePathCheckResult,
@@ -83,6 +85,9 @@ async function resolveManagerWorktreeForTask(
   return null;
 }
 
+/** Minimum spacing between sent usage probes on one runtime. */
+const USAGE_PROBE_COOLDOWN_MS = 15 * 60_000;
+
 /** One durable per-runtime usage intent; concurrent producers retain their seq and deadline. */
 export async function runUsageProbeStage(
   context: RuntimeStageContext,
@@ -94,9 +99,10 @@ export async function runUsageProbeStage(
     .from(runtimes)
     .where(eq(runtimes.id, context.runtimeId))
     .limit(1);
-  if (!intent?.usageProbeDueAt) return { more: false, nextDueAt: null };
+  if (!intent?.usageProbeDueAt || intent.usageProbeBlockedAt)
+    return { more: false, nextDueAt: null };
   const cooldown = intent.lastUsageProbeAt
-    ? new Date(intent.lastUsageProbeAt.getTime() + 15 * 60_000)
+    ? new Date(intent.lastUsageProbeAt.getTime() + USAGE_PROBE_COOLDOWN_MS)
     : context.now;
   const due = new Date(Math.max(cooldown.getTime(), intent.usageProbeDueAt.getTime()));
   if (due > context.now) return { more: false, nextDueAt: due };
@@ -108,7 +114,7 @@ export async function runUsageProbeStage(
           .from(runtimes)
           .where(eq(runtimes.id, context.runtimeId))
           .limit(1);
-        if (!runtime?.usageProbeDueAt) return;
+        if (!runtime?.usageProbeDueAt || runtime.usageProbeBlockedAt) return;
         await admission.beforeCommit?.(tx);
         dispatch();
       });
@@ -139,33 +145,73 @@ export async function runUsageProbeStage(
       )
     : null;
   if (!cwd) return { more: false, nextDueAt: new Date(context.now.getTime() + 60_000) };
-  await sendRuntimeCommand(
-    context.runtimeId,
-    queryClaudeUsageCommand(cwd),
-    undefined,
-    context.authority,
-    derivedWireCommandId(`usage-probe:${context.runtimeId}:${String(intent.usageProbeSeq)}`),
-    undefined,
-    dispatchFence,
+  // Witness the probe and start its cooldown before any frame can leave, in
+  // their own commit. Only the probe this session sent may block further
+  // probes with its result, and a frame can reach the runtime even when the
+  // send fails or its fence transaction rolls back. The cooldown holds any
+  // follow-up intent for the cooldown, so nothing re-witnesses while that
+  // result is expected.
+  const [witnessed] = await db.transaction(async (tx) =>
+    tx
+      .update(runtimes)
+      .set({ usageProbeSentSeq: intent.usageProbeSeq, lastUsageProbeAt: context.now })
+      .where(and(eq(runtimes.id, context.runtimeId), isNull(runtimes.usageProbeBlockedAt)))
+      .returning({ at: runtimes.lastUsageProbeAt }),
   );
-  await db.transaction(async (tx) => {
-    await tx
+  // The admission clock advances with every transaction; the refund matches
+  // the timestamp this witness persisted.
+  const witnessedAt = witnessed?.at ?? null;
+  try {
+    await sendRuntimeCommand(
+      context.runtimeId,
+      queryClaudeUsageCommand(cwd),
+      undefined,
+      context.authority,
+      usageProbeCommandId(context.runtimeId, intent.usageProbeSeq),
+      undefined,
+      dispatchFence,
+    );
+  } catch (error) {
+    // A probe known never to have run returns its cooldown so the retry
+    // follows the scheduler's backoff. Losing this write only delays the
+    // retry until the cooldown ends.
+    if (
+      witnessedAt &&
+      (error instanceof CommandNotDispatchedError || error instanceof CommandAckRejectedError)
+    )
+      await db
+        .transaction(async (tx) => {
+          await tx
+            .update(runtimes)
+            .set({ lastUsageProbeAt: intent.lastUsageProbeAt })
+            .where(
+              and(
+                eq(runtimes.id, context.runtimeId),
+                eq(runtimes.usageProbeSentSeq, intent.usageProbeSeq),
+                eq(runtimes.lastUsageProbeAt, witnessedAt),
+              ),
+            );
+        })
+        .catch(() => undefined);
+    throw error;
+  }
+  // The cooldown started at the witness; a newer intent that arrived during
+  // the send waits it out. Only the sent intent itself is cleared.
+  const [current] = await db.transaction(async (tx) =>
+    tx
       .update(runtimes)
       .set({
-        lastUsageProbeAt: context.now,
         eventsSinceLastUsageProbe: 0,
-        usageProbeDueAt: null,
+        usageProbeDueAt: sql`CASE WHEN ${runtimes.usageProbeSeq} = ${intent.usageProbeSeq} THEN NULL ELSE ${runtimes.usageProbeDueAt} END`,
       })
-      .where(
-        and(eq(runtimes.id, context.runtimeId), eq(runtimes.usageProbeSeq, intent.usageProbeSeq)),
-      );
-  });
-  const [current] = await db
-    .select({ due: runtimes.usageProbeDueAt })
-    .from(runtimes)
-    .where(eq(runtimes.id, context.runtimeId))
-    .limit(1);
-  return { more: false, nextDueAt: current?.due ?? null };
+      .where(eq(runtimes.id, context.runtimeId))
+      .returning({ due: runtimes.usageProbeDueAt }),
+  );
+  const cooled = new Date((witnessedAt ?? context.now).getTime() + USAGE_PROBE_COOLDOWN_MS);
+  return {
+    more: false,
+    nextDueAt: current?.due ? new Date(Math.max(current.due.getTime(), cooled.getTime())) : null,
+  };
 }
 
 const usageProbeDispatchPolicy = defineDispatchPolicy(
@@ -180,7 +226,7 @@ const usageProbeDispatchPolicy = defineDispatchPolicy(
         .from(runtimes)
         .where(eq(runtimes.id, witness.runtimeId))
         .limit(1);
-      if (!runtime?.usageProbeDueAt) return;
+      if (!runtime?.usageProbeDueAt || runtime.usageProbeBlockedAt) return;
       await admission.beforeCommit?.(tx);
       dispatch?.();
     });

@@ -1,21 +1,32 @@
 "use client";
 
-import Link from "next/link";
-import { ExternalLink } from "lucide-react";
+import { useState } from "react";
+import { ArrowUpRight } from "lucide-react";
 import { trpc } from "@/components/providers";
 import { MarkdownView } from "@/components/markdown-view";
 import { MAX_TASK_NUMBER } from "@/lib/task-schemas";
-import { DrawerContent, DrawerHeader, DrawerTitle } from "@/components/ui/drawer";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { RefDrawerContent } from "@/components/ref-header/ref-drawer-content";
+import { RefHeader, RefHeaderAction } from "@/components/ref-header/ref-header";
 import {
   RefDrawerState,
   UNC_REF_DRAWER_CONTENT_CLASS,
   useRefQueryState,
 } from "@/components/unc-ref-state";
+import {
+  RelatedChainLinks,
+  TreeGlyph,
+  boundedChainLines,
+  treeLineIndentPx,
+  useRelatedTaskChain,
+  type ChainBounds,
+} from "@/components/related-task-chain";
 import { StatusDot } from "@/components/status-dot";
 import { TaskAttachedDocuments } from "@/components/task-attached-documents";
+import { useProjectSlug } from "@/contexts/project-slugs";
 import { useTaskEntity } from "@/hooks/use-task-entity-cache";
+import { taskStateCompactLabel } from "@/lib/task-state/presentation";
+import { formatTaskRef } from "@/lib/unc-ref";
 
 export type TaskBodyTarget =
   | { taskId: string; number?: never }
@@ -38,6 +49,10 @@ export function taskLinkFullPagePath(
 }
 
 const OPEN_FULL_PAGE_LABEL = "Open full task page";
+
+/** The drawer's chain: the nearest three ancestors until revealed, indent capped at four steps. */
+const DRAWER_CHAIN_BOUNDS = { limit: 3, maxIndentDepth: 4 } as const satisfies ChainBounds;
+const NO_RELATED_TASK = { id: "", relatedTaskId: null };
 
 function taskTextSections(
   brief: string,
@@ -64,16 +79,14 @@ export function TaskBody({
   target,
   projectId,
   onClose,
+  contextNote,
 }: {
   target: TaskBodyTarget;
   projectId: string;
   onClose: () => void;
+  /** Why this task is shown here (a handoff row's "Source: …"), as a header fact. */
+  contextNote?: string;
 }) {
-  // A number above the `integer` column cannot name a task, and the resolver
-  // rejects it as malformed. Skipping the query (rather than declining to open
-  // the drawer at all) is what keeps the WORSE reference from giving the user
-  // LESS: it lands on the same not-found body a merely unknown number gets,
-  // instead of a silent no-op that reads as "the app is broken".
   const storable = target.taskId !== undefined || target.number <= MAX_TASK_NUMBER;
   const queryInput =
     target.taskId === undefined
@@ -108,44 +121,78 @@ export function TaskBody({
   // An unstorable number never runs the query, so it is a miss, not a wait.
   const state = storable ? queryState : ("missing" as const);
 
+  const slug = useProjectSlug(projectId);
+  const [chainExpanded, setChainExpanded] = useState(false);
+  const chain = useRelatedTaskChain(projectId, entity ?? NO_RELATED_TASK);
+  const shownChain = entity?.relatedTaskId == null ? [] : chain;
+  const chainBounds = { ...DRAWER_CHAIN_BOUNDS, expanded: chainExpanded };
+  const currentDepth = boundedChainLines(shownChain, chainBounds).current;
+
+  const header = (
+    <RefHeader
+      surface="drawer"
+      kind="task"
+      kindLabel="Task"
+      title={
+        entity
+          ? entity.title.length > 0
+            ? entity.title
+            : (entity.briefExcerpt ?? "Untitled")
+          : undefined
+      }
+      lead={
+        entity ? (
+          <span
+            className="flex items-center gap-1.5"
+            style={
+              shownChain.length > 0
+                ? { paddingLeft: `${treeLineIndentPx(currentDepth).toFixed(0)}px` }
+                : undefined
+            }
+          >
+            {shownChain.length > 0 ? (
+              <TreeGlyph className="shrink-0 font-mono text-xs text-t3" />
+            ) : null}
+            <StatusDot task={entity} />
+          </span>
+        ) : undefined
+      }
+      chain={
+        entity && shownChain.length > 0 ? (
+          <RelatedChainLinks
+            taskId={entity.id}
+            projectId={projectId}
+            chain={shownChain}
+            {...chainBounds}
+            onExpandedChange={setChainExpanded}
+          />
+        ) : undefined
+      }
+      refValue={entity && slug ? formatTaskRef(slug, entity.number) : undefined}
+      facts={
+        entity || contextNote ? (
+          <>
+            {entity ? <span>{taskStateCompactLabel(entity, entity)}</span> : null}
+            {contextNote ? <span data-testid="task-drawer-context">{contextNote}</span> : null}
+          </>
+        ) : undefined
+      }
+      actions={
+        fullPagePath ? (
+          <RefHeaderAction
+            label={OPEN_FULL_PAGE_LABEL}
+            icon={<ArrowUpRight className="size-3.5" aria-hidden="true" />}
+            href={fullPagePath}
+            onClick={onClose}
+            data-testid="task-drawer-open-full-page"
+          />
+        ) : undefined
+      }
+    />
+  );
+
   return (
-    <DrawerContent className={UNC_REF_DRAWER_CONTENT_CLASS}>
-      <DrawerHeader className="shrink-0 border-b border-line px-4 py-4 text-left">
-        {/* Reserve title space for the corner controls. DrawerHeader's p-4
-            wins over a pr-* utility, so the reserve belongs on DrawerTitle. */}
-        <DrawerTitle className={`flex items-center gap-2 ${fullPagePath ? "pr-14" : "pr-8"}`}>
-          {entity ? (
-            <>
-              <StatusDot task={entity} />
-              <span className="font-mono text-t3">#{String(entity.number)}</span>
-              <span className="min-w-0 flex-1 truncate">
-                {entity.title.length > 0 ? entity.title : (entity.briefExcerpt ?? "Untitled")}
-              </span>
-            </>
-          ) : (
-            <span>{label}</span>
-          )}
-        </DrawerTitle>
-        {fullPagePath ? (
-          <Tooltip>
-            <TooltipTrigger
-              render={
-                <Link
-                  href={fullPagePath}
-                  prefetch={false}
-                  onClick={onClose}
-                  className="iconbtn absolute top-2 right-10 z-10 size-6"
-                  aria-label={OPEN_FULL_PAGE_LABEL}
-                  data-testid="task-drawer-open-full-page"
-                />
-              }
-            >
-              <ExternalLink className="size-3.5" aria-hidden="true" />
-            </TooltipTrigger>
-            <TooltipContent>{OPEN_FULL_PAGE_LABEL}</TooltipContent>
-          </Tooltip>
-        ) : null}
-      </DrawerHeader>
+    <RefDrawerContent className={UNC_REF_DRAWER_CONTENT_CLASS} header={header}>
       {state === "loading" || state === "error" ? (
         <RefDrawerState state={state} label={label} onRetry={retryDetail} />
       ) : !task || !entity ? (
@@ -178,6 +225,6 @@ export function TaskBody({
           </div>
         </ScrollArea>
       )}
-    </DrawerContent>
+    </RefDrawerContent>
   );
 }

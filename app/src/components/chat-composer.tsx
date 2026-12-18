@@ -10,6 +10,7 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type MouseEventHandler,
   type ReactNode,
 } from "react";
 import { ArrowUp, ChevronRight, Eraser } from "lucide-react";
@@ -42,17 +43,33 @@ export function useComposerSendAvailability() {
   return useContext(ComposerSendAvailability);
 }
 
+/** The composer's editor when it holds focus, else null. A focused Send
+ *  button (the keyboard path) or a field outside the composer is not it. */
+export function focusedComposerEditor<T extends { closest(selector: string): object | null }>(
+  composer: { contains(node: NoInfer<T>): boolean } | null,
+  active: T | null,
+): T | null {
+  if (!composer || !active || !composer.contains(active)) return null;
+  return active.closest(".ProseMirror") ? active : null;
+}
+
+function activeHtmlElement() {
+  return document.activeElement instanceof HTMLElement ? document.activeElement : null;
+}
+
 /** Confirmation updates the control without rendering the editor. */
 export function ComposerSendButton({
   disabled,
   sending,
   onClick,
+  onMouseDown,
   testId,
   className,
 }: {
   disabled: boolean;
   sending: boolean;
   onClick: () => void;
+  onMouseDown?: MouseEventHandler<HTMLButtonElement>;
   testId: string;
   /** Overrides the 28px composer-chrome size, e.g. `size-8` in a 32px row. */
   className?: string;
@@ -63,6 +80,7 @@ export function ComposerSendButton({
       type="button"
       disabled={!available || disabled}
       onClick={onClick}
+      onMouseDown={onMouseDown}
       aria-label="Send message"
       data-testid={testId}
       className={cn("iconbtn btn-primary md:ml-1 size-7", "disabled:opacity-40", className)}
@@ -345,6 +363,15 @@ export const ChatComposer = memo(function ChatComposer({
     uploadOwnership,
   ]);
 
+  // A primary Send press leaves focus in the editor (see the Send button's
+  // mousedown); the click attempts submission, then blurs the editor whether
+  // or not the send was accepted, ending the editing session. A
+  // keyboard-focused Send keeps its focus.
+  const sendClick = useCallback(() => {
+    submit();
+    focusedComposerEditor(composerRef.current, activeHtmlElement())?.blur();
+  }, [submit]);
+
   const clearAll = useCallback(() => {
     editorRef.current?.clear();
     editorRef.current?.focus();
@@ -521,7 +548,20 @@ export const ChatComposer = memo(function ChatComposer({
             <ComposerSendButton
               disabled={!hasContent || sending || uploads.pending || Boolean(sendDisabledReason)}
               sending={sending}
-              onClick={submit}
+              onClick={sendClick}
+              // Safari by default never focuses a pressed plain button, so an
+              // uncancelled press would blur the editor, end editing and move
+              // Send before the release. Keeping the editor's focus until the
+              // click means the press either reaches Send's click or does
+              // nothing. Focus held elsewhere keeps the default, so a field
+              // such as the task title still blurs and commits.
+              onMouseDown={(event) => {
+                if (
+                  event.button === 0 &&
+                  focusedComposerEditor(composerRef.current, activeHtmlElement())
+                )
+                  event.preventDefault();
+              }}
               testId={sendTestId}
             />
           )}

@@ -550,6 +550,35 @@ describe("Slack outbound client retry boundary", () => {
     }
   });
 
+  it("does not log idempotent reaction codes as rejections, but logs other reaction errors", async () => {
+    const outbox = { opId: "outbox-id", op: "status" } as const;
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(json({ ok: false, error: "already_reacted" }))
+      .mockResolvedValueOnce(json({ ok: false, error: "no_reaction" }))
+      .mockResolvedValueOnce(json({ ok: false, error: "not_reacted" }))
+      .mockResolvedValueOnce(json({ ok: false, error: "invalid_name" }));
+    const client = createSlackClient({ token: "secret", outbox, fetchImpl, maxRetries: 0 });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const reaction = { channel: "C1", timestamp: "1.2", name: "eyes" };
+      await expect(client.reactionsAdd(reaction)).resolves.toBeUndefined();
+      await expect(client.reactionsRemove(reaction)).resolves.toBeUndefined();
+      await expect(client.reactionsRemove(reaction)).resolves.toBeUndefined();
+      await expect(client.reactionsRemove(reaction)).rejects.toMatchObject({
+        code: "invalid_name",
+      });
+      expect(warn.mock.calls).toEqual([
+        [
+          "[slack-outbox] provider rejected",
+          { ...outbox, method: "reactions.remove", rawError: "invalid_name" },
+        ],
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("serializes every conversations.replies paging control, including oldest zero", async () => {
     let encoded = "";
     const fetchImpl = vi.fn((_url: string | URL | Request, init?: RequestInit) => {

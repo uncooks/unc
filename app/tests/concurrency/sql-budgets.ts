@@ -970,10 +970,10 @@ export const SCHEDULER_PASS_STAGE_BUDGETS: Record<
  * `memoryGraphRefresh`: one dirty memory in a 64×8-chunk corpus with a built
  * graph; `run` is the claimed refresh, `total` adds recovery and claim.
  * `memoryGraphRefreshBatch32`: the prod shape. 512×8 chunks in 16 clusters, one
- * memory per cluster re-chunked for 8 clusters; orphan capture makes 256
- * memories dirty, 2048 sources in 64 write batches plus two fresh-read batches. Pinned at the measured 286
- * plus 2 for time-throttled lease renewals (one per 60 s of run time).
- * The per-statement reference writer measures 1175 / 131 run, 1182 / 132 total.
+ * memory per cluster re-chunked for 8 clusters; the 8 re-chunked memories are
+ * dirty, and the project scan and fresh-chunk reverse set add the sources that
+ * lost edges to the re-chunk. Pinned at the measured 224 plus 2 for
+ * time-throttled lease renewals (one per 60 s of run time).
  * `effect*`: one socket-free effect produced by its real producer; `run` is that
  * effect's batch (claim, handler, settlement, post-commit work), `total` drains
  * every DB-lane effect it arms. Runtime-lane work it arms is reported only.
@@ -1012,12 +1012,12 @@ export const BACKGROUND_JOB_BUDGETS: Record<
     total: { statements: 2358, transactions: 356 },
   },
   memoryGraphRefresh: {
-    run: { statements: 26, transactions: 4 },
-    total: { statements: 33, transactions: 5 },
+    run: { statements: 27, transactions: 4 },
+    total: { statements: 34, transactions: 5 },
   },
   memoryGraphRefreshBatch32: {
-    run: { statements: 288, transactions: 69 },
-    total: { statements: 295, transactions: 70 },
+    run: { statements: 226, transactions: 53 },
+    total: { statements: 233, transactions: 54 },
   },
   effectRuntimeAgentExit: {
     run: { statements: 18, transactions: 1 },

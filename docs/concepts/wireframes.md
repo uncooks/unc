@@ -51,4 +51,4 @@ Text that overflows its element is clipped.
 
 ## Linked projects and deletion
 
-Agents can view the wireframes of a directly linked project. Only that project's agents change them. A wireframe is deleted together with the last task that uses it. See [Retention](/concepts/tasks#retention). Deleting the project deletes its wireframes. A project export skips them.
+Agents can view wireframes in a directly linked project or read a wireframe attached to their task, including from an unlinked project in the same account. A read attachment does not grant editing rights. It keeps the wireframe available while the attachment remains. See [Retention](/concepts/tasks#retention). Deleting the project deletes its wireframes. A project export skips them.

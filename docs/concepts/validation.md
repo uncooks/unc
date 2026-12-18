@@ -39,14 +39,14 @@ Goals work differently. See [Goals](#goals).
 A validator reports each defect as a finding:
 
 - **BLOCKER** and **MAJOR** hold the plan or Result.
-- **MINOR** is advice.
+- **MINOR** is advice. It still holds the plan or Result until the coordinator fixes it or declines it with its reasons.
 
 Before the coordinator submits again, it decides every open finding. It marks the finding fixed, or won't fix with its reasons, or turns it into a question for you with 2 to 4 options. On resubmission, BLOCKER and MAJOR findings, and the ones you answered, go back to the validator that reported them. The validator closes each one or reports it again.
 
 ## Your part
 
 - **Answer questions.** A finding the coordinator turned into a question appears as a card above the chat composer. Pick an option, with an optional note, or write your own answer.
-- **Comment or reject.** Every open finding has **Comment** and **Reject**. A comment goes to the coordinator and the validators. Reject closes the finding, and nobody has to fix it.
+- **Comment or reject.** Every open finding has **Comment** and **Reject**. A comment goes to the coordinator and the validators, and the coordinator decides the finding again before its next plan or Result reaches you. Reject closes the finding, and nobody has to fix it.
 - **Ask for a pass.** Mention a validator in the task chat. It reviews the plan while the task is planning and the Result otherwise. This works with effort **Off**, and does not count against the effort's passes.
 - **Stop validation.** **Cancel validation** stops the running review and sets the effort to **Off**.
 

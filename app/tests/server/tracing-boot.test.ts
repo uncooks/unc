@@ -1,9 +1,12 @@
-import { spawn } from "node:child_process";
+import { fork, type Serializable } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import path from "node:path";
 import { gunzipSync } from "node:zlib";
 import { createRequire } from "node:module";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildServer } from "../../scripts/build-server.mjs";
 
 const loaded = vi.hoisted(() => ({
   env: [] as (string | undefined)[],
@@ -97,27 +100,127 @@ describe("synchronous tracing boot", () => {
   );
 });
 
-describe("telemetry flush on exit", () => {
-  const CHILD = `
-    import { startTracingSdk } from "@/server/tracing/sdk";
-    import { exitAfterFlush } from "@/server/tracing/flush";
-    startTracingSdk({ ownsTermination: true });
-    void (async () => {
-      const { withSpan } = await import("@/server/tracing");
-      await withSpan("exit-flush-span-marker", {}, async () => {});
-      console.log("exit-flush-log-marker");
-      await exitAfterFlush(0, 5000);
-    })();
-  `;
+describe("compiled custom server", () => {
+  const dirs: string[] = [];
 
-  it("a console line and a span both reach the OTLP receiver before the process exits", async () => {
-    const received: Buffer[] = [];
+  function fixtureDirectory(): string {
+    // Node resolves the bundle's external packages relative to its emitted file.
+    const root = path.resolve("build");
+    mkdirSync(root, { recursive: true });
+    const dir = mkdtempSync(path.join(root, "tracing-boot-"));
+    dirs.push(dir);
+    return dir;
+  }
+
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+  });
+
+  function runCompiled(outfile: string, env: NodeJS.ProcessEnv, extraFlags: string[] = []) {
+    const child = fork(outfile, {
+      execArgv: ["--enable-source-maps", ...extraFlags],
+      cwd: path.dirname(outfile),
+      env: { PATH: process.env.PATH, ...env },
+      silent: true,
+      timeout: 45_000,
+      killSignal: "SIGKILL",
+    });
+    let output = "";
+    const collect = (chunk: Buffer) => {
+      output += chunk.toString();
+    };
+    child.stdout?.on("data", collect);
+    child.stderr?.on("data", collect);
+    const closed = new Promise<{
+      code: number | null;
+      signal: NodeJS.Signals | null;
+      output: string;
+    }>((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", (code, signal) => {
+        resolve({ code, signal, output });
+      });
+    });
+    return { child, closed };
+  }
+
+  it("loads env and Next request storage before pg, with tracing active and mapped startup errors", async () => {
+    const dir = fixtureDirectory();
+    const outfile = path.join(dir, "server.cjs");
+    const probe = path.join(dir, "boot-probe.cjs");
+    // Keep cwd-relative prompt assets available while isolating the startup env.
+    symlinkSync(path.resolve("src"), path.join(dir, "src"), "dir");
+    writeFileSync(path.join(dir, ".env.local"), "UNC_PUBLIC_URL=not-an-origin\n");
+    // Observe the actual native loads, not the order of import strings in the entry.
+    writeFileSync(
+      probe,
+      `
+      const { writeSync } = require("node:fs");
+      const { registerHooks } = require("node:module");
+      const { pathToFileURL } = require("node:url");
+      const resolved = (id) => pathToFileURL(require.resolve(id)).href;
+      const baseline = resolved("next/dist/server/node-environment-baseline");
+      const pg = resolved("pg");
+      registerHooks({
+        load(url, context, nextLoad) {
+          if (url === baseline) {
+            writeSync(1, "origin at Next baseline: " + process.env.UNC_PUBLIC_URL + "\\n");
+          }
+          if (url === pg) {
+            const span = require("@opentelemetry/api").trace.getTracer("boot-probe").startSpan("boot-probe");
+            writeSync(1, "before pg: recording=" + span.isRecording() +
+              " asyncLocalStorage=" + (typeof globalThis.AsyncLocalStorage === "function") + "\\n");
+            span.end();
+          }
+          return nextLoad(url, context);
+        },
+      });
+      `,
+    );
+    await buildServer({ outfile });
+    const { closed } = runCompiled(outfile, { NODE_ENV: "production", HYPERDX_ENABLED: "false" }, [
+      "--require",
+      probe,
+    ]);
+    const { signal, code, output } = await closed;
+    expect({ code, signal }, output).toEqual({ code: 1, signal: null });
+    expect(output).toContain("origin at Next baseline: not-an-origin");
+    expect(output).toContain("before pg: recording=true asyncLocalStorage=true");
+    expect(output).toContain("Invalid UNC_PUBLIC_URL");
+    expect(output).toMatch(/\bat [^\n]*[\\/]server\.ts:\d+:\d+/);
+  });
+
+  it("flushes a console log and span on SIGTERM before readiness", async () => {
+    const dir = fixtureDirectory();
+    const entryPoint = path.join(dir, "signal-fixture.ts");
+    const outfile = path.join(dir, "signal-fixture.cjs");
+    writeFileSync(
+      entryPoint,
+      `
+      import "@/server/tracing/boot";
+      // HyperDX patches the builtin when Node requires it, as it does in the app graph.
+      import { log } from "node:console";
+      import { withSpan } from "@/server/tracing";
+      // Keep the IPC channel referenced while waiting for the OS signal.
+      process.on("message", () => {});
+      void (async () => {
+        await withSpan("exit-flush-span-marker", {}, async () => {});
+        log("exit-flush-log-marker");
+        process.send("boot-installed");
+      })();
+      `,
+    );
+    await buildServer({ entryPoint, outfile });
+    const received: { url: string | undefined; body: Buffer }[] = [];
     const receiver = createServer((req, res) => {
       const chunks: Buffer[] = [];
       req.on("data", (chunk: Buffer) => chunks.push(chunk));
       req.on("end", () => {
         const body = Buffer.concat(chunks);
-        received.push(req.headers["content-encoding"] === "gzip" ? gunzipSync(body) : body);
+        received.push({
+          url: req.url,
+          body: req.headers["content-encoding"] === "gzip" ? gunzipSync(body) : body,
+        });
         res.writeHead(200, { "content-type": "application/json" });
         res.end("{}");
       });
@@ -125,34 +228,40 @@ describe("telemetry flush on exit", () => {
     await new Promise<void>((resolve) => receiver.listen(0, "127.0.0.1", resolve));
     const { port } = receiver.address() as AddressInfo;
     try {
-      const child = spawn(process.execPath, ["node_modules/tsx/dist/cli.mjs", "--eval", CHILD], {
-        env: {
-          PATH: process.env.PATH,
-          NODE_ENV: "test",
-          HYPERDX_ENABLED: "true",
-          HYPERDX_API_KEY: "test-key",
-          OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${String(port)}`,
-        },
-        stdio: ["ignore", "pipe", "pipe"],
+      const { child, closed } = runCompiled(outfile, {
+        NODE_ENV: "production",
+        HYPERDX_ENABLED: "true",
+        HYPERDX_API_KEY: "test-key",
+        OTEL_EXPORTER_OTLP_ENDPOINT: `http://127.0.0.1:${String(port)}`,
+        SHUTDOWN_GRACE_MS: "20000",
       });
-      let output = "";
-      child.stdout.on("data", (chunk: Buffer) => {
-        output += chunk.toString();
+      let signalled = false;
+      child.once("message", (message: Serializable) => {
+        if (message === "boot-installed") signalled = child.kill("SIGTERM");
       });
-      child.stderr.on("data", (chunk: Buffer) => {
-        output += chunk.toString();
-      });
-      const code = await new Promise<number | null>((resolve) => child.on("exit", resolve));
-      expect(code, output).toBe(0);
-      const all = Buffer.concat(received);
-      expect(all.includes("exit-flush-log-marker"), output).toBe(true);
-      expect(all.includes("exit-flush-span-marker"), output).toBe(true);
+      const { code, signal, output } = await closed;
+      expect(signalled, output).toBe(true);
+      expect({ code, signal }, output).toEqual({ code: 143, signal: null });
+      expect(output).toContain("[shutdown] received SIGTERM before ready");
+      expect(
+        received.some(
+          ({ url, body }) => url === "/v1/logs" && body.includes("exit-flush-log-marker"),
+        ),
+        output,
+      ).toBe(true);
+      expect(
+        received.some(
+          ({ url, body }) => url === "/v1/traces" && body.includes("exit-flush-span-marker"),
+        ),
+        output,
+      ).toBe(true);
     } finally {
       await new Promise<void>((resolve) => {
         receiver.close(() => {
           resolve();
         });
+        receiver.closeAllConnections();
       });
     }
-  }, 60_000);
+  });
 });

@@ -209,3 +209,16 @@ export async function expectTaskStateRow(
   }).toPass({ timeout });
   await page.mouse.move(0, 0);
 }
+
+/**
+ * Opens the shared task drawer from the right sidebar's `Task #N` heading and
+ * returns it. The heading opens the same drawer a task ref does.
+ */
+export async function openSidebarTaskDrawer(page: Page): Promise<Locator> {
+  await page.getByTestId("task-section-heading").locator("visible=true").click();
+  const drawer = page
+    .locator('[data-slot="drawer-content"]')
+    .filter({ has: page.getByTestId("task-drawer-open-full-page") });
+  await expect(drawer).toBeVisible({ timeout: 20_000 });
+  return drawer;
+}

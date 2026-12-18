@@ -2,8 +2,15 @@ use super::*;
 
 fn entry(ppid: u32, stem: &str) -> ProcEntry {
     ProcEntry {
-        ppid,
-        start_time: 100,
+        stat: Stat {
+            state: b'S',
+            ppid,
+            start_time: 100,
+            nice: 0,
+            utime: 0,
+            stime: 0,
+            rss_pages: 0,
+        },
         stem: stem.to_string(),
     }
 }
@@ -25,14 +32,145 @@ fn sorted(mut pids: Vec<u32>) -> Vec<u32> {
 fn stat_fields_are_counted_from_the_last_paren() {
     let line = "4242 (we) (ird) S 17 4242 4242 0 -1 4194560 1 0 0 0 3 4 0 0 25 5 9 0 778899 1 2 3";
     assert_eq!(
-        parse_stat(line),
+        parse_stat(line.as_bytes()),
         Some(Stat {
+            state: b'S',
             ppid: 17,
             nice: 5,
             start_time: 778899,
+            utime: 3,
+            stime: 4,
+            rss_pages: 2,
         })
     );
-    assert_eq!(parse_stat("4242 (truncated) S 17"), None);
+    assert_eq!(parse_stat(b"4242 (truncated) S 17"), None);
+    assert_eq!(
+        parse_stat(line.replace(" 3 4 ", " nope 4 ").as_bytes()),
+        None
+    );
+    let mut invalid_comm = line.as_bytes().to_vec();
+    invalid_comm[6] = 0xff;
+    assert_eq!(parse_stat(&invalid_comm), parse_stat(line.as_bytes()));
+}
+
+#[test]
+fn resource_sampling_uses_the_whole_tree_and_a_monotonic_deadline() {
+    let mut sampler = Sampler::default();
+    let roots = [root(10, "codex")];
+    let mut table = Table::from([
+        (10, entry(1, "codex")),
+        (11, entry(10, "codex")),
+        (12, entry(11, "tool")),
+        (20, entry(1, "foreign")),
+    ]);
+    for pid in [10, 11, 12, 20] {
+        table.get_mut(&pid).unwrap().stat.rss_pages = 2;
+        table.get_mut(&pid).unwrap().stat.utime = 100;
+    }
+    let origin = Instant::now();
+    let tick = |sampler: &mut Sampler, table: &Table, secs| {
+        sampler.update(
+            &roots,
+            table,
+            &child_index(table),
+            origin + Duration::from_secs(secs),
+            Some(Duration::from_secs(11 + secs)),
+            Some(4096),
+            Some(100),
+        );
+        sampler.latest[&(10, 100)]
+    };
+    let first = tick(&mut sampler, &table, 0);
+    assert_eq!(first.rss_bytes, 6 * 4096);
+    assert_eq!(first.cpu_percent, Some(30.0));
+
+    table.get_mut(&10).unwrap().stat.stime = 900;
+    for _ in 0..15 {
+        assert_eq!(tick(&mut sampler, &table, 9), first);
+    }
+    // Reused descendant started inside the interval, so count its full ticks
+    // even though the old process had more ticks at the last observation.
+    let reused = &mut table.get_mut(&11).unwrap().stat;
+    reused.start_time = 1200;
+    reused.utime = 200;
+    // Newly visible, but older than the preceding baseline: cannot assign
+    // its lifetime ticks to this interval.
+    table.insert(13, entry(11, "old"));
+    table.get_mut(&13).unwrap().stat.utime = 99_000;
+    let second = tick(&mut sampler, &table, 11);
+    assert_eq!(second.cpu_percent, Some(100.0));
+    assert_eq!(second.sampled_at, origin + Duration::from_secs(11));
+    assert!(sample_is_fresh(second, origin + Duration::from_secs(41)));
+    assert!(!sample_is_fresh(second, origin + Duration::from_secs(42)));
+}
+
+#[test]
+fn resource_root_pruning_distinguishes_death_from_missing_samples() {
+    let roots = Mutex::new(vec![
+        root(10, "claude"),
+        root(11, "claude"),
+        root(12, "claude"),
+        root(13, "claude"),
+        root(14, "claude"),
+    ]);
+    let mut table = Table::from([(10, entry(1, "claude")), (11, entry(1, "claude"))]);
+    table.get_mut(&11).unwrap().stat.state = b'Z';
+    let fallback = |pid| match pid {
+        12 => Err(io::ErrorKind::NotFound.into()),
+        13 => Ok(Stat {
+            start_time: 101,
+            ..entry(1, "claude").stat
+        }),
+        14 => Err(io::ErrorKind::InvalidData.into()),
+        _ => panic!("a matching snapshot entry is enough"),
+    };
+    let origin = Instant::now();
+    let mut sampler = Sampler::default();
+    let samples = |sampler: &mut Sampler, live: &[Root], table: &Table, now| {
+        sampler.update(
+            live,
+            table,
+            &child_index(table),
+            now,
+            Some(Duration::from_secs(2)),
+            Some(4096),
+            Some(100),
+        )
+    };
+    samples(
+        &mut sampler,
+        &[root(11, "claude")],
+        &Table::from([(11, entry(1, "claude"))]),
+        origin,
+    );
+    assert_eq!(sampler.latest.len(), 1);
+    assert_eq!(sampler.baselines.len(), 1);
+    let live = retain_live_roots(&roots, &table, fallback);
+    assert_eq!(
+        live.iter().map(|root| root.pid).collect::<Vec<_>>(),
+        [10, 14]
+    );
+    assert!(samples(
+        &mut sampler,
+        &live,
+        &table,
+        origin + Duration::from_secs(1)
+    ));
+    assert!(sampler.latest.is_empty());
+    assert!(sampler.baselines.is_empty());
+    assert!(prepare_sweep(&roots, Err(io::ErrorKind::NotFound.into())).is_none());
+    assert_eq!(*roots.lock().unwrap(), live);
+
+    // A snapshot of a previous owner of a newly registered PID does not
+    // override the current identity; a fresh stat supplies the evidence.
+    assert_eq!(
+        retain_live_roots(&Mutex::new(vec![root(13, "claude")]), &table, |_| Ok(
+            entry(1, "claude").stat
+        ))
+        .len(),
+        1,
+    );
+    assert!(tree_usage(&root(14, "claude"), &table, &child_index(&table), 4096).is_none());
 }
 
 #[test]
@@ -140,14 +278,14 @@ fn registration_drops_a_pid_already_gone() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_root_registered_after_the_sweep_snapshot_stays_registered() {
-    let snapshot = read_table();
+    let snapshot = read_table().unwrap();
     let mut harness = std::process::Command::new("sleep")
         .arg("30")
         .spawn()
         .expect("spawn sleep");
     let roots = Mutex::new(Vec::new());
     register_in(&roots, harness.id(), "claude");
-    sweep_with(&roots, snapshot);
+    assert_eq!(prepare_sweep(&roots, Ok(snapshot)).unwrap().1.len(), 1);
     let retained = roots.lock().unwrap().len();
     let _ = harness.kill();
     let _ = harness.wait();
@@ -169,9 +307,8 @@ fn thread_nices(pid: u32) -> Vec<i32> {
         .unwrap()
         .flatten()
         .filter_map(|task| {
-            std::fs::read_to_string(task.path().join("stat"))
+            read_stat_file(&task.path().join("stat"))
                 .ok()
-                .and_then(|stat| parse_stat(&stat))
                 .map(|stat| stat.nice)
         })
         .collect()

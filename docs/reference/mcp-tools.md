@@ -192,6 +192,8 @@ Every runtime agent also gets `ask_agent`, which asks another agent on the task 
 
 `read` fetches anything in unc by its `unc://` ref: a task, plan revision, todo, document, artifact, wireframe, Result, or validation. A runtime agent gets long content as files on disk. A client MCP session gets it inline.
 
+A task can read refs attached by a user citation or by its collab parent, even in an unlinked project in the same account. A task ref also covers that task’s todos, Plans and revisions, Results and attempts and items, and validations and findings. An attachment does not open the whole source project, grant editing rights, or authorize unrelated uploads or evidence cited inside the response.
+
 ## Documents
 
 Agents use these through `doc`, a command on every agent's `PATH` that calls them for the agent. They are also MCP tools on the manager, across the whole project, so a [client MCP](/concepts/accounts#client-mcp-tokens) session can call them. Read a document's content with [`read`](#read).

@@ -51,7 +51,7 @@ describe("GET /api/e2e/server-identity", () => {
   });
 
   it("captures a build id only for a production e2e server", () => {
-    // The Playwright web server: `next build` then NODE_ENV=production tsx server.ts.
+    // Playwright runs the compiled server in production mode.
     expect(shouldCaptureBuildId({ E2E_DB: "pglite", NODE_ENV: "production" })).toBe(true);
     // An e2e server started in dev: `.next/BUILD_ID` on disk describes a
     // previous production build, not what this process serves. Claiming it would

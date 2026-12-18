@@ -1,3 +1,4 @@
+import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { endedSpawnReservationValues } from "@/server/engine/spawn-reservation";
 import { z } from "zod";
 import { defineDispatchPolicy } from "@/server/runtime/dispatch-policy";
@@ -327,7 +328,6 @@ export async function cleanupTaskWorktrees(
   const agentRows = await db.select().from(agents).where(eq(agents.taskId, taskId));
 
   for (const agent of agentRows) {
-    await opts.beforeCleanup?.();
     const agentRepoUrl =
       agent.executionRepo?.kind === "git"
         ? agent.executionRepo.repoUrl
@@ -365,6 +365,7 @@ export async function cleanupTaskWorktrees(
       continue;
     }
     if (agent.dreamingQueuedAt !== null) {
+      await opts.beforeCleanup?.();
       await retainQueuedShutdownIntent(db, {
         taskId: agent.taskId,
         agentId: agent.id,
@@ -385,6 +386,7 @@ export async function cleanupTaskWorktrees(
           `[worktree-cleanup] interrupting mid-dream agent ${String(agent.id)} for task terminal cleanup`,
         );
       }
+      await opts.beforeCleanup?.();
       try {
         const ack = await sendRuntimeCommand(
           agent.runtimeId ?? "",
@@ -420,6 +422,7 @@ export async function cleanupTaskWorktrees(
       // (`worktree-sweep.ts`), which reclaims it once that host reconnects.
       const owner = agent.runtimeId;
       if (owner != null && agent.turnIncarnationId != null && isRuntimeConnected(owner)) {
+        await opts.beforeCleanup?.();
         try {
           await sendRuntimeCommand(
             owner,
@@ -487,6 +490,7 @@ export async function cleanupTaskWorktrees(
             state: "unknown",
             pid: null,
             worktreePath: "",
+            ...clearResourceUsageOnProcessChange({ pid: null }),
             devServerId: null,
             devServerUrl: null,
             playwrightSessions: null,
@@ -605,28 +609,103 @@ async function closedOwnerRecycleSuccessor(
   );
 }
 
+interface CleanupOwner {
+  effectId: string;
+  taskId: string;
+  agentId: number;
+  worktreePath: string;
+  runtimeId: string | null;
+  executionGeneration: number;
+  spawnIncarnationId: string | null;
+  repoUrl: string | null;
+  purgeSessions?: boolean;
+  deleteAllUploads?: boolean;
+  /** Process liveness frozen before an archive retirement projects unknown. */
+  mustStop?: boolean;
+  /**
+   * The closure cycle that armed this cleanup. Lets a closed owner's cleanup
+   * recognize a validator recycle confirmed after the close (see
+   * {@link closedOwnerRecycleSuccessor}).
+   */
+  originCycle?: number;
+}
+
+async function projectCleanupOwner(
+  db: ReturnType<typeof getDb>,
+  input: CleanupOwner,
+  disposition: "removed" | "runtime_lost",
+) {
+  const lost = disposition === "runtime_lost";
+  return commitOptionalTaskCardMutation(
+    db,
+    {
+      taskId: input.taskId,
+      writerKind: "agent",
+      signals: [{ tag: "agentChanged" }, { tag: "taskChanged" }],
+    },
+    async (tx) => {
+      if (lost) {
+        // Runtime deletion isn't a removal receipt. Retire only a cancelled
+        // owner under its task lock, preserving the path as evidence.
+        if (input.originCycle === undefined || input.purgeSessions || input.deleteAllUploads)
+          return { changed: false, value: false };
+        const [state] = await tx
+          .select({ cycle: taskStates.cycle, outcome: taskStates.outcome })
+          .from(taskStates)
+          .where(eq(taskStates.taskId, input.taskId));
+        if (state?.cycle !== input.originCycle || state.outcome !== "abandoned")
+          return { changed: false, value: false };
+      }
+      const updated = await tx
+        .update(agents)
+        .set({
+          ...endedSpawnReservationValues(),
+          state: "unknown",
+          pid: null,
+          ...clearResourceUsageOnProcessChange({ pid: null }),
+          ...(lost ? {} : { worktreePath: "" }),
+          devServerId: null,
+          devServerUrl: null,
+          playwrightSessions: null,
+          // A coordinator stop is the record that this worker is finished,
+          // and it must outlive the close: see `retainQueuedShutdownIntent`.
+          shutdownRequestedAt: retainedShutdownRequestedAt,
+          dreamingRequestedAt: null,
+          dreamingQueuedAt: null,
+          ...(input.purgeSessions
+            ? {
+                sessionId: null,
+                sessionProvisional: false,
+                promptSnapshot: null,
+                promptSnapshotFingerprint: null,
+              }
+            : {}),
+          ...stoppedAtFor("unknown"),
+          ...runningTimeFor("unknown"),
+        })
+        .where(
+          and(
+            eq(agents.id, input.agentId),
+            eq(agents.taskId, input.taskId),
+            eq(agents.executionGeneration, input.executionGeneration),
+            lost || input.runtimeId === null
+              ? isNull(agents.runtimeId)
+              : eq(agents.runtimeId, input.runtimeId),
+            input.spawnIncarnationId === null
+              ? isNull(agents.turnIncarnationId)
+              : eq(agents.turnIncarnationId, input.spawnIncarnationId),
+            eq(agents.worktreePath, input.worktreePath),
+          ),
+        )
+        .returning({ id: agents.id });
+      return { changed: updated.length > 0, value: updated.length === 1 };
+    },
+  );
+}
+
 export async function cleanupTaskWorktreeEffect(
   db: ReturnType<typeof getDb>,
-  input: {
-    effectId: string;
-    taskId: string;
-    agentId: number;
-    worktreePath: string;
-    runtimeId: string | null;
-    executionGeneration: number;
-    spawnIncarnationId: string | null;
-    repoUrl: string | null;
-    purgeSessions?: boolean;
-    deleteAllUploads?: boolean;
-    /** Process liveness frozen before an archive retirement projects unknown. */
-    mustStop?: boolean;
-    /**
-     * The closure cycle that armed this cleanup. Lets a closed owner's cleanup
-     * recognize a validator recycle confirmed after the close (see
-     * {@link closedOwnerRecycleSuccessor}).
-     */
-    originCycle?: number;
-  },
+  input: CleanupOwner,
 ): Promise<
   | { outcome: "removed" | "already_removed" }
   | {
@@ -696,6 +775,7 @@ export async function cleanupTaskWorktreeEffect(
       current.spawnIncarnationId === input.spawnIncarnationId &&
       current.worktreePath === input.worktreePath
     ) {
+      await projectCleanupOwner(db, input, "runtime_lost");
       return { outcome: "unrecoverable", code: "source_runtime_deleted" };
     }
     return { outcome: "unrecoverable", code: "source_cleanup_owner_changed" };
@@ -718,6 +798,8 @@ export async function cleanupTaskWorktreeEffect(
     throw new Error(`Owning runtime not connected for worktree cleanup: ${input.runtimeId}`);
   }
   if (input.runtimeId === null && input.worktreePath.length > 0) {
+    const retired = await projectCleanupOwner(db, input, "runtime_lost");
+    if (retired.value) return { outcome: "unrecoverable", code: "source_runtime_deleted" };
     throw new Error("Owning runtime is unavailable for worktree cleanup");
   }
 
@@ -836,61 +918,7 @@ export async function cleanupTaskWorktreeEffect(
       wireCommandId(input.effectId, "purge-session"),
     );
   }
-  const committed = await commitOptionalTaskCardMutation(
-    db,
-    {
-      taskId: input.taskId,
-      writerKind: "agent",
-      signals: [{ tag: "agentChanged" }, { tag: "taskChanged" }],
-    },
-    async (tx) => {
-      const updated = await tx
-        .update(agents)
-        .set({
-          ...endedSpawnReservationValues(),
-          state: "unknown",
-          pid: null,
-          // Blanking the path is a statement that the directory is gone, which is
-          // what every closure that arms this effect means to do.
-          worktreePath: "",
-          devServerId: null,
-          devServerUrl: null,
-          playwrightSessions: null,
-          // A coordinator stop is the record that this worker is finished,
-          // and it must outlive the close: see `retainQueuedShutdownIntent`.
-          shutdownRequestedAt: retainedShutdownRequestedAt,
-          dreamingRequestedAt: null,
-          dreamingQueuedAt: null,
-          ...(input.purgeSessions
-            ? {
-                sessionId: null,
-                sessionProvisional: false,
-                promptSnapshot: null,
-                promptSnapshotFingerprint: null,
-              }
-            : {}),
-          ...stoppedAtFor("unknown"),
-          ...runningTimeFor("unknown"),
-        })
-        .where(
-          and(
-            eq(agents.id, input.agentId),
-            eq(agents.taskId, input.taskId),
-            eq(agents.executionGeneration, input.executionGeneration),
-            input.runtimeId === null
-              ? isNull(agents.runtimeId)
-              : eq(agents.runtimeId, input.runtimeId),
-            input.spawnIncarnationId === null
-              ? isNull(agents.turnIncarnationId)
-              : eq(agents.turnIncarnationId, input.spawnIncarnationId),
-            eq(agents.worktreePath, input.worktreePath),
-          ),
-        )
-        .returning({ id: agents.id });
-      return { changed: updated.length > 0, value: updated.length === 1 };
-    },
-  );
-
+  const committed = await projectCleanupOwner(db, input, "removed");
   if (!committed.value) {
     const [current] = await db
       .select({
@@ -921,6 +949,7 @@ export async function cleanupTaskWorktreeEffect(
       current.spawnIncarnationId === input.spawnIncarnationId &&
       current.worktreePath === input.worktreePath
     ) {
+      await projectCleanupOwner(db, input, "runtime_lost");
       return { outcome: "unrecoverable", code: "source_runtime_deleted" };
     }
     return { outcome: "unrecoverable", code: "source_cleanup_owner_changed" };

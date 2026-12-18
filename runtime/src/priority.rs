@@ -35,8 +35,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::sync::{Mutex, Once};
-use std::time::Duration;
+use std::path::Path;
+use std::sync::{LazyLock, Mutex, Once, RwLock};
+use std::time::{Duration, Instant};
+
+#[cfg(test)]
+use crate::proc_stat::parse_stat;
+use crate::proc_stat::{read_stat as read_stat_file, Stat};
 
 /// Nice value of harness processes.
 pub const HARNESS_NICE: i32 = 5;
@@ -133,22 +138,54 @@ struct Root {
     stem: String,
 }
 
-static ROOTS: Mutex<Vec<Root>> = Mutex::new(Vec::new());
+type ProcessKey = (u32, u64);
+type Ticks = HashMap<ProcessKey, u128>;
 
-/// Register an agent CLI so the sweep demotes the processes it starts.
-/// `program` is what the runtime launched. The entry is dropped once the
-/// process is gone or its pid is reused.
-pub fn register_harness(pid: u32, program: &str) {
-    register_in(&ROOTS, pid, program);
+impl Root {
+    fn key(&self) -> ProcessKey {
+        (self.pid, self.start_time)
+    }
 }
 
-fn register_in(roots: &Mutex<Vec<Root>>, pid: u32, program: &str) {
+static ROOTS: Mutex<Vec<Root>> = Mutex::new(Vec::new());
+const RESOURCE_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
+const RESOURCE_SAMPLE_MAX_AGE: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResourceSample {
+    pub rss_bytes: u64,
+    pub cpu_percent: Option<f64>,
+    pub sampled_at: Instant,
+}
+
+type ResourceSamples = HashMap<ProcessKey, ResourceSample>;
+static RESOURCE_SAMPLES: LazyLock<RwLock<ResourceSamples>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Copy the most recent usable sample for the exact leader.
+pub fn resource_sample(pid: u32, start_time: u64) -> Option<ResourceSample> {
+    let sample = RESOURCE_SAMPLES
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(pid, start_time))
+        .copied()?;
+    sample_is_fresh(sample, Instant::now()).then_some(sample)
+}
+
+fn sample_is_fresh(sample: ResourceSample, now: Instant) -> bool {
+    now.saturating_duration_since(sample.sampled_at) <= RESOURCE_SAMPLE_MAX_AGE
+}
+
+/// Register an agent CLI and return the starttime read at launch.
+pub fn register_harness(pid: u32, program: &str) -> Option<u64> {
+    register_in(&ROOTS, pid, program)
+}
+
+fn register_in(roots: &Mutex<Vec<Root>>, pid: u32, program: &str) -> Option<u64> {
     if pid == 0 {
-        return;
+        return None;
     }
-    let Some(stat) = read_stat(pid) else {
-        return;
-    };
+    let stat = read_stat(pid).ok().filter(|stat| stat.is_alive())?;
     let root = Root {
         pid,
         start_time: stat.start_time,
@@ -156,9 +193,10 @@ fn register_in(roots: &Mutex<Vec<Root>>, pid: u32, program: &str) {
     };
     let mut roots = roots
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     roots.retain(|existing| existing.pid != pid);
     roots.push(root);
+    Some(stat.start_time)
 }
 
 /// Start the sweep thread. Later calls do nothing.
@@ -167,9 +205,30 @@ pub fn spawn_sweeper() {
     START.call_once(|| {
         let spawned = std::thread::Builder::new()
             .name("unc-priority-sweep".into())
-            .spawn(|| loop {
-                std::thread::sleep(SWEEP_PERIOD);
-                sweep_in(&ROOTS);
+            .spawn(|| {
+                let page_size = sysconf_positive(libc::_SC_PAGESIZE);
+                let ticks_per_sec = sysconf_positive(libc::_SC_CLK_TCK);
+                let mut samples = Sampler::default();
+                loop {
+                    std::thread::sleep(SWEEP_PERIOD);
+                    let now = Instant::now();
+                    let since_boot = boot_time();
+                    let Some((table, live, children)) = prepare_sweep(&ROOTS, read_table()) else {
+                        continue;
+                    };
+                    let changed = samples.update(
+                        &live, &table, &children, now, since_boot, page_size, ticks_per_sec,
+                    );
+                    if changed {
+                        let replacement = samples.latest.clone();
+                        let previous = std::mem::replace(
+                            &mut *RESOURCE_SAMPLES.write().unwrap_or_else(std::sync::PoisonError::into_inner),
+                            replacement,
+                        );
+                        drop(previous);
+                    }
+                    demote_workload(&table, &children, &live);
+                }
             });
         if let Err(error) = spawned {
             tracing::warn!(%error, "priority sweep did not start; harness tools keep the harness nice");
@@ -177,30 +236,87 @@ pub fn spawn_sweeper() {
     });
 }
 
-/// One sweep: snapshot `/proc`, drop dead roots, demote every workload thread.
-fn sweep_in(roots: &Mutex<Vec<Root>>) {
-    sweep_with(roots, read_table());
+fn sysconf_positive(name: libc::c_int) -> Option<u64> {
+    // SAFETY: sysconf takes a selector and no pointers.
+    u64::try_from(unsafe { libc::sysconf(name) })
+        .ok()
+        .filter(|n| *n > 0)
 }
 
-fn sweep_with(roots: &Mutex<Vec<Root>>, table: Table) {
-    let live = {
-        let mut roots = roots
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // A root registered after the snapshot is absent from it; re-read its
-        // stat under the lock so only a dead or reused pid is dropped.
-        roots.retain(|root| {
-            root_is_live(&table, root)
-                || read_stat(root.pid).is_some_and(|stat| stat.start_time == root.start_time)
-        });
-        roots.clone()
+/// Linux proc stat starttime is expressed in clock ticks since boot.
+#[cfg(target_os = "linux")]
+fn boot_time() -> Option<Duration> {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
     };
-    if live.is_empty() {
-        return;
+    // SAFETY: time is valid writable storage for the selected clock.
+    (unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut time) } == 0).then_some(Duration::new(
+        time.tv_sec.try_into().ok()?,
+        time.tv_nsec.try_into().ok()?,
+    ))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn boot_time() -> Option<Duration> {
+    None
+}
+
+#[cfg(test)]
+fn sweep_in(roots: &Mutex<Vec<Root>>) {
+    if let Some((table, live, children)) = prepare_sweep(roots, read_table()) {
+        demote_workload(&table, &children, &live);
     }
-    for pid in workload_pids(&table, &live) {
+}
+
+fn prepare_sweep(
+    roots: &Mutex<Vec<Root>>,
+    snapshot: io::Result<Table>,
+) -> Option<(Table, Vec<Root>, Children)> {
+    let table = snapshot.ok()?;
+    let live = retain_live_roots(roots, &table, read_stat);
+    let children = child_index(&table);
+    Some((table, live, children))
+}
+
+fn demote_workload(table: &Table, children: &Children, live: &[Root]) {
+    for pid in workload_pids_with_index(table, children, live) {
         demote(pid);
     }
+}
+
+fn retain_live_roots(
+    roots: &Mutex<Vec<Root>>,
+    table: &Table,
+    read_root: impl Fn(u32) -> io::Result<Stat>,
+) -> Vec<Root> {
+    let registered = roots
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let dead: HashSet<_> = registered
+        .iter()
+        .filter(|root| {
+            // The root may have registered after this snapshot, including at a
+            // PID occupied by a different process when the sweep read it.
+            let observed = table
+                .get(&root.pid)
+                .filter(|entry| entry.stat.start_time == root.start_time)
+                .map(|entry| Ok(entry.stat))
+                .unwrap_or_else(|| read_root(root.pid));
+            match observed {
+                Ok(stat) => root.start_time != stat.start_time || !stat.is_alive(),
+                Err(error) => error.kind() == io::ErrorKind::NotFound,
+            }
+        })
+        .map(Root::key)
+        .collect();
+
+    let mut roots = roots
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    roots.retain(|root| !dead.contains(&root.key()));
+    roots.clone()
 }
 
 /// Raise every thread of `pid` to [`WORKLOAD_NICE`]. Threads that exit or
@@ -222,64 +338,154 @@ fn demote(pid: u32) {
 /// What the sweep needs from one `/proc/<pid>` entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ProcEntry {
-    ppid: u32,
-    start_time: u64,
+    stat: Stat,
     /// Stem of argv0. Empty for kernel threads and unreadable cmdlines.
     stem: String,
 }
 
 type Table = HashMap<u32, ProcEntry>;
+type Children = HashMap<u32, Vec<u32>>;
 
-fn read_table() -> Table {
+fn read_table() -> io::Result<Table> {
     let mut table = Table::new();
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return table;
-    };
-    for entry in dir.flatten() {
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
             continue;
         };
-        let Some(stat) = read_stat(pid) else {
+        let Ok(stat) = read_stat_file(&entry.path().join("stat")) else {
             continue;
         };
-        let stem = std::fs::read(format!("/proc/{pid}/cmdline"))
+        let stem = std::fs::read(entry.path().join("cmdline"))
             .map(|cmdline| argv0_stem(&cmdline))
             .unwrap_or_default();
-        table.insert(
-            pid,
-            ProcEntry {
-                ppid: stat.ppid,
-                start_time: stat.start_time,
-                stem,
-            },
-        );
+        table.insert(pid, ProcEntry { stat, stem });
     }
-    table
+    Ok(table)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Stat {
-    ppid: u32,
-    nice: i32,
-    start_time: u64,
+fn read_stat(pid: u32) -> io::Result<Stat> {
+    read_stat_file(Path::new(&format!("/proc/{pid}/stat")))
 }
 
-fn read_stat(pid: u32) -> Option<Stat> {
-    parse_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+#[derive(Default)]
+struct Sampler {
+    next_sample: Option<Instant>,
+    latest: ResourceSamples,
+    baselines: HashMap<ProcessKey, (Duration, Ticks)>,
 }
 
-/// Parse `ppid`, `nice` and `starttime` (fields 4, 19 and 22) from a
-/// `/proc/<pid>/stat` line. `comm` may hold spaces and parentheses, so fields
-/// are counted from the last `)`.
-fn parse_stat(stat: &str) -> Option<Stat> {
-    let rest = &stat[stat.rfind(')')? + 1..];
-    // rest starts at field 3 (state).
-    let fields: Vec<&str> = rest.split_whitespace().collect();
-    Some(Stat {
-        ppid: fields.get(1)?.parse().ok()?,
-        nice: fields.get(16)?.parse().ok()?,
-        start_time: fields.get(19)?.parse().ok()?,
-    })
+impl Sampler {
+    #[allow(clippy::too_many_arguments)]
+    fn update(
+        &mut self,
+        live: &[Root],
+        table: &Table,
+        children: &Children,
+        now: Instant,
+        since_boot: Option<Duration>,
+        page_size: Option<u64>,
+        ticks_per_sec: Option<u64>,
+    ) -> bool {
+        let live_keys: HashSet<_> = live.iter().map(Root::key).collect();
+        let before = self.latest.len();
+        self.latest.retain(|key, _| live_keys.contains(key));
+        self.baselines.retain(|key, _| live_keys.contains(key));
+        if self.next_sample.is_some_and(|next| now < next) {
+            return self.latest.len() != before;
+        }
+        self.next_sample = Some(now + RESOURCE_SAMPLE_INTERVAL);
+        let Some(page_size) = page_size else {
+            return self.latest.len() != before;
+        };
+        for root in live {
+            let Some((rss_bytes, ticks)) = tree_usage(root, table, children, page_size) else {
+                continue;
+            };
+            let key = root.key();
+            let cpu_percent = since_boot.zip(ticks_per_sec).and_then(|(since_boot, hz)| {
+                let cpu = cpu_usage(root, &ticks, self.baselines.get(&key), since_boot, hz);
+                self.baselines.insert(key, (since_boot, ticks));
+                cpu
+            });
+            self.latest.insert(
+                key,
+                ResourceSample {
+                    rss_bytes,
+                    cpu_percent,
+                    sampled_at: now,
+                },
+            );
+        }
+        true
+    }
+}
+
+fn tree_usage(
+    root: &Root,
+    table: &Table,
+    children: &Children,
+    page_size: u64,
+) -> Option<(u64, Ticks)> {
+    if !root_is_live(table, root) {
+        return None;
+    }
+    let mut ticks = Ticks::new();
+    let mut rss_pages = 0u64;
+    let mut pending = vec![root.pid];
+    while let Some(pid) = pending.pop() {
+        let stat = table.get(&pid)?.stat;
+        if ticks
+            .insert(
+                (pid, stat.start_time),
+                u128::from(stat.utime) + u128::from(stat.stime),
+            )
+            .is_some()
+        {
+            continue;
+        }
+        rss_pages = rss_pages.checked_add(stat.rss_pages.max(0) as u64)?;
+        pending.extend(children.get(&pid).into_iter().flatten().copied());
+    }
+    let rss_bytes = rss_pages.checked_mul(page_size)?;
+    (rss_bytes <= crate::wire::MAX_JAVASCRIPT_SAFE_INTEGER).then_some((rss_bytes, ticks))
+}
+
+fn cpu_usage(
+    root: &Root,
+    ticks: &Ticks,
+    previous: Option<&(Duration, Ticks)>,
+    now: Duration,
+    hz: u64,
+) -> Option<f64> {
+    fn tick_nanos(ticks: u64, hz: u64) -> u128 {
+        u128::from(ticks) * 1_000_000_000 / u128::from(hz)
+    }
+    if hz == 0 {
+        return None;
+    }
+    let now_ns = now.as_nanos();
+    let (elapsed, total): (u128, u128) = match previous {
+        Some((time, previous_ticks)) => {
+            let then_ns = time.as_nanos();
+            (
+                now_ns.checked_sub(then_ns)?,
+                ticks
+                    .iter()
+                    .map(|(key, current)| match previous_ticks.get(key) {
+                        Some(previous) => current.saturating_sub(*previous),
+                        None if tick_nanos(key.1, hz) > then_ns => *current,
+                        None => 0,
+                    })
+                    .sum(),
+            )
+        }
+        None => (
+            now_ns.checked_sub(tick_nanos(root.start_time, hz))?,
+            ticks.values().sum(),
+        ),
+    };
+    (elapsed > 0).then(|| (total as f64 / hz as f64) / (elapsed as f64 / 1e9) * 100.0)
 }
 
 /// File name of `program` without a trailing `.exe`.
@@ -297,16 +503,24 @@ fn argv0_stem(cmdline: &[u8]) -> String {
 fn root_is_live(table: &Table, root: &Root) -> bool {
     table
         .get(&root.pid)
-        .is_some_and(|entry| entry.start_time == root.start_time)
+        .is_some_and(|entry| entry.stat.start_time == root.start_time && entry.stat.is_alive())
 }
 
-/// Every workload process under `roots`: descendants that are not part of a
-/// harness chain (see the module docs).
-fn workload_pids(table: &Table, roots: &[Root]) -> Vec<u32> {
-    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+fn child_index(table: &Table) -> Children {
+    let mut children = Children::new();
     for (&pid, entry) in table {
-        children.entry(entry.ppid).or_default().push(pid);
+        children.entry(entry.stat.ppid).or_default().push(pid);
     }
+    children
+}
+
+#[cfg(test)]
+fn workload_pids(table: &Table, roots: &[Root]) -> Vec<u32> {
+    workload_pids_with_index(table, &child_index(table), roots)
+}
+
+/// Every workload process under `roots`: descendants that are not part of a harness chain.
+fn workload_pids_with_index(table: &Table, children: &Children, roots: &[Root]) -> Vec<u32> {
     let mut workload = Vec::new();
     let mut seen = HashSet::new();
     for root in roots.iter().filter(|root| root_is_live(table, root)) {
@@ -336,7 +550,7 @@ pub fn current_nice() -> i32 {
 
 /// Nice of `pid`'s main thread, from `/proc/<pid>/stat`.
 pub fn nice_of(pid: u32) -> Option<i32> {
-    read_stat(pid).map(|stat| stat.nice)
+    read_stat(pid).ok().map(|stat| stat.nice)
 }
 
 #[cfg(test)]

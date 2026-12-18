@@ -179,6 +179,7 @@ export function useTextCommentAnchors({
   const remove = useCallback((id: string) => {
     if (registry.current.delete(id)) setRevision((value) => value + 1);
   }, []);
+  const rangeOf = useCallback((id: string) => registry.current.get(id) ?? null, []);
   const clear = useCallback(() => {
     if (registry.current.size === 0) return;
     registry.current.clear();
@@ -256,5 +257,14 @@ export function useTextCommentAnchors({
     },
     [anchors, activeId],
   );
-  return { anchors, register, remove, clear, invalidate, hitTest: testPoint, highlightSupported };
+  return {
+    anchors,
+    register,
+    remove,
+    rangeOf,
+    clear,
+    invalidate,
+    hitTest: testPoint,
+    highlightSupported,
+  };
 }

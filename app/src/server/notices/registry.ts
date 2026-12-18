@@ -33,7 +33,7 @@ export const NOTICE_SOURCES: readonly NoticeSource[] = [
 const REGISTRY_KEY = Symbol.for("unc.notices.sources");
 
 /**
- * Sources added by downstream builds. On `globalThis` because `server.ts` (tsx)
+ * Sources added by downstream builds. On `globalThis` because the custom server
  * and the Next bundle load separate copies of this module: registration happens
  * in the first, while SSR and tRPC collect through the second.
  */

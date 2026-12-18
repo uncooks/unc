@@ -1,4 +1,6 @@
 import { LifecycleCorruptionError } from "@/server/lifecycle/reducer";
+import type { AgentResourceUsage } from "@/lib/agent-resource-usage";
+import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
 import { TaskStateReplayConflictError } from "@/server/task-state/errors";
 import { TaskLocalRuntimeProcessingError } from "./task-local-processing-error";
 import { armRuntimeProcessingFailure } from "./runtime-processing-failure";
@@ -281,7 +283,8 @@ import {
   runtimeSignalReceiptIdentity,
   type RuntimeSignalReceiptIdentity,
 } from "@/server/runtime/signal-receipt-identity";
-import { withSpan, recordError } from "@/server/tracing";
+import { withSpan, recordError, recordRejection } from "@/server/tracing";
+import { usageProbeCommandId } from "@/server/runtime/derived-command-id";
 import { maybeNotifyTaskReview } from "@/server/engine/review-notify";
 import { handleAdmissionProof, handleHandshakeSignal } from "./signals/handshake";
 import { refreshRuntimeConnectionLease, runtimeSessionLiveSql } from "./connection-lease";
@@ -714,6 +717,13 @@ type PersistableRuntimeSignal = Exclude<
 >;
 
 function sanitizeWireSignal(signal: PersistableRuntimeSignal): WireSignal {
+  if (signal.type === "AgentStateChanged") {
+    const presentation = { ...signal };
+    delete presentation.rssBytes;
+    delete presentation.cpuPercent;
+    delete presentation.resourceRefresh;
+    return presentation;
+  }
   if (signal.type !== "Handshake") return signal;
   return { ...signal, admission: { ...signal.admission, admissionToken: "" } };
 }
@@ -1299,23 +1309,26 @@ export async function triggerClaudeUsageProbe(
   if (inFlight) return inFlight;
   const work = (async () => {
     const write = async (tx: AppDbOrTx) => {
+      // A blocked runtime keeps no due intent, so nothing is woken for it.
       const values = {
-        usageProbeDueAt: sql`least(coalesce(${runtimes.usageProbeDueAt}, date_trunc('milliseconds', now())), date_trunc('milliseconds', now()))`,
+        usageProbeDueAt: sql`CASE WHEN ${runtimes.usageProbeBlockedAt} IS NULL THEN least(coalesce(${runtimes.usageProbeDueAt}, date_trunc('milliseconds', now())), date_trunc('milliseconds', now())) END`,
         usageProbeTaskId: taskId,
         usageProbeSeq: sql`${runtimes.usageProbeSeq} + 1`,
       };
-      if (authority) {
-        await updateRuntimeUsageRow(
-          tx,
-          runtimeId,
-          (predicate) =>
-            tx.update(runtimes).set(values).where(predicate).returning({ id: runtimes.id }),
-          { nonWaiting: true },
-        );
-      } else {
-        await tx.update(runtimes).set(values).where(eq(runtimes.id, runtimeId));
-      }
-      await requestDispatch(tx, runtimeId);
+      const written = { id: runtimes.id, blockedAt: runtimes.usageProbeBlockedAt };
+      const rows = authority
+        ? await updateRuntimeUsageRow(
+            tx,
+            runtimeId,
+            (predicate) => tx.update(runtimes).set(values).where(predicate).returning(written),
+            { nonWaiting: true },
+          )
+        : await tx
+            .update(runtimes)
+            .set(values)
+            .where(eq(runtimes.id, runtimeId))
+            .returning(written);
+      if (rows[0]?.blockedAt === null) await requestDispatch(tx, runtimeId);
     };
     if (authority) await withDbRetry(() => authority.runFenced(db, write), usageWriteRetry);
     else await db.transaction(write);
@@ -1326,6 +1339,53 @@ export async function triggerClaudeUsageProbe(
   } finally {
     if (authority) usageTriggers.delete(authority);
   }
+}
+
+/**
+ * Lift the usage-probe block for a reply from an exact Claude owner. The owner
+ * is rechecked inside the write: an agent replaced since the caller's read
+ * leaves the block set. The recheck sits in SET because the non-waiting row
+ * lock reads an unmatched row as contention.
+ */
+async function clearUsageProbeBlock(
+  db: ReturnType<typeof getDb>,
+  runtimeId: string,
+  agentId: number,
+  generation: number,
+  incarnation: string | undefined,
+  authority?: SessionAuthority,
+): Promise<void> {
+  const unblock = async (tx: AppDbOrTx) => {
+    const exactOwner = exists(
+      tx
+        .select({ id: agents.id })
+        .from(agents)
+        .where(
+          and(
+            eq(agents.id, agentId),
+            eq(agents.runtimeId, runtimeId),
+            eq(agents.executionGeneration, generation),
+            incarnation === undefined ? undefined : eq(agents.turnIncarnationId, incarnation),
+            sql`${agents.agentConfig}->>'type' = 'claude'`,
+          ),
+        ),
+    );
+    return await updateRuntimeUsageRow(
+      tx,
+      runtimeId,
+      (predicate) =>
+        tx
+          .update(runtimes)
+          .set({
+            usageProbeBlockedAt: sql`CASE WHEN ${exactOwner} THEN NULL ELSE ${runtimes.usageProbeBlockedAt} END`,
+          })
+          .where(predicate)
+          .returning({ id: runtimes.id }),
+      { nonWaiting: authority !== undefined },
+    );
+  };
+  if (authority) await withDbRetry(() => authority.runFenced(db, unblock), usageWriteRetry);
+  else await db.transaction(unblock);
 }
 
 /**
@@ -1358,12 +1418,28 @@ export async function maybeProbeClaudeUsage(
       taskId: agents.taskId,
       count: runtimes.eventsSinceLastUsageProbe,
       lastProbeAt: runtimes.lastUsageProbeAt,
+      blockedAt: runtimes.usageProbeBlockedAt,
+      executionGeneration: agents.executionGeneration,
+      turnIncarnationId: agents.turnIncarnationId,
     })
     .from(agents)
     .leftJoin(runtimes, eq(runtimes.id, agents.runtimeId))
     .where(eq(agents.id, agentId))
     .limit(1);
   if (agentRow?.agentConfig.type !== "claude" || agentRow.runtimeId !== runtimeId) return;
+  if (agentRow.blockedAt) {
+    // Only a model reply from the current Claude incarnation lifts the block
+    // a probe without quota access set; nothing else counts toward a probe.
+    if (signal.type !== "AgentMessage" && signal.type !== "SubagentMessage") return;
+    const generation = signal.executionGeneration ?? 0;
+    const incarnation = "spawnIncarnationId" in signal ? signal.spawnIncarnationId : undefined;
+    if (
+      agentRow.executionGeneration !== generation ||
+      (incarnation !== undefined && agentRow.turnIncarnationId !== incarnation)
+    )
+      return;
+    await clearUsageProbeBlock(db, runtimeId, agentId, generation, incarnation, authority);
+  }
   let unfenced = unfencedUsageVolumes.get(db);
   if (!authority && !unfenced) {
     unfenced = new Map();
@@ -1665,6 +1741,88 @@ type OrderedAgentSignal = Extract<
   RuntimeSignal,
   { type: "AgentSpawned" | "SpawnFailed" | "AgentStateChanged" | "AgentExited" }
 >;
+
+type AgentStateChanged = Extract<RuntimeSignal, { type: "AgentStateChanged" }>;
+
+/** An absent sample must not overwrite the latest observation. */
+function changedAgentResourceUsage(
+  signal: AgentStateChanged,
+  stored: AgentResourceUsage | null = null,
+): AgentResourceUsage | undefined {
+  if (signal.rssBytes === undefined) return undefined;
+  const cpuPercent = signal.cpuPercent ?? null;
+  if (stored?.rssBytes === signal.rssBytes && stored.cpuPercent === cpuPercent) return undefined;
+  return { rssBytes: signal.rssBytes, cpuPercent };
+}
+
+async function storeLifecycleResourceUsage(
+  tx: Tx,
+  taskId: string,
+  agentId: number,
+  signal: AgentStateChanged,
+): Promise<void> {
+  const resourceUsage = changedAgentResourceUsage(signal);
+  if (resourceUsage === undefined) return;
+  const [changed] = await tx
+    .update(agents)
+    .set({ resourceUsage })
+    .where(
+      and(
+        eq(agents.id, agentId),
+        eq(agents.taskId, taskId),
+        sql`${agents.resourceUsage} IS DISTINCT FROM ${JSON.stringify(resourceUsage)}::jsonb`,
+      ),
+    )
+    .returning({ id: agents.id });
+  if (changed) await declareTaskEntitySources(tx, taskId, ["agents.status"]);
+}
+
+async function applyAgentResourceRefresh(
+  tx: Tx,
+  db: AppDb,
+  runtimeId: string,
+  signal: AgentStateChanged,
+  ordered: { streamEpoch: string; stateSequence: number },
+): Promise<void> {
+  const agentId = Number(signal.agentId);
+  if (signal.executionGeneration === undefined || signal.spawnIncarnationId === undefined) return;
+  const exactProcess = and(
+    eq(agents.id, agentId),
+    eq(agents.runtimeId, runtimeId),
+    eq(agents.executionGeneration, signal.executionGeneration),
+    eq(agents.turnIncarnationId, signal.spawnIncarnationId),
+    isNotNull(agents.pid),
+  );
+  // The status publisher owns the task row. Lock it first, without entering
+  // lifecycle, then recheck the exact process under the agent lock.
+  const taskId = tx.select({ taskId: agents.taskId }).from(agents).where(exactProcess);
+  const [task] = await tx
+    .select({ id: tasks.id })
+    .from(tasks)
+    .where(eq(tasks.id, sql<string>`(${taskId})`))
+    .for(TASK_ROW_LOCK)
+    .limit(1);
+  if (!task) return;
+  const ownerPredicate = and(eq(agents.taskId, task.id), exactProcess);
+  const [owner] = await tx
+    .select({ resourceUsage: agents.resourceUsage })
+    .from(agents)
+    .where(ownerPredicate)
+    .for("no key update")
+    .limit(1);
+  if (!owner) return;
+  const resourceUsage = changedAgentResourceUsage(signal, owner.resourceUsage);
+  await tx
+    .update(agents)
+    .set({
+      runtimeStreamEpoch: ordered.streamEpoch,
+      runtimeStreamSequence: ordered.stateSequence,
+      ...(resourceUsage === undefined ? {} : { resourceUsage }),
+    })
+    .where(ownerPredicate);
+  if (resourceUsage !== undefined)
+    await productionTaskEntityMutationBoundary(db).publishAgentStatusInTransaction(tx, task.id);
+}
 
 function isOrderedAgentSignal(signal: RuntimeSignal | undefined): signal is OrderedAgentSignal {
   return (
@@ -3233,6 +3391,7 @@ async function handleRuntimeSignalReceipt(
   }
   const receiptIdentity = runtimeSignalReceiptIdentity(signal);
   const orderedSignal = hasOrderedProjectionStateIdentity(signal) ? signal : null;
+  const resourceRefresh = signal.type === "AgentStateChanged" && signal.resourceRefresh;
   if (!orderedSignal && signal.type !== "AgentArtifact") {
     try {
       const wait = startContentionRetry(RUNTIME_SIGNAL_RECEIPT_WAIT_RETRY);
@@ -3463,6 +3622,7 @@ async function handleRuntimeSignalReceipt(
             authority,
             orderedSignal,
           );
+          let superseded: "sequence_superseded" | undefined;
           if (!advance.advanced && !repositoryFactSurvivesSupersession(signal, advance.reason)) {
             // `sequence_superseded` means the fact this frame carries is already
             // recorded at or beyond its sequence — normally because a reconnect's
@@ -3474,6 +3634,7 @@ async function handleRuntimeSignalReceipt(
             if (advance.reason !== "sequence_superseded") {
               throw new OrderedSignalCasLostError(advance.reason);
             }
+            superseded = advance.reason;
             logStateDecision({
               subject: "runtime",
               subjectId: runtimeId,
@@ -3486,6 +3647,12 @@ async function handleRuntimeSignalReceipt(
               streamEpoch: orderedSignal.streamEpoch,
               stateSequence: orderedSignal.stateSequence,
             });
+          }
+          if (resourceRefresh) {
+            if (!superseded)
+              await applyAgentResourceRefresh(tx, db, runtimeId, signal, orderedSignal);
+            acknowledgeRuntimeSignalAtCommit();
+          } else {
             const ownerLocks = await lockRuntimeSignalOwners(
               tx,
               signal,
@@ -3500,27 +3667,10 @@ async function handleRuntimeSignalReceipt(
               ctx,
               defer,
               ownerLocks,
-              advance.reason,
+              superseded,
             );
             await finalizeRuntimeSignalTaskCard(tx, ownerLocks);
-            await recordOrderedRuntimeSignalReceiptCompletion(
-              tx,
-              runtimeId,
-              ctx,
-              snapshot?.receiptCounterInitialized === true,
-            );
-            return "completed" as const;
           }
-          const ownerLocks = await lockRuntimeSignalOwners(
-            tx,
-            signal,
-            runtimeId,
-            canvasPrelock,
-            ctx.ownerTask,
-            authority,
-          );
-          await handleOrderedRuntimeSignalWithOwners(tx, signal, ctx, defer, ownerLocks);
-          await finalizeRuntimeSignalTaskCard(tx, ownerLocks);
           await recordOrderedRuntimeSignalReceiptCompletion(
             tx,
             runtimeId,
@@ -3533,7 +3683,7 @@ async function handleRuntimeSignalReceipt(
       );
       return processed;
     });
-    if (processed === "completed" && signal.type === "AgentStateChanged") {
+    if (processed === "completed" && signal.type === "AgentStateChanged" && !resourceRefresh) {
       const aid = Number.parseInt(signal.agentId, 10);
       if (!Number.isNaN(aid)) {
         const probe = () => maybeProbeClaudeUsage(db, runtimeId, aid, signal, authority);
@@ -4132,6 +4282,19 @@ async function handleRuntimeSignalCore(
           signalId: ctx.signalId,
           payload: lifecyclePayload,
           ownerMutations: decoded.ownerMutations,
+          ...(signal.type === "AgentStateChanged" && signal.rssBytes !== undefined
+            ? {
+                afterOwnerMutations: async (ownerTx: Tx) => {
+                  await storeLifecycleResourceUsage(
+                    ownerTx,
+                    envelope.taskId,
+                    lifecycleAgentId,
+                    signal,
+                  );
+                  return [];
+                },
+              }
+            : {}),
           ...(lifecycleOptions.touchUpdatedAt === false ? { touchUpdatedAt: false } : {}),
         });
         // Presentation events share the lifecycle transaction and signal receipt.
@@ -5407,9 +5570,13 @@ async function handleRuntimeSignalCore(
           break;
         }
         case "RepoFetchDue": {
+          // A fetch hint never holds the signal lane for the fetch's ACK.
           await runRuntimeEffect(
-            async () => {
-              await handleRepoFetchDue(getDb(), runtimeId, signal);
+            () => {
+              runInBackground("repo-fetch-due", () =>
+                handleRepoFetchDue(getDb(), runtimeId, signal),
+              );
+              return Promise.resolve();
             },
             () => undefined,
           );
@@ -5657,6 +5824,8 @@ async function handleRuntimeSignalCore(
                   payload,
                   agentAlreadyLocked: true,
                 });
+                if (lifecycle.applied)
+                  await storeLifecycleResourceUsage(tx, owner.taskId, agentId, signal);
                 if (signal.startedDeliveryId !== undefined)
                   await consumeDeliveredInput(tx, {
                     agentId,
@@ -5692,11 +5861,16 @@ async function handleRuntimeSignalCore(
                 lockedOwners.agent.taskId,
                 agentId,
               );
+              const resourceUsage = changedAgentResourceUsage(
+                signal,
+                lockedOwners.agent.resourceUsage,
+              );
               const [advanced] = await receiptTx
                 .update(agents)
                 .set({
                   runtimeStreamEpoch: orderedSignal.streamEpoch,
                   runtimeStreamSequence: orderedSignal.stateSequence,
+                  ...(resourceUsage === undefined ? {} : { resourceUsage }),
                 })
                 .where(eq(agents.id, agentId))
                 .returning();
@@ -5705,6 +5879,11 @@ async function handleRuntimeSignalCore(
                 break;
               }
               lockedOwners.agent = advanced;
+              if (resourceUsage !== undefined)
+                await productionTaskEntityMutationBoundary(getDb()).publishAgentStatusInTransaction(
+                  receiptTx,
+                  advanced.taskId,
+                );
               acknowledgeRuntimeSignalAtCommit();
               if (!collectStatusRowPublication(wireEvent)) {
                 await runRuntimeEffect(async () => {
@@ -8718,6 +8897,36 @@ async function handleRuntimeSignalCore(
         }
         case "RuntimeOperationFailed": {
           const { scope } = signal;
+          if (signal.operation === "usage_probe" && signal.cause === "access_missing") {
+            // An expected rejection for a signed-out or quota-less Claude
+            // login. Only the probe this session actually sent blocks further
+            // probes; a retired probe's late result blocks nothing.
+            recordRejection(span, "usage_probe_access_missing");
+            if (scope.kind === "command") {
+              await runAdmittedSignalWriter(async (tx) => {
+                const [runtime] = await tx
+                  .select({ sentSeq: runtimes.usageProbeSentSeq })
+                  .from(runtimes)
+                  .where(eq(runtimes.id, runtimeId))
+                  .limit(1);
+                const sentSeq = runtime?.sentSeq;
+                if (
+                  sentSeq === null ||
+                  sentSeq === undefined ||
+                  scope.commandId !== usageProbeCommandId(runtimeId, sentSeq)
+                )
+                  return;
+                await tx
+                  .update(runtimes)
+                  .set({
+                    usageProbeBlockedAt: sql`date_trunc('milliseconds', now())`,
+                    usageProbeDueAt: null,
+                  })
+                  .where(and(eq(runtimes.id, runtimeId), eq(runtimes.usageProbeSentSeq, sentSeq)));
+              });
+            }
+            break;
+          }
           recordError(
             span,
             new Error(signal.error),

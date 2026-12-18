@@ -138,8 +138,9 @@ import {
 import { refreshChannelStatuses } from "@/server/integrations/outbound/status-snapshot";
 import { updateSlackBindingPolicy } from "@/server/integrations/slack/provider-storage";
 import { setSlackRoutingClientFactory } from "@/server/integrations/slack/routing-provider";
+import { createSlackOutbound } from "@/server/integrations/slack/outbox-handlers";
 import { seedSlackIntegration } from "../helpers/slack";
-import { createFakeSlackClient } from "../helpers/fake-slack";
+import { createFakeSlackClient, type FakeSlackOptions } from "../helpers/fake-slack";
 import { enqueueLifecycleOutboxOp, enqueueOutboxOp } from "@/server/integrations/outbound/enqueue";
 import {
   createChannelStatusRefreshJob,
@@ -3249,7 +3250,7 @@ describePostgres("INB-05 integration inbox concurrency", () => {
       await reopened;
       expect(
         await env.readCommitted(
-          "SELECT granted_by_user_id, granted_by_agent_id FROM task_document_attachments WHERE task_id = $1 AND document_id = $2",
+          "SELECT granted_by_user_id, granted_by_agent_id FROM task_attachments WHERE task_id = $1 AND document_id = $2",
           [f.taskId, doc.id],
         ),
       ).toEqual([{ granted_by_user_id: f.userId, granted_by_agent_id: null }]);
@@ -5435,6 +5436,149 @@ describePostgres("INB-05 integration inbox concurrency", () => {
         await observed;
         await gate.drop();
         setSlackRoutingClientFactory();
+      }
+    });
+
+    async function presentationFixture(options: FakeSlackOptions = {}) {
+      const f = await scaffoldTask(seed.db, { taskStatus: "running", withWorker: false });
+      const slack = await seedSlackIntegration(seed.db, f);
+      const fake = createFakeSlackClient(options);
+      const [channel] = await seed.db
+        .insert(taskChannels)
+        .values({
+          taskId: f.taskId,
+          provider: "slack",
+          kind: "thread",
+          result: true,
+          logicalKey: randomUUID(),
+          coordinates: {
+            installationId: slack.integration.id,
+            channel: "CPAINT",
+            thread_ts: "1.0",
+          },
+          accessRevision: slack.integration.accessRevision,
+          bindingRevision: slack.binding.bindingRevision,
+          statusSnapshot: {
+            phase: "execute",
+            outcome: null,
+            activity: "working",
+            messageText: null,
+            targets: [{ messageId: "1.1", role: "origin", answered: false, state: "working" }],
+            composer: null,
+          },
+        })
+        .returning();
+      if (!channel) throw new Error("Slack status channel missing");
+      await seed.db
+        .update(tasks)
+        .set({ integrationOriginChannelKey: channel.logicalKey })
+        .where(eq(tasks.id, f.taskId));
+      await refreshChannelStatuses(seed.db, f.taskId);
+      const [status] = await seed.db
+        .update(integrationOutbox)
+        .set({
+          status: "sending",
+          claimToken: randomUUID(),
+          claimExpiresAt: sql`clock_timestamp() + interval '60 seconds'`,
+        })
+        .where(and(eq(integrationOutbox.channelId, channel.id), eq(integrationOutbox.op, "status")))
+        .returning();
+      if (!status) throw new Error("Slack status op missing");
+      const paint = () =>
+        createSlackOutbound(() => fake).handlers.status.dispatch(
+          status,
+          {
+            subject: "task_channel",
+            accountId: f.accountId,
+            projectId: f.projectId,
+            channelRow: channel,
+            outboxRow: status,
+          },
+          {
+            db: first.db,
+            signal: new AbortController().signal,
+            checkpoint: () => Promise.resolve(),
+          },
+        );
+      const presentation = async () =>
+        (
+          await env.readCommitted<{ status_presentation: JsonObject | null }>(
+            "SELECT status_presentation FROM task_channels WHERE id = $1",
+            [channel.id],
+          )
+        )[0]?.status_presentation;
+      return { slack, fake, channel, status, paint, presentation };
+    }
+
+    it("a presentation write queued behind settlement that cleared its claim writes nothing", async () => {
+      const settle = async () => {
+        await keeper.query("BEGIN");
+        await keeper.query("SELECT id FROM task_channels WHERE id = $1 FOR UPDATE", [
+          fixture.channel.id,
+        ]);
+        await keeper.query(
+          "UPDATE integration_outbox SET status = 'unconfirmed', claim_token = NULL, claim_expires_at = NULL WHERE id = $1",
+          [fixture.status.id],
+        );
+      };
+      const fixture = await presentationFixture({
+        afterReaction: (call) => (call.method === "add" ? settle() : Promise.resolve()),
+      });
+      const painting = fixture.paint();
+      const observed = Promise.allSettled([painting]);
+      try {
+        expect(await env.waitUntilBlocked(first, { operation: painting })).toContain(keeper.pid);
+        await keeper.query("COMMIT");
+        await painting;
+        expect([...(fixture.fake.reactions.get("CPAINT:1.1") ?? [])]).toEqual(["eyes"]);
+        expect(await fixture.presentation()).toEqual({
+          scope: `${fixture.slack.integration.id}:CPAINT`,
+          reactions: {},
+        });
+      } finally {
+        // Outside a transaction ROLLBACK only warns, so this is safe after COMMIT.
+        await keeper.query("ROLLBACK");
+        await observed;
+      }
+    });
+
+    it("a presentation write whose lease expires while it waits for the channel writes nothing", async () => {
+      const fixture = await presentationFixture();
+      await keeper.query("BEGIN");
+      let held = true;
+      await keeper.query("SELECT id FROM task_channels WHERE id = $1 FOR UPDATE", [
+        fixture.channel.id,
+      ]);
+      const painting = fixture.paint();
+      const observed = Promise.allSettled([painting]);
+      try {
+        expect(await env.waitUntilBlocked(first, { operation: painting })).toContain(keeper.pid);
+        // Live at the writer's transaction start, already past on the wall clock.
+        const [lease] = await seed.query<{ live_at_start: boolean; expired: boolean }>(
+          `UPDATE integration_outbox
+              SET claim_expires_at = activity.xact_start + interval '1 millisecond'
+             FROM pg_stat_activity activity
+            WHERE integration_outbox.id = $1 AND activity.pid = $2
+        RETURNING claim_expires_at > activity.xact_start AS live_at_start,
+                  claim_expires_at < clock_timestamp() AS expired`,
+          [fixture.status.id, first.pid],
+        );
+        expect(lease).toEqual({ live_at_start: true, expired: true });
+        await keeper.query("ROLLBACK");
+        held = false;
+        await painting;
+        expect(fixture.fake.callsTo("reactions.add")).toEqual([]);
+        expect(fixture.fake.callsTo("reactions.remove")).toEqual([]);
+        expect(await fixture.presentation()).toBeNull();
+        expect(
+          await env.readCommitted(
+            "SELECT status, claim_token FROM integration_outbox WHERE id = $1",
+            [fixture.status.id],
+          ),
+        ).toEqual([{ status: "sending", claim_token: fixture.status.claimToken }]);
+      } finally {
+        if (held) await keeper.query("ROLLBACK");
+        await observed;
       }
     });
 

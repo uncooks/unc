@@ -24,7 +24,7 @@ export interface InstanceNotice {
   progress?: "indeterminate";
 }
 
-// On globalThis because `server.ts` (tsx) and the Next bundle each load their
+// On globalThis because the custom server and the Next bundle each load their
 // own copy of this module: shutdown raises through the first, while SSR and
 // tRPC publishes collect through the second. Both must read the same entries.
 const g = globalThis as { __uncInstanceNotices?: Map<string, InstanceNotice> };

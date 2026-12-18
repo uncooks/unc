@@ -105,6 +105,21 @@ pub const TOOLCHAINS_CAPABILITY: &str = "toolchains-v1";
 /// `SpawnAgent.continueInput` is honoured. A runtime without it ignores the
 /// field, so the control plane never sends it there.
 pub const SPAWN_CONTINUE_INPUT_CAPABILITY: &str = "spawn-continue-input-v1";
+/// The runtime answers `PruneBranches`. Advertised only with a repos dir.
+pub const PRUNE_BRANCHES_CAPABILITY: &str = "prune_branches_v1";
+
+/// Capabilities that need bare clones under a repos dir.
+fn repos_dir_capabilities(repos_dir: Option<&std::path::Path>) -> Vec<String> {
+    repos_dir
+        .into_iter()
+        .flat_map(|_| {
+            [
+                "retained_metadata_v1".to_owned(),
+                PRUNE_BRANCHES_CAPABILITY.to_owned(),
+            ]
+        })
+        .collect()
+}
 
 /// Per-client persist delay injection for socket starvation regressions.
 #[cfg(feature = "test-support")]
@@ -1020,11 +1035,7 @@ impl WsClient {
             admission: credential,
             version: self.config.version.clone(),
             available_adapters: self.config.adapter_catalog.entries(),
-            capabilities: self
-                .config
-                .repos_dir
-                .as_ref()
-                .map(|_| "retained_metadata_v1".to_owned())
+            capabilities: repos_dir_capabilities(self.config.repos_dir.as_deref())
                 .into_iter()
                 .chain([
                     GUARDED_FEEDBACK_CAPABILITY.to_owned(),
@@ -1124,6 +1135,7 @@ impl WsClient {
             "control-plane ActiveAgents send",
         )
         .await?;
+        self.engine.signal_sender().advance_connection_epoch();
         *session_started = Some(tokio::time::Instant::now());
         if draining_announced {
             self.draining_announced.send_replace(true);
@@ -3039,6 +3051,9 @@ mod tests {
             spawn_incarnation_id: Some(Uuid::from_u128(0xabc)),
             turn_epoch: None,
             started_delivery_id: None,
+            rss_bytes: None,
+            cpu_percent: None,
+            resource_refresh: None,
         }
     }
 
@@ -3577,6 +3592,15 @@ mod tests {
             assert!(engine.mcp_proxy_port(&AgentId::new("7")).await.is_some());
             engine.stop_mcp_proxy_for_agent(&AgentId::new("7")).await;
         }
+    }
+
+    #[test]
+    fn branch_pruning_is_advertised_only_with_a_repos_dir() {
+        assert!(repos_dir_capabilities(None).is_empty());
+        assert_eq!(
+            repos_dir_capabilities(Some(std::path::Path::new("/repos"))),
+            ["retained_metadata_v1", PRUNE_BRANCHES_CAPABILITY]
+        );
     }
 
     #[test]

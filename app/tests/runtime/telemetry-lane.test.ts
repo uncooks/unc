@@ -3,7 +3,7 @@ import * as telemetryPublications from "@/server/engine/task-telemetry-publicati
 import { runtimeWebSocketDeps } from "@/server/runtime/signals";
 import type { AppDb } from "@/server/db/client";
 import { getColumns } from "drizzle-orm";
-import { pendingAgentInputs, runtimeStateStreamCursors } from "@/server/db/schema";
+import { pendingAgentInputs, runtimeStateStreamCursors, tasks } from "@/server/db/schema";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "../helpers/runtime-test-websocket";
 import { and, asc, eq, inArray } from "drizzle-orm";
@@ -29,7 +29,11 @@ import {
   type LoggedQuery,
   type TestDb,
 } from "../helpers/db";
-import { createTestRuntime, seedWorkflowWithTwoAgents } from "../helpers/runtime-fixtures";
+import {
+  createTestRuntime,
+  seedWorkflowWithTwoAgents,
+  setRuntimeStateStream,
+} from "../helpers/runtime-fixtures";
 import {
   activeAgentsSignal,
   signalEnvelope,
@@ -41,6 +45,7 @@ import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
 import { must, waitFor } from "../helpers/assert";
 import { makeGate } from "../helpers/db-gate";
 import { scaffoldTask } from "../helpers/fixtures";
+import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 
 vi.mock("@/server/engine/events", { spy: true });
 
@@ -84,7 +89,11 @@ function spawnProgress(agentId: number, percent: number): RuntimeSignal {
   };
 }
 
-function stateSignal(agentId: number, stateSequence: number, detail: string): RuntimeSignal {
+function stateSignal(
+  agentId: number,
+  stateSequence: number,
+  detail: string,
+): Extract<RuntimeSignal, { type: "AgentStateChanged" }> {
   return {
     type: "AgentStateChanged",
     agentId: String(agentId),
@@ -1006,6 +1015,125 @@ describe("runtime usage and push lanes", () => {
     } finally {
       gate.release();
     }
+  });
+
+  it.each([
+    ["sampled then unsampled", [{ rssBytes: 11 }, {}], [10, 11, 12], 11],
+    ["sampled then sampled", [{ rssBytes: 11 }, { rssBytes: 12 }], [10, 12], 12],
+    [
+      "marked between sampled reports",
+      [{ rssBytes: 11 }, { rssBytes: 12, resourceRefresh: true }, { rssBytes: 13 }],
+      [10, 11, 12, 13],
+      13,
+    ],
+  ] as const)(
+    "preserves resource samples in the working queue: %s",
+    async (_label, payloads, seenSequences, rssBytes) => {
+      const gate = makeGate();
+      await withRuntime(
+        async (rig) => {
+          await rig.db.update(agents).set({ pid: 1234 }).where(eq(agents.id, rig.workerAgentId));
+          await seedAgentLifecycleProjection(rig.db, rig.workerAgentId);
+          const held = rig.send({
+            ...stateSignal(rig.workerAgentId, 10, "held"),
+            startedDeliveryId: crypto.randomUUID(),
+          });
+          await gate.reached;
+          const queued = payloads.map((payload, i) =>
+            rig.send({
+              ...stateSignal(rig.workerAgentId, 11 + i, "queued"),
+              ...payload,
+            }),
+          );
+          await new Promise<void>((resolve) => {
+            rig.ws.once("pong", () => {
+              resolve();
+            });
+            rig.ws.ping();
+          });
+          gate.release();
+          await waitFor(() => queued.every((id) => rig.acks.includes(id)));
+          const all = [held, ...queued];
+          expect(rig.acks.filter((id) => all.includes(id))).toEqual(all);
+          expect(
+            rig.seen.flatMap(({ signal }) =>
+              signal.type === "AgentStateChanged" ? [signal.stateSequence] : [],
+            ),
+          ).toEqual(seenSequences);
+          const [row] = await rig.db.select().from(agents).where(eq(agents.id, rig.workerAgentId));
+          expect(row).toMatchObject({ resourceUsage: { rssBytes, cpuPercent: null } });
+        },
+        async (signal) => {
+          if (signal.type === "AgentStateChanged" && signal.stateSequence === 10) {
+            gate.arrive();
+            await gate.released;
+          }
+        },
+        gate.release,
+      );
+    },
+  );
+
+  it("settles marked refreshes without a usage probe, and only versions a changed sample", async () => {
+    let probes = 0;
+    await withRuntime(
+      async (rig) => {
+        await rig.db.update(agents).set({ pid: 1234 }).where(eq(agents.id, rig.workerAgentId));
+        await seedAgentLifecycleProjection(rig.db, rig.workerAgentId);
+        const sample = {
+          ...stateSignal(rig.workerAgentId, 10, "refresh"),
+          rssBytes: 10,
+          resourceRefresh: true,
+        } as const;
+        const journal = () =>
+          rig.db.select().from(events).where(eq(events.agentId, rig.workerAgentId));
+        const agent = async () =>
+          (await rig.db.select().from(agents).where(eq(agents.id, rig.workerAgentId)))[0];
+        const version = async () =>
+          (await rig.db.select().from(tasks).where(eq(tasks.id, rig.taskId)))[0]?.cardChangeSeq;
+        const before = await journal();
+        const beforeVersion = await version();
+        const send = async (signal: Extract<RuntimeSignal, { type: "AgentStateChanged" }>) => {
+          const id = rig.send(signal);
+          await waitFor(() => rig.acks.includes(id));
+        };
+        await send(sample);
+        expect(await agent()).toMatchObject({
+          resourceUsage: { rssBytes: 10, cpuPercent: null },
+          runtimeStreamSequence: 10,
+        });
+        const changedVersion = await version();
+        expect(changedVersion).toBeGreaterThan(beforeVersion ?? 0);
+        await send({ ...sample, stateSequence: 11 });
+        expect(await agent()).toMatchObject({ runtimeStreamSequence: 11 });
+        expect(await version()).toBe(changedVersion);
+        await waitFor(
+          async () =>
+            (
+              await rig.db
+                .select()
+                .from(runtimeStateStreamCursors)
+                .where(eq(runtimeStateStreamCursors.runtimeId, rig.runtimeId))
+            )[0]?.sequence === 11,
+        );
+        await setRuntimeStateStream(rig.db, rig.runtimeId, { sequence: 12 });
+        await send({ ...sample, stateSequence: 12, rssBytes: 99 });
+        expect(await agent()).toMatchObject({
+          resourceUsage: { rssBytes: 10, cpuPercent: null },
+          runtimeStreamSequence: 11,
+        });
+        expect(await version()).toBe(changedVersion);
+        expect(await journal()).toEqual(before);
+        expect(probes).toBe(0);
+      },
+      (signal, ctx) => {
+        if (signal.type === "AgentStateChanged" && signal.resourceRefresh) {
+          ctx.scheduleBackground = () => {
+            probes++;
+          };
+        }
+      },
+    );
   });
 });
 

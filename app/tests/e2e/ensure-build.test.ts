@@ -16,6 +16,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { ensureBuild } from "../../e2e/harness/ensure-build";
 import {
   BUILD_MANIFEST_FILE,
+  CUSTOM_SERVER_ENTRY,
   buildInputs,
   readBuildManifest,
   writeBuildManifest,
@@ -50,6 +51,10 @@ function buildWorker(root: string, tag: string) {
         writeFileSync(path.join(root, "in-build-" + tag), "building");
         if (tag === "A") waitFor("release-A");
         writeFileSync(path.join(root, ".next", "BUILD_ID"), "built-" + tag);
+        const entry = path.join(root, ${JSON.stringify(CUSTOM_SERVER_ENTRY)});
+        mkdirSync(path.dirname(entry), { recursive: true });
+        writeFileSync(entry, "");
+        writeFileSync(entry + ".map", "{}");
       },
     });
     writeFileSync(path.join(root, "result-" + tag), JSON.stringify(rebuilt));
@@ -105,8 +110,16 @@ function appRoot(): string {
   return root;
 }
 
+function writeBuildOutput(root: string, id: string): void {
+  const entry = path.join(root, CUSTOM_SERVER_ENTRY);
+  mkdirSync(path.dirname(entry), { recursive: true });
+  writeFileSync(entry, "");
+  writeFileSync(entry + ".map", "{}");
+  writeFileSync(path.join(root, ".next", "BUILD_ID"), id);
+}
+
 function recordBuild(root: string): void {
-  writeFileSync(path.join(root, ".next", "BUILD_ID"), "test-build\n");
+  writeBuildOutput(root, "test-build\n");
   writeBuildManifest(root);
 }
 
@@ -194,7 +207,7 @@ describe("ensureBuild", () => {
       async (change) => {
         const root = appRoot();
         if (trigger === "missing manifest") {
-          writeFileSync(path.join(root, ".next", "BUILD_ID"), "unrecorded\n");
+          writeBuildOutput(root, "unrecorded\n");
         } else if (trigger === "source drift") {
           recordBuild(root);
           writeFileSync(path.join(root, "src", "a.ts"), "export const a = 3;\n");
@@ -212,7 +225,7 @@ describe("ensureBuild", () => {
           } else {
             writeFileSync(path.join(root, changedFile), "export const changed = true;\n");
           }
-          writeFileSync(path.join(root, ".next", "BUILD_ID"), "changed-during-build\n");
+          writeBuildOutput(root, "changed-during-build\n");
         };
 
         await expect(ensureBuild(root, { log: () => undefined, runBuild })).rejects.toThrow(
@@ -232,7 +245,7 @@ describe("ensureBuild", () => {
 
         const stableBuild = () => {
           builds += 1;
-          writeFileSync(path.join(root, ".next", "BUILD_ID"), "stable\n");
+          writeBuildOutput(root, "stable\n");
         };
         expect(await ensureBuild(root, { log: () => undefined, runBuild: stableBuild })).toBe(true);
         expect(builds).toBe(2);
@@ -254,7 +267,7 @@ describe("ensureBuild", () => {
         runBuild: () => {
           builds += 1;
           rmSync(path.join(root, ".git"), { recursive: true });
-          writeFileSync(path.join(root, ".next", "BUILD_ID"), "unverifiable\n");
+          writeBuildOutput(root, "unverifiable\n");
         },
       }),
     ).rejects.toThrow("build inputs became unavailable during next build --webpack");
@@ -271,7 +284,7 @@ describe("ensureBuild", () => {
         log: () => undefined,
         runBuild: () => {
           builds += 1;
-          writeFileSync(path.join(root, ".next", "BUILD_ID"), "built\n");
+          writeBuildOutput(root, "built\n");
         },
       }),
     ).toBe(true);
@@ -291,6 +304,41 @@ describe("ensureBuild", () => {
     expect(messages).toEqual([
       "[e2e] skipping next build --webpack: the recorded build inputs have no drift.",
     ]);
+  });
+
+  it.each([CUSTOM_SERVER_ENTRY, `${CUSTOM_SERVER_ENTRY}.map`])(
+    "rebuilds when %s is missing despite a matching manifest",
+    async (file) => {
+      const root = appRoot();
+      recordBuild(root);
+      unlinkSync(path.join(root, file));
+      const messages: string[] = [];
+
+      expect(
+        await ensureBuild(root, {
+          log: (message) => messages.push(message),
+          runBuild: () => {
+            writeBuildOutput(root, "rebuilt\n");
+          },
+        }),
+      ).toBe(true);
+      expect(messages.join("\n")).toContain(`${file} is missing`);
+      expect(readBuildManifest(root)).toEqual(buildInputs(root));
+    },
+  );
+
+  it("does not reuse or publish a build with a directory in place of its map", async () => {
+    const root = appRoot();
+    recordBuild(root);
+    rmSync(path.join(root, ".git"), { recursive: true });
+    const map = path.join(root, `${CUSTOM_SERVER_ENTRY}.map`);
+    unlinkSync(map);
+    mkdirSync(map);
+
+    await expect(
+      ensureBuild(root, { log: () => undefined, runBuild: () => undefined }),
+    ).rejects.toThrow(`build did not produce ${CUSTOM_SERVER_ENTRY}.map as a regular file`);
+    expect(readBuildManifest(root)).toBeNull();
   });
 
   it("keeps a build whose inputs were restamped but not changed, as a fresh checkout does", async () => {
@@ -317,7 +365,7 @@ describe("ensureBuild", () => {
         log: () => undefined,
         runBuild: () => {
           builds += 1;
-          writeFileSync(path.join(root, ".next", "BUILD_ID"), `build-${String(builds)}\n`);
+          writeBuildOutput(root, `build-${String(builds)}\n`);
         },
       }),
     ).toBe(true);
@@ -348,7 +396,7 @@ describe("ensureBuild", () => {
     const root = appRoot();
     // An interrupted `next build` leaves BUILD_ID newer than every source file
     // and no manifest.
-    writeFileSync(path.join(root, ".next", "BUILD_ID"), "partial\n");
+    writeBuildOutput(root, "partial\n");
     const messages: string[] = [];
     let builds = 0;
 
@@ -357,7 +405,7 @@ describe("ensureBuild", () => {
         log: (message) => messages.push(message),
         runBuild: () => {
           builds += 1;
-          writeFileSync(path.join(root, ".next", "BUILD_ID"), "complete\n");
+          writeBuildOutput(root, "complete\n");
         },
       }),
     ).toBe(true);
@@ -375,7 +423,7 @@ describe("ensureBuild", () => {
 
   it("rebuilds when the manifest cannot be parsed", async () => {
     const root = appRoot();
-    writeFileSync(path.join(root, ".next", "BUILD_ID"), "test-build\n");
+    writeBuildOutput(root, "test-build\n");
     writeFileSync(path.join(root, BUILD_MANIFEST_FILE), "{not json");
     let builds = 0;
 
@@ -394,7 +442,7 @@ describe("ensureBuild", () => {
     const root = mkdtempSync(path.join(tmpdir(), "unc-e2e-build-nogit-"));
     created.push(root);
     mkdirSync(path.join(root, ".next"), { recursive: true });
-    writeFileSync(path.join(root, ".next", "BUILD_ID"), "test-build\n");
+    writeBuildOutput(root, "test-build\n");
     let builds = 0;
 
     expect(

@@ -1396,7 +1396,7 @@ describe("core DM chooser and burst adapter", () => {
           documentBindingWork,
           integrationActionReceipts,
           slackCanvasBindingState,
-          taskDocumentAttachments,
+          taskAttachments,
         } = await import("@/server/db/schema");
         const { runCanvasMirrorLanes } = await import("../helpers/canvas-due-work");
         const actor = { projectId: f.scaffold.projectId, userId: f.scaffold.userId };
@@ -1421,7 +1421,7 @@ describe("core DM chooser and burst adapter", () => {
             (row) => row.status === "awaiting_decision",
           ),
         ).toBe(true);
-        expect(await f.db.select().from(taskDocumentAttachments)).toHaveLength(0);
+        expect(await f.db.select().from(taskAttachments)).toHaveLength(0);
         const latest = await saveDocumentAsHuman(f.db, actor, {
           documentId: document.id,
           version: document.version,
@@ -1468,8 +1468,8 @@ describe("core DM chooser and burst adapter", () => {
         const taskId = await chooseStagedDocumentTarget(f, mode);
         const attachments = await f.db
           .select()
-          .from(taskDocumentAttachments)
-          .where(eq(taskDocumentAttachments.taskId, taskId));
+          .from(taskAttachments)
+          .where(eq(taskAttachments.taskId, taskId));
         expect(attachments).toEqual(
           mention === "removed"
             ? []

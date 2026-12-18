@@ -1071,6 +1071,17 @@ export async function registerMcpTools(
             await journal(writer, data, { key, canonicalInput });
             return data;
           };
+          const prepare = async (tx: Tx) => {
+            if (!fenceOptions?.beforeTaskLock) return;
+            const [existing] = await tx
+              .select({ id: events.id })
+              .from(events)
+              .where(and(eq(events.taskId, session.taskId), eq(events.dedupeKey, key)))
+              .limit(1);
+            // The writer rechecks this immutable receipt under the task fence.
+            // A replay needs no live citation or recipient preparation.
+            if (!existing) await fenceOptions.beforeTaskLock(tx);
+          };
           return withDeferredSpawnDispatch(db, () =>
             withRuntimeMcpMutationFence(
               db,
@@ -1079,6 +1090,7 @@ export async function registerMcpTools(
               async (writer) => {
                 if (!("$client" in writer)) return write(writer);
                 return writer.transaction(async (tx) => {
+                  await prepare(tx);
                   await tx
                     .select({ id: tasks.id })
                     .from(tasks)
@@ -1088,7 +1100,7 @@ export async function registerMcpTools(
                   return write(tx as unknown as AppDb);
                 });
               },
-              fenceOptions,
+              { ...fenceOptions, beforeTaskLock: prepare },
             ),
           );
         },

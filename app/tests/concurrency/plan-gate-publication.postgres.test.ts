@@ -145,6 +145,16 @@ describePostgres("Plan gate entity publication", () => {
       detail: "Clarify the proposed behavior.",
       needsDecision,
     });
+    // Plain advice holds the gate until the coordinator decides it; a dispute
+    // recorded before settlement lets the round release the Plan.
+    if (!needsDecision)
+      await decideFinding(seed.db, {
+        findingId: finding.id,
+        commandId: `dispute-${pass.id}`,
+        actor: { kind: "coordinator", agentId: s.coordinator.id },
+        decision: "wont_fix",
+        comment: "The behavior is already clear.",
+      });
     const read = async () => {
       const [row] = await seed.db
         .select(compositeTaskEntitySelect)
