@@ -90,6 +90,8 @@ impl OpencodeAuthOp {
 pub enum SessionResumePolicy {
     #[default]
     Required,
+    /// Runtime-only required resume of a corroborated parked session.
+    RequiredPark,
     Provisional,
 }
 

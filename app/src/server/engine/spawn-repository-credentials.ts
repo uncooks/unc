@@ -56,20 +56,42 @@ export function spawnRepoExpiry(repo: GitConfigInput | LinkedRepoInput): SpawnRe
   });
 }
 
+// Credential retries retain the original predecessor, not checkout-local
+// observations or information about another task.
+export function durableExpiries(expiries: readonly SpawnRepoExpiry[]) {
+  return expiries.map((item) => {
+    if (!item.legacyPark) return item;
+    const legacyPark = { ...item.legacyPark };
+    delete legacyPark.localBranch;
+    delete legacyPark.wakeGeneration;
+    delete legacyPark.siblings;
+    return { ...item, legacyPark };
+  });
+}
+
 export function assertParkedSpawn(
   agent: {
     runtimeId: string | null;
     executionGeneration: number;
     executionRepo: AgentExecutionRepo | null;
     worktreePath: string | null;
+    branchName: string;
   },
   expiries: readonly SpawnRepoExpiry[],
+  retry = false,
 ) {
   const park = agent.executionRepo?.kind === "git" ? agent.executionRepo.legacyPark : undefined;
   const witnesses = expiries.filter((e) => e.legacyPark !== undefined);
   const witness = witnesses[0];
+  const actual = witness?.legacyPark ? { ...witness.legacyPark } : undefined;
+  if (actual) delete actual.siblings;
+  const expected = park ? { ...park } : undefined;
+  if (retry && expected) {
+    delete expected.localBranch;
+    delete expected.wakeGeneration;
+  }
   if (
-    !isDeepStrictEqual(park, witness?.legacyPark) ||
+    !isDeepStrictEqual(expected, actual) ||
     (park &&
       (witnesses.length !== 1 ||
         !witness?.remote ||
@@ -77,7 +99,8 @@ export function assertParkedSpawn(
         agent.executionRepo?.kind !== "git" ||
         agent.executionRepo.repoUrl !== park.frozenRepoUrl ||
         agent.runtimeId !== park.runtimeId ||
-        agent.executionGeneration !== park.executionGeneration ||
+        agent.executionGeneration !== (park.wakeGeneration ?? park.executionGeneration) ||
+        (park.localBranch && agent.branchName !== park.localBranch.branch) ||
         agent.worktreePath !== park.worktreePath))
   )
     throw new SessionSupersededError("Parked spawn predecessor changed");

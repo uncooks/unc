@@ -1,3 +1,4 @@
+import { legacyParkedResume } from "./legacy-park";
 import { bestEffortInSavepoint } from "@/server/db/best-effort-savepoint";
 import {
   TaskRepositoryUnavailable,
@@ -118,7 +119,6 @@ import { mutateTaskPresentationInTransaction } from "@/server/task-state/present
 import {
   EXECUTION_REPO_INVALIDATED,
   ExecutionRepoUnavailableError,
-  legacyValidatorResume,
   invalidatedStartCleanup,
   resolveNewAgentExecutionTarget,
   insertSpawnFailureMarkerEvent,
@@ -2147,10 +2147,10 @@ async function convertLeasedSpawnRequest(
             : null;
         const resume =
           !replacement && competitor === null && effect.effectKind === "agent_spawn_request"
-            ? await legacyValidatorResume(tx, task, currentAgent, runtimeId)
+            ? await legacyParkedResume(tx, task, currentAgent, runtimeId)
             : undefined;
         if (resume === null)
-          return settleWithoutChild("Parked validator repository could not be verified");
+          return settleWithoutChild("Parked repository or branch could not be verified");
         const mutation = requestOwnerMutation(agent, {
           branchName,
           manualReset: restartBudget === "manual_reset",
@@ -2230,7 +2230,14 @@ async function convertLeasedSpawnRequest(
                   ]
                 : [],
           }),
-          { locked: { task, state, agents: [currentAgent] } },
+          // Reservation validates the snapshot installed by this same owner CAS.
+          {
+            locked: {
+              task,
+              state,
+              agents: [resume ? { ...currentAgent, executionRepo: resume } : currentAgent],
+            },
+          },
         );
         if (reset) await clearAutoStartCharges(tx, currentAgent);
         // Claims of an earlier incarnation are owed to this start. They return

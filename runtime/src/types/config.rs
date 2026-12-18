@@ -316,6 +316,25 @@ fn contains_json_null(value: &Value) -> bool {
     }
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LocalBranch {
+    pub branch: String,
+    pub head_sha: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ParkedSibling {
+    pub agent_id: String,
+    pub execution_generation: u64,
+    #[serde(deserialize_with = "crate::wire::canonical_uuid")]
+    pub spawn_incarnation_id: Uuid,
+    pub worktree_path: PathBuf,
+    pub branch: String,
+    pub head_sha: String,
+}
+
 /// Frozen predecessor supplied by a matched, authorized resume.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -327,12 +346,64 @@ pub struct LegacyPark {
     pub spawn_incarnation_id: Uuid,
     pub worktree_path: PathBuf,
     pub published_heads: Vec<String>,
+    pub wake_generation: Option<u64>,
+    pub local_branch: Option<LocalBranch>,
+    #[serde(default)]
+    pub siblings: Vec<ParkedSibling>,
+}
+
+impl LegacyPark {
+    fn matches_generation(&self, generation: u64) -> bool {
+        match self.wake_generation {
+            None => self.execution_generation == generation,
+            Some(wake) => {
+                self.local_branch.is_some()
+                    && self.execution_generation.checked_add(1) == Some(wake)
+                    && generation == wake
+            }
+        }
+    }
+
+    pub(crate) fn valid(&self, generation: u64) -> bool {
+        let sha = |s: &str| {
+            s.len() == 40
+                && s.bytes()
+                    .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        };
+        let branch = |s: &str| {
+            !s.is_empty()
+                && !s.contains('\0')
+                && s.len() <= 512
+                && git2::Reference::is_valid_name(&format!("refs/heads/{s}"))
+        };
+        self.matches_generation(generation)
+            && !self.spawn_incarnation_id.is_nil()
+            && self.worktree_path.is_absolute()
+            && self.published_heads.len() <= 4096
+            && self.published_heads.iter().all(|s| sha(s))
+            && self
+                .local_branch
+                .as_ref()
+                .is_none_or(|b| branch(&b.branch) && b.head_sha.as_deref().is_none_or(sha))
+            && (self.siblings.is_empty() || self.local_branch.is_some())
+            && self.siblings.len() <= 128
+            && self.siblings.iter().all(|s| {
+                !s.spawn_incarnation_id.is_nil()
+                    && s.worktree_path.is_absolute()
+                    && s.agent_id
+                        .parse::<u32>()
+                        .is_ok_and(|n| n != 0 && n.to_string() == s.agent_id)
+                    && branch(&s.branch)
+                    && sha(&s.head_sha)
+            })
+    }
 }
 
 /// Parameters needed to spawn a CLI in a PTY.
 #[derive(Clone)]
 pub struct SpawnConfig {
     pub legacy_park: Option<LegacyPark>,
+    pub assigned_branch_only: bool,
     pub model: String,
     /// Control-plane execution incarnation. Returned on terminal signals so a
     /// delayed old supervisor cannot clobber a replacement.
@@ -382,6 +453,7 @@ impl Default for SpawnConfig {
     fn default() -> Self {
         Self {
             legacy_park: None,
+            assigned_branch_only: false,
             model: "sonnet".to_string(),
             execution_generation: None,
             effort: None,

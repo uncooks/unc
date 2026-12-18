@@ -1,3 +1,6 @@
+import { restoreRuntimeRelayError } from "@/server/replica/runtime";
+import { CommandAckLostError } from "@/server/runtime/command-errors";
+import { parkOrdinary, queuedWake } from "../helpers/parked-execution";
 import { seedVerifiedGitTaskAgents, FIXTURE_GIT_ROUTE } from "../helpers/verified-git-execution";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { fullGitShaSchema } from "@/server/db/json-types";
@@ -47,6 +50,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import {
   agents,
+  artifacts,
   roles,
   accountIntegrations,
   spawnCredentialWitnesses,
@@ -526,6 +530,50 @@ async function dispatchOnlySpawnChild(db: AppDb, taskId: string) {
   return dispatchRuntimeSpawnEffectById(db, children[0]?.id ?? "");
 }
 
+async function replayParkReceipt(
+  db: AppDb,
+  runtimeId: string,
+  id: number,
+  worktreePath: string,
+  incarnation: string,
+) {
+  const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+  const { identifiedRuntimeSignal, testSignalContext, TEST_STREAM_EPOCH } =
+    await import("../helpers/runtime-signal");
+  const authority = sessionAuthority(runtimeId, "spawn-repair-connection", 1);
+  // Project the exact ActiveAgents successor and advance its stream high-water.
+  await setRuntimeStateStream(db, runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 4 });
+  await db.update(agents).set({ state: "idle", pid: 5000 }).where(eq(agents.id, id));
+  await settleRuntimeSpawnEffectsFromEvidence(db, {
+    agentId: id,
+    runtimeId,
+    executionGeneration: 0,
+    spawnIncarnationId: incarnation,
+  });
+  for (const stale of [true, false]) {
+    await handleRuntimeSignal(
+      identifiedRuntimeSignal({
+        type: "AgentSpawned",
+        agentId: String(id),
+        executionGeneration: 0,
+        spawnIncarnationId: stale ? crypto.randomUUID() : incarnation,
+        worktreePath,
+        pid: 5100,
+        turnEpoch: 0,
+        stateSequence: stale ? 1 : 2,
+      }),
+      testSignalContext({
+        runtimeId,
+        connectionId: authority.connectionId,
+        signalId: crypto.randomUUID(),
+        sessionAuthority: authority,
+      }),
+    );
+    const [row] = await db.select().from(agents).where(eq(agents.id, id));
+    expect(row?.pid).toBe(5000);
+    expect(row?.executionRepo && "legacyPark" in row.executionRepo).toBe(stale);
+  }
+}
 async function exerciseParkedSiblings(
   db: AppDb,
   f: ScaffoldResult,
@@ -632,8 +680,37 @@ async function exerciseParkedSiblings(
   await launch(second.id, second.incarnation);
 }
 
-describe("legacy validator resume", () => {
+describe("legacy parked resume", () => {
   const cases = [
+    "wake",
+    "queued",
+    "missing-wake",
+    "broken-wake",
+    "unknown-wake",
+    "cross-first",
+    "cross-second",
+    "cross-revoked",
+    "ordinary",
+    "cleaned",
+    "after-mark",
+    "reply-lost",
+    "pin",
+    "cleanup-ack",
+    "claude",
+    "rotated",
+    "provisional",
+    "coordinator",
+    "initial",
+    "adopt",
+    "moved",
+    "unresolved",
+    "trailing",
+    "notices",
+    "pr-only",
+    "pr-wrong",
+    "no-id",
+    "drift",
+    "joint",
     "valid",
     "default-port",
     "ordered-wakes",
@@ -706,11 +783,96 @@ describe("legacy validator resume", () => {
           coverage: [{ repoId: "17", key: "o/pinned", fullName: "o/pinned" }],
         });
         const sha = fullGitShaSchema.parse("a".repeat(40));
+        const failParkedLaunch = async (
+          witness: typeof spawnCredentialWitnesses.$inferSelect,
+          failure: {
+            error: string;
+            errorClass: "permanent" | "auth_rejected";
+            failedRepoUrl?: string;
+          },
+        ) => {
+          const { handleRuntimeSignal } = await import("@/server/runtime/signals");
+          const { identifiedRuntimeSignal, testSignalContext, TEST_STREAM_EPOCH } =
+            await import("../helpers/runtime-signal");
+          const authority = sessionAuthority(rt.id, "spawn-repair-connection", 1);
+          await setRuntimeStateStream(db, rt.id, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
+          await handleRuntimeSignal(
+            identifiedRuntimeSignal({
+              type: "SpawnFailed",
+              agentId: String(id),
+              executionGeneration: witness.generation,
+              spawnIncarnationId: witness.incarnation,
+              ...failure,
+            }),
+            testSignalContext({
+              runtimeId: rt.id,
+              connectionId: authority.connectionId,
+              signalId: crypto.randomUUID(),
+              sessionAuthority: authority,
+            }),
+          );
+        };
+        const reissue = async (
+          witness: typeof spawnCredentialWitnesses.$inferSelect | undefined,
+          childId: string,
+        ) => {
+          if (!witness) throw new Error("Missing parked credential witness");
+          const expiresAt = new Date(0).toISOString();
+          const expiry = witness.repoExpiries[0];
+          if (!expiry?.remote) throw new Error("Missing main credential");
+          expiry.expiresAt = expiresAt;
+          expiry.remote.witness.expiresAt = expiresAt;
+          await db
+            .update(spawnCredentialWitnesses)
+            .set({ repoExpiries: witness.repoExpiries })
+            .where(eq(spawnCredentialWitnesses.commandId, witness.commandId));
+          await failParkedLaunch(witness, {
+            error: "history clone rejected",
+            errorClass: "auth_rejected",
+            failedRepoUrl: effectiveRepoUrl,
+          });
+          const [retry] = await spawnChildren(db, f.taskId);
+          expect(retry).toMatchObject({ state: "pending", attemptState: null });
+          expect(retry?.spawnIncarnationId).not.toBe(witness.incarnation);
+          await runEffectSweep(db, { effectIds: [childId] });
+          return retry;
+        };
         // A cached ID on a URL-only success cannot attest a deleted branch.
         const { envelope } = await sealTestSecret(db, f.accountId, "test-token");
+        const ordinary = [
+          "wake",
+          "queued",
+          "missing-wake",
+          "broken-wake",
+          "unknown-wake",
+          "cross-first",
+          "cross-second",
+          "cross-revoked",
+          "ordinary",
+          "cleaned",
+          "after-mark",
+          "reply-lost",
+          "pin",
+          "cleanup-ack",
+          "claude",
+          "rotated",
+          "provisional",
+          "coordinator",
+          "initial",
+          "adopt",
+          "moved",
+          "unresolved",
+          "trailing",
+          "notices",
+          "pr-only",
+          "pr-wrong",
+          "no-id",
+          "drift",
+          "joint",
+        ].includes(mode);
         const published = "b".repeat(40);
         for (const kind of ["verified", "cached", "wrong-owner"]) {
-          if (mode === "ordered-wakes") continue;
+          if (mode === "ordered-wakes" || ordinary) continue;
           if (mode === "missing" && kind === "verified") continue;
           if (mode !== "conflict" && kind === "wrong-owner") continue;
           const owner = {
@@ -778,7 +940,7 @@ describe("legacy validator resume", () => {
           baseBranch: "main",
           deliveryCode: "required",
           remoteId: remote.id,
-          ...(mode === "missing"
+          ...(mode === "missing" || mode.startsWith("pr-") || mode === "no-id"
             ? {}
             : {
                 codeTarget: {
@@ -788,7 +950,8 @@ describe("legacy validator resume", () => {
                   initialHeadSha: sha,
                   repository: { forgeRepoId: "17", repoUrl, provider: "github" as const },
                 },
-                codeTargetRemoteHeadSha: sha,
+                codeTargetRemoteHeadSha: mode === "initial" ? null : sha,
+                codeTargetAdoptFromSha: mode === "adopt" ? sha : null,
                 codeTargetEpoch: 1,
               }),
         });
@@ -802,6 +965,551 @@ describe("legacy validator resume", () => {
           gitProvider: "github",
           readOnly: false,
         } as const;
+        if (ordinary) {
+          if (
+            [
+              "wake",
+              "queued",
+              "missing-wake",
+              "broken-wake",
+              "unknown-wake",
+              "cross-first",
+              "cross-second",
+              "cross-revoked",
+            ].includes(mode)
+          ) {
+            const id = f.coordinator.id;
+            const prior = await parkOrdinary(
+              db,
+              f.taskId,
+              id,
+              rt.id,
+              "feature",
+              bucket,
+              snapshot,
+              "wake",
+            );
+            const { child, parent } = await queuedWake(db, f.taskId, id);
+            if (!parent) throw new Error("Missing repair");
+            // v35 committed this child and repair result without enriching the scalar owner.
+            if (mode !== "wake")
+              await db.update(agents).set({ executionRepo: snapshot }).where(eq(agents.id, id));
+            if (mode === "missing-wake") await updateTaskPolicy(db, f.taskId, { remoteId: null });
+            if (mode === "broken-wake")
+              await db
+                .update(taskEffects)
+                .set({ result: null })
+                .where(eq(taskEffects.id, parent.id));
+            if (mode === "unknown-wake")
+              await db
+                .update(taskEffects)
+                .set({
+                  state: "ambiguous",
+                  attemptState: "dispatched",
+                  dispatchedAt: new Date(),
+                  ambiguousAt: new Date(),
+                })
+                .where(eq(taskEffects.id, child.id));
+            const claimRows = () =>
+              db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.targetAgentId, id));
+            const beforeClaims = await claimRows();
+            const sendWake = async (afterRuntimeDispatchMarked?: () => Promise<void>) => {
+              await runEffectSweep(db, { effectIds: [child.id], afterRuntimeDispatchMarked });
+              const [after] = await db
+                .select()
+                .from(taskEffects)
+                .where(eq(taskEffects.id, child.id));
+              const command = vi
+                .mocked(sendRuntimeCommand)
+                .mock.calls.map((c) => c[1])
+                .find((c) => c.type === "SpawnAgent" && c.agentId === String(id));
+              if (mode === "broken-wake" || mode === "missing-wake") {
+                expect(after).toMatchObject({
+                  state: "dead",
+                  lastError:
+                    "Parked checkout cannot start: its original repository or execution could not be verified",
+                });
+                expect((await db.select().from(agents).where(eq(agents.id, id)))[0]).toMatchObject({
+                  errorType: "spawn_failed",
+                  executionRepo: snapshot,
+                  worktreePath: bucket + id,
+                  turnIncarnationId: child.spawnIncarnationId,
+                });
+                expect(await claimRows()).toEqual(beforeClaims);
+                expect(command).toBeUndefined();
+                expect(after?.dispatchedAt).toBeNull();
+                return;
+              }
+              expect(command, after?.lastError ?? "missing wake").toMatchObject({
+                type: "SpawnAgent",
+                spawnIncarnationId: child.spawnIncarnationId,
+                gitConfig: {
+                  legacyPark: {
+                    spawnIncarnationId: prior,
+                    executionGeneration: 0,
+                    wakeGeneration: 1,
+                    localBranch: { branch: "feature", headSha: "e".repeat(40) },
+                  },
+                },
+              });
+              const [witness] = await db
+                .select()
+                .from(spawnCredentialWitnesses)
+                .where(eq(spawnCredentialWitnesses.effectId, child.id));
+              expect(witness?.repoExpiries[0]?.legacyPark).toEqual({
+                frozenRepoUrl: repoUrl,
+                runtimeId: rt.id,
+                executionGeneration: 0,
+                spawnIncarnationId: prior,
+                worktreePath: bucket + id,
+                publishedHeads: [],
+              });
+              return command;
+            };
+            if (mode.startsWith("cross-") || mode === "unknown-wake") {
+              const other = await scaffoldTask(db, {
+                accountId: f.accountId,
+                userId: f.userId,
+                withWorker: true,
+                workerState: "unknown",
+              });
+              if (!other.worker) throw new Error("Missing sibling");
+              const otherRemote = await db.transaction((tx) =>
+                insertProjectRemote(tx, {
+                  accountId: f.accountId,
+                  projectId: other.projectId,
+                  defaultBranch: "main",
+                  state: "attached",
+                  gitProvider: "github",
+                  origin: "https://github.com",
+                  name: "other",
+                  repoUrl,
+                  forgeRepoId: "17",
+                }),
+              );
+              const [pinned] = await db.select().from(tasks).where(eq(tasks.id, f.taskId));
+              await updateTaskPolicy(db, other.taskId, {
+                remoteId: otherRemote.id,
+                baseBranch: "main",
+                runtimeId: rt.id,
+                codeTarget: pinned?.codeTarget,
+                codeTargetRemoteHeadSha: sha,
+                codeTargetEpoch: 1,
+              });
+              const worker = other.worker.id;
+              await parkOrdinary(
+                db,
+                other.taskId,
+                worker,
+                rt.id,
+                "other",
+                bucket,
+                { ...snapshot, projectId: other.projectId },
+                "ordinary",
+                "f".repeat(40),
+              );
+              if (mode === "cross-revoked") {
+                const connection = await import("@/server/git/remote-connection");
+                const grant = vi
+                  .spyOn(connection, "observeRemoteAutomationAnchor")
+                  .mockResolvedValue(null);
+                onTestFinished(() => {
+                  grant.mockRestore();
+                });
+              }
+              if (mode === "cross-second")
+                expect(await sendWake()).toMatchObject({
+                  gitConfig: {
+                    legacyPark: {
+                      siblings: [{ agentId: String(worker), headSha: "f".repeat(40) }],
+                    },
+                  },
+                });
+              const before = await db.select().from(agents).where(eq(agents.id, id));
+              const wakeBefore = await db
+                .select()
+                .from(taskEffects)
+                .where(eq(taskEffects.id, child.id));
+              await dispatchManualAgentSpawn(db, {
+                taskId: other.taskId,
+                agentId: worker,
+                executionGeneration: 0,
+              });
+              expect(await db.select().from(agents).where(eq(agents.id, id))).toEqual(before);
+              expect(
+                await db.select().from(taskEffects).where(eq(taskEffects.id, child.id)),
+              ).toEqual(wakeBefore);
+              const command = vi
+                .mocked(sendRuntimeCommand)
+                .mock.calls.map((c) => c[1])
+                .find((c) => c.type === "SpawnAgent" && c.agentId === String(worker));
+              if (mode === "unknown-wake" || mode === "cross-revoked") {
+                expect(command).toMatchObject({
+                  gitConfig: { legacyPark: { localBranch: { branch: "other" } } },
+                });
+                expect(command).not.toHaveProperty("gitConfig.legacyPark.siblings");
+                return;
+              }
+              expect(command).toMatchObject({
+                gitConfig: {
+                  legacyPark: {
+                    siblings: [
+                      { agentId: String(id), spawnIncarnationId: prior, headSha: "e".repeat(40) },
+                    ],
+                  },
+                },
+              });
+              if (mode === "cross-second") return;
+              if (command?.type !== "SpawnAgent") throw new Error("Missing sibling");
+              const sent = await sendWake(() =>
+                replayParkReceipt(db, rt.id, worker, bucket + worker, command.spawnIncarnationId),
+              );
+              expect(sent).toHaveProperty("gitConfig.legacyPark.siblings");
+              return;
+            }
+            await sendWake();
+            return;
+          }
+          const coord = ["coordinator", "initial", "adopt", "moved", "drift"].includes(mode);
+          const target = coord ? f.coordinator.id : id;
+          const branch = coord && mode !== "moved" ? "feature" : "task/worker";
+          const prior = await parkOrdinary(
+            db,
+            f.taskId,
+            target,
+            rt.id,
+            branch,
+            bucket,
+            snapshot,
+            mode,
+          );
+          const sessionId = crypto.randomUUID();
+          if (mode === "provisional" || mode === "claude") {
+            if (mode === "provisional")
+              await db
+                .update(runtimes)
+                .set({
+                  availableAdapters: [
+                    { id: "codex", name: "Codex", models: [{ id: "gpt-5.5", efforts: [] }] },
+                  ],
+                })
+                .where(eq(runtimes.id, rt.id));
+            await db
+              .update(agents)
+              .set({
+                sessionId,
+                sessionProvisional: true,
+                agentConfig:
+                  mode === "claude"
+                    ? { type: "claude", model: "opus" }
+                    : { type: "codex", model: "gpt-5.5" },
+              })
+              .where(eq(agents.id, target));
+          }
+          if (mode.startsWith("pr-") || mode === "no-id")
+            await db.insert(artifacts).values({
+              id: ulid(),
+              type: "pr",
+              taskId: f.taskId,
+              projectId: f.projectId,
+              prNumber: 5,
+              prUrl: `https://github.com/o/${mode === "pr-wrong" ? "other" : "pinned"}/pull/5`,
+              refData:
+                mode === "no-id"
+                  ? {}
+                  : { repository: { host: "github.com", provider: "github", forgeRepoId: "17" } },
+            });
+          if (["joint", "cleaned", "after-mark", "reply-lost"].includes(mode))
+            await parkOrdinary(
+              db,
+              f.taskId,
+              f.coordinator.id,
+              rt.id,
+              "feature",
+              bucket,
+              snapshot,
+              mode,
+              "f".repeat(40),
+            );
+          await db
+            .update(projects)
+            .set({ defaultBranch: "unrelated" })
+            .where(eq(projects.id, f.projectId));
+          const clean = async () => {
+            await db
+              .update(agents)
+              .set({ workspaceCleanedAt: new Date(), executionRepo: null })
+              .where(eq(agents.id, f.coordinator.id));
+          };
+          if (mode === "cleaned") await clean();
+          if (mode === "pin") {
+            await updateTaskPolicy(db, f.taskId, { remoteId: null });
+            await armAgentSpawnRepairInTransaction(db, {
+              taskId: f.taskId,
+              agentId: target,
+              executionGeneration: 0,
+              restartBudget: "manual_reset",
+            });
+            await sweepClaims(db);
+            expect(await spawnChildren(db, f.taskId)).toHaveLength(0);
+            expect((await db.select().from(agents).where(eq(agents.id, target)))[0]).toMatchObject({
+              turnIncarnationId: prior,
+              executionRepo: snapshot,
+            });
+            await updateTaskPolicy(db, f.taskId, { remoteId: remote.id });
+          }
+          const request = await armAgentSpawnRepairInTransaction(db, {
+            taskId: f.taskId,
+            agentId: target,
+            executionGeneration: 0,
+            restartBudget: "manual_reset",
+          });
+          if (!request) throw new Error("Missing request");
+          await sweepClaims(db);
+          const [child] = await spawnChildren(db, f.taskId);
+          if (
+            ["pr-wrong", "no-id", "initial", "adopt", "moved", "unresolved", "trailing"].includes(
+              mode,
+            )
+          ) {
+            expect(child).toBeUndefined();
+            const [unchanged] = await db.select().from(agents).where(eq(agents.id, target));
+            expect(unchanged).toMatchObject({ turnIncarnationId: prior, executionRepo: snapshot });
+            return;
+          }
+          if (!child)
+            throw new Error(
+              "No child: " + JSON.stringify((await claims(db, f.taskId)).map((c) => c.lastError)),
+            );
+          if (coord)
+            expect(child.payload).toMatchObject({ codeTargetLaunch: { mode: "preserve", branch } });
+          if (mode === "joint")
+            await db.update(roles).set({ isValidator: true }).where(eq(roles.id, f.workerRoleId));
+          if (mode === "rotated") {
+            const claims = () =>
+              db
+                .select()
+                .from(pendingAgentInputs)
+                .where(eq(pendingAgentInputs.targetAgentId, target));
+            const before = await claims();
+            await db.update(agents).set({ executionRepo: snapshot }).where(eq(agents.id, target));
+            await runEffectSweep(db, { effectIds: [child.id] });
+            const [after] = await spawnChildren(db, f.taskId);
+            expect(await claims()).toEqual(before);
+            expect(after).toMatchObject({
+              state: "dead",
+              lastError:
+                "Parked checkout cannot start: its original repository or execution could not be verified",
+            });
+            expect((await db.select().from(agents).where(eq(agents.id, target)))[0]).toMatchObject({
+              errorType: "spawn_failed",
+              worktreePath: bucket + target,
+            });
+            expect(after).toMatchObject({
+              id: child.id,
+              dispatchedAt: null,
+              spawnIncarnationId: child.spawnIncarnationId,
+            });
+            expect(
+              vi.mocked(sendRuntimeCommand).mock.calls.some((c) => c[1].type === "SpawnAgent"),
+            ).toBe(false);
+            expect((await db.select().from(agents).where(eq(agents.id, target)))[0]).toMatchObject({
+              executionRepo: snapshot,
+              turnIncarnationId: child.spawnIncarnationId,
+            });
+            return;
+          }
+          const sent = vi.fn();
+          vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+            const result = await acceptRuntimeCommand(...args).catch((error) => {
+              if (
+                mode === "reply-lost" &&
+                error instanceof Error &&
+                error.name === "RetiredParkSiblingError"
+              )
+                throw new CommandAckLostError({
+                  message: "relay response lost",
+                  runtimeId: rt.id,
+                  commandId: String(args[4]),
+                  commandType: "SpawnAgent",
+                  dispatchedAt: new Date(),
+                });
+              if (mode === "after-mark" && error instanceof Error)
+                throw restoreRuntimeRelayError(error);
+              throw error;
+            });
+            if (mode === "cleanup-ack" && !sent.mock.calls.length) {
+              sent("rejected");
+              throw new CommandAckRejectedError(
+                String(args[4]),
+                "busy",
+                "workspace_cleanup_in_progress",
+              );
+            }
+            sent(args[1]);
+            return result;
+          });
+          await runEffectSweep(db, {
+            effectIds: [child.id],
+            afterRuntimeDispatchMarked: async () => {
+              if (mode === "after-mark" || mode === "reply-lost") await clean();
+              if (mode === "drift")
+                await db.update(agents).set({ branchName: "other" }).where(eq(agents.id, target));
+            },
+          });
+          const [outcome] = await spawnChildren(db, f.taskId);
+          const [witness] = await db
+            .select()
+            .from(spawnCredentialWitnesses)
+            .where(eq(spawnCredentialWitnesses.effectId, child.id));
+          expect(
+            witness?.repoExpiries[0]?.legacyPark,
+            outcome?.lastError ?? "missing witness",
+          ).toEqual({
+            runtimeId: rt.id,
+            frozenRepoUrl: repoUrl,
+            worktreePath: bucket + target,
+            spawnIncarnationId: prior,
+            executionGeneration: 0,
+            publishedHeads: [],
+          });
+          if (mode === "reply-lost") {
+            expect(sent).not.toHaveBeenCalled();
+            expect(outcome?.dispatchedAt).toBeInstanceOf(Date);
+            expect(outcome).toMatchObject({
+              state: "ambiguous",
+              attemptState: "dispatched",
+
+              dispatchConnectionSeq: 1,
+            });
+            return;
+          }
+          if (mode === "cleanup-ack") {
+            expect(outcome).toMatchObject({ state: "pending", dispatchedAt: null });
+            await db
+              .update(taskEffects)
+              .set({ availableAt: new Date(0) })
+              .where(eq(taskEffects.id, child.id));
+            await runEffectSweep(db, {
+              effectIds: [child.id],
+              now: await effectRetryClock(db, { effectIds: [child.id] }),
+            });
+            expect(sent.mock.calls[1]?.[0]).toHaveProperty(
+              "gitConfig.legacyPark.spawnIncarnationId",
+              prior,
+            );
+            return;
+          }
+          if (mode === "cleaned" || mode === "after-mark") {
+            expect(sent).toHaveBeenCalledTimes(1);
+            expect(sent.mock.calls[0]?.[0]).not.toHaveProperty("gitConfig.legacyPark.siblings");
+          }
+          if (mode === "drift") {
+            expect(sent).not.toHaveBeenCalled();
+            return;
+          }
+          expect(sent.mock.calls[0]?.[0]).toMatchObject({
+            type: "SpawnAgent",
+            gitConfig: {
+              repoUrl,
+              assignedBranchOnly: true,
+              worktree: { type: "Branch", branch, parentBranch: "main" },
+              legacyPark: {
+                spawnIncarnationId: prior,
+                publishedHeads: [],
+                localBranch: { branch, ...(mode === "notices" ? {} : { headSha: "e".repeat(40) }) },
+                ...(mode === "joint"
+                  ? {
+                      siblings: [
+                        {
+                          agentId: String(f.coordinator.id),
+                          branch: "feature",
+                          headSha: "f".repeat(40),
+                        },
+                      ],
+                    }
+                  : {}),
+              },
+            },
+          });
+          if (mode === "provisional" || mode === "claude") {
+            expect(sent.mock.calls[0]?.[0]).toMatchObject({
+              adapterType: mode === "claude" ? "claude" : "codex",
+              sessionId,
+              sessionResumePolicy: "required",
+            });
+            if (!witness) throw new Error("Missing parked credential witness");
+            await failParkedLaunch(witness, {
+              error:
+                mode === "claude"
+                  ? "Claude resume could not be verified"
+                  : "codex session establish: thread/resume returned a different thread",
+              errorClass: "permanent",
+            });
+            const [failed] = await db.select().from(agents).where(eq(agents.id, id));
+            expect(failed).toMatchObject({
+              sessionProvisional: true,
+              state: "errored",
+              sessionId,
+              executionRepo: { legacyPark: { spawnIncarnationId: prior, localBranch: { branch } } },
+            });
+            await dispatchManualAgentSpawn(db, {
+              agentId: id,
+              taskId: f.taskId,
+              executionGeneration: witness.generation,
+            });
+            expect(sent.mock.calls[1]?.[0]).toMatchObject({
+              type: "SpawnAgent",
+              adapterType: mode === "claude" ? "claude" : "codex",
+              sessionId,
+              sessionResumePolicy: "required",
+              gitConfig: { legacyPark: { spawnIncarnationId: prior, localBranch: { branch } } },
+            });
+          }
+          if (mode === "joint") {
+            const retry = await reissue(witness, child.id);
+            expect(sent.mock.calls[1]?.[0]).toMatchObject({
+              type: "SpawnAgent",
+              spawnIncarnationId: retry?.spawnIncarnationId,
+              gitConfig: {
+                assignedBranchOnly: true,
+                legacyPark: {
+                  spawnIncarnationId: prior,
+                  localBranch: { branch, headSha: "e".repeat(40) },
+                  siblings: [{ agentId: String(f.coordinator.id), headSha: "f".repeat(40) }],
+                },
+              },
+            });
+          }
+          if (mode === "ordinary") {
+            await replayParkReceipt(
+              db,
+              rt.id,
+              target,
+              bucket + target,
+              child.spawnIncarnationId ?? "",
+            );
+            await db
+              .update(agents)
+              .set({ state: "unknown", pid: null })
+              .where(eq(agents.id, target));
+            await dispatchManualAgentSpawn(db, {
+              agentId: target,
+              taskId: f.taskId,
+              executionGeneration: 0,
+            });
+            expect(sent.mock.calls[1]?.[0]).toMatchObject({
+              type: "SpawnAgent",
+              gitConfig: { assignedBranchOnly: true },
+            });
+            expect(sent.mock.calls[1]?.[0]).not.toHaveProperty("gitConfig.legacyPark");
+          }
+          if (mode === "notices")
+            expect(sent.mock.calls[0]?.[0]).not.toHaveProperty(
+              "gitConfig.legacyPark.localBranch.headSha",
+            );
+          return;
+        }
         if (mode === "ordered-wakes") {
           await exerciseParkedSiblings(db, f, rt.id, bucket, snapshot, effectiveRepoUrl);
           return;
@@ -855,6 +1563,8 @@ describe("legacy validator resume", () => {
         }
         const [child] = children;
         if (!child) throw new Error("Missing runtime spawn child");
+        if (mode === "default-port")
+          await db.update(roles).set({ isValidator: false }).where(eq(roles.id, f.workerRoleId));
         const park = {
           frozenRepoUrl: repoUrl,
           executionGeneration: 0,
@@ -903,42 +1613,9 @@ describe("legacy validator resume", () => {
           });
         else expect(sent).not.toHaveBeenCalled();
         if (mode === "default-port") {
-          if (!witness) throw new Error("Missing parked credential witness");
-          const { handleRuntimeSignal } = await import("@/server/runtime/signals");
-          const { identifiedRuntimeSignal, testSignalContext, TEST_STREAM_EPOCH } =
-            await import("../helpers/runtime-signal");
-          const expiresAt = new Date(0).toISOString();
-          const expiry = witness.repoExpiries[0];
-          if (!expiry?.remote) throw new Error("Missing main credential");
-          expiry.expiresAt = expiresAt;
-          expiry.remote.witness.expiresAt = expiresAt;
-          await db
-            .update(spawnCredentialWitnesses)
-            .set({ repoExpiries: witness.repoExpiries })
-            .where(eq(spawnCredentialWitnesses.commandId, witness.commandId));
-          const authority = sessionAuthority(rt.id, "spawn-repair-connection", 1);
-          await setRuntimeStateStream(db, rt.id, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
-          await handleRuntimeSignal(
-            identifiedRuntimeSignal({
-              type: "SpawnFailed",
-              agentId: String(id),
-              executionGeneration: witness.generation,
-              spawnIncarnationId: witness.incarnation,
-              error: "history clone rejected",
-              errorClass: "auth_rejected",
-              failedRepoUrl: effectiveRepoUrl,
-            }),
-            testSignalContext({
-              runtimeId: rt.id,
-              connectionId: authority.connectionId,
-              signalId: crypto.randomUUID(),
-              sessionAuthority: authority,
-            }),
-          );
-          const [retry] = await spawnChildren(db, f.taskId);
-          expect(retry).toMatchObject({ state: "pending", attemptState: null });
-          expect(retry?.spawnIncarnationId).not.toBe(witness.incarnation);
-          await runEffectSweep(db, { effectIds: [child.id] });
+          expect(sent.mock.calls[0]?.[0]).not.toHaveProperty("gitConfig.assignedBranchOnly");
+          const retry = await reissue(witness, child.id);
+          expect(sent.mock.calls[1]?.[0]).not.toHaveProperty("gitConfig.assignedBranchOnly");
           expect(sent.mock.calls[1]?.[0]).toMatchObject({
             type: "SpawnAgent",
             spawnIncarnationId: retry?.spawnIncarnationId,

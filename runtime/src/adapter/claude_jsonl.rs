@@ -161,10 +161,14 @@ pub fn project_dir_for(working_dir: &std::path::Path) -> PathBuf {
 /// Historical cwd evidence must be hashed literally, even if a pathname now
 /// resolves to a different directory or to a different mounted repository.
 pub(crate) fn project_dir_for_exact_cwd(cwd: &std::path::Path) -> PathBuf {
+    project_dir_in(claude_config_dir(), cwd)
+}
+
+pub(crate) fn project_dir_in(config_dir: PathBuf, cwd: &Path) -> PathBuf {
     // Claude CLI replaces '/', '.' AND '_' with '-' when hashing the cwd.
     // Verified empirically against real JSONL directories.
     let hash = cwd.to_string_lossy().replace(['/', '.', '_'], "-");
-    claude_config_dir().join("projects").join(hash)
+    config_dir.join("projects").join(hash)
 }
 
 /// Return the JSONL path for a given working directory and session id.
