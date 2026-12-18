@@ -8760,6 +8760,67 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
 
+  async function linkDesignation(f: Fixture, request: string, designationId: string) {
+    await writer.query(
+      `with src as (
+      insert into integration_inbox(account_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+      values($1,'gitlab','source','trigger','hash','provider_state_fact','gitlab.mr','{}','{}','{"target":{"number":7}}','{}',now()) returning id,account_id),
+      link as (insert into integration_inbox_deliveries(inbox_id,account_id,task_id,status,decision,settled_at,due_at)
+        select id,account_id,$2,'settled','created',now(),null from src returning id)
+      update tasks set inbox_delivery_id=link.id,code_target_remote_head_sha=$3,
+        code_target=jsonb_build_object('kind','trigger_pr_head','branch','b1','baseBranch','main','initialHeadSha',$3::text,
+        'repository',jsonb_build_object('provider','gitlab','forgeRepoId','41','repoUrl',$4::text)) from link where tasks.id=$2`,
+      [accountId, f.taskId, sha, GITLAB_REPO],
+    );
+    await writer.query(
+      `update integration_inbox i set payload=i.payload || jsonb_build_object('artifactId',null,'designationId',$2::text)
+      from integration_inbox_deliveries d where d.id=$1 and d.inbox_id=i.id`,
+      [request, designationId],
+    );
+  }
+
+  it("bounded Forge MR refusal opens only possible target readers on the same credential", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture("gitlab");
+    await f.push(sha);
+    const { instrumentPostgresPool } = await import("../helpers/postgres");
+    const selection = (q: string) =>
+      /AS id FROM "forge_ci_head_states".*account_id.*IS NOT NULL OR/i.test(q);
+    const recorder = instrumentPostgresPool(reader.db.$client, { captureParameters: selection });
+    f.hooks.denyMr = true;
+    try {
+      recorder.start();
+      expect(await f.run()).toMatchObject({ retryLastError: "external_cause_blocked" });
+    } finally {
+      recorder.stop();
+      recorder.restore();
+    }
+    expect(f.sends).toEqual(["getPullRequestTarget"]);
+    const query = recorder.queries.find((q) => selection(q.sql));
+    if (!query) throw Error("missing access propagation");
+    const candidates = () => writer.query(query.sql, query.parameters);
+    await writer.query("update forge_ci_head_states set due_at=now() where id=$1", [f.id]);
+    expect(await candidates()).toEqual([{ id: f.id }]);
+    const request = await armFixtureRequest(f);
+    const { publication } = await f.attempt();
+    await writer.query("update artifacts set ref_data=ref_data-'providerId' where id=$1", [
+      f.artifactId,
+    ]);
+    expect(await candidates()).toEqual([]);
+    await f.db.delete(artifacts).where(eq(artifacts.id, f.artifactId));
+    await f.db.delete(resultAttemptPublications);
+    expect(await candidates()).toEqual([]);
+    await f.db.insert(resultAttemptPublications).values(publication);
+    await linkDesignation(f, request, publication.id);
+    expect(await candidates()).toEqual([{ id: f.id }]);
+    await writer.query(
+      `update integration_inbox i set access_target=jsonb_set(i.access_target,'{frozen,status}','"retargeted"')
+      from integration_inbox_deliveries d where d.id=$1 and d.inbox_id=i.id`,
+      [request],
+    );
+    expect(await candidates()).toEqual([]);
+  });
+
   it("bounded Forge reached access refusal excludes other repositories", async () => {
     vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const f = await pinnedFixture();
@@ -10601,22 +10662,7 @@ describePostgres("account Git PAT authority races", () => {
       await f.activate();
       const { publication } = await f.attempt();
       const request = await armFixtureRequest(f);
-      await writer.query(
-        `with src as (
-      insert into integration_inbox(account_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
-      values($1,'gitlab','source','trigger','hash','provider_state_fact','gitlab.mr','{}','{}','{"target":{"number":7}}','{}',now()) returning id,account_id),
-      link as (insert into integration_inbox_deliveries(inbox_id,account_id,task_id,status,decision,settled_at,due_at)
-        select id,account_id,$2,'settled','created',now(),null from src returning id)
-      update tasks set inbox_delivery_id=link.id,code_target_remote_head_sha=$3,
-        code_target=jsonb_build_object('kind','trigger_pr_head','branch','b1','baseBranch','main','initialHeadSha',$3::text,
-        'repository',jsonb_build_object('provider','gitlab','forgeRepoId','41','repoUrl',$4::text)) from link where tasks.id=$2`,
-        [accountId, f.taskId, sha, GITLAB_REPO],
-      );
-      await writer.query(
-        `update integration_inbox i set payload=i.payload || jsonb_build_object('artifactId',null,'designationId',$2::text)
-      from integration_inbox_deliveries d where d.id=$1 and d.inbox_id=i.id`,
-        [request, publication.id],
-      );
+      await linkDesignation(f, request, publication.id);
       await writer.query(
         "update integration_inbox_deliveries set due_at=now()+interval '1 hour' where id=$1",
         [request],

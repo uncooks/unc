@@ -313,9 +313,21 @@ function branchAtHeadSql(sha: string | SQL) {
   )`;
 }
 
-function witnessSql(sha: string | SQL, participant: SQL, retention: boolean) {
+function designationDisplaced(taskId: SQL, id: SQL, sha: string | SQL) {
+  return sql`exists(select 1 from integration_inbox i where i.task_id=${taskId} and i.connection_key='forge_machine:request:v1'
+     and i.payload->>'designationId'=${id} and i.payload->>'sha'=${sha}
+     and (i.access_target#>>'{frozen,gitlabCiProof,status}'='displaced' or i.access_target#>>'{frozen,status}' in ('advanced','retargeted')))`;
+}
+
+function requestWitnessSql(sha: string | SQL, mrOnly: boolean) {
   const pr = sql`EXISTS (SELECT 1 FROM artifacts a WHERE a.task_id=${tasks.id}
     AND (${artifactOnPin} OR ${adoptedGitlabMrHostSql(sql`a`)}=split_part(r.origin,'://',2))
+    ${
+      mrOnly
+        ? sql`AND a.pr_number>0 AND jsonb_typeof(a.ref_data->'providerId')='string'
+       AND a.ref_data->>'providerId' ~ '^[1-9][0-9]{0,19}$'`
+        : sql.empty()
+    }
     AND a.type='pr' AND ${artifactHeadShaSql(sql`a`)}=${sha})`;
   // PRs qualify independently. A local snapshot alone never owns remote work:
   // linked tasks need their designation; unlinked ones can retain a landed
@@ -339,14 +351,43 @@ function witnessSql(sha: string | SQL, participant: SQL, retention: boolean) {
         AND rp.provider=r.git_provider AND rp.submitted_head_sha=${sha}
         AND rp.head_branch=i.snapshot_branch AND rp.head_branch=${tasks.codeTarget}->>'branch'
         AND rp.base_branch=${tasks.codeTarget}->>'baseBranch' AND lower(${tasks.codeTargetRemoteHeadSha})=${sha}
-      ELSE rp.id IS NULL AND (
+        ${
+          mrOnly
+            ? sql`AND rp.provider_pull_request_number>0 AND rp.provider_pull_request_id ~ '^[1-9][0-9]{0,19}$'
+          AND ${tasks.codeTarget}#>>'{repository,forgeRepoId}'=r.forge_repo_id
+          AND ${tasks.codeTarget}#>>'{repository,provider}'='gitlab'
+          AND NOT ${designationDisplaced(sql`${tasks.id}`, sql`rp.id`, sha)}`
+            : sql.empty()
+        }
+      ELSE ${
+        mrOnly
+          ? sql`false`
+          : sql`rp.id IS NULL AND (
         EXISTS (SELECT 1 FROM git_push_requests p WHERE p.task_id=${tasks.id} AND ${pushOnPin}
           AND p.branch=i.snapshot_branch AND lower(p.head_sha)=${sha})
         OR EXISTS (SELECT 1 FROM artifacts a WHERE a.task_id=${tasks.id} AND ${artifactOnPin}
           AND a.type='branch-pushed' AND a.ref_data->>'branch'=i.snapshot_branch
           AND lower(a.ref_data->>'sha')=${sha})
-      ) END)`;
-  return sql`((${retention ? sql`true` : participant} AND (${pr} OR ${attempt})) OR (${participant} AND ${branchAtHeadSql(sha)}))`;
+      )`
+      } END)`;
+  return sql`(${pr} OR ${attempt})`;
+}
+
+// Only participating readers can issue a target read. The locked owner check
+// still proves the publication, current credential and operation.
+export function possibleMrReadSql() {
+  const h = forgeCiHeadStates;
+  return sql`exists(select from project_git_remotes r
+    join tasks on tasks.remote_id=r.id and tasks.project_id=r.project_id
+    join task_states ts on ts.task_id=tasks.id and ts.phase<>'closed'
+    join projects p on p.id=r.project_id and p.account_id=r.account_id and p.canvas_deletion_started_at is null
+    where r.account_id=${h.accountId} and r.project_id=any(${h.projectIds}) and r.state='attached'
+      and r.git_provider='gitlab' and r.forge_repo_id=${h.forgeRepoId} and split_part(r.origin,'://',2)=${h.host}
+      and ${requestWitnessSql(sql`${h.headSha}`, true)})`;
+}
+
+function witnessSql(sha: string | SQL, participant: SQL, retention: boolean) {
+  return sql`((${retention ? sql`true` : participant} AND ${requestWitnessSql(sha, false)}) OR (${participant} AND ${branchAtHeadSql(sha)}))`;
 }
 
 // The fact already names its exact task and attachment. The head-specific
@@ -631,10 +672,9 @@ export async function lockedCiOwners(
             mr: designation.providerPullRequestNumber,
             requestId: designation.providerPullRequestId,
           });
-        const displaced =
-          await tx.execute(sql`select 1 from integration_inbox i where i.task_id=${task.id} and i.connection_key='forge_machine:request:v1'
-     and i.payload->>'designationId'=${designation.id} and i.payload->>'sha'=${sha}
-     and (i.access_target#>>'{frozen,gitlabCiProof,status}'='displaced' or i.access_target#>>'{frozen,status}' in ('advanced','retargeted')) limit 1`);
+        const displaced = await tx.execute(
+          sql`select 1 where ${designationDisplaced(sql`${task.id}`, sql`${designation.id}`, sha)}`,
+        );
         if (displaced.rows.length) {
           if (witness) witness.displaced = true;
           if ("provider" in scope) continue;
