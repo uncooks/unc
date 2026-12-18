@@ -16,12 +16,14 @@ import { createTRPCClient, TRPCClientError } from "@trpc/client";
 import { observable } from "@trpc/server/observable";
 import type { AppRouter } from "@/server/trpc/router";
 import { trpc } from "@/components/providers";
+import { NOT_CONNECTED_LABEL, REMOTE_NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
 import {
   addRemote,
   readCurrentProject,
   readMoveDestination,
   setDefaultRemote,
   watchRetirement,
+  type ProjectRemote,
 } from "@/lib/project-remote-writes";
 import {
   defaultRepositoryPair,
@@ -1352,7 +1354,7 @@ describe("connection edge during visibility catch-up", () => {
       let primary = "A";
       let ready = true;
       let label = "PAT";
-      const remotes = () =>
+      const taskRemotes = () =>
         ["A", "B"].map((id) => ({
           id,
           name: id,
@@ -1362,7 +1364,31 @@ describe("connection edge during visibility catch-up", () => {
           problem: null,
           webUrl: "https://github.com/org/" + id,
         }));
-      const view = () => ({ projectId, defaultRemoteId: primary, remotes: remotes() });
+      function connection(id: string): ProjectRemote["connection"] {
+        const connected = id !== "A" || ready;
+        return {
+          ready: connected,
+          kind: connected ? "pat" : null,
+          integrationId: connected ? (id === "A" ? "token" : "other-token") : null,
+          label: connected ? (id === "A" ? label : "Other PAT") : NOT_CONNECTED_LABEL,
+          problems: connected
+            ? []
+            : [{ code: "no_credential", message: REMOTE_NO_CREDENTIAL_MESSAGE }],
+          warnings: [],
+          branchRules: "unchecked",
+          sshReady: true,
+        };
+      }
+      const view = () => ({
+        projectId,
+        defaultRemoteId: primary,
+        remotes: ["A", "B"].map((id) => ({
+          id,
+          isDefault: primary === id,
+          state: "attached",
+          connection: connection(id),
+        })),
+      });
       const setup = (pinned: boolean): RepositorySetup => ({
         legacy: false,
         local: false,
@@ -1376,7 +1402,7 @@ describe("connection edge during visibility catch-up", () => {
         },
         remoteId: pinned ? "A" : null,
         baseBranch: pinned ? "release" : null,
-        remotes: remotes(),
+        remotes: taskRemotes(),
       });
       const list = mount(getQueryKey(trpc.projectRemotes.list, account, "query"), () => [view()]);
       const detail = mount(getQueryKey(trpc.projectRemotes.get, owner, "query"), view);
@@ -1406,7 +1432,15 @@ describe("connection edge during visibility catch-up", () => {
         expect(defaultRepositoryPair(choice())?.remoteId).toBe(id);
         expect(savedRepositoryPair(pin())).toEqual({ remoteId: "A", baseBranch: "release" });
       }
-      function expectAccess(allowed: boolean) {
+      function expectAccess(allowed: boolean, connectionLabel: string) {
+        for (const settings of [list()[0], detail()]) {
+          expect(settings?.remotes.find((r) => r.id === "A")?.connection).toMatchObject({
+            ready: allowed,
+            label: connectionLabel,
+            kind: allowed ? "pat" : null,
+            integrationId: allowed ? "token" : null,
+          });
+        }
         expect(coverage().ready).toBe(allowed);
         expect(repositoryAccessProblem(pin(), pin().remoteId)).toBe(allowed ? null : "not_ready");
         expect(hook().canRegister).toBe(allowed);
@@ -1414,7 +1448,7 @@ describe("connection edge during visibility catch-up", () => {
       }
       expectSettings("A");
       expectChoice("A");
-      expectAccess(true);
+      expectAccess(true, "PAT");
 
       if (source === "project signals") {
         const other = mount(
@@ -1423,18 +1457,18 @@ describe("connection edge during visibility catch-up", () => {
         );
         // A concurrent credential change is visible on the write's scoped coverage read.
         expect(coverage().label).toBe("PAT");
-        label = "GitHub App";
+        label = "Team PAT";
         primary = "B";
         await expect(
           setDefaultRemote(trpc.useUtils(), { ...owner, remoteId: "B", version: "v1" }),
         ).resolves.toEqual({ kind: "done" });
         expectSettings("B");
-        expect(coverage().label).toBe("GitHub App");
+        expect(coverage().label).toBe("Team PAT");
         expectChoice("A");
         signal();
         await vi.advanceTimersByTimeAsync(200);
         expectChoice("B");
-        expectAccess(true);
+        expectAccess(true, "Team PAT");
         ready = false;
         signal();
         await vi.advanceTimersByTimeAsync(200);
@@ -1473,7 +1507,7 @@ describe("connection edge during visibility catch-up", () => {
       }
       expectSettings("B");
       expectChoice("B");
-      expectAccess(false);
+      expectAccess(false, "Not connected");
     },
   );
 
