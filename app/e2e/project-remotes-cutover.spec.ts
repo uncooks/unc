@@ -10,9 +10,8 @@ import {
   type FakeRuntime,
 } from "./helpers/fake-runtime";
 import { signInThroughForm } from "./helpers/login";
-import { sealForAccount } from "./helpers/sealed-secrets";
 import { E2E_INSTANCE_ADMIN_EMAIL, openVerificationLink } from "./helpers/seed-auth-user";
-import { openOrgSettings } from "./helpers/sidebar";
+import { openAccountSettings, openOrgSettings } from "./helpers/sidebar";
 import { createForgeWorkflows } from "./helpers/remote-fixtures";
 import { createTrpcClient } from "./helpers/trpc-client";
 
@@ -45,6 +44,7 @@ const FORGE_ORIGIN = "https://github.com";
 /** R1: the repository first-run onboarding verifies with a PAT. */
 const R1 = `${FORGE_ORIGIN}/fixture-pat-owner/onboarding-app`;
 /** R2: the second remote, on the same origin as R3. */
+const SECOND = "production_platform_infrastructure";
 const R2 = `${FORGE_ORIGIN}/fixture-pat-owner/second-remote`;
 /** R3: the repository the selected-projects PAT is granted for. */
 const R3 = `${FORGE_ORIGIN}/fixture-pat-owner/selected-grant`;
@@ -62,7 +62,7 @@ interface LiveRepository {
 const LIVE_REPOSITORIES: ReadonlyMap<string, LiveRepository> = new Map([
   [R1, { gitProvider: "github", repoId: "201", defaultBranch: "main" }],
   [R2, { gitProvider: "github", repoId: "202", defaultBranch: "main" }],
-  [R3, { gitProvider: "github", repoId: "203", defaultBranch: "main" }],
+  [R3, { gitProvider: "github", repoId: "203", defaultBranch: "release" }],
 ]);
 
 /** Pinned (`expectedRepositoryId`) reads and branch checks need these; the fake answers each kind. */
@@ -84,7 +84,9 @@ const commandLog: {
   expectedRepositoryId?: string;
 }[] = [];
 /** Project A of the selected-projects case; the branch case edits its remaining remote. */
-let historyPin: { taskId: string; remoteId: string; integrationId: string } | undefined;
+let historyPin:
+  | { finalTask: string; taskId: string; remoteId: string; integrationId: string }
+  | undefined;
 let grantedProject: string | null = null;
 
 function liveRepository(
@@ -372,6 +374,18 @@ async function orgSettings(page: Page, tab: "projects" | "settings") {
   }
 }
 
+async function openOrganizations(page: Page) {
+  await page.goto("/home");
+  if (variant.endsWith("mobile")) {
+    await page.getByRole("button", { name: /^Open navigation/ }).click();
+    await openAccountSettings(page);
+    await page.getByRole("combobox", { name: "Settings section" }).click();
+    await page.getByRole("option", { name: "Organizations", exact: true }).click();
+  } else await openAccountSettings(page, "organizations");
+  await expect(page.getByTestId("account-create-org-open")).toBeVisible();
+  return page.getByTestId("account-org-row").filter({ hasText: ORG_HANDLE });
+}
+
 async function deletionScreens(page: Page, client: TrpcClient, accountId: string, first: string) {
   const disposable = await createRepoLessProject(page, client, accountId, "disposable");
   for (const accountDeletion of [false, true]) {
@@ -395,6 +409,8 @@ async function deletionScreens(page: Page, client: TrpcClient, accountId: string
       await page.getByTestId("org-delete-confirm-input").fill(ORG_HANDLE);
       await page.getByTestId("org-delete-submit").click();
       await expect(toast(page, "Organization is being deleted")).toBeVisible();
+      const organization = await openOrganizations(page);
+      await expect(organization.getByTestId("account-org-deleting")).toHaveText("Deleting…");
     } else {
       await orgSettings(page, "projects");
       await page.getByTestId(`org-project-delete-${projectId}`).click();
@@ -414,8 +430,7 @@ async function deletionScreens(page: Page, client: TrpcClient, accountId: string
         ),
     ).toHaveLength(1);
     if (accountDeletion) {
-      await page.goto("/home");
-      await expect(page.getByTestId(`sidebar-org-settings-${ORG_HANDLE}`)).toHaveCount(0);
+      await expect(await openOrganizations(page)).toHaveCount(0);
       expect((await client.account.listMine.query()).map((row) => row.id)).not.toContain(accountId);
     } else {
       await orgSettings(page, "projects");
@@ -440,6 +455,16 @@ async function removeRemote(
   name: string,
 ) {
   await client.e2e.runRemoteCleanup.mutate({ ...ref, phase: "registered" });
+  // Cancellation commits before its terminal effects drain. The dialog checks once on open.
+  const version = (
+    await client.projectRemotes.get.query({ accountId: ref.accountId, projectId: ref.projectId })
+  ).version;
+  await expect
+    .poll(
+      async () =>
+        (await client.projectRemotes.removalPreflight.query({ ...ref, version })).blockers,
+    )
+    .toEqual([]);
   await page.getByTestId(`project-remote-remove-${name}`).click();
   await page.getByTestId("project-remote-remove-submit").click();
   await expect(page.getByTestId("project-remote-remove-dialog")).toBeHidden();
@@ -726,16 +751,32 @@ test("Selected PAT coverage, task pins, Forge and removal blockers", async ({ pa
   const projectB = await createRepoLessProject(page, client, accountId, "grant-b");
 
   const grantMark = commandLog.length;
-  const { integrationId: selectedPatId } = await client.accountGitPat.create.mutate(
-    {
-      accountId,
-      gitProvider: "github",
-      repoUrls: [R3, R2],
-      token: await sealForAccount(client, accountId, SELECTED_PAT, FORGE_ORIGIN),
-      access: { mode: "selected_projects", projectIds: [projectA] },
-    },
-    deadline(),
+  const existing = await client.accountGitPat.list.query({ accountId });
+  await openNewProject(page);
+  await page.getByTestId("new-project-repo").fill(R3);
+  await expect(page.getByTestId("new-project-coverage-blocked")).toBeVisible();
+  await page.getByTestId("new-project-coverage-open-integrations").click();
+  await page.getByTestId("settings-add-integration").click();
+  await page.getByTestId("settings-add-git-pat").click();
+  const patForm = page.getByTestId("settings-git-pat-form");
+  await patForm.getByTestId("settings-git-pat-token").fill(SELECTED_PAT);
+  const urls = patForm.getByTestId("settings-git-pat-repo-url");
+  await urls.first().fill(R3);
+  await patForm.getByTestId("settings-git-pat-add-repo").click();
+  await urls.nth(1).fill(R2);
+  await patForm.getByTestId("settings-git-pat-verify").click();
+  await expect(patForm.getByTestId("settings-git-pat-verified")).toContainText(PAT_OWNER.login);
+  await patForm.getByText("grant-a", { exact: true }).click();
+  await expect(patForm.getByTestId("settings-git-pat-add-count")).toContainText("1 of");
+  await patForm.getByTestId("settings-git-pat-submit").click();
+  await expect(patForm).toBeHidden();
+  const added = (await client.accountGitPat.list.query({ accountId })).filter(
+    (pat) => !existing.some((row) => row.id === pat.id),
   );
+  expect(added).toHaveLength(1);
+  const selectedPat = added[0];
+  if (!selectedPat) throw Error("Missing PAT");
+  const selectedPatId = selectedPat.id;
   expect(forgeOps(R3, grantMark)).toContain("verifyGitPatRepository");
   expect(forgeOps(R2, grantMark)).toContain("verifyGitPatRepository");
   expect(
@@ -787,7 +828,7 @@ test("Selected PAT coverage, task pins, Forge and removal blockers", async ({ pa
   await section.getByTestId("project-remote-edit").click();
   const repository = page.getByTestId("project-remote-repository");
   await expect(repository.getByTestId("project-remote-row-origin")).toBeVisible();
-  await repository.getByTestId("project-remote-name").fill("second");
+  await repository.getByTestId("project-remote-name").fill(SECOND);
   await repository.getByTestId("project-remote-url-input").fill(R2);
   await expect(repository.getByTestId("project-remote-coverage")).toBeVisible();
   const addMark = commandLog.length;
@@ -796,17 +837,30 @@ test("Selected PAT coverage, task pins, Forge and removal blockers", async ({ pa
   expect(forgeOps(R2, addMark)).toEqual(
     expect.arrayContaining(["probe", "verifyGitPatRepository"]),
   );
-  await expect(section.getByTestId("project-remote-row-second")).toBeVisible();
+  await expect(section.getByTestId(`project-remote-row-${SECOND}`)).toBeVisible();
   section = await openRemotes(page, projectA);
   await expect(section.getByTestId("project-remote-row-origin")).toContainText("Default");
   await expect(section.getByTestId("project-remote-set-default-origin")).toHaveCount(0);
-  await expect(section.getByTestId("project-remote-set-default-second")).toBeVisible();
+  await expect(section.getByTestId(`project-remote-set-default-${SECOND}`)).toBeVisible();
+  const viewport = page.viewportSize();
+  if (!viewport) throw Error("Missing viewport");
+  await page.setViewportSize({ width: 640, height: 900 });
+  const row = section.getByTestId(`project-remote-row-${SECOND}`);
+  const name = row.getByText(SECOND, { exact: true });
+  await expect(name).toBeVisible();
+  const nameBox = await name.boundingBox();
+  const actionBox = await row.getByRole("button", { name: "Set default" }).boundingBox();
+  if (!nameBox || !actionBox) throw Error("Missing repository row");
+  expect(
+    nameBox.x + nameBox.width <= actionBox.x || nameBox.y + nameBox.height <= actionBox.y,
+  ).toBe(true);
+  await page.setViewportSize(viewport);
   await expectAttached(
     client,
     owner,
     [
       { name: "origin", repoUrl: R3, forgeRepoId: "203", isDefault: true },
-      { name: "second", repoUrl: R2, forgeRepoId: "202", isDefault: false },
+      { name: SECOND, repoUrl: R2, forgeRepoId: "202", isDefault: false },
     ],
     selectedPatId,
   );
@@ -839,27 +893,27 @@ test("Selected PAT coverage, task pins, Forge and removal blockers", async ({ pa
     client.task.repositorySetup.query({ projectId: projectA, taskId });
   expect(await setup(prior)).toMatchObject({
     remoteId: initial.defaultRemoteId,
-    baseBranch: "main",
+    baseBranch: "release",
   });
   // Make R2 the default.
-  await section.getByTestId("project-remote-set-default-second").click();
-  await expect(section.getByTestId("project-remote-set-default-second")).toHaveCount(0);
+  await section.getByTestId(`project-remote-set-default-${SECOND}`).click();
+  await expect(section.getByTestId(`project-remote-set-default-${SECOND}`)).toHaveCount(0);
   await expect(section.getByTestId("project-remote-set-default-origin")).toBeVisible();
   section = await openRemotes(page, projectA);
-  await expect(section.getByTestId("project-remote-row-second")).toContainText("Default");
-  await expect(section.getByTestId("project-remote-set-default-second")).toHaveCount(0);
+  await expect(section.getByTestId(`project-remote-row-${SECOND}`)).toContainText("Default");
+  await expect(section.getByTestId(`project-remote-set-default-${SECOND}`)).toHaveCount(0);
   await expect(section.getByTestId("project-remote-set-default-origin")).toBeVisible();
   const twoRemotes = await expectAttached(
     client,
     owner,
     [
       { name: "origin", repoUrl: R3, forgeRepoId: "203", isDefault: false },
-      { name: "second", repoUrl: R2, forgeRepoId: "202", isDefault: true },
+      { name: SECOND, repoUrl: R2, forgeRepoId: "202", isDefault: true },
     ],
     selectedPatId,
   );
   expect(twoRemotes.defaultRemoteId).toBe(
-    twoRemotes.remotes.find((remote) => remote.name === "second")?.id,
+    twoRemotes.remotes.find((remote) => remote.name === SECOND)?.id,
   );
 
   async function grantTo(projectIds: string[]) {
@@ -879,7 +933,7 @@ test("Selected PAT coverage, task pins, Forge and removal blockers", async ({ pa
     );
   }
   const origin = twoRemotes.remotes.find((row) => row.name === "origin");
-  const second = twoRemotes.remotes.find((row) => row.name === "second");
+  const second = twoRemotes.remotes.find((row) => row.name === SECOND);
   if (!origin || !second) throw new Error("Missing selected attachments");
   const target = { ...owner, remoteId: origin.id };
   const sibling = { ...owner, remoteId: second.id };
@@ -887,15 +941,15 @@ test("Selected PAT coverage, task pins, Forge and removal blockers", async ({ pa
   expect(await setup(newTask)).toMatchObject({ remoteId: second.id, baseBranch: "main" });
   const rest = page.getByTestId("task-setup-base-branch");
   await page.goto(`/api/go/task/${prior}`);
-  await expect(rest).toHaveText("origin/main");
+  await expect(rest).toHaveText("origin/release");
   await page.goto(`/api/go/task/${newTask}`);
-  await expect(rest).toHaveText("second/main");
+  await expect(rest).toHaveText(`${SECOND}/main`);
   await rest.click();
   const branch = page.getByTestId("task-setup-base-pair").getByTestId("task-setup-base-branch");
-  await branch.fill("release");
+  await branch.fill("editing");
   await page.getByTestId("task-setup-base-remote").click();
   await page.getByRole("option", { name: "origin", exact: true }).click();
-  await expect(branch).toHaveValue("main");
+  await expect(branch).toHaveValue("release");
   const mark = commandLog.length;
   await branch.fill("feature/alpha");
   await branch.press("Enter");
@@ -917,7 +971,7 @@ test("Selected PAT coverage, task pins, Forge and removal blockers", async ({ pa
   for (const taskId of [prior, newTask])
     await client.e2e.cancelOpenTask.mutate({ projectId: projectA, taskId });
   section = await openRemotes(page, projectA);
-  await section.getByTestId("project-remote-manage-second").click();
+  await section.getByTestId(`project-remote-manage-${SECOND}`).click();
   await page.getByTestId("forge-automation-configure").click();
   const editor = page.getByTestId("forge-automation-form");
   for (const key of ["runtime", "implementWorkflow", "converseWorkflow", "runAs"]) {
@@ -932,12 +986,12 @@ test("Selected PAT coverage, task pins, Forge and removal blockers", async ({ pa
   await panel.getByRole("button", { name: "Set Forge destination" }).click();
   await expect(panel).toContainText("this project · eligible");
   await openRemotes(page, projectA);
-  await blockedRemoval(page, "second", /Disconnect Forge/);
+  await blockedRemoval(page, SECOND, /Disconnect Forge/);
   await grantTo([projectB]);
   expect((await api.forgeAutomation.query(sibling)).status.state).toBe("suspended");
   section = await openRemotes(page, projectA);
-  await blockedRemoval(page, "second", /Disconnect Forge/);
-  await section.getByTestId("project-remote-manage-second").click();
+  await blockedRemoval(page, SECOND, /Disconnect Forge/);
+  await section.getByTestId(`project-remote-manage-${SECOND}`).click();
   await panel.getByRole("button", { name: "Disconnect", exact: true }).click();
   await expect
     .poll(async () => (await api.forgeAutomation.query(sibling)).status.choices)
@@ -959,7 +1013,7 @@ test("Selected PAT coverage, task pins, Forge and removal blockers", async ({ pa
   await expectAttached(
     client,
     owner,
-    [{ name: "second", repoUrl: R2, forgeRepoId: "202", isDefault: true }],
+    [{ name: SECOND, repoUrl: R2, forgeRepoId: "202", isDefault: true }],
     selectedPatId,
   );
 
@@ -993,7 +1047,14 @@ test("Selected PAT coverage, task pins, Forge and removal blockers", async ({ pa
   await expect(impact).toContainText("grant-a");
   await expect(impact).toContainText(R2);
   await expect(impact).not.toContainText(R3);
-  historyPin = { taskId: newTask, remoteId: origin.id, integrationId: selectedPatId };
+  const finalTask = await draft("last-pin");
+  expect(await setup(finalTask)).toMatchObject({ remoteId: second.id, baseBranch: "main" });
+  await client.e2e.setTaskStatePreset.mutate({
+    projectId: projectA,
+    taskId: finalTask,
+    preset: "executing",
+  });
+  historyPin = { finalTask, taskId: newTask, remoteId: origin.id, integrationId: selectedPatId };
   expect(JSON.stringify(fake.commands())).not.toContain(SELECTED_PAT);
 });
 
@@ -1041,7 +1102,7 @@ test("edit branch, remove the last remote and create with All coverage", async (
   expect(after.version).not.toBe(before.version);
   expect(after.remotes.filter((remote) => remote.state === "attached")).toMatchObject([
     {
-      name: "second",
+      name: SECOND,
       repoUrl: R2,
       forgeRepoId: "202",
       defaultBranch: "release",
@@ -1050,11 +1111,24 @@ test("edit branch, remove the last remote and create with All coverage", async (
   ]);
   await section.getByTestId("project-remote-edit").click();
   if (!before.defaultRemoteId) throw Error("Missing final default");
-  await removeRemote(page, client, { ...owner, remoteId: before.defaultRemoteId }, "second");
+  if (!historyPin) throw Error("Missing pin");
+  await blockedRemoval(page, SECOND, /resumable tasks/);
+  await client.e2e.cancelOpenTask.mutate({
+    projectId: grantedProject,
+    taskId: historyPin.finalTask,
+  });
+  await removeRemote(page, client, { ...owner, remoteId: before.defaultRemoteId }, SECOND);
   await expect(
     (await openRemotes(page, grantedProject)).getByTestId("project-repo-less-note"),
   ).toBeVisible();
-  if (!historyPin) throw Error("Missing pin");
+  await page.goto(`/api/go/task/${historyPin.finalTask}`);
+  await expect(page.getByLabel("Task title", { exact: true }).first()).toHaveValue("last-pin");
+  expect(
+    await client.task.repositorySetup.query({
+      projectId: grantedProject,
+      taskId: historyPin.finalTask,
+    }),
+  ).toMatchObject({ remoteId: before.defaultRemoteId, baseBranch: "main" });
   expect(
     await client.task.repositorySetup.query({
       projectId: grantedProject,
@@ -1062,17 +1136,22 @@ test("edit branch, remove the last remote and create with All coverage", async (
     }),
   ).toMatchObject({ remoteId: historyPin.remoteId, baseBranch: "feature/alpha" });
   const selectedPatId = historyPin.integrationId;
-  const { accessRevision, lifecycleRevision } = await client.accountGitPat.get.query({
-    accountId,
-    integrationId: selectedPatId,
-  });
-  await client.accountGitPat.setAccess.mutate({
-    accountId,
-    integrationId: selectedPatId,
-    accessRevision,
-    lifecycleRevision,
-    access: { mode: "all_projects" },
-  });
+  await openNewProject(page);
+  await page.getByTestId("new-project-repo").fill(R3);
+  await expect(page.getByTestId("new-project-coverage-blocked")).toBeVisible();
+  await page.getByTestId("new-project-coverage-open-integrations").click();
+  await page.getByTestId(`settings-integration-row-${selectedPatId}`).click();
+  await page
+    .getByTestId("settings-git_pat-project-access")
+    .getByText("All projects", { exact: true })
+    .click();
+  await expect
+    .poll(
+      async () =>
+        (await client.accountGitPat.get.query({ accountId, integrationId: selectedPatId }))
+          .accessMode,
+    )
+    .toBe("all_projects");
   await openNewProject(page);
   await page.getByTestId("new-project-repo").fill(R3);
   await page.getByTestId("new-project-slug").fill("covered");

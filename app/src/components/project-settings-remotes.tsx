@@ -645,17 +645,16 @@ function RemoteListRow({
     <>
       <SettingsRow
         label={
-          <span>
+          <span className="wrap-anywhere">
             {remote.name}
             {remote.isDefault ? <span className="font-normal text-t3"> · Default</span> : null}
           </span>
         }
         description={<RemoteSummary remote={remote} />}
-        className={STACK_NARROW}
+        className={`${STACK_NARROW} flex-wrap gap-y-1.5 sm:[&>div:first-child]:flex-[1_1_12rem]`}
         data-testid={`project-remote-row-${remote.name}`}
       >
-        {/* The summary wraps, never the actions. */}
-        <span className="flex shrink-0 flex-wrap items-center gap-2">
+        <span className="flex max-w-full flex-wrap items-center gap-2">
           {onManage && !remote.isDefault ? (
             <button
               type="button"

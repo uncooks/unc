@@ -3544,6 +3544,7 @@ describePostgres("remote webhook transport", () => {
       artifactId: string,
       artifactSha: string,
       coordinatorId?: number,
+      pushSha = headSha,
     ) {
       const [agent] = coordinatorId
         ? [{ id: coordinatorId }]
@@ -3581,7 +3582,7 @@ describePostgres("remote webhook transport", () => {
         gitProvider: "github",
         defaultBranch: baseBranch,
         branch: headBranch,
-        headSha,
+        headSha: pushSha,
         origin: "manual",
         state: "succeeded",
         timeoutSeconds: 60,
@@ -5440,20 +5441,30 @@ describePostgres("remote webhook transport", () => {
       expect(await aliases()).toHaveLength(0);
     });
 
-    it.each(["survivor", "departing", "cancelled", "retention", "candidate", "account"])(
+    it.each([
+      "survivor",
+      "departing",
+      "cancelled",
+      "retention",
+      "candidate",
+      "eligible",
+      "account",
+    ])(
       "held tag preserves a disappearing competing project at the first-bind boundary (%s)",
       async (mode) => {
+        const candidate = mode === "candidate" || mode === "eligible";
         consumer = createForgeRemoteIngress({ stageVerified });
         const { b, taskId: survivor } = await preparePinnedPrOwner("comment.created", headSha);
+        if (candidate) await publishPinnedPrFollowup(b, "tag", true);
         const c = await remote("departing", "depart", "shared");
-        if (mode === "survivor" || mode === "candidate" || mode === "account")
-          await installApp(["departing"]);
+        if (mode === "survivor" || mode === "account") await installApp(["departing"]);
         else {
           const { anchor } = await requireRemoteSelection(first.db, b.target);
           await grantApp(["departing"], anchor.integrationId);
         }
         const taskId = ulid();
         const other = await activate(c);
+        const departingHead = mode === "eligible" ? "a".repeat(40) : headSha;
         await first.db.transaction((tx) =>
           createTaskWithLifecycle(tx, {
             task: withTaskExecutionPolicy({
@@ -5475,12 +5486,20 @@ describePostgres("remote webhook transport", () => {
             ingress: "browser",
             receipt: { scope: "project", scopeId: c.target.projectId },
             beforeLifecycleEvent: (ownerTx, task) =>
-              insertPrProof(ownerTx, taskId, task.projectId, randomUUID(), headSha),
+              insertPrProof(
+                ownerTx,
+                taskId,
+                task.projectId,
+                randomUUID(),
+                departingHead,
+                undefined,
+                departingHead,
+              ),
           }),
         );
         await first.query("delete from project_subscriptions where project_id='departing'");
         // These evidence-only agents have no workspace or session to purge.
-        if (mode === "candidate" || mode === "account")
+        if (candidate || mode === "account")
           await first.db
             .update(agents)
             .set({ runtimeId: null })
@@ -5491,7 +5510,7 @@ describePostgres("remote webhook transport", () => {
           ref: "refs/tags/build/v1",
           after: "d".repeat(40),
         };
-        if (mode === "departing" || mode === "cancelled")
+        if (candidate || mode === "account" || mode === "departing" || mode === "cancelled")
           expect((await signedDirect(c, "first-before-delete", raw, "push")).status).toBe(200);
         expect((await signedDirect(b, "held-before-delete", raw, "push")).status).toBe(200);
         if (mode === "retention") {
@@ -5533,7 +5552,7 @@ describePostgres("remote webhook transport", () => {
           expect(await first.db.select().from(taskInputMailbox)).toHaveLength(0);
           return;
         }
-        if (mode === "candidate" || mode === "account") {
+        if (candidate || mode === "account") {
           const root = createRepositoryRoot(first.db);
           const caller = root.router.createCaller(browserContext());
           const facts = await import("@/server/integrations/forge/staged-repository-facts");
@@ -5552,9 +5571,10 @@ describePostgres("remote webhook transport", () => {
           const { HardDeleteCleanupPending } = await import("@/server/engine/hard-delete");
           const evidence = () =>
             first.query(
-              "select access_target from integration_inbox where event_type='github.tag.state' order by id",
+              "select id, access_target#>'{frozen,excluded}' as excluded from integration_inbox where event_type='github.tag.state' order by id",
             );
           const before = await evidence();
+          expect(before).toHaveLength(2);
           // Fail the cascade itself: an exclusion committed during the earlier drain would survive.
           const wave = await import("@/server/db/wave1-deletion");
           const preDelete = wave.preDeleteWave1ProjectData;
@@ -5588,6 +5608,11 @@ describePostgres("remote webhook transport", () => {
           await worker.complete(item, await worker.run(item));
           expect(spy).toHaveBeenCalledTimes(2);
           expect(await first.query("select id from projects where id='departing'")).toEqual([]);
+          expect(
+            await first.query(
+              "select birth.access_target#>>'{frozen,state}' as state, birth.access_target#>>'{frozen,completion,kind}' as completion from integration_inbox copy join integration_inbox birth on birth.id::text=copy.access_target#>>'{frozen,birth}' where copy.access_target#>>'{frozen,target,remoteId}'='b' and birth.access_target#>>'{frozen,target,remoteId}'='depart'",
+            ),
+          ).toEqual([{ state: "discarded", completion: "deletion_cancelled" }]);
           expect(await evidence()).not.toEqual(before);
         } else {
           const {
@@ -5635,6 +5660,21 @@ describePostgres("remote webhook transport", () => {
           ),
         ).toHaveLength(1);
         await tagJob(second.db).drain();
+        if (mode === "eligible") {
+          expect(
+            await first.query(
+              "select access_target#>>'{frozen,refusal}' reason from integration_inbox where event_type='github.tag.state' and access_target#>>'{frozen,target,remoteId}'='b'",
+            ),
+          ).toEqual([{ reason: null }]);
+          await processPending();
+          expect(await deliveries(), await reportDeliveries()).toMatchObject([
+            { taskId: survivor, status: "settled", decision: "followup" },
+          ]);
+          expect(await first.db.select().from(taskInputMailbox)).toMatchObject([
+            { taskId: survivor },
+          ]);
+          return;
+        }
         expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
         expect(await deliveries()).toHaveLength(0);
         expect(
@@ -12264,6 +12304,17 @@ describePostgres("remote webhook transport", () => {
         await first.query(
           "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1) where kind='account'",
         );
+        // A late child wake must not race the account that supersedes it.
+        await first.query(
+          "update hard_deletion_requests set retry_not_before=null,due_at=to_timestamp(1) where kind='project'",
+        );
+        const job = createRepositoryRoot(first.db).automation.jobs.deletion;
+        expect(
+          await job.claim(first.db, {
+            limit: 1,
+            target: { kind: "project", accountId, projectId: id },
+          }),
+        ).toEqual([]);
         const result = await account.delete({ accountId });
         expect(
           result,

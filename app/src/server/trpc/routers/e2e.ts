@@ -246,7 +246,6 @@ import {
 } from "@/server/engine/events";
 import {
   createHardDeletionCompletionJob,
-  hardDeletionRequestColumns,
   requestHardDeletion,
 } from "@/server/engine/hard-deletion";
 import { sweepIdleAgentProcesses } from "@/server/engine/idle-agent-park";
@@ -334,7 +333,7 @@ import { memoryKindNameSchema } from "@/server/mcp/memory-schemas";
 import { getTaskEntityStore } from "@/server/process-task-entity-store";
 import { hasRuntimeDueWork, isRuntimeQuiet, markRuntimeIdleIfQuiet } from "@/server/runtime/idle";
 import { runtimeAdapterTypeSchema } from "@/server/runtime/protocol";
-import { claimDueRows, completeDueRow, dueWorkOutcome } from "@/server/scheduler/due-work";
+import { completeDueRow, dueWorkOutcome } from "@/server/scheduler/due-work";
 import { conversationRetentionColumns } from "@/server/scheduler/due-work-jobs";
 import { armTaskQuiescence } from "@/server/scheduler/due-work-producers";
 import { abandonBlob, lockPendingBlob, publishBlob } from "@/server/storage/blobs";
@@ -8659,32 +8658,24 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         ? (await import("../repository-root")).repositoryFixtureRoot(ctx.db).automation.jobs
             .deletion
         : createHardDeletionCompletionJob(ctx.db);
-      const [row] = await claimDueRows(ctx.db, {
-        ...hardDeletionRequestColumns,
+      const [item] = await job.claim(ctx.db, {
         limit: 1,
-        leaseMs: 300_000,
-        extraPredicate: and(
-          eq(hardDeletionRequests.id, accountDeletion ? input.accountId : input.projectId),
-          eq(hardDeletionRequests.accountId, input.accountId),
-          eq(hardDeletionRequests.kind, accountDeletion ? "account" : "project"),
-          isNull(hardDeletionRequests.blockedReason),
-        ),
+        target: accountDeletion
+          ? { kind: "account", accountId: input.accountId }
+          : { kind: "project", accountId: input.accountId, projectId: input.projectId },
       });
-      if (row) {
-        const item = { row };
-        await job.complete(item, await job.run(item));
-      }
+      if (item) await job.complete(item, await job.run(item));
       if (accountDeletion) {
         const [account] = await ctx.db
           .select({ id: accounts.id })
           .from(accounts)
           .where(eq(accounts.id, input.accountId));
-        return { ran: row !== undefined, deleted: !account };
+        return { ran: item !== undefined, deleted: !account };
       }
       const [project] = await ctx.db
         .select({ id: projects.id })
         .from(projects)
         .where(eq(projects.id, input.projectId));
-      return { ran: row !== undefined, deleted: !project };
+      return { ran: item !== undefined, deleted: !project };
     }),
 });
