@@ -1,7 +1,14 @@
 "use client";
 
+import {
+  subscribeUploadLinks,
+  uploadLinkCurrent,
+  uploadRevision,
+} from "@/lib/upload-link-authority";
+import type { inferRouterOutputs } from "@trpc/server";
+import type { AppRouter } from "@/server/trpc/router";
 import { keepPreviousData } from "@tanstack/react-query";
-import { useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { KeyboardEvent, ReactNode, RefObject, SyntheticEvent } from "react";
 import { Download } from "lucide-react";
 import { ZoomPan } from "@/components/zoom-pan";
@@ -131,10 +138,7 @@ export function ArtifactDialog({
     { artifactId: shown?.id ?? "" },
     { enabled: open && shown !== null && !isUpload },
   );
-  const uploadMetadata = trpc.upload.viewer.useQuery(
-    { id: shown?.id ?? "" },
-    { enabled: open && shown !== null && isUpload },
-  );
+  const uploadMetadata = useUploadViewer(open && isUpload ? shown.id : null);
   const metadata = isUpload ? uploadMetadata : artifactMetadata;
   const needsTask =
     !isUpload && metadata.data?.type === "markdown" && metadata.data.taskId !== null;
@@ -355,6 +359,44 @@ export function ArtifactDialog({
   );
 }
 
+function useUploadViewer(id: string | null) {
+  // A new opening must not join an earlier draft preview, even for the
+  // same upload ID. Isolate in-flight replies across signal boundaries too.
+  const opening = useMemo(() => (id === null ? null : crypto.randomUUID()), [id]);
+  const [last, setLast] = useState<{
+    opening: string;
+    revision: number;
+    data: inferRouterOutputs<AppRouter>["upload"]["viewer"];
+  } | null>(null);
+  const previous = last?.opening === opening ? last : null;
+  const revision = useSyncExternalStore(
+    subscribeUploadLinks,
+    () => (id ? Math.max(previous?.revision ?? 0, uploadRevision(previous?.data.projectId)) : 0),
+    () => 0,
+  );
+  const query = trpc.upload.viewer.useQuery(
+    { id: id ?? "" },
+    {
+      enabled: id !== null && (!previous || uploadLinkCurrent(previous.data.projectId, revision)),
+      gcTime: 0,
+      queryKeyHashFn: () => JSON.stringify(["upload.viewer", opening, revision]),
+    },
+  );
+  if (opening && query.data && previous?.data !== query.data) {
+    setLast({ opening, revision, data: query.data });
+  }
+  // Retain the displayed document through refresh, never its link authority.
+  const data = query.data ?? previous?.data;
+  const confirmed = !!query.data && !query.isError && !query.isFetching;
+  return {
+    ...query,
+    data: data && {
+      ...data,
+      uploadLinkCurrent: () => confirmed && uploadLinkCurrent(data.projectId, revision),
+    },
+  };
+}
+
 function artifactFileSrc(artifact: ResolvedArtifact): string {
   return artifact.source === "upload"
     ? `/api/upload/${encodeURIComponent(artifact.id)}`
@@ -362,6 +404,7 @@ function artifactFileSrc(artifact: ResolvedArtifact): string {
 }
 
 interface ArtifactScope {
+  uploadLinkCurrent?: () => boolean;
   filename: string | null;
   projectId: string;
   taskId: string | null;
@@ -692,6 +735,7 @@ function MarkdownArtifactBody({
 }: {
   fileSrc: string;
   scope: {
+    uploadLinkCurrent?: () => boolean;
     projectId: string;
     taskId: string | null;
     repoUrl: string | null;
@@ -713,6 +757,7 @@ function MarkdownArtifactBody({
         ) : (
           <MarkdownView
             value={text}
+            uploadLinkCurrent={scope.uploadLinkCurrent}
             projectId={scope.projectId}
             taskId={scope.taskId}
             repoUrl={scope.repoUrl}

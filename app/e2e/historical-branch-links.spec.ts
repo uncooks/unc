@@ -21,6 +21,7 @@ import { waitForCheckpointedTask } from "./helpers/cache-first";
 import { loginViaApi, signInThroughForm } from "./helpers/login";
 import { sealForAccount } from "./helpers/sealed-secrets";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
+import { openQuickCreate } from "./helpers/sidebar";
 import { suppressToastPointerEvents } from "./helpers/toasts";
 import { gateCommandProcedure } from "./helpers/command-outbox";
 import { createTrpcClient } from "./helpers/trpc-client";
@@ -545,6 +546,95 @@ for (const mobile of [false, true]) {
         await commitJourney(page, await seedUser(request, (mobile ? "m" : "d") + change), change);
       });
     }
+
+    test("upload gap blocks stale links through reconnect, pending refresh and retirement", async ({
+      page,
+      request,
+    }) => {
+      const s = await scenario(
+        page,
+        await seedUser(request, mobile ? "mgapfile" : "dgapfile"),
+        undefined,
+        true,
+      );
+      const { projectId, taskId } = s;
+      const sockets: WebSocketRoute[] = [];
+      const reconnect = Promise.withResolvers<undefined>();
+      const resume = Promise.withResolvers<undefined>();
+      const held = Promise.withResolvers<undefined>();
+      const release = Promise.withResolvers<undefined>();
+      const stale = Promise.withResolvers<undefined>();
+      const releaseStale = Promise.withResolvers<undefined>();
+      try {
+        await s.fixture({ kind: "sibling-default", projectId, ...SIBLING, convert: true });
+        const id = await shareMarkdown(page, s, taskId, "gap.md");
+        const { file, opened } = await watchFileLinks(page);
+        await page.routeWebSocket(/\/ws\/user(?:\?|$)/, async (socket) => {
+          if (sockets.length === 1) await reconnect.promise;
+          if (sockets.length === 2) await resume.promise;
+          sockets.push(socket);
+          socket.connectToServer();
+        });
+        await openTask(page, taskId, mobile);
+        await activate(page.locator('a[href="upload://' + id + '"]').first(), mobile);
+        const destination = A.repoUrl + "/blob/master/README.md";
+        const open = async () => {
+          await activate(file, mobile);
+          return opened();
+        };
+        await expect.poll(open).toEqual([destination]);
+        await sockets[0]?.close({ code: 1012, reason: "Service restart" });
+        expect(await open()).toEqual([destination]);
+        await expect(
+          page.getByText("This upload’s repository link is unavailable").first(),
+        ).toBeVisible();
+        const viewer = "**/api/trpc/*upload.viewer**";
+        await page.route(viewer, async (route) => {
+          const response = await route.fetch();
+          held.resolve(undefined);
+          await release.promise;
+          await route.fulfill({ response }).catch(() => undefined);
+        });
+        reconnect.resolve(undefined);
+        await held.promise;
+        expect(await open()).toEqual([destination]);
+        release.resolve(undefined);
+        const healthy = [destination, destination];
+        await expect.poll(open).toEqual(healthy);
+        await page.unroute(viewer);
+
+        // Delay a healthy pre-retirement response past the next gap.
+        await page.route(viewer, async (route) => {
+          const response = await route.fetch();
+          stale.resolve(undefined);
+          await releaseStale.promise;
+          await route.fulfill({ response }).catch(() => undefined);
+        });
+        await s.client.e2e.publishUserSignal.mutate({ kind: "projectChanged", projectId });
+        await stale.promise;
+        expect(await open()).toEqual(healthy);
+        await sockets[1]?.close({ code: 1012, reason: "Service restart" });
+        await s.fixture({ kind: "retire", projectId, remoteId: s.remoteId });
+        expect((await s.client.upload.viewer.query({ id })).repoUrl).toBeNull();
+        expect(await open()).toEqual(healthy);
+        await page.unroute(viewer);
+        const refreshed = page.waitForRequest(
+          (r) => r.url().includes("upload.viewer") && r.url().includes(id),
+        );
+        resume.resolve(undefined);
+        await expect.poll(() => sockets.length).toBe(3);
+        releaseStale.resolve(undefined);
+        const response = await (await refreshed).response();
+        expect(response?.ok()).toBe(true);
+        expect(await open()).toEqual(healthy);
+      } finally {
+        reconnect.resolve(undefined);
+        resume.resolve(undefined);
+        release.resolve(undefined);
+        releaseStale.resolve(undefined);
+        await s.runtime.close();
+      }
+    });
 
     if (!mobile) {
       test("converted uploads lose the open file destination after a historical commit detects a replacement", async ({
@@ -1342,9 +1432,7 @@ test("converted uploads open files on the saved base only while proved", async (
   }
 });
 
-async function checkOpenUpload(page: Page, s: Scenario, revoke: () => Promise<void>) {
-  const { projectId, taskId } = s;
-  await s.fixture({ kind: "sibling-default", projectId, ...SIBLING, convert: true });
+async function watchFileLinks(page: Page) {
   await page.addInitScript(() => {
     const opened: string[] = [];
     Reflect.set(window, "__openedUrls", opened);
@@ -1355,6 +1443,67 @@ async function checkOpenUpload(page: Page, s: Scenario, revoke: () => Promise<vo
   });
   const file = page.locator('a[href="file://README.md"]');
   const opened = () => page.evaluate(() => Reflect.get(window, "__openedUrls") as string[]);
+  return { file, opened };
+}
+
+test("draft adoption by an Other task cannot reuse a quick-create preview", async ({
+  page,
+  request,
+}) => {
+  const s = await scenario(page, await seedUser(request, "draft"), undefined, true);
+  try {
+    await s.fixture({ kind: "sibling-default", projectId: s.projectId, ...SIBLING, convert: true });
+    const { file, opened } = await watchFileLinks(page);
+    await openTask(page, s.taskId, false);
+    await openQuickCreate(page, s.projectId);
+    await page.getByTestId("quick-create-deliverable-answer").click();
+    const form = page
+      .getByRole("dialog")
+      .filter({ has: page.getByTestId("quick-create-deliverable-answer") });
+    await form.getByTestId("slash-file-input").setInputFiles({
+      name: "notes.md",
+      mimeType: "text/markdown",
+      buffer: Buffer.from("Draft notes with [source](file://README.md)."),
+    });
+    const attachment = form.locator('[contenteditable="true"] a[href^="upload://"]');
+    await expect(attachment).toBeVisible();
+    const id = (await attachment.getAttribute("href"))?.slice("upload://".length);
+    if (!id) throw new Error("Missing draft upload ID");
+    const draft = await s.client.upload.viewer.query({ id });
+    expect(draft.taskId).toBeNull();
+    expect(draft.repoUrl).toBe(SIBLING.repoUrl);
+    await attachment.click();
+    await file.click();
+    const expected = [SIBLING.repoUrl + "/blob/new-base/README.md"];
+    expect(await opened()).toEqual(expected);
+    await page.keyboard.press("Escape");
+    await expect(file).toHaveCount(0);
+    await openQuickCreate(page, s.projectId);
+    await page.getByRole("button", { name: "Create & open" }).click();
+    const adopted = page
+      .getByRole("textbox", { name: "Brief" })
+      .locator('a[href="upload://' + id + '"]');
+    await expect(adopted).toBeVisible();
+    const task = await s.client.upload.viewer.query({ id });
+    expect(task.taskId).toBeTruthy();
+    expect(task.repoUrl).toBeNull();
+    const read = page.waitForResponse(
+      (r) => r.url().includes("upload.viewer") && r.url().includes(id),
+    );
+    await adopted.click();
+    expect((await read).ok()).toBe(true);
+    await file.click();
+    await expect(page.getByText("This upload’s repository link is unavailable")).toBeVisible();
+    expect(await opened()).toEqual(expected);
+  } finally {
+    await s.runtime.close();
+  }
+});
+
+async function checkOpenUpload(page: Page, s: Scenario, revoke: () => Promise<void>) {
+  const { projectId, taskId } = s;
+  await s.fixture({ kind: "sibling-default", projectId, ...SIBLING, convert: true });
+  const { file, opened } = await watchFileLinks(page);
   const id = await shareMarkdown(page, s, taskId, "pinned.md");
   await viewSharedUpload(page, taskId, id);
   await file.click();
@@ -1368,13 +1517,13 @@ async function checkOpenUpload(page: Page, s: Scenario, revoke: () => Promise<vo
   await revoke();
   await refreshed;
   await file.click();
-  await expect(page.getByText("This project has no repository to open the file in")).toBeVisible();
+  await expect(page.getByText("This upload’s repository link is unavailable")).toBeVisible();
   expect(await opened()).toEqual(original);
 
   await viewSharedUpload(page, taskId, await shareMarkdown(page, s, taskId, "history.md"));
   await file.click();
   expect(await opened()).toEqual([]);
-  await expect(page.getByText("This project has no repository to open the file in")).toBeVisible();
+  await expect(page.getByText("This upload’s repository link is unavailable")).toBeVisible();
 }
 
 test("converted coordinator badge follows a fresh pinned fetch on runtime reconnect", async ({

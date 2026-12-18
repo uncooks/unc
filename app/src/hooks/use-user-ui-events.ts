@@ -20,6 +20,7 @@ import {
   onClientCacheReset,
 } from "@/lib/client-cache/generation";
 import { handlePolicyClose } from "@/lib/auth-redirect";
+import { setUploadSocket } from "@/lib/upload-link-authority";
 import { setHistoricalCommitSocket } from "@/lib/historical-branch-open";
 import {
   KEEPALIVE_SILENCE_TOLERANCE_MS,
@@ -100,7 +101,7 @@ export function useUserUiEvents(
     const sync = registerSyncSource("user");
     const report = (state: RealtimeConnectionState) => {
       // A lost or replaced socket can miss repository and access changes.
-      if (state === "reconnecting") setHistoricalCommitSocket(null);
+      if (state === "reconnecting") setRepositorySocket(null);
       setConnectionState(state);
       sync.report(state);
     };
@@ -189,7 +190,7 @@ export function useUserUiEvents(
         // fresh state so e.g. a pending ask_user question surfaces without a
         // manual page reload.
         if (!isInitial) {
-          setHistoricalCommitSocket(null);
+          setRepositorySocket(null);
           resync();
         }
         report(recoveryController.hasPending() ? "recovering" : "open");
@@ -205,7 +206,7 @@ export function useUserUiEvents(
           isClientCacheGeneration(generation) &&
           (route === "dispatched" || route === "journalHeads")
         ) {
-          setHistoricalCommitSocket(channel?.socket() ?? null);
+          setRepositorySocket(channel?.socket() ?? null);
         }
       },
       onDisconnect: (code) => {
@@ -274,7 +275,7 @@ export function useUserUiEvents(
 
     return () => {
       active = false;
-      setHistoricalCommitSocket(null);
+      setRepositorySocket(null);
       sync.dispose();
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("online", onOnline);
@@ -297,4 +298,9 @@ export function useUserUiEvents(
   );
 
   return { connectionState, requestJournalHeads };
+}
+
+function setRepositorySocket(socket: WebSocket | null) {
+  setHistoricalCommitSocket(socket);
+  setUploadSocket(socket);
 }

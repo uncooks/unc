@@ -26,6 +26,7 @@ import { catchUpRepositoryReads, UserUiEventsProvider } from "@/contexts/user-ui
 import { startHistoricalBranchOpen } from "@/lib/historical-branch-open";
 import { TaskEntityCache } from "@/lib/task-entity-cache";
 import { readRepositorySignal } from "@/lib/repository-signal-generation";
+import { uploadLinkCurrent, uploadRevision } from "@/lib/upload-link-authority";
 import { RepositoryTreeBudget } from "@/lib/repository-tree-budget";
 import { getSyncStatus, registerSyncSource } from "@/lib/sync-status";
 import { ConnectionEdge } from "@/components/connection-edge";
@@ -132,12 +133,13 @@ vi.mock("react", async (original) => ({
 vi.mock("@/lib/ws-channel", () => ({
   createWsChannel: (options: WsChannelOptions<WebSocket>) => {
     mocks.options = options;
+    const socket = { readyState: 1, send: mocks.send };
     return {
       start: vi.fn(),
       forceReconnect: mocks.reconnect,
       dispose: mocks.dispose,
       lastFrameAt: mocks.lastFrame,
-      socket: () => ({ readyState: 1, send: mocks.send }),
+      socket: () => socket,
     };
   },
 }));
@@ -964,6 +966,36 @@ describe("connection edge during visibility catch-up", () => {
     },
   );
 
+  it("revokes upload links on conflict without running a branch check or file read on a healthy sibling", async () => {
+    const f = providerHarness();
+    const projectId = scope.projectId;
+    const check = f.holdRead(
+      getQueryKey(trpc.project.checkBranchExists, { projectId, branch: "main" }, "query"),
+    );
+    const files = f.holdRead(getQueryKey(trpc.project.listRepoFiles, { projectId }, "query"));
+    const setup = f.holdRead(getQueryKey(trpc.task.repositorySetup, scope, "query"));
+    const commits = f.holdRead(getQueryKey(trpc.task.artifactSlice, scope, "query"));
+    f.visible();
+    f.send({ type: "runtimeChanged" });
+    const before = uploadRevision(projectId);
+    expect(uploadLinkCurrent(projectId, before)).toBe(true);
+    const other = uploadRevision("other-project");
+    const checksBefore = readRepositorySignal(projectId);
+    f.send({ type: "projectChanged", projectId, slug: "project", repositoryConflict: true });
+    expect(uploadRevision(projectId)).toBeGreaterThan(before);
+    expect(uploadLinkCurrent(projectId, before)).toBe(false);
+    expect(uploadRevision("other-project")).toBe(other);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(setup.read).toHaveBeenCalledOnce();
+    expect(commits.read).toHaveBeenCalledOnce();
+    expect(readRepositorySignal(projectId)).toBe(checksBefore);
+    expect(check.read).not.toHaveBeenCalled();
+    expect(files.read).not.toHaveBeenCalled();
+    setup.release();
+    commits.release();
+    await settle();
+  });
+
   it("refreshes coverage and default branch checks at once and task pins once with the project's reset on projectChanged", async () => {
     const f = providerHarness();
     const projectId = scope.projectId;
@@ -1041,8 +1073,11 @@ describe("connection edge during visibility catch-up", () => {
       ).outcome;
     expect(await click()).toBe("stale");
     f.send({ type: "runtimeChanged" });
+    const revision = uploadRevision(scope.projectId);
+    expect(uploadLinkCurrent(scope.projectId, revision)).toBe(true);
     expect(await click()).toBe("navigated");
     socket.onDisconnect(null);
+    expect(uploadLinkCurrent(scope.projectId, revision)).toBe(false);
     expect(await click()).toBe("stale");
     socket.onConnecting?.(false);
     socket.onOpen?.(false);
@@ -1051,6 +1086,8 @@ describe("connection edge during visibility catch-up", () => {
     expect(reserve).toHaveBeenCalledOnce();
     expect(resolve).toHaveBeenCalledOnce();
     f.send({ type: "runtimeChanged" });
+    expect(uploadLinkCurrent(scope.projectId, revision)).toBe(false);
+    expect(uploadLinkCurrent(scope.projectId, uploadRevision(scope.projectId))).toBe(true);
     expect(await click()).toBe("navigated");
     expect(navigate).toHaveBeenCalledTimes(2);
   });

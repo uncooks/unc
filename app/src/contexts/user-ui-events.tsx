@@ -74,6 +74,7 @@ import {
 } from "@/lib/historical-branch-open";
 import type { TaskEntityCache, TaskCacheValue } from "@/lib/task-entity-cache";
 import type { AppRouter } from "@/server/trpc/router";
+import { invalidateUploadLinks } from "@/lib/upload-link-authority";
 import { bumpRepositorySignal } from "@/lib/repository-signal-generation";
 
 export interface ProjectChange {
@@ -203,6 +204,7 @@ function repositoryReadPath(queryKey: QueryKey): string | null {
  * the reconnect stops counting as confirmed now, and is read again.
  */
 export function catchUpRepositoryReads(queryClient: QueryClient): Promise<void> {
+  invalidateUploadLinks();
   bumpRepositorySignal();
   return resetRepositoryReads(queryClient);
 }
@@ -1083,6 +1085,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       switch (signal.type) {
         case "projectListChanged":
           // Before the batch: a read answered after this point may predate it.
+          invalidateUploadLinks();
           bumpRepositorySignal();
           cancelAllHistoricalBranchOpens();
           void trackResourceRead(
@@ -1219,8 +1222,33 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
           break;
 
         case "projectChanged":
-          bumpRepositorySignal(signal.projectId);
+          invalidateUploadLinks(signal.projectId);
           cancelHistoricalBranchOpensForProject(signal.projectId);
+          if (signal.repositoryConflict) {
+            // An observation changes local eligibility, not branch names.
+            // Rechecking the project default could probe a healthy sibling.
+            void trackResourceRead(
+              observeClientWork(
+                Promise.allSettled([
+                  utils.task.repositorySetup.invalidate(
+                    { projectId: signal.projectId },
+                    replaceColdRead,
+                  ),
+                  utils.projectRemotes.list.invalidate(undefined, replaceColdRead),
+                  utils.projectRemotes.get.invalidate(
+                    { projectId: signal.projectId },
+                    replaceColdRead,
+                  ),
+                  utils.task.artifactSlice.invalidate(
+                    { projectId: signal.projectId },
+                    replaceColdRead,
+                  ),
+                ]).then(() => undefined),
+              ),
+            );
+            break;
+          }
+          bumpRepositorySignal(signal.projectId);
           // Fence branch verdicts before publishing the replacement default.
           void trackResourceRead(
             observeClientWork(

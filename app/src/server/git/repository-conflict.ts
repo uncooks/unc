@@ -154,7 +154,7 @@ export async function recordRepositoryObservationsInTransaction(
   for (const projectId of new Set(conflicts.map((row) => row.projectId))) {
     deferPublication("repository conflict " + projectId, async (db) => {
       const { publishProjectChanged } = await import("@/server/engine/user-signals");
-      await publishProjectChanged(db, projectId);
+      await publishProjectChanged(db, projectId, true);
     });
   }
   return conflicts.length;
