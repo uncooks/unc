@@ -1,7 +1,13 @@
 import { must } from "./assert";
 import { expect } from "vitest";
 import type { PostgresSession, QueryParam } from "./postgres";
-import { nodes, type PlanNode } from "./postgres-plan";
+import {
+  duePlanViolations,
+  expectBoundedScans,
+  relationCatalog,
+  nodes,
+  type PlanNode,
+} from "./postgres-plan";
 
 // Isolated worker fixtures can exercise the exact predicates before rollout.
 export async function installRepairIndexes(session: PostgresSession) {
@@ -71,7 +77,14 @@ export async function measureRepair<T>(
 ) {
   const client = await session.db.$client.connect();
   const raw = client.query.bind(client);
+  const relations = label.includes("scalar")
+    ? await relationCatalog(client).catch((error: Error) => {
+        client.release();
+        throw error;
+      })
+    : undefined;
   const plans: Measurement[] = [];
+  const planIssues: string[] = [];
   interface Row {
     "QUERY PLAN": [{ Plan: PlanNode; Planning: { "Memory Used": number } }];
   }
@@ -86,6 +99,32 @@ export async function measureRepair<T>(
               "generic",
             )["QUERY PLAN"][0].Planning["Memory Used"]
           : undefined;
+      if (relations) {
+        // Replay the reached binds with the structural guard independently
+        // of the default-planner execution, including the ad hoc task claim.
+        await raw("SAVEPOINT structural; SET LOCAL enable_seqscan=off; SET LOCAL jit=off");
+        const structural = await raw<Row>("EXPLAIN (VERBOSE,FORMAT JSON) " + sql, binds);
+        await raw("ROLLBACK TO structural; RELEASE SAVEPOINT structural");
+        const exhausted = /"retry_gave_up_at" is not null/i.test(sql);
+        const candidate = lease.test(sql) || /^\s*SELECT 1 FROM/i.test(sql);
+        const issues = duePlanViolations(
+          must(structural.rows[0], "structural")["QUERY PLAN"][0].Plan,
+          {
+            relations,
+            ...(exhausted ? { exactEligibilityIndex: "task_input_mailbox_exhausted_idx" } : {}),
+            ...(candidate
+              ? {
+                  selectiveOn: [
+                    "task_input_mailbox.due_at",
+                    "task_input_mailbox.claim_until",
+                    "task_input_mailbox.sequence",
+                  ],
+                }
+              : {}),
+          },
+        );
+        planIssues.push(...issues);
+      }
       const result = await raw<Row>("EXPLAIN (ANALYZE,BUFFERS,FORMAT JSON) " + sql, binds);
       plans.push({ sql, binds, memory, plan: must(result.rows[0], "plan")["QUERY PLAN"][0].Plan });
     } finally {
@@ -118,9 +157,40 @@ export async function measureRepair<T>(
   try {
     const result = await run();
     expect(plans.length, label).toBeGreaterThan(0);
-    if (label.includes("scalar")) {
+    if (relations) {
+      expect(planIssues, label).toEqual([]);
       expect(plans.length).toBe(label.endsWith("late") || label.endsWith("idle") ? 3 : 2);
       expect(plans.filter((p) => lease.test(p.sql))).toHaveLength(1);
+      const queues = ["task_input_mailbox", "integration_inbox_deliveries", "integration_inbox"];
+      for (const { plan, sql } of plans) {
+        expect(blocks(plan), label).toBeLessThanOrEqual(100);
+        if (!label.startsWith("100 ")) expectBoundedScans(plan, queues, 20);
+        else {
+          // A 100-row fixture may fit a sequential scan; allow one
+          // small-table pass per candidate, never an unbounded nested loop.
+          for (const node of nodes(plan)) {
+            if (
+              !queues.includes(node["Relation Name"] ?? "") ||
+              !node["Node Type"].endsWith("Scan")
+            )
+              continue;
+            const visited =
+              (node["Actual Rows"] +
+                (node["Rows Removed by Filter"] ?? 0) +
+                (node["Rows Removed by Index Recheck"] ?? 0)) *
+              node["Actual Loops"];
+            expect(visited, label).toBeLessThanOrEqual(200);
+          }
+        }
+        if (lease.test(sql)) {
+          for (const relation of queues.slice(1)) {
+            const matches = nodes(plan)
+              .filter((n) => n["Relation Name"] === relation)
+              .reduce((n, scan) => n + scan["Actual Rows"] * scan["Actual Loops"], 0);
+            expect(matches, relation).toBeGreaterThanOrEqual(label.endsWith("late") ? 2 : 1);
+          }
+        }
+      }
     }
     const pages = new Map<string, Measurement[]>();
     for (const item of plans) {

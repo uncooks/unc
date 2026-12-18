@@ -6760,13 +6760,37 @@ describePostgres("remote webhook transport", () => {
         unregister();
       }
       await measure("scalar per-task", () => drainTaskInputMailbox(ready.taskId, db));
+      // Keep the older staged original due. The last scalar origin in the
+      // history must win only after its own delivery and inbox are checked.
+      const owner = must(
+        (
+          await first.query<{ id: string }>(
+            "select id from task_input_mailbox where task_id=$1 order by id desc limit 1",
+            [history.taskId],
+          )
+        )[0],
+        "scalar owner",
+      );
+      await first.query("delete from pending_agent_inputs where integration_delivery_id=$1", [
+        owner.id,
+      ]);
+      await first.query("update task_input_mailbox set sequence=-2,due_at=now() where id=$1", [
+        owner.id,
+      ]);
+      const scalarLate = await measure("scalar late", scalarPoll);
+      expect(scalarLate.result.map((row) => row.id)).toEqual([owner.id]);
+
+      // Genuine orphans have no original and still require scalar retirement.
+      await first.query(
+        "update task_input_mailbox set drained_at=now(),claim_token=null,claim_until=null where task_id=$1",
+        [history.taskId],
+      );
       await first.query(
         "insert into task_input_mailbox(task_id,delivery_id,payload,sender,due_at,sequence) values($1,$2,'orphan','{}',now(),-2)",
         [history.taskId, randomUUID()],
       );
-      const orphan = must((await measure("scalar late", scalarPoll)).result[0], "scalar orphan");
+      const orphan = must((await scalarPoll())[0], "scalar orphan");
       expect(orphan.taskId).toBe(history.taskId);
-      await first.query("update task_input_mailbox set drained_at=now() where sequence=-1");
       await scalar.complete(orphan, await scalar.run(orphan));
       expect(
         await first.query(
@@ -6800,6 +6824,33 @@ describePostgres("remote webhook transport", () => {
         race.mockRestore();
       }
     });
+
+    it.each([100, 10000])(
+      "staged recovery plans: pending prompt after linked input rearm %i",
+      async (size) => {
+        const h = await identityFixture("github");
+        await h.link();
+        await h.poll();
+        const linked = must((await deliveries())[0], "linked");
+        expect(linked.status).toBe("pending");
+        const prompt = await h.journal();
+        expect(prompt).toMatchObject({ status: "pending", identityHoldId: linked.id });
+        await first.query(
+          "update integration_inbox_deliveries set input_rearmed_at=now(),due_at=null where id=$1",
+          [linked.id],
+        );
+        await repairHistory(size);
+        const { promptLinkingUnavailable } = await import("@/server/integrations/forge/prompt");
+        const lookup = await measureRepair(second, size + " rearmed prompt", () =>
+          promptLinkingUnavailable(second.db, prompt),
+        );
+        expect(lookup.result).toBe(false);
+        expect(lookup.plans).toHaveLength(1);
+        expect(lookup.plans[0]?.binds[0]).toBe(linked.id);
+        expect(lookup.plans[0]?.plan["Actual Rows"]).toBe(1);
+        expect(await h.journal()).toEqual(prompt);
+      },
+    );
 
     it.each([100, 10000])(
       "staged recovery plans: held retry and future-due expiry %i",

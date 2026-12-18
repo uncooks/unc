@@ -1,5 +1,5 @@
 import { repairCandidate, stagedRepairPage } from "./staged-repair";
-import { bindHeldRoute, isHeldRoute } from "../forge/held-route";
+import { bindHeldRoute, hasHeldRouteKey, isHeldRoute } from "../forge/held-route";
 import { RoutingIdentityChanged, RoutingRefusal } from "./settlement-errors";
 import { lockRemoteRouting, routingSubjectNamespace } from "../forge/remote-routing";
 import { tryRecordOwnedSourceContext } from "./passive-context";
@@ -68,7 +68,7 @@ export async function loadIdentityHoldOrigin(
   if (!row?.delivery.identityKey) return null;
   // Prompt coordinates remain stable across leader settlement within a generation.
   const [leader] =
-    isStagedForgeDelivery(row.inbox) && isHeldRoute(row.delivery)
+    isStagedForgeDelivery(row.inbox) && hasHeldRouteKey(row.delivery)
       ? []
       : await db
           .select({ delivery: integrationInboxDeliveries, inbox: integrationInbox })
@@ -224,7 +224,7 @@ async function enqueueIdentityPrompt(db: AppDb, holdId: string): Promise<void> {
       if (!anchor?.identityKey) return;
       // An existing operation retains sent/ambiguous/pending state through promotion.
       const [existing] =
-        isStagedForgeDelivery(hold.inbox) && isHeldRoute(anchor)
+        isStagedForgeDelivery(hold.inbox) && hasHeldRouteKey(anchor)
           ? await tx
               .select({ id: integrationOutbox.id })
               .from(integrationOutbox)

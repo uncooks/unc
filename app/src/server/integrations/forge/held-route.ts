@@ -78,8 +78,12 @@ export function heldTarget(i: InboxOccurrence, projectId: string) {
     confidential: p.confidential,
   };
 }
+// Rearming ends hold eligibility, not the persisted key's per-delivery identity.
+export function hasHeldRouteKey(d: InboxDelivery) {
+  return !!d.identityKey?.startsWith("forge-hold:");
+}
 export function isHeldRoute(d: InboxDelivery) {
-  return !!d.identityKey?.startsWith("forge-hold:") && !d.inputRearmedAt;
+  return hasHeldRouteKey(d) && !d.inputRearmedAt;
 }
 export async function assertHoldTime(tx: Tx, d: InboxDelivery) {
   if (
