@@ -1009,6 +1009,7 @@ describe("user-ui-events", () => {
           sidebarSources: { invalidate: vi.fn().mockResolvedValue(undefined) },
           goalBacklog: { invalidate: invalidateGoalBacklog },
         },
+        project: { managerHome: { invalidate: vi.fn().mockResolvedValue(undefined) } },
         client: { search: { taskGroups: { query: queryTaskGroups } } },
       } satisfies TaskListSignalUtils;
 
@@ -1064,6 +1065,7 @@ describe("user-ui-events", () => {
           sidebarSources: { invalidate: vi.fn().mockResolvedValue(undefined) },
           goalBacklog: { invalidate: vi.fn().mockResolvedValue(undefined) },
         },
+        project: { managerHome: { invalidate: vi.fn().mockResolvedValue(undefined) } },
         client: { search: { taskGroups: { query: queryTaskGroups } } },
       } satisfies TaskListSignalUtils;
 
@@ -1153,6 +1155,7 @@ describe("user-ui-events", () => {
           sidebarSources: { invalidate: vi.fn().mockResolvedValue(undefined) },
           goalBacklog: { invalidate: vi.fn().mockResolvedValue(undefined) },
         },
+        project: { managerHome: { invalidate: vi.fn().mockResolvedValue(undefined) } },
         client: { search: { taskGroups: { query: vi.fn() } } },
       }) satisfies TaskListSignalUtils;
 

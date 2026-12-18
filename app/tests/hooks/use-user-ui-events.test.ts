@@ -58,6 +58,7 @@ const mocks = vi.hoisted(() => ({
   reconnect: vi.fn(),
   dispose: vi.fn(),
   lastFrame: vi.fn(() => Date.now()),
+  readyState: 1,
   policyClose: vi.fn(),
   queryClient: vi.fn<() => QueryClient>(),
   taskEntities: vi.fn<() => TaskEntityCache>(),
@@ -133,7 +134,12 @@ vi.mock("react", async (original) => ({
 vi.mock("@/lib/ws-channel", () => ({
   createWsChannel: (options: WsChannelOptions<WebSocket>) => {
     mocks.options = options;
-    const socket = { readyState: 1, send: mocks.send };
+    const socket = {
+      get readyState() {
+        return mocks.readyState;
+      },
+      send: mocks.send,
+    };
     return {
       start: vi.fn(),
       forceReconnect: mocks.reconnect,
@@ -194,7 +200,8 @@ beforeEach(() => {
     "window",
     Object.assign(new EventTarget(), { location: { protocol: "https:", host: "unc.test" } }),
   );
-  vi.stubGlobal("WebSocket", { OPEN: 1 });
+  vi.stubGlobal("WebSocket", { CONNECTING: 0, OPEN: 1 });
+  mocks.readyState = WebSocket.OPEN;
   cleanups = [];
 });
 afterEach(() => {
@@ -276,6 +283,24 @@ describe("user socket visibility catch-up", () => {
     await settle();
     expect(f.resync).toHaveBeenCalledOnce();
     expect(f.recover).toHaveBeenCalledExactlyOnceWith({ projectId: "p", taskId: "t" });
+  });
+
+  it("leaves hidden list notices for reconnect catch-up when returning mid-handshake", () => {
+    const f = SocketHarness();
+    f.send({ type: "taskListChanged", projectId: "p" });
+    f.options.onDisconnect(null);
+    mocks.readyState = WebSocket.CONNECTING;
+    f.options.onConnecting?.(false);
+    f.visible();
+    expect(mocks.reconnect).not.toHaveBeenCalled();
+    expect(f.dispatch).not.toHaveBeenCalled();
+    expect(f.resync).not.toHaveBeenCalled();
+    mocks.readyState = WebSocket.OPEN;
+    f.options.onOpen?.(false);
+    expect(f.resync).toHaveBeenCalledOnce();
+    f.visible();
+    expect(f.dispatch).not.toHaveBeenCalled();
+    expect(f.resync).toHaveBeenCalledOnce();
   });
 
   it("uses reconnect-open resync when the socket is silent and retains policy-close handling", () => {
@@ -438,6 +463,7 @@ describe("connection edge during visibility catch-up", () => {
     f.send({ type: "runtimeChanged" });
     const { projectId } = scope;
     const done = f.holdRead(getQueryKey(trpc.task.listDone, { projectId }, "query"));
+    const home = f.holdRead(getQueryKey(trpc.project.managerHome, { projectId }, "query"));
     f.holdRead(getQueryKey(trpc.search.everything, { query: "needle", projectId }, "query"));
     const unaffected = [
       draft("other"),
@@ -457,6 +483,10 @@ describe("connection edge during visibility catch-up", () => {
     expect(done.read).toHaveBeenCalledOnce();
     expectEdge("updating");
     done.release();
+    await settle();
+    expect(home.read).toHaveBeenCalledOnce();
+    expectEdge("updating");
+    home.release();
     await settle();
     expectEdge("live");
     f.visible();

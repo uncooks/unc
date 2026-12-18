@@ -124,6 +124,9 @@ export interface TaskListReconcileUtils {
 }
 
 export interface TaskListSignalUtils {
+  project: {
+    managerHome: Pick<TrpcUtils["project"]["managerHome"], "invalidate">;
+  };
   task: {
     sidebarSources: Pick<TrpcUtils["task"]["sidebarSources"], "invalidate">;
     goalBacklog: Pick<TrpcUtils["task"]["goalBacklog"], "invalidate">;
@@ -839,6 +842,8 @@ export async function reconcileTaskListSignal(
     invalidateListedProjectDoneReads(queryClient),
     utils.task.goalBacklog.invalidate({ projectId }),
     reconcileActiveTaskSearches(queryClient, utils, projectId),
+    // The "Tasks" setup step counts non-Manager tasks.
+    utils.project.managerHome.invalidate({ projectId }),
   ]);
 }
 
@@ -1143,8 +1148,6 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
             .then(() => reconcileTaskListSignal(queryClient, utils, signal.projectId))
             .catch(() => undefined);
           void trackResourceRead(observeClientWork(taskListReconcileRef.current));
-          // The "Tasks" setup step counts non-Manager tasks.
-          void utils.project.managerHome.invalidate({ projectId: signal.projectId });
           break;
 
         case "runtimeUsageChanged":

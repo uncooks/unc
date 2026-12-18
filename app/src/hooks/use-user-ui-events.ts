@@ -256,16 +256,17 @@ export function useUserUiEvents(
       }
       deferredRecovery.clear();
       const msSinceLastFrame = Date.now() - channel.lastFrameAt();
-      if (
-        shouldReconnectOnVisible({ msSinceLastFrame, socketState: readyStateOf(channel.socket()) })
-      ) {
+      const socketState = readyStateOf(channel.socket());
+      if (shouldReconnectOnVisible({ msSinceLastFrame, socketState })) {
         channel.forceReconnect();
-      } else if (needsResync) {
-        resync();
-      } else {
-        for (const projectId of deferredLists)
-          dispatchRef.current({ type: "taskListChanged", projectId });
-        deferredLists.clear();
+      } else if (socketState === "open") {
+        // A replacement handshake consumes deferred lists via resync on open.
+        if (needsResync) resync();
+        else {
+          for (const projectId of deferredLists)
+            dispatchRef.current({ type: "taskListChanged", projectId });
+          deferredLists.clear();
+        }
       }
       const visibleWork = onVisibleRef.current?.();
       if (visibleWork) void sync.track(visibleWork);
