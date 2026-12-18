@@ -212,7 +212,7 @@ export async function forgeDueAdmission(
   now?: Date,
   operation?: string,
   credentialKeyOverride?: string,
-  attempt?: Pick<ForgeDueAttemptOptions, "leaseToken" | "generation">,
+  attempt?: Pick<ForgeDueAttemptOptions, "leaseToken" | "generation"> & { onSlowPath?: () => void },
   heldCredential?: { key: string; fingerprint: string },
 ): Promise<ExternalAdmission | null> {
   const d = descriptor(table);
@@ -239,6 +239,7 @@ export async function forgeDueAdmission(
           AND (${attempt?.generation !== undefined ? sql`external_key.row_context->>'generation' = ${String(attempt.generation)}` : sql`true`})`,
         slow: {
           lockOwner: async (tx) => {
+            attempt?.onSlowPath?.();
             const current = await owner(tx, d, id);
             if (!current || !(await lockPrefix(tx, d, current)))
               throw new ExternalAdmissionSupersededError("owner");
@@ -669,17 +670,18 @@ function sameKey(
   );
 }
 async function lockPrefix(tx: AppDbOrTx, d: Descriptor, row: Owner): Promise<boolean> {
+  const sharedHead = pinned(getTableName(d.table));
   if (
     row.account_id &&
     !(
       await lockOwnersSkipLocked(tx, schema.accounts, [row.account_id], {
-        rowLock: "no key update",
+        rowLock: sharedHead ? "share" : "no key update",
       })
     ).locked.length
   )
     return false;
   if (
-    !pinned(getTableName(d.table)) &&
+    !sharedHead &&
     row.project_id &&
     !(
       await lockOwnersSkipLocked(tx, schema.projects, [row.project_id], {

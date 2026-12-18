@@ -1,3 +1,5 @@
+import { selectedGrantSql } from "./connection-target";
+import { lockGitCoverageRead } from "./coverage-gates";
 import { originalPat, matchesOriginalPatAttachment } from "./legacy-authority";
 import { accounts } from "@/server/db/schema";
 import { restarting } from "@/server/git/forge-recovery";
@@ -142,7 +144,7 @@ async function readRows(
  SELECT t.idx,t.account_id "accountId",t.project_id "projectId",t.remote_id "remoteId",t.repo_url "repoUrl",
  t.url_key "repoUrlKey",t.provider,t.origin,t.forge_repo_id "forgeRepoId",t.default_branch "defaultBranch",t.webhook_bot_denied denied,
  c.kind,c.specificity,c.label_parts "labelParts",c.forge_repo_id "matchedId",
- (i.access_mode='selected_projects' and exists(select from account_integration_projects g where g.project_id=t.project_id and g.account_id=t.account_id and g.account_integration_id=i.id)) "selectedGrant",
+ (i.access_mode='selected_projects' and coalesce((${selectedGrantSql(sql`i.id`, sql`t.project_id`)}),false)) "selectedGrant",
  i.id "integrationId",i.external_id "externalId",i.lifecycle_revision "lifecycleRevision",i.access_revision "accessRevision",
  i.config,i.coverage,i.disabled_at "disabledAt",i.teardown_pending_at "teardownPendingAt",i.health_error IS NOT NULL unhealthy,
  s.id "secretId",s.kid,s.ciphertext,s.bind_target target,
@@ -557,10 +559,6 @@ export async function automationReaderBatch(db: AppDbOrTx, refs: readonly Remote
   });
 }
 
-export async function automationAnchors(tx: Tx, refs: readonly RemoteRef[]) {
-  return (await resolve(tx, refs, "automation")).map((r) => r?.selection?.anchor ?? null);
-}
-
 export async function requireRemoteSelection(
   db: AppDbOrTx,
   ref: Request,
@@ -720,27 +718,125 @@ export function assertRemoteCoverageHeld(tx: Tx, accountId: string): void {
   if (!hasRemoteCoverageHeld(tx, accountId)) throw new Error("Remote coverage is not held");
 }
 
+interface CoverageOptions {
+  sessionGate?: () => Promise<void>;
+  deletionOwned?: boolean;
+  nonWaiting?: true;
+}
+
+interface ProjectCoverage {
+  account: Awaited<ReturnType<typeof lockAccountDeletionAuthority>>;
+  projects: Set<string>;
+  revisions: Map<string, number>;
+}
+const projectCoverage = new WeakMap<Tx, Map<string, ProjectCoverage>>();
+
+export function assertCoveragePrefix(tx: Tx, accountId: string) {
+  if (!hasRemoteCoverageHeld(tx, accountId) && !projectCoverage.get(tx)?.has(accountId))
+    throw Error("Remote coverage is not held");
+}
+
+export function assertProjectCoverage(tx: Tx, accountId: string, projectId: string) {
+  if (
+    !hasRemoteCoverageHeld(tx, accountId) &&
+    !projectCoverage.get(tx)?.get(accountId)?.projects.has(projectId)
+  )
+    throw Error("Git project coverage is not held");
+}
+
+async function lockCredentialRows(tx: Tx, accountId: string) {
+  await tx.execute(sql`SELECT id FROM secrets WHERE account_id=${accountId} AND scope='account'
+ AND name IN (${SECRET_NAMES.gitPatToken},${SECRET_NAMES.gitlabBotToken}) FOR SHARE NOWAIT`);
+  await tx.execute(sql`SELECT id FROM account_keys WHERE account_id=${accountId} FOR SHARE NOWAIT`);
+}
+
+// Definition writers lock the integration FOR UPDATE. Single Selected changes
+// take NO KEY UPDATE plus the exclusive project key, so revision comparisons
+// belong after owner waits, never in the cached lock proof.
+export async function lockProjectCoverage(
+  tx: Tx,
+  accountId: string,
+  projectIds: readonly string[],
+  options: CoverageOptions = {},
+) {
+  const scopes = projectCoverage.get(tx) ?? new Map<string, ProjectCoverage>();
+  let scope = scopes.get(accountId);
+  const account =
+    scope?.account ??
+    (await lockAccountDeletionAuthority(tx, accountId, "share", {
+      noWait: options.nonWaiting ?? (restarting() ? true : undefined),
+    }));
+  if (!options.deletionOwned) assertAccountNotDeleting(account);
+  await options.sessionGate?.();
+  if (hasRemoteCoverageHeld(tx, accountId)) return account;
+  if (!scope) {
+    await lockGitCoverageRead(tx, accountId);
+    await tx.execute(sql`SELECT id FROM account_integrations WHERE account_id=${accountId}
+ AND provider IN ('github_app','gitlab_bot','git_pat') ORDER BY id FOR KEY SHARE NOWAIT`);
+    await lockCredentialRows(tx, accountId);
+    scope = { account, projects: new Set(), revisions: new Map() };
+    scopes.set(accountId, scope);
+    projectCoverage.set(tx, scopes);
+  }
+  const ids = [...new Set(projectIds)].filter((id) => !scope.projects.has(id)).sort();
+  if (ids.length) {
+    await lockGitCoverageRead(tx, accountId, ids);
+    await tx.execute(sql`SELECT p.id FROM account_integrations i
+      CROSS JOIN jsonb_array_elements_text(${JSON.stringify(ids)}::jsonb) p(id)
+      CROSS JOIN LATERAL (${selectedGrantSql(sql`i.id`, sql`p.id`, true)}) g
+      WHERE i.account_id=${accountId} AND i.provider IN ('github_app','gitlab_bot','git_pat')
+      AND i.access_mode='selected_projects'`);
+    for (const id of ids) scope.projects.add(id);
+  }
+  return account;
+}
+
+// Retain only successfully validated frozen grants. Machine inputs have a
+// separate epoch/current-winner rule, not frozen access revision semantics.
+export function retainAccessRevision(tx: Tx, anchor: RemoteAnchor) {
+  const scope = projectCoverage.get(tx)?.get(anchor.accountId);
+  if (!scope) return;
+  const previous = scope.revisions.get(anchor.integrationId);
+  if (previous !== undefined && previous !== anchor.accessRevision)
+    throw new CoverageChangedError();
+  scope.revisions.set(anchor.integrationId, anchor.accessRevision);
+}
+
+type AccessRevision = Pick<RemoteAnchor, "integrationId" | "accessRevision">;
+
+// Read every participant in one post-wait snapshot, including any linked checkout.
+export async function checkRetainedAccess(tx: Tx, additional: readonly AccessRevision[] = []) {
+  const anchors = [...additional];
+  for (const scope of projectCoverage.get(tx)?.values() ?? []) {
+    for (const [integrationId, accessRevision] of scope.revisions)
+      anchors.push({ integrationId, accessRevision });
+  }
+  await assertAccessRevisions(tx, anchors);
+}
+
+export async function assertAccessRevisions(tx: Tx, anchors: readonly AccessRevision[]) {
+  if (!anchors.length) return;
+  const expected = anchors.map((a) => [a.integrationId, a.accessRevision]);
+  const { rows } =
+    await tx.execute(sql`SELECT 1 FROM jsonb_array_elements(${JSON.stringify(expected)}::jsonb) a
+    LEFT JOIN account_integrations i ON i.id=a->>0
+    WHERE i.access_revision IS DISTINCT FROM (a->>1)::integer LIMIT 1`);
+  if (rows.length) throw new CoverageChangedError();
+}
+
 /** Delivery and replay leave pending work to deletion once the account fence closes. */
-export async function lockLiveRemoteCoverage(tx: Tx, accountId: string) {
+export async function lockLiveRemoteCoverage(tx: Tx, accountId: string, projectId: string) {
   const rows = await tx
     .select({ id: accounts.id })
     .from(accounts)
     .where(and(eq(accounts.id, accountId), isNull(accounts.deletionStartedAt)))
-    .for("update", restarting() ? { noWait: true } : undefined);
+    .for("share", restarting() ? { noWait: true } : undefined);
   if (!rows.length) return false;
-  await lockRemoteCoverage(tx, accountId);
+  await lockProjectCoverage(tx, accountId, [projectId]);
   return true;
 }
 
-export async function lockRemoteCoverage(
-  tx: Tx,
-  accountId: string,
-  options: {
-    sessionGate?: () => Promise<void>;
-    deletionOwned?: boolean;
-    nonWaiting?: true;
-  } = {},
-) {
+export async function lockRemoteCoverage(tx: Tx, accountId: string, options: CoverageOptions = {}) {
   const account = await lockAccountDeletionAuthority(tx, accountId, "update", {
     noWait: options.nonWaiting ?? (restarting() ? true : undefined),
   });
@@ -750,9 +846,7 @@ export async function lockRemoteCoverage(
  AND provider IN ('github_app','gitlab_bot','git_pat') ORDER BY id FOR UPDATE NOWAIT`);
   await tx.execute(sql`SELECT g.project_id FROM account_integration_projects g JOIN account_integrations i ON i.id=g.account_integration_id
  WHERE i.account_id=${accountId} AND i.provider IN ('github_app','gitlab_bot','git_pat') FOR SHARE OF g NOWAIT`);
-  await tx.execute(sql`SELECT id FROM secrets WHERE account_id=${accountId} AND scope='account'
- AND name IN (${SECRET_NAMES.gitPatToken},${SECRET_NAMES.gitlabBotToken}) FOR SHARE NOWAIT`);
-  await tx.execute(sql`SELECT id FROM account_keys WHERE account_id=${accountId} FOR SHARE NOWAIT`);
+  await lockCredentialRows(tx, accountId);
   const held = coverageLocks.get(tx) ?? new Set<string>();
   held.add(accountId);
   coverageLocks.set(tx, held);
@@ -778,7 +872,7 @@ export async function lockRemoteFenceTarget(
     );
 }
 
-/** Call after lockRemoteCoverage, immediately before the synchronous send or commit. */
+/** Call under full or exact project coverage, immediately before the synchronous send or commit. */
 export async function finishRemoteFence(
   tx: Tx,
   anchor: RemoteAnchor,

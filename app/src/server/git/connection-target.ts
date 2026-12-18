@@ -10,6 +10,17 @@ export interface ConnectionTargetSql {
   forgeRepoId: SQL;
 }
 
+// A closed, ordered range on the composite PK is one exact lookup, even for
+// a missing grant. Keep LIMIT inside the correlated subquery: a hashed EXISTS
+// or a filter on a small table can visit every other project's grants.
+export function selectedGrantSql(integration: SQLWrapper, project: SQLWrapper, lock = false) {
+  return sql`SELECT true FROM account_integration_projects
+    WHERE (account_integration_id,project_id) >= (${integration},${project})
+      AND (account_integration_id,project_id) <= (${integration},${project})
+    ORDER BY account_integration_id,project_id LIMIT 1
+    ${lock ? sql`FOR SHARE NOWAIT` : sql.empty()}`;
+}
+
 /**
  * The integration-level coverage rule every source applies: same account, not
  * disabled, and either all-projects access or a grant for the target project.
@@ -29,12 +40,7 @@ export function coverageIntegrationEligibleSql(
     AND ${integration.disabledAt} IS NULL
     AND (
       ${integration.accessMode} = 'all_projects'
-      OR EXISTS (
-        SELECT 1 FROM account_integration_projects aip
-        WHERE aip.account_integration_id = ${integration.id}
-          AND aip.project_id = ${target.projectId}
-        OFFSET 0
-      )
+      OR coalesce((${selectedGrantSql(integration.id, target.projectId)}),false)
     )
   )`;
 }

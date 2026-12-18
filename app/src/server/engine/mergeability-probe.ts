@@ -53,7 +53,11 @@ import { readTaskLifecycleState } from "./task-lifecycle-state";
 import { resolveRepoRuntimeTarget, sendRepoRuntimeCommand } from "./repo-runtime";
 import { readTaskExecutionRepository } from "@/server/git/task-repository";
 import { prepareExecutionFetchCredential } from "@/server/git/remote-credentials";
-import { lockRemoteCoverage, finishRemoteFence } from "@/server/git/remote-connection";
+import {
+  lockProjectCoverage,
+  assertAccessRevisions,
+  finishRemoteFence,
+} from "@/server/git/remote-connection";
 import { sendPinnedTaskFetchRepo, sendTaskFetchRepo } from "./repo-fetch";
 import { projectRepoSelection, type RepoProject } from "./repo";
 import { mergeabilityEpisode, sameHead, type MergeabilityEpisode } from "./mergeability-state";
@@ -345,7 +349,7 @@ async function handleMergeabilityProbeInner(
       : await runEffectExternalOperation("VerifyMergeability", credential, inspect);
   const result = await db.transaction(async (tx) => {
     if ("witness" in credential) {
-      await lockRemoteCoverage(tx, credential.anchor.accountId);
+      await lockProjectCoverage(tx, credential.anchor.accountId, [payload.projectId]);
       await finishRemoteFence(tx, credential.anchor, undefined, "read", {
         branchIndependent: true,
       });
@@ -445,6 +449,7 @@ async function handleMergeabilityProbeInner(
         },
       );
     }
+    if ("witness" in credential) await assertAccessRevisions(tx, [credential.anchor]);
     return core;
   });
   if (!result) return { outcome: "lost_lease" };

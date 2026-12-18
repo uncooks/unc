@@ -1,4 +1,4 @@
-import { lockRemoteCoverage, lockRemoteFenceTarget } from "@/server/git/remote-connection";
+import { lockProjectCoverage, lockRemoteFenceTarget } from "@/server/git/remote-connection";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { projects } from "@/server/db/schema";
 import { requestsFor } from "@/server/integrations/forge/request-fence";
@@ -217,7 +217,7 @@ export async function machineReviewReady(tx: Tx, taskId: string, phaseChangedAt:
     .innerJoin(projects, eq(tasks.projectId, projects.id))
     .where(eq(tasks.id, taskId));
   if (!sample) return false;
-  await lockRemoteCoverage(tx, sample.accountId);
+  await lockProjectCoverage(tx, sample.accountId, [sample.projectId]);
   if (sample.remoteId) await lockRemoteFenceTarget(tx, { ...sample, remoteId: sample.remoteId });
   const [locked] = await tx
     .select({ remoteId: tasks.remoteId })

@@ -7,7 +7,7 @@ import {
   tasks,
 } from "@/server/db/schema";
 import { legacyOriginId } from "@/server/git/legacy-authority";
-import { assertRemoteCoverageHeld } from "@/server/git/remote-connection";
+import { assertProjectCoverage } from "@/server/git/remote-connection";
 import { repositoryCoordinates } from "@/server/git/repo-url";
 import type { Tx } from "@/server/task-state/tx";
 import {
@@ -39,14 +39,14 @@ export function forgeRoutingRepositoryKey(authority: ForgeRemoteAuthority) {
   return `${FORGE_ROUTING_REPOSITORY_PREFIX}${JSON.stringify(repositoryNamespace(authority))}`;
 }
 
-/** Acquire after the complete remote-coverage prefix, before any routing owner probes. */
+/** Acquire after the source project coverage gate, before any routing owner probes. */
 export async function lockForgeCanonicalRouting(
   tx: Tx,
   authority: ForgeRemoteAuthority,
   keys: SubjectKeys & { semanticId: string },
   options: { nonWaiting?: true } = {},
 ) {
-  assertRemoteCoverageHeld(tx, authority.accountId);
+  assertProjectCoverage(tx, authority.accountId, authority.anchor.projectId);
   for (const [kind, value] of [
     ["conversation", keys.conversationKey],
     ["subject", keys.subjectKey],

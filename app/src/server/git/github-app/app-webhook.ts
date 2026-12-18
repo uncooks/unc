@@ -1,3 +1,5 @@
+import { checkRetainedAccess } from "../remote-connection";
+import { isDeepStrictEqual } from "node:util";
 import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { isJsonObject, jsonValueSchema, type JsonValue } from "@/lib/json-value";
@@ -14,7 +16,7 @@ import {
   type IncomingWebhookDelivery,
 } from "../webhook-deliveries";
 import type { GithubAppCredentials } from "./config";
-import { loadGithubAppCredentials } from "./config";
+import { readWebhookSigner } from "./config";
 import {
   failUnexpectedInlineDelivery,
   finishWithoutEffect,
@@ -98,7 +100,7 @@ export async function handleGithubAppWebhook(
     if (error instanceof GitWebhookBodyError) return reply(error.status, { error: error.message });
     throw error;
   }
-  const credentials = await (deps.loadCredentials ?? (() => loadGithubAppCredentials(deps.db)))();
+  const credentials = await (deps.loadCredentials ?? (() => readWebhookSigner(deps.db)))();
   if (!credentials?.webhookSecret) return reply(503, { error: "github_app_not_configured" });
   if (
     !verifyGithubSignature(
@@ -162,7 +164,7 @@ export async function handleGithubAppWebhook(
           let binding: InstallationBinding | null = null;
           if (id) {
             try {
-              binding = await lockIngressBinding(tx, id);
+              binding = await lockIngressBinding(tx, id, !!routed);
             } catch (error) {
               if (
                 error instanceof AccountDeletionStartedError &&
@@ -171,6 +173,16 @@ export async function handleGithubAppWebhook(
                 return { kind: "duplicate" as const, binding: null };
               throw error;
             }
+          }
+          // Signature verification precedes BEGIN. Pin the same issuer, including
+          // its webhook key, until the receipt and every participant commit.
+          const signer = deps.loadCredentials
+            ? await deps.loadCredentials()
+            : await readWebhookSigner(tx, true);
+          if (!isDeepStrictEqual(credentials, signer)) {
+            if (await completedWebhookReplay(tx, incoming))
+              return { kind: "duplicate" as const, binding: null };
+            return { kind: "stale_signer" as const, binding: null };
           }
           const result = await claimInTransaction(
             tx,
@@ -188,6 +200,7 @@ export async function handleGithubAppWebhook(
             await bumpInstallationReconcile(tx, id, {
               inlineReconcile: result.kind === "claimed" && inlineEvent,
             });
+          if (routed) await checkRetainedAccess(tx);
           return { ...result, binding };
         });
       let claim;
@@ -202,6 +215,7 @@ export async function handleGithubAppWebhook(
         });
         return reply(500, { status: "failed" });
       }
+      if (claim.kind === "stale_signer") return reply(401, { error: "invalid_signature" });
       span.setAttribute("github.claim", claim.kind);
       if (claim.kind === "duplicate") return reply(200, { status: "duplicate" });
       if (claim.kind === "in_progress") return reply(202, { status: "in_progress" });

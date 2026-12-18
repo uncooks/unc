@@ -103,6 +103,11 @@ async function refreshInstallationCapabilities(
             checkedAt: new Date().toISOString(),
           });
           await db.transaction(async (tx) => {
+            await tx
+              .select({ id: accountIntegrations.id })
+              .from(accountIntegrations)
+              .where(eq(accountIntegrations.id, row.id))
+              .for("update");
             const [written] = await tx
               .update(accountIntegrations)
               .set({

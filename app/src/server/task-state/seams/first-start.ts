@@ -1,3 +1,4 @@
+import { checkRetainedAccess } from "@/server/git/remote-connection";
 import {
   ForgeStartDenied,
   lockForgeStart,
@@ -2335,6 +2336,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
             transition,
           }),
       );
+      await checkRetainedAccess(tx);
       return {
         publicationCollected,
         agentId,

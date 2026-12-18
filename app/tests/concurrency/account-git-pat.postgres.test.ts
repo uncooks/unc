@@ -8481,6 +8481,114 @@ describePostgres("account Git PAT authority races", () => {
       await writer.query("select id from result_reviews where decision='provider_merge'"),
     ).toEqual([]);
   });
+  async function underSiblingGrant(f: Fixture, run: () => Promise<void>) {
+    const sibling = randomUUID();
+    await f.db.insert(projects).values({ id: sibling, slug: sibling, accountId });
+    await f.db
+      .insert(accountIntegrationProjects)
+      .values({ accountId, projectId: sibling, accountIntegrationId: f.baseline.integrationId });
+    const held = await env.session("unrelated credential grant");
+    await held.query("begin");
+    try {
+      expect(
+        await held.query(
+          "select project_id from account_integration_projects where project_id=$1 for update",
+          [sibling],
+        ),
+      ).toHaveLength(1);
+      await run();
+    } finally {
+      await held.query("rollback");
+    }
+  }
+
+  it("hosted pinned CI retries an observed failure alongside another project's coverage read", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture("github", { pushOnly: true });
+    f.replies.push({
+      ok: false,
+      error: { class: "transient", httpStatus: 503, message: "unavailable" },
+    });
+    await f.run();
+    const causes = () => f.db.select().from(externalFailureCauses);
+    expect(await causes()).toMatchObject([{ failureCount: 1, disposition: "transient" }]);
+    await writer.query(
+      "update forge_ci_head_states set retry_not_before=to_timestamp(1),due_at=to_timestamp(1) where id=$1",
+      [f.id],
+    );
+    const sibling = randomUUID();
+    await f.db.insert(projects).values({ id: sibling, slug: sibling, accountId });
+    await f.db
+      .insert(accountIntegrationProjects)
+      .values({ accountId, projectId: sibling, accountIntegrationId: f.baseline.integrationId });
+    const { lockProjectCoverage } = await import("@/server/git/remote-connection");
+    const held = await env.session("sibling reader");
+    await held.db.transaction(async (tx) => {
+      await lockProjectCoverage(tx, accountId, [sibling]);
+      const claim = await f.claim();
+      const response = await f.job.run(claim);
+      expect(response.externalSuccesses?.some((s) => s.observedFailure)).toBe(true);
+      await f.job.complete(claim, response);
+      expect(await causes()).toMatchObject([{ failureCount: 0 }]);
+    });
+  });
+
+  it("hosted pinned CI signed failure drains through physical input under sibling grant", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture("gitlab");
+    await f.activate();
+    await f.attempt();
+    const send = await signedPipeline(f);
+    expect(await f.db.$count(integrationInbox)).toBe(0);
+    const before = (await f.read()).demandRevision;
+    await underSiblingGrant(f, async () => {
+      expect((await send(15)).status).toBe(200);
+      const m = machine();
+      const { recoverMachineFacts } =
+        await import("@/server/integrations/forge/staged-repository-facts");
+      await recoverMachineFacts(f.db);
+      expect((await f.read()).demandRevision).toBeGreaterThan(before);
+      f.replies.push(pipeline(15, 503, "failure", "tests"));
+      await m.drain();
+      // A revision bump alone must not retire an unchanged machine winner.
+      await writer.query(
+        "update account_integrations set access_revision=access_revision+1 where id=$1",
+        [f.baseline.integrationId],
+      );
+      await consumeMachineInput(f);
+      expect(
+        (await f.db.select().from(integrationInbox))
+          .filter((i) => i.connectionKey === "forge_machine:ci:v1")
+          .map((i) => i.accessTarget.frozen),
+      ).toMatchObject([{ recipients: [{ disposition: "served" }] }]);
+    });
+  });
+
+  it("hosted pinned poll refuses a merged response after revocation", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture();
+    await f.attempt();
+    const poll = await armFixtureRequest(f);
+    const { pollRequest } = await import("@/server/integrations/forge/request-work");
+    f.hooks.merged = true;
+    let revoked = false;
+    f.hooks.after = async () => {
+      f.hooks.after = undefined;
+      await setGitPatAccess(writer.db, {
+        ...f.baseline,
+        access: { mode: "selected_projects", projectIds: [] },
+      });
+      revoked = true;
+    };
+    await pollRequest(reader.db, poll);
+    expect(revoked).toBe(true);
+    const { providerEventReceipts } = await import("@/server/db/schema");
+    expect(await f.db.$count(providerEventReceipts)).toBe(0);
+    expect(
+      await f.db.$count(taskEffects, eq(taskEffects.effectKind, "provider_merge_reconcile")),
+    ).toBe(0);
+  });
+
   it.each(["github", "gitlab"] as const)(
     "pinned CI machine %s binds a terminal poll to one receipt and effect",
     async (provider) => {
@@ -8489,7 +8597,11 @@ describePostgres("account Git PAT authority races", () => {
       await f.attempt();
       f.hooks.merged = true;
       await machine().committed(f.taskId);
-      await machine().drain();
+      await underSiblingGrant(f, () =>
+        machine()
+          .drain()
+          .then(() => undefined),
+      );
       await machine().committed(f.taskId);
       await machine().drain();
       const { providerEventReceipts } = await import("@/server/db/schema");
@@ -20941,6 +21053,7 @@ describePostgres("account Git PAT authority races", () => {
     status: (count: number) => number,
     run: (posts: () => number) => Promise<void>,
     prepare?: (attempt: number) => Promise<void>,
+    stored = false,
   ) {
     let posts = 0,
       attempts = 0;
@@ -20973,9 +21086,13 @@ describePostgres("account Git PAT authority races", () => {
         privateHostAllowlist: [{ hostname: local, cidrs: ["127.0.0.0/8"] }],
       }),
     );
-    const minter = new InAppForgeTokenMinter({
-      loadCredentials: () => Promise.resolve(FAKE_GITHUB_APP_CREDENTIALS),
-    });
+    const minter = new InAppForgeTokenMinter(
+      stored
+        ? { db: reader.db }
+        : {
+            loadCredentials: () => Promise.resolve(FAKE_GITHUB_APP_CREDENTIALS),
+          },
+    );
     const mint = vi
       .spyOn(getForgeTokenMinter(), "mintInstallationToken")
       .mockImplementation(minter.mintInstallationToken.bind(minter));
@@ -20993,6 +21110,98 @@ describePostgres("account Git PAT authority races", () => {
       server.close();
     }
   }
+
+  it.each(["remove", "rotate", "replace", "skew"])("hosted stored issuer %s", async (mode) => {
+    const ref = await attachRemote();
+    await app("90");
+    await storeIssuer();
+    await withMintServer(
+      (n) => (mode === "skew" && n === 1 ? 401 : 200),
+      async (posts) => {
+        const prepare = () => prepareRemoteCredential(reader.db, ref, "fetch");
+        await expect(prepare()).rejects.toThrow();
+        expect(posts()).toBe(mode === "skew" ? 1 : 0);
+        if (mode === "rotate") {
+          await prepare();
+          await prepare();
+          expect(posts()).toBe(1);
+        }
+      },
+      async (attempt) => {
+        if (attempt !== (mode === "skew" ? 2 : 1)) return;
+        await writer.db.delete(instanceSettings).where(eq(instanceSettings.key, "github_app"));
+        if (mode === "rotate" || mode === "replace") await storeIssuer();
+        if (mode === "replace")
+          await writer.query(
+            "update instance_settings set value=jsonb_set(value,'{appId}','12345') where key='github_app'",
+          );
+      },
+      true,
+    );
+  });
+
+  it("hosted App credentials coalesce a scoped mint and cache the skew retry", async () => {
+    const ref = await attachRemote();
+    await app("90");
+    await withMintServer(
+      (n) => (n === 1 ? 401 : 200),
+      async (posts) => {
+        const prepare = (db: AppDb) => prepareRemoteCredential(db, ref, "fetch");
+        const [initial] = await Promise.all([prepare(reader.db), prepare(writer.db)]);
+        expect(posts()).toBe(2);
+        await prepare(reader.db);
+        expect(posts()).toBe(2);
+        await renewRemoteCredential(reader.db, initial);
+        await prepare(reader.db);
+        expect(posts()).toBe(3);
+      },
+    );
+  });
+
+  it.each(["project", "definition", "skew retry"])(
+    "hosted App provider reports unsent contention at %s mint fence",
+    async (mode) => {
+      const ref = await attachRemote();
+      await app("90");
+      const { runtimeId } = await createTestRuntime(writer.db, { accountId });
+      await connectTestRuntime(writer.db, runtimeId, {
+        session: registerStubRuntimeSocket(runtimeId, ["repository-bound-reads-v1"]),
+      });
+      const provider = await createRemoteProvider(reader.db, ref);
+      const retry = mode === "skew retry";
+      const { lockGitCoverageChange } = await import("@/server/git/coverage-gates");
+      const gate = makeGate();
+      await withMintServer(
+        (n) => (retry && n === 1 ? 401 : 200),
+        async (posts) => {
+          const running = provider.branchRules("main");
+          try {
+            await awaitGateBeforeSettle(gate, running, "ordinary mint DNS");
+            await holder.db.transaction(async (tx) => {
+              if (mode === "definition")
+                await tx.execute(sql`select id from account_integrations where id='90' for update`);
+              else await lockGitCoverageChange(tx, accountId, PROJECT);
+              gate.release();
+              await expect(running).rejects.toMatchObject({
+                name: "UnsentDispatchContentionError",
+                contentionKind: "55P03",
+              });
+            });
+          } finally {
+            gate.release();
+          }
+          expect(posts()).toBe(retry ? 1 : 0);
+          expect(sendRuntimeCommand).not.toHaveBeenCalled();
+          expect(await writer.db.$count(externalFailureCauses)).toBe(0);
+        },
+        async (attempt) => {
+          if (attempt !== (retry ? 2 : 1)) return;
+          gate.arrive();
+          await gate.released;
+        },
+      );
+    },
+  );
 
   const reload = {
     code: "CONFLICT",

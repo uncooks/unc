@@ -34,7 +34,7 @@ import {
   prepareResultReviewTransaction,
   prelockResultReviewTransaction,
 } from "@/server/engine/results/review-locks";
-import { lockRemoteCoverage, finishRemoteFence } from "@/server/git/remote-connection";
+import { lockProjectCoverage, finishRemoteFence } from "@/server/git/remote-connection";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import type { Tx } from "@/server/task-state/tx";
@@ -266,7 +266,7 @@ async function serve(db: AppDb, id: string, taskId: string, scheduled: boolean) 
     if (!mark || !payload.headSha || r?.disposition !== "pending" || r.inputId) return null;
     if (input.provider !== "gitlab" && input.provider !== "github") return null;
     const { attemptId } = r;
-    await lockRemoteCoverage(tx, input.accountId);
+    await lockProjectCoverage(tx, input.accountId, [r.projectId]);
     await lockLiveProjects(tx, input.accountId, [r.projectId]);
     const [result] = attemptId
       ? await tx

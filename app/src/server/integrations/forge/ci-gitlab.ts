@@ -87,7 +87,7 @@ export interface ProofOwner {
   clock?: number;
   proof?: MrProof;
 }
-export async function proofOwners(db: Db, h: Head) {
+export async function proofOwners(db: Db, h: Head, pipelineId?: string) {
   const result: ProofOwner[] = [];
   if (h.provider !== "gitlab") return result;
   const rows = await db.execute<{
@@ -105,6 +105,7 @@ export async function proofOwners(db: Db, h: Head) {
  join project_git_remotes r on r.id=t.remote_id and r.project_id=t.project_id
  where r.account_id=${h.accountId} and r.git_provider='gitlab' and r.state='attached'
  and r.forge_repo_id=${h.forgeRepoId} and split_part(r.origin,'://',2)=${h.host}
+ ${pipelineId ? sql`and (a.ref_data#>>'{gitlabCiProof,pipelineId}'=${pipelineId} or a.ref_data#>>'{gitlabCiProof,clockId}'=${pipelineId})` : sql.empty()}
  and a.type='pr' and a.pr_number>0 and lower(a.ref_data->>'headSha')=${h.headSha}
  and a.ref_data#>>'{repository,provider}'='gitlab'
  and (a.ref_data#>>'{repository,host}'=${h.host} or ${adoptedGitlabMrHostSql(sql`a`)}=${h.host})
@@ -115,6 +116,7 @@ export async function proofOwners(db: Db, h: Head) {
  from integration_inbox i join project_git_remotes r on r.id=i.payload->>'remoteId'
  join projects p on p.id=r.project_id and p.canvas_deletion_started_at is null
  where i.connection_key=${REQUEST_KEY} and i.account_id=${h.accountId} and i.provider='gitlab'
+ ${pipelineId ? sql`and (i.access_target#>>'{frozen,gitlabCiProof,pipelineId}'=${pipelineId} or i.access_target#>>'{frozen,gitlabCiProof,clockId}'=${pipelineId})` : sql.empty()}
  and i.payload->>'artifactId' is null and i.payload->>'designationId' is not null
  and i.payload->>'sha'=${h.headSha} and r.forge_repo_id=${h.forgeRepoId}
  and split_part(r.origin,'://',2)=${h.host} and ${liveRequestOwnerSql(sql`i`)}`);

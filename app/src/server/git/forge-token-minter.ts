@@ -16,7 +16,11 @@ import {
   forgeOAuthFetchOptions,
 } from "@/server/auth/forge-oauth-endpoints";
 import { getDb } from "@/server/db/client";
-import { loadGithubAppCredentials, type GithubAppCredentials } from "./github-app/config";
+import {
+  readWebhookSigner,
+  loadGithubAppCredentials,
+  type GithubAppCredentials,
+} from "./github-app/config";
 import {
   GithubAppClient,
   GithubAppNotConfiguredError,
@@ -200,6 +204,7 @@ export class InAppForgeTokenMinter implements ForgeTokenMinter {
   private readonly oauthClients = new WeakMap<ResolvedForgeOAuthClient, OAuthClientCredentials>();
   private client: {
     identity: string;
+    generation?: string;
     client: GithubAppClient;
     tokens: InstallationTokenCache;
   } | null = null;
@@ -208,9 +213,10 @@ export class InAppForgeTokenMinter implements ForgeTokenMinter {
 
   /** One client per App identity, so a learned clock offset survives across calls. */
   private async githubApp(): Promise<NonNullable<InAppForgeTokenMinter["client"]>> {
-    const credentials = await (
-      this.deps.loadCredentials ?? (() => loadGithubAppCredentials(this.deps.db ?? getDb()))
-    )();
+    const credentials: (GithubAppCredentials & { generation?: string }) | null = this.deps
+      .loadCredentials
+      ? await this.deps.loadCredentials()
+      : await readWebhookSigner(this.deps.db ?? getDb());
     if (!credentials) {
       this.client = null;
       throw new GithubAppNotConfiguredError();
@@ -218,6 +224,7 @@ export class InAppForgeTokenMinter implements ForgeTokenMinter {
     const identity = createHash("sha256")
       .update(
         JSON.stringify([
+          credentials.generation,
           credentials.source,
           credentials.appId,
           credentials.slug,
@@ -241,7 +248,12 @@ export class InAppForgeTokenMinter implements ForgeTokenMinter {
         ((input, init) =>
           forgeE2eAppFetch(input, init) ?? publicFetch(input, init, githubAppFetchOptions(input))),
     });
-    this.client = { identity, client, tokens: new InstallationTokenCache() };
+    this.client = {
+      identity,
+      generation: credentials.generation,
+      client,
+      tokens: new InstallationTokenCache(),
+    };
     return this.client;
   }
 
@@ -256,11 +268,16 @@ export class InAppForgeTokenMinter implements ForgeTokenMinter {
     signal?.throwIfAborted();
     if (options?.mintFence)
       return untilAborted(app.client.mintInstallationToken(installationId, options), signal);
+    const miss = options?.mintOnMiss;
     return untilAborted(
       app.tokens.mint(
         installationId,
         options ?? {},
-        () => app.client.mintInstallationToken(installationId, options),
+        () =>
+          app.client.mintInstallationToken(
+            installationId,
+            miss ? { ...options, mintOnMiss: (send) => miss(send, app.generation) } : options,
+          ),
         this.deps.now,
       ),
       signal,

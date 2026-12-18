@@ -40,7 +40,7 @@ Authorize settings reads and mutations before invoking these services. Status an
 ## Receivers, admission and workers
 
 - Mount `machine.receive(request, {kind: "legacy", projectId})` at `/api/webhooks/{projectId}` only after the switch. It authenticates only the migrated original. Mount the same function with `{kind: "remote", projectId, remoteId}` at `/api/webhooks/{projectId}/{remoteId}` for new registrations. Neither path falls back to the default or to a scalar secret. A busy `202` is not a completed admission; the transport owns recovery.
-- Call `handleGithubAppWebhook(request, {...deps, receiveInstallation})` from `github-app/app-webhook.ts` for native deliveries. The signed installation ID and delivery ID identify one receipt. In one DB transaction lock current ownership and grants, batch-resolve every matching attachment, freeze routing and write normalized inbox work, complete the receipt and signal reconciliation. Zero matches also commit. The 512-destination refusal limits human routing, not machine selection. No provider I/O or separate target recovery. A precommit failure leaves nothing: GitHub can retry. A lost response after commit cannot add recipients. Workers retry independently under the original source and destination; repository semantic identity still elects only one winner.
+- Call `handleGithubAppWebhook(request, {...deps, receiveInstallation})` from `github-app/app-webhook.ts` for native deliveries. The signed installation ID and delivery ID identify one receipt. In one DB transaction lock current ownership and grants, batch-resolve every matching attachment, freeze routing and write normalized inbox work, complete the receipt and signal reconciliation. Zero matches also commit. No provider I/O or separate target recovery. A precommit failure leaves nothing: GitHub can retry. A lost response after commit cannot add recipients. Workers retry independently under the original source and destination; repository semantic identity still elects only one winner.
 - For installation keys compare event and body hash before dispatch, including on changed lifecycle headers. Routed conflicts return 409. A content-free digest in `retry_payload` binds demand to the original installation, delivery, account, integration and credential epoch (or explicit absence). Only an exact replay with matching live authority can refresh demand. Never copy a signed body into this receipt. Reconnect refetches if demand advanced; removal and final account deletion retire the departing binding's demand and claims. Inline and scheduled reads recheck original authority and applicable lease before each send and before writing results. Project deletion does not own installation maintenance.
 - The Forge `RemoteHookConsumer` from the composition above works in the supplied transaction for the exact remote. Transport verifies source and current authority; the consumer authorizes repository/remote designations and applies Forge's shared repository occurrence rules across native and direct delivery. It preserves machine facts when Forge is not activated; a winning credential is provenance, not consent to start automation. Settled scalar deliveries neither authorize nor suppress a new signed occurrence. Keep verified task ownership and dedupe against the live repository winner. Signed GitLab message IDs are scoped to one attachment and hook generation for admission and retry, independent of event and body. Do not open a separate transaction, call runtime/provider I/O, or return `admitted` before durable consumer work. A retry or missing consumer must not become a successful receipt.
 - Keep the machine unmounted until the [exclusive scheduler prerequisites](pinned-ci-cutover.md#exclusive-scheduler) hold. At the joint switch use `createForgeMachineJobs(db, machine).jobs` for bounded direct retries, fact and tag handoff, CI and request work, delivery and direct retention. Never schedule broad recovery enumerations. Commit exact push, PR adoption, publication and reopen demand in the producer transaction; postcommit hints are optional accelerators only. Each retry uses the stored verified input, not a provider refetch or a fresh route selection. Keep the installation receipt on ordinary bounded retention; pending lifecycle generations belong to the installation reconciler.
@@ -93,3 +93,89 @@ Before opening ingress, replace scalar App fan-out with exactly one atomic route
 
 - Before enabling the new routes, retire project-level repository, default branch, provider ID, PAT metadata, hook and automation writers in setup, onboarding, project settings, App and bot lifecycle, webhook setup and Forge activation. Switch the remaining reads in metadata, credentials, signing, task and linked checkouts, publications, runtime tools, Forge and CI, delivery, cleanup and deletion. Check fixtures too. Keep the original callback path as a signed entry to its original owner only, never as administration proof.
 - Inventory unbound branch rules, hook queues and journals, incomplete project configuration, project secrets, disconnected task pins and historical checkout evidence before retiring scalar columns. Repair from the exact original evidence, not the current default or a replacement token. Preserve original deletion ownership and lease deadlines. A failed hook with an unknown provider result is not permission to send another create or to delete an unproved target.
+
+## Hosted permission boundary — joint release gate
+
+Do not deploy an intermediate routing configuration. Stop the old writers and confirm
+there are no running tasks or unprocessed receipts. Reject the switch if any live
+per-entry path can reach installation-wide project discovery, grant enumeration,
+or exclusive coverage recovery. In particular, retire the scalar App selector
+(`project-fanout`), project webhook ingest and scalar Forge ingress, project replay,
+scalar authority and state-fact batches, and scalar routing-provider normalization
+(`prepareForgeNormalizationContext` / `eligibleForgeProjects`). The legacy
+missing-ID fallback cannot provide bounded discovery. It is not a fallback for
+the repository-aware receiver, including on original callback URLs.
+
+### Live lock and call map
+
+- **Intake.** Verify the App signature and retain the same signing authority at
+  receipt admission. Use `receiveInstallation` inside the single receipt
+  transaction. Discover attached remotes by account, provider, origin and immutable
+  repository ID. Resolve winners before taking project gates: a PAT-only
+  attachment of the same repository is not an App recipient. Lock the selected
+  grants and owners and recheck those exact winners before writing. For an
+  explicit designation, check the case-folded slug across the whole account
+  first. Refuse ambiguous matches even if only one is eligible. A unique match
+  must be an eligible repository participant. Keep the final reconcile
+  generation write atomic: concurrent receipts can serialize on that installation
+  row, not on all its project grants. Original and remote callback URLs both go to
+  `machine.receive` with the exact legacy or remote target. Direct receipt repair
+  uses the retained owner and routing snapshot, not rediscovery by account slug.
+- **Recovery.** Installation lease expiry, recovery claims, redelivery admission
+  and response settlement use the receipt's live binding and epoch, claim and
+  deadline. Skip busy bindings during claim; account SHARE and integration KEY
+  SHARE protect receipt work. Keep unbound installation serialization. Failed
+  atomic native intake rolls back; it does not enqueue scalar project replay.
+- **Human work.** Delivery, mutation, held decisions, dead letters, FIFO and owed
+  inputs take the original source key before canonical routing locks. Extend the
+  proof for actual selected destinations, task/receipt owners and retained edits.
+  Recheck successful frozen grants after owner waits and before settlement;
+  refusal and exhaustion do not confer permission to create or deliver.
+- **Start and transport.** Base signing reservation, provider read and settlement
+  use the checkout pin. Credential issue and renewal fence installation token
+  requests. Ordinary App mints share the binding-scoped cache and fence each
+  cache-miss POST, including clock-skew retries. Per-reader and settings proofs
+  cannot share mints. Local pre-send contention is not a provider failure.
+  Both coordinator dispatch mark and send require the main and linked
+  checkouts plus the original route, retained edits and exact destination.
+  Assignment and mail recheck after task, state and input locks. Provider/reply
+  sends check source and destination after lease checks. Never retain a database
+  transaction while awaiting a provider response.
+- **Machine work.** Fact recovery, tag reservation/restart, proof and settlement
+  use the signed source and actual birth/owner pins. CI head claim, reader,
+  diagnostics, settlement, expiry and review readiness use repository/head
+  participants. Pinned poll and terminal receipt share exact request, destination,
+  lease and repository checks. Pinned mergeability uses scoped fetch, repository
+  runtime dispatch and settlement. Machine receipt enqueue and input send require
+  the current winner and activation epoch; temporary suspension is retryable.
+  Do not impose human frozen-revision equality on machine recipient grants.
+
+The shared prefix takes account deletion SHARE, applicable session gates, shared
+candidate-creation authority, ordered Git definition KEY SHARE and credential
+locks. Each project needs its own shared access key, including for absent grants,
+and exact Selected primary-key probes. A directory Selected edit takes the
+exclusive project key before NO KEY UPDATE on the integration and compares the
+revision. Different projects can progress; a sibling edit can invalidate a human
+anchor, so a lock proof is not a cached revision. Busy discovery retries or
+refuses, never substitutes a broader credential.
+
+### Exclusive owners outside the entry path
+
+- Candidate creation takes the exclusive account candidate key. Definition,
+  binding, installation sync, disable/remove, reconnect, credential rotation,
+  complete access replacement and All-mode complement changes retain their
+  definition or storage fences. They are not single-project Selected edits.
+- Full coverage remains for remote setup and historical probes, default-branch
+  administration, hook registration, dispatch and cleanup, activation and loop
+  metadata publication, and removal/deletion custody (including deletion replies
+  and staged fact cleanup). Keep these separate from live inbox retries.
+- Non-routed execution, push and linked-user credentials, base provisioning,
+  pinned Result publication, lineage and manual/member archive retain their own
+  broader handoffs. Do not route a pinned poll through manual archive or a routed
+  first launch through non-routed credential admission.
+
+Measure reached statements, including normalization and nested winner reads, on
+the matched build. Exercise held unrelated owners and grants, missing-grant
+insertion and same-target revocation in both orders. A broad scan or lock on a
+surviving path blocks release; do not compensate with a project cap, new storage,
+or an extra provider lookup.

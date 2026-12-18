@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { assertRemoteCoverageHeld } from "@/server/git/remote-connection";
+import { assertProjectCoverage } from "@/server/git/remote-connection";
 import { forgeAuthorityKind, forgeConnectionKey } from "../forge/contracts";
 import {
   forgeRoutingEvidenceSchema,
@@ -331,7 +331,7 @@ export async function admitFrozenForgeOccurrence(
   liveCandidates: CandidateSnapshot[],
 ): Promise<{ duplicate: boolean; conflict: boolean }> {
   const { authority, routing } = forgeRoutingEvidenceSchema.parse(evidence);
-  assertRemoteCoverageHeld(tx, occurrence.accountId);
+  assertProjectCoverage(tx, occurrence.accountId, authority.anchor.projectId);
   const account = await assertAccountDeletionAuthorityHeld(tx, occurrence.accountId);
   if (
     account.deletionStartedAt ||
@@ -386,7 +386,11 @@ export async function admitFrozenForgeOccurrence(
     kind: forgeAuthorityKind(authority.provider),
     frozen: evidence,
   });
-  assertJsonbSafe(evidence);
+  // Server-generated fanout is not a single untrusted payload.
+  const { destinations, candidates, ...fixed } = evidence.routing;
+  assertJsonbSafe({ ...evidence, routing: fixed });
+  for (const entry of destinations) assertJsonbSafe(entry);
+  for (const entry of candidates) assertJsonbSafe(entry);
   assertJsonbSafe(inbox.payload);
   assertJsonbSafe(inbox.envelope);
   await tx.insert(integrationInbox).values(inbox);

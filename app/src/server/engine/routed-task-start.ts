@@ -1,3 +1,7 @@
+import { registerRootFinalCheck } from "@/server/task-state/card-cursor-intents";
+import { isDeepStrictEqual } from "node:util";
+import { CoverageChangedError } from "@/server/git/coverage-changed-error";
+import { checkRetainedAccess } from "@/server/git/remote-connection";
 import { ForgeStartDenied, lockForgeStart } from "@/server/integrations/forge/start-authority";
 import { and, asc, eq, isNotNull, like, lt, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
@@ -170,6 +174,16 @@ async function failRoutedTask(
   // same runtime-first order as pause and the initial assessment.
   let lockedRuntime: typeof runtimes.$inferSelect | null | undefined;
   let projectLocked = false;
+  const key = task.integrationProvenance?.forgeStart;
+  let check: Awaited<ReturnType<typeof lockForgeStart>> = null;
+  const retained = async (tx: Parameters<typeof checkRetainedAccess>[0]) => {
+    try {
+      await checkRetainedAccess(tx);
+    } catch (error) {
+      if (error instanceof CoverageChangedError) throw new ForgeStartDenied();
+      throw error;
+    }
+  };
   try {
     const closed = await claimTaskCloseTransition(db, task.id, {
       status: "failed",
@@ -178,6 +192,7 @@ async function failRoutedTask(
       commandId: `routing-start-failed:${task.id}:${String(cycle)}`,
       failureReason: failure.detail ?? failure.reason,
       beforeTaskLock: async (tx) => {
+        if (key) check = await lockForgeStart(tx, task.id, key);
         lockedRuntime = await lockChildRuntime(tx, task);
         projectLocked = await lockRoutedProject(tx, task.projectId);
       },
@@ -203,12 +218,41 @@ async function failRoutedTask(
         }
         const current = await assessPinnedRuntime(tx, locked.task, lockedRuntime);
         if (current.kind !== "blocked" || current.reason !== failure.reason) return false;
+        if (!isDeepStrictEqual(key, locked.task.integrationProvenance?.forgeStart)) return false;
+        if (key) {
+          if (!check?.(locked.task)) throw new ForgeStartDenied();
+          await retained(tx);
+          registerRootFinalCheck(tx, retained);
+        }
         await clearMarker(tx, task);
         return true;
       },
     });
     return closed === null ? "skipped" : "failed";
   } catch (error) {
+    if (error instanceof ForgeStartDenied && key) {
+      // A refused close unwinds its marker update too. Withdraw only that demand.
+      await db.transaction(async (tx) => {
+        const [live] = await tx
+          .select()
+          .from(tasks)
+          .where(eq(tasks.id, task.id))
+          .for("no key update");
+        if (
+          !live ||
+          live.autoStartRequestedAt?.getTime() !== task.autoStartRequestedAt?.getTime() ||
+          !isDeepStrictEqual(live.integrationProvenance?.forgeStart, key)
+        )
+          return;
+        const [state] = await tx
+          .select()
+          .from(taskStates)
+          .where(eq(taskStates.taskId, task.id))
+          .for("update");
+        if (state?.phase === "setup" && state.cycle === cycle) await clearMarker(tx, task);
+      });
+      return "skipped";
+    }
     if (
       error instanceof TerminalPreconditionFailedError ||
       error instanceof StaleTerminalProposalPhaseError
@@ -255,6 +299,7 @@ export async function startRoutedTask(db: AppDb, taskId: string): Promise<Routed
         .limit(1)
         .for("no key update");
       if (!task || task.autoStartRequestedAt === null) return null;
+      await checkRetainedAccess(tx);
       if (task.integrationProvenance?.forgeStart && !check?.(task)) {
         await clearMarker(tx, task);
         return null;

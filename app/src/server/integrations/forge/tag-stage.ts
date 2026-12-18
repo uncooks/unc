@@ -376,11 +376,15 @@ export async function recoverTagReservations(db: AppDb, id?: string) {
     sql`${inbox.accessTarget}#>>'{frozen,state}'='reserved' and ${inbox.accessTarget}#>>'{frozen,completion}' is null`,
   );
   for (const row of await db
-    .select({ id: inbox.id, account: inbox.accountId })
+    .select({
+      id: inbox.id,
+      account: inbox.accountId,
+      project: sql<string>`${inbox.accessTarget}#>>'{frozen,target,projectId}'`,
+    })
     .from(inbox)
     .where(and(reserved, id !== undefined ? eq(inbox.id, id) : undefined))) {
     await recoverRow(db, async (tx) => {
-      if (!(await lockLiveRemoteCoverage(tx, row.account))) return;
+      if (!(await lockLiveRemoteCoverage(tx, row.account, row.project))) return;
       const [orphan] = await tx
         .select()
         .from(inbox)
@@ -390,7 +394,8 @@ export async function recoverTagReservations(db: AppDb, id?: string) {
             eq(inbox.id, row.id),
             sql`not exists(
  select from webhook_deliveries d
- where d.scope='remote' and d.status <> 'done' and d.retry_gave_up_at is null and
+ where d.scope='remote' and d.remote_id=${inbox.accessTarget}#>>'{frozen,target,remoteId}'
+ and d.project_id=${row.project} and d.status <> 'done' and d.retry_gave_up_at is null and
  d.retry_repo_snapshot#>>'{forgeRouting,machine,binding}'=${row.id})`,
           ),
         )

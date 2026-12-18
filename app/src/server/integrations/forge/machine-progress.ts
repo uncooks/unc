@@ -21,7 +21,7 @@ import {
   projects,
   tasks,
 } from "@/server/db/schema";
-import { lockRemoteCoverage, lockRemoteFenceTarget } from "@/server/git/remote-connection";
+import { lockProjectCoverage, lockRemoteFenceTarget } from "@/server/git/remote-connection";
 import { forgeRemoteAuthoritySchema, type ForgeRemoteAuthority } from "./contracts";
 import { MACHINE_MODE } from "./machine-inbox";
 export const recipientSchema = z.object({
@@ -236,7 +236,7 @@ export async function machineAdmission(tx: Tx, row: Input) {
     .recipients.find((r) => r.inputId === row.id);
   if (!sample || !r) throw Error("Missing machine input owner");
   const accountId = sample.i.accountId;
-  const account = await lockRemoteCoverage(tx, accountId, { deletionOwned: true });
+  const account = await lockProjectCoverage(tx, accountId, [r.projectId], { deletionOwned: true });
   await lockRemoteFenceTarget(tx, { accountId, projectId: r.projectId, remoteId: r.remoteId });
   return async (writer: Tx) => {
     const { m, d } = await receipt(writer, g.deliveryId);

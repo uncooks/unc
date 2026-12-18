@@ -1,5 +1,5 @@
 import { TRPCError } from "@trpc/server";
-import { lockRemoteCoverage } from "@/server/git/remote-connection";
+import { lockProjectCoverage, lockRemoteCoverage } from "@/server/git/remote-connection";
 import { taskRepositoryIdentity, readTaskExecutionRepository } from "@/server/git/task-repository";
 import { isDeepStrictEqual } from "node:util";
 import { bindCleanupCloseReceipt, cleanupWitnessMatches } from "./pr-cleanup";
@@ -208,7 +208,8 @@ async function lockPinnedArchiveProject(
     repository.host !== new URL(pin.verifiedOwner.forgeOrigin).host
   )
     throw new McpToolError("provider terminal archive repository changed; retry");
-  await lockRemoteCoverage(tx, pin.ref.accountId);
+  if (pollId) await lockProjectCoverage(tx, pin.ref.accountId, [pin.ref.projectId]);
+  else await lockRemoteCoverage(tx, pin.ref.accountId);
   const project = await lockProjectRow(tx, input.projectId, "no key update");
   if (!project || project.accountId !== pin.ref.accountId)
     throw new McpToolError("provider terminal archive project changed; retry");

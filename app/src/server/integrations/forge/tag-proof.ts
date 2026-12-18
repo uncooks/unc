@@ -21,7 +21,7 @@ import {
   tasks,
 } from "@/server/db/schema";
 import { digest } from "@/server/git/legacy-authority";
-import { lockRemoteCoverage } from "@/server/git/remote-connection";
+import { assertAccessRevisions, lockProjectCoverage } from "@/server/git/remote-connection";
 import type { Tx } from "@/server/task-state/tx";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { admitFrozenForgeOccurrence } from "../routing/admission";
@@ -126,7 +126,7 @@ export async function readTag(
   const refs =
     p.kind === "release" && !p.headSha
       ? await machineTransaction(db, async (tx) => {
-          await lockRemoteCoverage(tx, s.target.accountId);
+          await lockProjectCoverage(tx, s.target.accountId, [s.target.projectId]);
           return supports(tx, s, p);
         })
       : [];
@@ -279,7 +279,7 @@ export function tagJob(
           .where(and(eq(inbox.id, id), dueTags));
         if (!sample) return;
         const { target, repo } = tagStageSchema.parse(sample.access.frozen);
-        await lockRemoteCoverage(tx, target.accountId);
+        await lockProjectCoverage(tx, target.accountId, [target.projectId]);
         await lockLiveProjects(tx, target.accountId, [target.projectId]);
         await lockTagRepository(tx, repo);
       }
@@ -316,7 +316,7 @@ export function tagJob(
   ) {
     return (defer ? machineTransaction : settleResponse)(db, async (tx) => {
       if (defer) await lockLiveProjects(tx, c.s.target.accountId, [c.s.target.projectId]);
-      else await lockRemoteCoverage(tx, c.s.target.accountId);
+      else await lockProjectCoverage(tx, c.s.target.accountId, [c.s.target.projectId]);
       const evidence = result ? await tagEvidence(tx, c.s, true) : undefined;
       const [row] = evidence
         ? []
@@ -349,6 +349,12 @@ export function tagJob(
         .update(inbox)
         .set({ accessTarget: tagAccess(s) })
         .where(eq(inbox.id, c.id));
+      if (result && s.authority) {
+        const dest = s.route?.routing.destinations.find(
+          (d) => d.anchor.projectId === s.owner?.projectId,
+        );
+        await assertAccessRevisions(tx, [s.authority.anchor, ...(dest ? [dest.anchor] : [])]);
+      }
       return !defer;
     });
   }

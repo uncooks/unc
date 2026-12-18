@@ -1,10 +1,17 @@
-import { lockIngressBinding, type InstallationBinding } from "./github-app/installation-binding";
+import { liveRecoveryBinding } from "./forge-due-sql";
+import { liveDeadline } from "./github-app/reconcile-pending";
+import {
+  currentBinding,
+  lockCurrentBinding,
+  lockIngressBinding,
+  type InstallationBinding,
+} from "./github-app/installation-binding";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
-import type { LegacyWebhookDeliveryScope } from "@/server/db/json-types";
+import type { LegacyWebhookDeliveryScope, WebhookDeliveryScope } from "@/server/db/json-types";
 import { MILLISECOND_NOW, webhookDeliveries } from "@/server/db/schema";
 import { retryAfterFailure } from "@/server/retry-policy";
 import { WEBHOOK_CLAIM_LEASE_MS } from "./webhook-lease";
@@ -204,6 +211,42 @@ export async function claimInTransaction(
     })
     .where(eq(webhookDeliveries.id, row.id));
   return { kind: "claimed", receiptId: row.id, claimToken, reason: "retry" };
+}
+
+interface RecoveryClaim {
+  id: string;
+  scope: WebhookDeliveryScope;
+  installationId: string | null;
+  recoveryClaimToken: string;
+}
+
+/** Hold the original binding and failed claim through dispatch or settlement. */
+export async function lockRecoveryReceipt(tx: Tx, row: RecoveryClaim) {
+  if (row.scope === "installation") {
+    if (!row.installationId) return;
+    const binding = await currentBinding(tx, row.installationId);
+    if (!binding || !(await lockCurrentBinding(tx, row.installationId, binding, "receipt"))) return;
+  }
+  const [current] = await tx
+    .select()
+    .from(webhookDeliveries)
+    .where(
+      and(
+        eq(webhookDeliveries.id, row.id),
+        eq(webhookDeliveries.scope, row.scope),
+        row.installationId ? eq(webhookDeliveries.installationId, row.installationId) : undefined,
+        eq(webhookDeliveries.status, "failed"),
+        eq(webhookDeliveries.recoveryClaimToken, row.recoveryClaimToken),
+        liveRecoveryBinding(),
+      ),
+    )
+    .for("update");
+  if (
+    row.scope === "installation" &&
+    (!current?.recoveryClaimUntil || !(await liveDeadline(tx, current.recoveryClaimUntil)))
+  )
+    return;
+  return current;
 }
 
 /** Locks the receipt when this token still holds the claim. */

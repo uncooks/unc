@@ -1,6 +1,6 @@
 import { tagWitnessSchema } from "./remote-ingress-contracts";
 import { lockForgeIdentity } from "@/server/git/forge-recovery";
-import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { z } from "zod";
 import { integrationInbox as inbox, projectGitRemotes as remotes, tasks } from "@/server/db/schema";
 import { digest } from "@/server/git/legacy-authority";
@@ -45,19 +45,18 @@ const unresolved = (repo: string) =>
   );
 
 export async function nextInterval(tx: Tx, repo: string) {
-  const [row] = await tx
-    .select({
-      last: sql<number>`coalesce(max(case when ${inbox.connectionKey}=${CHANGE}
-        then (${inbox.payload}->>'interval')::int else (${inbox.accessTarget}#>>'{frozen,interval}')::int end),0)`,
-    })
-    .from(inbox)
-    .where(
-      or(
-        and(eq(inbox.connectionKey, STAGES), sql`${inbox.accessTarget}#>>'{frozen,repo}'=${repo}`),
-        and(eq(inbox.connectionKey, CHANGE), eq(inbox.subjectKey, repo)),
-      ),
-    );
-  return (row?.last ?? 0) + 1;
+  const { rows } = await tx.execute<{ next: number }>(sql`
+    select greatest(0,
+      (select (access_target#>>'{frozen,interval}')::int from integration_inbox
+       where connection_key=${STAGES} and access_target#>>'{frozen,repo}'=${repo}
+       order by (access_target#>>'{frozen,interval}')::int desc nulls last limit 1),
+      (select (payload->>'interval')::int from integration_inbox
+       where connection_key=${CHANGE} and subject_key=${repo}
+       order by (payload->>'interval')::int desc nulls last limit 1)
+    )+1 as next`);
+  const [row] = rows;
+  if (!row) throw Error("Missing interval");
+  return row.next;
 }
 
 // Filter by the requested head before consulting the latest push for each
@@ -88,6 +87,15 @@ async function* projections(
  from tasks t join project_git_remotes r on r.id=t.remote_id and r.project_id=t.project_id
  where r.account_id=${t.accountId} and r.git_provider=${t.provider} and r.origin=${t.origin} and r.forge_repo_id=${t.forgeRepoId}
  and ${scope.projectId ? sql`r.project_id=${scope.projectId}` : sql`r.state='attached'`}
+ ${
+   scope.head
+     ? sql`and t.id in (
+   select task_id from git_push_requests where state='succeeded' and git_provider=${t.provider} and lower(head_sha)=${scope.head}
+   union all select task_id from artifacts where type='pr' and lower(ref_data->>'headSha')=${scope.head}
+   union all select task_id from integration_inbox where connection_key=${PROOF} and subject_key=${repo} and payload->>'head'=${scope.head}
+ )`
+     : sql.empty()
+ }
  ${scope.taskId ? sql`and t.id=${scope.taskId}` : sql.empty()})
  select w.*,p.id as task,p.project_id as project,p.remote_id as pin,p.code_target_epoch as epoch,p.code_target as target,p.repo_url as pin_url
  from pins p join lateral (

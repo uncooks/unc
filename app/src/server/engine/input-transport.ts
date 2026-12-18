@@ -1,3 +1,5 @@
+import { CoverageChangedError } from "@/server/git/coverage-changed-error";
+import { checkRetainedAccess } from "@/server/git/remote-connection";
 import { machineGuard, machineAdmission } from "@/server/integrations/forge/machine-progress";
 import { asError } from "@/server/tracing";
 import { isDeepStrictEqual } from "node:util";
@@ -81,7 +83,12 @@ type Check = (tx: Tx) => Promise<boolean>;
 type Prepared = (tx: Tx) => Promise<Check>;
 const denied = () => Promise.resolve(false);
 function permanent(error: Error) {
-  if (error instanceof ForgeStartDenied || error instanceof RoutingRefusal) return denied;
+  if (
+    error instanceof CoverageChangedError ||
+    error instanceof ForgeStartDenied ||
+    error instanceof RoutingRefusal
+  )
+    return denied;
   throw error;
 }
 /** Prepare externally, take the remote prefix, then compare the evidence under the task lock. */
@@ -174,7 +181,9 @@ export async function prepareInputAuthority(
       const verify = await prepare(tx);
       return async (writer) => {
         try {
-          return await verify(writer);
+          if (!(await verify(writer))) return false;
+          await checkRetainedAccess(writer);
+          return true;
         } catch (error) {
           return permanent(asError(error))();
         }
