@@ -1,3 +1,5 @@
+import { isRuntimeAbsentError } from "@/server/git/runtime-required";
+import { effectiveDueAtSql } from "@/server/db/effective-due";
 import { isDeepStrictEqual } from "node:util";
 import {
   machineTransaction,
@@ -29,6 +31,7 @@ import {
   providerStatusTerminalInput,
   publishProviderTerminalResult,
 } from "@/server/engine/results/provider-terminal";
+import { CredentialKeyRetiredError } from "@/server/git/errors";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { pinnedCiProvider } from "@/server/git/remote-credentials";
 import { finishRemoteFence } from "@/server/git/remote-connection";
@@ -43,13 +46,28 @@ import {
   applyMergeabilityStatusInTransaction,
   updateWebhookArtifactInTransaction,
 } from "./artifact-state";
-import { ciReaderAuthority, lockedCiTask, pinnedSource } from "./ci-pinned-owners";
+import {
+  availableCiReaders,
+  ciReaderAuthority,
+  lockedCiTask,
+  pinnedSource,
+} from "./ci-pinned-owners";
 import { insertMachineWork, MACHINE_MODE, REQUEST_KEY } from "./machine-inbox";
-import { assertRequest, requestSchema, requestsFor, type RequestProof } from "./request-fence";
+import {
+  assertRequest,
+  requestRuntimeReady,
+  requestSchema,
+  requestsFor,
+  type RequestProof,
+} from "./request-fence";
 
 /** Invalidate even a leased read if its immutable owner has been displaced.
  * A missing reader alone is never evidence of displacement. */
-export async function retireSupersededRequests(tx: Tx, taskId: string) {
+export async function retireSupersededRequests(
+  tx: Tx,
+  taskId: string,
+  selected?: { id: string; inboxId: string },
+) {
   if (restarting()) {
     const [scope] = await tx
       .select({ account: projects.accountId, project: projects.id })
@@ -64,20 +82,26 @@ export async function retireSupersededRequests(tx: Tx, taskId: string) {
     .from(tasks)
     .where(eq(tasks.id, taskId))
     .for(TASK_ROW_LOCK, restarting() ? { noWait: true } : undefined);
-  // A PR can own proof without a poll or Result. Closure ends that ownership,
-  // unlike supersession of just the designation or loss of reader access.
-  // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Locked closed task; remove only non-presentational proof.
-  await tx
-    .update(artifacts)
-    .set({ refData: sql`${artifacts.refData} - 'gitlabCiProof'` })
-    .where(
-      and(
-        eq(artifacts.taskId, taskId),
-        eq(artifacts.type, "pr"),
-        sql`${artifacts.refData} ? 'gitlabCiProof'`,
-        sql`exists(select 1 from task_states where task_id=${taskId} and phase='closed')`,
-      ),
-    );
+  // Only a task lifecycle handoff owns retained proof outside the selected poll.
+  if (!selected) {
+    // A PR can own proof without a poll or Result. Closure ends that ownership,
+    // unlike supersession of just the designation or loss of reader access.
+    // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Locked closed task; remove only non-presentational proof.
+    await tx
+      .update(artifacts)
+      .set({ refData: sql`${artifacts.refData} - 'gitlabCiProof'` })
+      .where(
+        and(
+          eq(artifacts.taskId, taskId),
+          eq(artifacts.type, "pr"),
+          sql`${artifacts.refData} ? 'gitlabCiProof'`,
+          sql`exists(select 1 from task_states where task_id=${taskId} and phase='closed')`,
+        ),
+      );
+  }
+  // An exact poll can check the immutable request once, independently of
+  // the delivery scan. Keep the delivery-to-inbox binding in the write fence.
+  const source = selected ? sql`${selected.inboxId}::uuid` : sql`${work.inboxId}`;
   const retired = await tx
     .update(work)
     .set({
@@ -90,27 +114,30 @@ export async function retireSupersededRequests(tx: Tx, taskId: string) {
     })
     .where(
       and(
+        selected ? and(eq(work.id, selected.id), eq(work.inboxId, selected.inboxId)) : undefined,
         eq(work.taskId, taskId),
         eq(work.status, "pending"),
         sql`EXISTS (SELECT 1 FROM integration_inbox i
-      WHERE i.id = ${work.inboxId} AND i.task_id = ${taskId} AND i.connection_key = ${REQUEST_KEY}
+      WHERE i.id = ${source} AND i.task_id = ${taskId} AND i.connection_key = ${REQUEST_KEY}
         AND i.access_target#>>'{frozen,mode}' = ${MACHINE_MODE} AND NOT ${liveRequestOwnerSql(sql`i`)})`,
       ),
     )
     .returning({ id: work.inboxId });
   // Inert holds and retargeted polls can already be settled. The proof
   // belongs to the live designation, not the retained delivery history.
-  const scrubbed = await tx
-    .update(inbox)
-    .set({ accessTarget: sql`${inbox.accessTarget} #- '{frozen,gitlabCiProof}'` })
-    .where(
-      and(
-        eq(inbox.taskId, taskId),
-        eq(inbox.connectionKey, REQUEST_KEY),
-        sql`${inbox.accessTarget}#>'{frozen,gitlabCiProof}' is not null AND NOT ${liveRequestOwnerSql(sql`${inbox}`)}`,
-      ),
-    )
-    .returning({ id: inbox.id });
+  const scrubbed = selected
+    ? []
+    : await tx
+        .update(inbox)
+        .set({ accessTarget: sql`${inbox.accessTarget} #- '{frozen,gitlabCiProof}'` })
+        .where(
+          and(
+            eq(inbox.taskId, taskId),
+            eq(inbox.connectionKey, REQUEST_KEY),
+            sql`${inbox.accessTarget}#>'{frozen,gitlabCiProof}' is not null AND NOT ${liveRequestOwnerSql(sql`${inbox}`)}`,
+          ),
+        )
+        .returning({ id: inbox.id });
   if (!retired.length && !scrubbed.length) return;
   if (retired.length)
     await tx
@@ -254,7 +281,7 @@ export async function requestReady(tx: Tx, r: RequestProof) {
   return !!row;
 }
 
-export async function pollRequest(db: AppDb, id: string) {
+export async function pollRequest(db: AppDb, id: string, scheduled = false) {
   const claim = await machineTransaction(db, async (tx) => {
     if (restarting()) {
       const [scope] = await tx
@@ -268,7 +295,14 @@ export async function pollRequest(db: AppDb, id: string) {
     }
     const now = await dueWorkTime(tx);
     const [item] = await tx
-      .select({ payload: inbox.payload, account: inbox.accountId, due: work.dueAt })
+      .select({
+        inboxId: inbox.id,
+        payload: inbox.payload,
+        account: inbox.accountId,
+        due: sql<string | null>`${work.dueAt}::text`,
+        expiredToken: work.claimToken,
+        expiredUntil: sql<string | null>`${work.claimUntil}::text`,
+      })
       .from(work)
       .innerJoin(inbox, eq(inbox.id, work.inboxId))
       .where(
@@ -277,13 +311,18 @@ export async function pollRequest(db: AppDb, id: string) {
           eq(work.status, "pending"),
           eq(inbox.connectionKey, REQUEST_KEY),
           liveRequestOwnerSql(sql`${inbox}`),
-          sql`(${work.claimUntil} <= ${now} OR (${work.claimToken} IS NULL AND ${work.dueAt} <= ${now}))`,
+          scheduled
+            ? and(
+                requestRuntimeReady(sql`${inbox.accountId}`, sql`${inbox.provider}`),
+                sql`(${work.claimUntil} <= ${now} OR (${work.claimToken} IS NULL AND ${work.dueAt} IS NOT NULL AND ${work.retryGaveUpAt} IS NULL AND ${effectiveDueAtSql(work.dueAt, work.retryNotBefore)} <= ${now}))`,
+              )
+            : sql`(${work.claimUntil} <= ${now} OR (${work.claimToken} IS NULL AND ${work.dueAt} <= ${now}))`,
         ),
       )
       .for("update", { of: work, skipLocked: true });
     if (!item) {
       const [obsolete] = await tx
-        .select({ taskId: inbox.taskId })
+        .select({ taskId: inbox.taskId, inboxId: inbox.id })
         .from(work)
         .innerJoin(inbox, eq(inbox.id, work.inboxId))
         .where(
@@ -294,8 +333,24 @@ export async function pollRequest(db: AppDb, id: string) {
             sql`NOT ${liveRequestOwnerSql(sql`${inbox}`)}`,
           ),
         );
-      if (obsolete?.taskId) await retireSupersededRequests(tx, obsolete.taskId);
+      if (obsolete?.taskId)
+        await retireSupersededRequests(
+          tx,
+          obsolete.taskId,
+          scheduled ? { id, inboxId: obsolete.inboxId } : undefined,
+        );
       return null;
+    }
+    const request = requestSchema.parse(item.payload);
+    if (scheduled) {
+      const readers = await availableCiReaders(tx, [
+        {
+          accountId: item.account,
+          projectId: request.projectId,
+          remoteId: request.remoteId,
+        },
+      ]);
+      if (!readers.has(request.remoteId)) return null;
     }
     const token = randomUUID();
     await tx
@@ -303,11 +358,14 @@ export async function pollRequest(db: AppDb, id: string) {
       .set({ claimToken: token, claimUntil: new Date(now.getTime() + 60000), dueAt: null })
       .where(eq(work.id, id));
     return {
-      request: requestSchema.parse(item.payload),
+      inboxId: item.inboxId,
+      request,
       deliveryId: id,
       token,
       account: item.account,
-      due: item.due ?? now,
+      due: item.due ?? (scheduled ? null : now),
+      expiredToken: scheduled ? item.expiredToken : null,
+      expiredUntil: scheduled ? item.expiredUntil : null,
     };
   });
   if (!claim) return false;
@@ -327,12 +385,23 @@ export async function pollRequest(db: AppDb, id: string) {
   };
   bindClaim(guard);
   let committed = false;
+  let responded = false;
   try {
     const { owner, row } = await machineTransaction(db, (tx) =>
       assertRequest(tx, undefined, fence),
     );
-    const provider = await pinnedCiProvider(db, owner.pin, fence);
+    const provider = await pinnedCiProvider(
+      db,
+      owner.pin,
+      fence,
+      scheduled
+        ? () => {
+            responded = true;
+          }
+        : undefined,
+    );
     const status = await provider.getPullRequestStatus({ number: r.number });
+    responded = true;
     if (
       status.number !== r.number ||
       status.id !== r.requestId ||
@@ -386,7 +455,12 @@ export async function pollRequest(db: AppDb, id: string) {
         if (!next) throw new CoverageChangedError();
         const successorId = await armRequest(tx, next, true);
         if (!successorId) throw new CoverageChangedError();
-        successor = { id: successorId, request: next };
+        if (scheduled) {
+          if (!isDeepStrictEqual(moved.pin, owner.pin)) throw new CoverageChangedError();
+          const { demandPinnedCi } = await import("./ci-demand");
+          if (!(await demandPinnedCi(tx, { taskId: r.taskId, artifactId: artifact.id, sha })))
+            throw new CoverageChangedError();
+        } else successor = { id: successorId, request: next };
       }
       let core, terminal;
       if (retargeted) {
@@ -557,7 +631,7 @@ export async function pollRequest(db: AppDb, id: string) {
     if (result.core) await publishProjectWebhookResult(db, result.core);
     if (result.terminal)
       await publishProviderTerminalResult(db, result.terminal.input, result.terminal.applied);
-    if (advanced && r.artifactId && !owner.linked) {
+    if (!scheduled && advanced && r.artifactId && !owner.linked) {
       const { demandPinnedCi } = await import("./ci-demand");
       const next = result.successor;
       bindClaim(async (tx) => {
@@ -606,9 +680,19 @@ export async function pollRequest(db: AppDb, id: string) {
     return true;
   } catch (error) {
     if (restarting() && committed) throw error;
-    if (restartDeferral(error)) {
-      await machineTransaction(db, async (tx) => {
-        await guard(tx);
+    const authorityRefused =
+      scheduled &&
+      ((error instanceof CoverageChangedError && error.mutationUnsent) ||
+        error instanceof CredentialKeyRetiredError);
+    // A busy refresh fence certifies only the second attempt unsent, not the poll.
+    if (
+      (!scheduled || !responded) &&
+      (restartDeferral(error) ||
+        authorityRefused ||
+        (scheduled && error instanceof Error && isRuntimeAbsentError(error)))
+    ) {
+      const restore = async (tx: Tx) => {
+        if (!scheduled) await guard(tx);
         const [pending] = await tx
           .select({ payload: inbox.payload })
           .from(work)
@@ -617,26 +701,43 @@ export async function pollRequest(db: AppDb, id: string) {
             and(owned, eq(inbox.connectionKey, REQUEST_KEY), liveRequestOwnerSql(sql`${inbox}`)),
           )
           .for("update", { of: work, noWait: true });
-        if (isDeepStrictEqual(pending?.payload, r))
-          await tx
-            .update(work)
-            .set({
-              claimToken: null,
-              claimUntil: null,
-              dueAt: sql`coalesce(${work.dueAt},${claim.due})`,
-            })
-            .where(owned);
-      });
-      return false;
+        if (!isDeepStrictEqual(pending?.payload, r)) return null;
+        const [restored] = await tx
+          .update(work)
+          .set({
+            // Urgent demand armed during the claim supersedes an expired lease.
+            claimToken: sql`case when ${work.dueAt} is null then ${claim.expiredToken}::text end`,
+            claimUntil: sql`case when ${work.dueAt} is null then ${claim.expiredUntil}::timestamptz end`,
+            dueAt: sql`coalesce(${work.dueAt},${claim.due})`,
+          })
+          .where(owned)
+          .returning({ until: work.claimUntil });
+        if (!restored) throw new RetiredOwner();
+        return restored.until ? ("deliveryLease" as const) : ("delivery" as const);
+      };
+      if (!scheduled) {
+        await machineTransaction(db, restore);
+        return false;
+      }
+      const lane = await settleResponse(db, restore);
+      if (lane) return lane;
+      // A displaced binding is not an access hold. Retire it below.
+      if (!authorityRefused) return false;
     }
     await settleResponse(db, async (tx) => {
-      await retireSupersededRequests(tx, r.taskId);
+      await retireSupersededRequests(
+        tx,
+        r.taskId,
+        scheduled ? { id, inboxId: claim.inboxId } : undefined,
+      );
       const [item] = await tx
         .update(work)
         .set({
           claimToken: null,
           claimUntil: null,
-          dueAt: sql`clock_timestamp()+interval '30 seconds'`,
+          dueAt: scheduled
+            ? sql`coalesce(${work.dueAt},clock_timestamp()+interval '30 seconds')`
+            : sql`clock_timestamp()+interval '30 seconds'`,
         })
         .where(restarting() ? owned : and(eq(work.id, id), eq(work.claimToken, claim.token)))
         .returning();
