@@ -67,6 +67,25 @@ export async function machinePlans(session: PostgresSession, run: () => Promise<
     const root = must(rows[0]?.["QUERY PLAN"][0], "plan").Plan;
     const scans = nodes(root).filter((n) => n["Relation Name"] ?? n["Index Name"]);
     const visits = countVisits(scans);
+    if (key === "headWitness") {
+      // Same strict later-than check, after a top-one seek. PostgreSQL may
+      // scan every older push to prove NOT EXISTS on a single busy branch.
+      const seek = q
+        .replace(
+          "not exists(select from git_push_requests n",
+          "not exists(select from (select n.created_at,n.id from git_push_requests n",
+        )
+        .replace(
+          "and (n.created_at,n.id)>(g.created_at,g.id)",
+          "order by n.created_at desc,n.id desc limit 1) newest where (newest.created_at,newest.id)>(g.created_at,g.id)",
+        );
+      expect(seek).toContain("newest where");
+      await explain(seek, binds, "headSeek");
+    }
+    if (key === "priorWitness") {
+      costs.pages = (costs.pages ?? 0) + 1;
+      costs.priorTotal = (costs.priorTotal ?? 0) + visits;
+    }
     costs[key] = Math.max(costs[key] ?? 0, visits);
     expect(Number(Reflect.get(root, "Temp Written Blocks"))).toBe(0);
   }
@@ -75,26 +94,34 @@ export async function machinePlans(session: PostgresSession, run: () => Promise<
       const q = typeof args[0] === "string" ? args[0] : args[0].text;
       const invoke = () =>
         Reflect.apply(target, receiver, args) as Promise<import("pg").QueryResult> | undefined;
-      if (!/^\s*(select|with raw as materialized)/i.test(q)) return invoke();
-      const key = /^with raw as materialized/i.test(q)
-        ? "discovery"
-        : /join integration_inbox s on s.account_id/i.test(q)
-          ? "retention"
-          : q.includes("frozen,target,forgeRepoId") && /payload"?\s*->>'tag'/.test(q)
-            ? "observations"
-            : /frozen,recipients.*@>/.test(q)
-              ? "fifo"
-              : q.includes("frozen,machine,ciHint,head")
-                ? "hints"
-                : q.includes("frozen,head") && q.includes("d.status<>")
-                  ? "expiry"
-                  : /from "git_push_requests".*order by/i.test(q)
-                    ? "push"
-                    : /AS id FROM "forge_ci_head_states".*account_id.*IS NOT NULL OR/i.test(q)
-                      ? "failure"
-                      : q.includes("retry_last_error='external_cause_blocked'")
-                        ? "blocked"
-                        : null;
+      if (!/^\s*(select|with raw as materialized|with pins as)/i.test(q)) return invoke();
+      const key = /with pins as/i.test(q)
+        ? q.includes("and lower(g.head_sha)=")
+          ? "headWitness"
+          : "priorWitness"
+        : q.includes("frozen,repo") &&
+            q.includes("frozen,completion") &&
+            !q.includes("frozen,owner")
+          ? "priorExpiry"
+          : /^with raw as materialized/i.test(q)
+            ? "discovery"
+            : /join integration_inbox s on s.account_id/i.test(q)
+              ? "retention"
+              : q.includes("frozen,target,forgeRepoId") && /payload"?\s*->>'tag'/.test(q)
+                ? "observations"
+                : /frozen,recipients.*@>/.test(q)
+                  ? "fifo"
+                  : q.includes("frozen,machine,ciHint,head")
+                    ? "hints"
+                    : q.includes("frozen,head") && q.includes("d.status<>")
+                      ? "expiry"
+                      : /from "git_push_requests".*order by/i.test(q)
+                        ? "push"
+                        : /AS id FROM "forge_ci_head_states".*account_id.*IS NOT NULL OR/i.test(q)
+                          ? "failure"
+                          : q.includes("retry_last_error='external_cause_blocked'")
+                            ? "blocked"
+                            : null;
       if (!key) return invoke();
       const inspection = explain(q, args[1], key);
       const callback = args.at(-1);
@@ -162,5 +189,104 @@ export async function probeRequestCard(
   if (fixture.size > 100) {
     expect(seek.total).toBeLessThan(200);
     expect(seek.req).toBeLessThanOrEqual(1);
+  }
+}
+
+interface Captured {
+  sql: string;
+  parameters?: QueryParam[];
+}
+// Compare the complete reached statements. A publication narrows the candidate
+// range; the live ownership predicate still decides which proofs can count.
+export async function probeGitlabOwners(
+  db: PostgresSession,
+  size: number,
+  request: string,
+  proof: Captured,
+  prior: Captured,
+  current: Captured,
+) {
+  await db.query(
+    `insert into integration_inbox(account_id,task_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+    select i.account_id,i.task_id,i.provider,i.connection_key,'past-'||n,i.payload_hash,i.event_class,i.event_type,i.actor,i.envelope,
+    i.payload || jsonb_build_object('designationId','old-'||n,'sha',case when n<=$2 then i.payload->>'sha' else md5(n::text)||'12345678' end),i.access_target,i.received_at
+    from integration_inbox i join integration_inbox_deliveries d on d.inbox_id=i.id
+    cross join generate_series(1,2*$2::int)n where d.id=$1`,
+    [request, size],
+  );
+  await db.query(
+    `insert into integration_inbox(account_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+    select i.account_id,i.provider,i.connection_key,'past-'||n,i.payload_hash,i.event_class,i.event_type,i.actor,i.envelope,
+    jsonb_set(i.payload,'{settlement,headStateId}',to_jsonb('other-'||n)),
+    jsonb_set(i.access_target,'{frozen,head}',to_jsonb('other-'||n)),i.received_at
+    from integration_inbox i cross join generate_series(1,$1::int)n where i.connection_key='forge_machine:ci:v1'`,
+    [size],
+  );
+  await db.query("analyze integration_inbox");
+  const marker = "i.payload->>'designationId' is not null";
+  const param = (re: RegExp) => must(re.exec(proof.sql)?.[1], "parameter " + re.source);
+  const seek = {
+    ...proof,
+    sql: proof.sql.replace(
+      marker,
+      `${marker}
+    and i.payload->>'designationId'=any(array(
+      select pub.id from project_git_remotes current_remote
+      join tasks active on active.remote_id=current_remote.id
+      join task_results cr on cr.task_id=active.id and cr.state='open'
+      join result_attempt_publications pub on pub.task_id=active.id and pub.attempt_id=cr.current_attempt_id
+      where current_remote.account_id=${param(/i.account_id=(\$\d+)/)} and current_remote.git_provider='gitlab'
+        and current_remote.forge_repo_id=${param(/r.forge_repo_id=(\$\d+)/)}
+        and split_part(current_remote.origin,'://',2)=${param(/split_part\(r.origin,':\/\/',2\)=(\$\d+)/)}
+        and lower(active.code_target_remote_head_sha)=${param(/i.payload->>'sha'=(\$\d+)/)}))`,
+    ),
+  };
+  expect(seek.sql).not.toEqual(proof.sql);
+  async function measure(q: Captured) {
+    const [row] = await db.query<ExplainRow>(
+      "explain (analyze,buffers,format json) " + q.sql,
+      q.parameters,
+    );
+    const plan = must(row?.["QUERY PLAN"][0], "GitLab").Plan;
+    const scans = nodes(plan).filter((n) => n["Relation Name"] ?? n["Index Name"]);
+    return {
+      results: plan["Actual Rows"],
+      total: countVisits(scans),
+      inbox: countVisits(scans.filter((n) => n.Alias === "i")),
+      buffers: plan["Shared Hit Blocks"] + plan["Shared Read Blocks"],
+    };
+  }
+  async function compare() {
+    const initial = await measure(prior),
+      delivery = await measure(current),
+      owners = await measure(proof),
+      selected = await measure(seek);
+    expect(initial.results).toBe(0);
+    expect(delivery.results).toBeGreaterThan(0);
+    const rows = await db.query<{ id: string; linked: boolean }>(proof.sql, proof.parameters);
+    expect(rows.some((r) => r.linked)).toBe(true);
+    expect(await db.query(seek.sql, seek.parameters)).toEqual(expect.arrayContaining(rows));
+    expect(selected.results).toBe(owners.results);
+    return { initial, delivery, owners, selected };
+  }
+  const base = await compare();
+  await db.query(`create index probe_episode on integration_inbox(account_id,((access_target->'frozen')->>'head'))
+    where provider='gitlab' and connection_key='forge_machine:ci:v1' and (access_target->'frozen') ? 'fingerprint' and (access_target->'frozen') ? 'mr';
+    create index probe_card_request on integration_inbox ((payload->>'designationId'),task_id)
+    where connection_key='forge_machine:request:v1' and payload->>'designationId' is not null;
+    create index probe_linked_task on tasks(remote_id,lower(code_target_remote_head_sha));
+    analyze integration_inbox;analyze tasks`);
+  const indexed = await compare();
+  await db.query(
+    "update tasks set code_target_remote_head_sha=null where inbox_delivery_id is not null",
+  );
+  const absent = await measure(seek);
+  expect(absent.results).toBe(indexed.owners.results - 1);
+  console.info("Forge GitLab", JSON.stringify({ size, base, indexed, absent }));
+  if (size > 100) {
+    for (const plan of [indexed.initial, indexed.delivery, indexed.selected, absent]) {
+      expect(plan.inbox).toBeLessThan(5);
+      expect(plan.total).toBeLessThan(200);
+    }
   }
 }

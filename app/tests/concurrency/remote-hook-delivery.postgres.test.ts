@@ -5086,6 +5086,11 @@ describePostgres("remote webhook transport", () => {
         consumer = s.machine.consumer;
         expect((await signedDirect(b, "tag", githubTag(), "push")).status).toBe(200);
         await s.tick("tags");
+        expect(
+          await first.query(
+            "select id from integration_inbox where connection_key='forge-tag-prior:v1'",
+          ),
+        ).toEqual([]);
         expect((await signedDirect(b, "release", githubRelease(), "release")).status).toBe(200);
         const { tagEvidenceNeeded, tagObservations } =
           await import("@/server/integrations/forge/tag-stage");
@@ -5173,6 +5178,9 @@ describePostgres("remote webhook transport", () => {
         "retention",
       ])
         expect(await s.claim(lane), lane).toEqual([]);
+      await first.query("update forge_ci_head_states set eligible_checked_at=null");
+      expect(await s.tick("ciLeaseWake")).toHaveLength(1);
+      expect(await s.claim("ciLeaseWake")).toEqual([]);
       await first.query("update runtimes set status=$2 where id=$1", [
         runtimeId,
         must(runtime, "runtime").status,
@@ -5424,6 +5432,183 @@ describePostgres("remote webhook transport", () => {
       ).toEqual([{ account_id: accountId }]);
     }
 
+    it.each([100, 10000])(
+      "bounded Forge tag birth and prior expiry across %i old pushes",
+      async (size) => {
+        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+        const { b, taskId } = await preparePinnedPrOwner("comment.created", headSha);
+        const s = scheduler();
+        consumer = s.machine.consumer;
+        const send = async (tag: string) => {
+          expect(
+            (await signedDirect(b, tag, { ...githubTag(), ref: "refs/tags/" + tag }, "push"))
+              .status,
+          ).toBe(200);
+        };
+        await first.query(
+          `insert into git_push_requests(id,task_id,project_id,coordinator_agent_id,runtime_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,timeout_seconds,state,head_sha,deadline_at,completed_at,created_at)
+        select 'earlier-'||n,task_id,project_id,coordinator_agent_id,runtime_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,timeout_seconds,state,md5(n::text)||'12345678',deadline_at,completed_at,to_timestamp(n)
+        from git_push_requests cross join generate_series(1,$1::int)n where task_id=$2`,
+          [size, taskId],
+        );
+        await machineHistory(first, accountId, size);
+        await first.query("analyze git_push_requests");
+        const snapshot = () =>
+          first.query<{ heads: number; bytes: number }>(
+            "select jsonb_array_length(payload->'heads') heads,octet_length(payload::text) bytes from integration_inbox where connection_key='forge-tag-prior:v1'",
+          );
+        const one = async () => {
+          const [stage] = await s.claim("tags", 1);
+          expect(await executeMachine(s.job("tags"), must(stage, "live tag"))).toEqual({
+            next: null,
+          });
+        };
+        await send("first");
+        const base = await machinePlans(second, one);
+        expect(await snapshot()).toEqual([]);
+        expect(base.pages).toBeUndefined();
+        expect(
+          await first.query(
+            "select task_id from integration_inbox where connection_key='forge-confirmed-tag:v1'",
+          ),
+        ).toEqual([{ task_id: taskId }]);
+        const { tagEvidenceNeeded } = await import("@/server/integrations/forge/tag-stage");
+        const [tag] = await first.db
+          .select()
+          .from(integrationInbox)
+          .where(eq(integrationInbox.connectionKey, "forge-confirmed-tag:v1"));
+        async function expiry(expected: boolean) {
+          const row = must(tag, "repo");
+          expect(
+            await second.db.transaction((tx) =>
+              tagEvidenceNeeded(tx, { ...row, connectionKey: "forge-tag-prior:v1" }),
+            ),
+          ).toBe(expected);
+        }
+        const absent = await machinePlans(second, () => expiry(false));
+        await first.query(`create index probe_open_repo on integration_inbox((access_target#>>'{frozen,repo}'))
+        where connection_key='forge_staged_fact:v1' and access_target#>>'{frozen,completion}' is null;
+        create index probe_tag_head on git_push_requests(task_id,(lower(head_sha))) where state='succeeded' and head_sha is not null;
+        create index probe_tag_newer on git_push_requests(task_id,branch,git_provider,created_at desc,id desc) where state='succeeded' and head_sha is not null;
+        analyze integration_inbox; analyze git_push_requests`);
+        const indexed = await machinePlans(second, () => expiry(false));
+        await send("second");
+        await send("other");
+        const shared = await machinePlans(second, async () => {
+          await one();
+          await expiry(true);
+        });
+        const [saved] = await first.db
+          .select()
+          .from(integrationInbox)
+          .where(eq(integrationInbox.connectionKey, "forge-tag-prior:v1"));
+        const protectedPrior = () =>
+          second.db.transaction((tx) => tagEvidenceNeeded(tx, must(saved, "prior")));
+        expect(await protectedPrior()).toBe(true);
+        await one();
+        expect(await protectedPrior()).toBe(false);
+        const prior = await snapshot();
+        expect(prior).toHaveLength(1);
+        expect(prior[0]?.heads).toBeGreaterThanOrEqual(size);
+        expect(shared.pages).toBeGreaterThanOrEqual(size / 100);
+        console.info("Forge prior", JSON.stringify({ size, base, absent, indexed, shared, prior }));
+        if (size > 100) {
+          expect(indexed.priorExpiry).toBeLessThan(20);
+          expect(shared.headSeek).toBeLessThan(100);
+        }
+      },
+      120000,
+    );
+    it.each(["preparation", "dispatch"])(
+      "bounded Forge reoffers a release exactly after %s contention",
+      async (phase) => {
+        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+        const { b } = await preparePinnedPrOwner("comment.created", headSha);
+        await publishPinnedPrFollowup(b, "release", true);
+        await first.query(
+          "update project_subscriptions set enabled=false where 'github.tag'=any(event_types)",
+        );
+        const s = scheduler();
+        consumer = s.machine.consumer;
+        expect((await signedDirect(b, "tag", githubTag(), "push")).status).toBe(200);
+        await s.tick("tags");
+        expect((await signedDirect(b, "release", githubRelease(), "release")).status).toBe(200);
+        const [proof] = await first.query<{
+          id: string;
+        }>(`update integration_inbox set access_target=jsonb_set(access_target,'{frozen,due}','5')
+        where connection_key='forge_staged_fact:v1' and access_target#>>'{frozen,completion}' is null returning id`);
+        const id = must(proof, "release").id;
+        await first.query(
+          `insert into integration_inbox(account_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+        select account_id,provider,connection_key,'busy-'||n,payload_hash,event_class,event_type,actor,envelope,payload,
+        jsonb_set(access_target,'{frozen,due}',to_jsonb(case when n<=50 then 1 else 9 end)),received_at
+        from integration_inbox cross join generate_series(1,100)n where id=$1`,
+          [id],
+        );
+        const jobs = scheduler();
+        jobs.api.committed("tags", id);
+        const [item] = await jobs.claim("tags", 1);
+        expect(item).toMatchObject({ id, source: "hint" });
+        const locker = await env.session("coverage");
+        const commands = await import("@/server/runtime/commands");
+        const send = commands.sendRuntimeCommand;
+        const claim = jobs.machine.tags.claim;
+        async function hold() {
+          await locker.query("begin");
+          expect(
+            (
+              await locker.query(
+                "select id from account_integrations where account_id=$1 for update",
+                [accountId],
+              )
+            ).length,
+          ).toBeGreaterThan(0);
+        }
+        const claimSpy = vi.spyOn(jobs.machine.tags, "claim").mockImplementation(async (key) => {
+          const c = await claim(key);
+          if (phase === "preparation") await hold();
+          return c;
+        });
+        const spy = checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(
+          async (...args) => {
+            if (
+              phase === "dispatch" &&
+              args[1].type === "ProviderOp" &&
+              args[1].op.type === "resolveTagCommit"
+            )
+              await hold();
+            return send(...args);
+          },
+        );
+        const before = operations.length;
+        try {
+          expect(await executeMachine(jobs.job("tags"), must(item, "hint"))).toEqual({
+            next: null,
+          });
+          expect(spy).toHaveBeenCalledTimes(phase === "dispatch" ? 1 : 0);
+          expect(operations.slice(before).filter((o) => o.op.type === "resolveTagCommit")).toEqual(
+            [],
+          );
+        } finally {
+          spy.mockRestore();
+          claimSpy.mockRestore();
+          await locker.query("rollback");
+        }
+        expect(
+          await first.query("select access_target from integration_inbox where id=$1", [id]),
+        ).toMatchObject([{ access_target: { frozen: { claim: null, failed: null, due: 5 } } }]);
+        const retry = await jobs.claim("tags", 1);
+        expect(retry).toMatchObject([{ id, source: "retry" }]);
+        await first.query("delete from integration_inbox where occurrence_id like 'busy-%'");
+        expect(await executeMachine(jobs.job("tags"), must(retry[0], "retry"))).toEqual({
+          next: null,
+        });
+        expect(
+          operations.slice(before).filter((o) => o.op.type === "resolveTagCommit"),
+        ).toHaveLength(2);
+        expect(await jobs.claim("tags")).toEqual([]);
+      },
+    );
     it("held tag restart yields after claim at physical dispatch without starting a retry episode", async () => {
       vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const { b, taskId } = await gitlabReleaseOwner();

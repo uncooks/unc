@@ -74,7 +74,7 @@ import {
   StaleCiRead,
 } from "./ci-settle";
 
-type Preflight = "access" | "refresh" | "rearm" | "claim" | "scheduled";
+type Preflight = "offline" | "access" | "refresh" | "rearm" | "claim" | "scheduled";
 const table = "forge_ci_head_states";
 export interface Claim {
   row: ForgeCiHeadState;
@@ -234,7 +234,7 @@ async function schedule(
     return null;
   }
   if (!liveWitness) {
-    if (restarting() && mode !== "scheduled") return null;
+    if (restarting() && mode !== "scheduled" && mode !== "offline") return null;
     await update(tx, id, {
       dueAt: null,
       eligibleCheckedAt: null,
@@ -312,7 +312,7 @@ async function schedule(
       : {}),
   });
   await gateForgeDueDemand(tx, table, id, undefined, undefined, undefined, operations);
-  if (row.dueAt || parked || outstanding || blocked) {
+  if (row.dueAt || parked || outstanding || blocked || (mode === "offline" && row.claimToken)) {
     const account = sql`${row.accountId}`;
     const required = row.provider === "gitlab" ? PINNED_GITLAB_CI : undefined;
     const wait = await tx.execute<{ held: boolean }>(
@@ -610,6 +610,7 @@ export function pinnedCiJob(db: AppDb, write: PinnedCiReceiptWriter) {
     refresh: (id: string) => machineTransaction(db, (tx) => preflight(tx, id, "refresh")),
     rearm: (id: string) => db.transaction((tx) => preflight(tx, id, "rearm")),
     access: (tx: Tx, id: string) => preflight(tx, id, "access"),
+    offline: (id: string) => machineTransaction(db, (tx) => preflight(tx, id, "offline")),
     scheduledClaim: (id: string) => machineTransaction(db, (tx) => preflight(tx, id, "scheduled")),
     claim: (id: string, now?: Date) =>
       machineTransaction(db, (tx) => preflight(tx, id, "claim", now)),

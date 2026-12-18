@@ -179,7 +179,7 @@ async function privateRecord(
 
 // Capture only changing tasks. An empty prior projection is the absence
 // witness for a first push, PR or tag in this interval.
-export async function beforeTagOwnerChange(tx: Tx, ids: string[]) {
+export async function beforeTagOwnerChange(tx: Tx, ids: string[], completing?: string) {
   if (!ids.length) return;
   const pins = await tx
     .select({
@@ -199,7 +199,11 @@ export async function beforeTagOwnerChange(tx: Tx, ids: string[]) {
   for (const p of ordered) {
     const repo = tagRepoKey(p);
     await lockTagRepository(tx, repo);
-    const [open] = await tx.select({ id: inbox.id }).from(inbox).where(unresolved(repo)).limit(1);
+    const [open] = await tx
+      .select({ id: inbox.id })
+      .from(inbox)
+      .where(and(unresolved(repo), completing ? sql`${inbox.id}::text<>${completing}` : undefined))
+      .limit(1);
     if (!open) continue;
     const interval = (await nextInterval(tx, repo)) - 1;
     const heads: Projection[] = [];
@@ -281,7 +285,8 @@ export async function confirmTag(
   head: string,
   binding: string,
 ) {
-  await beforeTagOwnerChange(tx, [w.taskId]);
+  // This proof settles atomically with confirmation. Only other births need a prior.
+  await beforeTagOwnerChange(tx, [w.taskId], binding);
   await privateRecord(
     tx,
     t,

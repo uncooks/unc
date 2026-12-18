@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { and, eq, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { forgeCiHeadStates as heads, tasks } from "@/server/db/schema";
@@ -8,7 +9,7 @@ import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { deferAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import type { Tx } from "@/server/task-state/tx";
 import { demandPinnedCi } from "./ci-demand";
-import { lockedCiTask } from "./ci-pinned-owners";
+import { lockedCiTask, pinFor } from "./ci-pinned-owners";
 import type { createForgeMachine } from "./machine";
 import { discover, type Candidate, type Lane, type Round } from "./machine-discovery";
 import { REQUEST_KEY } from "./machine-inbox";
@@ -28,6 +29,31 @@ function first(queue: Set<string>): string | undefined {
   return queue.values().next().value;
 }
 
+// A reader is advisory here. The owner locks and revalidates the complete
+// participant set. No structural candidate means retirement, not reader loss.
+const readerRefs = z.array(
+  z.object({ accountId: z.string(), projectId: z.string(), remoteId: z.string() }),
+);
+async function filterReaders(db: AppDb, rows: Candidate[], signal?: AbortSignal) {
+  const available = new Map<string, boolean>();
+  for (const row of rows) {
+    if (!row.action || !row.readers) continue;
+    const refs = readerRefs.parse(JSON.parse(row.readers));
+    let ready = false;
+    for (const ref of refs) {
+      if (!available.has(ref.remoteId)) {
+        signal?.throwIfAborted();
+        available.set(ref.remoteId, !!(await pinFor(db, ref, false)));
+      }
+      if (available.get(ref.remoteId)) {
+        ready = true;
+        break;
+      }
+    }
+    if (!ready) row.action = null;
+  }
+}
+
 function laneJob(lane: Lane, run: (item: Candidate) => Promise<boolean>) {
   const hints = new Set<string>(),
     retries = new Set<string>(),
@@ -45,6 +71,7 @@ function laneJob(lane: Lane, run: (item: Candidate) => Promise<boolean>) {
         retry = first(retries);
       // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Read-only keyset windows.
       const { rows } = await db.execute<Candidate>(discover(lane, round, hint, retry));
+      await filterReaders(db, rows, signal);
       signal?.throwIfAborted();
       const page = rows.filter((r) => r.source === "page");
       const fullPage = page.length === 32;
@@ -124,6 +151,12 @@ type Repository = Pick<
 /** @public Exclusive scheduler composition. Construct once per database; no registration here. */
 export function createForgeMachineJobs(db: AppDb, machine: Machine) {
   const { ci, tags } = machine;
+  async function offline({ id }: Candidate) {
+    await ci.offline(id);
+    // Preflight can skip a locked head. Successful checks and retirements
+    // filter themselves out on the single exact recheck.
+    return false;
+  }
   async function check({ id }: Candidate) {
     const claim = await ci.scheduledClaim(id);
     if (!claim) return false;
@@ -151,9 +184,10 @@ export function createForgeMachineJobs(db: AppDb, machine: Machine) {
     tags: laneJob("tags", async ({ id }) => {
       const claim = await tags.claim(id);
       if (!claim) return false;
-      await tags.run(claim);
-      return true;
+      return tags.run(claim);
     }),
+    ciWake: laneJob("ciWake", offline),
+    ciLeaseWake: laneJob("ciLeaseWake", offline),
     ci: laneJob("ci", check),
     ciLease: laneJob("ciLease", check),
     parked: laneJob("parked", check),
@@ -165,6 +199,11 @@ export function createForgeMachineJobs(db: AppDb, machine: Machine) {
     ),
   };
   function committed(lane: Lane, id: string) {
+    if (lane === "ci" || lane === "ciLease") {
+      const wake = lane === "ci" ? "ciWake" : "ciLeaseWake";
+      lanes[wake].hint(id);
+      wakeDueWorkJobs([name(wake)]);
+    }
     lanes[lane].hint(id);
     wakeDueWorkJobs([name(lane)]);
   }

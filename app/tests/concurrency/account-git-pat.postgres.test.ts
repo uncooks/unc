@@ -3,6 +3,7 @@ import {
   machinePlans,
   machineProbes,
   probeRequestCard,
+  probeGitlabOwners,
 } from "../helpers/machine-plans";
 import { createForgeMachineJobs } from "@/server/integrations/forge/machine-jobs";
 import { executeDueWorkItem as executeMachine } from "@/server/scheduler/due-work";
@@ -8910,6 +8911,289 @@ describePostgres("account Git PAT authority races", () => {
     },
     60000,
   );
+  it("bounded Forge sleepy CI preflight arms exact runtime demand and retires offline", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture("gitlab");
+    if (!f.compatible) throw Error("missing runtime");
+    const wake = async () =>
+      (
+        await reader.db.execute(
+          sql`select ${machine().demand(f.compatible ?? "", undefined, "exact")} as wake`,
+        )
+      ).rows[0]?.wake;
+    await writer.query("update runtimes set status='idle'");
+    await writer.query("update forge_ci_head_states set due_at=to_timestamp(1)");
+    expect(await wake()).not.toBe(true);
+    expect(await machineTick("ci")).toEqual([]);
+    expect(await machineTick("ciWake")).toHaveLength(1);
+    expect(await wake()).toBe(true);
+    expect(await machineTick("ciWake")).toEqual([]);
+    expect(await machineTick("ci")).toEqual([]);
+    expect(f.sends).toEqual([]);
+    await writer.query(
+      "update task_states set phase='closed',outcome='abandoned',closure_cause='user',finished_at=now() where task_id=$1",
+      [f.taskId],
+    );
+    expect(await machineTick("ciWake")).toHaveLength(1);
+    expect((await f.read()).dueAt).toBeNull();
+    expect(await wake()).not.toBe(true);
+  });
+
+  it("bounded Forge leaves an admitted fact idle until the original reader returns", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture("gitlab");
+    const send = await signedPipeline(f);
+    expect((await send(15)).status).toBe(200);
+    const { row } = await snapshot(f.baseline.integrationId);
+    if (!row) throw Error("missing reader");
+    await f.db
+      .update(accountIntegrations)
+      .set({
+        config: { ...gitPatConfigSchema.parse(row.config), expiresAt: new Date(0).toISOString() },
+      })
+      .where(eq(accountIntegrations.id, row.id));
+    expect(await machineTick("facts")).toEqual([]);
+    await f.db
+      .update(accountIntegrations)
+      .set({ config: row.config })
+      .where(eq(accountIntegrations.id, row.id));
+    expect(await machineTick("facts")).toHaveLength(1);
+    expect(await machineTick("facts")).toEqual([]);
+  });
+
+  it("bounded Forge keeps readerless due heads idle until grant restoration", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture();
+    const { row } = await snapshot(f.baseline.integrationId);
+    if (!row) throw Error("missing credential");
+    await writer.query("update forge_ci_head_states set due_at=to_timestamp(1)");
+    const due = await f.read();
+    await f.db
+      .update(accountIntegrations)
+      .set({
+        config: { ...gitPatConfigSchema.parse(row.config), expiresAt: new Date(0).toISOString() },
+      })
+      .where(eq(accountIntegrations.id, row.id));
+    expect(await machineTick("ci")).toEqual([]);
+    expect(await machineTick("ciWake")).toEqual([]);
+    expect(await f.read()).toEqual(due);
+    await f.db
+      .update(accountIntegrations)
+      .set({ config: row.config })
+      .where(eq(accountIntegrations.id, row.id));
+    expect(await machineTick("ci")).toHaveLength(1);
+    expect(f.sends).toEqual(["readCommitChecks"]);
+  });
+
+  it.each([false, true])(
+    "bounded Forge sleeping request yields including hints (expired: %s)",
+    async (expired) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const f = await pinnedFixture("gitlab");
+      const id = await armFixtureRequest(f);
+      if (expired)
+        await writer.query(
+          "update integration_inbox_deliveries set due_at=null,claim_token=gen_random_uuid(),claim_until=to_timestamp(1) where id=$1",
+          [id],
+        );
+      const read = () =>
+        writer.query(
+          "select d.*,i.access_target from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id where d.id=$1",
+          [id],
+        );
+      const before = await read();
+      await writer.query("update runtimes set status='idle'");
+      const lane = expired ? "deliveryLease" : "delivery";
+      const api = createForgeMachineJobs(reader.db, machine());
+      api.committed(lane, id);
+      expect(
+        await api.jobs
+          .find((j) => j.name === "forge-pinned-" + lane)
+          ?.claim(reader.db, { limit: 4 }),
+      ).toEqual([]);
+      expect(await read()).toEqual(before);
+      expect(f.sends).toEqual([]);
+      await writer.query("update runtimes set status='connected' where id=$1", [f.compatible]);
+      expect(await machineTick(lane)).toHaveLength(1);
+      expect(f.sends).toEqual(["getPullRequest"]);
+    },
+  );
+
+  it("bounded Forge requests skip older sleeping GitLab work without hiding obsolete cleanup", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const sleeping = await pinnedFixture("gitlab");
+    const id = await armFixtureRequest(sleeping);
+    await writer.query("update runtimes set status='idle'");
+    await sleeping.connect([]);
+    const ready = await pinnedFixture();
+    const healthy = await armFixtureRequest(ready);
+    await writer.query(
+      `with held as (
+      insert into integration_inbox(account_id,task_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+      select i.account_id,i.task_id,i.provider,i.connection_key,'sleep-'||n,i.payload_hash,i.event_class,i.event_type,i.actor,i.envelope,i.payload,i.access_target,i.received_at
+      from integration_inbox i join integration_inbox_deliveries d on d.inbox_id=i.id
+      cross join generate_series(1,6)n where d.id=$1 returning id,account_id,task_id)
+      insert into integration_inbox_deliveries(inbox_id,account_id,task_id,due_at)
+      select id,account_id,task_id,to_timestamp(1) from held`,
+      [id],
+    );
+    expect(await machineTick("delivery")).toMatchObject([{ id: healthy }]);
+    expect(ready.sends).toEqual(["getPullRequest"]);
+    await writer.query(
+      "update task_states set phase='closed',outcome='abandoned',closure_cause='user',finished_at=now() where task_id=$1",
+      [sleeping.taskId],
+    );
+    expect(await machineTick("delivery")).toHaveLength(4);
+    expect(ready.sends).toEqual(["getPullRequest"]);
+  });
+
+  it("bounded Forge parked CI finds the connected account among 10k unplaceable heads", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture("gitlab");
+    await writer.query(
+      "update forge_ci_head_states set due_at=null,runtime_unplaceable_since=now()",
+    );
+    await writer.query(
+      `insert into accounts(id,slug,created_at) select v,v,now() from (values('aaa'),('zzz')) a(v)`,
+    );
+    await writer.query(
+      `insert into forge_ci_head_states(account_id,provider,host,forge_repo_id,head_sha,authority,project_ids,runtime_unplaceable_since)
+      select case when n<=5000 then 'aaa' else 'zzz' end,provider,host,forge_repo_id,md5(n::text)||'12345678',authority,project_ids,now()
+      from forge_ci_head_states cross join generate_series(1,10000)n where id=$1`,
+      [f.id],
+    );
+    await writer.query("analyze forge_ci_head_states;analyze runtimes");
+    const cost = await machinePlans(reader, async () => {
+      expect(await machineTick("parked")).toMatchObject([{ id: f.id }]);
+    });
+    for (const owner of ["aaa", "zzz"]) {
+      const { runtimeId } = await createTestRuntime(f.db, { accountId: owner });
+      await writer.query("update runtimes set status='idle',capabilities='{}' where id=$1", [
+        runtimeId,
+      ]);
+    }
+    const idle = async () => {
+      expect(await machineTick("parked")).toEqual([]);
+    };
+    const incompatible = await machinePlans(reader, idle);
+    await writer.query(`create index probe_parked_github on forge_ci_head_states(account_id,id)
+      where runtime_unplaceable_since is not null and due_at is null and claim_token is null and retry_gave_up_at is null and provider='github';
+      analyze forge_ci_head_states;analyze runtimes`);
+    const selective = await machinePlans(reader, idle);
+    expect(selective.discovery).toBeLessThan(200);
+    console.info("Forge parked", { cost, incompatible, selective });
+    expect(cost.discovery).toBeLessThan(200);
+    expect(f.sends).toContain("readCommitChecks");
+  });
+
+  it.each([100, 10000])(
+    "bounded Forge GitLab proof and episode seeks with %i retained designations",
+    async (size) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const f = await pinnedFixture("gitlab");
+      await f.activate();
+      const { publication } = await f.attempt();
+      const request = await armFixtureRequest(f);
+      await writer.query(
+        `with src as (
+      insert into integration_inbox(account_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+      values($1,'gitlab','source','trigger','hash','provider_state_fact','gitlab.mr','{}','{}','{"target":{"number":7}}','{}',now()) returning id,account_id),
+      link as (insert into integration_inbox_deliveries(inbox_id,account_id,task_id,status,decision,settled_at,due_at)
+        select id,account_id,$2,'settled','created',now(),null from src returning id)
+      update tasks set inbox_delivery_id=link.id,code_target_remote_head_sha=$3,
+        code_target=jsonb_build_object('kind','trigger_pr_head','branch','b1','baseBranch','main','initialHeadSha',$3::text,
+        'repository',jsonb_build_object('provider','gitlab','forgeRepoId','41','repoUrl',$4::text)) from link where tasks.id=$2`,
+        [accountId, f.taskId, sha, GITLAB_REPO],
+      );
+      await writer.query(
+        `update integration_inbox i set payload=i.payload || jsonb_build_object('artifactId',null,'designationId',$2::text)
+      from integration_inbox_deliveries d where d.id=$1 and d.inbox_id=i.id`,
+        [request, publication.id],
+      );
+      await writer.query(
+        "update integration_inbox_deliveries set due_at=now()+interval '1 hour' where id=$1",
+        [request],
+      );
+      await writer.query("update forge_ci_head_states set due_at=to_timestamp(1)");
+      f.hooks.failedMr = 7;
+      const { instrumentPostgresPool } = await import("../helpers/postgres");
+      const episode = (q: string) => q.includes("distinct on (f->>'mr'");
+      const owner = (q: string) => q.includes("false linked");
+      let phase = "ci";
+      const recorder = instrumentPostgresPool(reader.db.$client, {
+        captureParameters: (q) => owner(q) || episode(q),
+        label: () => phase,
+      });
+      try {
+        recorder.start();
+        expect(await machineTick("ci")).toHaveLength(1);
+        phase = "delivery";
+        expect(await machineTick("delivery")).toHaveLength(1);
+      } finally {
+        recorder.stop();
+        recorder.restore();
+      }
+      const proof = recorder.queries.find((q) => q.label === "ci" && owner(q.sql));
+      const prior = recorder.queries.find((q) => q.label === "ci" && episode(q.sql));
+      const current = recorder.queries.find((q) => q.label === "delivery" && episode(q.sql));
+      if (!proof || !prior || !current)
+        throw Error("missing preflight, settlement or delivery read");
+      await probeGitlabOwners(writer, size, request, proof, prior, current);
+    },
+    60000,
+  );
+
+  it("bounded Forge stale delivery selection respects FIFO deferral and leases", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture();
+    await f.activate();
+    await f.attempt();
+    await writer.query("update forge_ci_head_states set due_at=to_timestamp(1)");
+    f.replies.push(inventory("failure"));
+    expect(await machineTick("ci")).toHaveLength(1);
+    const select = async () => {
+      const job = createForgeMachineJobs(reader.db, machine()).jobs.find(
+        (j) => j.name === "forge-pinned-delivery",
+      );
+      if (!job) throw Error("job");
+      const [item] = await job.claim(reader.db, { limit: 1 });
+      if (!item) throw Error("missing selection");
+      return () => executeMachine(job, item);
+    };
+    const firstRun = await select(),
+      secondRun = await select(),
+      leased = await select(),
+      floored = await select();
+    await writer.query(
+      `insert into integration_inbox(account_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at,created_at)
+      select $1,'github','forge_machine:ci:v1','ahead','hash','provider_state_fact','forge_machine:ci:v1','{}','{}','{}',
+      jsonb_build_object('frozen',jsonb_build_object('recipients',jsonb_build_array(jsonb_build_object('taskId',$2::text,'inputId','queued','disposition','pending')))),now(),to_timestamp(1)`,
+      [accountId, f.taskId],
+    );
+    const state = () =>
+      writer.query(`select due_at::text, due_at>now() as deferred,access_target#>>'{frozen,recipients,0,inputId}' as input
+      from integration_inbox_deliveries d join integration_inbox i on d.inbox_id=i.id where connection_key='forge_machine:ci:v1'`);
+    expect(await firstRun()).toEqual({ next: null });
+    const held = await state();
+    expect(held).toMatchObject([{ deferred: true, input: null }]);
+    await writer.query("delete from integration_inbox where occurrence_id='ahead'");
+    expect(await secondRun()).toEqual({ next: null });
+    expect(await state()).toEqual(held);
+    await writer.query(
+      "update integration_inbox_deliveries set due_at=to_timestamp(1),retry_not_before=now()+interval '1 hour'",
+    );
+    await floored();
+    expect(await state()).toMatchObject([{ input: null }]);
+    await writer.query(
+      "update integration_inbox_deliveries set retry_not_before=null,claim_token=gen_random_uuid(),claim_until=now()+interval '1 hour'",
+    );
+    await leased();
+    expect(await state()).toMatchObject([{ input: null }]);
+    await writer.query("update integration_inbox_deliveries set claim_token=null,claim_until=null");
+    expect(await machineTick("delivery")).toHaveLength(1);
+    expect(await state()).toMatchObject([{ due_at: null, input: expect.any(String) as string }]);
+  });
+
   async function machineTick(lane: string) {
     const api = createForgeMachineJobs(reader.db, machine());
     const job = api.jobs.find((j) => j.name === "forge-pinned-" + lane);

@@ -1,3 +1,4 @@
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { lockLiveProjects, restarting } from "@/server/git/forge-recovery";
 import { readCiRun } from "@/lib/ci-status";
 import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
@@ -74,8 +75,8 @@ export function ciReaderAuthority(pin: Pin): ForgeFrozenAuthority {
   };
 }
 
-async function pinFor(
-  tx: Tx,
+export async function pinFor(
+  tx: AppDbOrTx,
   ref: { accountId: string; projectId: string; remoteId: string },
   publication: boolean,
 ) {
@@ -284,7 +285,7 @@ const artifactOnPin = sql`a.project_id=r.project_id
 
 // A push displaces branch-artifact fallback even when its head or epoch
 // no longer matches. Rank within the pinned repository before testing SHA.
-function branchAtHeadSql(sha: string) {
+function branchAtHeadSql(sha: string | SQL) {
   return sql<boolean>`EXISTS (
     SELECT 1 FROM agents ag
     JOIN project_git_remotes r ON r.id=${tasks.remoteId} AND r.project_id=${tasks.projectId}
@@ -308,9 +309,11 @@ function branchAtHeadSql(sha: string) {
   )`;
 }
 
-function headCandidateSql(head: Head, retention: boolean) {
-  const sha = head.headSha;
-  const participant = inArray(tasks.projectId, head.projectIds);
+export function headCandidateSql(head: Head | undefined, retention: boolean) {
+  const sha = head?.headSha ?? sql`forge_ci_head_states.head_sha`;
+  const participant = head
+    ? inArray(tasks.projectId, head.projectIds)
+    : sql`tasks.project_id=any(forge_ci_head_states.project_ids)`;
   const pr = sql`EXISTS (SELECT 1 FROM artifacts a WHERE a.task_id=${tasks.id}
     AND ${artifactOnPin} AND a.type='pr' AND ${artifactHeadShaSql(sql`a`)}=${sha})`;
   // PRs qualify independently. A local snapshot alone never owns remote work:
@@ -344,9 +347,9 @@ function headCandidateSql(head: Head, retention: boolean) {
       ) END)`;
   return sql`EXISTS (SELECT 1 FROM project_git_remotes r
     WHERE r.id=${tasks.remoteId} AND r.project_id=${tasks.projectId}
-      AND r.account_id=${head.accountId} AND r.state='attached'
-      AND r.git_provider=${head.provider} AND r.forge_repo_id=${head.forgeRepoId}
-      AND split_part(r.origin,'://',2)=${head.host}
+      AND r.account_id=${head?.accountId ?? sql`forge_ci_head_states.account_id`} AND r.state='attached'
+      AND r.git_provider=${head?.provider ?? sql`forge_ci_head_states.provider`} AND r.forge_repo_id=${head?.forgeRepoId ?? sql`forge_ci_head_states.forge_repo_id`}
+      AND split_part(r.origin,'://',2)=${head?.host ?? sql`forge_ci_head_states.host`}
       AND ((${retention ? sql`true` : participant} AND ${pr})
         OR (${retention ? sql`true` : participant} AND ${attempt}) OR (${participant} AND ${branchAtHeadSql(sha)})))`;
 }
