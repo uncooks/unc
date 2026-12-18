@@ -3313,6 +3313,32 @@ async function handleRuntimeSignalReceipt(
     console.info(`[runtime-ws] Runtime ${runtimeId} is draining; dispatch paused`);
     return "none";
   }
+  if (signal.type === "RepoFetchDue") {
+    // Hints have no durable receipt. Admit the exact process, then leave
+    // credential resolution and the socket wait off the signal lane.
+    const agentId = Number(signal.agentId);
+    if (!Number.isSafeInteger(agentId)) return "none";
+    const live = await withRuntimeFencedFrameRetry(() =>
+      authority.runFenced(db, async (tx) => {
+        const [agent] = await tx
+          .select({ id: agents.id })
+          .from(agents)
+          .where(
+            and(
+              eq(agents.id, agentId),
+              eq(agents.runtimeId, runtimeId),
+              eq(agents.executionGeneration, signal.executionGeneration),
+              eq(agents.turnIncarnationId, signal.spawnIncarnationId),
+              isNotNull(agents.pid),
+            ),
+          )
+          .limit(1);
+        return agent;
+      }),
+    );
+    if (live) runInBackground("repo-fetch-due", () => handleRepoFetchDue(db, authority, signal));
+    return "none";
+  }
   if (signal.type === "SpawnProgress") {
     const agentId = Number(signal.agentId);
     if (!Number.isSafeInteger(agentId)) return "none";
@@ -4849,8 +4875,9 @@ async function handleRuntimeSignalCore(
           await runRuntimeEffect(() => publishForRuntime(getDb(), runtimeId));
           break;
         }
+        case "RepoFetchDue":
         case "SpawnProgress":
-          // Ephemeral progress is admitted and relayed by the receipt-free entry path.
+          // Ephemeral telemetry is admitted and relayed by the receipt-free entry path.
           break;
         case "AgentSpawned": {
           const agentId = Number.parseInt(signal.agentId, 10);
@@ -5728,19 +5755,6 @@ async function handleRuntimeSignalCore(
               () => sendGitPushCredentialRenewal(getDb(), input),
               () => undefined,
             );
-          break;
-        }
-        case "RepoFetchDue": {
-          // A fetch hint never holds the signal lane for the fetch's ACK.
-          await runRuntimeEffect(
-            () => {
-              runInBackground("repo-fetch-due", () =>
-                handleRepoFetchDue(getDb(), runtimeId, signal),
-              );
-              return Promise.resolve();
-            },
-            () => undefined,
-          );
           break;
         }
         case "GitPushFinished": {

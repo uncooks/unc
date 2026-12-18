@@ -1,3 +1,18 @@
+import { z } from "zod";
+import { tasks } from "@/server/db/schema";
+import { handleRepoFetchDue, REPO_FETCH_DUE_DEADLINE_MS } from "@/server/engine/repo-fetch-due";
+import { sendPinnedTaskFetchRepo } from "@/server/engine/repo-fetch";
+import { resolveRepoRuntimeTarget, sendRepoRuntimeCommand } from "@/server/engine/repo-runtime";
+import * as remoteCredentials from "@/server/git/remote-credentials";
+import { readTaskExecutionRepository } from "@/server/git/task-repository";
+import { insertProjectRemote } from "@/server/git/project-remotes";
+import { defineDispatchOwnerPolicy } from "@/server/runtime/dispatch-policy";
+import {
+  FIXTURE_GIT_ROUTE,
+  seedPinnedGithubCredential,
+  scaffoldVerifiedGitTask,
+} from "../helpers/verified-git-execution";
+import { must } from "../helpers/assert";
 import fixture from "../../../runtime/tests/fixtures/commands/configure-toolchains.json";
 import { readFileSync } from "node:fs";
 import { eq } from "drizzle-orm";
@@ -15,6 +30,7 @@ import { type RawData as WsRawData } from "ws";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import WebSocket from "../helpers/runtime-test-websocket";
 import {
+  fetchRepoCommand,
   cleanWorktreeCommand,
   pruneBranchesCommand,
   sendRuntimeCommand,
@@ -55,7 +71,7 @@ import {
   signalEnvelope,
   TEST_RUNTIME_INSTANCE_ID,
 } from "../helpers/runtime-signal";
-import { scaffoldTask } from "../helpers/fixtures";
+import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
 import { socketOwnerTestReplicas } from "../helpers/replica";
@@ -1171,6 +1187,192 @@ describe("runtime command dispatch", () => {
       expect(received).toEqual([legacy, command]);
     } finally {
       await close();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("isolates passive fetch owners and request heads while retaining physical ownership after timeout", async () => {
+    const { db, pglite } = await createTestDatabase();
+    const server = await startRuntimeWsTestServer();
+    let ws: WebSocket | undefined;
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    try {
+      const first = await scaffoldVerifiedGitTask(db, { withWorker: false });
+      const { accountId, userId } = first;
+      const second = await scaffoldVerifiedGitTask(db, { accountId, userId, withWorker: false });
+      const { runtimeId, apiKey } = await createTestRuntime(db, { accountId });
+      const socket = await connect(server.port, runtimeId, apiKey, ["pinned-lineage-v1"]);
+      ws = socket;
+      const authority = must(authorityForRuntime(runtimeId), "missing authority");
+      markRuntimeReady(runtimeId, authority.connectionId, authority.activeConnectionSeq);
+      const pending: ControlPlaneToRuntimeMessage[] = [];
+      socket.on("message", (raw) => {
+        const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(wsRawToUtf8(raw)));
+        if (parsed.success && parsed.data.command.type === "FetchRepo") pending.push(parsed.data);
+      });
+      const ack = (index: number, accepted = true) => {
+        socket.send(
+          JSON.stringify({
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "commandAck",
+            commandId: must(pending[index], "missing command").commandId,
+            accepted,
+            ...(accepted ? {} : { error: "busy" }),
+          }),
+        );
+      };
+      async function pin(s: typeof first) {
+        const { projectId, taskId, coordinator } = s;
+        const remote = await db.transaction((tx) =>
+          insertProjectRemote(tx, {
+            accountId,
+            projectId,
+            repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+            gitProvider: "github",
+            origin: "https://github.com",
+            forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+            defaultBranch: "main",
+            state: "attached",
+          }),
+        );
+        const [task] = await db
+          .update(tasks)
+          .set({ runtimeId, remoteId: remote.id, baseBranch: "main" })
+          .where(eq(tasks.id, taskId))
+          .returning();
+        const hint = {
+          type: "RepoFetchDue" as const,
+          agentId: String(coordinator.id),
+          executionGeneration: 2,
+          spawnIncarnationId: crypto.randomUUID(),
+        };
+        await db
+          .update(agents)
+          .set({
+            runtimeId,
+            executionGeneration: 2,
+            turnIncarnationId: hint.spawnIncarnationId,
+            pid: 42,
+            state: "idle",
+          })
+          .where(eq(agents.id, coordinator.id));
+        return {
+          remote,
+          task: must(task, "missing task"),
+          hint,
+          run: () => handleRepoFetchDue(db, authority, hint),
+        };
+      }
+      await updateTaskPolicy(db, second.taskId, { kind: "manager" });
+      await db
+        .update(agents)
+        .set({ wireName: "manager" })
+        .where(eq(agents.id, second.coordinator.id));
+      const a = await pin(first);
+      const b = await pin(second);
+      await seedPinnedGithubCredential(db, accountId, [a.remote]);
+      const target = await resolveRepoRuntimeTarget(db, a.task);
+      const selected = await readTaskExecutionRepository(db, a.task);
+      if (target.outcome !== "available" || selected.kind !== "pinned")
+        throw new Error("Missing pinned target");
+      const input = {
+        agentId: String(first.coordinator.id),
+        repository: FIXTURE_GIT_ROUTE,
+        selected,
+        credential: await remoteCredentials.prepareExecutionFetchCredential(db, selected),
+        deferReconcile: true,
+      };
+      // Supersede the process after credential preparation, immediately before
+      // the real socket admission. The replacement can retry without waiting.
+      const prepare = remoteCredentials.prepareExecutionFetchCredential;
+      const barrier = vi
+        .spyOn(remoteCredentials, "prepareExecutionFetchCredential")
+        .mockImplementationOnce(async (...args) => {
+          const prepared = await prepare(...args);
+          await db
+            .update(agents)
+            .set({ executionGeneration: 3 })
+            .where(eq(agents.id, first.coordinator.id));
+          return prepared;
+        });
+      try {
+        await expect(a.run()).rejects.toThrow("Repository fetch execution changed before dispatch");
+        expect(pending).toHaveLength(0);
+      } finally {
+        barrier.mockRestore();
+      }
+      a.hint.executionGeneration = 3;
+      const checked = vi.fn(() => Promise.resolve());
+      const policy = defineDispatchOwnerPolicy("test-fetch-join", z.object({}), checked);
+      const options = { lockOwners: policy.bind({}) };
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const timedOut = expect(a.run()).rejects.toThrow("Supervisor fetch timed out");
+      await vi.waitFor(() => {
+        expect(pending).toHaveLength(1);
+      });
+      await vi.advanceTimersByTimeAsync(REPO_FETCH_DUE_DEADLINE_MS);
+      await timedOut;
+      vi.useRealTimers();
+      const other = expect(b.run()).rejects.toThrow("busy");
+      await vi.waitFor(() => {
+        expect(pending).toHaveLength(2);
+      });
+      expect(pending[1]?.command).toMatchObject({ agentId: String(second.coordinator.id) });
+      ack(1, false);
+      await other;
+      const retry = b.run();
+      await vi.waitFor(() => {
+        expect(pending).toHaveLength(3);
+      });
+      ack(2);
+      await retry;
+      const requestHead = { number: 77, sha: "a".repeat(40) };
+      const request = sendPinnedTaskFetchRepo(
+        db,
+        target.target,
+        { ...input, requestHead },
+        options,
+      );
+      await vi.waitFor(() => {
+        expect(pending).toHaveLength(4);
+      });
+      expect(pending[3]?.command).toMatchObject({ requestHead });
+      ack(3);
+      await request;
+      // The timed-out hint no longer owns a throttle slot. An equivalent
+      // socket caller still joins its physical operation after reauthorization.
+      const joined = sendRepoRuntimeCommand(
+        db,
+        target.target,
+        fetchRepoCommand(
+          input.agentId,
+          input.repository,
+          input.credential,
+          undefined,
+          Date.now() + REPO_FETCH_DUE_DEADLINE_MS,
+        ),
+        { ...options, pinnedRepository: selected, executionFetchCredential: input.credential },
+      );
+      await vi.waitFor(() => {
+        expect(checked).toHaveBeenCalledTimes(2);
+      });
+      await db.select({ id: tasks.id }).from(tasks).limit(1);
+      ack(0);
+      await joined;
+      expect(pending).toHaveLength(4);
+      const fresh = a.run();
+      await vi.waitFor(() => {
+        expect(pending).toHaveLength(5);
+      });
+      ack(4);
+      await fresh;
+      await a.run();
+      expect(pending).toHaveLength(5);
+    } finally {
+      vi.useRealTimers();
+      vi.unstubAllEnvs();
+      ws?.terminate();
+      await server.close();
       await destroyTestDatabase(pglite);
     }
   });
