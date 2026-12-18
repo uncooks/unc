@@ -1,4 +1,3 @@
-import { importExecutionRepoOwner } from "@/server/engine/execution-repo-owner-import";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { insertFixtureCredential } from "../helpers/fixture-authority";
@@ -458,23 +457,12 @@ describe("canonical first-start assignment outbox", () => {
       ]);
       expect(hooks.sentPayloads).toEqual([assignmentPayload.text]);
 
-      await expect(
-        importExecutionRepoOwner(db, {
-          runtimeId,
-          taskId: s.taskId,
-          agentId: coordinator.id,
-          executionGeneration: parked.executionGeneration,
-          spawnIncarnationId: parked.turnIncarnationId,
-          worktreePath,
-          volume: {
-            bucket,
-            repoUrl: legacyRepo.repoUrl,
-            originUrl: legacyRepo.repoUrl,
-            ...verifiedOwner,
-            worktreePaths: [worktreePath],
-          },
-        }),
-      ).resolves.toBe("imported");
+      await db
+        .update(agents)
+        .set({
+          executionRepo: { ...legacyRepo, effectiveRepoUrl: legacyRepo.repoUrl, verifiedOwner },
+        })
+        .where(eq(agents.id, coordinator.id));
       await expect(
         executeCanonicalFirstStart(db, { ...input, task: startedTask }),
       ).resolves.toMatchObject({ agentId: coordinator.id, replayed: true });

@@ -533,10 +533,8 @@ fn git_output(dir: &std::path::Path, args: &[&str]) -> String {
 }
 
 #[tokio::test]
-async fn legacy_preflight_accepts_historical_origin_without_a_checkout_using_that_spelling() {
-    use std::io::Write;
-    use std::process::Stdio;
-    use unc_runtime::repo::{LegacyPreflightResult, RepoBinding, RepoStore};
+async fn legacy_marker_accepts_historical_origin_without_a_checkout_using_that_spelling() {
+    use unc_runtime::repo::{RepoBinding, RepoStore};
     use unc_runtime::safe_remove::PinnedRoot;
     use unc_runtime::types::GitProviderKind;
 
@@ -574,39 +572,6 @@ async fn legacy_preflight_accepts_historical_origin_without_a_checkout_using_tha
     let head = git_output(&parked, &["rev-parse", "HEAD"]);
     fs::write(parked.join("seed.txt"), "dirty").unwrap();
 
-    let preflight = |historical_route: &str| {
-        let mut child = StdCommand::new(env!("CARGO_BIN_EXE_repo_store_preflight"))
-            .arg(volume.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        write!(
-            child.stdin.take().unwrap(),
-            "{}",
-            serde_json::json!({
-                "action": "recordLegacy", "bucket": bucket, "repoUrl": historical_route,
-                "provider": "gitlab", "forgeOrigin": "https://forge.example.test",
-                "repositoryId": "123",
-            })
-        )
-        .unwrap();
-        child.wait_with_output().unwrap()
-    };
-    assert!(
-        !preflight(saved).status.success(),
-        "a saved alias is not historical origin evidence"
-    );
-    let result = preflight(origin);
-    assert!(
-        result.status.success(),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let receipt: LegacyPreflightResult = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(receipt.marker.origin_url, origin);
-    assert_eq!(receipt.worktree_paths, vec![parked.clone()]);
     let store = RepoStore::open(PinnedRoot::admit(volume.path(), false).unwrap()).unwrap();
     let survivor = RepoBinding::new(
         saved,
@@ -615,6 +580,26 @@ async fn legacy_preflight_accepts_historical_origin_without_a_checkout_using_tha
         "123",
     )
     .unwrap();
+    assert!(
+        store
+            .record_legacy_offline(bucket, &survivor, saved)
+            .is_err(),
+        "a saved alias is not historical origin evidence"
+    );
+    let historical = RepoBinding::new(
+        origin,
+        GitProviderKind::Gitlab,
+        "https://forge.example.test",
+        "123",
+    )
+    .unwrap();
+    let receipt = store
+        .record_legacy_offline(bucket, &historical, origin)
+        .unwrap();
+    assert_eq!(receipt.marker.origin_url, origin);
+    assert_eq!(receipt.worktree_paths, vec![parked.clone()]);
+    drop(store);
+    let store = RepoStore::open(PinnedRoot::admit(volume.path(), false).unwrap()).unwrap();
     let resolved = store.lookup(&survivor).unwrap().unwrap();
     assert_eq!(resolved.marker(), &receipt.marker);
     assert_eq!(survivor.endpoint(), saved);
