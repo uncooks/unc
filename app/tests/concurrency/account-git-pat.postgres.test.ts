@@ -11809,6 +11809,8 @@ describePostgres("account Git PAT authority races", () => {
       const transport = effectiveGitRepoUrl(repoUrl);
       const { origin } = repositoryCoordinates(repoUrl);
       const resumed = scenario === "resumed";
+      const launches: Extract<ControlPlaneToRuntimeMessage["command"], { type: "SpawnAgent" }>[] =
+        [];
       const checkoutUrl = resumed ? ORIGIN + "/Team/App.git" : transport;
       const journey = scenario.startsWith("journey-");
       const landed = scenario.startsWith("converted-");
@@ -11932,15 +11934,16 @@ describePostgres("account Git PAT authority races", () => {
                 runtimeId,
                 apiKey,
                 version: "test",
-                availableAdapters: rollover
-                  ? [
-                      {
-                        id: "claude",
-                        name: "Claude",
-                        models: [{ id: "opus", efforts: ["low", "medium", "high", "max"] }],
-                      },
-                    ]
-                  : [],
+                availableAdapters:
+                  rollover || resumed
+                    ? [
+                        {
+                          id: "claude",
+                          name: "Claude",
+                          models: [{ id: "opus", efforts: ["low", "medium", "high", "max"] }],
+                        },
+                      ]
+                    : [],
                 capabilities: [
                   "pinned-publication-v1",
                   "pinned_push_v1",
@@ -11980,6 +11983,23 @@ describePostgres("account Git PAT authority races", () => {
               starts.push(command.type);
               return;
             }
+            if (resumed && command.type === "SpawnAgent") {
+              expect(command.gitConfig).toMatchObject({
+                repoUrl: checkoutUrl,
+                verifiedOwner,
+                worktree: { type: "Branch", branch: "work", parentBranch: baseBranch },
+              });
+              launches.push(command);
+              ws.send(
+                JSON.stringify({
+                  v: RUNTIME_PROTOCOL_VERSION,
+                  kind: "commandAck",
+                  commandId,
+                  accepted: true,
+                }),
+              );
+              return;
+            }
             if (resumed && command.type === "WorktreeStatus") {
               ws.send(
                 JSON.stringify({
@@ -12005,7 +12025,9 @@ describePostgres("account Git PAT authority races", () => {
               if (command.type === "GitPush")
                 expect(command.pinned).toMatchObject({
                   taskId,
-                  expectedExecutionGeneration: agent?.executionGeneration,
+                  expectedExecutionGeneration: resumed
+                    ? launches[0]?.executionGeneration
+                    : agent?.executionGeneration,
                 });
               starts.push(command.pushId);
               ws.send(
@@ -12181,6 +12203,7 @@ describePostgres("account Git PAT authority races", () => {
           .set({
             branchName: "work",
             ...(rollover ? {} : { turnIncarnationId: randomUUID() }),
+            ...(resumed ? { pid: 123, lastSpawnAt: new Date() } : {}),
             executionProjectId: projectId,
             executionRepo: {
               kind: "git",
@@ -12387,49 +12410,8 @@ describePostgres("account Git PAT authority races", () => {
             pushRequestId: source.pushRequestId,
           });
         if (resetAfter && !retryLanding) await reset();
-        const projectLifecycle = async (
-          payload: import("@/lib/lifecycle-events").AgentLifecycleEventPayload,
-        ) => {
-          const { appendAndProjectAgentLifecycle } = await import("@/server/lifecycle/projector");
-          await db.transaction(async (tx) => {
-            const [current] = await tx.select().from(agents).where(eq(agents.id, coord));
-            if (!current) throw Error("Missing coordinator");
-            await appendAndProjectAgentLifecycle(tx, {
-              taskId,
-              agentId: coord,
-              previousLifecycleEventId: current.lastLifecycleEventId,
-              dedupeKey: ulid(),
-              source: "system",
-              payload,
-            });
-          });
-        };
-        const checkoutIdentity = {
-          agentId: coord,
-          runtimeId,
-          executionGeneration: agent.executionGeneration,
-          spawnIncarnationId: agent.turnIncarnationId ?? randomUUID(),
-        };
+        let resumeOwner: string | undefined;
         if (resumed) {
-          await projectLifecycle({ type: "AgentLifecycleSpawnRequested", ...checkoutIdentity });
-          await projectLifecycle({
-            type: "AgentLifecycleSpawned",
-            ...checkoutIdentity,
-            pid: 123,
-            turnEpoch: 1,
-          });
-          await projectLifecycle({
-            type: "AgentLifecycleStopRequested",
-            ...checkoutIdentity,
-            reason: "idle_ttl",
-          });
-          await projectLifecycle({
-            type: "AgentLifecycleExited",
-            ...checkoutIdentity,
-            exitCode: 0,
-            signal: null,
-            reason: "stopped",
-          });
           await db.delete(taskEffects).where(eq(taskEffects.id, effect.id));
           const { updateTaskPolicy } = await import("../helpers/fixtures");
           await updateTaskPolicy(db, taskId, {
@@ -12437,6 +12419,15 @@ describePostgres("account Git PAT authority races", () => {
             resultRequirement: "required",
             validationEffort: "off",
           });
+          const { taskOrchestrationRouter } =
+            await import("@/server/trpc/routers/task-orchestration");
+          const { provePauseFixtureStop } = await import("../helpers/pause-fixtures");
+          const caller = taskOrchestrationRouter.createCaller(callerContext(db, actorUserId));
+          vi.mocked(sendRuntimeCommand).mockImplementationOnce(acceptRuntimeCommand);
+          await caller.pauseTask({ taskId, projectId, commandId: ulid() });
+          const { flushBackgroundWork } = await import("@/server/engine/background");
+          await flushBackgroundWork();
+          resumeOwner = await provePauseFixtureStop(db, coord);
         }
         if (landed || resumed) await db.transaction(convertRepositories);
         const { a, b } = initial ?? (await setupRemotes());
@@ -13146,23 +13137,49 @@ describePostgres("account Git PAT authority races", () => {
         }
         if (resumed) {
           vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
-          const { resolveStoredAgentExecutionTarget } =
-            await import("@/server/engine/agent-execution-repo");
-          const [parked] = await db.select().from(agents).where(eq(agents.id, coord));
-          if (!parked) throw Error("Missing retained checkout");
-          expect(parked).toMatchObject({ pid: null, state: "unknown" });
-          expect(await resolveStoredAgentExecutionTarget(db, parked)).toMatchObject({
-            snapshot: { repoUrl: checkoutUrl },
-            pinnedRepository: { ref: { remoteId: b.id }, savedUrl: repoUrl },
+          if (!resumeOwner) throw Error("Missing parked owner");
+          const { taskOrchestrationRouter } =
+            await import("@/server/trpc/routers/task-orchestration");
+          const { reconcileAdmittedTaskResumeOwner } = await import("@/server/engine/task-pause");
+          const { runEffectSweep } = await import("@/server/task-state/effects/dispatcher");
+          const caller = taskOrchestrationRouter.createCaller(callerContext(db, actorUserId));
+          expect(await caller.resumeTask({ taskId, projectId, commandId: ulid() })).toMatchObject({
+            paused: false,
           });
-          const fresh = { ...checkoutIdentity, spawnIncarnationId: randomUUID() };
-          await projectLifecycle({ type: "AgentLifecycleSpawnRequested", ...fresh });
-          await projectLifecycle({
-            type: "AgentLifecycleSpawned",
-            ...fresh,
-            pid: 456,
-            turnEpoch: 0,
+          expect(await reconcileAdmittedTaskResumeOwner(db, resumeOwner)).toMatchObject({
+            outcome: "succeeded",
           });
+          const authority = connection.authorityForRuntime(runtimeId);
+          if (!authority) throw Error("Missing session");
+          await runEffectSweep(db, { kinds: ["runtime_spawn"], runtimeId });
+          expect(launches).toHaveLength(1);
+          const fresh = launches[0];
+          if (!fresh) throw Error("Missing resume command");
+          expect(fresh.executionGeneration).toBe(agent.executionGeneration + 1);
+          expect(fresh.spawnIncarnationId).not.toBe(agent.turnIncarnationId);
+          await setRuntimeStateStream(db, runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
+          await handleRuntimeSignal(
+            runtimeSignalSchema.parse({
+              type: "AgentSpawned",
+              agentId: fresh.agentId,
+              executionGeneration: fresh.executionGeneration,
+              streamEpoch: TEST_STREAM_EPOCH,
+              stateSequence: 1,
+              spawnIncarnationId: fresh.spawnIncarnationId,
+              pid: 456,
+              turnEpoch: 0,
+              worktreePath: agent.worktreePath,
+            }),
+            testSignalContext({
+              runtimeId,
+              connectionId: authority.connectionId,
+              sessionAuthority: authority,
+              signalId: randomUUID(),
+            }),
+          );
+          expect(await db.select().from(agents).where(eq(agents.id, coord))).toMatchObject([
+            { pid: 456, turnIncarnationId: fresh.spawnIncarnationId },
+          ]);
           await db.insert(artifacts).values({
             id: ulid(),
             taskId,
@@ -13173,7 +13190,6 @@ describePostgres("account Git PAT authority races", () => {
             refData: { sha: source.headSha, branch: "work" },
           });
           const { submitResult } = await import("@/server/engine/results/service");
-          const { runEffectSweep } = await import("@/server/task-state/effects/dispatcher");
           const { settleGitPush } = await import("@/server/engine/git-push-requests");
           const { useFakeContentionClock } = await import("../helpers/contention-clock");
           const clock = useFakeContentionClock();
@@ -13189,7 +13205,7 @@ describePostgres("account Git PAT authority races", () => {
                 taskId,
                 projectId,
                 coordinatorAgentId: coord,
-                executionGeneration: agent.executionGeneration,
+                executionGeneration: fresh.executionGeneration,
               },
               { commandId: randomUUID(), summary: "work", include: [] },
             );

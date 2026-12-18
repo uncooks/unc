@@ -1,3 +1,4 @@
+import type { AppDb } from "@/server/db/client";
 import { eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -335,7 +336,7 @@ export async function requestPauseFixtureAgent(
   }
   return { incarnation, requested };
 }
-export async function provePauseFixtureStop(db: TestDb, id: number) {
+export async function provePauseFixtureStop(db: AppDb, id: number) {
   const [agent] = await db.select().from(agents).where(eq(agents.id, id));
   const [owner] = await db
     .select()
