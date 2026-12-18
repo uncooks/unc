@@ -10,6 +10,12 @@ interface Position {
   key: string;
 }
 
+// Read each child against the page keys as one set. Even ORDER BY / LIMIT
+// can repeat a small-table sequential scan for every correlated outer row.
+export const remoteInboxIds = (source: SQL) => sql`SELECT id FROM integration_inbox
+  WHERE id=ANY(ARRAY(SELECT inbox_id FROM ${source}))
+    AND access_target#>>'{frozen,mode}'='remote_ingress'`;
+
 /** Limit the indexed range before any cross-table checks. A short tail
  * can wrap once within the same budget, even if the cursor row disappeared. */
 export function stagedRepairPage(source: {
@@ -18,6 +24,7 @@ export function stagedRepairPage(source: {
   predicate: SQL;
   key?: SQL;
   eligible: SQL;
+  children?: SQL;
 }) {
   const positions = new WeakMap<AppDb, Position>();
   const { table, predicate, key, eligible } = source;
@@ -37,9 +44,12 @@ export function stagedRepairPage(source: {
           ? sql`AND (${order}) <= (${bound(start)})`
           : sql`AND (${order}) > (${bound(start)})`;
       const { rows } = await db.execute<{ id: string; key: string; eligible: boolean }>(sql`
+        WITH page AS MATERIALIZED (
+          SELECT id, ${source.fields}, ${key ?? sql`id`} AS sort_key FROM ${table}
+          WHERE ${predicate} ${range} ORDER BY ${order} LIMIT ${remaining})
+        ${source.children ?? sql.empty()}
         SELECT page.id, page.sort_key::text AS key, (${eligible}) AS eligible
-        FROM (SELECT id, ${source.fields}, ${key ?? sql`id`} AS sort_key FROM ${table}
-          WHERE ${predicate} ${range} ORDER BY ${order} LIMIT ${remaining}) page
+        FROM page
         ORDER BY page.sort_key, page.id`);
       for (const row of rows) {
         next = { id: row.id, key: row.key };

@@ -1,5 +1,5 @@
 import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
-import { repairCandidate, stagedRepairPage } from "./staged-repair";
+import { remoteInboxIds, repairCandidate, stagedRepairPage } from "./staged-repair";
 import {
   deferUnresolvedScalarPrefix,
   retireParkedInput,
@@ -1030,30 +1030,32 @@ const stagedMailMode = (deliveryId: SQL) => sql`(SELECT i.access_target#>>'{froz
   FROM integration_inbox i WHERE i.id=(SELECT d.inbox_id FROM integration_inbox_deliveries d WHERE d.id=${deliveryId}))`;
 
 const unarmed = sql`drained_at IS NULL AND due_at IS NULL AND retry_gave_up_at IS NULL`;
-// Seek one row from each key, then verify equality. ORDER BY / LIMIT keeps
-// the correlated probes on ordered paths even for small page fixtures.
-const readyToArm = (alias: SQL) => sql`${alias}.claim_token IS NULL
-  AND (SELECT s.task_id=${alias}.task_id AND s.phase NOT IN ('setup','closed')
-    FROM task_states s WHERE s.task_id>=${alias}.task_id ORDER BY s.task_id LIMIT 1)
-  AND (SELECT d.id=${alias}.delivery_id AND d.status='settled' AND
-    (SELECT i.id=d.inbox_id AND i.access_target#>>'{frozen,mode}'='remote_ingress'
-       FROM integration_inbox i WHERE i.id>=d.inbox_id ORDER BY i.id LIMIT 1)
-    FROM integration_inbox_deliveries d WHERE d.id>=${alias}.delivery_id ORDER BY d.id LIMIT 1)
-  AND (SELECT true FROM pending_agent_inputs p WHERE p.integration_delivery_id=${alias}.delivery_id
-    AND p.task_id=${alias}.task_id LIMIT 1) IS NULL`;
+const settledPage = sql`, settled AS MATERIALIZED (
+  SELECT id,inbox_id FROM integration_inbox_deliveries
+  WHERE id=ANY(ARRAY(SELECT delivery_id FROM page)) AND status='settled')`;
+const eligibleMail = sql`page.claim_token IS NULL
+  AND page.task_id IN (SELECT task_id FROM task_states
+    WHERE task_id=ANY(ARRAY(SELECT task_id FROM page)) AND phase NOT IN ('setup','closed'))
+  AND page.delivery_id IN (SELECT id FROM settled
+    WHERE (inbox_id IN (${remoteInboxIds(sql`settled`)})) IS TRUE)
+  AND (page.task_id,page.delivery_id) NOT IN (
+    SELECT task_id,integration_delivery_id FROM pending_agent_inputs
+    WHERE integration_delivery_id=ANY(ARRAY(SELECT delivery_id FROM page)))`;
 
 const mailPage = stagedRepairPage({
   table: sql`task_input_mailbox`,
   fields: sql`task_id, delivery_id, claim_token`,
   predicate: sql`presentation->'obligation' IS NOT NULL AND ${unarmed}`,
   key: sql`sequence`,
-  eligible: readyToArm(sql`page`),
+  children: settledPage,
+  eligible: eligibleMail,
 });
 const missingEvidencePage = stagedRepairPage({
   table: sql`task_input_mailbox`,
   fields: sql`task_id, delivery_id, claim_token, (${unarmed} AND presentation->'obligation' IS NULL) AS missing`,
   predicate: sql`true`,
-  eligible: sql`page.missing AND ${readyToArm(sql`page`)}`,
+  children: settledPage,
+  eligible: sql`page.missing AND ${eligibleMail}`,
 });
 
 async function armStagedMail(db: AppDb, signal?: AbortSignal) {
@@ -1067,7 +1069,12 @@ async function armStagedMail(db: AppDb, signal?: AbortSignal) {
       if (!locked.rows.length) return;
       await tx.execute(sql`UPDATE task_input_mailbox m SET due_at=${dbNow()}
         WHERE m.id=${id}
-        AND ${unarmed} AND ${readyToArm(sql`m`)}`);
+        AND ${unarmed} AND m.claim_token IS NULL
+        AND (SELECT phase NOT IN ('setup','closed') FROM task_states WHERE task_id=m.task_id)
+        AND (SELECT status='settled' AND (SELECT access_target#>>'{frozen,mode}'='remote_ingress'
+          FROM integration_inbox WHERE id=d.inbox_id) FROM integration_inbox_deliveries d WHERE d.id=m.delivery_id)
+        AND NOT EXISTS (SELECT FROM pending_agent_inputs p
+          WHERE p.integration_delivery_id=m.delivery_id AND p.task_id=m.task_id)`);
     });
 }
 

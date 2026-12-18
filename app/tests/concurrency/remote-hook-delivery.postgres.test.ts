@@ -7215,6 +7215,70 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
+    it.each([100, 10000])(
+      "staged recovery bounds competing pages with skewed children %i",
+      async (size) => {
+        const history = await repairHistory(size + 1);
+        const { seedProjectFixture, insertTaskWithBaselineState } =
+          await import("../helpers/postgres-task-state");
+        const project = await seedProjectFixture(first);
+        const owners = [history.taskId];
+        for (let number = 1; number < 12; number++)
+          owners.push(await insertTaskWithBaselineState(first, project, { number }));
+        await first.query("update task_states set phase='plan'");
+        await first.query("truncate pending_agent_inputs");
+        await first.query(
+          `insert into pending_agent_inputs(id,task_id,target_agent_id,payload,kind,integration_delivery_id)
+        select n::text,$1,$2,'other','integration_delivery',gen_random_uuid() from generate_series(1,10)n`,
+          [history.taskId, history.coordinator.id],
+        );
+        await first.query(
+          `update task_input_mailbox m set task_id=$1::jsonb->>((i.occurrence_id::int-1)%12),
+        sequence=i.occurrence_id::int,presentation='{"obligation":{}}'
+        from integration_inbox i where m.delivery_id=i.id and i.occurrence_id::int<=100`,
+          [JSON.stringify(owners)],
+        );
+        await first.query(
+          `update integration_inbox set access_target='{"frozen":{"mode":"remote_ingress"}}' where occurrence_id::int<=100`,
+        );
+        const db = second.db;
+        const mail = createStagedForgeMailboxJob(db);
+        const compete = async (source: string, expected: number) => {
+          await installRepairIndexes(first);
+          const reached = await measureRepair(second, size + " skew " + source, () =>
+            mail.claim(db, { limit: 1 }),
+          );
+          expect(reached.result).toHaveLength(1);
+          const page = must(reached.pages.get(source)?.[0], "competing page");
+          expect(page.plan["Actual Rows"]).toBe(100);
+          for (const table of [
+            "task_states",
+            "pending_agent_inputs",
+            "integration_inbox",
+            "integration_inbox_deliveries",
+          ])
+            expect(
+              nodes(page.plan).some(
+                (node) => node["Relation Name"] === table && node["Actual Loops"] > 0,
+              ),
+              table,
+            ).toBe(true);
+          expect(
+            await first.query(
+              "select id from task_input_mailbox where due_at is not null or claim_token is not null",
+            ),
+          ).toHaveLength(expected);
+        };
+        await compete("mail", 32);
+        await first.query(
+          "update task_input_mailbox set presentation=null,due_at=null,claim_token=null,claim_until=null",
+        );
+        // A raw page can outlive most of its delivery and inbox history.
+        await first.query("delete from integration_inbox where occurrence_id::int>10");
+        await compete("fallback", 10);
+      },
+    );
+
     it("staged recovery shares one arm budget across exhausted heads, tied repairs and leased rows", async () => {
       const { seedProjectFixture, insertTaskWithBaselineState } =
         await import("../helpers/postgres-task-state");
