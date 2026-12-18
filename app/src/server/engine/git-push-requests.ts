@@ -1,4 +1,4 @@
-import { AUTO_PUSH_RETRY_LIMIT, persistedPush, retryPushId } from "./persisted-push";
+import { AUTO_PUSH_RETRY_LIMIT, retryPushId } from "./persisted-push";
 import { beforeTagOwnerChange } from "@/server/integrations/forge/tag-owner";
 import { applicableForgeAutomation } from "@/lib/forge-automation";
 import { loadGoalPublicationOwner } from "@/server/task-state/effects/goal-publication-owner";
@@ -19,7 +19,7 @@ import {
   renewRemoteCredential,
   pinnedPushProbeCredential,
 } from "@/server/git/remote-credentials";
-import { legacyOriginId } from "@/server/git/legacy-authority";
+import { convertedPushOwner, latestRequest } from "./converted-push-owner";
 import { effectiveGitRepoUrl } from "@/server/git/repo-url";
 import {
   canonicalVerifiedForgeOrigin,
@@ -973,142 +973,6 @@ async function pushRepositoryMatches(
     return false;
   }
   return true;
-}
-
-// A scalar git_push is not a runtime-owned effect. Generation is monotone,
-// so a coordinator still at zero cannot have reset. Otherwise require a
-// launch before the original reservation, not just before a retry. The
-// runtime can corroborate that same incarnation after the reservation.
-async function witnessedPushGeneration(
-  db: AppDbOrTx,
-  row: GitPushRequestRow,
-  firstId: string,
-  generation: number,
-) {
-  const identity = JSON.stringify({
-    agentId: row.coordinatorAgentId,
-    runtimeId: row.runtimeId,
-    executionGeneration: generation,
-  });
-  const [proof] = await db
-    .select({ id: events.id })
-    .from(events)
-    .innerJoin(gitPushRequests, eq(gitPushRequests.id, firstId))
-    .where(
-      and(
-        eq(events.lifecycleTaskId, row.taskId),
-        eq(events.lifecycleAgentId, row.coordinatorAgentId),
-        eq(events.eventType, "AgentLifecycleSpawned"),
-        eq(events.source, "runtime"),
-        sql`${events.payload} @> ${identity}::jsonb AND NOT (${events.payload} ? 'streamObsoleteReason')`,
-        sql`exists (select 1 from events launch
-        where launch.lifecycle_task_id = ${events.lifecycleTaskId}
-          and launch.lifecycle_agent_id = ${events.lifecycleAgentId}
-          and launch.event_type = 'AgentLifecycleSpawnRequested'
-          and launch.payload @> ${identity}::jsonb
-          and launch.payload->>'spawnIncarnationId' = ${events.payload}->>'spawnIncarnationId'
-          and launch.created_at < ${gitPushRequests.createdAt})`,
-      ),
-    )
-    .limit(1);
-  return !!proof;
-}
-
-/** Offline conversion permits terminal settlement only, never dispatch or renewal. */
-async function convertedPushOwner(
-  db: AppDbOrTx,
-  row: GitPushRequestRow,
-  lock: boolean,
-  purpose: "landing" | "unsent" = "landing",
-) {
-  if (
-    (purpose === "landing"
-      ? (row.origin !== "auto" && row.origin !== "manual") ||
-        row.state !== "succeeded" ||
-        !row.completedAt ||
-        !fullGitShaSchema.safeParse(row.headSha).success
-      : row.origin !== "auto" ||
-        row.sendAttempts !== 0 ||
-        (row.state !== "dispatching" && row.state !== "failed")) ||
-    !row.forgeRepoId ||
-    !row.ownerEffectId ||
-    pinnedFence(row)
-  )
-    return null;
-  const query = db
-    .select({
-      accountId: projectGitRemotes.accountId,
-      remoteId: tasks.remoteId,
-      runtimeId: tasks.runtimeId,
-      target: tasks.codeTarget,
-      targetEpoch: tasks.codeTargetEpoch,
-      snap: agents.executionRepo,
-      agentGeneration: agents.executionGeneration,
-      effect: taskEffects,
-      base: tasks.baseBranch,
-    })
-    .from(tasks)
-    .innerJoin(projectGitRemotes, eq(projectGitRemotes.id, tasks.remoteId))
-    .innerJoin(agents, eq(agents.taskId, tasks.id))
-    .innerJoin(taskEffects, eq(taskEffects.taskId, tasks.id))
-    .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
-    .where(
-      and(
-        eq(tasks.id, row.taskId),
-        eq(tasks.projectId, row.projectId),
-        eq(projectGitRemotes.projectId, row.projectId),
-        eq(projectGitRemotes.state, "attached"),
-        sql`${projectGitRemotes.repositoryConflictRevision} is null`,
-        eq(projectGitRemotes.repoUrl, row.repoUrl),
-        eq(projectGitRemotes.gitProvider, row.gitProvider),
-        eq(projectGitRemotes.forgeRepoId, row.forgeRepoId),
-        eq(agents.id, row.coordinatorAgentId),
-        eq(agents.wireName, "coordinator"),
-        eq(agents.runtimeId, row.runtimeId),
-        eq(agents.branchName, row.branch),
-        eq(taskEffects.id, row.ownerEffectId),
-        eq(taskEffects.effectKind, "git_push"),
-        eq(taskEffects.originCycle, taskStates.cycle),
-        inArray(taskEffects.state, ["pending", "leased"]),
-        sql`${taskEffects.retryGaveUpAt} is null`,
-      ),
-    );
-  const [owner] = lock ? await query.for("share") : await query;
-  if (!owner) return null;
-  const { accountId, snap, effect, agentGeneration } = owner;
-  const base = normalizeBranchName(owner.base);
-  if (
-    owner.remoteId !== legacyOriginId({ accountId, projectId: row.projectId }) ||
-    (owner.runtimeId !== null && owner.runtimeId !== row.runtimeId) ||
-    (owner.target ? owner.targetEpoch : null) !== row.codeTargetEpoch ||
-    (effect.executionGeneration !== null && effect.executionGeneration !== agentGeneration) ||
-    !base.ok ||
-    !base.value ||
-    base.value !== owner.base ||
-    (owner.target && owner.target.baseBranch !== owner.base) ||
-    (snap &&
-      (snap.kind !== "git" ||
-        snap.readOnly ||
-        snap.projectId !== row.projectId ||
-        snap.gitProvider !== row.gitProvider ||
-        !sameRepositoryUrl(snap.repoUrl, row.repoUrl, row.gitProvider) ||
-        (snap.verifiedOwner && snap.verifiedOwner.repositoryId !== row.forgeRepoId)))
-  )
-    return null;
-  const chain = db
-    .select()
-    .from(gitPushRequests)
-    .where(eq(gitPushRequests.ownerEffectId, row.ownerEffectId));
-  const attempts = lock ? await chain.for("share") : await chain;
-  const current = persistedPush(owner.effect, attempts)?.current;
-  if (!current || !isDeepStrictEqual(current, row) || !(await latestRequest(db, row))) return null;
-  if (
-    effect.executionGeneration === null &&
-    agentGeneration !== 0 &&
-    (!snap || !(await witnessedPushGeneration(db, row, effect.target, agentGeneration)))
-  )
-    return null;
-  return { generation: agentGeneration, baseBranch: base.value };
 }
 
 /** Whether the live project and coordinator still own the frozen push. */
@@ -3098,22 +2962,6 @@ async function isCurrentOwner(
 ): Promise<boolean> {
   if (!(await gitPushOwnerMatches(db, row, true, options))) return false;
   return latestRequest(db, row);
-}
-
-async function latestRequest(db: AppDbOrTx, row: GitPushRequestRow) {
-  const [newer] = await db
-    .select({ id: gitPushRequests.id })
-    .from(gitPushRequests)
-    .where(
-      and(
-        eq(gitPushRequests.taskId, row.taskId),
-        sql`(${gitPushRequests.createdAt}, ${gitPushRequests.id}) >
-          (select created_at, id from git_push_requests where id = ${row.id})`,
-      ),
-    )
-    .orderBy(desc(gitPushRequests.createdAt))
-    .limit(1);
-  return !newer;
 }
 
 function failedSshSettlement(row: GitPushRequestRow) {
