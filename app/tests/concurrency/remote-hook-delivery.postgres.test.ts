@@ -10556,10 +10556,27 @@ describePostgres("remote webhook transport", () => {
             [head.id],
           );
         await exhaustionHistory(first, task.id, accountId, must(historySize, "history"), wrap);
-        const inspect = async (session: PostgresSession, count: number) => {
+        if (!wrap) {
+          // A non-Forge grant on the same project must remain writable.
+          await first.query(
+            `insert into account_integrations(id,account_id,provider,display_name,access_mode)
+            values ('chat',$1,'slack','chat','selected_projects')`,
+            [accountId],
+          );
+          await grantApp(["a"], "chat");
+        }
+        const inspect = async (
+          session: PostgresSession,
+          count: number,
+          grantObserver?: PostgresSession,
+        ) => {
           const job = createStagedForgeMailboxJob(session.db);
-          const audit = await measureRepair(session, "exhaustion", () =>
-            job.claim(session.db, { limit: 1 }),
+          const audit = await measureRepair(
+            session,
+            "exhaustion",
+            () => job.claim(session.db, { limit: 1 }),
+            "worker",
+            grantObserver,
           );
           expect(audit.result).toEqual([]);
           expect(audit.plans[0]?.plan["Actual Rows"]).toBe(count);
@@ -10608,7 +10625,7 @@ describePostgres("remote webhook transport", () => {
           expect(await pointer()).toEqual(before);
           await inspect(fresh, 32);
         }
-        const plans = await inspect(wrap ? second : fresh, wrap ? 32 : 1);
+        const plans = await inspect(wrap ? second : fresh, wrap ? 32 : 1, wrap ? undefined : first);
         for (const pattern of [/^update "integration_receipts"/i, /^with head as materialized/i])
           expect(
             plans.filter((p) => pattern.test(p.sql)).map((p) => p.plan["Actual Rows"]),

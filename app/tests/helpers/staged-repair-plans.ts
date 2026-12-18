@@ -184,6 +184,7 @@ export async function measureRepair<T>(
   label: string,
   run: () => Promise<T>,
   scope: "worker" | "prompt" | "mutation" | "delivery" = "worker",
+  grantObserver?: PostgresSession,
 ) {
   const client = await session.db.$client.connect();
   const raw = client.query.bind(client);
@@ -194,12 +195,26 @@ export async function measureRepair<T>(
       })
     : undefined;
   const plans: Measurement[] = [];
+  const observedLocks: { account_integration_id: string; project_id: string }[][] = [];
   const planIssues: string[] = [];
   interface Row {
     "QUERY PLAN": [{ Plan: PlanNode; Planning: { "Memory Used": number } }];
   }
   const explain = async (sql: string, binds: QueryParam[]) => {
     const nested = client.getTransactionStatus() === "T";
+    if (grantObserver && sql.startsWith('update "integration_receipts"')) {
+      // The preceding EXPLAIN has rolled back. Only the worker's real
+      // statement can keep these grants unavailable to an independent writer.
+      expect(nested).toBe(true);
+      const held = await grantObserver.query<{
+        account_integration_id: string;
+        project_id: string;
+      }>(`WITH free AS MATERIALIZED (
+        SELECT account_integration_id,project_id FROM account_integration_projects FOR UPDATE SKIP LOCKED)
+        SELECT account_integration_id,project_id FROM account_integration_projects
+        EXCEPT SELECT * FROM free ORDER BY project_id`);
+      observedLocks.push(held);
+    }
     await raw(nested ? "SAVEPOINT pre_action" : "BEGIN");
     try {
       // Scalar claim includes the returned row lookup. Record the subsequent
@@ -337,6 +352,10 @@ export async function measureRepair<T>(
     const repairStart = label === "exhaustion" ? plans.findIndex((p) => page.test(p.sql)) : 0;
     if (label === "exhaustion") {
       expect(repairStart).toBeGreaterThan(0);
+      if (grantObserver)
+        expect(observedLocks).toEqual([
+          [{ account_integration_id: "installation", project_id: "a" }],
+        ]);
       for (const [index, item] of plans.slice(0, repairStart).entries())
         checkBounds(
           [item],
