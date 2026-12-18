@@ -565,12 +565,12 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
           signalContext,
         );
         await awaitGateBeforeSettle(gate, refire, "invalidation StopAgent dispatch");
-        expect(sent[0]).toMatchObject({
-          type: "StopAgent",
-          agentId,
+        const predecessor = {
           expectedExecutionGeneration: 6,
           expectedSpawnIncarnationId: TEST_EXECUTION_IDENTITY.spawnIncarnationId,
-        });
+        };
+        const stop = { type: "StopAgent", agentId, keepWorktree: true, ...predecessor };
+        expect(sent).toMatchObject([stop]);
         if (reset) {
           // Bound the lock probe so a blocked write cannot strand the held ACK.
           let settled = false;
@@ -593,20 +593,18 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
         }
         gate.release();
         await refire;
-        expect(sent.map((c) => c.type)).toEqual(
-          reset ? ["StopAgent"] : ["StopAgent", "RemoveWorktree", "PurgeAgentSession"],
-        );
         const [effect] = await db.select().from(taskEffects).where(eq(taskEffects.id, effectId));
         if (!reset) {
           expect(effect?.state).toBe("succeeded");
-          for (const command of sent.slice(1))
-            expect(command).toMatchObject({
-              expectedExecutionGeneration: 6,
-              expectedSpawnIncarnationId: TEST_EXECUTION_IDENTITY.spawnIncarnationId,
-              worktreePath: "/old-generation-worktree",
-            });
+          const workspace = { ...predecessor, worktreePath: "/old-generation-worktree" };
+          expect(sent).toMatchObject([
+            stop,
+            { type: "RemoveWorktree", expectedAgentId: agentId, ...workspace },
+            { type: "PurgeAgentSession", agentId, taskId, ...workspace },
+          ]);
           return;
         }
+        expect(sent).toMatchObject([stop]);
         expect(effect).toMatchObject({ state: "pending", attempts: 1 });
         const [replacement] = await db
           .select()
