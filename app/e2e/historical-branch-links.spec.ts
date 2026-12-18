@@ -546,10 +546,19 @@ for (const mobile of [false, true]) {
       });
     }
 
+    if (!mobile) {
+      test("converted uploads lose the open file destination after a historical commit detects a replacement", async ({
+        page,
+        request,
+      }) => {
+        await commitJourney(page, await seedUser(request, "conflict"), "upload");
+      });
+    }
+
     async function commitJourney(
       page: Page,
       user: Seed,
-      change: "switch" | "retire" | "gap" | "revoke",
+      change: "switch" | "retire" | "gap" | "revoke" | "upload",
     ) {
       test.setTimeout(120000);
       const sha = "a".repeat(40);
@@ -561,43 +570,48 @@ for (const mobile of [false, true]) {
         if (url === SIBLING.repoUrl) return SIBLING.forgeRepoId;
         throw new Error("Unrecognized forge repository " + url);
       };
-      const s = await scenario(page, user, {
-        probe: ({ repoUrl }) => {
-          probes.push(repoUrl);
-          if (transient) return { ok: true, value: { denied: "transient" } };
-          return {
-            ok: true,
-            value: {
-              gitProvider: "github",
-              repoUrl,
-              repoId: identity(repoUrl),
-              defaultBranch: "master",
-            },
-          };
-        },
-        verifyGitPatRepository: ({ repoUrl, op }) => {
-          const repoId = identity(repoUrl);
-          if (op.expectedRepositoryId && op.expectedRepositoryId !== repoId)
+      const s = await scenario(
+        page,
+        user,
+        {
+          probe: ({ repoUrl }) => {
+            probes.push(repoUrl);
+            if (transient) return { ok: true, value: { denied: "transient" } };
             return {
               ok: true,
               value: {
-                denied: "repository_identity_mismatch",
-                repositoryObservation: { gitProvider: "github", repoUrl, repoId },
+                gitProvider: "github",
+                repoUrl,
+                repoId: identity(repoUrl),
+                defaultBranch: "master",
               },
             };
-          return {
-            ok: true,
-            value: {
-              gitProvider: "github",
-              repoUrl,
-              repoId,
-              owner: { login: "fixture", email: null, userId: "4242" },
-              expiresAt: null,
-              membershipExpiresAt: null,
-            },
-          };
+          },
+          verifyGitPatRepository: ({ repoUrl, op }) => {
+            const repoId = identity(repoUrl);
+            if (op.expectedRepositoryId && op.expectedRepositoryId !== repoId)
+              return {
+                ok: true,
+                value: {
+                  denied: "repository_identity_mismatch",
+                  repositoryObservation: { gitProvider: "github", repoUrl, repoId },
+                },
+              };
+            return {
+              ok: true,
+              value: {
+                gitProvider: "github",
+                repoUrl,
+                repoId,
+                owner: { login: "fixture", email: null, userId: "4242" },
+                expiresAt: null,
+                membershipExpiresAt: null,
+              },
+            };
+          },
         },
-      });
+        change === "upload",
+      );
       const { client, projectId, taskId, remoteId } = s;
       const owner = { projectId, accountId: user.organizationId };
       const pinned = { projectId, taskId };
@@ -624,6 +638,21 @@ for (const mobile of [false, true]) {
         );
         if (!artifact) throw new Error("No live commit");
         const artifactId = artifact.id;
+        if (change === "upload") {
+          await checkOpenUpload(page, s, async () => {
+            liveId = "303";
+            expect(
+              await client.task.resolveHistoricalCommitLink.mutate({
+                ...pinned,
+                remoteId,
+                artifactId,
+                sha,
+              }),
+            ).toBeNull();
+          });
+          expect(probes).toEqual([A.repoUrl]);
+          return;
+        }
         const calls = captureResolver(page, resolver);
         const hits: string[] = [];
         const destination = A.repoUrl + "/commit/" + sha;
@@ -754,7 +783,7 @@ for (const mobile of [false, true]) {
         expect(calls).toHaveLength(0);
         expect(probes).toEqual([]);
         expect(await activateSha(destination)).toEqual([A.repoUrl]);
-        const holdSuccess = async () => {
+        const holdReply = async (expected: string | null) => {
           await waitForSubscription();
           const held = Promise.withResolvers<undefined>();
           const release = Promise.withResolvers<undefined>();
@@ -762,8 +791,9 @@ for (const mobile of [false, true]) {
             "**/api/trpc/" + resolver + "**",
             async (route) => {
               const response = await route.fetch();
+              expect(response.status()).toBe(200);
               expect(await response.json()).toMatchObject({
-                result: { data: { json: destination } },
+                result: { data: { json: expected } },
               });
               held.resolve(undefined);
               await release.promise;
@@ -778,7 +808,7 @@ for (const mobile of [false, true]) {
           return { reserved, release };
         };
         if (change === "gap" || change === "revoke") {
-          const { reserved, release } = await holdSuccess();
+          const { reserved, release } = await holdReply(destination);
           try {
             if (change === "gap") {
               expect(userSockets).toHaveLength(1);
@@ -902,7 +932,7 @@ for (const mobile of [false, true]) {
         await activate(sidebar, mobile);
         await copy();
         expect(await activateSha(destination)).toEqual([A.repoUrl]);
-        const { reserved, release } = await holdSuccess();
+        const { reserved, release } = await holdReply(destination);
         const rewrite = (value: string) =>
           client.e2e.setCommitArtifactWithdrawn.mutate({
             ...pinned,
@@ -959,8 +989,20 @@ for (const mobile of [false, true]) {
         // A recorded conflict instead removes Open, without remounting the drawer.
         const beforeConflict = [calls.length, tabs.length, probes.length];
         liveId = "303";
-        expect(await activateSha(null)).toEqual([A.repoUrl]);
-        await expectCopyOnly(sha);
+        // The committed conflict cancels the initiating browser request.
+        // Check the real server denial and withhold it until the signal alone
+        // has closed the reserved tab and removed Open.
+        const denied = await holdReply(null);
+        try {
+          expect(calls.at(-1)?.body).toEqual(
+            superjson.serialize({ ...pinned, remoteId, artifactId, sha }),
+          );
+          expect(probes.at(-1)).toBe(A.repoUrl);
+          await expect.poll(() => denied.reserved.isClosed()).toBe(true);
+          await expectCopyOnly(sha);
+        } finally {
+          denied.release.resolve(undefined);
+        }
         expect([calls.length, tabs.length, probes.length]).toEqual(
           beforeConflict.map((n) => n + 1),
         );
@@ -1291,47 +1333,49 @@ test("converted uploads open files on the saved base only while proved", async (
   request,
 }) => {
   const s = await scenario(page, await seedUser(request, "upload"), undefined, true);
-  const { projectId, taskId } = s;
   try {
-    await s.fixture({ kind: "sibling-default", projectId, ...SIBLING, convert: true });
-    await page.addInitScript(() => {
-      const opened: string[] = [];
-      Reflect.set(window, "__openedUrls", opened);
-      window.open = (url?: string | URL) => {
-        opened.push(String(url));
-        return null;
-      };
+    await checkOpenUpload(page, s, async () => {
+      await s.fixture({ kind: "retire", projectId: s.projectId, remoteId: s.remoteId });
     });
-    const file = page.locator('a[href="file://README.md"]');
-    const opened = () => page.evaluate(() => Reflect.get(window, "__openedUrls") as string[]);
-    const id = await shareMarkdown(page, s, taskId, "pinned.md");
-    await viewSharedUpload(page, taskId, id);
-    await file.click();
-    const original = [A.repoUrl + "/blob/master/README.md"];
-    expect(await opened()).toEqual(original);
-
-    const refreshed = page.waitForResponse(
-      (response) =>
-        response.url().includes("upload.viewer") && response.url().includes(id) && response.ok(),
-    );
-    await s.fixture({ kind: "retire", projectId, remoteId: s.remoteId });
-    await refreshed;
-    await file.click();
-    await expect(
-      page.getByText("This project has no repository to open the file in"),
-    ).toBeVisible();
-    expect(await opened()).toEqual(original);
-
-    await viewSharedUpload(page, taskId, await shareMarkdown(page, s, taskId, "history.md"));
-    await file.click();
-    expect(await opened()).toEqual([]);
-    await expect(
-      page.getByText("This project has no repository to open the file in"),
-    ).toBeVisible();
   } finally {
     await s.runtime.close();
   }
 });
+
+async function checkOpenUpload(page: Page, s: Scenario, revoke: () => Promise<void>) {
+  const { projectId, taskId } = s;
+  await s.fixture({ kind: "sibling-default", projectId, ...SIBLING, convert: true });
+  await page.addInitScript(() => {
+    const opened: string[] = [];
+    Reflect.set(window, "__openedUrls", opened);
+    window.open = (url?: string | URL) => {
+      opened.push(String(url));
+      return null;
+    };
+  });
+  const file = page.locator('a[href="file://README.md"]');
+  const opened = () => page.evaluate(() => Reflect.get(window, "__openedUrls") as string[]);
+  const id = await shareMarkdown(page, s, taskId, "pinned.md");
+  await viewSharedUpload(page, taskId, id);
+  await file.click();
+  const original = [A.repoUrl + "/blob/master/README.md"];
+  expect(await opened()).toEqual(original);
+
+  const refreshed = page.waitForResponse(
+    (response) =>
+      response.url().includes("upload.viewer") && response.url().includes(id) && response.ok(),
+  );
+  await revoke();
+  await refreshed;
+  await file.click();
+  await expect(page.getByText("This project has no repository to open the file in")).toBeVisible();
+  expect(await opened()).toEqual(original);
+
+  await viewSharedUpload(page, taskId, await shareMarkdown(page, s, taskId, "history.md"));
+  await file.click();
+  expect(await opened()).toEqual([]);
+  await expect(page.getByText("This project has no repository to open the file in")).toBeVisible();
+}
 
 test("converted coordinator badge follows a fresh pinned fetch on runtime reconnect", async ({
   page,
