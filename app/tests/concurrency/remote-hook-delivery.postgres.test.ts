@@ -6874,9 +6874,10 @@ describePostgres("remote webhook transport", () => {
       await first.query("delete from pending_agent_inputs where integration_delivery_id=$1", [
         owner.id,
       ]);
-      await first.query("update task_input_mailbox set sequence=-2,due_at=now() where id=$1", [
-        owner.id,
-      ]);
+      await first.query(
+        "update task_input_mailbox set sequence=-2,due_at=now()-interval '1 second' where id=$1",
+        [owner.id],
+      );
       const scalarLate = await measure("scalar late", scalarPoll);
       expect(scalarLate.result.map((row) => row.id)).toEqual([owner.id]);
 
@@ -6886,7 +6887,7 @@ describePostgres("remote webhook transport", () => {
         [history.taskId],
       );
       await first.query(
-        "insert into task_input_mailbox(task_id,delivery_id,payload,sender,due_at,sequence) values($1,$2,'orphan','{}',now(),-2)",
+        "insert into task_input_mailbox(task_id,delivery_id,payload,sender,due_at,sequence) values($1,$2,'orphan','{}',now()-interval '1 second',-2)",
         [history.taskId, randomUUID()],
       );
       const orphan = must((await scalarPoll())[0], "scalar orphan");
