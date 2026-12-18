@@ -81,6 +81,11 @@ export function adoptedGitlabMrHostSql(a: SQL) {
     ) END`;
 }
 
+/** Task CI projections and their invalidations must select the same repository head. */
+export function artifactCiHostSql(a: SQL) {
+  return sql<string>`coalesce(${adoptedGitlabMrHostSql(a)}, ${a}.ref_data->'repository'->>'host')`;
+}
+
 /** The retry row is not the lifetime of a possible remote write. Alias the journal as op. */
 export function pinnedWritePendingSql() {
   return sql`(op.owner_key like ${PINNED_PR_PREFIX + "%"} and op.kind in ('pr_open','pr_adopt')

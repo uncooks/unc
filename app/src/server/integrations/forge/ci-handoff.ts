@@ -1,4 +1,5 @@
 import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
+import { artifactCiHostSql } from "@/server/engine/results/pinned-pr-key";
 import { isDeepStrictEqual } from "node:util";
 import { lockTaskBatch, taskNotClosedSql } from "@/server/task-state/task-batch-locks";
 import { recomputeTaskEntityFieldsBatch } from "@/server/task-state/entity-recompute";
@@ -55,7 +56,7 @@ export async function ciHandoffTaskIds(
         sql`${artifacts.type} = 'pr'`,
         ne(taskStates.phase, "closed"),
         sql`${artifacts.refData}->'repository'->>'provider' = ${head.provider}`,
-        sql`${artifacts.refData}->'repository'->>'host' = ${head.host}`,
+        sql`${artifactCiHostSql(sql`artifacts`)} = ${head.host}`,
         sql`${artifacts.refData}->'repository'->>'forgeRepoId' = ${head.forgeRepoId}`,
         sql`lower(${artifacts.refData}->>'headSha') = ${head.headSha.toLowerCase()}`,
       ),
@@ -94,7 +95,7 @@ export function ciHandoffTaskIdsForHeadsQuery(db: AppDbOrTx, headIds: readonly s
       FROM ${artifacts}
       WHERE ${artifacts.type} = 'pr'
         AND ${artifacts.refData}->'repository'->>'provider' = ${forgeCiHeadStates.provider}::text
-        AND ${artifacts.refData}->'repository'->>'host' = ${forgeCiHeadStates.host}
+        AND ${artifactCiHostSql(sql`artifacts`)} = ${forgeCiHeadStates.host}
         AND ${artifacts.refData}->'repository'->>'forgeRepoId' = ${forgeCiHeadStates.forgeRepoId}
         AND lower(${artifacts.refData}->>'headSha') = lower(${forgeCiHeadStates.headSha})
       OFFSET 0

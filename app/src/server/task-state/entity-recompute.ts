@@ -1,4 +1,5 @@
 import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
+import { artifactCiHostSql } from "@/server/engine/results/pinned-pr-key";
 import { runningCiPredicate } from "./owners";
 import { agentExecutionStatusSql } from "./agent-execution-status";
 import { agentSlotWaitingSql } from "./agent-slot-wait";
@@ -214,7 +215,7 @@ function reviewedResultSql<T>(select: SQL<T>): SQL<T | null> {
         LIMIT 1
       ) machine ON true
       LEFT JOIN LATERAL (
-        SELECT artifacts.ref_data, artifacts.pr_number
+        SELECT artifacts.ref_data, artifacts.pr_number, ${artifactCiHostSql(sql`artifacts`)} AS ci_host
         FROM artifacts
         WHERE artifacts.task_id = tasks.id
           AND artifacts.type = 'pr'
@@ -241,7 +242,7 @@ function reviewedResultSql<T>(select: SQL<T>): SQL<T | null> {
                  OR w->>'requestId'=pr.ref_data->>'providerId')
         ) mr ON true
         WHERE h.provider = coalesce(machine.git_provider::text,pr.ref_data->'repository'->>'provider')
-          AND h.host = coalesce(split_part(machine.origin,'://',2),pr.ref_data->'repository'->>'host')
+          AND h.host = coalesce(split_part(machine.origin,'://',2),pr.ci_host)
           AND h.forge_repo_id = coalesce(machine.forge_repo_id,pr.ref_data->'repository'->>'forgeRepoId')
           AND h.head_sha = lower(CASE WHEN machine.status IS NOT NULL THEN designation.head_sha ELSE pr.ref_data->>'headSha' END)
         LIMIT 1
@@ -418,7 +419,7 @@ const ciOutcomeHandoff = sql<CiOutcomeHandoff | null>`CASE WHEN task_states.phas
     ) exact_scope ON true
     WHERE h.account_id = handoff_project.account_id
       AND h.provider = handoff_pr.ref_data->'repository'->>'provider'
-      AND h.host = handoff_pr.ref_data->'repository'->>'host'
+      AND h.host = ${artifactCiHostSql(sql`handoff_pr`)}
       AND h.forge_repo_id = handoff_pr.ref_data->'repository'->>'forgeRepoId'
       AND h.head_sha = lower(handoff_pr.ref_data->>'headSha')
     LIMIT 1

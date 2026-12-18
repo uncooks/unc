@@ -16499,6 +16499,14 @@ describePostgres("account Git PAT authority races", () => {
               expect(await request()).toBe(false);
               await coverage(true);
               expect(frames).toBe(before);
+              // End the competing publication fixture so only CI can hold the review.
+              await db.delete(taskEffects).where(eq(taskEffects.id, resultRef.id));
+              await writer.query(
+                "update task_states set phase='assess',assess_mode='deliverable' where task_id=$1",
+                [taskId],
+              );
+              const review = await observeCiView(db, taskId, projectId, accountId, actorUserId);
+              expect(review.initial?.reviewChecksPending).toBe(true);
               expect(await sidebarArtifact()).toMatchObject({ refData: { ci_build: "running" } });
               expect(await request()).toBe(true);
               machineRead = true;
@@ -16511,6 +16519,11 @@ describePostgres("account Git PAT authority races", () => {
               const count = artifactFrames()?.length ?? 0;
               await ci.complete(claim, await ci.run(claim));
               expect(artifactFrames()?.length).toBeGreaterThan(count);
+              expect(await review.fresh()).toMatchObject({
+                reviewChecksPending: false,
+                ciOutcomeHandoff: null,
+              });
+              expect(review.frames.some((f) => f.entity?.reviewChecksPending === false)).toBe(true);
               expect(await sidebarArtifact()).toMatchObject({
                 id: original.id,
                 refData: {
@@ -16527,6 +16540,20 @@ describePostgres("account Git PAT authority races", () => {
                   refData: { repository: { host: legacy.host }, ci_build: "success" },
                 },
               ]);
+              const { ciHandoffTaskIds, ciHandoffTaskIdsForHeads } =
+                await import("@/server/integrations/forge/ci-handoff");
+              expect(await ciHandoffTaskIdsForHeads(db, [head.id])).toEqual([taskId]);
+              expect(await ciHandoffTaskIds(db, { ...head, host: legacy.host })).toEqual([]);
+              await db
+                .update(artifacts)
+                .set({
+                  refData: sql`${artifacts.refData} || ${JSON.stringify({ gitlabCiScope: { status: "failure", failures: ["build"] } })}::jsonb`,
+                })
+                .where(eq(artifacts.id, original.id));
+              expect(await request()).toBe(true);
+              const handoff = { headSha: source.headSha, stage: "preparing" };
+              expect((await review.fresh())?.ciOutcomeHandoff).toEqual(handoff);
+              expect(review.frames.at(-1)?.entity?.ciOutcomeHandoff).toEqual(handoff);
             }
           }
           if (adopt) {
