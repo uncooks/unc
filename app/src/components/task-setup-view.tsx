@@ -797,17 +797,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     deliveryCode: TaskDeliveryCode;
     intent: number;
   }
-  const identityEditable =
-    task != null &&
-    canEditTaskIdentity({
-      kind: task.kind,
-      phase: sidebarData?.taskState.phase ?? "closed",
-      goalTaskId: task.goalTaskId,
-      parentTaskId: task.parentTaskId,
-      integrationOriginChannelKey: task.integrationOriginChannelKey,
-    }) &&
-    task.hasCodeTarget !== true;
-  // Ownership moves on the same tasks as identity, a code target aside.
+  // Ownership moves on the same tasks as identity; a code target pins identity alone.
   const ownerEditable =
     task != null &&
     canEditTaskIdentity({
@@ -817,6 +807,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       parentTaskId: task.parentTaskId,
       integrationOriginChannelKey: task.integrationOriginChannelKey,
     });
+  const identityEditable = ownerEditable && task.hasCodeTarget !== true;
   const codeReady = codeDeliverableAvailable && codeBlockedReason === null;
   const identityCtl = useAsyncControl<IdentityChoice>({
     key: "identity",
