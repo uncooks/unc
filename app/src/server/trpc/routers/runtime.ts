@@ -89,7 +89,7 @@ import { requestIdleParkRescheduleInTx } from "@/server/engine/idle-agent-park";
 
 const runtimeNameSchema = z
   .string()
-  .max(RUNTIME_NAME_MAX_LENGTH)
+  .max(RUNTIME_NAME_MAX_LENGTH, `Name must be at most ${RUNTIME_NAME_MAX_LENGTH} characters`)
   .transform((s) => s.trim())
   .pipe(z.string().min(1, "Name is required"));
 

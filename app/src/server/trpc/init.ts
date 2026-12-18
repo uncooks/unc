@@ -7,6 +7,7 @@ import { isRuntimeRequiredError } from "@/server/git/runtime-required";
 import { GitlabBotDiagnosticError } from "@/server/git/gitlab-bot/diagnostic-error";
 import { isMcpToolError } from "@/server/engine/mcp-tool-error";
 import { ZodError } from "zod";
+import { InputFieldsError } from "@/server/trpc/input-fields-error";
 import {
   CommandRecoveringError,
   CommandRefusedError,
@@ -78,6 +79,23 @@ export function logTrpcError(
   console.warn(`[tRPC] ${path ?? "?"} ${code}: ${error.message}`);
 }
 
+/**
+ * Input path → first message for a BAD_REQUEST that refuses specific inputs:
+ * a Zod input parse failure or an `InputFieldsError`. Forms render each message
+ * under its input. Anything else carries null.
+ */
+function inputErrors(code: string, cause: Error | undefined): Record<string, string> | null {
+  if (code !== "BAD_REQUEST") return null;
+  if (cause instanceof InputFieldsError) return cause.fields;
+  if (!(cause instanceof ZodError)) return null;
+  const fields: Record<string, string> = {};
+  for (const issue of cause.issues) {
+    const path = issue.path.map(String).join(".");
+    if (path && !(path in fields)) fields[path] = issue.message;
+  }
+  return fields;
+}
+
 class AccessRedirectError extends Error {
   constructor(readonly url: string) {
     super("Access denied");
@@ -103,6 +121,7 @@ const t = initTRPC
             : {}),
           forgeAutomationFields:
             error.cause instanceof ForgeAutomationChoicesError ? error.cause.fields : null,
+          inputErrors: inputErrors(shape.data.code, error.cause),
           ...(error.cause instanceof GitlabBotDiagnosticError
             ? { gitlabBotDiagnostic: error.cause.message }
             : {}),

@@ -20,7 +20,7 @@ import {
   SLUG_REGEX,
 } from "@/lib/slug-regex";
 import { normalizeAccountSlug } from "@/lib/account-slug";
-import { slugifyHandle } from "@/lib/slugify-handle";
+import { slugFromRepositoryUrl, slugifyHandle } from "@/lib/slugify-handle";
 import {
   externalUrlFor,
   GLOBAL_ROUTE_SEGMENTS,
@@ -406,6 +406,13 @@ describe("entity-urls", () => {
       expect(schema.safeParse("a".repeat(63)).success).toBe(true);
       expect(schema.safeParse(normalizeAccountSlug("A".repeat(64))).success).toBe(false);
       expect(slugifyHandle("A".repeat(129))).toBe("a".repeat(128));
+      // A repository-derived suggestion stays within the project slug bound.
+      expect(slugFromRepositoryUrl(`https://github.com/acme/${"a".repeat(200)}.git`)).toBe(
+        "a".repeat(128),
+      );
+      expect(slugFromRepositoryUrl(`https://github.com/acme/${"a".repeat(127)}-b`)).toBe(
+        "a".repeat(127),
+      );
     });
   });
 

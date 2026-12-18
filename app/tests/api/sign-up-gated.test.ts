@@ -57,6 +57,26 @@ describe("/api/account/sign-up (onboarding gate)", () => {
     }
   });
 
+  it("refuses invalid details per field before any lookup", async () => {
+    const res = await accountSignUp(
+      jsonRequest("http://localhost/api/account/sign-up", {
+        email: "not-an-email",
+        password: "short",
+        handle: "first",
+      }),
+    );
+    expect(res.status).toBe(400);
+    expect(await res.json()).toEqual(
+      expect.objectContaining({
+        error: "invalid_body",
+        fields: {
+          email: "Enter a valid email address",
+          password: "Password must be at least 8 characters",
+        },
+      }),
+    );
+  });
+
   it("succeeds when DB has zero users", async () => {
     const { db, pglite } = await createTestDatabase();
     try {

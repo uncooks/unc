@@ -174,13 +174,21 @@ export function parseGitHubRepoUrl(repoUrl: string): ParsedGitHubRepo {
  * with the URL would send every API call to the wrong host.
  */
 export function inferGitProvider(repoUrl: string): "github" | "gitlab" {
-  try {
+  // Each parser throws its own GitProviderError when the URL isn't a usable
+  // project path on its host, e.g. a github.com owner page without a repository.
+  if (isGitHubHost(repoUrl)) {
     parseGitHubRepoUrl(repoUrl);
     return "github";
+  }
+  parseGitLabRepoUrl(repoUrl);
+  return "gitlab";
+}
+
+function isGitHubHost(repoUrl: string): boolean {
+  try {
+    return new URL(repoUrl).hostname.replace(/^www\./i, "").toLowerCase() === "github.com";
   } catch {
-    // Throws its own GitProviderError if the URL isn't a usable project path.
-    parseGitLabRepoUrl(repoUrl);
-    return "gitlab";
+    return false;
   }
 }
 
