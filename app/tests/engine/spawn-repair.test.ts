@@ -1323,6 +1323,8 @@ describe("legacy parked resume", () => {
             );
           if (coord)
             expect(child.payload).toMatchObject({ codeTargetLaunch: { mode: "preserve", branch } });
+          if (mode === "joint")
+            await db.update(roles).set({ isValidator: true }).where(eq(roles.id, f.workerRoleId));
           if (mode === "rotated") {
             await db.update(agents).set({ executionRepo: snapshot }).where(eq(agents.id, target));
             await runEffectSweep(db, { effectIds: [child.id] });
@@ -1409,6 +1411,7 @@ describe("legacy parked resume", () => {
               type: "SpawnAgent",
               spawnIncarnationId: retry?.spawnIncarnationId,
               gitConfig: {
+                assignedBranchOnly: true,
                 legacyPark: {
                   spawnIncarnationId: prior,
                   localBranch: { branch, headSha: "e".repeat(40) },
@@ -1499,6 +1502,8 @@ describe("legacy parked resume", () => {
         }
         const [child] = children;
         if (!child) throw new Error("Missing runtime spawn child");
+        if (mode === "default-port")
+          await db.update(roles).set({ isValidator: false }).where(eq(roles.id, f.workerRoleId));
         const park = {
           frozenRepoUrl: repoUrl,
           executionGeneration: 0,
@@ -1547,7 +1552,9 @@ describe("legacy parked resume", () => {
           });
         else expect(sent).not.toHaveBeenCalled();
         if (mode === "default-port") {
+          expect(sent.mock.calls[0]?.[0]).not.toHaveProperty("gitConfig.assignedBranchOnly");
           const retry = await reissue(witness, child.id);
+          expect(sent.mock.calls[1]?.[0]).not.toHaveProperty("gitConfig.assignedBranchOnly");
           expect(sent.mock.calls[1]?.[0]).toMatchObject({
             type: "SpawnAgent",
             spawnIncarnationId: retry?.spawnIncarnationId,

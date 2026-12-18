@@ -188,7 +188,20 @@ pub(super) fn verify_parked_session(
         }
         ParkedSessionSource::Claude(config) if facts.codex_rollout.is_none() => {
             let project = crate::adapter::claude_jsonl::project_dir_in(config, path);
-            let dir = PinnedRoot::open_absolute_no_follow(&project).map_err(|_| failed())?;
+            // The supervisor tails the runtime profile. A matching transcript in
+            // another child profile cannot prove a continuation it can observe.
+            if project != crate::adapter::claude_jsonl::project_dir_for(path) {
+                return Err(failed());
+            }
+            let projects =
+                PinnedRoot::open_absolute_no_follow(project.parent().ok_or_else(failed)?)
+                    .map_err(|_| failed())?;
+            if projects.identity()? != roots.claude_projects.identity()? {
+                return Err(failed());
+            }
+            let dir = projects
+                .child(Path::new(project.file_name().ok_or_else(failed)?), false)
+                .map_err(|_| failed())?;
             let file = dir
                 .open_regular(Path::new(&format!("{requested}.jsonl")))
                 .map_err(|_| failed())?;
@@ -1075,11 +1088,15 @@ mod tests {
 
     #[test]
     fn parked_claude_session_requires_the_child_profile() {
+        use crate::adapter::{Adapter, ClaudeAdapter, TailerEntry, TurnBoundary};
+        use std::io::Write;
+
         let _guard = claude_config_guard_for_test();
         let disk = tempfile::tempdir().unwrap();
         let root = disk.path().canonicalize().unwrap();
         let roots = CleanupRoots::admit(&root.join("repos")).unwrap();
         let cwd = roots.worktrees.path().join("repo/42");
+        std::fs::create_dir_all(&cwd).unwrap();
         let project = crate::adapter::claude_jsonl::project_dir_for_exact_cwd(&cwd);
         std::fs::create_dir_all(&project).unwrap();
         let line = format!("{}\n", serde_json::json!({"sessionId":"sess-1","cwd":cwd}));
@@ -1104,8 +1121,10 @@ mod tests {
         let other = profile.join("projects").join(project.file_name().unwrap());
         std::fs::create_dir_all(&other).unwrap();
         assert!(verify(&env).is_err());
-        std::fs::write(other.join("sess-1.jsonl"), line).unwrap();
-        verify(&env).unwrap();
+        std::fs::write(other.join("sess-1.jsonl"), &line).unwrap();
+        assert!(verify(&env).is_err());
+        std::fs::remove_file(project.join("sess-1.jsonl")).unwrap();
+        assert!(verify(&env).is_err());
         let alias = root.join("alias");
         std::os::unix::fs::symlink(profile, &alias).unwrap();
         env.insert(
@@ -1113,6 +1132,47 @@ mod tests {
             alias.display().to_string().into(),
         );
         assert!(verify(&env).is_err());
+
+        // An explicit override selecting the monitored profile is safe.
+        let config = roots.claude_projects.path().parent().unwrap();
+        env.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            config.display().to_string().into(),
+        );
+        std::fs::write(project.join("sess-1.jsonl"), line).unwrap();
+        verify(&env).unwrap();
+        let mut tailer = ClaudeAdapter
+            .create_session_tailer(&cwd, Some("sess-1"))
+            .unwrap();
+        let append_turn = |dir: &Path, text: &str| {
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join("sess-1.jsonl"))
+                .unwrap();
+            writeln!(
+                file,
+                "{}",
+                serde_json::json!({"type":"user","message":{"role":"user","content":"go"}})
+            )
+            .unwrap();
+            writeln!(file, "{}", serde_json::json!({"type":"assistant","message":{
+                "role":"assistant", "content":[{"type":"text","text":text}], "stop_reason":"end_turn",
+                "usage":{"input_tokens":1,"output_tokens":1}
+            }})).unwrap();
+        };
+        append_turn(&other, "unmonitored");
+        append_turn(&project, "resumed");
+        let entries = tailer.flush();
+        let events: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                TailerEntry::TurnBoundary(TurnBoundary::Start) => Some("start"),
+                TailerEntry::AgentMessage { text } => Some(text.as_str()),
+                TailerEntry::TurnBoundary(TurnBoundary::End) => Some("end"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events, ["start", "resumed", "end"]);
     }
 
     struct Fixture {

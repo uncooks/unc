@@ -5734,13 +5734,13 @@ export async function respawnAgent(
       renew: mainExpiry?.repoUrl === reissueRepo ? mainReissue : undefined,
       retained: mainExpiry?.repoUrl !== reissueRepo ? mainReissue : undefined,
     });
-    if (
-      gitConfig &&
-      !executionTarget.snapshot.readOnly &&
-      reviewHeadSha === null &&
-      (agent.wireName === "coordinator" || !snapshot.validator)
-    )
-      gitConfig.assignedBranchOnly = true;
+    // A role edit cannot change the checkout kind frozen at conversion.
+    const assignedBranchOnly = gitConfig?.legacyPark
+      ? !!gitConfig.legacyPark.localBranch
+      : !executionTarget.snapshot.readOnly &&
+        reviewHeadSha === null &&
+        (agent.wireName === "coordinator" || !snapshot.validator);
+    if (gitConfig && assignedBranchOnly) gitConfig.assignedBranchOnly = true;
     if (gitConfig?.legacyPark?.localBranch) {
       const work = gitConfig.worktree;
       if (
