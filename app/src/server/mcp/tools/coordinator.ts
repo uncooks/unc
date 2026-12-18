@@ -1,3 +1,20 @@
+import { projectAccessSql } from "@/server/db/normal-work-authority";
+import {
+  readTaskBinding,
+  remoteIdentityColumns,
+  taskPinColumns,
+} from "@/server/git/task-repository-metadata";
+import {
+  mountedMetadataMode,
+  projectRepositoryMetadata,
+} from "@/server/git/project-repository-metadata";
+import { executionGitRepository } from "@/server/git/verified-repository-owner";
+import {
+  pinnedRepository,
+  pinnedRepositoryMatchesSnapshot,
+  TaskRepositoryUnavailable,
+} from "@/server/git/task-repository";
+import { GitProviderError } from "@/server/git/errors";
 import { taskRepositoryMode } from "@/server/git/task-repository";
 import {
   mcpListCollabChildren,
@@ -57,6 +74,8 @@ import type { AppDb } from "@/server/db/client";
 import {
   agents,
   projects,
+  projectLinks,
+  projectGitRemotes as remotes,
   taskStates,
   tasks,
   workflows,
@@ -559,14 +578,99 @@ export function registerCoordinatorTools(
         // the immutable execution snapshot and link-validated at session
         // resolve — no second derivation, no throw, no write.
         const ownerProjectId = session.scopeProjectId ?? session.projectId;
-        const rows = await db
-          .select(projectRepoSelection())
-          .from(projects)
-          .where(eq(projects.id, ownerProjectId))
-          .limit(1);
-        const p = rows[0];
-        if (!p) throw new McpToolError("project not found");
         const scoped = ownerProjectId !== session.projectId;
+        const p = await db.transaction(
+          async (tx) => {
+            const [row] = await tx
+              .select({ slug: projects.slug, task: taskPinColumns, snapshot: agents.executionRepo })
+              .from(tasks)
+              .innerJoin(agents, and(eq(agents.taskId, tasks.id), eq(agents.id, session.agentId)))
+              .innerJoin(
+                projects,
+                and(eq(projects.id, ownerProjectId), eq(projects.accountId, session.accountId)),
+              )
+              .where(
+                and(
+                  eq(tasks.id, session.taskId),
+                  eq(tasks.projectId, session.projectId),
+                  projectAccessSql(projects.id),
+                  projectAccessSql(tasks.projectId),
+                ),
+              );
+            if (!row) throw new McpToolError("project not found");
+            const { slug, task, snapshot } = row;
+            const empty = { slug, repoUrl: null, gitProvider: null, defaultBranch: null };
+            if (!scoped) {
+              const binding = await readTaskBinding(tx, task);
+              if (binding.kind === "legacy") return { slug, ...binding.summary };
+              if (
+                binding.kind !== "pinned" ||
+                (snapshot && !pinnedRepositoryMatchesSnapshot(binding, snapshot))
+              )
+                return empty;
+              return {
+                slug,
+                repoUrl: binding.savedUrl,
+                gitProvider: binding.verifiedOwner.provider,
+                defaultBranch: binding.baseBranch,
+              };
+            }
+            const [link] = await tx
+              .select({ id: projectLinks.id })
+              .from(projectLinks)
+              .where(
+                and(
+                  eq(projectLinks.sourceProjectId, session.projectId),
+                  eq(projectLinks.targetProjectId, ownerProjectId),
+                  eq(projectLinks.accountId, session.accountId),
+                ),
+              );
+            if (!link) throw new McpToolError("project not found");
+            const metadata = (
+              await projectRepositoryMetadata(tx, [ownerProjectId], mountedMetadataMode, {
+                accountId: session.accountId,
+              })
+            ).get(ownerProjectId);
+            if (metadata?.legacy) return { slug, ...metadata.summary };
+            const owner = executionGitRepository(snapshot)?.verifiedOwner;
+            if (!owner || snapshot?.kind !== "git" || !snapshot.readOnly) return empty;
+            const [remote] = await tx
+              .select(remoteIdentityColumns)
+              .from(remotes)
+              .where(
+                and(
+                  eq(remotes.accountId, session.accountId),
+                  eq(remotes.projectId, ownerProjectId),
+                  eq(remotes.state, "attached"),
+                  eq(remotes.origin, owner.forgeOrigin),
+                  eq(remotes.gitProvider, owner.provider),
+                  eq(remotes.forgeRepoId, owner.repositoryId),
+                  isNull(remotes.repositoryConflictRevision),
+                ),
+              );
+            if (!remote) return empty;
+            try {
+              if (
+                !pinnedRepositoryMatchesSnapshot(
+                  pinnedRepository(remote, snapshot.defaultBranch),
+                  snapshot,
+                )
+              )
+                return empty;
+            } catch (error) {
+              if (error instanceof TaskRepositoryUnavailable || error instanceof GitProviderError)
+                return empty;
+              throw error;
+            }
+            return {
+              slug,
+              repoUrl: remote.repoUrl,
+              gitProvider: remote.gitProvider,
+              defaultBranch: snapshot.defaultBranch,
+            };
+          },
+          { isolationLevel: "repeatable read", accessMode: "read only" },
+        );
         return {
           // Identity stays the HOST's: every other tool this agent calls —
           // tasks, todos, memory writes — is host-owned, so an id/slug naming

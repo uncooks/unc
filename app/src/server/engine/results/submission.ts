@@ -1,3 +1,4 @@
+import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import {
   lockMcpPauseTaskOwners,
   assertMcpExecutionUnpaused,
@@ -82,7 +83,7 @@ import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
 import { cancelTaskCardMutation, lockTaskCardMutation } from "@/server/task-state/card-publication";
 import { armLifecycleEffects, preallocateEffectIntents } from "@/server/task-state/effects/arm";
 import { publishCommittedTaskMutation } from "@/server/engine/user-signals";
-import { loadResultPublishIntent } from "./publication-intent";
+import { resultCheckoutBinding, loadResultPublishIntent } from "./publication-intent";
 import { resultRoundWaitsForReviewDream } from "./deferred-round-state";
 import { validationBudgetState } from "@/server/engine/validation-budget";
 import {
@@ -221,7 +222,8 @@ async function assertRepositoryObservationCurrent(
   db: AppDb,
   input: {
     taskId: string;
-    coordinatorAgentId: number;
+    task: typeof tasks.$inferSelect;
+    coordinator: Pick<typeof agents.$inferSelect, "id" | "branchName" | "executionRepo">;
     policy: ResultPolicy;
     repository: RepositoryResultObservation | null;
     expectedCycle: number;
@@ -260,12 +262,15 @@ async function assertRepositoryObservationCurrent(
       return;
     }
   }
-  const [coordinator] = await db
-    .select({ branchName: agents.branchName, taskId: agents.taskId })
-    .from(agents)
-    .where(eq(agents.id, input.coordinatorAgentId))
-    .limit(1);
-  if (coordinator?.taskId !== input.taskId || coordinator.branchName !== repository.branch) {
+  const { task, coordinator } = input;
+  const binding = await resultCheckoutBinding(db, task, coordinator.executionRepo, "nowait");
+  if (
+    !binding ||
+    (binding.kind === "pinned" &&
+      (!taskRepositoryExecutionEnabled() || binding.verifiedOwner.provider !== repository.provider))
+  )
+    throw new McpToolError("Result checkout no longer matches the task repository");
+  if (coordinator.branchName !== repository.branch) {
     throw new McpToolError("coordinator branch changed during Result submission");
   }
   if (input.policy.primaryKind === "goal_child") {
@@ -300,7 +305,7 @@ async function assertRepositoryObservationCurrent(
     .where(
       liveCommitArtifactFilter({
         taskId: input.taskId,
-        agentId: input.coordinatorAgentId,
+        agentId: coordinator.id,
         branch: repository.branch,
       }),
     )
@@ -426,6 +431,11 @@ async function settleRepositoryFence(
   };
 }
 
+// The final remote fence runs after task locks: release them before retrying NOWAIT.
+function retrySubmission<T>(run: () => Promise<T>) {
+  return withDbRetry(run, { extraRetryableCodes: new Set(["55P03"]) });
+}
+
 export async function commitResultSubmission(
   db: AppDb,
   input: CommitResultSubmissionInput,
@@ -436,7 +446,7 @@ export async function commitResultSubmission(
   let publication = captureValidationEntityPublication(db);
   const committed = await withResultInputInvalidationDrain(db, () =>
     withMcpPauseScopeRetry(() =>
-      withDbRetry(() => {
+      retrySubmission(() => {
         const armedValidatorSpawns: ArmedAgentSpawnRepair[] = [];
         const validatorAssignmentEvents: EventRow[] = [];
         let submissionCardEvent: EventRow | null = null;
@@ -526,7 +536,11 @@ export async function commitResultSubmission(
                   throw new McpToolError(resultSubmissionPhaseError(task, state));
                 }
                 const [coordinator] = await tx
-                  .select({ id: agents.id })
+                  .select({
+                    id: agents.id,
+                    branchName: agents.branchName,
+                    executionRepo: agents.executionRepo,
+                  })
                   .from(agents)
                   .where(
                     and(
@@ -552,7 +566,8 @@ export async function commitResultSubmission(
                 validateResultRequest(input.request);
                 await assertRepositoryObservationCurrent(tx, {
                   taskId: input.taskId,
-                  coordinatorAgentId: input.coordinatorAgentId,
+                  task,
+                  coordinator,
                   policy,
                   repository: input.repository,
                   expectedCycle: state.cycle,

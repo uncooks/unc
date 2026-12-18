@@ -1,3 +1,4 @@
+import { pinConvertedTask } from "../helpers/converted-task";
 import { must } from "../helpers/assert";
 import * as retentionComponents from "@/server/db/task-retention-components";
 import {
@@ -685,7 +686,7 @@ describe("drainRetentionJobs", () => {
     expect(await db.select().from(taskAttachments)).toEqual([]);
     expect(
       vi.mocked(cleanupTaskWorktrees).mock.calls.map(([, id, repoUrl]) => [id, repoUrl]),
-    ).toEqual(owners.map((member) => [member.taskId, `https://example.com/${member.projectId}`]));
+    ).toEqual(owners.map((member) => [member.taskId, null]));
   });
 
   it.each(["oldest-first", "newest-first"] as const)(
@@ -904,6 +905,7 @@ describe("drainRetentionJobs", () => {
     // Default project retention is 30 days (DB default); archived 40 days ago.
     const s = await scaffoldTask(db, { taskStatus: "completed" });
     const execution = await seedRetentionExecution(db, s, "git");
+    await pinConvertedTask(db, s, FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId);
     await ageTask(db, s.taskId, 40);
 
     const summary = await drainRetentionJobs(db);
@@ -917,6 +919,11 @@ describe("drainRetentionJobs", () => {
 
   it("keeps an archived task with an unproven workspace and sends no cleanup", async () => {
     const s = await scaffoldTask(db, { taskStatus: "completed", withWorker: false });
+    await pinConvertedTask(db, s);
+    await db
+      .update(agents)
+      .set({ executionRepo: null, executionProjectId: null })
+      .where(eq(agents.taskId, s.taskId));
     const worktreePath = "/retention-unproven-workspace";
     await db.update(agents).set({ worktreePath }).where(eq(agents.id, s.coordinator.id));
     await ageTask(db, s.taskId, 40);

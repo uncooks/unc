@@ -26,6 +26,8 @@ import {
   taskRepositoryPullRequest,
 } from "./pr-operation-ledger";
 import { prMarker, pinnedPrCauseCoordinates } from "./pinned-pr-key";
+import { productionTaskEntityMutationBoundary } from "../user-signals";
+import { recordTaskCardUpsert } from "@/server/task-state/card-publication";
 
 // Inspect-only Result may use proven evidence, never turn an inconclusive
 // observation into a failure of the reached owner's publication.
@@ -274,7 +276,22 @@ export async function ensurePinnedRequest(
   if (status.state !== "open") return finish("terminal", true);
   if (status.targetBranch !== o.baseBranch || status.headSha.toLowerCase() !== o.headSha)
     return finish("blocked", true);
-  const known = await db.transaction((tx) => pinnedEvidence(tx, f, { verified: status }));
+  const boundary = productionTaskEntityMutationBoundary(db);
+  const { known, publication } = await db.transaction(async (tx) => {
+    const known = await pinnedEvidence(tx, f, { verified: status });
+    if (known.kind !== "known" || !known.adoptedArtifact) return { known };
+    // The adoption commit makes the retained MR live even when its head stays put.
+    await recordTaskCardUpsert(tx, {
+      projectId: o.projectId,
+      taskId: o.taskId,
+      writerKind: "artifact",
+    });
+    const publication = await boundary.captureCommittedBatchInTransaction(tx, [
+      { taskId: o.taskId, sources: ["artifacts"] },
+    ]);
+    return { known, publication };
+  });
+  if (publication) await boundary.settle(Promise.resolve(publication), [o.taskId]);
   if (known.kind === "skip_goal_owner" || known.kind === "defer_goal_owner")
     return { kind: known.kind };
   if (

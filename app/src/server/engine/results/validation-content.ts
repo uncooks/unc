@@ -1,4 +1,3 @@
-import { projectRepoSelection } from "@/server/engine/repo";
 import { and, asc, desc, eq, inArray, or } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
 import {
@@ -35,7 +34,7 @@ export async function buildFrozenResultValidationContent(
       attempt: resultAttempts,
       result: taskResults,
       task: tasks,
-      project: projectRepoSelection(),
+      project: { slug: projects.slug },
     })
     .from(resultAttempts)
     .innerJoin(taskResults, eq(taskResults.id, resultAttempts.resultId))

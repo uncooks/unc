@@ -314,7 +314,7 @@ export function tagJob(
     reason?: string,
     defer = false,
   ) {
-    await (defer ? machineTransaction : settleResponse)(db, async (tx) => {
+    return (defer ? machineTransaction : settleResponse)(db, async (tx) => {
       if (defer) await lockLiveProjects(tx, c.s.target.accountId, [c.s.target.projectId]);
       else await lockRemoteCoverage(tx, c.s.target.accountId);
       const evidence = result ? await tagEvidence(tx, c.s, true) : undefined;
@@ -328,7 +328,7 @@ export function tagJob(
         s.claim?.token !== c.token ||
         s.claim.until <= +(await dueWorkTime(tx))
       )
-        return;
+        return false;
       if (result && evidence) {
         if (result.fingerprint !== evidence.fingerprint)
           throw new RoutingRefusal("tag_commit_unverified");
@@ -349,6 +349,7 @@ export function tagJob(
         .update(inbox)
         .set({ accessTarget: tagAccess(s) })
         .where(eq(inbox.id, c.id));
+      return !defer;
     });
   }
   async function run(c: Claim) {
@@ -367,8 +368,7 @@ export function tagJob(
     });
     try {
       if (c.expired) {
-        await settle(c, undefined, "tag_proof_expired");
-        return;
+        return await settle(c, undefined, "tag_proof_expired");
       }
       if (c.p.kind === "release") {
         const [live] = await db
@@ -378,18 +378,18 @@ export function tagJob(
         if (!live) throw new RoutingRefusal("destination_access_revoked");
       }
       const { s, p, fingerprint } = await tagEvidence(db, c.s);
-      if (s.claim?.token !== c.token) return;
-      await settle(c, {
+      if (s.claim?.token !== c.token) return false;
+      return await settle(c, {
         ...(await readTag(db, s, p, factory, AbortSignal.timeout(60000))),
         fingerprint,
       });
     } catch (error) {
       if (restartDeferral(error)) {
         if (!(error instanceof RetiredOwner)) await settle(c, undefined, undefined, true);
-        return;
+        return false;
       }
       if (restarting() && error instanceof DrizzleQueryError) throw error;
-      await settle(c, undefined, error instanceof RoutingRefusal ? error.reason : undefined);
+      return settle(c, undefined, error instanceof RoutingRefusal ? error.reason : undefined);
     }
   }
   return {

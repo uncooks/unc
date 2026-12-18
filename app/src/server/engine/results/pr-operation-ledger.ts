@@ -339,7 +339,14 @@ export async function releasePinnedAttempt(tx: Tx, id: string, phase: "reserved"
 
 type Evidence =
   | { kind: "empty" | "blocked" | "defer_goal_owner" | "skip_goal_owner" }
-  | { kind: "known"; id: string; number: number; url: string; operationId?: string }
+  | {
+      kind: "known";
+      id: string;
+      number: number;
+      url: string;
+      operationId?: string;
+      adoptedArtifact?: true;
+    }
   | { kind: "recover" | "create"; operation: PrOperation };
 
 /** Task and physical branch locks span inspection and optional reservation. */
@@ -547,7 +554,16 @@ export async function pinnedEvidence(
     })
     .returning();
   if (!operation) throw new Error("Missing publication reservation");
-  if (known) return { ...known, operationId: id };
+  if (known) {
+    const adoptedArtifact =
+      logicalHost &&
+      existing.some(
+        (item) =>
+          item.refData.headBranch === o.headBranch &&
+          authorizesPrArtifactRepository(item, { ...r, host: logicalHost }),
+      );
+    return { ...known, operationId: id, ...(adoptedArtifact && { adoptedArtifact: true }) };
+  }
   return { kind: "create", operation };
 }
 

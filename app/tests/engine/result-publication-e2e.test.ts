@@ -1,3 +1,4 @@
+import { pinConvertedTask } from "../helpers/converted-task";
 import { publicFailureReason } from "@/server/engine/chat-failure-copy";
 import { IDLE_AGENT_PROCESS_TTL_MS } from "@/server/engine/idle-agent-rest";
 import * as prOperationLedger from "@/server/engine/results/pr-operation-ledger";
@@ -2304,6 +2305,108 @@ describe("exact Result publication outbox", () => {
     },
   );
 
+  it.each(["identity", "path", "transport", "unsafe", "conflict after probe"])(
+    "refuses a converted checkout before committing a Result: %s",
+    async (reason) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const { db, pglite, seeded } = await fixture(9997);
+      try {
+        const { a, b } = await pinConvertedTask(db, seeded);
+        await attachRuntime(db, seeded);
+        const { projectId } = seeded;
+        if (reason === "conflict after probe") {
+          vi.mocked(sendRuntimeCommand).mockImplementationOnce(async () => {
+            await db
+              .update(projectGitRemotes)
+              .set({ repositoryConflictRevision: crypto.randomUUID() })
+              .where(eq(projectGitRemotes.id, a.id));
+            return {
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck",
+              commandId: "probe",
+              accepted: true,
+              result: { gitBacked: true },
+            };
+          });
+        } else {
+          const repoUrl =
+            reason === "path"
+              ? b.repoUrl
+              : reason === "unsafe"
+                ? a.repoUrl + "?ref=test"
+                : a.repoUrl;
+          await db
+            .update(agents)
+            .set({
+              executionRepo: {
+                kind: "git",
+                projectId,
+                repoUrl,
+                effectiveRepoUrl: reason === "transport" ? b.repoUrl : repoUrl,
+                gitProvider: "github",
+                defaultBranch: "main",
+                readOnly: false,
+                verifiedOwner: {
+                  provider: "github",
+                  forgeOrigin: "https://github.com",
+                  repositoryId: reason === "identity" ? "8" : "7",
+                },
+              },
+            })
+            .where(eq(agents.id, seeded.coordinator.id));
+        }
+        await expect(submit(db, seeded, "invalid-checkout")).rejects.toThrow(
+          "Result checkout no longer matches",
+        );
+        expect(await db.select().from(resultAttempts)).toEqual([]);
+        expect(
+          await db.select().from(taskEffects).where(eq(taskEffects.effectKind, "result_publish")),
+        ).toEqual([]);
+      } finally {
+        vi.unstubAllEnvs();
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
+
+  it.each(["missing", "retired", "conflict"])(
+    "refuses converted Code submission and validation for a %s pin",
+    async (reason) => {
+      const { db, pglite, seeded } = await fixture(9998);
+      try {
+        const { a } = await pinConvertedTask(db, seeded);
+        if (reason === "missing")
+          await db
+            .update(tasks)
+            .set({ remoteId: null, baseBranch: null })
+            .where(eq(tasks.id, seeded.taskId));
+        else if (reason === "retired") {
+          const { retireProjectRemote } = await import("@/server/git/project-remotes");
+          await db.transaction((tx) => retireProjectRemote(tx, a, "retiring"));
+          await db.transaction((tx) => retireProjectRemote(tx, a, "retired"));
+        } else
+          await db
+            .update(projectGitRemotes)
+            .set({ repositoryConflictRevision: crypto.randomUUID() })
+            .where(eq(projectGitRemotes.id, a.id));
+        const { requestValidation } = await import("@/server/engine/validation");
+        await expect(
+          requestValidation(db, {
+            taskId: seeded.taskId,
+            kind: "result",
+            participantUserId: seeded.userId,
+            requesterUserId: seeded.userId,
+          }),
+        ).rejects.toThrow("Result repository unavailable");
+        await expect(submit(db, seeded, "invalid-pin")).rejects.toThrow(
+          "Result checkout no longer matches",
+        );
+        expect(await db.select().from(resultAttempts)).toEqual([]);
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
   it.each([
     "late",
     "lost",
@@ -2322,6 +2425,7 @@ describe("exact Result publication outbox", () => {
     "takeover",
     "takeover-lost",
     "resume",
+    "stale-renewal",
   ])(
     "pinned Result (%s) claims and retries the B code target independently of retained PR blocks",
     async (mode) => {
@@ -2331,12 +2435,14 @@ describe("exact Result publication outbox", () => {
       const { gitTokenBinding, sshKeyBinding } = await import("@/lib/sealed-secret");
       try {
         await attachRuntime(db, seeded);
-        await installTestCodeTarget(db, seeded.taskId);
+        await installTestCodeTarget(db, seeded.taskId, { forgeRepoId: "7" });
         const result = await submit(db, seeded, "pinned-result");
         const pending = await effect(db, seeded.taskId);
         const { taskId, accountId, projectId } = seeded;
         const origin = "https://github.com";
         const repoUrl = origin + "/o/r";
+        const checkoutUrl =
+          mode === "resume" || mode === "stale-renewal" ? origin + "/O/R.git" : repoUrl;
         const [agent] = await db.select().from(agents).where(eq(agents.id, seeded.coordinator.id));
         const runtimeId = must(agent?.runtimeId, "runtime");
         const remote = await db.transaction((tx) =>
@@ -2360,8 +2466,8 @@ describe("exact Result publication outbox", () => {
               kind: "git",
               projectId,
               gitProvider: "github",
-              repoUrl,
-              effectiveRepoUrl: repoUrl,
+              repoUrl: checkoutUrl,
+              effectiveRepoUrl: checkoutUrl,
               defaultBranch: mode === "resume" ? "legacy-default" : "main",
               readOnly: false,
               verifiedOwner: { provider: "github", forgeOrigin: origin, repositoryId: "7" },
@@ -2452,6 +2558,13 @@ describe("exact Result publication outbox", () => {
         vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
           const command = args[1];
           await args[6]?.(() => undefined);
+          if (command.type === "RefuseGitPushCredentialRenewal")
+            return {
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck",
+              commandId: "refusal",
+              accepted: true,
+            };
           if (command.type === "RenewGitPushCredential") {
             entered.resolve(true);
             await release.promise;
@@ -2745,6 +2858,21 @@ describe("exact Result publication outbox", () => {
         expect(await db.transaction((tx) => prepareGitPushCredentialRenewal(tx, renewal))).toBe(
           true,
         );
+        expect(row).toMatchObject({ repoUrl, command: { repoUrl: checkoutUrl } });
+        if (mode === "stale-renewal") {
+          await db
+            .update(agents)
+            .set({
+              executionRepo: sql`execution_repo || ${JSON.stringify({ repoUrl, effectiveRepoUrl: repoUrl })}::jsonb`,
+            })
+            .where(eq(agents.id, seeded.coordinator.id));
+          await sendGitPushCredentialRenewal(db, renewal);
+          expect(vi.mocked(sendRuntimeCommand).mock.calls.map((call) => call[1])).toMatchObject([
+            { type: "GitPush", repoUrl: checkoutUrl },
+            { type: "RefuseGitPushCredentialRenewal", repoUrl: checkoutUrl },
+          ]);
+          return;
+        }
         const reply = sendGitPushCredentialRenewal(db, renewal);
         try {
           await Promise.race([
@@ -2783,8 +2911,8 @@ describe("exact Result publication outbox", () => {
           else await reply;
         }
         expect(vi.mocked(sendRuntimeCommand).mock.calls.map((a) => a[1])).toMatchObject([
-          { type: "GitPush", repoUrl, pinned: { taskId, sourceSha: headSha } },
-          { type: "RenewGitPushCredential", repoUrl, pinned: true, pushId: row.id },
+          { type: "GitPush", repoUrl: checkoutUrl, pinned: { taskId, sourceSha: headSha } },
+          { type: "RenewGitPushCredential", repoUrl: checkoutUrl, pinned: true, pushId: row.id },
         ]);
         expect(
           await db.select().from(artifacts).where(eq(artifacts.type, "branch-pushed")),
@@ -5142,6 +5270,17 @@ describe("exact Result publication outbox", () => {
           attemptId: result.attemptId,
         }),
       ).resolves.toBe(false);
+      await pinConvertedTask(db, seeded);
+      expect(
+        await loadResultPublicationView(db, { taskId: seeded.taskId, attemptId: result.attemptId }),
+      ).toMatchObject({
+        state: "designated",
+        designation: {
+          pullRequestUrl: "https://github.com/o/r/pull/51",
+          submittedHeadSha: headSha,
+          baseBranch: "main",
+        },
+      });
     } finally {
       readyHook.mockRestore();
       await destroyTestDatabase(pglite);

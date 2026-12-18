@@ -411,6 +411,46 @@ async function ingest(
   return "claimed" in admission ? runDirect(db, admission.claimed, consumer) : admission.outcome;
 }
 
+async function replayDirect(db: AppDb, consumer: RemoteHookConsumer, row: Receipt, now?: Date) {
+  try {
+    const input = readEnvelope(row);
+    if (input.source.kind !== "direct") throw Error("Invalid direct receipt");
+    let outcome: Error | "done" | undefined;
+    await recoverRow(db, async (tx) => {
+      const admission = await claimDirect(tx, input, true, now, row.id);
+      if (!("claimed" in admission)) return;
+      try {
+        // Coverage belongs to the exact savepoint handle passed to the consumer.
+        await tx.transaction((child) => admitDirect(child, admission.claimed, consumer, now));
+        outcome = "done";
+      } catch (error) {
+        if (busy(error)) throw error;
+        await fail(tx, admission.claimed, now);
+        outcome = asError(error);
+      }
+    });
+    if (!outcome) return;
+    if (outcome !== "done") {
+      recordReplayFailure(outcome);
+      return "failed";
+    }
+    return "done";
+  } catch (error) {
+    recordReplayFailure(asError(error));
+    // Persist only retry metadata for replay diagnostics.
+    return "invalid";
+  }
+}
+
+export async function retryDirectById(db: AppDb, consumer: RemoteHookConsumer, id: string) {
+  const [row] = await db
+    .select()
+    .from(receipts)
+    .where(and(ownedReceipt, eq(receipts.id, id)));
+  if (!row || row.status === "done") return;
+  return replayDirect(db, consumer, row);
+}
+
 export async function recoverRemoteHookDeliveries(
   db: AppDb,
   consumer: RemoteHookConsumer,
@@ -453,35 +493,9 @@ export async function recoverRemoteHookDeliveries(
     for (const { row, at, id } of due) {
       cursor = { at, id };
       if (retried >= limit) break;
-      try {
-        const input = readEnvelope(row);
-        if (input.source.kind !== "direct") throw Error("Invalid direct receipt");
-        let outcome: Error | "done" | undefined;
-        await recoverRow(db, async (tx) => {
-          const admission = await claimDirect(tx, input, true, options.now, row.id);
-          if (!("claimed" in admission)) return;
-          try {
-            // Coverage belongs to the exact savepoint handle passed to the consumer.
-            await tx.transaction((child) =>
-              admitDirect(child, admission.claimed, consumer, options.now),
-            );
-            outcome = "done";
-          } catch (error) {
-            if (busy(error)) throw error;
-            await fail(tx, admission.claimed, options.now);
-            outcome = asError(error);
-          }
-        });
-        if (outcome) retried++;
-        if (outcome && outcome !== "done") {
-          failed++;
-          recordReplayFailure(outcome);
-        }
-      } catch (error) {
-        recordReplayFailure(asError(error));
-        // Persist only retry metadata for replay diagnostics.
-        failed++;
-      }
+      const result = await replayDirect(db, consumer, row, options.now);
+      if (result === "failed" || result === "done") retried++;
+      if (result === "failed" || result === "invalid") failed++;
     }
   }
   return { retried, failed };
@@ -490,7 +504,7 @@ export async function recoverRemoteHookDeliveries(
 /** @public Retain direct receipts through recovery and terminal retention. */
 export async function expireRemoteHookDeliveries(
   db: AppDb,
-  options: { limit?: number; now?: Date } = {},
+  options: { limit?: number; now?: Date; id?: string } = {},
 ) {
   return db.transaction(async (tx) => {
     const now = await receiptClock(tx, options.now);
@@ -501,6 +515,7 @@ export async function expireRemoteHookDeliveries(
       .where(
         and(
           ownedReceipt,
+          options.id !== undefined ? eq(receipts.id, options.id) : undefined,
           eq(receipts.status, "done"),
           isNull(receipts.claimToken),
           isNull(receipts.recoveryClaimToken),

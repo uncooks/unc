@@ -46,6 +46,7 @@ import {
   agentTooltipHasBody,
   ArtifactRow,
   taskSidebarGitSection,
+  SidebarCommitRows,
   ChildTaskRow,
   childTaskArtifactTargetId,
   childTaskLink,
@@ -979,27 +980,53 @@ describe("historical branch row", () => {
     expect(html).not.toContain("animate-spin");
   });
 
-  it("keeps a retained branch readable after the project loses its repository", () => {
+  it("keeps local commit buttons when a conflict leaves only commit history", () => {
+    const commit: SidebarArtifact = { ...branch, type: "commit", id: "stored", title: "Fix" };
+    const git = partitionArtifacts([commit]).git;
+    expect(taskSidebarGitSection({ hasCodeRepo: false, git })).toMatchObject({ kind: "history" });
+    expect(
+      taskSidebarGitSection({ hasCodeRepo: false, git: partitionArtifacts([]).git }),
+    ).toBeNull();
+    const html = renderToStaticMarkup(
+      createElement(SidebarCommitRows, {
+        commits: git.commits,
+        expanded: false,
+        onToggle: vi.fn(),
+        onSelect: vi.fn(),
+        onCommitClick: vi.fn(),
+      }),
+    );
+    expect(html).toContain("<button");
+    expect(html).toContain('data-artifact-id="stored"');
+    expect(html).not.toContain("href=");
+  });
+
+  it("keeps PR and branch history after the last remote retires", () => {
     const older = { ...branch, id: "b-0", createdAt: new Date("2026-09-16T10:00:00Z") };
     const pr: SidebarArtifact = { ...branch, id: "p-1", type: "pr", title: "Fix", prNumber: 7 };
     const withBranch = partitionArtifacts([branch, older]).git;
-    // The PR is not drawn without Git controls, so it must not hide the branch.
     const withPr = partitionArtifacts([pr, branch, older]).git;
     expect(withPr).toMatchObject({ pr, branch });
-    const none = partitionArtifacts([pr]).git;
+    const onlyPr = partitionArtifacts([pr]).git;
     expect(taskSidebarGitSection({ hasCodeRepo: true, git: withBranch })).toEqual({
       kind: "full",
     });
-    expect(taskSidebarGitSection({ hasCodeRepo: true, git: none })).toEqual({ kind: "full" });
+    expect(taskSidebarGitSection({ hasCodeRepo: true, git: onlyPr })).toEqual({ kind: "full" });
     expect(taskSidebarGitSection({ hasCodeRepo: false, git: withBranch })).toEqual({
-      kind: "retained-branch",
+      kind: "history",
+      pr: null,
       branch,
     });
     expect(taskSidebarGitSection({ hasCodeRepo: false, git: withPr })).toEqual({
-      kind: "retained-branch",
+      kind: "history",
+      pr,
       branch,
     });
-    expect(taskSidebarGitSection({ hasCodeRepo: false, git: none })).toBeNull();
+    expect(taskSidebarGitSection({ hasCodeRepo: false, git: onlyPr })).toEqual({
+      kind: "history",
+      pr,
+      branch: null,
+    });
   });
 
   it("shows the open as busy, with a spinner in the icon slot, while it verifies", () => {
@@ -1075,19 +1102,116 @@ describe("PR row CI progress", () => {
     refData: ArtifactRefData,
     gitProvider: "gitlab" | "github" = "gitlab",
     prEvent?: "merged" | "closed",
+    forgeRepoId?: string | null,
+    repoUrl = REPO,
+    prUrl = MR_URL,
   ) {
     return renderToStaticMarkup(
       createElement(ArtifactRow, {
-        artifact: { id: "pr-1", type: "pr", title: "CI", prNumber: 1, prUrl: MR_URL, refData },
+        artifact: { id: "pr-1", type: "pr", title: "CI", prNumber: 1, prUrl, refData },
         onSelect: vi.fn(),
         gitProvider,
-        repoUrl: REPO,
+        repoUrl,
+        forgeRepoId,
         prStatus: derivePrStatus(refData, prEvent),
         ciProgress: prEvent ? null : deriveCiProgress(refData),
       }),
     );
   }
 
+  it("links legacy GitHub PRs and checks through the effective HTTPS endpoint", () => {
+    const pr = "https://github.com/acme/platform/pull/1";
+    const html = renderRow(
+      { headSha: "abc123", ci_test: "success" },
+      "github",
+      undefined,
+      null,
+      "http://github.com/acme/platform.git",
+      pr,
+    );
+    expect(html).toContain(`href="${pr}"`);
+    expect(html).toContain('href="https://github.com/acme/platform/commit/abc123/checks"');
+  });
+
+  it("preserves an explicit HTTP port for GitLab PRs and CI", () => {
+    const saved = "http://gitlab.example.test:80/fixture/repository.git";
+    const base = "https://gitlab.example.test:80/fixture/repository";
+    const pr = base + "/-/merge_requests/1";
+    const witness = (host: string) => ({
+      ...runningRefData,
+      repository: { provider: "gitlab", host, forgeRepoId: "7" },
+    });
+    const logical = witness("gitlab.example.test");
+    const effective = witness("gitlab.example.test:80");
+    for (const html of [
+      renderRow(logical, "gitlab", undefined, null, saved, pr),
+      renderRow(effective, "gitlab", undefined, null, saved, pr),
+      renderRow(effective, "gitlab", undefined, "7", base, pr),
+    ]) {
+      expect(html).toContain(`href="${pr}"`);
+      expect(html).toContain(`href="${base}/-/pipelines/700"`);
+      expect(html).toContain("pr-ci-status-line");
+    }
+    for (const history of [
+      renderRow(logical, "gitlab", undefined, null, saved, MR_URL),
+      renderRow(logical, "gitlab", undefined, "7", saved, pr),
+      renderRow(logical, "gitlab", undefined, "7", base, pr),
+      renderRow(effective, "gitlab", undefined, "8", base, pr),
+      renderRow(witness("gitlab.example.test:81"), "gitlab", undefined, null, saved, pr),
+    ]) {
+      expect(history).not.toMatch(/href=|pr-ci-dot|pr-ci-status-line|data-status=/);
+    }
+  });
+
+  it("keeps legacy CI inert after a repository or provider change", () => {
+    for (const history of [
+      renderRow(runningRefData, "gitlab", undefined, null, REPO + "-replacement"),
+      renderRow(runningRefData, "github", undefined, null),
+      renderRow({ ...runningRefData, repository: { provider: "github" } }),
+      renderRow({ ...runningRefData, repository: { provider: "gitlab", host: "other.test" } }),
+    ]) {
+      expect(history).toContain("CI");
+      expect(history).not.toMatch(/href=|pr-ci-dot|pr-ci-status-line|data-status=/);
+    }
+  });
+
+  it("links verified GitHub PR and checks despite path capitalization", () => {
+    const refData = {
+      headSha: "abc123",
+      ci_test: "success",
+      repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
+    };
+    const prUrl = "https://github.com/Acme/Widget/pull/42";
+    const html = renderToStaticMarkup(
+      createElement(ArtifactRow, {
+        artifact: { id: "pr", type: "pr", title: "PR", prNumber: 42, prUrl, refData },
+        onSelect: vi.fn(),
+        gitProvider: "github",
+        repoUrl: "https://github.com/acme/widget",
+        forgeRepoId: "7",
+        prStatus: derivePrStatus(refData, undefined),
+      }),
+    );
+    expect(html).toContain(`href="${prUrl}"`);
+    expect(html).toContain('href="https://github.com/acme/widget/commit/abc123/checks"');
+  });
+  it("keeps both anchors inert without the task repository witness", () => {
+    const ref = {
+      ...runningRefData,
+      repository: { provider: "gitlab", host: "gitlab.example.test", forgeRepoId: "7" },
+    };
+    for (const history of [
+      renderRow(runningRefData, "gitlab", undefined, "7"),
+      renderRow(ref, "gitlab", undefined, "8"),
+      renderRow({ ci_test: "failure" }, "gitlab", undefined, "7"),
+    ]) {
+      expect(history).toContain("CI");
+      expect(history).not.toMatch(/href=|pr-ci-dot|pr-ci-status-line|data-status=/);
+    }
+    const html = renderRow(ref, "gitlab", undefined, "7");
+    expect(html).toContain(MR_URL);
+    expect(html).toContain(REPO + "/-/pipelines/700");
+  });
   it("links the dot to the pipeline beside the row's PR link and draws the status line", () => {
     const html = renderRow(runningRefData);
     const rowStart = html.indexOf(`<a href="${MR_URL}"`);

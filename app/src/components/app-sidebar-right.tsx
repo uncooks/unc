@@ -1,5 +1,6 @@
 "use client";
 
+import { effectiveGitEndpoint, samePullRequestPath } from "@/lib/git-endpoint";
 import { useToolchainsPreparing } from "@/hooks/use-toolchains-preparing";
 
 import { getVerifiedSealingKey } from "@/lib/kbs-account-key";
@@ -443,11 +444,7 @@ export function agentErrorTooltip(
 }
 
 import { useUncLink } from "@/contexts/unc-link";
-import {
-  shouldCheckGoalBaseBranch,
-  showGitControls,
-  baseBranchValidation,
-} from "@/lib/task-ui-capabilities";
+import { shouldCheckGoalBaseBranch, baseBranchValidation } from "@/lib/task-ui-capabilities";
 import {
   agentDisplayState,
   agentStateLabel,
@@ -1164,22 +1161,20 @@ export function partitionArtifacts(arts: SidebarArtifact[]): PartitionedArtifact
 }
 
 function repoWebBase(repoUrl: string): string {
-  return repoUrl.replace(/\.git$/i, "").replace(/\/$/, "");
+  return repoUrl.replace(/\/+$/, "").replace(/\.git$/i, "");
 }
 
-/**
- * Which Git section the task sidebar draws. Actions, counts, the PR and
- * commits need the Git controls (a task that delivers code in a project with a
- * current repository); a pushed branch is history and stays readable without
- * them. The PR is not drawn there, so it cannot stand in for the branch.
- */
+/** Stored Git history survives loss of checkout eligibility. */
 export function taskSidebarGitSection(input: {
   hasCodeRepo: boolean;
   git: PartitionedArtifacts["git"];
-}): { kind: "full" } | { kind: "retained-branch"; branch: SidebarArtifact } | null {
+}):
+  | { kind: "full" }
+  | { kind: "history"; branch: SidebarArtifact | null; pr: SidebarArtifact | null }
+  | null {
   if (input.hasCodeRepo) return { kind: "full" };
-  const branch = input.git.branch;
-  return branch ? { kind: "retained-branch", branch } : null;
+  const { branch, pr } = input.git;
+  return branch || pr || input.git.commits.length > 0 ? { kind: "history", branch, pr } : null;
 }
 
 /**
@@ -2685,13 +2680,8 @@ function TaskRightSidebar() {
         awaitingApproval: data?.taskState.planGate === "awaiting_user",
       })
     : null;
-  const projectGit = projectRow;
-  const hasCodeRepo = data
-    ? showGitControls({
-        deliveryCode: data.task.deliveryCode,
-        repoUrl: projectGit?.repoUrl ?? null,
-      })
-    : false;
+  const projectGit = heavySlices.repository;
+  const hasCodeRepo = data?.task.deliveryCode === "required" && projectGit?.bound === true;
   const filteredArtifacts =
     filterAgentId != null
       ? artifactList.filter(
@@ -2701,6 +2691,17 @@ function TaskRightSidebar() {
   const visibleArtifacts = visibleSidebarArtifacts(filteredArtifacts);
 
   const partitioned = partitionArtifacts(visibleArtifacts);
+  const livePr =
+    partitioned.git.pr &&
+    projectGit &&
+    boundPrRepository(
+      partitioned.git.pr,
+      projectGit.gitProvider,
+      projectGit.repoUrl,
+      projectGit.forgeRepoId,
+    )
+      ? partitioned.git.pr
+      : null;
   const gitSection = taskSidebarGitSection({ hasCodeRepo, git: partitioned.git });
   // A collab task's own children are listed in its Children section; their
   // creation artifacts would repeat them in the Task section.
@@ -2711,15 +2712,25 @@ function TaskRightSidebar() {
     const target = childTaskArtifactTargetId(a.refData);
     return target === null || !listedChildIds.has(target);
   });
-  // Newest commit first. `partitionArtifacts` keeps the chronological order the
-  // commit history reads in; this section is read from the latest work back.
-  const commitsNewestFirst = [...partitioned.git.commits].reverse();
+  const commitRows = (
+    <SidebarCommitRows
+      commits={partitioned.git.commits}
+      expanded={commitsExpanded}
+      onToggle={() => {
+        setCommitsExpanded((v) => !v);
+      }}
+      onSelect={openArtifact}
+      onCommitClick={(artifactId) => {
+        if (diffDrawerCtx && projectId && taskId) {
+          diffDrawerCtx.openCommit({ projectId, taskId, artifactId });
+        }
+      }}
+    />
+  );
   // The Git title's Task review counts the task's commits unfiltered, like
   // `coordinatorChanges`: the chat filter only narrows what the rows show.
   const taskHasCommits =
     partitionArtifacts(visibleSidebarArtifacts(artifactList)).git.commits.length > 0;
-  const headCommits = commitsNewestFirst.slice(0, SIDEBAR_SECTION_HEAD);
-  const tailCommits = commitsNewestFirst.slice(SIDEBAR_SECTION_HEAD);
   const filteredTodos = (todoData ?? [])
     .filter((t) => !(t.kind === "question" && t.targetType === "user"))
     .filter((t) => {
@@ -3524,7 +3535,7 @@ function TaskRightSidebar() {
           );
         })()}
 
-      {/* Git actions/artifacts only apply to code deliverables backed by a repository. */}
+      {/* Only a bound code task gets live Git controls. */}
       {!!data && gitSection?.kind === "full" && (
         <section>
           <div className="flex items-center justify-between mb-1.5">
@@ -3534,7 +3545,7 @@ function TaskRightSidebar() {
               // The base the coordinator actually measured against, else
               // the one the task is configured to use (its own override,
               // or the project default it inherits).
-              const base = bs?.base ?? data.task.baseBranch ?? projectRow?.defaultBranch ?? null;
+              const base = bs?.base ?? data.task.baseBranch ?? projectGit?.defaultBranch ?? null;
               const counts = bs && (bs.ahead > 0 || bs.behind > 0) ? bs : null;
               const title = <h3 className="sect">Git</h3>;
               const countsMark = counts ? (
@@ -3769,28 +3780,25 @@ function TaskRightSidebar() {
             {partitioned.git.pr && (
               <ArtifactRow
                 artifact={partitioned.git.pr}
+                forgeRepoId={projectGit?.forgeRepoId}
                 onSelect={openArtifact}
                 gitProvider={projectGit?.gitProvider ?? null}
                 repoUrl={projectGit?.repoUrl ?? null}
                 prStatus={
-                  partitioned.git.pr.prNumber != null
-                    ? derivePrStatus(
-                        partitioned.git.pr.refData,
-                        data.prEventStatuses[partitioned.git.pr.prNumber],
-                      )
+                  livePr?.prNumber != null
+                    ? derivePrStatus(livePr.refData, data.prEventStatuses[livePr.prNumber])
                     : undefined
                 }
                 ciProgress={
-                  partitioned.git.pr.prNumber != null &&
-                  data.prEventStatuses[partitioned.git.pr.prNumber] === undefined
-                    ? deriveCiProgress(partitioned.git.pr.refData)
+                  livePr?.prNumber != null && data.prEventStatuses[livePr.prNumber] === undefined
+                    ? deriveCiProgress(livePr.refData)
                     : null
                 }
-                ciHandoff={prCiHandoff(data.task.ciOutcomeHandoff, partitioned.git.pr.refData)}
+                ciHandoff={livePr && prCiHandoff(data.task.ciOutcomeHandoff, livePr.refData)}
               />
             )}
-            {/* The PR stands in for its branch here. */}
-            {!partitioned.git.pr && partitioned.git.branch && (
+            {/* Only a bound PR stands in for its branch here. */}
+            {!livePr && partitioned.git.branch && (
               <ArtifactRow
                 artifact={partitioned.git.branch}
                 onSelect={openArtifact}
@@ -3799,65 +3807,37 @@ function TaskRightSidebar() {
                 historicalBranchOwner={projectId && taskId ? { projectId, taskId } : null}
               />
             )}
-            {headCommits.map((a) => (
-              <ArtifactRow
-                key={a.id}
-                artifact={a}
-                onSelect={openArtifact}
-                onCommitClick={(artifactId) => {
-                  if (diffDrawerCtx && projectId && taskId) {
-                    diffDrawerCtx.openCommit({ projectId, taskId, artifactId });
-                  }
-                }}
-                gitProvider={projectGit?.gitProvider ?? null}
-                repoUrl={projectGit?.repoUrl ?? null}
-              />
-            ))}
-            {/* Between head and tail: expanding adds older commits BELOW
-                      the row you clicked, never above it. */}
-            <SectionMoreRow
-              testId="sidebar-commits-more"
-              noun="older"
-              hiddenCount={tailCommits.length}
-              open={commitsExpanded}
-              onToggle={() => {
-                setCommitsExpanded((v) => !v);
-              }}
-            />
-            {commitsExpanded &&
-              tailCommits.map((a) => (
-                <ArtifactRow
-                  key={a.id}
-                  artifact={a}
-                  onSelect={openArtifact}
-                  onCommitClick={(artifactId) => {
-                    if (diffDrawerCtx && projectId && taskId) {
-                      diffDrawerCtx.openCommit({ projectId, taskId, artifactId });
-                    }
-                  }}
-                  gitProvider={projectGit?.gitProvider ?? null}
-                  repoUrl={projectGit?.repoUrl ?? null}
-                />
-              ))}
+            {commitRows}
           </div>
         </section>
       )}
 
       {/* History outlives the project's repository: a pushed branch stays
           readable, and opens only if its original repository still verifies. */}
-      {!!data && gitSection?.kind === "retained-branch" && (
+      {!!data && gitSection?.kind === "history" && (
         <section>
           <div className="flex items-center justify-between mb-1.5">
             <h3 className="sect">Git</h3>
           </div>
           <div className="flex flex-col gap-0.5">
-            <ArtifactRow
-              artifact={gitSection.branch}
-              onSelect={openArtifact}
-              gitProvider={null}
-              repoUrl={null}
-              historicalBranchOwner={projectId && taskId ? { projectId, taskId } : null}
-            />
+            {gitSection.pr && (
+              <ArtifactRow
+                artifact={gitSection.pr}
+                onSelect={openArtifact}
+                gitProvider={null}
+                repoUrl={null}
+              />
+            )}
+            {gitSection.branch && (
+              <ArtifactRow
+                artifact={gitSection.branch}
+                onSelect={openArtifact}
+                gitProvider={null}
+                repoUrl={null}
+                historicalBranchOwner={projectId && taskId ? { projectId, taskId } : null}
+              />
+            )}
+            {commitRows}
           </div>
         </section>
       )}
@@ -4966,6 +4946,46 @@ type ArtifactRowLinks = Pick<
   "onSelect" | "onOpenViewer" | "gitProvider" | "repoUrl"
 >;
 
+/** Local diffs need only the stored artifact. External opens are verified by the drawer. */
+export function SidebarCommitRows({
+  commits,
+  expanded,
+  onToggle,
+  onSelect,
+  onCommitClick,
+}: {
+  commits: SidebarArtifact[];
+  expanded: boolean;
+  onToggle: () => void;
+} & Pick<ComponentProps<typeof ArtifactRow>, "onSelect" | "onCommitClick">) {
+  // The partition is chronological; leave the latest work above the disclosure.
+  const newestFirst = [...commits].reverse();
+  const older = newestFirst.slice(SIDEBAR_SECTION_HEAD);
+  const renderCommit = (artifact: SidebarArtifact) => (
+    <ArtifactRow
+      key={artifact.id}
+      artifact={artifact}
+      onSelect={onSelect}
+      onCommitClick={onCommitClick}
+      gitProvider={null}
+      repoUrl={null}
+    />
+  );
+  return (
+    <>
+      {newestFirst.slice(0, SIDEBAR_SECTION_HEAD).map(renderCommit)}
+      <SectionMoreRow
+        testId="sidebar-commits-more"
+        noun="older"
+        hiddenCount={older.length}
+        open={expanded}
+        onToggle={onToggle}
+      />
+      {expanded && older.map(renderCommit)}
+    </>
+  );
+}
+
 /** A stored-file section (Screenshots, Files): the tail folds past five rows. */
 export function SidebarFileArtifactsSection({
   title,
@@ -5043,19 +5063,46 @@ function ChildTaskArtifactRow({
   return <ArtifactRow {...row} artifact={artifact} demoted cancelled={cancelled} id={id} />;
 }
 
+function boundPrRepository(
+  artifact: Pick<SidebarArtifact, "type" | "prUrl" | "refData">,
+  provider: GitProvider | null,
+  repoUrl: string | null,
+  id?: string | null,
+): string | null {
+  if (artifact.type !== "pr" || !provider || !repoUrl || !artifact.prUrl) return null;
+  try {
+    const repo = effectiveGitEndpoint(repoUrl);
+    const pr = new URL(artifact.prUrl);
+    if (pr.username || pr.password || !samePullRequestPath(pr, repo, provider)) return null;
+    const source = artifact.refData.repository;
+    if (source == null) return id == null ? repo.href : null;
+    if (typeof source !== "object" || !("provider" in source) || source.provider !== provider)
+      return null;
+    if (!("host" in source)) return id == null ? repo.href : null;
+    // Scalar publication stamps the saved URL's host, which drops HTTP's default port.
+    if (source.host !== repo.host && (id != null || source.host !== new URL(repoUrl).host))
+      return null;
+    if (id != null && (!("forgeRepoId" in source) || source.forgeRepoId !== id)) return null;
+    return repo.href;
+  } catch {
+    return null;
+  }
+}
+
 export function ArtifactRow({
   artifact,
   onSelect,
   onOpenViewer,
   onCommitClick,
   gitProvider,
+  forgeRepoId,
   repoUrl,
   demoted = false,
   cancelled = false,
   id = null,
-  prStatus,
-  ciProgress = null,
-  ciHandoff = null,
+  prStatus: status,
+  ciProgress: progress = null,
+  ciHandoff: handoff = null,
   historicalBranchOwner = null,
 }: {
   artifact: {
@@ -5087,6 +5134,7 @@ export function ArtifactRow({
    */
   onCommitClick?: (artifactId: string) => void;
   gitProvider: GitProvider | null;
+  forgeRepoId?: string | null;
   repoUrl: string | null;
   /** Demoted child-task rendering (muted icon, "Subtask" label). */
   demoted?: boolean;
@@ -5184,16 +5232,15 @@ export function ArtifactRow({
   const isViewerArtifact = rowAction === "viewer";
   const hasDrawer = rowAction === "drawer" && artifactDrawerTarget(artifact) !== null;
 
-  const href =
-    rowAction === "link" && gitProvider && repoUrl && artifact.type === "pr"
-      ? artifact.prUrl
-      : null;
+  const bound = boundPrRepository(artifact, gitProvider, repoUrl, forgeRepoId);
+  const prStatus = bound ? status : undefined;
+  const ciProgress = bound ? progress : null;
+  const ciHandoff = bound ? handoff : null;
+  const href = rowAction === "link" && bound ? artifact.prUrl : null;
 
   // The PR and CI destinations are sibling links within the shared tooltip trigger.
   const prDotHref =
-    artifact.type === "pr" && prStatus && gitProvider && repoUrl
-      ? ciRunHref(gitProvider, repoUrl, artifact.refData)
-      : null;
+    gitProvider && bound && prStatus ? ciRunHref(gitProvider, bound, artifact.refData) : null;
   const ciTitle =
     gitProvider === "gitlab"
       ? ciProgress?.pipelineId != null

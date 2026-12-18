@@ -1,6 +1,8 @@
+import { runtimeSessionLiveSql } from "@/server/runtime/connection-lease";
+import { PINNED_GITLAB_CI } from "@/server/runtime/protocol";
 import { isDeepStrictEqual } from "node:util";
 import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
 import {
   integrationInbox as inbox,
@@ -13,6 +15,19 @@ import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import type { Tx } from "@/server/task-state/tx";
 import { lockedCiTask, type StructuralCiOwner } from "./ci-pinned-owners";
 import { REQUEST_KEY } from "./machine-inbox";
+
+// A request poll has no offline provider transition. Obsolete bindings
+// retire separately, even in an account with no usable runtime.
+export function requestRuntimeReady(account: SQL, provider: SQL) {
+  const required = sql.join(
+    PINNED_GITLAB_CI.map((c) => sql`${c}`),
+    sql`,`,
+  );
+  return sql<boolean>`exists(select from runtimes poll_rt
+    where poll_rt.account_id=${account} and poll_rt.status='connected'
+    and ${runtimeSessionLiveSql({ alias: "poll_rt", now: sql`statement_timestamp()` })}
+    and (${provider}<>'gitlab' or poll_rt.capabilities @> array[${required}]::text[]))`;
+}
 
 export const requestSchema = z.strictObject({
   taskId: z.string(),

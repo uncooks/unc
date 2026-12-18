@@ -1,3 +1,11 @@
+import { taskPinColumns, taskLinkMetadata } from "@/server/git/task-repository-metadata";
+import { isJsonObject } from "@/lib/json-value";
+import { isCiRefDataKey } from "@/lib/ci-status";
+import {
+  adoptedProgressSql,
+  retainedGitlabMrSql,
+  adoptedGitlabMrHostSql,
+} from "./results/pinned-pr-key";
 import {
   mountedMetadataMode,
   projectRepositoryMetadata,
@@ -439,14 +447,26 @@ export async function resolveArtifacts(db: AppDb | Tx, taskId: string, viewerUse
   // lazy-loads the whole artifact (diffs included) via `task.getArtifact` on
   // open. The sidebar/list needs only sha/branch/message/CI metadata. On rows
   // whose refData has no `changedFiles`, `- 'changedFiles'` is a no-op.
-  const rows = await db
+  const stored = await db
     .select({
       ...getColumns(artifacts),
+      adoptedHost: adoptedGitlabMrHostSql(sql`artifacts`),
+      showCi: sql<boolean | null>`CASE WHEN ${retainedGitlabMrSql(sql`artifacts`)}
+        THEN ${adoptedProgressSql(sql`artifacts`)} ELSE null END`,
       refData: sql<ArtifactRefData>`${artifacts.refData} - 'changedFiles'`,
     })
     .from(artifacts)
     .where(eq(artifacts.taskId, taskId))
     .orderBy(desc(artifacts.createdAt));
+  const rows = stored.map(({ adoptedHost, showCi, ...row }): typeof artifacts.$inferSelect => {
+    const source = row.refData.repository;
+    if (showCi !== null && (!showCi || !adoptedHost))
+      row.refData = Object.fromEntries(
+        Object.entries(row.refData).filter(([key]) => !isCiRefDataKey(key)),
+      );
+    if (!adoptedHost || !source || !isJsonObject(source)) return row;
+    return { ...row, refData: { ...row.refData, repository: { ...source, host: adoptedHost } } };
+  });
   const incoming = await db
     .select({ artifact: artifacts, projectId: taskHandoffs.targetProjectId })
     .from(taskHandoffs)
@@ -1886,6 +1906,11 @@ export async function resolveSidebarContext(
   const artifactRows = await resolveArtifacts(db, trow.id, viewerUserId);
   const planRows = await resolvePlanSummaries(db, trow.id);
   const workflowRow = await resolveWorkflow(readDb, trow.workflowId);
+  const [pin] = await db
+    .select(taskPinColumns)
+    .from(tasks)
+    .where(and(eq(tasks.id, trow.id), eq(tasks.projectId, project.id)));
+  const repo = pin && (await taskLinkMetadata(db, pin));
   const roleRows = await resolveRoles(readDb, project.id);
   const workflowListRows = await resolveAllWorkflows(readDb, project.id);
   const usage = await resolveUsageBundle(readDb, trow.id);
@@ -1912,7 +1937,7 @@ export async function resolveSidebarContext(
     tokenUsage: usage.tokenUsage,
     subagentUsage: usage.subagentUsage,
     contextLength: usage.contextLength,
-    project: { gitProvider: project.gitProvider, repoUrl: project.repoUrl },
+    project: { gitProvider: repo?.gitProvider ?? null, repoUrl: repo?.repoUrl ?? null },
     prEventStatuses,
     // Read at render time so a `channel_rename` reaches rows already written.
     slackChannelName,

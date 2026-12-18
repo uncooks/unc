@@ -54,14 +54,30 @@ const pushPermissions = sql.join(
 // maximum would hide a tie or a native grant displacing a valid PAT.
 // This is a negative fence: dispatch also validates the full selected envelope.
 export function matchesAutomationWinnerSql(pin: SQL) {
+  return sql`(select count(*)=1 and bool_and(winner.anchor = (${pin} - 'defaultBranch'))
+    from (${rankedAutomationSql()}) winner)`;
+}
+
+/** GitLab automation has no separate App check-read permission. Project
+ * only the presence of a unique reader; no credential leaves the query. */
+export function gitlabReaderSql(remote: SQL) {
+  return sql`(select count(*)=1 from (
+    select r.account_id,r.project_id,r.id remote_id,r.repo_url,r.origin,r.git_provider provider,
+      r.repo_url_key url_key,r.forge_repo_id
+    from project_git_remotes r
+    join projects p on p.id=r.project_id and p.account_id=r.account_id and p.canvas_deletion_started_at is null
+    join accounts acc on acc.id=r.account_id and acc.deletion_started_at is null
+    where r.id=${remote} and r.git_provider='gitlab' and r.state='attached' and r.repository_conflict_revision is null
+  ) t cross join lateral (${rankedAutomationSql()}) winner)`;
+}
+
+function rankedAutomationSql() {
   // Use the canonical JSON array bytes of legacyOriginId and legacyPatId.
   const original = sql`(c.kind='pat' and i.access_mode='selected_projects'
     and t.remote_id=encode(sha256(convert_to(concat('["legacy-origin-v1",',to_json(t.account_id),',',to_json(t.project_id),']'),'UTF8')),'hex')
     and i.id=encode(sha256(convert_to(concat('["legacy-pat-v1",',to_json(t.account_id),',',to_json(t.project_id),',',
       to_json(t.remote_id),',',to_json(s.id),',',to_json(to_char(s.updated_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')),']'),'UTF8')),'hex'))`;
-  return sql`(select count(*)=1 and bool_and(winner.anchor = (${pin} - 'defaultBranch'))
-    from (
-      select jsonb_build_object(
+  return sql`select jsonb_build_object(
         'accountId',t.account_id, 'projectId',t.project_id, 'remoteId',t.remote_id,
         'repoUrl',${endpointSql(sql`t.repo_url`, sql`t.origin`)}, 'provider',t.provider, 'forgeRepoId',t.forge_repo_id,
         'purpose','automation', 'kind',c.kind, 'integrationId',i.id,
@@ -110,6 +126,5 @@ export function matchesAutomationWinnerSql(pin: SQL) {
           and (entry->>'kind'='group' or entry->>'projectId'=t.forge_repo_id)
         end
       end
-      order by c.specificity desc, ${original} desc nulls last fetch first 1 row with ties
-    ) winner)`;
+      order by c.specificity desc, ${original} desc nulls last fetch first 1 row with ties`;
 }

@@ -122,7 +122,8 @@ import {
   type EventRow,
   type PendingInputTranscript,
 } from "@/server/engine/pending-input-insert";
-import { hasRepo, projectRepoSelection } from "@/server/engine/repo";
+import { readTaskBinding, matchesTaskPr } from "@/server/git/task-repository-metadata";
+import { projectRepoSelection } from "@/server/engine/repo";
 import {
   loadResultAssessmentSafetyFacts,
   resultAssessmentSafetyBlocker,
@@ -470,11 +471,6 @@ export async function handleTaskQuiescence(
       task: tasks,
       state: taskStates,
       coordinator: agents,
-      project: {
-        repoUrl: projects.repoUrl,
-        defaultBranch: projects.defaultBranch,
-        gitProvider: projects.gitProvider,
-      },
       memoryRepairOnly: terminalMemoryRepairOnlySql(db, taskId),
       runtimeIdle: runtimeIdleEvidenceSql(agents.id),
       awaiting: sql<boolean>`exists (select 1 from ${todos} where ${todos.createdByAgentId} = ${agents.id}
@@ -610,12 +606,8 @@ export async function handleTaskQuiescence(
       .then((runtime) => runtime.idle)
       .catch(absorbQuiescenceError(options, `goal branch push idle check task ${taskId}`, false)));
   if (goalieIdle) {
-    const [goalProject] = await db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, task.projectId))
-      .limit(1);
-    if (goalProject && (task.remoteId !== null || hasRepo(goalProject))) {
+    const binding = await readTaskBinding(db, task);
+    if (binding.kind === "pinned" || (binding.kind === "legacy" && binding.hasRepository)) {
       await pushCoordinatorIfDirty(db, taskId).catch(
         absorbQuiescenceError(options, `goal branch push task ${taskId}`),
       );
@@ -3449,14 +3441,22 @@ export async function maybeReopenCoordinatorForFollowup(
     }
 > {
   const stateBefore = await readTaskLifecycleState(db, task.id);
-  const [prArt] = await db
-    .select({ prNumber: artifacts.prNumber, prUrl: artifacts.prUrl })
+  const [candidate] = await db
+    .select({ prNumber: artifacts.prNumber, prUrl: artifacts.prUrl, refData: artifacts.refData })
     .from(artifacts)
     .where(and(eq(artifacts.taskId, task.id), eq(artifacts.type, "pr")))
     .orderBy(desc(artifacts.createdAt))
     .limit(1);
-  const prRef =
-    prArt?.prNumber != null ? prRefLabel(project.gitProvider, prArt.prNumber) : undefined;
+  const binding = candidate ? await readTaskBinding(db, task) : null;
+  const prArt =
+    candidate &&
+    (binding?.kind === "legacy" ||
+      (binding?.kind === "pinned" && matchesTaskPr(binding, candidate)))
+      ? candidate
+      : null;
+  const provider =
+    binding?.kind === "pinned" ? binding.verifiedOwner.provider : project.gitProvider;
+  const prRef = prArt?.prNumber != null ? prRefLabel(provider, prArt.prNumber) : undefined;
   if (stateBefore?.phase === "execute") {
     const owner = await getFollowupCycleOwner(db, task.id, stateBefore.cycle);
     if (owner) {

@@ -85,6 +85,10 @@ export function validQueue(r: Recipient, id: string, i: Input) {
       : !i.deliveryAttemptId && !i.dispatchClaimedAt && !i.sentSpawnIncarnationId)
   );
 }
+export function needsMachineDelivery(m: Receipt) {
+  return m.recipients.some((r) => r.disposition === "pending" && !r.inputId);
+}
+
 export async function saveMachineReceipt(
   tx: Tx,
   i: typeof inbox.$inferSelect,
@@ -95,7 +99,11 @@ export async function saveMachineReceipt(
   await tx.update(inbox).set({ accessTarget }).where(eq(inbox.id, i.id));
   const served = m.recipients.filter((r) => r.disposition === "served");
   const decision = served.length || d.decision === "followup" ? "followup" : "ignored";
-  if (m.recipients.some((r) => r.disposition === "pending")) return;
+  if (m.recipients.some((r) => r.disposition === "pending")) {
+    if (!needsMachineDelivery(m) && d.dueAt)
+      await tx.update(work).set({ dueAt: null }).where(eq(work.id, d.id));
+    return;
+  }
   await tx
     .update(work)
     .set({

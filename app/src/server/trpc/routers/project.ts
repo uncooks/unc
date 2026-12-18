@@ -1,3 +1,5 @@
+import { taskPinColumns, taskLinkMetadata } from "@/server/git/task-repository-metadata";
+import { taskVisibleToUserSql } from "@/server/db/task-visibility";
 import { editorRepository, repositoryScope } from "@/server/trpc/task-repository-read";
 import { createRemoteProvider } from "@/server/git/remote-credentials";
 import {
@@ -219,50 +221,39 @@ interface CreateProjectInAccountInput {
   onboardingManagerTasks?: boolean;
 }
 
-/**
- * Project data that may cross the browser boundary. Credentials stay
- * server-side; the settings UI only needs the token's presence state.
- */
-function toBrowserProject(
-  project: typeof projects.$inferSelect,
-  accountSlug: string,
-  gitToken: { last4: string | null } | null,
-  connection: ProjectConnectionView | null,
-) {
+/** Explicit browser fields. Repository coordinates come from the authorized metadata batch. */
+function browserProjectColumns() {
   return {
-    id: project.id,
-    slug: project.slug,
-    accountId: project.accountId,
-    accountSlug,
-    repoUrl: project.repoUrl,
-    defaultBranch: project.defaultBranch,
-    branchNameTemplate: project.branchNameTemplate,
-    gitProvider: project.gitProvider,
-    gitToken,
-    /** Server-decided readiness; null for a repo-less project. */
-    connection,
-    gitTokenLogin: project.gitTokenLogin,
-    gitTokenEmail: project.gitTokenEmail,
-    description: project.description,
-    managerRoleId: project.managerRoleId,
-    nudgeOnMergeConflict: project.nudgeOnMergeConflict,
-    autoResumeOnQuota: project.autoResumeOnQuota,
-    memoryEnabled: project.memoryEnabled,
-    memoryEmbeddingSearch: project.memoryEmbeddingSearch,
-    cleanupCommand: project.cleanupCommand,
-    taskDataRetentionDays: project.taskDataRetentionDays,
-    prePushHookTimeoutSeconds: project.prePushHookTimeoutSeconds,
-    conversationRetentionOverrideDays: project.conversationRetentionOverrideDays,
-    position: project.position,
-    validatorMaxTodos: project.validatorMaxTodos,
-    harnessSettings: project.harnessSettings,
-    createdAt: project.createdAt,
+    id: projects.id,
+    slug: projects.slug,
+    accountId: projects.accountId,
+    branchNameTemplate: projects.branchNameTemplate,
+    description: projects.description,
+    managerRoleId: projects.managerRoleId,
+    nudgeOnMergeConflict: projects.nudgeOnMergeConflict,
+    autoResumeOnQuota: projects.autoResumeOnQuota,
+    memoryEnabled: projects.memoryEnabled,
+    memoryEmbeddingSearch: projects.memoryEmbeddingSearch,
+    cleanupCommand: projects.cleanupCommand,
+    taskDataRetentionDays: projects.taskDataRetentionDays,
+    prePushHookTimeoutSeconds: projects.prePushHookTimeoutSeconds,
+    conversationRetentionOverrideDays: projects.conversationRetentionOverrideDays,
+    position: projects.position,
+    validatorMaxTodos: projects.validatorMaxTodos,
+    harnessSettings: projects.harnessSettings,
+    createdAt: projects.createdAt,
+    gitTokenLogin: mountedMetadataMode === "pre-cutover" ? projects.gitTokenLogin : sql<null>`null`,
+    gitTokenEmail: mountedMetadataMode === "pre-cutover" ? projects.gitTokenEmail : sql<null>`null`,
   };
 }
 
 async function loadBrowserProject(tx: SetupTx, id: string) {
   const [row] = await tx
-    .select({ project: projects, accountSlug: accounts.slug, source: connectionColumns() })
+    .select({
+      project: browserProjectColumns(),
+      accountSlug: accounts.slug,
+      source: connectionColumns(),
+    })
     .from(projects)
     .innerJoin(accounts, eq(accounts.id, projects.accountId))
     .where(eq(projects.id, id));
@@ -272,17 +263,15 @@ async function loadBrowserProject(tx: SetupTx, id: string) {
   const token = view.legacy
     ? (await listProjection(tx, "project", id)).find((item) => item.name === SECRET_NAMES.gitToken)
     : null;
-  return toBrowserProject(
-    {
-      ...row.project,
-      ...view.summary,
-      gitTokenLogin: view.legacy ? row.project.gitTokenLogin : null,
-      gitTokenEmail: view.legacy ? row.project.gitTokenEmail : null,
-    },
-    row.accountSlug,
-    token ? { last4: token.last4 } : null,
-    view.connection,
-  );
+  return {
+    ...row.project,
+    ...view.summary,
+    gitTokenLogin: view.legacy ? row.project.gitTokenLogin : null,
+    gitTokenEmail: view.legacy ? row.project.gitTokenEmail : null,
+    accountSlug: row.accountSlug,
+    gitToken: token ? { last4: token.last4 } : null,
+    connection: view.connection,
+  };
 }
 
 function mutationProjectView(db: AppDb, id: string) {
@@ -648,10 +637,14 @@ function connectionColumns() {
   return {
     id: projects.id,
     accountId: projects.accountId,
-    forgeRepoId: projects.forgeRepoId,
-    hasGitToken: secretExistsSql("project", sql`projects.id`, SECRET_NAMES.gitToken),
-    webhookId: projects.webhookId,
-    webhookBotDenied: projects.webhookBotDenied,
+    forgeRepoId: mountedMetadataMode === "pre-cutover" ? projects.forgeRepoId : sql<null>`null`,
+    hasGitToken:
+      mountedMetadataMode === "pre-cutover"
+        ? secretExistsSql("project", sql`projects.id`, SECRET_NAMES.gitToken)
+        : sql<boolean>`false`,
+    webhookId: mountedMetadataMode === "pre-cutover" ? projects.webhookId : sql<null>`null`,
+    webhookBotDenied:
+      mountedMetadataMode === "pre-cutover" ? projects.webhookBotDenied : sql<null>`null`,
   };
 }
 
@@ -798,7 +791,7 @@ export const projectRouter = router({
             accountPosition: members.position,
             description: projects.description,
             managerRoleId: projects.managerRoleId,
-            webhookId: projects.webhookId,
+            webhookId: mountedMetadataMode === "pre-cutover" ? projects.webhookId : sql<null>`null`,
             nudgeOnMergeConflict: projects.nudgeOnMergeConflict,
             autoResumeOnQuota: projects.autoResumeOnQuota,
             memoryEmbeddingSearch: projects.memoryEmbeddingSearch,
@@ -1181,44 +1174,50 @@ export const projectRouter = router({
 
   artifactViewer: protectedProcedure
     .input(z.object({ artifactId: z.string().min(1) }))
-    .query(async ({ ctx, input }) => {
-      const [row] = await ctx.db
-        .select({
-          type: artifacts.type,
-          refData: artifacts.refData,
-          seq: artifacts.seq,
-          projectId: projects.id,
-          projectSlug: projects.slug,
-          taskId: tasks.id,
-          repoUrl: projects.repoUrl,
-          projectDefaultBranch: projects.defaultBranch,
-        })
-        .from(artifacts)
-        .innerJoin(tasks, eq(tasks.id, artifacts.taskId))
-        .innerJoin(projects, eq(projects.id, tasks.projectId))
-        .innerJoin(
-          members,
-          and(
-            eq(members.organizationId, projects.accountId),
-            eq(members.userId, ctx.session.user.id),
-          ),
-        )
-        .where(and(eq(artifacts.id, input.artifactId), projectAccessSql(projects.id)))
-        .limit(1);
-      if (!row) return null;
-      const filename = typeof row.refData.filename === "string" ? row.refData.filename : null;
-      return {
-        type: row.type,
-        previewTtlSeconds: serverEnv().S3_PREVIEW_URL_TTL_SECONDS,
-        filename,
-        projectId: row.projectId,
-        projectSlug: row.projectSlug,
-        seq: row.seq,
-        taskId: row.taskId,
-        repoUrl: row.repoUrl,
-        defaultBranch: row.projectDefaultBranch,
-      };
-    }),
+    .query(async ({ ctx, input }) =>
+      ctx.db.transaction(
+        async (tx) => {
+          const [row] = await tx
+            .select({
+              type: artifacts.type,
+              refData: artifacts.refData,
+              seq: artifacts.seq,
+              projectId: projects.id,
+              projectSlug: projects.slug,
+              taskId: tasks.id,
+              task: taskPinColumns,
+              visible: taskVisibleToUserSql(ctx.session.user.id),
+            })
+            .from(artifacts)
+            .innerJoin(tasks, eq(tasks.id, artifacts.taskId))
+            .innerJoin(projects, eq(projects.id, tasks.projectId))
+            .innerJoin(
+              members,
+              and(
+                eq(members.organizationId, projects.accountId),
+                eq(members.userId, ctx.session.user.id),
+              ),
+            )
+            .where(and(eq(artifacts.id, input.artifactId), projectAccessSql(projects.id)))
+            .limit(1);
+          if (!row) return null;
+          const repo = row.visible ? await taskLinkMetadata(tx, row.task) : null;
+          const filename = typeof row.refData.filename === "string" ? row.refData.filename : null;
+          return {
+            type: row.type,
+            previewTtlSeconds: serverEnv().S3_PREVIEW_URL_TTL_SECONDS,
+            filename,
+            projectId: row.projectId,
+            projectSlug: row.projectSlug,
+            seq: row.seq,
+            taskId: row.taskId,
+            repoUrl: repo?.repoUrl ?? null,
+            defaultBranch: repo?.defaultBranch ?? null,
+          };
+        },
+        { isolationLevel: "repeatable read" },
+      ),
+    ),
 
   /**
    * One Result by id, for a `result` ref.

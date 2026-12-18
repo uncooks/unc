@@ -6,7 +6,7 @@ import { Agent, fetch as trustedFetch } from "undici";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
-import { agents, runtimes, artifacts, events, projects, taskEffects } from "@/server/db/schema";
+import { agents, artifacts, events, projects, taskEffects } from "@/server/db/schema";
 import { projectRepoSelection } from "@/server/engine/repo";
 import { canonicalVerifiedForgeOrigin } from "@/server/git/verified-repository-owner";
 import {
@@ -20,7 +20,7 @@ import { createMergeabilityRecheckJob } from "@/server/scheduler/due-work-jobs";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { sessionAuthority } from "@/server/runtime/session-authority";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
 import { handleMergeabilityProbe } from "@/server/engine/mergeability-probe";
 import { pullRequestStatusSchema } from "@/server/git/schemas";
@@ -544,10 +544,7 @@ describe.each(["github", "gitlab"] as const)(
       const { runtimeId } = await createTestRuntime(f.db, {
         accountId: f.seeded.accountId,
       });
-      await f.db
-        .update(runtimes)
-        .set({ status: "connected", activeConnectionId: "connection-1", activeConnectionSeq: 1 })
-        .where(eq(runtimes.id, runtimeId));
+      const session = await connectTestRuntime(f.db, runtimeId);
       await f.db
         .update(agents)
         .set({
@@ -557,7 +554,11 @@ describe.each(["github", "gitlab"] as const)(
           turnIncarnationId: "00000000-0000-4000-8000-000000000993",
         })
         .where(eq(agents.id, f.seeded.coordinator.id));
-      runtime.authority = sessionAuthority(runtimeId, "connection-1", 1);
+      runtime.authority = sessionAuthority(
+        runtimeId,
+        session.connectionId,
+        session.activeConnectionSeq,
+      );
       expect(await dispatchPendingInputsForAgent(f.db, f.seeded.coordinator.id)).toBe("sent");
       expect(
         vi

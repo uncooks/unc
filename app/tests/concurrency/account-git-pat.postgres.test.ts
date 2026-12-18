@@ -1,3 +1,12 @@
+import {
+  machineHistory,
+  machinePlans,
+  machineProbes,
+  probeRequestCard,
+  probeGitlabOwners,
+} from "../helpers/machine-plans";
+import { createForgeMachineJobs } from "@/server/integrations/forge/machine-jobs";
+import { executeDueWorkItem as executeMachine } from "@/server/scheduler/due-work";
 import { derivedWireCommandId } from "@/server/runtime/derived-command-id";
 import { retryPushId } from "@/server/engine/persisted-push";
 import { proofOwners, signedHints } from "@/server/integrations/forge/ci-gitlab";
@@ -1999,6 +2008,31 @@ describePostgres("SSH final permission against repository replacement and signed
     });
     return { ...f, observer };
   }
+
+  it("bounded Forge keeps converted GitLab HTTP :80 push-only demand through preflight", async () => {
+    const f = await sshFixture({ convert: true, gitProvider: "gitlab", inherited: true });
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const { db } = seed;
+    const [push] = await db
+      .select()
+      .from(gitPushRequests)
+      .where(eq(gitPushRequests.taskId, f.taskId));
+    if (!push?.headSha) throw Error("missing inherited push");
+    expect(push.repoUrl).toEqual(LOGICAL_GITLAB);
+    expect(f.remote.repoUrl).toEqual(LOGICAL_GITLAB);
+    const machine = createForgeMachine(db, { upgrade: () => Promise.reject(Error("no hooks")) });
+    const api = createForgeMachineJobs(db, machine);
+    const evidence = { pushId: push.id, taskId: f.taskId, sha: push.headSha };
+    expect(await db.transaction((tx) => api.evidence(tx, evidence))).toBe(true);
+    const [head] = await seed.query<{ id: string; host: string }>(
+      "update forge_ci_head_states set due_at=to_timestamp(1) returning id,host",
+    );
+    if (!head) throw Error("missing CI head");
+    expect(head.host).toEqual("gitlab.example:80");
+    expect(await machine.ci.scheduledClaim(head.id)).toMatchObject({
+      owners: [{ pushId: push.id }],
+    });
+  });
 
   it.each(["retired", "unbound"] as const)(
     "isolates %s checkout without reserving the new default",
@@ -4259,10 +4293,10 @@ describePostgres("account Git PAT authority races", () => {
     });
   }
 
-  async function tickReview(db: Fixture["db"], taskId: string, now: Date) {
+  async function tickReview(db: Fixture["db"], taskId: string, now: Date, machineMode = true) {
     const { createReviewReadyNotificationJob } = await import("@/server/scheduler/due-work-jobs");
 
-    const job = createReviewReadyNotificationJob(db, true);
+    const job = createReviewReadyNotificationJob(db, machineMode);
     const item = (await job.claim(db, { now, limit: 10 })).find((t) => t.row.id === taskId);
     if (!item) throw Error("missing reviewer claim");
     const outcome = await job.run(item);
@@ -4326,16 +4360,16 @@ describePostgres("account Git PAT authority races", () => {
         },
       })
       .where(eq(projectGitRemotes.id, remoteId));
-    return (id: number, head = sha) => {
+    return (id: number, head = sha, branchOnly = false) => {
       const delivery = "pipeline-" + id;
       const body = JSON.stringify({
         project_id: 41,
         project: { id: 41, web_url: GITLAB_REPO },
         object_kind: "pipeline",
-        merge_request: { iid: 7, id: 501, target_project_id: 41 },
+        merge_request: branchOnly ? undefined : { iid: 7, id: 501, target_project_id: 41 },
         object_attributes: {
           id,
-          source: "merge_request_event",
+          source: branchOnly ? "push" : "merge_request_event",
           status: id === 15 ? "failed" : "success",
           sha: head,
           ref: "b1",
@@ -4423,7 +4457,7 @@ describePostgres("account Git PAT authority races", () => {
           expect(await pipelineIds(await b.run())).toEqual(["14", "15", "16"]);
         }
         expect((await send(id)).status).toBe(200);
-        await recoverMachineFacts(a.db);
+        expect(await machineTick("facts")).not.toHaveLength(0);
         for (const { f, attempt, poll, view } of owners) {
           if (f === a) expect(await pollRequest(reader.db, poll)).toBe(true);
           expect(await attempt.ready()).toBe(false);
@@ -7623,7 +7657,42 @@ describePostgres("account Git PAT authority races", () => {
     const next = later;
     f.hooks.advance = next;
     await machine().committed(f.taskId);
-    await machine().drain();
+    const requests = () =>
+      writer.query(
+        `select d.id, d.status, i.payload->>'sha' sha from integration_inbox i
+      join integration_inbox_deliveries d on d.inbox_id=i.id
+      where i.connection_key='forge_machine:request:v1' and i.task_id=$1`,
+        [f.taskId],
+      );
+    const original = await requests();
+    expect(original).toMatchObject([{ status: "pending", sha }]);
+    // A sequence witnesses the attempted demand even when the transaction aborts.
+    await writer.query(`create sequence demand_attempt;
+      create function reject_demand() returns trigger language plpgsql as $$
+      begin perform nextval('demand_attempt'); raise exception 'reject CI demand'; end $$;
+      create trigger reject_demand before insert on forge_ci_head_states
+      for each row when (new.head_sha='${next}') execute function reject_demand()`);
+    const job = createForgeMachineJobs(reader.db, machine()).jobs.find(
+      (j) => j.name === "forge-pinned-delivery",
+    );
+    if (!job) throw Error("missing delivery job");
+    const [item] = await job.claim(reader.db, { limit: 1 });
+    if (!item) throw Error("missing request");
+    expect(await executeMachine(job, item)).toHaveProperty("retryable");
+    expect(await writer.query("select is_called from demand_attempt")).toEqual([
+      { is_called: true },
+    ]);
+    expect(await f.pr()).toMatchObject({ headSha: sha });
+    expect(await requests()).toEqual(original);
+    expect((await f.db.select().from(heads)).map((r) => r.headSha)).not.toContain(next);
+    await writer.query(
+      "drop trigger reject_demand on forge_ci_head_states;drop function reject_demand();drop sequence demand_attempt",
+    );
+    await writer.query(
+      "update integration_inbox_deliveries set due_at=to_timestamp(1) where id=$1",
+      [item.id],
+    );
+    expect(await machineTick("delivery")).toHaveLength(1);
     expect(await f.pr()).toMatchObject({ headSha: next });
     expect(await f.pr(f.sibling)).toMatchObject({ headSha: sha });
     expect(await f.db.select().from(resultAttemptPublications)).toMatchObject([
@@ -8278,6 +8347,7 @@ describePostgres("account Git PAT authority races", () => {
           .deleteForAccount({ accountId, id: a.projectId });
       const uncertain = mode === "started" || mode === "dropped";
       expect((await remove()).status).toBe(uncertain ? "deleting" : "deleted");
+      if (!uncertain) expect(await read()).toMatchObject({ status: "pending", dueAt: null });
       const other = await sendMachineInput(b, second);
       await b.db.transaction((tx) =>
         settleTransportReceipt(tx, {
@@ -8521,6 +8591,1454 @@ describePostgres("account Git PAT authority races", () => {
       ]);
     },
   );
+
+  it("bounded Forge reached access refusal exposes account-wide propagation cost", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture();
+    await writer.query("update forge_ci_head_states set due_at=to_timestamp(1)");
+    const { instrumentPostgresPool } = await import("../helpers/postgres");
+    const recorder = instrumentPostgresPool(reader.db.$client, {
+      captureParameters: (q) =>
+        /AS id FROM "forge_ci_head_states".*account_id.*IS NOT NULL OR/i.test(q),
+    });
+    f.replies.push(denied);
+    try {
+      recorder.start();
+      expect(await machineTick("ci")).toHaveLength(1);
+      expect(await f.read()).toMatchObject({ retryLastError: "external_cause_blocked" });
+    } finally {
+      recorder.stop();
+      recorder.restore();
+    }
+    const query = recorder.queries.find((q) =>
+      /AS id FROM "forge_ci_head_states".*account_id.*IS NOT NULL OR/i.test(q.sql),
+    );
+    if (!query) throw Error("missing access propagation");
+    for (const size of [100, 10000]) {
+      await writer.query(
+        `insert into forge_ci_head_states(account_id,provider,host,forge_repo_id,head_sha,authority,project_ids,due_at)
+      select account_id,provider,host,'other-'||n,head_sha,jsonb_set(authority,'{repository,id}',to_jsonb('other-'||n)),project_ids,now()
+      from forge_ci_head_states cross join generate_series(1,$1::int)n where id=$2 on conflict do nothing`,
+        [size, f.id],
+      );
+      await writer.query("analyze forge_ci_head_states");
+      const [row] = await writer.query<import("../helpers/postgres-plan").ExplainRow>(
+        "explain (analyze,buffers,format json) " + query.sql,
+        query.parameters,
+      );
+      // Diagnostic, not a budget: one returned ID invokes a full owner recheck.
+      console.info("Forge propagation", {
+        size,
+        owners: row?.["QUERY PLAN"][0]?.Plan["Actual Rows"],
+      });
+      expect(row?.["QUERY PLAN"][0]?.Plan).toBeDefined();
+    }
+  });
+  it.each([100, 10000])(
+    "bounded Forge no-hint sibling recovery among %i blocked heads",
+    async (size) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const a = await pinnedFixture();
+      const b = await pinnedFixture("github", { otherToken: true });
+      const { row } = await snapshot(b.baseline.integrationId);
+      if (!row) throw Error("missing reader");
+      await b.db
+        .update(accountIntegrations)
+        .set({
+          config: { ...gitPatConfigSchema.parse(row.config), expiresAt: new Date(0).toISOString() },
+        })
+        .where(eq(accountIntegrations.id, row.id));
+      b.replies.push(denied);
+      expect(await b.run()).toMatchObject({
+        retryLastError: "external_cause_blocked",
+        dueAt: null,
+      });
+      const blocked = await a.read();
+      await writer.query(
+        `insert into forge_ci_head_states(account_id,provider,host,forge_repo_id,head_sha,authority,project_ids,retry_last_error,retry_gave_up_at)
+    select account_id,provider,host,'other-'||n,md5(n::text)||'12345678',authority,project_ids,retry_last_error,retry_gave_up_at from forge_ci_head_states cross join generate_series(1,$1::int)n where id=$2`,
+        [size, blocked.id],
+      );
+      await writer.query(
+        "create index probe_blocked_repo on forge_ci_head_states(account_id,provider,host,forge_repo_id,id) where retry_last_error='external_cause_blocked' and due_at is null and claim_token is null; analyze forge_ci_head_states",
+      );
+      expect(await machineTick("ci")).toEqual([]);
+      const api = createForgeMachineJobs(b.db, machine());
+      const cost = await machinePlans(writer, () =>
+        b.db.transaction(async (tx) => {
+          await tx
+            .update(accountIntegrations)
+            .set({ config: row.config })
+            .where(eq(accountIntegrations.id, row.id));
+          await api.accessChanged(tx, blocked);
+        }),
+      );
+      expect(cost.blocked).toBeLessThan(200);
+      expect((await b.read()).dueAt).not.toBeNull();
+      expect(await machineTick("ci")).toHaveLength(1);
+      expect(await a.read()).toMatchObject({ inventoryStatus: "passed" });
+      expect(
+        (await b.db.select().from(externalFailureCauses)).some((c) => c.blockedAt !== null),
+      ).toBe(true);
+    },
+  );
+
+  it.each(
+    [100, 10000].flatMap((size) => [
+      { size, probes: false },
+      { size, probes: true },
+    ]),
+  )(
+    "bounded Forge reached CI FIFO, push, hints and expiry over $size unrelated rows (probes: $probes)",
+    async ({ size, probes }) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const f = await pinnedFixture();
+      await f.activate();
+      await f.attempt();
+      await f.push(sha);
+      await writer.query(
+        `insert into git_push_requests(id,task_id,project_id,coordinator_agent_id,runtime_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,timeout_seconds,state,head_sha,deadline_at,completed_at,created_at)
+    select 'earlier-'||n,task_id,project_id,coordinator_agent_id,runtime_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,timeout_seconds,state,md5(n::text)||'12345678',deadline_at,completed_at,to_timestamp(0)
+    from git_push_requests cross join generate_series(1,$1::int)n where task_id=$2`,
+        [size, f.taskId],
+      );
+      await machineHistory(writer, accountId, size);
+      // These inputs are already owned by other coordinators. They remain pending
+      // for FIFO and retention but cannot compete for delivery slots.
+      await writer.query(
+        `with handed_off as (
+        insert into integration_inbox(account_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at,created_at)
+        select $1,'github','forge_machine:ci:v1',n::text,'hash','provider_state_fact','forge_machine:ci:v1','{}','{}','{}',
+        jsonb_build_object('frozen',jsonb_build_object('mode','pinned_machine','head','other-'||n,'recipients',jsonb_build_array(
+        jsonb_build_object('taskId','unrelated-'||n,'inputId','queued-'||n,'disposition','pending')))),now(),to_timestamp(1)
+        from generate_series(1,$2::int)n returning id,account_id)
+        insert into integration_inbox_deliveries(account_id,inbox_id,due_at)
+        select account_id,id,null from handed_off`,
+        [accountId, size],
+      );
+      await writer.query(
+        "analyze git_push_requests;analyze integration_inbox;analyze integration_inbox_deliveries",
+      );
+      const head = await f.read();
+      async function probe() {
+        const { lockedCiTask } = await import("@/server/integrations/forge/ci-pinned-owners");
+        await reader.db.transaction(async (tx) => {
+          expect(await lockedCiTask(tx, f.taskId, sha)).toBeTruthy();
+          expect(await signedHints(tx, { ...head, provider: "gitlab" })).toEqual([]);
+        });
+      }
+      if (probes) await writer.query(machineProbes);
+      await writer.query("update forge_ci_head_states set due_at=to_timestamp(1)");
+      f.replies.push(inventory("failure"));
+      const visits = await machinePlans(reader, async () => {
+        await probe();
+        expect(await machineTick("ci")).toHaveLength(1);
+        expect(await machineTick("delivery")).toHaveLength(1);
+        expect(await machineTick("delivery")).toHaveLength(0);
+        await writer.query(
+          "update task_states set phase='closed', outcome='abandoned',closure_cause='user',finished_at=now() where task_id=$1",
+          [f.taskId],
+        );
+        const { sql } = await import("drizzle-orm");
+        await reader.db.transaction((tx) =>
+          machine().expireHead(
+            tx,
+            { keys: [f.id], created: "2001-01-01" },
+            {
+              now: sql`clock_timestamp()`,
+              lock: () => Promise.resolve(true),
+              delete: () => Promise.resolve(false),
+            },
+          ),
+        );
+      });
+      console.info("Forge CI plans", { size, probes, visits });
+      for (const key of ["fifo", "hints", "push", "expiry"]) {
+        expect(visits[key], key).toBeDefined();
+        if (probes && size > 100) expect(visits[key], key).toBeLessThan(200);
+      }
+    },
+    60000,
+  );
+
+  it.each(
+    [100, 10000].flatMap((size) => [
+      { size, provider: "github" as const, designated: false },
+      { size, provider: "gitlab" as const, designated: false },
+      { size, provider: "gitlab" as const, designated: true },
+    ]),
+  )(
+    "bounded Forge retries only the failed $provider poll with $size retained requests (past designations: $designated)",
+    async ({ size, provider, designated }) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const f = await pinnedFixture(provider);
+      if (designated) await f.attempt();
+      const id = await armFixtureRequest(f);
+      await writer.query(
+        `with history as (
+      insert into integration_inbox(account_id,task_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+      select i.account_id,i.task_id,i.provider,i.connection_key,'past-'||n,i.payload_hash,i.event_class,i.event_type,i.actor,i.envelope,
+        case when $3 then i.payload || jsonb_build_object('artifactId',null,'designationId','old-'||n)
+        else jsonb_set(i.payload,'{sha}',to_jsonb(md5(n::text)||'12345678')) end,i.access_target,i.received_at
+      from integration_inbox i join integration_inbox_deliveries d on d.inbox_id=i.id
+      cross join generate_series(1,$2::int)n where d.id=$1 returning id,account_id,task_id)
+      insert into integration_inbox_deliveries(inbox_id,account_id,task_id,status,decision,settled_at,due_at)
+      select id,account_id,task_id,'settled','ignored',now(),null from history`,
+        [id, size, designated],
+      );
+      await writer.query("analyze integration_inbox;analyze integration_inbox_deliveries");
+      const job = createForgeMachineJobs(reader.db, machine()).jobs.find(
+        (j) => j.name === "forge-pinned-delivery",
+      );
+      if (!job) throw Error("missing delivery job");
+      const [item] = await job.claim(reader.db, { limit: 1 });
+      if (!item || item.id !== id) throw Error("missing request");
+      f.hooks.before = () => Promise.reject(Error("request unavailable"));
+      const { instrumentPostgresPool } = await import("../helpers/postgres");
+      const writes = (q: string) => /^update "integration_inbox(_deliveries)?"/i.test(q);
+      const card = (q: string) => q.includes("FROM integration_inbox req");
+      const recorder = instrumentPostgresPool(reader.db.$client, {
+        captureParameters: (q) => writes(q) || card(q),
+      });
+      try {
+        recorder.start();
+        expect(await executeMachine(job, item)).toHaveProperty("retryable");
+      } finally {
+        recorder.stop();
+        recorder.restore();
+      }
+      expect(
+        await writer.query(
+          "select status,claim_token,due_at>now() as retry from integration_inbox_deliveries where id=$1",
+          [id],
+        ),
+      ).toEqual([{ status: "pending", claim_token: null, retry: true }]);
+      const changes = recorder.queries.filter((q) => writes(q.sql));
+      expect(changes.some((q) => q.sql.includes("gitlabCiProof"))).toBe(false);
+      const retirement = changes.find((q) =>
+        q.sql.includes("EXISTS (SELECT 1 FROM integration_inbox i"),
+      );
+      if (!retirement) throw Error("missing selected retirement check");
+      const { nodes } = await import("../helpers/postgres-plan");
+      const [plan] = await writer.query<import("../helpers/postgres-plan").ExplainRow>(
+        "explain (analyze,buffers,format json) " + retirement.sql,
+        retirement.parameters,
+      );
+      const root = plan?.["QUERY PLAN"][0]?.Plan;
+      if (!root) throw Error("missing retirement plan");
+      const visits = nodes(root)
+        .filter((n) => n["Relation Name"]?.startsWith("integration_inbox"))
+        .reduce(
+          (sum, n) =>
+            sum + (n["Actual Rows"] + (n["Rows Removed by Filter"] ?? 0)) * n["Actual Loops"],
+          0,
+        );
+      console.info("Forge selected retirement", { size, visits });
+      expect(visits).toBeLessThan(10);
+      const handoff = recorder.queries.find((q) => card(q.sql));
+      if (!handoff) throw Error("missing handoff recomputation");
+      await probeRequestCard(writer, handoff, { size, provider, designated });
+    },
+  );
+
+  it("bounded Forge a slow request read leaves capacity for an expired sibling", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const a = await pinnedFixture();
+    const b = await pinnedFixture("github", { otherToken: true });
+    const old = await armFixtureRequest(a);
+    const later = await armFixtureRequest(b);
+    await writer.query(
+      "update integration_inbox_deliveries set due_at=null,claim_token=gen_random_uuid(),claim_until=to_timestamp(1) where id=$1",
+      [later],
+    );
+    const gate = makeGate();
+    b.hooks.before = async () => {
+      b.hooks.before = undefined;
+      gate.arrive();
+      await gate.released;
+    };
+    const pending = machineTick("delivery");
+    try {
+      await awaitGateBeforeSettle(gate, pending, "first request");
+      expect(await machineTick("deliveryLease")).toMatchObject([{ id: later }]);
+      expect(b.sends).toEqual(["getPullRequest"]);
+    } finally {
+      gate.release();
+      expect(await pending).toMatchObject([{ id: old }]);
+    }
+    expect(b.sends).toEqual(["getPullRequest", "getPullRequest"]);
+    expect(await machineTick("deliveryLease")).toHaveLength(0);
+  });
+
+  it.each([100, 10000])(
+    "bounded Forge shared due range advances through %i foreign ready rows",
+    async (size) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const f = await pinnedFixture();
+      const id = await armFixtureRequest(f);
+      await writer.query(
+        "update integration_inbox_deliveries set due_at=to_timestamp(2) where id=$1",
+        [id],
+      );
+      await writer.query(
+        `with foreign_ready as (
+    insert into integration_inbox(account_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+    select $1,'fixture','foreign',n::text,'hash','fresh','other','{}','{}','{}','{}',now() from generate_series(1,$2::int)n returning id,account_id,occurrence_id)
+    insert into integration_inbox_deliveries(account_id,inbox_id,due_at)
+    select account_id,id,to_timestamp(case when occurrence_id::int<=$2/2 then 1 else 3 end) from foreign_ready`,
+        [accountId, size],
+      );
+      await writer.query("analyze integration_inbox;analyze integration_inbox_deliveries");
+      const api = createForgeMachineJobs(reader.db, machine());
+      const job = api.jobs.find((j) => j.name === "forge-pinned-delivery");
+      if (!job) throw Error("missing job");
+      for (let i = 0; i <= Math.floor(size / 64); i++) {
+        const rows = await job.claim(reader.db, { limit: 1 });
+        if (!rows.length) {
+          expect(i).toBeLessThan(Math.floor(size / 64));
+          continue;
+        }
+        expect(rows).toMatchObject([{ id }]);
+        console.info("Forge mixed ready range", { size, polls: i + 1 });
+        break;
+      }
+      api.committed("delivery", id);
+      const [item] = await job.claim(reader.db, { limit: 4 });
+      if (!item) throw Error("missed hint");
+      expect(item.id).toBe(id);
+      expect(await executeMachine(job, item)).toEqual({ next: null });
+      expect(f.sends).toEqual(["getPullRequest"]);
+    },
+    60000,
+  );
+  it("bounded Forge reoffers a deferred CI read after claim outside both busy windows", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture();
+    await writer.query("update forge_ci_head_states set due_at=to_timestamp(5)");
+    await writer.query(
+      `insert into forge_ci_head_states(account_id,provider,host,forge_repo_id,head_sha,authority,project_ids,due_at)
+      select account_id,provider,host,forge_repo_id,md5(n::text)||'12345678',authority,project_ids,to_timestamp(case when n<=50 then 1 else 9 end)
+      from forge_ci_head_states cross join generate_series(1,100)n where id=$1`,
+      [f.id],
+    );
+    const m = machine();
+    const api = createForgeMachineJobs(reader.db, m);
+    const job = api.jobs.find((j) => j.name === "forge-pinned-ci");
+    if (!job) throw Error("ci job");
+    api.committed("ci", f.id);
+    const [item] = await job.claim(reader.db, { limit: 1 });
+    if (!item) throw Error("hint");
+    expect(item).toMatchObject({ id: f.id, source: "hint" });
+    const run = m.ci.run;
+    vi.spyOn(m.ci, "run").mockImplementationOnce(async (c, scheduled) => {
+      expect((await f.read()).claimToken).toBeTruthy();
+      await holder.query("begin");
+      try {
+        await holder.query("select id from account_integrations where id=$1 for update", [
+          f.baseline.integrationId,
+        ]);
+        return await run(c, scheduled);
+      } finally {
+        await holder.query("rollback");
+      }
+    });
+    expect(await executeMachine(job, item)).toEqual({ next: null });
+    expect(f.sends).toEqual([]);
+    expect(await f.read()).toMatchObject({
+      claimToken: null,
+      dueAt: new Date(5000),
+      retryAttempts: 0,
+    });
+    const [retry] = await job.claim(reader.db, { limit: 1 });
+    if (!retry) throw Error("retry");
+    expect(retry).toMatchObject({ id: f.id, source: "retry" });
+    expect(await executeMachine(job, retry)).toEqual({ next: null });
+    expect(f.sends).toEqual(["readCommitChecks"]);
+    expect(await f.read()).toMatchObject({ claimToken: null, inventoryStatus: "passed" });
+  });
+
+  // Both ends of the raw lane must miss the poll, even at the first keyset page.
+  async function surroundPoll(expired: boolean) {
+    await writer.query(
+      `with edges as (
+        insert into integration_inbox(account_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+        select $1,'fixture',gen_random_uuid()::text,n::text,'hash','fresh','other','{}','{}','{}','{}',now()
+        from generate_series(1,80)n returning id,account_id,occurrence_id)
+      insert into integration_inbox_deliveries(account_id,inbox_id,due_at,claim_token,claim_until)
+      select account_id,id,${expired ? "null,gen_random_uuid(),edge" : "edge,null,null"}
+      from (select *,case when occurrence_id::int<=40 then to_timestamp(1) else now() end edge from edges) data`,
+      [accountId],
+    );
+  }
+
+  it.each(["due", "expired", "rearmed", "contended rearm"])(
+    "bounded Forge request reoffers the exact %s poll",
+    async (mode) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const f = await pinnedFixture("gitlab");
+      const id = await armFixtureRequest(f);
+      const expired = mode !== "due";
+      const rearmed = mode === "rearmed" || mode === "contended rearm";
+      const lane = expired ? "deliveryLease" : "delivery";
+      await readyPoll(id, expired);
+      const before = await pollState(id);
+      const send = await signedPipeline(f);
+      await surroundPoll(expired);
+      const api = requestJobs();
+      const job = api.job(lane);
+      api.hint(lane, id);
+      const [item] = await job.claim(reader.db, { limit: 1 });
+      if (!item) throw Error("missing poll");
+      expect(item).toMatchObject({ id, source: "hint" });
+      const dispatch = makeGate();
+      f.hooks.before = async () => {
+        f.hooks.before = undefined;
+        dispatch.arrive();
+        await dispatch.released;
+      };
+      const pending = executeMachine(job, item);
+      const armed = makeGate(),
+        retry = makeGate();
+      let handoff: Promise<void> | undefined;
+      let urgent: string | null = null;
+      try {
+        await awaitGateBeforeSettle(dispatch, pending, "dispatch");
+        const claimed = await pollState(id);
+        expect(claimed.token).toBeTruthy();
+        expect(claimed.token).not.toBe(before.token);
+        expect(claimed.due).toBeNull();
+        if (rearmed) {
+          expect((await send(15)).status).toBe(200);
+          const work = await import("@/server/integrations/forge/request-work");
+          const { recoverMachineFacts } =
+            await import("@/server/integrations/forge/staged-repository-facts");
+          const arm = work.armRequest;
+          using rearm = vi.spyOn(work, "armRequest").mockImplementation(async (...args) => {
+            const result = await arm(...args);
+            if (result === id) {
+              armed.arrive();
+              await armed.released;
+            }
+            return result;
+          });
+          handoff = recoverMachineFacts(f.db);
+          await awaitGateBeforeSettle(armed, handoff, "signed rearm");
+          expect(rearm).toHaveBeenCalled();
+          if (mode === "rearmed") {
+            armed.release();
+            await handoff;
+            urgent = (await pollState(id)).due;
+            expect(urgent).toBeTruthy();
+          }
+        }
+        await holder.query("update runtimes set status='disconnected'");
+        using pause = vi.spyOn(contentionRetryClock, "sleep").mockImplementation(() => {
+          retry.arrive();
+          return retry.released;
+        });
+        dispatch.release();
+        if (mode === "contended rearm") {
+          await awaitGateBeforeSettle(retry, pending, "restore contention");
+          expect(pause).toHaveBeenCalled();
+          armed.release();
+          await handoff;
+          const current = await pollState(id);
+          expect(current.token).toBe(claimed.token);
+          urgent = current.due;
+          expect(urgent).toBeTruthy();
+        }
+        retry.release();
+        expect(await pending).toEqual({ next: null });
+      } finally {
+        dispatch.release();
+        armed.release();
+        retry.release();
+        await Promise.allSettled([pending, handoff]);
+      }
+      expect(f.sends).toEqual([]);
+      if (rearmed) {
+        expect(await pollState(id)).toMatchObject({ token: null, lease: null, due: urgent });
+        await surroundPoll(false);
+      } else expect(await pollState(id)).toEqual(before);
+      await f.connect();
+      const target = rearmed ? api.job("delivery") : job;
+      const [next] = await target.claim(reader.db, { limit: 1 });
+      if (!next) throw Error("missed retry");
+      expect(next).toMatchObject({ id, source: "retry" });
+      expect(await executeMachine(target, next)).toEqual({ next: null });
+      expect(await pollState(id)).toMatchObject({
+        token: null,
+        lease: null,
+        future: true,
+        status: "pending",
+      });
+      expect(await target.claim(reader.db, { limit: 1 })).toEqual([]);
+      expect(f.sends).toEqual(["getPullRequest"]);
+    },
+  );
+
+  it.each([false, true])(
+    "bounded Forge request sent failure preserves signed demand: %s",
+    async (rearm) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const f = await pinnedFixture("gitlab");
+      const id = await armFixtureRequest(f);
+      const send = await signedPipeline(f);
+      f.hooks.mergeable = true;
+      expect(await machineTick("delivery")).toMatchObject([{ id }]);
+      expect((await pollState(id)).verdict).toBe("mergeable");
+      await readyPoll(id);
+      f.sends.length = 0;
+      f.hooks.requestError = "transient";
+      let urgent: string | null = null;
+      if (rearm)
+        f.hooks.after = async () => {
+          expect((await send(15)).status).toBe(200);
+          const { recoverMachineFacts } =
+            await import("@/server/integrations/forge/staged-repository-facts");
+          await recoverMachineFacts(f.db);
+          urgent = (await pollState(id)).due;
+        };
+      const job = requestJobs().job("delivery");
+      const [item] = await job.claim(reader.db, { limit: 1 });
+      if (!item) throw Error("missing poll");
+      expect(await executeMachine(job, item)).toHaveProperty("retryable");
+      expect(f.sends).toEqual(["getPullRequest"]);
+      const state = await pollState(id);
+      expect(state).toMatchObject({
+        token: null,
+        lease: null,
+        verdict: "checking",
+        future: !rearm,
+      });
+      if (rearm) {
+        expect(urgent).toBeTruthy();
+        expect(state.due).toBe(urgent);
+      }
+    },
+  );
+
+  async function pollState(id: string) {
+    const [row] = await writer.query<{
+      due: string | null;
+      token: string | null;
+      lease: string | null;
+      verdict: string;
+      observed: string | null;
+      status: string;
+      future: boolean;
+    }>(
+      `select d.due_at::text due,d.claim_token token,d.claim_until::text lease,d.status,
+        d.due_at>now() as future,i.access_target#>>'{frozen,status}' verdict,
+        i.access_target#>>'{frozen,observedAt}' observed
+      from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id where d.id=$1`,
+      [id],
+    );
+    if (!row) throw Error("missing poll");
+    return row;
+  }
+
+  async function readyPoll(id: string, expired = false) {
+    await writer.query(
+      expired
+        ? "update integration_inbox_deliveries set due_at=null,claim_token=gen_random_uuid(),claim_until=to_timestamp(5) where id=$1"
+        : "update integration_inbox_deliveries set due_at=to_timestamp(5) where id=$1",
+      [id],
+    );
+  }
+
+  function requestJobs() {
+    const api = createForgeMachineJobs(reader.db, machine());
+    function job(lane: "delivery" | "deliveryLease") {
+      const current = api.jobs.find((j) => j.name === "forge-pinned-" + lane);
+      if (!current) throw Error(lane);
+      return current;
+    }
+    return { job, hint: api.committed };
+  }
+
+  it.each(["discovery", "claim", "dispatch", "expired dispatch"])(
+    "bounded Forge request reader loss at %s preserves the reviewed card",
+    async (boundary) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const f = await pinnedFixture("gitlab");
+      await parkArtifactReview(f);
+      const id = await armFixtureRequest(f);
+      f.hooks.mergeable = true;
+      expect(await machineTick("delivery")).toMatchObject([{ id }]);
+      f.replies.push(pipeline(14));
+      await f.run();
+      const view = await watchCi(f);
+      expect((await view.fresh())?.reviewChecksPending).toBe(false);
+      f.sends.length = 0;
+      const expired = boundary === "expired dispatch";
+      const lane = expired ? "deliveryLease" : "delivery";
+      await readyPoll(id, expired);
+      const before = await pollState(id);
+      expect(before.verdict).toBe("mergeable");
+      const { row } = await snapshot(f.baseline.integrationId);
+      if (!row) throw Error("credential");
+      const expire = async () => {
+        await f.db
+          .update(accountIntegrations)
+          .set({
+            config: {
+              ...gitPatConfigSchema.parse(row.config),
+              expiresAt: new Date(0).toISOString(),
+            },
+          })
+          .where(eq(accountIntegrations.id, row.id));
+      };
+      const api = requestJobs();
+      const job = api.job(lane);
+      if (boundary === "discovery") await expire();
+      else {
+        const [item] = await job.claim(reader.db, { limit: 1 });
+        if (!item) throw Error("missing reader");
+        if (boundary === "claim") await expire();
+        else
+          f.hooks.before = async () => {
+            f.hooks.before = undefined;
+            expect((await pollState(id)).token).not.toBe(before.token);
+            await expire();
+          };
+        expect(await executeMachine(job, item)).toEqual({ next: null });
+        expect(f.hooks.before).toBeUndefined();
+      }
+      api.hint(lane, id);
+      const { instrumentPostgresPool } = await import("../helpers/postgres");
+      const recorder = instrumentPostgresPool(reader.db.$client);
+      try {
+        recorder.start();
+        expect(await job.claim(reader.db, { limit: 1 })).toEqual([]);
+      } finally {
+        recorder.stop();
+        recorder.restore();
+      }
+      expect(recorder.queries.map((q) => q.kind)).toEqual(["statement", "statement"]);
+      expect(await machineTick(lane)).toEqual([]);
+      expect(f.sends).toEqual([]);
+      expect(await pollState(id)).toEqual(before);
+      expect((await view.fresh())?.reviewChecksPending).toBe(false);
+      await f.db
+        .update(accountIntegrations)
+        .set({ config: row.config })
+        .where(eq(accountIntegrations.id, row.id));
+      expect(await machineTick(lane)).toMatchObject([{ id }]);
+      expect(f.sends).toEqual(["getPullRequest"]);
+      expect(await pollState(id)).toMatchObject({
+        token: null,
+        lease: null,
+        future: true,
+        verdict: "mergeable",
+      });
+    },
+  );
+
+  it("bounded Forge request reader hold admits a sibling and still retires obsolete ownership offline", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const a = await pinnedFixture("gitlab");
+    const id = await armFixtureRequest(a);
+    await readyPoll(id);
+    const b = await pinnedFixture("gitlab", { otherToken: true });
+    const sibling = await armFixtureRequest(b);
+    await writer.query("delete from account_integration_projects where account_integration_id=$1", [
+      a.baseline.integrationId,
+    ]);
+    const api = requestJobs();
+    api.hint("delivery", id);
+    const job = api.job("delivery");
+    const [item] = await job.claim(reader.db, { limit: 1 });
+    if (!item) throw Error("ready sibling");
+    expect(item.id).toBe(sibling);
+    expect(await executeMachine(job, item)).toEqual({ next: null });
+    expect(await machineTick("delivery")).toEqual([]);
+    await writer.query("update runtimes set status='disconnected'");
+    await writer.query("update tasks set base_branch='other' where id=$1", [a.taskId]);
+    expect(await machineTick("delivery")).toMatchObject([{ id }]);
+    expect(await pollState(id)).toMatchObject({ status: "settled", due: null });
+    expect(b.sends).toEqual(["getPullRequest"]);
+  });
+
+  it("bounded Forge request retires a changed binding at the send fence", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture("gitlab");
+    const id = await armFixtureRequest(f);
+    f.hooks.before = async () => {
+      await writer.query("update tasks set base_branch='other' where id=$1", [f.taskId]);
+    };
+    expect(await machineTick("delivery")).toMatchObject([{ id }]);
+    expect(f.sends).toEqual([]);
+    expect(await pollState(id)).toMatchObject({ status: "settled", due: null, token: null });
+  });
+
+  async function mergeableAppPoll() {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture("github", { appReader: true });
+    mockAppMint();
+    await writer.query("delete from account_integration_projects where account_integration_id=$1", [
+      f.baseline.integrationId,
+    ]);
+    const id = await armFixtureRequest(f);
+    f.hooks.mergeable = true;
+    expect(await machineTick("delivery")).toMatchObject([{ id }]);
+    f.sends.length = 0;
+    await readyPoll(id);
+    const before = await pollState(id);
+    expect(before.verdict).toBe("mergeable");
+    return { f, id, before };
+  }
+
+  it.each(["first dispatch", "401 refresh", "settlement"])(
+    "bounded Forge request App receipt contention at %s",
+    async (stage) => {
+      const { f, id, before } = await mergeableAppPoll();
+      const lockReceipt = async () => {
+        await holder.query("select id from integration_inbox_deliveries where id=$1 for update", [
+          id,
+        ]);
+      };
+      if (stage === "401 refresh") f.hooks.requestError = "unauthorized";
+      let attempts = 0;
+      f.hooks.before = async () => {
+        attempts++;
+        if (stage === "first dispatch" || (stage === "401 refresh" && attempts === 2))
+          await lockReceipt();
+      };
+      if (stage === "settlement") f.hooks.after = lockReceipt;
+
+      // Hold the real receipt until the DB-only disposition has encountered the lock.
+      const retry = makeGate();
+      using pause = vi.spyOn(contentionRetryClock, "sleep").mockImplementation(() => {
+        retry.arrive();
+        return retry.released;
+      });
+      const [start] = await writer.query<{ at: string }>("select clock_timestamp()::text as at");
+      if (!start) throw Error("missing poll start");
+      await holder.query("begin");
+      const pending = machineTick("delivery");
+      try {
+        await awaitGateBeforeSettle(retry, pending, "receipt disposition");
+        expect(pause).toHaveBeenCalledOnce();
+        expect((await pollState(id)).token).toBeTruthy();
+      } finally {
+        await holder.query("rollback");
+        retry.release();
+        await pending;
+      }
+      expect(attempts).toBe(stage === "401 refresh" ? 2 : 1);
+      const state = await pollState(id);
+      if (stage === "first dispatch") {
+        expect(f.sends).toEqual([]);
+        expect(state).toEqual(before);
+        return;
+      }
+      expect(f.sends).toEqual(["getPullRequest"]);
+      expect(state).toMatchObject({ token: null, lease: null, future: true, status: "pending" });
+      if (stage === "401 refresh") {
+        expect(state.verdict).toBe("checking");
+        expect(state.observed).toBe(before.observed);
+        expect(
+          await writer.query(
+            `select due_at - interval '30 seconds' between $2::timestamptz and clock_timestamp() as retried
+           from integration_inbox_deliveries where id=$1`,
+            [id, start.at],
+          ),
+        ).toEqual([{ retried: true }]);
+      } else {
+        expect(state.verdict).toBe("mergeable");
+        expect(state.observed).not.toBe(before.observed);
+      }
+    },
+  );
+
+  it.each(["retirement", "401"])(
+    "bounded Forge request App %s at the credential boundary",
+    async (mode) => {
+      const { f, id, before } = await mergeableAppPoll();
+      const credentials = await import("@/server/git/credentials");
+      const validate = credentials.validateGitCredentialEnvelope;
+      using check = vi.spyOn(credentials, "validateGitCredentialEnvelope");
+      if (mode === "retirement") {
+        check.mockImplementationOnce(async (db, input) => {
+          await writer.query("update account_keys set retire_requested_at=now() where id=$1", [
+            input.envelope.kid,
+          ]);
+          await validate(db, input);
+        });
+      } else {
+        f.hooks.requestError = "unauthorized";
+        f.hooks.after = async () => {
+          await writer.query(
+            "update account_integrations set access_revision=access_revision+1 where id='99'",
+          );
+        };
+      }
+      expect(await machineTick("delivery")).toMatchObject([{ id }]);
+      expect(check).toHaveBeenCalledOnce();
+      if (mode === "retirement") {
+        expect(f.sends).toEqual([]);
+        expect(await pollState(id)).toEqual(before);
+      } else {
+        expect(f.sends).toEqual(["getPullRequest"]);
+        expect(await pollState(id)).toMatchObject({
+          token: null,
+          future: true,
+          verdict: "checking",
+        });
+      }
+    },
+  );
+
+  it.each(["incompatible", "idle", "offline", "dispatch", "expired dispatch"])(
+    "bounded Forge live request yields without a capable runtime: %s",
+    async (boundary) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const f = await pinnedFixture("gitlab", { unsupported: boundary === "incompatible" });
+      const id = await armFixtureRequest(f);
+      const expired = boundary === "expired dispatch";
+      const lane = expired ? "deliveryLease" : "delivery";
+      await writer.query(
+        `update integration_inbox set access_target=jsonb_set(access_target,'{frozen,status}','"mergeable"')`,
+      );
+      if (expired)
+        await writer.query(
+          "update integration_inbox_deliveries set due_at=null,claim_token=gen_random_uuid(),claim_until=to_timestamp(1) where id=$1",
+          [id],
+        );
+      const read = () =>
+        writer.query(
+          `select d.due_at::text,d.claim_token,d.claim_until::text,i.access_target from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id where d.id=$1`,
+          [id],
+        );
+      const before = await read();
+      const api = createForgeMachineJobs(reader.db, machine());
+      api.committed(lane, id);
+      const job = api.jobs.find((j) => j.name === "forge-pinned-" + lane);
+      if (!job) throw Error(lane);
+      if (boundary === "incompatible") {
+        await f.connect([]);
+      } else {
+        const [item] = await job.claim(reader.db, { limit: 1 });
+        if (!item) throw Error("missing live request");
+        const disconnect = async () => {
+          await writer.query("update runtimes set status=$1", [
+            boundary === "idle" ? "idle" : "disconnected",
+          ]);
+        };
+        if (boundary.endsWith("dispatch")) {
+          f.hooks.before = async () => {
+            f.hooks.before = undefined;
+            expect(await read()).not.toEqual(before);
+            await disconnect();
+          };
+        } else await disconnect();
+        expect(await executeMachine(job, item)).toEqual({ next: null });
+        expect(f.hooks.before).toBeUndefined();
+      }
+      expect(await job.claim(reader.db, { limit: 1 })).toEqual([]);
+      expect(await read()).toEqual(before);
+      expect(f.sends).toEqual([]);
+      await f.connect();
+      expect(await machineTick(lane)).toMatchObject([{ id }]);
+      expect(f.sends).toEqual(["getPullRequest"]);
+      expect(await read()).not.toEqual(before);
+    },
+  );
+
+  it("bounded Forge sleepy CI preflight arms exact runtime demand and retires offline", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture("gitlab");
+    if (!f.compatible) throw Error("missing runtime");
+    const wake = async () =>
+      (
+        await reader.db.execute(
+          sql`select ${machine().demand(f.compatible ?? "", undefined, "exact")} as wake`,
+        )
+      ).rows[0]?.wake;
+    await writer.query("update runtimes set status='idle'");
+    await writer.query("update forge_ci_head_states set due_at=to_timestamp(1)");
+    expect(await wake()).not.toBe(true);
+    expect(await machineTick("ci")).toEqual([]);
+    expect(await machineTick("ciWake")).toHaveLength(1);
+    expect(await wake()).toBe(true);
+    expect(await machineTick("ciWake")).toEqual([]);
+    expect(await machineTick("ci")).toEqual([]);
+    expect(f.sends).toEqual([]);
+    await writer.query(
+      "update task_states set phase='closed',outcome='abandoned',closure_cause='user',finished_at=now() where task_id=$1",
+      [f.taskId],
+    );
+    expect(await machineTick("ciWake")).toHaveLength(1);
+    expect((await f.read()).dueAt).toBeNull();
+    expect(await wake()).not.toBe(true);
+  });
+
+  it("bounded Forge superseded signed push retires offline while a live push stays held", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture("gitlab", { pushOnly: true });
+    const send = await signedPipeline(f);
+    expect((await send(15, sha, true)).status).toBe(200);
+    const { hasPendingForgeRepositoryFacts } =
+      await import("@/server/integrations/forge/staged-repository-facts");
+    const pending = () =>
+      f.db.transaction((tx) =>
+        hasPendingForgeRepositoryFacts(tx, {
+          accountId,
+          remoteId: f.remoteId,
+          projectId: f.projectId,
+        }),
+      );
+    const snapshotFact = () =>
+      writer.query(`select access_target#>>'{frozen,machine,state}' as state,
+      access_target#>>'{frozen,machine,recipients,0,sha}' as sha,
+      access_target#>>'{frozen,completion,kind}' as completion
+      from integration_inbox where connection_key='forge_staged_fact:v1'`);
+    expect(await snapshotFact()).toEqual([{ state: "admitted", sha, completion: null }]);
+    const { row } = await snapshot(f.baseline.integrationId);
+    if (!row) throw Error("reader");
+    await f.db
+      .update(accountIntegrations)
+      .set({
+        config: { ...gitPatConfigSchema.parse(row.config), expiresAt: new Date(0).toISOString() },
+      })
+      .where(eq(accountIntegrations.id, row.id));
+    expect(await machineTick("facts")).toEqual([]);
+    expect(await pending()).toBe(true);
+    await f.push(later);
+    expect(await machineTick("facts")).toHaveLength(1);
+    expect(await snapshotFact()).toMatchObject([{ sha, completion: "handed_off" }]);
+    expect(await pending()).toBe(false);
+    expect(await machineTick("facts")).toEqual([]);
+    expect(f.sends).toEqual([]);
+  });
+
+  it("bounded Forge leaves an admitted fact idle until the original reader returns", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture("gitlab");
+    const send = await signedPipeline(f);
+    expect((await send(15)).status).toBe(200);
+    const { row } = await snapshot(f.baseline.integrationId);
+    if (!row) throw Error("missing reader");
+    await f.db
+      .update(accountIntegrations)
+      .set({
+        config: { ...gitPatConfigSchema.parse(row.config), expiresAt: new Date(0).toISOString() },
+      })
+      .where(eq(accountIntegrations.id, row.id));
+    expect(await machineTick("facts")).toEqual([]);
+    await f.db
+      .update(accountIntegrations)
+      .set({ config: row.config })
+      .where(eq(accountIntegrations.id, row.id));
+    expect(await machineTick("facts")).toHaveLength(1);
+    expect(await machineTick("facts")).toEqual([]);
+  });
+
+  it("bounded Forge keeps readerless due heads idle until grant restoration", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture();
+    const { row } = await snapshot(f.baseline.integrationId);
+    if (!row) throw Error("missing credential");
+    await writer.query("update forge_ci_head_states set due_at=to_timestamp(1)");
+    const due = await f.read();
+    await f.db
+      .update(accountIntegrations)
+      .set({
+        config: { ...gitPatConfigSchema.parse(row.config), expiresAt: new Date(0).toISOString() },
+      })
+      .where(eq(accountIntegrations.id, row.id));
+    expect(await machineTick("ci")).toEqual([]);
+    expect(await machineTick("ciWake")).toEqual([]);
+    expect(await f.read()).toEqual(due);
+    await f.db
+      .update(accountIntegrations)
+      .set({ config: row.config })
+      .where(eq(accountIntegrations.id, row.id));
+    expect(await machineTick("ci")).toHaveLength(1);
+    expect(f.sends).toEqual(["readCommitChecks"]);
+  });
+
+  it.each([false, true])(
+    "bounded Forge sleeping request yields including hints (expired: %s)",
+    async (expired) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const f = await pinnedFixture("gitlab");
+      const id = await armFixtureRequest(f);
+      if (expired)
+        await writer.query(
+          "update integration_inbox_deliveries set due_at=null,claim_token=gen_random_uuid(),claim_until=to_timestamp(1) where id=$1",
+          [id],
+        );
+      const read = () =>
+        writer.query(
+          "select d.*,i.access_target from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id where d.id=$1",
+          [id],
+        );
+      const before = await read();
+      await writer.query("update runtimes set status='idle'");
+      const lane = expired ? "deliveryLease" : "delivery";
+      const api = createForgeMachineJobs(reader.db, machine());
+      api.committed(lane, id);
+      expect(
+        await api.jobs
+          .find((j) => j.name === "forge-pinned-" + lane)
+          ?.claim(reader.db, { limit: 4 }),
+      ).toEqual([]);
+      expect(await read()).toEqual(before);
+      expect(f.sends).toEqual([]);
+      await writer.query("update runtimes set status='connected' where id=$1", [f.compatible]);
+      expect(await machineTick(lane)).toHaveLength(1);
+      expect(f.sends).toEqual(["getPullRequest"]);
+    },
+  );
+
+  it("bounded Forge requests skip older sleeping GitLab work without hiding obsolete cleanup", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const sleeping = await pinnedFixture("gitlab");
+    const id = await armFixtureRequest(sleeping);
+    await writer.query("update runtimes set status='idle'");
+    await sleeping.connect([]);
+    const ready = await pinnedFixture();
+    const healthy = await armFixtureRequest(ready);
+    await writer.query(
+      `with held as (
+      insert into integration_inbox(account_id,task_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+      select i.account_id,i.task_id,i.provider,i.connection_key,'sleep-'||n,i.payload_hash,i.event_class,i.event_type,i.actor,i.envelope,i.payload,i.access_target,i.received_at
+      from integration_inbox i join integration_inbox_deliveries d on d.inbox_id=i.id
+      cross join generate_series(1,6)n where d.id=$1 returning id,account_id,task_id)
+      insert into integration_inbox_deliveries(inbox_id,account_id,task_id,due_at)
+      select id,account_id,task_id,to_timestamp(1) from held`,
+      [id],
+    );
+    expect(await machineTick("delivery")).toMatchObject([{ id: healthy }]);
+    expect(ready.sends).toEqual(["getPullRequest"]);
+    await writer.query(
+      "update task_states set phase='closed',outcome='abandoned',closure_cause='user',finished_at=now() where task_id=$1",
+      [sleeping.taskId],
+    );
+    expect(await machineTick("delivery")).toHaveLength(4);
+    expect(ready.sends).toEqual(["getPullRequest"]);
+  });
+
+  it("bounded Forge batches 96 held remotes across windows and shared readers", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture();
+    await writer.query("update forge_ci_head_states set due_at=now()+interval '1 hour'");
+    const projects: string[] = [];
+    for (let n = 1; n <= 96; n++) {
+      const task = await scaffoldTask(f.db, { accountId, userId: actorUserId, withWorker: false });
+      projects.push(task.projectId);
+      const remote = randomUUID();
+      await writer.query(
+        `insert into project_git_remotes(id,account_id,project_id,name,repo_url,repo_url_key,default_branch,git_provider,origin,state,forge_repo_id)
+        select $1,account_id,$2,name,repo_url,repo_url_key,default_branch,git_provider,origin,state,forge_repo_id from project_git_remotes where id=$3`,
+        [remote, task.projectId, f.remoteId],
+      );
+      await writer.query("update tasks set remote_id=$1,base_branch='main' where id=$2", [
+        remote,
+        task.taskId,
+      ]);
+      const head = String(n).padStart(40, "0");
+      await writer.query(
+        `insert into artifacts(id,task_id,project_id,type,seq,pr_url,pr_number,ref_data)
+        select $1,$2,$3,type,1,pr_url,pr_number,jsonb_set(ref_data,'{headSha}',to_jsonb($4::text)) from artifacts where id=$5`,
+        [randomUUID(), task.taskId, task.projectId, head, f.artifactId],
+      );
+      await writer.query(
+        `insert into forge_ci_head_states(account_id,provider,host,forge_repo_id,head_sha,authority,project_ids,due_at)
+        select account_id,provider,host,forge_repo_id,$1,authority,array[$2::text],to_timestamp($3) from forge_ci_head_states where id=$4`,
+        [head, task.projectId, n, f.id],
+      );
+    }
+    await writer.query(
+      "analyze tasks;analyze task_states;analyze projects;analyze secrets;analyze project_git_remotes;analyze artifacts;analyze forge_ci_head_states",
+    );
+    const { instrumentPostgresPool } = await import("../helpers/postgres");
+    const { nodes } = await import("../helpers/postgres-plan");
+    const newJob = () => {
+      const job = createForgeMachineJobs(reader.db, machine()).jobs.find(
+        (j) => j.name === "forge-pinned-ci",
+      );
+      if (!job) throw Error("ci job");
+      return job;
+    };
+    async function probe(job: ReturnType<typeof newJob>, kind: string) {
+      const recorder = instrumentPostgresPool(reader.db.$client, { captureParameters: () => true });
+      recorder.start();
+      const items = await job.claim(reader.db, { limit: 4 }).finally(() => {
+        recorder.stop();
+        recorder.restore();
+      });
+      expect(recorder.queries.map((q) => q.kind)).toEqual(["statement", "statement"]);
+      const [batch] = recorder.queries.filter((q) => q.sql.includes("WITH targets AS"));
+      const refs = batch?.parameters?.[0];
+      if (typeof refs !== "string") throw Error("reader batch");
+      const count = Number(
+        (await writer.query<{ n: number }>("select jsonb_array_length($1::jsonb) n", [refs]))[0]?.n,
+      );
+      expect(count).toBe(kind === "sparse" ? 97 : 96);
+      const plans = [];
+      for (const q of recorder.queries) {
+        const [p] = await writer.query<import("../helpers/postgres-plan").ExplainRow>(
+          "explain (analyze,buffers,format json) " + q.sql,
+          q.parameters,
+        );
+        const plan = p?.["QUERY PLAN"][0]?.Plan;
+        if (!plan) throw Error("missing probe");
+        const visits = nodes(plan)
+          .filter((n) => n["Relation Name"] ?? n["Index Name"])
+          .reduce(
+            (sum, n) =>
+              sum +
+              (n["Actual Rows"] +
+                (n["Rows Removed by Filter"] ?? 0) +
+                (n["Rows Removed by Index Recheck"] ?? 0)) *
+                n["Actual Loops"],
+            0,
+          );
+        const repeated = nodes(plan)
+          .filter(
+            (n) =>
+              n["Relation Name"] &&
+              n["Actual Loops"] * (n["Actual Rows"] + (n["Rows Removed by Filter"] ?? 0)) >
+                count * 2,
+          )
+          .map((n) => ({
+            table: n["Relation Name"],
+            index: n["Index Name"],
+            loops: n["Actual Loops"],
+            removed: n["Rows Removed by Filter"],
+          }));
+        plans.push({
+          repeated,
+          visits,
+          rows: plan["Actual Rows"],
+          buffers: plan["Shared Hit Blocks"] + plan["Shared Read Blocks"],
+        });
+      }
+      console.info("Forge reader batch", JSON.stringify({ kind, count, plans }));
+      return items;
+    }
+    const job = newJob();
+    expect(await job.claim(reader.db, { limit: 4 })).toEqual([]);
+    expect(await probe(job, "windows")).toEqual([]);
+    await writer.query("update forge_ci_head_states set due_at=null where id<>$1", [f.id]);
+    await writer.query(
+      "update artifacts set ref_data=jsonb_set(ref_data,'{headSha}',to_jsonb($1::text)) where project_id<>$2",
+      [sha, f.projectId],
+    );
+    await writer.query(
+      "update forge_ci_head_states set due_at=to_timestamp(1),project_ids=array(select jsonb_array_elements_text($2::jsonb)) where id=$1",
+      [f.id, JSON.stringify(projects)],
+    );
+    await writer.query("analyze artifacts; analyze forge_ci_head_states");
+    expect(await probe(newJob(), "shared")).toEqual([]);
+    await writer.query(
+      "update forge_ci_head_states set project_ids=array_append(project_ids,$2) where id=$1",
+      [f.id, f.projectId],
+    );
+    const fresh = newJob();
+    const [item] = await probe(fresh, "sparse");
+    if (!item || item.id !== f.id) throw Error("missing sparse reader");
+    const locked = instrumentPostgresPool(reader.db.$client);
+    try {
+      locked.start();
+      expect(await executeMachine(fresh, item)).toEqual({ next: null });
+    } finally {
+      locked.stop();
+      locked.restore();
+    }
+    console.info(
+      "Forge final readers",
+      JSON.stringify({
+        statements: locked.queries.filter((q) => q.kind === "statement").length,
+        authority: locked.queries.filter((q) => q.sql.includes("WITH targets AS")).length,
+      }),
+    );
+    expect(f.sends).toEqual(["readCommitChecks"]);
+    expect(await f.read()).toMatchObject({ claimToken: null, inventoryStatus: "passed" });
+  }, 120000);
+
+  it.each([100, 10000])(
+    "bounded Forge parked discovery ignores %i serving accounts without heads",
+    async (size) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const f = await pinnedFixture("gitlab");
+      await writer.query(
+        `insert into accounts(id,slug,created_at) select 'aaa-'||n,'aaa-'||n,now() from generate_series(1,$1::int)n`,
+        [size],
+      );
+      await writer.query(
+        `insert into runtimes(id,account_id,name,api_key_hash,status,capabilities)
+      select 'rt-'||n,'aaa-'||n,'test','hash-'||n,'idle',capabilities from runtimes cross join generate_series(1,$1::int)n where id=$2`,
+        [size, f.compatible],
+      );
+      await writer.query("analyze runtimes;analyze forge_ci_head_states");
+      const idle = await machinePlans(reader, async () => {
+        expect(await machineTick("parked")).toEqual([]);
+      });
+      await writer.query(
+        "update forge_ci_head_states set due_at=null,runtime_unplaceable_since=now()",
+      );
+      const sample = await machinePlans(reader, async () => {
+        const api = createForgeMachineJobs(reader.db, machine());
+        api.reconnect(accountId);
+        expect(
+          await api.jobs
+            .find((j) => j.name === "forge-pinned-parked")
+            ?.claim(reader.db, { limit: 1 }),
+        ).toMatchObject([{ id: f.id, source: "hint" }]);
+      });
+      const sparse = await machinePlans(reader, async () => {
+        expect(await machineTick("parked")).toMatchObject([{ id: f.id }]);
+      });
+      console.info("Forge serving skew", JSON.stringify({ size, idle, sample, sparse }));
+      expect(f.sends).toContain("readCommitChecks");
+      if (size > 100)
+        for (const visits of [idle, sample, sparse]) expect(visits.discovery).toBeLessThan(200);
+      if (size === 10000) {
+        // Both sides dense and disjoint: neither list is an ordinary wake.
+        // Transition the sole matching account durably, drop all hints and
+        // construct a new scheduler against the committed state.
+        await writer.query(
+          "update forge_ci_head_states set due_at=null,runtime_unplaceable_since=now()",
+        );
+        await writer.query(
+          `insert into accounts(id,slug,created_at) select 'absent-'||n,'absent-'||n,now() from generate_series(1,10000)n`,
+        );
+        await writer.query(
+          `insert into forge_ci_head_states(account_id,provider,host,forge_repo_id,head_sha,authority,project_ids,runtime_unplaceable_since)
+        select 'absent-'||n,provider,host,forge_repo_id,md5(n::text)||'12345678',authority,project_ids,now()
+        from forge_ci_head_states cross join generate_series(1,10000)n where id=$1`,
+          [f.id],
+        );
+        await writer.query("update runtimes set status='disconnected' where account_id=$1", [
+          accountId,
+        ]);
+        await writer.query("analyze forge_ci_head_states;analyze runtimes");
+        const api = createForgeMachineJobs(reader.db, machine());
+        const mixed = await machinePlans(reader, async () => {
+          expect(await machineTick("parked")).toEqual([]);
+          await reader.db.transaction(async (tx) => {
+            await tx.execute(sql`update runtimes set status='connected' where id=${f.compatible}`);
+            await api.placeable(tx, accountId);
+          });
+        });
+        console.info("Forge mixed placement", JSON.stringify(mixed));
+        expect(mixed.placement).toBeLessThan(10);
+        expect(mixed.discovery).toBeLessThan(200);
+        expect((await f.read()).dueAt).not.toBeNull();
+        expect(await machineTick("ci")).toMatchObject([{ id: f.id }]);
+        expect(f.sends.filter((op) => op === "readCommitChecks")).toHaveLength(2);
+      }
+    },
+  );
+
+  it("bounded Forge parked CI finds the connected account among 10k unplaceable heads", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture("gitlab");
+    await writer.query(
+      "update forge_ci_head_states set due_at=null,runtime_unplaceable_since=now()",
+    );
+    await writer.query(
+      `insert into accounts(id,slug,created_at) select v,v,now() from (values('aaa'),('zzz')) a(v)`,
+    );
+    await writer.query(
+      `insert into forge_ci_head_states(account_id,provider,host,forge_repo_id,head_sha,authority,project_ids,runtime_unplaceable_since)
+      select case when n<=5000 then 'aaa' else 'zzz' end,provider,host,forge_repo_id,md5(n::text)||'12345678',authority,project_ids,now()
+      from forge_ci_head_states cross join generate_series(1,10000)n where id=$1`,
+      [f.id],
+    );
+    await writer.query("analyze forge_ci_head_states;analyze runtimes");
+    const cost = await machinePlans(reader, async () => {
+      expect(await machineTick("parked")).toMatchObject([{ id: f.id }]);
+    });
+    for (const owner of ["aaa", "zzz"]) {
+      const { runtimeId } = await createTestRuntime(f.db, { accountId: owner });
+      await writer.query("update runtimes set status='idle',capabilities='{}' where id=$1", [
+        runtimeId,
+      ]);
+    }
+    const idle = async () => {
+      expect(await machineTick("parked")).toEqual([]);
+    };
+    const incompatible = await machinePlans(reader, idle);
+    await writer.query(`create index probe_parked_github on forge_ci_head_states(account_id,id)
+      where runtime_unplaceable_since is not null and due_at is null and claim_token is null and retry_gave_up_at is null and provider='github';
+      analyze forge_ci_head_states;analyze runtimes`);
+    const selective = await machinePlans(reader, idle);
+    expect(selective.discovery).toBeLessThan(200);
+    console.info("Forge parked", { cost, incompatible, selective });
+    expect(cost.discovery).toBeLessThan(200);
+    expect(f.sends).toContain("readCommitChecks");
+  });
+
+  it.each([100, 10000])(
+    "bounded Forge GitLab proof and episode seeks with %i retained designations",
+    async (size) => {
+      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+      const f = await pinnedFixture("gitlab");
+      await f.activate();
+      const { publication } = await f.attempt();
+      const request = await armFixtureRequest(f);
+      await writer.query(
+        `with src as (
+      insert into integration_inbox(account_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
+      values($1,'gitlab','source','trigger','hash','provider_state_fact','gitlab.mr','{}','{}','{"target":{"number":7}}','{}',now()) returning id,account_id),
+      link as (insert into integration_inbox_deliveries(inbox_id,account_id,task_id,status,decision,settled_at,due_at)
+        select id,account_id,$2,'settled','created',now(),null from src returning id)
+      update tasks set inbox_delivery_id=link.id,code_target_remote_head_sha=$3,
+        code_target=jsonb_build_object('kind','trigger_pr_head','branch','b1','baseBranch','main','initialHeadSha',$3::text,
+        'repository',jsonb_build_object('provider','gitlab','forgeRepoId','41','repoUrl',$4::text)) from link where tasks.id=$2`,
+        [accountId, f.taskId, sha, GITLAB_REPO],
+      );
+      await writer.query(
+        `update integration_inbox i set payload=i.payload || jsonb_build_object('artifactId',null,'designationId',$2::text)
+      from integration_inbox_deliveries d where d.id=$1 and d.inbox_id=i.id`,
+        [request, publication.id],
+      );
+      await writer.query(
+        "update integration_inbox_deliveries set due_at=now()+interval '1 hour' where id=$1",
+        [request],
+      );
+      await writer.query("update forge_ci_head_states set due_at=to_timestamp(1)");
+      f.hooks.failedMr = 7;
+      const { instrumentPostgresPool } = await import("../helpers/postgres");
+      const episode = (q: string) => q.includes("distinct on (f->>'mr'");
+      const owner = (q: string) => q.includes("false linked");
+      let phase = "ci";
+      const recorder = instrumentPostgresPool(reader.db.$client, {
+        captureParameters: (q) => owner(q) || episode(q),
+        label: () => phase,
+      });
+      try {
+        recorder.start();
+        expect(await machineTick("ci")).toHaveLength(1);
+        phase = "delivery";
+        expect(await machineTick("delivery")).toHaveLength(1);
+      } finally {
+        recorder.stop();
+        recorder.restore();
+      }
+      const proof = recorder.queries.find((q) => q.label === "ci" && owner(q.sql));
+      const prior = recorder.queries.find((q) => q.label === "ci" && episode(q.sql));
+      const current = recorder.queries.find((q) => q.label === "delivery" && episode(q.sql));
+      if (!proof || !prior || !current)
+        throw Error("missing preflight, settlement or delivery read");
+      await probeGitlabOwners(writer, size, request, proof, prior, current);
+    },
+    60000,
+  );
+
+  it("bounded Forge stale delivery selection respects FIFO deferral and leases", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture();
+    await f.activate();
+    await f.attempt();
+    await writer.query("update forge_ci_head_states set due_at=to_timestamp(1)");
+    f.replies.push(inventory("failure"));
+    expect(await machineTick("ci")).toHaveLength(1);
+    const select = async () => {
+      const job = createForgeMachineJobs(reader.db, machine()).jobs.find(
+        (j) => j.name === "forge-pinned-delivery",
+      );
+      if (!job) throw Error("job");
+      const [item] = await job.claim(reader.db, { limit: 1 });
+      if (!item) throw Error("missing selection");
+      return () => executeMachine(job, item);
+    };
+    const firstRun = await select(),
+      secondRun = await select(),
+      leased = await select(),
+      floored = await select();
+    await writer.query(
+      `insert into integration_inbox(account_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at,created_at)
+      select $1,'github','forge_machine:ci:v1','ahead','hash','provider_state_fact','forge_machine:ci:v1','{}','{}','{}',
+      jsonb_build_object('frozen',jsonb_build_object('recipients',jsonb_build_array(jsonb_build_object('taskId',$2::text,'inputId','queued','disposition','pending')))),now(),to_timestamp(1)`,
+      [accountId, f.taskId],
+    );
+    const state = () =>
+      writer.query(`select due_at::text, due_at>now() as deferred,access_target#>>'{frozen,recipients,0,inputId}' as input
+      from integration_inbox_deliveries d join integration_inbox i on d.inbox_id=i.id where connection_key='forge_machine:ci:v1'`);
+    expect(await firstRun()).toEqual({ next: null });
+    const held = await state();
+    expect(held).toMatchObject([{ deferred: true, input: null }]);
+    await writer.query("delete from integration_inbox where occurrence_id='ahead'");
+    expect(await secondRun()).toEqual({ next: null });
+    expect(await state()).toEqual(held);
+    await writer.query(
+      "update integration_inbox_deliveries set due_at=to_timestamp(1),retry_not_before=now()+interval '1 hour'",
+    );
+    await floored();
+    expect(await state()).toMatchObject([{ input: null }]);
+    await writer.query(
+      "update integration_inbox_deliveries set retry_not_before=null,claim_token=gen_random_uuid(),claim_until=now()+interval '1 hour'",
+    );
+    await leased();
+    expect(await state()).toMatchObject([{ input: null }]);
+    await writer.query("update integration_inbox_deliveries set claim_token=null,claim_until=null");
+    expect(await machineTick("delivery")).toHaveLength(1);
+    expect(await state()).toMatchObject([{ due_at: null, input: expect.any(String) as string }]);
+  });
+
+  async function machineTick(lane: string) {
+    const api = createForgeMachineJobs(reader.db, machine());
+    const job = api.jobs.find((j) => j.name === "forge-pinned-" + lane);
+    if (!job) throw Error(lane);
+    const items = await job.claim(reader.db, { limit: 4 });
+    for (const item of items) expect(await executeMachine(job, item)).toEqual({ next: null });
+    return items;
+  }
+  it("bounded Forge exact demand survives dropped wakes, retires, and resumes on reopen", async () => {
+    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const f = await pinnedFixture();
+    await writer.query("delete from forge_ci_head_states");
+    const arm = () =>
+      f.db.transaction((tx) =>
+        createForgeMachineJobs(f.db, machine()).evidence(tx, {
+          taskId: f.taskId,
+          sha,
+          artifactId: f.artifactId,
+        }),
+      );
+    const api = createForgeMachineJobs(f.db, machine());
+    await expect(
+      f.db.transaction(async (tx) => {
+        expect(await api.evidence(tx, { taskId: f.taskId, sha, artifactId: f.artifactId })).toBe(
+          true,
+        );
+        throw Error("rollback");
+      }),
+    ).rejects.toThrow("rollback");
+    expect(await f.db.select().from(heads)).toHaveLength(0);
+    expect(await arm()).toBe(true);
+    const poll = async () => {
+      await writer.query(
+        "update forge_ci_head_states set due_at=to_timestamp(1) where due_at is not null",
+      );
+      expect(await machineTick("ci")).toHaveLength(1);
+      return f.read();
+    };
+    const first = await poll();
+    expect(first.dueAt).not.toBeNull();
+    expect((await poll()).generation).toBe(first.generation);
+    f.replies.push(inventory("failure"));
+    expect((await poll()).inventoryStatus).toBe("failed");
+    await writer.query(
+      "update task_states set phase='closed',outcome='abandoned',closure_cause='user',finished_at=now() where task_id=$1",
+      [f.taskId],
+    );
+    expect((await poll()).dueAt).toBeNull();
+    await machineTick("delivery");
+    await writer.query(
+      "update task_states set phase='execute',outcome=null,closure_cause=null,finished_at=null where task_id=$1",
+      [f.taskId],
+    );
+    expect(await arm()).toBe(true);
+    expect((await f.read()).dueAt).not.toBeNull();
+    expect(await machineTick("delivery")).not.toHaveLength(0);
+  });
   function machine() {
     return createForgeMachine(reader.db, { upgrade: () => Promise.reject(Error("no hooks")) });
   }
@@ -8539,7 +10057,7 @@ describePostgres("account Git PAT authority races", () => {
       expect(row?.accessTarget.frozen).toMatchObject({
         recipients: [{ taskId: f.taskId, attemptId, disposition: "pending" }],
       });
-      await machine().drain();
+      expect(await machineTick("delivery")).not.toHaveLength(0);
       await machine().drain();
       expect(await f.db.select().from(resultAttempts)).toMatchObject([
         { id: attemptId, state: "changes_requested" },
@@ -9896,6 +11414,7 @@ describePostgres("account Git PAT authority races", () => {
       movedMr?: number;
       missingMr?: number;
       failedMr?: number;
+      requestError?: "unauthorized" | "transient";
       denyMr?: boolean;
       mergeable?: boolean | null;
     } = {};
@@ -9928,6 +11447,18 @@ describePostgres("account Git PAT authority races", () => {
         expect(cmd.op).toMatchObject({ tag: "build/v1" });
         value = { sha, annotated: true };
       } else if (cmd.op.type === "getPullRequest") {
+        if (hooks.requestError)
+          return {
+            ...ack,
+            result: {
+              ok: false,
+              error: {
+                class: hooks.requestError,
+                httpStatus: hooks.requestError === "unauthorized" ? 401 : 503,
+                message: "failed",
+              },
+            },
+          };
         if (hooks.denyMr) return { ...ack, result: denied };
         value = {
           id: providerId,
@@ -11749,6 +13280,7 @@ describePostgres("account Git PAT authority races", () => {
     ["github", "goal-at-settlement"],
     ["github", "preflight-push"],
     ["gitlab", "preflight-result"],
+    ["github", "resumed"],
     ["github", "empty-push"],
     ["gitlab", "empty-result"],
     ["gitlab", "empty-settled"],
@@ -11763,6 +13295,9 @@ describePostgres("account Git PAT authority races", () => {
     ["github", "adopt"],
     ["github", "journal-adopt"],
     ["gitlab", "journal-adopt"],
+    ["gitlab", "journal-adopt-result"],
+    ["gitlab", "journal-adopt-publishing"],
+    ["gitlab", "journal-adopt-failure"],
     ["github", "legacy"],
     ["gitlab", "http-ack"],
     ["gitlab", "refusal"],
@@ -11777,7 +13312,11 @@ describePostgres("account Git PAT authority races", () => {
     ["gitlab", "expiry"],
   ] as const)(
     "pinned publication %s: %s",
-    async (provider, scenario) => {
+    async (provider, journeyName) => {
+      const designated = journeyName === "journal-adopt-result";
+      const publishing = journeyName === "journal-adopt-publishing";
+      const failedAdoption = journeyName === "journal-adopt-failure";
+      const scenario = designated || publishing || failedAdoption ? "journal-adopt" : journeyName;
       const { db } = reader;
       const gh = provider === "github";
       const ancestry = scenario === "lineage" || scenario === "negative";
@@ -11807,6 +13346,10 @@ describePostgres("account Git PAT authority races", () => {
               : GITLAB_REPO;
       const transport = effectiveGitRepoUrl(repoUrl);
       const { origin } = repositoryCoordinates(repoUrl);
+      const resumed = scenario === "resumed";
+      const launches: Extract<ControlPlaneToRuntimeMessage["command"], { type: "SpawnAgent" }>[] =
+        [];
+      const checkoutUrl = resumed ? ORIGIN + "/Team/App.git" : transport;
       const journey = scenario.startsWith("journey-");
       const landed = scenario.startsWith("converted-");
       const resetBefore = scenario.startsWith("converted-reset-before");
@@ -11929,15 +13472,16 @@ describePostgres("account Git PAT authority races", () => {
                 runtimeId,
                 apiKey,
                 version: "test",
-                availableAdapters: rollover
-                  ? [
-                      {
-                        id: "claude",
-                        name: "Claude",
-                        models: [{ id: "opus", efforts: ["low", "medium", "high", "max"] }],
-                      },
-                    ]
-                  : [],
+                availableAdapters:
+                  rollover || resumed
+                    ? [
+                        {
+                          id: "claude",
+                          name: "Claude",
+                          models: [{ id: "opus", efforts: ["low", "medium", "high", "max"] }],
+                        },
+                      ]
+                    : [],
                 capabilities: [
                   "pinned-publication-v1",
                   "pinned_push_v1",
@@ -11977,12 +13521,51 @@ describePostgres("account Git PAT authority races", () => {
               starts.push(command.type);
               return;
             }
-            if (journey && (command.type === "GitPush" || command.type === "GitPushSsh")) {
-              expect(command).toMatchObject({ branch: "work", repoUrl: transport });
+            if (resumed && command.type === "SpawnAgent") {
+              expect(command.gitConfig).toMatchObject({
+                repoUrl: checkoutUrl,
+                verifiedOwner,
+                worktree: { type: "Branch", branch: "work", parentBranch: baseBranch },
+              });
+              launches.push(command);
+              ws.send(
+                JSON.stringify({
+                  v: RUNTIME_PROTOCOL_VERSION,
+                  kind: "commandAck",
+                  commandId,
+                  accepted: true,
+                }),
+              );
+              return;
+            }
+            if (resumed && command.type === "WorktreeStatus") {
+              ws.send(
+                JSON.stringify({
+                  v: RUNTIME_PROTOCOL_VERSION,
+                  kind: "commandAck",
+                  commandId,
+                  accepted: true,
+                  result: {
+                    gitBacked: true,
+                    assignedBranch: "work",
+                    assignedBranchHead: source.headSha,
+                    assignedBranchChangesBase: true,
+                  },
+                }),
+              );
+              return;
+            }
+            if (
+              (journey || resumed) &&
+              (command.type === "GitPush" || command.type === "GitPushSsh")
+            ) {
+              expect(command).toMatchObject({ branch: "work", repoUrl: checkoutUrl });
               if (command.type === "GitPush")
                 expect(command.pinned).toMatchObject({
                   taskId,
-                  expectedExecutionGeneration: agent?.executionGeneration,
+                  expectedExecutionGeneration: resumed
+                    ? launches[0]?.executionGeneration
+                    : agent?.executionGeneration,
                 });
               starts.push(command.pushId);
               ws.send(
@@ -12068,7 +13651,7 @@ describePostgres("account Git PAT authority races", () => {
         };
         const setupRemotes = async () => {
           const b =
-            (scalar && !gh) || landed
+            (scalar && !gh) || landed || resumed
               ? await originalWebhookRemote(db, { accountId, projectId })
               : await db.transaction((tx) => insertProjectRemote(tx, target));
           if (!b) throw Error("Missing rollover owner");
@@ -12089,7 +13672,7 @@ describePostgres("account Git PAT authority races", () => {
               forgeRepoId: "42",
             }),
           );
-          if (!landed)
+          if (!landed && !resumed)
             await db
               .update(tasks)
               .set({ runtimeId, remoteId: b.id, baseBranch, deliveryCode: "required" })
@@ -12097,8 +13680,8 @@ describePostgres("account Git PAT authority races", () => {
 
           return { a, b };
         };
-        const initial = landed ? null : await setupRemotes();
-        if (landed) {
+        const initial = landed || resumed ? null : await setupRemotes();
+        if (landed || resumed) {
           await db
             .update(projects)
             .set({ repoUrl, gitProvider: provider, forgeRepoId: "41", defaultBranch: "main" })
@@ -12158,12 +13741,13 @@ describePostgres("account Git PAT authority races", () => {
           .set({
             branchName: "work",
             ...(rollover ? {} : { turnIncarnationId: randomUUID() }),
+            ...(resumed ? { pid: 123, lastSpawnAt: new Date() } : {}),
             executionProjectId: projectId,
             executionRepo: {
               kind: "git",
               projectId,
-              repoUrl,
-              effectiveRepoUrl: transport,
+              repoUrl: resumed ? checkoutUrl : repoUrl,
+              effectiveRepoUrl: checkoutUrl,
               gitProvider: provider,
               defaultBranch: "main",
               readOnly: false,
@@ -12329,7 +13913,7 @@ describePostgres("account Git PAT authority races", () => {
             errorClass: reissued ? "credential_expired" : "transient",
           });
         if (resetAfter && retryLanding) await reset();
-        if (!backoff && !late)
+        if (!backoff && !late && !resumed)
           await db.insert(gitPushRequests).values({
             ...pushReservation,
             ...(reissued
@@ -12364,7 +13948,26 @@ describePostgres("account Git PAT authority races", () => {
             pushRequestId: source.pushRequestId,
           });
         if (resetAfter && !retryLanding) await reset();
-        if (landed) await db.transaction(convertRepositories);
+        let resumeOwner: string | undefined;
+        if (resumed) {
+          await db.delete(taskEffects).where(eq(taskEffects.id, effect.id));
+          const { updateTaskPolicy } = await import("../helpers/fixtures");
+          await updateTaskPolicy(db, taskId, {
+            deliveryCode: "required",
+            resultRequirement: "required",
+            validationEffort: "off",
+          });
+          const { taskOrchestrationRouter } =
+            await import("@/server/trpc/routers/task-orchestration");
+          const { provePauseFixtureStop } = await import("../helpers/pause-fixtures");
+          const caller = taskOrchestrationRouter.createCaller(callerContext(db, actorUserId));
+          vi.mocked(sendRuntimeCommand).mockImplementationOnce(acceptRuntimeCommand);
+          await caller.pauseTask({ taskId, projectId, commandId: ulid() });
+          const { flushBackgroundWork } = await import("@/server/engine/background");
+          await flushBackgroundWork();
+          resumeOwner = await provePauseFixtureStop(db, coord);
+        }
+        if (landed || resumed) await db.transaction(convertRepositories);
         const { a, b } = initial ?? (await setupRemotes());
         await db.transaction((tx) => setDefaultProjectRemote(tx, a));
         await db
@@ -12773,6 +14376,8 @@ describePostgres("account Git PAT authority races", () => {
             mergeCommitSha: (status.number === 4 ? "e" : "d").repeat(40),
           });
         }
+        let runningAdoption = false;
+        let unconfirmedConflict = false;
         let siblingFailure = 19;
         let siblingPending = false;
         let siblingReads = 0;
@@ -12846,7 +14451,7 @@ describePostgres("account Git PAT authority races", () => {
             if (op.type === "getPullRequest")
               return ack({
                 ...status,
-                mergeabilityState: status.mergeable ? "settled" : "checking",
+                mergeabilityState: status.mergeable || unconfirmedConflict ? "settled" : "checking",
               });
             if (op.type === "getPullRequestTarget")
               return ack({
@@ -12874,6 +14479,12 @@ describePostgres("account Git PAT authority races", () => {
                   excludedTagPipelineIds: ["88"],
                 });
               }
+              if (
+                scenario === "journal-adopt" &&
+                !op.pullRequestNumber &&
+                status.headSha !== source.headSha
+              )
+                return ack({ ...empty, commonPipelineIds: [], excludedTagPipelineIds: [] });
               if (survivingPush && !op.pullRequestNumber && !withdrawn) {
                 siblingReads++;
                 if (siblingPending) {
@@ -12904,7 +14515,28 @@ describePostgres("account Git PAT authority races", () => {
                   commonPipelineIds: [],
                   excludedTagPipelineIds: [],
                 });
-              const current = red ? 12 : linkedPipeline;
+              if (runningAdoption)
+                return ack({
+                  status: "ok",
+                  mrPipelineId: "13",
+                  commonPipelineIds: [],
+                  excludedTagPipelineIds: [],
+                  failedJobs: [],
+                  items: [
+                    { ...inventory(null).items[0], kind: "pipeline", id: "13", pipelineId: "13" },
+                  ],
+                  settlements: [
+                    {
+                      kind: "running",
+                      running: ["build"],
+                      progress: {
+                        pipelineId: 13,
+                        jobs: [{ key: "build", id: 13, name: "build", status: "running" }],
+                      },
+                    },
+                  ],
+                });
+              const current = red ? (failedAdoption ? 14 : 12) : linkedPipeline;
               const sample = withPush(
                 pipeline(current, current, red ? "failure" : "success"),
                 pipeline(9),
@@ -12915,7 +14547,9 @@ describePostgres("account Git PAT authority races", () => {
                 commonPipelineIds: ["9"],
                 items: [
                   ...sample.items.map((i) => ({ ...i, pipelineId: i.id })),
-                  ...(red ? [{ ...sample.items[0], kind: "job", id: "9", pipelineId: "12" }] : []),
+                  ...(red
+                    ? [{ ...sample.items[0], kind: "job", id: "9", pipelineId: String(current) }]
+                    : []),
                 ],
               });
             }
@@ -12982,6 +14616,7 @@ describePostgres("account Git PAT authority races", () => {
                   },
                 };
               if (
+                resumed ||
                 scenario === "cleanup-late" ||
                 reviews ||
                 adopt ||
@@ -13068,6 +14703,147 @@ describePostgres("account Git PAT authority races", () => {
             default:
               throw new Error("unexpected " + op.type);
           }
+        }
+        if (resumed) {
+          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+          if (!resumeOwner) throw Error("Missing parked owner");
+          const { taskOrchestrationRouter } =
+            await import("@/server/trpc/routers/task-orchestration");
+          const { reconcileAdmittedTaskResumeOwner } = await import("@/server/engine/task-pause");
+          const { runEffectSweep } = await import("@/server/task-state/effects/dispatcher");
+          const caller = taskOrchestrationRouter.createCaller(callerContext(db, actorUserId));
+          expect(await caller.resumeTask({ taskId, projectId, commandId: ulid() })).toMatchObject({
+            paused: false,
+          });
+          expect(await reconcileAdmittedTaskResumeOwner(db, resumeOwner)).toMatchObject({
+            outcome: "succeeded",
+          });
+          const authority = connection.authorityForRuntime(runtimeId);
+          if (!authority) throw Error("Missing session");
+          await runEffectSweep(db, { kinds: ["runtime_spawn"], runtimeId });
+          expect(launches).toHaveLength(1);
+          const fresh = launches[0];
+          if (!fresh) throw Error("Missing resume command");
+          expect(fresh.executionGeneration).toBe(agent.executionGeneration + 1);
+          expect(fresh.spawnIncarnationId).not.toBe(agent.turnIncarnationId);
+          await setRuntimeStateStream(db, runtimeId, { epoch: TEST_STREAM_EPOCH, sequence: 0 });
+          await handleRuntimeSignal(
+            runtimeSignalSchema.parse({
+              type: "AgentSpawned",
+              agentId: fresh.agentId,
+              executionGeneration: fresh.executionGeneration,
+              streamEpoch: TEST_STREAM_EPOCH,
+              stateSequence: 1,
+              spawnIncarnationId: fresh.spawnIncarnationId,
+              pid: 456,
+              turnEpoch: 0,
+              worktreePath: agent.worktreePath,
+            }),
+            testSignalContext({
+              runtimeId,
+              connectionId: authority.connectionId,
+              sessionAuthority: authority,
+              signalId: randomUUID(),
+            }),
+          );
+          expect(await db.select().from(agents).where(eq(agents.id, coord))).toMatchObject([
+            { pid: 456, turnIncarnationId: fresh.spawnIncarnationId },
+          ]);
+          await db.insert(artifacts).values({
+            id: ulid(),
+            taskId,
+            projectId,
+            agentId: coord,
+            type: "commit",
+            title: "work",
+            refData: { sha: source.headSha, branch: "work" },
+          });
+          const { submitResult } = await import("@/server/engine/results/service");
+          const { settleGitPush } = await import("@/server/engine/git-push-requests");
+          const { useFakeContentionClock } = await import("../helpers/contention-clock");
+          const clock = useFakeContentionClock();
+          await holder.query("begin");
+          await holder.query("select id from project_git_remotes where id=$1 for update", [b.id]);
+          clock.sleep.mockImplementationOnce(async () => {
+            await holder.query("commit");
+          });
+          try {
+            await submitResult(
+              db,
+              {
+                taskId,
+                projectId,
+                coordinatorAgentId: coord,
+                executionGeneration: fresh.executionGeneration,
+              },
+              { commandId: randomUUID(), summary: "work", include: [] },
+            );
+            expect(clock.sleep).toHaveBeenCalledTimes(1);
+          } finally {
+            clock.restore();
+            await holder.query("rollback");
+          }
+          const [queued] = await db
+            .select()
+            .from(taskEffects)
+            .where(
+              and(eq(taskEffects.taskId, taskId), eq(taskEffects.effectKind, "result_publish")),
+            );
+          if (!queued) throw Error("No publication");
+          expect(queued.payload).toMatchObject({ repoUrl, submittedHeadSha: source.headSha });
+          const sweep = async () => {
+            await db
+              .update(taskEffects)
+              .set({ availableAt: new Date(0) })
+              .where(eq(taskEffects.id, queued.id));
+            const { effectRetryClock } = await import("../helpers/effect-retry-clock");
+            await runEffectSweep(db, {
+              kinds: ["result_publish"],
+              effectIds: [queued.id],
+              now: await effectRetryClock(db, { effectIds: [queued.id] }),
+            });
+          };
+          await sweep();
+          expect(starts).toHaveLength(1);
+          const [push] = await db
+            .select()
+            .from(gitPushRequests)
+            .where(eq(gitPushRequests.taskId, taskId));
+          if (!push) throw Error("No push");
+          expect(push).toMatchObject({
+            id: starts[0],
+            repoUrl,
+            forgeRepoId: "41",
+            command: {
+              repoUrl: checkoutUrl,
+              pinned: {
+                sourceSha: source.headSha,
+                expectedSpawnIncarnationId: fresh.spawnIncarnationId,
+              },
+            },
+          });
+          expect(
+            await settleGitPush(db, {
+              pushId: push.id,
+              runtimeId,
+              authenticatedReport: { branch: "work" },
+              outcome: { state: "succeeded", headSha: source.headSha },
+            }),
+          ).toMatchObject({ settled: true });
+          await sweep();
+          expect(posts).toBe(1);
+          expect(
+            await db
+              .select()
+              .from(resultAttemptPublications)
+              .where(eq(resultAttemptPublications.taskId, taskId)),
+          ).toMatchObject([
+            { submittedHeadSha: source.headSha, providerPullRequestUrl: status.webUrl },
+          ]);
+          expect(
+            await db.select().from(taskEffects).where(eq(taskEffects.id, queued.id)),
+          ).toMatchObject([{ state: "succeeded" }]);
+          return;
         }
         if (landed) {
           vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
@@ -16144,6 +17920,14 @@ describePostgres("account Git PAT authority races", () => {
                 headBranch: source.headBranch,
                 headSha: source.headSha,
                 repository: { provider, host: host, forgeRepoId: "41" },
+                ...(port &&
+                  scenario === "journal-adopt" && {
+                    ci_build: "running",
+                    ciRun: {
+                      pipelineId: 13,
+                      jobs: { build: { id: 13, name: "build", status: "running" } },
+                    },
+                  }),
               },
             })
             .returning();
@@ -16192,8 +17976,18 @@ describePostgres("account Git PAT authority races", () => {
           };
           const legacy = await seedLegacy(status.id, status.number);
           const saved = port ? await seedArtifact(legacy.host) : [];
+          const sidebarArtifact = async () => {
+            const { taskHeavySlicesRouter } =
+              await import("@/server/trpc/routers/task-heavy-slices");
+            const caller = taskHeavySlicesRouter.createCaller(callerContext(db, actorUserId));
+            const slice = await caller.artifactSlice({ projectId, taskId });
+            return slice.artifacts.find((row) => row.id === saved[0]?.id);
+          };
           if (port) {
             expect(legacy.host).toBe("gitlab.example");
+            expect(await sidebarArtifact()).toMatchObject({
+              refData: { repository: { host: legacy.host } },
+            });
             const change = (values: Partial<typeof legacy>) =>
               db
                 .update(forgeSelfOperations)
@@ -16209,7 +18003,14 @@ describePostgres("account Git PAT authority races", () => {
             status.sourceRepositoryId = "41";
             expect(await journal()).toHaveLength(1);
           }
+          const { observeCiView } = await import("../helpers/forge-state");
+          const view = port
+            ? await observeCiView(db, taskId, projectId, accountId, actorUserId)
+            : null;
+          const artifactFrames = () =>
+            view?.frames.filter((frame) => frame.lazySlices.includes("artifacts"));
           const ready = await publish();
+          if (view) expect(artifactFrames()).toHaveLength(1);
           const staged = (await journal()).find((row) => row.kind === "pr_adopt");
           expect(staged?.ownerKey).toBe("pinned-pr-v1:adopt:" + staged?.id);
           expect(ready).toMatchObject({ kind: "ready", operationId: staged?.id });
@@ -16217,7 +18018,31 @@ describePostgres("account Git PAT authority races", () => {
           expect(await publish()).toMatchObject({ kind: "ready", operationId: staged?.id });
           expect(await journal()).toHaveLength(2);
           if (port) {
+            expect(artifactFrames()).toHaveLength(1);
             expect(staged?.host).toBe(repository.host);
+            expect(await sidebarArtifact()).toMatchObject({
+              prUrl: status.webUrl,
+              refData: { repository: { provider, host: repository.host, forgeRepoId: "41" } },
+            });
+            const original = saved[0];
+            if (!original || !staged || !legacy.prEvidence)
+              throw Error("Missing adoption evidence");
+            await db
+              .update(forgeSelfOperations)
+              .set({ prEvidence: { ...legacy.prEvidence, baseBranch: "unrelated" } })
+              .where(eq(forgeSelfOperations.id, legacy.id));
+            const request = () =>
+              db.transaction((tx) =>
+                demandPinnedCi(tx, { taskId, sha: source.headSha, artifactId: original.id }),
+              );
+            expect(await request()).toBe(false);
+            expect(await sidebarArtifact()).toMatchObject({
+              refData: { repository: { host: legacy.host } },
+            });
+            await db
+              .update(forgeSelfOperations)
+              .set({ prEvidence: legacy.prEvidence })
+              .where(eq(forgeSelfOperations.id, legacy.id));
             expect(await db.select().from(artifacts).where(eq(artifacts.taskId, taskId))).toEqual(
               saved,
             );
@@ -16227,6 +18052,402 @@ describePostgres("account Git PAT authority races", () => {
                 .from(events)
                 .where(and(eq(events.taskId, taskId), eq(events.eventType, "ArtifactCreated"))),
             ).toHaveLength(0);
+            if (scenario === "journal-adopt") {
+              const change = (values: Partial<typeof staged>) =>
+                db
+                  .update(forgeSelfOperations)
+                  .set(values)
+                  .where(eq(forgeSelfOperations.id, staged.id));
+              const before = frames;
+              await change({ host: "gitlab.example:81" });
+              expect(await request()).toBe(false);
+              await change({ host: staged.host, repoId: "42" });
+              expect(await request()).toBe(false);
+              await change({ repoId: staged.repoId });
+              await coverage(false);
+              expect(await request()).toBe(false);
+              await coverage(true);
+              expect(frames).toBe(before);
+              // End the competing publication fixture so only CI can hold the review.
+              const [publication] = await db
+                .delete(taskEffects)
+                .where(eq(taskEffects.id, resultRef.id))
+                .returning();
+              await writer.query(
+                "update task_states set phase='assess',assess_mode='deliverable' where task_id=$1",
+                [taskId],
+              );
+              const designate = () =>
+                db.insert(resultAttemptPublications).values({
+                  id: ulid(),
+                  projectId,
+                  taskId,
+                  resultId,
+                  attemptId,
+                  primaryItemId,
+                  provider,
+                  providerPullRequestId: status.id,
+                  providerPullRequestNumber: status.number,
+                  providerPullRequestUrl: status.webUrl,
+                  baseBranch,
+                  headBranch: source.headBranch,
+                  submittedHeadSha: source.headSha,
+                  publicationCommandId: randomUUID(),
+                });
+              if (designated) await designate();
+              await db
+                .update(projects)
+                .set({ nudgeOnMergeConflict: !failedAdoption })
+                .where(eq(projects.id, projectId));
+              const review = await observeCiView(db, taskId, projectId, accountId, actorUserId);
+              expect(review.initial?.reviewChecksPending).toBe(true);
+              const { recomputeTaskEntityFields } =
+                await import("@/server/task-state/entity-recompute");
+              const runningCard = () =>
+                db.transaction(
+                  async (tx) =>
+                    (
+                      await recomputeTaskEntityFields(tx, taskId, {
+                        entityFields: ["ciRunning"],
+                        internalFields: [],
+                      })
+                    )?.entity.ciRunning,
+                );
+              expect(await runningCard()).toBe(false);
+              expect((await sidebarArtifact())?.refData).not.toHaveProperty("ciRun");
+              expect(await request()).toBe(true);
+              machineRead = true;
+              await machine().committed(taskId);
+              const { ci } = machine();
+              const [head] = await db.select().from(forgeCiHeadStates);
+              if (!head) throw Error("Missing adopted MR demand");
+              const settle = async () => {
+                const claim = await ci.claim(head.id, new Date(Date.now() + 90000));
+                if (!claim) throw Error("Missing adopted MR claim");
+                expect(claim.owners).toMatchObject([{ taskId, prs: [{ id: original.id }] }]);
+                await ci.complete(claim, await ci.run(claim));
+              };
+              if (!designated && !failedAdoption) {
+                runningAdoption = true;
+                await settle();
+                expect(await sidebarArtifact()).toMatchObject({
+                  refData: {
+                    ci_build: "running",
+                    ciRun: { pipelineId: 13 },
+                    gitlabCiProof: { status: "pending" },
+                  },
+                });
+                expect((await review.fresh())?.reviewChecksPending).toBe(true);
+                expect(await runningCard()).toBe(true);
+                await coverage(false);
+                expect((await sidebarArtifact())?.refData).not.toHaveProperty("ciRun");
+                expect(await runningCard()).toBe(false);
+                await coverage(true);
+                runningAdoption = false;
+                expect(await request()).toBe(true);
+              }
+              const count = artifactFrames()?.length ?? 0;
+              await settle();
+              expect(artifactFrames()?.length).toBeGreaterThan(count);
+              expect((await review.fresh())?.reviewChecksPending).toBe(true);
+              const pollMr = async () => {
+                await writer.query(
+                  "update integration_inbox_deliveries set due_at='2001-01-01' where status='pending' and task_id=$1",
+                  [taskId],
+                );
+                await machine().drain();
+              };
+              const work = () =>
+                writer.query(
+                  "select payload->>'sha' sha,access_target#>>'{frozen,status}' status from integration_inbox where task_id=$1 and connection_key='forge_machine:request:v1' order by created_at",
+                  [taskId],
+                );
+              const notices = () =>
+                writer.query("select id from user_notifications where subject_ref=$1", [
+                  "review:" + taskId,
+                ]);
+              const { maybeNotifyTaskReview } = await import("@/server/engine/review-notify");
+              const future = new Date(Date.now() + 86400000);
+              const direct = () => maybeNotifyTaskReview(db, taskId, future);
+              const tick = async (mode: boolean) => {
+                await db
+                  .update(tasks)
+                  .set({ reviewNotifyDueAt: new Date(0) })
+                  .where(eq(tasks.id, taskId));
+                return tickReview(db, taskId, future, mode);
+              };
+              status.mergeable = false;
+              unconfirmedConflict = true;
+              await pollMr();
+              expect(await work()).toEqual([{ sha: source.headSha, status: "conflict" }]);
+              expect(await direct()).toBe(false);
+              expect(
+                await db
+                  .select()
+                  .from(taskEffects)
+                  .where(eq(taskEffects.effectKind, "repository_mergeability_probe")),
+              ).toHaveLength(0);
+              unconfirmedConflict = false;
+              await pollMr();
+              expect((await review.fresh())?.reviewChecksPending).toBe(true);
+              expect(await work()).toEqual([{ sha: source.headSha, status: "checking" }]);
+              const checking = await sidebarArtifact();
+              expect(checking?.mergeabilityNextCheckAt).toBeNull();
+              if (failedAdoption) {
+                expect(checking?.refData).not.toHaveProperty("merge_conflict");
+                expect(await runningCard()).toBe(false);
+              } else expect(checking?.refData.merge_conflict).toBe("checking");
+              expect(await direct()).toBe(false);
+              for (const mode of [false, true]) expect(await tick(mode)).toHaveProperty("next");
+              expect(await notices()).toHaveLength(0);
+              if (designated)
+                await db
+                  .update(projects)
+                  .set({ nudgeOnMergeConflict: false })
+                  .where(eq(projects.id, projectId));
+              status.mergeable = true;
+              await pollMr();
+              expect(await work()).toEqual([{ sha: source.headSha, status: "mergeable" }]);
+              expect(await review.fresh()).toMatchObject({
+                reviewChecksPending: false,
+                ciOutcomeHandoff: null,
+              });
+              if (!designated)
+                expect(review.frames.some((f) => f.entity?.reviewChecksPending === false)).toBe(
+                  true,
+                );
+              if (publishing) {
+                // The retained MR is ready, but the current attempt still owes its push.
+                if (!publication) throw Error("missing Result publication");
+                await db.insert(taskEffects).values({
+                  ...publication,
+                  state: "pending",
+                  resultPublishStage: "intent",
+                  leaseToken: null,
+                  leaseExpiresAt: null,
+                });
+                const held = async () => {
+                  expect((await review.fresh())?.reviewChecksPending).toBe(true);
+                  expect(await direct()).toBe(false);
+                  expect(await notices()).toHaveLength(0);
+                };
+                await held();
+                await db.update(taskEffects).set(lease).where(eq(taskEffects.id, publication.id));
+                await held();
+                await designate();
+                await db
+                  .update(taskEffects)
+                  .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
+                  .where(eq(taskEffects.id, publication.id));
+                await machine().committed(taskId);
+                await pollMr();
+                expect((await review.fresh())?.reviewChecksPending).toBe(false);
+                expect(await direct()).toBe(true);
+                expect(await notices()).toHaveLength(1);
+                return;
+              }
+              const hidden = async () => {
+                const shown = await sidebarArtifact();
+                expect(shown).toMatchObject({
+                  id: original.id,
+                  prUrl: original.prUrl,
+                  refData: { headBranch: source.headBranch },
+                });
+                for (const key of ["ci_build", "ciRun", "gitlabCiScope"])
+                  expect(shown?.refData).not.toHaveProperty(key);
+                expect((await review.fresh())?.reviewChecksPending).toBe(true);
+              };
+              const { ciHandoffTaskIds, ciHandoffTaskIdsForHeads } =
+                await import("@/server/integrations/forge/ci-handoff");
+              if (failedAdoption) {
+                const { anchor } = await preparePinnedFence(db, input);
+                await enableCiAutomation({
+                  projectId,
+                  remoteId: b.id,
+                  host: repository.host,
+                  provider,
+                  connectionKey: "gitlab_bot:" + anchor.integrationId,
+                });
+                red = true;
+                expect(await request()).toBe(true);
+                await settle();
+                const { deferredPendingInputTargets } =
+                  await import("@/server/task-state/effects/deferred-dispatch");
+                const drains = new Set<number>();
+                await deferredPendingInputTargets.run(drains, () => machine().drain());
+                expect([...drains]).toEqual([coord]);
+                const queued = async () =>
+                  (await db.select().from(pendingAgentInputs)).filter(
+                    (i) => i.integrationDeliveryId,
+                  );
+                const inputs = await queued();
+                expect(inputs).toHaveLength(1);
+                const inputRow = inputs[0];
+                if (!inputRow) throw Error("missing handoff");
+                const sends: string[] = [];
+                const sent = await dispatchMachineInput(
+                  {
+                    db,
+                    taskId,
+                    connect: async () => {
+                      const peer = await createTestRuntime(db, { accountId });
+                      await connectTestRuntime(db, peer.runtimeId, {
+                        session: registerStubRuntimeSocket(peer.runtimeId, [...PINNED_GITLAB_CI]),
+                      });
+                      return peer.runtimeId;
+                    },
+                  },
+                  inputRow,
+                  undefined,
+                  false,
+                  sends,
+                );
+                const guard = sent?.dispatchGuard;
+                if (guard?.kind !== "integration_input" || guard.attempt?.phase !== "possible_send")
+                  throw Error("missing send");
+                expect(sends).toHaveLength(1);
+                await coverage(false);
+                expect((await sidebarArtifact())?.refData).not.toHaveProperty("ciRun");
+                expect((await review.fresh())?.ciOutcomeHandoff?.stage).toBe("sending");
+                const { settleTransportReceipt } = await import("@/server/engine/input-transport");
+                const attempt = guard.attempt;
+                await db.transaction((tx) =>
+                  settleTransportReceipt(tx, { ...attempt, verdict: "started" }),
+                );
+                expect(await queued()).toEqual([]);
+                expect((await review.fresh())?.ciOutcomeHandoff).toBeNull();
+                await machine().drain();
+                expect(sends).toHaveLength(1);
+                expect(await notices()).toHaveLength(0);
+                return;
+              }
+              await coverage(false);
+              await hidden();
+              expect(await direct()).toBe(false);
+              await coverage(true);
+              await change({ repoId: "42" });
+              await hidden();
+              expect(await direct()).toBe(false);
+              expect(await ciHandoffTaskIdsForHeads(db, [head.id])).toEqual([]);
+              const [passed] = await db
+                .select()
+                .from(artifacts)
+                .where(eq(artifacts.id, original.id));
+              if (!passed) throw Error("missing historical MR");
+              await db
+                .update(artifacts)
+                .set({
+                  refData: {
+                    ...passed.refData,
+                    ci_build: "failure",
+                    gitlabCiScope: { status: "failure", failures: ["build"] },
+                  },
+                })
+                .where(eq(artifacts.id, original.id));
+              const otherHead = {
+                ...head,
+                id: randomUUID(),
+                host: legacy.host,
+                dueAt: new Date(),
+                terminalDemand: true,
+              };
+              await db.insert(forgeCiHeadStates).values(otherHead);
+              const inert = async () => {
+                expect(await ciHandoffTaskIds(db, otherHead)).toEqual([]);
+                expect(await ciHandoffTaskIdsForHeads(db, [otherHead.id])).toEqual([]);
+                expect((await review.fresh())?.ciOutcomeHandoff).toBeNull();
+                expect(await notices()).toHaveLength(0);
+              };
+              await inert();
+              await db
+                .update(projects)
+                .set({ repoUrl: null, gitProvider: null, forgeRepoId: null, defaultBranch: null })
+                .where(eq(projects.id, projectId));
+              await db.update(tasks).set({ remoteId: null }).where(eq(tasks.id, taskId));
+              await inert();
+              expect(await sidebarArtifact()).toMatchObject({
+                id: original.id,
+                prUrl: original.prUrl,
+              });
+              expect((await sidebarArtifact())?.refData).not.toHaveProperty("ciRun");
+              expect(await direct()).toBe(false);
+              await db.update(tasks).set({ remoteId: b.id }).where(eq(tasks.id, taskId));
+              await db.delete(forgeCiHeadStates).where(eq(forgeCiHeadStates.id, otherHead.id));
+              await db
+                .update(artifacts)
+                .set({ refData: passed.refData })
+                .where(eq(artifacts.id, original.id));
+              await change({ repoId: staged.repoId });
+              if (designated) await tick(true);
+              else expect(await direct()).toBe(true);
+              expect(await direct()).toBe(false);
+              expect(await notices()).toHaveLength(1);
+              expect(await sidebarArtifact()).toMatchObject({
+                id: original.id,
+                refData: {
+                  repository: { host: repository.host },
+                  gitlabCiScope: { status: "success" },
+                  ciRun: { pipelineId: 13, jobs: { build: { status: "success" } } },
+                },
+              });
+              expect(
+                await db.select().from(artifacts).where(eq(artifacts.taskId, taskId)),
+              ).toMatchObject([
+                {
+                  id: original.id,
+                  refData: { repository: { host: legacy.host }, ci_build: "success" },
+                },
+              ]);
+              expect(await ciHandoffTaskIdsForHeads(db, [head.id])).toEqual([taskId]);
+              expect(await ciHandoffTaskIds(db, { ...head, host: legacy.host })).toEqual([]);
+              if (designated) {
+                status.targetBranch = "elsewhere";
+                await pollMr();
+                expect(await sidebarArtifact()).toMatchObject({
+                  refData: { providerTargetBranch: "elsewhere" },
+                });
+                await hidden();
+                return;
+              }
+              await db
+                .update(artifacts)
+                .set({
+                  refData: sql`${artifacts.refData} || ${JSON.stringify({ gitlabCiScope: { status: "failure", failures: ["build"] } })}::jsonb`,
+                })
+                .where(eq(artifacts.id, original.id));
+              expect(await request()).toBe(true);
+              const handoff = { headSha: source.headSha, stage: "preparing" };
+              expect((await review.fresh())?.ciOutcomeHandoff).toEqual(handoff);
+              expect(review.frames.at(-1)?.entity?.ciOutcomeHandoff).toEqual(handoff);
+              status.headSha = "d".repeat(40);
+              await settle();
+              expect(
+                await db.select().from(artifacts).where(eq(artifacts.id, original.id)),
+              ).toMatchObject([{ refData: { gitlabCiProof: { status: "displaced" } } }]);
+              await hidden();
+              const { mergeabilityEpisode } = await import("@/server/engine/mergeability-state");
+              const generation = mergeabilityEpisode(
+                (await sidebarArtifact())?.refData ?? {},
+              )?.generation;
+              await db
+                .update(artifacts)
+                .set({ mergeabilityNextCheckAt: new Date(0) })
+                .where(eq(artifacts.id, original.id));
+              await pollMr();
+              const advanced = await sidebarArtifact();
+              expect(advanced?.mergeabilityNextCheckAt).toBeNull();
+              expect(mergeabilityEpisode(advanced?.refData ?? {})?.generation).not.toBe(generation);
+              expect(
+                await writer.query(
+                  "select i.payload->>'sha' sha from integration_inbox i join integration_inbox_deliveries d on d.inbox_id=i.id where i.task_id=$1 and i.connection_key='forge_machine:request:v1' and d.status='pending' and d.due_at is not null",
+                  [taskId],
+                ),
+              ).toEqual([{ sha: status.headSha }]);
+              expect(await work()).toMatchObject([{ status: "advanced" }, { sha: status.headSha }]);
+              expect(await sidebarArtifact()).toMatchObject({
+                refData: { headSha: status.headSha },
+              });
+            }
           }
           if (adopt) {
             // Resume on the replacement branch from a retained landing; a logical

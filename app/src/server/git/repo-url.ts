@@ -1,4 +1,4 @@
-import { effectiveGitEndpoint, parseGitEndpoint } from "@/lib/git-endpoint";
+import { samePullRequestPath, effectiveGitEndpoint, parseGitEndpoint } from "@/lib/git-endpoint";
 import { z } from "zod";
 import { GitProviderError } from "@/server/git/errors";
 import { gitTransportTokenBinding, normalizeGitHubRepoUrl } from "@/lib/sealed-secret";
@@ -48,14 +48,7 @@ export function pullRequestBelongsToRepository(
     const repo = new URL(normalizeGitHubRepoUrl(repoUrl));
     requireHttpOrHttpsRepoUrl(pr);
     requireHttpOrHttpsRepoUrl(repo);
-    const path = pr.pathname.match(
-      provider === "github" ? /^(.*)\/pull\/\d+\/?$/ : /^(.*)\/-\/merge_requests\/\d+\/?$/,
-    )?.[1];
-    return (
-      pr.origin === repo.origin &&
-      path !== undefined &&
-      path.toLowerCase() === stripGitSuffix(repo.pathname.replace(/\/+$/, "")).toLowerCase()
-    );
+    return samePullRequestPath(pr, repo, provider);
   } catch {
     return false;
   }

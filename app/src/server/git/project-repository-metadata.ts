@@ -12,6 +12,25 @@ type MetadataMode = "pre-cutover" | "remote-only";
 // Switch to remote-only in the stopped cutover build, alongside retirement of scalar writers.
 export const mountedMetadataMode: MetadataMode = "pre-cutover";
 
+function attachedProjectSql() {
+  return sql<boolean>`exists (select 1 from project_git_remotes r
+   where r.account_id = projects.account_id and r.project_id = projects.id
+   and r.state = 'attached' and r.forge_repo_id is not null)`;
+}
+
+export function legacyProjectSql(mode: MetadataMode) {
+  return mode === "pre-cutover"
+    ? sql<boolean>`not exists (select 1 from project_git_remotes r
+    where r.account_id = projects.account_id and r.project_id = projects.id)`
+    : sql<boolean>`false`;
+}
+
+export function projectPresenceSql(mode: MetadataMode) {
+  if (mode === "remote-only") return attachedProjectSql();
+  return sql<boolean>`(${attachedProjectSql()} or (${projects.repoUrl} <> '' and ${projects.defaultBranch} <> '' and ${projects.gitProvider} is not null
+      and ${legacyProjectSql(mode)}) is true)`;
+}
+
 /** Read-only projection for already authorized projects. Absence from the map is not no-Git. */
 export async function projectRepositoryMetadata(
   db: AppDbOrTx,
@@ -19,21 +38,16 @@ export async function projectRepositoryMetadata(
   mode: MetadataMode,
   scope: { accountId?: string; includeDeleting?: boolean } = {},
 ) {
-  const match = sql`r.account_id = ${projects.accountId} and r.project_id = ${projects.id}`;
   const rows = ids.length
     ? await db
         .select({
           id: projects.id,
           accountId: projects.accountId,
-          attached: sql<boolean>`exists (select 1 from project_git_remotes r where ${match}
-      and r.state = 'attached' and r.forge_repo_id is not null)`,
-          legacy:
-            mode === "pre-cutover"
-              ? sql<boolean>`not exists (select 1 from project_git_remotes r where ${match})`
-              : sql<boolean>`false`,
-          scalarUrl: projects.repoUrl,
-          scalarBranch: projects.defaultBranch,
-          scalarProvider: projects.gitProvider,
+          attached: attachedProjectSql(),
+          legacy: legacyProjectSql(mode),
+          scalarUrl: mode === "pre-cutover" ? projects.repoUrl : sql<null>`null`,
+          scalarBranch: mode === "pre-cutover" ? projects.defaultBranch : sql<null>`null`,
+          scalarProvider: mode === "pre-cutover" ? projects.gitProvider : sql<null>`null`,
           remoteId: remotes.id,
           repoUrl: remotes.repoUrl,
           defaultBranch: remotes.defaultBranch,
