@@ -9823,6 +9823,13 @@ describePostgres("account Git PAT authority races", () => {
     ["github", "converted-landing"],
     ["github", "converted-retry"],
     ["github", "converted-manual"],
+    ["github", "converted-reset-before-manual"],
+    ["github", "converted-reset-before-retry"],
+    ["github", "converted-reset-before-unsent"],
+    ["github", "converted-reset-after-manual"],
+    ["github", "converted-reset-after-retry"],
+    ["github", "converted-reset-after-unsent"],
+    ["github", "converted-reset-unproved"],
     ["github", "converted-reissue"],
     ["github", "converted-unsent"],
     ["github", "converted-refunded"],
@@ -9930,12 +9937,15 @@ describePostgres("account Git PAT authority races", () => {
       const { origin } = repositoryCoordinates(repoUrl);
       const journey = scenario.startsWith("journey-");
       const landed = scenario.startsWith("converted-");
-      const manual = scenario === "converted-manual";
+      const resetBefore = scenario.startsWith("converted-reset-before");
+      const resetAfter = scenario.startsWith("converted-reset-after");
+      const unproved = scenario === "converted-reset-unproved";
+      const manual = landed && scenario.endsWith("-manual");
       const backoff = scenario === "converted-backoff";
-      const retryLanding = scenario === "converted-retry" || backoff;
+      const retryLanding = (landed && scenario.endsWith("-retry")) || backoff;
       const uncertain = scenario === "converted-uncertain";
       const frozen = scenario === "converted-refunded" || uncertain;
-      const reserved = scenario === "converted-unsent" || frozen;
+      const reserved = (landed && scenario.endsWith("-unsent")) || frozen;
       const ssh =
         scenario === "review-lost" ||
         scenario === "journey-ssh" ||
@@ -10284,12 +10294,54 @@ describePostgres("account Git PAT authority races", () => {
           .where(eq(agents.id, coord))
           .returning();
         if (!agent) throw new Error("no agent");
+        const reset = async () => {
+          const { taskOrchestrationRouter } =
+            await import("@/server/trpc/routers/task-orchestration");
+          await taskOrchestrationRouter
+            .createCaller(callerContext(db, actorUserId))
+            .resetConversation({ taskId, projectId });
+          const [current] = await db.select().from(agents).where(eq(agents.id, coord));
+          if (!current) throw Error("Missing reset coordinator");
+          expect(current.executionGeneration).toBe(agent.executionGeneration + 1);
+          if (!unproved) {
+            const { appendAndProjectAgentLifecycle } = await import("@/server/lifecycle/projector");
+            const identity = {
+              agentId: coord,
+              runtimeId,
+              executionGeneration: current.executionGeneration,
+              spawnIncarnationId: randomUUID(),
+            };
+            await db.transaction(async (tx) => {
+              await appendAndProjectAgentLifecycle(tx, {
+                taskId,
+                agentId: coord,
+                previousLifecycleEventId: current.lastLifecycleEventId,
+                dedupeKey: "reset-spawn:" + taskId,
+                source: "system",
+                payload: { type: "AgentLifecycleSpawnRequested", ...identity },
+              });
+              const [requested] = await tx.select().from(agents).where(eq(agents.id, coord));
+              if (!requested) throw Error("Missing spawn request");
+              await appendAndProjectAgentLifecycle(tx, {
+                taskId,
+                agentId: coord,
+                previousLifecycleEventId: requested.lastLifecycleEventId,
+                dedupeKey: "reset-started:" + taskId,
+                source: "runtime",
+                payload: { type: "AgentLifecycleSpawned", ...identity, pid: 4242, turnEpoch: 0 },
+              });
+            });
+          }
+          return current.executionGeneration;
+        };
+        const checkoutGeneration =
+          resetBefore || unproved ? await reset() : agent.executionGeneration;
         const lifecycleEventId = await loadBaselineLifecycleEvent(reader, taskId);
         const source = {
           taskId,
           projectId,
           coordinatorAgentId: coord,
-          executionGeneration: agent.executionGeneration,
+          executionGeneration: checkoutGeneration,
           cycle: 1,
           headBranch: "work",
           baseBranch,
@@ -10364,6 +10416,7 @@ describePostgres("account Git PAT authority races", () => {
             completedAt: new Date(),
             errorClass: reissued ? "credential_expired" : "transient",
           });
+        if (resetAfter && retryLanding) await reset();
         if (!backoff)
           await db.insert(gitPushRequests).values({
             ...pushReservation,
@@ -10398,6 +10451,7 @@ describePostgres("account Git PAT authority races", () => {
             target: "work",
             pushRequestId: source.pushRequestId,
           });
+        if (resetAfter && !retryLanding) await reset();
         if (landed) await db.transaction(convertRepositories);
         const { a, b } = initial ?? (await setupRemotes());
         await db.transaction((tx) => setDefaultProjectRemote(tx, a));
@@ -11076,6 +11130,19 @@ describePostgres("account Git PAT authority races", () => {
             withProviderEffectDispatch(restart.db, effect, () =>
               handleGitPushEffect(restart.db, consumer),
             );
+          expect(consumer.executionGeneration).toBeNull();
+          if (resetAfter || unproved) {
+            const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId));
+            expect(task).toMatchObject({ remoteId: b.id, baseBranch, dirty: false });
+            expect(await consume()).toMatchObject({ outcome: "compensated" });
+            expect((await db.select().from(tasks).where(eq(tasks.id, taskId)))[0]?.dirty).toBe(
+              false,
+            );
+            expect(await db.$count(artifacts, eq(artifacts.taskId, taskId))).toBe(0);
+            expect(starts).toEqual([]);
+            expect(posts).toBe(0);
+            return;
+          }
           if (reserved || backoff) {
             const dirty = async () =>
               (await db.select().from(tasks).where(eq(tasks.id, taskId)))[0]?.dirty;
