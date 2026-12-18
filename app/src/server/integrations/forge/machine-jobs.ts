@@ -175,8 +175,13 @@ export function createForgeMachineJobs(db: AppDb, machine: Machine) {
     }
     return done;
   }
-  async function deliver({ id, action }: Candidate) {
-    if (action === REQUEST_KEY) return pollRequest(db, id, true);
+  async function deliver({ id, action, source }: Candidate): Promise<boolean> {
+    if (action === REQUEST_KEY) {
+      const result = await pollRequest(db, id, true);
+      if (typeof result === "boolean") return result;
+      if (source !== "retry") lanes[result].retry(id);
+      return true;
+    }
     await deliverMachineCi(db, id, true);
     return true;
   }

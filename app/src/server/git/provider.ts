@@ -221,6 +221,7 @@ interface ProviderSnapshot {
   reply?: boolean;
   replyDeletion?: { requestId: string; token: string };
   ciRead?: CiReadFence | RequestFence;
+  onRequestResponse?: () => void;
   remote?: RemoteAnchor;
   publication?: PinnedCall;
   baseProvision?: { taskId: string; recipe: BaseBranchProvisionPayload };
@@ -737,6 +738,8 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
           }
           throw error;
         });
+        // Even a 401 followed by failed credential preparation counts as a response.
+        this.snapshot.onRequestResponse?.();
         const result = schema.safeParse(ack.result);
         if (op.type === "verifyGitPatRepository" && (!result.success || !result.data.ok))
           throw new GitProviderError("Git PAT verification did not complete", null, "transient");

@@ -201,13 +201,6 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
        and ${binding}=any(array(select jsonb_array_elements_text(integration_inbox.access_target#>'{frozen,machine,copies}'))) limit 1) is null`;
   if (lane === "retention")
     eligible = sql`scope='remote' and status='done' and completed_at<=${now}-interval '23 hours' and claim_token is null and recovery_claim_token is null`;
-  const action =
-    table === delivery
-      ? sql`case when status='pending' then
- (select connection_key from integration_inbox i where i.id=inbox_id
- and (${lane === "delivery" ? sql`i.connection_key=${CI_KEY}` : sql`false`} or (i.connection_key=${REQUEST_KEY}
-   and (${requestRuntimeReady(sql`i.account_id`, sql`i.provider`)} or not ${liveRequestOwnerSql(sql`i`)}))) and i.access_target#>>'{frozen,mode}'='pinned_machine') end`
-      : sql`case when ${eligible} then ${lane}::text end`;
   const input =
     lane === "parked"
       ? sql`(select * from raw join placement using(account_id,provider))`
@@ -219,6 +212,24 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
     from (select distinct account_id,provider from raw) owners)`
       : sql``;
   const raw = sql`with raw as materialized (${sampling} ${sql.join(parts, sql` union all `)})${placement}`;
+  if (table === delivery) {
+    // Only live requests need a reader. Keep obsolete rows visible for
+    // retirement, even when neither credentials nor placement are available.
+    return sql`${raw}, scoped as materialized (
+      select d.*, i.connection_key, i.account_id, i.provider, i.payload,
+        case when i.connection_key=${REQUEST_KEY} then ${liveRequestOwnerSql(sql`i`)} else false end as live
+      from raw d left join lateral (
+        select * from integration_inbox i where i.id=d.inbox_id and d.status='pending'
+          and (i.connection_key=${REQUEST_KEY} ${lane === "delivery" ? sql`or i.connection_key=${CI_KEY}` : sql``})
+          and i.access_target#>>'{frozen,mode}'='pinned_machine' limit 1
+      ) i on true
+    )
+    select source,id,sort_key::text stamp,
+      case when not live or ${requestRuntimeReady(sql`scoped.account_id`, sql`scoped.provider`)} then connection_key end as action,
+      case when live then json_build_array(json_build_object('accountId',account_id,
+        'projectId',payload->>'projectId','remoteId',payload->>'remoteId'))::text end as readers
+    from scoped order by source,sort_key,id`;
+  }
   if (table === ci) {
     // Share participant joins across all windows. A correlated aggregate
     // can scan the same account's tasks and remotes once per candidate.
@@ -242,6 +253,6 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
     from visible as forge_ci_head_states left join witnesses using(id) order by source,sort_key,id`;
   }
   return sql`${raw}
- select source,id,sort_key::text stamp,${action} as action,${lane === "facts" ? sql`case when ${eligible} then ${readers} end` : sql`null::text`} as readers from raw as ${table}
+ select source,id,sort_key::text stamp,case when ${eligible} then ${lane}::text end as action,${lane === "facts" ? sql`case when ${eligible} then ${readers} end` : sql`null::text`} as readers from raw as ${table}
  order by source,sort_key,id`;
 }
