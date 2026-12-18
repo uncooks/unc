@@ -357,7 +357,6 @@ function LoadedRevision({
             </ScrollArea>
             <CommentBar
               verb="create-task"
-              hint="Select text to comment."
               disabledReason={note.disabledReason}
               items={[...comments]
                 .filter((comment) => comment.quote.trim())

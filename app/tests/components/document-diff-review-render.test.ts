@@ -346,7 +346,6 @@ describe("DocumentDiffReview rendering", () => {
     expect(textOf(old)).not.toContain("After body");
     expect(old).not.toContain('data-testid="comment-bar"');
     expect(old).not.toContain('aria-label="General comment"');
-    expect(textOf(old)).not.toContain("Review feedback only");
 
     const changes = render(diff, false, "changes");
     expect(changes).toContain('data-testid="mock-plan-diff"');
@@ -387,7 +386,7 @@ describe("DocumentDiffReview rendering", () => {
     expect(expanded).toContain('data-testid="mock-diff-pane"');
   });
 
-  it("has explicit no-change and state-neutral review copy", () => {
+  it("has explicit no-change copy and no review-state note", () => {
     // The drawer shows the document itself.
     const noResult = textOf(render(makeDiff({ fields: [] })));
     expect(noResult).not.toContain(DOCUMENT_DIFF_NO_CHANGES_COPY);
@@ -402,7 +401,7 @@ describe("DocumentDiffReview rendering", () => {
         }),
       ),
     );
-    expect(withResult).toContain("The Result remains pending and is not rejected.");
+    expect(withResult).not.toContain("Review feedback only");
   });
 
   describe("injected submitter", () => {
@@ -427,10 +426,9 @@ describe("DocumentDiffReview rendering", () => {
       );
     }
 
-    it("takes body line comments only and shows the host's note", () => {
+    it("takes body line comments only", () => {
       const html = renderView({
         pending: false,
-        note: "Comments go to the coordinator.",
         owner: "rendered-document-diff",
         discardLateUploads: vi.fn(),
         submit: vi.fn(),
@@ -441,7 +439,6 @@ describe("DocumentDiffReview rendering", () => {
       expect(mocks.diffPaneProps.at(-1)?.activeCommentId).toBeNull();
       expect(mocks.diffPaneProps.at(-1)?.revealRequest).toBeNull();
       expect(typeof mocks.diffPaneProps.at(-1)?.onCommentActivate).toBe("function");
-      expect(textOf(html)).toContain("Comments go to the coordinator.");
       expect(html).toContain('data-testid="comment-bar"');
       expect(html).toContain('data-testid="document-diff-comments-submit"');
     });
@@ -449,7 +446,6 @@ describe("DocumentDiffReview rendering", () => {
     it("enables Send for overall feedback alone without a comment list", () => {
       const submitter = {
         pending: false,
-        note: "Comments go to the coordinator.",
         owner: "rendered-document-diff",
         discardLateUploads: vi.fn(),
         submit: vi.fn(),

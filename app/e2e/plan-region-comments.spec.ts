@@ -963,7 +963,6 @@ test.describe("Plan region comments — select to comment", () => {
       await page.getByRole("button", { name: "Send", exact: true }).click();
       await expect(listed).toBeHidden();
       await expect.poll(() => gate.calls.length).toBe(1);
-      await expect(page.getByText("Select text to comment.", { exact: true })).toHaveCount(0);
       const pending = localCommandRow(page, "commentOnPlan");
       await expect(pending).toBeVisible();
       await expect(pending.locator(".chat-bubble.unsent")).toHaveCount(1);
@@ -974,7 +973,6 @@ test.describe("Plan region comments — select to comment", () => {
     }
 
     // Sending closes the panel onto the transcript, which records the comments.
-    await expect(page.getByText("Select text to comment.", { exact: true })).toBeHidden();
     const commented = page.getByTestId("transcript-user-act-plan-commented");
     await expect(commented).toBeVisible({ timeout: UI_TIMEOUT });
     await expect(commented).toHaveCount(1);
@@ -1297,7 +1295,7 @@ test.describe("Plan region comments — select to comment", () => {
       expect(Math.abs(approve.x + approve.width - row.x - row.width)).toBeLessThan(2);
 
       // The tray's action keeps its visible label and the field beside it its
-      // room; the hint and the general comment prompt each keep to one line.
+      // room; the general comment prompt keeps to one line.
       const tray = drawer.locator(".comment-bar--tray");
       const send = tray.getByRole("button", { name: "Send", exact: true });
       await expect(send).toHaveText("Send");
@@ -1308,13 +1306,6 @@ test.describe("Plan region comments — select to comment", () => {
         expect(box.x).toBeGreaterThanOrEqual(bounds.x);
         expect(box.x + box.width).toBeLessThanOrEqual(bounds.x + bounds.width + 1);
       }
-      const hint = tray.getByText("Select text to comment.", { exact: true });
-      await expect(hint).toBeVisible();
-      const hintLines = await hint.evaluate(
-        (element) =>
-          element.getBoundingClientRect().height / parseFloat(getComputedStyle(element).lineHeight),
-      );
-      expect(hintLines).toBeLessThan(1.5);
       const prompt = tray.locator(".ProseMirror[data-placeholder][data-empty]");
       await expect(prompt).toHaveAttribute("data-placeholder", "General comment…");
       const measurePrompt = () =>
@@ -1420,7 +1411,6 @@ test.describe("Plan region comments — select to comment", () => {
       await expect.poll(() => gate.calls.length).toBe(1);
       expect(gate.calls[0]?.input.comments).toEqual([{ quote, body: "This needs a rethink." }]);
       expect(gate.calls[0]?.input).not.toHaveProperty("feedback");
-      await expect(page.getByText("Select text to comment.", { exact: true })).toHaveCount(0);
       const pending = localCommandRow(page, "rejectPlan");
       await expect(pending).toBeVisible();
       await expect(pending.locator(".chat-bubble.unsent")).toHaveCount(1);
@@ -1440,7 +1430,6 @@ test.describe("Plan region comments — select to comment", () => {
     await expect(localCommandRow(page, "rejectPlan")).toHaveCount(0);
     await expectNoCommandNotices(page);
     await expect(rejected.getByText("This needs a rethink.")).toBeVisible();
-    await expect(page.getByText("Select text to comment.", { exact: true })).toBeHidden();
   });
 
   test("an expanded diagram comments through the plan: zoom, drag-select, highlights and source order", async ({

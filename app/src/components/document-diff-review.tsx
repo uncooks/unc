@@ -174,10 +174,6 @@ export function DocumentDiffReview({
     ],
   );
 
-  const note = diff.resultAttemptRef
-    ? "Review feedback only. The Result remains pending and is not rejected."
-    : "Review feedback only. Sending comments does not change document or Result state.";
-
   return (
     <CommentProseProvider value={proseScope}>
       <DocumentDiffReviewView
@@ -190,7 +186,6 @@ export function DocumentDiffReview({
         taskId={taskId}
         submitter={{
           pending: mutation.isPending,
-          note,
           owner,
           discardLateUploads,
           submit,
