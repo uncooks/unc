@@ -1,3 +1,4 @@
+import { originalPat, matchesOriginalPatAttachment } from "./legacy-authority";
 import { accounts } from "@/server/db/schema";
 import { restarting } from "@/server/git/forge-recovery";
 import type { RemoteAnchor } from "./remote-credential-contract";
@@ -67,6 +68,7 @@ type Target = Pick<
 type Row = PatSnapshotRow &
   Target & {
     idx: number;
+    selectedGrant: boolean;
     origin: string;
     repoUrlKey: string;
     denied: WebhookBotDenied | null;
@@ -107,8 +109,8 @@ async function readRows(
   requests: readonly Request[],
   withDefaultRules: boolean,
   frozen?: { integrationId: string; deletionOwned: boolean },
-  allowLogicalHttp = false,
   expected?: RemoteAnchor,
+  requireIdentity = false,
 ) {
   const values = sql.join(
     requests.map((r, i) => {
@@ -128,11 +130,12 @@ async function readRows(
  FROM (VALUES ${values}) v(idx,account_id,project_id,remote_id,url,provider,origin,url_key,pin)
  JOIN accounts a ON a.id=v.account_id AND (${frozen?.deletionOwned === true} OR a.deletion_started_at IS NULL)
  LEFT JOIN projects owner ON owner.id=v.project_id AND owner.account_id=v.account_id AND (${frozen?.deletionOwned === true} OR owner.canvas_deletion_started_at IS NULL)
- LEFT JOIN project_git_remotes r ON r.id=v.remote_id AND r.account_id=v.account_id AND r.project_id=owner.id AND r.state='attached' AND owner.git_upgrade is null AND r.forge_repo_id IS NOT NULL
+ LEFT JOIN project_git_remotes r ON r.id=v.remote_id AND r.account_id=v.account_id AND r.project_id=owner.id AND r.state='attached' AND r.forge_repo_id IS NOT NULL ${requireIdentity ? sql`AND r.repository_conflict_revision IS NULL` : sql.empty()}
  WHERE (v.project_id IS NULL OR owner.id IS NOT NULL) AND (v.remote_id IS NULL OR r.id IS NOT NULL))
  SELECT t.idx,t.account_id "accountId",t.project_id "projectId",t.remote_id "remoteId",t.repo_url "repoUrl",
  t.url_key "repoUrlKey",t.provider,t.origin,t.forge_repo_id "forgeRepoId",t.default_branch "defaultBranch",t.webhook_bot_denied denied,
  c.kind,c.specificity,c.label_parts "labelParts",c.forge_repo_id "matchedId",
+ (i.access_mode='selected_projects' and exists(select from account_integration_projects g where g.project_id=t.project_id and g.account_id=t.account_id and g.account_integration_id=i.id)) "selectedGrant",
  i.id "integrationId",i.external_id "externalId",i.lifecycle_revision "lifecycleRevision",i.access_revision "accessRevision",
  i.config,i.coverage,i.disabled_at "disabledAt",i.teardown_pending_at "teardownPendingAt",i.health_error IS NOT NULL unhealthy,
  s.id "secretId",s.kid,s.ciphertext,s.bind_target target,
@@ -144,11 +147,11 @@ async function readRows(
      ? sql`b.remote_id IS NOT NULL "branchRulesObserved",b.requires_signed_commits "requiresSignedCommits",b.read_error "branchRulesReadError"`
      : sql`false "branchRulesObserved",NULL::boolean "requiresSignedCommits",NULL::text "branchRulesReadError"`
  }
- FROM targets t ${remoteCandidateJoins(allowLogicalHttp, frozen?.integrationId)}
+ FROM targets t ${remoteCandidateJoins(frozen?.integrationId)}
  ${
    withDefaultRules
-     ? sql`LEFT JOIN remote_branch_rules b ON b.project_id=t.project_id AND b.remote_id=t.remote_id
-     AND b.forge_repo_id=t.forge_repo_id AND b.branch=t.default_branch`
+     ? sql`LEFT JOIN project_branch_rules b ON b.project_id=t.project_id AND b.remote_id=t.remote_id
+     AND b.git_provider=t.provider AND b.branch=t.default_branch`
      : sql``
  }
  ${expected ? sql`WHERE ${matchesAutomationWinnerSql(sql`${JSON.stringify(expected)}::jsonb`)}` : sql.empty()}
@@ -160,7 +163,6 @@ function eligible(
   row: Row,
   target: Target,
   purpose: RemoteAnchor["purpose"],
-  upgradeRead = false,
 ): RemoteSelection | null {
   const {
     integrationId,
@@ -194,7 +196,8 @@ function eligible(
     if (!config.success) return null;
     const permissions = freshInstallationPermissions(config.data.capabilities, row.nowMs);
     if (
-      (permissions === null ? !upgradeRead : !hasPushPermissions(permissions)) ||
+      permissions === null ||
+      !hasPushPermissions(permissions) ||
       !forgeWireIdSchema.safeParse(row.externalId).success ||
       !Number.isSafeInteger(Number(row.externalId)) ||
       !row.matchedId ||
@@ -238,7 +241,13 @@ function eligible(
     envelope = parsed.data;
     anchor.slot = { secretId, updatedAt, kid };
     if (kind === "pat") {
-      const { config, eligibleCoverage } = readPatSnapshot(row);
+      const { config, eligibleCoverage: dated, originalCoverage } = readPatSnapshot(row);
+      const eligibleCoverage =
+        row.selectedGrant &&
+        matchesOriginalPatAttachment(anchor, originalCoverage[0]) &&
+        config?.provider === row.provider
+          ? originalCoverage
+          : dated;
       const entry = eligibleCoverage.find(
         (e) =>
           e.repoUrlKey === row.repoUrlKey &&
@@ -258,7 +267,7 @@ function eligible(
           ? !writeEvidence.canPush ||
             writeEvidence.secretId !== secretId ||
             writeEvidence.updatedAt !== updatedAt
-          : !upgradeRead
+          : true
       )
         return null;
       const entry = row.coverage?.find(
@@ -268,7 +277,7 @@ function eligible(
         !entry ||
         !("kind" in entry) ||
         entry.accessLevel < 30 ||
-        (!upgradeRead && entry.membershipExpiresAt === undefined)
+        entry.membershipExpiresAt === undefined
       )
         return null;
       if (entry.kind === "project") {
@@ -308,41 +317,9 @@ function eligible(
   };
 }
 
-/** Candidate for a fenced read only; missing capabilities cannot authorize ordinary use. */
-export async function savedUpgradeCandidate(
-  db: AppDbOrTx,
-  request: SetupRequest & { forgeRepoId: string },
-) {
-  const rows = await readRows(db, [request], false);
-  const candidates = rows
-    .filter((r) => r.kind === "github_app" || r.kind === "gitlab_bot")
-    .sort((a, b) => b.specificity - a.specificity);
-  const first = candidates[0];
-  if (
-    !first ||
-    candidates.some(
-      (r) => r.specificity === first.specificity && r.integrationId !== first.integrationId,
-    )
-  )
-    return null;
-  const { accountId, projectId, provider, repoUrl, forgeRepoId } = first;
-  const candidate = eligible(
-    first,
-    { accountId, projectId, provider, repoUrl, forgeRepoId, remoteId: null, defaultBranch: null },
-    "automation",
-    true,
-  );
-  if (!candidate || candidate.anchor.forgeRepoId !== request.forgeRepoId) return null;
-  return { ...candidate, config: first.config };
-}
-
 function earliest(a: string | null, b: string | null) {
   if (a === null) return b;
   return b === null || Date.parse(a) <= Date.parse(b) ? a : b;
-}
-
-function allowsLogicalHttp(purpose: RemoteAnchor["purpose"]) {
-  return purpose === "recovery" || purpose === "publication" || purpose === "held_signing";
 }
 
 function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
@@ -370,11 +347,7 @@ function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
     return null;
   // Legacy GitLab pins retain their logical HTTP spelling. Rank credentials
   // only for the actual HTTPS endpoint, preserving even an explicit :80.
-  const legacy =
-    allowsLogicalHttp(purpose) &&
-    remoteId &&
-    provider === "gitlab" &&
-    savedUrl.startsWith("http://");
+  const legacy = remoteId && provider === "gitlab" && savedUrl.startsWith("http://");
   const repoUrl = legacy ? effectiveGitRepoUrl(savedUrl) : savedUrl;
   if (!repoUrl.startsWith("https://")) return null;
   const target = { accountId, projectId, remoteId, repoUrl, provider, forgeRepoId, defaultBranch };
@@ -403,13 +376,19 @@ function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
     denied.lifecycleRevision === connection.candidate.lifecycleRevision
   )
     connection = decideConnection([], [], { hasPat: pats.length > 0 });
-  const ambiguousPat = connection.kind === "pat" && pats.length > 1;
+  const originals = pats.filter(
+    ({ anchor }) =>
+      originalPat(anchor) &&
+      rows.some((r) => r.integrationId === anchor.integrationId && r.selectedGrant),
+  );
+  const preferred = originals.length === 1 ? originals[0] : undefined;
+  const ambiguousPat = connection.kind === "pat" && pats.length > 1 && !preferred;
   const selection = ambiguousPat
     ? null
     : connection.integrationId
       ? (native.get(connection.integrationId) ?? null)
       : connection.kind === "pat"
-        ? (pats[0] ?? null)
+        ? (preferred ?? pats[0] ?? null)
         : null;
   const problems = ambiguousPat
     ? [{ code: AMBIGUOUS_COVERAGE_PROBLEM, message: AMBIGUOUS_COVERAGE_MESSAGE }]
@@ -445,6 +424,7 @@ async function resolve(
   purpose: RemoteAnchor["purpose"],
   withDefaultRules = false,
   expected?: RemoteAnchor,
+  requireIdentity = false,
 ) {
   if (!requests.length) return [];
   const groups = requests.map((): Row[] => []);
@@ -453,8 +433,8 @@ async function resolve(
     requests,
     withDefaultRules,
     undefined,
-    allowsLogicalHttp(purpose),
     expected,
+    requireIdentity,
   ))
     groups[row.idx]?.push(row);
   return groups.map((rows) => decide(rows, purpose));
@@ -557,26 +537,11 @@ export async function requireRemoteSelection(
   db: AppDbOrTx,
   ref: Request,
   purpose: RemoteAnchor["purpose"] = "automation",
+  options?: { requireIdentity: true },
 ) {
-  const [result] = await resolve(db, [ref], purpose);
+  const [result] = await resolve(db, [ref], purpose, false, undefined, options?.requireIdentity);
   if (!result?.selection) throw new CoverageChangedError();
   return { ...result.selection, nowMs: result.nowMs };
-}
-
-/** Offline inventory derivation only; this read does not authorize live work. */
-export async function readBackfillAutomationAnchor(
-  tx: Tx,
-  ref: RemoteRef,
-  verifiedAt: string,
-): Promise<RemoteAnchor | null> {
-  const nowMs = Date.parse(verifiedAt);
-  const rows = await readRows(tx, [ref], false);
-  return (
-    decide(
-      rows.map((row) => ({ ...row, nowMs })),
-      "automation",
-    )?.selection?.anchor ?? null
-  );
 }
 
 /** Native delivery forbids creating or modifying a direct GitHub hook. */
@@ -649,7 +614,7 @@ export async function frozenRemoteHookSelection(
 export async function remoteBranchRuleSelection(
   db: AppDbOrTx,
   ref: RemoteRef,
-  purpose: "automation" | "held_signing" = "automation",
+  purpose = "automation" as const,
 ) {
   const [result] = await resolve(db, [ref], purpose);
   if (!result?.target.forgeRepoId || !result.target.defaultBranch) throw new CoverageChangedError();
@@ -674,13 +639,10 @@ export function requestFor(anchor: RemoteAnchor): Request {
 export async function originalReplySelection(db: AppDbOrTx, anchor: RemoteAnchor) {
   if (anchor.purpose !== "automation" || !anchor.remoteId || !anchor.projectId)
     throw new CoverageChangedError();
-  const rows = await readRows(
-    db,
-    [requestFor(anchor)],
-    false,
-    { integrationId: anchor.integrationId, deletionOwned: true },
-    allowsLogicalHttp(anchor.purpose),
-  );
+  const rows = await readRows(db, [requestFor(anchor)], false, {
+    integrationId: anchor.integrationId,
+    deletionOwned: true,
+  });
   const result = decide(rows, anchor.purpose);
   if (!result) throw new CoverageChangedError();
   const { selection, nowMs } = result;
@@ -820,54 +782,4 @@ export async function finishRemoteFence(
   if (!isDeepStrictEqual(pinned.anchor, { ...anchor, forgeRepoId: pinnedId }))
     throw new CoverageChangedError();
   return pinned.nowMs;
-}
-
-/** Setup-shaped reads do not depend on the held project's online visibility.
- * Only the upgrade checkpoint can authorize use of these candidates. */
-export async function upgradeCandidates(
-  db: AppDbOrTx,
-  routes: readonly (SetupRequest & { forgeRepoId: string | null })[],
-) {
-  if (!routes.length) return [];
-  const rows = await readRows(
-    db,
-    routes.map((r) => ({
-      accountId: r.accountId,
-      projectId: r.projectId,
-      forgeRepoId: r.forgeRepoId ?? undefined,
-      repoUrl: effectiveGitRepoUrl(r.repoUrl),
-    })),
-    false,
-  );
-  return routes.map((route, idx) => {
-    const matches = rows
-      .filter((r) => r.idx === idx && r.integrationId)
-      .sort((a, b) => b.specificity - a.specificity);
-    const candidates = matches.map((row) => {
-      const { accountId, projectId, provider, repoUrl, forgeRepoId } = row;
-      const selection = eligible(
-        row,
-        {
-          accountId,
-          projectId,
-          provider,
-          repoUrl,
-          forgeRepoId,
-          remoteId: null,
-          defaultBranch: null,
-        },
-        "held_signing",
-        true,
-      );
-      return {
-        id: row.integrationId,
-        native: row.kind !== "pat",
-        rank: row.specificity,
-        selection: selection?.anchor.forgeRepoId === route.forgeRepoId ? selection : null,
-      };
-    });
-    const native = candidates.filter((c) => c.native);
-    const top = native.length ? native.filter((c) => c.rank === native[0]?.rank) : candidates;
-    return { candidates, selected: top.length === 1 ? top[0]?.selection : null };
-  });
 }

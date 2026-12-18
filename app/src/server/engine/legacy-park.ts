@@ -1,3 +1,5 @@
+import { bindingMatches, gitTokenBinding, sealedEnvelopeSchema } from "@/lib/sealed-secret";
+import { convertedPushOwner } from "./converted-push-owner";
 import { lockActiveEffectLeaseForCommit } from "@/server/task-state/effects/lease";
 import { RetiredParkSiblingError } from "@/server/runtime/command-errors";
 import { and, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
@@ -93,6 +95,44 @@ function publishedHead(row: typeof gitPushRequests.$inferSelect, pin: PinnedExec
     (!exact.sourceSha || exact.sourceSha === row.headSha)
     ? row.headSha
     : null;
+}
+
+// A confirmed scalar token command can corroborate its own coordinator's
+// original pin. It cannot certify a published SHA for validator disk checks.
+async function originalCheckoutPush(
+  db: AppDbOrTx,
+  row: typeof gitPushRequests.$inferSelect,
+  agent: Agent,
+  pin: PinnedExecutionRepository,
+) {
+  const cmd = row.command;
+  if (
+    cmd?.type !== "GitPush" ||
+    Object.hasOwn(cmd, "pinned") ||
+    Object.hasOwn(cmd, "verifiedOwner") ||
+    row.coordinatorAgentId !== agent.id ||
+    row.runtimeId !== agent.runtimeId ||
+    row.branch !== agent.branchName ||
+    row.codeTargetEpoch !== null ||
+    !row.sendAttempts ||
+    !row.dispatchInstanceId ||
+    cmd.pushId !== row.id ||
+    cmd.agentId !== String(agent.id) ||
+    cmd.repoUrl !== row.repoUrl ||
+    cmd.branch !== row.branch ||
+    cmd.prePushHookTimeoutSecs !== row.timeoutSeconds ||
+    (cmd.expectedRemoteHeadSha ?? null) !== row.expectedRemoteHeadSha ||
+    (cmd.mergeCheckBase ?? null) !== row.mergeCheckBase ||
+    (row.gitProvider === "github"
+      ? cmd.authScheme !== "github_token"
+      : cmd.authScheme !== "gitlab_private_token" && cmd.authScheme !== "gitlab_oauth")
+  )
+    return false;
+  const token = sealedEnvelopeSchema.safeParse(cmd.gitToken);
+  if (!token.success || !bindingMatches(token.data.bind, gitTokenBinding(pin.repoUrl)))
+    return false;
+  const owner = await convertedPushOwner(db, row, false, "park");
+  return owner?.generation === agent.executionGeneration && owner.baseBranch === pin.baseBranch;
 }
 
 /** Called under task and agent locks before rotating the parked incarnation. */
@@ -200,6 +240,15 @@ export async function legacyParkedResume(
           !gitOwnersMatch(push.command.verifiedOwner, pin.verifiedOwner)))
     )
       return null;
+    if (
+      !proven &&
+      coordinator &&
+      !task.codeTarget &&
+      push.taskId === task.id &&
+      push.state === "succeeded" &&
+      (await originalCheckoutPush(tx, push, agent, pin))
+    )
+      proven = true;
     const head = publishedHead(push, pin);
     if (head) {
       heads.add(head);

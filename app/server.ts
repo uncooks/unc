@@ -7,7 +7,6 @@ import "@/server/load-env";
 import "next/dist/server/node-environment-baseline";
 // Before any import below loads `pg`: tracing patches it on first require.
 import "@/server/tracing/boot";
-import { maintenanceMode, maintenanceHttp, upgradeRun } from "@/server/runtime/maintenance";
 import http from "node:http";
 import { replicaTransport } from "@/server/replica";
 import { startRuntimeReplicas } from "@/server/replica/runtime-start";
@@ -21,7 +20,6 @@ import { tryHandleUiUpgrade } from "@/server/ui/connection";
 import { tryHandleUserUpgrade } from "@/server/ui/user-connection";
 import { controlPlaneShutdown, installShutdownHandlers } from "@/server/shutdown";
 import { startScheduler } from "@/server/scheduler/runner";
-import { startUpgradeVerification } from "@/server/git/upgrade-verify";
 import { warnUnknownDialOutTokens } from "@/server/unc-cloud/access";
 import { telemetryStartupMessage } from "@/server/telemetry/schedule";
 import { parsePreviewHost } from "@/server/preview/host";
@@ -156,14 +154,6 @@ void (async () => {
     }
 
     const server = http.createServer((req, res) => {
-      if (
-        maintenanceMode() &&
-        (!maintenanceHttp(req.method, req.url, req.socket.remoteAddress) ||
-          parsePreviewHost(req.headers.host ?? ""))
-      ) {
-        res.writeHead(503).end();
-        return;
-      }
       stampPeerSource(req, serverEnv().UNC_TRUSTED_PROXY_CIDRS);
       // Preview subdomain routing — must come before Next.js handler.
       const host = req.headers.host ?? "";
@@ -297,31 +287,11 @@ void (async () => {
       }) as (typeof server)[typeof m];
     }
 
-    const signedPolicyDirectory = process.env.UNC_SIGNED_POLICY_ACTIVATION_DIR;
-    if (signedPolicyDirectory !== undefined) {
-      if (replicaTransport().enabled) {
-        throw new Error(
-          "Local signed-policy activation requires a single app without replica transport",
-        );
-      }
-      const { installSignedPolicyActivationSignal } =
-        await import("@/server/git/signed-policy-activation-signal");
-      const removeActivationSignal = await installSignedPolicyActivationSignal(
-        getDb(),
-        signedPolicyDirectory,
-      );
-      server.once("close", removeActivationSignal);
-      console.log(
-        `[signed-policy] activation enabled: send SIGUSR2 to app PID ${String(process.pid)} only under the ingress hold`,
-      );
-    }
-
     server.listen(port, hostname, () => {
       console.log(
         `> Ready on http://${hostname}:${String(port)} (Next + /ws/ui + /ws/user + /ws/runtime + /ws/preview-tunnel)`,
       );
       console.log(telemetryStartupMessage());
-      if (upgradeRun()) server.once("close", startUpgradeVerification(getDb()));
       const scheduler = startScheduler();
       const uiMembershipInvalidations = startUiMembershipInvalidationPoller(getDb());
       installShutdownHandlers(

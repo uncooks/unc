@@ -17,7 +17,7 @@ export const REMOTE_SURFACE_GROUPS = {
     "add",
     "setDefault",
   ],
-  hooks: ["hookStatus", "registerHook", "retryHook", "acknowledgeHook"],
+  hooks: ["hookStatus", "registerHook"],
   forge: [
     "forgeAutomation",
     "connectForgeAutomation",

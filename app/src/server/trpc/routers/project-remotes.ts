@@ -40,20 +40,19 @@ import {
 } from "@/server/git/remote-credentials";
 import {
   remoteViews,
+  orphanedHooks,
   removalBlockers,
   lockRemoteSettings,
   stale,
 } from "@/server/git/remote-settings";
 import { repositoryCoordinates } from "@/server/git/repo-url";
-import {
-  recoverHookAttempt,
-  type RemoteHookRetirementStatus,
-} from "@/server/git/remote-hook-cleanup";
+import { type RemoteHookRetirementStatus } from "@/server/git/remote-hook-cleanup";
 import { cleanup as remoteRemovalCleanup } from "@/server/git/remote-lifecycle";
 import { armRemoteHookReconcile } from "@/server/git/remote-hook-jobs";
-import { hookProcedures, recoveryCoordinates } from "./remote-hooks";
+import { hookProcedures } from "./remote-hooks";
 import type { RemoteRef } from "@/server/git/remote-connection";
 import { remoteHookDelivery } from "@/server/git/remote-hook-delivery";
+
 import { eq, and } from "drizzle-orm";
 
 import {
@@ -455,7 +454,12 @@ async function change(
     if (removal) await lockRemoteCoverage(tx, accountId, { sessionGate: lock });
     else await lock();
     const settings = await lockRemoteSettings(tx, input, version);
-    if (settings.project.gitUpgrade) stale();
+    const orphan = async () =>
+      (
+        await orphanedHooks(tx, accountId, [projectId], [...settings.rows, ...settings.history])
+      ).remoteIds.has(remoteId);
+    if (removal && settings.history.some((r) => r.id === remoteId))
+      return { blockers: [], retirement: { kind: "settled" as const, orphan: await orphan() } };
     const row = settings.rows.find((r) => r.id === remoteId);
     if (!row || (row.state !== "attached" && !(removal && row.state === "retiring"))) stale();
     let retirement: RemoteHookRetirementStatus | null = null;
@@ -470,30 +474,22 @@ async function change(
             : null;
         return {
           blockers: reasons,
-          retirement:
-            status?.kind === "manual"
-              ? {
-                  ...status,
-                  recovery: await recoveryCoordinates(
-                    tx,
-                    input,
-                    status.owner,
-                    status.block.generation,
-                  ),
-                }
-              : status,
+          retirement: status,
         };
       }
       if (reasons.length)
         throw new TRPCError({ code: "PRECONDITION_FAILED", message: reasons.join(" ") });
-      await recoverHookAttempt(tx, row);
       retirement =
         row.state === "retiring"
           ? await remoteRemovalCleanup.retirementStatus(tx, input)
           : await remoteRemovalCleanup.beginRetirement(tx, input);
       if (retirement.kind === "settled") await retireProjectRemote(tx, ref, "retired");
     }
-    return { blockers: [], retirement };
+    return {
+      blockers: [],
+      retirement:
+        retirement?.kind === "settled" ? { ...retirement, orphan: await orphan() } : retirement,
+    };
   });
   if (action.kind === "remove") {
     await publishRoutingPeers(db, input);
@@ -700,7 +696,6 @@ export function createProjectRemotesRouter(pending: PendingOwner) {
             await lockRemoteActor(tx, accountId, userId);
           });
           const settings = await lockRemoteSettings(tx, input, version);
-          if (settings.project.gitUpgrade) stale();
           const { rows, history } = settings;
           const { repoUrlKey } = repositoryCoordinates(proof.repoUrl);
           if (rows.length && !name)

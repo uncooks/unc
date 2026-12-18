@@ -1,5 +1,4 @@
 import { appEpoch, lockCurrentBinding, type InstallationBinding } from "./installation-binding";
-import { maintenanceMode, maintenanceRead, upgradeRun } from "@/server/runtime/maintenance";
 import { githubAppCandidatesSql } from "../connection-candidates";
 import { and, eq } from "drizzle-orm";
 import { gitTokenBinding, sealSecret } from "@/lib/sealed-secret";
@@ -66,30 +65,14 @@ export async function mintCoverageInstallationToken(
     });
   } catch (error) {
     if (refusal) throw refusal;
-    const scope = maintenanceRead();
-    const heldUpgrade =
-      operation === "push" &&
-      scope?.kind === "upgrade" &&
-      scope.source === "github_app" &&
-      scope.runId === upgradeRun() &&
-      !!mintFence &&
-      scope.forgeRepoId === String(input.repoId);
-    if (heldUpgrade && error instanceof GithubAppApiError) throw error;
     const status = error instanceof GithubAppApiError ? error.status : null;
     if (status !== null && [401, 403, 404, 422].includes(status)) {
-      const heldSigning =
-        operation === "branch_rules" &&
-        maintenanceMode() === "activation" &&
-        scope?.kind === "signing" &&
-        scope.runId === process.env.UNC_OBSERVER_RUN;
-      if (!heldSigning && !heldUpgrade) {
-        const current = await db.transaction(async (tx) => {
-          if (!(await lockCurrentBinding(tx, installationId, input.binding))) return false;
-          await bumpInstallationReconcile(tx, installationId, { inlineReconcile: false });
-          return true;
-        });
-        if (!current) throw new CoverageChangedError();
-      }
+      const current = await db.transaction(async (tx) => {
+        if (!(await lockCurrentBinding(tx, installationId, input.binding))) return false;
+        await bumpInstallationReconcile(tx, installationId, { inlineReconcile: false });
+        return true;
+      });
+      if (!current) throw new CoverageChangedError();
       if (operation === "branch_rules" && (status === 403 || status === 422)) {
         // The installation read distinguishes a permission upgrade from other mint refusals.
         const minter = getForgeTokenMinter();
@@ -101,21 +84,17 @@ export async function mintCoverageInstallationToken(
             throw refusal;
           }
         };
-        const diagnosticFence: InstallationTokenOptions["mintFence"] = heldSigning
-          ? scope.automatic
-            ? guard
-            : undefined
-          : async (send) => {
-              await checkBinding();
-              send();
-            };
+        const diagnosticFence: InstallationTokenOptions["mintFence"] = async (send) => {
+          await checkBinding();
+          send();
+        };
         const live = await minter
           .getInstallation(Number(installationId), undefined, diagnosticFence)
           .catch(() => {
             if (refusal) throw refusal;
             return null;
           });
-        if (!heldSigning) await checkBinding();
+        await checkBinding();
         if (live?.permissions && !["read", "write"].includes(live.permissions.administration ?? ""))
           throw new GithubAppAdministrationReadRequiredError();
       }

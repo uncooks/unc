@@ -1,3 +1,4 @@
+import { scalarHookOwner } from "@/server/git/forge-due-sql";
 import {
   TAG_READ,
   dueProofSql,
@@ -328,8 +329,8 @@ export const repositoryReachAccounts = {
   prReconcile: projectAccount(sql`pr_reconciles.project_id`),
   artifact: taskAccount(sql`artifacts.task_id`),
   providerEventReceipt: projectAccount(sql`provider_event_receipts.project_id`),
-  projectWebhookReconcile: projectAccount(sql`project_webhook_reconciles.project_id`),
-  projectHookReconcile: projectAccount(sql`project_hook_reconciles.project_id`),
+  projectWebhookReconcile: sql`case when ${scalarHookOwner(sql`project_webhook_reconciles.project_id`)} then ${projectAccount(sql`project_webhook_reconciles.project_id`)} end`,
+  projectHookReconcile: sql`case when project_hook_reconciles.remote_id is null and ${scalarHookOwner(sql`project_hook_reconciles.project_id`)} then ${projectAccount(sql`project_hook_reconciles.project_id`)} end`,
   forgeCiHead: sql`forge_ci_head_states.account_id`,
   forgeTagConfirmation: sql`forge_tag_confirmations.account_id`,
   projectHookCleanup: sql`CASE WHEN project_hook_cleanups.remote_id IS NULL THEN project_hook_cleanups.account_id END`,
@@ -561,7 +562,7 @@ export function forgeCiHeadCheckedSql(now?: Date | SQL): SQL {
 /** Predicate shared by the ordinary hook-cleanup claim and its wake arm. */
 export function ordinaryHookCleanupPredicateSql(): SQL {
   return sql`(CASE WHEN project_hook_cleanups.remote_id IS NULL THEN true ELSE false END
-    AND project_hook_cleanups.completed_at IS NULL
+    AND ${scalarHookOwner(sql`project_hook_cleanups.project_id`)} AND project_hook_cleanups.completed_at IS NULL
     AND project_hook_cleanups.deletion_request_id IS NULL
     AND project_hook_cleanups.registration_id IS NULL
     AND (SELECT true FROM projects p
@@ -575,7 +576,7 @@ export function ordinaryHookCleanupPredicateSql(): SQL {
 export function deletionHookCleanupReadySql(now?: Date | SQL): SQL {
   const clock = clockSql(now);
   return sql`(CASE WHEN project_hook_cleanups.remote_id IS NULL THEN true ELSE false END
-    AND project_hook_cleanups.completed_at IS NULL
+    AND ${scalarHookOwner(sql`project_hook_cleanups.project_id`)} AND project_hook_cleanups.completed_at IS NULL
     AND project_hook_cleanups.deletion_request_id IS NOT NULL
     AND project_hook_cleanups.retry_gave_up_at IS NULL
     AND coalesce(project_hook_cleanups.retry_not_before, '-infinity'::timestamptz) <= ${clock}
@@ -859,7 +860,7 @@ export function runtimeRepositoryDemandSql(
               dueRowRanges("project_hook_reconciles", STANDARD_DUE, clock),
             )}
               JOIN projects reach_hp ON reach_hp.id=project_hook_reconciles.project_id
-              WHERE ${projectHookRestoreSql("candidate")})
+              WHERE project_hook_reconciles.remote_id is null and ${scalarHookOwner(sql`reach_hp.id`)} and ${projectHookRestoreSql("candidate")})
             OR ${rowArm("project_hook_cleanups", STANDARD_DUE, accounts.projectHookCleanup, null)}
             OR EXISTS (SELECT 1 FROM project_hook_cleanups WHERE ${deletionHookCleanupReadySql(now)})`
           : sql`OR EXISTS (SELECT 1 FROM ${cleanupRows}

@@ -1,3 +1,4 @@
+import { scalarHookOwner } from "@/server/git/forge-due-sql";
 import { expirePrompt } from "@/server/integrations/forge/prompt-expiry";
 import { sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
@@ -119,7 +120,7 @@ export const REMAINING_TASKLESS_EXPIRY_ENTRIES: readonly TasklessExpiryEntry[] =
     table: projectHookCleanups,
     keyColumns: [projectHookCleanups.id],
     createdColumn: projectHookCleanups.createdAt,
-    ownerFree: sql`CASE WHEN ${projectHookCleanups.remoteId} IS NULL THEN true ELSE false END`,
+    ownerFree: sql`CASE WHEN ${projectHookCleanups.remoteId} IS NULL and ${scalarHookOwner(sql`${projectHookCleanups.projectId}`)} THEN true ELSE false END`,
     leaseColumns: [projectHookCleanups.claimUntil, projectHookCleanups.providerDispatchLeaseUntil],
     handler: expireProjectHookCleanup,
   },

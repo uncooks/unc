@@ -1579,6 +1579,9 @@ export const TaskChatView = memo(function TaskChatView({
       <div className="surface-page flex min-h-0 flex-1 items-center justify-center p-6">
         <div className="flex flex-col gap-3">
           <TaskNavigationComplete />
+          {heavySlices.slices.taskMeta?.rolloverRefusal ? (
+            <p role="status">{heavySlices.slices.taskMeta.rolloverRefusal}</p>
+          ) : null}
           <p className="text-sm text-danger">Task details could not be loaded.</p>
           <Button variant="outline" size="sm" onClick={() => void retryTaskDetail()}>
             Retry
@@ -1745,6 +1748,9 @@ export const TaskChatView = memo(function TaskChatView({
     >
       {terminal}
       <TaskNavigationComplete />
+      {heavySlices.slices.taskMeta?.rolloverRefusal ? (
+        <p role="status">{heavySlices.slices.taskMeta.rolloverRefusal}</p>
+      ) : null}
       {(planExpanded || !transcriptReady) && visibleChatCommands.length > 0 ? (
         <div className="mx-auto w-full max-w-4xl px-6 py-3">
           <LocalCommandRows

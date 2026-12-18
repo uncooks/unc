@@ -120,7 +120,11 @@ export function parseVerifiedPatCoverage(row: {
   )
     return [];
   const coverage = gitPatCoverageSchema.safeParse(row.coverage);
-  if (!coverage.success) return [];
+  if (
+    !coverage.success ||
+    (coverage.data.length !== 1 && coverage.data.some((e) => e.verifiedAt === null))
+  )
+    return [];
   const ids = new Set<string>(),
     keys = new Set<string>();
   for (const entry of coverage.data) {

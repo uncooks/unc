@@ -1,4 +1,3 @@
-import { projectUpgradeHeld } from "@/server/git/upgrade-state";
 import { runtimeActorEligibleSql } from "@/server/runtime/ownership";
 import { runtimePresentation, type RuntimeChoice } from "@/lib/runtime-choice";
 import {
@@ -686,7 +685,6 @@ export function disconnectRemoteForgeAutomation(
         sessionGate: () => requireForgeSettingsMember(tx, input, actorUserId, true),
       });
       await lockForgeRemoteTargets(tx, [input], { write: true });
-      if (await projectUpgradeHeld(tx, input.projectId)) remoteForgeChanged();
       const row = await readForgeRemote(tx, input);
       if (!row || row.activationEpoch !== input.expectedEpoch) remoteForgeChanged();
       if (!row.forgeAutomation) return { disconnected: true as const, epoch: row.activationEpoch };

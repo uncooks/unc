@@ -2,9 +2,6 @@ import {
   grantedRepositoryProjects,
   publishRepositoryGrantLoss,
 } from "@/server/git/repository-grant-loss";
-import type { ObserverHooks } from "./observer-scan";
-import type { HeldPath } from "./pat-verification";
-import { digest } from "./legacy-authority";
 import type { SetupActor } from "./setup-actor";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -671,12 +668,7 @@ async function lockStoredPatObservation(
     throw changed();
 }
 
-async function verifyStoredPat(
-  db: AppDb,
-  input: StoredPatInput,
-  change: StoredChange,
-  observer?: ObserverHooks,
-) {
+async function verifyStoredPat(db: AppDb, input: StoredPatInput, change: StoredChange) {
   assertRuntimeIoOutsideTransaction("ProviderOp");
   const target: StoredPatInput = { ...input };
   const snapshot = await readStoredPat(db, target);
@@ -696,10 +688,7 @@ async function verifyStoredPat(
     token = tokenFromSlot(slot, origin);
   }
   const start = performance.now();
-  const held: HeldPath[] = [];
-  observer?.beginEnumeration();
   const outcome = await verifyPatRepositories(db, {
-    held: observer ? held : undefined,
     accountId: target.accountId,
     token,
     repositories,
@@ -711,15 +700,10 @@ async function verifyStoredPat(
     verifiedAt: snapshot.verifiedAt,
   });
 
-  await observer?.observe(
-    outcome.repositoryObservations,
-    outcome.repositoryObservations.length === repositories.length,
-  );
   if (outcome.repositoryObservations.length) {
     try {
       await db.transaction(async (tx) => {
         await lockStoredPatObservation(tx, target, snapshot, change.kind === "replace");
-        await observer?.before(tx);
         await recordRepositoryObservationsInTransaction(
           tx,
           target.accountId,
@@ -729,15 +713,13 @@ async function verifyStoredPat(
       });
     } catch (error) {
       // Refusing a stale route write cannot suppress expiry settlement for this PAT.
-      if (observer || !(error instanceof StalePatObservationError)) throw error;
+      if (!(error instanceof StalePatObservationError)) throw error;
     }
   }
 
-  const paths = held.map(({ route, id, outcome }) => ({ identity: digest([route, id]), outcome }));
   const save = () =>
     db.transaction(async (tx) => {
       const current = await lockStoredPat(tx, target, snapshot);
-      await observer?.before(tx);
       const now = await wallClock(tx);
       const existingExpiry = change.kind === "replace" ? null : current.config.expiresAt;
       // A previously known expiry already excludes this credential. New expiry
@@ -795,20 +777,6 @@ async function verifyStoredPat(
             });
           }
         }
-        if (observer) {
-          const eligible =
-            (denied === "repository_identity_mismatch" || denied === "write_denied") &&
-            held.length === repositories.length &&
-            held.some((r) => r.outcome !== "success");
-          const deadline = held.reduce<string | null>(
-            (d, r) => earliestPatExpiry(d, r.deadline),
-            expiresAt,
-          );
-          await observer.after(tx, eligible ? "denied" : "incomplete", {
-            paths,
-            deadline: deadline === null ? null : Date.parse(deadline),
-          });
-        }
         return denied;
       }
       const verifiedSecret =
@@ -852,17 +820,13 @@ async function verifyStoredPat(
         lifecycleRevision,
         accessRevision: current.row.accessRevision,
       });
-      await observer?.after(tx, held.length === repositories.length ? "complete" : "incomplete", {
-        paths,
-        deadline: null,
-      });
       return null;
     });
   const failure =
     change.kind === "replace"
       ? await (await import("@/server/db/retry")).withDbRetry(save)
       : await save();
-  if (failure && !observer) throw refused(failure);
+  if (failure) throw refused(failure);
   return { integrationId: target.integrationId };
 }
 
@@ -873,8 +837,8 @@ export function editGitPatRepositories(
   return verifyStoredPat(db, input, { kind: "edit", repoUrls: [...input.repoUrls] });
 }
 
-export function refreshGitPat(db: AppDb, input: StoredPatInput, observer?: ObserverHooks) {
-  return verifyStoredPat(db, input, { kind: "refresh" }, observer);
+export function refreshGitPat(db: AppDb, input: StoredPatInput) {
+  return verifyStoredPat(db, input, { kind: "refresh" });
 }
 
 export function replaceGitPat(db: AppDb, input: StoredPatInput & { token: SealedSecretInput }) {

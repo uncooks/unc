@@ -1,0 +1,1 @@
+ALTER TYPE "integration_provider" ADD VALUE 'git_pat';

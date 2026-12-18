@@ -148,8 +148,7 @@ CREATE OR REPLACE FUNCTION unc_dirty_remote_loop_seeds(scope jsonb) RETURNS void
     SELECT r.forge_automation->>'connectionKey' AS logical_key,
       unc_forge_seed_storage_key(r.forge_automation->>'connectionKey', r.id) AS storage_key
   ) k
-  WHERE current_setting('unc.git_backfill', true) IS DISTINCT FROM 'on'
-    AND r.state = 'attached'
+  WHERE r.state = 'attached'
     AND r.forge_automation->>'provider' = r.git_provider
     AND r.forge_automation->>'repositoryId' = r.forge_repo_id
     AND r.forge_automation->>'host' = split_part(r.origin, '://', 2)
@@ -210,8 +209,7 @@ $$;
 CREATE OR REPLACE FUNCTION unc_dirty_remote_loop_seed_installation(before_row jsonb, after_row jsonb) RETURNS void AS $$
 DECLARE target record;
 BEGIN
-  IF current_setting('unc.git_backfill', true) IS DISTINCT FROM 'on'
-    AND ('github_app' IN (before_row->>'provider', after_row->>'provider')
+  IF ('github_app' IN (before_row->>'provider', after_row->>'provider')
       OR 'gitlab_bot' IN (before_row->>'provider', after_row->>'provider')
       OR 'git_pat' IN (before_row->>'provider', after_row->>'provider')) THEN
     FOR target IN
@@ -433,7 +431,7 @@ FOR EACH ROW EXECUTE FUNCTION unc_loop_seed_input_changed();
     ],
     [
       "project_subscriptions",
-      "loop_id,project_id,provider,connection_key,authority_kind,authority_config,event_types,subtype,filter,routing_key,conditions,enabled",
+      "project_id,provider,connection_key,authority_config,event_types,filter,conditions,enabled,deleted_at",
     ],
   ]
     .map(

@@ -148,36 +148,6 @@ export interface RemoteHookDispatchApi {
   ): Promise<RemoteHookOperationResults[Operation["type"]]>;
 }
 
-export const remoteHookManualBlockSchema = z.strictObject({
-  generation: z.uuid(),
-  code: z.enum([
-    "registration_unconfirmed",
-    "callback_changed",
-    "cleanup_unconfirmed",
-    "credential_unavailable",
-  ]),
-});
-export type RemoteHookManualBlock = z.infer<typeof remoteHookManualBlockSchema>;
-export const remoteHookManualResolutionSchema = z.strictObject({
-  generation: z.uuid(),
-  actorUserId: id,
-  resolvedAt: z.iso.datetime(),
-  /** Operator-attested evidence, not provider payloads, tokens, or callback secrets. */
-  evidence: z.string().trim().min(1).max(512),
-});
-export type RemoteHookManualResolution = z.infer<typeof remoteHookManualResolutionSchema>;
-
-export type RemoteHookManualOwner =
-  | { kind: "registration"; attemptId: string }
-  | { kind: "cleanup"; cleanupId: string };
-
-export type RemoteHookManualResolutionInput = RemoteRef & {
-  actorUserId: string;
-  generation: string;
-  evidence: string;
-  requestId?: string;
-} & RemoteHookManualOwner;
-
 /** Frozen cleanup coordinates are independent of a live remote/project FK. */
 export interface RemoteHookCleanupTarget {
   target: RemoteHookTarget;
@@ -193,7 +163,6 @@ export interface RemoteHookStatus {
   source: "github_app" | "remote" | null;
   authentication?: "signed" | "secret_token";
   registrar: RemoteHookRegistrar | null;
-  manualBlock: (RemoteHookManualBlock & { owner: RemoteHookManualOwner }) | null;
 }
 
 export type RemoteHookSetupOutcome =
@@ -201,18 +170,16 @@ export type RemoteHookSetupOutcome =
   | "no_public_origin"
   | "bot_denied"
   | "app_delivery"
-  | "manual";
+  | "failed";
 
 export type RemoteHookDrainStatus =
   | { kind: "settled" }
-  | { kind: "pending"; notBefore: Date | null }
-  | { kind: "manual"; block: RemoteHookManualBlock };
+  | { kind: "pending"; notBefore: Date | null; canFinish?: true };
 
 /** Server-only contracts; callers authorize status/register, and workers revalidate dispatch. */
 export interface RemoteHookRegistrationApi {
   status(db: AppDb, ref: RemoteRef): Promise<RemoteHookStatus>;
   register(db: AppDb, ref: RemoteRef): Promise<RemoteHookSetupOutcome>;
-  acknowledgeManualResolution(db: AppDb, input: RemoteHookManualResolutionInput): Promise<boolean>;
 }
 
 export interface RemoteHookCleanupApi {
@@ -232,7 +199,6 @@ export const remoteHookInstallationSourceSchema = z.strictObject({
   accessRevision: revision,
   forgeRouting: forgeRoutingSnapshotSchema.optional(),
 });
-export type RemoteHookInstallationSource = z.infer<typeof remoteHookInstallationSourceSchema>;
 export const remoteHookDeliverySourceSchema = z.discriminatedUnion("kind", [
   z.strictObject({
     kind: z.literal("direct"),

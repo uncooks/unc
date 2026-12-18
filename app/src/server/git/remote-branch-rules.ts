@@ -5,7 +5,7 @@ import {
 } from "@/lib/connection-label";
 import { normalizeBranchName } from "@/lib/git-ref";
 import type { AppDb } from "@/server/db/client";
-import { remoteBranchRules } from "@/server/db/schema";
+import { projectBranchRules } from "@/server/db/schema";
 import { assertRuntimeIoOutsideTransaction } from "@/server/db/transaction-scope";
 import { CoverageChangedError } from "./coverage-changed-error";
 import {
@@ -179,14 +179,14 @@ async function readObservedSigningRule(
   branch: string,
 ) {
   const [existing] = await db
-    .select({ required: remoteBranchRules.requiresSignedCommits })
-    .from(remoteBranchRules)
+    .select({ required: projectBranchRules.requiresSignedCommits })
+    .from(projectBranchRules)
     .where(
       and(
-        eq(remoteBranchRules.projectId, ref.projectId),
-        eq(remoteBranchRules.remoteId, ref.remoteId),
-        eq(remoteBranchRules.forgeRepoId, forgeRepoId),
-        eq(remoteBranchRules.branch, branch),
+        eq(projectBranchRules.projectId, ref.projectId),
+        eq(projectBranchRules.remoteId, ref.remoteId),
+        sql`exists(select from project_git_remotes r where r.id=${projectBranchRules.remoteId} and r.forge_repo_id=${forgeRepoId})`,
+        eq(projectBranchRules.branch, branch),
       ),
     );
   return existing?.required ?? null;
@@ -194,7 +194,6 @@ async function readObservedSigningRule(
 
 interface SettlementOptions {
   branchIndependent?: true;
-  stoppedTransfer?: true;
 }
 
 function settlementTarget(anchor: RemoteAnchor) {
@@ -210,37 +209,35 @@ async function reserveSigningObservation(
   branch: string,
   options?: SettlementOptions,
 ) {
-  const { accountId, projectId, remoteId, forgeRepoId } = settlementTarget(anchor);
+  const { accountId, projectId, remoteId } = settlementTarget(anchor);
   const [reservation] = await db.transaction(async (tx) => {
     await lockRemoteCoverage(tx, accountId);
     await finishRemoteFence(tx, anchor, undefined, "read", options);
     await tx
-      .insert(remoteBranchRules)
+      .insert(projectBranchRules)
       .values({
-        projectId,
+        repoUrl: anchor.repoUrl,
+        gitProvider: anchor.provider,
         remoteId,
-        forgeRepoId,
+        projectId,
         branch,
         checkedAt: sql`date_trunc('milliseconds', clock_timestamp())`,
       })
       .onConflictDoUpdate({
-        target: [remoteBranchRules.remoteId, remoteBranchRules.branch],
+        target: [projectBranchRules.remoteId, projectBranchRules.branch],
         set: {
-          forgeRepoId,
-          requiresSignedCommits: sql`CASE WHEN ${remoteBranchRules.forgeRepoId} = ${forgeRepoId}
-            THEN ${remoteBranchRules.requiresSignedCommits} ELSE NULL END`,
-          readError: sql`CASE WHEN ${remoteBranchRules.forgeRepoId} = ${forgeRepoId}
-            THEN ${remoteBranchRules.readError} ELSE NULL END`,
-          checkedAt: sql`greatest(date_trunc('milliseconds', clock_timestamp()), ${remoteBranchRules.checkedAt} + interval '1 millisecond')`,
+          repoUrl: anchor.repoUrl,
+          gitProvider: anchor.provider,
+          checkedAt: sql`greatest(date_trunc('milliseconds', clock_timestamp()), ${projectBranchRules.checkedAt} + interval '1 millisecond')`,
         },
       });
     return tx
       .select({
-        checkedAt: sql<string>`to_char(${remoteBranchRules.checkedAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
-        requiresSignedCommits: remoteBranchRules.requiresSignedCommits,
+        checkedAt: sql<string>`to_char(${projectBranchRules.checkedAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+        requiresSignedCommits: projectBranchRules.requiresSignedCommits,
       })
-      .from(remoteBranchRules)
-      .where(and(eq(remoteBranchRules.remoteId, remoteId), eq(remoteBranchRules.branch, branch)));
+      .from(projectBranchRules)
+      .where(and(eq(projectBranchRules.remoteId, remoteId), eq(projectBranchRules.branch, branch)));
   });
   if (!reservation) throw new CoverageChangedError();
   return reservation;
@@ -259,33 +256,25 @@ async function settleSigningObservation(
 
   // Provider I/O is outside the reservation and settlement transactions.
   const { required, readError } = await read();
-  // The stopped transfer release checks an unreadable probe against its protected baseline.
-  // An unreadable online probe retains the last definitive observation.
-  const effective = options?.stoppedTransfer
-    ? readError === GITHUB_APP_ADMINISTRATION_READ_REQUIRED &&
-      reservation.requiresSignedCommits === true
-      ? true
-      : required
-    : (required ?? reservation.requiresSignedCommits);
+  const effective = required ?? reservation.requiresSignedCommits;
 
   return db.transaction(async (tx) => {
     await lockRemoteCoverage(tx, accountId);
     await finishRemoteFence(tx, anchor, undefined, "read", options);
     const [applied] = await tx
-      .update(remoteBranchRules)
+      .update(projectBranchRules)
       .set({ requiresSignedCommits: effective, readError })
       .where(
         and(
-          eq(remoteBranchRules.projectId, projectId),
-          eq(remoteBranchRules.remoteId, remoteId),
-          eq(remoteBranchRules.forgeRepoId, forgeRepoId),
-          eq(remoteBranchRules.branch, branch),
-          sql`${remoteBranchRules.checkedAt} = ${reservation.checkedAt}::timestamptz`,
+          eq(projectBranchRules.projectId, projectId),
+          eq(projectBranchRules.remoteId, remoteId),
+          eq(projectBranchRules.branch, branch),
+          sql`${projectBranchRules.checkedAt} = ${reservation.checkedAt}::timestamptz`,
         ),
       )
       .returning({
-        required: remoteBranchRules.requiresSignedCommits,
-        checkedAt: sql<string>`to_char(${remoteBranchRules.checkedAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
+        required: projectBranchRules.requiresSignedCommits,
+        checkedAt: sql<string>`to_char(${projectBranchRules.checkedAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
       });
     // Only the owner of the current reservation can commit its response.
     if (!applied) throw new CoverageChangedError();
@@ -321,12 +310,11 @@ async function settleOnlineSigningObservation(
   options?: { branchIndependent?: true },
 ): Promise<{ observed: boolean | null; stored: boolean | null; contended: boolean }> {
   assertRuntimeIoOutsideTransaction("ProviderOp");
-  const { accountId, projectId, remoteId, forgeRepoId } = settlementTarget(anchor);
+  const { accountId, projectId, remoteId } = settlementTarget(anchor);
   const current = and(
-    eq(remoteBranchRules.projectId, projectId),
-    eq(remoteBranchRules.remoteId, remoteId),
-    eq(remoteBranchRules.forgeRepoId, forgeRepoId),
-    eq(remoteBranchRules.branch, branch),
+    eq(projectBranchRules.projectId, projectId),
+    eq(projectBranchRules.remoteId, remoteId),
+    eq(projectBranchRules.branch, branch),
   );
   for (let attempt = 1; ; attempt++) {
     const reservation = await reserveSigningObservation(db, anchor, branch, options);
@@ -339,22 +327,22 @@ async function settleOnlineSigningObservation(
         required === null
           ? []
           : await tx
-              .update(remoteBranchRules)
+              .update(projectBranchRules)
               .set({ requiresSignedCommits: required, readError })
               .where(
                 and(
                   current,
-                  sql`${remoteBranchRules.checkedAt} = ${reservation.checkedAt}::timestamptz`,
+                  sql`${projectBranchRules.checkedAt} = ${reservation.checkedAt}::timestamptz`,
                 ),
               )
-              .returning({ required: remoteBranchRules.requiresSignedCommits });
+              .returning({ required: projectBranchRules.requiresSignedCommits });
       if (applied) return { applied: true, stored: applied.required };
       const [row] = await tx
         .select({
-          required: remoteBranchRules.requiresSignedCommits,
-          owned: sql<boolean>`${remoteBranchRules.checkedAt} = ${reservation.checkedAt}::timestamptz`,
+          required: projectBranchRules.requiresSignedCommits,
+          owned: sql<boolean>`${projectBranchRules.checkedAt} = ${reservation.checkedAt}::timestamptz`,
         })
-        .from(remoteBranchRules)
+        .from(projectBranchRules)
         .where(current);
       return { applied: required === null && row?.owned, stored: row?.required ?? null };
     });
@@ -467,23 +455,11 @@ export async function assertSelectedRemoteBranchRules(
   if (observed ?? stored) throw new SignedCommitsRequiredError(branch);
 }
 
-function refresh(
-  db: AppDb,
-  ref: RemoteRef,
-  { anchor }: RemoteBranchTarget,
-  branch: string,
-  options?: { stoppedTransfer: true },
-) {
-  return settleSigningObservation(
-    db,
-    anchor,
-    branch,
-    async () => {
-      const provider = await createRemoteProvider(db, ref, anchor);
-      return observeSigningRule(provider, branch, false);
-    },
-    options,
-  );
+function refresh(db: AppDb, ref: RemoteRef, { anchor }: RemoteBranchTarget, branch: string) {
+  return settleSigningObservation(db, anchor, branch, async () => {
+    const provider = await createRemoteProvider(db, ref, anchor);
+    return observeSigningRule(provider, branch, false);
+  });
 }
 
 /** Refresh only this attached remote; omitted branch means its own default branch. */
@@ -534,41 +510,14 @@ export async function refreshRemoteSettingsBranchRules(db: AppDb, ref: RemoteRef
   assertRuntimeIoOutsideTransaction("ProviderOp");
   const scope = await branchTarget(db, ref);
   const known = await db
-    .select({ branch: remoteBranchRules.branch })
-    .from(remoteBranchRules)
+    .select({ branch: projectBranchRules.branch })
+    .from(projectBranchRules)
     .where(
       and(
-        eq(remoteBranchRules.projectId, ref.projectId),
-        eq(remoteBranchRules.remoteId, ref.remoteId),
-        eq(remoteBranchRules.forgeRepoId, scope.forgeRepoId),
+        eq(projectBranchRules.projectId, ref.projectId),
+        eq(projectBranchRules.remoteId, ref.remoteId),
       ),
     );
   const branches = new Set([scope.defaultBranch, ...known.map(({ branch }) => branch)]);
   for (const branch of branches) await refresh(db, ref, scope, branchName(branch));
-}
-
-/** Server-only activation receipt: returned only after the exact reservation settles. */
-export async function refreshTransferredBranchRule(
-  db: AppDb,
-  ref: RemoteRef,
-  expected: { forgeRepoId: string; branch: string },
-) {
-  assertRuntimeIoOutsideTransaction("ProviderOp");
-  const branch = branchName(expected.branch);
-  const target = await db.transaction(async (tx) => {
-    await lockRemoteCoverage(tx, ref.accountId);
-    await lockRemoteFenceTarget(tx, ref);
-    const scope = await remoteBranchRuleSelection(tx, ref, "held_signing");
-    if (scope.forgeRepoId !== expected.forgeRepoId || branch !== expected.branch)
-      throw new CoverageChangedError();
-    if (scope.anchor) return { ...scope, anchor: scope.anchor };
-    if (
-      !scope.missingCredential ||
-      (await readObservedSigningRule(tx, ref, scope.forgeRepoId, branch)) !== true
-    )
-      throw new CoverageChangedError();
-    return null;
-  });
-  if (!target) return { requiresSignedCommits: true as const };
-  return refresh(db, ref, target, branch, { stoppedTransfer: true });
 }

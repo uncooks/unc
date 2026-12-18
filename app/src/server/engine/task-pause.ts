@@ -834,6 +834,8 @@ async function resumeLocked(tx: Tx, owners: LockedPauseOwners, input: TaskExecut
     commandId: input.commandId,
     invalidState: (message) => new TaskExecutionCommandError("invalid_state", message),
   });
+  const { repairRollover } = await import("./results/conversation-branch-rollover");
+  for (const id of owners.selectedIds) await repairRollover(tx, id);
   await markChanged(tx, owners);
   // Retained input owns an ordinary dormant wake; clearing pause only makes
   // that demand eligible for the runtime's fresh admission pass.

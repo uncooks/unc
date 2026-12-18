@@ -1,7 +1,7 @@
 import { effectiveGitEndpoint, parseGitEndpoint } from "@/lib/git-endpoint";
 import { z } from "zod";
 import { GitProviderError } from "@/server/git/errors";
-import { gitTokenBinding, normalizeGitHubRepoUrl } from "@/lib/sealed-secret";
+import { gitTransportTokenBinding, normalizeGitHubRepoUrl } from "@/lib/sealed-secret";
 
 export type ParsedGitHubRepo = Readonly<{
   owner: string;
@@ -286,5 +286,5 @@ export function repositoryCoordinates(input: string) {
     (gitProvider === "gitlab" && GITLAB_PROJECT_ROUTE.test(segments.slice(2).join("/")))
   )
     throw new GitProviderError(invalid);
-  return { repoUrl, repoUrlKey, gitProvider, origin: gitTokenBinding(repoUrl).target };
+  return { repoUrl, repoUrlKey, gitProvider, origin: gitTransportTokenBinding(repoUrl).target };
 }

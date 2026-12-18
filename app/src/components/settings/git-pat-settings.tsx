@@ -631,6 +631,7 @@ function VerifiedRepositories({
     repoUrlKey: string;
     membershipExpiresAt?: string | null;
     membershipExpired?: boolean;
+    verifiedAt?: string | null;
   }[];
   now: Date;
 }) {
@@ -652,6 +653,7 @@ function VerifiedRepositories({
             data-testid="settings-git-pat-repo"
           >
             <span className="min-w-0 break-all font-mono">{entry.repoUrl}</span>
+            {entry.verifiedAt === null ? <span className="chip">Unverified</span> : null}
             {expired ? (
               <span className="chip error">Membership expired</span>
             ) : entry.membershipExpiresAt ? (
@@ -2031,9 +2033,11 @@ export function GitPatDetailView({
       <SettingsSection
         title="Repositories"
         description={
-          provider === "gitlab"
-            ? "Verified repositories. GitLab memberships expire on their own dates."
-            : "Verified repositories."
+          detail.coverage.some((entry) => entry.verifiedAt === null)
+            ? "Unverified repository. Refresh to verify access."
+            : provider === "gitlab"
+              ? "Verified repositories. GitLab memberships expire on their own dates."
+              : "Verified repositories."
         }
         action={
           manageable ? (

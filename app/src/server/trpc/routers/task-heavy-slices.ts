@@ -1,3 +1,7 @@
+import {
+  ROLLOVER_REPOSITORY_ERROR,
+  activeConversationBranchRollover,
+} from "@/server/engine/results/conversation-branch-rollover-query";
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
@@ -263,7 +267,12 @@ export const taskHeavySlicesRouter = router({
         .limit(1);
       if (!taskRow) throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
       const { coordinatorAgentOverride, ...clientRow } = taskRow;
+      const rollover = await activeConversationBranchRollover(tx, input.taskId);
       return {
+        rolloverRefusal:
+          rollover?.state === "dead" && rollover.lastError === ROLLOVER_REPOSITORY_ERROR
+            ? ROLLOVER_REPOSITORY_ERROR
+            : null,
         viewVersion: task.cardChangeSeq,
         ...(await resolveTaskMetaSlice(tx, clientRow, coordinatorAgentOverride)),
       };

@@ -1,4 +1,3 @@
-import { projectUpgradeHeld } from "@/server/git/upgrade-state";
 import { isDeepStrictEqual } from "node:util";
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import { applicableForgeAutomation, forgeAutomationSchema } from "@/lib/forge-automation";
@@ -13,13 +12,13 @@ import {
   assertRemoteCoverageHeld,
   currentRemoteSelection,
   lockRemoteCoverage,
-  readBackfillAutomationAnchor,
   requireRemoteSelection,
   type RemoteAnchor,
   type RemoteRef,
 } from "@/server/git/remote-connection";
 import {
   parseGitLabRepoUrl,
+  effectiveGitRepoUrl,
   repositoryCoordinates,
   sameRepositoryUrl,
 } from "@/server/git/repo-url";
@@ -94,7 +93,7 @@ function repositoryOf(row: ForgeRemote): ForgeRepository | null {
     const parsed = forgeRepositorySchema.safeParse({
       id: row.forgeRepoId,
       host: new URL(row.origin).host,
-      url: row.repoUrl,
+      url: effectiveGitRepoUrl(row.repoUrl),
       fullPath: parseGitLabRepoUrl(row.repoUrl).projectPath,
     });
     return parsed.data ?? null;
@@ -162,7 +161,6 @@ export async function prepareForgeRemoteAuthority(
       expectedAnchor.purpose !== "automation")
   )
     return null;
-  if (await projectUpgradeHeld(db, ref.projectId)) return null;
   try {
     const { anchor } = expectedAnchor
       ? await currentRemoteSelection(db, expectedAnchor, options)
@@ -172,12 +170,6 @@ export async function prepareForgeRemoteAuthority(
     if (error instanceof CoverageChangedError) return null;
     throw error;
   }
-}
-
-/** Derive reproducible offline copies using the manifest's verified time, not live permissions. */
-export async function prepareBackfillForgeAuthority(tx: Tx, ref: RemoteRef, verifiedAt: string) {
-  const anchor = await readBackfillAutomationAnchor(tx, ref, verifiedAt);
-  return anchor && snapshotForgeRemote(tx, ref, anchor);
 }
 
 export async function snapshotForgeRemote(
@@ -192,7 +184,7 @@ export async function snapshotForgeRemote(
   if (
     !repository ||
     anchor.provider !== row.provider ||
-    anchor.repoUrl !== row.repoUrl ||
+    anchor.repoUrl !== repository.url ||
     (!options?.branchIndependent && anchor.defaultBranch !== row.defaultBranch) ||
     anchor.forgeRepoId !== repository.id
   )
@@ -223,7 +215,7 @@ export function isForgeRemoteActivated(row: ForgeRemote, frozen: ForgeRemoteAuth
     row.projectId === frozen.anchor.projectId &&
     row.remoteId === frozen.anchor.remoteId &&
     row.provider === frozen.provider &&
-    row.repoUrl === frozen.repository.url &&
+    effectiveGitRepoUrl(row.repoUrl) === frozen.repository.url &&
     row.forgeRepoId === frozen.repository.id &&
     row.activationEpoch === frozen.activationEpoch &&
     applicableForgeAutomation(choices.data, {

@@ -42,7 +42,6 @@ export function createRemoteGithubAppInstallationReceiver({
           eq(remotes.origin, repository.origin),
           eq(remotes.forgeRepoId, repository.id),
           isNull(projects.canvasDeletionStartedAt),
-          isNull(projects.gitUpgrade),
         ),
       )
       .orderBy(asc(remotes.projectId), asc(remotes.id))

@@ -23,6 +23,17 @@ export function legacyOriginId({ accountId, projectId }: Owner) {
   return digest(["legacy-origin-v1", accountId, projectId]);
 }
 
+/** Journal and dispatch use the same TLS target as signed delivery. Keep the saved clone on the attachment. */
+export function hookEndpoint(remote: {
+  gitProvider: GitProvider;
+  repoUrl: string;
+  origin: string;
+}) {
+  const repoUrl =
+    remote.gitProvider === "gitlab" ? effectiveGitRepoUrl(remote.repoUrl) : remote.repoUrl;
+  return { repoUrl, origin: remote.origin };
+}
+
 export function legacyHookGeneration(
   owner: Owner,
   forgeRepoId: string,
@@ -51,6 +62,42 @@ export function legacyPatId(owner: Owner, witness: Generation) {
     witness.secretId,
     witness.secretUpdatedAt,
   ]);
+}
+
+type OriginalPatOwner = Pick<
+  RemoteAnchor,
+  "projectId" | "accountId" | "remoteId" | "slot" | "integrationId"
+>;
+export function originalPat({
+  projectId,
+  accountId,
+  remoteId,
+  slot,
+  integrationId,
+}: OriginalPatOwner) {
+  if (!projectId || !slot) return false;
+  const ref = { projectId, accountId };
+  return (
+    remoteId === legacyOriginId(ref) &&
+    integrationId ===
+      legacyPatId(ref, {
+        secretId: slot.secretId,
+        secretUpdatedAt: new Date(slot.updatedAt).toISOString(),
+      })
+  );
+}
+
+/** Attachment identity only. An undated token also requires an explicit selected grant. */
+export function matchesOriginalPatAttachment(
+  owner: OriginalPatOwner & Pick<RemoteAnchor, "repoUrl" | "forgeRepoId">,
+  entry: { repoUrl: string; forgeRepoId: string } | undefined,
+) {
+  return (
+    !!entry &&
+    entry.forgeRepoId === owner.forgeRepoId &&
+    entry.repoUrl === owner.repoUrl &&
+    originalPat(owner)
+  );
 }
 
 /** Original route identity only. Callers must still check lifecycle and authenticate delivery. */

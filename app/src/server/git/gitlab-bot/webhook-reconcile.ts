@@ -18,8 +18,13 @@ export async function armProjectWebhookReconciles(
   tx: Tx,
   projectIds: readonly string[],
 ): Promise<void> {
-  const ids = [...new Set(projectIds)].sort();
-  if (ids.length === 0) return;
+  if (!projectIds.length) return;
+  const ids = (
+    await tx.execute<{ id: string }>(
+      sql`select id from projects p where id in ${[...new Set(projectIds)]} and not exists(select from project_git_remotes r where r.project_id=p.id) order by p.id for no key update`,
+    )
+  ).rows.map((r) => r.id);
+  if (!ids.length) return;
   const gaveUp = sql`${reconciles.retryGaveUpAt} IS NOT NULL`;
   const write = tx
     .insert(reconciles)

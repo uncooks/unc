@@ -1,7 +1,6 @@
 import { busy, recoverRow, restarting, recordReplayFailure } from "@/server/git/forge-recovery";
 import { asError } from "@/server/tracing";
 import { directTransportId } from "@/server/integrations/forge/tag-identity";
-import { FORGE_STAGED_FACT_CONNECTION_KEY } from "@/server/integrations/forge/staged-fact-namespace";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { and, asc, desc, eq, isNull, ne, or, sql } from "drizzle-orm";
@@ -17,7 +16,7 @@ import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
 import { RETRY_GIVE_UP_MS, retryAfterFailure } from "@/server/retry-policy";
 import { CoverageChangedError } from "./coverage-changed-error";
-import { legacyOriginId } from "./legacy-authority";
+import { hookEndpoint, legacyOriginId } from "./legacy-authority";
 import {
   lockLiveRemoteCoverage,
   requireRemoteSelection,
@@ -113,11 +112,13 @@ async function validateSource(
   const { source, target } = input;
   if (!liveOwner || liveOwner.projectDeleting) return null;
   const { remote } = liveOwner;
+  if (source.kind !== "direct") return null;
+  const endpoint = hookEndpoint(remote);
   if (
     remote.state !== "attached" ||
     remote.gitProvider !== target.provider ||
-    remote.origin !== target.origin ||
-    remote.repoUrl !== target.repoUrl ||
+    endpoint.origin !== target.origin ||
+    endpoint.repoUrl !== target.repoUrl ||
     remote.forgeRepoId !== target.forgeRepoId ||
     payloadRepoId(input) !== target.forgeRepoId
   )
@@ -130,8 +131,6 @@ async function validateSource(
       if (!(error instanceof CoverageChangedError)) throw error;
     }
   }
-  if (source.kind !== "direct") return null;
-
   if (
     !remote.webhookSecret ||
     remote.webhookId !== source.hookId ||
@@ -147,12 +146,21 @@ function checkEnvelope(row: Receipt, event: string, hash: string) {
   if (row.event !== event || row.bodySha256 !== hash) throw new WebhookDeliveryConflictError();
 }
 
+export function readEnvelope(row: Receipt) {
+  return remoteHookRetryEnvelopeSchema.parse({
+    version: 1,
+    deliveryId: row.deliveryId,
+    event: row.event,
+    action: row.action,
+    bodySha256: row.bodySha256,
+    payload: row.retryPayload,
+    ...row.retryRepoSnapshot,
+    ...row.retryFence,
+  });
+}
+
 function doneOutcome(row: Receipt): RemoteHookAdmissionOutcome {
-  return row.remoteOutcome === "rejected" ||
-    row.remoteOutcome === "deletion_cancelled" ||
-    row.remoteOutcome === "exhausted"
-    ? "rejected"
-    : "duplicate";
+  return row.lastError !== null ? "rejected" : "duplicate";
 }
 
 function claimAvailable(row: Receipt, now: Date, scheduled: boolean) {
@@ -196,19 +204,12 @@ async function lockClaim(tx: Tx, claim: Claim, at?: Date) {
   return row?.leaseUntil && row.leaseUntil > (await receiptClock(tx, at)) ? row : null;
 }
 
-async function finish(
-  tx: Tx,
-  id: string,
-  outcome: RemoteHookTerminalOutcome | null,
-  now: Date,
-  lastError?: string,
-) {
+async function finish(tx: Tx, id: string, outcome: RemoteHookTerminalOutcome | null, now: Date) {
   await tx
     .update(receipts)
     .set({
       status: "done",
-      remoteOutcome: outcome,
-      ...(lastError ? { lastError } : {}),
+      lastError: outcome === "duplicate" || outcome === "admitted" ? null : outcome,
       completedAt: now,
       updatedAt: now,
       claimToken: null,
@@ -266,11 +267,11 @@ async function claimDirect(
     .where(remoteReceipt(target, key))
     .for("update", restarting() ? { noWait: true } : undefined);
   if (existing) {
-    const saved = existing.remoteRetry;
-    if (saved && saved.deliveryId !== input.deliveryId) throw new WebhookDeliveryConflictError();
+    const saved = readEnvelope(existing);
+    if (saved.deliveryId !== input.deliveryId) throw new WebhookDeliveryConflictError();
     if (
       input.signedGitlabMessage &&
-      (!saved?.signedGitlabMessage ||
+      (!saved.signedGitlabMessage ||
         !isDeepStrictEqual(saved.target, target) ||
         !isDeepStrictEqual(saved.source, input.source))
     )
@@ -282,6 +283,7 @@ async function claimDirect(
   if (existing) {
     if (expectedReceiptId && existing.id !== expectedReceiptId) return { outcome: "rejected" };
     checkEnvelope(existing, input.event, input.bodySha256);
+    if (existing.status === "failed" && existing.retryGaveUpAt) return { outcome: "rejected" };
     if (existing.status === "done") return { outcome: doneOutcome(existing) };
     if (!claimAvailable(existing, now, scheduled)) return { outcome: "in_progress" };
     return { claimed: await claimReceipt(tx, existing, now) };
@@ -305,9 +307,17 @@ async function claimDirect(
       action: input.action,
       bodySha256: input.bodySha256,
       status: "failed",
-      remoteRetry: {
-        ...input,
+      retryPayload: input.payload,
+      retryProvider: target.provider,
+      retryRepoSnapshot: sql`${JSON.stringify({
+        target,
+        receivedAt: input.receivedAt,
+        signedGitlabMessage: input.signedGitlabMessage,
+        ...(input.signedGitlabMessage ? { deliveryId: input.deliveryId } : {}),
         forgeRouting,
+      })}::jsonb`,
+      retryFence: sql`${JSON.stringify({
+        source: input.source,
         automationWitness: winner && {
           kind: winner.kind,
           integrationId: winner.integrationId,
@@ -316,7 +326,7 @@ async function claimDirect(
           accessRevision: winner.accessRevision,
           ...(forgeRouting === undefined ? {} : { slot: winner.slot }),
         },
-      },
+      })}::jsonb`,
       createdAt: now,
       updatedAt: now,
     })
@@ -331,7 +341,7 @@ async function admitDirect(
   consumer: RemoteHookConsumer,
   at?: Date,
 ): Promise<RemoteHookAdmissionOutcome> {
-  const claimedInput = remoteHookRetryEnvelopeSchema.parse(claim.receipt.remoteRetry);
+  const claimedInput = readEnvelope(claim.receipt);
 
   if (!(await lockLiveRemoteCoverage(tx, claimedInput.target.accountId))) return "in_progress";
   const owner = await lockRemoteOwner(tx, claimedInput.target);
@@ -340,7 +350,7 @@ async function admitDirect(
   const row = await lockClaim(tx, claim, at);
   if (!row) return "in_progress";
   // A destination can retire its routes while this worker waits on coverage.
-  const input = remoteHookRetryEnvelopeSchema.parse(row.remoteRetry);
+  const input = readEnvelope(row);
   if (exhausted(row, now)) {
     await finish(tx, row.id, "exhausted", now);
     return "rejected";
@@ -374,7 +384,7 @@ async function runDirect(
   consumer: RemoteHookConsumer,
   at?: Date,
 ): Promise<RemoteHookAdmissionOutcome> {
-  const claimedInput = remoteHookRetryEnvelopeSchema.parse(claim.receipt.remoteRetry);
+  const claimedInput = readEnvelope(claim.receipt);
   try {
     return await db.transaction((tx) => admitDirect(tx, claim, consumer, at));
   } catch (error) {
@@ -409,7 +419,7 @@ export async function recoverRemoteHookDeliveries(
   const now = await receiptClock(db, options.now);
   const predicate = and(
     ownedReceipt,
-    ne(receipts.status, "done"),
+    sql`(${receipts.status}='claimed' or (${receipts.status}='failed' and ${receipts.retryGaveUpAt} is null))`,
     or(isNull(receipts.nextAttemptAt), sql`${receipts.nextAttemptAt} <= ${now}`),
     or(isNull(receipts.leaseUntil), sql`${receipts.leaseUntil} <= ${now}`),
     or(isNull(receipts.recoveryClaimUntil), sql`${receipts.recoveryClaimUntil} <= ${now}`),
@@ -444,7 +454,7 @@ export async function recoverRemoteHookDeliveries(
       cursor = { at, id };
       if (retried >= limit) break;
       try {
-        const input = remoteHookRetryEnvelopeSchema.parse(row.remoteRetry);
+        const input = readEnvelope(row);
         if (input.source.kind !== "direct") throw Error("Invalid direct receipt");
         let outcome: Error | "done" | undefined;
         await recoverRow(db, async (tx) => {
@@ -495,19 +505,6 @@ export async function expireRemoteHookDeliveries(
           isNull(receipts.claimToken),
           isNull(receipts.recoveryClaimToken),
           sql`${receipts.completedAt} <= ${cutoff}`,
-          // A timestamp-free legacy tag has no message identity outside its receipt.
-          sql`not exists (
-            select from integration_inbox i
-            where webhook_deliveries.scope='remote'
-              and remote_retry#>>'{target,provider}'='gitlab'
-              and remote_retry->>'signedGitlabMessage' is null
-              and i.connection_key=${FORGE_STAGED_FACT_CONNECTION_KEY}
-              and i.event_type='gitlab.tag.state' and i.payload->>'providerTime' is null
-              and i.access_target#>'{frozen,target}'=remote_retry->'target'
-              and i.access_target#>>'{frozen,source,installedGeneration}'=remote_retry#>>'{source,installedGeneration}'
-              and 'refs/tags/' || (i.payload->>'tag')=remote_retry#>>'{payload,ref}'
-              and i.payload->>'headSha'=lower(remote_retry#>>'{payload,checkout_sha}')
-          )`,
         ),
       )
       .orderBy(asc(receipts.completedAt), asc(receipts.id))
@@ -529,7 +526,7 @@ export async function hasPending(tx: Tx, ref: RemoteRef) {
         eq(receipts.scope, "remote"),
         eq(receipts.remoteId, ref.remoteId),
         eq(receipts.projectId, ref.projectId),
-        ne(receipts.status, "done"),
+        sql`(${receipts.status}='claimed' or (${receipts.status}='failed' and ${receipts.retryGaveUpAt} is null))`,
       ),
     )
     .limit(1);
@@ -554,20 +551,23 @@ export async function cancelDestinationRoutes(tx: Tx, accountId: string, project
     .where(
       and(
         eq(receipts.scope, "remote"),
-        ne(receipts.status, "done"),
+        sql`(${receipts.status}='claimed' or (${receipts.status}='failed' and ${receipts.retryGaveUpAt} is null))`,
         ne(receipts.projectId, projectId),
-        sql`${receipts.remoteRetry}#>>'{target,accountId}'=${accountId} and ${routedToProject(sql`${receipts.remoteRetry}`)}`,
+        sql`${receipts.retryRepoSnapshot}#>>'{target,accountId}'=${accountId} and ${routedToProject(sql`${receipts.retryRepoSnapshot}`)}`,
       ),
     )
     .orderBy(receipts.id)
     .for("update", { noWait: true });
   for (const row of direct) {
-    if (!row.remoteRetry?.forgeRouting) continue;
-    const forgeRouting = trim(row.remoteRetry.forgeRouting);
+    const input = readEnvelope(row);
+    if (!input.forgeRouting) continue;
+    const forgeRouting = trim(input.forgeRouting);
     if (forgeRouting)
       await tx
         .update(receipts)
-        .set({ remoteRetry: { ...row.remoteRetry, forgeRouting } })
+        .set({
+          retryRepoSnapshot: sql`jsonb_set(${receipts.retryRepoSnapshot},'{forgeRouting}',${JSON.stringify(forgeRouting)}::jsonb)`,
+        })
         .where(eq(receipts.id, row.id));
   }
 }
@@ -593,7 +593,7 @@ export async function cancelForDeletion(tx: Tx, ref: RemoteRef) {
         eq(receipts.scope, "remote"),
         eq(receipts.projectId, ref.projectId),
         eq(receipts.remoteId, ref.remoteId),
-        ne(receipts.status, "done"),
+        sql`(${receipts.status}='claimed' or (${receipts.status}='failed' and ${receipts.retryGaveUpAt} is null))`,
       ),
     )
     .for("update");

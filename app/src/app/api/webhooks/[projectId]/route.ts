@@ -38,12 +38,10 @@ export async function POST(
         }
         const db = getDb();
         const [project] = await db
-          .select({ ...projectRepoSelection(), gitUpgrade: projects.gitUpgrade })
+          .select(projectRepoSelection())
           .from(projects)
           .where(eq(projects.id, projectId))
           .limit(1);
-        if (project?.gitUpgrade)
-          return NextResponse.json({ error: "upgrade held" }, { status: 503 });
         if (!project?.webhookSecret || !project.repoUrl || !project.gitProvider)
           return NextResponse.json({ error: "not found" }, { status: 404 });
         if (!provider) return NextResponse.json({ error: "unknown provider" }, { status: 400 });

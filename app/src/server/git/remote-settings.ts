@@ -4,9 +4,10 @@ import { recoveryVersion } from "./repository-conflict";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { TRPCError } from "@trpc/server";
-import { and, eq, isNull, sql, or, inArray, isNotNull } from "drizzle-orm";
+import { and, eq, isNull, sql, or, inArray } from "drizzle-orm";
 
 import {
+  projectHookCleanups as cleanups,
   agents,
   tasks,
   taskStates,
@@ -15,12 +16,12 @@ import {
 } from "@/server/db/schema";
 import { readCodeTargetRecoveryClosedOwner } from "@/server/engine/code-target-launch";
 import type { Tx } from "@/server/task-state/tx";
-import { outstandingTaskWork } from "./backfill-evidence";
+
 import { liveRecoveryBinding } from "./forge-due-sql";
-import { pendingWork } from "./backfill-fence";
-import { matchesClone } from "./legacy-authority";
+import { pendingWork } from "./pending-repository-work";
+import { legacyOriginId, matchesClone } from "./legacy-authority";
 import { executionGitRepository } from "./verified-repository-owner";
-import { effectiveGitRepoUrl } from "./repo-url";
+import { effectiveGitRepoUrl, sameRepositoryUrl } from "./repo-url";
 import { assertRemoteCoverageHeld, remoteConnections } from "./remote-connection";
 import { hasPendingForgeRepositoryFacts } from "@/server/integrations/forge/staged-repository-facts";
 import { settingsVersion, type lockRemoteSettings } from "./remote-settings-lock";
@@ -29,6 +30,52 @@ export { lockRemoteSettings, stale } from "./remote-settings-lock";
 
 type Remote = typeof remotes.$inferSelect;
 type Settings = Awaited<ReturnType<typeof lockRemoteSettings>>;
+
+export async function orphanedHooks(
+  tx: Tx,
+  accountId: string,
+  projectIds: string[],
+  rows: Remote[],
+) {
+  const remoteIds = new Set<string>();
+  const historicalProjects = new Set<string>();
+  if (!projectIds.length) return { remoteIds, historicalProjects };
+  const abandoned = await tx
+    .select({
+      remoteId: cleanups.remoteId,
+      projectId: cleanups.projectId,
+      repoUrl: cleanups.repoUrl,
+      provider: cleanups.provider,
+    })
+    .from(cleanups)
+    .where(
+      and(
+        eq(cleanups.accountId, accountId),
+        inArray(cleanups.projectId, projectIds),
+        eq(cleanups.outcome, "gave_up"),
+      ),
+    );
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  for (const item of abandoned) {
+    if (item.remoteId) {
+      remoteIds.add(item.remoteId);
+      continue;
+    }
+    if (!item.projectId) continue;
+    // Unbound custody belongs to the original conversion, never a later
+    // attachment that happens to use the same path or name.
+    const original = byId.get(legacyOriginId({ accountId, projectId: item.projectId }));
+    if (
+      original &&
+      original.gitProvider === item.provider &&
+      (original.repoUrl === item.repoUrl ||
+        sameRepositoryUrl(original.repoUrl, item.repoUrl, item.provider))
+    )
+      remoteIds.add(original.id);
+    else historicalProjects.add(item.projectId);
+  }
+  return { remoteIds, historicalProjects };
+}
 
 export async function remoteViews(
   tx: Tx,
@@ -61,6 +108,14 @@ export async function remoteViews(
       ),
     )
     .orderBy(remotes.id);
+  const orphaned = allowRecovery
+    ? await orphanedHooks(
+        tx,
+        accountId,
+        owners.map((p) => p.id),
+        rows,
+      )
+    : null;
   const visible = rows.filter((r) => r.state !== "retired");
   const connections = await remoteConnections(
     tx,
@@ -70,11 +125,20 @@ export async function remoteViews(
   const groups = Map.groupBy(rows, (r) => r.projectId);
   return owners.map((project) => {
     const all = groups.get(project.id) ?? [];
+    const warnings = all
+      .filter((r) => r.state === "retired" && orphaned?.remoteIds.has(r.id))
+      .map((r) =>
+        all.some((other) => other.id !== r.id && other.name === r.name)
+          ? r.name + " (previous attachment)"
+          : r.name,
+      );
+    if (orphaned?.historicalProjects.has(project.id)) warnings.push("historical project hooks");
     const active = all.filter((r) => r.state !== "retired");
     return {
       projectId: project.id,
       slug: project.slug,
       version: settingsVersion(project.id, all),
+      ...(warnings.length ? { orphanedHooks: warnings } : {}),
       defaultRemoteId: active.find((r) => r.isDefault)?.id ?? null,
       remotes: active.map((remote) => {
         const {
@@ -112,11 +176,21 @@ export async function remoteViews(
   });
 }
 
+function matchesPublication(remote: Remote) {
+  const route = URL.parse(remote.origin) ? effectiveGitRepoUrl(remote.repoUrl) : remote.repoUrl;
+  const root = route.replace(/(\.git)?\/?$/i, "");
+  const prefix = root + (remote.gitProvider === "github" ? "/pull/" : "/-/merge_requests/");
+  return remote.gitProvider === "github"
+    ? sql`starts_with(lower(p.provider_pull_request_url),lower(${prefix}::text))`
+    : sql`starts_with(p.provider_pull_request_url,${prefix})`;
+}
+
 // The coverage/account fence makes ownership stable across receipt, inbox and outbox handoffs.
 export function pendingScope(row: Remote, deletion = false) {
   const { id, projectId, accountId, origin, forgeRepoId, gitProvider } = row;
-  const host = new URL(origin).host;
-  const publicationHost = new URL(effectiveGitRepoUrl(row.repoUrl)).host;
+  // An isolated route can own local work without identifying a provider endpoint.
+  const host = URL.parse(origin)?.host ?? null;
+  const publicationHost = host;
   const ref = JSON.stringify({ projectId, remoteId: id });
   const array = (value: ReturnType<typeof sql>) => sql`
     jsonb_array_elements(case when jsonb_typeof(${value})='array' then ${value} else '[]'::jsonb end)
@@ -138,6 +212,16 @@ export function pendingScope(row: Remote, deletion = false) {
   const noPin = (taskId: ReturnType<typeof sql>) => sql`not exists (
     select from tasks t where t.id=${taskId} and t.remote_id is not null
   )`;
+  // A publication is stronger evidence than sharing a project. With no publication,
+  // keep the conservative blocker until its task or original route is known.
+  const mergeOwner = (member: boolean) => {
+    const publication = sql`p.project_id=r.project_id and p.provider=r.provider and
+      (p.id=r.result_publication_id or (r.result_publication_id is null and
+       ${member ? sql`p.task_id=r.task_id and p.attempt_id=r.attempt_id` : sql`(r.task_id is null or p.task_id=r.task_id) and p.provider_pull_request_id=r.provider_subject_id`}))`;
+    return sql`(${pin(sql`r.task_id`)} or (${noPin(sql`r.task_id`)} and
+      (not exists(select from result_attempt_publications p where ${publication})
+      or exists(select from result_attempt_publications p where ${publication} and ${matchesPublication(row)}))))`;
+  };
   // Taskless CI has no legacy repository key. Only narrow complete frozen recipient sets.
   const recipients = sql`i.access_target#>'{frozen,recipients}'`;
   const machine = sql`((i.connection_key='forge_machine:ci:v1' or i.payload->>'kind'='ci')
@@ -158,35 +242,12 @@ export function pendingScope(row: Remote, deletion = false) {
       select external_id, id, access_mode from account_integrations
       where ${githubApp} and account_id=${accountId} and provider='github_app'
     ),
-    project_hook_cleanups as (
-      select * from project_hook_cleanups where project_id=${projectId} and remote_id is null
-        and (forge_repo_id is null or forge_repo_id=${forgeRepoId})
-    ),
-    github_app_installation_reconciles as (
-      select * from github_app_installation_reconciles where false
-    ),
-    integration_change_events as (
-      select * from integration_change_events where false
-    ),
-    project_hook_reconciles as (
-      select * from project_hook_reconciles where project_id=${projectId}
-    ),
-    project_webhook_reconciles as (
-      select * from project_webhook_reconciles where project_id=${projectId}
-    ),
-    remote_hook_reconciles as (
-      select * from remote_hook_reconciles where false
-    ),
-    project_webhook_registrations as (
-      select * from project_webhook_registrations where project_id=${projectId} and remote_id is null
-        and (forge_repo_id is null or forge_repo_id=${forgeRepoId})
-    ),
     webhook_deliveries as (
       select * from webhook_deliveries
       where (scope='remote' and (
         (project_id=${projectId} and remote_id=${id})
-        or (remote_retry#>>'{target,accountId}'=${accountId}
-          and ${transportRoute(sql`(remote_retry->'forgeRouting')`)})
+        or (retry_repo_snapshot#>>'{target,accountId}'=${accountId}
+          and ${transportRoute(sql`(retry_repo_snapshot->'forgeRouting')`)})
       )) or (scope='project' and project_id=${projectId}
         and (retry_repo_snapshot->>'forgeRepoId' is null or retry_repo_snapshot->>'forgeRepoId'=${forgeRepoId}))
         or (scope='installation' and installation_id in (select external_id from installations) and ${liveRecoveryBinding()}
@@ -245,11 +306,11 @@ export function pendingScope(row: Remote, deletion = false) {
     ),
     provider_event_receipts as (
       select * from provider_event_receipts r where project_id=${projectId} and r.provider=${gitProvider}
-        and (${pin(sql`r.task_id`)} or ${noPin(sql`r.task_id`)})
+        and ${mergeOwner(false)}
     ),
     result_member_merge_commands as (
-      select * from result_member_merge_commands where project_id=${projectId}
-        and (${pin(sql`task_id`)} or ${noPin(sql`task_id`)})
+      select * from result_member_merge_commands r where r.project_id=${projectId} and r.provider=${gitProvider}
+        and ${mergeOwner(true)}
     ),
     forge_self_operations as (select op.* from forge_self_operations op where op.account_id=${accountId} and op.provider=${gitProvider} and op.repo_id=${forgeRepoId}
       and ((op.host=${host} and coalesce(op.owner_key,'') not like ${PINNED_PR_PREFIX + "%"}) or
@@ -304,7 +365,15 @@ async function taskBlocker(tx: Tx, remote: Remote) {
     and(
       eq(tasks.projectId, remote.projectId),
       isNull(tasks.remoteId),
-      or(eq(tasks.deliveryCode, "required"), isNotNull(tasks.codeTarget)),
+      sql`(${tasks.codeTarget}#>>'{repository,repoUrl}' = ${remote.repoUrl}
+         or (${tasks.codeTarget}#>>'{repository,forgeRepoId}' = ${remote.forgeRepoId} and ${tasks.codeTarget}#>>'{repository,provider}'=${remote.gitProvider}
+            and split_part(${tasks.codeTarget}#>>'{repository,repoUrl}','/',3)=${URL.parse(remote.origin)?.host ?? null})
+         or exists(select from git_push_requests p where p.task_id=${tasks.id} and p.repo_url=${remote.repoUrl})
+         or exists(select from result_attempt_publications p where p.task_id=${tasks.id} and ${matchesPublication(remote)})
+         or exists(select from forge_self_operations op where op.task_id=${tasks.id} and op.host=${URL.parse(remote.origin)?.host ?? null} and op.repo_id=${remote.forgeRepoId})
+         or exists(select from task_effects e where e.task_id=${tasks.id}
+           and (e.payload->>'repoUrl'=${remote.repoUrl} or e.payload#>>'{pinned,remoteId}'=${remote.id}
+             or e.payload#>>'{repository,repoUrl}'=${remote.repoUrl} or e.payload->>'remoteId'=${remote.id})))`,
     ),
     inArray(
       tasks.id,
@@ -329,7 +398,7 @@ async function taskBlocker(tx: Tx, remote: Remote) {
       pending: sql<boolean>`exists(select from git_push_requests where task_id=${tasks.id} and ${pendingRepositoryPushSql})
       or exists(select from artifacts where task_id=${tasks.id} and
         (ci_next_check_at is not null or ci_claim_token is not null or mergeability_next_check_at is not null or mergeability_claim_token is not null))
-      -- Match task-repository-preflight.sql: a root send can outlive its subscription.
+      -- A root send can outlive its subscription.
       or exists(select from integration_outbox where task_id=${tasks.id} and op='create_root'
         and status not in ('sent','superseded') and resolution is distinct from 'dismissed')
       or exists(select from task_subscriptions where task_id=${tasks.id} and (status='pending_root' or
@@ -420,11 +489,6 @@ export async function removalBlockers(tx: Tx, settings: Settings, row: Remote) {
   if (row.forgeAutomation)
     blockers.push("Disconnect Forge automation before removal, even if it is suspended.");
   if (
-    row.webhookId &&
-    (!row.webhookCallbackUrl || !row.webhookInstalledGeneration || !row.webhookCredentialWitness)
-  )
-    blockers.push("Resolve the installed webhook ownership before removal.");
-  if (
     await hasPendingForgeRepositoryFacts(tx, {
       accountId: row.accountId,
       projectId: row.projectId,
@@ -458,3 +522,13 @@ export async function remoteWorkBlockers(tx: Tx, row: Remote, deletion = false) 
   if (pending) blockers.push("Finish or reconcile pending " + pending.kind + " before removal.");
   return blockers;
 }
+
+const outstandingTaskWork = sql<boolean>`exists(select from task_effects e where e.task_id = ${tasks.id} and e.state <> 'succeeded'
+     -- task-pause.cancelUnsent terminates pending or leased starts without a send.
+     and not (e.state='dead' and e.last_error is not distinct from 'Task paused by user.'
+       and e.effect_kind in ('runtime_spawn','runtime_wake','agent_spawn_request','runtime_input')
+       and e.dispatched_at is null and e.ambiguous_at is null and e.ambiguity_detail is null
+       and e.lease_token is null and e.lease_expires_at is null
+       and (e.attempt_state is null or e.attempt_state='claimed')))
+   or exists(select from task_results r where r.task_id = ${tasks.id} and r.state='open')
+   or exists(select from task_agent_resume_owners o where o.task_id = ${tasks.id})`;

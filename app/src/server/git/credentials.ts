@@ -235,8 +235,7 @@ function pat(
 export async function readProjectPat(
   db: AppDbOrTx,
   projectId: string,
-  preparation?: Pick<typeof projects.$inferSelect, "id" | "gitProvider"> &
-    ({ upgradeHeld: boolean } | Pick<typeof projects.$inferSelect, "gitUpgrade">),
+  preparation?: Pick<typeof projects.$inferSelect, "id" | "gitProvider">,
 ): Promise<ResolvedGitCredential | null> {
   if (preparation && preparation.id !== projectId)
     throw new Error("PAT project preparation mismatch");
@@ -252,17 +251,12 @@ export async function readProjectPat(
       await db
         .select({
           gitProvider: projects.gitProvider,
-          upgradeHeld: sql<boolean>`${projects.gitUpgrade} is not null`,
         })
         .from(projects)
         .where(eq(projects.id, projectId))
         .limit(1)
     )[0];
-  if (
-    !project?.gitProvider ||
-    ("upgradeHeld" in project ? project.upgradeHeld : project.gitUpgrade)
-  )
-    throw new RepoRequiredError(projectId);
+  if (!project?.gitProvider) throw new RepoRequiredError(projectId);
   return pat(stored.envelope, project.gitProvider, {
     kind: "pat",
     secretId: stored.secretId,
@@ -273,7 +267,6 @@ export async function readProjectPat(
 function credentialProjectSelection() {
   return {
     ...projectRepoSelection(),
-    upgradeHeld: sql<boolean>`${projects.gitUpgrade} is not null`,
   };
 }
 
@@ -314,9 +307,7 @@ export async function resolveOptionalGitCredential(
         .from(projects)
         .where(eq(projects.id, input.projectId))
         .limit(1);
-      if (refuseConvertedFetch && (project?.upgradeHeld || project?.hasRemotes))
-        refuseConvertedFetch();
-      if (project?.upgradeHeld) throw new RepoRequiredError(input.projectId);
+      if (refuseConvertedFetch && project?.hasRemotes) refuseConvertedFetch();
       if (!project || !hasRepo(project))
         return { credential: await readProjectPat(reader, input.projectId, project) };
       const [connection] = await resolveProjectConnections(reader, [project]);
@@ -338,7 +329,6 @@ export async function resolveOptionalGitCredential(
     .from(projects)
     .where(eq(projects.id, input.projectId))
     .limit(1);
-  if (project?.upgradeHeld) throw new RepoRequiredError(input.projectId);
   // Without repository metadata there is no policy to apply: only a stored PAT
   // can answer, and `resolveGitCredential` names the missing repository.
   if (!project || !hasRepo(project)) return readProjectPat(db, input.projectId);
@@ -453,7 +443,7 @@ export async function currentCredentialAuthority(
     .from(projects)
     .where(eq(projects.id, projectId))
     .limit(1);
-  if (!project || project.upgradeHeld || !hasRepo(project)) return null;
+  if (!project || !hasRepo(project)) return null;
   const [connection] = await resolveProjectConnections(db, [project]);
   if (!connection?.ready) return null;
   if (connection.candidate?.kind === "github_app") {

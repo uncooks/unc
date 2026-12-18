@@ -10,7 +10,6 @@ import {
   gitPushRequests,
   projectBranchRules,
   projects,
-  remoteBranchRules,
   secrets,
   taskEffects,
   tasks,
@@ -227,92 +226,84 @@ describe("pushCoordinatorWithSshKey", () => {
     }
   });
 
-  it.each([
-    "exact",
-    "sibling remote",
-    "wrong forge ID",
-    "other branch",
-    "false",
-    "absent",
-  ] as const)("uses only the pinned route's affirmative signed policy: %s", async (policy) => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const s = await scaffoldSshTask(db);
-      const remote = await db.transaction((tx) =>
-        insertProjectRemote(tx, {
-          state: "attached",
-          accountId: s.accountId,
-          projectId: s.projectId,
-          gitProvider: route.verifiedOwner.provider,
-          repoUrl: route.repoUrl,
-          origin: route.verifiedOwner.forgeOrigin,
-          forgeRepoId: route.verifiedOwner.repositoryId,
-          defaultBranch: "main",
-        }),
-      );
-      await db
-        .update(tasks)
-        .set({ remoteId: remote.id, baseBranch: "main" })
-        .where(eq(tasks.id, s.taskId));
-      await db
-        .update(projects)
-        .set({ repoUrl: null, gitProvider: null, defaultBranch: null })
-        .where(eq(projects.id, s.projectId));
-      await db.delete(secrets).where(eq(secrets.scopeId, s.projectId));
-      if (policy !== "absent") {
-        const policyRemote =
-          policy === "sibling remote"
-            ? await db.transaction((tx) =>
-                insertProjectRemote(tx, {
-                  state: "attached",
-                  accountId: s.accountId,
-                  projectId: s.projectId,
-                  gitProvider: route.verifiedOwner.provider,
-                  name: "sibling",
-                  repoUrl: "https://github.com/o/sibling",
-                  origin: route.verifiedOwner.forgeOrigin,
-                  forgeRepoId: "8",
-                  defaultBranch: "main",
-                }),
-              )
-            : remote;
-        await db.insert(remoteBranchRules).values({
-          projectId: s.projectId,
-          remoteId: policyRemote.id,
-          forgeRepoId:
-            policy === "wrong forge ID"
-              ? "99"
-              : policy === "sibling remote"
-                ? "8"
-                : route.verifiedOwner.repositoryId,
-          branch: policy === "other branch" ? "release" : "main",
-          requiresSignedCommits: policy !== "false",
-          checkedAt: new Date(),
-        });
+  it.each(["exact", "sibling remote", "other branch", "false", "absent"] as const)(
+    "uses only the pinned route's affirmative signed policy: %s",
+    async (policy) => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const s = await scaffoldSshTask(db);
+        const remote = await db.transaction((tx) =>
+          insertProjectRemote(tx, {
+            state: "attached",
+            accountId: s.accountId,
+            projectId: s.projectId,
+            gitProvider: route.verifiedOwner.provider,
+            repoUrl: route.repoUrl,
+            origin: route.verifiedOwner.forgeOrigin,
+            forgeRepoId: route.verifiedOwner.repositoryId,
+            defaultBranch: "main",
+          }),
+        );
+        await db
+          .update(tasks)
+          .set({ remoteId: remote.id, baseBranch: "main" })
+          .where(eq(tasks.id, s.taskId));
+        await db
+          .update(projects)
+          .set({ repoUrl: null, gitProvider: null, defaultBranch: null })
+          .where(eq(projects.id, s.projectId));
+        await db.delete(secrets).where(eq(secrets.scopeId, s.projectId));
+        if (policy !== "absent") {
+          const policyRemote =
+            policy === "sibling remote"
+              ? await db.transaction((tx) =>
+                  insertProjectRemote(tx, {
+                    state: "attached",
+                    accountId: s.accountId,
+                    projectId: s.projectId,
+                    gitProvider: route.verifiedOwner.provider,
+                    name: "sibling",
+                    repoUrl: "https://github.com/o/sibling",
+                    origin: route.verifiedOwner.forgeOrigin,
+                    forgeRepoId: "8",
+                    defaultBranch: "main",
+                  }),
+                )
+              : remote;
+          await db.insert(projectBranchRules).values({
+            projectId: s.projectId,
+            remoteId: policyRemote.id,
+            repoUrl: policyRemote.repoUrl,
+            gitProvider: route.verifiedOwner.provider,
+            branch: policy === "other branch" ? "release" : "main",
+            requiresSignedCommits: policy !== "false",
+            checkedAt: new Date(),
+          });
+        }
+        const { envelope } = await sealTestSecret(
+          db,
+          s.accountId,
+          "key",
+          sshKeyBinding(route.repoUrl),
+        );
+        const push = pushCoordinatorWithSshKey(db, s.taskId, envelope);
+        if (policy === "exact") {
+          await expect(push).rejects.toMatchObject({
+            name: "RepoNotReadyError",
+            problems: [{ code: SIGNED_COMMITS_REQUIRED }],
+          });
+          expect(sendRuntimeCommand).not.toHaveBeenCalled();
+        } else {
+          await expect(push).resolves.toBeUndefined();
+          expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command)).toEqual([
+            expect.objectContaining({ type: "GitPushSsh", repoUrl: route.repoUrl }),
+          ]);
+        }
+      } finally {
+        await destroyTestDatabase(pglite);
       }
-      const { envelope } = await sealTestSecret(
-        db,
-        s.accountId,
-        "key",
-        sshKeyBinding(route.repoUrl),
-      );
-      const push = pushCoordinatorWithSshKey(db, s.taskId, envelope);
-      if (policy === "exact") {
-        await expect(push).rejects.toMatchObject({
-          name: "RepoNotReadyError",
-          problems: [{ code: SIGNED_COMMITS_REQUIRED }],
-        });
-        expect(sendRuntimeCommand).not.toHaveBeenCalled();
-      } else {
-        await expect(push).resolves.toBeUndefined();
-        expect(vi.mocked(sendRuntimeCommand).mock.calls.map(([, command]) => command)).toEqual([
-          expect.objectContaining({ type: "GitPushSsh", repoUrl: route.repoUrl }),
-        ]);
-      }
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
+    },
+  );
 
   describe("connection readiness", () => {
     async function sshReadyTask(db: Awaited<ReturnType<typeof createTestDatabase>>["db"]) {

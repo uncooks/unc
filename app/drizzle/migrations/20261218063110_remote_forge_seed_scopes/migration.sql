@@ -1,23 +1,3 @@
-CREATE OR REPLACE FUNCTION unc_loop_seed_installation_semantics(
-  kind text, installation jsonb, repository_id text, repository_url text
-) RETURNS jsonb AS $$
-  SELECT CASE WHEN installation IS NULL OR installation->>'provider' IS DISTINCT FROM kind THEN NULL ELSE
-    CASE kind WHEN 'github_app' THEN jsonb_build_array(installation->'account_id', installation->'provider', installation->'external_id', installation->'access_mode', (installation->>'disabled_at' IS NOT NULL), (installation#>>'{config,suspendedAt}' IS NOT NULL), installation#>'{config,capabilities,permissions,actions}', installation#>'{config,capabilities,permissions,checks}', installation#>'{config,capabilities,permissions,contents}', installation#>'{config,capabilities,permissions,deployments}', installation#>'{config,capabilities,permissions,issues}', installation#>'{config,capabilities,permissions,pull_requests}', installation#>'{config,capabilities,permissions,statuses}', installation#>'{config,capabilities,permissions,metadata}', CASE WHEN jsonb_typeof(installation#>'{config,capabilities,events}') = 'array'
-      THEN (SELECT coalesce(jsonb_agg(DISTINCT value ORDER BY value), '[]'::jsonb)
-        FROM jsonb_array_elements_text(installation#>'{config,capabilities,events}')
-        WHERE value IN ('issues', 'issue_comment', 'pull_request', 'pull_request_review', 'pull_request_review_comment', 'push', 'release', 'create', 'deployment', 'deployment_status', 'status', 'check_run', 'check_suite', 'workflow_job', 'workflow_run')) ELSE NULL END, (SELECT coalesce(jsonb_agg(DISTINCT jsonb_build_object('repoId', entry->'repoId', 'fullName', entry->'fullName', 'key', entry->'key') ORDER BY jsonb_build_object('repoId', entry->'repoId', 'fullName', entry->'fullName', 'key', entry->'key')), '[]'::jsonb)
-        FROM jsonb_array_elements(CASE WHEN jsonb_typeof(installation->'coverage') = 'array'
-          THEN installation->'coverage' ELSE '[]'::jsonb END) entry WHERE (repository_id IS NULL OR entry->>'repoId' = repository_id)))
-WHEN 'gitlab_bot' THEN jsonb_build_array(installation->'account_id', installation->'provider', installation->'external_id', installation->'access_mode', (installation->>'disabled_at' IS NOT NULL), installation#>'{config,host}', installation#>'{config,botUserId}', installation#>'{config,tokenExpiresAt}', (SELECT coalesce(jsonb_agg(DISTINCT jsonb_build_object('kind', entry->'kind', 'path', entry->'path', 'accessLevel', entry->'accessLevel', 'projectId', entry->'projectId') ORDER BY jsonb_build_object('kind', entry->'kind', 'path', entry->'path', 'accessLevel', entry->'accessLevel', 'projectId', entry->'projectId')), '[]'::jsonb)
-        FROM jsonb_array_elements(CASE WHEN jsonb_typeof(installation->'coverage') = 'array'
-          THEN installation->'coverage' ELSE '[]'::jsonb END) entry WHERE
-        repository_url IS NULL OR (entry->>'kind' = 'project' AND entry->>'path' = repository_path)
-        OR (entry->>'kind' = 'group' AND starts_with(repository_path, (entry->>'path') || '/'))))
-WHEN 'slack' THEN jsonb_build_array(installation->'account_id', installation->'provider', installation->'external_id', installation->'access_mode', (installation->>'disabled_at' IS NOT NULL)) ELSE NULL END END
-  FROM (SELECT regexp_replace(regexp_replace(lower(repository_url), '^https?://[^/]+/', ''), '(\.git)?/*$', '') AS repository_path) path;
-$$ LANGUAGE SQL IMMUTABLE;
---> statement-breakpoint
--- Byte-for-byte with the TypeScript tuple keys; the scalar keys remain untouched.
 CREATE OR REPLACE FUNCTION unc_forge_seed_storage_key(logical_key text, remote_id text)
 RETURNS text LANGUAGE sql IMMUTABLE STRICT AS $$
   SELECT array_to_json(ARRAY['forge-remote-seed-v1', logical_key, remote_id])::text;
@@ -68,8 +48,7 @@ CREATE OR REPLACE FUNCTION unc_dirty_remote_loop_seeds(scope jsonb) RETURNS void
     SELECT r.forge_automation->>'connectionKey' AS logical_key,
       unc_forge_seed_storage_key(r.forge_automation->>'connectionKey', r.id) AS storage_key
   ) k
-  WHERE current_setting('unc.git_backfill', true) IS DISTINCT FROM 'on'
-    AND r.state = 'attached'
+  WHERE r.state = 'attached'
     AND r.forge_automation->>'provider' = r.git_provider
     AND r.forge_automation->>'repositoryId' = r.forge_repo_id
     AND r.forge_automation->>'host' = split_part(r.origin, '://', 2)
@@ -130,8 +109,7 @@ $$;
 CREATE OR REPLACE FUNCTION unc_dirty_remote_loop_seed_installation(before_row jsonb, after_row jsonb) RETURNS void AS $$
 DECLARE target record;
 BEGIN
-  IF current_setting('unc.git_backfill', true) IS DISTINCT FROM 'on'
-    AND ('github_app' IN (before_row->>'provider', after_row->>'provider')
+  IF ('github_app' IN (before_row->>'provider', after_row->>'provider')
       OR 'gitlab_bot' IN (before_row->>'provider', after_row->>'provider')
       OR 'git_pat' IN (before_row->>'provider', after_row->>'provider')) THEN
     FOR target IN
@@ -311,77 +289,23 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 --> statement-breakpoint
-DROP TRIGGER IF EXISTS unc_loop_seed_installation_deleting ON account_integrations;
---> statement-breakpoint
 CREATE TRIGGER unc_loop_seed_installation_deleting BEFORE DELETE ON account_integrations
 FOR EACH ROW EXECUTE FUNCTION unc_loop_seed_input_changed();
 --> statement-breakpoint
-DROP TRIGGER IF EXISTS unc_loop_seed_input_changed ON project_git_remotes;
---> statement-breakpoint
 CREATE TRIGGER unc_loop_seed_input_changed AFTER INSERT OR UPDATE OR DELETE ON project_git_remotes
 FOR EACH ROW EXECUTE FUNCTION unc_loop_seed_input_changed('git_provider,origin,repo_url,forge_repo_id,state,forge_automation,forge_automation_epoch');
---> statement-breakpoint
-DROP TRIGGER IF EXISTS unc_loop_seed_input_changed ON projects;
---> statement-breakpoint
-CREATE TRIGGER unc_loop_seed_input_changed AFTER INSERT OR UPDATE OR DELETE ON projects
-FOR EACH ROW EXECUTE FUNCTION unc_loop_seed_input_changed('repo_url,git_provider,forge_repo_id,forge_automation');
 --> statement-breakpoint
 DROP TRIGGER IF EXISTS unc_loop_seed_input_changed ON account_integrations;
 --> statement-breakpoint
 CREATE TRIGGER unc_loop_seed_input_changed AFTER INSERT OR UPDATE OR DELETE ON account_integrations
 FOR EACH ROW EXECUTE FUNCTION unc_loop_seed_input_changed('id,account_id,provider,external_id,config,coverage,access_mode,disabled_at,health_error,teardown_pending_at');
 --> statement-breakpoint
-DROP TRIGGER IF EXISTS unc_loop_seed_input_changed ON project_integrations;
---> statement-breakpoint
-CREATE TRIGGER unc_loop_seed_input_changed AFTER INSERT OR UPDATE OR DELETE ON project_integrations
-FOR EACH ROW EXECUTE FUNCTION unc_loop_seed_input_changed('account_integration_id,project_id,runtime_id,workflow_id,created_by,disabled_at');
---> statement-breakpoint
 DROP TRIGGER IF EXISTS unc_loop_seed_input_changed ON account_integration_projects;
 --> statement-breakpoint
 CREATE TRIGGER unc_loop_seed_input_changed AFTER INSERT OR UPDATE OR DELETE ON account_integration_projects
 FOR EACH ROW EXECUTE FUNCTION unc_loop_seed_input_changed('account_id,account_integration_id,project_id');
 --> statement-breakpoint
-DROP TRIGGER IF EXISTS unc_loop_seed_input_changed ON slack_installation_secrets;
---> statement-breakpoint
-CREATE TRIGGER unc_loop_seed_input_changed AFTER INSERT OR UPDATE OR DELETE ON slack_installation_secrets
-FOR EACH ROW EXECUTE FUNCTION unc_loop_seed_input_changed('bot_token_fingerprint,signing_secret_ciphertext,bot_user_id,default_project_id');
---> statement-breakpoint
-DROP TRIGGER IF EXISTS unc_loop_seed_input_changed ON integration_connection_defaults;
---> statement-breakpoint
-CREATE TRIGGER unc_loop_seed_input_changed AFTER INSERT OR UPDATE OR DELETE ON integration_connection_defaults
-FOR EACH ROW EXECUTE FUNCTION unc_loop_seed_input_changed('account_id,provider,connection_key,default_project_id');
---> statement-breakpoint
-DROP TRIGGER IF EXISTS unc_loop_seed_input_changed ON workflows;
---> statement-breakpoint
-CREATE TRIGGER unc_loop_seed_input_changed AFTER INSERT OR UPDATE OR DELETE ON workflows
-FOR EACH ROW EXECUTE FUNCTION unc_loop_seed_input_changed('project_id,name,coordinator_role_id,is_goal_workflow,is_collab_workflow,description,agent_overrides,deleted_at');
---> statement-breakpoint
-DROP TRIGGER IF EXISTS unc_loop_seed_input_changed ON runtimes;
---> statement-breakpoint
-CREATE TRIGGER unc_loop_seed_input_changed AFTER INSERT OR UPDATE OR DELETE ON runtimes
-FOR EACH ROW EXECUTE FUNCTION unc_loop_seed_input_changed('name,account_id,assignee_user_id');
---> statement-breakpoint
-DROP TRIGGER IF EXISTS unc_loop_seed_input_changed ON members;
---> statement-breakpoint
-CREATE TRIGGER unc_loop_seed_input_changed AFTER INSERT OR UPDATE OR DELETE ON members
-FOR EACH ROW EXECUTE FUNCTION unc_loop_seed_input_changed('organization_id,user_id,role');
---> statement-breakpoint
 DROP TRIGGER IF EXISTS unc_loop_seed_input_changed ON secrets;
 --> statement-breakpoint
 CREATE TRIGGER unc_loop_seed_input_changed AFTER INSERT OR UPDATE OR DELETE ON secrets
 FOR EACH ROW EXECUTE FUNCTION unc_loop_seed_input_changed('id,account_id,scope,scope_id,name,kid,ciphertext,bind_purpose,bind_target,bind_label,updated_at');
---> statement-breakpoint
-DROP TRIGGER IF EXISTS unc_loop_seed_input_changed ON project_loops;
---> statement-breakpoint
-CREATE TRIGGER unc_loop_seed_input_changed AFTER INSERT OR UPDATE OR DELETE ON project_loops
-FOR EACH ROW EXECUTE FUNCTION unc_loop_seed_input_changed('name,enabled,priority,system_key,seed_version,seed_definition_hash,seed_enabled_override,deleted_at,current_revision_id');
---> statement-breakpoint
-DROP TRIGGER IF EXISTS unc_loop_seed_input_changed ON project_loop_revisions;
---> statement-breakpoint
-CREATE TRIGGER unc_loop_seed_input_changed AFTER INSERT OR UPDATE OR DELETE ON project_loop_revisions
-FOR EACH ROW EXECUTE FUNCTION unc_loop_seed_input_changed('loop_id,workflow_id,runtime_id,runtime_routing,run_as_user_id,workflow_kind,config');
---> statement-breakpoint
-DROP TRIGGER IF EXISTS unc_loop_seed_input_changed ON project_subscriptions;
---> statement-breakpoint
-CREATE TRIGGER unc_loop_seed_input_changed AFTER INSERT OR UPDATE OR DELETE ON project_subscriptions
-FOR EACH ROW EXECUTE FUNCTION unc_loop_seed_input_changed('loop_id,project_id,provider,connection_key,authority_kind,authority_config,event_types,subtype,filter,routing_key,conditions,enabled');

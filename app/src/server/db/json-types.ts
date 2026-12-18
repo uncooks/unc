@@ -1467,7 +1467,7 @@ export type GitlabBotCoverageEntry = GitlabBotMembership;
 export const gitPatConfigSchema = z.strictObject({
   provider: z.enum(["github", "gitlab"]),
   origin: z.string().min(1),
-  owner: z.strictObject({ login: z.string().min(1), email: z.string().nullable() }),
+  owner: z.strictObject({ login: z.string().min(1).nullable(), email: z.string().nullable() }),
   expiresAt: z.iso.datetime().nullable(),
   refreshSeq: z.number().int().nonnegative(),
   verifiedSecret: z
@@ -1483,7 +1483,7 @@ export const gitPatCoverageSchema = z
       forgeRepoId: z.string().regex(/^[1-9][0-9]{0,19}$/),
       repoUrl: z.string().max(4096),
       repoUrlKey: z.string().min(1),
-      verifiedAt: z.iso.datetime(),
+      verifiedAt: z.iso.datetime().nullable(),
       // Older verified snapshots have no recorded membership deadline.
       membershipExpiresAt: z.iso.datetime().nullable().optional(),
     }),
@@ -1611,15 +1611,9 @@ export const INSTANCE_SETTING_KEYS = [
   "telemetry",
   "unc_cloud",
   "private_forge_hosts",
-  "git_upgrade",
-  "git_upgrade_clearance",
-  "git_machine",
-  "git_release",
 ] as const;
 export type InstanceSettingKey = (typeof INSTANCE_SETTING_KEYS)[number];
 export type InstanceSettingValue =
-  | import("../git/upgrade-state").UpgradeReceipt
-  | import("../git/upgrade-checkpoint").Clearance
   | GithubAppSettingValue
   | AuthConfigSettingValue
   | TelemetrySettingValue

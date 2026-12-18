@@ -27,7 +27,7 @@ import {
   senderLinkUnavailableLoopCopy,
 } from "@/lib/sender-linking";
 import { encryptGitlabInstanceSecret } from "@/server/app-secrets";
-import { eq, sql, type SQL } from "drizzle-orm";
+import { eq, isNull, sql, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { formatConnectionLabel, NOT_CONNECTED_LABEL } from "@/lib/connection-label";
 import { canCreateCodeDeliverable } from "@/lib/task-ui-capabilities";
@@ -36,7 +36,6 @@ import {
   projects,
   projectBranchRules,
   projectGitRemotes,
-  remoteBranchRules,
   secrets,
 } from "@/server/db/schema";
 import { projectRepoSelection } from "@/server/engine/repo";
@@ -1363,7 +1362,9 @@ describe("remote signed-commit readiness", () => {
     rules.mockResolvedValue({ requiresSignedCommits: false });
     await refreshRemoteSettingsBranchRules(db, first);
     expect(await remoteConnections(db, [first])).toMatchObject([{ ready: true, warnings: [] }]);
-    expect(await db.select().from(projectBranchRules)).toEqual([]);
+    expect(
+      await db.select().from(projectBranchRules).where(isNull(projectBranchRules.remoteId)),
+    ).toEqual([]);
   });
 
   it("keeps GitLab repository-wide push rules separate for two repositories with the same base", async () => {
@@ -1482,7 +1483,7 @@ describe("remote signed-commit readiness", () => {
 
     expect(await refreshRemoteBranchRules(db, first)).toBe(false);
     expect(await refreshRemoteBranchRules(db, first)).toBe(false);
-    expect(await db.select().from(remoteBranchRules)).toMatchObject([
+    expect(await db.select().from(projectBranchRules)).toMatchObject([
       {
         branch: "main",
         requiresSignedCommits: false,
@@ -1499,7 +1500,7 @@ describe("remote signed-commit readiness", () => {
       },
     ]);
     expect(await refreshRemoteBranchRules(db, first)).toBe(false);
-    expect(await db.select().from(remoteBranchRules)).toMatchObject([
+    expect(await db.select().from(projectBranchRules)).toMatchObject([
       { branch: "main", requiresSignedCommits: false, readError: null },
     ]);
     expect(await remoteConnections(db, [first])).toMatchObject([
@@ -1516,7 +1517,7 @@ describe("remote signed-commit readiness", () => {
 
     expect(await refreshRemoteBranchRules(db, first)).toBe(true);
     expect(await refreshRemoteBranchRules(db, first)).toBe(true);
-    expect(await db.select().from(remoteBranchRules)).toMatchObject([
+    expect(await db.select().from(projectBranchRules)).toMatchObject([
       {
         branch: "main",
         requiresSignedCommits: true,
@@ -1557,8 +1558,13 @@ describe("remote signed-commit readiness", () => {
         return { requiresSignedCommits: true };
       });
       await expect(refreshRemoteBranchRules(db, first)).rejects.toThrow(CoverageChangedError);
-      expect(await db.select().from(remoteBranchRules)).toMatchObject([
-        { remoteId: first.remoteId, forgeRepoId: "7", branch: "main", requiresSignedCommits: null },
+      expect(await db.select().from(projectBranchRules)).toMatchObject([
+        {
+          remoteId: first.remoteId,
+          repoUrl: "https://github.com/acme/platform",
+          branch: "main",
+          requiresSignedCommits: null,
+        },
       ]);
       expect(await remoteConnections(db, [first])).toMatchObject([{ branchRules: "unchecked" }]);
     },
@@ -1608,7 +1614,9 @@ describe("remote signed-commit readiness", () => {
     await expect(assertRemoteBranchRules(db, first, "main", { transport: "ssh" })).rejects.toThrow(
       CoverageChangedError,
     );
-    expect(await db.select().from(remoteBranchRules)).toEqual([]);
+    expect(
+      await db.select().from(projectBranchRules).where(isNull(projectBranchRules.remoteId)),
+    ).toEqual([]);
   });
 
   it("does not fall back to SSH's missing-credential path after selecting a winner", async () => {

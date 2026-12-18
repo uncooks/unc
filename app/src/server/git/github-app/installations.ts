@@ -9,7 +9,6 @@ import {
   getForgeTokenMinter,
   type ForgeTokenMinter,
 } from "../forge-token-minter";
-import type { ObserverHooks } from "../observer-scan";
 import { repositoryCoordinates } from "../repo-url";
 import type { RepositoryObservation } from "@/server/runtime/protocol";
 import { GithubAppApiError, githubAppFetchOptions, parseNextLink, type FetchImpl } from "./client";
@@ -47,7 +46,6 @@ export class GithubPartialRepositoryListError extends GithubOperationFailedError
   constructor(
     failure: GithubOperationFailedError,
     repositoryObservations: readonly RepositoryObservation[],
-    readonly accounted: boolean,
   ) {
     super(failure.operation, failure.reason, failure.status);
     this.#repositoryObservations = repositoryObservations;
@@ -89,7 +87,6 @@ async function paginate<T>(input: {
   deps: GithubInstallationsDeps;
   signal: AbortSignal;
   onUnauthorized?: () => Error;
-  single?: boolean;
   observePage?: (page: readonly T[]) => void;
 }): Promise<T[]> {
   const origin = apiOrigin(input.deps);
@@ -117,10 +114,7 @@ async function paginate<T>(input: {
       else if (input.deps.fetch)
         response = await fencedSend(fence, () => fetchImpl(endpoint, init));
       else response = await fencedGithubAppFetch(endpoint, init, fence);
-      if (input.single && !response.ok) {
-        void response.body?.cancel().catch(() => undefined);
-        text = "";
-      } else text = await response.text();
+      text = await response.text();
     } catch {
       throw new GithubOperationFailedError(
         input.operation,
@@ -138,13 +132,6 @@ async function paginate<T>(input: {
     } catch {
       throw new GithubOperationFailedError(input.operation, "invalid_response");
     }
-    if (
-      input.single &&
-      (response.status !== 200 ||
-        response.headers.has("link") ||
-        response.headers.has("content-range"))
-    )
-      throw new GithubOperationFailedError(input.operation, "invalid_response");
     const next = parseNextLink(response.headers.get("link"));
     if (next !== null && new URL(next).origin !== origin) {
       throw new GithubOperationFailedError(input.operation, "invalid_response");
@@ -237,10 +224,6 @@ function exactRepositoryObservation(repo: { id: number; full_name: string }) {
   }
 }
 
-type InventoryObserver = Pick<ObserverHooks, "beginEnumeration" | "observe"> & {
-  arm?: () => Promise<void>;
-};
-
 /**
  * The installation's complete repository list. This is the only place a token
  * for repository listing is minted, and it carries `COVERAGE_TOKEN_PERMISSIONS` only.
@@ -249,7 +232,6 @@ async function listInstallationRepositoryObjects(
   installationId: number,
   deps: GithubInstallationsDeps,
   observations: RepositoryObservation[],
-  observer?: InventoryObserver,
 ) {
   const signal = deps.signal ?? githubOperationSignal();
   let token: string;
@@ -271,76 +253,25 @@ async function listInstallationRepositoryObjects(
       error instanceof GithubAppApiError ? error.status : null,
     );
   }
-  const progress = { harvested: false, accounted: false };
-  const single = !!observer;
-  // Fenced inventories become attributable only at transport dispatch,
-  // after DNS and request preparation and the final authority check.
-  const { fence } = deps;
-  if (!fence) observer?.beginEnumeration();
   try {
     return await paginate({
       operation: "installation repositories",
       token,
       firstPath: "/installation/repositories?per_page=100",
-      single,
       parsePage: (json) => {
-        if (single) {
-          const { repositories } = z.object({ repositories: z.array(jsonValueSchema) }).parse(json);
-          for (const row of repositories) {
-            const parsed = repositoriesPageSchema.shape.repositories.element.safeParse(row);
-            const observation = parsed.success && exactRepositoryObservation(parsed.data);
-            if (observation) observations.push(observation);
-          }
-          progress.harvested = true;
-          progress.accounted = observations.length === repositories.length;
-          const { total_count: count } = z
-            .object({ total_count: z.number().int().min(0).max(100) })
-            .parse(json);
-          if (
-            count !== repositories.length ||
-            observations.length !== count ||
-            new Set(observations.map((r) => r.repoId)).size !== count ||
-            new Set(observations.map((r) => r.repoUrl.toLowerCase())).size !== count
-          )
-            throw new Error();
-        }
         return repositoriesPageSchema.parse(json).repositories;
       },
       observePage: (page) => {
-        if (single) return;
         for (const repo of page) {
           const observation = exactRepositoryObservation(repo);
           if (observation) observations.push(observation);
         }
       },
-      deps:
-        fence && observer
-          ? {
-              ...deps,
-              fence: async (send) => {
-                await observer.arm?.();
-                await fence(() => {
-                  observer.beginEnumeration();
-                  send();
-                });
-              },
-            }
-          : deps,
+      deps,
       signal,
     });
   } catch (error) {
-    // A definitive refusal of the sole held request accounts for zero rows.
-    // A lost or undecodable inventory cannot make the same assertion.
-    if (
-      observer &&
-      error instanceof GithubOperationFailedError &&
-      error.reason === "http" &&
-      error.status !== null &&
-      error.status >= 400 &&
-      error.status < 600
-    )
-      await observer.observe([]);
-    if (!progress.harvested && observations.length === 0) throw error;
+    if (!observations.length) throw error;
     throw new GithubPartialRepositoryListError(
       error instanceof GithubOperationFailedError
         ? error
@@ -349,7 +280,6 @@ async function listInstallationRepositoryObjects(
             signal.aborted ? "deadline" : "request_failed",
           ),
       observations,
-      progress.accounted,
     );
   }
 }
@@ -371,14 +301,11 @@ export async function listInstallationRepositories(
   installationId: number,
   deps: GithubInstallationsDeps = {},
   observations: RepositoryObservation[] = [],
-  observer?: InventoryObserver,
 ): Promise<GithubAppCoverageEntry[]> {
   return normalizeCoverage(
-    (await listInstallationRepositoryObjects(installationId, deps, observations, observer)).map(
-      (repo) => ({
-        repoId: String(repo.id),
-        fullName: repo.full_name,
-      }),
-    ),
+    (await listInstallationRepositoryObjects(installationId, deps, observations)).map((repo) => ({
+      repoId: String(repo.id),
+      fullName: repo.full_name,
+    })),
   );
 }

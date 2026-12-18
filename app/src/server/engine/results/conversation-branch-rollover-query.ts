@@ -46,3 +46,6 @@ export function activeConversationBranchRolloverIdSql(taskId: PgColumn) {
 export function activeConversationBranchRolloverSql(taskId: PgColumn) {
   return sql<boolean>`${activeConversationBranchRolloverIdSql(taskId)} IS NOT NULL`;
 }
+
+export const ROLLOVER_REPOSITORY_ERROR =
+  "Branch rollover paused. Restore the original repository and saved base branch.";

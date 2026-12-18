@@ -8,9 +8,9 @@ import { forgePromptCoordinatesSchema } from "./contracts";
 export async function replayable(tx: Tx, account: string, match: SQL) {
   const result = await tx.execute(sql`
  with snapshots as (
-  select remote_retry->'forgeRouting' as frozen from webhook_deliveries
-   where scope='remote' and remote_retry#>>'{target,accountId}'=${account}
-    and (remote_outcome is null or recovery_claim_token is not null or claim_token is not null)
+  select retry_repo_snapshot->'forgeRouting' as frozen from webhook_deliveries
+   where scope='remote' and retry_repo_snapshot#>>'{target,accountId}'=${account}
+    and (status <> 'done' or recovery_claim_token is not null or claim_token is not null)
 
  )
  select 1 from snapshots cross join lateral jsonb_array_elements(frozen->'occurrences') as occurrence

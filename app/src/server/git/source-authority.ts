@@ -38,7 +38,7 @@ export function frozenForgeSource(repository: SourceRepositoryIdentity): ForgeSo
   if (!repository.forgeRepoId) return null;
   return forgeSourceSchema.parse({
     provider: repository.provider,
-    host: new URL(canonicalRepoUrl(repository.repoUrl)).host,
+    host: new URL(effectiveGitRepoUrl(repository.repoUrl)).host,
     forgeRepoId: repository.forgeRepoId,
   });
 }
@@ -178,7 +178,7 @@ export async function currentHistoricalBranchArtifactSource(
   )
     return null;
   try {
-    if (new URL(canonicalRepoUrl(push.repoUrl)).host !== source.data.host) return null;
+    if (new URL(effectiveGitRepoUrl(push.repoUrl)).host !== source.data.host) return null;
   } catch {
     return null;
   }

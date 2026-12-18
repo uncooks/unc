@@ -13,6 +13,7 @@ import {
 import type { Tx } from "@/server/task-state/tx";
 import {
   canonicalRepoUrl,
+  effectiveGitRepoUrl,
   pullRequestBelongsToRepository,
   repositoryIdentityKey,
   repositoryCoordinates,
@@ -63,9 +64,9 @@ export type CodeOwnershipResult =
   | { kind: "ambiguous"; reason: "ambiguous_owner" }
   | { kind: "stale"; reason: CodeOwnershipStaleReason };
 
-function repositoryHost(url: string): string | null {
+function repositoryHost(url: string, remoteMode = false): string | null {
   try {
-    return new URL(canonicalRepoUrl(url)).host;
+    return new URL(remoteMode ? effectiveGitRepoUrl(url) : canonicalRepoUrl(url)).host;
   } catch {
     return null;
   }
@@ -137,7 +138,7 @@ export async function readCodeOwnershipArtifacts(
       repo &&
       (repo.provider !== input.provider ||
         (repo.forgeRepoId !== null && repo.forgeRepoId !== input.repoId) ||
-        repositoryHost(repo.repoUrl) !== input.host ||
+        repositoryHost(repo.repoUrl, input.remoteMode) !== input.host ||
         (input.remoteMode &&
           !matchesPin(
             {
@@ -211,7 +212,7 @@ export async function resolveCodeOwnership(
         (matchesPin(pin, input) &&
           push.projectId === task.projectId &&
           repositoryOrigin(push.repoUrl) === pin?.origin)) &&
-      repositoryHost(push.repoUrl) === input.host &&
+      repositoryHost(push.repoUrl, input.remoteMode) === input.host &&
       (push.forgeRepoId === input.repoId ||
         repositoryIdentityKey(push.repoUrl, input.provider) === repository) &&
       push.headSha,

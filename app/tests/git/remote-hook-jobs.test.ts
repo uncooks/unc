@@ -11,7 +11,6 @@ import {
   projectHookReconciles,
   projects,
   projectWebhookRegistrations,
-  remoteHookReconciles,
   hardDeletionRequests,
   runtimes,
   secrets,
@@ -38,7 +37,6 @@ import {
   consumeRemoteHookChanges,
   createRemoteHookCleanupJob,
   createRemoteHookReconcileJob,
-  retryRemoteHookCleanupWithVerifiedRegistrar,
   remoteHookRuntimeDemand,
 } from "@/server/git/remote-hook-jobs";
 import {
@@ -139,14 +137,13 @@ function dependencies(register = vi.fn(() => Promise.resolve("registered" as con
     registration: {
       register,
       status: vi.fn(),
-      acknowledgeManualResolution: vi.fn(),
     },
     cleanup: { recordTarget: vi.fn(), retirementStatus: vi.fn() },
   };
 }
 
 describe("remote hook jobs", () => {
-  it("settles real cleanup external blocks without expiry, then rearms the verified registrar", async () => {
+  it("settles real cleanup external blocks without expiry, ignores rotation and rearms only on the exact cause reset", async () => {
     const { db } = instance;
     let refuse = true;
     const dispatch: RemoteHookDispatchApi = {
@@ -174,9 +171,7 @@ describe("remote hook jobs", () => {
     expect(createRemoteHookReconcileJob(db, { cleanup, registration }).name).toBe(
       "remote-hook-reconcile",
     );
-    const realJob = createRemoteHookCleanupJob(db, cleanup.worker, {
-      resolveCleanupWitness: resolveRemoteHookCleanupWitness,
-    });
+    const realJob = createRemoteHookCleanupJob(db, cleanup.worker);
     await db.transaction(async (tx) => {
       await lockAccountDeletionAuthority(tx, a.accountId);
       await cleanup.recordTarget(tx, {
@@ -198,7 +193,6 @@ describe("remote hook jobs", () => {
     expect(parked).toMatchObject({
       completedAt: null,
       outcome: null,
-      manualBlock: null,
       retryLastError: "external_cause_blocked",
       dueAt: null,
     });
@@ -217,8 +211,16 @@ describe("remote hook jobs", () => {
       kind: "lifecycle",
       lifecycleRevision: 2,
     });
-    const resolveCleanupWitness = () => Promise.resolve({ ...witness, lifecycleRevision: 2 });
-    expect(await consumeRemoteHookChanges(db, 10, { resolveCleanupWitness })).toBe(1);
+    expect(await consumeRemoteHookChanges(db, 10)).toBe(1);
+    expect(await realJob.claim(db, { limit: 1 })).toEqual([]);
+    await clearExternalFailureCause(
+      db,
+      await gateRemoteHookFailure(db, {
+        target: a,
+        credential: witness,
+        operation: "deleteWebhook",
+      }),
+    );
     const [reactivated] = await realJob.claim(db, { limit: 1 });
     const retry = must(reactivated, "renewed cleanup claim");
     expect(retry.row.id).toBe(item.row.id);
@@ -228,7 +230,7 @@ describe("remote hook jobs", () => {
       .select()
       .from(projectHookCleanups)
       .where(eq(projectHookCleanups.id, item.row.id));
-    expect(settled).toMatchObject({ outcome: "deleted", manualBlock: null, retryLastError: null });
+    expect(settled).toMatchObject({ outcome: "deleted", retryLastError: null });
     expect(
       await db.transaction((tx) =>
         expireRemoteHookCleanup(tx, item.row.id, new Date(Date.now() + 86_400_000)),
@@ -283,13 +285,11 @@ describe("remote hook jobs", () => {
     const agedRows = await db.select().from(projectHookCleanups);
     expect(agedRows.find((row) => row.remoteId === a.remoteId)).toMatchObject({
       retryLastError: "hook_cleanup_exhausted",
-      manualBlock: { code: "cleanup_unconfirmed" },
     });
     expect(
       agedRows.find((row) => row.remoteId === b.remoteId && !row.registrationId),
     ).toMatchObject({
       retryLastError: "external_cause_blocked",
-      manualBlock: null,
       completedAt: null,
       dueAt: null,
     });
@@ -311,109 +311,6 @@ describe("remote hook jobs", () => {
     expect(resetRows.find((row) => row.registrationId === "other")).toMatchObject({
       dueAt: null,
       retryGaveUpAt: aged,
-    });
-  });
-
-  it("rearms a rotated parked cleanup but leaves manual and sibling evidence alone", async () => {
-    const { db } = instance;
-    const rotated = { ...witness, lifecycleRevision: 2 };
-    const ownerSnapshot = {
-      accountId: owner.accountId,
-      projectId: owner.projectId,
-      remoteProjectId: owner.projectId,
-      provider: "github" as const,
-      credentialWitness: witness,
-      completedAt: past,
-      outcome: "gave_up" as const,
-      retryGaveUpAt: past,
-      retryLastError: "external_cause_blocked",
-    };
-    await db.insert(projectHookCleanups).values([
-      {
-        ...ownerSnapshot,
-        id: "rotated",
-        remoteId: a.remoteId,
-        repoUrl: a.repoUrl,
-        forgeRepoId: a.forgeRepoId,
-        hookId: "1",
-        callbackUrl: "https://unc.example/api/webhooks/project/a",
-      },
-      {
-        ...ownerSnapshot,
-        id: "manual",
-        remoteId: a.remoteId,
-        repoUrl: a.repoUrl,
-        forgeRepoId: a.forgeRepoId,
-        hookId: "2",
-        callbackUrl: "https://unc.example/api/webhooks/project/a",
-        manualBlock: { generation, code: "credential_unavailable" },
-      },
-      {
-        ...ownerSnapshot,
-        id: "sibling",
-        remoteId: b.remoteId,
-        repoUrl: b.repoUrl,
-        forgeRepoId: b.forgeRepoId,
-        hookId: "1",
-        callbackUrl: "https://unc.example/api/webhooks/project/b",
-        credentialWitness: { ...witness, integrationId: "other" },
-      },
-    ]);
-    await db.insert(integrationChangeEvents).values({
-      accountId: a.accountId,
-      integrationId: witness.integrationId,
-      provider: "git_pat",
-      kind: "lifecycle",
-      lifecycleRevision: 2,
-    });
-    const resolve = vi.fn(() => Promise.resolve(rotated));
-    expect(await consumeRemoteHookChanges(db, 10, { resolveCleanupWitness: resolve })).toBe(1);
-    expect(resolve).toHaveBeenCalledOnce();
-    const rows = await db.select().from(projectHookCleanups);
-    expect(rows.find(({ id }) => id === "rotated")).toMatchObject({
-      outcome: null,
-      credentialWitness: witness,
-    });
-    expect(rows.find(({ id }) => id === "manual")).toMatchObject({
-      outcome: "gave_up",
-      manualBlock: { generation },
-    });
-    expect(rows.find(({ id }) => id === "sibling")?.outcome).toBe("gave_up");
-    expect(
-      await db.transaction((tx) =>
-        retryRemoteHookCleanupWithVerifiedRegistrar(
-          tx,
-          a,
-          {
-            cleanupId: "manual",
-            expectedManualGeneration: "stale",
-          },
-          resolve,
-        ),
-      ),
-    ).toBe(false);
-    expect(
-      await db.transaction((tx) =>
-        retryRemoteHookCleanupWithVerifiedRegistrar(
-          tx,
-          a,
-          {
-            cleanupId: "manual",
-            expectedManualGeneration: generation,
-          },
-          resolve,
-        ),
-      ),
-    ).toBe(true);
-    const [manual] = await db
-      .select()
-      .from(projectHookCleanups)
-      .where(eq(projectHookCleanups.id, "manual"));
-    expect(manual).toMatchObject({
-      outcome: null,
-      manualBlock: null,
-      manualResolution: null,
-      credentialWitness: witness,
     });
   });
 
@@ -574,9 +471,7 @@ describe("remote hook jobs", () => {
           .where(eq(projectHookCleanups.id, cleanup.id));
       appCovered = false;
       const worker = { run: vi.fn(), complete: vi.fn() };
-      const cleanupJob = createRemoteHookCleanupJob(db, worker, {
-        resolveCleanupWitness: resolveRemoteHookCleanupWitness,
-      });
+      const cleanupJob = createRemoteHookCleanupJob(db, worker);
       if (stage === "cleanup first") {
         const [claim] = await cleanupJob.claim(db, { limit: 1 });
         const beforeReconcile = must(claim, "cleanup claim before coverage event is consumed");
@@ -713,13 +608,13 @@ describe("remote hook jobs", () => {
         remoteHookRuntimeDemand(db, a, now, {
           resolveCleanupWitness: resolveRemoteHookCleanupWitness,
         });
-      const owned = eq(remoteHookReconciles.remoteId, a.remoteId);
+      const owned = eq(projectHookReconciles.remoteId, a.remoteId);
       async function run(now?: Date) {
         const [item] = await job.claim(db, { limit: 1, now });
         const claim = must(item, "restoration claim");
         expect(claim.row).toMatchObject({ remoteId: a.remoteId, demandGeneration: 1 });
         await job.complete(claim, await job.run(claim));
-        return must((await db.select().from(remoteHookReconciles).where(owned))[0], "demand");
+        return must((await db.select().from(projectHookReconciles).where(owned))[0], "demand");
       }
 
       const first = await run();
@@ -731,7 +626,7 @@ describe("remote hook jobs", () => {
       if (scenario === "incompatible") {
         expect(await reach(later)).toBe(false);
         await db
-          .update(remoteHookReconciles)
+          .update(projectHookReconciles)
           .set({
             retryFirstFailedAt: new Date(past.getTime() - RETRY_GIVE_UP_MS),
           })
@@ -773,7 +668,7 @@ describe("remote hook jobs", () => {
           // Put the local deadline one hour ahead, without aging the PAT or provider.
           const localStart = new Date(Date.now() - RETRY_GIVE_UP_MS + 3_600_000);
           await db
-            .update(remoteHookReconciles)
+            .update(projectHookReconciles)
             .set({ retryFirstFailedAt: localStart })
             .where(owned);
           transport.mockImplementationOnce(async (...args) => ({
@@ -876,9 +771,7 @@ describe("remote hook jobs", () => {
             .set({ providerDispatchStartedAt: past, providerDispatchLeaseUntil: past })
             .where(eq(projectHookCleanups.remoteId, a.remoteId));
       });
-      const cleanupJob = createRemoteHookCleanupJob(db, service.worker, {
-        resolveCleanupWitness: resolveRemoteHookCleanupWitness,
-      });
+      const cleanupJob = createRemoteHookCleanupJob(db, service.worker);
       const held =
         stage === "claimed"
           ? must((await cleanupJob.claim(db, { limit: 1 }))[0], "live ordinary cleanup claim")
@@ -979,18 +872,6 @@ describe("remote hook jobs", () => {
     expect(jobs.changes.name).toBe("remote-hook-change-consumer");
     const { accountId, projectId } = owner;
     const now = new Date();
-    await db.update(projects).set({
-      gitUpgrade: {
-        run: crypto.randomUUID(),
-        source: null,
-        tasks: [],
-        work: [],
-        hook: true,
-        signing: [],
-        observers: [],
-        status: "pending",
-      },
-    });
     await db.insert(projectHookCleanups).values({
       id: "cleanup",
       accountId,
@@ -1017,7 +898,11 @@ describe("remote hook jobs", () => {
         capabilities: id === "old" ? [] : [REPOSITORY_BOUND_HOOKS_CAPABILITY],
       });
     await db.insert(projectHookReconciles).values({ projectId, dueAt: past });
+    // The ordinary remote cleanup itself is due, not the unbound job.
+    expect(await idle.hasRuntimeDueWork(db, "ready", now)).toBe(true);
+    await db.update(projectHookCleanups).set({ dueAt: null });
     expect(await idle.hasRuntimeDueWork(db, "ready", now)).toBe(false);
+    await db.update(projectHookCleanups).set({ dueAt: past });
     await db.update(projects).set({ canvasDeletionStartedAt: now });
     await db
       .insert(hardDeletionRequests)
@@ -1088,8 +973,8 @@ describe("remote hook jobs", () => {
     expect(await consumeRemoteHookChanges(db, 10)).toBe(1);
     const [stillBlocked] = await db
       .select()
-      .from(remoteHookReconciles)
-      .where(eq(remoteHookReconciles.remoteId, a.remoteId));
+      .from(projectHookReconciles)
+      .where(eq(projectHookReconciles.remoteId, a.remoteId));
     expect(stillBlocked).toMatchObject({
       demandGeneration: must(blocked, "failed claim").row.demandGeneration,
       retryLastError: "external_cause_blocked",
@@ -1101,8 +986,8 @@ describe("remote hook jobs", () => {
     await clearExternalFailureCause(db, await gateRemoteHookFailure(db, input));
     const [rearmed] = await db
       .select()
-      .from(remoteHookReconciles)
-      .where(eq(remoteHookReconciles.remoteId, a.remoteId));
+      .from(projectHookReconciles)
+      .where(eq(projectHookReconciles.remoteId, a.remoteId));
     expect(rearmed?.dueAt).toBeInstanceOf(Date);
   });
 
@@ -1132,9 +1017,7 @@ describe("remote hook jobs", () => {
       run: vi.fn(() => Promise.resolve({ next: null })),
       complete: vi.fn(() => Promise.resolve()),
     };
-    const job = createRemoteHookCleanupJob(db, worker, {
-      resolveCleanupWitness: () => Promise.resolve(witness),
-    });
+    const job = createRemoteHookCleanupJob(db, worker);
     const [claimed] = await job.claim(db, { limit: 2 });
     expect(claimed?.row.id).toBe("exact");
     expect(claimed?.row.claimToken).toMatch(/^[a-f0-9-]{36}$/);

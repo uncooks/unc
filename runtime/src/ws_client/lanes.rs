@@ -18,7 +18,6 @@ pub(super) enum LaneKey {
     /// listing, orphan reclaim, and text the worker cannot parse.
     Global,
     Provider(u8),
-    AvailableProvider,
     Integration(String),
     /// Refresh-only work must not occupy the coordinator's command lane.
     BoundedFetch(String),
@@ -41,34 +40,6 @@ pub(super) fn command_lane_keys(command: &WireCommand) -> Vec<LaneKey> {
             deadline_ms: Some(_),
             ..
         } => vec![LaneKey::BoundedFetch(repo_url.clone())],
-        WireCommand::ProviderOp {
-            upgrade_read: Some(true),
-            op,
-            ..
-        } if {
-            use crate::types::ProviderOperation::*;
-            matches!(
-                op,
-                VerifyGitPatRepository {
-                    cutover_expiry: Some(true),
-                    expected_repository_id: Some(_),
-                    ..
-                } | Probe {
-                    expected_repository_id: Some(_)
-                } | BranchRules {
-                    expected_repository_id: Some(_),
-                    ..
-                } | GitlabBotIdentity
-                    | GitlabBotCoverage {
-                        cutover_pagination: Some(true),
-                        include_evidence: Some(true),
-                        ..
-                    }
-            )
-        } =>
-        {
-            vec![LaneKey::AvailableProvider]
-        }
         WireCommand::ProviderOp { repo_url, .. } => {
             // Stable buckets bound REST concurrency without occupying the CLI lane.
             let bucket = repo_url
@@ -176,17 +147,7 @@ impl<T> LaneScheduler<T> {
         let mut blocked = self.held.clone();
         let mut ready = Vec::new();
         let mut still_waiting = VecDeque::with_capacity(self.waiting.len());
-        for (mut keys, item) in self.waiting.drain(..) {
-            if keys == [LaneKey::AvailableProvider] {
-                let Some(free) = (0..4)
-                    .map(LaneKey::Provider)
-                    .find(|key| !blocked.contains(key))
-                else {
-                    still_waiting.push_back((keys, item));
-                    continue;
-                };
-                keys[0] = free;
-            }
+        for (keys, item) in self.waiting.drain(..) {
             if keys.iter().any(|key| blocked.contains(key)) {
                 blocked.extend(keys.iter().cloned());
                 still_waiting.push_back((keys, item));
@@ -210,38 +171,6 @@ impl<T> LaneScheduler<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[allow(dead_code)]
-    mod fixtures {
-        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/kbs.rs"));
-    }
-
-    #[test]
-    fn colliding_held_reads_share_four_physical_lanes() {
-        let mut scheduler = LaneScheduler::new();
-        let mut ordinary = HashSet::new();
-        for n in 0..13 {
-            let suffix = 100 + 11 * (n % 9) + 4 * (n / 9);
-            let mut wrapped = serde_json::json!({"command":{
-              "type":"ProviderOp","provider":"gitlab","authScheme":"gitlab_private_token","token":"token",
-              "repoUrl":format!("https://forge.example/o/r{suffix}"),"deadlineMs":5000,
-              "op":{"type":"verifyGitPatRepository","expectedRepositoryId":suffix.to_string(),"cutoverExpiry":true}
-            }});
-            fixtures::seal_command(&mut wrapped);
-            ordinary.insert(lane_keys(wrapped["command"].clone()));
-            wrapped["command"]["upgradeRead"] = serde_json::json!(true);
-            scheduler.push(lane_keys(wrapped["command"].clone()), n);
-        }
-        assert_eq!(ordinary.len(), 1);
-        for size in [4, 4, 4, 1] {
-            let ready = scheduler.take_ready();
-            assert_eq!(ready.len(), size);
-            assert!(scheduler.take_ready().is_empty());
-            for (keys, _) in ready {
-                scheduler.release(&keys);
-            }
-        }
-    }
 
     fn agent(id: &str) -> LaneKey {
         LaneKey::Agent(id.into())

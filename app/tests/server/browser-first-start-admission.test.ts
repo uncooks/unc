@@ -44,7 +44,7 @@ import {
   integrationOutbox,
   projects,
   projectGitRemotes,
-  remoteBranchRules,
+  projectBranchRules,
   pendingAgentInputs,
   taskAgentResumeOwners,
   taskEffects,
@@ -569,8 +569,11 @@ describe("first-start durable admission", () => {
       });
       expect(await refreshRemoteBranchRules(db, ref)).toBe(true);
       expect(
-        await db.select().from(remoteBranchRules).where(eq(remoteBranchRules.remoteId, remote.id)),
-      ).toMatchObject([{ branch: "main", forgeRepoId: "19", requiresSignedCommits: true }]);
+        await db
+          .select()
+          .from(projectBranchRules)
+          .where(eq(projectBranchRules.remoteId, remote.id)),
+      ).toMatchObject([{ branch: "main", repoUrl: remote.repoUrl, requiresSignedCommits: true }]);
 
       const caller = taskRouter.createCaller({
         db,
@@ -639,11 +642,11 @@ describe("first-start durable admission", () => {
       const readReleaseRules = () =>
         db
           .select()
-          .from(remoteBranchRules)
+          .from(projectBranchRules)
           .where(
             and(
-              eq(remoteBranchRules.remoteId, remote.id),
-              eq(remoteBranchRules.branch, "release/v2"),
+              eq(projectBranchRules.remoteId, remote.id),
+              eq(projectBranchRules.branch, "release/v2"),
             ),
           );
       expect(await readReleaseRules()).toEqual([]);
@@ -1880,9 +1883,11 @@ describe("goal base consent and branch policy", () => {
       const storedRule = async (branch: string) =>
         (
           await db
-            .select({ requiresSignedCommits: remoteBranchRules.requiresSignedCommits })
-            .from(remoteBranchRules)
-            .where(and(eq(remoteBranchRules.remoteId, b.id), eq(remoteBranchRules.branch, branch)))
+            .select({ requiresSignedCommits: projectBranchRules.requiresSignedCommits })
+            .from(projectBranchRules)
+            .where(
+              and(eq(projectBranchRules.remoteId, b.id), eq(projectBranchRules.branch, branch)),
+            )
         )[0]?.requiresSignedCommits;
       async function startConsented(branch: string) {
         const goal = await p.create("goal", branch);
@@ -2179,9 +2184,11 @@ describe("goal base consent and branch policy", () => {
       const stored = async () =>
         (
           await db
-            .select({ requiresSignedCommits: remoteBranchRules.requiresSignedCommits })
-            .from(remoteBranchRules)
-            .where(and(eq(remoteBranchRules.remoteId, b.id), eq(remoteBranchRules.branch, "topic")))
+            .select({ requiresSignedCommits: projectBranchRules.requiresSignedCommits })
+            .from(projectBranchRules)
+            .where(
+              and(eq(projectBranchRules.remoteId, b.id), eq(projectBranchRules.branch, "topic")),
+            )
         )[0]?.requiresSignedCommits;
       async function retain(value: boolean) {
         ordinary = value;

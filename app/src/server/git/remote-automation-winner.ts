@@ -5,8 +5,13 @@ import { coverageIntegrationEligibleSql } from "./connection-target";
 import { GITHUB_APP_CAPABILITY_TTL_MS } from "./github-app/capabilities";
 import { GITHUB_APP_OPERATION_PERMISSIONS } from "./github-app/operation-permissions";
 
+// The stored TLS origin preserves an explicit HTTP :80 which URL parsing otherwise drops.
+export function endpointSql(url: SQL, origin: SQL) {
+  return sql`(case when ${url} like 'http://%' then ${origin} || substring(${url} from '^http://[^/]+(/.*)$') else ${url} end)`;
+}
+
 // t is the exact attachment or setup target in remote-connection.
-export function remoteCandidateJoins(allowLogicalHttp = false, integrationId?: string) {
+export function remoteCandidateJoins(integrationId?: string) {
   const t = {
     projectId: sql`t.project_id`,
     accountId: sql`t.account_id`,
@@ -27,7 +32,7 @@ export function remoteCandidateJoins(allowLogicalHttp = false, integrationId?: s
  SELECT 'github_app' kind,h.* FROM (${githubAppCandidatesSql(t)}) h
  UNION ALL SELECT 'gitlab_bot',b.* FROM (${gitlabBotCandidatesSql(t, true)}) b
  UNION ALL SELECT 'pat',p.id,0,NULL,NULL,p.lifecycle_revision,p.access_revision FROM account_integrations p
- WHERE p.provider='git_pat' AND ${patGranted} AND p.config->>'provider'=t.provider AND ${allowLogicalHttp ? sql`(p.config->>'origin'=t.origin OR t.repo_url LIKE 'http://%')` : sql`p.config->>'origin'=t.origin`}
+ WHERE p.provider='git_pat' AND ${patGranted} AND p.config->>'provider'=t.provider AND p.config->>'origin'=t.origin
  AND p.coverage @> jsonb_build_array(jsonb_build_object('repoUrlKey',t.url_key))
  ) c ON (${integrationId ?? null}::text IS NULL OR c.integration_id=${integrationId ?? null})
  LEFT JOIN account_integrations i ON i.id=c.integration_id AND i.account_id=t.account_id
@@ -49,11 +54,16 @@ const pushPermissions = sql.join(
 // maximum would hide a tie or a native grant displacing a valid PAT.
 // This is a negative fence: dispatch also validates the full selected envelope.
 export function matchesAutomationWinnerSql(pin: SQL) {
+  // Use the canonical JSON array bytes of legacyOriginId and legacyPatId.
+  const original = sql`(c.kind='pat' and i.access_mode='selected_projects'
+    and t.remote_id=encode(sha256(convert_to(concat('["legacy-origin-v1",',to_json(t.account_id),',',to_json(t.project_id),']'),'UTF8')),'hex')
+    and i.id=encode(sha256(convert_to(concat('["legacy-pat-v1",',to_json(t.account_id),',',to_json(t.project_id),',',
+      to_json(t.remote_id),',',to_json(s.id),',',to_json(to_char(s.updated_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')),']'),'UTF8')),'hex'))`;
   return sql`(select count(*)=1 and bool_and(winner.anchor = (${pin} - 'defaultBranch'))
     from (
       select jsonb_build_object(
         'accountId',t.account_id, 'projectId',t.project_id, 'remoteId',t.remote_id,
-        'repoUrl',t.repo_url, 'provider',t.provider, 'forgeRepoId',t.forge_repo_id,
+        'repoUrl',${endpointSql(sql`t.repo_url`, sql`t.origin`)}, 'provider',t.provider, 'forgeRepoId',t.forge_repo_id,
         'purpose','automation', 'kind',c.kind, 'integrationId',i.id,
         'accessRevision',i.access_revision, 'lifecycleRevision',i.lifecycle_revision,
         'installationId',case when c.kind='github_app' then i.external_id end,
@@ -91,6 +101,7 @@ export function matchesAutomationWinnerSql(pin: SQL) {
         and s.ciphertext is not null
         and case when c.kind='pat' then
           i.config#>>'{verifiedSecret,id}'=s.id and i.config#>>'{verifiedSecret,updatedAt}'=stamp
+          and (entry->>'verifiedAt' is not null or (${original} and jsonb_array_length(i.coverage)=1 and entry->>'repoUrl'=${endpointSql(sql`t.repo_url`, sql`t.origin`)}))
           and entry->>'forgeRepoId'=t.forge_repo_id and entry->>'repoUrlKey'=t.url_key
         else i.config#>>'{writeEvidence,canPush}'='true'
           and i.config#>>'{writeEvidence,secretId}'=s.id and i.config#>>'{writeEvidence,updatedAt}'=stamp
@@ -99,6 +110,6 @@ export function matchesAutomationWinnerSql(pin: SQL) {
           and (entry->>'kind'='group' or entry->>'projectId'=t.forge_repo_id)
         end
       end
-      order by c.specificity desc fetch first 1 row with ties
+      order by c.specificity desc, ${original} desc nulls last fetch first 1 row with ties
     ) winner)`;
 }

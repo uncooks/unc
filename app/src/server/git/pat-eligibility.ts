@@ -184,7 +184,14 @@ export function readPatSnapshot(row: PatSnapshotRow) {
             : membershipStatus;
   const eligibleCoverage =
     status === "verified" || status === "partially_verified" ? currentMemberships : [];
-  return { config, coverage, eligibleCoverage, status } as const;
+  const undated = coverage.some((e) => e.verifiedAt === null);
+  return {
+    config,
+    coverage,
+    eligibleCoverage: undated ? [] : eligibleCoverage,
+    originalCoverage: undated ? eligibleCoverage : [],
+    status: undated && status === "verified" ? "unverified" : status,
+  } as const;
 }
 
 interface CandidateScope {

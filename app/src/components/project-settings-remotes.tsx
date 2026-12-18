@@ -432,6 +432,12 @@ export function ProjectRemotesSection({ project }: { project: RemotesProject }) 
           }}
         />
       ) : null}
+      {surfaces?.removal && view?.orphanedHooks?.length ? (
+        <SettingsRow
+          label="Removed repositories"
+          description={`Webhook deletion could not be confirmed for ${view.orphanedHooks.join(", ")}. A hook may still exist at the provider.`}
+        />
+      ) : null}
       {body}
     </SettingsSection>
   );
@@ -972,10 +978,9 @@ type RemovalCheck =
   | RemovalAnswer
   | { status: "failed"; message: string; review?: RemovalAnswer };
 
-// Keep a manual review mounted, but never let a retained answer authorize a write.
 function retainedReview(check: RemovalCheck) {
   const prior = check.status === "answered" ? check : check.review;
-  return prior?.retirement?.kind === "manual" ? prior : undefined;
+  return prior;
 }
 
 function refreshingRemoval(check: RemovalCheck): RemovalCheck {
@@ -984,26 +989,15 @@ function refreshingRemoval(check: RemovalCheck): RemovalCheck {
 
 function RetirementStatus({ status }: { status: NonNullable<Retirement> }) {
   if (status.kind === "settled") return <p>Hook cleanup complete.</p>;
-  if (status.kind === "pending")
-    return (
-      <p>
-        Hook cleanup pending.{" "}
-        {status.notBefore
-          ? `Check again after ${status.notBefore.toLocaleString()}.`
-          : "Check again before finishing removal."}
-      </p>
-    );
-  const { block, owner } = status;
+  if (status.canFinish)
+    return <p>You can finish removal now. A webhook may remain on the provider.</p>;
   return (
-    <SettingsAttentionCallout className="text-tone-attention-text">
-      Manual review required. Ask an administrator to verify the hook on this repository and resolve
-      the block before checking again.
-      <span className="block wrap-anywhere">
-        {block.code} · {owner.kind}{" "}
-        {owner.kind === "registration" ? owner.attemptId : owner.cleanupId} · generation{" "}
-        {block.generation}
-      </span>
-    </SettingsAttentionCallout>
+    <p>
+      Hook cleanup pending.{" "}
+      {status.notBefore
+        ? `Check again after ${status.notBefore.toLocaleString()}.`
+        : "Check again before finishing removal."}
+    </p>
   );
 }
 
@@ -1034,7 +1028,6 @@ function RemoveRemoteDialog({
 }) {
   const retiring = remote.state === "retiring";
   const queryClient = useQueryClient();
-  const { surfaces } = useRemoteSurfaces();
   const utils = trpc.useUtils();
   const readView = useRemotesRead(owner);
   const fence = useCutoverFence("removal", true);
@@ -1053,9 +1046,7 @@ function RemoveRemoteDialog({
   const answer = check.status === "answered" ? check : check.review;
   const status = answer?.retirement;
   const clean =
-    check.status === "answered" &&
-    check.blockers.length === 0 &&
-    (!retiring || (status != null && status.kind !== "manual"));
+    check.status === "answered" && check.blockers.length === 0 && (!retiring || status != null);
   const blockers = check.status === "answered" ? check.blockers : refusal ? [refusal] : [];
 
   /** Ends the session; the next opening starts from a fresh check. */
@@ -1180,6 +1171,12 @@ function RemoveRemoteDialog({
       const result = await removeRemote(utils, target, recovers);
       if (!live(id)) return;
       if (result.kind === "done") {
+        if (
+          result.retirement?.kind === "settled" &&
+          "orphan" in result.retirement &&
+          result.retirement.orphan
+        )
+          toast.warning("Repository removed. A webhook may still exist at the provider.");
         if (recovers(result)) {
           setNotice(retiring ? null : "Removal is pending. Check again before retrying.");
           await recover(id);
@@ -1223,25 +1220,7 @@ function RemoveRemoteDialog({
         data-testid="project-remote-retirement"
       >
         {check.status === "checking" ? <span>Checking hook cleanup…</span> : null}
-        {status?.kind === "manual" &&
-        answer &&
-        surfaces?.remotes &&
-        surfaces.hooks &&
-        surfaces.removal ? (
-          <RemoteWebhook
-            key={JSON.stringify([answer.version, status.owner, status.block.generation])}
-            target={{ ...owner, remoteId: remote.id }}
-            removal={{
-              status,
-              version: answer.version,
-              checking: check.status !== "answered",
-              current: () => check.status === "answered" && live(check.session),
-              refresh: () => recover(++session.current),
-            }}
-          />
-        ) : status ? (
-          <RetirementStatus status={status} />
-        ) : null}
+        {status ? <RetirementStatus status={status} /> : null}
         {blockers.map((blocker) => (
           <p role="alert" key={blocker}>
             {blocker}
@@ -1270,7 +1249,9 @@ function RemoveRemoteDialog({
                 void confirmRemove();
               }}
             >
-              {status?.kind === "settled" ? "Finish removal" : "Continue removal"}
+              {status?.kind === "settled" || status?.canFinish
+                ? "Finish removal"
+                : "Continue removal"}
             </button>
           ) : null}
         </div>
