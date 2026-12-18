@@ -96,14 +96,22 @@ vi.mock("@/server/runtime/commands", async () => {
   };
 });
 
-import { isRuntimeConnected, markRuntimeUnready } from "@/server/runtime/connection";
+import {
+  isRuntimeConnected,
+  markRuntimeUnready,
+  type LocalReadySession,
+} from "@/server/runtime/connection";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { respawnAgent } from "@/server/engine/lifecycle";
 import { resultAttemptReviewHeadSha } from "@/server/engine/validation-review-checkout";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
 import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
-import { answerResultProbe, connectResultProbeRuntime } from "../helpers/result-probe-runtime";
+import {
+  answerResultProbe,
+  connectResultProbeRuntime,
+  legacyWorktreeStatus,
+} from "../helpers/result-probe-runtime";
 import { mcpSubmitPlan as mcpSubmitPlanRaw, recordPlanApproval } from "@/server/engine/plan";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { completeValidationPass, failRunningValidationsForAgent } from "@/server/engine/validation";
@@ -295,6 +303,9 @@ async function mcpSubmitPlan(
   await runEffectSweep(db, { kinds: ["automatic_validation_kick"] });
   return result;
 }
+
+const SUBMITTED_SHA = "a".repeat(40);
+
 async function submitExactResult(
   db: TestDb,
   s: ScaffoldResult,
@@ -315,7 +326,7 @@ async function submitExactResult(
     agentId: s.coordinator.id,
     type: "commit",
     title: "Submitted head",
-    refData: { branch: "b1", sha: "a".repeat(40), message: "Submitted head" },
+    refData: { branch: "b1", sha: SUBMITTED_SHA, message: "Submitted head" },
   });
   if (!options.reviewDreamOwed) await spendCoordinatorReviewDream(db, s);
   return submitResult(
@@ -2953,16 +2964,16 @@ describe("result gate", () => {
         .select({ validationId: resultValidationLinks.validationId })
         .from(resultValidationLinks)
         .where(eq(resultValidationLinks.attemptId, attemptId));
-      const sha = await resultAttemptReviewHeadSha(db, attemptId);
-      if (!link || sha === null) throw new Error("Result pass under review missing");
-      return { validationId: link.validationId, sha };
+      if (!link) throw new Error("Result pass under review missing");
+      expect(await resultAttemptReviewHeadSha(db, attemptId)).toBe(SUBMITTED_SHA);
+      return link;
     }
 
-    function workerCommands(workerId: number) {
+    function agentCommands(agentId: number) {
       return vi
         .mocked(sendRuntimeCommand)
         .mock.calls.map((call) => call[1])
-        .filter((command) => "agentId" in command && command.agentId === String(workerId));
+        .filter((command) => "agentId" in command && command.agentId === String(agentId));
     }
 
     async function assignmentRow(db: TestDb, validationId: string) {
@@ -2985,32 +2996,57 @@ describe("result gate", () => {
       const worker = s.worker;
       await makeWorkerValidator(db, s.workerRoleId);
       await setEffort(db, s.taskId, "light");
+      const detour = legacyWorktreeStatus();
+      expect(detour.head).toMatch(/^[a-f0-9]{40}$/);
+      expect(detour.head).not.toBe(SUBMITTED_SHA);
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        const ack = await acceptRuntimeCommand(...args);
+        return args[1].type === "WorktreeStatus" ? { ...ack, result: detour } : ack;
+      });
       const submitted = await submitExactResult(db, s, commandId);
+      expect(agentCommands(s.coordinator.id)).toContainEqual(
+        expect.objectContaining({ type: "WorktreeStatus" }),
+      );
       const pass = await reviewedPass(db, submitted.attemptId);
-      expect(workerCommands(worker.id)).toEqual([]);
+      expect(agentCommands(worker.id)).toEqual([]);
       expect(await assignmentRow(db, pass.validationId)).toBeDefined();
       vi.mocked(sendRuntimeCommand).mockClear();
       const [row] = await db.select().from(agents).where(eq(agents.id, worker.id));
       if (!row?.runtimeId) throw new Error("validator has no runtime");
-      await connectValidator(db, row.runtimeId);
+      const session = await connectValidator(db, row.runtimeId);
       await db.update(agents).set({ pid: 4242 }).where(eq(agents.id, worker.id));
-      return { s, worker, submitted, pass };
+      return { s, worker, submitted, pass, session };
+    }
+
+    async function expectReviewDelivery(db: TestDb, workerId: number, session: LocalReadySession) {
+      const written: Parameters<typeof sendRuntimeCommand>[1][] = [];
+      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        const [runtimeId, command, timeout, authority, commandId] = args;
+        await runSendBoundary(args, () => {
+          expect(runtimeId).toBe(session.runtimeId);
+          expect(authority).toMatchObject(session);
+          written.push(command);
+        });
+        return acceptRuntimeCommand(runtimeId, command, timeout, authority, commandId);
+      });
+
+      expect(await dispatchPendingInputsForAgent(db, workerId)).toBe("sent");
+      expect(agentCommands(workerId).map((command) => command.type)).toEqual([
+        "CheckoutReviewHead",
+        "SendInput",
+      ]);
+      const agentId = String(workerId);
+      expect(written).toMatchObject([
+        { type: "CheckoutReviewHead", agentId, sha: SUBMITTED_SHA },
+        { type: "SendInput", agentId, reviewHeadSha: SUBMITTED_SHA },
+      ]);
     }
 
     it("holds the assignment until the validator is live, then detaches it at the attempt commit first", async () => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const { worker, pass } = await submittedForLiveValidator(db, "review-checkout-order");
-
-        await dispatchPendingInputsForAgent(db, worker.id);
-
-        const commands = workerCommands(worker.id);
-        expect(commands.map((command) => command.type)).toEqual([
-          "CheckoutReviewHead",
-          "SendInput",
-        ]);
-        expect(commands[0]).toMatchObject({ sha: pass.sha });
-        expect(commands[1]).toMatchObject({ reviewHeadSha: pass.sha });
+        const { worker, session } = await submittedForLiveValidator(db, "review-checkout-order");
+        await expectReviewDelivery(db, worker.id, session);
       } finally {
         await destroyTestDatabase(pglite);
       }
@@ -3019,19 +3055,11 @@ describe("result gate", () => {
     it("keeps the same review assignment offline and checks out its exact SHA on reconnect", async () => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const { worker, pass } = await submittedForLiveValidator(db, "review-checkout-reconnect");
-        const written: Parameters<typeof sendRuntimeCommand>[1][] = [];
-        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
-          const [, command] = args;
-          await runSendBoundary(args, () => {
-            if ("agentId" in command && command.agentId === String(worker.id))
-              written.push(command);
-          });
-          return acceptRuntimeCommand(args[0], command, args[2], args[3], args[4]);
-        });
+        const { worker, pass, session } = await submittedForLiveValidator(
+          db,
+          "review-checkout-reconnect",
+        );
         const assignment = await assignmentRow(db, pass.validationId);
-        const session = runtimeAuthority.current;
-        if (!session) throw new Error("missing live validator session");
         const { runtimeId, connectionId, activeConnectionSeq } = session;
         markRuntimeUnready(runtimeId, connectionId, activeConnectionSeq);
         runtimeAuthority.current = null;
@@ -3042,15 +3070,12 @@ describe("result gate", () => {
           .where(eq(runtimes.id, runtimeId));
 
         await dispatchPendingInputsForAgent(db, worker.id);
-        expect(workerCommands(worker.id)).toEqual([]);
+        expect(agentCommands(worker.id)).toEqual([]);
         expect(await assignmentRow(db, pass.validationId)).toEqual(assignment);
 
-        await connectValidator(db, runtimeId, activeConnectionSeq + 1);
-        expect(await dispatchPendingInputsForAgent(db, worker.id)).toBe("sent");
-        expect(written).toMatchObject([
-          { type: "CheckoutReviewHead", sha: pass.sha },
-          { type: "SendInput", reviewHeadSha: pass.sha },
-        ]);
+        const replacement = await connectValidator(db, runtimeId, activeConnectionSeq + 1);
+        expect(replacement.connectionId).not.toBe(connectionId);
+        await expectReviewDelivery(db, worker.id, replacement);
       } finally {
         await destroyTestDatabase(pglite);
       }
@@ -3061,10 +3086,7 @@ describe("result gate", () => {
       async (unmark) => {
         const { db, pglite } = await createTestDatabase();
         try {
-          const { s, worker, pass } = await submittedForLiveValidator(
-            db,
-            "review-checkout-respawn",
-          );
+          const { s, worker } = await submittedForLiveValidator(db, "review-checkout-respawn");
           if (unmark)
             await db.update(roles).set({ isValidator: false }).where(eq(roles.id, s.workerRoleId));
           await db
@@ -3076,12 +3098,12 @@ describe("result gate", () => {
           await respawnAgent(db, worker.id);
           await flushBackgroundWork();
 
-          const spawn = workerCommands(worker.id).find((command) => command.type === "SpawnAgent");
+          const spawn = agentCommands(worker.id).find((command) => command.type === "SpawnAgent");
           if (spawn?.type !== "SpawnAgent") throw new Error("expected validator SpawnAgent");
           expect(spawn.gitConfig?.assignedBranchOnly).not.toBe(true);
           expect(spawn.gitConfig?.worktree).toMatchObject({
             type: "Branch",
-            reviewHeadSha: pass.sha,
+            reviewHeadSha: SUBMITTED_SHA,
           });
         } finally {
           await destroyTestDatabase(pglite);
@@ -3097,7 +3119,7 @@ describe("result gate", () => {
           if (args[1].type === "CheckoutReviewHead") {
             throw new CommandAckRejectedError(
               "checkout",
-              `ReviewCheckoutFailed: commit ${pass.sha} is not present in the runtime bare clone`,
+              `ReviewCheckoutFailed: commit ${SUBMITTED_SHA} is not present in the runtime bare clone`,
             );
           }
           return acceptRuntimeCommand(...args);
@@ -3105,7 +3127,7 @@ describe("result gate", () => {
 
         await dispatchPendingInputsForAgent(db, worker.id);
 
-        expect(workerCommands(worker.id).map((command) => command.type)).toEqual([
+        expect(agentCommands(worker.id).map((command) => command.type)).toEqual([
           "CheckoutReviewHead",
         ]);
         const [validation] = await db
@@ -3846,11 +3868,11 @@ describe("plan gate against a recycling validator", () => {
 
 async function connectValidator(db: TestDb, runtimeId: string, activeConnectionSeq = 1) {
   const connectionId = crypto.randomUUID();
-  await connectTestRuntime(db, runtimeId, {
-    session: { runtimeId, connectionId, activeConnectionSeq },
-  });
+  const session = { runtimeId, connectionId, activeConnectionSeq };
+  await connectTestRuntime(db, runtimeId, { session });
   runtimeAuthority.current = sessionAuthority(runtimeId, connectionId, activeConnectionSeq);
   vi.mocked(isRuntimeConnected).mockReturnValue(true);
+  return session;
 }
 
 /**
