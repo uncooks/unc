@@ -475,6 +475,8 @@ describe("post-handshake authority and server-issued sequence identity", () => {
       const lost = await pendingOldOutcome;
       expect(lost).toBeInstanceOf(CommandAckLostError);
       expect(lost).toMatchObject({
+        name: "CommandAckLostError",
+        message: `Runtime socket invalidated: superseded by a newer connection for runtime ${runtimeId}`,
         runtimeId,
         commandId: oldReceivedCommands[0],
         commandType: "StopAgent",

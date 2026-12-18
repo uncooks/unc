@@ -616,8 +616,7 @@ async function runRepoRuntimeDispatchFence(
       return;
     }
     const witness = pinnedAccess?.credential?.witness;
-    // Passive legacy fetches have no remote coverage witness. Admit the
-    // account before the socket gate, not in the later task owner callback.
+    // Legacy passive fetches take the account SHARE lock before session authority.
     if (!witness && ownerPolicy?.kind === PASSIVE_FETCH_OWNER) {
       await db.transaction(async (tx) => {
         await lockNormalWorkAccounts(tx, { projectIds: [target.projectId] });
