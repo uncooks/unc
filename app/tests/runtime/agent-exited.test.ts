@@ -230,15 +230,22 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
       const dispatched: Parameters<typeof sendRuntimeCommand>[] = [];
       vi.mocked(sendRuntimeCommand)
         .mockImplementation(async (...args) => {
-          const [, command, , , , beforeDispatch, dispatchFence] = args;
+          const [targetRuntime, command, , authority, , beforeDispatch, dispatchFence] = args;
+          if (
+            command.type === "SpawnAgent" &&
+            (targetRuntime !== runtimeId ||
+              authority !== session ||
+              dispatchFence?.policy?.kind !== "runtime-start")
+          )
+            throw new CommandNotDispatchedError("Missing current-session runtime-start fence");
           if (command.type === "SendInput" && (!beforeDispatch || !dispatchFence))
             throw new CommandNotDispatchedError("Missing input claim or final dispatch fence");
           let writes = 0;
           await runSendBoundary(args, () => {
             writes++;
-            dispatched.push(args);
           });
           if (writes !== 1) throw new Error("Expected one fenced recovery write");
+          dispatched.push(args);
           return {
             v: RUNTIME_PROTOCOL_VERSION,
             kind: "commandAck",
@@ -275,6 +282,22 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
         }),
       ]);
       expect(launches[0]?.[3]).toBe(session);
+      const spawnEffects = (
+        await db.select().from(taskEffects).where(eq(taskEffects.taskId, fixture.taskId))
+      ).filter(
+        (effect) =>
+          effect.effectKind === "runtime_spawn" && effect.agentId === String(fixture.workerAgentId),
+      );
+      expect(spawnEffects).toHaveLength(1);
+      expect(spawnEffects[0]).toMatchObject({
+        runtimeId,
+        executionGeneration: worker?.executionGeneration,
+        spawnIncarnationId: worker?.turnIncarnationId,
+        attemptState: "dispatched",
+        dispatchConnectionSeq: session.activeConnectionSeq,
+      });
+      expect(spawnEffects[0]?.dispatchedAt).toBeInstanceOf(Date);
+      expect(launches[0]?.[6]?.policy?.args).toMatchObject({ effectId: spawnEffects[0]?.id });
       const [held] = await db
         .select()
         .from(pendingAgentInputs)
