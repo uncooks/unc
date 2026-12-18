@@ -5448,11 +5448,13 @@ describePostgres("remote webhook transport", () => {
       "retention",
       "candidate",
       "eligible",
+      "different revision",
       "account",
     ])(
       "held tag preserves a disappearing competing project at the first-bind boundary (%s)",
       async (mode) => {
-        const candidate = mode === "candidate" || mode === "eligible";
+        const eligible = mode === "eligible" || mode === "different revision";
+        const candidate = mode === "candidate" || eligible;
         consumer = createForgeRemoteIngress({ stageVerified });
         const { b, taskId: survivor } = await preparePinnedPrOwner("comment.created", headSha);
         if (candidate) await publishPinnedPrFollowup(b, "tag", true);
@@ -5464,7 +5466,7 @@ describePostgres("remote webhook transport", () => {
         }
         const taskId = ulid();
         const other = await activate(c);
-        const departingHead = mode === "eligible" ? "a".repeat(40) : headSha;
+        const departingHead = eligible ? "a".repeat(40) : headSha;
         await first.db.transaction((tx) =>
           createTaskWithLifecycle(tx, {
             task: withTaskExecutionPolicy({
@@ -5660,28 +5662,58 @@ describePostgres("remote webhook transport", () => {
           ),
         ).toHaveLength(1);
         await tagJob(second.db).drain();
-        if (mode === "eligible") {
-          expect(
-            await first.query(
-              "select access_target#>>'{frozen,refusal}' reason from integration_inbox where event_type='github.tag.state' and access_target#>>'{frozen,target,remoteId}'='b'",
-            ),
-          ).toEqual([{ reason: null }]);
-          await processPending();
-          expect(await deliveries(), await reportDeliveries()).toMatchObject([
-            { taskId: survivor, status: "settled", decision: "followup" },
-          ]);
-          expect(await first.db.select().from(taskInputMailbox)).toMatchObject([
-            { taskId: survivor },
-          ]);
-          return;
-        }
-        expect(await first.db.select().from(taskInputMailbox)).toEqual([]);
-        expect(await deliveries()).toHaveLength(0);
         expect(
           await first.query(
             "select access_target#>>'{frozen,refusal}' reason from integration_inbox where event_type='github.tag.state' and access_target#>>'{frozen,target,remoteId}'='b'",
           ),
-        ).toEqual([{ reason: "owner_changed" }]);
+        ).toEqual([{ reason: eligible ? null : "owner_changed" }]);
+        await processPending();
+        const followup = { taskId: survivor, status: "settled", decision: "followup" };
+        expect(await deliveries(), await reportDeliveries()).toMatchObject(
+          eligible ? [followup] : [],
+        );
+        expect(await first.db.select().from(taskInputMailbox)).toMatchObject(
+          eligible ? [{ taskId: survivor }] : [],
+        );
+        if (!candidate) return;
+
+        if (mode === "different revision") {
+          // A different signed push of the same object cannot replace the lost admission.
+          await first.query(
+            "delete from integration_inbox where event_type='github.tag.state' and access_target#>>'{frozen,target,remoteId}'='b'",
+          );
+          const next = githubTag("2026-10-20T10:00:30Z");
+          expect((await signedDirect(b, "different", next, "push")).status).toBe(200);
+          await tagJob(second.db).drain();
+          await processPending();
+        }
+        await publishPinnedPrFollowup(b, "release", true);
+        const beforeRelease = await deliveries();
+        expect((await signedDirect(b, "after-delete", githubRelease(), "release")).status).toBe(
+          200,
+        );
+        await tagJob(second.db).drain();
+        const allowed = mode === "eligible";
+        expect(
+          await first.query(
+            "select access_target#>>'{frozen,refusal}' reason from integration_inbox where event_type='github.release.state'",
+          ),
+        ).toEqual([{ reason: allowed ? null : "tag_history_incomplete" }]);
+        await processPending();
+        const released = (await deliveries()).filter(
+          (d) => !beforeRelease.some((prior) => prior.id === d.id),
+        );
+        expect(released, await reportDeliveries()).toMatchObject(allowed ? [followup] : []);
+        if (allowed) {
+          expect(
+            await first.query(
+              "select i.event_type, m.task_id from task_input_mailbox m join integration_inbox_deliveries d on d.id=m.delivery_id join integration_inbox i on i.id=d.inbox_id order by m.sequence",
+            ),
+          ).toEqual([
+            { event_type: "github.tag", task_id: survivor },
+            { event_type: "github.release", task_id: survivor },
+          ]);
+        }
       },
     );
 

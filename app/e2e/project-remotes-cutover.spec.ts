@@ -374,6 +374,8 @@ async function orgSettings(page: Page, tab: "projects" | "settings") {
   }
 }
 
+const SURVIVING_ORG = "surviving-org";
+
 async function openOrganizations(page: Page) {
   await page.goto("/home");
   if (variant.endsWith("mobile")) {
@@ -382,8 +384,10 @@ async function openOrganizations(page: Page) {
     await page.getByRole("combobox", { name: "Settings section" }).click();
     await page.getByRole("option", { name: "Organizations", exact: true }).click();
   } else await openAccountSettings(page, "organizations");
-  await expect(page.getByTestId("account-create-org-open")).toBeVisible();
-  return page.getByTestId("account-org-row").filter({ hasText: ORG_HANDLE });
+  const organizations = page.getByTestId("account-org-row");
+  // The pane header renders even if the list is loading or failed.
+  await expect(organizations.filter({ hasText: SURVIVING_ORG })).toBeVisible();
+  return organizations.filter({ hasText: ORG_HANDLE });
 }
 
 async function deletionScreens(page: Page, client: TrpcClient, accountId: string, first: string) {
@@ -404,6 +408,7 @@ async function deletionScreens(page: Page, client: TrpcClient, accountId: string
         ran: false,
         deleted: false,
       });
+      await client.account.create.mutate({ slug: SURVIVING_ORG });
       await orgSettings(page, "settings");
       await page.getByTestId("org-delete-start").click();
       await page.getByTestId("org-delete-confirm-input").fill(ORG_HANDLE);
