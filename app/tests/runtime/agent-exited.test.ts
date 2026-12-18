@@ -185,14 +185,17 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
         .update(agents)
         .set({ state: "working", pid: 812 })
         .where(eq(agents.id, fixture.coordinatorAgentId));
-      await db.insert(pendingAgentInputs).values({
+      const original = {
         id: ulid(),
+        payload: "resume this work",
+        deliveryAttemptId: crypto.randomUUID(),
+      };
+      await db.insert(pendingAgentInputs).values({
+        ...original,
         taskId: fixture.taskId,
         targetAgentId: fixture.workerAgentId,
-        payload: "resume this work",
         kind: "review_notice",
         dispatchClaimedAt: new Date(),
-        deliveryAttemptId: ulid(),
         sentSpawnIncarnationId: oldIncarnation,
       });
       const ctx = testSignalContext({
@@ -270,6 +273,7 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
         .select()
         .from(pendingAgentInputs)
         .where(eq(pendingAgentInputs.targetAgentId, fixture.workerAgentId));
+      expect(held?.id).toBe(original.id);
       expect(held?.dispatchClaimedAt).toBeNull();
       expect(
         vi
@@ -304,7 +308,12 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
         .select()
         .from(pendingAgentInputs)
         .where(eq(pendingAgentInputs.targetAgentId, fixture.workerAgentId));
-      expect(input).toMatchObject({ sentSpawnIncarnationId: worker?.turnIncarnationId });
+      expect(input).toMatchObject({
+        id: original.id,
+        payload: original.payload,
+        sentSpawnIncarnationId: worker?.turnIncarnationId,
+      });
+      expect(input?.deliveryAttemptId).not.toBe(original.deliveryAttemptId);
       expect(input?.dispatchClaimedAt).toBeInstanceOf(Date);
       expect(typeof input?.deliveryAttemptId).toBe("string");
       const effects = await db
@@ -320,7 +329,17 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
           );
       const coordinatorNotifications = () => sendInputs(fixture.coordinatorAgentId);
       expect(sendInputs(fixture.workerAgentId)).toHaveLength(1);
-      expect(sendInputs(fixture.workerAgentId)[0]?.[1]).toMatchObject({
+      const replay = dispatched.filter(
+        ([, command]) =>
+          command.type === "SendInput" && command.agentId === String(fixture.workerAgentId),
+      );
+      expect(replay).toHaveLength(1);
+      expect(replay[0]?.[0]).toBe(runtimeId);
+      expect(replay[0]?.[3]).toBe(session);
+      expect(replay[0]?.[1]).toMatchObject({
+        text: original.payload,
+        deliveryAttemptId: input?.deliveryAttemptId,
+        expectedExecutionGeneration: worker?.executionGeneration,
         expectedSpawnIncarnationId: worker?.turnIncarnationId,
       });
       expect(coordinatorNotifications()).toHaveLength(2);
@@ -538,7 +557,9 @@ describe("AgentExited handler: coordinator-exited cascade", () => {
           identifiedRuntimeSignal({
             type: "AgentStateChanged",
             agentId: String(coordinatorAgentId),
-            executionGeneration: 7,
+            // The surviving process reports its own generation, not the invalidation fence.
+            executionGeneration: 6,
+            spawnIncarnationId: TEST_EXECUTION_IDENTITY.spawnIncarnationId,
             state: { newState: "idle" },
           }),
           signalContext,

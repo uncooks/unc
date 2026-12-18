@@ -62,6 +62,25 @@ beforeEach(() => {
   vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
 });
 
+type SendArgs = Parameters<typeof sendRuntimeCommand>;
+
+async function observeFencedWrite(
+  args: SendArgs,
+  policy: "worktree-stop" | "session-purge",
+  record: (commandId: string) => void,
+) {
+  const commandId = args[4];
+  if (!commandId || args[6]?.policy?.kind !== policy)
+    throw new Error("Missing dispatch policy or command ID");
+  let writes = 0;
+  await runSendBoundary(args, () => {
+    writes++;
+    record(commandId);
+  });
+  if (writes !== 1) throw new Error("Expected one fenced write");
+  return { v: RUNTIME_PROTOCOL_VERSION, kind: "commandAck", commandId, accepted: true } as const;
+}
+
 async function cleanupFixture(
   db: Parameters<typeof scaffoldTask>[0],
   opts: ScaffoldOpts,
@@ -121,6 +140,12 @@ it.each([false, true])(
         worktreePath: "/w1",
       });
       const session = await connectTestRuntime(db, runtimeId);
+      const writes: SendArgs[] = [];
+      vi.mocked(sendRuntimeCommand).mockImplementation((...args) =>
+        observeFencedWrite(args, "worktree-stop", () => {
+          writes.push(args);
+        }),
+      );
       await runEffectSweep(db, {
         lane: "runtime",
         runtimeId,
@@ -131,7 +156,21 @@ it.each([false, true])(
         expect.objectContaining({ id: effect.id, state: "succeeded" }),
       ]);
       const identity = { expectedExecutionGeneration: 0, expectedSpawnIncarnationId: incarnation };
-      const commands = vi.mocked(sendRuntimeCommand).mock.calls.map(([, c]) => c);
+      for (const [target, , , authority, , , fence] of writes) {
+        expect(target).toBe(runtimeId);
+        expect(authority).toMatchObject(session);
+        expect(fence?.policy?.args).toMatchObject({
+          taskId: s.taskId,
+          agentId,
+          runtimeId,
+          executionGeneration: 0,
+          spawnIncarnationId: incarnation,
+          worktreePath: "/w1",
+          repository: verified ? FIXTURE_GIT_ROUTE : null,
+          lease: { effectId: effect.id },
+        });
+      }
+      const commands = writes.map(([, command]) => command);
       expect(commands).toHaveLength(verified ? 2 : 1);
       expect(commands[0]).toMatchObject({
         type: "StopAgent",
@@ -562,17 +601,15 @@ describe("permanent session retirement", () => {
         id: string;
       }[] = [];
       vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
-        const commandId = args[4];
-        if (!commandId || args[6]?.policy?.kind !== "session-purge")
-          throw new Error("Missing session purge dispatch policy or command ID");
-        const before = writes.length;
-        await runSendBoundary(args, () => {
-          writes.push({ command: args[1], id: commandId });
+        const ack = await observeFencedWrite(args, "session-purge", (id) => {
+          writes.push({ command: args[1], id });
         });
-        if (writes.length !== before + 1) throw new Error("Expected one fenced purge write");
         if (writes.length === 1)
-          throw new CommandAckRejectedError(commandId, "Pinned session is temporarily unavailable");
-        return { v: RUNTIME_PROTOCOL_VERSION, kind: "commandAck", commandId, accepted: true };
+          throw new CommandAckRejectedError(
+            ack.commandId,
+            "Pinned session is temporarily unavailable",
+          );
+        return ack;
       });
       const sweep = async () => {
         const effectIds = [child.id];

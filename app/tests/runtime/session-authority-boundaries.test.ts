@@ -1321,7 +1321,7 @@ describe("session-authority-post-boundary-tails", () => {
     port: number,
     runtimeId: string,
     apiKey: string,
-    live?: { scaffold: TwoAgentScaffold; role: "worker" | "coordinator" },
+    live?: { scaffold: TwoAgentScaffold; role: "worker" | "coordinator"; streamEpoch?: string },
   ): Promise<RuntimePeer> {
     const connectionId = crypto.randomUUID();
     const ws = new WebSocket(`ws://127.0.0.1:${String(port)}/ws/runtime`);
@@ -1386,7 +1386,10 @@ describe("session-authority-post-boundary-tails", () => {
           worktreePath: worker ? "/w2" : "/w1",
         },
       ];
-      const order = { streamEpoch: crypto.randomUUID(), stateSequenceHighWater: 0 };
+      const order = {
+        streamEpoch: live.streamEpoch ?? crypto.randomUUID(),
+        stateSequenceHighWater: 0,
+      };
       ws.send(
         JSON.stringify(
           signalEnvelope({
@@ -1808,7 +1811,7 @@ describe("session-authority-post-boundary-tails", () => {
   }
 
   describe("post-boundary runtime authority tails", () => {
-    it("fences validator-loss tails and dispatches split-runtime recovery to coordinator runtime B", async () => {
+    it("fences Plan validator-loss tails and dispatches split-runtime recovery to coordinator runtime B", async () => {
       const stale = await validationScenario("trigger-replaced");
       expect(stale.staleValidation?.status).toBe("unavailable");
       expect(stale.staleEvents).toHaveLength(1);
@@ -1890,10 +1893,17 @@ describe("session-authority-post-boundary-tails", () => {
           scaffold: seeded,
           role: "worker",
         });
-        const oldB = await connectRuntime(port, runtimeB.runtimeId, runtimeB.apiKey, {
+        const coordinatorProcess = {
           scaffold: seeded,
           role: "coordinator",
-        });
+          streamEpoch: crypto.randomUUID(),
+        } as const;
+        const oldB = await connectRuntime(
+          port,
+          runtimeB.runtimeId,
+          runtimeB.apiKey,
+          coordinatorProcess,
+        );
         peers.push(sessionA.ws, oldB.ws);
         await waitForAuthority(db, runtimeA.runtimeId, sessionA.connectionId);
         await waitForAuthority(db, runtimeB.runtimeId, oldB.connectionId);
@@ -1955,10 +1965,12 @@ describe("session-authority-post-boundary-tails", () => {
           );
         expect(reserved).toEqual([]);
 
-        const newB = await connectRuntime(port, runtimeB.runtimeId, runtimeB.apiKey, {
-          scaffold: seeded,
-          role: "coordinator",
-        });
+        const newB = await connectRuntime(
+          port,
+          runtimeB.runtimeId,
+          runtimeB.apiKey,
+          coordinatorProcess,
+        );
         peers.push(newB.ws);
         await waitForAuthority(db, runtimeB.runtimeId, newB.connectionId);
         gate.release();
