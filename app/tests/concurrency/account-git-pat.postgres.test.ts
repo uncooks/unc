@@ -4273,10 +4273,40 @@ describePostgres("account Git PAT authority races", () => {
     const claim = await f.claim();
     const outcome = await f.job.run(claim, true);
     const release = () => f.job.scheduledComplete(claim, outcome);
-    if (first === "park") await release();
-    await f.connect();
-    const api = createForgeMachineJobs(f.db, machine());
-    await f.db.transaction((tx) => api.placeable(tx, accountId));
+    const { completeTestHandshake } = await import("../helpers/runtime-admission");
+    const { trace, INVALID_SPAN_CONTEXT } = await import("@opentelemetry/api");
+    const { markRuntimeReady } = await import("@/server/runtime/connection");
+    const runtime = await createTestRuntime(f.db, { accountId });
+    async function admit(capabilities: readonly string[]) {
+      const session = registerStubRuntimeSocket(runtime.runtimeId, capabilities);
+      const acceptHandshake = vi.fn(() => true);
+      await completeTestHandshake(
+        f.db,
+        {
+          type: "Handshake",
+          ...runtime,
+          connectionId: session.connectionId,
+          instanceId: TEST_RUNTIME_INSTANCE_ID,
+          version: "test",
+          availableAdapters: [],
+          capabilities,
+          store: { encrypted: false, tokenKid: null },
+        },
+        testSignalContext({ acceptHandshake }),
+        trace.wrapSpanContext(INVALID_SPAN_CONTEXT),
+      );
+      expect(acceptHandshake).toHaveBeenCalledOnce();
+      markRuntimeReady(runtime.runtimeId, session.connectionId, session.activeConnectionSeq);
+    }
+    await admit([]);
+    if (first === "park") {
+      await release();
+      expect(await f.read()).toMatchObject({
+        dueAt: null,
+        runtimeUnplaceableSince: expect.any(Date) as Date,
+      });
+    }
+    await admit(PINNED_GITLAB_CI);
     if (first === "reconnect") await release();
     expect((await f.read()).dueAt).not.toBeNull();
     expect((await view.fresh())?.ciOutcomeHandoff).toBeNull();
@@ -10790,29 +10820,91 @@ describePostgres("account Git PAT authority races", () => {
     expect((await poll()).generation).toBe(first.generation);
     f.replies.push(inventory("failure"));
     expect((await poll()).inventoryStatus).toBe("failed");
+    const { seedAgentLifecycleProjection } = await import("../helpers/lifecycle");
+    const { resolveTaskState } = await import("@/server/task-state/resolve");
+    const { claimTaskCloseTransition } = await import("@/server/engine/close-transition");
+    const { reopenCompletedTaskForAgent } = await import("@/server/engine/review");
+    const { deferredPostCommitWork } =
+      await import("@/server/task-state/effects/deferred-dispatch");
+    await f.push(later);
+    await f.db
+      .update(agents)
+      .set({
+        executionProjectId: f.projectId,
+        executionRepo: {
+          kind: "git",
+          projectId: f.projectId,
+          repoUrl: REPO,
+          effectiveRepoUrl: REPO,
+          gitProvider: "github",
+          defaultBranch: "main",
+          readOnly: false,
+          verifiedOwner: { provider: "github", forgeOrigin: ORIGIN, repositoryId: "41" },
+        },
+      })
+      .where(eq(agents.id, f.coordinatorId));
+    await seedAgentLifecycleProjection(f.db, f.coordinatorId);
+    const open = await resolveTaskState(f.db, f.taskId);
+    if (!open) throw Error("missing task");
+    await deferredPostCommitWork.run([], () =>
+      claimTaskCloseTransition(f.db, f.taskId, {
+        status: "completed",
+        cause: "user",
+        commandId: randomUUID(),
+        ingress: "browser",
+        expectedRevision: open.revision,
+        eagerDevNotification: false,
+      }),
+    );
+    expect(await resolveTaskState(f.db, f.taskId)).toMatchObject({
+      phase: "closed",
+      outcome: "success",
+    });
     await writer.query(
-      "update task_states set phase='closed',outcome='abandoned',closure_cause='user',finished_at=now() where task_id=$1",
+      "update task_effects set state='succeeded' where task_id=$1 and effect_kind in ('runtime_stop','worktree_cleanup')",
       [f.taskId],
     );
+    const [closed] = await f.db
+      .update(agents)
+      .set({ state: "unknown", runtimeId: null, pid: null, worktreePath: "" })
+      .where(eq(agents.id, f.coordinatorId))
+      .returning();
+    if (!closed) throw Error("missing coordinator");
+    expect(closed.branchName).toBe("b1");
     expect((await poll()).dueAt).toBeNull();
     await machineTick("delivery");
-    await writer.query(
-      "update task_states set phase='execute',outcome=null,closure_cause=null,finished_at=null where task_id=$1",
-      [f.taskId],
-    );
-    const old = "c".repeat(40);
-    await f.push(old);
-    const { reopenPinnedCi } = await import("@/server/integrations/forge/ci-demand");
-    await f.db.transaction(async (tx) => {
-      await tx
-        .update(agents)
-        .set({ branchName: "follow-up" })
-        .where(eq(agents.id, f.coordinatorId));
-      await reopenPinnedCi(tx, f.taskId);
-    });
+    const dueRequests = () =>
+      writer.query(
+        `select d.id from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id
+      where i.task_id=$1 and i.connection_key='forge_machine:request:v1' and i.payload->>'sha'=$2 and d.status='pending' and d.due_at is not null`,
+        [f.taskId, sha],
+      );
+    expect(await dueRequests()).toEqual([]);
+    expect(
+      await deferredPostCommitWork.run([], () =>
+        reopenCompletedTaskForAgent(f.db, f.taskId, closed, {
+          userId: actorUserId,
+          source: "user",
+        }),
+      ),
+    ).toMatchObject({ reopened: true });
+    const [replacement] = await f.db.select().from(agents).where(eq(agents.id, f.coordinatorId));
+    expect(replacement?.branchName).toBeTruthy();
+    expect(replacement?.branchName).not.toBe(closed.branchName);
     expect(await f.db.select({ sha: heads.headSha }).from(heads)).toEqual([{ sha }]);
     expect((await f.read()).dueAt).not.toBeNull();
+    expect(await dueRequests()).toHaveLength(1);
+    f.hooks.mergeable = true;
     expect(await machineTick("delivery")).not.toHaveLength(0);
+    expect(
+      await writer.query(
+        `select i.access_target#>>'{frozen,status}' verdict, d.claim_token from integration_inbox i join integration_inbox_deliveries d on d.inbox_id=i.id
+      where i.task_id=$1 and i.connection_key='forge_machine:request:v1' and i.payload->>'sha'=$2`,
+        [f.taskId, sha],
+      ),
+    ).toEqual([{ verdict: "mergeable", claim_token: null }]);
+    expect(await poll()).toMatchObject({ inventoryStatus: "passed", claimToken: null });
+    expect(f.sends).toContain("getPullRequest");
   });
   function machine() {
     return createForgeMachine(reader.db, { upgrade: () => Promise.reject(Error("no hooks")) });
