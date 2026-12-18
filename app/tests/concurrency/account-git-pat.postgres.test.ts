@@ -6,6 +6,7 @@ import {
   machinePlans,
   machineProbes,
   probeRequestCard,
+  probeLinkedHandoff,
   probeGitlabOwners,
   seedGitlabHistory,
   armLinkedPublication,
@@ -10733,14 +10734,29 @@ describePostgres("account Git PAT authority races", () => {
       const owner = (q: string) => q.includes("false linked");
       const handoff = (q: string) =>
         q.includes("SELECT DISTINCT i.task_id FROM") && q.includes("current_request.occurrence_id");
+      const card = (q: string) => q.includes("handoff_head.stage") && !q.includes("review_anchor");
       let phase = "ci";
       const recorder = instrumentPostgresPool(reader.db.$client, {
-        captureParameters: (q) => owner(q) || episode(q) || handoff(q),
+        captureParameters: (q) => owner(q) || episode(q) || handoff(q) || card(q),
         label: () => phase,
       });
       try {
         recorder.start();
         expect(await machineTick("ci")).toHaveLength(1);
+        phase = "card";
+        const { recomputeTaskEntityFields } = await import("@/server/task-state/entity-recompute");
+        const snapshot = await reader.db.transaction((tx) =>
+          recomputeTaskEntityFields(tx, f.taskId, {
+            entityFields: ["ciOutcomeHandoff"],
+            internalFields: [],
+          }),
+        );
+        expect(snapshot?.entity.ciOutcomeHandoff).toEqual({ headSha: sha, stage: "sending" });
+        const linkedCard = must(
+          recorder.queries.find((q) => q.label === "card" && card(q.sql)),
+          "linked handoff card",
+        );
+        await probeLinkedHandoff(writer, size, linkedCard);
         phase = "delivery";
         const delivered = await machineTick("delivery");
         expect(delivered).toHaveLength(1);

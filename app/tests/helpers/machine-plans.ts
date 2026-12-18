@@ -149,13 +149,18 @@ interface Captured {
   parameters?: QueryParam[];
 }
 
-async function measured(db: PostgresSession, q: Captured) {
+async function measured(
+  db: PostgresSession,
+  q: Captured,
+  checkScans?: (scans: PlanNode[]) => void,
+) {
   const [row] = await db.query<ExplainRow>(
     "explain (analyze,buffers,format json) " + q.sql,
     q.parameters,
   );
   const plan = must(row?.["QUERY PLAN"][0], "machine query").Plan;
   const scans = nodes(plan).filter((n) => n["Relation Name"] ?? n["Index Name"]);
+  checkScans?.(scans);
   expect(Number(Reflect.get(plan, "Temp Written Blocks"))).toBe(0);
   const requests = scans.filter(
     (n) =>
@@ -194,6 +199,31 @@ export async function probeRequestCard(
       expect(plan.total).toBeLessThan(200);
       expect(plan.req).toBeLessThanOrEqual(1);
     }
+}
+
+export async function probeLinkedHandoff(db: PostgresSession, size: number, query: Captured) {
+  async function measure() {
+    const card = await measured(db, query, (scans) => {
+      // The matching PR can also show Sending. The linked arm must win first.
+      const fallback = scans.filter((n) => n.Alias === "handoff_pr");
+      expect(fallback.length).toBeGreaterThan(0);
+      for (const scan of fallback) expect(scan["Actual Loops"]).toBe(0);
+    });
+    expect(card.results).toBe(1);
+    expect(card.req).toBe(1);
+    expect(card.total).toBeLessThan(200);
+    return card;
+  }
+  const baseline = await measure();
+  // Keep the delivery tick and its own baseline free of probe DDL.
+  await db.query("begin");
+  try {
+    await db.query(receiptProbe);
+    const indexed = await measure();
+    console.info("Forge linked handoff", JSON.stringify({ size, baseline, indexed }));
+  } finally {
+    await db.query("rollback");
+  }
 }
 
 export async function armLinkedPublication(
