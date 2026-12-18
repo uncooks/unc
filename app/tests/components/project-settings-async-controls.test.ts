@@ -512,7 +512,7 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-it("blocks a retained scalar form when dispatch discovers remotes before the mounted read", async () => {
+it("keeps a scalar fence stale after dispatch discovers remotes before the mounted read", async () => {
   const render = harness.mount();
   const fence = () => render(() => useCutoverFence("remotes", false));
   const opened = fence();
@@ -747,17 +747,12 @@ it("keeps the branch template draft on blur/refetch and rejection, previews live
   expect(save().disabled).toBe(false);
 });
 
-it("keeps a refused same-origin repository URL as a dirty draft while the baseline stays saved", async () => {
+function repositoryUrlEditor() {
   const previous = "https://git.example.test/org/original";
   const next = "https://git.example.test/org/renamed";
   fake.repoUrl = previous;
   queryClient.setQueryData(projectKey, serverProject());
   observeProject();
-  const held = deferred<undefined>();
-  fake.updateRepo.mockReturnValueOnce(held.promise).mockImplementationOnce(() => {
-    fake.repoUrl = next;
-    return Promise.resolve();
-  });
   const root = harness.mount();
   const rows = harness.mount();
   const repo = inlineView("project-repo-url", () => {
@@ -768,6 +763,31 @@ it("keeps a refused same-origin repository URL as a dirty draft while the baseli
       "repository rows",
     );
     return rows(() => callChild(child));
+  });
+  return { repo, previous, next };
+}
+
+it("blocks Enter on a retained repository URL edit when the server switches to remotes", async () => {
+  const { repo, previous, next } = repositoryUrlEditor();
+  repo.fill(next);
+  fake.servingRemotes = true;
+  repo.submit();
+  await tick();
+
+  expect(fake.updateRepo).not.toHaveBeenCalled();
+  expect(fake.toast.error).toHaveBeenCalledExactlyOnceWith(
+    "Repository setup changed. Reopen this form to continue.",
+  );
+  repo.assertState(next, "error", true);
+  expect(queryClient.getQueryData(projectKey)).toMatchObject({ repoUrl: previous });
+});
+
+it("keeps a refused same-origin repository URL as a dirty draft while the baseline stays saved", async () => {
+  const { repo, previous, next } = repositoryUrlEditor();
+  const held = deferred<undefined>();
+  fake.updateRepo.mockReturnValueOnce(held.promise).mockImplementationOnce(() => {
+    fake.repoUrl = next;
+    return Promise.resolve();
   });
 
   repo.fill(next);
