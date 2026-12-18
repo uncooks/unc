@@ -34,6 +34,7 @@ import { clearExternalFailureCause, withExternalCause } from "@/server/external-
 import "@/server/git/forge-retry";
 import {
   armRemoteHookReconcile,
+  claimRemoteHookCleanups,
   consumeRemoteHookChanges,
   createRemoteHookCleanupJob,
   createRemoteHookReconcileJob,
@@ -991,7 +992,7 @@ describe("remote hook jobs", () => {
     expect(rearmed?.dueAt).toBeInstanceOf(Date);
   });
 
-  it("passes only remote cleanup rows to the cleanup worker and issues a UUID claim", async () => {
+  it("claims a specific cleanup without leasing an earlier sibling or scalar work", async () => {
     const { db } = instance;
     const cleanupBase = {
       accountId: owner.accountId,
@@ -1003,23 +1004,26 @@ describe("remote hook jobs", () => {
     };
     await db.insert(projectHookCleanups).values([
       { id: "legacy", ...cleanupBase },
-      {
-        id: "exact",
+      ...[a, b].map((target) => ({
+        id: target.remoteId,
         ...cleanupBase,
-        remoteId: a.remoteId,
+        repoUrl: target.repoUrl,
+        remoteId: target.remoteId,
         remoteProjectId: owner.projectId,
-        forgeRepoId: a.forgeRepoId,
-        callbackUrl: "https://unc.example/api/webhooks/project/a",
+        forgeRepoId: target.forgeRepoId,
+        callbackUrl: `https://unc.example/api/webhooks/project/${target.remoteId}`,
         credentialWitness: witness,
-      },
+      })),
     ]);
+    const [later] = await claimRemoteHookCleanups(db, { limit: 1, target: b });
+    expect(later?.row.remoteId).toBe(b.remoteId);
     const worker = {
       run: vi.fn(() => Promise.resolve({ next: null })),
       complete: vi.fn(() => Promise.resolve()),
     };
     const job = createRemoteHookCleanupJob(db, worker);
     const [claimed] = await job.claim(db, { limit: 2 });
-    expect(claimed?.row.id).toBe("exact");
+    expect(claimed?.row.remoteId).toBe(a.remoteId);
     expect(claimed?.row.claimToken).toMatch(/^[a-f0-9-]{36}$/);
     await job.complete(must(claimed, "claim"), await job.run(must(claimed, "claim")));
     expect(worker.run).toHaveBeenCalledOnce();

@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { accountSubdomainsScenario } from "./account-subdomains";
 
 /**
@@ -81,4 +82,10 @@ export function selectRemoteScenario(args: readonly string[]): void {
   process.env[REMOTE_SCENARIO_ENV] = scenario;
   assertRemoteScenarioExclusive();
   if (scenario === "cutover") process.env.UNC_E2E_REAL_GIT = "1";
+}
+
+export function cutoverCase() {
+  return z
+    .enum(["pat-desktop", "pat-mobile", "skip-desktop", "skip-mobile"])
+    .parse(process.env.UNC_E2E_CUTOVER_CASE ?? "pat-desktop");
 }
