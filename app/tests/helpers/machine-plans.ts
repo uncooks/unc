@@ -1,6 +1,6 @@
 import { expect } from "vitest";
 import { must } from "./assert";
-import { nodes, type ExplainRow } from "./postgres-plan";
+import { nodes, type ExplainRow, type PlanNode } from "./postgres-plan";
 import type { PostgresSession, QueryParam } from "./postgres";
 
 // Isolated throwaway database only. These probes are prerequisites, not migrations.
@@ -45,6 +45,18 @@ export async function machineHistory(db: PostgresSession, account: string, size:
   );
 }
 
+function countVisits(scans: PlanNode[]) {
+  return scans.reduce(
+    (sum, n) =>
+      sum +
+      (n["Actual Rows"] +
+        (n["Rows Removed by Filter"] ?? 0) +
+        (n["Rows Removed by Index Recheck"] ?? 0)) *
+        n["Actual Loops"],
+    0,
+  );
+}
+
 // Explain reached reads before the operation changes its own eligibility.
 export async function machinePlans(session: PostgresSession, run: () => Promise<void>) {
   const client = await session.db.$client.connect();
@@ -54,15 +66,7 @@ export async function machinePlans(session: PostgresSession, run: () => Promise<
     const { rows } = await raw<ExplainRow>("explain (analyze,buffers,format json) " + q, binds);
     const root = must(rows[0]?.["QUERY PLAN"][0], "plan").Plan;
     const scans = nodes(root).filter((n) => n["Relation Name"] ?? n["Index Name"]);
-    const visits = scans.reduce(
-      (sum, n) =>
-        sum +
-        (n["Actual Rows"] +
-          (n["Rows Removed by Filter"] ?? 0) +
-          (n["Rows Removed by Index Recheck"] ?? 0)) *
-          n["Actual Loops"],
-      0,
-    );
+    const visits = countVisits(scans);
     costs[key] = Math.max(costs[key] ?? 0, visits);
     expect(Number(Reflect.get(root, "Temp Written Blocks"))).toBe(0);
   }
@@ -109,5 +113,54 @@ export async function machinePlans(session: PostgresSession, run: () => Promise<
     const current = await session.db.$client.connect();
     current.query = raw;
     current.release();
+  }
+}
+
+// Replay the complete commit-collector read. The candidate restriction is
+// necessary, not sufficient: keep every live-owner and sending check intact.
+export async function probeRequestCard(
+  db: PostgresSession,
+  query: { sql: string; parameters?: QueryParam[] },
+  fixture: { size: number; provider: string; designated: boolean },
+) {
+  async function measure(sql: string) {
+    const [row] = await db.query<ExplainRow>(
+      "explain (analyze,buffers,format json) " + sql,
+      query.parameters,
+    );
+    const plan = must(row?.["QUERY PLAN"][0], "task card").Plan;
+    const scans = nodes(plan).filter((n) => n["Relation Name"] ?? n["Index Name"]);
+    expect(plan["Actual Rows"]).toBe(1);
+    expect(Number(Reflect.get(plan, "Temp Written Blocks"))).toBe(0);
+    return {
+      total: countVisits(scans),
+      req: countVisits(scans.filter((n) => n.Alias === "req")),
+      buffers: plan["Shared Hit Blocks"] + plan["Shared Read Blocks"],
+    };
+  }
+  const baseline = await measure(query.sql);
+  await db.query(`create index probe_card_request on integration_inbox ((payload->>'designationId'),task_id)
+    where connection_key='forge_machine:request:v1' and payload->>'designationId' is not null;
+    create index probe_card_failure on integration_inbox (account_id,(access_target#>>'{frozen,head}'),(access_target#>>'{frozen,mr}'),(access_target#>>'{frozen,requestId}'))
+    where connection_key='forge_machine:ci:v1' and payload->>'outcome'='failed';
+    analyze integration_inbox`);
+  const indexes = await measure(query.sql);
+  const marker = "req.payload->>'designationId' IS NOT NULL";
+  expect(query.sql).toContain(marker);
+  const seek = await measure(
+    query.sql.replace(
+      marker,
+      `${marker}
+    AND req.payload->>'designationId' = ANY(ARRAY(
+      SELECT pub.id FROM task_results current_result
+      JOIN result_attempt_publications pub ON pub.attempt_id=current_result.current_attempt_id
+        AND pub.task_id=current_result.task_id
+      WHERE current_result.task_id=tasks.id AND current_result.state='open'))`,
+    ),
+  );
+  console.info("Forge task card", JSON.stringify({ ...fixture, baseline, indexes, seek }));
+  if (fixture.size > 100) {
+    expect(seek.total).toBeLessThan(200);
+    expect(seek.req).toBeLessThanOrEqual(1);
   }
 }

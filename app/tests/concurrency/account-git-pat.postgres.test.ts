@@ -1,4 +1,9 @@
-import { machineHistory, machinePlans, machineProbes } from "../helpers/machine-plans";
+import {
+  machineHistory,
+  machinePlans,
+  machineProbes,
+  probeRequestCard,
+} from "../helpers/machine-plans";
 import { createForgeMachineJobs } from "@/server/integrations/forge/machine-jobs";
 import { executeDueWorkItem as executeMachine } from "@/server/scheduler/due-work";
 import { derivedWireCommandId } from "@/server/runtime/derived-command-id";
@@ -8755,22 +8760,30 @@ describePostgres("account Git PAT authority races", () => {
     60000,
   );
 
-  it.each([100, 10000])(
-    "bounded Forge retries only the failed poll with %i retained requests",
-    async (size) => {
+  it.each(
+    [100, 10000].flatMap((size) => [
+      { size, provider: "github" as const, designated: false },
+      { size, provider: "gitlab" as const, designated: false },
+      { size, provider: "gitlab" as const, designated: true },
+    ]),
+  )(
+    "bounded Forge retries only the failed $provider poll with $size retained requests (past designations: $designated)",
+    async ({ size, provider, designated }) => {
       vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
-      const f = await pinnedFixture();
+      const f = await pinnedFixture(provider);
+      if (designated) await f.attempt();
       const id = await armFixtureRequest(f);
       await writer.query(
         `with history as (
       insert into integration_inbox(account_id,task_id,provider,connection_key,occurrence_id,payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
       select i.account_id,i.task_id,i.provider,i.connection_key,'past-'||n,i.payload_hash,i.event_class,i.event_type,i.actor,i.envelope,
-        jsonb_set(i.payload,'{sha}',to_jsonb(md5(n::text)||'12345678')),i.access_target,i.received_at
+        case when $3 then i.payload || jsonb_build_object('artifactId',null,'designationId','old-'||n)
+        else jsonb_set(i.payload,'{sha}',to_jsonb(md5(n::text)||'12345678')) end,i.access_target,i.received_at
       from integration_inbox i join integration_inbox_deliveries d on d.inbox_id=i.id
       cross join generate_series(1,$2::int)n where d.id=$1 returning id,account_id,task_id)
       insert into integration_inbox_deliveries(inbox_id,account_id,task_id,status,decision,settled_at,due_at)
       select id,account_id,task_id,'settled','ignored',now(),null from history`,
-        [id, size],
+        [id, size, designated],
       );
       await writer.query("analyze integration_inbox;analyze integration_inbox_deliveries");
       const job = createForgeMachineJobs(reader.db, machine()).jobs.find(
@@ -8782,7 +8795,10 @@ describePostgres("account Git PAT authority races", () => {
       f.hooks.before = () => Promise.reject(Error("request unavailable"));
       const { instrumentPostgresPool } = await import("../helpers/postgres");
       const writes = (q: string) => /^update "integration_inbox(_deliveries)?"/i.test(q);
-      const recorder = instrumentPostgresPool(reader.db.$client, { captureParameters: writes });
+      const card = (q: string) => q.includes("FROM integration_inbox req");
+      const recorder = instrumentPostgresPool(reader.db.$client, {
+        captureParameters: (q) => writes(q) || card(q),
+      });
       try {
         recorder.start();
         expect(await executeMachine(job, item)).toHaveProperty("retryable");
@@ -8818,6 +8834,9 @@ describePostgres("account Git PAT authority races", () => {
         );
       console.info("Forge selected retirement", { size, visits });
       expect(visits).toBeLessThan(10);
+      const handoff = recorder.queries.find((q) => card(q.sql));
+      if (!handoff) throw Error("missing handoff recomputation");
+      await probeRequestCard(writer, handoff, { size, provider, designated });
     },
   );
 
