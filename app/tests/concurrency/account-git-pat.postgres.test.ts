@@ -9824,6 +9824,9 @@ describePostgres("account Git PAT authority races", () => {
     ["github", "converted-retry"],
     ["github", "converted-manual"],
     ["github", "converted-reset-before-manual"],
+    ["github", "converted-reset-before-late-manual"],
+    ["github", "converted-reset-before-late-auto"],
+    ["github", "converted-reset-before-late-unsent"],
     ["github", "converted-reset-before-retry"],
     ["github", "converted-reset-before-unsent"],
     ["github", "converted-reset-after-manual"],
@@ -9938,6 +9941,7 @@ describePostgres("account Git PAT authority races", () => {
       const journey = scenario.startsWith("journey-");
       const landed = scenario.startsWith("converted-");
       const resetBefore = scenario.startsWith("converted-reset-before");
+      const late = scenario.startsWith("converted-reset-before-late-");
       const resetAfter = scenario.startsWith("converted-reset-after");
       const unproved = scenario === "converted-reset-unproved";
       const manual = landed && scenario.endsWith("-manual");
@@ -10294,6 +10298,7 @@ describePostgres("account Git PAT authority races", () => {
           .where(eq(agents.id, coord))
           .returning();
         if (!agent) throw new Error("no agent");
+        let observeSpawn: (() => Promise<void>) | undefined;
         const reset = async () => {
           const { taskOrchestrationRouter } =
             await import("@/server/trpc/routers/task-orchestration");
@@ -10320,17 +10325,21 @@ describePostgres("account Git PAT authority races", () => {
                 source: "system",
                 payload: { type: "AgentLifecycleSpawnRequested", ...identity },
               });
-              const [requested] = await tx.select().from(agents).where(eq(agents.id, coord));
-              if (!requested) throw Error("Missing spawn request");
-              await appendAndProjectAgentLifecycle(tx, {
-                taskId,
-                agentId: coord,
-                previousLifecycleEventId: requested.lastLifecycleEventId,
-                dedupeKey: "reset-started:" + taskId,
-                source: "runtime",
-                payload: { type: "AgentLifecycleSpawned", ...identity, pid: 4242, turnEpoch: 0 },
-              });
             });
+            observeSpawn = () =>
+              db.transaction(async (tx) => {
+                const [requested] = await tx.select().from(agents).where(eq(agents.id, coord));
+                if (!requested) throw Error("Missing spawn request");
+                await appendAndProjectAgentLifecycle(tx, {
+                  taskId,
+                  agentId: coord,
+                  previousLifecycleEventId: requested.lastLifecycleEventId,
+                  dedupeKey: "reset-started:" + taskId,
+                  source: "runtime",
+                  payload: { type: "AgentLifecycleSpawned", ...identity, pid: 4242, turnEpoch: 0 },
+                });
+              });
+            if (!late) await observeSpawn();
           }
           return current.executionGeneration;
         };
@@ -10348,13 +10357,45 @@ describePostgres("account Git PAT authority races", () => {
           headSha: "a".repeat(40),
           pushRequestId: ulid(),
         };
+        const initiator = "manual-initiator";
+        if (manual)
+          await db
+            .insert(users)
+            .values({ id: initiator, email: "initiator@example.org", name: "Initiator" });
+        let reservedEffect: string | undefined;
+        if (late) {
+          if (!observeSpawn) throw Error("Missing delayed observation");
+          await db.update(tasks).set({ dirty: true }).where(eq(tasks.id, taskId));
+          const started = await startCoordinatorPush(
+            db,
+            manual
+              ? { taskId, origin: "manual", actorUserId: initiator }
+              : { taskId, origin: "auto" },
+          );
+          if (!started.started) throw Error(started.reason);
+          source.pushRequestId = started.pushId;
+          reservedEffect = started.effectId;
+          await observeSpawn();
+          if (!reserved)
+            await db
+              .update(gitPushRequests)
+              .set({
+                state: "succeeded",
+                headSha: source.headSha,
+                sendAttempts: 1,
+                completedAt: new Date(),
+              })
+              .where(eq(gitPushRequests.id, started.pushId));
+        }
         const effect = {
-          id: await insertPendingEffect(reader, {
-            taskId,
-            lifecycleEventId,
-            kind: "git_push",
-            target: source.pushRequestId,
-          }),
+          id:
+            reservedEffect ??
+            (await insertPendingEffect(reader, {
+              taskId,
+              lifecycleEventId,
+              kind: "git_push",
+              target: source.pushRequestId,
+            })),
           leaseToken: randomUUID(),
         };
         const lease = {
@@ -10364,11 +10405,6 @@ describePostgres("account Git PAT authority races", () => {
         };
         const firstId = source.pushRequestId;
         if (retryLanding) source.pushRequestId = retryPushId(effect.id, 1);
-        const initiator = "manual-initiator";
-        if (manual)
-          await db
-            .insert(users)
-            .values({ id: initiator, email: "initiator@example.org", name: "Initiator" });
         const launch = {
           pushId: source.pushRequestId,
           ...(retryLanding ? { autoRetry: 1, retryOf: firstId } : {}),
@@ -10383,10 +10419,11 @@ describePostgres("account Git PAT authority races", () => {
               }
             : {}),
         };
-        await db
-          .update(taskEffects)
-          .set({ ...(landed ? {} : lease), payload: launch })
-          .where(eq(taskEffects.id, effect.id));
+        if (!late)
+          await db
+            .update(taskEffects)
+            .set({ ...(landed ? {} : lease), payload: launch })
+            .where(eq(taskEffects.id, effect.id));
         const reissued = scenario === "converted-reissue";
         if (reissued)
           source.pushRequestId = derivedWireCommandId(`git-push-user-reissue:${firstId}`);
@@ -10417,7 +10454,7 @@ describePostgres("account Git PAT authority races", () => {
             errorClass: reissued ? "credential_expired" : "transient",
           });
         if (resetAfter && retryLanding) await reset();
-        if (!backoff)
+        if (!backoff && !late)
           await db.insert(gitPushRequests).values({
             ...pushReservation,
             ...(reissued

@@ -977,8 +977,8 @@ async function pushRepositoryMatches(
 
 // A scalar git_push is not a runtime-owned effect. Generation is monotone,
 // so a coordinator still at zero cannot have reset. Otherwise require a
-// matching launch and runtime observation before the original reservation,
-// not just before a retry. Keep timestamp ordering at PostgreSQL precision.
+// launch before the original reservation, not just before a retry. The
+// runtime can corroborate that same incarnation after the reservation.
 async function witnessedPushGeneration(
   db: AppDbOrTx,
   row: GitPushRequestRow,
@@ -1000,7 +1000,6 @@ async function witnessedPushGeneration(
         eq(events.lifecycleAgentId, row.coordinatorAgentId),
         eq(events.eventType, "AgentLifecycleSpawned"),
         eq(events.source, "runtime"),
-        sql`${events.createdAt} < ${gitPushRequests.createdAt}`,
         sql`${events.payload} @> ${identity}::jsonb AND NOT (${events.payload} ? 'streamObsoleteReason')`,
         sql`exists (select 1 from events launch
         where launch.lifecycle_task_id = ${events.lifecycleTaskId}
