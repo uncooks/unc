@@ -12,9 +12,8 @@ import {
   decideOpenFindingsAsCoordinator,
   seedValidationRound,
 } from "../helpers/validation-v2-schema";
-import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
-import { RuntimeGitProvider } from "@/server/git/provider";
-import { fixtureGitProbe, seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mockFixtureGitProbe, seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import {
@@ -50,7 +49,11 @@ import {
   type ScaffoldResult,
   type ScaffoldOpts,
 } from "../helpers/fixtures";
-import { createTestRuntime, setRuntimeStateStream } from "../helpers/runtime-fixtures";
+import {
+  connectTestRuntime,
+  createTestRuntime,
+  setRuntimeStateStream,
+} from "../helpers/runtime-fixtures";
 import {
   cancelRound,
   openRound,
@@ -71,7 +74,9 @@ vi.mock("@/server/runtime/connection", async (importOriginal) => {
     await import("../helpers/runtime-command-mocks");
   return {
     ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
-    authorityForRuntime: vi.fn(() => runtimeAuthority.current),
+    authorityForRuntime: vi.fn((id: string) =>
+      runtimeAuthority.current?.runtimeId === id ? runtimeAuthority.current : null,
+    ),
     isRuntimeConnected: vi.fn(() => true),
     runtimeHasCapability: vi.fn(() => true),
     sendCommandWithAck: checkedCommandWithAckMock(acceptCommandWithAck),
@@ -91,7 +96,7 @@ vi.mock("@/server/runtime/commands", async () => {
   };
 });
 
-import { isRuntimeConnected, markRuntimeReady } from "@/server/runtime/connection";
+import { isRuntimeConnected, markRuntimeUnready } from "@/server/runtime/connection";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { respawnAgent } from "@/server/engine/lifecycle";
 import { resultAttemptReviewHeadSha } from "@/server/engine/validation-review-checkout";
@@ -205,6 +210,7 @@ async function coordinatorFindingDecision(
 /** Scaffold + attach a real runtime row so agent runtimeId FKs resolve. */
 async function setup(db: TestDb, opts?: ScaffoldOpts): Promise<ScaffoldResult> {
   const s = await scaffoldTask(db, opts);
+  await seedVerifiedGitTaskAgents(db, s);
   if (opts?.taskStatus === "planning") {
     await db
       .update(taskStates)
@@ -231,7 +237,8 @@ async function setup(db: TestDb, opts?: ScaffoldOpts): Promise<ScaffoldResult> {
   return s;
 }
 
-beforeEach(() => {
+beforeEach(async () => {
+  await mockFixtureGitProbe();
   process.env.VITEST = "true";
   runtimeAuthority.current = null;
   vi.mocked(isRuntimeConnected).mockReturnValue(true);
@@ -662,16 +669,19 @@ describe("plan gate", () => {
         coordinatorState: "idle",
         workerState: "idle",
       });
-      await makeWorkerValidator(db, s.workerRoleId);
+      const validator = await liveValidatorOnConnectedRuntime(db, s);
       await setEffort(db, s.taskId, "light");
-      await mcpSubmitPlanRaw(db, buildMcpSession(s, "coordinator"), "Rejected assignment");
+      const written = vi.fn();
       const ackError = "validator assignment targets a stale generation";
       vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
-        await runSendBoundary(args);
+        await runSendBoundary(args, () => {
+          written(args[1]);
+        });
         throw new CommandAckRejectedError(String(args[4]), ackError);
       });
+      await mcpSubmitPlanRaw(db, buildMcpSession(s, "coordinator"), "Rejected assignment");
 
-      // The kick returns at the assignment's frame; the rejected ACK settles
+      // Submission returns at the assignment's frame; the rejected ACK settles
       // in background work, which closes the pass with safe copy.
       expect(await runEffectSweep(db, { kinds: ["automatic_validation_kick"] })).toMatchObject({
         claimed: 1,
@@ -679,6 +689,9 @@ describe("plan gate", () => {
       });
       await flushBackgroundWork();
 
+      expect(written).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "SendInput", agentId: String(validator.id) }),
+      );
       const [pass] = await validationsOfKind(db, s.taskId, "plan");
       expect(pass).toMatchObject({
         status: "errored",
@@ -700,14 +713,17 @@ describe("plan gate", () => {
         coordinatorState: "idle",
         workerState: "idle",
       });
-      await makeWorkerValidator(db, s.workerRoleId);
+      const validator = await liveValidatorOnConnectedRuntime(db, s);
       await setEffort(db, s.taskId, "light");
-      await mcpSubmitPlanRaw(db, buildMcpSession(s, "coordinator"), "Failed assignment");
+      const written = vi.fn();
       const errorMessage = "validator assignment dispatch failed";
       vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
-        await runSendBoundary(args);
+        await runSendBoundary(args, () => {
+          written(args[1]);
+        });
         throw new TypeError(errorMessage);
       });
+      await mcpSubmitPlanRaw(db, buildMcpSession(s, "coordinator"), "Failed assignment");
 
       expect(await runEffectSweep(db, { kinds: ["automatic_validation_kick"] })).toMatchObject({
         claimed: 1,
@@ -715,6 +731,9 @@ describe("plan gate", () => {
       });
       await flushBackgroundWork();
 
+      expect(written).toHaveBeenCalledWith(
+        expect.objectContaining({ type: "SendInput", agentId: String(validator.id) }),
+      );
       const [pass] = await validationsOfKind(db, s.taskId, "plan");
       expect(pass).toMatchObject({
         status: "errored",
@@ -2964,13 +2983,6 @@ describe("result gate", () => {
       });
       if (!s.worker) throw new Error("validator worker missing");
       const worker = s.worker;
-      await seedVerifiedGitTaskAgents(db, s);
-      const probe = vi
-        .spyOn(RuntimeGitProvider.prototype, "probe")
-        .mockImplementation(fixtureGitProbe);
-      onTestFinished(() => {
-        probe.mockRestore();
-      });
       await makeWorkerValidator(db, s.workerRoleId);
       await setEffort(db, s.taskId, "light");
       const submitted = await submitExactResult(db, s, commandId);
@@ -2980,18 +2992,7 @@ describe("result gate", () => {
       vi.mocked(sendRuntimeCommand).mockClear();
       const [row] = await db.select().from(agents).where(eq(agents.id, worker.id));
       if (!row?.runtimeId) throw new Error("validator has no runtime");
-      const connectionId = crypto.randomUUID();
-      runtimeAuthority.current = sessionAuthority(row.runtimeId, connectionId, 1);
-      await db
-        .update(runtimes)
-        .set({
-          status: "connected",
-          activeConnectionId: connectionId,
-          activeConnectionSeq: 1,
-          connectionLeaseAt: new Date(),
-        })
-        .where(eq(runtimes.id, row.runtimeId));
-      markRuntimeReady(row.runtimeId, connectionId, 1);
+      await connectValidator(db, row.runtimeId);
       await db.update(agents).set({ pid: 4242 }).where(eq(agents.id, worker.id));
       return { s, worker, submitted, pass };
     }
@@ -3010,6 +3011,37 @@ describe("result gate", () => {
         ]);
         expect(commands[0]).toMatchObject({ sha: pass.sha });
         expect(commands[1]).toMatchObject({ reviewHeadSha: pass.sha });
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    });
+
+    it("keeps the same review assignment offline and checks out its exact SHA on reconnect", async () => {
+      const { db, pglite } = await createTestDatabase();
+      try {
+        const { worker, pass } = await submittedForLiveValidator(db, "review-checkout-reconnect");
+        const assignment = await assignmentRow(db, pass.validationId);
+        const session = runtimeAuthority.current;
+        if (!session) throw new Error("missing live validator session");
+        const { runtimeId, connectionId, activeConnectionSeq } = session;
+        markRuntimeUnready(runtimeId, connectionId, activeConnectionSeq);
+        runtimeAuthority.current = null;
+        vi.mocked(isRuntimeConnected).mockReturnValue(false);
+        await db
+          .update(runtimes)
+          .set({ status: "disconnected", connectionLeaseAt: null })
+          .where(eq(runtimes.id, runtimeId));
+
+        await dispatchPendingInputsForAgent(db, worker.id);
+        expect(workerCommands(worker.id)).toEqual([]);
+        expect(await assignmentRow(db, pass.validationId)).toEqual(assignment);
+
+        await connectValidator(db, runtimeId, activeConnectionSeq + 1);
+        await dispatchPendingInputsForAgent(db, worker.id);
+        expect(workerCommands(worker.id)).toMatchObject([
+          { type: "CheckoutReviewHead", sha: pass.sha },
+          { type: "SendInput", reviewHeadSha: pass.sha },
+        ]);
       } finally {
         await destroyTestDatabase(pglite);
       }
@@ -3803,6 +3835,15 @@ describe("plan gate against a recycling validator", () => {
 
 /* ————————————————— plan supersession on a live validator ————————————————— */
 
+async function connectValidator(db: TestDb, runtimeId: string, activeConnectionSeq = 1) {
+  const connectionId = crypto.randomUUID();
+  await connectTestRuntime(db, runtimeId, {
+    session: { runtimeId, connectionId, activeConnectionSeq },
+  });
+  runtimeAuthority.current = sessionAuthority(runtimeId, connectionId, activeConnectionSeq);
+  vi.mocked(isRuntimeConnected).mockReturnValue(true);
+}
+
 /**
  * A live validator on a connected runtime whose session authority the
  * runtime_stop handler can hold, so the recycle stop confirms through the
@@ -3813,18 +3854,7 @@ async function liveValidatorOnConnectedRuntime(db: TestDb, s: ScaffoldResult) {
   await makeWorkerValidator(db, s.workerRoleId);
   const [worker] = await db.select().from(agents).where(eq(agents.id, s.worker.id));
   if (!worker?.runtimeId) throw new Error("validator has no runtime");
-  const connectionId = crypto.randomUUID();
-  runtimeAuthority.current = sessionAuthority(worker.runtimeId, connectionId, 1);
-  await db
-    .update(runtimes)
-    .set({
-      status: "connected",
-      activeConnectionId: connectionId,
-      activeConnectionSeq: 1,
-      connectionLeaseAt: new Date(),
-    })
-    .where(eq(runtimes.id, worker.runtimeId));
-  markRuntimeReady(worker.runtimeId, connectionId, 1);
+  await connectValidator(db, worker.runtimeId);
   await db
     .update(agents)
     .set({ pid: 4242, sessionId: "validator-session", sessionStartedAt: new Date(0) })
