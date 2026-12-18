@@ -87,14 +87,12 @@ export function originalPat({
   );
 }
 
-/** An undated project token is not account-wide repository coverage. */
-export function originalPatCovers(
+/** Attachment identity only. An undated token also requires an explicit selected grant. */
+export function matchesOriginalPatAttachment(
   owner: OriginalPatOwner & Pick<RemoteAnchor, "repoUrl" | "forgeRepoId">,
-  selectedGrant: boolean,
   entry: { repoUrl: string; forgeRepoId: string } | undefined,
 ) {
   return (
-    selectedGrant &&
     !!entry &&
     entry.forgeRepoId === owner.forgeRepoId &&
     entry.repoUrl === owner.repoUrl &&

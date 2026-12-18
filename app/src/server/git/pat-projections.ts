@@ -10,7 +10,7 @@ import {
 } from "@/server/db/schema";
 import type { Tx } from "@/server/task-state/tx";
 import { patMembershipExpired, readPatRows, readPatSnapshot } from "./pat-eligibility";
-import { originalPatCovers } from "./legacy-authority";
+import { matchesOriginalPatAttachment } from "./legacy-authority";
 import { effectiveGitRepoUrl, repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
 import type { GitPatAccess } from "./pat-management-input";
 
@@ -94,7 +94,7 @@ async function matchingRemotes(
   accountId: string,
   snapshot: Awaited<ReturnType<typeof readAdminPat>>,
 ) {
-  const { config, eligibleCoverage, originalCoverage, row, grantedProjectIds } = snapshot;
+  const { config, eligibleCoverage, originalCoverage, row } = snapshot;
   const original = originalCoverage[0];
   if (!config || (!original && !eligibleCoverage.length)) return [];
   const matches = await tx
@@ -124,9 +124,9 @@ async function matchingRemotes(
     .orderBy(asc(projects.id), asc(remotes.id));
   if (!original) return matches;
   const { secretId, updatedAt, kid } = row;
-  if (!secretId || !updatedAt || !kid || row.accessMode !== "selected_projects") return [];
+  if (!secretId || !updatedAt || !kid) return [];
   return matches.filter((remote) =>
-    originalPatCovers(
+    matchesOriginalPatAttachment(
       {
         ...remote,
         accountId,
@@ -134,7 +134,6 @@ async function matchingRemotes(
         slot: { secretId, updatedAt, kid },
         repoUrl: effectiveGitRepoUrl(remote.repoUrl),
       },
-      grantedProjectIds.includes(remote.projectId),
       original,
     ),
   );
@@ -144,8 +143,8 @@ function selectedAccess(mode: GitPatAccess["mode"], projectIds: string[]): GitPa
   return mode === "selected_projects" ? { mode, projectIds } : { mode };
 }
 
-function forAccess(access: GitPatAccess) {
-  if (access.mode === "all_projects") return () => true;
+function forAccess(access: GitPatAccess, snapshot: Awaited<ReturnType<typeof readAdminPat>>) {
+  if (access.mode === "all_projects") return () => snapshot.originalCoverage.length === 0;
   const ids = new Set(access.projectIds);
   return ({ projectId }: { projectId: string }) => ids.has(projectId);
 }
@@ -179,7 +178,7 @@ export function getAccountGitPat(db: AppDb, input: Target) {
       lifecycleRevision: row.lifecycleRevision,
       accessRevision: row.accessRevision,
       impact: matches
-        .filter(forAccess(selectedAccess(row.accessMode, grantedProjectIds)))
+        .filter(forAccess(selectedAccess(row.accessMode, grantedProjectIds), snapshot))
         .map(impactDto),
     };
   }, snapshotRead);
@@ -245,11 +244,9 @@ export function previewAccountGitPatImpact(
     const repoIds = input.repoUrls ? proposedRepoIds(snapshot, input.repoUrls) : undefined;
     const matches = await matchingRemotes(tx, input.accountId, snapshot);
     const currentAccess = selectedAccess(row.accessMode, grantedProjectIds);
-    const allows = forAccess(input.access ?? currentAccess);
-    const current = matches.filter(forAccess(currentAccess)).map(impactDto);
-    const proposed = (
-      snapshot.originalCoverage.length && input.access?.mode === "all_projects" ? [] : matches
-    )
+    const allows = forAccess(input.access ?? currentAccess, snapshot);
+    const current = matches.filter(forAccess(currentAccess, snapshot)).map(impactDto);
+    const proposed = matches
       .filter((remote) => allows(remote) && (!repoIds || repoIds.has(remote.forgeRepoId ?? "")))
       .map(impactDto);
     const proposedIds = new Set(proposed.map(({ remoteId }) => remoteId));

@@ -1,4 +1,4 @@
-import { originalPat, originalPatCovers } from "./legacy-authority";
+import { originalPat, matchesOriginalPatAttachment } from "./legacy-authority";
 import { accounts } from "@/server/db/schema";
 import { restarting } from "@/server/git/forge-recovery";
 import type { RemoteAnchor } from "./remote-credential-contract";
@@ -243,7 +243,8 @@ function eligible(
     if (kind === "pat") {
       const { config, eligibleCoverage: dated, originalCoverage } = readPatSnapshot(row);
       const eligibleCoverage =
-        originalPatCovers(anchor, row.selectedGrant, originalCoverage[0]) &&
+        row.selectedGrant &&
+        matchesOriginalPatAttachment(anchor, originalCoverage[0]) &&
         config?.provider === row.provider
           ? originalCoverage
           : dated;

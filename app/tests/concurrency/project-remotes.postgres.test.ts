@@ -604,24 +604,6 @@ describePostgres("project remote storage", () => {
         coverage: [{ verifiedAt: null }],
         impact: [{ projectId: "one", remoteId: original.id, repoUrl: logical }],
       });
-      for (const access of [
-        { mode: "selected_projects" as const, projectIds: ["two"] },
-        { mode: "all_projects" as const },
-      ])
-        expect(await previewAccountGitPatImpact(db, { ...adminTarget, access })).toMatchObject({
-          current: detail.impact,
-          lost: detail.impact,
-          proposed: [],
-        });
-      expect(
-        await readEligibleAccountPats(db, {
-          accountId: owner.accountId,
-          projectId: null,
-          provider: "gitlab",
-          origin: new URL(tls).origin,
-          forgeRepoId: "42",
-        }),
-      ).toEqual([]);
       const { prepareForgeRemoteAuthority } =
         await import("@/server/integrations/forge/remote-authority");
       const { discoverDestinations } = await import("@/server/integrations/forge/remote-ingress");
@@ -669,6 +651,49 @@ describePostgres("project remote storage", () => {
       expect(consumer).toHaveBeenCalledTimes(2);
       for (const [, delivery] of consumer.mock.calls)
         expect(delivery.input.target).toMatchObject({ repoUrl: tls, origin: new URL(tls).origin });
+      const selected = { mode: "selected_projects" as const, projectIds: ["one", "two"] };
+      for (const access of [
+        { mode: "selected_projects" as const, projectIds: ["two"] },
+        { mode: "all_projects" as const },
+      ]) {
+        const revoke = await previewAccountGitPatImpact(db, { ...adminTarget, access });
+        expect(revoke).toMatchObject({ current: detail.impact, lost: detail.impact, proposed: [] });
+        await setGitPatAccess(db, {
+          ...adminTarget,
+          access,
+          lifecycleRevision: revoke.lifecycleRevision,
+          accessRevision: revoke.accessRevision,
+        });
+        expect((await getAccountGitPat(db, adminTarget)).impact).toEqual([]);
+        await expect(remoteConnection.requireRemoteSelection(db, ref)).rejects.toThrow();
+        const restore = await previewAccountGitPatImpact(db, { ...adminTarget, access: selected });
+        expect(restore).toMatchObject({ current: [], lost: [], proposed: detail.impact });
+        await setGitPatAccess(db, {
+          ...adminTarget,
+          access: selected,
+          lifecycleRevision: restore.lifecycleRevision,
+          accessRevision: restore.accessRevision,
+        });
+        expect((await getAccountGitPat(db, adminTarget)).impact).toEqual(restore.proposed);
+        expect((await remoteConnection.requireRemoteSelection(db, ref)).anchor.integrationId).toBe(
+          anchor.integrationId,
+        );
+        await expect(
+          remoteConnection.requireRemoteSelection(db, {
+            ...other,
+            remoteId: legacyOriginId(other),
+          }),
+        ).rejects.toThrow();
+        expect(
+          await readEligibleAccountPats(db, {
+            accountId: owner.accountId,
+            projectId: null,
+            provider: "gitlab",
+            origin: new URL(tls).origin,
+            forgeRepoId: "42",
+          }),
+        ).toEqual([]);
+      }
     },
   );
 
