@@ -1239,10 +1239,22 @@ impl RepoStore {
         if super::normalize_repo_name(frozen) != bucket {
             return Err(invalid("unexpected legacy checkout bucket").into());
         }
-        let candidate = {
-            let _lock = self.lock("volume.lock")?;
-            self.legacy_candidate(bucket, binding, frozen)?.0
+        // The bucket lease covers both checks. Only adoption needs a
+        // volume-wide inventory and the lock through marker publication.
+        let resolve = || -> io::Result<_> {
+            if marked {
+                let found = self
+                    .lookup(binding)?
+                    .filter(|repo| repo.layout.bucket() == bucket)
+                    .ok_or_else(|| invalid("missing parked Git store"))?;
+                Ok((found, Vec::new(), None))
+            } else {
+                let lock = self.lock("volume.lock")?;
+                let (repo, paths) = self.legacy_candidate(bucket, binding, frozen)?;
+                Ok((repo, paths, Some(lock)))
+            }
         };
+        let candidate = resolve()?.0;
         verify(&candidate, marked)?;
         let tip = park
             .local_branch
@@ -1256,8 +1268,7 @@ impl RepoStore {
             crate::git_transport::SPAWN_NETWORK_RETRY,
             Some(preparation),
         )?;
-        let _lock = self.lock("volume.lock")?;
-        let (checked, paths) = self.legacy_candidate(bucket, binding, frozen)?;
+        let (checked, paths, _lock) = resolve()?;
         if candidate.marker != checked.marker {
             return Err(invalid("legacy Git store changed during verification").into());
         }
@@ -2599,6 +2610,35 @@ fn verify_legacy_history(
         }
     }
     for path in paths {
+        // Git resolves these namespaces against each worktree's own
+        // administrative directory. No assigned branch can attest them.
+        if !preparation.control.active() {
+            return Err(unknown());
+        }
+        let refs = crate::sandbox::git_worktree_command(path)
+            .arg("-C")
+            .arg(path)
+            .args([
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/bisect",
+                "refs/worktree",
+                "refs/rewritten",
+            ])
+            .deadline_output(LOCAL_GIT_TIMEOUT)
+            .map_err(|_| unknown())?;
+        if !refs.status.success() || !refs.stderr.is_empty() {
+            return Err(unknown());
+        }
+        for line in std::str::from_utf8(&refs.stdout)
+            .map_err(|_| unknown())?
+            .lines()
+        {
+            let id = Oid::from_str(line)?;
+            if !local.exists(id) || !public(id) {
+                return Err(unknown());
+            }
+        }
         let checkout = Repository::open(path)?;
         let tip = checkout.head()?.peel_to_commit()?.id();
         if !public(tip) {
@@ -3229,6 +3269,15 @@ mod tests {
             next.verify_workspace(&result, path).unwrap();
         }
         assert!(next.lookup(&gitlab(https, "12")).is_err());
+        let interrupted = cwd.parent().unwrap().join("20");
+        fs::create_dir(&interrupted).unwrap();
+        for _ in 0..2 {
+            let reopened = open(&root);
+            assert!(reopened.lookup_inventory(&binding).is_err());
+            let found = reopened.lookup(&binding).unwrap().unwrap();
+            reopened.verify_workspace(&found, &cwd).unwrap();
+            assert!(interrupted.is_dir());
+        }
         assert_eq!(git(&cwd, &["rev-parse", "HEAD"]), head);
         assert_eq!(fs::read_to_string(cwd.join("tracked")).unwrap(), "dirty");
         assert_eq!(git(&sibling, &["rev-parse", "HEAD"]), sibling_head);

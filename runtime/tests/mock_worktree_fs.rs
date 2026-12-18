@@ -2469,6 +2469,10 @@ async fn v35_joint_first_use_proves_each_attached_branch() {
         "missing-exit",
         "same-tip",
         "ancestor",
+        "bisect",
+        "local-tip",
+        "local-ancestor",
+        "local-public",
         "orphan-ref",
         "detached",
         "marked-published",
@@ -2521,6 +2525,23 @@ async fn v35_joint_first_use_proves_each_attached_branch() {
             }
             fs::write(cwd.join("seed.txt"), branches[i]).unwrap();
             fs::write(cwd.join("notes"), case).unwrap();
+        }
+        if case == "bisect" {
+            git_output(
+                &paths[0],
+                &["bisect", "start", "--no-checkout", "HEAD", "HEAD~"],
+            );
+            assert!(git_output(&paths[0], &["for-each-ref", "refs/bisect"])
+                .contains(&git_head(&paths[0])));
+            assert!(git_output(&bare, &["for-each-ref", "refs/bisect"]).is_empty());
+        }
+        if case.starts_with("local-") {
+            let tip = match case {
+                "local-public" => base.as_str(),
+                "local-tip" => "task/a",
+                _ => "task/a~",
+            };
+            git_output(&paths[1], &["update-ref", "refs/worktree/local", tip]);
         }
         if case == "orphan-ref" {
             git_output(&bare, &["branch", "leftover", "task/a~"]);
@@ -2580,9 +2601,12 @@ async fn v35_joint_first_use_proves_each_attached_branch() {
             });
             cmd
         };
-        let engine = RuntimeEngine::new()
-            .with_runtime_id(Some(runtime.into()))
-            .with_repos_dir(Some(repos.clone()));
+        let reopen = || {
+            RuntimeEngine::new()
+                .with_runtime_id(Some(runtime.into()))
+                .with_repos_dir(Some(repos.clone()))
+        };
+        let mut engine = reopen();
         engine
             .install_durable_signal_store_at(root.path(), runtime, root.path().join("codex"))
             .await
@@ -2602,12 +2626,37 @@ async fn v35_joint_first_use_proves_each_attached_branch() {
             let result = spawn_outcome(&engine, &mut a, command(first)).await;
             if matches!(
                 case,
-                "first" | "reverse" | "marked-published" | "marked-advanced"
+                "first" | "local-public" | "reverse" | "marked-published" | "marked-advanced"
             ) {
                 assert_eq!(checkout_path(&result), paths[first], "{case}");
                 if case == "marked-advanced" {
                     git_output(&paths[1], &["commit", "--allow-empty", "-m", "unobserved"]);
                     expected[1] = git_head(&paths[1]);
+                }
+                if case.starts_with("marked-") {
+                    engine.stop_all_agents().await;
+                    drop(engine);
+                    let empty = paths[0].parent().unwrap().join("5713");
+                    fs::create_dir(&empty).unwrap();
+                    for _ in 0..2 {
+                        let store =
+                            RepoStore::open(PinnedRoot::admit(&repos, false).unwrap()).unwrap();
+                        assert!(store
+                            .lookup(&RepoBinding::local(&origin).unwrap())
+                            .unwrap()
+                            .is_some());
+                        assert!(empty.is_dir());
+                    }
+                    engine = reopen();
+                    engine
+                        .install_durable_signal_store_at(
+                            root.path(),
+                            runtime,
+                            root.path().join("codex"),
+                        )
+                        .await
+                        .unwrap();
+                    b = engine.subscribe_signals();
                 }
                 let second = spawn_outcome(&engine, &mut b, command(1 - first)).await;
                 if case == "marked-advanced" {
