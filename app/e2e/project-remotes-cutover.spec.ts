@@ -376,11 +376,9 @@ async function deletionScreens(page: Page, client: TrpcClient, accountId: string
   const disposable = await createRepoLessProject(page, client, accountId, "disposable");
   for (const accountDeletion of [false, true]) {
     const projectId = accountDeletion ? first : disposable;
-    const target = {
-      accountId,
-      projectId,
-      ...(accountDeletion ? { accountDeletion: true as const } : {}),
-    };
+    const target = accountDeletion
+      ? { accountId, accountDeletion: true as const }
+      : { accountId, projectId };
     const { leaseId } = await client.e2e.holdProjectDispatchLease.mutate({
       accountId,
       projectId,
@@ -388,6 +386,10 @@ async function deletionScreens(page: Page, client: TrpcClient, accountId: string
     });
     const requests = recordRequests(page);
     if (accountDeletion) {
+      expect(await client.e2e.runProjectDeletionCompletion.mutate(target)).toEqual({
+        ran: false,
+        deleted: false,
+      });
       await orgSettings(page, "settings");
       await page.getByTestId("org-delete-start").click();
       await page.getByTestId("org-delete-confirm-input").fill(ORG_HANDLE);
@@ -399,7 +401,7 @@ async function deletionScreens(page: Page, client: TrpcClient, accountId: string
       await page.getByTestId("org-project-delete-confirm").click();
       await expect(page.getByTestId(`org-project-deleting-${projectId}`)).toHaveText("Deleting…");
     }
-    await client.e2e.releaseProjectDispatchLease.mutate({ ...target, leaseId });
+    await client.e2e.releaseProjectDispatchLease.mutate({ ...target, projectId, leaseId });
     expect(await client.e2e.runProjectDeletionCompletion.mutate(target)).toEqual({
       ran: true,
       deleted: true,
@@ -443,6 +445,10 @@ async function removeRemote(
   await expect(page.getByTestId("project-remote-remove-dialog")).toBeHidden();
   const retirement = page.getByTestId("project-remote-retirement");
   await expect(retirement).toBeVisible();
+  // A miss must leave the real work immediately claimable.
+  await expect(
+    client.e2e.runRemoteCleanup.mutate({ ...ref, remoteId: "absent", phase: "retiring" }),
+  ).rejects.toThrow("Expected retiring hook");
   await client.e2e.runRemoteCleanup.mutate({ ...ref, phase: "retiring" });
   await retirement.getByRole("button", { name: "Check again" }).click();
   await expect(retirement).toContainText("Hook cleanup complete.");

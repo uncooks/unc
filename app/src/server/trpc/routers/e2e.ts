@@ -8612,14 +8612,9 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       }
       const { repositoryFixtureRoot } = await import("../repository-root");
       const job = repositoryFixtureRoot(ctx.db).automation.jobs.cleanup;
-      const [item] = await job.claim(ctx.db, { limit: 1 });
-      if (
-        !item ||
-        item.row.accountId !== input.accountId ||
-        item.row.projectId !== input.projectId ||
-        item.row.remoteId !== input.remoteId
-      )
-        fixtureBadRequest("Expected retiring hook");
+      const { claimRemoteHookCleanups } = await import("@/server/git/remote-hook-jobs");
+      const [item] = await claimRemoteHookCleanups(ctx.db, { limit: 1, target: input });
+      if (!item) fixtureBadRequest("Expected retiring hook");
       await job.complete(item, await job.run(item));
       const rows = await ctx.db
         .update(projectHookCleanups)
@@ -8638,27 +8633,27 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
   /** Drive one due deletion on the same binding as its requesting router. */
   runProjectDeletionCompletion: protectedProcedure
     .input(
-      z.strictObject({
-        accountId: z.string().min(1),
-        projectId: z.string().min(1),
-        accountDeletion: z.literal(true).optional(),
-      }),
+      z.union([
+        z.strictObject({ accountId: z.string().min(1), projectId: z.string().min(1) }),
+        z.strictObject({ accountId: z.string().min(1), accountDeletion: z.literal(true) }),
+      ]),
     )
     .mutation(async ({ ctx, input }): Promise<{ ran: boolean; deleted: boolean }> => {
       assertBehavioralE2eGate();
-      await assertAdminOfAccount(ctx.db, ctx.session.user.id, input.accountId);
-      const [existing] = await ctx.db
-        .select({ accountId: projects.accountId })
-        .from(projects)
-        .where(eq(projects.id, input.projectId));
-      // A deletion that already completed has nothing left to run.
-      if (!existing) return { ran: false, deleted: true };
-      if (existing.accountId !== input.accountId)
-        throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
       const cutover = repositoryCutoverFixture();
-      if (input.accountDeletion) {
+      const accountDeletion = "accountDeletion" in input;
+      if (accountDeletion) {
         if (!cutover) fixtureBadRequest("Not a cutover fixture");
         await assertOwnerOfAccount(ctx.db, ctx.session.user.id, input.accountId);
+      } else {
+        await assertAdminOfAccount(ctx.db, ctx.session.user.id, input.accountId);
+        const [existing] = await ctx.db
+          .select({ accountId: projects.accountId })
+          .from(projects)
+          .where(eq(projects.id, input.projectId));
+        if (!existing) return { ran: false, deleted: true };
+        if (existing.accountId !== input.accountId)
+          throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
       }
       const job = cutover
         ? (await import("../repository-root")).repositoryFixtureRoot(ctx.db).automation.jobs
@@ -8669,9 +8664,9 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         limit: 1,
         leaseMs: 300_000,
         extraPredicate: and(
-          eq(hardDeletionRequests.id, input.accountDeletion ? input.accountId : input.projectId),
+          eq(hardDeletionRequests.id, accountDeletion ? input.accountId : input.projectId),
           eq(hardDeletionRequests.accountId, input.accountId),
-          eq(hardDeletionRequests.kind, input.accountDeletion ? "account" : "project"),
+          eq(hardDeletionRequests.kind, accountDeletion ? "account" : "project"),
           isNull(hardDeletionRequests.blockedReason),
         ),
       });
@@ -8679,7 +8674,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         const item = { row };
         await job.complete(item, await job.run(item));
       }
-      if (input.accountDeletion) {
+      if (accountDeletion) {
         const [account] = await ctx.db
           .select({ id: accounts.id })
           .from(accounts)

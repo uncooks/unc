@@ -5537,7 +5537,6 @@ describePostgres("remote webhook transport", () => {
           const root = createRepositoryRoot(first.db);
           const caller = root.router.createCaller(browserContext());
           const facts = await import("@/server/integrations/forge/staged-repository-facts");
-          const guard = facts.guardTagBirthsBeforeProjectCascade;
           using spy = vi.spyOn(facts, "guardTagBirthsBeforeProjectCascade");
           await detachHook("depart");
           if (mode === "account") {
@@ -5556,14 +5555,20 @@ describePostgres("remote webhook transport", () => {
               "select access_target from integration_inbox where event_type='github.tag.state' order by id",
             );
           const before = await evidence();
-          spy.mockImplementation(async (tx, input) => {
-            await guard(tx, input);
+          // Fail the cascade itself: an exclusion committed during the earlier drain would survive.
+          const wave = await import("@/server/db/wave1-deletion");
+          const preDelete = wave.preDeleteWave1ProjectData;
+          using cascade = vi.spyOn(wave, "preDeleteWave1ProjectData");
+          cascade.mockImplementation(async (...args) => {
+            await preDelete(...args);
             throw new HardDeleteCleanupPending();
           });
           expect(await caller.project.deleteForAccount({ accountId, id: "departing" })).toEqual({
             status: "deleting",
           });
-          expect(spy).toHaveBeenCalled();
+          expect(spy).toHaveBeenCalledTimes(1);
+          expect(spy).toHaveBeenCalledBefore(cascade);
+          expect(spy.mock.calls[0]?.[0]).toBe(cascade.mock.calls[0]?.[0]);
           expect(await evidence()).toEqual(before);
           expect(await first.query("select id from tasks where id=$1", [taskId])).toHaveLength(1);
           expect(
@@ -5573,7 +5578,7 @@ describePostgres("remote webhook transport", () => {
           ).toEqual([
             { id: "departing", blocked_reason: null, claim_token: null, scheduled: true },
           ]);
-          spy.mockRestore();
+          cascade.mockRestore();
           await first.query(
             "update hard_deletion_requests set due_at=to_timestamp(1),retry_not_before=null where id='departing'",
           );
@@ -5581,6 +5586,7 @@ describePostgres("remote webhook transport", () => {
           const item = must((await worker.claim(first.db, { limit: 1 }))[0], "retry");
           expect(item.row.id).toBe("departing");
           await worker.complete(item, await worker.run(item));
+          expect(spy).toHaveBeenCalledTimes(2);
           expect(await first.query("select id from projects where id='departing'")).toEqual([]);
           expect(await evidence()).not.toEqual(before);
         } else {
