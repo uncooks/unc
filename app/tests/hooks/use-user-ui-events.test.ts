@@ -974,6 +974,7 @@ describe("connection edge during visibility catch-up", () => {
     );
     const files = f.holdRead(getQueryKey(trpc.project.listRepoFiles, { projectId }, "query"));
     const setup = f.holdRead(getQueryKey(trpc.task.repositorySetup, scope, "query"));
+    const readiness = f.holdRead(getQueryKey(trpc.project.get, { id: projectId }, "query"));
     const commits = f.holdRead(getQueryKey(trpc.task.artifactSlice, scope, "query"));
     f.visible();
     f.send({ type: "runtimeChanged" });
@@ -987,11 +988,13 @@ describe("connection edge during visibility catch-up", () => {
     expect(uploadRevision("other-project")).toBe(other);
     await vi.advanceTimersByTimeAsync(200);
     expect(setup.read).toHaveBeenCalledOnce();
+    expect(readiness.read).toHaveBeenCalledOnce();
     expect(commits.read).toHaveBeenCalledOnce();
     expect(readRepositorySignal(projectId)).toBe(checksBefore);
     expect(check.read).not.toHaveBeenCalled();
     expect(files.read).not.toHaveBeenCalled();
     setup.release();
+    readiness.release();
     commits.release();
     await settle();
   });

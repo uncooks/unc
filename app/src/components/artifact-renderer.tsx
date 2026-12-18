@@ -7,6 +7,8 @@ import {
 } from "@/lib/upload-link-authority";
 import type { inferRouterOutputs } from "@trpc/server";
 import type { AppRouter } from "@/server/trpc/router";
+import { retryRepositoryRead } from "@/lib/task-repository-pair";
+import { trpcErrorCode } from "@/lib/write-outcome";
 import { keepPreviousData } from "@tanstack/react-query";
 import { useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { KeyboardEvent, ReactNode, RefObject, SyntheticEvent } from "react";
@@ -266,7 +268,7 @@ export function ArtifactDialog({
       <span className="font-mono">#{shown.seq}</span>
     ) : null;
   // An untitled artifact is named by its kind label alone.
-  const shownTitle = viewerArtifact?.title ?? shown?.title;
+  const shownTitle = viewerArtifact?.title ?? (isUpload ? undefined : shown?.title);
   const title = shownTitle === "" ? undefined : shownTitle;
 
   return (
@@ -359,40 +361,56 @@ export function ArtifactDialog({
   );
 }
 
+let nextOpening = 0;
+const uploadRefusals = new Set(["NOT_FOUND", "UNAUTHORIZED", "FORBIDDEN"]);
+
 function useUploadViewer(id: string | null) {
   // A new opening must not join an earlier draft preview, even for the
   // same upload ID. Isolate in-flight replies across signal boundaries too.
-  const opening = useMemo(() => (id === null ? null : crypto.randomUUID()), [id]);
+  const opening = useMemo(() => (id === null ? null : ++nextOpening), [id]);
   const [last, setLast] = useState<{
-    opening: string;
+    opening: number;
     revision: number;
     data: inferRouterOutputs<AppRouter>["upload"]["viewer"];
   } | null>(null);
   const previous = last?.opening === opening ? last : null;
   const revision = useSyncExternalStore(
     subscribeUploadLinks,
-    () => (id ? Math.max(previous?.revision ?? 0, uploadRevision(previous?.data.projectId)) : 0),
+    () =>
+      id
+        ? Math.max(
+            previous?.revision ?? 0,
+            uploadRevision(previous?.data.projectId, previous?.data.taskId),
+          )
+        : 0,
     () => 0,
   );
   const query = trpc.upload.viewer.useQuery(
     { id: id ?? "" },
     {
-      enabled: id !== null && (!previous || uploadLinkCurrent(previous.data.projectId, revision)),
+      enabled:
+        id !== null &&
+        (!previous || uploadLinkCurrent(previous.data.projectId, revision, previous.data.taskId)),
+      retry: retryRepositoryRead,
       gcTime: 0,
       queryKeyHashFn: () => JSON.stringify(["upload.viewer", opening, revision]),
     },
   );
-  if (opening && query.data && previous?.data !== query.data) {
+  const refused = uploadRefusals.has(trpcErrorCode(query.error) ?? "");
+  if (refused || !opening) {
+    if (last) setLast(null);
+  } else if (query.data && previous?.data !== query.data) {
     setLast({ opening, revision, data: query.data });
   }
   // Retain the displayed document through refresh, never its link authority.
-  const data = query.data ?? previous?.data;
+  const data = refused ? undefined : (query.data ?? previous?.data);
   const confirmed = !!query.data && !query.isError && !query.isFetching;
   return {
     ...query,
     data: data && {
       ...data,
-      uploadLinkCurrent: () => confirmed && uploadLinkCurrent(data.projectId, revision),
+      uploadLinkCurrent: () =>
+        confirmed && uploadLinkCurrent(data.projectId, revision, data.taskId),
     },
   };
 }

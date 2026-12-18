@@ -547,6 +547,97 @@ for (const mobile of [false, true]) {
       });
     }
 
+    test("open upload follows the saved task base and disappears on access refusal", async ({
+      page,
+      request,
+    }) => {
+      test.setTimeout(60000);
+      const s = await coveredScenario(page, await seedUser(request, mobile ? "medit" : "dedit"));
+      const { client, projectId, remoteId } = s;
+      const release = Promise.withResolvers<undefined>();
+      try {
+        const owner = await client.task.createQuick.mutate({
+          projectId,
+          workflowId: s.workflowId,
+          deliverable: "code",
+          brief: "Setup",
+          remoteId,
+          baseBranch: "master",
+        });
+        const scope = { projectId, taskId: owner.id };
+        const id = await shareMarkdown(page, s, owner.id, "editing.md");
+        const { file, opened } = await watchFileLinks(page);
+        const edit = async (baseBranch: string) => {
+          const { cardChangeSeq } = await client.task.repositorySetup.query(scope);
+          await client.task.update.mutate({
+            ...scope,
+            expectedCardChangeSeq: cardChangeSeq,
+            baseBranch,
+          });
+        };
+        let updates = 0;
+        page.on("websocket", (socket) => {
+          if (new URL(socket.url()).pathname !== "/ws/user") return;
+          socket.on("framereceived", ({ payload }) => {
+            const signal = parseUserSignalJson(String(payload));
+            if (signal?.type === "TaskEntityChanged" && signal.taskId === owner.id) updates++;
+          });
+        });
+        await openTask(page, s.taskId, mobile);
+        // Plain HTTP on a LAN exposes crypto but not randomUUID.
+        await page.evaluate(() => {
+          Object.defineProperty(crypto, "randomUUID", { value: undefined, configurable: true });
+        });
+        await activate(page.locator('a[href="upload://' + id + '"]').first(), mobile);
+        const open = async () => {
+          await activate(file, mobile);
+          return opened();
+        };
+        const original = [A.repoUrl + "/blob/master/README.md"];
+        await expect.poll(open).toEqual(original);
+        await page.evaluate(() => Reflect.deleteProperty(crypto, "randomUUID"));
+        const held = Promise.withResolvers<undefined>();
+        await page.route(
+          "**/api/trpc/*upload.viewer**",
+          async (route) => {
+            const response = await route.fetch();
+            expect(await response.text()).toContain("intermediate");
+            held.resolve(undefined);
+            await release.promise;
+            await route.fulfill({ response }).catch(() => undefined);
+          },
+          { times: 1 },
+        );
+        await edit("intermediate");
+        await held.promise;
+        expect(await open()).toEqual(original);
+        const count = updates;
+        await edit("review");
+        await expect.poll(() => updates).toBeGreaterThan(count);
+        release.resolve(undefined);
+        await expect.poll(open).toEqual([...original, A.repoUrl + "/blob/review/README.md"]);
+        const dialog = page.getByRole("dialog").filter({ has: file });
+        await expect(dialog.getByText("editing.md", { exact: true })).toBeVisible();
+        await expect(dialog.getByLabel("Download")).toBeVisible();
+        await client.upload.delete.mutate({ id });
+        await client.e2e.publishUserSignal.mutate({
+          kind: "projectListChanged",
+          accountId: (await client.project.get.query({ id: projectId })).accountId,
+        });
+        await expect(page.getByText("Could not open this artifact.")).toBeVisible();
+        await expect(file).toHaveCount(0);
+        const refused = page
+          .getByRole("dialog")
+          .filter({ hasText: "Could not open this artifact." });
+        await expect(refused.getByText("editing.md")).toHaveCount(0);
+        await expect(refused.getByLabel("Download")).toHaveCount(0);
+        await expect(refused.getByLabel("Open in new tab")).toHaveCount(0);
+      } finally {
+        release.resolve(undefined);
+        await s.runtime.close();
+      }
+    });
+
     test("upload gap blocks stale links through reconnect, pending refresh and retirement", async ({
       page,
       request,
@@ -637,6 +728,12 @@ for (const mobile of [false, true]) {
     });
 
     if (!mobile) {
+      test("converted uploads: a conflict on the default withdraws Code in open Quick Create", async ({
+        page,
+        request,
+      }) => {
+        await commitJourney(page, await seedUser(request, "readiness"), "readiness");
+      });
       test("converted uploads lose the open file destination after a historical commit detects a replacement", async ({
         page,
         request,
@@ -648,7 +745,7 @@ for (const mobile of [false, true]) {
     async function commitJourney(
       page: Page,
       user: Seed,
-      change: "switch" | "retire" | "gap" | "revoke" | "upload",
+      change: "switch" | "retire" | "gap" | "revoke" | "upload" | "readiness",
     ) {
       test.setTimeout(120000);
       const sha = "a".repeat(40);
@@ -700,7 +797,7 @@ for (const mobile of [false, true]) {
             };
           },
         },
-        change === "upload",
+        change === "upload" || change === "readiness",
       );
       const { client, projectId, taskId, remoteId } = s;
       const owner = { projectId, accountId: user.organizationId };
@@ -728,8 +825,8 @@ for (const mobile of [false, true]) {
         );
         if (!artifact) throw new Error("No live commit");
         const artifactId = artifact.id;
-        if (change === "upload") {
-          await checkOpenUpload(page, s, async () => {
+        if (change === "upload" || change === "readiness") {
+          const conflict = async () => {
             liveId = "303";
             expect(
               await client.task.resolveHistoricalCommitLink.mutate({
@@ -739,7 +836,20 @@ for (const mobile of [false, true]) {
                 sha,
               }),
             ).toBeNull();
-          });
+          };
+          if (change === "upload") await checkOpenUpload(page, s, conflict);
+          else {
+            await openTask(page, taskId, false);
+            await openQuickCreate(page, projectId);
+            const code = page.getByTestId("quick-create-deliverable-code");
+            await expect(code).toBeVisible();
+            await conflict();
+            await expect(page.getByTestId("quick-create-code-blocked")).toContainText(
+              /identity|different repository|repository has changed/i,
+            );
+            await expect(code).toHaveCount(0);
+            await expect(page.getByTestId("quick-create-deliverable-answer")).toBeVisible();
+          }
           expect(probes).toEqual([A.repoUrl]);
           return;
         }
@@ -1478,6 +1588,20 @@ test("draft adoption by an Other task cannot reuse a quick-create preview", asyn
     expect(await opened()).toEqual(expected);
     await page.keyboard.press("Escape");
     await expect(file).toHaveCount(0);
+    const preview = await page.context().newPage();
+    const other = await watchFileLinks(preview);
+    await s.client.e2e.injectChatMessage.mutate({
+      projectId: s.projectId,
+      taskId: s.taskId,
+      kind: "user",
+      text: "[draft](upload://" + id + ")",
+    });
+    await viewSharedUpload(preview, s.taskId, id);
+    await other.file.click();
+    expect(await other.opened()).toEqual(expected);
+    const refresh = preview.waitForResponse(
+      (r) => r.url().includes("upload.viewer") && r.url().includes(id),
+    );
     await openQuickCreate(page, s.projectId);
     await page.getByRole("button", { name: "Create & open" }).click();
     const adopted = page
@@ -1487,6 +1611,11 @@ test("draft adoption by an Other task cannot reuse a quick-create preview", asyn
     const task = await s.client.upload.viewer.query({ id });
     expect(task.taskId).toBeTruthy();
     expect(task.repoUrl).toBeNull();
+    expect((await refresh).ok()).toBe(true);
+    await other.file.click();
+    await expect(preview.getByText("This upload’s repository link is unavailable")).toBeVisible();
+    expect(await other.opened()).toEqual(expected);
+    await preview.close();
     const read = page.waitForResponse(
       (r) => r.url().includes("upload.viewer") && r.url().includes(id),
     );
@@ -1526,15 +1655,7 @@ async function checkOpenUpload(page: Page, s: Scenario, revoke: () => Promise<vo
   await expect(page.getByText("This upload’s repository link is unavailable")).toBeVisible();
 }
 
-test("converted coordinator badge follows a fresh pinned fetch on runtime reconnect", async ({
-  page,
-  request,
-}) => {
-  test.skip(
-    process.env.UNC_TASK_REPOSITORY_EXECUTION !== "1",
-    "Requires the isolated pinned execution lane",
-  );
-  const user = await seedUser(request, "badge");
+async function coveredScenario(page: Page, user: Seed) {
   const s = await scenario(
     page,
     user,
@@ -1553,8 +1674,7 @@ test("converted coordinator badge follows a fresh pinned fetch on runtime reconn
     },
     true,
   );
-  const { client, projectId, taskId } = s;
-  let runtime = s.runtime;
+  const { client, projectId, runtime } = s;
   try {
     await client.runtimePref.set.mutate({ projectId, runtimeId: runtime.runtimeId });
     await client.accountGitPat.create.mutate({
@@ -1564,6 +1684,25 @@ test("converted coordinator badge follows a fresh pinned fetch on runtime reconn
       access: { mode: "selected_projects", projectIds: [projectId] },
       token: await sealForAccount(client, user.organizationId, "synthetic-forge-read"),
     });
+    return s;
+  } catch (error) {
+    await runtime.close();
+    throw error;
+  }
+}
+
+test("converted coordinator badge follows a fresh pinned fetch on runtime reconnect", async ({
+  page,
+  request,
+}) => {
+  test.skip(
+    process.env.UNC_TASK_REPOSITORY_EXECUTION !== "1",
+    "Requires the isolated pinned execution lane",
+  );
+  const s = await coveredScenario(page, await seedUser(request, "badge"));
+  const { client, projectId, taskId } = s;
+  let runtime = s.runtime;
+  try {
     const agentId = String(s.agentId);
     const observe = (behind: number) =>
       runtime.sendSignal({

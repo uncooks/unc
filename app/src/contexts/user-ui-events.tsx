@@ -74,7 +74,7 @@ import {
 } from "@/lib/historical-branch-open";
 import type { TaskEntityCache, TaskCacheValue } from "@/lib/task-entity-cache";
 import type { AppRouter } from "@/server/trpc/router";
-import { invalidateUploadLinks } from "@/lib/upload-link-authority";
+import { invalidateTaskUploads, invalidateUploadLinks } from "@/lib/upload-link-authority";
 import { bumpRepositorySignal } from "@/lib/repository-signal-generation";
 
 export interface ProjectChange {
@@ -1178,6 +1178,12 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
           break;
 
         case "TaskEntityChanged":
+          if (
+            signal.fromVersion === null ||
+            signal.entity === null ||
+            signal.lazySlices.includes("taskMeta")
+          )
+            invalidateTaskUploads(signal.projectId, signal.taskId, signal.fromVersion === null);
           // Finding decision cards ride the frame's `findings` lazy slice,
           // which only a validation write names — so a title, phase, agent or
           // usage change costs nothing here.
@@ -1230,6 +1236,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
             void trackResourceRead(
               observeClientWork(
                 Promise.allSettled([
+                  refreshProjectDefault(utils, signal.projectId),
                   utils.task.repositorySetup.invalidate(
                     { projectId: signal.projectId },
                     replaceColdRead,

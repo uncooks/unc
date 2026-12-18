@@ -260,7 +260,9 @@ export interface RepositoryFileSource {
 }
 
 /** Where path-only file references open, or `inert` while they cannot open. */
-export type RepositoryFileLinks = { webUrl: string; ref: string } | "inert";
+export type RepositoryFileLinks =
+  | { webUrl: string; ref: string; isCurrent?: () => boolean }
+  | "inert";
 
 /** Whether a scoped read answered for exactly `pair`. */
 export function repositoryResponseMatches(
@@ -336,9 +338,10 @@ export function repositoryFileLinkTarget(input: {
 }
 
 export function repositoryFileUrl(
-  target: { webUrl: string; ref: string },
+  target: Exclude<RepositoryFileLinks, "inert">,
   path: string,
 ): string | null {
+  if (target.isCurrent && !target.isCurrent()) return null;
   return getRepoBlobUrl({ repoUrl: target.webUrl, ref: target.ref, path });
 }
 
