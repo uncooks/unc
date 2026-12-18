@@ -1,3 +1,6 @@
+import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
+import { retryPushId } from "@/server/engine/persisted-push";
+import { taskEffects } from "@/server/db/schema";
 import { requireRemoteSelection, currentRemoteSelection } from "@/server/git/remote-connection";
 import { legacyOriginId } from "@/server/git/legacy-authority";
 import { encryptAppSecret } from "@/server/app-secrets/aead";
@@ -301,11 +304,27 @@ describePostgres("migration runner", () => {
           insert into git_push_requests(id,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,timeout_seconds,deadline_at,completed_at,state,head_sha)
           select push,task,'legacy','runtime',coalesce(a.id,99),'https://github.com/team/legacy','github',case when push='new' then '43' else '42' end,base,'work','manual',60,now(),now(),'succeeded',repeat('a',40)
           from (values ('saved','inherited','main'),('missing','push-only','main'),('later','reset','main'),('old','conflicting','main'),('new','conflicting','main')) t(push,task,base) left join agents a on a.task_id=t.task;
+          insert into runtimes(id,account_id,name,api_key_hash,status) values('runtime','account','runtime','fixture','offline');
+          update agents set runtime_id='runtime' where task_id='inherited';
+          insert into events(id,task_id,event_type,source,payload,lifecycle_subject_kind,lifecycle_task_id)
+            values(repeat('0',26),'inherited','task_created','system','{}','task','inherited');
+          insert into task_states(task_id,lifecycle_version,cycle,phase,plan_gate,assess_mode,phase_changed_at,last_lifecycle_event_id,last_lifecycle_subject_kind)
+            values('inherited',1,1,'execute','none','none',now(),repeat('0',26),'task');
+          insert into task_effects(id,task_id,effect_kind,target,origin_cycle,payload)
+            values('push-effect','inherited','git_push','saved',1,'{"autoRetry":1,"retryOf":"saved","pushId":"${retryPushId("push-effect", 1)}"}');
+          update git_push_requests set origin='auto',owner_effect_id='push-effect',state='failed',head_sha=null,error_class='transient',send_attempts=1 where id='saved';
           update projects set default_branch='develop' where id='legacy';
           insert into git_push_requests(id,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,timeout_seconds,deadline_at,completed_at,state,head_sha)
           select 'after-edit',a.task_id,p.id,'runtime',a.id,p.repo_url,p.git_provider,p.forge_repo_id,p.default_branch,'work','manual',60,now(),now(),'succeeded',repeat('a',40)
           from agents a join projects p on p.id=a.execution_project_id where a.task_id='before';
         `);
+        await client.query(
+          `
+          insert into git_push_requests(id,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,timeout_seconds,deadline_at,completed_at,state,head_sha,send_attempts,owner_effect_id)
+          select $1,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,60,now(),now(),'succeeded',repeat('b',40),1,owner_effect_id
+          from git_push_requests where id='saved'`,
+          [retryPushId("push-effect", 1)],
+        );
         const db = drizzle({ client: appPool, relations: appRelations });
         await provisionTestAccountKeys(db, "account");
         const {
@@ -560,6 +579,27 @@ describePostgres("migration runner", () => {
         ]);
       }
       if (fixture === "populated") {
+        const { handleGitPushEffect } = await import("@/server/engine/git-push-requests");
+        const [leased] = await db
+          .update(taskEffects)
+          .set({
+            state: "leased",
+            leaseToken: randomUUID(),
+            leaseExpiresAt: new Date(Date.now() + 120000),
+          })
+          .where(eq(taskEffects.id, "push-effect"))
+          .returning();
+        if (!leased) throw Error("Missing converted retry");
+        expect(await handleGitPushEffect(withDispatchCollection(db), leased)).toMatchObject({
+          outcome: "succeeded",
+        });
+        expect(
+          (
+            await client.query(
+              "select ref_data->>'sha' sha from artifacts where task_id='inherited' and type='branch-pushed'",
+            )
+          ).rows,
+        ).toEqual([{ sha: "b".repeat(40) }]);
         await startChecks();
         expect((await requireRemoteSelection(db, ref)).anchor.integrationId).toBe("other");
         expect((await client.query("select slug from projects where id='no-git'")).rows).toEqual([

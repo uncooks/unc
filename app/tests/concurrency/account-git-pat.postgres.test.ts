@@ -1,3 +1,5 @@
+import { derivedWireCommandId } from "@/server/runtime/derived-command-id";
+import { retryPushId } from "@/server/engine/persisted-push";
 import { accountGithubAppRouter } from "@/server/trpc/routers/account-github-app";
 import { registerUserSubscriber } from "@/server/ui/user-hub";
 import { parseUserSignalJson } from "@/lib/user-event-wire";
@@ -9819,6 +9821,13 @@ describePostgres("account Git PAT authority races", () => {
     ["github", "rollover-scalar"],
     ["gitlab", "rollover-scalar"],
     ["github", "converted-landing"],
+    ["github", "converted-retry"],
+    ["github", "converted-manual"],
+    ["github", "converted-reissue"],
+    ["github", "converted-unsent"],
+    ["github", "converted-refunded"],
+    ["github", "converted-uncertain"],
+    ["github", "converted-backoff"],
     ["github", "journey-ssh"],
     ["gitlab", "journey-ssh"],
     ["github", "journey-auto"],
@@ -9920,7 +9929,13 @@ describePostgres("account Git PAT authority races", () => {
       const transport = effectiveGitRepoUrl(repoUrl);
       const { origin } = repositoryCoordinates(repoUrl);
       const journey = scenario.startsWith("journey-");
-      const landed = scenario === "converted-landing";
+      const landed = scenario.startsWith("converted-");
+      const manual = scenario === "converted-manual";
+      const backoff = scenario === "converted-backoff";
+      const retryLanding = scenario === "converted-retry" || backoff;
+      const uncertain = scenario === "converted-uncertain";
+      const frozen = scenario === "converted-refunded" || uncertain;
+      const reserved = scenario === "converted-unsent" || frozen;
       const ssh =
         scenario === "review-lost" ||
         scenario === "journey-ssh" ||
@@ -10064,6 +10079,15 @@ describePostgres("account Git PAT authority races", () => {
             );
             if (!frame.success) return;
             const { command, commandId } = frame.data;
+            if (
+              landed &&
+              (command.type === "GitPush" ||
+                command.type === "GitPushSsh" ||
+                command.type === "RenewGitPushCredential")
+            ) {
+              starts.push(command.type);
+              return;
+            }
             if (journey && (command.type === "GitPush" || command.type === "GitPushSsh")) {
               expect(command).toMatchObject({ branch: "work", repoUrl: transport });
               if (command.type === "GitPush")
@@ -10138,7 +10162,11 @@ describePostgres("account Git PAT authority races", () => {
         }
         await connect();
         if (!gh) replicas = await socketOwnerTestReplicas(socket.db, runtimeId);
-        const baseBranch = journey ? "stable/v2" : "main";
+        const baseBranch = journey
+          ? "stable/v2"
+          : landed && scenario !== "converted-landing"
+            ? "maintenance/v1"
+            : "main";
         const target = {
           projectId,
           accountId,
@@ -10188,7 +10216,13 @@ describePostgres("account Git PAT authority races", () => {
             .where(eq(projects.id, projectId));
           await db
             .update(tasks)
-            .set({ runtimeId, remoteId: null, baseBranch: null, deliveryCode: "required" })
+            .set({
+              runtimeId,
+              remoteId: null,
+              baseBranch: baseBranch === "main" ? null : baseBranch,
+              deliveryCode: "required",
+              dirty: false,
+            })
             .where(eq(tasks.id, taskId));
         }
         const verifiedOwner = {
@@ -10276,8 +10310,16 @@ describePostgres("account Git PAT authority races", () => {
           leaseToken: effect.leaseToken,
           leaseExpiresAt: new Date(Date.now() + 120000),
         };
+        const firstId = source.pushRequestId;
+        if (retryLanding) source.pushRequestId = retryPushId(effect.id, 1);
+        const initiator = "manual-initiator";
+        if (manual)
+          await db
+            .insert(users)
+            .values({ id: initiator, email: "initiator@example.org", name: "Initiator" });
         const launch = {
           pushId: source.pushRequestId,
+          ...(retryLanding ? { autoRetry: 1, retryOf: firstId } : {}),
           ...(ssh
             ? {
                 sshExecution: {
@@ -10293,7 +10335,10 @@ describePostgres("account Git PAT authority races", () => {
           .update(taskEffects)
           .set({ ...(landed ? {} : lease), payload: launch })
           .where(eq(taskEffects.id, effect.id));
-        await db.insert(gitPushRequests).values({
+        const reissued = scenario === "converted-reissue";
+        if (reissued)
+          source.pushRequestId = derivedWireCommandId(`git-push-user-reissue:${firstId}`);
+        const pushReservation = {
           id: source.pushRequestId,
           taskId,
           projectId,
@@ -10304,15 +10349,55 @@ describePostgres("account Git PAT authority races", () => {
           gitProvider: provider,
           forgeRepoId: "41",
           defaultBranch: "main",
-          origin: ssh ? "ssh" : "auto",
-          sendAttempts: 1,
+          origin: ssh ? "ssh" : manual ? "manual" : "auto",
+          actorUserId: manual ? initiator : null,
+          sendAttempts: reserved && !uncertain ? 0 : 1,
           ownerEffectId: effect.id,
           timeoutSeconds: 20,
-          deadlineAt: new Date(),
-          state: "succeeded",
-          headSha: source.headSha,
-          completedAt: new Date(),
-        });
+          deadlineAt: new Date(Date.now() + 120000),
+        } as const;
+        if (retryLanding || reissued)
+          await db.insert(gitPushRequests).values({
+            ...pushReservation,
+            id: firstId,
+            state: "failed",
+            completedAt: new Date(),
+            errorClass: reissued ? "credential_expired" : "transient",
+          });
+        if (!backoff)
+          await db.insert(gitPushRequests).values({
+            ...pushReservation,
+            ...(reissued
+              ? { credentialReissueOf: firstId, credentialReissueReason: "auth" as const }
+              : {}),
+            state: reserved ? "dispatching" : "succeeded",
+            headSha: reserved ? null : source.headSha,
+            completedAt: reserved ? null : new Date(),
+            command: frozen
+              ? {
+                  type: "GitPush",
+                  pushId: source.pushRequestId,
+                  branch: "work",
+                  repoUrl: transport,
+                  verifiedOwner,
+                  agentId: String(coord),
+                  credentialExpiresAt: null,
+                  authScheme: null,
+                  prePushHookTimeoutSecs: 20,
+                }
+              : null,
+          });
+        if (frozen)
+          await db.insert(forgeSelfOperations).values({
+            accountId,
+            taskId,
+            provider,
+            host: new URL(transport).host,
+            repoId: "41",
+            kind: "push",
+            target: "work",
+            pushRequestId: source.pushRequestId,
+          });
         if (landed) await db.transaction(convertRepositories);
         const { a, b } = initial ?? (await setupRemotes());
         await db.transaction((tx) => setDefaultProjectRemote(tx, a));
@@ -10980,6 +11065,50 @@ describePostgres("account Git PAT authority races", () => {
           vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
           const { gitPushOwnerMatches, handleGitPushEffect } =
             await import("@/server/engine/git-push-requests");
+          const [consumer] = await db
+            .update(taskEffects)
+            .set(lease)
+            .where(eq(taskEffects.id, effect.id))
+            .returning();
+          if (!consumer) throw Error("Missing push effect");
+          const restart = await env.session("resumed converted effect");
+          const consume = () =>
+            withProviderEffectDispatch(restart.db, effect, () =>
+              handleGitPushEffect(restart.db, consumer),
+            );
+          if (reserved || backoff) {
+            const dirty = async () =>
+              (await db.select().from(tasks).where(eq(tasks.id, taskId)))[0]?.dirty;
+            if (reserved && !uncertain) {
+              await db.update(agents).set({ branchName: "other" }).where(eq(agents.id, coord));
+              expect(await consume()).toMatchObject({ outcome: "compensated" });
+              expect(await dirty()).toBe(false);
+              await db.update(agents).set({ branchName: "work" }).where(eq(agents.id, coord));
+              expect(
+                await handleGitPushEffect(db, { ...consumer, leaseToken: randomUUID() }),
+              ).toMatchObject({ outcome: "lost_lease" });
+              expect(await dirty()).toBe(false);
+              expect(await loadGitPushRequest(db, source.pushRequestId)).toMatchObject({
+                state: "dispatching",
+                sendAttempts: 0,
+              });
+            }
+            expect(await consume()).toMatchObject({
+              outcome: uncertain ? "retry_scheduled" : "compensated",
+            });
+            expect(await dirty()).toBe(!uncertain && !backoff);
+            const settled = await loadGitPushRequest(db, source.pushRequestId);
+            if (backoff) expect(settled).toBeNull();
+            else
+              expect(settled).toMatchObject({
+                state: uncertain ? "awaiting_result" : "failed",
+                sendAttempts: uncertain ? 1 : 0,
+              });
+            expect(starts).toEqual([]);
+            expect(posts).toBe(0);
+            expect(await db.$count(artifacts, eq(artifacts.taskId, taskId))).toBe(0);
+            return;
+          }
           const row = await loadGitPushRequest(db, source.pushRequestId);
           if (!row) throw Error("Missing landing");
           expect(await gitPushOwnerMatches(db, row, false)).toBe(true);
@@ -10990,14 +11119,37 @@ describePostgres("account Git PAT authority races", () => {
           expect(await gitPushOwnerMatches(db, { ...row, defaultBranch: "changed" }, false)).toBe(
             false,
           );
-          const [consumer] = await db
-            .update(taskEffects)
-            .set(lease)
-            .where(eq(taskEffects.id, effect.id))
-            .returning();
-          if (!consumer) throw Error("Missing push effect");
-          const consume = () =>
-            withProviderEffectDispatch(db, effect, () => handleGitPushEffect(db, consumer));
+          if (manual) {
+            const fence = await preparePinnedFence(db, input);
+            expect((await db.transaction((tx) => lockPinnedPublication(tx, fence))).actor).toBe(
+              initiator,
+            );
+          }
+          if (retryLanding) {
+            await db
+              .update(taskEffects)
+              .set({ payload: { ...launch, retryOf: "other" } })
+              .where(eq(taskEffects.id, effect.id));
+            expect(await gitPushOwnerMatches(db, row, false)).toBe(false);
+            await db
+              .update(taskEffects)
+              .set({ payload: launch })
+              .where(eq(taskEffects.id, effect.id));
+          }
+          const newer = ulid();
+          await db.insert(gitPushRequests).values({
+            ...pushReservation,
+            id: newer,
+            origin: "manual",
+            ownerEffectId: null,
+            state: "dispatching",
+            sendAttempts: 0,
+          });
+          expect(await consume()).toMatchObject({ outcome: "compensated" });
+          expect(await db.$count(artifacts, eq(artifacts.taskId, taskId))).toBe(0);
+          const stale = await preparePinnedFence(db, input);
+          await expect(db.transaction((tx) => lockPinnedPublication(tx, stale))).rejects.toThrow();
+          await db.delete(gitPushRequests).where(eq(gitPushRequests.id, newer));
           await db.update(agents).set({ branchName: "replacement" }).where(eq(agents.id, coord));
           expect(await consume()).toMatchObject({ outcome: "compensated" });
           expect(await db.$count(artifacts, eq(artifacts.taskId, taskId))).toBe(0);

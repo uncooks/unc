@@ -1,3 +1,4 @@
+import { persistedPush } from "@/server/engine/persisted-push";
 import { derivedWireCommandId } from "@/server/runtime/derived-command-id";
 import { and, eq, sql } from "drizzle-orm";
 import { normalizeBranchName } from "@/lib/git-ref";
@@ -189,16 +190,7 @@ async function frozenSelection(
       if (r.host !== new URL(effectiveGitRepoUrl(r.repoUrl)).host) return;
       routes.push({ url: r.repoUrl, provider: r.provider, repoId: r.forgeRepoId });
     }
-    if (effect.effectKind === "git_push") {
-      const result = EFFECT_INTENT_SPECS.git_push.payloadSchema.safeParse(effect.payload);
-      if (
-        !result.success ||
-        !pushes.some(
-          (p) => p.id === result.data.pushId && (!p.ownerEffectId || p.ownerEffectId === effect.id),
-        )
-      )
-        return;
-    }
+    if (effect.effectKind === "git_push" && !persistedPush(effect, pushes)) return;
     if (effect.effectKind === "base_branch_provision") {
       const result = EFFECT_INTENT_SPECS.base_branch_provision.payloadSchema.safeParse(
         effect.payload,

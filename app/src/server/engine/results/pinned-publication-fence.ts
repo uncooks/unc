@@ -1,3 +1,4 @@
+import { legacyOriginId } from "@/server/git/legacy-authority";
 import { taskVisibleToUserSql } from "@/server/db/task-visibility";
 import { resultMemberMergeCommands, resultAttemptPublications } from "@/server/db/schema";
 import { linkedRequestNumber } from "./linked-request";
@@ -362,16 +363,20 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
     push.runtimeId !== agent.runtimeId ||
     push.projectId !== task.projectId ||
     push.headSha?.toLowerCase() !== o.headSha ||
-    push.defaultBranch !== o.baseBranch ||
     push.repoUrl !== remote.repoUrl ||
     push.gitProvider !== anchor.provider ||
     push.forgeRepoId !== anchor.forgeRepoId
   )
     return refuse();
   const { gitPushOwnerMatches, gitPushActor } = await import("../git-push-requests");
+  const converted =
+    o.producer.kind === "push" &&
+    (push.origin === "auto" || push.origin === "manual") &&
+    !(push.credentialFence && "checkout" in push.credentialFence) &&
+    remote.id === legacyOriginId(remote);
+  if (!converted && push.defaultBranch !== o.baseBranch) return refuse();
   if (
-    push.credentialFence &&
-    "checkout" in push.credentialFence &&
+    (converted || (push.credentialFence && "checkout" in push.credentialFence)) &&
     !(await gitPushOwnerMatches(tx, push, true, { historical: true }))
   )
     return refuse();
