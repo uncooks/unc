@@ -903,7 +903,7 @@ export async function handleGitlabProgressInTransaction(
 export async function applyMergeabilityStatusInTransaction(
   tx: Tx,
   project: ProjectRow,
-  initial: ArtifactRow,
+  initial: ArtifactRow & { adoptedFromHost?: string },
   status: "checking" | "mergeable" | "conflict",
   payload: MergeConflictEventPayload,
   claim?: MergeabilityClaim,
@@ -912,6 +912,9 @@ export async function applyMergeabilityStatusInTransaction(
   const source = await projectForgeSource(tx, project);
   if (!source || (payload.repository && !sameForgeSource(payload.repository, source)))
     return { ...emptyWebhookCoreResult(), outcome: "skipped" };
+  // Only the pinned request fence supplies a corroborated retained stamp.
+  const adopted = initial.adoptedFromHost;
+  const stamp = adopted ? { ...source, host: adopted } : source;
   const committed = await boundary.mutateInTransaction(tx, initial.taskId, async (ownerTx) => {
     const result: MergeabilityCoreResult = { ...emptyWebhookCoreResult(), outcome: "skipped" };
     const [artifact] = await ownerTx
@@ -922,8 +925,8 @@ export async function applyMergeabilityStatusInTransaction(
       .limit(1);
     if (
       !artifact ||
-      !project.nudgeOnMergeConflict ||
-      !authorizesPrArtifactRepository(artifact, source, payload.verifiedPr)
+      (!project.nudgeOnMergeConflict && !(adopted && status === "mergeable")) ||
+      !authorizesPrArtifactRepository(artifact, stamp, payload.verifiedPr)
     )
       return { value: result, sources: [] };
     if (claim) {
@@ -992,6 +995,7 @@ export async function applyMergeabilityStatusInTransaction(
     if (status === "conflict" && !confirmed) {
       status = "checking";
       if (
+        !adopted &&
         payload.evidence === "provider" &&
         nextEpisode &&
         typeof artifact.refData.headSha === "string"
@@ -1036,7 +1040,7 @@ export async function applyMergeabilityStatusInTransaction(
         ? await applyMergeConflictInTransaction(ownerTx, artifact, payload)
         : null;
     const next: Record<string, ArtifactRefData[string]> = {
-      ...withPrArtifactRepository(base, source),
+      ...withPrArtifactRepository(base, stamp),
       ...(nextEpisode ? { mergeabilityEpisode: { ...nextEpisode } } : {}),
       merge_conflict:
         status === "conflict" ? "true" : status === "mergeable" ? "false" : "checking",
@@ -1089,14 +1093,14 @@ export async function applyMergeabilityStatusInTransaction(
             }));
       if (event) result.publications.events.push(event);
     } else if (notice) result.publications.events.push(notice.event);
-    if (status === "checking" && (roundStarted || !payload.evidence))
+    if (!adopted && status === "checking" && (roundStarted || !payload.evidence))
       await armMergeabilityRecheck(
         ownerTx,
         artifact.id,
         claim?.now,
         typeof artifact.refData.headSha === "string" ? artifact.refData.headSha : null,
       );
-    else if (status !== "checking") await clearMergeabilityRecheck(ownerTx, artifact.id);
+    else if (adopted || status !== "checking") await clearMergeabilityRecheck(ownerTx, artifact.id);
     if (notice) {
       const state = await readTaskLifecycleState(ownerTx, artifact.taskId);
       if (!state) throw new Error("Merge conflict task state missing");

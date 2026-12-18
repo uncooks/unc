@@ -445,6 +445,7 @@ async function saveObservations(
   displaced: ReadonlySet<number> | undefined,
   missing: boolean,
   initial: boolean,
+  adopted: ReadonlySet<string>,
   provenClock: (a: Pick<Pr, "prNumber" | "refData">, id: number) => boolean,
 ) {
   const after = await proofOwners(tx, row);
@@ -484,6 +485,17 @@ async function saveObservations(
       provenClock({ prNumber: o.mr, refData: { providerId: o.requestId } }, o.clock)
     )
       p.clockId = String(o.clock);
+    if (
+      !moved &&
+      !missing &&
+      adopted.has(o.id) &&
+      w?.status === "pending" &&
+      p.clockId &&
+      sample?.mrPipelineId === p.clockId
+    ) {
+      p.status = "pending";
+      p.revision = row.demandRevision;
+    }
     if (!before && !p.status && !p.clockId && !p.pipelineId) continue;
     if (!isDeepStrictEqual(p, o.proof) || !isDeepStrictEqual(p, before)) await saveProof(tx, o, p);
   }
@@ -994,6 +1006,11 @@ export async function settlePinnedCi(
           displaced,
           missing,
           initial,
+          new Set(
+            current.owners.flatMap((owner) =>
+              owner.prs.filter((a) => a.adoptedFromHost).map((a) => a.id),
+            ),
+          ),
           (a, id) => provenMrClock(a, id, scopes ?? null),
         );
       }

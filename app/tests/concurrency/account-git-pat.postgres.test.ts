@@ -4259,10 +4259,10 @@ describePostgres("account Git PAT authority races", () => {
     });
   }
 
-  async function tickReview(db: Fixture["db"], taskId: string, now: Date) {
+  async function tickReview(db: Fixture["db"], taskId: string, now: Date, machineMode = true) {
     const { createReviewReadyNotificationJob } = await import("@/server/scheduler/due-work-jobs");
 
-    const job = createReviewReadyNotificationJob(db, true);
+    const job = createReviewReadyNotificationJob(db, machineMode);
     const item = (await job.claim(db, { now, limit: 10 })).find((t) => t.row.id === taskId);
     if (!item) throw Error("missing reviewer claim");
     const outcome = await job.run(item);
@@ -11764,6 +11764,8 @@ describePostgres("account Git PAT authority races", () => {
     ["github", "adopt"],
     ["github", "journal-adopt"],
     ["gitlab", "journal-adopt"],
+    ["gitlab", "journal-adopt-result"],
+    ["gitlab", "journal-adopt-failure"],
     ["github", "legacy"],
     ["gitlab", "http-ack"],
     ["gitlab", "refusal"],
@@ -11778,7 +11780,10 @@ describePostgres("account Git PAT authority races", () => {
     ["gitlab", "expiry"],
   ] as const)(
     "pinned publication %s: %s",
-    async (provider, scenario) => {
+    async (provider, journeyName) => {
+      const designated = journeyName === "journal-adopt-result";
+      const failedAdoption = journeyName === "journal-adopt-failure";
+      const scenario = designated || failedAdoption ? "journal-adopt" : journeyName;
       const { db } = reader;
       const gh = provider === "github";
       const ancestry = scenario === "lineage" || scenario === "negative";
@@ -12838,6 +12843,8 @@ describePostgres("account Git PAT authority races", () => {
             mergeCommitSha: (status.number === 4 ? "e" : "d").repeat(40),
           });
         }
+        let runningAdoption = false;
+        let unconfirmedConflict = false;
         let siblingFailure = 19;
         let siblingPending = false;
         let siblingReads = 0;
@@ -12911,7 +12918,7 @@ describePostgres("account Git PAT authority races", () => {
             if (op.type === "getPullRequest")
               return ack({
                 ...status,
-                mergeabilityState: status.mergeable ? "settled" : "checking",
+                mergeabilityState: status.mergeable || unconfirmedConflict ? "settled" : "checking",
               });
             if (op.type === "getPullRequestTarget")
               return ack({
@@ -12939,6 +12946,12 @@ describePostgres("account Git PAT authority races", () => {
                   excludedTagPipelineIds: ["88"],
                 });
               }
+              if (
+                scenario === "journal-adopt" &&
+                !op.pullRequestNumber &&
+                status.headSha !== source.headSha
+              )
+                return ack({ ...empty, commonPipelineIds: [], excludedTagPipelineIds: [] });
               if (survivingPush && !op.pullRequestNumber && !withdrawn) {
                 siblingReads++;
                 if (siblingPending) {
@@ -12969,7 +12982,28 @@ describePostgres("account Git PAT authority races", () => {
                   commonPipelineIds: [],
                   excludedTagPipelineIds: [],
                 });
-              const current = red ? 12 : linkedPipeline;
+              if (runningAdoption)
+                return ack({
+                  status: "ok",
+                  mrPipelineId: "13",
+                  commonPipelineIds: [],
+                  excludedTagPipelineIds: [],
+                  failedJobs: [],
+                  items: [
+                    { ...inventory(null).items[0], kind: "pipeline", id: "13", pipelineId: "13" },
+                  ],
+                  settlements: [
+                    {
+                      kind: "running",
+                      running: ["build"],
+                      progress: {
+                        pipelineId: 13,
+                        jobs: [{ key: "build", id: 13, name: "build", status: "running" }],
+                      },
+                    },
+                  ],
+                });
+              const current = red ? (failedAdoption ? 14 : 12) : linkedPipeline;
               const sample = withPush(
                 pipeline(current, current, red ? "failure" : "success"),
                 pipeline(9),
@@ -12980,7 +13014,9 @@ describePostgres("account Git PAT authority races", () => {
                 commonPipelineIds: ["9"],
                 items: [
                   ...sample.items.map((i) => ({ ...i, pipelineId: i.id })),
-                  ...(red ? [{ ...sample.items[0], kind: "job", id: "9", pipelineId: "12" }] : []),
+                  ...(red
+                    ? [{ ...sample.items[0], kind: "job", id: "9", pipelineId: String(current) }]
+                    : []),
                 ],
               });
             }
@@ -16505,25 +16541,258 @@ describePostgres("account Git PAT authority races", () => {
                 "update task_states set phase='assess',assess_mode='deliverable' where task_id=$1",
                 [taskId],
               );
+              if (designated)
+                await db.insert(resultAttemptPublications).values({
+                  id: ulid(),
+                  projectId,
+                  taskId,
+                  resultId,
+                  attemptId,
+                  primaryItemId,
+                  provider,
+                  providerPullRequestId: status.id,
+                  providerPullRequestNumber: status.number,
+                  providerPullRequestUrl: status.webUrl,
+                  baseBranch,
+                  headBranch: source.headBranch,
+                  submittedHeadSha: source.headSha,
+                  publicationCommandId: randomUUID(),
+                });
+              await db
+                .update(projects)
+                .set({ nudgeOnMergeConflict: true })
+                .where(eq(projects.id, projectId));
               const review = await observeCiView(db, taskId, projectId, accountId, actorUserId);
               expect(review.initial?.reviewChecksPending).toBe(true);
-              expect(await sidebarArtifact()).toMatchObject({ refData: { ci_build: "running" } });
+              expect((await sidebarArtifact())?.refData).not.toHaveProperty("ciRun");
               expect(await request()).toBe(true);
               machineRead = true;
+              await machine().committed(taskId);
               const { ci } = machine();
               const [head] = await db.select().from(forgeCiHeadStates);
               if (!head) throw Error("Missing adopted MR demand");
-              const claim = await ci.claim(head.id, new Date(Date.now() + 90000));
-              if (!claim) throw Error("Missing adopted MR claim");
-              expect(claim.owners).toMatchObject([{ taskId, prs: [{ id: original.id }] }]);
+              const settle = async () => {
+                const claim = await ci.claim(head.id, new Date(Date.now() + 90000));
+                if (!claim) throw Error("Missing adopted MR claim");
+                expect(claim.owners).toMatchObject([{ taskId, prs: [{ id: original.id }] }]);
+                await ci.complete(claim, await ci.run(claim));
+              };
+              if (!designated && !failedAdoption) {
+                runningAdoption = true;
+                await settle();
+                expect(await sidebarArtifact()).toMatchObject({
+                  refData: {
+                    ci_build: "running",
+                    ciRun: { pipelineId: 13 },
+                    gitlabCiProof: { status: "pending" },
+                  },
+                });
+                expect((await review.fresh())?.reviewChecksPending).toBe(true);
+                runningAdoption = false;
+                expect(await request()).toBe(true);
+              }
               const count = artifactFrames()?.length ?? 0;
-              await ci.complete(claim, await ci.run(claim));
+              await settle();
               expect(artifactFrames()?.length).toBeGreaterThan(count);
+              const pollMr = async () => {
+                await writer.query(
+                  "update integration_inbox_deliveries set due_at='2001-01-01' where status='pending' and task_id=$1",
+                  [taskId],
+                );
+                await machine().drain();
+              };
+              const work = () =>
+                writer.query(
+                  "select payload->>'sha' sha,access_target#>>'{frozen,status}' status from integration_inbox where task_id=$1 and connection_key='forge_machine:request:v1' order by created_at",
+                  [taskId],
+                );
+              const notices = () =>
+                writer.query("select id from user_notifications where subject_ref=$1", [
+                  "review:" + taskId,
+                ]);
+              const { maybeNotifyTaskReview } = await import("@/server/engine/review-notify");
+              const future = new Date(Date.now() + 86400000);
+              const direct = () => maybeNotifyTaskReview(db, taskId, future);
+              const tick = async (mode: boolean) => {
+                await db
+                  .update(tasks)
+                  .set({ reviewNotifyDueAt: new Date(0) })
+                  .where(eq(tasks.id, taskId));
+                return tickReview(db, taskId, future, mode);
+              };
+              status.mergeable = false;
+              unconfirmedConflict = true;
+              await pollMr();
+              expect(await work()).toEqual([{ sha: source.headSha, status: "conflict" }]);
+              expect(await direct()).toBe(false);
+              expect(
+                await db
+                  .select()
+                  .from(taskEffects)
+                  .where(eq(taskEffects.effectKind, "repository_mergeability_probe")),
+              ).toHaveLength(0);
+              unconfirmedConflict = false;
+              await pollMr();
+              expect(await work()).toEqual([{ sha: source.headSha, status: "checking" }]);
+              expect(await sidebarArtifact()).toMatchObject({
+                mergeabilityNextCheckAt: null,
+                refData: { merge_conflict: "checking" },
+              });
+              expect(await direct()).toBe(false);
+              for (const mode of [false, true]) expect(await tick(mode)).toHaveProperty("next");
+              expect(await notices()).toHaveLength(0);
+              if (designated)
+                await db
+                  .update(projects)
+                  .set({ nudgeOnMergeConflict: false })
+                  .where(eq(projects.id, projectId));
+              status.mergeable = true;
+              await pollMr();
+              expect(await work()).toEqual([{ sha: source.headSha, status: "mergeable" }]);
               expect(await review.fresh()).toMatchObject({
                 reviewChecksPending: false,
                 ciOutcomeHandoff: null,
               });
-              expect(review.frames.some((f) => f.entity?.reviewChecksPending === false)).toBe(true);
+              if (!designated)
+                expect(review.frames.some((f) => f.entity?.reviewChecksPending === false)).toBe(
+                  true,
+                );
+              const hidden = async () => {
+                const shown = await sidebarArtifact();
+                expect(shown).toMatchObject({
+                  id: original.id,
+                  prUrl: original.prUrl,
+                  refData: { headBranch: source.headBranch },
+                });
+                for (const key of ["ci_build", "ciRun", "gitlabCiScope"])
+                  expect(shown?.refData).not.toHaveProperty(key);
+                expect((await review.fresh())?.reviewChecksPending).toBe(true);
+              };
+              const { ciHandoffTaskIds, ciHandoffTaskIdsForHeads } =
+                await import("@/server/integrations/forge/ci-handoff");
+              if (failedAdoption) {
+                const { anchor } = await preparePinnedFence(db, input);
+                await enableCiAutomation({
+                  projectId,
+                  remoteId: b.id,
+                  host: repository.host,
+                  provider,
+                  connectionKey: "gitlab_bot:" + anchor.integrationId,
+                });
+                red = true;
+                expect(await request()).toBe(true);
+                await settle();
+                const { deferredPendingInputTargets } =
+                  await import("@/server/task-state/effects/deferred-dispatch");
+                const drains = new Set<number>();
+                await deferredPendingInputTargets.run(drains, () => machine().drain());
+                expect([...drains]).toEqual([coord]);
+                const queued = async () =>
+                  (await db.select().from(pendingAgentInputs)).filter(
+                    (i) => i.integrationDeliveryId,
+                  );
+                const inputs = await queued();
+                expect(inputs).toHaveLength(1);
+                const inputRow = inputs[0];
+                if (!inputRow) throw Error("missing handoff");
+                const sends: string[] = [];
+                const sent = await dispatchMachineInput(
+                  {
+                    db,
+                    taskId,
+                    connect: async () => {
+                      const peer = await createTestRuntime(db, { accountId });
+                      await connectTestRuntime(db, peer.runtimeId, {
+                        session: registerStubRuntimeSocket(peer.runtimeId, [...PINNED_GITLAB_CI]),
+                      });
+                      return peer.runtimeId;
+                    },
+                  },
+                  inputRow,
+                  undefined,
+                  false,
+                  sends,
+                );
+                const guard = sent?.dispatchGuard;
+                if (guard?.kind !== "integration_input" || guard.attempt?.phase !== "possible_send")
+                  throw Error("missing send");
+                expect(sends).toHaveLength(1);
+                await coverage(false);
+                expect((await sidebarArtifact())?.refData).not.toHaveProperty("ciRun");
+                expect((await review.fresh())?.ciOutcomeHandoff?.stage).toBe("sending");
+                const { settleTransportReceipt } = await import("@/server/engine/input-transport");
+                const attempt = guard.attempt;
+                await db.transaction((tx) =>
+                  settleTransportReceipt(tx, { ...attempt, verdict: "started" }),
+                );
+                expect(await queued()).toEqual([]);
+                expect((await review.fresh())?.ciOutcomeHandoff).toBeNull();
+                await machine().drain();
+                expect(sends).toHaveLength(1);
+                expect(await notices()).toHaveLength(0);
+                return;
+              }
+              await coverage(false);
+              await hidden();
+              expect(await direct()).toBe(false);
+              await coverage(true);
+              await change({ repoId: "42" });
+              await hidden();
+              expect(await direct()).toBe(false);
+              expect(await ciHandoffTaskIdsForHeads(db, [head.id])).toEqual([]);
+              const [passed] = await db
+                .select()
+                .from(artifacts)
+                .where(eq(artifacts.id, original.id));
+              if (!passed) throw Error("missing historical MR");
+              await db
+                .update(artifacts)
+                .set({
+                  refData: {
+                    ...passed.refData,
+                    ci_build: "failure",
+                    gitlabCiScope: { status: "failure", failures: ["build"] },
+                  },
+                })
+                .where(eq(artifacts.id, original.id));
+              const otherHead = {
+                ...head,
+                id: randomUUID(),
+                host: legacy.host,
+                dueAt: new Date(),
+                terminalDemand: true,
+              };
+              await db.insert(forgeCiHeadStates).values(otherHead);
+              const inert = async () => {
+                expect(await ciHandoffTaskIds(db, otherHead)).toEqual([]);
+                expect(await ciHandoffTaskIdsForHeads(db, [otherHead.id])).toEqual([]);
+                expect((await review.fresh())?.ciOutcomeHandoff).toBeNull();
+                expect(await notices()).toHaveLength(0);
+              };
+              await inert();
+              await db
+                .update(projects)
+                .set({ repoUrl: null, gitProvider: null, forgeRepoId: null, defaultBranch: null })
+                .where(eq(projects.id, projectId));
+              await db.update(tasks).set({ remoteId: null }).where(eq(tasks.id, taskId));
+              await inert();
+              expect(await sidebarArtifact()).toMatchObject({
+                id: original.id,
+                prUrl: original.prUrl,
+              });
+              expect((await sidebarArtifact())?.refData).not.toHaveProperty("ciRun");
+              expect(await direct()).toBe(false);
+              await db.update(tasks).set({ remoteId: b.id }).where(eq(tasks.id, taskId));
+              await db.delete(forgeCiHeadStates).where(eq(forgeCiHeadStates.id, otherHead.id));
+              await db
+                .update(artifacts)
+                .set({ refData: passed.refData })
+                .where(eq(artifacts.id, original.id));
+              await change({ repoId: staged.repoId });
+              if (designated) await tick(true);
+              else expect(await direct()).toBe(true);
+              expect(await direct()).toBe(false);
+              expect(await notices()).toHaveLength(1);
               expect(await sidebarArtifact()).toMatchObject({
                 id: original.id,
                 refData: {
@@ -16540,10 +16809,17 @@ describePostgres("account Git PAT authority races", () => {
                   refData: { repository: { host: legacy.host }, ci_build: "success" },
                 },
               ]);
-              const { ciHandoffTaskIds, ciHandoffTaskIdsForHeads } =
-                await import("@/server/integrations/forge/ci-handoff");
               expect(await ciHandoffTaskIdsForHeads(db, [head.id])).toEqual([taskId]);
               expect(await ciHandoffTaskIds(db, { ...head, host: legacy.host })).toEqual([]);
+              if (designated) {
+                status.targetBranch = "elsewhere";
+                await pollMr();
+                expect(await sidebarArtifact()).toMatchObject({
+                  refData: { providerTargetBranch: "elsewhere" },
+                });
+                await hidden();
+                return;
+              }
               await db
                 .update(artifacts)
                 .set({
@@ -16554,6 +16830,17 @@ describePostgres("account Git PAT authority races", () => {
               const handoff = { headSha: source.headSha, stage: "preparing" };
               expect((await review.fresh())?.ciOutcomeHandoff).toEqual(handoff);
               expect(review.frames.at(-1)?.entity?.ciOutcomeHandoff).toEqual(handoff);
+              status.headSha = "d".repeat(40);
+              await settle();
+              expect(
+                await db.select().from(artifacts).where(eq(artifacts.id, original.id)),
+              ).toMatchObject([{ refData: { gitlabCiProof: { status: "displaced" } } }]);
+              await hidden();
+              await pollMr();
+              expect(await work()).toMatchObject([{ status: "advanced" }, { sha: status.headSha }]);
+              expect(await sidebarArtifact()).toMatchObject({
+                refData: { headSha: status.headSha },
+              });
             }
           }
           if (adopt) {

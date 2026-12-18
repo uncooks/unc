@@ -43,7 +43,12 @@ import {
   applyMergeabilityStatusInTransaction,
   updateWebhookArtifactInTransaction,
 } from "./artifact-state";
-import { ciReaderAuthority, lockedCiTask, pinnedSource } from "./ci-pinned-owners";
+import {
+  ciArtifactSource,
+  ciReaderAuthority,
+  lockedCiTask,
+  pinnedSource,
+} from "./ci-pinned-owners";
 import { insertMachineWork, MACHINE_MODE, REQUEST_KEY } from "./machine-inbox";
 import { assertRequest, requestSchema, requestsFor, type RequestProof } from "./request-fence";
 
@@ -375,7 +380,7 @@ export async function pollRequest(db: AppDb, id: string) {
             providerTargetBranch: status.targetBranch,
           }),
           undefined,
-          source,
+          ciArtifactSource(current.owner.pin, artifact),
         );
         // Retire this head only with durable work for the adopted head. A merge
         // between polls needs a new exact request fence, never S's designation.
@@ -398,7 +403,7 @@ export async function pollRequest(db: AppDb, id: string) {
             "poll-base:" + id + ":" + claim.token,
             (data) => ({ ...data, providerTargetBranch: status.targetBranch }),
             undefined,
-            source,
+            ciArtifactSource(current.owner.pin, artifact),
           );
       } else if (!advanced && status.state !== "open") {
         const at = status.state === "merged" ? status.mergedAt : status.closedAt;

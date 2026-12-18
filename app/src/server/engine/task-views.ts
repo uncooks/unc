@@ -1,6 +1,11 @@
 import { taskPinColumns, taskLinkMetadata } from "@/server/git/task-repository-metadata";
 import { isJsonObject } from "@/lib/json-value";
-import { adoptedGitlabMrHostSql } from "./results/pinned-pr-key";
+import { isCiRefDataKey } from "@/lib/ci-status";
+import {
+  adoptedProgressSql,
+  retainedGitlabMrSql,
+  adoptedGitlabMrHostSql,
+} from "./results/pinned-pr-key";
 import {
   mountedMetadataMode,
   projectRepositoryMetadata,
@@ -446,13 +451,19 @@ export async function resolveArtifacts(db: AppDb | Tx, taskId: string, viewerUse
     .select({
       ...getColumns(artifacts),
       adoptedHost: adoptedGitlabMrHostSql(sql`artifacts`),
+      showCi: sql<boolean | null>`CASE WHEN ${retainedGitlabMrSql(sql`artifacts`)}
+        THEN ${adoptedProgressSql(sql`artifacts`)} ELSE null END`,
       refData: sql<ArtifactRefData>`${artifacts.refData} - 'changedFiles'`,
     })
     .from(artifacts)
     .where(eq(artifacts.taskId, taskId))
     .orderBy(desc(artifacts.createdAt));
-  const rows = stored.map(({ adoptedHost, ...row }): typeof artifacts.$inferSelect => {
+  const rows = stored.map(({ adoptedHost, showCi, ...row }): typeof artifacts.$inferSelect => {
     const source = row.refData.repository;
+    if (showCi !== null && (!showCi || !adoptedHost))
+      row.refData = Object.fromEntries(
+        Object.entries(row.refData).filter(([key]) => !isCiRefDataKey(key)),
+      );
     if (!adoptedHost || !source || !isJsonObject(source)) return row;
     return { ...row, refData: { ...row.refData, repository: { ...source, host: adoptedHost } } };
   });
