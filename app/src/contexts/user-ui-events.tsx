@@ -783,7 +783,7 @@ export async function reconcileActiveTaskSearches(
   const searches = queryClient.getQueryCache().findAll({
     queryKey: SEARCH_EVERYTHING_QUERY_PATH_HEAD,
   });
-  await Promise.all(
+  await Promise.allSettled(
     searches.map(async (query) => {
       if (!query.isActive()) return;
       const input = searchInputFromQueryKey(query.queryKey);
@@ -833,7 +833,7 @@ export async function reconcileTaskListSignal(
   utils: TaskListSignalUtils,
   projectId: string,
 ): Promise<void> {
-  await Promise.all([
+  await Promise.allSettled([
     utils.task.sidebarSources.invalidate({ projectId }),
     // A parent-side change can move Done rows and counts in other projects.
     invalidateListedProjectDoneReads(queryClient),
@@ -1134,15 +1134,15 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
           break;
 
         case "taskListChanged":
-          // The preceding entity frame already updates task.list membership.
+          // Visible tasks have a preceding entity frame for task.list membership.
           // Counts and done rows remain durable envelopes, while search needs
           // a task-group-only refresh for ranking and text membership. Run
           // signals in arrival order instead of merging separate versions in
           // the coarse 200 ms invalidation window.
           taskListReconcileRef.current = taskListReconcileRef.current
-            .catch(() => undefined)
-            .then(() => reconcileTaskListSignal(queryClient, utils, signal.projectId));
-          void observeClientWork(taskListReconcileRef.current).catch(() => undefined);
+            .then(() => reconcileTaskListSignal(queryClient, utils, signal.projectId))
+            .catch(() => undefined);
+          void trackResourceRead(observeClientWork(taskListReconcileRef.current));
           // The "Tasks" setup step counts non-Manager tasks.
           void utils.project.managerHome.invalidate({ projectId: signal.projectId });
           break;

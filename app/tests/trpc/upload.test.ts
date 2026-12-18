@@ -257,13 +257,42 @@ describe("uploadRouter", () => {
         return id;
       };
       const secret = await insert("secret.png");
-      await db.update(tasks).set({ kind: "manager" }).where(eq(tasks.id, s.taskId));
+      const remote = await db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          projectId: s.projectId,
+          accountId: s.accountId,
+          name: "private",
+          forgeRepoId: "11",
+          state: "attached",
+          origin: "https://github.com",
+          gitProvider: "github",
+          repoUrl: "https://github.com/o/private",
+          defaultBranch: "main",
+        }),
+      );
+      await db
+        .update(tasks)
+        .set({ kind: "manager", remoteId: remote.id, baseBranch: "private-base" })
+        .where(eq(tasks.id, s.taskId));
 
       const listInput = { projectId: s.projectId, taskId: s.taskId };
       expect(await teammate.list(listInput)).toEqual([]);
       expect((await creator.list(listInput)).map((row) => row.filename)).toEqual(["secret.png"]);
       // Produced and handed-off files stay project-visible.
-      expect(await teammate.viewer({ id: secret })).toMatchObject({ id: secret });
+      expect(await creator.viewer({ id: secret })).toMatchObject({
+        taskId: s.taskId,
+        repoUrl: remote.repoUrl,
+        defaultBranch: "private-base",
+      });
+      expect(await teammate.viewer({ id: secret })).toMatchObject({
+        id: secret,
+        filename: "secret.png",
+        taskId: null,
+        isDraft: false,
+        baseBranch: null,
+        repoUrl: null,
+        defaultBranch: null,
+      });
       await expect(teammate.delete({ id: secret })).rejects.toThrow("Upload not found");
       expect(await db.select().from(uploads).where(eq(uploads.id, secret))).toHaveLength(1);
       expect(await creator.delete({ id: secret })).toEqual({ ok: true });

@@ -102,13 +102,7 @@ interface Scenario {
   fixture: Client["e2e"]["historicalBranchFixture"]["mutate"];
 }
 
-/** A fresh project and task, pinned to A, with a working coordinator. */
-async function scenario(
-  page: Page,
-  seed: Seed,
-  forge?: FakeProviderOpResults,
-  converted = false,
-): Promise<Scenario> {
+async function projectScenario(page: Page, seed: Seed, forge?: FakeProviderOpResults) {
   await loginViaApi(page, seed);
   const origin = baseURL();
   const cookieHeader = (await page.context().cookies())
@@ -191,6 +185,31 @@ async function scenario(
   });
   const fixture = (input: Parameters<Scenario["fixture"]>[0]) =>
     client.e2e.historicalBranchFixture.mutate(input);
+  return {
+    client,
+    project,
+    task,
+    workflow,
+    agent,
+    runtime,
+    fixture,
+    created,
+    origin,
+    incarnation,
+    projectId: project.id,
+    taskId: task.id,
+  };
+}
+
+/** A fresh project and task, pinned to A, with a working coordinator. */
+async function scenario(
+  page: Page,
+  seed: Seed,
+  forge?: FakeProviderOpResults,
+  converted = false,
+): Promise<Scenario> {
+  const { client, project, task, workflow, agent, runtime, fixture, created, origin, incarnation } =
+    await projectScenario(page, seed, forge);
   const pinned = await fixture({
     kind: "pin",
     saveBase: converted,
@@ -1452,12 +1471,17 @@ for (const mobile of [false, true]) {
   });
 }
 
-async function shareMarkdown(page: Page, s: Scenario, ownerTaskId: string, name: string) {
+async function shareMarkdown(
+  page: Page,
+  s: Pick<Scenario, "projectId" | "taskId" | "client">,
+  owner: string | { draftId: string },
+  name: string,
+) {
   const { projectId, taskId } = s;
   const response = await page.request.post(baseURL() + "/api/upload", {
     multipart: {
       projectId,
-      taskId: ownerTaskId,
+      ...(typeof owner === "string" ? { taskId: owner } : owner),
       file: {
         name,
         mimeType: "text/markdown",
@@ -1484,12 +1508,47 @@ async function viewSharedUpload(page: Page, taskId: string, id: string) {
     .click();
 }
 
+async function loginTeammate(client: Client, peer: BrowserContext) {
+  const suffix = uniqueSuffix();
+  const email = "peer-" + suffix + "@example.com";
+  await client.e2e.seedCollidingGitEmailMember.mutate({
+    email,
+    handle: "peer" + suffix,
+    gitEmail: "git-" + email,
+  });
+  const reader = await peer.newPage();
+  await loginViaApi(reader, { email, password: "password12345" });
+  const teammate = createTrpcClient(
+    baseURL(),
+    (await peer.cookies()).map((c) => c.name + "=" + c.value).join("; "),
+  );
+  return { reader, teammate };
+}
+
+function userFrames(reader: Page) {
+  const frames: string[] = [];
+  reader.on("websocket", (socket) => {
+    if (new URL(socket.url()).pathname === "/ws/user")
+      socket.on("framereceived", ({ payload }) => frames.push(String(payload)));
+  });
+  return frames;
+}
+
+function hasListNotice(frames: string[], projectId: string) {
+  return frames.some((frame) => {
+    const signal = parseUserSignalJson(frame);
+    return signal?.type === "taskListChanged" && signal.projectId === projectId;
+  });
+}
+
 test("shared Markdown renders without access to the private manager task", async ({
   page,
   request,
   browser,
 }) => {
-  const s = await scenario(page, await seedUser(request, "shared"));
+  const seed = await seedUser(request, "shared");
+  const s = await scenario(page, seed);
+  const release = Promise.withResolvers<undefined>();
   const peer = await browser.newContext({ baseURL: baseURL() });
   try {
     const { projectId, client } = s;
@@ -1499,30 +1558,44 @@ test("shared Markdown renders without access to the private manager task", async
       commandId: crypto.randomUUID(),
     });
     const id = await shareMarkdown(page, s, manager.taskId, "notes.md");
-    const suffix = uniqueSuffix();
-    const email = "peer-" + suffix + "@example.com";
-    await client.e2e.seedCollidingGitEmailMember.mutate({
-      email,
-      handle: "peer" + suffix,
-      gitEmail: "git-" + email,
-    });
-    const reader = await peer.newPage();
-    await loginViaApi(reader, { email, password: "password12345" });
-    const teammate = createTrpcClient(
-      baseURL(),
-      (await peer.cookies()).map((c) => c.name + "=" + c.value).join("; "),
-    );
+    const { reader, teammate } = await loginTeammate(client, peer);
     await expect(
       teammate.task.taskMetaSlice.query({ projectId, taskId: manager.taskId }),
     ).rejects.toMatchObject({ data: { code: "NOT_FOUND" } });
     expect(await teammate.upload.viewer.query({ id })).toMatchObject({
       type: "markdown",
-      taskId: manager.taskId,
+      taskId: null,
+      isDraft: false,
+    });
+    const other = await client.project.createForAccount.mutate({
+      accountId: seed.organizationId,
+      slug: "other-" + uniqueSuffix(),
+    });
+    if (!other) throw new Error("Missing second project");
+    const frames = userFrames(reader);
+    const held = Promise.withResolvers<undefined>();
+    let reads = 0;
+    await reader.route("**/api/trpc/*upload.viewer**", async (route) => {
+      reads++;
+      const response = await route.fetch();
+      held.resolve(undefined);
+      await release.promise;
+      await route.fulfill({ response }).catch(() => undefined);
     });
     await viewSharedUpload(reader, s.taskId, id);
+    await held.promise;
+    await client.task.createManager.mutate({
+      projectId: other.id,
+      brief: "Unrelated",
+      commandId: crypto.randomUUID(),
+    });
+    await expect.poll(() => hasListNotice(frames, other.id)).toBe(true);
+    release.resolve(undefined);
     await expect(reader.getByText("Shared notes with", { exact: false })).toBeVisible();
     await expect(reader.locator('a[href="file://README.md"]')).toBeVisible();
+    expect(reads).toBe(1);
   } finally {
+    release.resolve(undefined);
     await peer.close();
     await s.runtime.close();
   }
@@ -1554,6 +1627,114 @@ async function watchFileLinks(page: Page) {
   const file = page.locator('a[href="file://README.md"]');
   const opened = () => page.evaluate(() => Reflect.get(window, "__openedUrls") as string[]);
   return { file, opened };
+}
+
+for (const mode of ["legacy", "converted", "delayed first reply"]) {
+  test(
+    "private Manager adoption revokes a shared draft: " + mode,
+    async ({ page, request, browser }) => {
+      test.setTimeout(60000);
+      const s = await projectScenario(page, await seedUser(request, "adopt"));
+      const peer = await browser.newContext({ baseURL: baseURL() });
+      const release = Promise.withResolvers<undefined>();
+      const releaseFirst = Promise.withResolvers<undefined>();
+      try {
+        const { client, projectId, fixture } = s;
+        const converted = mode === "converted";
+        const delayFirst = mode === "delayed first reply";
+        if (converted)
+          await fixture({ kind: "sibling-default", projectId, ...SIBLING, convert: true });
+        const legacy = { repoUrl: "https://github.com/torvalds/linux", defaultBranch: "master" };
+        const attached = { repoUrl: SIBLING.repoUrl, defaultBranch: "new-base" };
+        expect(await fixture({ kind: "shape", projectId })).toEqual(
+          converted
+            ? {
+                repoUrl: null,
+                defaultBranch: null,
+                remotes: [{ ...attached, isDefault: true, state: "attached" }],
+              }
+            : { ...legacy, remotes: [] },
+        );
+        const draftId = crypto.randomUUID();
+        const id = await shareMarkdown(page, s, { draftId }, "draft.md");
+        const { reader, teammate } = await loginTeammate(client, peer);
+        const frames = userFrames(reader);
+        const { file, opened } = await watchFileLinks(reader);
+        const initial = converted ? attached : legacy;
+        const destination = initial.repoUrl + "/blob/" + initial.defaultBranch + "/README.md";
+        const expected = delayFirst ? [] : [destination];
+        const first = Promise.withResolvers<string>();
+        const held = Promise.withResolvers<string>();
+        let reads = 0;
+        await reader.route("**/api/trpc/*upload.viewer**", async (route) => {
+          const index = reads++;
+          const response = await route.fetch();
+          if (index === 0) {
+            first.resolve(await response.text());
+            if (delayFirst) await releaseFirst.promise;
+          } else {
+            held.resolve(await response.text());
+            await release.promise;
+          }
+          await route.fulfill({ response }).catch(() => undefined);
+        });
+        await viewSharedUpload(reader, s.taskId, id);
+        expect(await first.promise).toContain(initial.repoUrl);
+        const open = async () => {
+          await file.click();
+          return opened();
+        };
+        if (!delayFirst) await expect.poll(open).toEqual(expected);
+        frames.length = 0;
+        const title = "Private notes " + uniqueSuffix();
+        const manager = await client.task.createManager.mutate({
+          projectId,
+          draftId,
+          commandId: crypto.randomUUID(),
+          brief: title + "\n\n[draft](upload://" + id + ")",
+        });
+        await expect.poll(() => hasListNotice(frames, projectId)).toBe(true);
+        if (delayFirst) expect(reads).toBe(1);
+        releaseFirst.resolve(undefined);
+        const body = await held.promise;
+        expect(body).not.toContain(manager.taskId);
+        expect(body).not.toContain(title);
+        expect(body).not.toContain(initial.repoUrl);
+        expect(await open()).toEqual(expected);
+        await expect(
+          reader.getByText("This upload’s repository link is unavailable").first(),
+        ).toBeVisible();
+        const refreshed = reader.waitForResponse(
+          (r) => r.url().includes("upload.viewer") && r.url().includes(id),
+        );
+        release.resolve(undefined);
+        expect((await refreshed).ok()).toBe(true);
+        await expect(
+          teammate.task.taskMetaSlice.query({ projectId, taskId: manager.taskId }),
+        ).rejects.toMatchObject({ data: { code: "NOT_FOUND" } });
+        expect(await client.upload.viewer.query({ id })).toMatchObject({
+          taskId: manager.taskId,
+          isDraft: false,
+        });
+        expect(await teammate.upload.viewer.query({ id })).toMatchObject({
+          taskId: null,
+          isDraft: false,
+          baseBranch: null,
+          repoUrl: null,
+          defaultBranch: null,
+        });
+        await expect(reader.getByText("Shared notes with", { exact: false })).toBeVisible();
+        expect(await open()).toEqual(expected);
+        expect(frames.join("")).not.toContain(manager.taskId);
+        expect(frames.join("")).not.toContain(title);
+      } finally {
+        releaseFirst.resolve(undefined);
+        release.resolve(undefined);
+        await peer.close();
+        await s.runtime.close();
+      }
+    },
+  );
 }
 
 test("draft adoption by an Other task cannot reuse a quick-create preview", async ({

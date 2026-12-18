@@ -20,7 +20,7 @@ import {
   onClientCacheReset,
 } from "@/lib/client-cache/generation";
 import { handlePolicyClose } from "@/lib/auth-redirect";
-import { setUploadSocket } from "@/lib/upload-link-authority";
+import { invalidateDraftUploads, setUploadSocket } from "@/lib/upload-link-authority";
 import { setHistoricalCommitSocket } from "@/lib/historical-branch-open";
 import {
   KEEPALIVE_SILENCE_TOLERANCE_MS,
@@ -128,9 +128,11 @@ export function useUserUiEvents(
     });
 
     const deferredRecovery = new Map<string, MalformedTaskCardScope>();
+    const deferredLists = new Set<string>();
     let needsResync = false;
     const stopReset = onClientCacheReset(() => {
       deferredRecovery.clear();
+      deferredLists.clear();
       needsResync = false;
     });
     const resync = () => {
@@ -139,6 +141,7 @@ export function useUserUiEvents(
         needsResync = true;
         return;
       }
+      deferredLists.clear();
       needsResync = false;
       const work = onResyncRef.current?.();
       if (work) void sync.track(work);
@@ -153,13 +156,14 @@ export function useUserUiEvents(
     };
     const dispatchVisible = (signal: UserSignal) => {
       if (!active || !isClientCacheGeneration(generation)) return;
+      if (signal.type === "taskListChanged") invalidateDraftUploads(signal.projectId);
       if (document.visibilityState === "hidden") {
         if (signal.type === "taskCardChanged") {
           recover({ projectId: signal.projectId, taskId: signal.taskId });
           return;
         }
         if (signal.type === "taskListChanged") {
-          needsResync = true;
+          deferredLists.add(signal.projectId);
           return;
         }
       }
@@ -250,8 +254,6 @@ export function useUserUiEvents(
           ),
         );
       }
-      const visibleWork = onVisibleRef.current?.();
-      if (visibleWork) void sync.track(visibleWork);
       deferredRecovery.clear();
       const msSinceLastFrame = Date.now() - channel.lastFrameAt();
       if (
@@ -260,7 +262,13 @@ export function useUserUiEvents(
         channel.forceReconnect();
       } else if (needsResync) {
         resync();
+      } else {
+        for (const projectId of deferredLists)
+          dispatchRef.current({ type: "taskListChanged", projectId });
+        deferredLists.clear();
       }
+      const visibleWork = onVisibleRef.current?.();
+      if (visibleWork) void sync.track(visibleWork);
     };
 
     const onOnline = () => {

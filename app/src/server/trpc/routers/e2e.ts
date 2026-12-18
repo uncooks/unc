@@ -5759,6 +5759,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
   historicalBranchFixture: protectedProcedure
     .input(
       z.discriminatedUnion("kind", [
+        z.strictObject({ kind: z.literal("shape"), projectId: z.string().min(1) }),
         z.strictObject({
           kind: z.literal("pin"),
           saveBase: z.boolean().optional(),
@@ -5831,6 +5832,18 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       };
 
       switch (input.kind) {
+        case "shape": {
+          const remotes = await ctx.db
+            .select({
+              state: projectGitRemotes.state,
+              isDefault: projectGitRemotes.isDefault,
+              repoUrl: projectGitRemotes.repoUrl,
+              defaultBranch: projectGitRemotes.defaultBranch,
+            })
+            .from(projectGitRemotes)
+            .where(eq(projectGitRemotes.projectId, project.id));
+          return { repoUrl: project.repoUrl, defaultBranch: project.defaultBranch, remotes };
+        }
         case "pin": {
           await ownedTask(input.taskId);
           const remoteId = await ctx.db.transaction(async (tx) => {

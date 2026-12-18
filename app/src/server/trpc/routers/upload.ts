@@ -20,7 +20,7 @@ import { taskRepositoryFromRemote, TaskRepositoryUnavailable } from "@/server/gi
 import { remoteWebUrl } from "@/server/trpc/task-repository-read";
 import { getProjectForUser } from "@/server/trpc/access";
 import { projectAccessSql } from "@/server/db/normal-work-authority";
-import { uploadTaskVisibleToUserSql } from "@/server/db/task-visibility";
+import { taskVisibleToUserSql, uploadTaskVisibleToUserSql } from "@/server/db/task-visibility";
 import { deleteUploads } from "@/server/storage/uploads";
 import { protectedProcedure, router } from "@/server/trpc/init";
 
@@ -49,7 +49,7 @@ export const uploadRouter = router({
               filename: uploads.filename,
               mimeType: uploads.mimeType,
               projectId: uploads.projectId,
-              taskId: uploads.taskId,
+              isDraft: sql<boolean>`${uploads.taskId} is null`,
               task: {
                 id: tasks.id,
                 projectId: tasks.projectId,
@@ -72,17 +72,22 @@ export const uploadRouter = router({
             )
             .leftJoin(
               tasks,
-              and(eq(tasks.id, uploads.taskId), eq(tasks.projectId, uploads.projectId)),
+              and(
+                eq(tasks.id, uploads.taskId),
+                eq(tasks.projectId, uploads.projectId),
+                taskVisibleToUserSql(ctx.session.user.id),
+              ),
             )
             .where(and(eq(uploads.id, input.id), projectAccessSql(uploads.projectId)))
             .limit(1);
           if (!record) throw new TRPCError({ code: "NOT_FOUND", message: "Upload not found" });
-          const { task, accountId, ...file } = record;
+          const { task, accountId, ...upload } = record;
+          const file = { ...upload, taskId: task?.id ?? null };
           const baseBranch = task?.baseBranch ?? null;
           const inert = { ...file, baseBranch, repoUrl: null, defaultBranch: baseBranch };
           // A file can be shared within the project even when its task is private.
           // Never replace a missing task pin with a project default.
-          if (file.taskId === null) {
+          if (file.isDraft) {
             const metadata = (
               await projectRepositoryMetadata(tx, [file.projectId], mountedMetadataMode)
             ).get(file.projectId);

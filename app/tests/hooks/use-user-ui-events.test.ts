@@ -237,12 +237,14 @@ describe("user socket visibility catch-up", () => {
     f.visible();
     await settle();
     expect(f.recover).toHaveBeenCalledExactlyOnceWith({ projectId: "p", taskId: "t" });
-    expect(f.resync).toHaveBeenCalledOnce();
+    expect(f.dispatch).toHaveBeenCalledExactlyOnceWith({ type: "taskListChanged", projectId: "p" });
+    expect(f.resync).not.toHaveBeenCalled();
     expect(mocks.reconnect).not.toHaveBeenCalled();
     f.visible();
     await settle();
     expect(f.recover).toHaveBeenCalledOnce();
-    expect(f.resync).toHaveBeenCalledOnce();
+    expect(f.dispatch).toHaveBeenCalledOnce();
+    expect(f.resync).not.toHaveBeenCalled();
   });
 
   it("routes entity frames to the shared coalescer even while hidden", () => {
@@ -323,6 +325,7 @@ describe("connection edge during visibility catch-up", () => {
     const entity = taskEntityFixture(scope.taskId, { version: 3 });
     const cache = new TaskEntityCache();
     cache.hydrateEntity(scope.taskId, entity);
+    const failedSearch = vi.fn();
     const fetchedEntity = vi.fn(() => ({ ...entity, version: 4 }));
     const client = createTRPCClient<AppRouter>({
       links: [
@@ -352,6 +355,7 @@ describe("connection edge during visibility catch-up", () => {
                 observer.complete();
                 return;
               }
+              if (op.path === "search.taskGroups") failedSearch();
               if (op.path !== "task.entity") {
                 observer.error(new TRPCClientError<AppRouter>(`Unexpected RPC: ${op.path}`));
                 return;
@@ -409,6 +413,7 @@ describe("connection edge during visibility catch-up", () => {
     }
     return {
       holdRead,
+      failedSearch,
       queryClient,
       fetchedEntity,
       version: () => cache.effectiveVersion(scope.taskId),
@@ -425,6 +430,40 @@ describe("connection edge during visibility catch-up", () => {
   const expectEdge = (status: "live" | "updating" | "disconnected") => {
     expect(renderToStaticMarkup(ConnectionEdge())).toContain(`data-state="${status}"`);
   };
+
+  const draft = (projectId: string) => ({ projectId, isDraft: true, taskId: null });
+
+  it("revokes only matching drafts and tracks deferred list reads through search failure", async () => {
+    const f = providerHarness();
+    f.send({ type: "runtimeChanged" });
+    const { projectId } = scope;
+    const done = f.holdRead(getQueryKey(trpc.task.listDone, { projectId }, "query"));
+    f.holdRead(getQueryKey(trpc.search.everything, { query: "needle", projectId }, "query"));
+    const unaffected = [
+      draft("other"),
+      { ...scope, isDraft: false },
+      { ...scope, projectId: "other", isDraft: false },
+      { ...draft(projectId), isDraft: false },
+    ];
+    const revisions = unaffected.map(uploadRevision);
+    const issued = uploadRevision();
+    f.send({ type: "taskListChanged", projectId });
+    expect(uploadRevision()).toBe(issued);
+    expect(uploadLinkCurrent(draft(projectId), issued)).toBe(false);
+    expect(done.read).not.toHaveBeenCalled();
+    f.visible();
+    await settle();
+    expect(f.failedSearch).toHaveBeenCalledOnce();
+    expect(done.read).toHaveBeenCalledOnce();
+    expectEdge("updating");
+    done.release();
+    await settle();
+    expectEdge("live");
+    f.visible();
+    expectEdge("live");
+    expect(unaffected.map(uploadRevision)).toEqual(revisions);
+    expect(done.read).toHaveBeenCalledOnce();
+  });
 
   it("keeps amber on tab return until a hidden validation-effort frame's taskMetaSlice lands", async () => {
     const f = providerHarness();
@@ -978,14 +1017,14 @@ describe("connection edge during visibility catch-up", () => {
     const commits = f.holdRead(getQueryKey(trpc.task.artifactSlice, scope, "query"));
     f.visible();
     f.send({ type: "runtimeChanged" });
-    const before = uploadRevision(projectId);
-    expect(uploadLinkCurrent(projectId, before)).toBe(true);
-    const other = uploadRevision("other-project");
+    const before = uploadRevision(draft(projectId));
+    expect(uploadLinkCurrent(draft(projectId), before)).toBe(true);
+    const other = uploadRevision(draft("other-project"));
     const checksBefore = readRepositorySignal(projectId);
     f.send({ type: "projectChanged", projectId, slug: "project", repositoryConflict: true });
-    expect(uploadRevision(projectId)).toBeGreaterThan(before);
-    expect(uploadLinkCurrent(projectId, before)).toBe(false);
-    expect(uploadRevision("other-project")).toBe(other);
+    expect(uploadRevision(draft(projectId))).toBeGreaterThan(before);
+    expect(uploadLinkCurrent(draft(projectId), before)).toBe(false);
+    expect(uploadRevision(draft("other-project"))).toBe(other);
     await vi.advanceTimersByTimeAsync(200);
     expect(setup.read).toHaveBeenCalledOnce();
     expect(readiness.read).toHaveBeenCalledOnce();
@@ -1076,11 +1115,11 @@ describe("connection edge during visibility catch-up", () => {
       ).outcome;
     expect(await click()).toBe("stale");
     f.send({ type: "runtimeChanged" });
-    const revision = uploadRevision(scope.projectId);
-    expect(uploadLinkCurrent(scope.projectId, revision)).toBe(true);
+    const revision = uploadRevision(draft(scope.projectId));
+    expect(uploadLinkCurrent(draft(scope.projectId), revision)).toBe(true);
     expect(await click()).toBe("navigated");
     socket.onDisconnect(null);
-    expect(uploadLinkCurrent(scope.projectId, revision)).toBe(false);
+    expect(uploadLinkCurrent(draft(scope.projectId), revision)).toBe(false);
     expect(await click()).toBe("stale");
     socket.onConnecting?.(false);
     socket.onOpen?.(false);
@@ -1089,8 +1128,10 @@ describe("connection edge during visibility catch-up", () => {
     expect(reserve).toHaveBeenCalledOnce();
     expect(resolve).toHaveBeenCalledOnce();
     f.send({ type: "runtimeChanged" });
-    expect(uploadLinkCurrent(scope.projectId, revision)).toBe(false);
-    expect(uploadLinkCurrent(scope.projectId, uploadRevision(scope.projectId))).toBe(true);
+    expect(uploadLinkCurrent(draft(scope.projectId), revision)).toBe(false);
+    expect(uploadLinkCurrent(draft(scope.projectId), uploadRevision(draft(scope.projectId)))).toBe(
+      true,
+    );
     expect(await click()).toBe("navigated");
     expect(navigate).toHaveBeenCalledTimes(2);
   });

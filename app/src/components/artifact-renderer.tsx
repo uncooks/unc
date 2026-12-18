@@ -4,6 +4,7 @@ import {
   subscribeUploadLinks,
   uploadLinkCurrent,
   uploadRevision,
+  uploadOpeningRevision,
 } from "@/lib/upload-link-authority";
 import type { inferRouterOutputs } from "@trpc/server";
 import type { AppRouter } from "@/server/trpc/router";
@@ -367,11 +368,14 @@ const uploadRefusals = new Set(["NOT_FOUND", "UNAUTHORIZED", "FORBIDDEN"]);
 function useUploadViewer(id: string | null) {
   // A new opening must not join an earlier draft preview, even for the
   // same upload ID. Isolate in-flight replies across signal boundaries too.
-  const opening = useMemo(() => (id === null ? null : ++nextOpening), [id]);
+  const opening = useMemo(
+    () => (id === null ? null : { key: ++nextOpening, revision: uploadOpeningRevision() }),
+    [id],
+  );
   const [last, setLast] = useState<{
-    opening: number;
+    opening: NonNullable<typeof opening>;
     revision: number;
-    data: inferRouterOutputs<AppRouter>["upload"]["viewer"];
+    data: inferRouterOutputs<AppRouter>["upload"]["viewer"] | null;
   } | null>(null);
   const previous = last?.opening === opening ? last : null;
   const revision = useSyncExternalStore(
@@ -379,8 +383,8 @@ function useUploadViewer(id: string | null) {
     () =>
       id
         ? Math.max(
-            previous?.revision ?? 0,
-            uploadRevision(previous?.data.projectId, previous?.data.taskId),
+            previous?.revision ?? opening?.revision ?? 0,
+            uploadRevision(previous?.data ?? undefined),
           )
         : 0,
     () => 0,
@@ -388,17 +392,19 @@ function useUploadViewer(id: string | null) {
   const query = trpc.upload.viewer.useQuery(
     { id: id ?? "" },
     {
-      enabled:
-        id !== null &&
-        (!previous || uploadLinkCurrent(previous.data.projectId, revision, previous.data.taskId)),
+      enabled: id !== null && (!previous?.data || uploadLinkCurrent(previous.data, revision)),
       retry: retryRepositoryRead,
       gcTime: 0,
-      queryKeyHashFn: () => JSON.stringify(["upload.viewer", opening, revision]),
+      queryKeyHashFn: () => JSON.stringify(["upload.viewer", opening?.key, revision]),
     },
   );
   const refused = uploadRefusals.has(trpcErrorCode(query.error) ?? "");
-  if (refused || !opening) {
+  if (!opening) {
     if (last) setLast(null);
+  } else if (refused) {
+    // Drop the document without returning to an earlier draft query key.
+    if (previous?.data !== null || previous.revision !== revision)
+      setLast({ opening, revision, data: null });
   } else if (query.data && previous?.data !== query.data) {
     setLast({ opening, revision, data: query.data });
   }
@@ -409,8 +415,7 @@ function useUploadViewer(id: string | null) {
     ...query,
     data: data && {
       ...data,
-      uploadLinkCurrent: () =>
-        confirmed && uploadLinkCurrent(data.projectId, revision, data.taskId),
+      uploadLinkCurrent: () => confirmed && uploadLinkCurrent(data, revision),
     },
   };
 }
