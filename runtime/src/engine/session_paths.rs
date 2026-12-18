@@ -148,12 +148,25 @@ impl ParkedSessionSource {
     pub(super) fn for_spawn(adapter: &str, env: &crate::kbs::SecretMap) -> Self {
         match adapter {
             "codex" => Self::Codex,
-            "claude" => Self::Claude(
-                crate::adapter::claude_home::child_config_dir(env)
-                    .map(PathBuf::from)
-                    .unwrap_or_else(crate::adapter::claude_jsonl::claude_config_dir),
-            ),
+            "claude" => Self::claude(env, crate::adapter::claude_home::child_config_dir(env)),
             _ => Self::Unsupported,
+        }
+    }
+
+    fn claude(env: &crate::kbs::SecretMap, config: Option<String>) -> Self {
+        if let Some(dir) = config {
+            return Self::Claude(dir.into());
+        }
+        // macOS leaves CLAUDE_CONFIG_DIR unset for Keychain identity. Resolve
+        // the child's implicit profile for proof only, without setting it.
+        let home = crate::adapter::claude_jsonl::account_home(&|key| {
+            env.get(key)
+                .map(|value| value.to_string())
+                .or_else(|| std::env::var(key).ok())
+        });
+        match home {
+            Some(home) => Self::Claude(home.join(".claude")),
+            None => Self::Unsupported,
         }
     }
 }
@@ -1111,6 +1124,19 @@ mod tests {
             )
         };
         let mut env = crate::kbs::SecretMap::new();
+        verify(&env).unwrap();
+
+        // Exercise the unset macOS launch variable on every test host.
+        let home = root.join("child-home");
+        env.insert("HOME".into(), home.display().to_string().into());
+        let implicit = ParkedSessionSource::claude(&env, None);
+        assert!(
+            matches!(&implicit, ParkedSessionSource::Claude(dir) if *dir == home.join(".claude"))
+        );
+        assert!(
+            verify_parked_session(&roots, &Default::default(), &cwd, implicit, "sess-1").is_err()
+        );
+        // The runtime's explicit config still wins over a different HOME.
         verify(&env).unwrap();
 
         let profile = root.join("other");

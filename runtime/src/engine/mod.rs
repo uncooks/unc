@@ -16082,7 +16082,10 @@ impl Default for RuntimeEngine {
 
 #[cfg(test)]
 pub(crate) fn claude_config_guard_for_test() -> impl Drop {
-    tests::EnvVarGuard::set("CLAUDE_CONFIG_DIR", &tests::stable_claude_config_dir())
+    // macOS temporary paths can begin with the /var symlink. Give no-follow
+    // transcript checks the actual private directory.
+    let config = tests::stable_claude_config_dir().canonicalize().unwrap();
+    tests::EnvVarGuard::set("CLAUDE_CONFIG_DIR", &config)
 }
 
 #[cfg(test)]
