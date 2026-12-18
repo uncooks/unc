@@ -902,8 +902,14 @@ export async function removeGitPat(db: AppDb, input: StoredPatInput) {
     await lockAccountKeyGenerations(tx, accountId);
     const row = await readIntegration(tx, input, { lock: true });
     const projectIds = await grantedRepositoryProjects(tx, integrationId);
-    await tx.delete(secrets).where(slotOwner(accountId, integrationId));
+    const [slot] = await tx.delete(secrets).where(slotOwner(accountId, integrationId)).returning();
     await tx.delete(integrations).where(integrationOwner(accountId, integrationId));
+    // The change cursor cannot resolve a deleted PAT slot from the integration ID.
+    if (slot) {
+      const { integrationAccessChanged } =
+        await import("@/server/integrations/forge/machine-access");
+      await integrationAccessChanged(tx, accountId, [integrationId], slot.id);
+    }
     await emitIntegrationChange(tx, {
       accountId,
       integrationId,

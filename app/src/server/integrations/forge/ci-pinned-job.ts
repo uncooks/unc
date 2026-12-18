@@ -58,6 +58,7 @@ import {
   type CiReadFence,
 } from "./ci-pinned-fence";
 import {
+  availableCiReaders,
   ciReaderAuthority,
   pinnedMrs,
   pinnedRequests,
@@ -190,11 +191,10 @@ async function schedule(
   // stalled. No automatic rearm may bypass the stop; fresh demand sets dueAt.
   const obsoleteClock = coveredScalarClock(row);
   const stopped =
-    row.provider === "gitlab" &&
-    (row.pendingFingerprint === "missing_commit" ||
-      (!obsoleteClock &&
-        row.pendingSince !== null &&
-        at.getTime() >= row.pendingSince.getTime() + CI_PENDING_STALL_MS));
+    row.pendingFingerprint === "missing_commit" ||
+    (!obsoleteClock &&
+      row.pendingSince !== null &&
+      at.getTime() >= row.pendingSince.getTime() + CI_PENDING_STALL_MS);
   if (mode === "access" && blocked && stopped && !row.dueAt) return null;
   const interrupted =
     !stopped &&
@@ -512,8 +512,9 @@ async function releaseCoveredRead(tx: Tx, claim: Claim, outcome: DueWorkOutcome)
     return false;
   }
 
-  // Only a preparing handoff reads the lease. A covered head has nothing
-  // preparing; for renewed demand the producer's deadline keeps it live.
+  // Renewed demand can keep its deadline only with a reader. On loss,
+  // fall through to locked participant checks for a surviving sibling.
+  const readable = (await availableCiReaders(tx, [claim.reader])).has(claim.reader.remoteId);
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Release only this committed read's live lease.
   const released = await tx
     .update(heads)
@@ -528,7 +529,7 @@ async function releaseCoveredRead(tx: Tx, claim: Claim, outcome: DueWorkOutcome)
         AND ${heads.retryAttempts} = 0 AND ${heads.retryFirstFailedAt} IS NULL
         AND ${heads.retryNotBefore} IS NULL AND ${heads.retryGaveUpAt} IS NULL
         AND ${heads.retryLastError} IS NULL
-        AND ((${heads.demandRevision} > ${fence.demandRevision} AND ${heads.dueAt} IS NOT NULL)
+        AND ((${readable} AND ${heads.demandRevision} > ${fence.demandRevision} AND ${heads.dueAt} IS NOT NULL)
           OR (${heads.demandRevision} = ${fence.demandRevision}
             AND ${heads.observationRevision} = ${fence.observationRevision}
             AND ${eq(heads.authority, row.authority)}
@@ -583,9 +584,9 @@ async function complete(
     await update(tx, row.id, {
       claimToken: null,
       claimUntil: null,
-      ...(!current.dueAt && !current.runtimeUnplaceableSince ? { dueAt: now } : {}),
+      dueAt: readerless ? null : current.dueAt || current.runtimeUnplaceableSince ? undefined : now,
     });
-    await finishPark(tx, current);
+    if (!readerless) await finishPark(tx, current);
     await publish();
     return false;
   }

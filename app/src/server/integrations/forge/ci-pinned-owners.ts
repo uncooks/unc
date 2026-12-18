@@ -58,19 +58,23 @@ export function ciArtifactSource(pin: Coordinates, artifact: Artifact) {
   return artifact.adoptedFromHost ? { ...source, host: artifact.adoptedFromHost } : source;
 }
 
+export function ciRepository(pin: Coordinates) {
+  const url = new URL(effectiveGitRepoUrl(pin.repoUrl));
+  return {
+    id: pin.forgeRepoId,
+    url: url.href,
+    host: url.host,
+    fullPath: url.pathname.slice(1).replace(/\.git$/, ""),
+  };
+}
+
 /** Failure ledger projection only. Never resolve a credential from this JSON. */
 export function ciReaderAuthority(pin: Pin): ForgeFrozenAuthority {
   const pat = pin.kind === "pat";
-  const url = new URL(pin.repoUrl);
   return {
     provider: pin.provider,
     accountId: pin.accountId,
-    repository: {
-      id: pin.forgeRepoId,
-      url: pin.repoUrl,
-      host: url.host,
-      fullPath: url.pathname.slice(1).replace(/\.git$/, ""),
-    },
+    repository: ciRepository(pin),
     config: pat
       ? { via: "pat", projectId: pin.projectId }
       : { via: "installation", integrationId: pin.integrationId },

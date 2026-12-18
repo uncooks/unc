@@ -300,7 +300,7 @@ async function consumeAccountChanges(db: AppDb, accountId: string, limit: number
         .select({ id: accounts.id })
         .from(accounts)
         .where(and(eq(accounts.id, id), isNull(accounts.deletionStartedAt)))
-        .for("share");
+        .for("share", { noWait: true });
       if (account) {
         const integrationIds = rows
           .filter((event) => event.accountId === id)

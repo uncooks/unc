@@ -14,6 +14,7 @@ import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import type { AppDb } from "@/server/db/client";
 import {
   ciReaderAuthority,
+  ciRepository,
   pinnedSource,
   lockedCiTask,
   lockedCiEvidence,
@@ -651,19 +652,13 @@ export async function admitEvidence(tx: Tx, e: Evidence, hint?: Hint) {
   const owner = locked?.witness;
   if (!locked || !owner) return false;
   const { pin } = owner;
-  const url = new URL(pin.repoUrl);
   // Accounting only: neither this key nor a saved authority authorizes dispatch.
   const authority: ForgeFrozenAuthority = locked.owner
     ? ciReaderAuthority(locked.owner.pin)
     : {
         provider: pin.provider,
         accountId: locked.accountId,
-        repository: {
-          id: pin.forgeRepoId,
-          url: pin.repoUrl,
-          host: url.host,
-          fullPath: url.pathname.slice(1).replace(/\.git$/, ""),
-        },
+        repository: ciRepository(pin),
         config: { via: "pat", projectId: pin.projectId },
         secretId: null,
         secretUpdatedAt: null,

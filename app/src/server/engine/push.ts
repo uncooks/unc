@@ -1028,6 +1028,7 @@ export async function upsertRequestArtifact(
       if (!designation) await recordTaskCardUpsert(tx, reservation.card);
       return "advanced" as const;
     }
+    await adopted(existing.id);
     if (!designation) await cancelTaskCardMutation(tx, reservation.card);
     return null;
   }

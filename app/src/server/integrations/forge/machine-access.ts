@@ -71,7 +71,12 @@ export async function accessChanged(tx: Tx, r: Repository, hint?: (id: string) =
 
 // Hook ownership is independent. Include the old reader when Selected
 // coverage no longer produces a candidate for this attachment.
-export async function integrationAccessChanged(tx: Tx, account: string, ids: string[]) {
+export async function integrationAccessChanged(
+  tx: Tx,
+  account: string,
+  ids: string[],
+  removedSlot?: string,
+) {
   if (!taskRepositoryExecutionEnabled() || !ids.length) return;
   const changed = sql`(${sql.join(
     [...new Set(ids)].map((id) => sql`${id}`),
@@ -95,7 +100,8 @@ export async function integrationAccessChanged(tx: Tx, account: string, ids: str
      and t.project_id=any(h.project_ids)
    where h.account_id=${account} and (
     exists(select from jsonb_array_elements(h.candidate_authorities || jsonb_build_array(h.authority)) a
-      where a#>>'{config,integrationId}' in ${changed} or a->>'secretId' in (
+      where a#>>'{config,integrationId}' in ${changed}
+        or a->>'secretId'=${removedSlot ?? null} or a->>'secretId' in (
         select id from secrets where account_id=${account} and scope='account' and scope_id in ${changed}))
     or exists(select from external_failure_blocked_work w join external_failure_causes f on f.id=w.cause_id
       where w.work_kind='forge_ci_head_states' and w.work_id=h.id::text and f.integration_id in ${changed})
