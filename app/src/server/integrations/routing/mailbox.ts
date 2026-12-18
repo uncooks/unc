@@ -1,6 +1,7 @@
 import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
 import {
   completeChild,
+  exactTuple,
   remoteInbox,
   remoteInboxIds,
   repairCandidate,
@@ -1073,7 +1074,7 @@ const mailPage = stagedRepairPage({
   table: sql`task_input_mailbox`,
   fields: sql`task_id, delivery_id, claim_token`,
   predicate: sql`presentation->'obligation' IS NOT NULL AND ${unarmed}`,
-  key: sql`sequence`,
+  key: "sequence",
   children: deliveryPage,
   eligible: eligibleMail,
 });
@@ -1091,11 +1092,16 @@ async function armStagedMail(db: AppDb, signal?: AbortSignal) {
     ids.push(...(await missingEvidencePage(db, mailboxPageSize - ids.length, signal)));
   for (const id of ids)
     await repairCandidate(db, signal, async (tx) => {
-      const locked = await tx.execute(sql`SELECT id FROM task_input_mailbox
-        WHERE id=${id} FOR UPDATE SKIP LOCKED`);
-      if (!locked.rows.length) return;
+      // Skip a newly parked task before taking its mailbox lock. The
+      // correlated guard also keeps a short heap scan from beating the TID
+      // lookup. Repeat the check under lock with the other live evidence.
+      const locked = await tx.execute<{ ctid: string }>(sql`SELECT ctid FROM task_input_mailbox m
+        WHERE ${exactTuple(sql`task_input_mailbox`, id)}
+        AND ${readyTask(sql`m.task_id`)} FOR UPDATE SKIP LOCKED`);
+      const target = locked.rows[0];
+      if (!target) return;
       await tx.execute(sql`UPDATE task_input_mailbox m SET due_at=${dbNow()}
-        WHERE m.id=${id}
+        WHERE m.ctid=${target.ctid}::tid AND m.id=${id}
         AND ${unarmed} AND m.claim_token IS NULL
         AND ${readyTask(sql`m.task_id`)}
         AND (SELECT d.id=m.delivery_id AND d.status='settled' AND ${remoteInbox(sql`d.inbox_id`)}

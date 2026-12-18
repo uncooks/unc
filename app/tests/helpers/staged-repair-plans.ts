@@ -33,7 +33,7 @@ const blocks = (p: PlanNode) =>
   p["Shared Read Blocks"] +
   (p["Local Hit Blocks"] ?? 0) +
   (p["Local Read Blocks"] ?? 0);
-function checkBounds(plans: Measurement[], discovery: boolean) {
+function checkBounds(plans: Measurement[], discovery: boolean, sources = 1) {
   const visits = new Map<string, number>();
   const probes = new Map<string, number>();
   let total = 0;
@@ -63,10 +63,85 @@ function checkBounds(plans: Measurement[], discovery: boolean) {
       );
     }
   }
-  expect(total).toBeLessThanOrEqual(discovery ? 2048 : 256);
+  expect(total).toBeLessThanOrEqual(discovery ? 2048 * sources : 256);
   for (const [name, count] of visits)
-    expect(count, name).toBeLessThanOrEqual(discovery ? 200 : 100);
-  for (const [name, count] of probes) expect(count, name).toBeLessThanOrEqual(discovery ? 200 : 8);
+    expect(count, name).toBeLessThanOrEqual(discovery ? 200 * sources : 100);
+  for (const [name, count] of probes)
+    expect(count, name).toBeLessThanOrEqual(discovery ? 200 * sources : 8);
+}
+
+function scans(item: Measurement, relation: string) {
+  return nodes(item.plan).filter(
+    (n) => n["Relation Name"] === relation && n["Node Type"].endsWith("Scan") && n["Actual Loops"],
+  );
+}
+
+export function expectMailboxRanges(item: Measurement, fallback: boolean, resumed: boolean) {
+  const ranges = scans(item, "task_input_mailbox");
+  expect(ranges.length).toBeGreaterThan(0);
+  for (const [i, n] of ranges.entries()) {
+    expect(n["Index Name"]).toBe(
+      fallback ? "task_input_mailbox_pkey" : "task_input_mailbox_repair_idx",
+    );
+    if (resumed) {
+      expect(n["Index Cond"]).toContain(fallback ? "id" : "ROW(sequence, id)");
+      expect(n["Index Cond"]).toContain(i ? " <= " : " > ");
+    }
+  }
+}
+
+export function expectTupleLock(item: Measurement, relation: string, busy = false) {
+  const reads = scans(item, relation);
+  expect(reads).toHaveLength(2);
+  expect(reads.find((n) => n["Index Name"] === relation + "_pkey")?.["Index Cond"]).toContain(
+    "id >=",
+  );
+  const target = must(
+    reads.find((n) => n["Node Type"] === "Tid Scan"),
+    "exact tuple",
+  );
+  expect(target["TID Cond"]).toContain("ctid =");
+  expect(target["Actual Rows"]).toBe(1);
+  expect(item.plan["Node Type"]).toBe("LockRows");
+  expect(item.plan["Actual Rows"]).toBe(busy ? 0 : 1);
+}
+
+export function expectExpiryAction(plans: Measurement[]) {
+  const delivery = "integration_inbox_deliveries";
+  const inbox = "integration_inbox";
+  const lock = must(
+    plans.find(
+      (p) =>
+        p.plan["Node Type"] === "LockRows" && /identity_expires_at.*clock_timestamp/i.test(p.sql),
+    ),
+    "expiry lock",
+  );
+  for (const table of [delivery, inbox]) {
+    const load = must(
+      plans.find(
+        (p) =>
+          p.plan["Node Type"] !== "LockRows" &&
+          !page.test(p.sql) &&
+          /^select/i.test(p.sql) &&
+          scans(p, table).length,
+      ),
+      table,
+    );
+    expect(load.plan["Actual Rows"]).toBe(1);
+    expect(scans(load, table).some((n) => n["Index Cond"]?.includes("id >="))).toBe(true);
+    checkBounds([load], false);
+  }
+  expectTupleLock(lock, delivery);
+  expect(scans(lock, inbox)[0]?.["Index Cond"]).toContain("id >=");
+  checkBounds([lock], false);
+  for (const table of [delivery, "integration_receipts"]) {
+    const write = must(
+      plans.find((p) => p.sql.startsWith('update "' + table + '"')),
+      table,
+    );
+    expect(scans(write, table).some((n) => n["Actual Rows"] === 1)).toBe(true);
+    checkBounds([write], false);
+  }
 }
 
 /** Explain on the worker's own connection before each action, including
@@ -144,9 +219,10 @@ export async function measureRepair<T>(
         Reflect.apply(target, receiver, args) as Promise<import("pg").QueryResult> | undefined;
       if (
         !/^\s*(select|update|with|insert|delete)/i.test(sql) ||
-        !/integration_inbox|integration_outbox|task_input_mailbox|identity_hold_id|integration_receipts|accounts|advisory/i.test(
-          sql,
-        )
+        (label !== "exhaustion" &&
+          !/integration_inbox|integration_outbox|task_input_mailbox|identity_hold_id|integration_receipts|accounts|advisory/i.test(
+            sql,
+          ))
       )
         return invoke();
       const probing = explain(sql, Array.isArray(args[1]) ? args[1] : []);
@@ -205,7 +281,9 @@ export async function measureRepair<T>(
       }
     }
     const pages = new Map<string, Measurement[]>();
-    for (const item of plans) {
+    // Exhaustion precedes repair; inspect that inherited path separately.
+    const repairStart = label === "exhaustion" ? plans.findIndex((p) => page.test(p.sql)) : 0;
+    for (const item of plans.slice(repairStart)) {
       const sql = item.sql;
       // Cohort reads predicate on the key without the occurrence ID.
       if (/where \(*"integration_inbox_deliveries"\."identity_key" =/i.test(sql))
@@ -225,7 +303,7 @@ export async function measureRepair<T>(
           expect(item.memory).toBeLessThanOrEqual(hot ? 441 : 32768);
         }
       } else if (
-        /SELECT id FROM task_input_mailbox\s+WHERE id=|UPDATE task_input_mailbox m SET due_at|"identity_hold_id" =|where \(*"integration_inbox_deliveries"\."id" = \$|identity_expires_at.*clock_timestamp|^update "integration_(inbox_deliveries|receipts)" set/i.test(
+        /ctid=\(SELECT CASE WHEN id=|UPDATE task_input_mailbox m SET due_at|"identity_hold_id" =|where \(*"integration_inbox_deliveries"\."id" = \$|identity_expires_at.*clock_timestamp|^update "integration_(inbox_deliveries|receipts)" set/i.test(
           sql,
         )
       )
@@ -236,6 +314,8 @@ export async function measureRepair<T>(
       expect(items.reduce((n, q) => n + q.plan["Actual Rows"], 0)).toBeLessThanOrEqual(100);
       checkBounds(items, true);
     }
+    if (pages.has("mail") && pages.has("fallback"))
+      checkBounds([...pages.values()].flat(), true, 2);
     return { result, plans, pages };
   } finally {
     client.query = raw;

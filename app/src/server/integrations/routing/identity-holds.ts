@@ -1,10 +1,16 @@
-import { remoteInboxIds, repairCandidate, stagedRepairPage } from "./staged-repair";
+import {
+  exactTuple,
+  remoteInbox,
+  remoteInboxIds,
+  repairCandidate,
+  stagedRepairPage,
+} from "./staged-repair";
 import { bindHeldRoute, hasHeldRouteKey, isHeldRoute } from "../forge/held-route";
 import { RoutingIdentityChanged, RoutingRefusal } from "./settlement-errors";
 import { lockRemoteRouting, routingSubjectNamespace } from "../forge/remote-routing";
 import { tryRecordOwnedSourceContext } from "./passive-context";
 import { isAddressed } from "./address";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, sql, type SQL } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import type { AppDb } from "@/server/db/client";
 import {
@@ -187,7 +193,12 @@ export async function settleStagedHold(tx: Tx, delivery: InboxDelivery, reason: 
   await writeIdentitySettlement(tx, delivery, reason);
 }
 
-async function writeIdentitySettlement(tx: Tx, delivery: InboxDelivery, reason: string) {
+async function writeIdentitySettlement(
+  tx: Tx,
+  delivery: InboxDelivery,
+  reason: string,
+  lockedTarget?: SQL,
+) {
   const decision = ["deleted_before_identity", "identity_required_unaddressed"].includes(reason)
     ? "ignored"
     : "refused";
@@ -203,7 +214,7 @@ async function writeIdentitySettlement(tx: Tx, delivery: InboxDelivery, reason: 
       claimToken: null,
       claimUntil: null,
     })
-    .where(eq(integrationInboxDeliveries.id, delivery.id));
+    .where(and(eq(integrationInboxDeliveries.id, delivery.id), lockedTarget));
   if (delivery.receiptId)
     await tx
       .update(integrationReceipts)
@@ -632,7 +643,7 @@ const expiryPage = stagedRepairPage({
   table: sql`integration_inbox_deliveries`,
   fields: sql`inbox_id`,
   predicate: sql`${openHold} AND identity_expires_at <= statement_timestamp()`,
-  key: sql`identity_expires_at`,
+  key: "identity_expires_at",
   eligible: sql`page.inbox_id IN (${remoteInboxIds(sql`page`)})`,
 });
 
@@ -640,10 +651,16 @@ export async function expireStagedIdentities(db: AppDb, limit: number, signal?: 
   const d = integrationInboxDeliveries;
   for (const id of await expiryPage(db, Math.min(4, limit), signal))
     await repairCandidate(db, signal, async (tx) => {
-      const [row] = await tx.select().from(d).where(eq(d.id, id));
+      const target = exactTuple(sql`integration_inbox_deliveries`, id);
+      const [row] = await tx.select().from(d).where(target);
       if (!row?.identityKey) return;
-      const inbox = await loadEffectiveInbox(tx, row);
-      if (!inbox || !isStagedForgeDelivery(inbox)) return;
+      const [origin] = await tx
+        .select()
+        .from(integrationInbox)
+        .where(exactTuple(sql`integration_inbox`, row.inboxId));
+      if (!origin) return;
+      const inbox = effectiveInbox(origin, row);
+      if (!isStagedForgeDelivery(inbox)) return;
       await lockRemoteRouting(tx, inbox);
       await lockIdentityHoldKey(tx, row.identityKey);
       const [live] = await tx
@@ -651,15 +668,15 @@ export async function expireStagedIdentities(db: AppDb, limit: number, signal?: 
         .from(d)
         .where(
           and(
-            eq(d.id, id),
+            target,
             eq(d.inboxId, row.inboxId),
             eq(d.identityKey, row.identityKey),
             expired,
-            routingDeliveryLaneSql("staged-forge"),
+            remoteInbox(sql`${d.inboxId}`),
           ),
         )
         .for("update", { skipLocked: true });
-      if (live) await writeIdentitySettlement(tx, live, "identity_expired");
+      if (live) await writeIdentitySettlement(tx, live, "identity_expired", target);
     });
 }
 

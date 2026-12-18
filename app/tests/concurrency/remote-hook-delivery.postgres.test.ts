@@ -1,4 +1,10 @@
-import { installRepairIndexes, measureRepair } from "../helpers/staged-repair-plans";
+import {
+  expectMailboxRanges,
+  expectTupleLock,
+  expectExpiryAction,
+  installRepairIndexes,
+  measureRepair,
+} from "../helpers/staged-repair-plans";
 import { checkpoint as replyCheckpoint } from "@/server/integrations/forge/reply-fence";
 import { checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { repositoryServingRuntimeSql } from "@/server/runtime/repository-reach";
@@ -6831,6 +6837,15 @@ describePostgres("remote webhook transport", () => {
       await installRepairIndexes(first);
       const late = await measure("mail late", poll);
       expect(late.result.map((r) => r.id)).toEqual([id]);
+      expectTupleLock(
+        must(
+          late.plans.find(
+            (p) => p.plan["Node Type"] === "LockRows" && p.sql.includes("task_input_mailbox"),
+          ),
+          "late lock",
+        ),
+        "task_input_mailbox",
+      );
       expect(
         late.plans.some(
           (p) =>
@@ -6931,11 +6946,12 @@ describePostgres("remote webhook transport", () => {
       (size) => exerciseDrain("github", "rearm", undefined, size),
     );
 
-    it.each([100, 10000])(
+    it.each([100, 150, 151, 10000])(
       "staged recovery plans: held retry and future-due expiry %i",
       async (size) => {
         const h = await identityFixture("github", { beforeArm: true });
-        await repairHistory(size);
+        const midsize = size === 150 || size === 151;
+        if (!midsize) await repairHistory(size);
         const db = second.db;
         const { createStagedForgeDeliveryJob } =
           await import("@/server/integrations/routing/processor");
@@ -6967,6 +6983,12 @@ describePostgres("remote webhook transport", () => {
         await attempt("unlinked retry");
         expect((await state()).identityExpiresAt).toEqual(hold.identityExpiresAt);
         expect(await first.db.$count(integrationOutbox)).toBe(1);
+        // The midsize gate targets the poll, after initial hold and retry.
+        if (midsize) {
+          await repairHistory(size);
+          expect(await first.db.$count(integrationInboxDeliveries)).toBe(size);
+          expect(await first.db.$count(integrationInbox)).toBe(size);
+        }
         const miss = await measure("expiry miss", poll);
         expect(miss.result).toEqual([]);
         expect(miss.pages.get("expiry")).toHaveLength(1);
@@ -6974,7 +6996,9 @@ describePostgres("remote webhook transport", () => {
           "update integration_inbox_deliveries set identity_expires_at=now()-interval '1 minute', due_at=now()+interval '1 day', retry_not_before=now()+interval '2 days' where id=$1",
           [hold.id],
         );
+        if (midsize) await first.query("analyze integration_inbox_deliveries");
         const late = await measure("expiry late", poll);
+        if (midsize) expectExpiryAction(late.plans);
         expect(late.result).toEqual([]);
         expect(
           late.plans.some(
@@ -6983,6 +7007,11 @@ describePostgres("remote webhook transport", () => {
           ),
         ).toBe(true);
         expect(await state()).toMatchObject({ status: "settled", reason: "identity_expired" });
+        expect(
+          await first.query("select decision,reason from integration_receipts where id=$1", [
+            must(hold.receiptId, "held receipt"),
+          ]),
+        ).toEqual([{ decision: "refused", reason: "identity_expired" }]);
         expect(await first.db.$count(integrationOutbox)).toBe(1);
         // The inherited lease still evaluates due foreign rows. Keep this
         // cost separate from discovery over the same unrelated history.
@@ -7386,10 +7415,17 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
-    it.each([12, 150, 151, 250, 500, 10000])(
-      "staged recovery bounds first and wrapped mail and live arms with %i children",
-      async (size) => {
-        const history = await repairHistory(10001);
+    it.each([
+      ...[12, 150, 151, 250, 500, 10000].map((size) => ({ size, base: 10000, extra: 9895 })),
+      ...[150, 151, 10000].map((base) => ({ base, size: 151, extra: Math.min(300, base - 105) })),
+    ])(
+      "staged recovery bounds first and wrapped mail and live arms with $size children, $base mail and $extra unrelated",
+      async ({ size, base, extra }) => {
+        const history = await repairHistory(base + 1);
+        if (105 + extra < base)
+          await first.query("update task_input_mailbox set drained_at=now() where id > $1", [
+            String(105 + extra).padStart(32, "0"),
+          ]);
         const { seedProjectFixture, insertTaskWithBaselineState } =
           await import("../helpers/postgres-task-state");
         const project = await seedProjectFixture(first);
@@ -7422,14 +7458,20 @@ describePostgres("remote webhook transport", () => {
         const db = second.db;
         const job = createStagedForgeMailboxJob(db);
         const setup = size === 12 || size === 151;
-        const poll = async (name: "first" | "wrap" | "single") => {
+        const poll = async (name: "first" | "wrap" | "single" | "busy") => {
           await second.query("analyze task_states; analyze pending_agent_inputs");
-          const reached = await measureRepair(second, "10000 fanout " + size + " " + name, () =>
-            job.claim(db, { limit: 1 }),
+          const reached = await measureRepair(
+            second,
+            [base, extra, "fanout", size, name].join(" "),
+            () => job.claim(db, { limit: 1 }),
           );
           const pages = must(reached.pages.get("mail"), "mail pages");
           expect(pages).toHaveLength(1);
           const page = must(pages[0], "page");
+          expectMailboxRanges(page, false, name !== "first");
+          const fallback = reached.pages.get("fallback")?.[0];
+          if (size === 151) expect(fallback).toBeDefined();
+          if (fallback) expectMailboxRanges(fallback, true, name !== "first");
           expect(page.plan["Actual Rows"]).toBe(100);
           const scans = nodes(page.plan).filter((node) => node["Actual Loops"] > 0);
           expect(scans.some((node) => node["Relation Name"] === "task_states")).toBe(true);
@@ -7477,12 +7519,40 @@ describePostgres("remote webhook transport", () => {
           await second.query("update task_states set phase='plan'; truncate pending_agent_inputs");
           await unrelated(size);
         }
+        if (single) {
+          await first.query("begin");
+          try {
+            await first.query("select id from task_input_mailbox where sequence=1 for update");
+            const busy = await poll("busy");
+            expect(busy.result).toEqual([]);
+            expectTupleLock(
+              must(
+                busy.plans.find(
+                  (p) => p.plan["Node Type"] === "LockRows" && p.sql.includes("task_input_mailbox"),
+                ),
+                "busy",
+              ),
+              "task_input_mailbox",
+              true,
+            );
+            expect(
+              busy.plans.some((p) => /UPDATE task_input_mailbox m SET due_at/i.test(p.sql)),
+            ).toBe(false);
+          } finally {
+            await first.query("rollback");
+          }
+        }
         const wrapped = await poll(single ? "single" : "wrap");
         expect(wrapped.result).toHaveLength(1);
         const updates = wrapped.plans.filter((p) =>
           /UPDATE task_input_mailbox m SET due_at/i.test(p.sql),
         );
         expect(updates).toHaveLength(single ? 1 : 32);
+        const locks = wrapped.plans.filter(
+          (p) => p.plan["Node Type"] === "LockRows" && p.sql.includes("task_input_mailbox"),
+        );
+        expect(locks).toHaveLength(updates.length);
+        for (const lock of locks) expectTupleLock(lock, "task_input_mailbox");
         for (const update of updates) {
           for (const child of ["pending_agent_inputs", "task_states"])
             expect(
@@ -7516,15 +7586,15 @@ describePostgres("remote webhook transport", () => {
         INSERT INTO integration_inbox(id,account_id,provider,connection_key,occurrence_id,
           payload_hash,event_class,event_type,actor,envelope,payload,access_target,received_at)
         SELECT lpad(n::text,32,'0')::uuid,$1,'github','x',n::text,'hash','fresh','test','{}','{}','{}',
-          '{"frozen":{"mode":"remote_ingress"}}', now() FROM generate_series(1,100) n RETURNING id, account_id, occurrence_id::int n
+          '{"frozen":{"mode":"remote_ingress"}}', now() FROM generate_series(1,151) n RETURNING id, account_id, occurrence_id::int n
         ), deliveries AS (
           INSERT INTO integration_inbox_deliveries(id,account_id,inbox_id,status)
           SELECT id,account_id,id,'settled' FROM origins
         )
-        INSERT INTO task_input_mailbox(id,task_id,delivery_id,sequence,payload,sender,presentation,retry_gave_up_at,claim_token,claim_until)
+        INSERT INTO task_input_mailbox(id,task_id,delivery_id,sequence,payload,sender,presentation,drained_at,retry_gave_up_at,claim_token,claim_until)
         SELECT id,($2::jsonb->>((n-1)%32)),id,CASE WHEN n<=32 THEN -1 WHEN n<=36 THEN 0 WHEN n<=68 THEN 1 ELSE 2 END,
           'entry','{}',case when n not in (35,36) then '{"obligation":{}}'::jsonb end,
-          CASE WHEN n<=32 THEN now() END, CASE WHEN n BETWEEN 33 AND 36 THEN 'leased' END,
+          CASE WHEN n>100 THEN now() END, CASE WHEN n<=32 THEN now() END, CASE WHEN n BETWEEN 33 AND 36 THEN 'leased' END,
           CASE WHEN n IN (33,35) THEN now()+interval '1 hour' WHEN n IN (34,36) THEN now()-interval '1 hour' END FROM origins`,
         [project.accountId, JSON.stringify(owners)],
       );
@@ -7537,7 +7607,32 @@ describePostgres("remote webhook transport", () => {
         count(*) filter(where sequence>0 and due_at is not null)::int ready,
         count(*) filter(where sequence=0 and claim_token='leased' and due_at is null)::int leased from task_input_mailbox`);
       // Expired claims keep NULLS FIRST priority over freshly armed work.
-      expect(await poll()).toEqual([]);
+      const audit = await measureRepair(second, "exhaustion", poll);
+      expect(audit.result).toEqual([]);
+      const beforeRepair = audit.plans.slice(
+        0,
+        audit.plans.indexOf(must(audit.pages.get("mail")?.[0], "repair")),
+      );
+      const exhausted = must(beforeRepair[0], "exhausted page");
+      expect(exhausted.plan["Actual Rows"]).toBe(32);
+      for (const table of ["integration_inbox", "integration_inbox_deliveries"])
+        expect(
+          nodes(exhausted.plan).some((n) => n["Relation Name"] === table && n["Actual Loops"] > 0),
+        ).toBe(true);
+      for (const table of ["task_input_mailbox", "integration_inbox_deliveries"]) {
+        expect(
+          beforeRepair.filter(
+            (p) =>
+              p.plan["Node Type"] === "LockRows" &&
+              p.sql.includes('from "' + table + '"') &&
+              p.plan["Actual Rows"] === 1 &&
+              p.sql.includes("skip locked"),
+          ),
+        ).toHaveLength(32);
+        expect(
+          beforeRepair.filter((p) => p.sql.startsWith('update "' + table + '"')).length,
+        ).toBeGreaterThanOrEqual(32);
+      }
       expect(await stats()).toEqual([{ dead: 32, ready: 32, leased: 3 }]);
       expect(await poll()).toEqual([]);
       expect(await stats()).toEqual([{ dead: 32, ready: 64, leased: 2 }]);

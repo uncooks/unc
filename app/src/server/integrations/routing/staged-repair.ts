@@ -28,20 +28,33 @@ export const remoteInboxIds = (source: SQL) => sql`
     ELSE ${remoteInbox(sql`s.inbox_id`)}
   END`;
 
+// Seek by PK first, then lock only that tuple. Applying SKIP LOCKED to
+// the range itself could lock a neighbor when the target is missing or busy.
+// The physical address is valid only in this statement or under its row lock.
+export function exactTuple(table: SQL, id: string) {
+  return sql`ctid=(SELECT CASE WHEN id=${id} THEN ctid END FROM ${table}
+    WHERE id >= (SELECT ${id}::uuid) ORDER BY id LIMIT 1)`;
+}
+
 /** Limit the indexed range before any cross-table checks. A short tail
  * can wrap once within the same budget, even if the cursor row disappeared. */
 export function stagedRepairPage(source: {
   table: SQL;
   fields: SQL;
   predicate: SQL;
-  key?: SQL;
+  key?: "sequence" | "identity_expires_at";
   eligible: SQL;
   children?: SQL;
 }) {
   const positions = new WeakMap<AppDb, Position>();
-  const { table, predicate, key, eligible } = source;
+  const { table, predicate, eligible } = source;
+  const key = source.key && sql.identifier(source.key);
+  const type = source.key === "sequence" ? sql`bigint` : sql`timestamptz`;
   const order = key ? sql`${key}, id` : sql`id`;
-  const bound = (p: Position) => (key ? sql`${p.key}, ${p.id}` : sql`${p.id}`);
+  // Use runtime bounds and a shared runtime limit so the planner costs
+  // ordered startup rather than sorting a whole estimated short range.
+  const bound = (p: Position) =>
+    key ? sql`(SELECT ${p.key}::${type}), (SELECT ${p.id}::uuid)` : sql`(SELECT ${p.id}::uuid)`;
   return async (db: AppDb, limit: number, signal?: AbortSignal) => {
     const start = positions.get(db);
     const ids: string[] = [];
@@ -54,17 +67,17 @@ export function stagedRepairPage(source: {
       ? sql`tail AS MATERIALIZED (
           SELECT ${fields} FROM ${table}
           WHERE ${predicate} AND (${order}) > (${bound(start)})
-          ORDER BY ${order} LIMIT 100),
+          ORDER BY ${order} LIMIT (SELECT capacity FROM budget)),
         page AS MATERIALIZED (
           SELECT *,false AS wrapped FROM tail UNION ALL
           (SELECT ${fields},true AS wrapped FROM ${table}
             WHERE ${predicate} AND (${order}) <= (${bound(start)})
-            ORDER BY ${order} LIMIT (100-(SELECT count(*) FROM tail))))`
+            ORDER BY ${order} LIMIT ((SELECT capacity FROM budget)-(SELECT count(*) FROM tail))))`
       : sql`page AS MATERIALIZED (
           SELECT ${fields},false AS wrapped FROM ${table}
-          WHERE ${predicate} ORDER BY ${order} LIMIT ${100})`;
+          WHERE ${predicate} ORDER BY ${order} LIMIT (SELECT capacity FROM budget))`;
     const { rows } = await db.execute<{ id: string; key: string; eligible: boolean }>(sql`
-      WITH ${ranges}
+      WITH budget AS (SELECT ${100}::int AS capacity), ${ranges}
       ${source.children ?? sql.empty()}
       SELECT page.id, page.sort_key::text AS key, (${eligible}) AS eligible
       FROM page
