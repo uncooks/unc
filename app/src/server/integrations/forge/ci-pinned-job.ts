@@ -411,6 +411,7 @@ async function run(db: AppDb, claim: Claim, write: PinnedCiReceiptWriter): Promi
           const numbers = pinnedMrs(owners);
           const read = await collectCiInventory(db, row, await client(), numbers, prs);
           const result = await settlePinnedCi(db, claim, read, client, write);
+          read.retry?.();
           settlement.covered = result.covered;
           return result.next;
         } catch (error) {

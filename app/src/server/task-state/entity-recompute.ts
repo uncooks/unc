@@ -348,6 +348,19 @@ const sendingGitlabFailure = (mr: SQL, requestId: SQL) => sql`EXISTS (
  * coordinator's pending input.
  */
 const ciOutcomeHandoff = sql<CiOutcomeHandoff | null>`CASE WHEN task_states.phase <> 'closed' THEN COALESCE((
+  -- Enqueue can request changes and end the submitted designation. The
+  -- exact queued input owns its handoff until transport consumes or drops it.
+  SELECT jsonb_build_object('headSha', i.payload->>'headSha', 'stage', 'sending')
+  FROM pending_agent_inputs queued
+  JOIN integration_inbox_deliveries d ON d.id=queued.integration_delivery_id
+  JOIN integration_inbox i ON i.id=d.inbox_id
+  WHERE tasks.code_target IS NOT NULL AND queued.task_id=tasks.id
+    AND d.status='pending' AND i.provider='gitlab' AND i.connection_key='forge_machine:ci:v1'
+    AND i.payload->>'outcome'='failed' AND i.access_target#>>'{frozen,requestId}' IS NOT NULL
+    AND i.access_target#>'{frozen,recipients}' @> jsonb_build_array(jsonb_build_object(
+      'taskId',tasks.id,'inputId',queued.id::text,'disposition','pending','remoteId',tasks.remote_id))
+  ORDER BY i.created_at DESC, i.id DESC LIMIT 1
+), (
   SELECT jsonb_build_object('headSha', h.head_sha, 'stage', 'sending')
   FROM integration_inbox req
   JOIN project_git_remotes r ON r.id=req.payload->>'remoteId'

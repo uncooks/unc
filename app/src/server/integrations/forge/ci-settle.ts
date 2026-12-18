@@ -26,6 +26,7 @@ import { publishInsertedTaskEvent } from "@/server/engine/events";
 import { ensureProjectRepositoryId } from "@/server/git/probe-repository";
 import { sameRepositoryUrl } from "@/server/git/repo-url";
 import {
+  captureForgeDueEvidence,
   runForgeDueUnit,
   forgeDueCall,
   forgeDueAdmission,
@@ -336,7 +337,9 @@ export async function collectCiInventory(
   inventory: CommitChecks;
   byMr: ReadonlyMap<number, InventoryRead>;
   displaced?: ReadonlySet<number>;
+  retry?: () => never;
 }> {
+  let retry: (() => never) | undefined;
   const hints = pinned ? await signedHints(db, row) : [];
   const byMr = new Map<number, InventoryRead>();
   function inventoryCall<T>(
@@ -347,11 +350,24 @@ export async function collectCiInventory(
     failure?: (value: T) => Error | null,
     scopedMr = false,
   ) {
+    let transient: GitProviderError | undefined;
     return forgeDueCall<T | null>(
       async () => {
         try {
           return await run();
         } catch (error) {
+          // Only isolate a provider's transient failure on one exact MR.
+          // Credential, identity, lease and diagnostic failures abort the read.
+          if (
+            pinned &&
+            row.provider === "gitlab" &&
+            scopedMr &&
+            numbers.length > 1 &&
+            error instanceof GitProviderError &&
+            error.errorClass === "transient" &&
+            (error.statusCode === null || (error.statusCode >= 500 && error.statusCode < 600))
+          )
+            transient = error;
           if (
             !pinned ||
             !(error instanceof GitProviderError) ||
@@ -377,7 +393,17 @@ export async function collectCiInventory(
       probe,
       operation,
       failure ? (value) => (value === null ? null : failure(value)) : undefined,
-    );
+    ).catch((error: Error) => {
+      if (error !== transient) throw error;
+      // A later successful operation can clear the same retry key. Restore
+      // the failed call's evidence only after the usable siblings commit.
+      const restore = captureForgeDueEvidence();
+      retry ??= () => {
+        restore();
+        throw error;
+      };
+      return undefined;
+    });
   }
   const displaced = new Set<number>();
   const validated: { number: number; id: string }[] = [];
@@ -391,6 +417,7 @@ export async function collectCiInventory(
       undefined,
       true,
     );
+    if (target === undefined) continue;
     if (!target) {
       displaced.add(number);
       continue;
@@ -404,6 +431,7 @@ export async function collectCiInventory(
     if (target.headSha.toLowerCase() === row.headSha) validated.push({ number, id: target.id });
     else if (pinned) displaced.add(number);
   }
+  if (!validated.length) retry?.();
   const reads: InventoryRead[] = [];
   let unknown = false;
   // Each witnessed read includes exact-SHA pipelines as well as its validated synthetic MR pipeline.
@@ -435,6 +463,7 @@ export async function collectCiInventory(
           : null,
       !!mr && numbers.length > 1,
     );
+    if (read === undefined) continue;
     if (!read) {
       if (mr) displaced.add(mr.number);
       continue;
@@ -502,6 +531,7 @@ export async function collectCiInventory(
     }
     reads.push(read);
   }
+  if (!reads.length) retry?.();
   // Omitted exact reads remain held by settlement. Only pinned GitLab has
   // per-MR evidence; a partial sample cannot stand in for a scalar union.
   if ((unknown && !(pinned && row.provider === "gitlab")) || !reads.length)
@@ -540,7 +570,7 @@ export async function collectCiInventory(
     settlements: [...settlements.values()],
     failedJobs: [...failedJobs.values()],
   };
-  return { inventory, byMr, displaced };
+  return { inventory, byMr, displaced, retry };
 }
 
 /** Lock every owner first; no aggregate lock can precede a task or artifact lock. */

@@ -92,7 +92,7 @@ async function receipt(
   scope?: {
     mr: number;
     start: number;
-    silent: boolean;
+    deliveryOwners: Claim["owners"];
     baselineAttempts?: { taskId: string; attemptId: string }[];
     verdict: { requestId?: string; fingerprint?: string };
   },
@@ -182,7 +182,7 @@ async function receipt(
       provider,
       occurrenceId,
       payload: structuredClone(payload),
-      owners: scope?.silent ? [] : owners,
+      owners: scope?.deliveryOwners ?? owners,
       mr: scope?.mr,
       requestId: scope?.verdict.requestId,
       fingerprint: scope?.verdict.fingerprint,
@@ -355,7 +355,7 @@ function gitlabScopes(
   }
   // Every exact read also samples common CI. A dev baseline can converge
   // before the first push-only participant arrives.
-  if (common && !groups.has(0)) groups.set(0, []);
+  if ((common || prior.some((e) => !e.mr)) && !groups.has(0)) groups.set(0, []);
   return [...groups]
     .filter(([mr]) => !mr || byMr.has(mr))
     .map(([mr, recipients]) => {
@@ -367,14 +367,17 @@ function gitlabScopes(
       const requestId = owners.flatMap(pinnedRequests).find((r) => r.prNumber === mr)
         ?.refData.providerId;
       const prev = prior.find((e) => e.mr === mr && e.requestId === requestId);
-      const silent =
-        !prev &&
-        (mr === 0
-          ? common
-          : initial ||
-            proofs.some(
-              (o) => o.mr === mr && o.requestId === requestId && o.proof?.status === "unknown",
-            ));
+      // A shared read proves one verdict, but only the original owners
+      // retain a cutover hold. A later Result can route on that same receipt.
+      const heldOwners = new Set(
+        proofs
+          .filter((o) => o.mr === mr && o.requestId === requestId && o.proof?.status === "unknown")
+          .map((o) => o.taskId),
+      );
+      const baseline = !prev && (mr === 0 ? common : initial || heldOwners.size > 0);
+      const deliveryOwners = !baseline
+        ? recipients
+        : recipients.filter((o) => mr !== 0 && !initial && !heldOwners.has(o.taskId));
       const terminal =
         status === "passed" || status === "failed" || status === "cancelled" ? status : null;
       const fingerprint = terminal
@@ -395,7 +398,8 @@ function gitlabScopes(
         terminal,
         fresh,
         prev,
-        silent,
+        baseline,
+        deliveryOwners,
         start,
         pending,
         verdict: {
@@ -692,14 +696,12 @@ export async function settlePinnedCi(
     for (const hint of remaining) {
       if (hint.mr && read.status === "ok") held.add(hint.mr);
     }
-    const single = candidates?.length === 1 ? candidates[0] : undefined;
+    const deliveryScopes = candidates?.filter((s) => s.mr || s.recipients.length);
+    const single = deliveryScopes?.length === 1 ? deliveryScopes[0] : undefined;
     const diagnostics =
       !held.size &&
       (candidates
-        ? single?.terminal === "failed" &&
-          single.fresh &&
-          !single.silent &&
-          !!single.recipients.length
+        ? single?.terminal === "failed" && single.fresh && !!single.deliveryOwners.length
         : newEpisode);
     return {
       held,
@@ -768,11 +770,11 @@ export async function settlePinnedCi(
       const initial =
         gitlabBaseline(row, prior, proofs).initial &&
         !!scopes?.some((s) => s.terminal !== null || s.verdict.status === "empty");
-      // A silent occurrence binds already submitted Results without routing
+      // A cutover occurrence binds already submitted Results without routing
       // to readerless owners or treating later submissions as served.
       const settlements = scopes?.flatMap((s) => {
         if (!s.terminal || (!s.fresh && !s.pending)) return [];
-        const baselineAttempts = !s.silent
+        const baselineAttempts = !s.baseline
           ? []
           : current.structural.flatMap((o) => {
               const a = o.attempt;
@@ -792,7 +794,7 @@ export async function settlePinnedCi(
                 return [];
               return [{ taskId: o.taskId, attemptId: a.link.attemptId }];
             });
-        if (!s.recipients.length && !baselineAttempts.length && !(s.silent && !s.mr)) return [];
+        if (!s.recipients.length && !baselineAttempts.length && !(s.baseline && !s.mr)) return [];
         return [{ ...s, terminal: s.terminal, baselineAttempts }];
       });
       const changed = settlements
@@ -965,7 +967,7 @@ export async function settlePinnedCi(
             ? {
                 terminalDemand: unverified,
                 prWitnesses: devWitnesses(row.prWitnesses),
-                ...(common?.terminal
+                ...(common?.terminal && (branchScope || common.baseline)
                   ? {
                       lastOutcome: common.terminal,
                       lastFingerprint: common.verdict.fingerprint,
