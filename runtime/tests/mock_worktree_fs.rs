@@ -1922,6 +1922,7 @@ async fn v35_parked_worktree_survives_upgrade_and_isolated_collision() {
     }
 
     let engine = RuntimeEngine::new()
+        .with_runtime_executable(env!("CARGO_BIN_EXE_unc").into())
         .with_runtime_id(Some(runtime_id.into()))
         .with_repos_dir(Some(repos.clone()));
     engine

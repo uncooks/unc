@@ -426,7 +426,11 @@ pub(crate) struct ResumeProbe {
 }
 
 impl ResumeProbe {
-    pub(crate) fn attach(scratch: &Path, args: &mut [String]) -> std::io::Result<Self> {
+    pub(crate) fn attach(
+        scratch: &Path,
+        args: &mut [String],
+        executable: &Path,
+    ) -> std::io::Result<Self> {
         use std::io::{Error, Write};
         let invalid = || Error::other("Claude resume settings unavailable");
         let index = args
@@ -449,8 +453,10 @@ impl ResumeProbe {
         let dir = tempfile::tempdir()?;
         let socket = dir.path().join("start");
         let listener = tokio::net::UnixListener::bind(&socket)?;
-        let exe = std::env::current_exe()?;
-        let exe = shell_quote(exe.to_str().ok_or_else(invalid)?);
+        if !executable.is_absolute() {
+            return Err(Error::other("Claude resume helper path must be absolute"));
+        }
+        let exe = shell_quote(executable.to_str().ok_or_else(invalid)?);
         let socket = shell_quote(socket.to_str().ok_or_else(invalid)?);
         #[cfg(not(test))]
         let command = format!("{exe} {RESUME_HOOK_ARG} {socket}");
@@ -3907,7 +3913,7 @@ mod tests {
         let settings = cwd.join(GUARDRAIL_SETTINGS_FILENAME);
         std::fs::write(&settings, r#"{"hooks":{}}"#).unwrap();
         let mut args = ["--settings".into(), settings.display().to_string()];
-        let probe = ResumeProbe::attach(cwd, &mut args).unwrap();
+        let probe = ResumeProbe::attach(cwd, &mut args, &std::env::current_exe().unwrap()).unwrap();
         // Missing launch identity refuses without waiting for any connection.
         assert!(!probe.established(0, cwd, "sess").await);
         assert_eq!(resume_peer::descends_from(u32::MAX, 42), None);

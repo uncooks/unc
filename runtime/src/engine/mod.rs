@@ -2070,6 +2070,7 @@ mod flush_split_tests {
 
 #[derive(Clone)]
 pub struct RuntimeEngine {
+    runtime_executable: Option<std::path::PathBuf>,
     toolchains: Option<crate::toolchain::ToolchainState>,
     warm_repos: repo_preparation::WarmRegistry,
     signal_tx: SignalSender,
@@ -3579,6 +3580,7 @@ impl RuntimeEngine {
     pub fn new() -> Self {
         let signal_tx = SignalSender::new(512);
         Self {
+            runtime_executable: std::env::current_exe().ok(),
             warm_repos: Default::default(),
             signal_tx,
             upstream_transport: Arc::new(std::sync::RwLock::new(Default::default())),
@@ -3726,6 +3728,13 @@ impl RuntimeEngine {
     /// entirely.
     pub fn with_docker(mut self, docker: Option<Arc<crate::docker::DockerContext>>) -> Self {
         self.docker = docker;
+        self
+    }
+
+    /// Embedded engines must point Claude's resume hook at the unc binary,
+    /// not the embedding process which does not dispatch internal helpers.
+    pub fn with_runtime_executable(mut self, executable: std::path::PathBuf) -> Self {
+        self.runtime_executable = Some(executable);
         self
     }
 
@@ -15634,10 +15643,15 @@ async fn perform_spawn_inner(
     };
     let args = if parked_claude {
         let scratch = runtime_dir.clone();
+        let executable = engine
+            .runtime_executable
+            .clone()
+            .ok_or_else(|| RuntimeError::Other("Claude resume helper unavailable".into()))?;
         let (args, probe) =
             spawn_filesystem_phase(&filesystem_ops, &filesystem_notify, move || {
                 let mut args = args;
-                let probe = crate::adapter::claude::ResumeProbe::attach(&scratch, &mut args)?;
+                let probe =
+                    crate::adapter::claude::ResumeProbe::attach(&scratch, &mut args, &executable)?;
                 Ok((args, probe))
             })
             .await?;
