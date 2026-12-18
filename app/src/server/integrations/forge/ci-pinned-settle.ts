@@ -125,7 +125,10 @@ async function receipt(
       if (typeof name === "string" && name) branches.add(name);
   }
   const branch = branches.size === 1 ? [...branches][0] : null;
-  const attempts = owners.flatMap(({ taskId, attempt }) => {
+  // Silent MR owners bind only through baselineAttempts. A matching PR
+  // alone cannot establish that its current Result has been published.
+  const attemptOwners = scope?.mr ? scope.deliveryOwners : owners;
+  const attempts = attemptOwners.flatMap(({ taskId, attempt }) => {
     if (
       !attempt ||
       (!newEpisode && !row.pendingAttempts.some((link) => isDeepStrictEqual(link, attempt.link)))
@@ -379,14 +382,16 @@ function gitlabScopes(
       const baseline = !prev && (mr === 0 ? common : initial || heldOwners.size > 0);
       const deliveryOwners = !baseline
         ? recipients
-        : recipients.filter(
-            (o) =>
-              mr !== 0 &&
-              !initial &&
-              (o.attempt?.designation
-                ? !heldRequests.has(o.attempt.designation.id)
-                : !heldOwners.has(o.taskId)),
-          );
+        : recipients.filter((o) => {
+            if (!mr || initial) return false;
+            if (!o.attempt) return !heldOwners.has(o.taskId);
+            const d = o.attempt.designation;
+            return (
+              d?.providerPullRequestNumber === mr &&
+              d.providerPullRequestId === requestId &&
+              !heldRequests.has(d.id)
+            );
+          });
       const terminal =
         status === "passed" || status === "failed" || status === "cancelled" ? status : null;
       const fingerprint = terminal
