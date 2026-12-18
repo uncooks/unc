@@ -16,7 +16,7 @@ import { createTRPCClient, TRPCClientError } from "@trpc/client";
 import { observable } from "@trpc/server/observable";
 import type { AppRouter } from "@/server/trpc/router";
 import { trpc } from "@/components/providers";
-import { NOT_CONNECTED_LABEL, REMOTE_NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
+import { formatConnectionLabel, REMOTE_NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
 import {
   addRemote,
   readCurrentProject,
@@ -24,6 +24,7 @@ import {
   setDefaultRemote,
   watchRetirement,
   type ProjectRemote,
+  type RemoteTarget,
 } from "@/lib/project-remote-writes";
 import {
   defaultRepositoryPair,
@@ -360,6 +361,7 @@ describe("connection edge during visibility catch-up", () => {
     const cache = new TaskEntityCache();
     cache.hydrateEntity(scope.taskId, entity);
     const failedSearch = vi.fn();
+    const setDefault = vi.fn();
     const fetchedEntity = vi.fn(() => ({ ...entity, version: 4 }));
     const client = createTRPCClient<AppRouter>({
       links: [
@@ -385,6 +387,7 @@ describe("connection edge during visibility catch-up", () => {
                 return;
               }
               if (op.path === "projectRemotes.setDefault" || op.path === "projectRemotes.add") {
+                if (op.path === "projectRemotes.setDefault") setDefault(op.input);
                 observer.next({ result: { data: { blockers: [], retirement: null } } });
                 observer.complete();
                 return;
@@ -447,6 +450,7 @@ describe("connection edge during visibility catch-up", () => {
     }
     return {
       holdRead,
+      setDefault,
       failedSearch,
       queryClient,
       fetchedEntity,
@@ -1353,7 +1357,8 @@ describe("connection edge during visibility catch-up", () => {
 
       let primary = "A";
       let ready = true;
-      let label = "PAT";
+      let credential = "token";
+      let pendingOnB = false;
       const taskRemotes = () =>
         ["A", "B"].map((id) => ({
           id,
@@ -1364,13 +1369,13 @@ describe("connection edge during visibility catch-up", () => {
           problem: null,
           webUrl: "https://github.com/org/" + id,
         }));
-      function connection(id: string): ProjectRemote["connection"] {
+      function connection(id: string): NonNullable<ProjectRemote["connection"]> {
         const connected = id !== "A" || ready;
         return {
           ready: connected,
           kind: connected ? "pat" : null,
-          integrationId: connected ? (id === "A" ? "token" : "other-token") : null,
-          label: connected ? (id === "A" ? label : "Other PAT") : NOT_CONNECTED_LABEL,
+          integrationId: connected ? (id === "A" ? credential : "other-token") : null,
+          label: formatConnectionLabel(connected ? { kind: "pat" } : null),
           problems: connected
             ? []
             : [{ code: "no_credential", message: REMOTE_NO_CREDENTIAL_MESSAGE }],
@@ -1415,11 +1420,27 @@ describe("connection edge during visibility catch-up", () => {
       );
       const coverage = mount(
         getQueryKey(trpc.projectRemotes.coverage, { ...url, projectId }, "query"),
-        () => ({ ready, label: ready ? label : null }),
+        () => connection("A"),
       );
-      const hook = mount(getQueryKey(trpc.projectRemotes.hookStatus, target, "query"), () => ({
-        canRegister: ready,
-      }));
+      // An admin's Register control on A does not depend on PAT coverage.
+      // A separate registration attempt on B changes the webhook status.
+      function webhook(remoteId: string) {
+        return mount(
+          getQueryKey(trpc.projectRemotes.hookStatus, { ...owner, remoteId }, "query"),
+          () => {
+            const registrationPending = remoteId === "B" && pendingOnB;
+            return {
+              canManage: true,
+              isSet: false,
+              source: null,
+              registrationPending,
+              canRegister: !registrationPending,
+            };
+          },
+        );
+      }
+      const hookA = webhook("A");
+      const hookB = webhook("B");
       const forge = mount(
         getQueryKey(trpc.projectRemotes.forgeAutomation, target, "query"),
         () => ({ status: { ready } }),
@@ -1432,44 +1453,53 @@ describe("connection edge during visibility catch-up", () => {
         expect(defaultRepositoryPair(choice())?.remoteId).toBe(id);
         expect(savedRepositoryPair(pin())).toEqual({ remoteId: "A", baseBranch: "release" });
       }
-      function expectAccess(allowed: boolean, connectionLabel: string) {
+      function expectAccess(integrationId: string | null) {
+        const allowed = integrationId !== null;
         for (const settings of [list()[0], detail()]) {
           expect(settings?.remotes.find((r) => r.id === "A")?.connection).toMatchObject({
             ready: allowed,
-            label: connectionLabel,
+            label: allowed ? "Personal access token (fallback)" : "Not connected",
             kind: allowed ? "pat" : null,
-            integrationId: allowed ? "token" : null,
+            integrationId,
           });
         }
-        expect(coverage().ready).toBe(allowed);
+        expect(coverage()).toMatchObject({ ready: allowed, integrationId });
         expect(repositoryAccessProblem(pin(), pin().remoteId)).toBe(allowed ? null : "not_ready");
-        expect(hook().canRegister).toBe(allowed);
+        expect(hookA()).toMatchObject({ registrationPending: false, canRegister: true });
         expect(forge().status.ready).toBe(allowed);
       }
       expectSettings("A");
       expectChoice("A");
-      expectAccess(true, "PAT");
+      expectAccess("token");
+      expect(hookB()).toMatchObject({ registrationPending: false, canRegister: true });
 
       if (source === "project signals") {
         const other = mount(
           getQueryKey(trpc.task.repositorySetup, { projectId: "other", taskId: "other" }, "query"),
           () => setup(false),
         );
-        // A concurrent credential change is visible on the write's scoped coverage read.
-        expect(coverage().label).toBe("PAT");
-        label = "Team PAT";
-        primary = "B";
-        await expect(
-          setDefaultRemote(trpc.useUtils(), { ...owner, remoteId: "B", version: "v1" }),
-        ).resolves.toEqual({ kind: "done" });
+        const request = { ...owner, remoteId: "B", version: "v1" };
+        f.setDefault.mockImplementation((input: RemoteTarget) => {
+          expect(input).toEqual({ ...owner, remoteId: "B", version: "v1" });
+          primary = input.remoteId;
+        });
+        // A concurrent PAT replacement changes identity, not the generic label.
+        credential = "replacement";
+        await expect(setDefaultRemote(trpc.useUtils(), request)).resolves.toEqual({ kind: "done" });
+        expect(f.setDefault).toHaveBeenCalledExactlyOnceWith(request);
         expectSettings("B");
-        expect(coverage().label).toBe("Team PAT");
+        expect(coverage().integrationId).toBe("replacement");
         expectChoice("A");
         signal();
         await vi.advanceTimersByTimeAsync(200);
         expectChoice("B");
-        expectAccess(true, "Team PAT");
+        expectAccess("replacement");
         ready = false;
+        signal();
+        await vi.advanceTimersByTimeAsync(200);
+        expectAccess(null);
+        expect(hookB().canRegister).toBe(true);
+        pendingOnB = true;
         signal();
         await vi.advanceTimersByTimeAsync(200);
         expect(defaultRepositoryPair(other())?.remoteId).toBe("A");
@@ -1496,6 +1526,7 @@ describe("connection edge during visibility catch-up", () => {
         expect(surfaces().recovery).toBe(false);
         socket.onDisconnect(null);
         recovery = true;
+        pendingOnB = true;
         primary = "B";
         ready = false;
         socket.onOpen?.(false);
@@ -1507,7 +1538,8 @@ describe("connection edge during visibility catch-up", () => {
       }
       expectSettings("B");
       expectChoice("B");
-      expectAccess(false, "Not connected");
+      expectAccess(null);
+      expect(hookB()).toMatchObject({ registrationPending: true, canRegister: false });
     },
   );
 

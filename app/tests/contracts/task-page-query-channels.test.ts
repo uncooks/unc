@@ -78,7 +78,7 @@ const QUERY_CHANNELS = {
   ),
   "projectRemotes.coverage": live(
     "Repository forms re-key by URL and refetch on mount, focus, Retry and verification denial.",
-    "First-run onboarding invalidates coverage on GitLab bot setup, GitHub App return and browser connectivity recovery without a user socket.",
+    "Without a user socket, onboarding refreshes on GitLab bot setup, GitHub App return, successful Connect in the existing-installation chooser and browser connectivity recovery.",
     "projectListChanged and /ws/user reconnect cover both scopes.",
     "Remote write settlement and ordinary projectChanged refresh only project-scoped URLs, not New Project.",
   ),
