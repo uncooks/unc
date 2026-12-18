@@ -190,12 +190,6 @@ function searchInputFromQueryKey(queryKey: QueryKey): SearchEverythingInput | un
   return second?.input;
 }
 
-const credentialReads = [
-  getQueryKey(trpc.projectRemotes.coverage),
-  getQueryKey(trpc.accountGitPat.list),
-  getQueryKey(trpc.accountGitPat.get),
-];
-
 /** Cancel before invalidating: cold readers otherwise join stale work and
  * unobserved warm reads can clear the invalidation after a dialog closes. */
 function replaceCredentialRead(query: Query) {
@@ -1387,6 +1381,12 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
   //   role/workflow/runtime lists, goal children, …) has no delta mechanism
   //   and is invalidated broadly.
   const onResync = useCallback(async () => {
+    const credentialReads = [
+      getQueryKey(trpc.projectRemotes.coverage),
+      getQueryKey(trpc.accountGitPat.list),
+      getQueryKey(trpc.accountGitPat.get),
+    ];
+
     const generation = clientCacheGeneration();
     // A failure in one family must not stop waiting for the other.
     await Promise.allSettled([
