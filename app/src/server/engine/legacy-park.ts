@@ -41,6 +41,7 @@ import { gitOwnersMatch } from "./repo";
 import { isRuntimeEligibleForTask } from "./runtime-pinning";
 import { freezeCodeTargetLaunch } from "./code-target-launch";
 import { EXECUTION_REPO_INVALIDATED } from "./agent-execution-repo";
+import { runningReviewHeadShaForValidator } from "./validation-review-checkout";
 
 type Agent = typeof agents.$inferSelect;
 type Task = typeof tasks.$inferSelect;
@@ -126,7 +127,10 @@ export async function legacyParkedResume(
     : [];
   const coordinator = agent.wireName === "coordinator";
   if (!role && !coordinator) return null;
-  const validator = !coordinator && role?.validator;
+  // An active Result pass still owns its checkout after a role edit.
+  const validator =
+    !coordinator &&
+    (role?.validator === true || (await runningReviewHeadShaForValidator(tx, agent.id)) !== null);
   if (validator && (wake || sibling)) return null;
   if (coordinator && !preservesPark(task, agent.branchName)) return null;
 

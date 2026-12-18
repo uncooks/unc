@@ -14457,8 +14457,16 @@ async fn perform_spawn_inner(
                 let guard = (repo_guard.clone(), spawn_registration.clone());
                 let handoff = spawn.legacy_park.take();
                 let journal = signal_tx.durable_store();
-                let requested = session_id.clone();
-                let adapter_name = adapter.name().to_owned();
+                let requested = session_id
+                    .as_ref()
+                    .filter(|_| local_park.is_some())
+                    .map(|id| {
+                        let source = session_paths::ParkedSessionSource::for_spawn(
+                            adapter.name(),
+                            &spawn.env,
+                        );
+                        (id.clone(), source)
+                    });
                 let preparation = preparation.clone();
                 let ca = ca.clone();
                 let auth = gc.auth_scheme;
@@ -14478,15 +14486,13 @@ async fn perform_spawn_inner(
                             return Err(review::mismatch());
                         }
                         if let Some(park) = &handoff {
-                            if let Some(id) =
-                                requested.as_ref().filter(|_| park.local_branch.is_some())
-                            {
+                            if let Some((id, source)) = requested {
                                 session_paths::verify_parked_session(
                                     roots.as_ref().ok_or_else(review::mismatch)?,
-                                    record,
+                                    &record.live_session_facts,
                                     &path,
-                                    &adapter_name,
-                                    id,
+                                    source,
+                                    &id,
                                 )?;
                             }
                             let transport = repo::RepoTransport::from_binding(

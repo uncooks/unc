@@ -5737,6 +5737,7 @@ export async function respawnAgent(
     if (
       gitConfig &&
       !executionTarget.snapshot.readOnly &&
+      reviewHeadSha === null &&
       (agent.wireName === "coordinator" || !snapshot.validator)
     )
       gitConfig.assignedBranchOnly = true;

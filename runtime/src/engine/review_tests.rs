@@ -1267,11 +1267,19 @@ async fn legacy_plan_wake(ordinary: bool, detach: bool) {
                         record.live_session_facts.session_id = None;
                         let roots = engine.cleanup_roots.as_ref().unwrap();
                         session_paths::verify_parked_session(
-                            roots, &record, &path, "codex", "sess-1",
+                            roots,
+                            &record.live_session_facts,
+                            &path,
+                            session_paths::ParkedSessionSource::Codex,
+                            "sess-1",
                         )
                         .unwrap();
                         assert!(session_paths::verify_parked_session(
-                            roots, &record, &path, "codex", "stale"
+                            roots,
+                            &record.live_session_facts,
+                            &path,
+                            session_paths::ParkedSessionSource::Codex,
+                            "stale"
                         )
                         .is_err());
                     }

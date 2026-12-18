@@ -12,7 +12,9 @@ import {
   decideOpenFindingsAsCoordinator,
   seedValidationRound,
 } from "../helpers/validation-v2-schema";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { RuntimeGitProvider } from "@/server/git/provider";
+import { fixtureGitProbe, seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
 import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import {
@@ -2962,6 +2964,13 @@ describe("result gate", () => {
       });
       if (!s.worker) throw new Error("validator worker missing");
       const worker = s.worker;
+      await seedVerifiedGitTaskAgents(db, s);
+      const probe = vi
+        .spyOn(RuntimeGitProvider.prototype, "probe")
+        .mockImplementation(fixtureGitProbe);
+      onTestFinished(() => {
+        probe.mockRestore();
+      });
       await makeWorkerValidator(db, s.workerRoleId);
       await setEffort(db, s.taskId, "light");
       const submitted = await submitExactResult(db, s, commandId);
@@ -3006,29 +3015,38 @@ describe("result gate", () => {
       }
     });
 
-    it("respawns a validator mid-review detached at the reviewed commit", async () => {
-      const { db, pglite } = await createTestDatabase();
-      try {
-        const { worker, pass } = await submittedForLiveValidator(db, "review-checkout-respawn");
-        await db
-          .update(agents)
-          .set({ state: "errored", pid: null })
-          .where(eq(agents.id, worker.id));
-        await seedAgentLifecycleProjection(db, worker.id);
+    it.each([false, true])(
+      "respawns a validator mid-review detached at the reviewed commit (role unmarked: %s)",
+      async (unmark) => {
+        const { db, pglite } = await createTestDatabase();
+        try {
+          const { s, worker, pass } = await submittedForLiveValidator(
+            db,
+            "review-checkout-respawn",
+          );
+          if (unmark)
+            await db.update(roles).set({ isValidator: false }).where(eq(roles.id, s.workerRoleId));
+          await db
+            .update(agents)
+            .set({ state: "errored", pid: null })
+            .where(eq(agents.id, worker.id));
+          await seedAgentLifecycleProjection(db, worker.id);
 
-        await respawnAgent(db, worker.id);
-        await flushBackgroundWork();
+          await respawnAgent(db, worker.id);
+          await flushBackgroundWork();
 
-        const spawn = workerCommands(worker.id).find((command) => command.type === "SpawnAgent");
-        if (spawn?.type !== "SpawnAgent") throw new Error("expected validator SpawnAgent");
-        expect(spawn.gitConfig?.worktree).toMatchObject({
-          type: "Branch",
-          reviewHeadSha: pass.sha,
-        });
-      } finally {
-        await destroyTestDatabase(pglite);
-      }
-    });
+          const spawn = workerCommands(worker.id).find((command) => command.type === "SpawnAgent");
+          if (spawn?.type !== "SpawnAgent") throw new Error("expected validator SpawnAgent");
+          expect(spawn.gitConfig?.assignedBranchOnly).not.toBe(true);
+          expect(spawn.gitConfig?.worktree).toMatchObject({
+            type: "Branch",
+            reviewHeadSha: pass.sha,
+          });
+        } finally {
+          await destroyTestDatabase(pglite);
+        }
+      },
+    );
 
     it("errors the pass when the runtime cannot detach the validator worktree", async () => {
       const { db, pglite } = await createTestDatabase();

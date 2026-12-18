@@ -138,16 +138,35 @@ fn witness_path(roots: &CleanupRoots, record: &ExitedAgentRecord, saved: &Path) 
     Ok(saved.to_owned())
 }
 
+pub(super) enum ParkedSessionSource {
+    Codex,
+    Claude(PathBuf),
+    Unsupported,
+}
+
+impl ParkedSessionSource {
+    pub(super) fn for_spawn(adapter: &str, env: &crate::kbs::SecretMap) -> Self {
+        match adapter {
+            "codex" => Self::Codex,
+            "claude" => Self::Claude(
+                crate::adapter::claude_home::child_config_dir(env)
+                    .map(PathBuf::from)
+                    .unwrap_or_else(crate::adapter::claude_jsonl::claude_config_dir),
+            ),
+            _ => Self::Unsupported,
+        }
+    }
+}
+
 pub(super) fn verify_parked_session(
     roots: &CleanupRoots,
-    record: &ExitedAgentRecord,
+    facts: &crate::ws_client::DurableLiveSessionFacts,
     path: &Path,
-    adapter: &str,
+    source: ParkedSessionSource,
     requested: &str,
 ) -> Result<()> {
     use std::io::{BufRead, BufReader, Read};
     let failed = || RuntimeError::Other("parked adapter session could not be verified".into());
-    let facts = &record.live_session_facts;
     if !is_safe_codex_session_id(requested)
         || facts
             .session_id
@@ -156,8 +175,8 @@ pub(super) fn verify_parked_session(
     {
         return Err(failed());
     }
-    let valid = match adapter {
-        "codex" => {
+    let valid = match source {
+        ParkedSessionSource::Codex => {
             let rollout = facts.codex_rollout.as_ref().ok_or_else(failed)?;
             RuntimeEngine::durable_root_matches(&roots.codex_home, rollout)
                 && roots
@@ -167,8 +186,8 @@ pub(super) fn verify_parked_session(
                         session_export::codex_rollout_names_session(&mut file, requested)
                     })
         }
-        "claude" if facts.codex_rollout.is_none() => {
-            let project = crate::adapter::claude_jsonl::project_dir_for_exact_cwd(path);
+        ParkedSessionSource::Claude(config) if facts.codex_rollout.is_none() => {
+            let project = crate::adapter::claude_jsonl::project_dir_in(config, path);
             let dir = PinnedRoot::open_absolute_no_follow(&project).map_err(|_| failed())?;
             let file = dir
                 .open_regular(Path::new(&format!("{requested}.jsonl")))
@@ -1053,6 +1072,48 @@ mod tests {
     use super::*;
     use crate::ws_client::DurableSignalStore;
     use uuid::Uuid;
+
+    #[test]
+    fn parked_claude_session_requires_the_child_profile() {
+        let _guard = claude_config_guard_for_test();
+        let disk = tempfile::tempdir().unwrap();
+        let root = disk.path().canonicalize().unwrap();
+        let roots = CleanupRoots::admit(&root.join("repos")).unwrap();
+        let cwd = roots.worktrees.path().join("repo/42");
+        let project = crate::adapter::claude_jsonl::project_dir_for_exact_cwd(&cwd);
+        std::fs::create_dir_all(&project).unwrap();
+        let line = format!("{}\n", serde_json::json!({"sessionId":"sess-1","cwd":cwd}));
+        std::fs::write(project.join("sess-1.jsonl"), &line).unwrap();
+        let verify = |env: &crate::kbs::SecretMap| {
+            verify_parked_session(
+                &roots,
+                &Default::default(),
+                &cwd,
+                ParkedSessionSource::for_spawn("claude", env),
+                "sess-1",
+            )
+        };
+        let mut env = crate::kbs::SecretMap::new();
+        verify(&env).unwrap();
+
+        let profile = root.join("other");
+        env.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            profile.display().to_string().into(),
+        );
+        let other = profile.join("projects").join(project.file_name().unwrap());
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(verify(&env).is_err());
+        std::fs::write(other.join("sess-1.jsonl"), line).unwrap();
+        verify(&env).unwrap();
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(profile, &alias).unwrap();
+        env.insert(
+            "CLAUDE_CONFIG_DIR".into(),
+            alias.display().to_string().into(),
+        );
+        assert!(verify(&env).is_err());
+    }
 
     struct Fixture {
         disk: tempfile::TempDir,
