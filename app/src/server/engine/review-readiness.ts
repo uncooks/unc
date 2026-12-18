@@ -190,6 +190,7 @@ export async function readPinnedReviewReadiness(
     return false;
   const d = attempt.designation;
   const pr = attempt.pr ?? {
+    taskId,
     prNumber: d.providerPullRequestNumber,
     refData: { providerId: d.providerPullRequestId },
   };

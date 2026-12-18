@@ -1,13 +1,18 @@
+import {
+  devWitnesses,
+  preserveSiblings,
+  episodes,
+  proofOwners,
+  currentProof,
+  coveredScalarClock,
+  type CiHint,
+} from "./ci-gitlab";
+import { CI_KEY } from "./machine-inbox";
 import { lockForgeIdentity, machineTransaction } from "@/server/git/forge-recovery";
 import { lockPinnedCiProjection } from "./ci-handoff";
 import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import type { AppDb } from "@/server/db/client";
-import {
-  currentMrCoverage,
-  ciReaderAuthority,
-  pinnedSource,
-  lockedCiTask,
-} from "./ci-pinned-owners";
+import { ciReaderAuthority, pinnedSource, lockedCiTask } from "./ci-pinned-owners";
 import { forgeDueObservationSql } from "@/server/git/forge-due-sql";
 import { gateForgeDueDemand } from "@/server/git/forge-retry";
 import { isRepositoryRuntimeWaitable } from "@/server/runtime/repository-reach";
@@ -57,6 +62,7 @@ export interface ForgeCiDemand {
   prNumber?: number;
   requestId?: string;
   signedRequestId?: string;
+  signedFact?: { ciHint?: CiHint };
   pipelineSha?: string;
   pendingAttempt?: { attemptId: string; taskId: string; projectId: string };
   observation?: boolean;
@@ -150,6 +156,17 @@ export async function mergeCiHeadDemand(
         sql`select 1 from external_failure_blocked_work where work_kind='forge_ci_head_states' and work_id=${current.id} limit 1`,
       )
     ).rows.length > 0;
+  const replayEmpty =
+    replay && incoming && current.provider === "gitlab" && input.requestId
+      ? (await proofOwners(tx, current)).some(
+          (o) =>
+            o.taskId === incoming.taskId &&
+            o.mr === input.prNumber &&
+            o.requestId === input.requestId &&
+            currentProof(current, o.proof) === "empty",
+        )
+      : current.coveredDemandRevision === current.demandRevision &&
+        current.inventoryStatus === "empty";
   const witness = current.prWitnesses.find((w) => w.prNumber === input.prNumber);
   if (
     replay &&
@@ -160,10 +177,7 @@ export async function mergeCiHeadDemand(
     (!incoming ||
       // Verified empty has no outcome receipt. A restart must not replace
       // its covered dwell with a new trailing-edge demand on every sweep.
-      ((current.provider === "gitlab" && input.requestId
-        ? witness?.coveredMrId === input.requestId && currentMrCoverage(current, witness)
-        : current.coveredDemandRevision === current.demandRevision) &&
-        (current.provider === "gitlab" ? witness?.status : current.inventoryStatus) === "empty") ||
+      replayEmpty ||
       pending.some(
         (a) =>
           a.attemptId === incoming.attemptId &&
@@ -202,39 +216,20 @@ export async function mergeCiHeadDemand(
     input.signedRequestId &&
     input.prNumber
   ) {
-    const revision = current.demandRevision + 1;
-    for (const w of witnesses) {
-      if (w.prNumber === input.prNumber) {
-        w.scope = { revision, requestId: input.signedRequestId, state: "outstanding" };
-      } else if (
-        w.prNumber &&
-        w.coveredMrId &&
-        currentMrCoverage(current, w) &&
-        w.status &&
-        w.status !== "unknown" &&
-        w.status !== "pending"
-      ) {
-        w.scope = { revision, requestId: w.coveredMrId, state: "covered" };
-      } else if (w.scope?.revision === current.demandRevision) {
-        w.scope = { ...w.scope, revision };
-      }
-    }
+    await preserveSiblings(tx, current, input.prNumber, input.signedRequestId);
   }
-  if (authority.provider === "gitlab" && input.terminal) {
-    const zero = witnesses.find((w) => w.prNumber === 0);
-    const hints = current.terminalDemand ? (zero?.terminalHints ?? [{ id: null }]) : [];
-    const id = input.terminalPipelineId ?? null;
-    const mr = input.prNumber;
-    const bound =
-      lane === "pinned" && id && mr && input.terminalMrPipeline && input.signedRequestId;
-    const hint = hints.find((h) => h.id === id && h.mr === mr);
-    if (!hint) hints.push({ id, mr, ...(bound && { mrPipelineRequestId: bound }) });
-    else if (bound && !hint.mrPipelineRequestId) hint.mrPipelineRequestId = bound;
-    if (zero) witnesses.splice(witnesses.indexOf(zero), 1);
-    witnesses.push({
-      ...(zero ?? { prNumber: 0, pipelineSha: null }),
-      terminalHints: hints.length > 100 ? [{ id: null }] : hints,
-    });
+  const staged =
+    lane === "pinned" && current.provider === "gitlab" && input.terminal && input.signedFact;
+  if (staged) {
+    const hint = {
+      head: current.id,
+      mr: input.prNumber,
+      requestId: input.signedRequestId,
+      mrPipeline: input.terminalMrPipeline,
+    };
+    if (staged.ciHint && JSON.stringify(staged.ciHint) !== JSON.stringify(hint))
+      throw Error("Ambiguous signed CI hint");
+    staged.ciHint = hint;
   }
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Repository/head demand spans task owners; the calling producer owns its task publication.
   const [armed] = await tx
@@ -251,7 +246,7 @@ export async function mergeCiHeadDemand(
         lane === "scalar"
           ? [...new Set([...current.projectIds, ...input.projectIds])].sort()
           : [...new Set([...input.projectIds, ...current.projectIds])],
-      prWitnesses: witnesses.slice(-128),
+      prWitnesses: devWitnesses(witnesses).slice(-128),
       pendingAttempts: pending,
       // Two distinct authenticated branches suffice to retain a conflicting-head witness.
       observedBranches: [
@@ -259,11 +254,17 @@ export async function mergeCiHeadDemand(
       ]
         .sort()
         .slice(0, 2),
+      // Retire a covered scalar clock before advancing demand.
+      ...(lane === "pinned" &&
+      current.provider === "gitlab" &&
+      (current.pendingFingerprint === "missing_commit" || coveredScalarClock(current))
+        ? { pendingFingerprint: null, pendingSince: null }
+        : {}),
       demandRevision: current.demandRevision + 1,
       // New demand or authority is re-checked app-side before it may hold a runtime.
       eligibleCheckedAt: null,
       observationRevision: current.observationRevision + (input.observation ? 1 : 0),
-      terminalDemand: current.terminalDemand || Boolean(input.terminal),
+      terminalDemand: current.terminalDemand || Boolean(input.terminal && !staged),
       // Settled demand survives a superseded in-flight read, so later hooks cannot debounce it.
       settledDemand,
       // Otherwise producer demand sets the deadline and ends the head's placeability wake eligibility.
@@ -304,6 +305,7 @@ async function hasSettledAttempt(
 ): Promise<boolean> {
   if (current.generation === 0) return false;
   const scoped = lane === "pinned" && current.provider === "gitlab";
+  const exact = scoped ? await episodes(tx, current) : [];
   const start =
     lane === "pinned" && !scoped ? await pinnedEpisodeStart(tx, current) : current.generation;
   const rows = await tx
@@ -313,6 +315,7 @@ async function hasSettledAttempt(
       and(
         eq(integrationInbox.accountId, current.accountId),
         eq(integrationInbox.provider, current.provider),
+        scoped ? eq(integrationInbox.connectionKey, CI_KEY) : undefined,
         // A pinned catch-up generation lists only the newly served attempts.
         lane === "pinned"
           ? sql`${integrationInbox.payload} @> ${JSON.stringify({
@@ -332,11 +335,12 @@ async function hasSettledAttempt(
       return (
         mark.headStateId === current.id &&
         mark.generation <= current.generation &&
-        current.prWitnesses.some(
+        exact.some(
           (w) =>
-            w.episodeStart &&
-            w.episodeStart <= mark.generation &&
-            occurrenceId === ciOutcomeOccurrenceId(current, mark.generation) + ":mr:" + w.prNumber,
+            w.fingerprint &&
+            w.start <= mark.generation &&
+            w.generation >= mark.generation &&
+            occurrenceId === ciOutcomeOccurrenceId(current, mark.generation) + ":mr:" + w.mr,
         )
       );
     if (
@@ -526,7 +530,7 @@ export async function demandPinnedCi(
   replay = false,
 ) {
   const owner = await lockedCiTask(tx, input.taskId, input.sha, replay ? true : undefined);
-  if (!owner || (owner.linked && !owner.attempt?.designation)) return false;
+  if (!owner || owner.displaced || (owner.linked && !owner.attempt?.designation)) return false;
   const artifact = [...owner.prs, ...owner.branches].find((a) => a.id === input.artifactId);
   if (input.artifactId !== undefined && !artifact) return false;
   if (input.attemptId !== undefined && owner.attempt?.link.attemptId !== input.attemptId)
@@ -539,6 +543,15 @@ export async function demandPinnedCi(
       if (input.attemptId) return false;
       attempt = null;
     }
+  }
+  if (owner.linked && owner.pin.provider === "gitlab" && attempt?.designation) {
+    const { requestsFor } = await import("./request-fence");
+    const { armRequest } = await import("./request-work");
+    const designation = attempt.designation;
+    const req = requestsFor(owner, input.sha, designation.baseBranch).find(
+      (q) => q.designationId === designation.id,
+    );
+    if (!req || !(await armRequest(tx, req))) return false;
   }
   const publish = await lockPinnedCiProjection(tx, [
     { ...pinnedSource(owner.pin), accountId: owner.pin.accountId, headSha: input.sha },

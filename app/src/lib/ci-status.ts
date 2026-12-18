@@ -197,6 +197,7 @@ export function canonicalCiRunUpdate(update: CiRunUpdate): CiRunUpdate {
 export function isCiRefDataKey(key: string): boolean {
   return (
     key === "gitlabCiScope" ||
+    key === "gitlabCiProof" ||
     key.startsWith("ci_") ||
     key === CI_RUN_KEY ||
     key === "ciClearedJobs" ||

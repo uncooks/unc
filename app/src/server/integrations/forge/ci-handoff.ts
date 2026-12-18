@@ -2,9 +2,18 @@ import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
 import { isDeepStrictEqual } from "node:util";
 import { lockTaskBatch, taskNotClosedSql } from "@/server/task-state/task-batch-locks";
 import { recomputeTaskEntityFieldsBatch } from "@/server/task-state/entity-recompute";
+import { CI_KEY } from "./machine-inbox";
 import { and, asc, eq, inArray, isNotNull, ne, sql } from "drizzle-orm";
 import { getDb, type AppDb } from "@/server/db/client";
-import { artifacts, forgeCiHeadStates, projects, tasks, taskStates } from "@/server/db/schema";
+import {
+  integrationInbox as inbox,
+  integrationInboxDeliveries as work,
+  artifacts,
+  forgeCiHeadStates,
+  projects,
+  tasks,
+  taskStates,
+} from "@/server/db/schema";
 import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { latestTaskCardCursor } from "@/server/task-state/card-cursor-intents";
@@ -21,12 +30,16 @@ export interface CiHandoffHead {
 }
 
 /**
- * Open tasks whose entity reads this head for `ciOutcomeHandoff`: a `pr`
- * artifact recording its repository and head, in a project of its account. The
+ * Open tasks reading this head through a PR artifact or live GitLab
+ * designation, scoped to the immutable request on native dispatch. The
  * match is the entity derivation's own join, so these are exactly the tasks a
  * head or delivery change can repaint.
  */
-export async function ciHandoffTaskIds(db: AppDbOrTx, head: CiHandoffHead): Promise<string[]> {
+export async function ciHandoffTaskIds(
+  db: AppDbOrTx,
+  head: CiHandoffHead,
+  exact?: { mr: string | null; requestId: string | null },
+): Promise<string[]> {
   const rows = await db
     .selectDistinct({ taskId: tasks.id })
     .from(artifacts)
@@ -36,6 +49,9 @@ export async function ciHandoffTaskIds(db: AppDbOrTx, head: CiHandoffHead): Prom
     .where(
       and(
         eq(projects.accountId, head.accountId),
+        exact
+          ? sql`${artifacts.prNumber}::text=${exact.mr} and ${artifacts.refData}->>'providerId'=${exact.requestId}`
+          : undefined,
         sql`${artifacts.type} = 'pr'`,
         ne(taskStates.phase, "closed"),
         sql`${artifacts.refData}->'repository'->>'provider' = ${head.provider}`,
@@ -45,7 +61,27 @@ export async function ciHandoffTaskIds(db: AppDbOrTx, head: CiHandoffHead): Prom
       ),
     )
     .orderBy(asc(tasks.id));
-  return rows.map((row) => row.taskId);
+  const ids = new Set(rows.map((row) => row.taskId));
+  if (head.provider === "gitlab" && (!exact || exact.requestId))
+    for (const id of await linkedTaskIds(db, head, exact)) ids.add(id);
+  return [...ids].sort();
+}
+
+async function linkedTaskIds(
+  db: AppDbOrTx,
+  head: CiHandoffHead,
+  exact?: { mr: string | null; requestId: string | null },
+) {
+  const linked = await db.execute<{ task_id: string }>(sql`
+      SELECT DISTINCT i.task_id FROM integration_inbox i
+      JOIN project_git_remotes r ON r.id=i.payload->>'remoteId'
+      WHERE i.connection_key='forge_machine:request:v1' AND i.account_id=${head.accountId} AND i.provider=${head.provider}
+        AND split_part(r.origin,'://',2)=${head.host} AND r.forge_repo_id=${head.forgeRepoId}
+        AND i.payload->>'sha'=${head.headSha.toLowerCase()}
+        AND i.payload->>'designationId' IS NOT NULL
+        ${exact ? sql`AND i.payload->>'number'=${exact.mr} AND i.payload->>'requestId'=${exact.requestId}` : sql``}
+        AND ${liveRequestOwnerSql(sql`i`)}`);
+  return linked.rows.map((r) => r.task_id);
 }
 
 export function ciHandoffTaskIdsForHeadsQuery(db: AppDbOrTx, headIds: readonly string[]) {
@@ -98,6 +134,23 @@ export async function ciHandoffTaskIdsForDelivery(
   db: AppDbOrTx,
   deliveryId: string,
 ): Promise<string[]> {
+  const [exact] = await db
+    .select({
+      accountId: inbox.accountId,
+      head: sql<string>`${inbox.accessTarget}#>>'{frozen,head}'`,
+      mr: sql<string | null>`${inbox.accessTarget}#>>'{frozen,mr}'`,
+      requestId: sql<string | null>`${inbox.accessTarget}#>>'{frozen,requestId}'`,
+    })
+    .from(work)
+    .innerJoin(inbox, eq(inbox.id, work.inboxId))
+    .where(
+      and(
+        eq(work.id, deliveryId),
+        eq(inbox.connectionKey, CI_KEY),
+        eq(inbox.provider, "gitlab"),
+        sql`${inbox.accessTarget}#>>'{frozen,mr}' is not null`,
+      ),
+    );
   const heads = await db
     .select({
       accountId: forgeCiHeadStates.accountId,
@@ -108,13 +161,20 @@ export async function ciHandoffTaskIdsForDelivery(
     })
     .from(forgeCiHeadStates)
     .where(
-      and(
-        isNotNull(forgeCiHeadStates.outcomeDeliveryId),
-        eq(forgeCiHeadStates.outcomeDeliveryId, deliveryId),
-      ),
+      exact
+        ? and(
+            eq(forgeCiHeadStates.accountId, exact.accountId),
+            eq(forgeCiHeadStates.provider, "gitlab"),
+            eq(forgeCiHeadStates.id, exact.head),
+          )
+        : and(
+            isNotNull(forgeCiHeadStates.outcomeDeliveryId),
+            eq(forgeCiHeadStates.outcomeDeliveryId, deliveryId),
+          ),
     );
   const taskIds = new Set<string>();
-  for (const head of heads) for (const id of await ciHandoffTaskIds(db, head)) taskIds.add(id);
+  for (const head of heads)
+    for (const id of await ciHandoffTaskIds(db, head, exact)) taskIds.add(id);
   return [...taskIds].sort();
 }
 
@@ -152,21 +212,15 @@ export async function recaptureCiHeadTasks(
 
 /** Projection readers need no provider credential. Hold their task prefix before
  * the head lock; only changed projections consume a cursor on this commit. */
-export async function lockPinnedCiProjection(tx: Tx, heads: CiHandoffHead[]) {
+export async function lockPinnedCiProjection(
+  tx: Tx,
+  heads: CiHandoffHead[],
+  exact?: { mr: string; requestId: string | null },
+) {
   const ids = new Set<string>();
   for (const head of heads) {
-    for (const id of await ciHandoffTaskIds(tx, head)) ids.add(id);
-    const linked = await tx.execute<{ task_id: string }>(sql`
-      SELECT DISTINCT i.task_id FROM integration_inbox i
-      JOIN tasks t ON t.id=i.task_id
-      JOIN task_states s ON s.task_id=t.id AND s.phase<>'closed'
-      JOIN project_git_remotes r ON r.id=t.remote_id AND r.project_id=t.project_id
-      WHERE i.connection_key='forge_machine:request:v1' AND i.account_id=${head.accountId}
-        AND i.payload->>'remoteId'=r.id AND r.git_provider=${head.provider}
-        AND split_part(r.origin,'://',2)=${head.host} AND r.forge_repo_id=${head.forgeRepoId}
-        AND lower(i.payload->>'sha')=${head.headSha.toLowerCase()}
-        AND i.payload->>'designationId' IS NOT NULL AND ${liveRequestOwnerSql(sql`i`)}`);
-    for (const row of linked.rows) ids.add(row.task_id);
+    for (const id of await ciHandoffTaskIds(tx, head, exact)) ids.add(id);
+    if (head.provider === "github") for (const id of await linkedTaskIds(tx, head)) ids.add(id);
   }
   const live = ids.size
     ? await tx

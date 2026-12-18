@@ -1262,7 +1262,10 @@ describePostgres("remote webhook transport", () => {
           const { reconcilePinnedCiDemand } = await import("@/server/integrations/forge/ci-demand");
           await reconcilePinnedCiDemand(first.db, original);
           await first.query(`update forge_ci_head_states set covered_demand_revision=demand_revision, due_at=null, inventory_status='failed',
-            pr_witnesses='[{"prNumber":12,"coveredMrId":"112","status":"failed","pipelineSha":null},{"prNumber":13,"coveredMrId":"113","status":"failed","pipelineSha":null}]'`);
+            pr_witnesses='[{"prNumber":12,"pipelineSha":null},{"prNumber":13,"pipelineSha":null}]'`);
+          await first.query(
+            `update artifacts a set ref_data=jsonb_set(ref_data,'{gitlabCiProof}',jsonb_build_object('head',h.id,'mr',a.pr_number,'requestId',a.ref_data->>'providerId','revision',h.demand_revision,'status','failed')) from forge_ci_head_states h where a.type='pr'`,
+          );
         }
         const target = resident
           ? await observeCiView(first.db, original, "a", accountId, userId)
@@ -1278,17 +1281,10 @@ describePostgres("remote webhook transport", () => {
           vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
           const { reconcilePinnedCiDemand } = await import("@/server/integrations/forge/ci-demand");
           await reconcilePinnedCiDemand(first.db, original);
-          await first.query("update forge_ci_head_states set pr_witnesses=$1::jsonb", [
-            JSON.stringify([
-              {
-                prNumber: 12,
-                coveredMrId: "112",
-                pipelineId: "99",
-                pipelineSha: null,
-                provenMrPipelineIds: mode === "ambiguous" ? undefined : ["99"],
-              },
-            ]),
-          ]);
+          await first.query(
+            `update artifacts a set ref_data=jsonb_set(ref_data,'{gitlabCiProof}',jsonb_build_object('head',h.id,'mr',a.pr_number,'requestId',a.ref_data->>'providerId','revision',h.demand_revision,'pipelineId','99')) from forge_ci_head_states h where a.type='pr' and (a.pr_number=12 or $1)`,
+            [mode === "ambiguous"],
+          );
         }
         const unbound = [
           "fork",
@@ -1368,7 +1364,7 @@ describePostgres("remote webhook transport", () => {
               expect(await requests()).toEqual(closed ? [{ task_id: peerTask }] : []);
               expect(
                 await first.query("select head_sha,terminal_demand from forge_ci_head_states"),
-              ).toEqual(closed ? [{ head_sha: headSha, terminal_demand: true }] : []);
+              ).toEqual(closed ? [{ head_sha: headSha, terminal_demand: false }] : []);
             } finally {
               await second.query("rollback");
             }
@@ -1422,7 +1418,7 @@ describePostgres("remote webhook transport", () => {
             ),
           ).toEqual([{ id: null }]);
           if (mode === "witnessed")
-            await first.query("update forge_ci_head_states set pr_witnesses='[]'");
+            await first.query("update artifacts set ref_data=ref_data-'gitlabCiProof'");
           consumer = current;
         } else expect((await send()).status).toBe(200);
         await add(3, 12);
@@ -1495,9 +1491,11 @@ describePostgres("remote webhook transport", () => {
           const [head] = await first.query<{ id: string }>("select id from forge_ci_head_states");
           const claim = must(await ci.claim(must(head, "head").id), "claim");
           if (mode === "skipped")
-            expect(claim.row.prWitnesses.find((w) => w.prNumber === 0)?.terminalHints).toEqual([
-              { id: "97", mr: 12, mrPipelineRequestId: "112" },
-            ]);
+            expect(
+              await (
+                await import("@/server/integrations/forge/ci-gitlab")
+              ).signedHints(first.db, claim.row),
+            ).toMatchObject([{ id: "97", mr: 12, mrPipelineRequestId: "112" }]);
           holdChecks = { entered: barrier(), resume: barrier() };
           const run = ci.run(claim);
           try {
@@ -1544,11 +1542,15 @@ describePostgres("remote webhook transport", () => {
             toVersion: settled?.version,
             entity: { ciOutcomeHandoff: null },
           });
-          expect(await peerView.fresh()).toMatchObject({
-            ciOutcomeHandoff: null,
-            version: peerView.initial?.version,
-          });
-          expect(peerView.frames).toEqual([]);
+          const sent = await peerView.fresh();
+          expect(sent?.ciOutcomeHandoff).toEqual({ headSha, stage: "sending" });
+          expect(peerView.frames).toMatchObject([
+            {
+              fromVersion: peerView.initial?.version,
+              toVersion: sent?.version,
+              entity: { ciOutcomeHandoff: sent?.ciOutcomeHandoff },
+            },
+          ]);
           expect(
             await first.query(
               "select ref_data#>>'{gitlabCiScope,status}' status from artifacts where task_id=$1",
@@ -1557,25 +1559,18 @@ describePostgres("remote webhook transport", () => {
           ).toEqual([{ status: "success" }]);
           return;
         }
-        if (mode === "common")
+        if (mode === "common" || exact) {
           expect(
             await first.query("select terminal_demand,pr_witnesses from forge_ci_head_states"),
           ).toMatchObject([
-            {
-              terminal_demand: true,
-              pr_witnesses: [{ prNumber: 12 }, { prNumber: 0, terminalHints: [{ id: "99" }] }],
-            },
+            { terminal_demand: false, pr_witnesses: [{ prNumber: 12, pipelineSha: null }] },
           ]);
-        else if (exact)
           expect(
-            await first.query("select terminal_demand,pr_witnesses from forge_ci_head_states"),
-          ).toMatchObject([
-            {
-              terminal_demand: true,
-              pr_witnesses: [{ prNumber: 12 }, { terminalHints: [{ id: "99", mr: 12 }] }],
-            },
-          ]);
-        else
+            await first.query(
+              "select access_target#>>'{frozen,machine,terminalPipelineId}' id,access_target#>>'{frozen,machine,ciHint,mr}' mr from integration_inbox where connection_key='forge_staged_fact:v1'",
+            ),
+          ).toEqual([{ id: "99", mr: mode === "common" ? null : "12" }]);
+        } else
           expect(
             await first.query("select terminal_demand,settled_demand from forge_ci_head_states"),
           ).toEqual([{ terminal_demand: false, settled_demand: true }]);
@@ -1599,11 +1594,18 @@ describePostgres("remote webhook transport", () => {
           const [result] = await first.query(
             "select terminal_demand,pr_witnesses,due_at from forge_ci_head_states",
           );
-          expect(result?.terminal_demand).toBe(true);
+          expect(result?.terminal_demand).toBe(false);
+          expect(
+            await first.query(
+              "select id from integration_inbox where access_target#>'{frozen,machine,ciHint}' is not null",
+            ),
+          ).toHaveLength(1);
           expect(result?.due_at).toBeInstanceOf(Date);
-          const peer = expect.objectContaining({ prNumber: 13, status: "empty" }) as object;
+          const peer = await first.query(
+            "select pr_number from artifacts where ref_data#>>'{gitlabCiProof,status}'='empty'",
+          );
           if (mode === "common") {
-            expect(result?.pr_witnesses).not.toContainEqual(peer);
+            expect(peer).toEqual([]);
             expect(operations.map((r) => r.op)).toContainEqual(
               expect.objectContaining({
                 type: "readCommitChecks",
@@ -1611,10 +1613,7 @@ describePostgres("remote webhook transport", () => {
                 retainedPipelineIds: ["99"],
               }),
             );
-          } else expect(result?.pr_witnesses).toContainEqual(peer);
-          expect(result?.pr_witnesses).not.toContainEqual(
-            expect.objectContaining({ prNumber: 12, status: "empty" }),
-          );
+          } else expect(peer).toEqual([{ pr_number: 13 }]);
         }
       },
     );

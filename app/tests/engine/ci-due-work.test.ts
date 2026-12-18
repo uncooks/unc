@@ -2901,7 +2901,6 @@ describe("forge per-head CI settlement journeys", () => {
       if (kind === "gitlab" && event === "Pipeline Hook")
         expect((await db.select().from(forgeCiHeadStates))[0]?.prWitnesses).toEqual([
           { prNumber: 42, pipelineSha: "b".repeat(40) },
-          { prNumber: 0, pipelineSha: null, terminalHints: [{ id: "70", mr: 42 }] },
         ]);
       await settle();
       await deliver();
@@ -2912,6 +2911,20 @@ describe("forge per-head CI settlement journeys", () => {
       });
       expect(await outcomes()).toHaveLength(1);
       expect(await wakes()).toHaveLength(1);
+      if (kind === "gitlab" && event === "Pipeline Hook") {
+        const { episodes, gitlabBaseline, proofOwners } =
+          await import("@/server/integrations/forge/ci-gitlab");
+        const settled = required(await db.select().from(forgeCiHeadStates));
+        expect(demand.terminalDemand).toBe(true);
+        expect(settled.terminalDemand).toBe(false);
+        expect(settled.prWitnesses).toEqual([{ prNumber: 42, pipelineSha: "b".repeat(40) }]);
+        const exact = await episodes(db, settled);
+        expect(exact).toEqual([]);
+        expect(gitlabBaseline(settled, exact, await proofOwners(db, settled))).toEqual({
+          common: true,
+          initial: true,
+        });
+      }
       if (kind === "gitlab")
         expect(readChecks).toHaveBeenCalledWith({
           sha: head,
@@ -4188,7 +4201,7 @@ describe("forge per-head CI settlement journeys", () => {
     });
     expect(required(await db.select().from(forgeCiHeadStates))).toMatchObject({
       terminalDemand: true,
-      prWitnesses: [{ prNumber: 1 }, { prNumber: 0, terminalHints: [{ id: "302" }] }],
+      prWitnesses: [{ prNumber: 1 }],
     });
   });
   it("settled demand keeps a genuine provider retry floor", async () => {

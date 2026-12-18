@@ -15,6 +15,8 @@ import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import type { AppDb } from "@/server/db/client";
 import {
+  artifacts,
+  forgeCiHeadStates as heads,
   integrationInbox as inbox,
   integrationInboxDeliveries as work,
   projects,
@@ -41,7 +43,7 @@ import {
   applyMergeabilityStatusInTransaction,
   updateWebhookArtifactInTransaction,
 } from "./artifact-state";
-import { lockedCiTask, pinnedSource } from "./ci-pinned-owners";
+import { ciReaderAuthority, lockedCiTask, pinnedSource } from "./ci-pinned-owners";
 import { insertMachineWork, MACHINE_MODE, REQUEST_KEY } from "./machine-inbox";
 import { assertRequest, requestSchema, requestsFor, type RequestProof } from "./request-fence";
 
@@ -62,6 +64,20 @@ export async function retireSupersededRequests(tx: Tx, taskId: string) {
     .from(tasks)
     .where(eq(tasks.id, taskId))
     .for(TASK_ROW_LOCK, restarting() ? { noWait: true } : undefined);
+  // A PR can own proof without a poll or Result. Closure ends that ownership,
+  // unlike supersession of just the designation or loss of reader access.
+  // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Locked closed task; remove only non-presentational proof.
+  await tx
+    .update(artifacts)
+    .set({ refData: sql`${artifacts.refData} - 'gitlabCiProof'` })
+    .where(
+      and(
+        eq(artifacts.taskId, taskId),
+        eq(artifacts.type, "pr"),
+        sql`${artifacts.refData} ? 'gitlabCiProof'`,
+        sql`exists(select 1 from task_states where task_id=${taskId} and phase='closed')`,
+      ),
+    );
   const retired = await tx
     .update(work)
     .set({
@@ -82,19 +98,87 @@ export async function retireSupersededRequests(tx: Tx, taskId: string) {
       ),
     )
     .returning({ id: work.inboxId });
-  if (!retired.length) return;
-  await tx
+  // Inert holds and retargeted polls can already be settled. The proof
+  // belongs to the live designation, not the retained delivery history.
+  const scrubbed = await tx
     .update(inbox)
-    .set({
-      accessTarget: { kind: REQUEST_KEY, frozen: { mode: MACHINE_MODE, status: "checking" } },
-    })
+    .set({ accessTarget: sql`${inbox.accessTarget} #- '{frozen,gitlabCiProof}'` })
     .where(
-      inArray(
-        inbox.id,
-        retired.map((r) => r.id),
+      and(
+        eq(inbox.taskId, taskId),
+        eq(inbox.connectionKey, REQUEST_KEY),
+        sql`${inbox.accessTarget}#>'{frozen,gitlabCiProof}' is not null AND NOT ${liveRequestOwnerSql(sql`${inbox}`)}`,
       ),
-    );
+    )
+    .returning({ id: inbox.id });
+  if (!retired.length && !scrubbed.length) return;
+  if (retired.length)
+    await tx
+      .update(inbox)
+      .set({
+        accessTarget: { kind: REQUEST_KEY, frozen: { mode: MACHINE_MODE, status: "checking" } },
+      })
+      .where(
+        inArray(
+          inbox.id,
+          retired.map((r) => r.id),
+        ),
+      );
   await declareTaskEntitySources(tx, taskId, ["integration_inbox_deliveries"]);
+}
+
+/** Register an exact designation without a runnable poll or a provider grant. */
+export async function registerHeldRequest(
+  tx: Tx,
+  owner: import("./ci-pinned-owners").StructuralCiOwner,
+  h: typeof heads.$inferSelect,
+) {
+  const d = owner.attempt?.designation;
+  if (!d) return;
+  const request = requestsFor(owner, h.headSha, d.baseBranch).find(
+    (q) => q.designationId === d.id && q.artifactId === (owner.attempt?.pr?.id ?? null),
+  );
+  if (!request) return;
+  const proof = await tx.execute(
+    sql`select 1 from (select ${request.taskId}::text task_id,${h.accountId}::text account_id,'gitlab'::text provider,${JSON.stringify(request)}::jsonb payload) candidate where ${liveRequestOwnerSql(sql`candidate`)}`,
+  );
+  if (!proof.rows.length) return;
+  const { created, delivery } = await insertMachineWork(tx, {
+    connectionKey: REQUEST_KEY,
+    taskId: owner.taskId,
+    accountId: h.accountId,
+    provider: "gitlab",
+    occurrenceId: hashTaskStatePayload(request),
+    payload: request,
+    evidence: { status: "checking" },
+  });
+  // The PR and its submitted Result can have different lifetimes. Bind
+  // the Result's unresolved observation to its immutable poll, not its task.
+  if (request.artifactId) {
+    const hold = {
+      head: h.id,
+      mr: request.number,
+      requestId: request.requestId,
+      revision: h.demandRevision,
+      status: "unknown",
+    };
+    await tx
+      .update(inbox)
+      .set({
+        accessTarget: sql`jsonb_set(${inbox.accessTarget},'{frozen,gitlabCiProof}',${JSON.stringify(hold)}::jsonb)`,
+      })
+      .where(eq(inbox.id, delivery.inboxId));
+  }
+  if (created)
+    await tx
+      .update(work)
+      .set({
+        status: "settled",
+        decision: "ignored",
+        dueAt: null,
+        settledAt: await dueWorkTime(tx),
+      })
+      .where(eq(work.id, delivery.id));
 }
 
 export async function armRequest(tx: Tx, r: RequestProof, urgent = false) {
@@ -145,7 +229,7 @@ export async function armRequest(tx: Tx, r: RequestProof, urgent = false) {
     await tx
       .update(inbox)
       .set({
-        accessTarget: { kind: REQUEST_KEY, frozen: { mode: MACHINE_MODE, status: "checking" } },
+        accessTarget: sql`jsonb_set(${inbox.accessTarget},'{frozen,status}','"checking"'::jsonb)`,
       })
       .where(eq(inbox.id, delivery.inboxId));
     await declareTaskEntitySources(tx, r.taskId, ["integration_inbox_deliveries"]);
@@ -394,15 +478,47 @@ export async function pollRequest(db: AppDb, id: string) {
             },
           );
       }
+      const movedLinked =
+        owner.linked && !artifact && source.provider === "gitlab" && (advanced || retargeted);
+      const patch = { status: state, observedAt: now.toISOString() };
+      let access = sql`jsonb_set(${inbox.accessTarget},'{frozen}',(${inbox.accessTarget}->'frozen')||${JSON.stringify(patch)}::jsonb)`;
+      if (movedLinked) {
+        const { revokeLinkedCi } = await import("./machine-receipts");
+        const proof = await revokeLinkedCi(tx, owner.pin.accountId, source, r);
+        if (proof)
+          access = sql`jsonb_set(${access},'{frozen,gitlabCiProof}',${JSON.stringify(proof)}::jsonb)`;
+      } else if (current.owner.displaced && !advanced && !retargeted) {
+        access = sql`${access} #- '{frozen,gitlabCiProof}'`;
+      }
       await tx
         .update(inbox)
         .set({
-          accessTarget: {
-            kind: REQUEST_KEY,
-            frozen: { mode: MACHINE_MODE, status: state, observedAt: now.toISOString() },
-          },
+          accessTarget: access,
         })
         .where(eq(inbox.id, row.inbox.id));
+      if (current.owner.displaced && !advanced && !retargeted && status.state === "open") {
+        // The returning request needs a new exact read; matching the head is not a CI verdict.
+        const { mergeCiHeadDemand } = await import("./ci-demand");
+        const { lockPinnedCiProjection } = await import("./ci-handoff");
+        const publish = await lockPinnedCiProjection(tx, [
+          { ...source, accountId: owner.pin.accountId, headSha: r.sha },
+        ]);
+        await mergeCiHeadDemand(
+          tx,
+          {
+            authority: ciReaderAuthority(owner.pin),
+            sha: r.sha,
+            projectIds: [r.projectId],
+            prNumber: r.number,
+            requestId: r.requestId,
+            pendingAttempt: current.owner.attempt?.link,
+            settled: true,
+            observation: true,
+          },
+          "pinned",
+        );
+        await publish();
+      }
       await armTaskDueWork(tx, r.taskId);
       await declareTaskEntitySources(tx, r.taskId, ["integration_inbox_deliveries"]);
       await finishRemoteFence(tx, owner.pin);
@@ -528,7 +644,7 @@ export async function pollRequest(db: AppDb, id: string) {
         await tx
           .update(inbox)
           .set({
-            accessTarget: { kind: REQUEST_KEY, frozen: { mode: MACHINE_MODE, status: "checking" } },
+            accessTarget: sql`jsonb_set(${inbox.accessTarget},'{frozen,status}','"checking"'::jsonb)`,
           })
           .where(eq(inbox.id, item.inboxId));
         await declareTaskEntitySources(tx, r.taskId, ["integration_inbox_deliveries"]);
