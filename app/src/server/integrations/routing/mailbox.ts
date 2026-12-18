@@ -1,3 +1,5 @@
+import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
+import { repairCandidate, stagedRepairPage } from "./staged-repair";
 import {
   deferUnresolvedScalarPrefix,
   retireParkedInput,
@@ -16,8 +18,12 @@ import {
   scalarMailboxSql,
   type RoutingDeliveryLane,
 } from "./delivery-lane";
-import { forgeRuntimeWaitCode, mailboxHeadSql } from "./runtime-wait";
-import { routingRuntimeNotHeldSql } from "@/server/runtime/repository-reach";
+import { timestamptzArg } from "@/server/db/clock-arg";
+import { forgeRuntimeWaitCode, mailboxHeadSql, routingWaitSql } from "./runtime-wait";
+import {
+  routingRuntimeNotHeldSql,
+  repositoryRuntimeNotHeldSql,
+} from "@/server/runtime/repository-reach";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import {
   lockFailureRecipientCandidates,
@@ -429,7 +435,9 @@ interface MailboxClaim {
 const undrained = (taskId: string) =>
   and(eq(taskInputMailbox.taskId, taskId), isNull(taskInputMailbox.drainedAt));
 const mailboxLane = (lane: RoutingDeliveryLane) =>
-  lane === "scalar" ? scalarMailboxSql() : sql`NOT (${scalarMailboxSql()})`;
+  lane === "scalar"
+    ? scalarMailboxSql()
+    : sql`${stagedMailMode(sql`task_input_mailbox.delivery_id`)}='remote_ingress'`;
 
 const drainable = sql`not exists(select from pending_agent_inputs p where p.task_id=task_input_mailbox.task_id and p.integration_delivery_id=task_input_mailbox.delivery_id) and not exists(select from integration_inbox_deliveries parked where parked.id=task_input_mailbox.delivery_id and parked.status<>'settled')`;
 
@@ -576,6 +584,12 @@ async function drainClaim(
       .orderBy(asc(taskInputMailbox.sequence));
     if (!snapshot.length) return;
     const firstEntry = snapshot[0];
+    // A provider cannot supply a missing durable obligation. Keep the
+    // refusal inside the same locked snapshot and lease checks as dispatch.
+    const missingAuthority =
+      lane === "staged-forge" && !firstEntry?.presentation?.obligation
+        ? firstEntry?.deliveryId
+        : undefined;
     const prepare = lane === "staged-forge" ? stagedMailWitnesses() : prepareRoutingWitness;
     const authority: Awaited<ReturnType<typeof prepareMailAuthority>> | null =
       lane === "staged-forge" && firstEntry
@@ -611,15 +625,17 @@ async function drainClaim(
             slot?.mailboxEntryId && snapshot.some((e) => e.id === slot.mailboxEntryId)
               ? stagedInbox(inbox, slot)
               : null;
-          const witness = await prepare(db, inbox);
-          if (staged)
+          const localRefusal = delivery.id === missingAuthority;
+          const witness = localRefusal ? null : await prepare(db, inbox);
+          if (staged && !localRefusal)
             rememberStagedRoutingSource(inbox, {
               inbox: staged,
               witness: await prepare(db, staged),
             });
-          const selector = delivery.decisionActivation
-            ? withEffectiveActor(inbox, delivery.decisionActivation.actor)
-            : null;
+          const selector =
+            !localRefusal && delivery.decisionActivation
+              ? withEffectiveActor(inbox, delivery.decisionActivation.actor)
+              : null;
           const selectors = selector
             ? [{ inbox: selector, witness: await prepareRoutingWitness(db, selector) }]
             : [];
@@ -673,6 +689,7 @@ async function drainClaim(
         const [owner] = await tx.select().from(tasks).where(eq(tasks.id, taskId));
         if (!owner) return [];
         for (const [id, source] of sources) {
+          if (id === missingAuthority && refused.has(id)) continue;
           const staged = stagedRoutingSource(source.inbox);
           for (const actor of [source, ...source.selectors, ...(staged ? [staged] : [])]) {
             const eligible = await authorizeRoutingActor(
@@ -900,14 +917,20 @@ function exhaustedMailboxCandidates(db: AppDb, after?: MailboxCursor) {
 }
 
 /** Exhausted head entries must not strand later FIFO entries. No input is emitted on this path. */
-async function reconcileExhaustedMailbox(db: AppDb, lane: RoutingDeliveryLane): Promise<void> {
+async function reconcileExhaustedMailbox(
+  db: AppDb,
+  lane: RoutingDeliveryLane,
+  signal?: AbortSignal,
+): Promise<void> {
   const cursors = mailboxCursors[lane];
   const entries = await exhaustedMailboxCandidates(db, cursors.get(db));
+  signal?.throwIfAborted();
   const last = entries.at(-1);
   if (last && entries.length === mailboxPageSize)
     cursors.set(db, { sequence: last.sequence, id: last.id });
   else cursors.delete(db);
   for (const entry of entries) {
+    signal?.throwIfAborted();
     if (entry.lane !== lane) continue;
     const deliveryId = entry.deliveryId;
     try {
@@ -996,10 +1019,49 @@ async function reconcileExhaustedMailbox(db: AppDb, lane: RoutingDeliveryLane): 
         await retireParkedInput(tx, entry.deliveryId);
       });
     } catch (error) {
+      if (lane === "staged-forge" && error instanceof AccountDeletionStartedError) continue;
       // Retry the whole candidate on a later pass, only after rollback.
       if (describeDbError(error)?.code !== "55P03") throw error;
     }
   }
+}
+
+const stagedMailMode = (deliveryId: SQL) => sql`(SELECT i.access_target#>>'{frozen,mode}'
+  FROM integration_inbox i WHERE i.id=(SELECT d.inbox_id FROM integration_inbox_deliveries d WHERE d.id=${deliveryId}))`;
+
+const unarmed = sql`drained_at IS NULL AND due_at IS NULL AND retry_gave_up_at IS NULL`;
+const readyToArm = (alias: SQL) => sql`${alias}.claim_token IS NULL
+  AND (SELECT s.phase NOT IN ('setup','closed') FROM task_states s WHERE s.task_id=${alias}.task_id)
+  AND (SELECT d.status='settled' AND
+    (SELECT i.access_target#>>'{frozen,mode}' FROM integration_inbox i WHERE i.id=d.inbox_id)='remote_ingress'
+    FROM integration_inbox_deliveries d WHERE d.id=${alias}.delivery_id)
+  AND (SELECT true FROM pending_agent_inputs p WHERE p.integration_delivery_id=${alias}.delivery_id
+    AND p.task_id=${alias}.task_id LIMIT 1) IS NULL`;
+
+const mailPage = stagedRepairPage({
+  table: sql`task_input_mailbox`,
+  fields: sql`task_id, delivery_id, claim_token`,
+  predicate: sql`presentation->'obligation' IS NOT NULL AND ${unarmed}`,
+  key: sql`sequence`,
+  eligible: readyToArm(sql`page`),
+});
+const missingEvidencePage = stagedRepairPage({
+  table: sql`task_input_mailbox`,
+  fields: sql`task_id, delivery_id, claim_token, (${unarmed} AND presentation->'obligation' IS NULL) AS missing`,
+  predicate: sql`true`,
+  eligible: sql`page.missing AND ${readyToArm(sql`page`)}`,
+});
+
+async function armStagedMail(db: AppDb, signal?: AbortSignal) {
+  const ids = await mailPage(db, mailboxPageSize, signal);
+  if (ids.length < mailboxPageSize)
+    ids.push(...(await missingEvidencePage(db, mailboxPageSize - ids.length, signal)));
+  for (const id of ids)
+    await repairCandidate(db, signal, async (tx) => {
+      await tx.execute(sql`UPDATE task_input_mailbox m SET due_at=${dbNow()}
+        WHERE m.id=(SELECT id FROM task_input_mailbox WHERE id=${id} FOR UPDATE SKIP LOCKED)
+        AND ${unarmed} AND ${readyToArm(sql`m`)}`);
+    });
 }
 
 function mailboxClaimPredicate(lane: RoutingDeliveryLane, taskId?: string, now?: Date | SQL) {
@@ -1007,11 +1069,19 @@ function mailboxClaimPredicate(lane: RoutingDeliveryLane, taskId?: string, now?:
   // Admission commits the staged obligation with the slot. Parked slots
   // have neither a due clock nor a lease; arming and locked drain check both
   // delivery and pending state before making a slot runnable.
+  // Share the keyed delivery lookup with runtime eligibility. A missing
+  // delivery remains claimable for ordinary orphan cleanup.
+  const account = sql`owner.account_id`;
   const eligible =
     lane === "scalar"
-      ? sql`task_input_mailbox.presentation->'obligation' is null`
-      : sql`${mailboxLane(lane)} AND ${drainable}`;
-  return sql`${eligible} AND ${mailboxHeadSql()} AND ${routingRuntimeNotHeldSql("task_input_mailbox", now)}
+      ? sql`task_input_mailbox.presentation->'obligation' IS NULL AND (SELECT
+        (SELECT i.access_target#>>'{frozen,mode}' FROM integration_inbox i WHERE i.id=owner.inbox_id)
+          IS DISTINCT FROM 'remote_ingress'
+        AND (NOT ${routingWaitSql("task_input_mailbox", account, now ? timestamptzArg(now) : dbNow(), sql`task_input_mailbox.`)}
+          OR ${repositoryRuntimeNotHeldSql(account, now, true)})
+        FROM integration_inbox_deliveries owner WHERE owner.id=task_input_mailbox.delivery_id) IS NOT FALSE`
+      : sql`${mailboxLane(lane)} AND ${drainable} AND ${routingRuntimeNotHeldSql("task_input_mailbox", now)}`;
+  return sql`${eligible} AND ${mailboxHeadSql(lane === "scalar")}
     ${taskId ? sql`AND ${taskInputMailbox.taskId} = ${taskId}` : sql``}`;
 }
 
@@ -1021,22 +1091,19 @@ async function claimMailbox(
   options: { limit: number; now?: Date },
   source: DueClaim<typeof taskInputMailbox> | { taskId: string },
   lane: RoutingDeliveryLane = "scalar",
+  signal?: AbortSignal,
 ) {
-  await reconcileExhaustedMailbox(db, lane);
-  if (lane === "staged-forge") {
-    await db.execute(sql`update task_input_mailbox set due_at=${dbNow()} where id in (
-      select m.id from task_input_mailbox m join task_states s on s.task_id=m.task_id
-      where s.phase not in ('setup','closed') and m.drained_at is null and m.due_at is null and m.retry_gave_up_at is null
-      and exists(select from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id where d.id=m.delivery_id and d.status='settled' and i.access_target#>>'{frozen,mode}'='remote_ingress')
-      order by m.sequence limit 32) and drained_at is null and due_at is null and retry_gave_up_at is null and ${drainable}`);
-  }
+  signal?.throwIfAborted();
+  await reconcileExhaustedMailbox(db, lane, signal);
+  if (lane === "staged-forge") await armStagedMail(db, signal);
+  signal?.throwIfAborted();
   if ("taskId" in source)
     return claimDueRows(db, {
       ...integrationMailboxColumns,
       ...options,
       extraPredicate: mailboxClaimPredicate(lane, source.taskId, options.now),
     });
-  return claimDueRows(db, source, options);
+  return claimDueRows(db, source, signal ? { ...options, signal } : options);
 }
 
 /** Contain retained payloads before any scheduler or direct caller records an exception. */
@@ -1104,7 +1171,11 @@ function mailboxJob(db: AppDb, lane: RoutingDeliveryLane): DueWorkJob<MailboxEnt
     name,
     pollMs: 1000,
     concurrency: 4,
-    claim: (_db, options) => mailboxWorkerBoundary(() => claimMailbox(db, options, claim, lane)),
+    claimUsesWatchdog: lane === "staged-forge",
+    claim: (_db, options, signal) =>
+      mailboxWorkerBoundary(() =>
+        claimMailbox(db, options, claim, lane, lane === "staged-forge" ? signal : undefined),
+      ),
     run: (entry) =>
       mailboxWorkerBoundary(async () => {
         try {

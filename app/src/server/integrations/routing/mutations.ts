@@ -44,7 +44,13 @@ import {
   publishHumanTextAttachments,
 } from "@/server/engine/human-text-attachments";
 import { inheritPrivateAccessPreparation } from "./private-access";
-import { lockIdentityHoldGroup, settleIdentityHeldDelivery } from "./identity-holds";
+import { routingDeliveryLaneSql } from "./delivery-lane";
+import {
+  lockIdentityHoldGroup,
+  lockIdentityHoldKey,
+  settleIdentityHeldDelivery,
+  settleStagedHold,
+} from "./identity-holds";
 import { loadEffectiveInboxByDeliveryId } from "./occurrence-preparation";
 import { narrowSenderResolution } from "./registry";
 import { lockTaskRoutingKeys } from "./claim-lifecycle";
@@ -1052,8 +1058,7 @@ export async function routeIdentityHeldDeletion(db: AppDb, context: RoutingStage
             handoff: "awaiting_original",
           });
       }
-      if (d.status !== "settled")
-        await settleIdentityHeldDelivery(tx, d, "deleted_before_identity");
+      if (d.status !== "settled") await settleStagedHold(tx, d, "deleted_before_identity");
       await settleRoutingDelivery(tx, live, "ignored", "deleted_before_identity", {
         canonicalDeliveryId: d.id,
         destinationProjectId: d.createProjectId,
@@ -1091,8 +1096,26 @@ async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext
           delivery,
           authority: context.mutationStagingAuthority ?? null,
         });
-        const group = await lockIdentityHoldGroup(tx, originalSnapshot.identityKey ?? "");
-        const original = group.find((row) => row.id === originalId);
+        const singleton = remoteRoutingEvidence(inbox) && isHeldRoute(originalSnapshot);
+        const key = originalSnapshot.identityKey ?? "";
+        if (singleton) await lockIdentityHoldKey(tx, key);
+        const d = integrationInboxDeliveries;
+        const original = singleton
+          ? (
+              await tx
+                .select()
+                .from(d)
+                .where(
+                  and(
+                    eq(d.id, originalId),
+                    eq(d.identityKey, key),
+                    eq(d.inboxId, originalSnapshot.inboxId),
+                    routingDeliveryLaneSql("staged-forge"),
+                  ),
+                )
+                .for("update")
+            )[0]
+          : (await lockIdentityHoldGroup(tx, key)).find((row) => row.id === originalId);
         if (!original) throw new RoutingRetry("subject_changed");
         const retired =
           original.status === "settled" && original.reason === "deleted_before_identity";
@@ -1197,10 +1220,14 @@ async function routeIdentityHeldMutation(db: AppDb, context: RoutingStageContext
           .where(subjectWhere(inbox, slot));
         if (inbox.isDelete) {
           if (original.status !== "settled")
-            await settleIdentityHeldDelivery(tx, original, "deleted_before_identity");
+            await (singleton ? settleStagedHold : settleIdentityHeldDelivery)(
+              tx,
+              original,
+              "deleted_before_identity",
+            );
           if (isHeldRoute(original)) {
             for (const copy of await verifiedPendingCopies(tx, source, true))
-              await settleIdentityHeldDelivery(tx, copy, "deleted_before_identity");
+              await settleStagedHold(tx, copy, "deleted_before_identity");
           }
         }
         await settleRoutingDelivery(

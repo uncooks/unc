@@ -24,14 +24,21 @@ export function forgeRuntimeWaitCode(report: ExternalFailureReport | undefined):
 export type RoutingOwner = "task_input_mailbox" | "integration_inbox_deliveries";
 
 /** Necessary, not sufficient: only the exact check parses and admits the recorded operation. */
-export const routingWaitCandidateSql = sql`starts_with(retry_last_error, ${encodedPrefix})`;
+const waitCandidate = (error: SQL) => sql`starts_with(${error}, ${encodedPrefix})`;
+export const routingWaitCandidateSql = waitCandidate(sql`retry_last_error`);
 
 /** Local availability, preparation and actor checks choose the next operation.
  * Only an admitted call that actually needed a socket may hold a later claim. */
-export function routingWaitSql(table: RoutingOwner, account: SQL, clock: SQL): SQL {
-  const recorded = sql`CASE WHEN ${routingWaitCandidateSql}
-      AND retry_last_error IS JSON ARRAY THEN retry_last_error::jsonb END`;
-  return sql`(SELECT ${table === "integration_inbox_deliveries" ? sql`receipt_id IS NOT NULL AND status <> 'awaiting_identity' AND` : sql``} k IS NOT NULL AND (retry_first_failed_at IS NULL OR retry_first_failed_at + interval '24 hours' > ${clock})
+export function routingWaitSql(
+  table: RoutingOwner,
+  account: SQL,
+  clock: SQL,
+  owner = sql.empty(),
+): SQL {
+  const error = sql`${owner}retry_last_error`;
+  const recorded = sql`CASE WHEN ${waitCandidate(error)}
+      AND ${error} IS JSON ARRAY THEN ${error}::jsonb END`;
+  return sql`(SELECT ${table === "integration_inbox_deliveries" ? sql`receipt_id IS NOT NULL AND status <> 'awaiting_identity' AND` : sql``} k IS NOT NULL AND (${owner}retry_first_failed_at IS NULL OR ${owner}retry_first_failed_at + interval '24 hours' > ${clock})
     AND NOT EXISTS (SELECT 1 FROM external_failure_causes c
       WHERE coalesce(c.account_id,'') = ${account} AND c.system = k->>1 AND c.work_kind = k->>2
         AND c.credential_key = k->>3 AND c.scope_key = k->>4
@@ -39,10 +46,11 @@ export function routingWaitSql(table: RoutingOwner, account: SQL, clock: SQL): S
     FROM (SELECT ${recorded} AS k OFFSET 0) operation)`;
 }
 
-export function mailboxHeadSql(): SQL<boolean> {
-  return sql<boolean>`(SELECT task_input_mailbox.drained_at IS NULL AND NOT EXISTS (
+export function mailboxHeadSql(forClaim = false): SQL<boolean> {
+  const head = sql<boolean>`task_input_mailbox.drained_at IS NULL AND NOT EXISTS (
     SELECT 1 FROM task_input_mailbox AS earlier
     WHERE earlier.task_id = task_input_mailbox.task_id AND earlier.drained_at IS NULL
       AND earlier.sequence < task_input_mailbox.sequence
-    ORDER BY earlier.sequence DESC LIMIT 1 OFFSET 0) OFFSET 0)`;
+    ${forClaim ? sql.empty() : sql`ORDER BY earlier.sequence DESC LIMIT 1`} OFFSET 0)`;
+  return forClaim ? head : sql<boolean>`(SELECT ${head} OFFSET 0)`;
 }
