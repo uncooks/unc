@@ -174,7 +174,7 @@ export type RemoteHookSetupOutcome =
 
 export type RemoteHookDrainStatus =
   | { kind: "settled" }
-  | { kind: "pending"; notBefore: Date | null };
+  | { kind: "pending"; notBefore: Date | null; canFinish?: true };
 
 /** Server-only contracts; callers authorize status/register, and workers revalidate dispatch. */
 export interface RemoteHookRegistrationApi {

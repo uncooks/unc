@@ -989,6 +989,8 @@ function refreshingRemoval(check: RemovalCheck): RemovalCheck {
 
 function RetirementStatus({ status }: { status: NonNullable<Retirement> }) {
   if (status.kind === "settled") return <p>Hook cleanup complete.</p>;
+  if (status.canFinish)
+    return <p>You can finish removal now. A webhook may remain on the provider.</p>;
   return (
     <p>
       Hook cleanup pending.{" "}
@@ -1247,7 +1249,9 @@ function RemoveRemoteDialog({
                 void confirmRemove();
               }}
             >
-              {status?.kind === "settled" ? "Finish removal" : "Continue removal"}
+              {status?.kind === "settled" || status?.canFinish
+                ? "Finish removal"
+                : "Continue removal"}
             </button>
           ) : null}
         </div>

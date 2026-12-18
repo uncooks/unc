@@ -547,12 +547,13 @@ describePostgres("SSH final permission against repository replacement and signed
         runtimeId,
         turnIncarnationId: crypto.randomUUID(),
         executionProjectId: s.projectId,
+        executionGeneration: options.missingBase ? 1 : 0,
         executionRepo: {
           kind: "git",
           projectId: s.projectId,
           repoUrl,
           effectiveRepoUrl: effectiveGitRepoUrl(repoUrl),
-          defaultBranch: "main",
+          defaultBranch: options.inherited ? "maintenance/v1" : "main",
           gitProvider,
           readOnly: false,
           verifiedOwner: {
@@ -575,7 +576,7 @@ describePostgres("SSH final permission against repository replacement and signed
         repoUrl,
         gitProvider,
         forgeRepoId: "41",
-        defaultBranch: "maintenance/v1",
+        defaultBranch: "main",
         branch: "b1",
         origin: "manual",
         state: "succeeded",
@@ -2094,7 +2095,7 @@ describePostgres("SSH final permission against repository replacement and signed
       const [agent] = await seed.db.select().from(agents).where(eq(agents.id, f.coordinator.id));
       expect(agent).toMatchObject({
         pid: 1234,
-        executionRepo: { defaultBranch: "main" },
+        executionRepo: { defaultBranch: inherited ? "maintenance/v1" : "main" },
         worktreePath: "/w1",
         turnIncarnationId: spawn.spawnIncarnationId,
       });
@@ -9817,6 +9818,7 @@ describePostgres("account Git PAT authority races", () => {
     ["gitlab", "rollover-only"],
     ["github", "rollover-scalar"],
     ["gitlab", "rollover-scalar"],
+    ["github", "converted-landing"],
     ["github", "journey-ssh"],
     ["gitlab", "journey-ssh"],
     ["github", "journey-auto"],
@@ -9918,6 +9920,7 @@ describePostgres("account Git PAT authority races", () => {
       const transport = effectiveGitRepoUrl(repoUrl);
       const { origin } = repositoryCoordinates(repoUrl);
       const journey = scenario.startsWith("journey-");
+      const landed = scenario === "converted-landing";
       const ssh =
         scenario === "review-lost" ||
         scenario === "journey-ssh" ||
@@ -10146,32 +10149,48 @@ describePostgres("account Git PAT authority races", () => {
           forgeRepoId: "41",
           state: "attached" as const,
         };
-        const b =
-          scalar && !gh
-            ? await originalWebhookRemote(db, { accountId, projectId })
-            : await db.transaction((tx) => insertProjectRemote(tx, target));
-        if (!b) throw Error("Missing rollover owner");
-        if (scalar && gh) {
-          const { legacyOriginId } = await import("@/server/git/legacy-authority");
-          const original = legacyOriginId({ projectId, accountId });
+        const setupRemotes = async () => {
+          const b =
+            (scalar && !gh) || landed
+              ? await originalWebhookRemote(db, { accountId, projectId })
+              : await db.transaction((tx) => insertProjectRemote(tx, target));
+          if (!b) throw Error("Missing rollover owner");
+          if (scalar && gh) {
+            const { legacyOriginId } = await import("@/server/git/legacy-authority");
+            const original = legacyOriginId({ projectId, accountId });
+            await db
+              .update(projectGitRemotes)
+              .set({ id: original })
+              .where(eq(projectGitRemotes.id, b.id));
+            b.id = original;
+          }
+          const a = await db.transaction((tx) =>
+            insertProjectRemote(tx, {
+              ...target,
+              name: "another",
+              ...repositoryCoordinates(gh ? OTHER_REPO : GITLAB_SIBLING),
+              forgeRepoId: "42",
+            }),
+          );
+          if (!landed)
+            await db
+              .update(tasks)
+              .set({ runtimeId, remoteId: b.id, baseBranch, deliveryCode: "required" })
+              .where(eq(tasks.id, taskId));
+
+          return { a, b };
+        };
+        const initial = landed ? null : await setupRemotes();
+        if (landed) {
           await db
-            .update(projectGitRemotes)
-            .set({ id: original })
-            .where(eq(projectGitRemotes.id, b.id));
-          b.id = original;
+            .update(projects)
+            .set({ repoUrl, gitProvider: provider, forgeRepoId: "41", defaultBranch: "main" })
+            .where(eq(projects.id, projectId));
+          await db
+            .update(tasks)
+            .set({ runtimeId, remoteId: null, baseBranch: null, deliveryCode: "required" })
+            .where(eq(tasks.id, taskId));
         }
-        const a = await db.transaction((tx) =>
-          insertProjectRemote(tx, {
-            ...target,
-            name: "another",
-            ...repositoryCoordinates(gh ? OTHER_REPO : GITLAB_SIBLING),
-            forgeRepoId: "42",
-          }),
-        );
-        await db
-          .update(tasks)
-          .set({ runtimeId, remoteId: b.id, baseBranch, deliveryCode: "required" })
-          .where(eq(tasks.id, taskId));
         const verifiedOwner = {
           provider,
           forgeOrigin: new URL(transport).origin,
@@ -10272,7 +10291,7 @@ describePostgres("account Git PAT authority races", () => {
         };
         await db
           .update(taskEffects)
-          .set({ ...lease, payload: launch })
+          .set({ ...(landed ? {} : lease), payload: launch })
           .where(eq(taskEffects.id, effect.id));
         await db.insert(gitPushRequests).values({
           id: source.pushRequestId,
@@ -10294,6 +10313,8 @@ describePostgres("account Git PAT authority races", () => {
           headSha: source.headSha,
           completedAt: new Date(),
         });
+        if (landed) await db.transaction(convertRepositories);
+        const { a, b } = initial ?? (await setupRemotes());
         await db.transaction((tx) => setDefaultProjectRemote(tx, a));
         await db
           .update(projectGitRemotes)
@@ -10872,6 +10893,7 @@ describePostgres("account Git PAT authority races", () => {
                 reviews ||
                 adopt ||
                 (rollover && !(scenario === "rollover-possible" && status.number === 4)) ||
+                landed ||
                 scenario === "member" ||
                 scenario === "reached-release" ||
                 scenario === "reached-blocked" ||
@@ -10953,6 +10975,47 @@ describePostgres("account Git PAT authority races", () => {
             default:
               throw new Error("unexpected " + op.type);
           }
+        }
+        if (landed) {
+          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+          const { gitPushOwnerMatches, handleGitPushEffect } =
+            await import("@/server/engine/git-push-requests");
+          const row = await loadGitPushRequest(db, source.pushRequestId);
+          if (!row) throw Error("Missing landing");
+          expect(await gitPushOwnerMatches(db, row, false)).toBe(true);
+          expect(await gitPushOwnerMatches(db, { ...row, state: "dispatching" }, false)).toBe(
+            false,
+          );
+          expect(await gitPushOwnerMatches(db, { ...row, forgeRepoId: "42" }, false)).toBe(false);
+          expect(await gitPushOwnerMatches(db, { ...row, defaultBranch: "changed" }, false)).toBe(
+            false,
+          );
+          const [consumer] = await db
+            .update(taskEffects)
+            .set(lease)
+            .where(eq(taskEffects.id, effect.id))
+            .returning();
+          if (!consumer) throw Error("Missing push effect");
+          const consume = () =>
+            withProviderEffectDispatch(db, effect, () => handleGitPushEffect(db, consumer));
+          await db.update(agents).set({ branchName: "replacement" }).where(eq(agents.id, coord));
+          expect(await consume()).toMatchObject({ outcome: "compensated" });
+          expect(await db.$count(artifacts, eq(artifacts.taskId, taskId))).toBe(0);
+          await db.update(agents).set({ branchName: "work" }).where(eq(agents.id, coord));
+          expect(await consume()).toMatchObject({ outcome: "succeeded" });
+          expect(await consume()).toMatchObject({ outcome: "succeeded" });
+          expect(
+            await db
+              .select()
+              .from(artifacts)
+              .where(and(eq(artifacts.taskId, taskId), eq(artifacts.type, "branch-pushed"))),
+          ).toMatchObject([{ refData: { branch: "work", sha: source.headSha } }]);
+          await expectOneArtifact();
+          expect(await journal()).toHaveLength(1);
+          expect(posts).toBe(1);
+          expect(starts).toEqual([]);
+          expect(await loadGitPushRequest(db, row.id)).toEqual(row);
+          return;
         }
         const resultId = randomUUID(),
           attemptId = randomUUID(),

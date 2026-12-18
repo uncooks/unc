@@ -88,14 +88,27 @@ async function frozenSelection(
     .select({
       id: agents.id,
       generation: agents.executionGeneration,
+      wire: agents.wireName,
       snap: agents.executionRepo,
       project: agents.executionProjectId,
     })
     .from(agents)
     .where(eq(agents.taskId, id));
-  for (const { snap, project } of participants) {
+  let inherited: string | undefined;
+  for (const { snap, project, generation, wire } of participants) {
     if (snap?.kind !== "git" || snap.readOnly) continue;
     if (snap.projectId !== projectId || (project && project !== projectId)) return;
+    // Only the original writable coordinator captured the inherited checkout default.
+    // Later generations and pushes can observe a different project default.
+    if (
+      wire === "coordinator" &&
+      generation === 0 &&
+      !bases.size &&
+      !task.goalTaskId &&
+      !task.replacementSourceAttemptId &&
+      !task.startPointRequestSha
+    )
+      inherited = snap.defaultBranch;
     defaults.add(snap.defaultBranch);
     const frozen = executionGitRepository(snap);
     if (snap.verifiedOwner && (!frozen || frozen.repoUrl !== effectiveGitRepoUrl(snap.repoUrl)))
@@ -339,11 +352,7 @@ async function frozenSelection(
     if (!item.rows.length) return;
     bases.add(r.baseBranch);
   }
-  // A push freezes the selected checkout base, unlike a project or snapshot display default.
-  // Route and immutable-ID agreement above also applies to every contributing push.
-  if (!bases.size && pushes.some((p) => p.forgeRepoId === proof.repoId)) {
-    for (const push of pushes) bases.add(push.defaultBranch);
-  }
+  if (inherited !== undefined) bases.add(inherited);
   const [base] = bases;
   if (!base || bases.size !== 1) return;
   const branch = normalizeBranchName(base);
@@ -353,7 +362,7 @@ async function frozenSelection(
     current.forgeRepoId === proof.repoId &&
     matchesClone(current, repo.repoUrl, repo.gitProvider);
   const [historical] = defaults;
-  const defaultBranch = same ? current.defaultBranch : defaults.size === 1 ? historical : null;
+  const defaultBranch = same ? current.defaultBranch : defaults.size === 1 ? historical : inherited;
   if (!defaultBranch) return;
   const root = validateRoot(
     {

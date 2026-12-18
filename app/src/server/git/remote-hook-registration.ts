@@ -29,7 +29,8 @@ import {
 import {
   definitiveGitlabHookDenial,
   wakeDeletion,
-  legacyPending,
+  legacyRegistrationGate,
+  PREDISPATCH_GRACE_MS,
   unconfirmedGithubCreate,
 } from "./remote-hook-cleanup";
 import { RuntimeRequiredError } from "./runtime-required";
@@ -61,8 +62,6 @@ type Attempt = typeof attempts.$inferSelect;
 type Cleanup = typeof cleanups.$inferSelect;
 type Settings = RemoteHookRegistrationFence["settings"];
 type Restore = RemoteHookRegistrationFence["restore"];
-
-const PREDISPATCH_GRACE_MS = 180_000;
 
 export class RemoteHookRegistrationPendingError extends Error {
   constructor(readonly notBefore: Date | null) {
@@ -449,6 +448,15 @@ function compensationFilter(row: RemoteRef) {
 
 /** The journal may transfer an unknown provider result to compensation. */
 export async function registrationState(db: AppDbOrTx, ref: RemoteRef) {
+  const remote = await readRemote(db, ref);
+  if (remote) {
+    const gate = await legacyRegistrationGate(
+      { inspect: db },
+      remote,
+      new Date(await databaseTime(db)),
+    );
+    if (gate) return gate === "failed" ? "failed" : "pending";
+  }
   const [attempt] = await db
     .select({
       failed: sql<boolean>`${unconfirmedGithubCreate} and
@@ -561,7 +569,9 @@ export function createRemoteHookRegistration(
       const at = new Date(await databaseTime(tx));
       if (row.webhookId && !row.webhookCredentialWitness)
         return { kind: "skip", outcome: "failed" };
-      if (await legacyPending(tx, row)) return { kind: "skip", outcome: "failed" };
+      const gate = await legacyRegistrationGate({ reserve: tx }, row, at);
+      if (gate === "failed") return { kind: "skip", outcome: "failed" };
+      if (gate) return { kind: "pending", notBefore: gate };
       const [incomplete] = await tx
         .select()
         .from(attempts)

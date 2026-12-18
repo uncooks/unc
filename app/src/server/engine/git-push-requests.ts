@@ -18,6 +18,7 @@ import {
   renewRemoteCredential,
   pinnedPushProbeCredential,
 } from "@/server/git/remote-credentials";
+import { legacyOriginId } from "@/server/git/legacy-authority";
 import { effectiveGitRepoUrl } from "@/server/git/repo-url";
 import {
   canonicalVerifiedForgeOrigin,
@@ -973,10 +974,90 @@ async function pushRepositoryMatches(
   return true;
 }
 
+/** Read-only adoption of an already landed scalar push. Never a dispatch or renewal fence. */
+async function convertedLandingGeneration(db: AppDbOrTx, row: GitPushRequestRow, lock: boolean) {
+  if (
+    row.origin !== "auto" ||
+    row.state !== "succeeded" ||
+    !row.completedAt ||
+    !row.headSha ||
+    !row.forgeRepoId ||
+    !row.ownerEffectId ||
+    pinnedFence(row)
+  )
+    return null;
+  const query = db
+    .select({
+      accountId: projectGitRemotes.accountId,
+      remoteId: tasks.remoteId,
+      runtimeId: tasks.runtimeId,
+      target: tasks.codeTarget,
+      targetEpoch: tasks.codeTargetEpoch,
+      snap: agents.executionRepo,
+      agentGeneration: agents.executionGeneration,
+      payload: taskEffects.payload,
+      generation: taskEffects.executionGeneration,
+    })
+    .from(tasks)
+    .innerJoin(projectGitRemotes, eq(projectGitRemotes.id, tasks.remoteId))
+    .innerJoin(agents, eq(agents.taskId, tasks.id))
+    .innerJoin(taskEffects, eq(taskEffects.taskId, tasks.id))
+    .innerJoin(gitPushRequests, eq(gitPushRequests.ownerEffectId, taskEffects.id))
+    .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
+    .where(
+      and(
+        eq(tasks.id, row.taskId),
+        eq(tasks.projectId, row.projectId),
+        eq(tasks.baseBranch, row.defaultBranch),
+        eq(projectGitRemotes.projectId, row.projectId),
+        eq(projectGitRemotes.state, "attached"),
+        sql`${projectGitRemotes.repositoryConflictRevision} is null`,
+        eq(projectGitRemotes.repoUrl, row.repoUrl),
+        eq(projectGitRemotes.gitProvider, row.gitProvider),
+        eq(projectGitRemotes.forgeRepoId, row.forgeRepoId),
+        eq(agents.id, row.coordinatorAgentId),
+        eq(agents.wireName, "coordinator"),
+        eq(agents.runtimeId, row.runtimeId),
+        eq(agents.branchName, row.branch),
+        eq(gitPushRequests.id, row.id),
+        eq(gitPushRequests.state, "succeeded"),
+        eq(gitPushRequests.headSha, row.headSha),
+        eq(gitPushRequests.origin, "auto"),
+        eq(taskEffects.id, row.ownerEffectId),
+        eq(taskEffects.effectKind, "git_push"),
+        eq(taskEffects.originCycle, taskStates.cycle),
+        eq(taskEffects.target, row.id),
+        inArray(taskEffects.state, ["pending", "leased"]),
+        sql`${taskEffects.retryGaveUpAt} is null`,
+      ),
+    );
+  const [owner] = lock ? await query.for("share") : await query;
+  if (!owner) return null;
+  const { accountId, generation, snap } = owner;
+  const payload = owner.payload as GitPushEffectPayload | null;
+  if (
+    owner.remoteId !== legacyOriginId({ accountId, projectId: row.projectId }) ||
+    (owner.runtimeId !== null && owner.runtimeId !== row.runtimeId) ||
+    (owner.target ? owner.targetEpoch : null) !== row.codeTargetEpoch ||
+    owner.agentGeneration !== (generation ?? 0) ||
+    payload?.pushId !== row.id ||
+    payload.sshExecution ||
+    (snap &&
+      (snap.kind !== "git" ||
+        snap.readOnly ||
+        snap.projectId !== row.projectId ||
+        snap.gitProvider !== row.gitProvider ||
+        !sameRepositoryUrl(snap.repoUrl, row.repoUrl, row.gitProvider) ||
+        (snap.verifiedOwner && snap.verifiedOwner.repositoryId !== row.forgeRepoId)))
+  )
+    return null;
+  return owner.agentGeneration;
+}
+
 /** Whether the live project and coordinator still own the frozen push. */
 export async function gitPushOwnerMatches(
   db: AppDbOrTx,
-  row: SshPushRow & Pick<GitPushRequestRow, "origin" | "credentialFence">,
+  row: GitPushRequestRow,
   lock: boolean,
   options?: {
     historical?: true;
@@ -998,7 +1079,7 @@ export async function gitPushOwnerMatches(
     .from(projectGitRemotes)
     .where(eq(projectGitRemotes.projectId, row.projectId))
     .limit(1);
-  if (converted) return false;
+  if (converted) return (await convertedLandingGeneration(db, row, lock)) !== null;
   if (!(await pushRepositoryMatches(db, row, lock))) return false;
   const agentQuery = db
     .select()
@@ -3164,7 +3245,9 @@ export async function applyGitPushOutcome(
       taskRepositoryExecutionEnabled()
     ) {
       const checkout = ssh ? await frozenSshExecution(db, row) : pinnedFence(row)?.checkout;
-      if (!checkout) return "obsolete";
+      const generation =
+        checkout?.expectedExecutionGeneration ?? (await convertedLandingGeneration(db, row, false));
+      if (generation === null) return "obsolete";
       if (task.kind === "goal") {
         const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, task.id));
         if (state?.phase !== "assess") return "succeeded";
@@ -3175,7 +3258,7 @@ export async function applyGitPushOutcome(
           projectId: task.projectId,
           cycle: effect.originCycle,
           coordinatorAgentId: row.coordinatorAgentId,
-          executionGeneration: checkout.expectedExecutionGeneration,
+          executionGeneration: generation,
           pushRequestId: row.id,
           headSha: row.headSha.toLowerCase(),
           headBranch: row.branch,

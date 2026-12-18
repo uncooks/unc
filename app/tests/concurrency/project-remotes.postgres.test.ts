@@ -769,6 +769,15 @@ describePostgres("project remote storage", () => {
         ...(await sealTestSecret(db, owner.accountId, "legacy-token", gitTokenBinding(tls))),
       });
     }
+    await db.insert(projectWebhookRegistrations).values(
+      ["one", "two"].map((projectId) => ({
+        id: "unsent-" + projectId,
+        projectId,
+        provider: "gitlab" as const,
+        repoUrl: logical,
+        state: "creating" as const,
+      })),
+    );
     await first.query(
       "insert into project_webhook_reconciles(project_id,due_at) values('one',now()) on conflict(project_id) do update set due_at=now()",
     );
@@ -831,7 +840,38 @@ describePostgres("project remote storage", () => {
       const { registration, cleanup } = await import("@/server/git/remote-lifecycle");
       const restarted = await env.session("hook restart");
       const job = createRemoteHookReconcileJob(restarted.db, { registration, cleanup });
-      const claim = must((await job.claim(restarted.db, { limit: 1 }))[0], "converted demand");
+      const live = must((await job.claim(restarted.db, { limit: 1 }))[0], "converted demand");
+      const wait = await job.run(live);
+      expect(wait).toMatchObject({ preserveRetry: true });
+      expect("next" in wait && wait.next).toBeInstanceOf(Date);
+      await job.complete(live, wait);
+      expect(sent).toEqual([]);
+      const two = { ...owner, projectId: "two" };
+      const secondRef = { ...two, remoteId: legacyOriginId(two) };
+      expect(await api.hookStatus(secondRef)).toMatchObject({
+        registrationPending: true,
+        canRegister: false,
+      });
+      const waiting = await api.registerHook({
+        ...secondRef,
+        version: (await api.get(two)).version,
+      });
+      expect(waiting.outcome).toBe("pending");
+      expect("notBefore" in waiting && waiting.notBefore).toBeInstanceOf(Date);
+      expect(sent).toEqual([]);
+      await first.query(
+        "update project_webhook_registrations set created_at=now()-interval '10 minutes' where remote_id is null; update project_hook_reconciles set due_at=now() where project_id='one'",
+      );
+      expect(await api.hookStatus(secondRef)).toMatchObject({
+        registrationPending: false,
+        canRegister: true,
+      });
+      expect(
+        await first.query(
+          "select state from project_webhook_registrations where remote_id is null",
+        ),
+      ).toEqual([{ state: "creating" }, { state: "creating" }]);
+      const claim = must((await job.claim(restarted.db, { limit: 1 }))[0], "resumed demand");
       await job.complete(claim, await job.run(claim));
       expect(sent).toEqual(["registerWebhook"]);
       const input = async (projectId: string) => {
@@ -840,6 +880,11 @@ describePostgres("project remote storage", () => {
       };
       expect(await api.registerHook(await input("two"))).toEqual({ outcome: "registered" });
       expect(sent).toEqual(["registerWebhook", "registerWebhook"]);
+      expect(
+        await first.query(
+          "select state from project_webhook_registrations where remote_id is null",
+        ),
+      ).toEqual([{ state: "retired" }, { state: "retired" }]);
       for (const projectId of ["one", "two"]) {
         expect(await originalWebhookRemote(db, { ...owner, projectId })).toMatchObject({
           repoUrl: logical,
@@ -873,7 +918,15 @@ describePostgres("project remote storage", () => {
     }
   });
 
-  it.each(["github", "gitlab", "restore", "lost-create", "repoint"] as const)(
+  it.each([
+    "github",
+    "gitlab",
+    "restore",
+    "lost-create",
+    "repoint",
+    "legacy-lost",
+    "legacy-unsent",
+  ] as const)(
     "runs only the live %s hook episode after both original lease deadlines",
     async (mode) => {
       const { db } = first;
@@ -917,12 +970,40 @@ describePostgres("project remote storage", () => {
           "update project_hook_reconciles set retry_gave_up_at=now(),retry_attempts=12",
         );
       }
+      if (mode === "legacy-lost" || mode === "legacy-unsent") {
+        const lost = mode === "legacy-lost";
+        await db.insert(projectWebhookRegistrations).values([
+          {
+            id: "prior",
+            projectId: "one",
+            provider: "github",
+            repoUrl: repoUrl + ".git",
+            state: lost ? "unknown" : "creating",
+            createdAt: new Date(1),
+            providerDispatchStartedAt: lost ? new Date(2) : null,
+            providerDispatchLeaseUntil: lost ? new Date(3) : null,
+          },
+          {
+            id: "other",
+            projectId: "one",
+            provider: "github",
+            repoUrl: repoUrl + "-different",
+            state: "unknown",
+            createdAt: new Date(1),
+            providerDispatchStartedAt: new Date(2),
+            providerDispatchLeaseUntil: new Date(3),
+          },
+        ]);
+      }
+      const deadline = new Date(Date.now() + 600000);
       if (mode === "repoint")
         await db.insert(projectHookCleanups).values(
           [repoUrl + ".git", repoUrl + "-different.git"].map((url, i) => ({
             ...owner,
             repoUrl: url,
             id: "prior" + i,
+            providerDispatchStartedAt: new Date(1),
+            providerDispatchLeaseUntil: deadline,
             provider: "github" as const,
             hookId: "17",
           })),
@@ -966,6 +1047,40 @@ describePostgres("project remote storage", () => {
         expect.objectContaining({ marker: mode === "restore" ? "removed-app" : null }),
       );
       expect(await work.claim(db, { limit: 1 })).toEqual([]);
+      if (mode === "legacy-lost" || mode === "legacy-unsent") {
+        const admin = await seedRemoteAdmin();
+        const api = remoteSettingsCaller(await env.session("registration restart"), admin);
+        const ref = { ...owner, remoteId };
+        const input = async () => ({ ...ref, version: (await api.get(owner)).version });
+        using send = vi.spyOn(remoteHookDispatch, "send").mockResolvedValue({ id: "71" });
+        if (mode === "legacy-lost") {
+          const failed = {
+            registrationFailed: true,
+            registrationPending: false,
+            isSet: false,
+            canRegister: false,
+          };
+          expect(await api.hookStatus(ref)).toMatchObject(failed);
+          expect(await api.registerHook(await input())).toEqual({ outcome: "failed" });
+          expect(await remoteSettingsCaller(first, admin).hookStatus(ref)).toMatchObject(failed);
+          expect(await api.remove(await input())).toMatchObject({
+            retirement: { kind: "settled", orphan: true },
+          });
+          expect(send).not.toHaveBeenCalled();
+        } else {
+          expect(await api.hookStatus(ref)).toMatchObject({ canRegister: true });
+          expect(await api.registerHook(await input())).toEqual({ outcome: "registered" });
+          expect(send).toHaveBeenCalledOnce();
+        }
+        expect(
+          await first.query(
+            "select id,state from project_webhook_registrations where remote_id is null order by id",
+          ),
+        ).toEqual([
+          { id: "other", state: "unknown" },
+          { id: "prior", state: "retired" },
+        ]);
+      }
       if (mode === "repoint") {
         const admin = await seedRemoteAdmin();
         const api = remoteSettingsCaller(first, admin);
@@ -973,9 +1088,27 @@ describePostgres("project remote storage", () => {
         using send = vi.spyOn(remoteHookDispatch, "send");
         expect(await api.registerHook(await input())).toEqual({ outcome: "failed" });
         expect(await api.remove(await input())).toMatchObject({
-          retirement: { kind: "settled", orphan: true },
+          retirement: { kind: "pending", notBefore: deadline },
         });
         const restarted = remoteSettingsCaller(await env.session("repoint"), admin);
+        expect(await restarted.removalPreflight(await input())).toMatchObject({
+          retirement: { kind: "pending", notBefore: deadline },
+        });
+        await first.query(
+          "update project_hook_cleanups set provider_dispatch_lease_until=now()-interval '1 minute' where id='prior0'",
+        );
+        expect(await restarted.removalPreflight(await input())).toMatchObject({
+          blockers: [],
+          retirement: { kind: "pending", notBefore: null, canFinish: true },
+        });
+        expect(
+          await first.query(
+            "select outcome,orphan_reported_at from project_hook_cleanups where id='prior0'",
+          ),
+        ).toEqual([{ outcome: null, orphan_reported_at: null }]);
+        expect(await restarted.remove(await input())).toMatchObject({
+          retirement: { kind: "settled", orphan: true },
+        });
         expect(await restarted.get(owner)).toMatchObject({ orphanedHooks: ["origin"] });
         expect(
           await first.query("select id,outcome from project_hook_cleanups order by id"),

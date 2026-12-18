@@ -5,6 +5,7 @@ import {
   assertAccountNotDeleting,
   lockAccountDeletionAuthority,
 } from "@/server/db/account-deletion-authority";
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { AppDb } from "@/server/db/client";
 import {
   accounts,
@@ -405,7 +406,7 @@ const gaveUp = {
 
 // Published journals carry neither a callback nor a slot generation. Never
 // turn a project match into authority to read or mutate a provider hook.
-async function legacyScope(tx: Tx, ref: RemoteRef, remote?: Remote) {
+async function legacyScope(tx: AppDbOrTx, ref: RemoteRef, remote?: Remote) {
   const scope = {
     registration: and(
       eq(registrations.projectId, ref.projectId),
@@ -426,38 +427,94 @@ async function legacyScope(tx: Tx, ref: RemoteRef, remote?: Remote) {
       ),
     ),
   };
-  if (!remote) return { ...scope, pending: false };
+  if (!remote) return { ...scope, attempts: [], work: [] };
   // Compare only local custody. A spelling match never supplies a registrar.
-  const matching = (rows: { id: string; repoUrl: string }[]) =>
-    rows
-      .filter(
-        (r) =>
-          r.repoUrl === remote.repoUrl ||
-          sameRepositoryUrl(r.repoUrl, remote.repoUrl, remote.gitProvider),
-      )
-      .map((r) => r.id);
-  const attempts = matching(
-    await tx
-      .select({ id: registrations.id, repoUrl: registrations.repoUrl })
-      .from(registrations)
-      .where(scope.registration),
+  const matching = (r: { repoUrl: string }) =>
+    r.repoUrl === remote.repoUrl ||
+    sameRepositoryUrl(r.repoUrl, remote.repoUrl, remote.gitProvider);
+  const attempts = (await tx.select().from(registrations).where(scope.registration)).filter(
+    matching,
   );
-  const work = matching(
-    await tx
-      .select({ id: cleanups.id, repoUrl: cleanups.repoUrl })
-      .from(cleanups)
-      .where(scope.cleanup),
-  );
+  const work = (await tx.select().from(cleanups).where(scope.cleanup)).filter(matching);
   return {
-    registration: and(scope.registration, inArray(registrations.id, attempts)),
-    cleanup: and(scope.cleanup, inArray(cleanups.id, work)),
-    pending: attempts.length > 0 || work.length > 0,
+    registration: and(
+      scope.registration,
+      inArray(
+        registrations.id,
+        attempts.map((r) => r.id),
+      ),
+    ),
+    cleanup: and(
+      scope.cleanup,
+      inArray(
+        cleanups.id,
+        work.map((r) => r.id),
+      ),
+    ),
+    attempts,
+    work,
   };
 }
 
-export async function legacyPending(tx: Tx, remote: Remote) {
-  const scope = await legacyScope(tx, refOf(remote), remote);
-  return scope.pending;
+export const PREDISPATCH_GRACE_MS = 180_000;
+
+function localReservationUntil(row: Registration) {
+  if (
+    row.purpose !== "register" ||
+    row.state !== "creating" ||
+    row.webhookId !== null ||
+    row.providerDispatchStartedAt !== null ||
+    row.providerDispatchLeaseUntil !== null
+  )
+    return null;
+  return new Date(row.createdAt.getTime() + PREDISPATCH_GRACE_MS);
+}
+
+/** Status never consumes a reservation. Only a locked new registration can retire it. */
+export async function legacyRegistrationGate(
+  access: { inspect: AppDbOrTx } | { reserve: Tx },
+  remote: Remote,
+  now: Date,
+): Promise<"failed" | Date | null> {
+  const db = "reserve" in access ? access.reserve : access.inspect;
+  const { attempts, work } = await legacyScope(db, refOf(remote), remote);
+  if (work.some((r) => !r.completedAt)) return "failed";
+  let wait: Date | null = null;
+  for (const row of work) {
+    for (const until of [row.claimUntil, row.providerDispatchLeaseUntil])
+      if (until && until > now && (!wait || until > wait)) wait = until;
+  }
+  for (const row of attempts) {
+    const until = localReservationUntil(row);
+    if (!until && row.state !== "retired") return "failed";
+    const deadline = until ?? row.providerDispatchLeaseUntil;
+    if (deadline && deadline > now) {
+      if (!wait || deadline > wait) wait = deadline;
+      continue;
+    }
+    if (!until || !("reserve" in access)) continue;
+    const [retired] = await access.reserve
+      .update(registrations)
+      .set({ state: "retired", updatedAt: clock })
+      .where(
+        and(
+          eq(registrations.id, row.id),
+          isNull(registrations.remoteId),
+          eq(registrations.projectId, remote.projectId),
+          eq(registrations.provider, remote.gitProvider),
+          eq(registrations.repoUrl, row.repoUrl),
+          eq(registrations.purpose, "register"),
+          eq(registrations.state, "creating"),
+          isNull(registrations.webhookId),
+          isNull(registrations.providerDispatchStartedAt),
+          isNull(registrations.providerDispatchLeaseUntil),
+          sql`${registrations.createdAt} + ${PREDISPATCH_GRACE_MS} * interval '1 millisecond' <= clock_timestamp()`,
+        ),
+      )
+      .returning({ id: registrations.id });
+    if (!retired) return "failed";
+  }
+  return wait;
 }
 
 async function settleLegacy(
@@ -472,6 +529,10 @@ async function settleLegacy(
   const work = await tx.select().from(cleanups).where(scope.cleanup).for("update");
   const attempts = await tx.select().from(registrations).where(scope.registration).for("update");
   if (
+    attempts.some((r) => {
+      const until = localReservationUntil(r);
+      return until && until > now;
+    }) ||
     work.some(
       (r) =>
         (r.claimUntil !== null && r.claimUntil > now) ||
@@ -495,7 +556,10 @@ async function settleLegacy(
   for (const row of attempts) {
     if (
       row.purpose === "register" &&
-      (row.webhookId || row.providerDispatchStartedAt || row.state === "unknown")
+      (row.webhookId ||
+        row.providerDispatchStartedAt ||
+        row.providerDispatchLeaseUntil ||
+        row.state === "unknown")
     ) {
       const hookId = row.webhookId ?? "registration:" + row.id;
       if (deletion)
@@ -890,14 +954,26 @@ async function readDrain(
     .select({ hook: remotes.webhookId })
     .from(remotes)
     .where(remoteOwner(ref));
-  if (
-    !current?.hook &&
-    attempts.length === 0 &&
-    rows.length === 0 &&
-    !(await legacyPending(tx, remote))
-  )
+  const legacy = await legacyScope(tx, ref, remote);
+  const outstanding = legacy.work.length > 0 || legacy.attempts.length > 0;
+  if (!current?.hook && !attempts.length && !rows.length && !outstanding)
     return { kind: "settled" };
   let notBefore: Date | null = null;
+  for (const deadline of [
+    ...legacy.work.flatMap((r) => [r.claimUntil, r.providerDispatchLeaseUntil]),
+    ...legacy.attempts.map((r) => r.providerDispatchLeaseUntil ?? localReservationUntil(r)),
+  ])
+    if (deadline && deadline > now && (!notBefore || deadline > notBefore)) notBefore = deadline;
+  if (
+    !deleting &&
+    outstanding &&
+    !notBefore &&
+    !attempts.length &&
+    !rows.length &&
+    !remote.webhookCredentialWitness &&
+    !legacy.work.some((r) => r.deletionRequestId)
+  )
+    return { kind: "pending", notBefore: null, canFinish: true };
   for (const row of [...attempts, ...rows])
     if (row.providerDispatchLeaseUntil && row.providerDispatchLeaseUntil > now)
       notBefore = earlier(notBefore, row.providerDispatchLeaseUntil);

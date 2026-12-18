@@ -292,11 +292,19 @@ describePostgres("migration runner", () => {
         await client.query(`
           insert into users(id,name,email)values('author','Author','author@example.org');
           insert into tasks(id,project_id,slug,number,title,content,created_by,execution_policy,delivery_code)
-          select task,'legacy',task,n,task,'','author','{}','required' from (values('inherited',1),('conflicting',2)) t(task,n);
+          select task,'legacy',task,n,task,'','author','{}','required' from (values('inherited',1),('conflicting',2),('before',3),('push-only',4),('reset',5)) t(task,n);
+          insert into roles(id,project_id,name,description,system_prompt,agent) values('coord','legacy','Coordinator','','','{}');
+          insert into agents(task_id,role_id,wire_name,worktree_path,branch_name,state,agent_config,execution_generation,execution_project_id,execution_repo)
+          select id,'coord','coordinator','/work','work','unknown','{}',case when id='reset' then 1 else 0 end,'legacy',
+            '{"kind":"git","readOnly":false,"projectId":"legacy","repoUrl":"https://github.com/team/legacy","defaultBranch":"main","gitProvider":"github"}'
+          from tasks where id in ('inherited','before','reset','conflicting');
           insert into git_push_requests(id,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,timeout_seconds,deadline_at,completed_at,state,head_sha)
-          select push,task,'legacy','runtime',1,'https://github.com/team/legacy','github','42',base,'work','manual',60,now(),now(),'succeeded',repeat('a',40)
-          from (values ('saved','inherited','main'),('old','conflicting','main'),('new','conflicting','develop')) t(push,task,base);
+          select push,task,'legacy','runtime',coalesce(a.id,99),'https://github.com/team/legacy','github',case when push='new' then '43' else '42' end,base,'work','manual',60,now(),now(),'succeeded',repeat('a',40)
+          from (values ('saved','inherited','main'),('missing','push-only','main'),('later','reset','main'),('old','conflicting','main'),('new','conflicting','main')) t(push,task,base) left join agents a on a.task_id=t.task;
           update projects set default_branch='develop' where id='legacy';
+          insert into git_push_requests(id,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,timeout_seconds,deadline_at,completed_at,state,head_sha)
+          select 'after-edit',a.task_id,p.id,'runtime',a.id,p.repo_url,p.git_provider,p.forge_repo_id,p.default_branch,'work','manual',60,now(),now(),'succeeded',repeat('a',40)
+          from agents a join projects p on p.id=a.execution_project_id where a.task_id='before';
         `);
         const db = drizzle({ client: appPool, relations: appRelations });
         await provisionTestAccountKeys(db, "account");
@@ -414,10 +422,10 @@ describePostgres("migration runner", () => {
           await import("@/server/git/task-repository");
         vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
         try {
-          for (const id of ["inherited", "conflicting"]) {
+          for (const id of ["inherited", "before", "conflicting", "push-only", "reset"]) {
             const [task] = await db.select().from(tasks).where(eq(tasks.id, id));
             if (!task) throw Error("Missing legacy task");
-            if (id === "conflicting") {
+            if (id !== "inherited" && id !== "before") {
               expect(task.remoteId).toBeNull();
               await expect(readTaskExecutionRepository(db, task)).rejects.toThrow(
                 "Task repository or base branch is unavailable",
