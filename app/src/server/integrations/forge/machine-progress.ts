@@ -2,6 +2,7 @@ import { githubAppInstallationConfigSchema } from "@/server/db/json-types";
 import { GITHUB_APP_SYNC_FAILED } from "@/server/git/github-app/coverage";
 import { RoutingRetry } from "../routing/settlement-errors";
 import { isDeepStrictEqual } from "node:util";
+import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
 import { declareCiHandoffSettled } from "./ci-handoff";
 import {
   prepareForgeRemoteAuthority,
@@ -40,6 +41,9 @@ export const machineReceiptSchema = z.object({
   mode: z.literal(MACHINE_MODE),
   head: z.string(),
   mr: z.number().optional(),
+  requestId: z.string().optional(),
+  fingerprint: z.string().nullable().optional(),
+  revision: z.number().optional(),
   logOwnerTaskId: z.string().nullable(),
   recipients: z.array(recipientSchema),
 });
@@ -130,6 +134,9 @@ export async function progressMachineInput(tx: Tx, row: Input, served: boolean) 
   r.disposition = served ? "served" : "stale";
   delete r.inputId;
   await saveMachineReceipt(tx, i, d, m);
+  // A changes request can remove this task from the live structural readers.
+  if (i.provider === "gitlab" && m.requestId && r.attemptId)
+    await declareTaskEntitySources(tx, row.taskId, ["integration_inbox_deliveries"]);
 }
 async function credentialEpoch(tx: Tx, { accountId, anchor }: ForgeRemoteAuthority) {
   if (anchor.kind === "pat") return 0; // The precise secret slot identifies a PAT.

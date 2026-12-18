@@ -216,6 +216,7 @@ export interface PinnedOwner extends StructuralCiOwner {
 export interface StructuralCiOwner {
   pin: Coordinates & { remoteId: string };
   linked?: boolean;
+  displaced?: boolean;
   taskId: string;
   prs: Artifact[];
   pushId: string | null;
@@ -224,56 +225,15 @@ export interface StructuralCiOwner {
   attempt: Exclude<Awaited<ReturnType<typeof attemptEvidence>>, { deferred: true }>;
 }
 
-type CoverageHead = typeof forgeCiHeadStates.$inferSelect;
-export function hasMrPipelineProof(witness: CoverageHead["prWitnesses"][number], id: string) {
-  return (
-    !!witness.prNumber &&
-    !!witness.coveredMrId &&
-    witness.provenMrPipelineIds?.includes(id) === true
-  );
-}
-
-export function currentMrCoverage(
-  head: CoverageHead,
-  witness: CoverageHead["prWitnesses"][number] | undefined,
-) {
-  return (
-    head.coveredDemandRevision === head.demandRevision ||
-    (head.provider === "gitlab" &&
-      !!witness?.prNumber &&
-      !!witness.coveredMrId &&
-      witness.scope?.revision === head.demandRevision &&
-      witness.scope.state === "covered" &&
-      witness.scope.requestId === witness.coveredMrId)
-  );
-}
-
-/** Demand hints do not prove that the inventory included an MR's synthetic pipeline. */
-export function coversPinnedMr(
-  head: Pick<typeof forgeCiHeadStates.$inferSelect, "prWitnesses">,
-  artifact: {
-    prNumber: number | null;
-    refData: { providerId?: import("@/lib/json-value").JsonValue };
-  },
-) {
-  return head.prWitnesses.some(
-    (w) =>
-      w.prNumber === artifact.prNumber &&
-      "coveredMrId" in w &&
-      typeof w.coveredMrId === "string" &&
-      w.coveredMrId === artifact.refData.providerId,
-  );
-}
-
 /** Read witnesses only. Linked designations never join the artifact owner list. */
-export function pinnedRequests(owner: PinnedOwner) {
+export function pinnedRequests(owner: StructuralCiOwner) {
   const requests = owner.prs.map((a) => ({
     prNumber: a.prNumber,
     refData: { providerId: a.refData.providerId },
     retainedPipeline: readCiRun(a.refData)?.pipelineId,
   }));
   const d = owner.attempt?.designation;
-  if (owner.linked && d)
+  if (owner.linked && d && !owner.displaced)
     requests.push({
       prNumber: d.providerPullRequestNumber,
       refData: { providerId: d.providerPullRequestId },
@@ -364,7 +324,7 @@ function headCandidateSql(head: Head, retention: boolean) {
       AND r.git_provider=${head.provider} AND r.forge_repo_id=${head.forgeRepoId}
       AND split_part(r.origin,'://',2)=${head.host}
       AND ((${retention ? sql`true` : participant} AND ${pr})
-        OR (${participant} AND (${attempt} OR ${branchAtHeadSql(sha)}))))`;
+        OR (${retention ? sql`true` : participant} AND ${attempt}) OR (${participant} AND ${branchAtHeadSql(sha)})))`;
 }
 
 /** Only status is observational. Mutations own account coverage and lock pins and tasks before the aggregate. */
@@ -381,6 +341,7 @@ export async function lockedCiOwners(
         excludeClosed?: true;
       },
   mode: "reader" | "settle" | "retain" | "status" = "reader",
+  excludingProjects: string[] = [],
 ) {
   const sha = scope.headSha;
   const display = mode === "status";
@@ -388,6 +349,10 @@ export async function lockedCiOwners(
     "provider" in scope &&
     (mode === "retain" || (mode === "settle" && scope.provider === "gitlab"));
   const retentionIds: string[] = [];
+  // A participating request can outlive its grant. It constrains union completeness,
+  // not the set of requests the reader may send to the provider.
+  const participatingMrs: { mr: number; requestId: string }[] = [];
+  const structural: StructuralCiOwner[] = [];
   const outsideDemand = (projectId: string) =>
     "projectIds" in scope && !scope.projectIds.includes(projectId);
   // Closure can commit between discovery and the task lock statement.
@@ -399,6 +364,7 @@ export async function lockedCiOwners(
     .where(
       and(
         eq(projects.accountId, scope.accountId),
+        excludingProjects.length ? sql`${tasks.projectId} not in ${excludingProjects}` : undefined,
         sql`${projects.canvasDeletionStartedAt} is null`,
         participating,
         "taskId" in scope ? eq(tasks.id, scope.taskId) : headCandidateSql(scope, retention),
@@ -450,7 +416,17 @@ export async function lockedCiOwners(
   let liveWitness = false;
   // An admitted mailbox input needs current access, not an outstanding CI owner.
   const taskPin = "taskId" in scope ? pins.values().next().value?.reader : undefined;
-  if (!pins.size) return { owners, liveWitness, deferred, taskPin, witness, retentionIds };
+  if (!pins.size)
+    return {
+      owners,
+      liveWitness,
+      deferred,
+      taskPin,
+      witness,
+      retentionIds,
+      participatingMrs,
+      structural,
+    };
   const taskQuery = tx
     .select()
     .from(tasks)
@@ -504,9 +480,18 @@ export async function lockedCiOwners(
         ? hints.filter((a) => forgeWireIdSchema.safeParse(a.refData.providerId).success)
         : hints;
     // Retention-only peers never join dispatch, receipts or demand liveness.
-    if (retention) for (const pr of prs) retentionIds.push(pr.id);
+    if (retention)
+      for (const pr of prs) {
+        retentionIds.push(pr.id);
+        if (
+          !outsideDemand(task.projectId) &&
+          pr.prNumber &&
+          typeof pr.refData.providerId === "string"
+        )
+          participatingMrs.push({ mr: pr.prNumber, requestId: pr.refData.providerId });
+      }
     if (mode === "retain" && hints.length) liveWitness = true;
-    if (outsideDemand(task.projectId)) continue;
+    if (outsideDemand(task.projectId) && !task.codeTarget && !prs.length) continue;
     if (hints.length) liveWitness = true;
     const branchEvidence = evidence.filter((a) => a.type === "branch-pushed");
     const target = task.codeTarget;
@@ -570,10 +555,41 @@ export async function lockedCiOwners(
     };
     if ("taskId" in scope && task.remoteId)
       witness = { ...evidenceOwner, pin: { ...pin, remoteId: task.remoteId } };
+    const designation = attempt?.designation;
+    if (task.remoteId && designation && pin.provider === "gitlab") {
+      if (target) {
+        if (retention && !outsideDemand(task.projectId))
+          participatingMrs.push({
+            mr: designation.providerPullRequestNumber,
+            requestId: designation.providerPullRequestId,
+          });
+        const displaced =
+          await tx.execute(sql`select 1 from integration_inbox i where i.task_id=${task.id} and i.connection_key='forge_machine:request:v1'
+     and i.payload->>'designationId'=${designation.id} and i.payload->>'sha'=${sha}
+     and (i.access_target#>>'{frozen,gitlabCiProof,status}'='displaced' or i.access_target#>>'{frozen,status}' in ('advanced','retargeted')) limit 1`);
+        if (displaced.rows.length) {
+          if (witness) witness.displaced = true;
+          if ("provider" in scope) continue;
+          if (reader) owners.push({ ...evidenceOwner, pin: reader, displaced: true });
+          continue;
+        }
+      }
+      structural.push({ ...evidenceOwner, pin: { ...pin, remoteId: task.remoteId } });
+    }
+    if (outsideDemand(task.projectId)) continue;
     if (reader) owners.push({ ...evidenceOwner, pin: reader });
     else if (attempt) deferred.push(attempt.link);
   }
-  return { owners, liveWitness, deferred, taskPin, witness, retentionIds };
+  return {
+    owners,
+    liveWitness,
+    deferred,
+    taskPin,
+    witness,
+    retentionIds,
+    participatingMrs,
+    structural,
+  };
 }
 
 export async function lockedCiTask(tx: Tx, taskId: string, headSha: string, publication?: true) {

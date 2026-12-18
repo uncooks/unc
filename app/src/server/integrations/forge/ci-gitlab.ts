@@ -1,0 +1,260 @@
+import type { JsonValue } from "@/lib/json-value";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { z } from "zod";
+import { readCiRun } from "@/lib/ci-status";
+import type { Tx } from "@/server/task-state/tx";
+import type { AppDb } from "@/server/db/client";
+import {
+  artifacts,
+  integrationInbox as inbox,
+  forgeCiHeadStates as heads,
+} from "@/server/db/schema";
+import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
+import { CI_KEY, REQUEST_KEY } from "./machine-inbox";
+import { FORGE_STAGED_FACT_CONNECTION_KEY as STAGED } from "./staged-fact-namespace";
+
+type Head = typeof heads.$inferSelect;
+type Db = Tx | AppDb;
+
+// Scalar settlement leaves its last poll key in place. Exact polls have a
+// separate key space: a covered aggregate can still have a stalled sibling.
+export function settledScalarClock(h: Head) {
+  return (
+    h.provider === "gitlab" &&
+    h.pendingSince !== null &&
+    h.pendingFingerprint !== null &&
+    /^(?:[a-f0-9]{64}|lagging|empty_terminal)$/.test(h.pendingFingerprint) &&
+    (h.inventoryStatus === "passed" ||
+      h.inventoryStatus === "failed" ||
+      h.inventoryStatus === "cancelled" ||
+      h.inventoryStatus === "empty")
+  );
+}
+
+// A queued scalar hook invalidates coverage, not the last inventory's
+// settlement. Automatic admission also requires current coverage.
+export function coveredScalarClock(h: Head) {
+  return (
+    settledScalarClock(h) &&
+    h.coveredDemandRevision === h.demandRevision &&
+    !h.terminalDemand &&
+    !h.settledDemand
+  );
+}
+
+export function devWitnesses(witnesses: Head["prWitnesses"]) {
+  return witnesses
+    .filter((w) => w.prNumber > 0)
+    .map(({ prNumber, pipelineSha }) => ({ prNumber, pipelineSha: pipelineSha ?? null }));
+}
+
+const proofSchema = z.object({
+  head: z.string(),
+  mr: z.number().positive(),
+  requestId: z.string().min(1),
+  revision: z.number().optional(),
+  status: z
+    .enum(["empty", "passed", "failed", "cancelled", "pending", "unknown", "displaced"])
+    .optional(),
+  pipelineId: z.string().optional(),
+  clockId: z.string().optional(),
+});
+export type MrProof = z.infer<typeof proofSchema>;
+function mrProof(
+  head: Head,
+  mr: number | null,
+  requestId: JsonValue | undefined,
+  raw: JsonValue | undefined,
+) {
+  const p = proofSchema.safeParse(raw).data;
+  return p && p.head === head.id && p.mr === mr && p.requestId === requestId ? p : undefined;
+}
+export function currentProof(head: Head, p: MrProof | undefined) {
+  return p?.revision === head.demandRevision &&
+    p.status &&
+    ["passed", "failed", "cancelled", "empty"].includes(p.status)
+    ? p.status
+    : undefined;
+}
+
+export interface ProofOwner {
+  id: string;
+  taskId: string;
+  linked: boolean;
+  mr: number;
+  requestId: string;
+  clock?: number;
+  proof?: MrProof;
+}
+export async function proofOwners(db: Db, h: Head) {
+  const result: ProofOwner[] = [];
+  if (h.provider !== "gitlab") return result;
+  const rows = await db.execute<{
+    id: string;
+    task_id: string;
+    mr: number;
+    request_id: string;
+    data: typeof artifacts.$inferSelect.refData;
+    linked: boolean;
+  }>(sql`
+ select a.id,a.task_id,a.pr_number mr,a.ref_data->>'providerId' request_id,a.ref_data data,false linked
+ from artifacts a join tasks t on t.id=a.task_id and t.project_id=a.project_id
+ join task_states ts on ts.task_id=t.id and ts.phase<>'closed'
+ join projects p on p.id=t.project_id and p.canvas_deletion_started_at is null
+ join project_git_remotes r on r.id=t.remote_id and r.project_id=t.project_id
+ where r.account_id=${h.accountId} and r.git_provider='gitlab' and r.state='attached'
+ and r.forge_repo_id=${h.forgeRepoId} and split_part(r.origin,'://',2)=${h.host}
+ and a.type='pr' and a.pr_number>0 and lower(a.ref_data->>'headSha')=${h.headSha}
+ and a.ref_data#>>'{repository,provider}'='gitlab'
+ and a.ref_data#>>'{repository,host}'=${h.host}
+ and a.ref_data#>>'{repository,forgeRepoId}'=${h.forgeRepoId}
+ and jsonb_typeof(a.ref_data->'providerId')='string'
+ union all
+ select i.id::text,i.task_id,(i.payload->>'number')::int,i.payload->>'requestId',i.access_target->'frozen',true
+ from integration_inbox i join project_git_remotes r on r.id=i.payload->>'remoteId'
+ join projects p on p.id=r.project_id and p.canvas_deletion_started_at is null
+ where i.connection_key=${REQUEST_KEY} and i.account_id=${h.accountId} and i.provider='gitlab'
+ and i.payload->>'artifactId' is null and i.payload->>'designationId' is not null
+ and i.payload->>'sha'=${h.headSha} and r.forge_repo_id=${h.forgeRepoId}
+ and split_part(r.origin,'://',2)=${h.host} and ${liveRequestOwnerSql(sql`i`)}`);
+  for (const a of rows.rows) {
+    const proof = mrProof(h, a.mr, a.request_id, a.data.gitlabCiProof);
+    const clock = readCiRun(a.data)?.pipelineId;
+    if (proof?.clockId !== String(clock) && proof) delete proof.clockId;
+    result.push({
+      id: a.id,
+      taskId: a.task_id,
+      linked: a.linked,
+      mr: a.mr,
+      requestId: a.request_id,
+      clock,
+      proof,
+    });
+  }
+  return result;
+}
+export async function saveProof(tx: Tx, o: ProofOwner, proof: MrProof) {
+  const value = JSON.stringify(proof);
+  if (o.linked)
+    await tx
+      .update(inbox)
+      .set({
+        accessTarget: sql`jsonb_set(${inbox.accessTarget},'{frozen,gitlabCiProof}',${value}::jsonb)`,
+      })
+      .where(eq(inbox.id, o.id));
+  else {
+    // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Locked structural PR metadata only; the head projection fence publishes changes.
+    await tx
+      .update(artifacts)
+      .set({ refData: sql`jsonb_set(${artifacts.refData},'{gitlabCiProof}',${value}::jsonb)` })
+      .where(eq(artifacts.id, o.id));
+  }
+}
+export async function preserveSiblings(tx: Tx, h: Head, mr: number, requestId: string) {
+  for (const o of await proofOwners(tx, h)) {
+    const p = o.proof;
+    if (p && currentProof(h, p) && (p.mr !== mr || p.requestId !== requestId))
+      await saveProof(tx, o, { ...p, revision: h.demandRevision + 1 });
+  }
+}
+
+export const ciHintSchema = z.object({
+  head: z.string(),
+  mr: z.number().optional(),
+  requestId: z.string().optional(),
+  mrPipeline: z.boolean().optional(),
+});
+export type CiHint = z.infer<typeof ciHintSchema>;
+export type Hint = CiHint & {
+  fact: string;
+  id: string | null;
+  mrPipelineRequestId?: string;
+};
+export function hintPending(id: SQL) {
+  return sql`exists(select 1 from integration_inbox hint where hint.connection_key=${STAGED}
+ and hint.access_target#>>'{frozen,machine,ciHint,head}'=${id}::text)`;
+}
+export async function signedHints(db: Db, h: Head): Promise<Hint[]> {
+  if (h.provider !== "gitlab") return [];
+  const rows = await db
+    .select({ fact: inbox.id, machine: sql<JsonValue>`${inbox.accessTarget}#>'{frozen,machine}'` })
+    .from(inbox)
+    .where(
+      and(
+        eq(inbox.accountId, h.accountId),
+        eq(inbox.provider, "gitlab"),
+        eq(inbox.connectionKey, STAGED),
+        sql`${inbox.accessTarget}#>>'{frozen,machine,ciHint,head}'=${h.id}`,
+      ),
+    );
+  return rows.map(({ fact, machine }) => {
+    const { ciHint, terminalPipelineId } = z
+      .object({ ciHint: ciHintSchema, terminalPipelineId: z.string().optional() })
+      .parse(machine);
+    return {
+      ...ciHint,
+      fact,
+      id: terminalPipelineId ?? null,
+      mrPipelineRequestId: ciHint.mrPipeline ? ciHint.requestId : undefined,
+    };
+  });
+}
+export async function consumeHints(tx: Tx, done: Hint[]) {
+  if (done.length)
+    await tx
+      .update(inbox)
+      .set({ accessTarget: sql`${inbox.accessTarget} #- '{frozen,machine,ciHint}'` })
+      .where(
+        inArray(
+          inbox.id,
+          done.map((h) => h.fact),
+        ),
+      );
+}
+
+export interface Episode {
+  id: string;
+  mr: number;
+  requestId?: string;
+  fingerprint: string | null;
+  revision?: number;
+  start: number;
+  generation: number;
+  outcome: string;
+}
+/** A published dev failure permits one baseline, never a proof of an exact verdict. */
+export function gitlabBaseline(h: Head, prior: Episode[], owners: ProofOwner[]) {
+  const failed =
+    h.generation > 0 &&
+    h.lastOutcome === "failed" &&
+    !!h.lastFingerprint &&
+    h.inventoryStatus !== "empty";
+  return {
+    common: failed && !prior.some((e) => e.mr === 0),
+    initial:
+      failed &&
+      !prior.length &&
+      !owners.some((o) => o.proof?.status && o.proof.status !== "displaced"),
+  };
+}
+export async function episodes(db: Db, h: Head) {
+  if (h.provider !== "gitlab") return [];
+  const rows = await db.execute<{ [K in keyof Episode]: Episode[K] }>(sql`
+ select distinct on (f->>'mr', f->>'requestId') i.id,(f->>'mr')::int mr,f->>'requestId' "requestId",
+ f->>'fingerprint' fingerprint,(f->>'revision')::int revision,
+ coalesce(s->>'episodeStart',s->>'generation')::int "start",(s->>'generation')::int generation,i.payload->>'outcome' outcome
+ from integration_inbox i cross join lateral (select i.access_target->'frozen' f,i.payload->'settlement' s) e
+ where i.account_id=${h.accountId} and i.provider='gitlab' and i.connection_key=${CI_KEY}
+ and f->>'head'=${h.id} and f ? 'fingerprint' and f ? 'mr'
+ and s->>'headStateId'=${h.id} and (s->>'generation')::int<=${h.generation}
+ order by f->>'mr', f->>'requestId',(s->>'generation')::int desc`);
+  return rows.rows.map((e) => ({ ...e, requestId: e.requestId ?? undefined }));
+}
+export async function updateEpisode(tx: Tx, e: Episode, revision: number | null) {
+  await tx
+    .update(inbox)
+    .set({
+      accessTarget: sql`jsonb_set(${inbox.accessTarget},${revision === null ? "{frozen,fingerprint}" : "{frozen,revision}"}::text[],${JSON.stringify(revision)}::jsonb)`,
+    })
+    .where(eq(inbox.id, e.id));
+}

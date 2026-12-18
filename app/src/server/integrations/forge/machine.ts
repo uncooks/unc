@@ -34,7 +34,7 @@ import { expireForgeCiHead } from "./ci-expiry";
 import { pinnedCiJob } from "./ci-pinned-job";
 import { lockedCiTask } from "./ci-pinned-owners";
 import { deliverMachineCi, writeMachineCi } from "./machine-receipts";
-import { MACHINE_MODE, REQUEST_KEY } from "./machine-inbox";
+import { REQUEST_KEY } from "./machine-inbox";
 import { createForgeRemoteIngress, stageVerified, type VerifiedStage } from "./remote-ingress";
 import { requestsFor } from "./request-fence";
 import { armRequest, pollRequest, retireSupersededRequests } from "./request-work";
@@ -72,7 +72,7 @@ export function createForgeMachine(
       const removed = await tx
         .update(inbox)
         .set({
-          accessTarget: { kind: REQUEST_KEY, frozen: { mode: MACHINE_MODE, status: "checking" } },
+          accessTarget: sql`jsonb_set(${inbox.accessTarget},'{frozen,status}','"checking"'::jsonb)`,
         })
         .where(
           and(
@@ -95,8 +95,14 @@ export function createForgeMachine(
         and(
           or(
             and(isNotNull(tasks.remoteId), ne(taskStates.phase, "closed")),
+            and(
+              eq(taskStates.phase, "closed"),
+              sql`exists(select 1 from artifacts a where a.task_id=${tasks.id}
+                and a.type='pr' and a.ref_data ? 'gitlabCiProof')`,
+            ),
             sql`exists(select 1 from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id
-           where i.task_id=${tasks.id} and i.connection_key=${REQUEST_KEY} and d.status='pending')`,
+           where i.task_id=${tasks.id} and i.connection_key=${REQUEST_KEY}
+             and (d.status='pending' or (d.status='settled' and i.access_target#>'{frozen,gitlabCiProof}' is not null)))`,
           ),
           after ? gt(tasks.id, after) : undefined,
         ),

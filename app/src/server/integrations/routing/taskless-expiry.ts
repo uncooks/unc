@@ -65,7 +65,8 @@ const receiptUnreferenced = sql`NOT EXISTS (
 function inboxUnleased(now: SQL) {
   return sql`(integration_inbox.access_target#>>'{frozen,mode}') IS DISTINCT FROM 'pinned_machine' AND (CASE WHEN integration_inbox.connection_key = ${FORGE_STAGED_FACT_CONNECTION_KEY} THEN
     CASE WHEN jsonb_typeof(integration_inbox.access_target#>'{frozen,completion,retainThroughMs}') = 'number'
-      THEN integration_inbox.access_target#>>'{frozen,completion,kind}' IN ('handed_off', 'deletion_cancelled')
+      THEN NOT EXISTS (SELECT 1 FROM forge_ci_head_states owed WHERE owed.id::text=integration_inbox.access_target#>>'{frozen,machine,ciHint,head}' AND owed.account_id=integration_inbox.account_id OFFSET 0)
+      AND integration_inbox.access_target#>>'{frozen,completion,kind}' IN ('handed_off', 'deletion_cancelled')
         AND (integration_inbox.access_target#>>'{frozen,completion,retainThroughMs}')::numeric
           <= extract(epoch from ${now}::timestamptz) * 1000
       ELSE false END

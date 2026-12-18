@@ -1,3 +1,5 @@
+import { lockedCiOwners } from "./ci-pinned-owners";
+import { lockPinnedCiProjection } from "./ci-handoff";
 import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Tx } from "@/server/task-state/tx";
 import {
@@ -58,6 +60,25 @@ export async function drainMachine(tx: Tx, account: string, ids: string[]) {
       continue;
     await retireUnsent(tx, row);
   }
+  const samples = await tx
+    .select()
+    .from(heads)
+    .where(
+      and(
+        eq(heads.accountId, account),
+        eq(heads.provider, "gitlab"),
+        sql`${heads.projectIds} && ${sql.param(ids)}::text[]`,
+      ),
+    );
+  const surviving = new Set<string>();
+  for (const h of samples) {
+    if (
+      h.projectIds.some((id) => !ids.includes(id)) ||
+      (await lockedCiOwners(tx, { ...h, projectIds: [] }, "retain", ids)).liveWitness
+    )
+      surviving.add(h.id);
+  }
+  const publish = await lockPinnedCiProjection(tx, samples);
   const affected = await tx
     .select()
     .from(heads)
@@ -123,7 +144,7 @@ export async function drainMachine(tx: Tx, account: string, ids: string[]) {
     if (!finished && removed.some((r) => r.disposition === "served"))
       await tx.update(work).set({ decision: "followup" }).where(eq(work.id, d.id));
     m.recipients = m.recipients.filter((r) => !ids.includes(r.projectId));
-    if (!m.recipients.length) {
+    if (!m.recipients.length && !(m.fingerprint !== undefined && surviving.has(m.head))) {
       await tx
         .update(inbox)
         .set({
@@ -166,7 +187,7 @@ export async function drainMachine(tx: Tx, account: string, ids: string[]) {
   }
   for (const head of affected) {
     const projectIds = head.projectIds.filter((id) => !ids.includes(id));
-    if (!projectIds.length) {
+    if (!projectIds.length && !surviving.has(head.id)) {
       // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Last project retires this locked aggregate.
       await tx.delete(heads).where(eq(heads.id, head.id));
     } else {
@@ -177,12 +198,16 @@ export async function drainMachine(tx: Tx, account: string, ids: string[]) {
           projectIds,
           claimToken: null,
           claimUntil: null,
-          dueAt: head.claimToken ? sql`clock_timestamp()` : head.dueAt,
+          dueAt:
+            head.claimToken && !head.runtimeUnplaceableSince
+              ? sql`greatest(coalesce(${heads.dueAt},clock_timestamp()),${heads.retryNotBefore})`
+              : head.dueAt,
           pendingAttempts: head.pendingAttempts.filter((a) => !ids.includes(a.projectId)),
         })
         .where(eq(heads.id, head.id));
     }
   }
+  await publish();
 }
 export async function machineSettled(tx: Tx, account: string, ids: string[]) {
   if (!ids.length) return true;
@@ -193,6 +218,25 @@ export async function machineSettled(tx: Tx, account: string, ids: string[]) {
  exists(select from jsonb_array_elements(i.access_target#>'{frozen,recipients}') r where r->>'projectId' in ${ids})
  or (d.status<>'settled' and i.payload->>'projectId' in ${ids})) limit 1`);
   if (pending.rows.length) return false;
+  // Strip the retiring attachment; only the already handed-off obligation can outlive it.
+  await tx
+    .update(inbox)
+    .set({
+      payload: {},
+      envelope: sql`jsonb_set(${inbox.envelope},'{subject}','{}'::jsonb)`,
+      accessTarget: sql`jsonb_build_object('kind',${inbox.accessTarget}->'kind','frozen',jsonb_build_object(
+      'completion',${inbox.accessTarget}#>'{frozen,completion}',
+      'machine',jsonb_strip_nulls(jsonb_build_object('ciHint',${inbox.accessTarget}#>'{frozen,machine,ciHint}',
+      'terminalPipelineId',${inbox.accessTarget}#>'{frozen,machine,terminalPipelineId}'))))`,
+    })
+    .where(
+      and(
+        eq(inbox.accountId, account),
+        eq(inbox.connectionKey, FORGE_STAGED_FACT_CONNECTION_KEY),
+        inArray(sql`${inbox.accessTarget}#>>'{frozen,target,projectId}'`, ids),
+        sql`${inbox.accessTarget}#>>'{frozen,completion,kind}'='handed_off' and exists(select from forge_ci_head_states h where h.account_id=${account} and h.id::text=${inbox.accessTarget}#>>'{frozen,machine,ciHint,head}')`,
+      ),
+    );
   await tx
     .delete(inbox)
     .where(

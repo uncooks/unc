@@ -70,7 +70,7 @@ export async function lockCiReadParticipants(
     .where(eq(forgeCiHeadStates.id, fence.id));
   if (!sample || sample.accountId !== anchor.accountId || sample.headSha !== fence.sha)
     throw new CoverageChangedError();
-  const { owners, deferred, retentionIds } = await lockedCiOwners(
+  const { owners, deferred, structural, retentionIds, participatingMrs } = await lockedCiOwners(
     tx,
     sample,
     phase === "settle" ? "settle" : "reader",
@@ -80,7 +80,7 @@ export async function lockCiReadParticipants(
   const reader = owners.find((o) => isDeepStrictEqual(o.pin, anchor));
   if (!reader || ciReadFence(sample, owners).witnessHash !== fence.witnessHash)
     throw new CoverageChangedError();
-  return { sample, reader, owners, deferred, retentionIds };
+  return { sample, reader, owners, deferred, structural, retentionIds, participatingMrs };
 }
 
 /** The account coverage fence must span this check and the synchronous send or settlement. */
@@ -92,12 +92,8 @@ export async function assertCiRead(
   mrId?: string,
   settling = false,
 ) {
-  const { sample, reader, owners, deferred, retentionIds } = await lockCiReadParticipants(
-    tx,
-    anchor,
-    fence,
-    settling ? "settle" : "reader",
-  );
+  const { sample, reader, owners, deferred, structural, retentionIds, participatingMrs } =
+    await lockCiReadParticipants(tx, anchor, fence, settling ? "settle" : "reader");
   const publish = settling ? await lockPinnedCiProjection(tx, [sample]) : undefined;
   const [row] = await tx
     .select()
@@ -121,5 +117,5 @@ export async function assertCiRead(
     !isCurrentCiRead(row, fence, await dueWorkTime(tx))
   )
     throw new CoverageChangedError();
-  return { row, owners, deferred, publish, retentionIds };
+  return { row, owners, deferred, publish, structural, retentionIds, participatingMrs };
 }
