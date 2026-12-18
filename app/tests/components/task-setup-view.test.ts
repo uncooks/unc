@@ -20,6 +20,7 @@ const fakes = vi.hoisted(() => ({
   setApproval: vi.fn(),
   setValidation: vi.fn(),
   setOverrides: vi.fn(),
+  setOwner: vi.fn(),
   confirm: vi.fn(),
   enqueue: vi.fn(),
   errorToast: vi.fn(),
@@ -104,6 +105,10 @@ vi.mock("@/contexts/task-ui-events", () => ({
   useTaskUiEventsContext: () => ({ events: [], filterAgentId: null }),
 }));
 vi.mock("@/contexts/runtime-usage", () => ({ useRuntimeUsage: () => null }));
+vi.mock("@/contexts/viewer", async (original) => ({
+  ...(await original<typeof import("@/contexts/viewer")>()),
+  useViewer: () => ({ id: "u-viewer" }),
+}));
 vi.mock("@/hooks/use-task-setting-source", async (original) => {
   const { useTaskSettingSources } =
     await original<typeof import("@/hooks/use-task-setting-source")>();
@@ -151,6 +156,7 @@ vi.mock("@/components/providers", () => {
         setWorkerAgentOverrides: { useMutation: () => ({ mutateAsync: fakes.setOverrides }) },
         setRunDevServer: idleMutation,
         setValidationEffort: { useMutation: () => ({ mutateAsync: fakes.setValidation }) },
+        setOwner: { useMutation: () => ({ mutateAsync: fakes.setOwner }) },
         updateStatus: idleMutation,
         archiveFailure: idleMutation,
         duplicate: idleMutation,
@@ -165,6 +171,7 @@ vi.mock("@/components/providers", () => {
         get: {
           useQuery: () => ({
             data: {
+              accountId: "account",
               repoUrl: "https://example.com/org/repo.git",
               connection: { ready: true },
               defaultBranch: "main",
@@ -175,6 +182,7 @@ vi.mock("@/components/providers", () => {
         listLinks: emptyQuery,
       },
       runtime: { listForProject: { useQuery: () => ({ data: runtimes }) } },
+      member: { list: { useQuery: () => ({ data: accountMembers }) } },
       runtimePref: {
         get: { useQuery: () => ({ data: { runtimeId: "runtime" } }) },
         set: idleMutation,
@@ -200,6 +208,7 @@ import {
   type ChildWorkflowOption,
 } from "@/components/child-workflows-select";
 import { RuntimeSelect, RuntimeValue, runtimeValueStatus } from "@/components/runtime-select";
+import { TaskOwnerSelect } from "@/components/task-owner-select";
 import { TOOLCHAINS_PREPARING_LABEL } from "@/lib/status-tone";
 import {
   CollabWorkflowMarker,
@@ -237,6 +246,7 @@ const workflows = [
 ];
 const runtime = {
   id: "runtime",
+  assigneeUserId: null as string | null,
   socketConnected: true,
   availableAdapters: [
     { id: "claude", models: [{ efforts: [], id: "sonnet" }] },
@@ -258,6 +268,7 @@ const initial = {
   runtimeId: null as string | null,
   goalTaskId: null as string | null,
   parentTaskId: null as string | null,
+  createdBy: "u-viewer",
   number: 100,
   labelId: null,
   startMode: "plan" as "plan" | "direct",
@@ -268,6 +279,9 @@ let goalChildCoordinatorConfig: AgentConfig | null = null;
 let loadedWorkflows = workflows;
 let uploads: string[] = [];
 let runtimes = [runtime];
+const viewerMember = { userId: "u-viewer", name: "Viola", image: null };
+const peerMember = { userId: "u-peer", name: "Ada", image: null };
+let accountMembers = [viewerMember, peerMember];
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -279,6 +293,7 @@ beforeEach(() => {
   loadedWorkflows = workflows;
   uploads = [];
   runtimes = [runtime];
+  accountMembers = [viewerMember, peerMember];
   fakes.update.mockImplementation(
     (input: TaskSetupFieldUpdate & { deliverable?: "code" | "answer"; baseBranch?: string }) => {
       if (input.deliverable === "code") task = { ...task, deliveryCode: "required" };
@@ -1193,6 +1208,30 @@ describe("Execution pickers", () => {
     expectStart(pinned);
   });
 
+  it("offers only runtimes the owner can run on once a teammate owns the task", async () => {
+    // The viewer's saved preference is their own runtime; the teammate cannot run there.
+    runtimes = [
+      { ...runtime, assigneeUserId: "u-viewer" },
+      { ...runtime, id: "theirs", assigneeUserId: "u-peer" },
+      { ...runtime, id: "shared" },
+    ];
+    task = { ...task, createdBy: "u-peer" };
+    const ui = mountedSetup();
+    const picker = ui.find(({ type }) => type === RuntimeSelect).props as ElementProps & {
+      connectedRuntimes: { id: string }[];
+      prefs: { runtimeId: string | null };
+    };
+    expect(picker.connectedRuntimes.map(({ id }) => id)).toEqual(["theirs", "shared"]);
+    expect(picker.prefs.runtimeId).toBe("theirs");
+    ui.go();
+    await ui.advance();
+    expect(fakes.enqueue).toHaveBeenCalledExactlyOnceWith(
+      "startTask",
+      expect.objectContaining({ runtimeId: "theirs" }),
+      "Starting…",
+    );
+  });
+
   it("explains a runtime pin the viewer cannot use and refuses Go", () => {
     task = { ...task, runtimeId: "elsewhere" };
     const ui = mountedSetup();
@@ -1686,5 +1725,54 @@ describe("project home Getting started", () => {
       tasks: false,
     });
     expect(allManagerSetupStepsDone({ ...none, tasks: true }, false)).toBe(true);
+  });
+});
+
+describe("task owner picker", () => {
+  it("sits in the meta row of a top-level setup task, not on a goal child", () => {
+    const owner = mountedSetup().find(({ type }) => type === TaskOwnerSelect).props;
+    expect(owner).toMatchObject({
+      projectId: scope.projectId,
+      taskId: scope.taskId,
+      accountId: "account",
+      ownerId: "u-viewer",
+      disabled: false,
+    });
+
+    task = { ...task, goalTaskId: "goal-task" };
+    expect(() => mountedSetup().find(({ type }) => type === TaskOwnerSelect)).toThrow(
+      "Expected setup element",
+    );
+  });
+
+  it("lists the viewer first, then teammates, and renders nothing alone in an account", async () => {
+    const frame = harness.mount();
+    const props = { ...scope, accountId: "account", ownerId: "u-viewer" };
+    const render = () => frame(() => TaskOwnerSelect(props));
+    const nodes = jsxNodes<{
+      "data-testid"?: string;
+      "aria-label"?: string;
+      onValueChange?: (value: string) => void;
+      children?: ReactNode;
+    }>(render());
+    const trigger = nodes.find(({ props }) => props["data-testid"] === "task-setup-owner");
+    expect(trigger?.props["aria-label"]).toBe("Owner: Viola");
+    const options = nodes.filter(({ props }) =>
+      String(props["data-testid"]).startsWith("task-setup-owner-option-"),
+    );
+    expect(options.map(({ props }) => props["data-testid"])).toEqual([
+      "task-setup-owner-option-u-viewer",
+      "task-setup-owner-option-u-peer",
+    ]);
+    const group = nodes.find(({ props }) => typeof props.onValueChange === "function");
+    group?.props.onValueChange?.("u-peer");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fakes.setOwner).toHaveBeenCalledExactlyOnceWith({
+      ...scope,
+      userId: "u-peer",
+    });
+
+    accountMembers = [viewerMember];
+    expect(harness.mount()(() => TaskOwnerSelect(props))).toBeNull();
   });
 });

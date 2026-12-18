@@ -401,9 +401,9 @@ describe("sortOrgGroups", () => {
   });
 });
 
+import { orderSidebarMembers } from "@/lib/sidebar-members";
 import {
   filterTasksByParticipant,
-  orderSidebarMembers,
   sidebarScopeLabel,
   desiredModeForTask,
   sidebarRouteReveal,
