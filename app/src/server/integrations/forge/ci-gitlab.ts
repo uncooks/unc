@@ -24,13 +24,21 @@ export function settledScalarClock(h: Head) {
     h.pendingSince !== null &&
     h.pendingFingerprint !== null &&
     /^(?:[a-f0-9]{64}|lagging|empty_terminal)$/.test(h.pendingFingerprint) &&
-    h.coveredDemandRevision === h.demandRevision &&
-    !h.terminalDemand &&
-    !h.settledDemand &&
     (h.inventoryStatus === "passed" ||
       h.inventoryStatus === "failed" ||
       h.inventoryStatus === "cancelled" ||
       h.inventoryStatus === "empty")
+  );
+}
+
+// A queued scalar hook invalidates coverage, not the last inventory's
+// settlement. Automatic admission also requires current coverage.
+export function coveredScalarClock(h: Head) {
+  return (
+    settledScalarClock(h) &&
+    h.coveredDemandRevision === h.demandRevision &&
+    !h.terminalDemand &&
+    !h.settledDemand
   );
 }
 

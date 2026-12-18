@@ -2,7 +2,7 @@ import {
   hintPending,
   proofOwners,
   currentProof,
-  settledScalarClock,
+  coveredScalarClock,
   signedHints,
 } from "./ci-gitlab";
 import { clearExternalFailureCause } from "@/server/external-failure/cause";
@@ -186,7 +186,7 @@ async function schedule(
   const proofs = row.provider === "gitlab" && owners.length ? await proofOwners(tx, row) : [];
   // A covered sibling can leave a terminal aggregate while another MR is
   // stalled. No automatic rearm may bypass the stop; fresh demand sets dueAt.
-  const obsoleteClock = settledScalarClock(row);
+  const obsoleteClock = coveredScalarClock(row);
   const stopped =
     row.provider === "gitlab" &&
     (row.pendingFingerprint === "missing_commit" ||

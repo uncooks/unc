@@ -524,6 +524,7 @@ export async function stoppedGitlabMrPipeline(
   headSha: string,
   iid: number,
   pipelineSha: string,
+  retry?: "running" | "failed",
 ) {
   const { projects, forgeCiHeadStates: heads } = await import("@/server/db/schema");
   const { and } = await import("drizzle-orm");
@@ -547,14 +548,14 @@ export async function stoppedGitlabMrPipeline(
       default_branch: "main",
     },
     object_attributes: {
-      id: 70,
-      status: "failed",
+      id: retry ? 71 : 70,
+      status: retry ?? "failed",
       sha: pipelineSha,
       source_sha: headSha,
       ref: "refs/merge-requests/" + iid + "/train",
     },
     merge_request: { iid, last_commit: { id: headSha } },
-    builds: [{ id: 501, name: "tests", status: "failed" }],
+    builds: [{ id: retry ? 503 : 501, name: "tests", status: retry ?? "failed" }],
   };
   await ingestAndDrainForgeFacts(db, {
     project: { ...project, gitProvider: "gitlab", repoUrl: project.repoUrl },
@@ -577,13 +578,12 @@ export async function stoppedGitlabMrPipeline(
       ),
     );
   if (
-    !stopped?.terminalDemand ||
-    !stopped.dueAt ||
+    !stopped?.dueAt ||
     stopped.claimToken ||
-    stopped.generation !== 0 ||
+    (!retry && (!stopped.terminalDemand || stopped.generation !== 0)) ||
     !stopped.prWitnesses.some((w) => w.prNumber === iid && w.pipelineSha === pipelineSha)
   )
-    throw Error("MR pipeline did not leave stopped terminal demand");
+    throw Error("MR pipeline did not leave stopped demand");
   return stopped;
 }
 

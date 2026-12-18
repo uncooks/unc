@@ -999,7 +999,7 @@ export async function settlePinnedCi(
       }
       const branch = row.observedBranches.length === 1 ? (row.observedBranches[0] ?? null) : null;
       // A terminal aggregate can still have a lagging MR or an outstanding hint.
-      // End the stall clock only when the entire read is covered.
+      // End an exact stall clock only when the entire read is covered.
       const unsettled =
         held.size > 0 ||
         unverified ||
@@ -1008,11 +1008,16 @@ export async function settlePinnedCi(
         emptyHold ||
         status === "pending";
       const covered = !unsettled && (settled === true || status === "empty");
+      // Retire ended scalar polls even if an unknown response replaces the
+      // inventory without scheduling an exact safety poll.
+      const scalarEnded = settledScalarClock(row);
       // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Pinned aggregate, exact artifact changes and terminal receipt share this transaction.
       await tx
         .update(heads)
         .set({
-          ...(gitlab && covered ? { pendingFingerprint: null, pendingSince: null } : {}),
+          ...(gitlab && (covered || scalarEnded)
+            ? { pendingFingerprint: null, pendingSince: null }
+            : {}),
           inventoryStatus: keepEmpty
             ? "empty"
             : commonHeld
@@ -1091,7 +1096,7 @@ export async function settlePinnedCi(
         const fingerprint = gitlab ? "exact:" + key : key;
         // Carry elapsed time across the first exact read only if the same
         // scalar poll is still unresolved. Subsequent reads compare exact keys.
-        const inherit = gitlab && row.pendingFingerprint === key && !settledScalarClock(row);
+        const inherit = gitlab && row.pendingFingerprint === key && !scalarEnded;
         next = await scheduleUnsettledHead(
           tx,
           inherit ? { ...row, pendingFingerprint: fingerprint } : row,
