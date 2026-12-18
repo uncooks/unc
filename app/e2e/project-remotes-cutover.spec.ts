@@ -3,7 +3,7 @@ import { z } from "zod";
 import { jsonValueSchema, type JsonValue } from "@/lib/json-value";
 import { sealedSecretInputSchema } from "@/lib/sealed-secret";
 import type { ProviderOperationType, providerOperationCapability } from "@/server/runtime/protocol";
-import { REMOTE_SCENARIO_ENV } from "./harness/remote-scenarios";
+import { REMOTE_SCENARIO_ENV, cutoverCase } from "./harness/remote-scenarios";
 import {
   connectFakeRuntime,
   type FakeProviderOpResults,
@@ -12,7 +12,7 @@ import {
 import { signInThroughForm } from "./helpers/login";
 import { sealForAccount } from "./helpers/sealed-secrets";
 import { E2E_INSTANCE_ADMIN_EMAIL, openVerificationLink } from "./helpers/seed-auth-user";
-import { openOrgSettings, openProjectSettings } from "./helpers/sidebar";
+import { openOrgSettings } from "./helpers/sidebar";
 import { createForgeWorkflows } from "./helpers/remote-fixtures";
 import { createTrpcClient } from "./helpers/trpc-client";
 
@@ -26,6 +26,11 @@ import { createTrpcClient } from "./helpers/trpc-client";
  * any other repository, or one pinned to another repository ID, fails the run.
  */
 test.describe.configure({ mode: "serial" });
+const variant = cutoverCase();
+const skipGit = variant.startsWith("skip");
+test.use({
+  viewport: variant.endsWith("mobile") ? { width: 390, height: 844 } : { width: 1280, height: 900 },
+});
 
 /** Deadline for each direct tRPC call this spec makes. */
 const API_TIMEOUT_MS = 30_000;
@@ -69,7 +74,7 @@ const READ_CAPABILITIES: NonNullable<ReturnType<typeof providerOperationCapabili
 ];
 
 /** Branches that exist on every live repository; any other is missing. */
-const KNOWN_BRANCHES: ReadonlySet<string> = new Set(["main", "release"]);
+const KNOWN_BRANCHES: ReadonlySet<string> = new Set(["main", "release", "feature/alpha"]);
 
 /** Every forge read the fake runtime answered, in arrival order. */
 const commandLog: {
@@ -79,6 +84,7 @@ const commandLog: {
   expectedRepositoryId?: string;
 }[] = [];
 /** Project A of the selected-projects case; the branch case edits its remaining remote. */
+let historyPin: { taskId: string; remoteId: string; integrationId: string } | undefined;
 let grantedProject: string | null = null;
 
 function liveRepository(
@@ -102,7 +108,7 @@ function liveRepository(
   return { ...row, repoUrl };
 }
 
-let denyCleanup = true;
+let denyVerify = true;
 const PROVIDER_OPS: FakeProviderOpResults = {
   probe: (command) => {
     const row = liveRepository(command.op.type, command.repoUrl, command.op.expectedRepositoryId);
@@ -112,6 +118,7 @@ const PROVIDER_OPS: FakeProviderOpResults = {
     };
   },
   verifyGitPatRepository: (command) => {
+    if (denyVerify) return { ok: true, value: { denied: "write_denied" } };
     const row = liveRepository(command.op.type, command.repoUrl, command.op.expectedRepositoryId);
     return {
       ok: true,
@@ -148,20 +155,11 @@ const PROVIDER_OPS: FakeProviderOpResults = {
   deleteWebhook: (command) => {
     const row = liveRepository(command.op.type, command.repoUrl, command.op.expectedRepositoryId);
     if (
-      row.repoUrl !== R3 ||
-      command.op.expectedRepositoryId !== "203" ||
-      command.op.webhookId !== "fixture-hook-203"
+      command.op.expectedRepositoryId !== row.repoId ||
+      command.op.webhookId !== `fixture-hook-${row.repoId}`
     )
-      throw new Error("Unexpected hook deletion");
-    return denyCleanup
-      ? {
-          ok: false,
-          error: { class: "forbidden", httpStatus: 403, message: "Registrar unavailable" },
-        }
-      : {
-          ok: false,
-          error: { class: "invalid", message: "HOOK_CALLBACK_MISMATCH", unsent: true },
-        };
+      throw Error("Unexpected hook deletion");
+    return { ok: true, value: null };
   },
   registerWebhook: (command) => {
     if (!command.op.expectedRepositoryId) throw new Error("Missing hook repository pin");
@@ -198,7 +196,7 @@ async function signedInClient(page: Page): Promise<TrpcClient> {
 /** Nothing here means anything unless the real router serves remotes and removal. */
 async function requireServedRemotes(client: TrpcClient): Promise<void> {
   const surfaces = await client.remoteCutover.surfaces.query(undefined, deadline());
-  if (!surfaces.remotes || !surfaces.removal || !surfaces.hooks || !surfaces.forge)
+  if (Object.values(surfaces).some((served) => !served))
     throw new Error(
       `This spec needs the projectRemotes router served with removal, but remoteCutover.surfaces reported ${JSON.stringify(surfaces)}.`,
     );
@@ -357,21 +355,103 @@ async function expectAttached(
 }
 
 async function openRemotes(page: Page, projectId: string): Promise<Locator> {
-  await openProjectSettings(page, projectId, "general");
+  await page.goto(`/home?projectId=${projectId}&settings=general`);
   const section = page.getByTestId("project-remotes-section");
   await expect(section).toBeVisible();
   return section;
 }
 
-/** A reload drops every cached view, so what shows next is what the server kept. */
-async function reloadRemotes(page: Page, projectId: string): Promise<Locator> {
-  await page.reload();
-  return openRemotes(page, projectId);
+async function orgSettings(page: Page, tab: "projects" | "settings") {
+  await page.goto("/home");
+  if (!variant.endsWith("mobile")) return openOrgSettings(page, ORG_HANDLE, tab);
+  await page.getByRole("button", { name: /^Open navigation/ }).click();
+  await openOrgSettings(page, ORG_HANDLE);
+  if (tab === "settings") {
+    await page.getByRole("combobox", { name: "Settings section" }).click();
+    await page.getByRole("option", { name: "Settings", exact: true }).click();
+  }
+}
+
+async function deletionScreens(page: Page, client: TrpcClient, accountId: string, first: string) {
+  const disposable = await createRepoLessProject(page, client, accountId, "disposable");
+  for (const accountDeletion of [false, true]) {
+    const projectId = accountDeletion ? first : disposable;
+    const target = {
+      accountId,
+      projectId,
+      ...(accountDeletion ? { accountDeletion: true as const } : {}),
+    };
+    const { leaseId } = await client.e2e.holdProjectDispatchLease.mutate({
+      accountId,
+      projectId,
+      leaseMs: 600000,
+    });
+    const requests = recordRequests(page);
+    if (accountDeletion) {
+      await orgSettings(page, "settings");
+      await page.getByTestId("org-delete-start").click();
+      await page.getByTestId("org-delete-confirm-input").fill(ORG_HANDLE);
+      await page.getByTestId("org-delete-submit").click();
+      await expect(toast(page, "Organization is being deleted")).toBeVisible();
+    } else {
+      await orgSettings(page, "projects");
+      await page.getByTestId(`org-project-delete-${projectId}`).click();
+      await page.getByTestId("org-project-delete-confirm").click();
+      await expect(page.getByTestId(`org-project-deleting-${projectId}`)).toHaveText("Deleting…");
+    }
+    await client.e2e.releaseProjectDispatchLease.mutate({ ...target, leaseId });
+    expect(await client.e2e.runProjectDeletionCompletion.mutate(target)).toEqual({
+      ran: true,
+      deleted: true,
+    });
+    expect(
+      requests
+        .flatMap(procedureCalls)
+        .filter(
+          (c) => c.procedure === (accountDeletion ? "account.delete" : "project.deleteForAccount"),
+        ),
+    ).toHaveLength(1);
+    if (accountDeletion) {
+      await page.goto("/home");
+      await expect(page.getByTestId(`sidebar-org-settings-${ORG_HANDLE}`)).toHaveCount(0);
+      expect((await client.account.listMine.query()).map((row) => row.id)).not.toContain(accountId);
+    } else {
+      await orgSettings(page, "projects");
+      await expect(page.getByTestId(`org-project-row-${first}`)).toBeVisible();
+      await expect(page.getByTestId(`org-project-row-${projectId}`)).toHaveCount(0);
+    }
+  }
+}
+
+async function blockedRemoval(page: Page, name: string, reason: RegExp) {
+  await page.getByTestId(`project-remote-remove-${name}`).click();
+  await expect(page.getByTestId("project-remote-remove-blockers")).toContainText(reason);
+  await expect(page.getByTestId("project-remote-remove-submit")).toBeDisabled();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("project-remote-remove-dialog")).toBeHidden();
+}
+
+async function removeRemote(
+  page: Page,
+  client: TrpcClient,
+  ref: { accountId: string; projectId: string; remoteId: string },
+  name: string,
+) {
+  await client.e2e.runRemoteCleanup.mutate({ ...ref, phase: "registered" });
+  await page.getByTestId(`project-remote-remove-${name}`).click();
+  await page.getByTestId("project-remote-remove-submit").click();
+  await expect(page.getByTestId("project-remote-remove-dialog")).toBeHidden();
+  const retirement = page.getByTestId("project-remote-retirement");
+  await expect(retirement).toBeVisible();
+  await client.e2e.runRemoteCleanup.mutate({ ...ref, phase: "retiring" });
+  await retirement.getByRole("button", { name: "Check again" }).click();
+  await expect(retirement).toContainText("Hook cleanup complete.");
+  await retirement.getByRole("button", { name: "Finish removal" }).click();
+  await expect(retirement).toBeHidden();
 }
 
 async function openNewProject(page: Page): Promise<void> {
-  await page.reload();
-  await openOrgSettings(page, ORG_HANDLE, "projects");
+  await orgSettings(page, "projects");
   await page.getByTestId("org-add-project").click();
 }
 
@@ -415,10 +495,7 @@ test.afterAll(async () => {
   await runtime?.close();
 });
 
-test("first-run onboarding verifies a PAT repository and completes once", async ({
-  page,
-  request,
-}) => {
+test(`first-run ${variant} completes once`, async ({ page, request }) => {
   test.setTimeout(CASE_TIMEOUT_MS);
   const sent = recordRequests(page);
   const anonymous = createTrpcClient(appBaseURL());
@@ -456,13 +533,27 @@ test("first-run onboarding verifies a PAT repository and completes once", async 
   runtime = await connectFakeRuntime(client, appBaseURL(), {
     created,
     ackCommands: true,
-    capabilities: READ_CAPABILITIES,
+    capabilities: [...READ_CAPABILITIES, "settings-branch-proof-v1", "git-remote-read-v1"],
     results: { ProviderOp: PROVIDER_OPS },
   });
   await expect(page.getByRole("heading", { name: "Connect Git", exact: true })).toBeVisible({
     timeout: RUNTIME_CONNECT_TIMEOUT_MS,
   });
 
+  if (skipGit) {
+    await page.getByTestId("onboarding-git-skip").click();
+    await page.getByTestId("new-project-slug").fill("no-git");
+    await page.getByTestId("new-project-save").click();
+    await expect(page).toHaveURL(new RegExp(`/${ORG_HANDLE}/no-git$`));
+    expect((await client.bootstrap.status.query()).progress).toBeNull();
+    expect(await client.projectRemotes.list.query({ accountId })).toMatchObject([{ remotes: [] }]);
+    expect(await client.accountGitPat.list.query({ accountId })).toEqual([]);
+    expect(commandLog).toEqual([]);
+    const [first] = await client.project.listForAccount.query({ accountId });
+    if (!first) throw Error("Missing first project");
+    await deletionScreens(page, client, accountId, first.id);
+    return;
+  }
   // The pasted credential never leaves the browser; R1 is what the form keeps.
   await page
     .getByTestId("onboarding-repo-url")
@@ -474,9 +565,18 @@ test("first-run onboarding verifies a PAT repository and completes once", async 
   });
   await patSwitch.click();
   await expect(patSwitch).toHaveAttribute("aria-checked", "true");
-  await page.getByTestId("onboarding-token").fill(ONBOARDING_PAT);
+  await page.getByTestId("onboarding-token").fill(ONBOARDING_PAT + "denied");
   const gitContinue = page.getByTestId("onboarding-git-continue");
   await expect(gitContinue).toBeEnabled();
+  const refused = page.waitForResponse((r) => r.url().includes("projectRemotes.probeOnboarding"));
+  await gitContinue.click();
+  expect((await refused).ok()).toBe(false);
+  await expect(page.getByTestId("onboarding-token")).toHaveValue("");
+  await page.getByTestId("onboarding-token").fill(ONBOARDING_PAT);
+  await expect(gitContinue).toBeEnabled();
+  expect((await client.bootstrap.status.query()).progress?.step).toBe("git");
+  expect(await client.projectRemotes.list.query({ accountId })).toEqual([]);
+  denyVerify = false;
   const gitProbeSent = waitForProcedure(page, "projectRemotes.probeOnboarding");
   await gitContinue.click();
   const gitProbe = onboardingProbeCall.parse(
@@ -596,13 +696,15 @@ test("first-run onboarding verifies a PAT repository and completes once", async 
 });
 
 test("onboarding verification reached the runtime: the Git bypass is off", () => {
+  test.skip(skipGit, "PAT journey only");
   const { runtime: fake } = requireJourney();
   expect(forgeOps(R1)).toEqual(expect.arrayContaining(["probe", "verifyGitPatRepository"]));
   expect(commandLog.every((entry) => LIVE_REPOSITORIES.has(entry.repoUrl))).toBe(true);
   expect(JSON.stringify(fake.commands())).not.toContain(ONBOARDING_PAT);
 });
 
-test("a selected-projects PAT covers its granted project only", async ({ page }) => {
+test("Selected PAT coverage, task pins, Forge and removal blockers", async ({ page }) => {
+  test.skip(skipGit, "PAT journey only");
   test.setTimeout(CASE_TIMEOUT_MS);
   const {
     journey: { accountId },
@@ -666,7 +768,7 @@ test("a selected-projects PAT covers its granted project only", async ({ page })
     expect.arrayContaining(["probe", "verifyGitPatRepository"]),
   );
   await expect(section.getByTestId("project-remote-url")).toHaveText(R3);
-  section = await reloadRemotes(page, projectA);
+  section = await openRemotes(page, projectA);
   await expect(section.getByTestId("project-remote-url")).toHaveText(R3);
   await expectAttached(
     client,
@@ -689,7 +791,7 @@ test("a selected-projects PAT covers its granted project only", async ({ page })
     expect.arrayContaining(["probe", "verifyGitPatRepository"]),
   );
   await expect(section.getByTestId("project-remote-row-second")).toBeVisible();
-  section = await reloadRemotes(page, projectA);
+  section = await openRemotes(page, projectA);
   await expect(section.getByTestId("project-remote-row-origin")).toContainText("Default");
   await expect(section.getByTestId("project-remote-set-default-origin")).toHaveCount(0);
   await expect(section.getByTestId("project-remote-set-default-second")).toBeVisible();
@@ -703,11 +805,41 @@ test("a selected-projects PAT covers its granted project only", async ({ page })
     selectedPatId,
   );
 
+  await blockedRemoval(page, "origin", /another default/);
+  await createForgeWorkflows(client, projectA);
+  const api = client.projectRemotes;
+  const initial = await api.get.query(owner);
+  if (!initial.defaultRemoteId) throw Error("No default");
+  const { options } = await api.forgeAutomation.query({
+    ...owner,
+    remoteId: initial.defaultRemoteId,
+  });
+  const workflow = options.workflows.find((w) => !w.isCollabWorkflow);
+  if (!workflow) throw Error("Missing code workflow");
+  const draft = async (slug: string) =>
+    (
+      await client.task.create.mutate({
+        projectId: projectA,
+        workflowId: workflow.id,
+        slug,
+        title: slug,
+        content: slug,
+        requirePlanApproval: false,
+        deliverable: "code",
+      })
+    ).id;
+  const prior = await draft("old-pin");
+  const setup = (taskId: string) =>
+    client.task.repositorySetup.query({ projectId: projectA, taskId });
+  expect(await setup(prior)).toMatchObject({
+    remoteId: initial.defaultRemoteId,
+    baseBranch: "main",
+  });
   // Make R2 the default.
   await section.getByTestId("project-remote-set-default-second").click();
   await expect(section.getByTestId("project-remote-set-default-second")).toHaveCount(0);
   await expect(section.getByTestId("project-remote-set-default-origin")).toBeVisible();
-  section = await reloadRemotes(page, projectA);
+  section = await openRemotes(page, projectA);
   await expect(section.getByTestId("project-remote-row-second")).toContainText("Default");
   await expect(section.getByTestId("project-remote-set-default-second")).toHaveCount(0);
   await expect(section.getByTestId("project-remote-set-default-origin")).toBeVisible();
@@ -745,34 +877,77 @@ test("a selected-projects PAT covers its granted project only", async ({ page })
   if (!origin || !second) throw new Error("Missing selected attachments");
   const target = { ...owner, remoteId: origin.id };
   const sibling = { ...owner, remoteId: second.id };
-  const api = client.projectRemotes;
-  for (const ref of [target, sibling])
-    await expect
-      .poll(async () => (await api.hookStatus.query(ref, deadline())).source, {
-        timeout: API_TIMEOUT_MS,
-      })
-      .toBe("remote");
-  await expect(section.getByTestId("project-remote-remove-origin")).toBeEnabled();
-
-  // Remove R3 after a clean preflight.
-  await section.getByTestId("project-remote-remove-origin").click();
-  const dialog = page.getByTestId("project-remote-remove-dialog");
-  const removeSubmit = dialog.getByTestId("project-remote-remove-submit");
-  await expect(removeSubmit).toBeEnabled();
-  await expect(dialog.getByTestId("project-remote-remove-blockers")).toHaveCount(0);
-  await removeSubmit.click();
-  await expect(dialog).toBeHidden();
-  const retirement = section.getByTestId("project-remote-retirement");
-  await expect(
-    retirement.getByRole("button", { name: /Continue removal|Finish removal/ }),
-  ).toBeVisible();
-  await retirement.getByRole("button", { name: /Continue removal|Finish removal/ }).click();
-  denyCleanup = false;
-  expect((await api.hookStatus.query(sibling, deadline())).source).toBe("remote");
+  const newTask = await draft("new-pin");
+  expect(await setup(newTask)).toMatchObject({ remoteId: second.id, baseBranch: "main" });
+  const rest = page.getByTestId("task-setup-base-branch");
+  await page.goto(`/api/go/task/${prior}`);
+  await expect(rest).toHaveText("origin/main");
+  await page.goto(`/api/go/task/${newTask}`);
+  await expect(rest).toHaveText("second/main");
+  await rest.click();
+  const branch = page.getByTestId("task-setup-base-pair").getByTestId("task-setup-base-branch");
+  await branch.fill("release");
+  await page.getByTestId("task-setup-base-remote").click();
+  await page.getByRole("option", { name: "origin", exact: true }).click();
+  await expect(branch).toHaveValue("main");
+  const mark = commandLog.length;
+  await branch.fill("feature/alpha");
+  await branch.press("Enter");
+  await expect
+    .poll(() => setup(newTask))
+    .toMatchObject({ remoteId: origin.id, baseBranch: "feature/alpha" });
+  await page.reload();
+  await expect(rest).toHaveText("origin/feature/alpha");
+  await expect
+    .poll(() => commandLog.slice(mark))
+    .toContainEqual({
+      op: "checkBranch",
+      repoUrl: R3,
+      branch: "feature/alpha",
+      expectedRepositoryId: "203",
+    });
+  section = await openRemotes(page, projectA);
+  await blockedRemoval(page, "origin", /resumable tasks/);
+  for (const taskId of [prior, newTask])
+    await client.e2e.cancelOpenTask.mutate({ projectId: projectA, taskId });
+  section = await openRemotes(page, projectA);
+  await section.getByTestId("project-remote-manage-second").click();
+  await page.getByTestId("forge-automation-configure").click();
+  const editor = page.getByTestId("forge-automation-form");
+  for (const key of ["runtime", "implementWorkflow", "converseWorkflow", "runAs"]) {
+    await editor.getByTestId("forge-" + key).click();
+    await page.getByRole("option").first().click();
+    await expect(page.getByRole("option")).toHaveCount(0);
+  }
+  await editor.getByRole("button", { name: "Connect", exact: true }).click();
+  const panel = page.getByTestId("project-remote-manage");
+  await expect(panel).toContainText("Reconnect");
+  expect((await api.forgeAutomation.query(target)).status.choices).toBeNull();
+  await panel.getByRole("button", { name: "Set Forge destination" }).click();
+  await expect(panel).toContainText("this project · eligible");
+  await openRemotes(page, projectA);
+  await blockedRemoval(page, "second", /Disconnect Forge/);
+  await grantTo([projectB]);
+  expect((await api.forgeAutomation.query(sibling)).status.state).toBe("suspended");
+  section = await openRemotes(page, projectA);
+  await blockedRemoval(page, "second", /Disconnect Forge/);
+  await section.getByTestId("project-remote-manage-second").click();
+  await panel.getByRole("button", { name: "Disconnect", exact: true }).click();
+  await expect
+    .poll(async () => (await api.forgeAutomation.query(sibling)).status.choices)
+    .toBeNull();
   await grantTo([projectA]);
+  for (const ref of [target, sibling]) {
+    await api.registerHook.mutate({ ...ref, version: (await api.get.query(owner)).version });
+    expect((await api.hookStatus.query(ref)).source).toBe("remote");
+  }
+
+  section = await openRemotes(page, projectA);
+  await removeRemote(page, client, target, "origin");
+  expect((await api.hookStatus.query(sibling, deadline())).source).toBe("remote");
   await expect(section.getByTestId("project-remote-single")).toBeVisible();
   await expect(section.getByTestId("project-remote-url")).toHaveText(R2);
-  section = await reloadRemotes(page, projectA);
+  section = await openRemotes(page, projectA);
   await expect(section.getByTestId("project-remote-url")).toHaveText(R2);
   await expect(section.getByTestId("project-remote-row-origin")).toHaveCount(0);
   await expectAttached(
@@ -784,7 +959,7 @@ test("a selected-projects PAT covers its granted project only", async ({ page })
 
   // R3 exactly, outside the grant: B's Attach and New project are both blocked.
   const blockedMark = commandLog.length;
-  section = await reloadRemotes(page, projectB);
+  section = await openRemotes(page, projectB);
   await section.getByTestId("project-remote-attach-open").click();
   const blockedForm = page.getByTestId("project-remote-form");
   await blockedForm.getByTestId("project-remote-url-input").fill(R3);
@@ -801,57 +976,23 @@ test("a selected-projects PAT covers its granted project only", async ({ page })
   await expect(page.getByTestId("new-project-save")).toBeDisabled();
 
   expect(forgeOps(R3, blockedMark)).toEqual([]);
-  await createForgeWorkflows(client, projectA);
-  const { status, options } = await api.forgeAutomation.query(sibling, deadline());
-  const runtime = options.runtimes[0];
-  const implement = options.workflows.find((w) => !w.isCollabWorkflow);
-  const converse = options.workflows.find((w) => w.isCollabWorkflow);
-  const member = options.members[0];
-  if (!status.authorityVersion || !runtime || !implement || !converse || !member)
-    throw new Error("Missing connection or seeded automation options");
-  await api.connectForgeAutomation.mutate(
-    {
-      ...sibling,
-      expectedEpoch: status.epoch,
-      expectedAuthorityVersion: status.authorityVersion,
-      runtimeId: runtime.id,
-      implementWorkflowId: implement.id,
-      converseWorkflowId: converse.id,
-      runAsUserId: member.id,
-    },
-    deadline(),
-  );
-  const active = (await api.forgeAutomation.query(sibling, deadline())).status;
-  if (!active.authorityVersion) throw new Error("Activation unavailable");
-  await api.setForgeRoutingDefault.mutate(
-    { ...sibling, expectedEpoch: active.epoch, expectedAuthorityVersion: active.authorityVersion },
-    deadline(),
-  );
-  expect((await api.forgeAutomation.query(sibling, deadline())).status.routingDefault).toEqual({
-    savedProjectId: projectA,
-    eligible: true,
-  });
-  await grantTo([projectB]);
-  const suspended = (await api.forgeAutomation.query(sibling, deadline())).status;
-  expect(suspended.state).toBe("suspended");
-  await api.disconnectForgeAutomation.mutate(
-    { ...sibling, expectedEpoch: suspended.epoch },
-    deadline(),
-  );
-  expect((await api.forgeAutomation.query(sibling, deadline())).status.choices).toBeNull();
-  await grantTo([projectA]);
-  expect(
-    await client.projectRemotes.get.query({ accountId, projectId: projectB }, deadline()),
-  ).toMatchObject({ remotes: [] });
-  expect(
-    (await client.project.listForAccount.query({ accountId }, deadline()))
-      .map((project) => project.slug)
-      .toSorted(),
-  ).toEqual(["grant-a", "grant-b", ONBOARDING_SLUG]);
+  section = await openRemotes(page, projectA);
+  await section.getByTestId("settings-connection-open").click();
+  const integration = page.getByTestId(`settings-integration-row-${selectedPatId}`);
+  await expect(integration).toHaveAttribute("data-highlighted", "true");
+  await integration.click();
+  for (const repo of [R2, R3])
+    await expect(page.getByTestId("settings-git-pat-coverage")).toContainText(repo);
+  const impact = page.getByTestId("settings-git-pat-impact");
+  await expect(impact).toContainText("grant-a");
+  await expect(impact).toContainText(R2);
+  await expect(impact).not.toContainText(R3);
+  historyPin = { taskId: newTask, remoteId: origin.id, integrationId: selectedPatId };
   expect(JSON.stringify(fake.commands())).not.toContain(SELECTED_PAT);
 });
 
-test("a default branch change is proven on the exact remote and persists", async ({ page }) => {
+test("edit branch, remove the last remote and create with All coverage", async ({ page }) => {
+  test.skip(skipGit, "PAT journey only");
   test.setTimeout(CASE_TIMEOUT_MS);
   const {
     journey: { accountId },
@@ -888,11 +1029,59 @@ test("a default branch change is proven on the exact remote and persists", async
   expect(commandLog.slice(branchMark).filter((entry) => entry.op === "checkBranch")).toEqual([
     { op: "checkBranch", repoUrl: R2, branch: "release", expectedRepositoryId: "202" },
   ]);
-  section = await reloadRemotes(page, grantedProject);
+  section = await openRemotes(page, grantedProject);
   await expect(section.getByTestId("project-remote-branch-input")).toHaveValue("release");
   const after = await client.projectRemotes.get.query(owner, deadline());
   expect(after.version).not.toBe(before.version);
   expect(after.remotes.filter((remote) => remote.state === "attached")).toMatchObject([
-    { name: "second", repoUrl: R2, forgeRepoId: "202", defaultBranch: "release", isDefault: true },
+    {
+      name: "second",
+      repoUrl: R2,
+      forgeRepoId: "202",
+      defaultBranch: "release",
+      isDefault: true,
+    },
   ]);
+  await section.getByTestId("project-remote-edit").click();
+  if (!before.defaultRemoteId) throw Error("Missing final default");
+  await removeRemote(page, client, { ...owner, remoteId: before.defaultRemoteId }, "second");
+  await expect(
+    (await openRemotes(page, grantedProject)).getByTestId("project-repo-less-note"),
+  ).toBeVisible();
+  if (!historyPin) throw Error("Missing pin");
+  expect(
+    await client.task.repositorySetup.query({
+      projectId: grantedProject,
+      taskId: historyPin.taskId,
+    }),
+  ).toMatchObject({ remoteId: historyPin.remoteId, baseBranch: "feature/alpha" });
+  const selectedPatId = historyPin.integrationId;
+  const { accessRevision, lifecycleRevision } = await client.accountGitPat.get.query({
+    accountId,
+    integrationId: selectedPatId,
+  });
+  await client.accountGitPat.setAccess.mutate({
+    accountId,
+    integrationId: selectedPatId,
+    accessRevision,
+    lifecycleRevision,
+    access: { mode: "all_projects" },
+  });
+  await openNewProject(page);
+  await page.getByTestId("new-project-repo").fill(R3);
+  await page.getByTestId("new-project-slug").fill("covered");
+  await expect(page.getByTestId("new-project-coverage")).toBeVisible();
+  await expect(page.getByTestId("new-project-token")).toHaveCount(0);
+  await page.getByTestId("new-project-save").click();
+  await expect(toast(page, "Project created")).toBeVisible();
+  const covered = (await client.project.listForAccount.query({ accountId })).find(
+    (p) => p.slug === "covered",
+  );
+  if (!covered) throw Error("Missing connected project");
+  await expectAttached(
+    client,
+    { accountId, projectId: covered.id },
+    [{ name: "origin", repoUrl: R3, forgeRepoId: "203", isDefault: true }],
+    selectedPatId,
+  );
 });

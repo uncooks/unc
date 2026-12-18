@@ -34,6 +34,7 @@ import {
   assertRemoteScenarioExclusive,
   REMOTE_SCENARIO_SPECS,
   remoteScenario,
+  cutoverCase,
 } from "./e2e/harness/remote-scenarios";
 import { globalServerStateSpecs, specFilesPattern } from "./e2e/harness/global-state-specs";
 import { LOCAL_TSX_BIN, WEB_SERVER_COMMAND } from "./e2e/harness/web-server-command";
@@ -396,7 +397,7 @@ export default defineConfig({
             name: `remote-${remote}`,
             testMatch: REMOTE_SCENARIO_SPECS[remote],
             use: { ...browserUse, actionTimeout: 60_000, navigationTimeout: 60_000 },
-            outputDir: `e2e-logs/remote-${remote}-results`,
+            outputDir: `e2e-logs/remote-${remote}${remote === "cutover" ? "-" + cutoverCase() : ""}-results`,
           },
         ]
       : baselineProjects,
@@ -407,7 +408,7 @@ export default defineConfig({
     // ensure-build's output stays in the job log.
     command: ci ? `${webServerCommand} >>${webServerLog()} 2>&1` : webServerCommand,
     url: accountSubdomains ? new URL("/api/health", serverProbeBaseURL(baseURL)).href : baseURL,
-    reuseExistingServer: !ci,
+    reuseExistingServer: !ci && remote !== "cutover",
     // Every mode may have to run `next build` first (ensure-build).
     timeout: 600_000,
     stdout: "pipe",
