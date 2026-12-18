@@ -1,3 +1,5 @@
+mod resume_peer;
+
 use std::path::Path;
 
 use async_trait::async_trait;
@@ -451,47 +453,26 @@ impl ResumeProbe {
         })
     }
 
-    // The supervisor owns the unreaped PTY child throughout this check.
-    // Hooks may run through several shells, and a shared uid is not a launch id.
-    fn hook_descends_from(mut peer: u32, child: u32) -> bool {
-        if child == 0 {
-            return false;
-        }
-        for _ in 0..64 {
-            let path = format!("/proc/{peer}/stat");
-            let Ok(stat) = crate::proc_stat::read_stat(Path::new(&path)) else {
-                return false;
-            };
-            if !stat.is_alive() || stat.ppid == 0 {
-                return false;
-            }
-            if stat.ppid == child {
-                return true;
-            }
-            peer = stat.ppid;
-        }
-        false
-    }
-
     pub(crate) async fn established(&self, child: u32, cwd: &Path, id: &str) -> bool {
         use tokio::io::AsyncReadExt;
+        if child == 0 || !cfg!(any(target_os = "linux", target_os = "macos")) {
+            return false;
+        }
         let stream = loop {
             let Ok((stream, _)) = self.listener.accept().await else {
                 return false;
             };
-            let Some(peer) = stream
-                .peer_cred()
-                .ok()
-                .and_then(|cred| cred.pid())
-                .and_then(|pid| u32::try_from(pid).ok())
-            else {
-                continue;
+            let Some(peer) = resume_peer::peer_pid(&stream) else {
+                return false;
             };
-            if crate::blocking::run_short_blocking(move || Self::hook_descends_from(peer, child))
-                .await
-                .unwrap_or(false)
+            match crate::blocking::run_short_blocking(move || {
+                resume_peer::descends_from(peer, child)
+            })
+            .await
             {
-                break stream;
+                Ok(Some(true)) => break stream,
+                Ok(Some(false)) => continue,
+                Ok(None) | Err(_) => return false,
             }
         };
         let mut bytes = Vec::new();
@@ -3896,6 +3877,9 @@ mod tests {
         std::fs::write(&settings, r#"{"hooks":{}}"#).unwrap();
         let mut args = ["--settings".into(), settings.display().to_string()];
         let probe = ResumeProbe::attach(cwd, &mut args).unwrap();
+        // Missing launch identity refuses without waiting for any connection.
+        assert!(!probe.established(0, cwd, "sess").await);
+        assert_eq!(resume_peer::descends_from(u32::MAX, 42), None);
         let config: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&args[1]).unwrap()).unwrap();
         let command = config["hooks"]["SessionStart"][0]["hooks"][0]["command"]
@@ -3918,6 +3902,18 @@ mod tests {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
+        // A separate CLI under this same supervisor cannot speak for the launch.
+        let mut sibling = tokio::process::Command::new("cat")
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        assert_eq!(
+            resume_peer::descends_from(sibling.id().unwrap(), child.id().unwrap()),
+            Some(false)
+        );
+        drop(sibling.stdin.take());
+        assert!(sibling.wait().await.unwrap().success());
         let mut foreign = tokio::net::UnixStream::connect(
             probe.listener.local_addr().unwrap().as_pathname().unwrap(),
         )
