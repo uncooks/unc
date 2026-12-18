@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { defineDispatchOwnerPolicy } from "@/server/runtime/dispatch-policy";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
+import { projectAccessSql } from "@/server/db/normal-work-authority";
 import type { AppDb } from "@/server/db/client";
 import { agents, projects, roles, tasks, taskStates } from "@/server/db/schema";
 import { lockProjectRow } from "./project-row-lock";
@@ -93,13 +94,16 @@ async function eligibleExecution(db: AppDbOrTx, runtimeId: string, hint: FetchHi
     if (!pinnedRepositoryMatchesSnapshot(selected, snapshot)) return null;
     return { agent, task, repository, pinned: selected };
   }
+  // Cleanup can retain a live checkout after logical deletion. Both legacy
+  // socket fences hold project SHARE through this re-read and the send.
   const [project] = await db
     .select(projectRepoSelection())
     .from(projects)
-    .where(eq(projects.id, task.projectId))
+    .where(and(eq(projects.id, task.projectId), projectAccessSql(projects.id)))
     .limit(1);
   if (
     !project ||
+    project.flags?.providerReportDeletionToken ||
     !hasRepo(project) ||
     !project.connectionReady ||
     project.repoUrl !== snapshot.repoUrl ||

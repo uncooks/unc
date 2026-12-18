@@ -1,3 +1,7 @@
+import {
+  markProjectHardDeletionStarted,
+  startProjectHardDeletion,
+} from "@/server/engine/hard-delete";
 import { z } from "zod";
 import { tasks } from "@/server/db/schema";
 import { handleRepoFetchDue, REPO_FETCH_DUE_DEADLINE_MS } from "@/server/engine/repo-fetch-due";
@@ -1192,7 +1196,14 @@ describe("runtime command dispatch", () => {
     }
   });
 
-  it("refuses a replaced legacy PAT at the probe socket and retries with the current PAT", async () => {
+  it.each([
+    "PAT rotation",
+    "before hint",
+    "before probe",
+    "after probe",
+    "rollback",
+    "normal",
+  ] as const)("guards both legacy refresh sends during project deletion: %s", async (scenario) => {
     const { db, pglite } = await createTestDatabase();
     const server = await startRuntimeWsTestServer();
     let ws: WebSocket | undefined;
@@ -1208,31 +1219,42 @@ describe("runtime command dispatch", () => {
       const authority = must(authorityForRuntime(runtimeId), "missing authority");
       markRuntimeReady(runtimeId, authority.connectionId, authority.activeConnectionSeq);
       const sent: ControlPlaneToRuntimeMessage["command"][] = [];
+      let releaseProbe!: () => void;
+      const probeReceived = new Promise<void>((resolve) => {
+        releaseProbe = resolve;
+      });
+      let acknowledgeProbe: (() => void) | undefined;
       socket.on("message", (raw) => {
         const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(wsRawToUtf8(raw)));
         if (!parsed.success) return;
         const { commandId, command } = parsed.data;
         if (command.type !== "ProviderOp" && command.type !== "FetchRepo") return;
         sent.push(command);
-        socket.send(
-          JSON.stringify({
-            v: RUNTIME_PROTOCOL_VERSION,
-            kind: "commandAck",
-            commandId,
-            accepted: true,
-            result:
-              command.type === "ProviderOp"
-                ? {
-                    ok: true,
-                    value: {
-                      gitProvider: "github",
-                      repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
-                      defaultBranch: "main",
-                    },
-                  }
-                : {},
-          }),
-        );
+        const reply = () => {
+          socket.send(
+            JSON.stringify({
+              v: RUNTIME_PROTOCOL_VERSION,
+              kind: "commandAck",
+              commandId,
+              accepted: true,
+              result:
+                command.type === "ProviderOp"
+                  ? {
+                      ok: true,
+                      value: {
+                        gitProvider: "github",
+                        repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+                        defaultBranch: "main",
+                      },
+                    }
+                  : {},
+            }),
+          );
+        };
+        if (scenario === "after probe" && command.type === "ProviderOp") {
+          acknowledgeProbe = reply;
+          releaseProbe();
+        } else reply();
       });
       const hint = {
         type: "RepoFetchDue" as const,
@@ -1251,13 +1273,47 @@ describe("runtime command dispatch", () => {
           state: "idle",
         })
         .where(eq(agents.id, coordinator.id));
-      resolver.mockImplementationOnce(async (...args) => {
-        const original = await resolve(...args);
-        await seedProjectGitToken(db, { accountId, projectId, plaintext: "fixture-rotation" });
-        return original;
-      });
-      await expect(handleRepoFetchDue(db, authority, hint)).rejects.toThrow("credential changed");
-      expect(sent).toHaveLength(0);
+      const refresh = () => handleRepoFetchDue(db, authority, hint);
+      const startDeletion = () => startProjectHardDeletion(db, [projectId]);
+      if (scenario === "rollback") {
+        await expect(
+          db.transaction(async (tx) => {
+            await markProjectHardDeletionStarted(tx, [projectId]);
+            throw new Error("rollback deletion");
+          }),
+        ).rejects.toThrow("rollback deletion");
+      }
+      if (scenario === "PAT rotation" || scenario === "before probe") {
+        resolver.mockImplementationOnce(async (...args) => {
+          const original = await resolve(...args);
+          if (scenario === "before probe") await startDeletion();
+          else
+            await seedProjectGitToken(db, { accountId, projectId, plaintext: "fixture-rotation" });
+          return original;
+        });
+        await expect(refresh()).rejects.toThrow(
+          scenario === "PAT rotation" ? "credential changed" : "execution changed",
+        );
+        expect(sent).toHaveLength(0);
+      }
+      if (scenario === "after probe") {
+        const pending = refresh();
+        await probeReceived;
+        await startDeletion();
+        must(acknowledgeProbe, "missing probe ACK")();
+        await expect(pending).rejects.toThrow("execution changed");
+      }
+      if (scenario === "before hint") await startDeletion();
+      if (scenario === "before hint" || scenario === "before probe" || scenario === "after probe") {
+        // Leave cleanup pending: the task, PID and project credential are retained.
+        resolver.mockClear();
+        await refresh();
+        expect(resolver).not.toHaveBeenCalled();
+        expect(sent.map((command) => command.type)).toEqual(
+          scenario === "after probe" ? ["ProviderOp"] : [],
+        );
+        return;
+      }
       const current = await resolve(db, { projectId, op: "fetch", actor: null });
       await handleRepoFetchDue(db, authority, hint);
       expect(sent).toMatchObject([
