@@ -349,6 +349,9 @@ export async function lockedCiOwners(
     "provider" in scope &&
     (mode === "retain" || (mode === "settle" && scope.provider === "gitlab"));
   const retentionIds: string[] = [];
+  // A participating request can outlive its grant. It constrains union completeness,
+  // not the set of requests the reader may send to the provider.
+  const participatingMrs: { mr: number; requestId: string }[] = [];
   const structural: StructuralCiOwner[] = [];
   const outsideDemand = (projectId: string) =>
     "projectIds" in scope && !scope.projectIds.includes(projectId);
@@ -414,7 +417,16 @@ export async function lockedCiOwners(
   // An admitted mailbox input needs current access, not an outstanding CI owner.
   const taskPin = "taskId" in scope ? pins.values().next().value?.reader : undefined;
   if (!pins.size)
-    return { owners, liveWitness, deferred, taskPin, witness, retentionIds, structural };
+    return {
+      owners,
+      liveWitness,
+      deferred,
+      taskPin,
+      witness,
+      retentionIds,
+      participatingMrs,
+      structural,
+    };
   const taskQuery = tx
     .select()
     .from(tasks)
@@ -468,7 +480,16 @@ export async function lockedCiOwners(
         ? hints.filter((a) => forgeWireIdSchema.safeParse(a.refData.providerId).success)
         : hints;
     // Retention-only peers never join dispatch, receipts or demand liveness.
-    if (retention) for (const pr of prs) retentionIds.push(pr.id);
+    if (retention)
+      for (const pr of prs) {
+        retentionIds.push(pr.id);
+        if (
+          !outsideDemand(task.projectId) &&
+          pr.prNumber &&
+          typeof pr.refData.providerId === "string"
+        )
+          participatingMrs.push({ mr: pr.prNumber, requestId: pr.refData.providerId });
+      }
     if (mode === "retain" && hints.length) liveWitness = true;
     if (outsideDemand(task.projectId) && !task.codeTarget) continue;
     if (hints.length) liveWitness = true;
@@ -536,6 +557,11 @@ export async function lockedCiOwners(
       witness = { ...evidenceOwner, pin: { ...pin, remoteId: task.remoteId } };
     const designation = attempt?.designation;
     if (task.remoteId && target && designation && pin.provider === "gitlab") {
+      if (retention && !outsideDemand(task.projectId))
+        participatingMrs.push({
+          mr: designation.providerPullRequestNumber,
+          requestId: designation.providerPullRequestId,
+        });
       const displaced =
         await tx.execute(sql`select 1 from integration_inbox i where i.task_id=${task.id} and i.connection_key='forge_machine:request:v1'
      and i.payload->>'designationId'=${designation.id} and i.payload->>'sha'=${sha}
@@ -552,7 +578,16 @@ export async function lockedCiOwners(
     if (reader) owners.push({ ...evidenceOwner, pin: reader });
     else if (attempt) deferred.push(attempt.link);
   }
-  return { owners, liveWitness, deferred, taskPin, witness, retentionIds, structural };
+  return {
+    owners,
+    liveWitness,
+    deferred,
+    taskPin,
+    witness,
+    retentionIds,
+    participatingMrs,
+    structural,
+  };
 }
 
 export async function lockedCiTask(tx: Tx, taskId: string, headSha: string, publication?: true) {

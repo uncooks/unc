@@ -627,9 +627,11 @@ export async function settlePinnedCi(
       return held;
     }
     const held = holds(locked.owners);
-    for (const owner of locked.structural) {
+    for (const owner of locked.owners) {
       const d = owner.attempt?.designation;
       if (
+        owner.linked &&
+        row.provider === "gitlab" &&
         d &&
         !proofs.some(
           (o) =>
@@ -725,10 +727,6 @@ export async function settlePinnedCi(
     const result = await settleResponse(db, async (tx) => {
       await lockRemoteCoverage(tx, row.accountId);
       const current = await assertCiRead(tx, reader, fence, undefined, undefined, true);
-      if (row.provider === "gitlab") {
-        const { registerLinkedRequest } = await import("./request-work");
-        for (const owner of current.structural) await registerLinkedRequest(tx, owner, row);
-      }
       const {
         held,
         remaining,
@@ -746,6 +744,9 @@ export async function settlePinnedCi(
         !!terminal &&
         !held.size &&
         !displaced?.size &&
+        current.participatingMrs.every(({ mr, requestId }) =>
+          candidates?.some((s) => s.mr === mr && s.verdict.requestId === requestId),
+        ) &&
         read.status === "ok" &&
         [...byMr.values()].every((s) =>
           isDeepStrictEqual(
@@ -754,7 +755,6 @@ export async function settlePinnedCi(
           ),
         );
       const unverified = row.provider === "gitlab" && row.terminalDemand && !completeUnion;
-      if (unverified && candidates?.some((s) => !s.mr && s.verdict.status === "empty")) held.add(0);
       const scopes = candidates?.filter((s) => !held.has(s.mr));
       const lag = held.size > 0 && !scopes?.length;
       const branchScope = scopes?.find((s) => !s.mr);
@@ -859,6 +859,31 @@ export async function settlePinnedCi(
         const initial =
           gitlabBaseline(row, prior, proofs).initial &&
           !!scopes?.some((s) => s.terminal !== null || s.verdict.status === "empty");
+        if (initial) {
+          const { registerLinkedRequest } = await import("./request-work");
+          for (const owner of current.structural) {
+            const d = owner.attempt?.designation;
+            if (
+              !d ||
+              displaced?.has(d.providerPullRequestNumber) ||
+              proofs.some(
+                (o) =>
+                  o.linked &&
+                  o.taskId === owner.taskId &&
+                  o.mr === d.providerPullRequestNumber &&
+                  o.requestId === d.providerPullRequestId,
+              ) ||
+              scopes?.some(
+                (s) =>
+                  s.mr === d.providerPullRequestNumber &&
+                  s.verdict.requestId === d.providerPullRequestId &&
+                  (s.terminal !== null || s.verdict.status === "empty"),
+              )
+            )
+              continue;
+            await registerLinkedRequest(tx, owner, row);
+          }
+        }
         await saveObservations(
           tx,
           row,

@@ -5361,6 +5361,77 @@ describePostgres("account Git PAT authority races", () => {
     },
   );
 
+  it("pinned CI closes the dev common baseline on verified empty while terminal MR work remains pending", async () => {
+    await pinnedFixture("gitlab", { pushOnly: true });
+    const f = await pinnedFixture("gitlab", { otherToken: true });
+    await writer.query(
+      "update forge_ci_head_states set generation=3,last_outcome='failed',last_fingerprint='failed:dev',inventory_status='failed',terminal_demand=true",
+    );
+    const mr = pipeline(12);
+    f.replies.push({
+      ...mr,
+      items: mr.items.map((i) => ({ ...i, status: "in_progress", conclusion: null })),
+      settlements: [],
+    });
+    const partial = await f.run();
+    expect(partial).toMatchObject({
+      terminalDemand: true,
+      inventoryStatus: "empty",
+      lastOutcome: null,
+      lastFingerprint: null,
+    });
+    expect(partial.dueAt).not.toBeNull();
+    expect(f.notices).toEqual([]);
+    f.replies.push(withPush(mr, failedPipeline(14)));
+    expect(await f.run()).toMatchObject({
+      terminalDemand: false,
+      inventoryStatus: "failed",
+      dueAt: null,
+    });
+    expect(f.notices).toEqual([0]);
+    expect(f.mrReads).toEqual([7, 7]);
+  });
+
+  it.each([7, 8])(
+    "pinned CI counts participating identities, not grants, for the dev terminal union (readerless MR %i)",
+    async (mr) => {
+      const a = await pinnedFixture("gitlab");
+      const b = await pinnedFixture("gitlab", { otherToken: true, mr });
+      const { row } = await snapshot(b.baseline.integrationId);
+      if (!row) throw Error("missing peer");
+      await writer.query("update forge_ci_head_states set terminal_demand=true");
+      await b.db
+        .update(accountIntegrations)
+        .set({
+          config: { ...gitPatConfigSchema.parse(row.config), expiresAt: new Date(0).toISOString() },
+        })
+        .where(eq(accountIntegrations.id, row.id));
+      b.replies.push(pipeline(14));
+      const partial = await b.run();
+      expect(partial.terminalDemand).toBe(mr !== 7);
+      expect(b.mrReads).toEqual([7]);
+      expect(b.notices).toEqual([7]);
+      expect((await a.pr())?.gitlabCiProof).toMatchObject({
+        status: "passed",
+        revision: partial.demandRevision,
+      });
+      if (mr === 7) {
+        expect(partial.dueAt).toBeNull();
+        return;
+      }
+      expect(partial.dueAt).not.toBeNull();
+      expect((await b.pr())?.gitlabCiProof).toBeUndefined();
+      await b.db
+        .update(accountIntegrations)
+        .set({ config: row.config })
+        .where(eq(accountIntegrations.id, row.id));
+      b.replies.push(pipeline(14), pipeline(16));
+      expect(await b.run()).toMatchObject({ terminalDemand: false, dueAt: null });
+      expect(b.mrReads).toEqual([7, 7, 8]);
+      expect(b.notices).toEqual([7, 8]);
+    },
+  );
+
   it("pinned CI preserves each original signed obligation when its project is deleted", async () => {
     const a = await pinnedFixture("gitlab");
     const b = await pinnedFixture("gitlab", { mr: 8, otherToken: true });
@@ -11279,6 +11350,7 @@ describePostgres("account Git PAT authority races", () => {
             mergeCommitSha: (status.number === 4 ? "e" : "d").repeat(40),
           });
         }
+        let siblingPending = false;
         let siblingReads = 0;
         let linkedPipeline: number | null = 13,
           machineRead = false,
@@ -11325,6 +11397,16 @@ describePostgres("account Git PAT authority races", () => {
               }
               if (scenario === "linked-result-migrated" && !op.pullRequestNumber && !withdrawn) {
                 siblingReads++;
+                if (siblingPending) {
+                  const sample = inventory(null);
+                  return ack({
+                    ...sample,
+                    settlements: [],
+                    items: sample.items.map((i) => ({ ...i, kind: "pipeline", pipelineId: i.id })),
+                    commonPipelineIds: ["9"],
+                    excludedTagPipelineIds: [],
+                  });
+                }
                 return ack({ ...empty, commonPipelineIds: [], excludedTagPipelineIds: [] });
               }
               if (withdrawn) {
@@ -13560,6 +13642,18 @@ describePostgres("account Git PAT authority races", () => {
                 );
                 expect(await linkedRows()).toEqual([]);
                 await armSibling();
+                for (const pending of [false, true]) {
+                  siblingPending = pending;
+                  await writer.query(
+                    "update forge_ci_head_states set last_outcome=$2,last_fingerprint=$2,generation=2,inventory_status=$2,due_at=now(),pending_attempts='[]',project_ids=array[$1::text]",
+                    [survivingPush.projectId, pending ? "failed" : "passed"],
+                  );
+                  await machine().drain();
+                  expect(await linkedRows()).toEqual([]);
+                  expect(siblingReads).toBe(1);
+                  siblingReads = 0;
+                }
+                siblingPending = false;
                 await writer.query(
                   "update forge_ci_head_states set generation=3,last_outcome='failed',last_fingerprint='failed:dev',inventory_status='failed',due_at=now(),pending_attempts='[]',project_ids=array[$1::text]",
                   [survivingPush.projectId],

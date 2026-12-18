@@ -556,8 +556,24 @@ async function freezeRecipients(
               ? sql`${heads.prWitnesses} @> ${JSON.stringify([{ pipelineSha: ci.pipelineSha }])}::jsonb`
               : undefined,
             pipelineId
-              ? sql`(${heads.id}::text in (select a.ref_data#>>'{gitlabCiProof,head}' from artifacts a where a.type='pr' and (${pipelineId}=a.ref_data#>>'{gitlabCiProof,pipelineId}' or ${pipelineId}=a.ref_data#>>'{gitlabCiProof,clockId}'))
-    or ${heads.id}::text in (select i.access_target#>>'{frozen,gitlabCiProof,head}' from integration_inbox i where i.account_id=${target.accountId} and i.connection_key='forge_machine:request:v1' and i.access_target#>>'{frozen,gitlabCiProof,pipelineId}'=${pipelineId}))`
+              ? sql`${heads.id}::text in (
+                with attached as materialized (
+                  select r.id,r.project_id from project_git_remotes r
+                  where r.account_id=${target.accountId} and r.git_provider='gitlab' and r.state='attached'
+                  and r.forge_repo_id=${target.forgeRepoId} and split_part(r.origin,'://',2)=${new URL(target.origin).host}
+                ), owners as materialized (
+                  select a.ref_data->'gitlabCiProof' proof from attached r
+                  join tasks t on t.remote_id=r.id and t.project_id=r.project_id
+                  join artifacts a on a.task_id=t.id and a.project_id=r.project_id
+                  where a.type='pr'
+                  union all
+                  select i.access_target#>'{frozen,gitlabCiProof}' from attached r
+                  join integration_inbox i on i.payload->>'remoteId'=r.id
+                  where i.account_id=${target.accountId} and i.provider='gitlab' and i.connection_key='forge_machine:request:v1'
+                )
+                select proof->>'head' from owners
+                where proof->>'pipelineId'=${pipelineId} or proof->>'clockId'=${pipelineId}
+              )`
               : undefined,
           ),
         ),
