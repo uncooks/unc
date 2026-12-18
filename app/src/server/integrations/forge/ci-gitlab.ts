@@ -1,3 +1,4 @@
+import { currentRequests } from "@/server/integrations/forge/current-requests";
 import type { JsonValue } from "@/lib/json-value";
 import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { z } from "zod";
@@ -78,6 +79,10 @@ export function currentProof(head: Head, p: MrProof | undefined) {
     : undefined;
 }
 
+// Express <> as two btree ranges on task_states_phase_idx so closed PRs
+// sharing the same SHA need not drive the owner search.
+export const livePhaseSql = sql`(ts.phase<'closed' or ts.phase>'closed')`;
+
 export interface ProofOwner {
   id: string;
   taskId: string;
@@ -100,7 +105,7 @@ export async function proofOwners(db: Db, h: Head, pipelineId?: string) {
   }>(sql`
  select a.id,a.task_id,a.pr_number mr,a.ref_data->>'providerId' request_id,a.ref_data data,false linked
  from artifacts a join tasks t on t.id=a.task_id and t.project_id=a.project_id
- join task_states ts on ts.task_id=t.id and ts.phase<>'closed'
+ join task_states ts on ts.task_id=t.id and ${livePhaseSql}
  join projects p on p.id=t.project_id and p.canvas_deletion_started_at is null
  join project_git_remotes r on r.id=t.remote_id and r.project_id=t.project_id
  where r.account_id=${h.accountId} and r.git_provider='gitlab' and r.state='attached'
@@ -113,7 +118,7 @@ export async function proofOwners(db: Db, h: Head, pipelineId?: string) {
  and jsonb_typeof(a.ref_data->'providerId')='string'
  union all
  select i.id::text,i.task_id,(i.payload->>'number')::int,i.payload->>'requestId',i.access_target->'frozen',true
- from integration_inbox i join project_git_remotes r on r.id=i.payload->>'remoteId'
+ from ${currentRequests({ head: h, linkedOnly: true })} i join project_git_remotes r on r.id=i.payload->>'remoteId'
  join projects p on p.id=r.project_id and p.canvas_deletion_started_at is null
  where i.connection_key=${REQUEST_KEY} and i.account_id=${h.accountId} and i.provider='gitlab'
  ${pipelineId ? sql`and (i.access_target#>>'{frozen,gitlabCiProof,pipelineId}'=${pipelineId} or i.access_target#>>'{frozen,gitlabCiProof,clockId}'=${pipelineId})` : sql.empty()}
@@ -248,7 +253,7 @@ export async function episodes(db: Db, h: Head) {
  coalesce(s->>'episodeStart',s->>'generation')::int "start",(s->>'generation')::int generation,i.payload->>'outcome' outcome
  from integration_inbox i cross join lateral (select i.access_target->'frozen' f,i.payload->'settlement' s) e
  where i.account_id=${h.accountId} and i.provider='gitlab' and i.connection_key=${CI_KEY}
- and f->>'head'=${h.id} and f ? 'fingerprint' and f ? 'mr'
+ and i.access_target#>>'{frozen,head}'=${h.id} and f ? 'fingerprint' and f ? 'mr'
  and s->>'headStateId'=${h.id} and (s->>'generation')::int<=${h.generation}
  order by f->>'mr', f->>'requestId',(s->>'generation')::int desc`);
   return rows.rows.map((e) => ({ ...e, requestId: e.requestId ?? undefined }));

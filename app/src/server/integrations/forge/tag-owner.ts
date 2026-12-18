@@ -1,3 +1,4 @@
+import { artifactHeadShaSql } from "@/server/scheduler/due-owner-liveness";
 import { tagWitnessSchema } from "./remote-ingress-contracts";
 import { lockForgeIdentity } from "@/server/git/forge-recovery";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -49,17 +50,18 @@ const unresolved = (repo: string) =>
     sql`${inbox.accessTarget}#>>'{frozen,repo}'=${repo} and ${inbox.accessTarget}#>>'{frozen,owner}' is null and ${inbox.accessTarget}#>>'{frozen,completion}' is null and ${inbox.accessTarget}#>>'{frozen,refusal}' is null`,
   );
 
-export async function nextInterval(tx: Tx, repo: string) {
+export async function nextInterval(tx: Tx, t: TagRepository) {
+  const repo = tagRepoKey(t);
   const { rows } = await tx.execute<{ next: number }>(sql`
     select greatest(0,
       (select (access_target#>>'{frozen,interval}')::int from integration_inbox
        where connection_key=${STAGES} and access_target#>>'{frozen,repo}'=${repo}
        order by (access_target#>>'{frozen,interval}')::int desc nulls last limit 1),
       (select (payload->>'cut')::int from integration_inbox
-       where connection_key=${PROOF} and subject_key=${repo}
+       where account_id=${t.accountId} and provider=${t.provider} and connection_key=${PROOF} and subject_key=${repo}
        order by (payload->>'cut')::int desc nulls last limit 1),
       (select (payload->>'interval')::int from integration_inbox
-       where connection_key=${CHANGE} and subject_key=${repo}
+       where account_id=${t.accountId} and provider=${t.provider} and connection_key=${CHANGE} and subject_key=${repo}
        order by (payload->>'interval')::int desc nulls last limit 1)
     )+1 as next`);
   const [row] = rows;
@@ -100,8 +102,8 @@ async function* projections(
    scope.head
      ? sql`and t.id in (
    select task_id from git_push_requests where state='succeeded' and git_provider=${t.provider} and lower(head_sha)=${scope.head}
-   union all select task_id from artifacts where type='pr' and lower(ref_data->>'headSha')=${scope.head}
-   union all select task_id from integration_inbox where connection_key=${PROOF} and subject_key=${repo} and payload->>'head'=${scope.head}
+   union all select task_id from artifacts where type='pr' and ${artifactHeadShaSql(sql`artifacts`)}=${scope.head}
+   union all select task_id from integration_inbox where account_id=${t.accountId} and provider=${t.provider} and connection_key=${PROOF} and subject_key=${repo} and payload->>'head'=${scope.head}
  )`
      : sql.empty()
  }
@@ -223,7 +225,7 @@ export async function beforeTagOwnerChange(tx: Tx, ids: string[]) {
     await lockTagRepository(tx, repo);
     const [open] = await tx.select({ id: inbox.id }).from(inbox).where(unresolved(repo)).limit(1);
     if (!open) continue;
-    const interval = (await nextInterval(tx, repo)) - 1;
+    const interval = (await nextInterval(tx, p)) - 1;
     const heads: Projection[] = [];
     for await (const h of projections(tx, p, { taskId: p.taskId })) heads.push(h);
     await privateRecord(tx, p, CHANGE, digest([repo, interval, p.taskId]), {
@@ -249,6 +251,8 @@ export async function* atBirth(
       .from(inbox)
       .where(
         and(
+          eq(inbox.accountId, t.accountId),
+          eq(inbox.provider, t.provider),
           eq(inbox.connectionKey, CHANGE),
           eq(inbox.subjectKey, tagRepoKey(t)),
           sql`(${inbox.payload}->>'interval')::int>=${interval}`,
@@ -308,7 +312,7 @@ export async function confirmTag(
   // cut must ignore it even if a later destructive change saves a prior.
   const repo = tagRepoKey(t);
   await lockTagRepository(tx, repo);
-  const cut = (await nextInterval(tx, repo)) - 1;
+  const cut = (await nextInterval(tx, t)) - 1;
   await privateRecord(
     tx,
     t,

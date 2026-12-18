@@ -1,3 +1,4 @@
+import { currentRequests } from "@/server/integrations/forge/current-requests";
 import {
   episodes,
   gitlabBaseline,
@@ -536,7 +537,7 @@ export async function settlePinnedCi(
           }>(sql`
       select i.id,i.payload->>'designationId' designation,i.payload->>'artifactId' artifact,
         (i.payload->>'number')::int mr,i.payload->>'requestId' request
-      from integration_inbox i
+      from ${currentRequests({ head: row })} i
       where i.connection_key='forge_machine:request:v1' and i.provider='gitlab'
         and i.account_id=${row.accountId} and i.payload->>'designationId' is not null
         and i.access_target#>>'{frozen,gitlabCiProof,head}'=${row.id}

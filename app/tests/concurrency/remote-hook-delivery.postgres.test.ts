@@ -2,7 +2,14 @@ import { directoryRouter } from "@/server/trpc/routers/directory";
 import { instanceSettings } from "@/server/db/schema";
 import { fakeStoredGithubApp } from "../helpers/fake-github-app";
 import { encryptGithubAppSecret } from "@/server/app-secrets";
-import { machineHistory, machinePlans, machineProbes } from "../helpers/machine-plans";
+import {
+  armLinkedPublication,
+  branchProbe,
+  tagReservationProbes,
+  machineHistory,
+  machinePlans,
+  machineProbes,
+} from "../helpers/machine-plans";
 import { createForgeMachineJobs } from "@/server/integrations/forge/machine-jobs";
 import { createForgeMachine as scheduledMachine } from "@/server/integrations/forge/machine";
 import { executeDueWorkItem as executeMachine } from "@/server/scheduler/due-work";
@@ -1286,6 +1293,63 @@ describePostgres("remote webhook transport", () => {
           await installPat(sibling);
           const other = await activate(sibling);
           const observer = await add(3, 12, other);
+          const { seedSubmittedResult } = await import("../helpers/result-fixtures");
+          const { resultItems, resultAttemptPublications } = await import("@/server/db/schema");
+          await first.db.insert(agents).values({
+            taskId: observer,
+            runtimeId,
+            roleId: "b-coordinator",
+            state: "unknown",
+            agentConfig: { type: "claude", model: "sonnet" },
+            worktreePath: "",
+            branchName: headBranch,
+            wireName: "coordinator",
+          });
+          await first.query("update task_states set phase='execute' where task_id=$1", [observer]);
+          const { resultId, attemptId } = await seedSubmittedResult(first.db, observer, "ready");
+          const linkedBranch = 'review/"quoted"-é';
+          const primaryItemId = randomUUID();
+          await first.db.insert(resultItems).values({
+            id: primaryItemId,
+            projectId: "b",
+            attemptId,
+            position: 0,
+            registeredType: "repository_snapshot",
+            role: "primary",
+            title: "code",
+            displayMetadata: {},
+            snapshotSourceTaskId: observer,
+            snapshotBranch: linkedBranch,
+            snapshotHeadSha: headSha,
+            snapshotProvider: "gitlab",
+          });
+          await first.db.insert(resultAttemptPublications).values({
+            id: randomUUID(),
+            projectId: "b",
+            taskId: observer,
+            resultId,
+            attemptId,
+            primaryItemId,
+            provider: "gitlab",
+            providerPullRequestId: "112",
+            providerPullRequestNumber: 12,
+            providerPullRequestUrl: row.target.repoUrl + "/-/merge_requests/12",
+            baseBranch,
+            headBranch: linkedBranch,
+            submittedHeadSha: headSha,
+            publicationCommandId: randomUUID(),
+          });
+          const linked = await armLinkedPublication(
+            first,
+            accountId,
+            observer,
+            sibling.target.repoUrl,
+          );
+          await first.query(
+            `update integration_inbox i set access_target=jsonb_set(i.access_target,'{frozen,gitlabCiProof}',jsonb_build_object('head',h.id,'mr',12,'requestId','112','revision',h.demand_revision,'pipelineId','98'))
+           from integration_inbox_deliveries d,forge_ci_head_states h where d.id=$1 and d.inbox_id=i.id and h.head_sha=$2`,
+            [linked, headSha],
+          );
           await first.query(
             `update artifacts a set ref_data=jsonb_set(ref_data,'{gitlabCiProof}',jsonb_build_object('head',h.id,'mr',a.pr_number,'requestId',a.ref_data->>'providerId','revision',h.demand_revision,'pipelineId','99')) from forge_ci_head_states h where a.task_id=$1`,
             [observer],
@@ -1325,7 +1389,6 @@ describePostgres("remote webhook transport", () => {
               await first.query(`
             create index probe_request_pipeline on integration_inbox(account_id,(access_target#>>'{frozen,gitlabCiProof,pipelineId}')) where connection_key='forge_machine:request:v1' and provider='gitlab';
             create index probe_request_clock on integration_inbox(account_id,(access_target#>>'{frozen,gitlabCiProof,clockId}')) where connection_key='forge_machine:request:v1' and provider='gitlab';
-            create index probe_live on task_states(task_id) where phase<>'closed';
             create index probe_witness on forge_ci_head_states using gin(pr_witnesses jsonb_path_ops);
             create index probe_pipeline on artifacts((ref_data#>>'{gitlabCiProof,pipelineId}')) where type='pr';
             create index probe_clock on artifacts((ref_data#>>'{gitlabCiProof,clockId}')) where type='pr';`);
@@ -1348,8 +1411,9 @@ describePostgres("remote webhook transport", () => {
             );
             expect(tag.result.status).toBe(200);
             reportAdmission(tag.plans, tagLabel, indexed && size === 10000);
-            for (const test of ["miss", "proof", "fallback"]) {
-              const id = test === "proof" ? 99 : test === "fallback" ? 101 : 102;
+            for (const test of ["miss", "proof", "linked", "fallback"]) {
+              const id =
+                test === "linked" ? 98 : test === "proof" ? 99 : test === "fallback" ? 101 : 102;
               const sha = test === "fallback" ? headSha : "d".repeat(40);
               const raw = {
                 project_id: 100,
@@ -1377,8 +1441,21 @@ describePostgres("remote webhook transport", () => {
                 "select access_target#>'{frozen,machine,recipients}' recipients from integration_inbox where connection_key='forge_staged_fact:v1' and access_target#>'{frozen,machine}' is not null order by created_at desc limit 1",
               );
               expect(fact?.recipients.map((r) => r.taskId).sort()).toEqual(
-                test === "miss" ? [] : test === "proof" ? [original] : [original, peerTask].sort(),
+                test === "miss"
+                  ? []
+                  : test === "fallback"
+                    ? [original, peerTask].sort()
+                    : [original],
               );
+              if (test === "linked" || test === "proof")
+                expect(fact?.recipients).toMatchObject([
+                  {
+                    taskId: original,
+                    sha: headSha,
+                    requests: [{ number: 12, requestId: "112" }],
+                    pipelineBinding: { id: String(id), mr: 12, requestId: "112" },
+                  },
+                ]);
             }
           }
           return;
@@ -3833,9 +3910,7 @@ describePostgres("remote webhook transport", () => {
           create index probe_stage_interval on integration_inbox((access_target#>>'{frozen,repo}'),((access_target#>>'{frozen,interval}')::int) desc nulls last) where connection_key='forge_staged_fact:v1';
           create index probe_change_interval on integration_inbox(subject_key,((payload->>'interval')::int) desc nulls last) where connection_key='forge-tag-prior:v1';
           create index probe_stage_base on integration_inbox(account_id,(access_target#>>'{frozen,revision,base}')) where connection_key='forge_staged_fact:v1';
-          create index probe_stage_tag on integration_inbox(account_id,provider,(access_target#>>'{frozen,target,origin}'),(access_target#>>'{frozen,target,forgeRepoId}'),(payload->>'tag'),id) where connection_key='forge_staged_fact:v1';
-          create index probe_reserved on integration_inbox(id) where connection_key='forge_staged_fact:v1' and access_target#>>'{frozen,version}'='2' and access_target#>>'{frozen,state}'='reserved' and access_target#>>'{frozen,completion}' is null;
-          create index probe_binding on webhook_deliveries((retry_repo_snapshot#>>'{forgeRouting,machine,binding}')) where scope='remote' and status<>'done' and retry_gave_up_at is null`);
+          ${tagReservationProbes}`);
           await first.query("analyze integration_inbox; analyze webhook_deliveries");
           const label = "tags-" + size + "-" + indexed;
           const tag = (id: string) =>
@@ -5721,8 +5796,8 @@ describePostgres("remote webhook transport", () => {
         const absent = await machinePlans(second, () => expiry(false));
         await first.query(`create index probe_open_repo on integration_inbox((access_target#>>'{frozen,repo}'))
         where connection_key='forge_staged_fact:v1' and access_target#>>'{frozen,completion}' is null;
-        create index probe_tag_head on git_push_requests(task_id,(lower(head_sha))) where state='succeeded' and head_sha is not null;
-        create index probe_tag_newer on git_push_requests(task_id,branch,git_provider,created_at desc,id desc) where state='succeeded' and head_sha is not null;
+        create index probe_tag_head on git_push_requests((lower(head_sha)),task_id) where state='succeeded' and head_sha is not null;
+        ${branchProbe}
         analyze integration_inbox; analyze git_push_requests`);
         const indexed = await machinePlans(second, () => expiry(false));
         await send("second");
@@ -5745,12 +5820,60 @@ describePostgres("remote webhook transport", () => {
             return tags.sort();
           });
         expect(await visible(3)).toEqual(["first"]);
-        await first.query("delete from integration_inbox where event_type='github.tag.state'");
-        const fresh = await second.db.transaction((tx) =>
-          nextInterval(tx, must(tag, "confirmation").subjectKey ?? ""),
-        );
+        await processPending();
+        await first.query("update task_input_mailbox set drained_at=now() where task_id=$1", [
+          taskId,
+        ]);
+        await first.query(`drop index probe_open_repo,probe_tag_head,probe_push;
+          update integration_inbox set created_at=clock_timestamp()-interval '2 days',
+          access_target=jsonb_set(access_target,'{frozen,completion,retainThroughMs}','1')
+          where connection_key='forge_staged_fact:v1' and event_type='github.tag.state' and payload->>'tag' in ('first','second','other')`);
+        const swept = await runTasklessExpiry(first.db, { tables: ["integration_inbox"] });
+        expect(swept.deleted).toBe(3);
+        expect(
+          await first.query(
+            "select id from integration_inbox where connection_key='forge_staged_fact:v1' and payload->>'tag' in ('first','second','other')",
+          ),
+        ).toEqual([]);
+        const fresh = await second.db.transaction((tx) => nextInterval(tx, b.target));
         expect(fresh).toBe(4);
         expect(await visible(fresh)).toEqual(["first", "other", "second"]);
+        // Same repository, older confirmations. Only the retained high cut
+        // can fence the new signed birth after all three stages expire.
+        await first.query(
+          `insert into integration_inbox(account_id,task_id,provider,connection_key,occurrence_id,subject_key,payload_hash,event_class,event_type,actor,envelope,payload,received_at,access_target)
+          select account_id,task_id,provider,connection_key,'confirmed-'||n,subject_key,payload_hash,event_class,event_type,actor,envelope,
+          payload || jsonb_build_object('tag','confirmed-'||n,'head',md5(n::text)||'12345678'),received_at,access_target
+          from integration_inbox cross join generate_series(1,$1::int)n where connection_key='forge-confirmed-tag:v1' and payload->>'tag'='first'`,
+          [size],
+        );
+        expect(
+          await first.query(
+            "select count(*)::int n,max((payload->>'cut')::int) cut from integration_inbox where connection_key='forge-confirmed-tag:v1'",
+          ),
+        ).toEqual([{ n: size + 3, cut: 3 }]);
+        await first.query("analyze integration_inbox");
+        const birth = async (name: string, interval: number) => {
+          const costs = await machinePlans(first, () => send(name));
+          expect(
+            await first.query(
+              "select (access_target#>>'{frozen,interval}')::int n from integration_inbox where connection_key='forge_staged_fact:v1' and event_type='github.tag.state' and payload->>'tag'=$1",
+              [name],
+            ),
+          ).toEqual([{ n: interval }]);
+          return must(costs.interval, "signed birth interval");
+        };
+        const actual = await birth("fresh", fresh);
+        await first.query(
+          `create index probe_stage_interval on integration_inbox((access_target#>>'{frozen,repo}'),((access_target#>>'{frozen,interval}')::int) desc nulls last) where connection_key='forge_staged_fact:v1'; analyze integration_inbox`,
+        );
+        const stageOnly = await birth("stage-only", fresh + 1);
+        await first.query(
+          `create index probe_cut on integration_inbox(subject_key,((payload->>'cut')::int) desc nulls last) where connection_key='forge-confirmed-tag:v1'; analyze integration_inbox`,
+        );
+        const ordered = await birth("ordered", fresh + 2);
+        console.info("Signed intervals", { size, actual, stageOnly, ordered });
+        expect(ordered).toBeLessThanOrEqual(100);
         console.info("Forge prior", JSON.stringify({ size, base, absent, indexed, shared, prior }));
         if (size > 100) {
           expect(indexed.priorExpiry).toBeLessThan(20);
@@ -12774,9 +12897,10 @@ describePostgres("remote webhook transport", () => {
     it.each([100, 10000])("hosted human ownership %i", { timeout: 120000 }, async (size) => {
       const a = await remote("a", "ra", "shared");
       await installApp(["a"]);
-      await activate(a);
+      const binding = await activate(a);
       expect((await signedDirect(a, "own", comment(45, 99, "@unc a implement"))).status).toBe(200);
       await processPending();
+      const seeded = await assertCreated(binding);
       await first.query(
         `insert into projects(id,account_id,slug) select 'other-'||n,$1,'other-'||n from generate_series(1,$2::int)n`,
         [accountId, size],
@@ -12824,11 +12948,19 @@ describePostgres("remote webhook transport", () => {
           "analyze projects; analyze integration_subjects; analyze task_subscriptions",
         );
         for (const hit of [false, true]) {
+          const previous = new Set((await deliveries()).map((d) => d.id));
           const raw = comment(hit ? 45 : id, id++, "@unc A implement");
           const { result, plans } = await measureRepair(first, "hosted", () =>
             signedDirect(a, "comment-" + id, raw),
           );
           expect(result.status).toBe(200);
+          await processPending();
+          const added = (await deliveries()).filter((d) => !previous.has(d.id));
+          expect(added).toMatchObject([
+            hit
+              ? { decision: "followup", taskId: seeded.id }
+              : { decision: "created", destinationProjectId: "a" },
+          ]);
           const stats = reportAdmission(plans, ["human", size, indexed, hit].join("-"));
           if (indexed === "mixed")
             for (const key of ["projects", "integration_subjects", "task_subscriptions"])
