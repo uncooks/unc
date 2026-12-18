@@ -272,6 +272,7 @@ const designatedHeadReported = sql`(
  * to the coordinator, and after that it is the reviewer's call.
  */
 const reviewChecksPendingCase = sql<boolean>`CASE
+  WHEN designation.designation_id IS NULL AND publish.state IN ('pending', 'leased') THEN true
   WHEN pr.retained AND machine.status IS NULL THEN true
   WHEN machine.status IS NOT NULL THEN machine.status<>'mergeable' OR NOT COALESCE(
    ci_head.covered_demand_revision=ci_head.demand_revision
@@ -282,7 +283,7 @@ const reviewChecksPendingCase = sql<boolean>`CASE
       AND ci_head.inventory_status IN ('passed', 'empty', 'failed', 'cancelled'), false) THEN true
   WHEN open_result.attempt_id IS NULL THEN false
   WHEN designation.pr_number IS NOT NULL THEN NOT COALESCE(${designatedHeadReported}, false)
-  ELSE COALESCE(publish.state IN ('pending', 'leased'), false)
+  ELSE false
 END`;
 
 const reviewGrace = sql`make_interval(secs => ${REVIEW_RELEASE_GRACE_MS / 1000})`;

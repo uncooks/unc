@@ -13296,6 +13296,7 @@ describePostgres("account Git PAT authority races", () => {
     ["github", "journal-adopt"],
     ["gitlab", "journal-adopt"],
     ["gitlab", "journal-adopt-result"],
+    ["gitlab", "journal-adopt-publishing"],
     ["gitlab", "journal-adopt-failure"],
     ["github", "legacy"],
     ["gitlab", "http-ack"],
@@ -13313,8 +13314,9 @@ describePostgres("account Git PAT authority races", () => {
     "pinned publication %s: %s",
     async (provider, journeyName) => {
       const designated = journeyName === "journal-adopt-result";
+      const publishing = journeyName === "journal-adopt-publishing";
       const failedAdoption = journeyName === "journal-adopt-failure";
-      const scenario = designated || failedAdoption ? "journal-adopt" : journeyName;
+      const scenario = designated || publishing || failedAdoption ? "journal-adopt" : journeyName;
       const { db } = reader;
       const gh = provider === "github";
       const ancestry = scenario === "lineage" || scenario === "negative";
@@ -18067,13 +18069,16 @@ describePostgres("account Git PAT authority races", () => {
               await coverage(true);
               expect(frames).toBe(before);
               // End the competing publication fixture so only CI can hold the review.
-              await db.delete(taskEffects).where(eq(taskEffects.id, resultRef.id));
+              const [publication] = await db
+                .delete(taskEffects)
+                .where(eq(taskEffects.id, resultRef.id))
+                .returning();
               await writer.query(
                 "update task_states set phase='assess',assess_mode='deliverable' where task_id=$1",
                 [taskId],
               );
-              if (designated)
-                await db.insert(resultAttemptPublications).values({
+              const designate = () =>
+                db.insert(resultAttemptPublications).values({
                   id: ulid(),
                   projectId,
                   taskId,
@@ -18089,6 +18094,7 @@ describePostgres("account Git PAT authority races", () => {
                   submittedHeadSha: source.headSha,
                   publicationCommandId: randomUUID(),
                 });
+              if (designated) await designate();
               await db
                 .update(projects)
                 .set({ nudgeOnMergeConflict: !failedAdoption })
@@ -18210,6 +18216,36 @@ describePostgres("account Git PAT authority races", () => {
                 expect(review.frames.some((f) => f.entity?.reviewChecksPending === false)).toBe(
                   true,
                 );
+              if (publishing) {
+                // The retained MR is ready, but the current attempt still owes its push.
+                if (!publication) throw Error("missing Result publication");
+                await db.insert(taskEffects).values({
+                  ...publication,
+                  state: "pending",
+                  resultPublishStage: "intent",
+                  leaseToken: null,
+                  leaseExpiresAt: null,
+                });
+                const held = async () => {
+                  expect((await review.fresh())?.reviewChecksPending).toBe(true);
+                  expect(await direct()).toBe(false);
+                  expect(await notices()).toHaveLength(0);
+                };
+                await held();
+                await db.update(taskEffects).set(lease).where(eq(taskEffects.id, publication.id));
+                await held();
+                await designate();
+                await db
+                  .update(taskEffects)
+                  .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
+                  .where(eq(taskEffects.id, publication.id));
+                await machine().committed(taskId);
+                await pollMr();
+                expect((await review.fresh())?.reviewChecksPending).toBe(false);
+                expect(await direct()).toBe(true);
+                expect(await notices()).toHaveLength(1);
+                return;
+              }
               const hidden = async () => {
                 const shown = await sidebarArtifact();
                 expect(shown).toMatchObject({
