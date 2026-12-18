@@ -355,7 +355,7 @@ describePostgres("agent spawn claim uniqueness", () => {
     await second.db.update(agents).set({ workspaceCleanedAt: new Date() }).where(eq(agents.id, id));
     await second.db
       .update(projectGitRemotes)
-      .set({ state: "retired" })
+      .set({ state: "retired", isDefault: false })
       .where(eq(projectGitRemotes.id, b.remote.id));
     expect(await prepare()).toEqual([]);
   });
