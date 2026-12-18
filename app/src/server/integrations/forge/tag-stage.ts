@@ -370,7 +370,7 @@ export async function consumeTagStage(
   return s.refusal === "duplicate" ? "duplicate" : "admitted";
 }
 
-export async function recoverTagReservations(db: AppDb) {
+export async function recoverTagReservations(db: AppDb, id?: string) {
   const reserved = and(
     tagStages,
     sql`${inbox.accessTarget}#>>'{frozen,state}'='reserved' and ${inbox.accessTarget}#>>'{frozen,completion}' is null`,
@@ -382,7 +382,7 @@ export async function recoverTagReservations(db: AppDb) {
       project: sql<string>`${inbox.accessTarget}#>>'{frozen,target,projectId}'`,
     })
     .from(inbox)
-    .where(reserved)) {
+    .where(and(reserved, id !== undefined ? eq(inbox.id, id) : undefined))) {
     await recoverRow(db, async (tx) => {
       if (!(await lockLiveRemoteCoverage(tx, row.account, row.project))) return;
       const [orphan] = await tx

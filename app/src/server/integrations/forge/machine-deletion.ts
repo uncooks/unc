@@ -16,6 +16,7 @@ import { forgeCiPayloadSchema } from "./contracts";
 import { MACHINE_MODE, REQUEST_KEY } from "./machine-inbox";
 import {
   machineReceiptSchema,
+  needsMachineDelivery,
   saveMachineReceipt,
   validQueue,
   machineGuard,
@@ -183,7 +184,10 @@ export async function drainMachine(tx: Tx, account: string, ids: string[]) {
       .where(eq(inbox.id, i.id));
     await tx
       .update(work)
-      .set({ candidates, ...(!finished ? { dueAt: sql`clock_timestamp()` } : {}) })
+      .set({
+        candidates,
+        ...(!finished ? { dueAt: needsMachineDelivery(m) ? sql`clock_timestamp()` : null } : {}),
+      })
       .where(eq(work.id, d.id));
   }
   for (const head of affected) {

@@ -216,9 +216,10 @@ export async function pinnedCiProvider(
   fence:
     | import("@/server/integrations/forge/ci-pinned-fence").CiReadFence
     | import("@/server/integrations/forge/request-fence").RequestFence,
+  onRequestResponse?: () => void,
 ) {
   await currentRemoteSelection(db, anchor);
-  return provider(db, anchor, undefined, { kind: "ci", fence });
+  return provider(db, anchor, undefined, { kind: "ci", fence, onRequestResponse });
 }
 
 // The provider closes over the original authority; a retry cannot switch to a new winner.
@@ -240,6 +241,7 @@ function provider(
       }
     | {
         kind: "ci";
+        onRequestResponse?: () => void;
         fence:
           | import("@/server/integrations/forge/ci-pinned-fence").CiReadFence
           | import("@/server/integrations/forge/request-fence").RequestFence;
@@ -295,6 +297,7 @@ function provider(
       reply: options?.kind === "reply",
       replyDeletion: deletion,
       publication,
+      onRequestResponse: options?.kind === "ci" ? options.onRequestResponse : undefined,
       ciRead: options?.kind === "ci" ? options.fence : undefined,
       setupActor,
       taskId: publication?.owner.taskId ?? selected?.taskId,

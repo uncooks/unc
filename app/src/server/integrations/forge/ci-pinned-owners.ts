@@ -1,7 +1,8 @@
+import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { lockLiveProjects, restarting } from "@/server/git/forge-recovery";
 import { readCiRun } from "@/lib/ci-status";
 import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
-import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, ne, sql, type SQL } from "drizzle-orm";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
   accountIntegrations,
@@ -25,6 +26,8 @@ import {
   lockProjectCoverage,
   lockRemoteFenceTarget,
   requireRemoteSelection,
+  automationReaderBatch,
+  type RemoteRef,
   type RemoteAnchor,
 } from "@/server/git/remote-connection";
 import { effectiveGitRepoUrl, pullRequestBelongsToRepository } from "@/server/git/repo-url";
@@ -74,6 +77,24 @@ export function ciReaderAuthority(pin: Pin): ForgeFrozenAuthority {
   };
 }
 
+export async function availableCiReaders(db: AppDbOrTx, refs: RemoteRef[]) {
+  const available = new Set<string>();
+  for (const reader of await automationReaderBatch(db, refs)) {
+    if (!reader?.anchor.remoteId || !reader.anchor.forgeRepoId) continue;
+    if (
+      reader.anchor.kind === "github_app" &&
+      missingInstallationPermissions(
+        reader.installation ?? null,
+        GITHUB_APP_OPERATION_PERMISSIONS.readCommitChecks,
+        new Date(reader.nowMs),
+      )?.length !== 0
+    )
+      continue;
+    available.add(reader.anchor.remoteId);
+  }
+  return available;
+}
+
 async function pinFor(
   tx: Tx,
   ref: { accountId: string; projectId: string; remoteId: string },
@@ -120,7 +141,6 @@ async function attemptEvidence(
   prs: Artifact[],
   hints: Artifact[],
   branches: Artifact[],
-  pushes: (typeof gitPushRequests.$inferSelect)[],
 ) {
   const taskId = task.id;
   const [link] = await submittedHeadAttempts(tx, sha, [pin.projectId], taskId);
@@ -157,7 +177,15 @@ async function attemptEvidence(
     if (task.codeTarget) return null;
     const branch = item.snapshotBranch;
     const evidence =
-      pushes.some((p) => p.branch === branch && p.headSha?.toLowerCase() === sha) ||
+      (
+        await tx
+          .select({ id: gitPushRequests.id })
+          .from(gitPushRequests)
+          .where(
+            and(pinnedPush(taskId, pin, branch), sql`lower(${gitPushRequests.headSha})=${sha}`),
+          )
+          .limit(1)
+      ).length > 0 ||
       branches.some((a) => a.refData.branch === branch) ||
       prs.some((a) => a.refData.headBranch === branch);
     return evidence ? { link, designation: null, pr: null } : null;
@@ -250,9 +278,26 @@ export function pinnedMrs(owners: PinnedOwner[]) {
   return [...new Set(numbers)].sort((a, b) => a - b);
 }
 
+// Compare saved logical authorities on both sides. URL.origin strips explicit
+// HTTP :80, which denotes a distinct HTTPS endpoint for a converted GitLab pin.
+function pushOrigin(url: SQL) {
+  return sql`lower(substring(${url} from '^https?://[^/]+'))`;
+}
+
+function pinnedPush(taskId: string, pin: Coordinates, branch: string) {
+  return and(
+    eq(gitPushRequests.taskId, taskId),
+    eq(gitPushRequests.projectId, pin.projectId),
+    eq(gitPushRequests.state, "succeeded"),
+    eq(gitPushRequests.branch, branch),
+    eq(gitPushRequests.gitProvider, pin.provider),
+    eq(gitPushRequests.forgeRepoId, pin.forgeRepoId),
+    sql`${pushOrigin(sql`${gitPushRequests.repoUrl}`)}=${pushOrigin(sql`${pin.repoUrl}::text`)}`,
+  );
+}
 const pushOnPin = sql`p.project_id=r.project_id AND p.state='succeeded'
   AND p.git_provider=r.git_provider AND p.forge_repo_id=r.forge_repo_id
-  AND lower(substring(p.repo_url from '^https?://[^/]+'))=lower(substring(r.repo_url from '^https?://[^/]+'))`;
+  AND ${pushOrigin(sql`p.repo_url`)}=${pushOrigin(sql`r.repo_url`)}`;
 const artifactOnPin = sql`a.project_id=r.project_id
   AND a.ref_data#>>'{repository,forgeRepoId}'=r.forge_repo_id
   AND a.ref_data#>>'{repository,provider}'=r.git_provider::text
@@ -260,7 +305,7 @@ const artifactOnPin = sql`a.project_id=r.project_id
 
 // A push displaces branch-artifact fallback even when its head or epoch
 // no longer matches. Rank within the pinned repository before testing SHA.
-function branchAtHeadSql(sha: string) {
+function branchAtHeadSql(sha: string | SQL) {
   return sql<boolean>`EXISTS (
     SELECT 1 FROM agents ag
     JOIN project_git_remotes r ON r.id=${tasks.remoteId} AND r.project_id=${tasks.projectId}
@@ -284,9 +329,7 @@ function branchAtHeadSql(sha: string) {
   )`;
 }
 
-function headCandidateSql(head: Head, retention: boolean) {
-  const sha = head.headSha;
-  const participant = inArray(tasks.projectId, head.projectIds);
+function witnessSql(sha: string | SQL, participant: SQL, retention: boolean) {
   const pr = sql`EXISTS (SELECT 1 FROM artifacts a WHERE a.task_id=${tasks.id}
     AND ${artifactOnPin} AND a.type='pr' AND ${artifactHeadShaSql(sql`a`)}=${sha})`;
   // PRs qualify independently. A local snapshot alone never owns remote work:
@@ -318,13 +361,30 @@ function headCandidateSql(head: Head, retention: boolean) {
           AND a.type='branch-pushed' AND a.ref_data->>'branch'=i.snapshot_branch
           AND lower(a.ref_data->>'sha')=${sha})
       ) END)`;
+  return sql`((${retention ? sql`true` : participant} AND (${pr} OR ${attempt})) OR (${participant} AND ${branchAtHeadSql(sha)}))`;
+}
+
+// The fact already names its exact task and attachment. The head-specific
+// witness can disappear while both the task and attachment remain live.
+export function factWitnessSql(sha: SQL) {
+  return sql`exists(select from project_git_remotes r
+    where r.id=${tasks.remoteId} and r.project_id=${tasks.projectId} and r.state='attached'
+    and ${witnessSql(sha, sql`true`, false)})`;
+}
+
+// The discovery join has already matched the project, remote and head.
+export function participantWitnessSql(sha: SQL) {
+  return witnessSql(sha, sql`true`, false);
+}
+
+function headCandidateSql(head: Head, retention: boolean) {
+  const participant = inArray(tasks.projectId, head.projectIds);
   return sql`EXISTS (SELECT 1 FROM project_git_remotes r
     WHERE r.id=${tasks.remoteId} AND r.project_id=${tasks.projectId}
       AND r.account_id=${head.accountId} AND r.state='attached'
       AND r.git_provider=${head.provider} AND r.forge_repo_id=${head.forgeRepoId}
       AND split_part(r.origin,'://',2)=${head.host}
-      AND ((${retention ? sql`true` : participant} AND ${pr})
-        OR (${retention ? sql`true` : participant} AND ${attempt}) OR (${participant} AND ${branchAtHeadSql(sha)})))`;
+      AND ${witnessSql(head.headSha, participant, retention)})`;
 }
 
 /** Only status is observational. Mutations own account coverage and lock pins and tasks before the aggregate. */
@@ -503,21 +563,6 @@ export async function lockedCiOwners(
     const target = task.codeTarget;
     const matches = !target || sameForgeSource(source, frozenForgeSource(target.repository));
     // Rank before filtering by SHA: a later landing on this branch displaces push-only demand.
-    const pushes = (
-      await tx
-        .select()
-        .from(gitPushRequests)
-        .where(
-          and(
-            eq(gitPushRequests.taskId, task.id),
-            eq(gitPushRequests.projectId, pin.projectId),
-            eq(gitPushRequests.state, "succeeded"),
-            eq(gitPushRequests.gitProvider, pin.provider),
-            eq(gitPushRequests.forgeRepoId, pin.forgeRepoId),
-          ),
-        )
-        .orderBy(desc(gitPushRequests.createdAt), desc(gitPushRequests.id))
-    ).filter((p) => new URL(p.repoUrl).origin === new URL(pin.repoUrl).origin);
     const agentQuery = tx
       .select({ id: agents.id, branch: agents.branchName, current: branchAtHeadSql(sha) })
       .from(agents)
@@ -526,7 +571,14 @@ export async function lockedCiOwners(
     const [agent] = await (display
       ? agentQuery
       : agentQuery.for("share", { of: agents, noWait: true }));
-    const latest = pushes.find((p) => p.branch === agent?.branch);
+    const [latest] = agent?.branch
+      ? await tx
+          .select()
+          .from(gitPushRequests)
+          .where(and(pinnedPush(task.id, pin, agent.branch)))
+          .orderBy(desc(gitPushRequests.createdAt), desc(gitPushRequests.id))
+          .limit(1)
+      : [];
     const branch =
       matches && agent?.current && (!target || target.branch === agent.branch)
         ? agent.branch
@@ -544,7 +596,7 @@ export async function lockedCiOwners(
         ? branchEvidence.filter((a) => a.refData.branch === branch && a.agentId === agent?.id)
         : [];
     const candidate = matches
-      ? await attemptEvidence(tx, task, pin, sha, prs, hints, branchEvidence, pushes)
+      ? await attemptEvidence(tx, task, pin, sha, prs, hints, branchEvidence)
       : null;
     const attempt = candidate?.deferred ? null : candidate;
     if (candidate?.deferred) deferred.push(candidate.link);

@@ -108,20 +108,27 @@ interface Result {
 // Retain every bot match until the matched membership and immutable ID are checked.
 async function readRows(
   db: AppDbOrTx,
-  requests: readonly Request[],
+  requests: readonly Request[] | { batch: readonly RemoteRef[] },
   withDefaultRules: boolean,
   frozen?: { integrationId: string; deletionOwned: boolean },
   expected?: RemoteAnchor,
   requireIdentity = false,
 ) {
-  const values = sql.join(
-    requests.map((r, i) => {
-      const setup = "remoteId" in r ? null : repositoryCoordinates(r.repoUrl);
-      return sql`(${i}::int,${r.accountId}::text,${r.projectId}::text,${"remoteId" in r ? r.remoteId : null}::text,
+  // Large discovery batches have one bind, independent of participant
+  // count. Use the same candidate joins and ranking as individual reads.
+  const values =
+    "batch" in requests
+      ? sql`select (ord-1)::int,ref->>'accountId',ref->>'projectId',ref->>'remoteId',
+    null::text,null::text,null::text,null::text,null::text
+    from jsonb_array_elements(${JSON.stringify(requests.batch)}::jsonb) with ordinality as refs(ref,ord)`
+      : sql`VALUES ${sql.join(
+          requests.map((r, i) => {
+            const setup = "remoteId" in r ? null : repositoryCoordinates(r.repoUrl);
+            return sql`(${i}::int,${r.accountId}::text,${r.projectId}::text,${"remoteId" in r ? r.remoteId : null}::text,
  ${setup?.repoUrl ?? null}::text,${setup?.gitProvider ?? null}::text,${setup?.origin ?? null}::text,${setup?.repoUrlKey ?? null}::text,${"forgeRepoId" in r ? (r.forgeRepoId ?? null) : null}::text)`;
-    }),
-    sql`,`,
-  );
+          }),
+          sql`,`,
+        )}`;
   return (
     await db.execute<Row>(sql`
  WITH targets AS (
@@ -129,7 +136,7 @@ async function readRows(
  coalesce(r.git_provider,v.provider) provider,coalesce(r.origin,v.origin) origin,
  coalesce(r.repo_url_key,v.url_key) url_key,coalesce(r.forge_repo_id,v.pin) forge_repo_id,
  r.default_branch,r.webhook_bot_denied
- FROM (VALUES ${values}) v(idx,account_id,project_id,remote_id,url,provider,origin,url_key,pin)
+ FROM (${values}) v(idx,account_id,project_id,remote_id,url,provider,origin,url_key,pin)
  JOIN accounts a ON a.id=v.account_id AND (${frozen?.deletionOwned === true} OR a.deletion_started_at IS NULL)
  LEFT JOIN projects owner ON owner.id=v.project_id AND owner.account_id=v.account_id AND (${frozen?.deletionOwned === true} OR owner.canvas_deletion_started_at IS NULL)
  LEFT JOIN project_git_remotes r ON r.id=v.remote_id AND r.account_id=v.account_id AND r.project_id=owner.id AND r.state='attached' AND r.forge_repo_id IS NOT NULL ${requireIdentity ? sql`AND r.repository_conflict_revision IS NULL` : sql.empty()}
@@ -529,6 +536,27 @@ export async function observeRemoteAutomationAnchor(
 ): Promise<RemoteAnchor | null> {
   const [result] = await resolve(db, [ref], purpose);
   return result?.selection?.anchor ?? null;
+}
+
+/** Read-only discovery. Keep the selected installation permission snapshot
+ * in the same statement; dispatch still checks the locked authority. */
+export async function automationReaderBatch(db: AppDbOrTx, refs: readonly RemoteRef[]) {
+  if (!refs.length) return [];
+  const groups = refs.map((): Row[] => []);
+  for (const row of await readRows(db, { batch: refs }, false)) groups[row.idx]?.push(row);
+  return groups.map((rows) => {
+    const result = decide(rows, "automation");
+    const anchor = result?.selection?.anchor;
+    if (!anchor) return null;
+    return {
+      anchor,
+      nowMs: result.nowMs,
+      installation:
+        anchor.kind === "github_app"
+          ? rows.find((r) => r.integrationId === anchor.integrationId)?.config
+          : null,
+    };
+  });
 }
 
 export async function automationAnchors(tx: Tx, refs: readonly RemoteRef[]) {

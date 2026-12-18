@@ -1,3 +1,4 @@
+import { effectiveDueAtSql } from "@/server/db/effective-due";
 import { currentProof, proofOwners, episodes } from "./ci-gitlab";
 import { busy, machineTransaction, lockLiveProjects, retired } from "@/server/git/forge-recovery";
 import {
@@ -7,6 +8,7 @@ import {
   machineGrant,
   machineReceiptSchema,
   saveMachineReceipt,
+  needsMachineDelivery,
 } from "./machine-progress";
 import { lockPinnedCiProjection } from "./ci-handoff";
 import { and, arrayContains, eq, isNull, sql } from "drizzle-orm";
@@ -230,7 +232,7 @@ export const writeMachineCi: PinnedCiReceiptWriter = async (tx, receipt) => {
   return true;
 };
 
-function readWork(tx: Tx, id: string) {
+function readWork(tx: Tx, id: string, scheduled: boolean) {
   return tx
     .select({ delivery: work, inbox })
     .from(work)
@@ -238,15 +240,23 @@ function readWork(tx: Tx, id: string) {
     .where(
       and(
         eq(work.id, id),
+        eq(inbox.connectionKey, CI_KEY),
+        scheduled
+          ? and(
+              isNull(work.claimToken),
+              isNull(work.retryGaveUpAt),
+              sql`${work.dueAt} is not null and ${effectiveDueAtSql(work.dueAt, work.retryNotBefore)}<=statement_timestamp()`,
+            )
+          : undefined,
         eq(work.status, "pending"),
         sql`${inbox.accessTarget}#>>'{frozen,mode}'='pinned_machine'`,
       ),
     );
 }
 
-async function serve(db: AppDb, id: string, taskId: string) {
+async function serve(db: AppDb, id: string, taskId: string, scheduled: boolean) {
   const enqueue = machineTransaction(db, async (tx) => {
-    const [sample] = await readWork(tx, id);
+    const [sample] = await readWork(tx, id, scheduled);
     if (!sample) return null;
     const input = sample.inbox;
     const payload = forgeCiPayloadSchema.parse(input.payload);
@@ -315,7 +325,7 @@ async function serve(db: AppDb, id: string, taskId: string) {
       .from(heads)
       .where(eq(heads.id, mark.headStateId))
       .for("update", { noWait: true });
-    const [current] = await readWork(tx, id).for("update", { noWait: true });
+    const [current] = await readWork(tx, id, scheduled).for("update", { noWait: true });
     if (
       !current ||
       hashTaskStatePayload(input.accessTarget) !== hashTaskStatePayload(current.inbox.accessTarget)
@@ -435,7 +445,9 @@ async function serve(db: AppDb, id: string, taskId: string) {
         .select({ id: inbox.id })
         .from(inbox)
         .where(
-          sql`${inbox.accountId}=${input.accountId} AND ${inbox.accessTarget}#>'{frozen,recipients}' @> ${JSON.stringify([{ taskId, disposition: "pending" }])}::jsonb AND (${inbox.createdAt},${inbox.id}) < (${input.createdAt},${input.id}::uuid)`,
+          sql`${inbox.accountId}=${input.accountId}
+            AND ${inbox.accessTarget}#>'{frozen,recipients}' @> '[{"disposition":"pending"}]'::jsonb
+            AND ${inbox.accessTarget}#>'{frozen,recipients}' @> ${JSON.stringify([{ taskId, disposition: "pending" }])}::jsonb AND (${inbox.createdAt},${inbox.id}) < (${input.createdAt},${input.id}::uuid)`,
         )
         .limit(1);
       if (earlier) return null;
@@ -501,17 +513,29 @@ async function serve(db: AppDb, id: string, taskId: string) {
   return !!result;
 }
 
-export async function deliverMachineCi(db: AppDb, id: string) {
-  const [row] = await machineTransaction(db, (tx) => readWork(tx, id));
+export async function deliverMachineCi(db: AppDb, id: string, scheduled = false) {
+  const [row] = await machineTransaction(db, (tx) => readWork(tx, id, scheduled));
   if (!row) return 0;
   let count = 0;
   for (const recipient of machineReceiptSchema.parse(row.inbox.accessTarget.frozen).recipients)
     if (
       recipient.disposition === "pending" &&
       !recipient.inputId &&
-      (await serve(db, id, recipient.taskId))
+      (await serve(db, id, recipient.taskId, scheduled))
     )
       count++;
+  if (scheduled)
+    await machineTransaction(db, async (tx) => {
+      const [current] = await readWork(tx, id, scheduled).for("update", { noWait: true });
+      if (!current) return;
+      const m = machineReceiptSchema.parse(current.inbox.accessTarget.frozen);
+      if (needsMachineDelivery(m)) {
+        await tx
+          .update(work)
+          .set({ dueAt: sql`clock_timestamp()+interval '30 seconds'` })
+          .where(and(eq(work.id, id), sql`${work.dueAt}<=clock_timestamp()`));
+      } else await saveMachineReceipt(tx, current.inbox, current.delivery, m);
+    });
   return count;
 }
 

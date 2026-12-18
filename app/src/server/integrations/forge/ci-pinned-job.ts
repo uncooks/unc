@@ -74,6 +74,7 @@ import {
   StaleCiRead,
 } from "./ci-settle";
 
+type Preflight = "offline" | "access" | "refresh" | "rearm" | "claim" | "scheduled";
 const table = "forge_ci_head_states";
 export interface Claim {
   row: ForgeCiHeadState;
@@ -129,13 +130,7 @@ async function update(tx: Tx, id: string, fields: PgUpdateSetSource<typeof heads
 }
 
 /** Refresh before the generic blocked-work filter, including heads without a due date. */
-async function preflight(
-  tx: Tx,
-  id: string,
-  rearmOnly: boolean,
-  now?: Date,
-  refresh = false,
-): Promise<Claim | null> {
+async function preflight(tx: Tx, id: string, mode: Preflight, now?: Date): Promise<Claim | null> {
   const [sample] = await tx.select().from(heads).where(eq(heads.id, id));
   if (!sample) return null;
   await lockProjectCoverage(tx, sample.accountId, []);
@@ -145,15 +140,7 @@ async function preflight(
       ? (await lockedCiOwners(tx, sample, "retain")).liveWitness
       : false;
   const publish = await lockPinnedCiProjection(tx, [sample]);
-  const result = await schedule(
-    tx,
-    sample,
-    owners,
-    liveWitness || retained,
-    rearmOnly,
-    now,
-    refresh,
-  );
+  const result = await schedule(tx, sample, owners, liveWitness || retained, mode, now);
   await publish();
   return result;
 }
@@ -163,16 +150,16 @@ async function schedule(
   sample: ForgeCiHeadState,
   owners: PinnedOwner[],
   liveWitness: boolean,
-  rearmOnly: boolean,
-  now: Date | undefined,
-  refresh: boolean,
+  mode: Preflight,
+  now?: Date,
 ) {
+  const rearmOnly = mode !== "claim" && mode !== "scheduled";
   const { id } = sample;
   const [row] = await tx
     .select()
     .from(heads)
     .where(eq(heads.id, id))
-    .for("update", { skipLocked: true });
+    .for("update", mode === "access" ? { noWait: true } : { skipLocked: true });
   const at = await dueWorkTime(tx, now);
   if (
     !row ||
@@ -193,6 +180,7 @@ async function schedule(
       (!obsoleteClock &&
         row.pendingSince !== null &&
         at.getTime() >= row.pendingSince.getTime() + CI_PENDING_STALL_MS));
+  if (mode === "access" && blocked && stopped && !row.dueAt) return null;
   const interrupted =
     !stopped &&
     row.provider === "gitlab" &&
@@ -204,7 +192,7 @@ async function schedule(
     (row.terminalDemand || (await signedHints(tx, row)).length > 0);
   const outstanding =
     interrupted ||
-    (refresh &&
+    (mode === "refresh" &&
       !stopped &&
       !(
         restarting() &&
@@ -246,7 +234,7 @@ async function schedule(
     return null;
   }
   if (!liveWitness) {
-    if (restarting()) return null;
+    if (restarting() && mode !== "scheduled" && mode !== "offline") return null;
     await update(tx, id, {
       dueAt: null,
       eligibleCheckedAt: null,
@@ -324,7 +312,7 @@ async function schedule(
       : {}),
   });
   await gateForgeDueDemand(tx, table, id, undefined, undefined, undefined, operations);
-  if (row.dueAt || parked || outstanding || blocked) {
+  if (row.dueAt || parked || outstanding || blocked || (mode === "offline" && row.claimToken)) {
     const account = sql`${row.accountId}`;
     const required = row.provider === "gitlab" ? PINNED_GITLAB_CI : undefined;
     const wait = await tx.execute<{ held: boolean }>(
@@ -402,7 +390,12 @@ function bindCiClaim({ row, owners, fence }: Claim, phase: "reader" | "resume") 
   });
 }
 
-async function run(db: AppDb, claim: Claim, write: PinnedCiReceiptWriter): Promise<DueWorkOutcome> {
+async function run(
+  db: AppDb,
+  claim: Claim,
+  write: PinnedCiReceiptWriter,
+  scheduled = false,
+): Promise<DueWorkOutcome> {
   const { row, reader, owners, fence } = claim;
   bindCiClaim(claim, "reader");
   const client = () => pinnedCiProvider(db, reader, fence);
@@ -427,6 +420,16 @@ async function run(db: AppDb, claim: Claim, write: PinnedCiReceiptWriter): Promi
           const result = await settlePinnedCi(db, claim, read, client, write);
           read.retry?.();
           settlement.covered = result.covered;
+          // A covered poll still needs the safety read when a later webhook is lost.
+          if (
+            scheduled &&
+            result.covered &&
+            !("retryable" in result.next) &&
+            result.next.next === null &&
+            read.inventory.status === "ok"
+          ) {
+            return { ...result.next, next: new Date(+(await dueWorkTime(db)) + 30000) };
+          }
           return result.next;
         } catch (error) {
           if (error instanceof Error && isRuntimeAbsentError(error))
@@ -521,7 +524,7 @@ async function complete(
 ) {
   const { row, reader, fence } = claim;
   await lockProjectCoverage(tx, row.accountId, []);
-  if (await releaseCoveredRead(tx, claim, outcome)) return;
+  if (await releaseCoveredRead(tx, claim, outcome)) return true;
   // Successful operations can clear an external episode even on a retry-preserving
   // outcome. On authority loss, discard accounting and keep committed inventory and verdicts.
   try {
@@ -532,9 +535,9 @@ async function complete(
   }
   const publish = await lockPinnedCiProjection(tx, [row]);
   const [current] = await tx.select().from(heads).where(eq(heads.id, row.id)).for("update");
-  if (!current || current.claimToken !== row.claimToken) return;
+  if (!current || current.claimToken !== row.claimToken) return false;
   if (restarting() && (!current.claimUntil || current.claimUntil <= (await dueWorkTime(tx))))
-    return;
+    return false;
   const now = await dueWorkTime(tx);
   if (!isCurrentCiRead(current, row, now) || !isDeepStrictEqual(row.authority, current.authority)) {
     if (
@@ -554,11 +557,17 @@ async function complete(
       ...(!current.dueAt && !current.runtimeUnplaceableSince ? { dueAt: now } : {}),
     });
     await publish();
-    return;
+    return false;
   }
-  await completeDueRow(tx, { ...forgeCiColumns, id: row.id, token: row.claimToken ?? "", outcome });
+  const settled = await completeDueRow(tx, {
+    ...forgeCiColumns,
+    id: row.id,
+    token: row.claimToken ?? "",
+    outcome,
+  });
   if (current.runtimeUnplaceableSince) await update(tx, row.id, { dueAt: null });
   await publish();
+  return settled && ("retryable" in outcome || !outcome.preserveRetry);
 }
 
 async function restoreDemand(
@@ -603,18 +612,33 @@ async function restoreDemand(
 
 /** @public Disposable, exclusively owned lane. Not registered with the live scheduler. */
 export function pinnedCiJob(db: AppDb, write: PinnedCiReceiptWriter) {
+  async function finishClaim(claim: Claim, outcome: DueWorkOutcome) {
+    if (deferredRead.has(outcome)) {
+      await restoreDemand(db, claim, outcome);
+      return false;
+    }
+    return settleResponse(db, (tx) => complete(tx, claim, outcome));
+  }
   return {
-    refresh: (id: string) =>
-      machineTransaction(db, (tx) => preflight(tx, id, true, undefined, true)),
-    rearm: (id: string) => db.transaction((tx) => preflight(tx, id, true)),
+    refresh: (id: string) => machineTransaction(db, (tx) => preflight(tx, id, "refresh")),
+    rearm: (id: string) => db.transaction((tx) => preflight(tx, id, "rearm")),
+    access: (tx: Tx, id: string) => preflight(tx, id, "access"),
+    offline: (id: string) => machineTransaction(db, (tx) => preflight(tx, id, "offline")),
+    scheduledClaim: (id: string) => machineTransaction(db, (tx) => preflight(tx, id, "scheduled")),
     claim: (id: string, now?: Date) =>
-      machineTransaction(db, (tx) => preflight(tx, id, false, now)),
-    run: (claim: Claim) => run(db, claim, write),
+      machineTransaction(db, (tx) => preflight(tx, id, "claim", now)),
+    run: (claim: Claim, scheduled = false) => run(db, claim, write, scheduled),
+    scheduledComplete: finishClaim,
     async complete(claim: Claim, outcome: DueWorkOutcome, group?: RecoveryGroup) {
-      if (deferredRead.has(outcome)) return restoreDemand(db, claim, outcome);
-      const finish = (tx: Tx) => complete(tx, claim, outcome);
-      if (!group || restarting() || coveredReads.get(outcome) !== claim)
-        return settleResponse(db, finish);
+      if (
+        deferredRead.has(outcome) ||
+        !group ||
+        restarting() ||
+        coveredReads.get(outcome) !== claim
+      ) {
+        await finishClaim(claim, outcome);
+        return;
+      }
 
       // Ordinary polling owns the first attempt. On contention the pass keeps
       // the committed response and joins its lease-fenced release after deliveries.
@@ -622,14 +646,14 @@ export function pinnedCiJob(db: AppDb, write: PinnedCiReceiptWriter) {
         await withExpectedLockContention(() =>
           db.transaction(async (tx) => {
             await boundWait(tx);
-            await finish(tx);
+            await complete(tx, claim, outcome);
           }),
         );
       } catch (error) {
         if (!busy(error)) throw error;
-        await restartItem(() => {
+        await restartItem(async () => {
           bindCiClaim(claim, "resume");
-          return settleResponse(db, (tx) => complete(tx, claim, outcome, "resume"));
+          await settleResponse(db, (tx) => complete(tx, claim, outcome, "resume"));
         }, group);
       }
     },
