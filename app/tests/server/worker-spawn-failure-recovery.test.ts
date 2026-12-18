@@ -1,5 +1,11 @@
+import { RuntimeGitProvider } from "@/server/git/provider";
+import {
+  fixtureGitProbe,
+  seedVerifiedGitTaskAgents,
+  FIXTURE_GIT_ROUTE,
+} from "../helpers/verified-git-execution";
 import { setRuntimeStateStream } from "../helpers/runtime-fixtures";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import {
   agents,
@@ -89,6 +95,11 @@ async function connectedWorkerTask() {
     workerState: "unknown",
     coordinatorState: "idle",
   });
+  await seedVerifiedGitTaskAgents(db, s);
+  const probe = vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(fixtureGitProbe);
+  onTestFinished(() => {
+    probe.mockRestore();
+  });
   if (!s.worker) throw new Error("Worker missing");
   const workerId = s.worker.id;
   const { runtimeId } = await createTestRuntime(db, {
@@ -145,6 +156,20 @@ async function failedWorker(errorClass: "permanent" | null = "permanent") {
   await handleRuntimeSignal(signal, context);
   return { ...s, workerId, runtimeId, assignment, signal, context };
 }
+
+it("refuses an unknown historical Git execution without granting a current identity", async () => {
+  const s = await scaffoldTask(db, { withWorker: true, workerState: "unknown" });
+  if (!s.worker) throw new Error("Worker missing");
+  const { resolveStoredAgentExecutionTarget } =
+    await import("@/server/engine/agent-execution-repo");
+  const worker = await agent(s.worker.id);
+  expect(worker.executionRepo).toBeNull();
+  await expect(resolveStoredAgentExecutionTarget(db, worker)).rejects.toThrow(
+    "Historical Git execution has no frozen repository identity",
+  );
+  expect((await agent(worker.id)).executionRepo).toBeNull();
+  expect(workerSpawns(worker.id)).toHaveLength(0);
+});
 
 describe("terminal worker spawn failure", () => {
   it("retains the assignment through automatic sweeps and launches once on Start", async () => {
@@ -310,6 +335,7 @@ describe("a code project that lost its connection", () => {
       integrationId,
       accountId: s.accountId,
       repoUrl: "https://github.com/o/r",
+      forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
     });
     await db.delete(secrets).where(eq(secrets.scopeId, s.projectId));
     const [covered] = await db
