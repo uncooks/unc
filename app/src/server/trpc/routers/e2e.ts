@@ -1,7 +1,7 @@
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
 import { MAX_RUNTIME_AGENTS } from "@/lib/runtime-limits";
 import { releaseApprovedPlan as releaseApprovedPlanInternal } from "@/server/engine/plan";
-import { e2eFixturesEnabled } from "@/lib/e2e-mode";
+import { e2eFixturesEnabled, repositoryCutoverFixture } from "@/lib/e2e-mode";
 import { forgeAutomationChoicesSchema } from "@/lib/forge-automation";
 import { computeLast4, gitTransportTokenBinding, sealSecret } from "@/lib/sealed-secret";
 import { executionPolicyFields, withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -180,6 +180,7 @@ import {
   gitPushRequestOrigins,
   gitPushRequests,
   hardDeletionRequests,
+  accounts,
   invitations,
   members,
   memories,
@@ -188,6 +189,7 @@ import {
   planApprovalEnum,
   plans,
   projectHookCleanups,
+  projectWebhookRegistrations,
   projectGitRemotes,
   projectIntegrations,
   projects,
@@ -244,7 +246,6 @@ import {
 } from "@/server/engine/events";
 import {
   createHardDeletionCompletionJob,
-  hardDeletionRequestColumns,
   requestHardDeletion,
 } from "@/server/engine/hard-deletion";
 import { sweepIdleAgentProcesses } from "@/server/engine/idle-agent-park";
@@ -332,7 +333,7 @@ import { memoryKindNameSchema } from "@/server/mcp/memory-schemas";
 import { getTaskEntityStore } from "@/server/process-task-entity-store";
 import { hasRuntimeDueWork, isRuntimeQuiet, markRuntimeIdleIfQuiet } from "@/server/runtime/idle";
 import { runtimeAdapterTypeSchema } from "@/server/runtime/protocol";
-import { claimDueRows, completeDueRow, dueWorkOutcome } from "@/server/scheduler/due-work";
+import { completeDueRow, dueWorkOutcome } from "@/server/scheduler/due-work";
 import { conversationRetentionColumns } from "@/server/scheduler/due-work-jobs";
 import { armTaskQuiescence } from "@/server/scheduler/due-work-producers";
 import { abandonBlob, lockPendingBlob, publishBlob } from "@/server/storage/blobs";
@@ -350,6 +351,7 @@ import { resolveTaskState } from "@/server/task-state/resolve";
 import type { Tx } from "@/server/task-state/tx";
 import {
   assertAdminOfAccount,
+  assertOwnerOfAccount,
   assertExplicitRuntimeEligible,
   assertMemberOfAccount,
   getProjectForUser,
@@ -8490,11 +8492,16 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         accountId: z.string().min(1),
         projectId: z.string().min(1),
         leaseId: z.string().min(1),
+        accountDeletion: z.literal(true).optional(),
       }),
     )
     .mutation(async ({ ctx, input }) => {
       assertBehavioralE2eGate();
       await e2eAccountProject(ctx.db, ctx.session.user.id, input);
+      if (input.accountDeletion) {
+        if (!repositoryCutoverFixture()) fixtureBadRequest("Not a cutover fixture");
+        await assertOwnerOfAccount(ctx.db, ctx.session.user.id, input.accountId);
+      }
       const released = await ctx.db
         .update(projectHookCleanups)
         .set({ providerDispatchLeaseUntil: sql`clock_timestamp() - interval '1 second'` })
@@ -8511,7 +8518,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         .set({ dueAt: sql`clock_timestamp()`, retryNotBefore: null })
         .where(
           and(
-            eq(hardDeletionRequests.id, input.projectId),
+            eq(hardDeletionRequests.id, input.accountDeletion ? input.accountId : input.projectId),
             isNull(hardDeletionRequests.blockedReason),
           ),
         );
@@ -8571,38 +8578,104 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       await publishProjectListChanged(ctx.db, input.accountId);
       return { seeded: true };
     }),
-  /** Run one due `hard-deletion-completion` attempt for a project's pending deletion. */
+  // Advance only the residual dispatch lease of an acknowledged fixture operation.
+  runRemoteCleanup: protectedProcedure
+    .input(
+      z.strictObject({
+        accountId: z.string().min(1),
+        projectId: z.string().min(1),
+        remoteId: z.string().min(1),
+        phase: z.enum(["registered", "retiring"]),
+      }),
+    )
+    .mutation(async ({ ctx, input }): Promise<void> => {
+      if (!repositoryCutoverFixture()) fixtureBadRequest("Not a cutover fixture");
+      await e2eAccountProject(ctx.db, ctx.session.user.id, input);
+      const expired = sql`clock_timestamp() - interval '1 millisecond'`;
+      if (input.phase === "registered") {
+        const attempts = projectWebhookRegistrations;
+        const released = await ctx.db
+          .update(attempts)
+          .set({ providerDispatchLeaseUntil: expired })
+          .where(
+            and(
+              eq(attempts.projectId, input.projectId),
+              eq(attempts.remoteId, input.remoteId),
+              eq(attempts.state, "retired"),
+              isNotNull(attempts.webhookId),
+            ),
+          )
+          .returning({ id: attempts.id });
+        if (!released.length) fixtureBadRequest("Expected retired registration");
+        return;
+      }
+      const { repositoryFixtureRoot } = await import("../repository-root");
+      const job = repositoryFixtureRoot(ctx.db).automation.jobs.cleanup;
+      const { claimRemoteHookCleanups } = await import("@/server/git/remote-hook-jobs");
+      const [item] = await claimRemoteHookCleanups(ctx.db, { limit: 1, target: input });
+      if (!item) fixtureBadRequest("Expected retiring hook");
+      await job.complete(item, await job.run(item));
+      const rows = await ctx.db
+        .update(projectHookCleanups)
+        .set({ providerDispatchLeaseUntil: expired })
+        .where(
+          and(
+            eq(projectHookCleanups.id, item.row.id),
+            eq(projectHookCleanups.outcome, "deleted"),
+            isNotNull(projectHookCleanups.completedAt),
+          ),
+        )
+        .returning({ id: projectHookCleanups.id });
+      if (!rows.length) fixtureBadRequest("Expected confirmed hook cleanup");
+    }),
+
+  /** Drive one due deletion on the same binding as its requesting router. */
   runProjectDeletionCompletion: protectedProcedure
-    .input(z.strictObject({ accountId: z.string().min(1), projectId: z.string().min(1) }))
-    .mutation(async ({ ctx, input }) => {
+    .input(
+      z.union([
+        z.strictObject({ accountId: z.string().min(1), projectId: z.string().min(1) }),
+        z.strictObject({ accountId: z.string().min(1), accountDeletion: z.literal(true) }),
+      ]),
+    )
+    .mutation(async ({ ctx, input }): Promise<{ ran: boolean; deleted: boolean }> => {
       assertBehavioralE2eGate();
-      await assertAdminOfAccount(ctx.db, ctx.session.user.id, input.accountId);
-      const [existing] = await ctx.db
-        .select({ accountId: projects.accountId })
-        .from(projects)
-        .where(eq(projects.id, input.projectId));
-      // A deletion that already completed has nothing left to run.
-      if (!existing) return { ran: false, deleted: true };
-      if (existing.accountId !== input.accountId)
-        throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
-      const job = createHardDeletionCompletionJob(ctx.db);
-      const [row] = await claimDueRows(ctx.db, {
-        ...hardDeletionRequestColumns,
+      const cutover = repositoryCutoverFixture();
+      const accountDeletion = "accountDeletion" in input;
+      if (accountDeletion) {
+        if (!cutover) fixtureBadRequest("Not a cutover fixture");
+        await assertOwnerOfAccount(ctx.db, ctx.session.user.id, input.accountId);
+      } else {
+        await assertAdminOfAccount(ctx.db, ctx.session.user.id, input.accountId);
+        const [existing] = await ctx.db
+          .select({ accountId: projects.accountId })
+          .from(projects)
+          .where(eq(projects.id, input.projectId));
+        if (!existing) return { ran: false, deleted: true };
+        if (existing.accountId !== input.accountId)
+          throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
+      }
+      const job = cutover
+        ? (await import("../repository-root")).repositoryFixtureRoot(ctx.db).automation.jobs
+            .deletion
+        : createHardDeletionCompletionJob(ctx.db);
+      const [item] = await job.claim(ctx.db, {
         limit: 1,
-        leaseMs: 300_000,
-        extraPredicate: and(
-          eq(hardDeletionRequests.id, input.projectId),
-          isNull(hardDeletionRequests.blockedReason),
-        ),
+        target: accountDeletion
+          ? { kind: "account", accountId: input.accountId }
+          : { kind: "project", accountId: input.accountId, projectId: input.projectId },
       });
-      if (row) {
-        const item = { row };
-        await job.complete(item, await job.run(item));
+      if (item) await job.complete(item, await job.run(item));
+      if (accountDeletion) {
+        const [account] = await ctx.db
+          .select({ id: accounts.id })
+          .from(accounts)
+          .where(eq(accounts.id, input.accountId));
+        return { ran: item !== undefined, deleted: !account };
       }
       const [project] = await ctx.db
         .select({ id: projects.id })
         .from(projects)
         .where(eq(projects.id, input.projectId));
-      return { ran: row !== undefined, deleted: !project };
+      return { ran: item !== undefined, deleted: !project };
     }),
 });

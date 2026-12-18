@@ -32,7 +32,7 @@ import {
   type TelemetryRunOptions,
 } from "@/server/telemetry/schedule";
 import { createAccountKeyResealJob } from "@/server/engine/account-key-reseal";
-import { e2eFixturesEnabled } from "@/lib/e2e-mode";
+import { e2eFixturesEnabled, repositoryCutoverFixture } from "@/lib/e2e-mode";
 import { isRetryEnabledSql, quotaAutoResumeForProjectSql } from "@/server/db/agent-retry";
 import type { AppDb } from "@/server/db/client";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -1623,7 +1623,9 @@ export function registerSchedulerDueWorkJobs(
     registerDueWorkJob(createGithubAppCutoverConsumerJob(db)),
     registerDueWorkJob(createProjectHookReconcileJob(db)),
     registerDueWorkJob(createProjectHookCleanupJob(db)),
-    registerDueWorkJob(createHardDeletionCompletionJob(db)),
+    ...(repositoryCutoverFixture()
+      ? []
+      : [registerDueWorkJob(createHardDeletionCompletionJob(db))]),
     registerDueWorkPassJob(createGitlabBotChangeConsumerJob(db)),
     registerDueWorkJob(createProjectWebhookReconcileJob(db)),
     registerDueWorkJob({
