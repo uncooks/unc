@@ -109,7 +109,7 @@ import {
   resolveGeneralTaskKindForWorkflow,
 } from "@/server/engine/workflow-kind";
 
-import { loadAgentRoleName } from "@/server/mcp/session";
+import { loadAgentRoleDescription } from "@/server/mcp/session";
 
 import { codeDeliverableNotReady, defaultTaskDeliverable } from "@/server/engine/repo";
 
@@ -587,8 +587,8 @@ export function registerCoordinatorTools(
     "get_agent",
     {
       description:
-        "Get an agent's current state, role, worktree, branch, context percentage, and completed compaction count when known",
-      inputSchema: { agent_id: z.string().describe("Agent id") },
+        "Get an agent's current state, role description, worktree, branch, context percentage, and completed compaction count when known",
+      inputSchema: { agent_id: z.string().describe("Agent wire name") },
     },
     async ({ agent_id }) =>
       runTool("get_agent", { agent_id }, async () => {
@@ -596,11 +596,11 @@ export function registerCoordinatorTools(
         const rows = await db.select().from(agents).where(eq(agents.id, numericId)).limit(1);
         const a = rows[0];
         if (a?.taskId !== session.taskId) throw new McpToolError("agent not found");
-        const rn = await loadAgentRoleName(db, a.roleId);
+        const description = await loadAgentRoleDescription(db, a.roleId);
         const contextByAgent = await loadContextUsageMap(db, session.taskId);
         return {
           agent_id: a.wireName,
-          role: rn,
+          description,
           state: presentedAgentState(a),
           worktree_path: a.worktreePath,
           branch_name: a.branchName,
@@ -613,7 +613,7 @@ export function registerCoordinatorTools(
     "list_agents",
     {
       description:
-        "List all agents on this task with their states, roles, context percentage, and completed compaction count. Prefer workers with fewer compactions and context headroom. A stopped worker takes work again through assign, ask_agent, or as a fork_agent source. add_worker always creates new instances.",
+        "List all agents on this task by wire name with their states, context percentage, completed compaction count and role description. Prefer workers with fewer compactions and context headroom. A stopped worker takes work again through assign, ask_agent, or as a fork_agent source. add_worker always creates new instances.",
       inputSchema: {},
     },
     async () =>
@@ -624,9 +624,9 @@ export function registerCoordinatorTools(
         for (const a of rows) {
           out.push({
             agent_id: a.wireName,
-            role: await loadAgentRoleName(db, a.roleId),
             state: presentedAgentState(a),
             ...contextUsageFields(contextByAgent.get(a.id)),
+            description: await loadAgentRoleDescription(db, a.roleId),
           });
         }
         return { agents: out };
@@ -1548,10 +1548,12 @@ export function registerCoordinatorTools(
       session.source === "runtime"
         ? z
             .strictObject({
-              role: z
+              agent_id: z
                 .string()
                 .min(1)
-                .describe("Role slug to instantiate, as shown by list_agents (e.g. dev)"),
+                .describe(
+                  "Wire name of a worker on this task, as shown by list_agents (e.g. dev); the new workers take its role",
+                ),
               n: z.number().int().min(1).max(8).describe("Number of fresh worker instances to add"),
               assignments: z.array(z.string().min(1).max(32768)).min(1).max(8).optional(),
               assignment_paths: z.array(agentFilePathInputSchema).min(1).max(8).optional(),
@@ -1561,10 +1563,12 @@ export function registerCoordinatorTools(
               "Exactly one of assignments or assignment_paths is required",
             )
         : z.strictObject({
-            role: z
+            agent_id: z
               .string()
               .min(1)
-              .describe("Role slug to instantiate, as shown by list_agents (e.g. dev)"),
+              .describe(
+                "Wire name of a worker on this task, as shown by list_agents (e.g. dev); the new workers take its role",
+              ),
             n: z.number().int().min(1).max(8).describe("Number of fresh worker instances to add"),
             assignments: z
               .array(z.string().min(1).max(32768))
@@ -1576,17 +1580,17 @@ export function registerCoordinatorTools(
       "add_worker",
       {
         description:
-          "Add N new worker instances of a role, each with a CLEAN context (new session, no inherited conversation), its own branch and assignment. Never reuses or revives stopped agents; use assign, ask_agent, or fork_agent with a stopped source to recover one. Accepts workflow worker roles and non-validator worker roles already on this task, including user-added roles. Use this for self-contained work that does not need an existing agent's context; fork_agent inherits the source conversation. Role is selected by slug; other instances keep running. A spawned entry commits the row, assignment and durable spawn owner, dispatched after commit and retried by the sweeper if needed. A failed entry commits nothing for that worker; error says why.",
+          "Add N new workers of an existing worker's role, each with a CLEAN context (new session, no inherited conversation), its own branch and assignment. Never reuses or revives stopped agents; use assign, ask_agent, or fork_agent with a stopped source to recover one. agent_id names any worker on this task, user-added ones included; the coordinator and validators are refused. Use this for self-contained work that does not need an existing agent's context; fork_agent inherits the source conversation. The named worker and other instances keep running. A spawned entry commits the row, assignment and durable spawn owner, dispatched after commit and retried by the sweeper if needed. A failed entry commits nothing for that worker; error says why.",
         inputSchema: addWorkerInputSchema,
       },
       async (rawInput: {
-        role: string;
+        agent_id: string;
         n: number;
         assignments?: string[];
         assignment_paths?: string[];
       }) => {
         const input = {
-          role: rawInput.role,
+          agent_id: rawInput.agent_id,
           n: rawInput.n,
           assignments: [
             ...requireInlineInput(

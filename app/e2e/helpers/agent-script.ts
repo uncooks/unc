@@ -212,7 +212,7 @@ export const asksUser = (input: { content: string; choices?: string[] }): Script
   step("asksUser", input);
 export const asksAgent = (input: { worker: string; content: string }): ScriptStep =>
   step("asksAgent", input);
-export const addsWorker = (input: { role: string; assignments: string[] }): ScriptStep =>
+export const addsWorker = (input: { agentId: string; assignments: string[] }): ScriptStep =>
   step("addsWorker", input);
 export const assigns = (input: { worker: string; content: string }): ScriptStep =>
   step("assigns", input);

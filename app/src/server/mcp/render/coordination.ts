@@ -68,30 +68,23 @@ const spawn: ToolRenderer = (data) => {
 export const coordinationRenderers: ToolRenderers = {
   list_agents: (data) =>
     list(
-      objects(object(data).agents).map((a) => {
-        const role = text(a.role) ?? "";
-        const slug = role
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/gu, "_")
-          .replace(/^_|_$/gu, "");
-        const wire = text(a.agent_id) ?? "";
-        const suffix = wire.startsWith(`${slug}_`) ? wire.slice(slug.length + 1) : "";
-        const derivable = wire === slug || /^\d+$/u.test(suffix);
-        return row(
-          derivable ? wire : `${wire} (${slug})`,
+      objects(object(data).agents).map((a) =>
+        row(
+          text(a.agent_id),
           text(a.state),
           a.context_pct != null ? `context ${label(a.context_pct)}%` : undefined,
           typeof a.compactions === "number" && a.compactions > 0
             ? `${String(a.compactions)} ${a.compactions === 1 ? "compaction" : "compactions"}`
             : undefined,
-        );
-      }),
+          text(a.description),
+        ),
+      ),
     ),
   get_agent: (data) => {
     const d = object(data);
     return renderGeneric({
       agent: d.agent_id ?? null,
-      role: d.role ?? null,
+      description: d.description ?? null,
       state: d.state ?? null,
       worktree: text(d.worktree_path) === "" ? null : (d.worktree_path ?? null),
       branch: text(d.branch_name) === "" ? null : (d.branch_name ?? null),

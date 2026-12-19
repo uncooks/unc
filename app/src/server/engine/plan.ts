@@ -29,6 +29,8 @@ import { isRevivableStoppedAgent } from "./todo-target-revival";
 import { forkSourceOwnerValid, type ForkSourceOwner } from "./fork-source-owner";
 import { planGateDecision } from "@/server/engine/auto-validation";
 import { regionCommentLines } from "@/lib/region-comment-lines";
+import { COORDINATOR_WIRE_NAME } from "@/lib/task-status-agent";
+import { roleAgentWireName, roleSlug } from "@/server/ids/wire";
 import {
   PLAN_VALIDATION_INSTRUCTION,
   PLAN_APPROVED,
@@ -772,34 +774,21 @@ export async function preCreateWorkflowAgents(
     )
     .where(eq(workflowRoles.workflowId, wf.id));
   const existingRoles = new Set(wrRows.filter((row) => row.hasExisting).map((row) => row.roleId));
-  // Count how many times each roleId appears in this workflow to determine instance naming
-  const roleCounts = new Map<string, number>();
-  for (const wr of wrRows) {
-    roleCounts.set(wr.roleId, (roleCounts.get(wr.roleId) ?? 0) + 1);
-  }
 
   // Precedence is task override → workflow override → role default. The task
   // setup view owns the first layer; workflow settings owns the reusable
   // middle layer shared by every task using this workflow.
   const overrides = task.workerAgentOverrides ?? null;
 
-  // Track instance index per roleId as we insert
-  const roleInstanceCounter = new Map<string, number>();
   let createdAgent = false;
 
+  // A workflow lists each role once (`workflow_roles` primary key), so every
+  // precreated agent is its role's first: the bare slug.
   for (const wr of wrRows) {
     if (existingRoles.has(wr.roleId)) continue;
     const role = wr.role;
-
-    const totalInstances = roleCounts.get(wr.roleId) ?? 1;
-    const instanceIndex = (roleInstanceCounter.get(wr.roleId) ?? 0) + 1;
-    roleInstanceCounter.set(wr.roleId, instanceIndex);
-
-    const roleSlug = role.name
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "_")
-      .replace(/^_|_$/g, "");
-    const wireName = totalInstances === 1 ? roleSlug : `${roleSlug}_${String(instanceIndex)}`;
+    const instanceIndex = 1;
+    const wireName = roleAgentWireName(roleSlug(role.name), instanceIndex);
     const executionTarget = resolvePreparedNewAgentExecutionTarget({
       project: wr.project,
       scopeProjectId: role.scopeProjectId,
@@ -1333,7 +1322,6 @@ async function prepareForks(
     .where(and(eq(agents.taskId, session.taskId), eq(agents.roleId, source.roleId)));
   const base = maxRows[0]?.base ?? 0;
 
-  // Derive roleSlug exactly like preCreateWorkflowAgents
   const roleRows = await db.select().from(roles).where(eq(roles.id, source.roleId)).limit(1);
   const role = roleRows[0];
   if (!role) throw new McpToolError("source role not found");
@@ -1344,10 +1332,7 @@ async function prepareForks(
       taskId: task.id,
       agent: source,
     });
-  const roleSlug = role.name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_|_$/g, "");
+  const forkSlug = roleSlug(role.name);
   const sourceExecution = await resolveStoredAgentExecutionTarget(db, source);
 
   // Claude writes the copied transcript under an id we choose, so its fork
@@ -1362,7 +1347,7 @@ async function prepareForks(
   const forkMeta: { wireName: string; instanceIndex: number; sessionId: string | null }[] = [];
   for (let i = 1; i <= input.n; i++) {
     forkMeta.push({
-      wireName: `${roleSlug}_${String(base + i)}`,
+      wireName: roleAgentWireName(forkSlug, base + i),
       instanceIndex: base + i,
       sessionId: adapterType === "claude" ? crypto.randomUUID() : null,
     });
@@ -2169,7 +2154,7 @@ async function addWorkerForContext(
   db: AppDb,
   context: AddWorkerContext,
   input: {
-    role: string;
+    agent_id: string;
     n: number;
     assignments: string[];
   },
@@ -2190,9 +2175,6 @@ async function addWorkerForContext(
       throw new McpToolError("each assignment must be a non-empty string");
     }
   }
-  if (input.role.trim().length === 0) {
-    throw new McpToolError("role must be a non-empty string");
-  }
 
   // Load task + workflow + project
   const taskRows = await db.select().from(tasks).where(eq(tasks.id, context.taskId)).limit(1);
@@ -2212,45 +2194,28 @@ async function addWorkerForContext(
   const proj = projRows[0];
   if (!proj) throw new McpToolError("project not found");
 
-  // Resolve role slug → worker role (exclude coordinator + manager roles).
-  // Normalize the requested role through the SAME slugify the role names use, so
-  // a display name ("Code Reviewer") or already-sluggified input both match.
-  const slugify = (name: string): string =>
-    name
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "_")
-      .replace(/^_|_$/g, "");
-  const requestedSlug = slugify(input.role);
-
-  const wrRows = await db
-    .select({ roleId: workflowRoles.roleId })
-    .from(workflowRoles)
-    .where(eq(workflowRoles.workflowId, wf.id));
-
-  let matched: typeof roles.$inferSelect | undefined;
-  const availableSlugs: string[] = [];
-  const taskRoleRows = await db
-    .select({ roleId: agents.roleId })
+  // The new workers take the role of a worker agent already on the task: every
+  // workflow worker role is precreated and every user-added role joins as a row.
+  const sourceAgentId = await resolveTaskAgentIdFromHandle(db, context.taskId, input.agent_id);
+  const [source] = await db
+    .select({ wireName: agents.wireName, role: roles })
     .from(agents)
-    .where(eq(agents.taskId, context.taskId));
-  const candidateRoleIds = new Set([...wrRows, ...taskRoleRows].map((row) => row.roleId));
-  for (const roleId of candidateRoleIds) {
-    if (roleId === wf.coordinatorRoleId) continue;
-    if (roleId === proj.managerRoleId) continue;
-    const roleRow = await db.select().from(roles).where(eq(roles.id, roleId)).limit(1);
-    const role = roleRow[0];
-    if (!role || role.isValidator) continue;
-    const slug = slugify(role.name);
-    availableSlugs.push(slug);
-    if (slug === requestedSlug) matched = role;
-  }
-  if (!matched) {
+    .innerJoin(roles, eq(roles.id, agents.roleId))
+    .where(eq(agents.id, sourceAgentId))
+    .limit(1);
+  if (!source) throw new McpToolError("agent not found");
+  const workerRole = source.role;
+  if (
+    source.wireName === COORDINATOR_WIRE_NAME ||
+    workerRole.id === wf.coordinatorRoleId ||
+    workerRole.id === proj.managerRoleId ||
+    workerRole.isValidator
+  ) {
     throw new McpToolError(
-      `no worker role "${requestedSlug}" on this task — available: ${availableSlugs.join(", ") || "(none)"}`,
+      `@${source.wireName} is not a worker; add_worker takes a worker's wire name`,
     );
   }
-  const workerRole = matched;
-  const roleSlug = slugify(workerRole.name);
+  const workerSlug = roleSlug(workerRole.name);
   const workerAgentConfig = resolveWorkerAgentConfig(
     task.workerAgentOverrides,
     wf.agentOverrides,
@@ -2327,7 +2292,7 @@ async function addWorkerForContext(
         if (refusal !== null) throw new McpToolError(refusal);
       }
       for (let i = 0; i < input.n; i++) {
-        let wireName = roleSlug;
+        let wireName = workerSlug;
         const assignmentText = input.assignments[i];
         if (assignmentText === undefined) throw new McpToolError("internal: assignment missing");
         try {
@@ -2359,7 +2324,7 @@ async function addWorkerForContext(
                 .from(agents)
                 .where(and(eq(agents.taskId, context.taskId), eq(agents.roleId, workerRole.id)));
               const instanceIndex = (maxRow?.base ?? 0) + 1;
-              wireName = instanceIndex === 1 ? roleSlug : `${roleSlug}_${String(instanceIndex)}`;
+              wireName = roleAgentWireName(workerSlug, instanceIndex);
               await insertWorkerRow(sp, { wireName, instanceIndex });
               // Standard assignment — identical to a general worker (assignment
               // todo + formatAssignmentLine payload, via deliverOrQueueToAgent).
@@ -2404,7 +2369,7 @@ async function addWorkerForContext(
 export async function mcpAddWorker(
   db: AppDb,
   session: ResolvedMcpSession,
-  input: { role: string; n: number; assignments: string[] },
+  input: { agent_id: string; n: number; assignments: string[] },
 ) {
   if (session.role !== "coordinator") throw new McpToolError("coordinator only");
   return addWorkerForContext(

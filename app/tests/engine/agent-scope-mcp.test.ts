@@ -370,6 +370,7 @@ describe("prompt inputs follow the snapshot, not the role", () => {
     await db.update(roles).set({ scopeProjectId: otherId }).where(eq(roles.id, s.workerRoleId));
 
     const prompt = await buildInitialPrompt(db, {
+      wireName: "worker",
       taskId: s.taskId,
       projectId: s.projectId,
       roleId: s.workerRoleId,
@@ -395,6 +396,7 @@ describe("prompt inputs follow the snapshot, not the role", () => {
     await db.update(roles).set({ scopeProjectId: movedId }).where(eq(roles.id, s.workerRoleId));
 
     const prompt = await buildInitialPrompt(db, {
+      wireName: "worker",
       taskId: s.taskId,
       projectId: s.projectId,
       roleId: s.workerRoleId,

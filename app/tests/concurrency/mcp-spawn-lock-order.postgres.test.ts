@@ -323,7 +323,10 @@ describePostgres("MCP mutation fence and spawn lock order", () => {
 
       await holder.query("BEGIN");
       await holder.query("SELECT id FROM runtimes WHERE id = $1 FOR SHARE", [f.runtimeId]);
-      const pending = addWorker({ role: "dev", n: 2, assignments: ["first", "second"] }, extra());
+      const pending = addWorker(
+        { agent_id: "worker", n: 2, assignments: ["first", "second"] },
+        extra(),
+      );
       try {
         expect(await env.waitUntilBlocked(actor)).toContain(holder.pid);
 
@@ -391,7 +394,7 @@ describePostgres("MCP mutation fence and spawn lock order", () => {
       }
       return acceptRuntimeCommand(...args);
     });
-    const pending = addWorker({ role: "dev", n: 1, assignments: ["work"] }, extra());
+    const pending = addWorker({ agent_id: "worker", n: 1, assignments: ["work"] }, extra());
     const settled = Promise.allSettled([pending]);
     try {
       await intercepted.wait;
@@ -413,7 +416,7 @@ describePostgres("MCP mutation fence and spawn lock order", () => {
     const addWorker = handler(coordinatorHandlers(f.session), "add_worker");
     vi.mocked(sendRuntimeCommand).mockRejectedValueOnce(new Error("runtime socket closed"));
 
-    const result = await addWorker({ role: "dev", n: 1, assignments: ["only"] }, extra());
+    const result = await addWorker({ agent_id: "worker", n: 1, assignments: ["only"] }, extra());
     expect(result.isError).toBeUndefined();
     expect(parseResult(result)).toEqual({ workers: [{ agent_id: "dev_2", status: "spawned" }] });
     const [row] = await newWorkers(f.s.taskId);
@@ -457,7 +460,10 @@ describePostgres("MCP mutation fence and spawn lock order", () => {
     for (const taskStatus of ["completed", "review"] as const) {
       const f = await fixture({ taskStatus, workerState: "idle" });
       const addWorker = handler(coordinatorHandlers(f.session), "add_worker");
-      const result = await addWorker({ role: "dev", n: 2, assignments: ["a", "b"] }, extra());
+      const result = await addWorker(
+        { agent_id: "worker", n: 2, assignments: ["a", "b"] },
+        extra(),
+      );
       expect(result.isError).toBeUndefined();
       expect(parseResult(result)).toEqual({
         workers: [
@@ -503,7 +509,7 @@ describePostgres("MCP mutation fence and spawn lock order", () => {
       return original(...args);
     });
 
-    const result = await addWorker({ role: "dev", n: 2, assignments: ["a", "b"] }, extra());
+    const result = await addWorker({ agent_id: "worker", n: 2, assignments: ["a", "b"] }, extra());
     expect(result.isError).toBeUndefined();
     const workers = parseResult(result).workers as { agent_id: string; status: string }[];
     expect(workers.map((worker) => worker.status)).toEqual(["spawned", "failed"]);

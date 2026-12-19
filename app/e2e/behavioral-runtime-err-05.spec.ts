@@ -61,7 +61,7 @@ test("ERR-05 Nudge loops", async ({ page }, info) => {
         .turn(submitsPlan("# Plan\n\nExercise worker and coordinator loop budgets."))
         .on(
           PLAN_APPROVED,
-          addsWorker({ role: "Dev", assignments: ["err-05-original"] }),
+          addsWorker({ agentId: "dev", assignments: ["err-05-original"] }),
           responds("Assigned."),
         )
         .on(NOTICE, responds("Worker loop recorded."))

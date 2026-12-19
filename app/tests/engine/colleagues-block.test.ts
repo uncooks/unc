@@ -14,7 +14,7 @@ beforeEach(() => {
 });
 
 describe("colleagues block format with wire_name", () => {
-  it("formats colleagues block with [wire_name] @role (description) format", async () => {
+  it("formats colleagues block as @wire_name (description) rows", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const accountId = ulid();
@@ -118,9 +118,11 @@ describe("colleagues block format with wire_name", () => {
 
       // The colleagues block lists the workers in wire_name format, not the coordinator.
       expect(coordPrompt).toContain(
-        "Your colleagues (workers) on this task:\n- [typescript] @TypeScript (Handles TypeScript code)",
+        "Your colleagues (workers) on this task:\n- @typescript (Handles TypeScript code)",
       );
-      expect(coordPrompt).not.toContain("[coordinator] @Coordinator (Coordinates the task)");
+      expect(coordPrompt).toContain("You are the coordinator @coordinator (Coordinates the task)");
+      expect(coordPrompt).not.toContain("- @coordinator");
+      expect(coordPrompt).not.toContain("@TypeScript");
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -234,15 +236,13 @@ describe("colleagues block format with wire_name", () => {
       await preCreateWorkflowAgents(db, taskId);
       const coordPrompt = await build();
       expect(coordPrompt).toContain(
-        "Your colleagues (workers) on this task:\n- [dev] @Dev (Does the work)\n\n",
+        "Your colleagues (workers) on this task:\n- @dev (Does the work)\n\n",
       );
-      expect(coordPrompt).not.toContain("- [coordinator]");
+      expect(coordPrompt).not.toContain("- @coordinator");
       await updateTaskPolicy(db, taskId, { kind: "goal" });
       const goaliePrompt = await build();
-      expect(goaliePrompt).toContain(
-        "Your colleagues on this task:\n- [dev] @Dev (Does the work)\n\n",
-      );
-      expect(goaliePrompt).not.toContain("- [coordinator]");
+      expect(goaliePrompt).toContain("Your colleagues on this task:\n- @dev (Does the work)\n\n");
+      expect(goaliePrompt).not.toContain("- @coordinator");
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -343,6 +343,7 @@ describe("colleagues block format with wire_name", () => {
 
       // Build worker's initial prompt
       const workerPrompt = await buildInitialPrompt(db, {
+        wireName: "test",
         taskId,
         projectId,
         roleId: testRoleId,
@@ -351,10 +352,11 @@ describe("colleagues block format with wire_name", () => {
       });
 
       // Worker should see themselves and coordinator
-      expect(workerPrompt).toContain("[test]");
-      expect(workerPrompt).toContain("[coordinator]");
-      expect(workerPrompt).toContain("@Test");
-      expect(workerPrompt).toContain("@Coordinator");
+      expect(workerPrompt).toMatch(/^You are a @test \(/u);
+      expect(workerPrompt).toContain("\n- @test (");
+      expect(workerPrompt).toContain("\n- @coordinator (");
+      expect(workerPrompt).not.toContain("@Test");
+      expect(workerPrompt).not.toContain("@Coordinator");
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -463,7 +465,7 @@ describe("colleagues block format with wire_name", () => {
       });
 
       // Should use underscore wire_name format
-      expect(prompt).toContain("[code_review_specialist]");
+      expect(prompt).toContain("\n- @code_review_specialist (");
     } finally {
       await destroyTestDatabase(pglite);
     }
