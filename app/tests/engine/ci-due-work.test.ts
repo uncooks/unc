@@ -115,6 +115,7 @@ beforeEach(async () => {
   );
   id = ulid();
   await db.insert(artifacts).values({
+    seq: 1,
     id,
     taskId: task.taskId,
     type: "pr",
@@ -325,6 +326,7 @@ import {
   ciArtifactUploadUrl,
   findCiArtifactBlob,
 } from "@/server/integrations/forge/ci-artifact-upload";
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 
 /** The provider boundary supplies authoritative inventory; ingress, leases, storage and routing are real. */
 describe("forge per-head CI settlement journeys", () => {
@@ -2050,6 +2052,7 @@ describe("forge per-head CI settlement journeys", () => {
         await db.update(artifacts).set({ refData: before }).where(eq(artifacts.id, id));
         if (before.repository === undefined) throw new Error("missing frozen source");
         await db.insert(artifacts).values({
+          seq: 2,
           id: ulid(),
           taskId: task.taskId,
           type: "branch-pushed",
@@ -2646,8 +2649,8 @@ describe("forge per-head CI settlement journeys", () => {
     await db.update(agents).set({ branchName: "b1" }).where(eq(agents.id, task.coordinator.id));
     const sourceArtifactId = ulid();
     await db.insert(artifacts).values({
+      ...(await allocateProjectArtifactSerial(db, task.taskId)),
       id: sourceArtifactId,
-      projectId: task.projectId,
       taskId: task.taskId,
       agentId: task.coordinator.id,
       type: "commit",
@@ -3971,6 +3974,7 @@ describe("forge per-head CI settlement journeys", () => {
       await db.update(artifacts).set({ refData: firstRef }).where(eq(artifacts.id, id));
       const secondId = ulid();
       await db.insert(artifacts).values({
+        seq: 4,
         id: secondId,
         taskId: other.taskId,
         type: "pr",

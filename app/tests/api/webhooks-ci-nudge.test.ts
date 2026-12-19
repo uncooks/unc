@@ -143,6 +143,7 @@ describe("registered CI state facts leave delivery to loops", () => {
     try {
       const id = ulid();
       await db.insert(artifacts).values({
+        seq: 1,
         id,
         taskId: s.taskId,
         type: "pr",
@@ -201,6 +202,7 @@ describe("registered CI state facts leave delivery to loops", () => {
       await db.update(agents).set({ branchName: branch }).where(eq(agents.id, s.coordinator.id));
       const sourceArtifactId = ulid();
       await db.insert(artifacts).values({
+        seq: 2,
         id: sourceArtifactId,
         projectId: s.projectId,
         taskId: s.taskId,
@@ -283,6 +285,7 @@ describe("registered CI state facts leave delivery to loops", () => {
         publicationCommandId: intent.publicationCommandId,
       });
       await db.insert(artifacts).values({
+        seq: 3,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.coordinator.id,
@@ -318,6 +321,7 @@ describe("registered CI state facts leave delivery to loops", () => {
     try {
       const id = ulid();
       await db.insert(artifacts).values({
+        seq: 4,
         id,
         taskId: s.taskId,
         type: "pr",
@@ -357,6 +361,7 @@ describe("registered CI state facts leave delivery to loops", () => {
         .where(eq(projects.id, s.projectId));
       if (!project) throw new Error("project missing");
       await db.insert(artifacts).values({
+        seq: 5,
         id: ulid(),
         taskId: s.taskId,
         type: "pr",

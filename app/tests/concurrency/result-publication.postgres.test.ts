@@ -113,6 +113,7 @@ import {
   type PostgresSession,
   type PostgresTestEnv,
 } from "../helpers/postgres";
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 
 vi.mock("@/server/runtime/connection", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
@@ -173,10 +174,10 @@ describePostgres("exact Result publication under real concurrency", () => {
       resultRequirement: "required",
       validationEffort: "off",
     });
-    const recordHead = () =>
+    const recordHead = async () =>
       seeder.db.insert(artifacts).values({
+        ...(await allocateProjectArtifactSerial(seeder.db, s.taskId)),
         id: ulid(),
-        projectId: s.projectId,
         taskId: s.taskId,
         agentId: s.coordinator.id,
         type: "commit",
@@ -461,8 +462,8 @@ describePostgres("exact Result publication under real concurrency", () => {
         validationEffort: "off",
       });
       await seeder.db.insert(artifacts).values({
+        ...(await allocateProjectArtifactSerial(seeder.db, seeded.taskId)),
         id: ulid(),
-        projectId: seeded.projectId,
         taskId: seeded.taskId,
         agentId: seeded.coordinator.id,
         type: "commit",
@@ -888,8 +889,8 @@ describePostgres("frozen goal document publication races", () => {
         .set({ runtimeId: runtime.runtimeId, branchName: branch })
         .where(eq(agents.id, goal.coordinator.id));
       await seed.db.insert(artifacts).values({
+        ...(await allocateProjectArtifactSerial(seed.db, goal.taskId)),
         id: ulid(),
-        projectId: goal.projectId,
         taskId: goal.taskId,
         agentId: goal.coordinator.id,
         type: "commit",

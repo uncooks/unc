@@ -165,6 +165,7 @@ describe("unified goal Result delivery", () => {
       const { goal, child } = await setupGoalWithChild(db, { childWorker: true });
       if (!child.worker) throw new Error("worker fixture missing");
       await db.insert(artifacts).values({
+        seq: 1,
         id: crypto.randomUUID(),
         taskId: child.taskId,
         projectId: goal.projectId,
@@ -219,6 +220,7 @@ describe("unified goal Result delivery", () => {
       ).toEqual([{ state: "submitted" }]);
 
       await db.insert(artifacts).values({
+        seq: 2,
         id: crypto.randomUUID(),
         taskId: child.taskId,
         projectId: goal.projectId,

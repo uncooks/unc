@@ -227,7 +227,7 @@ describe("file artifact flow: AgentArtifact signal → artifact-file route", () 
         .select({ slug: projects.slug })
         .from(projects)
         .where(eq(projects.id, projectId));
-      if (!ownerProject || row.seq === null) throw new Error("expected numbered artifact");
+      if (!ownerProject) throw new Error("expected numbered artifact");
       const expectedMetadata = {
         previewTtlSeconds: 3600,
         type: "markdown",
@@ -281,6 +281,7 @@ describe("file artifact flow: AgentArtifact signal → artifact-file route", () 
         const { headers, agentId, taskId, projectId } = await setupAuthedTask(db);
         const artifactId = ulid();
         await db.insert(artifacts).values({
+          seq: 6,
           id: artifactId,
           taskId,
           agentId,
@@ -391,6 +392,7 @@ describe("file artifact flow: AgentArtifact signal → artifact-file route", () 
       ) => {
         const id = ulid();
         await db.insert(artifacts).values({
+          seq: 7,
           id,
           taskId,
           agentId,
@@ -460,6 +462,7 @@ describe("file artifact flow: AgentArtifact signal → artifact-file route", () 
       const { headers, agentId, taskId } = await setupAuthedTask(db);
       const artifactId = ulid();
       await db.insert(artifacts).values({
+        seq: 8,
         id: artifactId,
         taskId,
         agentId,
@@ -535,6 +538,7 @@ describe("file artifact flow: AgentArtifact signal → artifact-file route", () 
       const { agentId, taskId } = await setupAuthedTask(db);
       const artifactId = ulid();
       await db.insert(artifacts).values({
+        seq: 9,
         id: artifactId,
         taskId,
         agentId,

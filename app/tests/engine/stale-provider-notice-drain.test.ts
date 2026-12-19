@@ -60,6 +60,7 @@ async function dormantCoordinatorTask(db: TestDb) {
   const seeded = await scaffoldTask(db, { withWorker: false, coordinatorState: "idle" });
   await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, seeded.projectId));
   await db.insert(artifacts).values({
+    seq: 1,
     id: ulid(),
     taskId: seeded.taskId,
     agentId: seeded.coordinator.id,
@@ -142,6 +143,7 @@ async function recordCoordinatorPush(
   input: { taskId: string; agentId: number; sha: string; after: Date },
 ) {
   await db.insert(artifacts).values({
+    seq: 2,
     id: ulid(),
     taskId: input.taskId,
     agentId: input.agentId,

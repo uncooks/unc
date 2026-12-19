@@ -928,6 +928,7 @@ describe("GitHub App project fan-out", () => {
       .returning();
     if (!row) throw new Error("project missing");
     await db.insert(artifacts).values({
+      seq: 1,
       id: ulid(),
       taskId: f.taskId,
       agentId: f.coordinator.id,
@@ -2673,6 +2674,7 @@ describe("GitHub App project fan-out", () => {
         const f = fixtures.get(target.id);
         if (!f) throw new Error("workflow task missing");
         await db.insert(artifacts).values({
+          seq: 2,
           id: ulid(),
           taskId: f.taskId,
           agentId: f.coordinator.id,

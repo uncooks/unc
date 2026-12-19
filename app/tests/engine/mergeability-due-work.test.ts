@@ -97,6 +97,7 @@ beforeEach(async () => {
     await db
       .insert(artifacts)
       .values({
+        seq: 1,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.coordinator.id,

@@ -2037,6 +2037,7 @@ describe("terminal push preparation", () => {
         validationEffort: "off",
       });
       await db.insert(artifacts).values({
+        seq: 1,
         id: newWireCommandId(),
         taskId: s.taskId,
         projectId: s.projectId,
@@ -4624,6 +4625,7 @@ it.each(
         ...(historical ? {} : { repository: { provider, host, forgeRepoId: "7" } }),
       };
       await db.insert(artifacts).values({
+        seq: 2,
         id: "cached-source-a",
         taskId: s.taskId,
         type: "pr",
@@ -4727,6 +4729,7 @@ it.each(["github", "gitlab"] as const)(
         })
         .where(eq(tasks.id, s.taskId));
       await db.insert(artifacts).values({
+        seq: 3,
         id: "cached-matching",
         taskId: s.taskId,
         type: "pr",

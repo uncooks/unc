@@ -423,6 +423,7 @@ describePostgres("public ingress row replay", () => {
       })
       .where(eq(projects.id, fixture.projectId));
     await seed.db.insert(artifacts).values({
+      seq: 1,
       id: ulid(),
       taskId: fixture.taskId,
       agentId: fixture.coordinator.id,

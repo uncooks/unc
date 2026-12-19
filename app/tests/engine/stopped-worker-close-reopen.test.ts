@@ -723,6 +723,7 @@ describe("dormancy-nudge-first", () => {
   async function seedCommit(taskId: string, agentId: number) {
     const { branchName: branch } = await dreamAgent(db, agentId);
     await db.insert(artifacts).values({
+      seq: 1,
       id: ulid(),
       taskId,
       agentId,

@@ -14,13 +14,7 @@ export async function formatArtifactIds(
     .from(artifacts)
     .innerJoin(projects, eq(projects.id, artifacts.projectId))
     .where(inArray(artifacts.id, [...new Set(artifactIds)]));
-  return new Map(
-    rows.flatMap((row) =>
-      row.sequence === null
-        ? []
-        : ([[row.id, formatArtifactRef(row.projectSlug, row.sequence)]] as const),
-    ),
-  );
+  return new Map(rows.map((row) => [row.id, formatArtifactRef(row.projectSlug, row.sequence)]));
 }
 
 /** Format stored finding row ids at an agent-facing read boundary. */

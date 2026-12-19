@@ -513,6 +513,7 @@ describe("resumeTaskFromReview", () => {
 
       const prNumber = 42;
       await db.insert(artifacts).values({
+        seq: 1,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.coordinator.id,
@@ -581,6 +582,7 @@ describe("resumeTaskFromReview", () => {
 
       const prNumber = 7;
       await db.insert(artifacts).values({
+        seq: 2,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.coordinator.id,
@@ -896,6 +898,7 @@ it("journals comment copies without a legacy assignment when no routing loop is 
     const s = await scaffoldTask(db, { taskStatus: "running" });
     await authorizeWebhookCommenter(db, s.userId);
     await db.insert(artifacts).values({
+      seq: 3,
       id: ulid(),
       taskId: s.taskId,
       agentId: s.coordinator.id,
@@ -950,6 +953,7 @@ it("keeps a cleared check terminal when its delayed created delivery arrives", a
   try {
     const s = await scaffoldTask(db, { withWorker: false });
     await db.insert(artifacts).values({
+      seq: 4,
       id: ulid(),
       taskId: s.taskId,
       type: "pr",
@@ -1004,6 +1008,7 @@ it.each(["old_hook", "replay", "app_first", "old_hook_first"] as const)(
     try {
       const s = await scaffoldTask(db);
       await db.insert(artifacts).values({
+        seq: 5,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.coordinator.id,
@@ -1111,6 +1116,7 @@ it("keeps the newest terminal CI job when an older pipeline and pending copy arr
     const headSha = "b".repeat(40);
     const id = ulid();
     await db.insert(artifacts).values({
+      seq: 6,
       id,
       taskId: s.taskId,
       type: "pr",

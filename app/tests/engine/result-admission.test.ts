@@ -274,6 +274,7 @@ describe("result-assessment-safety", () => {
         const s = await scaffoldTask(db, { coordinatorState: "idle", workerState: "idle" });
         if (!s.worker) throw new Error("expected worker");
         await db.insert(artifacts).values({
+          seq: 1,
           id: ulid(),
           taskId: s.taskId,
           agentId: s.worker.id,
@@ -308,6 +309,7 @@ describe("result-assessment-safety", () => {
         if (!s.worker) throw new Error("expected worker");
         const workerHead = "a".repeat(40);
         await database.db.insert(artifacts).values({
+          seq: 2,
           id: ulid(),
           taskId: s.taskId,
           agentId: s.worker.id,
@@ -407,6 +409,7 @@ describe("result-assessment-safety", () => {
         sha: string,
       ): Promise<void> {
         await db.insert(artifacts).values({
+          seq: 3,
           id: ulid(),
           taskId,
           agentId,
@@ -489,6 +492,7 @@ describe("result-assessment-safety", () => {
             .set({ submittedAt: sql`'2026-10-31 12:00:00.123457+00'::timestamptz` })
             .where(eq(resultAttempts.id, attemptId));
           await db.insert(artifacts).values({
+            seq: 4,
             id: ulid(),
             taskId: s.taskId,
             agentId: worker.id,
@@ -531,6 +535,7 @@ describe("result-assessment-safety", () => {
           .set({ state: "unknown", pid: null })
           .where(eq(agents.id, s.worker.id));
         await db.insert(artifacts).values({
+          seq: 5,
           id: ulid(),
           taskId: s.taskId,
           agentId: s.coordinator.id,

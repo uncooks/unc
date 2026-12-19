@@ -36,6 +36,7 @@ async function seedCommit(db: TestDb, fixture: ScaffoldResult, sha: string): Pro
     .from(agents)
     .where(eq(agents.id, fixture.coordinator.id));
   await db.insert(artifacts).values({
+    seq: 1,
     id: ulid(),
     projectId: fixture.projectId,
     taskId: fixture.taskId,

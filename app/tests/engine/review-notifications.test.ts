@@ -217,6 +217,7 @@ describe("review-notify", () => {
     refData: Record<string, string>,
   ): Promise<void> {
     await db.insert(artifacts).values({
+      seq: 1,
       id: ulid(),
       taskId,
       agentId,
@@ -416,6 +417,7 @@ describe("review-notify", () => {
     createdAt = NOW,
   ): Promise<void> {
     await db.insert(artifacts).values({
+      seq: 2,
       id: ulid(),
       taskId,
       agentId,

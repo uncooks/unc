@@ -323,6 +323,7 @@ describe("leaving Result review", () => {
         .set({ runtimeId: runtime.runtimeId, branchName: branch })
         .where(eq(agents.id, value.s.coordinator.id));
       await value.db.insert(artifacts).values({
+        seq: 1,
         id: ulid(),
         projectId: value.s.projectId,
         taskId: value.s.taskId,

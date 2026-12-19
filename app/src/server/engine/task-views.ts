@@ -435,7 +435,7 @@ export async function resolveArtifacts(db: AppDb | Tx, taskId: string, viewerUse
   // lazy-loads the whole artifact (diffs included) via `task.getArtifact` on
   // open. The sidebar/list needs only sha/branch/message/CI metadata. On rows
   // whose refData has no `changedFiles`, `- 'changedFiles'` is a no-op.
-  const rows = await db
+  const owned = await db
     .select({
       ...getColumns(artifacts),
       refData: sql<ArtifactRefData>`${artifacts.refData} - 'changedFiles'`,
@@ -443,6 +443,8 @@ export async function resolveArtifacts(db: AppDb | Tx, taskId: string, viewerUse
     .from(artifacts)
     .where(eq(artifacts.taskId, taskId))
     .orderBy(desc(artifacts.createdAt));
+  // A source conversation copy has no ref in this task's project, so its `seq` is null.
+  const rows: (Omit<(typeof owned)[number], "seq"> & { seq: number | null })[] = owned;
   const incoming = await db
     .select({ artifact: artifacts, projectId: taskHandoffs.targetProjectId })
     .from(taskHandoffs)

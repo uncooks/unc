@@ -133,6 +133,7 @@ async function insertPrArtifact(
     await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, owner.projectId));
   const project = await projectRow(db, owner.projectId);
   await db.insert(artifacts).values({
+    seq: 1,
     id,
     taskId: input.taskId,
     agentId: input.agentId,
@@ -510,6 +511,7 @@ async function seedReviewedPublication(
   await db.update(agents).set({ branchName: branch }).where(eq(agents.id, s.coordinator.id));
   const sourceArtifactId = ulid();
   await db.insert(artifacts).values({
+    seq: 2,
     id: sourceArtifactId,
     projectId: s.projectId,
     taskId: s.taskId,

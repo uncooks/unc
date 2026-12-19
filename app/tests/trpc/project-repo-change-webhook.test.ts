@@ -3090,6 +3090,7 @@ describe("repo re-point unregisters the old repository's webhook", () => {
         const headSha = "a".repeat(40);
         const closedAt = new Date(Date.now() + 1000).toISOString();
         await db.insert(artifacts).values({
+          seq: 1,
           id: ulid(),
           taskId: s.taskId,
           agentId: s.coordinator.id,
