@@ -46,8 +46,7 @@ import { uploadRouter } from "@/server/trpc/routers/upload";
 import { userRouter } from "@/server/trpc/routers/user";
 import { workflowRouter } from "@/server/trpc/routers/workflow";
 import { wireframeRouter } from "@/server/trpc/routers/wireframe";
-import { createRemoteCutoverRouter } from "@/server/trpc/routers/remote-cutover";
-import type { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
+import { projectRemotesRouter } from "./routers/project-remotes";
 
 /** Procedures served over `/api/trpc`. */
 const served = {
@@ -98,19 +97,8 @@ const served = {
   image: imageRouter,
   upload: uploadRouter,
   upNext: upNextRouter,
-  remoteCutover: createRemoteCutoverRouter(
-    (): Readonly<Record<string, object>> => appRouter._def.procedures,
-  ),
+  projectRemotes: projectRemotesRouter,
 };
 
 export const appRouter = router(served);
-
-/**
- * Client contract. `projectRemotes` is typed for the client but deliberately
- * not served: it is mounted only at the coordinated offline cutover described
- * in `server/git/remote-coverage.md`. `remoteCutover.surfaces` reports which of
- * its procedures the served router actually exposes.
- */
-export type AppRouter = ReturnType<
-  typeof router<typeof served & { projectRemotes: typeof projectRemotesRouter }>
->;
+export type AppRouter = typeof appRouter;

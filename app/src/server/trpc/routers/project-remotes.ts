@@ -1,3 +1,4 @@
+import { hasStagedMutation } from "@/server/engine/deletion-work";
 import { canRecover, lockRemoteActor, type SetupActor } from "@/server/git/setup-actor";
 import { saveRemoteDefaultBranch } from "@/server/git/remote-default-branch";
 import { TRPCError } from "@trpc/server";
@@ -499,7 +500,6 @@ async function change(
   return result;
 }
 
-/** @public Offline cutover only. See remote-coverage.md before mounting. */
 export function createProjectRemotesRouter(pending: PendingOwner) {
   if (typeof pending !== "function") throw new Error("Missing repository work owner");
   return router({
@@ -731,5 +731,7 @@ export function createProjectRemotesRouter(pending: PendingOwner) {
       }),
   });
 }
-// Only the staged storage contracts exist in this isolated caller.
-export const projectRemotesRouter = createProjectRemotesRouter(remoteHookDelivery.hasPending);
+export const hasPendingRepositoryWork: PendingOwner = async (tx, ref) =>
+  (await remoteHookDelivery.hasPending(tx, ref)) || hasStagedMutation(tx, ref);
+
+export const projectRemotesRouter = createProjectRemotesRouter(hasPendingRepositoryWork);
