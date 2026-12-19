@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { restarting, boundWait } from "@/server/git/forge-recovery";
 import {
   pinnedCallSchema,
@@ -33,16 +34,13 @@ import { withLockSite } from "@/server/db/error";
 import { LOCK_TIMEOUT_CONTENTION_RETRY } from "@/server/db/retry";
 import { acquireRowLocks } from "@/server/db/row-lock-busy";
 import { currentProviderSendBinder, runProviderSend } from "./provider-send-binder";
-import { ensureProjectRepositoryId } from "./probe-repository";
-import { ProjectRepositoryMismatchError, ProviderCredentialBindingError } from "./errors";
+import { ProviderCredentialBindingError } from "./errors";
 import {
   assertRequest,
   requestFenceSchema,
   type RequestFence,
 } from "@/server/integrations/forge/request-fence";
-import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
-import { forgeCheckpointSchema } from "@/server/integrations/forge/outbox-reconcile";
 import {
   leaseCurrentEffectProviderAttempt,
   providerEffectOwnsDispatch,
@@ -73,14 +71,6 @@ export {
   type GitProviderHooks,
 } from "./ci-observation";
 import { forgeWireIdSchema } from "@/server/git/forge-schemas";
-import {
-  forgeFrozenAuthoritySchema,
-  type ForgeFrozenAuthority,
-} from "@/server/integrations/forge/contracts";
-import {
-  prepareForgeConnectionFence,
-  revalidateForgeConnection,
-} from "@/server/integrations/forge/authority";
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
 import { dispatchPolicySchema } from "@/server/runtime/dispatch-policy-schema";
@@ -90,9 +80,7 @@ import {
   type DispatchPolicy,
 } from "@/server/runtime/dispatch-policy";
 import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
-import { resolveProjectRepositoryId } from "@/server/git/connection";
 import { CoverageChangedError } from "@/server/git/connection";
-import { WebhookRegistrationChangedError } from "@/server/git/errors";
 import {
   ciReadFenceSchema,
   assertCiRead,
@@ -118,41 +106,27 @@ import {
   BRANCH_RULE_CREDENTIALS_CAPABILITY,
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
 } from "@/server/runtime/protocol";
-import {
-  assertWebhookRegistrationFence,
-  type WebhookRegistrationFence,
-} from "@/server/git/webhook-registration";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { bindingMatches, gitTransportTokenBinding, type SealedEnvelope } from "@/lib/sealed-secret";
 import {
   accounts,
-  projects,
   runtimes,
   resultMemberMergeCommands,
-  integrationOutbox,
-  projectHookCleanups,
   tasks,
   taskStates,
   taskEffects,
 } from "@/server/db/schema";
-import type { SourceRepositoryIdentity } from "@/server/db/json-types";
-import {
-  isSameProjectRepository,
-  requireReadyRepo,
-  connectionProjectSelection,
-  projectRepoSelection,
-} from "@/server/engine/repo";
 import { assertCoverageFence } from "@/server/git/connection";
 import { selectRuntimeForProviderOp } from "@/server/engine/runtime-pinning";
 import {
   GitProviderError,
   FrozenForgeAuthorityStaleError,
+  WebhookRegistrationChangedError,
   GitProviderMergeRacedError,
   GitProviderMergeRefusedError,
   GitProviderMergeTargetChangedError,
   GitProviderRateLimitedError,
-  WebhookAdminUnavailableError,
 } from "@/server/git/errors";
 
 import {
@@ -162,11 +136,7 @@ import {
 } from "@/server/git/runtime-required";
 import type * as Types from "@/server/git/provider-types";
 import {
-  readProjectPat,
-  resolveGitCredential,
-  resolveGitCredentialForSnapshot,
   validateGitCredentialEnvelope,
-  type GitActor,
   type GitCredentialOp,
   type GitCredentialOperation,
   type ResolvedGitCredential,
@@ -182,12 +152,7 @@ import {
   CommandPayloadTooLargeError,
 } from "@/server/runtime/connection";
 import { SessionSupersededError } from "@/server/runtime/session-authority";
-import {
-  effectiveGitRepoUrl,
-  parseGitHubRepoUrl,
-  parseGitLabRepoUrl,
-  sameRepositoryUrl,
-} from "@/server/git/repo-url";
+import { effectiveGitRepoUrl, parseGitHubRepoUrl, parseGitLabRepoUrl } from "@/server/git/repo-url";
 import { isRuntimeConnectedDb } from "@/server/runtime/presence";
 import {
   providerOpResultSchemas,
@@ -204,20 +169,6 @@ export type { GitProvider } from "@/server/git/provider-types";
 export { RuntimeRequiredError } from "@/server/git/runtime-required";
 
 type ProviderError = z.infer<typeof providerOpErrorSchema>;
-/** A claimed `project_hook_cleanups` row whose delete this provider dispatches. */
-export interface HookCleanupLeaseOwner {
-  id: string;
-  claimToken: string;
-  projectId: string | null;
-  /**
-   * Hard deletion's own teardown of the project's hooks. It runs after the
-   * deletion clock refuses normal provider work and sends under its live
-   * cleanup claim instead of a dispatch lease: the claimed row stays
-   * incomplete, and the deletion's final transaction deletes nothing until
-   * every one of the project's cleanup rows has completed.
-   */
-  deletion?: boolean;
-}
 interface ProviderSnapshot {
   probeOwner?: DispatchPolicy;
   reply?: boolean;
@@ -228,9 +179,6 @@ interface ProviderSnapshot {
   publication?: PinnedCall;
   baseProvision?: { taskId: string; recipe: BaseBranchProvisionPayload };
   setupActor?: SetupActor;
-  frozenForgeAuthority?: ForgeFrozenAuthority;
-  webhookFence?: WebhookRegistrationFence;
-  hookCleanup?: HookCleanupLeaseOwner;
   accountId: string;
   provider: "github" | "gitlab";
   repoUrl: string;
@@ -243,7 +191,6 @@ interface ProviderSnapshot {
     fresh: boolean,
     targetKind?: "issue" | "pr",
   ) => Promise<ResolvedGitCredential>;
-  onCredentialUsed?: (op: ProviderOperation, credential: ResolvedGitCredential) => void;
   verificationEnvelope?: SealedEnvelope;
 }
 interface DeadlineOptions {
@@ -796,7 +743,6 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
             });
           throw failure;
         }
-        this.snapshot.onCredentialUsed?.(op, credential);
         return result.data.value;
       };
       try {
@@ -1101,9 +1047,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
     return { notFound: result?.notFound ?? false };
   }
   private expectedRepositoryId(): string {
-    const parsed = forgeWireIdSchema.safeParse(
-      this.snapshot.frozenForgeAuthority?.repository.id ?? this.snapshot.forgeRepoId,
-    );
+    const parsed = forgeWireIdSchema.safeParse(this.snapshot.forgeRepoId);
     if (!parsed.success)
       throw new GitProviderError("Frozen repository identity required", null, "invalid");
     return parsed.data;
@@ -1258,9 +1202,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
     );
   }
   private frozenPermissionIdentity() {
-    return this.snapshot.frozenForgeAuthority || this.snapshot.remote
-      ? { expectedRepositoryId: this.expectedRepositoryId() }
-      : {};
+    return this.snapshot.remote ? { expectedRepositoryId: this.expectedRepositoryId() } : {};
   }
 
   getCollaboratorPermission(input: Types.GetCollaboratorPermissionInput) {
@@ -1449,203 +1391,37 @@ export function createForgeUserLookupProvider(
   });
 }
 
-interface SnapshotProviderInput {
-  webhookFence?: WebhookRegistrationFence;
-  hookCleanup?: HookCleanupLeaseOwner;
-  accountId: string;
-  provider: "github" | "gitlab";
-  repoUrl: string;
-  /** A PAT to use. Without one the snapshot target's selected coverage candidate is used. */
-  envelope?: SealedEnvelope;
-  /** Coverage target only; the provider does not fence on this project row. */
-  projectId?: string | null;
-  forgeRepoId?: string | null;
-  taskId?: string;
-  actor: GitActor;
-  setupActor?: SetupActor;
-  credential?: ResolvedGitCredential;
-}
-
+/** An unsaved, explicitly supplied PAT can prove its repository before attachment. */
 export async function createGitProviderForSnapshot(
   db: AppDbOrTx,
-  snapshot: SnapshotProviderInput,
-): Promise<RuntimeGitProvider> {
-  if (snapshot.envelope)
-    await validateGitCredentialEnvelope(db, { ...snapshot, envelope: snapshot.envelope });
-  if (snapshot.provider === "github") parseGitHubRepoUrl(snapshot.repoUrl);
-  else parseGitLabRepoUrl(snapshot.repoUrl);
-  return new RuntimeGitProvider(db, {
-    accountId: snapshot.accountId,
-    provider: snapshot.provider,
-    repoUrl: snapshot.repoUrl,
-    forgeRepoId: snapshot.forgeRepoId,
-    taskId: snapshot.taskId,
-    webhookFence: snapshot.webhookFence,
-    hookCleanup: snapshot.hookCleanup,
-    verificationEnvelope: snapshot.envelope,
-    setupActor: snapshot.setupActor,
-    resolve: (op, operation, fresh, targetKind) => {
-      if (
-        snapshot.provider === "github" &&
-        op === "webhook_admin" &&
-        snapshot.credential &&
-        snapshot.credential.principal !== "pat"
-      )
-        throw new WebhookAdminUnavailableError();
-      if (snapshot.credential && (!fresh || snapshot.credential.principal === "pat"))
-        return Promise.resolve(snapshot.credential);
-      return resolveGitCredentialForSnapshot(db, {
-        ...snapshot,
-        selectedIntegrationId: snapshot.credential?.coverageFence?.integrationId,
-        op,
-        operation,
-        fresh,
-        targetKind,
-        actor: snapshot.actor ?? null,
-      });
-    },
-  });
-}
-
-export async function createGitProviderForProject(
-  db: AppDbOrTx,
-  opts: {
-    projectId: string;
-    taskId?: string;
-    actor: GitActor;
-    /** Internal hook restore operations can select the stored PAT explicitly. */
-    credential?: "pat" | ResolvedGitCredential;
-    onCredentialUsed?: ProviderSnapshot["onCredentialUsed"];
-    expectedRepository?: SourceRepositoryIdentity;
-    frozenForgeAuthority?: ForgeFrozenAuthority;
-    webhookFence?: WebhookRegistrationFence;
-    hookCleanup?: HookCleanupLeaseOwner;
-    dispatchLease?: ProviderDispatchLease;
-    readOnly?: boolean;
+  snapshot: {
+    accountId: string;
+    provider: "github" | "gitlab";
+    repoUrl: string;
+    envelope: SealedEnvelope;
+    setupActor?: SetupActor;
   },
 ): Promise<RuntimeGitProvider> {
-  const [project] = await db
-    .select(projectRepoSelection())
-    .from(projects)
-    .where(eq(projects.id, opts.projectId))
-    .limit(1);
-  if (!project) throw new GitProviderError("Project not found", 404);
-  if (
-    opts.expectedRepository &&
-    (!project.repoUrl ||
-      project.gitProvider !== opts.expectedRepository.provider ||
-      !sameRepositoryUrl(
-        project.repoUrl,
-        opts.expectedRepository.repoUrl,
-        opts.expectedRepository.provider,
-      ))
-  )
-    throw new ProjectRepositoryMismatchError();
-  const forgeRepoId = await ensureProjectRepositoryId(
-    db,
-    project,
-    opts.frozenForgeAuthority,
-    opts.expectedRepository?.forgeRepoId ?? opts.frozenForgeAuthority?.repository.id,
-  );
-  if (
-    opts.expectedRepository &&
-    !isSameProjectRepository(
-      {
-        repoUrl: opts.expectedRepository.repoUrl,
-        gitProvider: opts.expectedRepository.provider,
-        forgeRepoId: opts.expectedRepository.forgeRepoId,
-      },
-      { ...project, forgeRepoId },
-    )
-  )
-    throw new ProjectRepositoryMismatchError();
-  let readyProject = project;
-  if (project.forgeRepoId !== forgeRepoId) {
-    const [current] = await db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, project.id));
-    if (
-      !current ||
-      current.accountId !== project.accountId ||
-      current.repoUrl !== project.repoUrl ||
-      current.gitProvider !== project.gitProvider ||
-      current.forgeRepoId !== forgeRepoId
-    )
-      throw new ProjectRepositoryMismatchError();
-    readyProject = current;
-  }
-  const repo = await requireReadyRepo(db, readyProject);
-  if (repo.gitProvider === "github") parseGitHubRepoUrl(repo.repoUrl);
-  else parseGitLabRepoUrl(repo.repoUrl);
-  if (opts.frozenForgeAuthority)
-    return createForgeRuntimeProvider(db, opts.frozenForgeAuthority, {
-      projectId: project.id,
-      taskId: opts.taskId,
-      dispatchLease: opts.dispatchLease,
-    });
-  return new RuntimeGitProvider(
-    db,
-    {
-      accountId: project.accountId,
-      provider: repo.gitProvider,
-      repoUrl: repo.repoUrl,
-      projectId: project.id,
-      forgeRepoId,
-      taskId: opts.taskId,
-      onCredentialUsed: opts.onCredentialUsed,
-      webhookFence: opts.webhookFence,
-      hookCleanup: opts.hookCleanup,
-      resolve: async (op, operation, fresh, targetKind) => {
-        if (opts.credential === "pat") {
-          if (op !== "webhook_admin")
-            throw new GitProviderError("Forced PAT credentials require webhook administration");
-          const credential = await readProjectPat(db, project.id);
-          if (!credential) throw new WebhookAdminUnavailableError();
-          return credential;
-        }
-        if (opts.credential) {
-          if (
-            repo.gitProvider === "github" &&
-            op === "webhook_admin" &&
-            opts.credential.principal !== "pat"
-          )
-            throw new WebhookAdminUnavailableError();
-          return opts.credential;
-        }
-        return resolveGitCredential(db, {
-          projectId: project.id,
-          op,
-          operation,
-          fresh,
-          targetKind,
-          actor: opts.actor ?? null,
-        });
-      },
-    },
-    { dispatchLease: opts.dispatchLease, readOnly: opts.readOnly },
-  );
-}
-
-/** Project-backed clients prepare immutable identity before constructing a frozen snapshot. */
-export async function prepareForgeRuntimeProvider(
-  db: AppDbOrTx,
-  frozen: ForgeFrozenAuthority,
-  options: Types.ForgeOperationOptions & {
-    projectId?: string;
-    taskId?: string;
-    dispatchLease?: ProviderDispatchLease;
-  } = {},
-): Promise<RuntimeGitProvider> {
-  if (options.projectId) {
-    const [project] = await db
-      .select(connectionProjectSelection())
-      .from(projects)
-      .where(eq(projects.id, options.projectId));
-    if (!project) throw new ProjectRepositoryMismatchError();
-    await ensureProjectRepositoryId(db, project, frozen);
-  }
-  return createForgeRuntimeProvider(db, frozen, options);
+  const { accountId, provider, repoUrl, envelope, setupActor } = snapshot;
+  await validateGitCredentialEnvelope(db, { accountId, repoUrl, envelope });
+  if (provider === "github") parseGitHubRepoUrl(repoUrl);
+  else parseGitLabRepoUrl(repoUrl);
+  return new RuntimeGitProvider(db, {
+    accountId,
+    provider,
+    repoUrl,
+    verificationEnvelope: envelope,
+    setupActor,
+    resolve: () =>
+      Promise.resolve({
+        envelope,
+        authScheme: provider === "github" ? "github_token" : "gitlab_private_token",
+        principal: "pat",
+        expiresAt: null,
+        coverageFence: null,
+        authority: null,
+      }),
+  });
 }
 
 /**
@@ -1654,71 +1430,6 @@ export async function prepareForgeRuntimeProvider(
  */
 export function ciArtifactsUploadBudgetMs(maxBytes: number): number {
   return Math.min(240_000, 30_000 + Math.ceil((2 * maxBytes) / (5 * 1024 * 1024)) * 1000);
-}
-
-/** Every dispatch retains the admitted connection and secret, including token renewal. */
-export function createForgeRuntimeProvider(
-  db: AppDbOrTx,
-  frozen: ForgeFrozenAuthority,
-  options: Types.ForgeOperationOptions & {
-    projectId?: string;
-    taskId?: string;
-    dispatchLease?: ProviderDispatchLease;
-  } = {},
-): RuntimeGitProvider {
-  if (!forgeWireIdSchema.safeParse(frozen.repository.id).success)
-    throw new GitProviderError("Frozen repository identity required", null, "invalid");
-  return new RuntimeGitProvider(
-    db,
-    {
-      frozenForgeAuthority: frozen,
-      accountId: frozen.accountId,
-      provider: frozen.provider,
-      repoUrl: frozen.repository.url,
-      projectId: options.projectId,
-      taskId: options.taskId,
-      forgeRepoId: frozen.repository.id,
-      resolve: async (op, operation, fresh, targetKind) => {
-        if (!(await revalidateForgeConnection(db, frozen, options.projectId, false)))
-          throw new FrozenForgeAuthorityStaleError();
-        const config = frozen.config;
-        const credential =
-          config.via === "pat"
-            ? await readProjectPat(db, config.projectId)
-            : await resolveGitCredentialForSnapshot(db, {
-                accountId: frozen.accountId,
-                provider: frozen.provider,
-                repoUrl: frozen.repository.url,
-                forgeRepoId: frozen.repository.id,
-                projectId: options.projectId,
-                selectedIntegrationId: config.integrationId,
-                actor: null,
-                op,
-                operation,
-                fresh,
-                targetKind,
-              });
-        const authority = credential?.authority;
-        if (
-          !credential ||
-          !authority ||
-          (config.via === "pat"
-            ? authority.kind !== "pat"
-            : authority.kind === "pat" || authority.integrationId !== config.integrationId) ||
-          (frozen.secretId !== null &&
-            (!("secretId" in authority) ||
-              authority.secretId !== frozen.secretId ||
-              authority.secretUpdatedAt !== frozen.secretUpdatedAt)) ||
-          (config.via === "installation" &&
-            (credential.coverageFence?.lifecycleRevision !== frozen.lifecycleRevision ||
-              credential.coverageFence.accessRevision !== frozen.accessRevision))
-        )
-          throw new FrozenForgeAuthorityStaleError();
-        return credential;
-      },
-    },
-    options,
-  );
 }
 
 registerRuntimePolicyError("GitProviderError", GitProviderError.prototype);
@@ -1735,43 +1446,6 @@ registerRuntimePolicyError(
 registerRuntimePolicyError("ProviderDispatchLeaseExpired", ProviderDispatchLeaseExpired.prototype);
 registerRuntimePolicyError("AccountDeletionStartedError", AccountDeletionStartedError.prototype);
 registerRuntimePolicyError("ProjectDeletionStartedError", ProjectDeletionStartedError.prototype);
-/**
- * A deletion-owned hook teardown sends only while its project's hard deletion
- * is underway and the teardown still holds the cleanup claim. Project before
- * cleanup row, the order every cleanup claim takes.
- */
-async function assertDeletionHookTeardown(
-  tx: Tx,
-  owner: HookCleanupLeaseOwner,
-  projectId: string,
-): Promise<void> {
-  const [project] = await tx
-    .select({
-      projectDeletion: projects.canvasDeletionStartedAt,
-      accountDeletion: accounts.deletionStartedAt,
-    })
-    .from(projects)
-    .innerJoin(accounts, eq(accounts.id, projects.accountId))
-    .where(eq(projects.id, projectId))
-    .for("share", { of: projects });
-  if (!project || (project.projectDeletion === null && project.accountDeletion === null))
-    throw new GitProviderError("Hook teardown requires the project's deletion", null, "forbidden");
-  const [claim] = await tx
-    .select({ id: projectHookCleanups.id })
-    .from(projectHookCleanups)
-    .where(
-      and(
-        eq(projectHookCleanups.id, owner.id),
-        isNull(projectHookCleanups.remoteId),
-        eq(projectHookCleanups.projectId, projectId),
-        eq(projectHookCleanups.claimToken, owner.claimToken),
-        sql`${projectHookCleanups.claimUntil} > clock_timestamp()`,
-      ),
-    )
-    .for("share");
-  if (!claim) throw new GitProviderError("Hook cleanup owner changed", null, "forbidden");
-}
-
 const providerDispatchPolicy = defineDispatchPolicy(
   "git-provider",
   z.object({
@@ -1781,29 +1455,11 @@ const providerDispatchPolicy = defineDispatchPolicy(
     snapshot: z.object({
       probeOwner: dispatchPolicySchema.optional(),
       setupActor: setupActorSchema.optional(),
-      frozenForgeAuthority: forgeFrozenAuthoritySchema.optional(),
       accountId: z.string(),
       provider: z.enum(["github", "gitlab"]),
       repoUrl: z.string(),
       projectId: z.string().optional(),
       forgeRepoId: z.string().nullable().optional(),
-      webhookFence: z
-        .object({
-          projectId: z.string(),
-          attemptId: z.string(),
-          expectedWebhookId: z.string().nullable(),
-          cleanup: z.boolean().optional(),
-          eventsVersion: z.number().int().optional(),
-        })
-        .optional(),
-      hookCleanup: z
-        .object({
-          id: z.string(),
-          claimToken: z.string(),
-          projectId: z.string().nullable(),
-          deletion: z.boolean().optional(),
-        })
-        .optional(),
     }),
     coverageFence: z
       .object({
@@ -1847,16 +1503,6 @@ const providerDispatchPolicy = defineDispatchPolicy(
             if (snapshot.setupActor)
               await lockSetupDispatch(tx, snapshot.accountId, snapshot.setupActor);
             await authority.assertHeld(tx);
-            // Only installation/grant authority precedes runtime ownership. Frozen
-            // project and credential locks belong after runtime admission.
-            const finishForgeFence = snapshot.frozenForgeAuthority
-              ? await prepareForgeConnectionFence(
-                  tx,
-                  snapshot.frozenForgeAuthority,
-                  snapshot.projectId,
-                  { nonWaiting: true },
-                )
-              : undefined;
             await assertCoverageFence(tx, coverageFence);
             await assertProviderRuntime(tx, runtime, snapshot.accountId);
             if (snapshot.probeOwner) {
@@ -1864,127 +1510,12 @@ const providerDispatchPolicy = defineDispatchPolicy(
                 throw new CommandNotDispatchedError("Invalid repository probe owner");
               await executeDispatchOwnerPolicy(tx, snapshot.probeOwner);
             }
-            // A cleanup's frozen target may be a repository the project left; its
-            // persisted owner still names the project whose deletion refuses the send.
-            // Project before journal owner, as every cleanup claim and registration locks them.
-            const cleanupProjectId = async () => {
-              if (!snapshot.hookCleanup) return undefined;
-              const [cleanup] = await tx
-                .select({ projectId: projectHookCleanups.projectId })
-                .from(projectHookCleanups)
-                .where(
-                  and(
-                    eq(projectHookCleanups.id, snapshot.hookCleanup.id),
-                    isNull(projectHookCleanups.remoteId),
-                  ),
-                );
-              if (!cleanup)
-                throw new GitProviderError("Hook cleanup owner changed", null, "forbidden");
-              return cleanup.projectId ?? undefined;
-            };
-            const deletionProjectId = snapshot.projectId ?? (await cleanupProjectId());
-            if (
-              finishForgeFence &&
-              !(await finishForgeFence(
-                [snapshot.projectId, deletionProjectId].filter(
-                  (id): id is string => id !== undefined,
-                ),
-              ))
-            )
-              throw new FrozenForgeAuthorityStaleError();
-            if (snapshot.projectId) {
-              const projectPredicate = eq(projects.id, snapshot.projectId);
-              const [project] = await acquireRowLocks(tx, {
-                site: "provider dispatch project",
-                ids: [snapshot.projectId],
-                lock: (db) =>
-                  db
-                    .select(projectRepoSelection())
-                    .from(projects)
-                    .where(projectPredicate)
-                    .for("share", { skipLocked: true })
-                    .limit(1),
-                idOf: (row) => row.id,
-                existing: async (_, db) =>
-                  (await db.select({ id: projects.id }).from(projects).where(projectPredicate)).map(
-                    (row) => row.id,
-                  ),
-              });
-              const forgeRepoId = project ? await resolveProjectRepositoryId(tx, project) : null;
-              if (
-                !project ||
-                project.accountId !== snapshot.accountId ||
-                !project.repoUrl ||
-                !sameRepositoryUrl(project.repoUrl, snapshot.repoUrl, snapshot.provider) ||
-                project.gitProvider !== snapshot.provider ||
-                (snapshot.forgeRepoId != null && forgeRepoId !== snapshot.forgeRepoId)
-              )
-                throw new ProjectRepositoryMismatchError();
-            }
-            const deletionTeardown = snapshot.hookCleanup?.deletion === true;
-            if (deletionTeardown) {
-              if (deletionProjectId === undefined || !snapshot.hookCleanup)
-                throw new GitProviderError("Hook cleanup owner changed", null, "forbidden");
-              await assertDeletionHookTeardown(tx, snapshot.hookCleanup, deletionProjectId);
-            } else if (snapshot.hookCleanup && deletionProjectId !== undefined)
-              await lockNormalWorkProjects(tx, [deletionProjectId]);
             const lease = dispatchLease
               ? await assertProviderDispatchLease(tx, dispatchLease, snapshot)
               : null;
-            if (
-              snapshot.hookCleanup &&
-              !snapshot.projectId &&
-              (await cleanupProjectId()) !== deletionProjectId
-            )
-              throw new GitProviderError("Hook cleanup owner changed", null, "forbidden");
             if (lease && lease.remainingMs + PROVIDER_DISPATCH_MARGIN_MS < callBudgetMs)
               throw new ProviderDispatchLeaseExpired();
-            let originalMerge = false;
-            if (lease?.original && dispatchLease?.owner.kind === "member_merge") {
-              const [command] = await tx
-                .select({
-                  number: resultMemberMergeCommands.prNumber,
-                  head: resultMemberMergeCommands.submittedHeadSha,
-                })
-                .from(resultMemberMergeCommands)
-                .where(eq(resultMemberMergeCommands.id, dispatchLease.owner.id));
-              originalMerge =
-                command !== undefined &&
-                ((op.type === "getPullRequest" && op.number === command.number) ||
-                  (op.type === "mergePullRequest" &&
-                    op.number === command.number &&
-                    op.expectedHeadSha.toLowerCase() === command.head.toLowerCase()));
-              if (!originalMerge)
-                throw new GitProviderError("Provider journal target changed", null, "forbidden");
-            }
-            let originalOutboxRead = false;
-            if (lease?.original && dispatchLease?.owner.kind === "outbox") {
-              const [journal] = await tx
-                .select()
-                .from(integrationOutbox)
-                .where(eq(integrationOutbox.id, dispatchLease.owner.id));
-              const checkpoint = forgeCheckpointSchema.safeParse(journal?.providerCheckpoint);
-              originalOutboxRead =
-                journal !== undefined &&
-                checkpoint.success &&
-                checkpoint.data.opId === journal.id &&
-                checkpoint.data.resendCount === journal.resendCount &&
-                isDeepStrictEqual(
-                  checkpoint.data.coordinates.authority,
-                  snapshot.frozenForgeAuthority,
-                ) &&
-                op.type === "findCommentByMarker" &&
-                op.target.kind === checkpoint.data.coordinates.targetKind &&
-                op.target.number === checkpoint.data.coordinates.number &&
-                op.marker === checkpoint.data.marker &&
-                op.authorId === checkpoint.data.authorId;
-              if (!originalOutboxRead)
-                throw new GitProviderError("Provider journal target changed", null, "forbidden");
-            }
-            if (!originalMerge && !originalOutboxRead && !deletionTeardown)
-              await assertNormalProviderDispatch(tx, snapshot.accountId, deletionProjectId);
-            if (snapshot.webhookFence)
-              await assertWebhookRegistrationFence(tx, snapshot.webhookFence, snapshot, op);
+            await assertNormalProviderDispatch(tx, snapshot.accountId, snapshot.projectId);
             if (Date.now() >= deadlineAt)
               throw unsentProviderDeadline("Repository operation deadline elapsed");
             send?.();
@@ -2032,6 +1563,8 @@ export async function assertProviderRuntime(tx: Tx, runtime: { id: string }, acc
 function remoteForgeReadCapability(op: ProviderOperation): "repository-bound-reads-v1" | undefined {
   switch (op.type) {
     case "resolveTagCommit":
+    case "listForgeItems":
+    case "readForgeItem":
     case "getCommentTarget":
     case "getPostingIdentity":
     case "postComment":
@@ -2152,6 +1685,8 @@ function checkRemoteOperation(
     (op.type === "resolveTagCommit" ||
       op.type === "getCommentTarget" ||
       op.type === "getPullRequestTarget" ||
+      (!actor && op.type === "listForgeItems" && op.recoveryBranch === undefined) ||
+      (!actor && op.type === "readForgeItem" && op.allowConfidential === false) ||
       op.type === "listOpenPullRequestsByHead" ||
       (op.type === "getCollaboratorPermission" && anchor.provider === "github") ||
       (op.type === "getMemberAccessLevel" && anchor.provider === "gitlab")) &&

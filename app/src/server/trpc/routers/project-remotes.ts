@@ -232,17 +232,7 @@ async function prepare(
       const admit = () => db.transaction((tx) => check(tx));
       await admit();
       const token = requirePatToken(first.gitToken, repo.origin);
-      const probe = await probeProjectRepository(
-        accountId,
-        repoUrl,
-        token.envelope,
-        db,
-        {
-          userId,
-        },
-        undefined,
-        actor,
-      );
+      const probe = await probeProjectRepository(accountId, repoUrl, token.envelope, db, actor);
       const branch = normalizeBranchName(probe.defaultBranch);
       if (!branch.ok || !branch.value || probe.gitProvider !== repo.gitProvider || !probe.repoId)
         stale();
