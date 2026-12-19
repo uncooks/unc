@@ -15,10 +15,6 @@ import { retainedDocumentApplicationCandidatesQuery } from "@/server/engine/resu
 import { runtimeEffectDueSql } from "./runtime-probes";
 import { pendingInputCancellationDeadlineSql } from "@/server/engine/pending-input-cancellations";
 import {
-  taskRepositoryExecutionEnabled,
-  taskRowRepositoryLaunchAllowedSql,
-} from "@/server/git/task-repository";
-import {
   runUncCloudCapabilities,
   UNC_CLOUD_SYNC_LEASE_MS,
   uncCloudCapabilitiesJobEnabled,
@@ -32,7 +28,7 @@ import {
   type TelemetryRunOptions,
 } from "@/server/telemetry/schedule";
 import { createAccountKeyResealJob } from "@/server/engine/account-key-reseal";
-import { e2eFixturesEnabled, repositoryCutoverFixture } from "@/lib/e2e-mode";
+import { e2eFixturesEnabled } from "@/lib/e2e-mode";
 import { isRetryEnabledSql, quotaAutoResumeForProjectSql } from "@/server/db/agent-retry";
 import type { AppDb } from "@/server/db/client";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -73,7 +69,6 @@ import {
 import * as gitPushRequestsModule from "@/server/engine/git-push-requests";
 import * as goalBridgeModule from "@/server/engine/goal-bridge";
 import { createHandoffReturnJob } from "@/server/engine/handoff-notices";
-import { createHardDeletionCompletionJob } from "@/server/engine/hard-deletion";
 import * as lostRuntimeCommandsModule from "@/server/engine/lost-runtime-commands";
 import * as connectionLeaseExpiryModule from "@/server/runtime/connection-lease-expiry";
 import { createMcpOAuthRefreshRetryJob } from "@/server/engine/mcp-oauth-refresh-retry";
@@ -95,7 +90,6 @@ import * as inputInvalidationIntentsModule from "@/server/engine/results/input-i
 import * as providerMergeBindingRepairModule from "@/server/engine/results/provider-merge-binding-repair";
 import * as conversationRetentionModule from "@/server/engine/retention/conversation-retention";
 import * as taskDataRetentionModule from "@/server/engine/retention/task-data-retention";
-import * as reviewNotifyModule from "@/server/engine/review-notify";
 import {
   routedStartCandidatesQuery,
   startRoutedTaskBatch,
@@ -114,25 +108,28 @@ import { createExternalFailureUnblockSweepJob } from "@/server/external-failure/
 import { forgeDueAdmission } from "@/server/git/forge-retry";
 import * as installationLifecycleModule from "@/server/git/github-app/installation-lifecycle";
 import type { SyncInstallationInput } from "@/server/git/github-app/installation-sync";
-import {
-  createGithubAppCutoverConsumerJob,
-  createProjectHookCleanupJob,
-  createProjectHookReconcileJob,
-} from "@/server/git/github-app/project-cutover";
 import * as projectWebhookReconcileModule from "@/server/git/project-webhook-reconcile";
 import { pendingIntegrationChangeQuery } from "@/server/integrations/change-events";
-import { createWebhookDeliveryRecoveryJob } from "@/server/git/webhook-delivery-recovery";
-import { createForgeCiHeadJob } from "@/server/integrations/forge/ci-settle";
-import { createForgeTagConfirmationJob } from "@/server/integrations/forge/tag-confirmation";
 import { createIntegrationDeliveryFailuresJob } from "@/server/integrations/outbound/delivery-failures";
-import { registerIntegrationOutboxJobs } from "@/server/integrations/outbound/processor";
+import {
+  createStagedForgeOutboxDispatchJob,
+  createStagedForgeOutboxReconcileJob,
+  registerIntegrationOutboxJobs,
+} from "@/server/integrations/outbound/processor";
 import { createIntegrationOutboxRetentionJob } from "@/server/integrations/outbound/retention";
-import { createIntegrationLoopSeedJob } from "@/server/integrations/routing/loop-seeds";
-import { registerIntegrationMailboxJob } from "@/server/integrations/routing/mailbox";
-import { registerIntegrationRoutingJobs } from "@/server/integrations/routing/processor";
+import {
+  createStagedForgeMailboxJob,
+  registerIntegrationMailboxJob,
+} from "@/server/integrations/routing/mailbox";
+import {
+  createStagedForgeDeliveryJob,
+  registerIntegrationRoutingJobs,
+} from "@/server/integrations/routing/processor";
 import { createIntegrationRetentionJob } from "@/server/integrations/routing/retention";
 import { createScheduleTickJob } from "@/server/integrations/schedule/due-work";
 import { registerSlackDueWorkJobs } from "@/server/integrations/slack/due-work";
+import { getRepositoryRoot } from "@/server/trpc/repository-root";
+import { getScheduledForgeJobs } from "./repository-jobs";
 import { createTasklessExpiryJob, tasklessExpiryEnabled } from "./taskless-expiry";
 import { createMcpConfigDeliveryJob } from "@/server/mcp/live-config";
 import * as pushSenderModule from "@/server/notifications/push-sender";
@@ -473,14 +470,18 @@ function rowJob<T extends PgTable, K extends DueRowKey<T> = DueRowKey<T>>(
   };
 }
 
-export function createReviewReadyNotificationJob(db: AppDb, machine = false) {
+export function createReviewReadyNotificationJob(
+  db: AppDb,
+  run: ReturnType<typeof getRepositoryRoot>["machine"]["notify"] = getRepositoryRoot(db).machine
+    .notify,
+) {
   return rowJob(db, {
     name: "review-ready-notification",
     columns: reviewNotifyColumns,
     id: (r) => r.id,
     token: (r) => r.reviewNotifyClaimToken,
     completionOwnerLock: "skip",
-    run: (r, now) => reviewNotifyModule.runReviewNotificationJob(db, r, now, machine),
+    run: (r, now) => run(r, now),
   });
 }
 
@@ -875,7 +876,7 @@ export function runtimeDueWorkArmsSql(
         AND a.error_type IS DISTINCT FROM 'nudge_loop'
         AND (a.stop_reason IS DISTINCT FROM 'retired' OR a.intentional_stop_at IS NULL)
         AND (a.validator_recycle_token IS NULL OR a.validator_recycle_stop_confirmed_at IS NOT NULL)
-        AND (SELECT s.phase IN ('plan','execute','assess') AND ${taskRowRepositoryLaunchAllowedSql(sql`t`)}
+        AND (SELECT s.phase IN ('plan','execute','assess')
           AND ${isRetryEnabledSql("a", quotaAutoResumeForProjectSql(sql`t.project_id`))}
           FROM task_states s JOIN tasks t ON t.id = s.task_id WHERE s.task_id = a.task_id) IS TRUE
       ORDER BY a.retry_not_before LIMIT 1
@@ -887,7 +888,6 @@ export function runtimeDueWorkArmsSql(
       SELECT true FROM tasks routed_task
       WHERE routed_task.auto_start_requested_at IS NOT NULL
         AND routed_task.runtime_id = ${runtimeId}
-        AND ${taskRowRepositoryLaunchAllowedSql(sql`routed_task`)}
         AND (SELECT routed_state.phase = 'setup' FROM task_states routed_state
           WHERE routed_state.task_id = routed_task.id) IS TRUE
         AND (SELECT ${
@@ -999,7 +999,6 @@ const runtimeSafetyStatement = compiledSql(
       args.runtimeId,
       clock === "bound" ? compiledClockArg(args.now) : undefined,
     ),
-  (clock) => `${clock}:${String(taskRepositoryExecutionEnabled())}`,
 );
 
 const runtimeServiceSafetyStatement = compiledSql(
@@ -1179,11 +1178,13 @@ export function registerSchedulerDueWorkJobs(
   const backgroundRefreshJobs = backgroundRefreshDueWorkEnabled(options)
     ? [registerDueWorkJob(createProviderMergeBindingRepairJob(db))]
     : [];
+  const { automation, machine } = getRepositoryRoot(db);
+  const forge = getScheduledForgeJobs(db);
   const unregister = [
     ...(tasklessExpiryEnabled(options)
-      ? [registerDueWorkJob(createTasklessExpiryJob(db, options))]
+      ? [registerDueWorkJob(createTasklessExpiryJob(db, options, machine.expireHead))]
       : []),
-    registerDueWorkJob(createForgeCiHeadJob(db)),
+    ...forge.jobs.map((job) => registerDueWorkJob(job)),
     registerDueWorkJob(createMcpConfigDeliveryJob(db)),
     registerDueWorkJob(createMcpOAuthRefreshRetryJob(db)),
     registerDueWorkJob(createAccountKeyResealJob(db)),
@@ -1203,10 +1204,15 @@ export function registerSchedulerDueWorkJobs(
     registerSlackDueWorkJobs(db, { ungated: options.includePlanCatalog }),
     registerDueWorkPassJob(createScheduleTickJob(db)),
     registerIntegrationRoutingJobs(db),
-    registerDueWorkPassJob(createIntegrationLoopSeedJob(db)),
+    registerDueWorkJob(createStagedForgeDeliveryJob(db)),
+    registerDueWorkPassJob(automation.jobs.forge),
+    registerDueWorkPassJob(automation.jobs.slack),
     registerIntegrationOutboxJobs(db),
+    registerDueWorkJob(createStagedForgeOutboxDispatchJob(db)),
+    registerDueWorkJob(createStagedForgeOutboxReconcileJob(db)),
     registerDueWorkJob(createIntegrationDeliveryFailuresJob(db)),
     registerIntegrationMailboxJob(db),
+    registerDueWorkJob(createStagedForgeMailboxJob(db)),
     registerDueWorkJob(createStorageMaintenanceJob(db)),
     ...(options.includePlanCatalog || telemetryEnvState(currentTelemetryEnv()).enabled
       ? [registerDueWorkJob(createTelemetryHeartbeatJob(db))]
@@ -1219,8 +1225,6 @@ export function registerSchedulerDueWorkJobs(
       ? [registerDueWorkJob(createMemoryGraphRefreshJob(db))]
       : []),
     ...backgroundRefreshJobs,
-    registerDueWorkJob(createCiDemandTransferJob(db)),
-    registerDueWorkJob(createMergeabilityRecheckJob(db)),
     registerDueWorkJob(
       rowJob(db, {
         name: "followup-recovery",
@@ -1616,18 +1620,14 @@ export function registerSchedulerDueWorkJobs(
     registerDueWorkJob(createTaskQuiescenceJob(db)),
     registerDueWorkJob(createForkSpawnReissueJob(db)),
     registerDueWorkJob(createForkSlotAdmissionJob(db)),
-    registerDueWorkJob(createWebhookDeliveryRecoveryJob(db)),
-    registerDueWorkJob(createPrReconcileJob(db)),
-    registerDueWorkJob(createForgeTagConfirmationJob(db)),
-    registerDueWorkJob(createGithubAppInstallationReconcileJob(db)),
-    registerDueWorkJob(createGithubAppCutoverConsumerJob(db)),
-    registerDueWorkJob(createProjectHookReconcileJob(db)),
-    registerDueWorkJob(createProjectHookCleanupJob(db)),
-    ...(repositoryCutoverFixture()
-      ? []
-      : [registerDueWorkJob(createHardDeletionCompletionJob(db))]),
-    registerDueWorkPassJob(createGitlabBotChangeConsumerJob(db)),
-    registerDueWorkJob(createProjectWebhookReconcileJob(db)),
+    registerDueWorkPassJob(automation.jobs.journal),
+    registerDueWorkPassJob(automation.jobs.permissions),
+    registerDueWorkJob(automation.jobs.installation),
+    registerDueWorkPassJob(automation.jobs.changes),
+    registerDueWorkJob(automation.jobs.reconcile),
+    registerDueWorkJob(automation.jobs.cleanup),
+    registerDueWorkPassJob(automation.jobs.expiry),
+    registerDueWorkJob(automation.jobs.deletion),
     registerDueWorkJob({
       planCases: () => [
         {
