@@ -2,6 +2,8 @@ import { insertChildAdmission } from "@/server/engine/child-admissions";
 import { sqlProfileFixture } from "./sql-profile/context";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { projectRepoSelection } from "@/server/engine/repo";
+import { insertProjectRemote } from "@/server/git/project-remotes";
+import { repositoryCoordinates } from "@/server/git/repo-url";
 import { resolvePublicOrigin } from "@/server/lib/public-origin";
 import type { LegacyTaskStatus } from "@/lib/task-state/events";
 import { RESERVED_DOCUMENT_KINDS } from "@/lib/document-markdown";
@@ -179,6 +181,8 @@ export interface ScaffoldOpts {
   withRuntime?: { coordinatorRuntimeId: string; workerRuntimeId?: string };
   /** Create a worker agent alongside coordinator (default: true). */
   withWorker?: boolean;
+  /** Seed a repository and pin the new task, or false for a project without Git. */
+  repository?: TestRepository | false;
   taskStatus?: LegacyTaskStatus;
   taskNumber?: number;
   taskSlug?: string;
@@ -206,6 +210,31 @@ export interface ScaffoldResult {
   workerRoleId: string;
   coordinator: { id: number; wireName: string };
   worker?: { id: number; wireName: string };
+}
+
+export interface TestRepository {
+  repoUrl: string;
+  forgeRepoId: string;
+  defaultBranch?: string;
+  name?: string;
+}
+
+/** Use exact remote evidence; the caller controls grants and task pinning. */
+export function attachFixtureRepository(
+  db: AppDbOrTx,
+  owner: { accountId: string; projectId: string },
+  { repoUrl, forgeRepoId, defaultBranch = "main", name }: TestRepository,
+) {
+  return db.transaction((tx) =>
+    insertProjectRemote(tx, {
+      ...owner,
+      ...repositoryCoordinates(repoUrl),
+      name,
+      forgeRepoId,
+      defaultBranch,
+      state: "attached",
+    }),
+  );
 }
 
 /**
@@ -370,6 +399,7 @@ async function scaffoldTaskImpl(db: AppDb, opts?: ScaffoldOpts): Promise<Scaffol
 
   const projectSlug = `proj-${accountId.slice(0, 6).toLowerCase()}-${seq}`;
   const projectId = ulid();
+  const repository = opts?.repository;
   if (opts?.legacyResultAuthoritySchema) {
     await db.execute(sql`
       INSERT INTO projects (
@@ -383,11 +413,16 @@ async function scaffoldTaskImpl(db: AppDb, opts?: ScaffoldOpts): Promise<Scaffol
       id: projectId,
       slug: projectSlug,
       accountId,
-      repoUrl: "https://github.com/o/r",
-      defaultBranch: "main",
-      gitProvider: "github",
+      ...(repository === undefined
+        ? {
+            repoUrl: "https://github.com/o/r",
+            defaultBranch: "main",
+            gitProvider: "github" as const,
+          }
+        : {}),
     });
-    await seedProjectGitToken(db, { accountId, projectId, plaintext: "t" });
+    if (repository === undefined)
+      await seedProjectGitToken(db, { accountId, projectId, plaintext: "t" });
     // `documents.kind` has a foreign key into this table, so a project cannot
     // hold a document until its reserved kinds exist — same as `project.create`.
     // Deliberately NOT in the legacy branch above: its only caller migrates a
@@ -429,6 +464,9 @@ async function scaffoldTaskImpl(db: AppDb, opts?: ScaffoldOpts): Promise<Scaffol
   await db.insert(workflowRoles).values([{ workflowId, roleId: workerRoleId }]);
 
   const taskId = ulid();
+  const remote = repository
+    ? await attachFixtureRepository(db, { accountId, projectId }, repository)
+    : null;
   const task = withTaskExecutionPolicy({
     id: taskId,
     projectId,
@@ -441,6 +479,7 @@ async function scaffoldTaskImpl(db: AppDb, opts?: ScaffoldOpts): Promise<Scaffol
     resultRequirement: "required" as const,
     requirePlanApproval: opts?.requirePlanApproval ?? false,
     createdBy: userId,
+    ...(remote && { remoteId: remote.id, baseBranch: remote.defaultBranch }),
   }) satisfies typeof tasks.$inferInsert;
   await createTaskWithLifecycle(db, {
     task: withTaskExecutionPolicy(task),

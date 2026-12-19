@@ -1876,10 +1876,6 @@ test("converted coordinator badge follows a fresh pinned fetch on runtime reconn
   page,
   request,
 }) => {
-  test.skip(
-    process.env.UNC_TASK_REPOSITORY_EXECUTION !== "1",
-    "Requires the isolated pinned execution lane",
-  );
   const s = await coveredScenario(page, await seedUser(request, "badge"));
   const { client, projectId, taskId } = s;
   let runtime = s.runtime;
