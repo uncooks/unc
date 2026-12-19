@@ -387,6 +387,37 @@ test.describe("Result review", () => {
     await page.screenshot({ path: testInfo.outputPath("result-header-390.png"), fullPage: true });
   });
 
+  test("the Request changes tray sits flat on the Result card, on the summary's edge", async ({
+    page,
+  }, testInfo) => {
+    await openTask(page, credentials, taskId);
+    const card = page.getByTestId("result-card").first();
+    const tray = card.getByTestId("comment-bar");
+    const summary = card.getByText("The first submitted answer is ready for member review.", {
+      exact: true,
+    });
+    const field = card.locator(".comment-surface-note-field");
+    await expect(tray).toBeVisible({ timeout: UI_TIMEOUT });
+    await expect(summary).toBeVisible();
+    const chrome = await tray.evaluate((node) => {
+      const style = getComputedStyle(node);
+      return {
+        background: style.backgroundColor,
+        borderTop: style.borderTopWidth,
+        padding: [style.paddingTop, style.paddingRight, style.paddingBottom, style.paddingLeft],
+      };
+    });
+    expect(chrome).toEqual({
+      background: "rgba(0, 0, 0, 0)",
+      borderTop: "0px",
+      padding: ["0px", "0px", "0px", "0px"],
+    });
+    const [summaryBox, fieldBox] = await Promise.all([summary.boundingBox(), field.boundingBox()]);
+    if (!summaryBox || !fieldBox) throw new Error("Result card summary or tray field box missing");
+    expect(Math.abs(fieldBox.x - summaryBox.x)).toBeLessThanOrEqual(1);
+    await card.screenshot({ path: testInfo.outputPath("result-card-tray.png") });
+  });
+
   test("status line Review result opens the Result drawer", async ({ page }, testInfo) => {
     await openTask(page, credentials, taskId);
     const review = page.getByTestId("result-review-open-primary");
