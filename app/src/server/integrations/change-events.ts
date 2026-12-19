@@ -4,7 +4,6 @@ import {
   patAttachmentEntrySql,
   remoteCandidateJoins,
 } from "@/server/git/remote-automation-winner";
-import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import { deferPublication } from "@/server/task-state/effects/deferred-dispatch";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
@@ -42,7 +41,6 @@ export interface IntegrationChange {
 export async function emitIntegrationChange(tx: Tx, change: IntegrationChange): Promise<void> {
   await tx.insert(integrationChangeEvents).values(change);
   // The consumer backs off while idle; resume it once this change commits.
-  if (change.provider === "gitlab_bot") wakeDueWorkJobs(["gitlab-bot-change-consumer"]);
   if (
     change.provider === "github_app" ||
     change.provider === "gitlab_bot" ||
@@ -80,7 +78,6 @@ export function changedRemotes(kind: IntegrationChangeKind) {
 }
 
 export async function captureGrantChange(tx: Tx, account: string, integration: string) {
-  if (!taskRepositoryExecutionEnabled()) return () => Promise.resolve("access_changed" as const);
   const eligible = async () => {
     const rows = await tx.execute<{ remote_id: string; preferred: boolean }>(sql`
       select distinct t.remote_id, ${originalPatPrioritySql} is true as preferred from (

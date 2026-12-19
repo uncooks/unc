@@ -317,10 +317,15 @@ describe("remote hook jobs", () => {
 
   it("isolates eligibility loss and default changes; a superseded claim cannot register", async () => {
     const { db } = instance;
+    await db
+      .update(projectGitRemotes)
+      .set({ webhookCutoverIntegrationId: "removed" })
+      .where(eq(projectGitRemotes.id, a.remoteId));
+    await db.transaction((tx) => armRemoteHookReconcile(tx, b));
     await db.insert(integrationChangeEvents).values({
       accountId: owner.accountId,
       integrationId: "removed",
-      provider: "git_pat",
+      provider: "github_app",
       kind: "removed",
       lifecycleRevision: 2,
     });
@@ -1061,6 +1066,8 @@ describe("remote hook jobs", () => {
       retryLastError: "external_cause_blocked",
       dueAt: null,
     });
+    expect(await job.claim(db, { limit: 1 })).toEqual([]);
+    await db.transaction((tx) => armRemoteHookReconcile(tx, b));
     const [sibling] = await job.claim(db, { limit: 1 });
     expect(sibling?.row.remoteId).toBe(b.remoteId);
     await job.complete(must(sibling, "claim"), await job.run(must(sibling, "claim")));

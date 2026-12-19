@@ -1,4 +1,3 @@
-import { taskRepositoryExecutionEnabled } from "./task-repository";
 import { restartDeferral, restarting, settleResponse } from "@/server/git/forge-recovery";
 import {
   forgeFailureDetail,
@@ -654,7 +653,7 @@ export async function runForgeDueUnit(
 }
 
 function pinned(table: string) {
-  return table === "forge_ci_head_states" && taskRepositoryExecutionEnabled();
+  return table === "forge_ci_head_states";
 }
 
 function sameKey(

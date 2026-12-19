@@ -149,24 +149,16 @@ export async function putSealedSecret(
     });
   if (options.allowRetiringKey && key.status === "retiring")
     await armAccountKeyReseal(tx, input.accountId);
-  if (
-    (input.scope === "project" && input.name === SECRET_NAMES.gitToken) ||
-    (input.scope === "account" && input.name === SECRET_NAMES.gitlabBotToken)
-  ) {
+  if (input.scope === "account" && input.name === SECRET_NAMES.gitlabBotToken) {
     const { bumpCredentialEpoch, clearExternalFailureCauses } =
       await import("@/server/external-failure/cause");
-    const credentialKey =
-      input.scope === "project" ? `pat:${written.id}` : `gitlab_bot:${input.scopeId}`;
+    const credentialKey = `gitlab_bot:${input.scopeId}`;
     await bumpCredentialEpoch(tx, input.accountId, credentialKey);
     await clearExternalFailureCauses(
       tx,
       { accountId: input.accountId, credentialKey },
       "credential_replaced",
     );
-  }
-  if (input.scope === "project" && input.name === SECRET_NAMES.gitToken) {
-    const { armProjectHookReconcile } = await import("@/server/git/github-app/project-hook-demand");
-    await armProjectHookReconcile(tx, [input.scopeId]);
   }
 }
 
@@ -377,10 +369,6 @@ export async function deleteSecrets(
         names ? inArray(secrets.name, names) : undefined,
       ),
     );
-  if (scope === "project" && (!names || names.includes(SECRET_NAMES.gitToken))) {
-    const { armProjectHookReconcile } = await import("@/server/git/github-app/project-hook-demand");
-    await armProjectHookReconcile(tx, [scopeId]);
-  }
 }
 
 /** A correlated EXISTS whose owning id expression belongs to the outer query. */
