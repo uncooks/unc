@@ -1,4 +1,3 @@
-import { scalarHookOwner } from "@/server/git/forge-due-sql";
 import { expirePrompt } from "@/server/integrations/forge/prompt-expiry";
 import { sql } from "drizzle-orm";
 import { alias } from "drizzle-orm/pg-core";
@@ -21,7 +20,6 @@ import {
   integrationStatusRefreshes,
   integrationUserNotices,
   pendingInputCancellations,
-  projectHookCleanups,
   projectHookReconciles,
   projectWebhookReconciles,
   prReconciles,
@@ -33,7 +31,6 @@ import {
   userNotifications,
   webhookDeliveries,
 } from "@/server/db/schema";
-import { expireProjectHookCleanup } from "@/server/git/hook-cleanup";
 import { legacyWebhookDeliverySql } from "@/server/git/webhook-deliveries";
 import {
   blockedExternalWorkExpiryPlanCases,
@@ -106,7 +103,7 @@ export const REMAINING_TASKLESS_EXPIRY_ENTRIES: readonly TasklessExpiryEntry[] =
     createdColumn: forgeCiHeadStates.createdAt,
     ownerFree: all,
     leaseColumns: [forgeCiHeadStates.claimUntil],
-    handler: expireForgeCiHead,
+    handler: (tx, row, guards) => expireForgeCiHead(tx, row, guards, true),
   },
   {
     table: prReconciles,
@@ -117,19 +114,20 @@ export const REMAINING_TASKLESS_EXPIRY_ENTRIES: readonly TasklessExpiryEntry[] =
     leaseColumns: [prReconciles.claimUntil],
   },
   {
-    table: projectHookCleanups,
-    keyColumns: [projectHookCleanups.id],
-    createdColumn: projectHookCleanups.createdAt,
-    ownerFree: sql`CASE WHEN ${projectHookCleanups.remoteId} IS NULL and ${scalarHookOwner(sql`${projectHookCleanups.projectId}`)} THEN true ELSE false END`,
-    leaseColumns: [projectHookCleanups.claimUntil, projectHookCleanups.providerDispatchLeaseUntil],
-    handler: expireProjectHookCleanup,
-  },
-  {
     table: projectHookReconciles,
     keyColumns: [projectHookReconciles.projectId],
     createdColumn: projectHookReconciles.createdAt,
-    ownerFree: all,
+    ownerFree: sql`${projectHookReconciles.remoteId} IS NULL`,
     leaseColumns: [projectHookReconciles.claimUntil],
+  },
+  {
+    table: projectHookReconciles,
+    planQualifier: "remote",
+    keyColumns: [projectHookReconciles.projectId, projectHookReconciles.remoteId],
+    createdColumn: projectHookReconciles.createdAt,
+    ownerFree: sql`${projectHookReconciles.remoteId} IS NOT NULL`,
+    discoveryPredicate: () => sql`${projectHookReconciles.dueAt} IS NULL
+      AND ${projectHookReconciles.claimToken} IS NULL AND ${projectHookReconciles.retryGaveUpAt} IS NULL`,
   },
   {
     table: projectWebhookReconciles,

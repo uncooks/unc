@@ -1,6 +1,5 @@
 import { remoteHookDelivery } from "./remote-hook-delivery";
 import { repositoryDeletionOwner } from "@/server/engine/repository-deletion";
-import { replyDeletionDemand } from "@/server/integrations/forge/deletion-replies";
 import { accountDeletionProcedure } from "@/server/trpc/routers/account";
 import { projectDeletionProcedure } from "@/server/trpc/routers/project";
 import { router } from "@/server/trpc/init";
@@ -17,66 +16,23 @@ import {
   createIntegrationLoopSeedJob,
   createSeedCatchUp,
 } from "@/server/integrations/routing/loop-seeds";
-import { runtimeInAccountSql } from "@/server/runtime/ownership";
-import { repositoryIdlePoll } from "@/server/runtime/idle";
-import { REPOSITORY_BOUND_HOOKS_CAPABILITY as capability } from "@/server/runtime/protocol";
-import { repositoryServingRuntimeSql } from "@/server/runtime/repository-reach";
+import { repositoryIdle } from "@/server/runtime/idle";
 import { createGithubAppInstallationReconcileJob } from "@/server/scheduler/due-work-jobs";
 import type { DueWorkPassJob } from "@/server/scheduler/due-work";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
-import type { Tx } from "@/server/task-state/tx";
 import { createProjectRemotesRouter } from "@/server/trpc/routers/project-remotes";
 import { bumpInstallationReconcile } from "./github-app/reconcile-pending";
 
 import { cleanup, registration } from "./remote-lifecycle";
-import { resolveRemoteHookCleanupWitness } from "./remote-hook-dispatch";
+import { remoteHookDemand } from "./remote-hook-runtime";
 import { recoverHookJournals } from "./remote-hook-cleanup";
 import {
   createRemoteHookChangeConsumerJob,
   createRemoteHookCleanupExpiryJob,
   createRemoteHookCleanupJob,
   createRemoteHookReconcileJob,
-  remoteHookRuntimeDemand,
   seedRemoteHookReconciles,
 } from "./remote-hook-jobs";
-
-const witness = { resolveCleanupWitness: resolveRemoteHookCleanupWitness };
-
-async function hookDemand(tx: Tx, runtimeId: string, now: Date, quiet: boolean) {
-  const candidates = await tx.execute<{
-    accountId: string;
-    projectId: string;
-    remoteId: string;
-    request: string | null;
-    busy: boolean;
-  }>(sql`
-    with demand as (
-      select remote_id, null::text request, claim_until > ${now} busy
-        from project_hook_reconciles where remote_id is not null and (due_at is not null or claim_token is not null)
-      union all select remote_id,deletion_request_id, greatest(claim_until,provider_dispatch_lease_until) > ${now}
-        from project_hook_cleanups where remote_id is not null and (completed_at is null or provider_dispatch_lease_until > ${now})
-      union all select remote_id,null::text,true from project_webhook_registrations
-        where remote_id is not null and provider_dispatch_lease_until > ${now}
-    )
-    select r.account_id "accountId",r.project_id "projectId",r.id "remoteId",d.request,d.busy
-    from demand d join project_git_remotes r on r.id=d.remote_id join projects p on p.id=r.project_id
-    where (${repositoryServingRuntimeSql(sql`r.account_id`, null, now, capability)}=${runtimeId})
-      or (${quiet} and d.busy and exists (select from runtimes sender
-          where sender.id=${runtimeId} and ${runtimeInAccountSql("sender", sql`r.account_id`)}
-          and ${capability}=any(sender.capabilities)))
-  `);
-  for (const { accountId, projectId, remoteId, request, busy } of candidates.rows) {
-    if (quiet && busy) return true;
-    if (
-      await remoteHookRuntimeDemand(tx, { accountId, projectId, remoteId }, now, {
-        ...witness,
-        deletionRequestId: request ?? undefined,
-      })
-    )
-      return true;
-  }
-  return replyDeletionDemand(tx, runtimeId, now, quiet);
-}
 
 const journal: DueWorkPassJob = {
   name: "remote-hook-journal",
@@ -126,7 +82,6 @@ function composeAutomation<W, P>(db: AppDb, owner: RemoteDeletionOwner<W, P>) {
   };
   const reconcile = createRemoteHookReconcileJob(db, { cleanup, registration });
   const remove = createRemoteHookCleanupJob(db, cleanup.worker);
-  const idle = repositoryIdlePoll(hookDemand);
   return {
     router: createProjectRemotesRouter(
       async (tx, ref) => (await remoteHookDelivery.hasPending(tx, ref)) || owner.pending(tx, ref),
@@ -134,7 +89,7 @@ function composeAutomation<W, P>(db: AppDb, owner: RemoteDeletionOwner<W, P>) {
     deletion: { ...deletion, procedures },
     registration,
     cleanup,
-    idle,
+    idle: repositoryIdle,
     seed: (accountId: string) => db.transaction((tx) => seedRemoteHookReconciles(tx, accountId)),
     catchUp: {
       forge: createSeedCatchUp(db, "remote-forge"),
@@ -172,7 +127,7 @@ function composeAutomation<W, P>(db: AppDb, owner: RemoteDeletionOwner<W, P>) {
       deletion: deletion.job,
     },
     reconnect: async (runtimeId: string, now = new Date()) => {
-      if (await db.transaction((tx) => hookDemand(tx, runtimeId, now, false)))
+      if (await db.transaction((tx) => remoteHookDemand(tx, runtimeId, now, false)))
         wakeDueWorkJobs([reconcile.name, remove.name, deletion.job.name]);
     },
   };
