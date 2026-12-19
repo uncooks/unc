@@ -572,15 +572,7 @@ export async function deleteHookThroughCleanup(
 }
 
 /** Thrown while a project's hook teardown still has targets to settle. */
-export class HookTeardownPending extends Error {
-  /** The earliest backoff a pending target waits for; null when another caller holds it. */
-  readonly notBefore: Date | null;
-  constructor(notBefore: Date | null = null) {
-    super("Repository webhook cleanup is still running");
-    this.name = "HookTeardownPending";
-    this.notBefore = notBefore;
-  }
-}
+export { HookTeardownPending } from "./errors";
 
 /** The settled state of one project's teardown, or the backoff its pending targets wait for. */
 export type HookTeardownState = { settled: true } | { settled: false; notBefore: Date | null };

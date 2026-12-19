@@ -17,7 +17,7 @@ import {
   remoteHookRetryEnvelopeSchema,
 } from "./remote-hook-contracts";
 import { WebhookDeliveryConflictError } from "./webhook-deliveries";
-import { WEBHOOK_EVENTS_VERSION } from "./webhook-setup";
+import { WEBHOOK_EVENTS_VERSION } from "./hook-policy";
 
 type Route = { projectId: string } & ({ kind: "legacy" } | { kind: "remote"; remoteId: string });
 

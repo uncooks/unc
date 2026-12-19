@@ -78,9 +78,9 @@ export interface RemoteHookCleanupAdmission {
 }
 
 export interface RemoteHookHardDeletion {
-  deletionClaim?: string;
-  prefix?: (tx: Tx) => Promise<void>;
-  drain?: () => Promise<void>;
+  deletionClaim: string;
+  prefix: (tx: Tx) => Promise<void>;
+  drain: () => Promise<void>;
   teardownForDeletion(
     db: AppDb,
     input: DeletionScope,
@@ -1713,74 +1713,13 @@ export function createRemoteHookCleanup(deps: {
   };
 }
 
-/** Final cascade recheck under the deletion graph's project locks; guard holds without activation. */
-export async function remoteHooksSettledForDeletion(
-  tx: Tx,
-  projectIds: readonly string[],
-): Promise<boolean> {
-  const ids = [...projectIds];
-  if (!ids.length) return true;
-  const [liveJob] = await tx
-    .select({ projectId: projectHookReconciles.projectId })
-    .from(projectHookReconciles)
-    .where(
-      and(
-        inArray(projectHookReconciles.projectId, ids),
-        sql`${projectHookReconciles.claimUntil}>clock_timestamp()`,
-      ),
-    )
-    .limit(1);
-  if (liveJob) return false;
-  const [installed] = await tx
-    .select({ id: remotes.id })
-    .from(remotes)
-    .where(and(inArray(remotes.projectId, ids), isNotNull(remotes.webhookId)))
-    .limit(1);
-  if (installed) return false;
-  const [attempt] = await tx
-    .select({ id: registrations.id })
-    .from(registrations)
-    .where(
-      and(
-        inArray(registrations.projectId, ids),
-        isNotNull(registrations.remoteId),
-        or(
-          ne(registrations.state, "retired"),
-          sql`${registrations.providerDispatchLeaseUntil} > clock_timestamp()`,
-        ),
-      ),
-    )
-    .limit(1);
-  if (attempt) return false;
-  const [cleanup] = await tx
-    .select({ id: cleanups.id })
-    .from(cleanups)
-    .where(
-      and(
-        inArray(cleanups.projectId, ids),
-        isNotNull(cleanups.remoteId),
-        or(
-          isNull(cleanups.completedAt),
-          sql`${cleanups.claimUntil} > clock_timestamp()`,
-          sql`${cleanups.providerDispatchLeaseUntil} > clock_timestamp()`,
-        ),
-      ),
-    )
-    .limit(1);
-  return cleanup === undefined;
-}
-
 // A positive receipt may precede adoption. Retain it until teardown consumes
-// the installed generation or the migrated scalar pointer disappears.
-export const freeOfInstalledPointer = sql`not exists (select from projects p
-  where p.id=${cleanups.remoteProjectId} and p.account_id=${cleanups.accountId}
-    and p.webhook_id=${cleanups.hookId} and ${cleanups.installedGeneration} is not null
-    and ${cleanups.outcome}='deleted')
-  and not exists (select from project_git_remotes r
-    where r.id=${cleanups.remoteId} and r.project_id=${cleanups.remoteProjectId}
-      and r.account_id=${cleanups.accountId} and r.webhook_id=${cleanups.hookId}
-      and r.webhook_installed_generation=${cleanups.installedGeneration}
-      and ${cleanups.outcome}='deleted')`;
+// that exact installed generation.
+export const freeOfInstalledPointer = sql`not exists (select from project_git_remotes r
+  where r.id=${cleanups.remoteId} and r.project_id=${cleanups.remoteProjectId}
+    and r.account_id=${cleanups.accountId} and r.webhook_id=${cleanups.hookId}
+    and r.webhook_installed_generation=${cleanups.installedGeneration}
+    and ${cleanups.outcome}='deleted')`;
 
 /** Only settled history expires. Unresolved evidence remains an owner. */
 export async function expireRemoteHookCleanup(

@@ -48,10 +48,10 @@ import { getDb } from "@/server/db/client";
 import type { AppDb } from "@/server/db/client";
 import {
   classifyHardDeletionError,
-  createHardDeletionCompletionJob,
   requestHardDeletion,
   type HardDeletionTarget,
 } from "@/server/engine/hard-deletion";
+import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { beginResultCardDeletion } from "@/server/db/wave1-deletion";
 import { LockContentionBusyError } from "@/server/db/lock-contention-busy";
 import { drainDueJob } from "../helpers/drain-due-job";
@@ -1215,7 +1215,7 @@ describe("background hard deletion", () => {
       await lease.expire();
       const firstClaim = new Date(Date.now() + LATER);
       // A worker claims the request, then dies before it runs or reports back.
-      const abandoned = await createHardDeletionCompletionJob(f.testDb).claim(f.testDb, {
+      const abandoned = await createRepositoryDeletion(f.testDb).job.claim(f.testDb, {
         limit: 10,
         now: firstClaim,
       });

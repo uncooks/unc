@@ -675,7 +675,7 @@ describe("integration deletion regressions", () => {
         rationale: "Deletion fixture",
         sourceKind: "backfill",
       });
-      await cleanupProjectWorktrees(db, s.projectId, null);
+      await cleanupProjectWorktrees(db, s.projectId);
       expect(
         await db.select().from(uploads).where(eq(uploads.id, provider.upload.id)),
       ).toHaveLength(1);
