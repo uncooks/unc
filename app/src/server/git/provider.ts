@@ -1563,6 +1563,8 @@ export async function assertProviderRuntime(tx: Tx, runtime: { id: string }, acc
 function remoteForgeReadCapability(op: ProviderOperation): "repository-bound-reads-v1" | undefined {
   switch (op.type) {
     case "resolveTagCommit":
+    case "listForgeItems":
+    case "readForgeItem":
     case "getCommentTarget":
     case "getPostingIdentity":
     case "postComment":
@@ -1683,6 +1685,8 @@ function checkRemoteOperation(
     (op.type === "resolveTagCommit" ||
       op.type === "getCommentTarget" ||
       op.type === "getPullRequestTarget" ||
+      (!actor && op.type === "listForgeItems" && op.recoveryBranch === undefined) ||
+      (!actor && op.type === "readForgeItem" && op.allowConfidential === false) ||
       op.type === "listOpenPullRequestsByHead" ||
       (op.type === "getCollaboratorPermission" && anchor.provider === "github") ||
       (op.type === "getMemberAccessLevel" && anchor.provider === "gitlab")) &&
