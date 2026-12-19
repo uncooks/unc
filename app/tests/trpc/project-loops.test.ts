@@ -3989,6 +3989,7 @@ it("never lists ephemeral forge conversations as loop destinations", async () =>
     })
     .where(eq(projects.id, s.projectId));
   await db.insert(artifacts).values({
+    seq: 1,
     id: randomUUID(),
     projectId: s.projectId,
     taskId: s.taskId,

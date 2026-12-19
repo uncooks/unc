@@ -300,6 +300,7 @@ describePostgres("pending input cancellation lock order", () => {
       });
       await seed.db.insert(artifacts).values([
         {
+          seq: 1,
           id: ulid(),
           taskId: s.taskId,
           agentId: s.coordinator.id,
@@ -309,6 +310,7 @@ describePostgres("pending input cancellation lock order", () => {
           refData: { headBranch: "feature", headSha: head },
         },
         {
+          seq: 2,
           id: ulid(),
           taskId: s.taskId,
           agentId: s.coordinator.id,
@@ -337,6 +339,7 @@ describePostgres("pending input cancellation lock order", () => {
       const pushing = sender.db.transaction(async (tx) => {
         await tx.select().from(tasks).where(eq(tasks.id, s.taskId)).for("no key update");
         await tx.insert(artifacts).values({
+          seq: 3,
           id: ulid(),
           taskId: s.taskId,
           agentId: s.coordinator.id,

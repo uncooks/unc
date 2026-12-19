@@ -1480,6 +1480,7 @@ describe("durable task quiescence job", () => {
       if (branch === "integration-nudge") {
         if (!fixture.worker) throw new Error("integration candidate missing");
         await db.insert(artifacts).values({
+          seq: 1,
           id: ulid(),
           taskId: fixture.taskId,
           agentId: fixture.worker.id,
@@ -1936,6 +1937,7 @@ describe("repository reach claim gates", () => {
       job: () => createMergeabilityRecheckJob(db),
       seed: async (f) => {
         await db.insert(artifacts).values({
+          seq: 2,
           id: ulid(),
           projectId: f.projectId,
           taskId: f.taskId,
@@ -2574,6 +2576,7 @@ describe("repository reach claim gates", () => {
     const { f } = await servedTask();
     const artifactId = ulid();
     await db.insert(artifacts).values({
+      seq: 3,
       id: artifactId,
       projectId: f.projectId,
       taskId: f.taskId,
@@ -2837,6 +2840,7 @@ describe("repository reach claim gates", () => {
   it("transfers CI demand without holding or waking a runtime", async () => {
     const { f, runtimeId } = await servedTask();
     await db.insert(artifacts).values({
+      seq: 4,
       id: ulid(),
       projectId: f.projectId,
       taskId: f.taskId,

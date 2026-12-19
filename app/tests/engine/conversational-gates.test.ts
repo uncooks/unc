@@ -305,6 +305,7 @@ describe("suppression 3 — maybeNotifyTaskReview", () => {
     try {
       const s = await setupReviewTask(db);
       await db.insert(artifacts).values({
+        seq: 1,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.coordinator.id,

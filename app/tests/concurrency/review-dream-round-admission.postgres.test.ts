@@ -55,6 +55,7 @@ async function seedReviewWithValidator(db: AppDb) {
     .set({ connectionLeaseAt: new Date() })
     .where(eq(runtimes.id, fixture.runtimeId));
   await db.insert(artifacts).values({
+    seq: 1,
     id: crypto.randomUUID(),
     taskId: fixture.taskId,
     agentId: fixture.coordinator.id,

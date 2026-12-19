@@ -1262,6 +1262,7 @@ describePostgres("product SQL budgets", () => {
     const head = "b".repeat(40);
     await h.db.update(agents).set({ branchName: branch }).where(eq(agents.id, s.coordinator.id));
     await h.db.insert(artifacts).values({
+      seq: 1,
       id: ulid(),
       projectId: s.projectId,
       taskId: s.taskId,
@@ -1521,6 +1522,7 @@ describePostgres("product SQL budgets", () => {
     // second so the commit plainly predates the Result's submission snapshot.
     if (opts.round)
       await h.db.insert(artifacts).values({
+        seq: 2,
         id: ulid(),
         projectId: fixture.scaffold.projectId,
         taskId,

@@ -610,6 +610,7 @@ async function seedPublishedReview(db: TestDb, s: Awaited<ReturnType<typeof scaf
   await db.update(agents).set({ branchName: branch }).where(eq(agents.id, s.coordinator.id));
   const sourceArtifactId = ulid();
   await db.insert(artifacts).values({
+    seq: 1000,
     id: sourceArtifactId,
     projectId: s.projectId,
     taskId: s.taskId,
@@ -660,6 +661,7 @@ async function seedPublishedReview(db: TestDb, s: Awaited<ReturnType<typeof scaf
     publicationCommandId: "archive-merged-publication",
   });
   await db.insert(artifacts).values({
+    seq: 1001,
     id: ulid(),
     taskId: s.taskId,
     agentId: s.coordinator.id,
@@ -1500,6 +1502,7 @@ describe("updateStatus on a reopened task", () => {
       const branch = "archive-merged-92";
       const headSha = "e".repeat(40);
       await db.insert(artifacts).values({
+        seq: 1002,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.coordinator.id,

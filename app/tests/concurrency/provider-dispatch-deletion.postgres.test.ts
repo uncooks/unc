@@ -88,6 +88,7 @@ import {
   type PostgresSession,
   type PostgresTestEnv,
 } from "../helpers/postgres";
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 
 vi.mock("@/server/runtime/connection", async (original) => {
   const actual = await original<typeof import("@/server/runtime/connection")>();
@@ -381,8 +382,8 @@ describePostgres("provider dispatch leases and hard deletion", () => {
         })
         .where(eq(agents.id, s.coordinator.id));
       await seed.db.insert(artifacts).values({
+        ...(await allocateProjectArtifactSerial(seed.db, s.taskId)),
         id: ulid(),
-        projectId: s.projectId,
         taskId: s.taskId,
         agentId: s.coordinator.id,
         type: "commit",

@@ -116,6 +116,7 @@ describePostgres("provider merge settles the open Result against a change reques
       .set({ runtimeId: runtime.runtimeId, branchName: branch })
       .where(eq(agents.id, seeded.coordinator.id));
     await seed.db.insert(artifacts).values({
+      seq: 1,
       id: ulid(),
       projectId: seeded.projectId,
       taskId: seeded.taskId,
@@ -278,6 +279,7 @@ describePostgres("provider merge settles the open Result against a change reques
     if (!coordinator) throw new Error("coordinator missing");
     const headSha = "ab".repeat(20);
     await seed.db.insert(artifacts).values({
+      seq: 2,
       id: ulid(),
       projectId: fixture.seeded.projectId,
       taskId: fixture.seeded.taskId,

@@ -870,6 +870,7 @@ async function seedReviewedCommit(
   fixture: Awaited<ReturnType<typeof seedDreamReview>>,
 ) {
   await db.insert(artifacts).values({
+    seq: 2,
     id: crypto.randomUUID(),
     taskId: fixture.taskId,
     agentId: fixture.coordinator.id,

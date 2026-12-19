@@ -69,6 +69,7 @@ async function seedConflictedPr(
   )[0];
   if (!project) throw new Error("project not found");
   await db.insert(artifacts).values({
+    seq: 1,
     id: ulid(),
     taskId: s.taskId,
     agentId: s.coordinator.id,
@@ -650,6 +651,7 @@ describe("live PR artifact provider identity", () => {
         const oldArtifact = { ...before, prUrl: "https://github.com/o/old/pull/7" };
         const id = ulid();
         await db.insert(artifacts).values({
+          seq: 2,
           id,
           taskId: s.taskId,
           agentId: s.coordinator.id,
@@ -699,6 +701,7 @@ it("preserves repository A task when a new GitLab instance has the same MR datab
     const { ingestAndDrainForgeFacts } = await import("../helpers/forge-routing");
     const s = await scaffoldTask(db, { withWorker: false });
     await db.insert(artifacts).values({
+      seq: 3,
       id: crypto.randomUUID(),
       taskId: s.taskId,
       agentId: s.coordinator.id,
@@ -779,6 +782,7 @@ it.each([
       const s = await scaffoldTask(db, { withWorker: false });
       const artifactId = ulid();
       await db.insert(artifacts).values({
+        seq: 4,
         id: artifactId,
         taskId: s.taskId,
         agentId: s.coordinator.id,

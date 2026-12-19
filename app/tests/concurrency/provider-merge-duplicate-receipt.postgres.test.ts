@@ -148,6 +148,7 @@ describePostgres("duplicate provider merge receipts keep the winning Result", ()
       .set({ runtimeId: runtime.runtimeId, branchName: branch })
       .where(eq(agents.id, seeded.coordinator.id));
     await seed.db.insert(artifacts).values({
+      seq: 1,
       id: ulid(),
       projectId: seeded.projectId,
       taskId: seeded.taskId,

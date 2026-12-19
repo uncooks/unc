@@ -67,6 +67,7 @@ describePostgres("provider terminal receipt ordering", () => {
     const prNumber = number + 1000;
     const headBranch = `provider-terminal-pg-${String(number)}`;
     await seed.db.insert(artifacts).values({
+      seq: 1,
       id: ulid(),
       projectId: task.projectId,
       taskId: task.taskId,

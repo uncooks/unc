@@ -105,6 +105,7 @@ async function seedRestingCoordinator(db: AppDb, kind: "regular" | "collab") {
     .where(eq(agents.id, fixture.coordinator.id));
   if (!owner) throw new Error("missing coordinator");
   await db.insert(artifacts).values({
+    seq: 1,
     id: ulid(),
     taskId: fixture.taskId,
     agentId: fixture.coordinator.id,

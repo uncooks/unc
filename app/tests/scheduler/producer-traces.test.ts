@@ -370,6 +370,7 @@ describe("committed producers wake the socket owner without a safety scan", () =
     const f = await fixture(true);
     if (!f.worker) throw new Error("missing worker");
     await db.insert(artifacts).values({
+      seq: 2,
       id: ulid(),
       taskId: f.taskId,
       agentId: f.worker.id,
@@ -581,6 +582,7 @@ describe("foreign recovery producers commit their wakeups", () => {
       validationEffort: "off",
     });
     await db.insert(artifacts).values({
+      seq: 3,
       id: ulid(),
       taskId: f.taskId,
       projectId: f.projectId,
@@ -753,6 +755,7 @@ describe("foreign recovery producers commit their wakeups", () => {
       .where(eq(resultAttempts.id, result.attemptId));
     if (!attempt) throw new Error("missing attempt");
     await db.insert(artifacts).values({
+      seq: 4,
       id: ulid(),
       taskId: f.taskId,
       projectId: f.projectId,

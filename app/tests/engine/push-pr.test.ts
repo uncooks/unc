@@ -635,6 +635,7 @@ describe("autoCreatePullRequest — follow-up branch", () => {
           mockFindPullRequests.mockResolvedValue([{ ...providerPr(99, "open"), headSha }]);
         if (mode === "existing artifact")
           await db.insert(artifacts).values({
+            seq: 1,
             id: ulid(),
             taskId: task.id,
             agentId: seeded.coordinator.id,
@@ -986,6 +987,7 @@ describe("autoCreatePullRequest — follow-up branch", () => {
           ]);
         if (mode === "existing artifact")
           await db.insert(artifacts).values({
+            seq: 2,
             id: ulid(),
             taskId: task.id,
             agentId: seeded.coordinator.id,
@@ -1102,6 +1104,7 @@ describe("autoCreatePullRequest — follow-up branch", () => {
 
       // Seed a PR artifact from the previous (now-merged) branch
       await db.insert(artifacts).values({
+        seq: 3,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.coordinator.id,
@@ -1153,6 +1156,7 @@ describe("autoCreatePullRequest — follow-up branch", () => {
 
       // Seed a PR artifact that already matches the coordinator's current branch ("b1")
       await db.insert(artifacts).values({
+        seq: 4,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.coordinator.id,
@@ -1197,6 +1201,7 @@ describe("autoCreatePullRequest — follow-up branch", () => {
 
       // Seed a PR artifact for the coordinator's current branch ("b1")
       await db.insert(artifacts).values({
+        seq: 5,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.coordinator.id,

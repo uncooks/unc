@@ -116,6 +116,7 @@ describe("quiescence composite lifecycle authority", () => {
     if (!s.worker) throw new Error("Worker missing");
     const coord = await setRuntimeOnCoordinator(db, s.coordinator.id, s.accountId);
     await db.insert(artifacts).values({
+      seq: 2,
       id: ulid(),
       taskId: s.taskId,
       agentId: s.worker.id,
@@ -344,6 +345,7 @@ async function seedCoordinatorCommit(
   sha = "a".repeat(40),
 ): Promise<void> {
   await db.insert(artifacts).values({
+    seq: 3,
     id: ulid(),
     taskId,
     agentId: coordinatorId,
@@ -373,6 +375,7 @@ describe("maybeFireWorkerWorkUnintegratedNudge", () => {
       const coord = await setRuntimeOnCoordinator(db, s.coordinator.id, s.accountId);
       await updateTaskPolicy(db, s.taskId, { kind: "collab" });
       await db.insert(artifacts).values({
+        seq: 4,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.worker.id,
@@ -459,6 +462,7 @@ describe("maybeFireWorkerWorkUnintegratedNudge", () => {
       .set({ submittedAt: new Date("2026-01-01T00:00:00Z") })
       .where(eq(resultAttempts.id, attemptId));
     await db.insert(artifacts).values({
+      seq: 5,
       id: ulid(),
       taskId: s.taskId,
       agentId: s.worker.id,
@@ -494,6 +498,7 @@ describe("maybeFireWorkerWorkUnintegratedNudge", () => {
       if (!s.worker) throw new Error("expected worker");
       const coord = await setRuntimeOnCoordinator(db, s.coordinator.id, s.accountId);
       await db.insert(artifacts).values({
+        seq: 6,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.worker.id,
@@ -505,6 +510,7 @@ describe("maybeFireWorkerWorkUnintegratedNudge", () => {
 
       const followup = await enterFollowupCycle(db, s.taskId, coord);
       await db.insert(artifacts).values({
+        seq: 7,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.worker.id,
@@ -588,6 +594,7 @@ describe("maybeFireWorkerWorkUnintegratedNudge", () => {
       ["2".repeat(40), "2026-01-01T00:01:00Z"],
     ] as const) {
       await db.insert(artifacts).values({
+        seq: 8,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.worker.id,
@@ -598,6 +605,7 @@ describe("maybeFireWorkerWorkUnintegratedNudge", () => {
       });
     }
     await db.insert(artifacts).values({
+      seq: 9,
       id: ulid(),
       taskId: s.taskId,
       agentId: coord.id,
@@ -627,6 +635,7 @@ describe("maybeFireWorkerWorkUnintegratedNudge", () => {
 
     // Work committed in the new cycle still earns the reminder.
     await db.insert(artifacts).values({
+      seq: 10,
       id: ulid(),
       taskId: s.taskId,
       agentId: s.worker.id,
@@ -664,6 +673,7 @@ describe("maybeFireWorkerWorkUnintegratedNudge", () => {
       if (!s.worker) throw new Error("Worker missing");
       const coord = await setRuntimeOnCoordinator(db, s.coordinator.id, s.accountId);
       await db.insert(artifacts).values({
+        seq: 11,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.worker.id,
@@ -725,6 +735,7 @@ describe("maybeFireWorkerWorkUnintegratedNudge", () => {
       // Worker commit at T2, no coord commit (so worker > coord trivially)
       const t2 = new Date("2026-01-01T00:01:00Z");
       await db.insert(artifacts).values({
+        seq: 12,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.worker.id,
@@ -757,6 +768,7 @@ describe("maybeFireWorkerWorkUnintegratedNudge", () => {
 
       // Coord has a commit but no worker has committed
       await db.insert(artifacts).values({
+        seq: 13,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.coordinator.id,
@@ -779,6 +791,7 @@ describe("maybeFireWorkerWorkUnintegratedNudge", () => {
       const t2 = new Date("2026-01-01T00:01:00Z");
 
       await db.insert(artifacts).values({
+        seq: 14,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.worker.id,
@@ -788,6 +801,7 @@ describe("maybeFireWorkerWorkUnintegratedNudge", () => {
         createdAt: t1,
       });
       await db.insert(artifacts).values({
+        seq: 15,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.coordinator.id,
@@ -808,6 +822,7 @@ describe("maybeFireWorkerWorkUnintegratedNudge", () => {
       const coord = await setRuntimeOnCoordinator(db, s.coordinator.id, s.accountId);
 
       await db.insert(artifacts).values({
+        seq: 16,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.worker.id,
@@ -834,6 +849,7 @@ describe("maybeFireWorkerWorkUnintegratedNudge", () => {
       const coord = await setRuntimeOnCoordinator(db, s.coordinator.id, s.accountId);
 
       await db.insert(artifacts).values({
+        seq: 17,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.worker.id,
@@ -852,6 +868,7 @@ describe("maybeFireWorkerWorkUnintegratedNudge", () => {
       await enterFollowupCycle(db, s.taskId, coord);
       // Only work committed in the new cycle is the new cycle's to integrate.
       await db.insert(artifacts).values({
+        seq: 18,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.worker.id,
@@ -879,6 +896,7 @@ describe("maybeFireWorkerWorkUnintegratedNudge", () => {
       const coord = await setRuntimeOnCoordinator(db, s.coordinator.id, s.accountId);
 
       await db.insert(artifacts).values({
+        seq: 19,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.worker.id,
@@ -908,6 +926,7 @@ describe("maybeFireWorkerWorkUnintegratedNudge", () => {
 
       // Unintegrated worker commit — would normally trip the nudge.
       await db.insert(artifacts).values({
+        seq: 20,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.worker.id,
@@ -946,6 +965,7 @@ describe("maybeFireWorkerWorkUnintegratedNudge", () => {
       const coord = await setRuntimeOnCoordinator(db, s.coordinator.id, s.accountId);
 
       await db.insert(artifacts).values({
+        seq: 21,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.worker.id,
@@ -1017,6 +1037,7 @@ describe("maybeFireWorkerWorkUnintegratedNudge and delegated work", () => {
       if (!s.worker) throw new Error("expected worker");
       const coord = await setRuntimeOnCoordinator(db, s.coordinator.id, s.accountId);
       await db.insert(artifacts).values({
+        seq: 22,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.worker.id,
@@ -1041,6 +1062,7 @@ describe("maybeFireWorkerWorkUnintegratedNudge and delegated work", () => {
       if (!s.worker) throw new Error("expected worker");
       const coord = await setRuntimeOnCoordinator(db, s.coordinator.id, s.accountId);
       await db.insert(artifacts).values({
+        seq: 23,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.worker.id,
@@ -1072,6 +1094,7 @@ describe("maybeFireWorkerWorkUnintegratedNudge and delegated work", () => {
       if (!s.worker) throw new Error("expected worker");
       const coord = await setRuntimeOnCoordinator(db, s.coordinator.id, s.accountId);
       await db.insert(artifacts).values({
+        seq: 24,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.worker.id,
@@ -1110,6 +1133,7 @@ describe("maybeFireWorkerWorkUnintegratedNudge and delegated work", () => {
       const coord = await setRuntimeOnCoordinator(db, s.coordinator.id, s.accountId);
       await insertSecondWorker(db, s, "working");
       await db.insert(artifacts).values({
+        seq: 25,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.worker.id,
@@ -1701,6 +1725,7 @@ describe("review nudges and Result validation", () => {
     const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "idle" });
     const coord = await setRuntimeOnCoordinator(db, s.coordinator.id, s.accountId);
     await db.insert(artifacts).values({
+      seq: 26,
       id: ulid(),
       taskId: s.taskId,
       agentId: coord.id,

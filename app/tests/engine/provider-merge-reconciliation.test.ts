@@ -201,6 +201,7 @@ import { rollbackBeforeCommit } from "../helpers/rollback-before-commit";
 
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { registerUiTaskSubscriber, resetUiHubForTests } from "@/server/ui/hub";
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 class MockWebSocket {
   readyState = 1;
   sentMessages: string[] = [];
@@ -262,8 +263,8 @@ async function seedPublishedResult(
     .set({ runtimeId: runtime.runtimeId, branchName: branch })
     .where(eq(agents.id, seeded.coordinator.id));
   await db.insert(artifacts).values({
+    ...(await allocateProjectArtifactSerial(db, seeded.taskId)),
     id: ulid(),
-    projectId: seeded.projectId,
     taskId: seeded.taskId,
     agentId: seeded.coordinator.id,
     type: "commit",
@@ -451,8 +452,8 @@ async function addUnpublishedCurrentAttempt(
     .set({ phase: "execute", assessMode: "none" })
     .where(eq(taskStates.taskId, f.seeded.taskId));
   await db.insert(artifacts).values({
+    ...(await allocateProjectArtifactSerial(db, f.seeded.taskId)),
     id: ulid(),
-    projectId: f.seeded.projectId,
     taskId: f.seeded.taskId,
     agentId: f.seeded.coordinator.id,
     type: "commit",
@@ -671,9 +672,9 @@ async function handleInboxPrEvent(
     );
   if (!existing.length)
     await db.insert(artifacts).values({
+      ...(await allocateProjectArtifactSerial(db, f.seeded.taskId)),
       id: ulid(),
       taskId: f.seeded.taskId,
-      projectId: f.project.id,
       agentId: f.seeded.coordinator.id,
       type: "pr",
       title: "Published PR",
@@ -782,9 +783,9 @@ async function insertStalePrArtifact(
   prNumber: number,
 ) {
   await db.insert(artifacts).values({
+    ...(await allocateProjectArtifactSerial(db, f.seeded.taskId)),
     id: ulid(),
     taskId: f.seeded.taskId,
-    projectId: f.seeded.projectId,
     agentId: f.seeded.coordinator.id,
     type: "pr",
     title: "Published PR",
@@ -8682,8 +8683,8 @@ describe("member merge effect admission and recovery", () => {
         const [artifact] = await db
           .insert(artifacts)
           .values({
+            ...(await allocateProjectArtifactSerial(db, f.seeded.taskId)),
             id: ulid(),
-            projectId: f.seeded.projectId,
             taskId: f.seeded.taskId,
             agentId: f.seeded.coordinator.id,
             type: "pr",
@@ -8750,8 +8751,8 @@ describe("member merge effect admission and recovery", () => {
             })
             .where(eq(projects.id, f.seeded.projectId));
           await db.insert(artifacts).values({
+            ...(await allocateProjectArtifactSerial(db, f.seeded.taskId)),
             id: ulid(),
-            projectId: f.seeded.projectId,
             taskId: f.seeded.taskId,
             agentId: f.seeded.coordinator.id,
             type: "pr",
@@ -9377,8 +9378,8 @@ describe("a provider merge settles the open Result of the cycle it closes", () =
     if (!coordinator) throw new Error("coordinator missing");
     const headSha = "ab".repeat(20);
     await db.insert(artifacts).values({
+      ...(await allocateProjectArtifactSerial(db, f.seeded.taskId)),
       id: ulid(),
-      projectId: f.seeded.projectId,
       taskId: f.seeded.taskId,
       agentId: coordinator.id,
       type: "commit",
@@ -10912,8 +10913,8 @@ describe("two conversational Code deliveries", () => {
               : [];
           const head = "d".repeat(40);
           await db.insert(artifacts).values({
+            ...(await allocateProjectArtifactSerial(db, f.seeded.taskId)),
             id: ulid(),
-            projectId: f.project.id,
             taskId: f.seeded.taskId,
             agentId: agent.id,
             type: "commit",

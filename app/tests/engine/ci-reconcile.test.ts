@@ -279,6 +279,7 @@ async function insertPr(
   const project = await projectRow(db, owner.projectId);
   const id = ulid();
   await db.insert(artifacts).values({
+    seq: 1,
     id,
     taskId,
     type: "pr",
@@ -1155,6 +1156,7 @@ async function retryScenario(db: TestDb, provider: "gitlab" | "github") {
   const branch = "feature/retry";
   const artifactId = await insertPr(db, s.taskId, 42, { headSha: HEAD, headBranch: branch });
   await db.insert(artifacts).values({
+    seq: 2,
     id: ulid(),
     taskId: s.taskId,
     type: "branch-pushed",

@@ -73,6 +73,7 @@ describePostgres("CI outcome handoff commits", () => {
     const fixture = await scaffoldTask(db, { withWorker: false, coordinatorState: "idle" });
     await parkReviewDormantFixture(db, fixture.taskId);
     await db.insert(artifacts).values({
+      seq: 1,
       id: `handoff-${fixture.taskId}`,
       projectId: fixture.projectId,
       taskId: fixture.taskId,
@@ -406,6 +407,7 @@ describePostgres("CI outcome handoff commits", () => {
       .where(eq(artifacts.id, `handoff-${fixture.taskId}`));
     if (!artifact) throw new Error("shared CI artifact missing");
     await seeder.db.insert(artifacts).values({
+      seq: 2,
       id: `handoff-${peer.taskId}`,
       projectId: peer.projectId,
       taskId: peer.taskId,
@@ -527,6 +529,7 @@ describePostgres("parked CI head wake and claim cost", () => {
     const db = session.db;
     const fixture = await scaffoldTask(db, { withWorker: false });
     await db.insert(artifacts).values({
+      seq: 3,
       id: `park-${fixture.taskId}`,
       projectId: fixture.projectId,
       taskId: fixture.taskId,

@@ -144,6 +144,7 @@ describePostgres("mergeability due settlement against webhook projection", () =>
       await seed.db
         .insert(artifacts)
         .values({
+          seq: 1,
           id: ulid(),
           taskId: fixture.taskId,
           agentId: fixture.coordinator.id,
@@ -259,6 +260,7 @@ describePostgres("mergeability due settlement against webhook projection", () =>
       await seed.db
         .insert(artifacts)
         .values({
+          seq: 2,
           id: ulid(),
           taskId: s.taskId,
           agentId: s.coordinator.id,
@@ -368,6 +370,7 @@ describePostgres("mergeability due settlement against webhook projection", () =>
         await seed.db
           .insert(artifacts)
           .values({
+            seq: 3,
             id: ulid(),
             taskId: s.taskId,
             agentId: s.coordinator.id,
@@ -461,6 +464,7 @@ describePostgres("mergeability due settlement against webhook projection", () =>
       await seed.db
         .insert(artifacts)
         .values({
+          seq: 4,
           id: ulid(),
           taskId: s.taskId,
           agentId: s.coordinator.id,
@@ -560,6 +564,7 @@ describePostgres("mergeability freshness versus committed head writers", () => {
         const [artifact] = await writer.db
           .insert(artifacts)
           .values({
+            seq: 5,
             id: ulid(),
             taskId: s.taskId,
             agentId: s.coordinator.id,
@@ -666,6 +671,7 @@ describePostgres("mergeability freshness versus committed head writers", () => {
         await writer.db
           .insert(artifacts)
           .values({
+            seq: 6,
             id: ulid(),
             taskId: s.taskId,
             agentId: s.coordinator.id,
@@ -805,6 +811,7 @@ describePostgres("mergeability freshness versus committed head writers", () => {
           await writer.db
             .insert(artifacts)
             .values({
+              seq: 7,
               id: ulid(),
               taskId: s.taskId,
               agentId: s.coordinator.id,

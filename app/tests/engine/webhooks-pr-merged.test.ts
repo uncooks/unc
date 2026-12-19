@@ -63,6 +63,7 @@ async function projectRow(db: TestDb, projectId: string) {
 
 async function seedPrArtifact(db: TestDb, taskId: string, agentId: number, prNumber: number) {
   await db.insert(artifacts).values({
+    seq: 1,
     id: ulid(),
     taskId,
     agentId,
@@ -343,6 +344,7 @@ describe("provider terminal webhook ingress", () => {
       const s = await scaffoldTask(db, { taskStatus: "running" });
       await db.update(projects).set({ gitProvider: "gitlab" }).where(eq(projects.id, s.projectId));
       await db.insert(artifacts).values({
+        seq: 2,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.coordinator.id,

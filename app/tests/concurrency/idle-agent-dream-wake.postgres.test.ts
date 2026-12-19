@@ -1035,6 +1035,7 @@ describePostgres("settlement notice reaches a resting coordinator before its rev
     });
     await db.update(tasks).set({ validationEffort: "light" }).where(eq(tasks.id, s.taskId));
     await db.insert(artifacts).values({
+      seq: 901,
       id: ulid(),
       projectId: s.projectId,
       taskId: s.taskId,

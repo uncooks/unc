@@ -1566,6 +1566,7 @@ describe("unobserved Idle — stranded incomplete-todos reminder and snapshot qu
         .where(eq(tasks.id, taskId));
       const projectId = must(task, "task").projectId;
       await db.insert(artifacts).values({
+        seq: 1000,
         id: ulid(),
         taskId,
         projectId,

@@ -47,6 +47,7 @@ async function seed(
   const prNumber = 55;
   const artifactId = ulid();
   await db.insert(artifacts).values({
+    seq: 1,
     id: artifactId,
     taskId: s.taskId,
     agentId: s.coordinator.id,
@@ -624,6 +625,7 @@ describe("CI progress (refData.ciRun)", () => {
       const { project, taskId, artifactId, prNumber } = await seed(db, { headSha: "sha1" });
       const [pr] = await db.select().from(artifacts).where(eq(artifacts.id, artifactId));
       await db.insert(artifacts).values({
+        seq: 2,
         id: ulid(),
         taskId,
         agentId: pr?.agentId ?? null,
@@ -825,6 +827,7 @@ describe.each(["gitlab", "github"] as const)("%s progress recovery guards", (pro
           .where(eq(artifacts.id, artifactId));
       } else if (provider === "github") {
         await db.insert(artifacts).values({
+          seq: 3,
           id: ulid(),
           taskId,
           type: "branch-pushed",

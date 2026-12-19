@@ -1292,6 +1292,7 @@ describePostgres("project webhook ingest ownership", () => {
     );
     artifactId = ulid();
     await seed.db.insert(artifacts).values({
+      seq: 1,
       id: artifactId,
       taskId: f.taskId,
       agentId: f.coordinator.id,

@@ -98,6 +98,7 @@ async function seedPr(db: TestDb, opts: { terminal?: boolean; conflicted?: boole
   await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
   const artifactId = ulid();
   await db.insert(artifacts).values({
+    seq: 1,
     id: artifactId,
     taskId: s.taskId,
     agentId: s.coordinator.id,

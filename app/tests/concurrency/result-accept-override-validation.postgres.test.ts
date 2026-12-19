@@ -200,6 +200,7 @@ describePostgres("Result decisions override running validation", () => {
           await createValidatorTopology(seed.db, { ...task, taskId }, { count: 3 });
         } else {
           await seed.db.insert(artifacts).values({
+            seq: 1,
             id: ulid(),
             projectId: task.projectId,
             taskId,
@@ -552,6 +553,7 @@ describePostgres("Result decisions override running validation", () => {
       .set({ runtimeId: runtime.runtimeId, branchName: branch })
       .where(eq(agents.id, task.coordinator.id));
     await seed.db.insert(artifacts).values({
+      seq: 2,
       id: ulid(),
       projectId: task.projectId,
       taskId: task.taskId,

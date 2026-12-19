@@ -69,6 +69,7 @@ async function seedPr(db: TestDb, s: Awaited<ReturnType<typeof scaffoldTask>>, p
   await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
   const id = ulid();
   await db.insert(artifacts).values({
+    seq: 1,
     id,
     taskId: s.taskId,
     agentId: s.coordinator.id,

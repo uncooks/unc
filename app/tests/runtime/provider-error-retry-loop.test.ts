@@ -1267,6 +1267,7 @@ describe("a review dream interrupted by a provider overload on a goal-owned chil
       await seedAgentLifecycleProjection(db, agentId);
     }
     await db.insert(artifacts).values({
+      seq: 21,
       id: ulid(),
       taskId: child.taskId,
       agentId: child.coordinator.id,

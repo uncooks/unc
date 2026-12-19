@@ -179,6 +179,7 @@ import {
   seedProjectGitToken,
   seedTestUserCredentialFence,
 } from "../helpers/secrets";
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 
 async function scaffoldTask(db: AppDb, opts: Parameters<typeof scaffoldTaskBase>[1]) {
   const seeded = await scaffoldTaskBase(db, opts);
@@ -285,8 +286,8 @@ describe("exact Result publication outbox", () => {
     });
     const headSha = number.toString(16).padStart(40, "a").slice(-40);
     await database.db.insert(artifacts).values({
+      ...(await allocateProjectArtifactSerial(database.db, seeded.taskId)),
       id: ulid(),
-      projectId: seeded.projectId,
       taskId: seeded.taskId,
       agentId: seeded.coordinator.id,
       type: "commit",
@@ -4725,8 +4726,8 @@ describe("exact Result publication outbox", () => {
           const reusedId = ulid();
           if (mode === "reused")
             await db.insert(artifacts).values({
+              ...(await allocateProjectArtifactSerial(db, seeded.taskId)),
               id: reusedId,
-              projectId: seeded.projectId,
               taskId: seeded.taskId,
               agentId: seeded.coordinator.id,
               type: "pr",
@@ -4817,8 +4818,8 @@ describe("exact Result publication outbox", () => {
           await attachRuntime(db, seeded);
           if (mode === "reused")
             await db.insert(artifacts).values({
+              ...(await allocateProjectArtifactSerial(db, seeded.taskId)),
               id: ulid(),
-              projectId: seeded.projectId,
               taskId: seeded.taskId,
               agentId: seeded.coordinator.id,
               type: "pr",
@@ -4914,8 +4915,8 @@ describe("exact Result publication outbox", () => {
       try {
         await attachRuntime(db, seeded);
         await db.insert(artifacts).values({
+          ...(await allocateProjectArtifactSerial(db, seeded.taskId)),
           id: ulid(),
-          projectId: seeded.projectId,
           taskId: seeded.taskId,
           agentId: seeded.coordinator.id,
           type: "pr",
@@ -4959,8 +4960,8 @@ describe("exact Result publication outbox", () => {
       await attachRuntime(db, seeded);
       const reusedId = ulid();
       await db.insert(artifacts).values({
+        ...(await allocateProjectArtifactSerial(db, seeded.taskId)),
         id: reusedId,
-        projectId: seeded.projectId,
         taskId: seeded.taskId,
         agentId: seeded.coordinator.id,
         type: "pr",
@@ -5263,8 +5264,8 @@ describe("exact Result publication outbox", () => {
       await attachRuntime(db, seeded);
       const result = await submit(db, seeded, "publish-after-detour");
       await db.insert(artifacts).values({
+        ...(await allocateProjectArtifactSerial(db, seeded.taskId)),
         id: ulid(),
-        projectId: seeded.projectId,
         taskId: seeded.taskId,
         agentId: seeded.coordinator.id,
         type: "commit",
@@ -6437,8 +6438,8 @@ describe("exact Result publication outbox", () => {
     if (!seeded.worker) throw new Error("expected worker");
     await db.delete(artifacts).where(eq(artifacts.taskId, seeded.taskId));
     await db.insert(artifacts).values({
+      ...(await allocateProjectArtifactSerial(db, seeded.taskId)),
       id: ulid(),
-      projectId: seeded.projectId,
       taskId: seeded.taskId,
       agentId: seeded.worker.id,
       type: "commit",

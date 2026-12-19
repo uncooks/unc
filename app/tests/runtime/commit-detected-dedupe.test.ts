@@ -52,6 +52,7 @@ import { resetTaskStateStoreForTests } from "@/server/process-task-entity-store"
 import { registerUiTaskSubscriber, resetUiHubForTests } from "@/server/ui/hub";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { completeValidationPass } from "@/server/engine/validation";
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 
 const STREAM_EPOCH = "00000000-0000-4000-8000-000000000647";
 let nextStateSequence = 10;
@@ -279,8 +280,8 @@ describe("CommitDetected → commit artifact dedupe", () => {
     const frozenSha = "4".repeat(40);
     const frozenArtifactId = ulid();
     await db.insert(artifacts).values({
+      ...(await allocateProjectArtifactSerial(db, taskId)),
       id: frozenArtifactId,
-      projectId,
       taskId,
       agentId: coordinatorAgentId,
       type: "commit",
@@ -666,8 +667,8 @@ describe("CommitDetected → commit artifact dedupe", () => {
     const attemptId = ulid();
     const frozenHead = "d".repeat(40);
     await db.insert(artifacts).values({
+      ...(await allocateProjectArtifactSerial(db, taskId)),
       id: ulid(),
-      projectId,
       taskId,
       agentId: coordinatorAgentId,
       type: "commit",

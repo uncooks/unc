@@ -219,7 +219,11 @@ import {
   setE2eHealthOriginMode,
 } from "@/server/e2e/health-origin-override";
 import { prepareArtifactBlob } from "@/server/engine/artifact-file";
-import { insertArtifact, reserveArtifactInsert } from "@/server/engine/artifacts";
+import {
+  allocateProjectArtifactSerial,
+  insertArtifact,
+  reserveArtifactInsert,
+} from "@/server/engine/artifacts";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { defaultDormancyDeps, runDormancySweepForTask } from "@/server/engine/dormancy";
 import {
@@ -924,6 +928,20 @@ async function setFixtureOutboxState(
       projectId: integrationOutbox.projectId,
       taskId: integrationOutbox.taskId,
     });
+}
+
+/**
+ * Insert a fixture artifact row with its project serial, without the
+ * invalidation and card publication `insertArtifact` runs.
+ */
+async function insertE2eArtifactRow(
+  db: AppDb,
+  values: Omit<typeof artifacts.$inferInsert, "projectId" | "seq">,
+): Promise<void> {
+  await db.transaction(async (tx) => {
+    const serial = await allocateProjectArtifactSerial(tx, values.taskId);
+    await tx.insert(artifacts).values({ ...values, ...serial });
+  });
 }
 
 /** An agent on `taskId` for an artifact's NOT-NULL FK: an existing one, else a minted idle one. */
@@ -3705,7 +3723,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         .where(eq(agents.id, input.coordinatorAgentId));
       const prUrl = `https://github.com/e2e/result/pull/${String(input.prNumber)}`;
       const supportingArtifactId = ulid();
-      await ctx.db.insert(artifacts).values({
+      await insertE2eArtifactRow(ctx.db, {
         id: ulid(),
         taskId: input.taskId,
         agentId: input.coordinatorAgentId,
@@ -3786,7 +3804,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         .update(agents)
         .set({ lastDreamCompletedAt: new Date() })
         .where(eq(agents.id, input.coordinatorAgentId));
-      await ctx.db.insert(artifacts).values({
+      await insertE2eArtifactRow(ctx.db, {
         id: supportingArtifactId,
         taskId: input.taskId,
         type: "file",
@@ -4086,7 +4104,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       await ensureFixtureGitToken(ctx.db, input.projectId);
       const prNumber = 75;
       const prUrl = `https://github.com/e2e/result/pull/${String(prNumber)}`;
-      await ctx.db.insert(artifacts).values({
+      await insertE2eArtifactRow(ctx.db, {
         id: ulid(),
         taskId: input.taskId,
         agentId: input.coordinatorAgentId,
@@ -5472,7 +5490,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         });
         return { parent, localChild, linkedChild, admissionId: admission.id };
       });
-      await ctx.db.insert(artifacts).values({
+      await insertE2eArtifactRow(ctx.db, {
         id: ulid(),
         taskId: seeded.parent.id,
         agentId: await ensureE2eArtifactAgent(
@@ -5605,7 +5623,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       }
 
       const id = ulid();
-      await ctx.db.insert(artifacts).values({
+      await insertE2eArtifactRow(ctx.db, {
         id,
         taskId: input.taskId,
         agentId,
@@ -5835,7 +5853,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         .where(and(eq(agents.id, agentId), eq(agents.branchName, "")));
 
       const artifactId = ulid();
-      await ctx.db.insert(artifacts).values({
+      await insertE2eArtifactRow(ctx.db, {
         id: artifactId,
         taskId: input.taskId,
         agentId,

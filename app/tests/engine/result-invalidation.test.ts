@@ -72,6 +72,7 @@ import {
   requestResultChangesAs,
 } from "@/server/engine/results/review";
 import { type AppDb } from "@/server/db/client";
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 
 describe("result-input-invalidation", () => {
   function resultIdentity(view: { resultId: string; attemptId: string }) {
@@ -1325,8 +1326,8 @@ describe("result-input-invalidation", () => {
         if (!attempt) throw new Error("attempt missing");
         const newer = new Date(attempt.submittedAt.getTime() + 1_000);
         await db.insert(artifacts).values({
+          ...(await allocateProjectArtifactSerial(db, seeded.taskId)),
           id: "artifact-reconcile-recorded",
-          projectId: seeded.projectId,
           taskId: seeded.taskId,
           agentId: seeded.coordinator.id,
           type: "commit",
@@ -1766,6 +1767,7 @@ describe("result-input-invalidation-intents", () => {
             .set({ submittedAt: sql`'2026-10-31 12:00:00.123457+00'::timestamptz` })
             .where(eq(resultAttempts.id, submitted.attemptId));
           await db.insert(artifacts).values({
+            seq: 2,
             id: ulid(),
             taskId: scaffold.taskId,
             agentId: scaffold.coordinator.id,

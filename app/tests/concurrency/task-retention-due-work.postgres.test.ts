@@ -1148,6 +1148,7 @@ describePostgres("task-owned retention concurrency", () => {
     const itemId = ulid(),
       artifactId = ulid();
     await seed.db.insert(artifacts).values({
+      seq: 2,
       id: artifactId,
       taskId: f.taskId,
       type: "commit",

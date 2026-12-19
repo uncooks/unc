@@ -8030,6 +8030,7 @@ describePostgres("Forge state application once-only after admission", () => {
       });
       if (!authority) throw new Error("State authority missing");
       await seed.db.insert(artifacts).values({
+        seq: 1,
         id: randomUUID(),
         taskId: s.taskId,
         projectId: s.projectId,
@@ -8361,6 +8362,7 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
     }
     const commitId = ulid();
     await seed.db.insert(schema.artifacts).values({
+      seq: 2,
       id: commitId,
       taskId: s.taskId,
       projectId: s.projectId,
@@ -8371,6 +8373,7 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
     });
     // Submission can arm CI from the exact head already recorded on the remote.
     await seed.db.insert(schema.artifacts).values({
+      seq: 3,
       id: ulid(),
       taskId: s.taskId,
       projectId: s.projectId,
@@ -8794,6 +8797,7 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
       const [artifact] = await seed.db
         .insert(schema.artifacts)
         .values({
+          seq: 4,
           id: ulid(),
           taskId: f.taskId,
           projectId: f.projectId,
@@ -9491,6 +9495,7 @@ describePostgres("Forge concurrent CI facts settle one head generation", () => {
     await seed.db.transaction((tx) => mergeCiHeadDemand(tx, demand));
     // Exact-head remote evidence keeps the head owned while the provider catches up.
     await seed.db.insert(artifacts).values({
+      seq: 5,
       id: randomUUID(),
       projectId: s.projectId,
       taskId: s.taskId,

@@ -92,6 +92,7 @@ describePostgres("Result invalidation and validator retry races", () => {
       .where(eq(resultAttempts.id, value.result.attemptId));
     if (!attempt) throw new Error("Result attempt missing");
     await seeder.db.insert(artifacts).values({
+      seq: 1,
       id: ulid(),
       projectId: value.task.projectId,
       taskId: value.task.taskId,
