@@ -1567,7 +1567,7 @@ test("shared Markdown renders without access to the private manager task", async
       taskId: null,
       isDraft: false,
     });
-    const other = await client.project.createForAccount.mutate({
+    const other = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: "other-" + uniqueSuffix(),
     });

@@ -78,7 +78,7 @@ test.describe("Goal workflow authoring — settings UI", () => {
     const unique = uniqueSuffix();
     // Freshly created project — not the dev-seeded one — so the goal workflow
     // + toggle only exist because this test authored them.
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `goalauth-${unique}`,
     });

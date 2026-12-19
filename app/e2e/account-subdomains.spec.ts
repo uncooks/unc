@@ -141,12 +141,12 @@ if (!accountSubdomainsRollback()) {
     expect(sharedSession?.domain).toBe(`.${ACCOUNT_SUBDOMAINS_HOST}`);
 
     const client = await forgeClient(page);
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: "workspace",
     });
     const otherAccount = await client.account.create.mutate({ slug: beta });
-    const otherProject = await client.project.createForAccount.mutate({
+    const otherProject = await client.projectRemotes.createForAccount.mutate({
       accountId: otherAccount.id,
       slug: "other-workspace",
     });

@@ -455,7 +455,7 @@ test.describe("Project settings (roles, workflows, memories)", () => {
     const cookies = await page.context().cookies();
     const client = createTrpcClient(origin, cookies.map((c) => `${c.name}=${c.value}`).join("; "));
     const unique = `${String(testInfo.workerIndex)}${String(Date.now()).slice(-8)}`;
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `library-${unique}`,
     });
@@ -837,7 +837,7 @@ test.describe("Project settings (roles, workflows, memories)", () => {
     // A project of its own, created through the back-channel so the surface
     // under test starts genuinely empty — no role or workflow.
     const unique = `${String(testInfo.workerIndex)}${String(Date.now()).slice(-8)}`;
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `wfkind-${unique}`,
     });
@@ -1056,7 +1056,7 @@ test.describe("Project settings (roles, workflows, memories)", () => {
     const cookies = await page.context().cookies();
     const client = createTrpcClient(origin, cookies.map((c) => `${c.name}=${c.value}`).join("; "));
     const unique = `${String(testInfo.workerIndex)}${String(Date.now()).slice(-8)}`;
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `mgrrole-${unique}`,
     });
@@ -1250,7 +1250,7 @@ test.describe("Project settings — attach a repository", () => {
     client: ReturnType<typeof createTrpcClient>,
     label: string,
   ): Promise<string> {
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `attach-${label}-${String(Date.now()).slice(-8)}${crypto.randomUUID().slice(0, 4)}`,
     });
@@ -1772,7 +1772,7 @@ test("blocked provider work shows Degraded in the repository connection row", as
     .map((cookie) => `${cookie.name}=${cookie.value}`)
     .join("; ");
   const client = createTrpcClient(baseURL ?? "http://localhost:3000", cookies);
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: seed.organizationId,
     slug: `degraded-${unique}`,
   });

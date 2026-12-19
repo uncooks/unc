@@ -41,7 +41,7 @@ test.describe("Slack messages in the transcript", () => {
     );
 
     const suffix = `${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `card-${suffix}`,
     });

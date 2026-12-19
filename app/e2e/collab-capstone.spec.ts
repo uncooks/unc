@@ -872,7 +872,7 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
     if (!self) throw new Error("seeded user is missing");
     mappedUserId = self.id;
     sourceProjectSlug = `capstone-source-${suffix}`;
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: sourceProjectSlug,
     });
