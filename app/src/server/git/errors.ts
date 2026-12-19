@@ -258,3 +258,13 @@ export class SigningCredentialRefusal extends GitProviderError {
     super("GitHub rejected the signing policy credential.", 401, "unauthorized");
   }
 }
+
+export class HookTeardownPending extends Error {
+  /** The earliest backoff a pending target waits for; null when another caller holds it. */
+  readonly notBefore: Date | null;
+  constructor(notBefore: Date | null = null) {
+    super("Repository webhook cleanup is still running");
+    this.name = "HookTeardownPending";
+    this.notBefore = notBefore;
+  }
+}

@@ -173,7 +173,7 @@ export function seedRemoteHookReconciles(tx: Tx, accountId: string): Promise<num
   return armAccountRemoteHooks(tx, accountId);
 }
 
-async function armAccountRemoteHooks(tx: Tx, accountId: string, affected?: SQL, scope?: SQL) {
+async function armAccountRemoteHooks(tx: Tx, accountId: string, affected?: SQL) {
   const owners = await tx
     .select({ id: projects.id })
     .from(projects)
@@ -181,8 +181,9 @@ async function armAccountRemoteHooks(tx: Tx, accountId: string, affected?: SQL, 
       and(
         eq(projects.accountId, accountId),
         isNull(projects.canvasDeletionStartedAt),
-        scope &&
-          sql`exists(select from project_git_remotes where project_id=${projects.id} and ${scope})`,
+        affected &&
+          sql`exists(select from project_git_remotes
+            where project_id=${projects.id} and state='attached' and ${affected})`,
       ),
     )
     .orderBy(asc(projects.id))
@@ -241,11 +242,7 @@ function affectedByChanges(ids: readonly string[]): SQL {
         AND failure.scope_key = concat('["remote-hook-v1",', to_json(project_git_remotes.project_id)::text,
           ',', to_json(project_git_remotes.id)::text, ',', to_json(project_git_remotes.origin)::text,
           ',', to_json(project_git_remotes.forge_repo_id)::text, ']'))
-    OR (project_git_remotes.webhook_id IS NULL
-      AND NOT EXISTS (SELECT 1 FROM project_hook_reconciles work WHERE work.remote_id = project_git_remotes.id
-        AND (work.claim_token IS NOT NULL OR work.due_at IS NOT NULL OR work.retry_last_error IS NOT NULL))
-      AND NOT EXISTS (SELECT 1 FROM project_webhook_registrations owned WHERE owned.remote_id = project_git_remotes.id
-        AND owned.state <> 'retired'))
+
   )`;
 }
 
@@ -336,12 +333,7 @@ async function consumeAccountChanges(db: AppDb, eventIds: number[]) {
           await grantAccessChanged(tx, id, remoteIds);
           if (remoteIds.length) {
             const scope = sql`${remotes.id} in (select jsonb_array_elements_text(${JSON.stringify(remoteIds)}::jsonb))`;
-            await armAccountRemoteHooks(
-              tx,
-              id,
-              and(scope, affectedByChanges(integrationIds)),
-              scope,
-            );
+            await armAccountRemoteHooks(tx, id, scope);
           }
         } else {
           await integrationAccessChanged(tx, id, integrationIds);
