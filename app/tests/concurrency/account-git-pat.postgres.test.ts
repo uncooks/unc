@@ -4383,10 +4383,10 @@ describePostgres("account Git PAT authority races", () => {
     });
   }
 
-  async function tickReview(db: Fixture["db"], taskId: string, now: Date, machineMode = true) {
+  async function tickReview(db: Fixture["db"], taskId: string, now: Date) {
     const { createReviewReadyNotificationJob } = await import("@/server/scheduler/due-work-jobs");
 
-    const job = createReviewReadyNotificationJob(db, machineMode);
+    const job = createReviewReadyNotificationJob(db);
     const item = (await job.claim(db, { now, limit: 10 })).find((t) => t.row.id === taskId);
     if (!item) throw Error("missing reviewer claim");
     const outcome = await job.run(item);
@@ -19297,12 +19297,12 @@ describePostgres("account Git PAT authority races", () => {
               const { maybeNotifyTaskReview } = await import("@/server/engine/review-notify");
               const future = new Date(Date.now() + 86400000);
               const direct = () => maybeNotifyTaskReview(db, taskId, future);
-              const tick = async (mode: boolean) => {
+              const tick = async () => {
                 await db
                   .update(tasks)
                   .set({ reviewNotifyDueAt: new Date(0) })
                   .where(eq(tasks.id, taskId));
-                return tickReview(db, taskId, future, mode);
+                return tickReview(db, taskId, future);
               };
               status.mergeable = false;
               unconfirmedConflict = true;
@@ -19326,7 +19326,7 @@ describePostgres("account Git PAT authority races", () => {
                 expect(await runningCard()).toBe(false);
               } else expect(checking?.refData.merge_conflict).toBe("checking");
               expect(await direct()).toBe(false);
-              for (const mode of [false, true]) expect(await tick(mode)).toHaveProperty("next");
+              expect(await tick()).toHaveProperty("next");
               expect(await notices()).toHaveLength(0);
               if (designated)
                 await db
@@ -19506,7 +19506,7 @@ describePostgres("account Git PAT authority races", () => {
                 .set({ refData: passed.refData })
                 .where(eq(artifacts.id, original.id));
               await change({ repoId: staged.repoId });
-              if (designated) await tick(true);
+              if (designated) await tick();
               else expect(await direct()).toBe(true);
               expect(await direct()).toBe(false);
               expect(await notices()).toHaveLength(1);
