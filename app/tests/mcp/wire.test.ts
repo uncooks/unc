@@ -3,11 +3,13 @@ import {
   formatAgentWire,
   formatProjectWire,
   formatUserWire,
+  nextFreeRoleWire,
   parseAgentWire,
   parseProjectWire,
   parseUserWire,
+  roleAgentWireName,
+  roleSlug,
 } from "@/server/ids/wire";
-import { agents } from "@/server/db/schema";
 import { resolveTaskAgentIdFromHandle } from "@/server/engine/agent-handles";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
@@ -95,18 +97,24 @@ describe("wire-name-tools", () => {
       expect(parseAgentWire("test!special")).toBeNull(); // special chars
     });
   });
+
+  describe("role agent wire names", () => {
+    it("names a role's first agent by the bare slug and later ones <slug>_<n>", () => {
+      expect(roleSlug("Code Review")).toBe("code_review");
+      expect(roleSlug("-Backend-Dev-")).toBe("backend_dev");
+      expect(roleAgentWireName("dev", 1)).toBe("dev");
+      expect(roleAgentWireName("dev", 2)).toBe("dev_2");
+      expect(nextFreeRoleWire("dev", [])).toBe("dev");
+      expect(nextFreeRoleWire("dev", ["coordinator", "dev", "dev_2"])).toBe("dev_3");
+    });
+  });
 });
 
 describe("agent-handle-resolution", () => {
   /**
    * `resolveTaskAgentIdFromHandle` — what an agent is allowed to type as
-   * `agent_id`.
-   *
-   * The strict wire form is not the only handle an agent holds: prompts address
-   * colleagues by ROLE name with an `@` (`@coordinator-solo`), and the wire name
-   * (`coordinator`) only ever appears in brackets on the colleagues line. A
-   * validator that reached for the handle its own prompt used got
-   * `invalid agent_id` with no hint of what to write instead.
+   * `agent_id`: a wire name on the task, optionally `@`-prefixed. Role names
+   * are not handles.
    */
 
   beforeEach(() => {
@@ -114,15 +122,14 @@ describe("agent-handle-resolution", () => {
   });
 
   describe("resolveTaskAgentIdFromHandle", () => {
-    it("accepts the wire name, an @-prefixed wire name, and the role name either way", async () => {
+    it("accepts the wire name and an @-prefixed wire name", async () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const s = await scaffoldTask(db);
         const workerId = s.worker?.id;
         if (workerId === undefined) throw new Error("scaffold worker missing");
 
-        // `worker` is the wire name; `dev` is its role name.
-        for (const handle of ["worker", "@worker", " worker ", "dev", "@dev"]) {
+        for (const handle of ["worker", "@worker", " worker "]) {
           await expect(resolveTaskAgentIdFromHandle(db, s.taskId, handle)).resolves.toBe(workerId);
         }
         await expect(resolveTaskAgentIdFromHandle(db, s.taskId, "@coordinator")).resolves.toBe(
@@ -133,44 +140,31 @@ describe("agent-handle-resolution", () => {
       }
     });
 
-    it("names the task's valid wires when nothing resolves", async () => {
+    it("refuses a role name, listing the task's wires", async () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const s = await scaffoldTask(db);
-        // A hyphen is exactly what killed `@coordinator-solo`: it is neither a
-        // legal wire name nor a role on this task, so the error has to teach.
-        await expect(
-          resolveTaskAgentIdFromHandle(db, s.taskId, "coordinator-solo"),
-        ).rejects.toThrow(/valid agent_id values are: coordinator, worker/);
-        await expect(resolveTaskAgentIdFromHandle(db, s.taskId, "@")).rejects.toThrow(
-          /agent_id is empty/,
-        );
+        // `worker` is the wire name; `dev` is its role name.
+        for (const handle of ["dev", "@dev"]) {
+          await expect(resolveTaskAgentIdFromHandle(db, s.taskId, handle)).rejects.toThrow(
+            /no agent "dev" on this task — valid agent_id values are: coordinator, worker/,
+          );
+        }
       } finally {
         await destroyTestDatabase(pglite);
       }
     });
 
-    it("refuses a role name held by more than one agent rather than picking one", async () => {
+    it("names the task's valid wires when nothing resolves", async () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const s = await scaffoldTask(db);
-        await db.insert(agents).values({
-          taskId: s.taskId,
-          roleId: s.workerRoleId,
-          state: "idle",
-          agentConfig: { type: "claude", model: "opus" },
-          worktreePath: "/w3",
-          branchName: "b3",
-          wireName: "worker_2",
-          instanceIndex: 2,
-        });
-
-        await expect(resolveTaskAgentIdFromHandle(db, s.taskId, "dev")).rejects.toThrow(
-          /role held by 2 agents/,
-        );
-        // The exact wire names still resolve — ambiguity is about the role only.
-        await expect(resolveTaskAgentIdFromHandle(db, s.taskId, "worker_2")).resolves.toBeTypeOf(
-          "number",
+        // Not a legal wire name: the error has to teach.
+        await expect(
+          resolveTaskAgentIdFromHandle(db, s.taskId, "coordinator-solo"),
+        ).rejects.toThrow(/valid agent_id values are: coordinator, worker/);
+        await expect(resolveTaskAgentIdFromHandle(db, s.taskId, "@")).rejects.toThrow(
+          /agent_id is empty/,
         );
       } finally {
         await destroyTestDatabase(pglite);

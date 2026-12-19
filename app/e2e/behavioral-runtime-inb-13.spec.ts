@@ -1450,7 +1450,7 @@ test("INB-F13 Explicit role addressing precedes a real worker-offered private si
               script()
                 .turn(
                   addsWorker({
-                    role: "worker",
+                    agentId: "worker",
                     assignments: ["Offer and own the private follow-up."],
                   }),
                   responds("Delegated the private follow-up."),

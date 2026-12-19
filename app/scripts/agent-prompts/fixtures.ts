@@ -59,7 +59,7 @@ export interface PromptFixture {
   linkedDescriptions: { slug: string; description: string | null }[];
   memoryLinkedProjects: { slug: string }[];
   rules: Parameters<typeof renderAgentRulesBlock>[0];
-  roster: { wireName: string; role: string; description: string }[];
+  roster: { wireName: string; description: string }[];
   directory: OrgDirectory;
   /** The spawning role's `systemPrompt`. */
   rolePrompt: string;
@@ -140,8 +140,9 @@ export interface AgentSpec {
   fixture: PromptFixture;
   settings: SpawnSettings & {
     isValidator: boolean;
+    /** The spawned agent's own wire name. */
+    wireName: string;
     role: { name: string; description: string };
-    coordinatorRole: { name: string; description: string };
   };
 }
 
@@ -231,8 +232,8 @@ export function agentInput(spec: AgentSpec): AgentPromptInput {
     uncoverMode: settings.uncoverMode,
     outputStyle: settings.outputStyle,
     isValidator: settings.isValidator,
+    wireName: settings.wireName,
     role: settings.role,
-    coordinatorRole: settings.coordinatorRole,
   };
 }
 
@@ -301,13 +302,9 @@ export function projectFixture(audience: AgentAudience, rolePrompt: string): Pro
       },
     ],
     roster: [
-      {
-        wireName: "coordinator",
-        role: COORDINATOR_ROLE.name,
-        description: COORDINATOR_ROLE.description,
-      },
-      { wireName: "backend", role: BACKEND_ROLE.name, description: BACKEND_ROLE.description },
-      { wireName: "reviewer", role: REVIEWER_ROLE.name, description: REVIEWER_ROLE.description },
+      { wireName: "coordinator", description: COORDINATOR_ROLE.description },
+      { wireName: "backend", description: BACKEND_ROLE.description },
+      { wireName: "reviewer", description: REVIEWER_ROLE.description },
     ],
     directory: {
       entries: [

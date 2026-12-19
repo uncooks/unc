@@ -164,7 +164,7 @@ test("TEAM-03 Two workers, a crash and a shutdown", async ({ page }, testInfo) =
             )
             .on(
               PLAN_APPROVED,
-              addsWorker({ role: "dev", assignments: [OWN, LOST] }),
+              addsWorker({ agentId: "dev", assignments: [OWN, LOST] }),
               awaitsRelease(fresh, { busy: true, timeoutMs: 120_000 }),
               responds("Both module inspections are assigned."),
             )

@@ -232,7 +232,7 @@ export const WORKERS_GROUP: Group = {
           text: formatColleagueJoinedNotice({
             userWire: USER_WIRE,
             agentWire: "docs",
-            roleName: "Docs",
+            roleSlug: "docs",
             roleDescription: "Writes the docs",
             goalValidator: false,
           }),
@@ -244,7 +244,7 @@ export const WORKERS_GROUP: Group = {
           text: formatColleagueJoinedNotice({
             userWire: USER_WIRE,
             agentWire: "reviewer",
-            roleName: "Reviewer",
+            roleSlug: "reviewer",
             roleDescription: "Reviews plans and Results",
             goalValidator: true,
           }),

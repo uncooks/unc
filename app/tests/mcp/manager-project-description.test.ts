@@ -270,6 +270,7 @@ describe("project description injection", () => {
       expect(coord).toContain(description);
 
       const worker = await buildInitialPrompt(db, {
+        wireName: "worker",
         taskId: s.taskId,
         projectId: s.projectId,
         roleId: s.workerRoleId,

@@ -80,7 +80,7 @@ test("TEAM-07 Pause and resume a team without losing its work", async ({ page },
             .on(
               PLAN_APPROVED,
               assigns({ worker: "dev", content: ASSIGNMENTS[0] ?? "missing idle assignment" }),
-              callsTool("add_worker", { role: "dev", n: 2, assignments: ASSIGNMENTS.slice(1) }),
+              callsTool("add_worker", { agent_id: "dev", n: 2, assignments: ASSIGNMENTS.slice(1) }),
               responds("Team accepted."),
             )
             .onEach(/^continue$/m, responds("Coordinator continued."))

@@ -166,7 +166,7 @@ test("TEAM-05 Forking and runtime capacity", async ({ page }, testInfo) => {
               CAPACITY_ADD,
               callsTool(
                 "add_worker",
-                { role: "dev", n: 1, assignments: [ASSIGNMENT_C] },
+                { agent_id: "dev", n: 1, assignments: [ASSIGNMENT_C] },
                 { saveAs: "added" },
               ),
               responds("Fresh worker waiting for a slot."),

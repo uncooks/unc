@@ -220,7 +220,7 @@ test("TEAM-01 Colleagues join and take work from chat", async ({ page }, info) =
           await page.getByTestId(`sidebar-agents-add-${docsRole}`).click();
           const notice = await observer.waitForPrompt("coordinator", /added @docs/);
           expect(notice.promptText).toContain(
-            `user_${fixture.seeded.user.userHandle} added @docs (Docs:`,
+            `user_${fixture.seeded.user.userHandle} added @docs (`,
           );
           expect(notice.promptText).toContain(
             "to this task. Start delegating work that fits its role.",

@@ -270,6 +270,7 @@ describe("org directory block", () => {
     try {
       const s = await scaffoldTask(db);
       const workerPrompt = await buildInitialPrompt(db, {
+        wireName: "worker",
         taskId: s.taskId,
         projectId: s.projectId,
         executionTarget: await hostExecutionTarget(db, s.projectId),
@@ -390,6 +391,7 @@ describe("org directory block", () => {
         adapterType: "claude",
       });
       const workerPrompt = await buildInitialPrompt(db, {
+        wireName: "worker",
         taskId: s.taskId,
         projectId: s.projectId,
         executionTarget: await hostExecutionTarget(db, s.projectId),

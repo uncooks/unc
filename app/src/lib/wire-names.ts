@@ -46,6 +46,27 @@ export function parseAgentWire(wire: string): string | null {
   return wire;
 }
 
+/** A role name as the stem of its agents' wire names: "Code Review" → `code_review`. */
+export function roleSlug(name: string): string {
+  return name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_|_$/g, "");
+}
+
+/** A role's first agent on a task is the bare slug, the next ones `<slug>_<n>`. */
+export function roleAgentWireName(slug: string, instanceIndex: number): string {
+  return instanceIndex === 1 ? slug : `${slug}_${String(instanceIndex)}`;
+}
+
+/** The first of `slug`, `slug_2`, `slug_3`… no agent on the task holds yet. */
+export function nextFreeRoleWire(slug: string, takenWires: Iterable<string>): string {
+  const taken = new Set(takenWires);
+  let index = 1;
+  while (taken.has(roleAgentWireName(slug, index))) index += 1;
+  return roleAgentWireName(slug, index);
+}
+
 export function formatUserWire(username: string): string {
   return `${USER_P}${username}`;
 }

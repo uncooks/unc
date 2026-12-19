@@ -285,8 +285,8 @@ describe("collab coordinator prompt", () => {
         adapterType: "claude",
       });
       expect(prompt).toContain("## Colleagues");
-      expect(prompt).toContain("@dev");
-      expect(prompt).toContain("`list_agents` for their live agent ids");
+      expect(prompt).toContain("- @dev (Developer)");
+      expect(prompt).toContain("`list_agents` for their live state");
       // Never the coordinator naming itself, which is all `agentList` holds here.
       expect(prompt).not.toContain("- @coordinator");
     } finally {

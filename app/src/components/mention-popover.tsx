@@ -221,6 +221,7 @@ export function MentionPopover({
           agents: taskId ? filterAgents(agentSlice?.agents ?? [], query) : [],
           roles: taskId ? [] : filterRoles(roleRows ?? [], query),
           joinRoles: offerJoin ? filterRoles(joinableRoles?.roles ?? [], query) : [],
+          taskWires: (agentSlice?.agents ?? []).map((agent) => agent.wireName),
           people: filterPeople(people ?? [], query),
           now,
         })

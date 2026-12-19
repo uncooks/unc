@@ -611,7 +611,7 @@ describe("MCP user pause endpoint gate", () => {
       const before = await executionSnapshot(db);
       const cases: [string, Record<string, JsonValue>][] = [
         ["assign", { agent_id: "worker", content: "Must stay unassigned" }],
-        ["add_worker", { role: "worker", n: 1, assignments: ["Must not launch"] }],
+        ["add_worker", { agent_id: "worker", n: 1, assignments: ["Must not launch"] }],
         ["fork_agent", { source_agent_id: "worker", n: 1, assignments: ["Must not fork"] }],
         ["create_todo", { content: "Must not be persisted" }],
         ["stop_agent", { agent_id: "worker" }],

@@ -543,7 +543,7 @@ describe("late document assignment producers", () => {
       const session = buildMcpSession(host, "coordinator", { requirePlanApproval: false });
 
       const added = await mcpAddWorker(db, session, {
-        role: "dev",
+        agent_id: "worker",
         n: 1,
         assignments: ["Fresh worker assignment"],
       });

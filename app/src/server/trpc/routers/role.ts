@@ -1,8 +1,8 @@
 import { TRPCError } from "@trpc/server";
 import { assertTrpcMarkdownDiagrams } from "@/server/trpc/markdown-diagrams";
-import { and, asc, eq, isNull, ne } from "drizzle-orm";
+import { and, asc, eq, getColumns, isNull, ne, sql } from "drizzle-orm";
 import { z } from "zod";
-import { roles } from "@/server/db/schema";
+import { roles, workflows } from "@/server/db/schema";
 import { isUniqueViolation } from "@/server/db/errors";
 import { nameFieldSchema } from "@/lib/name-regex";
 import { normalizeMarkdown } from "@/lib/normalize-markdown";
@@ -47,7 +47,14 @@ export const roleRouter = router({
       // Ordered, or the list is heap order: an UPDATE rewrites the row to the
       // end of the heap, so editing a role moved it in every table and picker.
       return ctx.db
-        .select()
+        .select({
+          ...getColumns(roles),
+          // A workflow's coordinator role is addressed as `@coordinator`.
+          coordinatesWorkflow: sql<boolean>`exists (${ctx.db
+            .select({ id: workflows.id })
+            .from(workflows)
+            .where(and(eq(workflows.coordinatorRoleId, roles.id), isNull(workflows.deletedAt)))})`,
+        })
         .from(roles)
         .where(and(...conditions))
         .orderBy(asc(roles.name));

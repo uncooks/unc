@@ -885,6 +885,24 @@ describe("role — the Manager role", () => {
     });
   });
 
+  it("flags the roles a live workflow coordinates", async () => {
+    await withManagerRole(async ({ db, s, caller }) => {
+      const flags = async () =>
+        Object.fromEntries(
+          (await caller.list({ projectId: s.projectId })).map((r) => [r.id, r.coordinatesWorkflow]),
+        );
+      expect(await flags()).toMatchObject({
+        [s.coordinatorRoleId]: true,
+        [s.workerRoleId]: false,
+      });
+      await db
+        .update(workflows)
+        .set({ deletedAt: new Date() })
+        .where(eq(workflows.id, s.workflowId));
+      expect((await flags())[s.coordinatorRoleId]).toBe(false);
+    });
+  });
+
   it("updates the Manager role's agent and prompt additions, empty additions included", async () => {
     await withManagerRole(async ({ db, s, managerRoleId, caller }) => {
       await caller.update({
