@@ -74,7 +74,7 @@ import type { JsonObject } from "@/lib/json-value";
 import { resumeForgeIdentityHolds } from "@/server/integrations/forge/identity-holds";
 import { WEBHOOK_EVENTS_VERSION } from "@/server/git/hook-policy";
 import { createHash } from "node:crypto";
-import { workflows, artifacts, prReconciles } from "@/server/db/schema";
+import { workflows, artifacts } from "@/server/db/schema";
 
 import { createForgeRoutingProvider } from "@/server/integrations/forge/routing-provider";
 import { createPreparedForgeSeedLoops as createForgeSeedLoops } from "../helpers/forge-routing";
@@ -149,6 +149,12 @@ import { resolveAwaitingDecision } from "@/server/integrations/routing/decisions
 import { publishBlob, releaseBlob, reserveBlob } from "@/server/storage/blobs";
 import { projects, integrationInbox, integrationSubjects } from "@/server/db/schema";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "@/server/integrations/forge/staged-fact-namespace";
+import { REQUEST_KEY } from "@/server/integrations/forge/machine-inbox";
+import {
+  registerDueWorkJob,
+  runDueWorkJobBatch,
+  type DueWorkJob,
+} from "@/server/scheduler/due-work";
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 /* oxlint-disable typescript/no-non-null-assertion -- Fixture rows are asserted through targeted behavior tests. */
 import {
@@ -6162,16 +6168,16 @@ describe("forge activated webhook to task", () => {
     restore?.();
     restore = undefined;
   });
-  async function runActivatedDeliveryBatch() {
-    const { registerDueWorkJob, runDueWorkJobBatch } = await import("@/server/scheduler/due-work");
-    const job = createStagedForgeDeliveryJob(db);
+  async function runActivatedJob<T>(job: DueWorkJob<T>) {
     const unregister = registerDueWorkJob(job);
     try {
-      await runDueWorkJobBatch(db, job.name);
+      const { errors } = await runDueWorkJobBatch(db, job.name);
+      if (errors.length) throw new AggregateError(errors, `${job.name} failed`);
     } finally {
       unregister();
     }
   }
+  const runActivatedDeliveryBatch = () => runActivatedJob(createStagedForgeDeliveryJob(db));
   async function ingest(
     payload: import("@/lib/json-value").JsonObject,
     event = "issue_comment",
@@ -6576,6 +6582,7 @@ describe("forge activated webhook to task", () => {
   );
   async function seedReturnPushPr(provider: "github" | "gitlab", headSha: string) {
     const host = provider === "github" ? "github.com" : "gitlab.com";
+    await installLegacyTaskStatusPreset(db, s.taskId, "running");
     await db.insert(artifacts).values({
       id: randomUUID(),
       taskId: s.taskId,
@@ -6583,48 +6590,92 @@ describe("forge activated webhook to task", () => {
       type: "pr",
       title: "PR refreshed by return pushes",
       prNumber: 43,
-      refData: { repository: { provider, host, forgeRepoId: "7" }, headBranch: "main", headSha },
+      prUrl: `https://${host}/acme/api/${provider === "github" ? "pull" : "-/merge_requests"}/43`,
+      refData: {
+        repository: { provider, host, forgeRepoId: "7" },
+        providerId: "443",
+        providerTargetBranch: "main",
+        headBranch: "main",
+        headSha,
+      },
     });
   }
-  async function expectReturnPushesApplied(provider: "github" | "gitlab") {
-    const rows = await db.select().from(integrationInbox);
-    expect(rows.filter((row) => row.eventType === `${provider}.push`)).toHaveLength(5);
-    expect(rows.filter((row) => row.eventClass === "provider_state_fact")).toEqual([]);
-
-    const facts = await db
-      .select()
-      .from(integrationReceipts)
-      .where(
-        and(
-          eq(integrationReceipts.accountId, s.accountId),
-          eq(integrationReceipts.provider, provider),
-          eq(integrationReceipts.eventClass, "provider_state_fact"),
-        ),
-      );
-    expect(facts).toHaveLength(5);
-    for (const fact of facts)
-      expect(fact).toMatchObject({ decision: "action", reason: "state_fact_recorded" });
+  async function expectReturnPushesApplied(
+    provider: "github" | "gitlab",
+    raw: JsonObject[],
+    event: string,
+  ) {
+    const remote = await fixtureRemote();
+    const { createForgeMachine } = await import("@/server/integrations/forge/machine");
+    const { createForgeMachineJobs } = await import("@/server/integrations/forge/machine-jobs");
+    const machine = createForgeMachine(db, {
+      upgrade: () => Promise.reject(new Error("Unexpected upgrade")),
+    });
+    const factJob = createForgeMachineJobs(db, machine).jobs.find(
+      ({ name }) => name === "forge-pinned-facts",
+    );
+    if (!factJob) throw new Error("Missing registered Forge fact job");
+    const post = async (payload: JsonObject, id?: ReturnType<typeof randomUUID>) => {
+      const result = await ingestFixtureHook(payload, event, id);
+      await runActivatedJob(factJob);
+      return result.outcome;
+    };
+    const readPoll = () =>
+      db
+        .select({ payload: integrationInbox.payload, work: integrationInboxDeliveries })
+        .from(integrationInbox)
+        .innerJoin(
+          integrationInboxDeliveries,
+          eq(integrationInboxDeliveries.inboxId, integrationInbox.id),
+        )
+        .where(eq(integrationInbox.connectionKey, REQUEST_KEY));
+    const delayed = new Date(Date.now() + 60_000);
+    let deliveryId: ReturnType<typeof randomUUID> | undefined;
+    for (const [index, payload] of raw.entries()) {
+      deliveryId = randomUUID();
+      expect(await post(payload, deliveryId)).toBe("done");
+      const facts = await stagedStateFacts();
+      expect(facts).toHaveLength(index + 1);
+      for (const fact of facts)
+        expect(fact).toMatchObject({
+          provider,
+          eventClass: "provider_state_fact",
+          accessTarget: {
+            frozen: {
+              target: { remoteId: remote.id },
+              completion: { kind: "handed_off" },
+            },
+          },
+        });
+      const polls = await readPoll();
+      expect(polls).toMatchObject([
+        {
+          payload: { taskId: s.taskId, remoteId: remote.id, repoId: "7", number: 43 },
+          work: { status: "pending" },
+        },
+      ]);
+      const { work } = polls[0]!;
+      expect(work.dueAt).toBeInstanceOf(Date);
+      expect(work.dueAt!.getTime()).toBeLessThan(delayed.getTime());
+      await db
+        .update(integrationInboxDeliveries)
+        .set({ dueAt: delayed })
+        .where(eq(integrationInboxDeliveries.id, work.id));
+    }
+    const facts = await stagedStateFacts();
+    const poll = await readPoll();
+    const copy = structuredClone(raw.at(-1)!);
+    // Both an exact resend and a distinct callback copy leave the machine unchanged.
+    expect(await post(copy, deliveryId)).toBe("duplicate");
+    expect(await post(copy)).toBe("done");
+    expect(await stagedStateFacts()).toEqual(facts);
+    expect(await readPoll()).toEqual(poll);
     expect(
       await db
         .select()
-        .from(integrationInboxDeliveries)
-        .where(
-          inArray(
-            integrationInboxDeliveries.receiptId,
-            facts.map(({ id }) => id),
-          ),
-        ),
+        .from(integrationReceipts)
+        .where(eq(integrationReceipts.eventClass, "provider_state_fact")),
     ).toEqual([]);
-
-    // Every distinct move rearms the PR, including returns to a known SHA.
-    const demand = await db
-      .select()
-      .from(prReconciles)
-      .where(eq(prReconciles.projectId, s.projectId));
-    expect(demand).toMatchObject([
-      { repoId: "7", prNumber: 43, generation: 5, reconciledGeneration: 0 },
-    ]);
-    expect(demand[0]?.dueAt).toBeInstanceOf(Date);
   }
   it("admits branch pushes returning to an earlier SHA, including a repeated rollback", async () => {
     await setup("github", false);
@@ -6639,17 +6690,17 @@ describe("forge activated webhook to task", () => {
         sender: { id: login === "alice" ? 1 : 2, login, type: "User" },
       };
     };
-    const rollback = pushed(b!, a!, "alice", 1_800_000_005);
-    for (const raw of [
-      pushed(x!, a!, "alice", 1_800_000_001),
-      pushed(a!, b!, "alice", 1_800_000_002),
-      pushed(b!, a!, "bob", 1_800_000_003),
-      pushed(a!, b!, "alice", 1_800_000_004),
-      rollback,
-    ])
-      expect((await ingest(raw, "push")).outcome).toBe("done");
-    expect((await ingest(structuredClone(rollback), "push")).outcome).toBe("duplicate");
-    await expectReturnPushesApplied("github");
+    await expectReturnPushesApplied(
+      "github",
+      [
+        pushed(x!, a!, "alice", 1_800_000_001),
+        pushed(a!, b!, "alice", 1_800_000_002),
+        pushed(b!, a!, "bob", 1_800_000_003),
+        pushed(a!, b!, "alice", 1_800_000_004),
+        pushed(b!, a!, "alice", 1_800_000_005),
+      ],
+      "push",
+    );
   });
   it("admits GitLab return pushes per pusher and once across hook copies", async () => {
     await setup("gitlab", false);
@@ -6665,13 +6716,11 @@ describe("forge activated webhook to task", () => {
         user_id: userId,
       };
     };
-    for (const raw of [pushed(x!, a!), pushed(a!, b!), pushed(b!, a!), pushed(a!, b!, 2)])
-      expect((await ingest(raw, "Push Hook", randomUUID())).outcome).toBe("done");
-    // Another pusher's identical rollback is a new move with its own state refresh.
-    expect((await ingest(pushed(b!, a!, 2), "Push Hook", randomUUID())).outcome).toBe("done");
-    // A second project hook carries the same push under its own message id.
-    expect((await ingest(pushed(b!, a!, 2), "Push Hook", randomUUID())).outcome).toBe("duplicate");
-    await expectReturnPushesApplied("gitlab");
+    await expectReturnPushesApplied(
+      "gitlab",
+      [pushed(x!, a!), pushed(a!, b!), pushed(b!, a!), pushed(a!, b!, 2), pushed(b!, a!, 2)],
+      "Push Hook",
+    );
   });
   async function setupGitlabReviews(signed = true, provider: "github" | "gitlab" = "gitlab") {
     await setup(provider);
@@ -8598,12 +8647,32 @@ describe("forge activated webhook to task", () => {
     );
     expect(held).toBeDefined();
     expect(await created()).toHaveLength(0);
-    await db
-      .insert(credentialAccounts)
-      .values({ id: randomUUID(), providerId: "gitlab", accountId: "1", userId: s.userId });
-    await resumeForgeIdentityHolds(db, { providerId: "gitlab", userId: s.userId });
-    await runForgeDelivery(held!.id);
-    expect(await created()).toHaveLength(1);
+    await connectTestRuntime(db, runtimeId, {
+      session: registerStubRuntimeSocket(runtimeId, [
+        ...HOST_RUNTIME_CAPABILITIES,
+        "repository-bound-reads-v1",
+      ]),
+    });
+    const target = vi.spyOn(RuntimeGitProvider.prototype, "getCommentTarget").mockResolvedValue({
+      exists: true,
+      confidential: false,
+      state: "open",
+      locked: false,
+    });
+    try {
+      await db
+        .insert(credentialAccounts)
+        .values({ id: randomUUID(), providerId: "gitlab", accountId: "1", userId: s.userId });
+      await resumeForgeIdentityHolds(db, { providerId: "gitlab", userId: s.userId });
+      expect(await delivery(held!.id)).toMatchObject({ status: "pending" });
+      expect(await created()).toHaveLength(0);
+      await runActivatedDeliveryBatch();
+      expect(target).toHaveBeenCalledWith({ target: { kind: "issue", number: 13 } });
+      expect(await delivery(held!.id)).toMatchObject({ status: "settled", decision: "created" });
+      expect(await created()).toHaveLength(1);
+    } finally {
+      target.mockRestore();
+    }
   });
   it.each(["issue", "pr"] as const)(
     "preserves full %s continuation content and provider comment id spaces after close",
@@ -10846,14 +10915,12 @@ describe("forge activated webhook to task", () => {
             },
           }),
         ),
-      ).rejects.toThrow("not configured");
+      ).resolves.toBe("deferred");
       await ingest(issueComment("@unc implement no setup"));
       expect(await created()).toHaveLength(0);
-      expect(
-        (await db.select().from(integrationInboxDeliveries)).every(
-          (item) => item.decision === "ignored",
-        ),
-      ).toBe(true);
+      expect(await db.select().from(integrationInboxDeliveries)).toMatchObject([
+        { decision: "ignored", reason: "forge_automation_not_configured", taskId: null },
+      ]);
       expect(client.postComment).not.toHaveBeenCalled();
     },
   );
