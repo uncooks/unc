@@ -137,6 +137,7 @@ import type { ScaffoldResult } from "./fixtures";
 import { seedAgentLifecycleProjection } from "./lifecycle";
 import { createPostgresTestEnv, instrumentPostgresPool, type PostgresTestEnv } from "./postgres";
 import { replicaTestNetwork } from "./replica";
+import { withStagedDeliveryRunner } from "./staged-delivery-runner";
 import { seedVerifiedGitAgents, FIXTURE_GIT_ROUTE } from "./verified-git-execution";
 import { createTestRuntime } from "./runtime-fixtures";
 import { formatTaskSessionClaimForTest } from "./session-claims";
@@ -1584,6 +1585,20 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
     throw new Error(
       `settle did not quiesce in 50 rounds\n${formatSqlReport("last round", trace.queries.slice(before))}`,
     );
+  }
+
+  /** Run live staged observations outside budget capture and without a catalog batch. */
+  async function observeStagedDelivery<T>(
+    body: Parameters<typeof withStagedDeliveryRunner<T>>[1],
+  ): Promise<T> {
+    disposeJobs?.();
+    try {
+      return await withStagedDeliveryRunner(must(env, "PostgreSQL environment"), body);
+    } finally {
+      disposeJobs = registerSchedulerDueWorkJobs(db, {
+        includeBackgroundRefresh: options.backgroundRefresh === true,
+      });
+    }
   }
 
   /**
@@ -3542,6 +3557,7 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
       return ownershipFrames;
     },
     settle,
+    observeStagedDelivery,
     waitForRuntimeSignals,
     dbNow,
     drainDue,
