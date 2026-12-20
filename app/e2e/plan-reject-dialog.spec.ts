@@ -80,7 +80,7 @@ test.describe("plan Reject dialog", () => {
     // One token in every title, so a single query lists all three sources.
     token = `Zephyr${unique.slice(-6)}`;
     const projectSlug = `plan-reject-${unique}`;
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: projectSlug,
     });

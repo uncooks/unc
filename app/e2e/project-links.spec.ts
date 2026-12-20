@@ -30,11 +30,11 @@ test("an owner grants, sees, and removes explicit cross-project read access", as
     projectBaseURL(),
     cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; "),
   );
-  const source = await client.project.createForAccount.mutate({
+  const source = await client.projectRemotes.createForAccount.mutate({
     accountId: seed.organizationId,
     slug: `source-${unique}`,
   });
-  const target = await client.project.createForAccount.mutate({
+  const target = await client.projectRemotes.createForAccount.mutate({
     accountId: seed.organizationId,
     slug: "api-service-permission-target",
   });
@@ -145,7 +145,7 @@ test("task chat opens linked-project tool calls in their own project", async ({
   // Two projects whose task, wireframe and memory numbers collide, so a row
   // scoped to the wrong one opens a real, wrong entity instead of nothing.
   const seedProject = async (side: "host" | "target") => {
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `linked-rows-${side}-${unique}`,
     });

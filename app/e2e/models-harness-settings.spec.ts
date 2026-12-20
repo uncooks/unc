@@ -26,7 +26,7 @@ test("edits a text model matcher and project harness settings without a runtime"
     baseURL,
     cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; "),
   );
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: user.organizationId,
     slug: `models-${unique}`,
   });
@@ -102,7 +102,7 @@ test("previews matching models from every Dedicated runtime in all model filter 
     baseURL,
     (await page.context().cookies()).map((cookie) => `${cookie.name}=${cookie.value}`).join("; "),
   );
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: user.organizationId,
     slug: `csv-${unique}`,
   });

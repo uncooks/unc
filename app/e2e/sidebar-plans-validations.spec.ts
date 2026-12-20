@@ -68,7 +68,7 @@ test.describe("Right sidebar — plans and validation passes", () => {
 
     const unique = `${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
 
-    const projectResult = await client.project.createForAccount.mutate({
+    const projectResult = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `sidebar-plans-${unique}`,
     });

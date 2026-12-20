@@ -209,13 +209,13 @@ test.describe("unc:// task refs resolve to the real task", () => {
     const client = createTrpcClient(origin, cookies.map((c) => `${c.name}=${c.value}`).join("; "));
 
     const unique = `${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
-    const projectA = await client.project.createForAccount.mutate({
+    const projectA = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `task-link-a-${unique}`,
       // No default kinds: the test creates its own `convention` kind.
       defaultKinds: false,
     });
-    const projectB = await client.project.createForAccount.mutate({
+    const projectB = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `task-link-b-${unique}`,
     });
@@ -2046,7 +2046,7 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
     const cookies = await page.context().cookies();
     const client = createTrpcClient(origin, cookies.map((c) => `${c.name}=${c.value}`).join("; "));
     const unique = `${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `art-dlg-${unique}`,
     });

@@ -1,6 +1,10 @@
 import { eq } from "drizzle-orm";
-import { projects, tasks, agents, projectGitRemotes } from "@/server/db/schema";
-import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
+import { tasks, agents, projectGitRemotes } from "@/server/db/schema";
+import {
+  defaultProjectRemote,
+  insertProjectRemote,
+  setDefaultProjectRemote,
+} from "@/server/git/project-remotes";
 import type { TestDb } from "./db";
 
 /** Both repositories have main. The task keeps A/main after B becomes default and A moves to trunk. */
@@ -18,11 +22,17 @@ export async function pinConvertedTask(
     defaultBranch: "main",
   };
   return db.transaction(async (tx) => {
-    const a = await insertProjectRemote(tx, {
-      ...input,
-      repoUrl: "https://github.com/o/r",
-      forgeRepoId: repositoryId,
-    });
+    const repoUrl = "https://github.com/o/r";
+    const existing = await defaultProjectRemote(tx, input);
+    if (existing && (existing.repoUrl !== repoUrl || existing.forgeRepoId !== repositoryId))
+      throw new Error("The fixture default does not match the repository being pinned");
+    const a =
+      existing ??
+      (await insertProjectRemote(tx, {
+        ...input,
+        repoUrl,
+        forgeRepoId: repositoryId,
+      }));
     const b = await insertProjectRemote(tx, {
       ...input,
       name: "second",
@@ -46,10 +56,6 @@ export async function pinConvertedTask(
         },
       })
       .where(eq(agents.taskId, taskId));
-    await tx
-      .update(projects)
-      .set({ repoUrl: null, gitProvider: null, defaultBranch: null, forgeRepoId: null })
-      .where(eq(projects.id, projectId));
     await setDefaultProjectRemote(tx, b);
     await tx
       .update(projectGitRemotes)

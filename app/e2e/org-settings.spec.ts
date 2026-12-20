@@ -525,7 +525,7 @@ test.describe("Org settings GitHub App installation", () => {
     const kept = `gh-kept-${unique}`;
     const dropped = `gh-dropped-${unique}`;
     for (const slug of [kept, dropped])
-      await client.project.createForAccount.mutate({ accountId: seed.organizationId, slug });
+      await client.projectRemotes.createForAccount.mutate({ accountId: seed.organizationId, slug });
     const acmeInstallationId = randomInstallationId();
     await client.e2e.seedGithubAppInstallation.mutate({
       accountId: seed.organizationId,

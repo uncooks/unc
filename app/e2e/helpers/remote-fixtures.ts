@@ -20,14 +20,14 @@ import type { AppRouter } from "@/server/trpc/router";
 /**
  * A stateful stand-in for the project remotes contract, served to one page.
  *
- * `projectRemotes.*` and `remoteCutover.surfaces` are answered from the model
+ * `projectRemotes.*` operations are answered from the model
  * below. Every other procedure, including those batched into the same HTTP
  * request, goes to the real server: the fixture re-indexes the real subset,
  * forwards it with `route.fetch`, and merges both answers back in the order the
  * client sent them, with the status the server would have chosen.
  *
  * Project metadata stays real. A create goes through the real
- * `project.createForAccount` before the fixture records its remote, and `list`
+ * `projectRemotes.createForAccount` before the fixture records its remote, and `list`
  * and `get` resolve projects against the real `project.listForAccount`.
  */
 
@@ -39,13 +39,11 @@ export type RemoteProcedure = keyof Inputs;
 type RemotesView = Outputs["get"];
 type RemoteRow = RemotesView["remotes"][number];
 type Connection = Outputs["coverage"];
-type Surfaces = RouterOutputs["remoteCutover"]["surfaces"];
 type ErrorShape = inferRouterError<AppRouter>;
 type Handlers = { [K in RemoteProcedure]: (input: Inputs[K]) => Promise<Outputs[K]> };
 
 const TRPC_PREFIX = "/api/trpc/";
 const REMOTES_PREFIX = "projectRemotes.";
-const SURFACES_PATH = "remoteCutover.surfaces";
 /** Bound on every request the fixture forwards to, or makes against, the real server. */
 const REAL_CALL_TIMEOUT_MS = 15_000;
 /**
@@ -343,16 +341,16 @@ async function realCall(
 /** A real repo-less project, created through the page's session. */
 export async function createRealProject(
   page: Page,
-  input: RouterInputs["project"]["createForAccount"],
+  input: Inputs["createForAccount"],
 ): Promise<{ id: string; slug: string }> {
-  const created = await realCall(page, "project.createForAccount", "mutation", input);
+  const created = await realCall(page, "projectRemotes.createForAccount", "mutation", input);
   if (
     created === null ||
     !isJsonObject(created) ||
     typeof created.id !== "string" ||
     typeof created.slug !== "string"
   )
-    throw new Error("project.createForAccount returned no project");
+    throw new Error("projectRemotes.createForAccount returned no project");
   return { id: created.id, slug: created.slug };
 }
 
@@ -404,21 +402,12 @@ export class RemoteFixtures {
   readonly signals: UserSignal[] = [];
   /** Failures inside the fixture itself; a test that sees any is broken, not red. */
   readonly failures: string[] = [];
-  surfaces: Surfaces = {
-    remotes: true,
-    removal: true,
-    recovery: true,
-    branchEditing: true,
-    hooks: false,
-    forge: false,
-  };
   /** Makes every coverage read fail with a coded internal error. */
   coverageFails = false;
   memberOnly = false;
-  unavailable: "surfaces" | "get" | "permission" | null = null;
+  unavailable: "get" | "permission" | null = null;
   private owned(path: string): boolean {
     return (
-      path === SURFACES_PATH ||
       path.startsWith(REMOTES_PREFIX) ||
       ((this.memberOnly || this.unavailable === "permission") &&
         path === "directory.integrationCapabilities")
@@ -432,10 +421,6 @@ export class RemoteFixtures {
   private readonly grants: Grant[] = [];
   private readonly repositories = new Map<string, { forgeRepoId: string; defaultBranch: string }>();
   private readonly faults = new Map<RemoteProcedure, Fault[]>();
-  private readonly surfaceHolds: {
-    fault: Extract<Fault, { kind: "hold" }>;
-    atArrival: boolean;
-  }[] = [];
   private readonly served: { path: string; code: string; message: string; status: number }[] = [];
   private aborted = 0;
   private pending = 0;
@@ -650,16 +635,6 @@ export class RemoteFixtures {
   hold(procedure: RemoteProcedure, outcome: "respond" | "abort" = "respond"): HeldResponse {
     const { fault, response } = this.held(outcome);
     this.enqueue(procedure, fault);
-    return response;
-  }
-
-  /**
-   * The next surfaces read waits for `release`, then answers the surfaces set
-   * at that time, or with `answer: "arrival"` the ones set when it arrived.
-   */
-  holdSurfaces(answer: "release" | "arrival" = "release"): HeldResponse {
-    const { fault, response } = this.held("respond");
-    this.surfaceHolds.push({ fault, atArrival: answer === "arrival" });
     return response;
   }
 
@@ -1269,7 +1244,6 @@ export class RemoteFixtures {
     if (
       (operation.path === "directory.integrationCapabilities" &&
         this.unavailable === "permission") ||
-      (operation.path === SURFACES_PATH && this.unavailable === "surfaces") ||
       (operation.path === "projectRemotes.get" && this.unavailable === "get")
     ) {
       const shape = errorShape(
@@ -1284,16 +1258,6 @@ export class RemoteFixtures {
         status: shape.data.httpStatus,
       });
       return { kind: "error", shape };
-    }
-    if (operation.path === SURFACES_PATH) {
-      const held = this.surfaceHolds.shift();
-      const arrived = { ...this.surfaces };
-      if (held) {
-        held.fault.arrive();
-        await held.fault.released;
-        if (held.atArrival) return { kind: "result", data: arrived };
-      }
-      return { kind: "result", data: { ...this.surfaces } };
     }
     const procedure = remoteProcedure(operation.path.slice(REMOTES_PREFIX.length));
     const fault = procedure ? this.faults.get(procedure)?.shift() : undefined;
