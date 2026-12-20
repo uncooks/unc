@@ -38,9 +38,6 @@ describe("seedSyntheticCorpus", () => {
       id,
       slug: `sc-proj-${String(projectCounter)}`,
       accountId,
-      repoUrl: "https://github.com/o/r",
-      defaultBranch: "main",
-      gitProvider: "github",
     });
     return id;
   }
