@@ -16,7 +16,11 @@ import { RuntimeRequiredError } from "@/server/git/runtime-required";
 import type { ForgeRuntimeProvider } from "@/server/git/provider-types";
 import type { ForgeRoutingClient } from "@/server/integrations/forge/client";
 import type { JsonObject } from "@/lib/json-value";
-import type { ForgeFrozenAuthority, ForgeProvider } from "@/server/integrations/forge/contracts";
+import type {
+  ForgeFrozenAuthority,
+  ForgeProvider,
+  ForgeRoutingAuthority,
+} from "@/server/integrations/forge/contracts";
 import type { ForgeNormalizationContext } from "@/server/integrations/forge/normalize";
 import { object } from "@/server/integrations/forge/normalize";
 import { githubWebhookPayload, gitlabWebhookPayload } from "./fake-forge-webhooks";
@@ -336,7 +340,7 @@ export async function seedForgeTaskContinuation(
     workflowId: string;
     userId: string;
     number: number;
-    frozen: ForgeFrozenAuthority;
+    frozen: ForgeRoutingAuthority;
     kind?: "issue" | "pr";
   },
 ) {
@@ -348,8 +352,12 @@ export async function seedForgeTaskContinuation(
   ensureRoutingProviders();
   const { channelLogicalKey } = await import("@/server/integrations/routing/channel-identity");
   const { scopedKey } = await import("@/server/integrations/routing/registry");
-  const { forgeCoordinatesSchema, forgeConnectionKey, forgeConversationKey } =
-    await import("@/server/integrations/forge/contracts");
+  const {
+    forgeCoordinatesSchema,
+    forgeReplyCoordinatesSchema,
+    forgeConnectionKey,
+    forgeConversationKey,
+  } = await import("@/server/integrations/forge/contracts");
   const { eq } = await import("drizzle-orm");
   const { resolveTaskKindForWorkflow } = await import("@/server/engine/workflow-kind");
   const [workflow] = await db.select().from(workflows).where(eq(workflows.id, input.workflowId));
@@ -361,7 +369,7 @@ export async function seedForgeTaskContinuation(
   const connectionKey = forgeConnectionKey(provider, input.frozen.config);
   const kind = input.kind ?? "pr";
   const channelKind = kind === "pr" ? "pr_comment" : "issue_comment";
-  const coordinates = forgeCoordinatesSchema.parse({
+  const configCoordinates = {
     connectionKey,
     authority: input.frozen,
     host: input.frozen.repository.host,
@@ -370,7 +378,17 @@ export async function seedForgeTaskContinuation(
     targetKind: kind,
     number: input.number,
     confidential: false,
-  });
+  };
+  const remote = "mode" in input.frozen ? input.frozen : null;
+  if (
+    remote &&
+    (remote.anchor.projectId !== input.projectId || remote.accountId !== input.accountId)
+  )
+    throw new Error("Forge continuation witness does not own this project");
+  const coordinates = remote
+    ? forgeReplyCoordinatesSchema.parse({ ...configCoordinates, sourceAuthority: remote })
+    : forgeCoordinatesSchema.parse(configCoordinates);
+  const { forgeChannelRevisions } = await import("@/server/integrations/forge/authority");
   const loopId = randomUUID(),
     revisionId = randomUUID(),
     channelId = randomUUID();
@@ -443,6 +461,7 @@ export async function seedForgeTaskContinuation(
       triggerOrigin: true,
     }),
     coordinates,
+    ...forgeChannelRevisions(input.frozen),
     result: true,
     privacy: "public",
   });
