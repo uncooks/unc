@@ -105,7 +105,7 @@ describe("guardrail labels in the lifecycle spawn", () => {
 
 describe("coverage at the lifecycle spawn send", () => {
   async function coveredSpawn() {
-    const s = await scaffoldTask(db);
+    const s = await scaffoldTask(db, {});
     await db
       .update(projects)
       .set({ managerRoleId: s.coordinatorRoleId })
@@ -119,15 +119,11 @@ describe("coverage at the lifecycle spawn send", () => {
       .update(runtimes)
       .set({ activeConnectionId: "conn-live", activeConnectionSeq: 1 })
       .where(eq(runtimes.id, runtimeId));
-    const target = await scaffoldTask(db, { accountId: s.accountId, userId: s.userId });
-    await db
-      .update(projects)
-      .set({ repoUrl: null, gitProvider: null, defaultBranch: null })
-      .where(eq(projects.id, s.projectId));
-    await db
-      .update(projects)
-      .set({ repoUrl: "https://github.com/o/be" })
-      .where(eq(projects.id, target.projectId));
+    const target = await scaffoldTask(db, {
+      accountId: s.accountId,
+      userId: s.userId,
+      repository: { repoUrl: "https://github.com/o/be", forgeRepoId: "398", defaultBranch: "main" },
+    });
     await db.insert(projectLinks).values({
       id: ulid(),
       accountId: s.accountId,
@@ -192,6 +188,11 @@ describe("coverage at the lifecycle spawn send", () => {
           ? undefined
           : {
               repoUrl: "https://github.com/o/r",
+              verifiedOwner: {
+                provider: "github",
+                forgeOrigin: "https://github.com",
+                repositoryId: "123",
+              },
               gitToken: null,
               authScheme: null,
               worktree: { type: "Detached", parentBranch: "main" },
@@ -204,6 +205,11 @@ describe("coverage at the lifecycle spawn send", () => {
                 dirName: "be",
                 credentialProjectId: target.projectId,
                 repoUrl: "https://github.com/o/be",
+                verifiedOwner: {
+                  provider: "github",
+                  forgeOrigin: "https://github.com",
+                  repositoryId: "398",
+                },
                 gitToken: null,
                 authScheme: null,
                 defaultBranch: "main",
@@ -271,14 +277,17 @@ describe("coverage at the lifecycle spawn send", () => {
     expect(sent.filter((c) => c.type === "SpawnAgent")).toEqual([]);
   });
 
-  it("keeps the session-authority fence on an unfenced covered spawn", async () => {
+  it("requires bound credentials and still fences credential-less spawn by session", async () => {
     const { sent, spawn } = await coveredSpawn();
-    await expect(spawn({ fenced: false, connectionId: "conn-superseded" })).rejects.toThrow(
-      SessionSupersededError,
+    await expect(spawn({ fenced: false, connectionId: "conn-live" })).rejects.toThrow(
+      /requires bound credential evidence/,
     );
+    await expect(
+      spawn({ fenced: false, connectionId: "conn-superseded", noCredentials: true }),
+    ).rejects.toThrow(SessionSupersededError);
     expect(sent.filter((c) => c.type === "SpawnAgent")).toEqual([]);
 
-    await spawn({ fenced: false, connectionId: "conn-live" });
+    await spawn({ fenced: false, connectionId: "conn-live", noCredentials: true });
     expect(sent.filter((c) => c.type === "SpawnAgent")).toHaveLength(1);
   });
 });
