@@ -42,6 +42,7 @@ import { bumpResultCards } from "@/server/db/result-card-bumps";
 import type { AppDb } from "@/server/db/client";
 import {
   events,
+  projectGitRemotes,
   providerEventReceipts,
   resultAttemptPublications,
   resultAttempts,
@@ -605,11 +606,36 @@ export async function originalPollPin(db: AppDb, receipt: Receipt) {
   return undefined;
 }
 
+/** In the settlement transaction the entity boundary already holds the task row. */
+async function readPinnedMemberArchiveTarget(
+  db: AppDb | Tx,
+  taskId: string,
+  projectId: string,
+  accountId: string,
+) {
+  const remote = projectGitRemotes;
+  const query = db
+    .select({ task: tasks, remote })
+    .from(tasks)
+    .innerJoin(remote, and(eq(remote.id, tasks.remoteId), eq(remote.projectId, tasks.projectId)))
+    .where(
+      and(
+        eq(tasks.id, taskId),
+        eq(tasks.projectId, projectId),
+        eq(remote.accountId, accountId),
+        eq(remote.state, "attached"),
+      ),
+    );
+  const [target] = "$client" in db ? await query : await query.for("share", { of: remote });
+  return target;
+}
+
 /** Select the current missing designation before considering older attempts. */
 async function selectPinnedArchivePublication(
   db: AppDb | Tx,
   receipt: Receipt,
   archive: PinnedArchiveSettlement,
+  lockedMember?: typeof resultMemberMergeCommands.$inferSelect,
 ): Promise<Publication | null> {
   const { pin } = archive;
   const taskId = receipt.taskId;
@@ -631,11 +657,16 @@ async function selectPinnedArchivePublication(
     receipt.providerSubjectNumber !== terminal.number
   )
     throw new PinnedArchivePendingError("Pinned Archive receipt evidence changed");
-  const remote = await readTaskPinnedRepository(
-    db,
-    { accountId: pin.accountId, projectId: receipt.projectId, taskId },
-    "$client" in db ? {} : { lock: "share" },
-  );
+  const target = pin.memberCommandId
+    ? await readPinnedMemberArchiveTarget(db, taskId, receipt.projectId, pin.accountId)
+    : undefined;
+  const remote = pin.memberCommandId
+    ? target?.remote
+    : await readTaskPinnedRepository(
+        db,
+        { accountId: pin.accountId, projectId: receipt.projectId, taskId },
+        "$client" in db ? {} : { lock: "share" },
+      );
   if (
     remote?.id !== pin.remoteId ||
     remote.origin !== owner.forgeOrigin ||
@@ -693,10 +724,13 @@ async function selectPinnedArchivePublication(
     return exact;
   }
   if (pin.memberCommandId) {
-    const [command] = await db
-      .select()
-      .from(resultMemberMergeCommands)
-      .where(eq(resultMemberMergeCommands.id, pin.memberCommandId));
+    const [command] =
+      lockedMember?.id === pin.memberCommandId
+        ? [lockedMember]
+        : await db
+            .select()
+            .from(resultMemberMergeCommands)
+            .where(eq(resultMemberMergeCommands.id, pin.memberCommandId));
     const publication = matching.find((row) => row.id === command?.resultPublicationId);
     if (
       !command ||
@@ -712,7 +746,7 @@ async function selectPinnedArchivePublication(
       command.provider !== receipt.provider
     )
       throw new PinnedArchivePendingError("Member merge command changed");
-    const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId));
+    const task = target?.task;
     if (
       !task ||
       task.baseBranch !== publication.baseBranch ||
@@ -753,6 +787,7 @@ async function assertPinnedArchiveSelection(
   expected: Receipt,
   archive: PinnedArchiveSettlement,
   publicationId: string | null,
+  lockedMember?: typeof resultMemberMergeCommands.$inferSelect,
 ) {
   if (
     locked.projectId !== expected.projectId ||
@@ -766,7 +801,7 @@ async function assertPinnedArchiveSelection(
     cycle: archive.cycle,
     repairAttemptId: archive.repairAttemptId,
   };
-  const selected = await selectPinnedArchivePublication(tx, locked, current);
+  const selected = await selectPinnedArchivePublication(tx, locked, current, lockedMember);
   if (
     !isDeepStrictEqual(current.repair, archive.repair) ||
     (selected?.id ?? null) !== publicationId
@@ -1556,21 +1591,13 @@ export async function documentApplicationHoldsMemberMerge(
 export async function settleMemberMergeFromProviderReview(
   db: AppDb,
   input: {
-    commandRowId: string;
+    command: Pick<MemberMergeCommand, "id" | "taskId" | "projectId">;
     reviewId: string;
     /** Status-read values for a review that stored no head or merge SHA. */
     fallback: { acceptedHeadSha: string; mergeSha: string };
   },
 ): Promise<MemberMergeProviderReviewSettlement> {
-  const [owner] = await db
-    .select({
-      taskId: resultMemberMergeCommands.taskId,
-      projectId: resultMemberMergeCommands.projectId,
-    })
-    .from(resultMemberMergeCommands)
-    .where(eq(resultMemberMergeCommands.id, input.commandRowId))
-    .limit(1);
-  if (!owner) throw new McpToolError("Result merge command is missing");
+  const owner = input.command;
   const settled = await commitOptionalTaskCardMutation<MemberMergeProviderReviewSettlement>(
     db,
     {
@@ -1585,10 +1612,11 @@ export async function settleMemberMergeFromProviderReview(
       const [command] = await tx
         .select()
         .from(resultMemberMergeCommands)
-        .where(eq(resultMemberMergeCommands.id, input.commandRowId))
+        .where(eq(resultMemberMergeCommands.id, owner.id))
         .for("update")
         .limit(1);
-      if (!command) throw new McpToolError("Result merge command is missing");
+      if (!command || command.taskId !== owner.taskId || command.projectId !== owner.projectId)
+        throw new McpToolError("Result merge command is missing");
       if (command.state === "committed") {
         await assertMergedGoalDocumentsRecoverable(tx, command.taskId);
         return { changed: false, value: "committed" as const };
@@ -1811,6 +1839,7 @@ async function finalizeMatched(
           receipt,
           archive,
           lockedPublication.id,
+          lockedMemberMerge,
         );
       let boundPublication = lockedPublication;
       if (selection.kind === "recover") {

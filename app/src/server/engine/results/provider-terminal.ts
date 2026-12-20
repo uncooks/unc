@@ -145,7 +145,7 @@ async function lockPinnedArchiveProject(
   const project = await lockProjectRow(tx, input.projectId, "no key update");
   if (!project || project.accountId !== pin.ref.accountId)
     throw new McpToolError("provider terminal archive project changed; retry");
-  return { accountId: project.accountId, repository };
+  return { accountId: project.accountId, projectId: input.projectId, repository };
 }
 
 async function lockTerminalTask(tx: Tx, taskId: string) {
@@ -305,35 +305,54 @@ async function cancelValidationForMemberMerge(
   const prove = async (lock: boolean) => {
     const publication = await exactHeadPublicationForReceipt(tx, receipt);
     if (!publication || publication.taskId !== taskId) return null;
-    const commandQuery = tx
-      .select()
-      .from(resultMemberMergeCommands)
-      .where(
-        and(
-          eq(resultMemberMergeCommands.resultPublicationId, publication.id),
-          inArray(resultMemberMergeCommands.state, ["pending", "reconciling"]),
-        ),
-      )
-      .limit(1);
-    const [command] = lock ? await commandQuery.for("update") : await commandQuery;
-    const publicationQuery = tx
-      .select()
-      .from(resultAttemptPublications)
-      .where(eq(resultAttemptPublications.id, publication.id))
-      .limit(1);
-    const [lockedPublication] = lock ? await publicationQuery.for("update") : [publication];
-    const attemptQuery = tx
-      .select()
-      .from(resultAttempts)
-      .where(eq(resultAttempts.id, publication.attemptId))
-      .limit(1);
-    const [attempt] = lock ? await attemptQuery.for("update") : await attemptQuery;
-    const resultQuery = tx
-      .select()
-      .from(taskResults)
-      .where(eq(taskResults.id, publication.resultId))
-      .limit(1);
-    const [result] = lock ? await resultQuery.for("update") : await resultQuery;
+    const commandPredicate = and(
+      eq(resultMemberMergeCommands.resultPublicationId, publication.id),
+      inArray(resultMemberMergeCommands.state, ["pending", "reconciling"]),
+    );
+    const loadOwners = async () => {
+      if (!lock) {
+        const [hint] = await tx
+          .select({
+            command: resultMemberMergeCommands,
+            attempt: resultAttempts,
+            result: taskResults,
+          })
+          .from(resultMemberMergeCommands)
+          .innerJoin(resultAttempts, eq(resultAttempts.id, publication.attemptId))
+          .innerJoin(taskResults, eq(taskResults.id, publication.resultId))
+          .where(commandPredicate)
+          .limit(1);
+        return hint && { ...hint, lockedPublication: publication };
+      }
+      const [command] = await tx
+        .select()
+        .from(resultMemberMergeCommands)
+        .where(commandPredicate)
+        .limit(1)
+        .for("update");
+      const [lockedPublication] = await tx
+        .select()
+        .from(resultAttemptPublications)
+        .where(eq(resultAttemptPublications.id, publication.id))
+        .limit(1)
+        .for("update");
+      const [attempt] = await tx
+        .select()
+        .from(resultAttempts)
+        .where(eq(resultAttempts.id, publication.attemptId))
+        .limit(1)
+        .for("update");
+      const [result] = await tx
+        .select()
+        .from(taskResults)
+        .where(eq(taskResults.id, publication.resultId))
+        .limit(1)
+        .for("update");
+      return { command, lockedPublication, attempt, result };
+    };
+    const owners = await loadOwners();
+    if (!owners) return null;
+    const { command, lockedPublication, attempt, result } = owners;
     if (
       !command ||
       !lockedPublication ||
@@ -513,7 +532,12 @@ export async function ingestInTransaction(
       throw new McpToolError("provider terminal archive task changed; retry");
     if (
       !isDeepStrictEqual(
-        taskRepositoryIdentity(await readTaskExecutionRepository(tx, archiveTask)),
+        taskRepositoryIdentity(
+          await readTaskExecutionRepository(tx, archiveTask, {
+            id: identity.projectId,
+            accountId: identity.accountId,
+          }),
+        ),
         taskRepositoryIdentity(archive.repository),
       )
     )

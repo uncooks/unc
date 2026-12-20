@@ -500,12 +500,8 @@ export async function acceptAndMergeResultInTransaction(
         }
         return armMemberMergeCommand(tx, retained, false);
       }
-      // One multi-table FOR UPDATE locks its rows in plan order, so the task row
-      // is locked on its own first. The `of` list locks the publication,
-      // attempt, result, item, task and task state rows. The project row stays
-      // unlocked: card counter writers take FK KEY SHARE on it while they hold
-      // the counter, and quota policy locks the project before tasks.
-      await lockMemberMergeTask(tx, input.taskId);
+      // The boundary already holds the task row. Keep the Result owner locks
+      // below, but leave the project to FK checks.
       const [owner] = await tx
         .select({
           member: sql<boolean>`exists (${tx
@@ -765,18 +761,16 @@ async function armMemberMergeCommand(
   return { command, effectId, commandOutcome, changed };
 }
 
-async function claimCommand(db: AppDb, commandId: string, effect: EffectLeaseRef): Promise<Claim> {
-  const [commandTask] = await db
-    .select({ taskId: resultMemberMergeCommands.taskId })
-    .from(resultMemberMergeCommands)
-    .where(eq(resultMemberMergeCommands.id, commandId))
-    .limit(1);
-  if (!commandTask) throw new McpToolError("Result merge command is missing");
-
+async function claimCommand(
+  db: AppDb,
+  target: Pick<Command, "id" | "taskId">,
+  effect: EffectLeaseRef,
+): Promise<Claim> {
+  const { id: commandId, taskId } = target;
   const { value } = await commitOptionalTaskCardMutation(
     db,
     {
-      taskId: commandTask.taskId,
+      taskId,
       writerKind: "result",
       signals: [],
       entitySources: ["result_member_merge_commands"],
@@ -784,16 +778,15 @@ async function claimCommand(db: AppDb, commandId: string, effect: EffectLeaseRef
     async (tx) => {
       let changed = false;
       const value: Claim = await (async (): Promise<Claim> => {
-        // The command's task never changes, so the unlocked read names the row to
-        // lock before the command.
-        await lockMemberMergeTask(tx, commandTask.taskId);
+        // The boundary owns the command's immutable task before this row lock.
         const [command] = await tx
           .select()
           .from(resultMemberMergeCommands)
           .where(eq(resultMemberMergeCommands.id, commandId))
           .for("update")
           .limit(1);
-        if (!command) throw new McpToolError("Result merge command is missing");
+        if (!command || command.taskId !== taskId)
+          throw new McpToolError("Result merge command is missing");
         if (command.state === "committed") return { outcome: "committed" };
         if (command.state === "abandoned") return { outcome: "authority_lost" };
         if (command.state === "rejected") return { outcome: "rejected" };
@@ -922,16 +915,10 @@ async function memberMergeMutationTarget(db: AppDb, commandId: string) {
 async function markDispatchedInTransaction(
   tx: Tx,
   commandId: string,
+  scope: { taskId: string; projectId: string },
   token: string,
   effect: EffectLeaseRef,
 ) {
-  const [subject] = await tx
-    .select()
-    .from(resultMemberMergeCommands)
-    .where(eq(resultMemberMergeCommands.id, commandId))
-    .limit(1);
-  if (!subject) throw new McpToolError(RESULT_MERGE_RETRY_MESSAGE);
-  await lockMemberMergeTask(tx, subject.taskId);
   const [owner] = await tx
     .select({
       command: resultMemberMergeCommands,
@@ -952,14 +939,30 @@ async function markDispatchedInTransaction(
     .innerJoin(taskStates, eq(taskStates.taskId, resultAttemptPublications.taskId))
     .innerJoin(tasks, eq(tasks.id, resultAttemptPublications.taskId))
     .innerJoin(resultItems, eq(resultItems.id, resultAttemptPublications.primaryItemId))
-    .where(eq(resultMemberMergeCommands.id, commandId))
+    .where(
+      and(
+        eq(resultMemberMergeCommands.id, commandId),
+        eq(resultMemberMergeCommands.taskId, scope.taskId),
+        eq(resultMemberMergeCommands.projectId, scope.projectId),
+      ),
+    )
     .for(TASK_ROW_LOCK)
     .limit(1);
+  if (!owner) {
+    const [command] = await tx
+      .select({ id: resultMemberMergeCommands.id })
+      .from(resultMemberMergeCommands)
+      .where(eq(resultMemberMergeCommands.id, commandId))
+      .limit(1);
+    throw new McpToolError(
+      command ? RESULT_MERGE_AUTHORITY_LOST_MESSAGE : RESULT_MERGE_RETRY_MESSAGE,
+    );
+  }
+  const subject = owner.command;
   const now = await taskStateDbNow(tx);
   // eslint-disable-next-line @typescript-eslint/no-restricted-types -- Drizzle transactions omit only the root handle marker.
   const stateTx = tx as unknown as AppDb;
   if (
-    !owner ||
     owner.command.claimToken !== token ||
     owner.command.state !== "pending" ||
     owner.command.providerMutationState !== "not_started" ||
@@ -1747,7 +1750,10 @@ async function settleMemberMergeFromProviderStatus(
   await commitTaskCardMutation(
     db,
     {
-      ...(await memberMergeMutationTarget(db, command.id)),
+      taskId: command.taskId,
+      projectId: command.projectId,
+      writerKind: "result",
+      signals: [],
       entitySources: [],
     },
     async (tx) => {
@@ -1820,7 +1826,7 @@ async function settleMemberMergeFromProviderStatus(
   if (!review) throw new McpToolError(RESULT_MERGE_UNRESOLVED_MESSAGE);
 
   const settled = await settleMemberMergeFromProviderReview(db, {
-    commandRowId: command.id,
+    command,
     reviewId: review.id,
     fallback: { acceptedHeadSha: status.headSha, mergeSha: status.mergeCommitSha },
   });
@@ -1872,21 +1878,19 @@ async function waitForMemberMergeDocumentApplication(
           return { value: "settled" as const, sources: ["task_effects" as const] };
         }
         if (command?.state !== "reconciling") return { value: "proceed" as const, sources: [] };
-        const [attempt] = await ownerTx
-          .select({ id: resultAttempts.id, state: resultAttempts.state })
+        const [owner] = await ownerTx
+          .select({
+            attempt: { id: resultAttempts.id, state: resultAttempts.state },
+            resultOwner: {
+              state: taskResults.state,
+              currentAttemptId: taskResults.currentAttemptId,
+            },
+          })
           .from(resultAttempts)
+          .innerJoin(taskResults, eq(taskResults.id, command.resultId))
           .where(eq(resultAttempts.id, command.attemptId))
           .limit(1);
-        const [resultOwner] = await ownerTx
-          .select({ state: taskResults.state, currentAttemptId: taskResults.currentAttemptId })
-          .from(taskResults)
-          .where(eq(taskResults.id, command.resultId))
-          .limit(1);
-        if (
-          !attempt ||
-          !resultOwner ||
-          !(await documentApplicationHoldsMemberMerge(ownerTx, { command, attempt, resultOwner }))
-        )
+        if (!owner || !(await documentApplicationHoldsMemberMerge(ownerTx, { command, ...owner })))
           return { value: "proceed" as const, sources: [] };
         const rearmed = await rearmEffect(ownerTx, effect.id, {
           availableAt: dbNowPlus(
@@ -1987,22 +1991,28 @@ async function leaseMemberMergeProviderAttempt(
         .from(projects)
         .where(eq(projects.id, scope.projectId))
         .for("share");
-    await tx
-      .select({ id: tasks.id })
-      .from(tasks)
-      .where(eq(tasks.id, scope.taskId))
-      .for(TASK_ROW_LOCK);
     if (dispatchEffect && claimToken) {
       const mutation = await productionTaskEntityMutationBoundary(db).mutateInTransaction(
         tx,
         scope.taskId,
         async (ownerTx) => ({
-          value: await markDispatchedInTransaction(ownerTx, commandId, claimToken, dispatchEffect),
+          value: await markDispatchedInTransaction(
+            ownerTx,
+            commandId,
+            scope,
+            claimToken,
+            dispatchEffect,
+          ),
           sources: [],
         }),
       );
       return mutation.value;
     }
+    await tx
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(eq(tasks.id, scope.taskId))
+      .for(TASK_ROW_LOCK);
     return beginProviderDispatchLease(
       tx,
       { kind: "member_merge", id: commandId, ...(claimToken === undefined ? {} : { claimToken }) },
@@ -2096,7 +2106,7 @@ export async function settleMemberMergeForE2e(
   const selected = await readTaskExecutionRepository(db, frozen.task);
   if (selected.kind !== "pinned") throw new McpToolError(RESULT_MERGE_AUTHORITY_LOST_MESSAGE);
   const ref = { id: effect.id, leaseToken: effect.leaseToken };
-  const claim = await claimCommand(db, frozen.command.id, ref);
+  const claim = await claimCommand(db, frozen.command, ref);
   if (claim.outcome === "committed") return loadCommittedMemberMergeResult(db, frozen.command.id);
   if (claim.outcome !== "acquired" && claim.outcome !== "reconcile_only")
     throw new McpToolError(RESULT_MERGE_AUTHORITY_LOST_MESSAGE);
@@ -2185,7 +2195,7 @@ async function executeReservedMemberMerge(
   const selected = await readTaskExecutionRepository(db, frozen.task);
   if (selected.kind !== "pinned") throw new McpToolError(RESULT_MERGE_AUTHORITY_LOST_MESSAGE);
   await hooks.beforeCommandClaim?.();
-  const claim = await claimCommand(db, frozen.command.id, ref);
+  const claim = await claimCommand(db, frozen.command, ref);
   if (claim.outcome === "committed")
     return await loadCommittedMemberMergeResult(db, frozen.command.id);
   if (claim.outcome === "authority_lost")

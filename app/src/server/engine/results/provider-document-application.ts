@@ -16,7 +16,7 @@ import {
   STALE_RESULT_DOCUMENT_APPLICATION_MESSAGE,
   consumeResultDocumentExecutionProof,
   type ResultDocumentExecutionProof,
-  loadDocumentApplicationOwner,
+  loadDocumentApplicationOwnership,
   lockDocumentApplicationTask,
   releaseUnstartedResultDocumentApplication,
 } from "./document-application-owner";
@@ -1574,7 +1574,8 @@ export async function prepareProviderResultDocumentApplicationInTransaction(
     await authorizeCollabParentCommand(tx, input.taskId, input.acceptance.parentAcceptance);
   }
   await lockDocumentApplicationTask(tx, input.taskId);
-  const applicationOwner = await loadDocumentApplicationOwner(tx, input.taskId, input.attemptId);
+  const ownership = await loadDocumentApplicationOwnership(tx, input.taskId, input.attemptId);
+  const applicationOwner = ownership.owner;
   if (applicationOwner) {
     const frozen = effectPayloadSchema.safeParse(applicationOwner.payload);
     if (
@@ -1592,19 +1593,7 @@ export async function prepareProviderResultDocumentApplicationInTransaction(
       return applicationOwner;
     throw new McpToolError("Another document application generation owns this Result attempt");
   }
-  const [generationRow] = await tx
-    .select({
-      generation: sql<number>`coalesce(max(${taskEffects.resultDocumentGeneration}), 0) + 1`,
-    })
-    .from(taskEffects)
-    .where(
-      and(
-        eq(taskEffects.taskId, input.taskId),
-        eq(taskEffects.target, input.attemptId),
-        eq(taskEffects.effectKind, "result_document_apply"),
-      ),
-    );
-  const generation = generationRow?.generation ?? 1;
+  const generation = ownership.nextGeneration;
   let preflight: ResultDocumentApplicationPreflight;
   const goalConflicts: GoalDocumentPublicationConflictError[] = [];
   if (input.goalDocumentResubmission) {
