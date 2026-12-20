@@ -32,7 +32,7 @@ import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtur
 import { hasRuntimeDueWork } from "@/server/runtime/idle";
 import { RuntimeRequiredError } from "@/server/git/runtime-required";
 import { runtimeRepositoryDemandSql } from "@/server/runtime/repository-reach";
-import { runSendBoundary } from "../helpers/runtime-command-mocks";
+import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
 import { loadResultAcceptor } from "@/server/engine/results/acceptor";
 import { PINNED_GITLAB_CI, RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { sweepObsoleteValidationRounds } from "@/server/engine/validation-cancellation-repair";
@@ -83,6 +83,7 @@ import {
   providerEventReceipts,
   integrationInbox,
   integrationInboxDeliveries,
+  forgeSelfOperations,
   resultAttemptPublications,
   resultAttempts,
   resultItems,
@@ -270,7 +271,14 @@ async function seedPublishedResult(
   const runtime = await createTestRuntime(db, { accountId: seeded.accountId });
   await db
     .update(runtimes)
-    .set({ capabilities: [...PINNED_GITLAB_CI] })
+    .set({
+      capabilities: [
+        ...PINNED_GITLAB_CI,
+        "repository-bound-reads-v1",
+        "pinned-merge-v1",
+        "pinned-lineage-v1",
+      ],
+    })
     .where(eq(runtimes.id, runtime.runtimeId));
   await connectTestRuntime(db, runtime.runtimeId);
   const branch = `receipt-branch-${String(n)}`;
@@ -699,6 +707,16 @@ async function terminalIngressWitness(
     )[0],
     "missing terminal fixture designation",
   );
+  const [journal] = await db
+    .select({ id: forgeSelfOperations.id })
+    .from(forgeSelfOperations)
+    .where(
+      and(
+        eq(forgeSelfOperations.taskId, task.id),
+        eq(forgeSelfOperations.target, designation.headBranch),
+        sql`${forgeSelfOperations.prEvidence} #>> '{request,id}' = ${designation.providerPullRequestId}`,
+      ),
+    );
   const deliveryId = "provider-status:poll:" + input.deliveryId;
   return {
     input: { ...input, deliveryId, exactTaskId: task.id },
@@ -708,7 +726,7 @@ async function terminalIngressWitness(
         request: {
           url: designation.providerPullRequestUrl,
           baseBranch: designation.baseBranch,
-          journalId: null,
+          journalId: must(journal, "missing publication journal").id,
         },
         poll: { deliveryId, artifactId: null, designationId: designation.id },
         assertRequestEvidence: async (tx) => {
@@ -1627,8 +1645,8 @@ beforeEach(async () => {
   );
 
   resetUiHubForTests();
-  vi.mocked(sendRuntimeCommand).mockReset();
-  vi.mocked(pinnedProvider).mockReset();
+  vi.mocked(sendRuntimeCommand).mockReset().mockImplementation(acceptRuntimeCommand);
+  vi.mocked(pinnedProvider).mockReset().mockImplementation(productionCreateGitProvider);
 });
 afterEach(() => {
   resetUiHubForTests();
@@ -4113,7 +4131,12 @@ describe("provider receipt Result reconciliation", () => {
       const [receipt] = await db
         .select()
         .from(providerEventReceipts)
-        .where(eq(providerEventReceipts.deliveryId, `delivery-merged-${f.publicationId}`));
+        .where(
+          eq(
+            providerEventReceipts.deliveryId,
+            `provider-status:poll:delivery-merged-${f.publicationId}`,
+          ),
+        );
       if (!receipt) throw new Error("merge receipt missing");
       const card = await expectProducedNotification(
         db,
@@ -4273,7 +4296,12 @@ describe("provider receipt Result reconciliation", () => {
       const [receipt] = await db
         .select()
         .from(providerEventReceipts)
-        .where(eq(providerEventReceipts.deliveryId, `delivery-merged-${f.publicationId}`));
+        .where(
+          eq(
+            providerEventReceipts.deliveryId,
+            `provider-status:poll:delivery-merged-${f.publicationId}`,
+          ),
+        );
       if (!receipt) throw new Error("merge receipt missing");
       const card = await expectProducedNotification(
         db,
