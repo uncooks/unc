@@ -60,8 +60,6 @@ import {
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "@/server/integrations/forge/staged-fact-namespace";
 import { createForgeOccurrenceEnricher } from "@/server/integrations/forge/enrich";
 import type { ForgeRoutingClientFactory } from "@/server/integrations/forge/client";
-import { createPrReconcileJob } from "@/server/scheduler/due-work-jobs";
-import { createForgeCiHeadJob } from "@/server/integrations/forge/ci-settle";
 import { readRemoteAuthoritativeCiReadiness } from "@/server/integrations/forge/ci-readiness";
 import { getScheduledForgeJobs } from "@/server/scheduler/repository-jobs";
 import { runTasklessExpiry } from "@/server/scheduler/taskless-expiry";
@@ -488,7 +486,7 @@ describePostgres("project remote storage", () => {
         `INSERT INTO tasks
            (id, project_id, workflow_id, created_by, number, slug, title, content,
             base_branch, delivery_code, execution_policy)
-         VALUES ($1,$2,$3,$4,$5,$1,'Historical task','Historical task',$6,'required','{}')`,
+         VALUES ($1,$2,$3,$4,$5,left($1::text,31),'Historical task','Historical task',$6,'required','{}')`,
         [taskId, f.projectId, f.workflowId, f.userId, index + 1, defaultBranch],
       );
       await db.insert(agents).values({
@@ -813,11 +811,9 @@ describePostgres("project remote storage", () => {
       "UPDATE webhook_deliveries SET status='done', completed_at=now() WHERE id='old'",
     );
     const scalar = async () =>
-      (
-        await first.query(
-          "SELECT to_jsonb(d)-'remote_id' AS delivery FROM webhook_deliveries d WHERE scope='project'",
-        )
-      ).rows;
+      first.query(
+        "SELECT to_jsonb(d)-'remote_id' AS delivery FROM webhook_deliveries d WHERE scope='project'",
+      );
     const history = await scalar();
     expect(history).toMatchObject([{ delivery: { delivery_id: "same-id", status: "done" } }]);
     await saveHistoricalRegistration({
@@ -3120,12 +3116,12 @@ describePostgres("project remote storage", () => {
         converseWorkflowId,
         runAsUserId: userId,
       };
-      const [{ epoch }] = await db
+      const [saved] = await db
         .update(conversionProjects)
         .set({ forgeAutomation: choices })
         .where(eq(conversionProjects.id, projectId))
         .returning({ epoch: conversionProjects.forgeAutomationEpoch });
-      bindings.push({ projectId, ...choices, epoch });
+      bindings.push({ projectId, ...choices, epoch: must(saved, "saved binding").epoch });
       const definitions = new Map(
         forgeSeedDefinitions(
           "github",
@@ -3338,7 +3334,7 @@ describePostgres("project remote storage", () => {
           event.payload.issue.title,
           event.payload.issue.body,
           policy.resultRequirement,
-          policy,
+          JSON.stringify(policy),
           revisionId,
           logicalKey,
         ],
@@ -4192,7 +4188,9 @@ describePostgres("project remote storage", () => {
         expect(published.filter(({ loop }) => loop.projectId === projectId).length).toBeGreaterThan(
           0,
         );
-      expect(await originalPatAuthority(db, fixture.witness)).toBeNull();
+      expect(
+        await first.query("SELECT to_regclass('public.project_git_remotes') AS remotes"),
+      ).toEqual([{ remotes: null }]);
       await verifyAndAdoptForge(fixture);
       expect(await renewLease()).toBeGreaterThan(initialLease);
       for (const { projectId, epoch, ...binding } of fixture.bindings)
@@ -4446,10 +4444,14 @@ describePostgres("project remote storage", () => {
         "github.pr.state",
         "github.push.state",
       ]);
-      expect(await createPrReconcileJob(db).claim(db, claim)).toEqual([]);
-      const ciJob = createForgeCiHeadJob(db);
-      expect(await ciJob.claim(db, claim)).toEqual([]);
-      await ciJob.wakeSweep();
+      const { jobs } = getScheduledForgeJobs(db);
+      for (const name of ["forge-pinned-delivery", "forge-pinned-ciWake", "forge-pinned-ci"]) {
+        const job = must(
+          jobs.find((candidate) => candidate.name === name),
+          `registered ${name}`,
+        );
+        expect(await job.claim(db, claim)).toEqual([]);
+      }
       expect(await processFreshForge("github.push")).toBe(1);
       expect(
         await db
@@ -4650,11 +4652,11 @@ describePostgres("project remote storage", () => {
       if (useFrozenDefault) {
         const task = routeTask(originalRef.remoteId);
         expect((await defaultProjectRemote(db, owner))?.defaultBranch).not.toBe(frozenDefault);
-        const [project] = await db
-          .select({ base: projects.defaultBranch })
-          .from(projects)
-          .where(eq(projects.id, owner.projectId));
-        expect(project?.base).not.toBe(frozenDefault);
+        expect(
+          await first.query(
+            "SELECT column_name FROM information_schema.columns WHERE table_name='projects' AND column_name='default_branch'",
+          ),
+        ).toEqual([]);
         const [codeLoop] = await db
           .select({ config: projectLoopRevisions.config })
           .from(projectLoopRevisions)
