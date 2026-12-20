@@ -2,7 +2,7 @@ import {
   readTaskExecutionRepository,
   type PinnedExecutionRepository,
 } from "@/server/git/task-repository";
-import { exactDesignationCurrent } from "./publication";
+import { exactLockedMemberDesignation } from "./publication";
 import {
   preparePinnedFence,
   lockPinnedPublication,
@@ -610,7 +610,7 @@ export async function acceptAndMergeResultInTransaction(
           owner.result.cycle === owner.attempt.cycle &&
           owner.state.cycle === owner.attempt.cycle &&
           assessing;
-        if (!current || !(await exactDesignationCurrent(tx, owner.publication)))
+        if (!current || !(await exactLockedMemberDesignation(tx, owner.task, owner.publication)))
           throw new McpToolError("rendered Result merge action is stale");
         await assertGoalMemberCompletionAllowed(tx, owner.task, owner.attempt.id);
         await assertMemberMergeAcceptanceGates(tx, owner.attempt, {

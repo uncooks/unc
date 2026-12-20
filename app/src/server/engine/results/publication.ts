@@ -31,6 +31,12 @@ import { effectRetryReset } from "@/server/task-state/effects/retry-state";
 import { taskStateDbNow } from "@/server/task-state/time";
 import { clearExternalFailureCause } from "@/server/external-failure";
 import { GitProviderError } from "@/server/git/errors";
+import {
+  pinnedPushCheckoutMatches,
+  taskRepositoryFromRemote,
+  TaskRepositoryUnavailable,
+} from "@/server/git/task-repository";
+import type { SelectedFields } from "drizzle-orm/pg-core";
 import type { ExternalFailureReport } from "@/server/external-failure";
 import {
   currentPinnedPublisher,
@@ -71,6 +77,7 @@ import {
   forgeSelfOperations,
   gitPushRequests,
   projects,
+  projectGitRemotes,
   resultAttemptPublications,
   resultAttempts,
   resultItems,
@@ -133,7 +140,10 @@ import { lockTaskCardMutation, recordTaskCardUpsert } from "@/server/task-state/
 import type { ResultPublicationView } from "./types";
 import { requestChangesForPublicationConflict } from "./provider-signal-review";
 import { formatPublicationConflictMessage } from "@/server/engine/messages/webhooks";
-import { hasCoordinatorCommitEvidence } from "./coordinator-commit-evidence";
+import {
+  coordinatorCommitEvidenceSelection,
+  hasCoordinatorCommitEvidence,
+} from "./coordinator-commit-evidence";
 import { withResultNoticeBatch } from "@/server/integrations/outbound/result-notices";
 
 const RESULT_PUSH_LEASE_SECONDS = 150;
@@ -151,28 +161,29 @@ function lifecycleOriginId(effect: TaskEffectRow): string | null {
     : null;
 }
 
-/** Immutable Result, item, effect, and lifecycle origin bound to this publication. */
-async function loadPublishEvidenceOwners(
+const publishEvidenceSelection = {
+  task: tasks,
+  project: {
+    id: projects.id,
+    accountId: projects.accountId,
+    slug: projects.slug,
+    prePushHookTimeoutSeconds: projects.prePushHookTimeoutSeconds,
+    nudgeOnMergeConflict: projects.nudgeOnMergeConflict,
+  },
+  state: taskStates,
+  result: taskResults,
+  attempt: resultAttempts,
+  item: resultItems,
+  coordinator: agents,
+};
+
+function selectPublishEvidence<S extends SelectedFields>(
   tx: AppDbOrTx,
-  effect: TaskEffectRow,
   payload: ResultPublishPayload,
+  selection: S,
 ) {
-  const [owner] = await tx
-    .select({
-      task: tasks,
-      project: {
-        id: projects.id,
-        accountId: projects.accountId,
-        slug: projects.slug,
-        prePushHookTimeoutSeconds: projects.prePushHookTimeoutSeconds,
-        nudgeOnMergeConflict: projects.nudgeOnMergeConflict,
-      },
-      state: taskStates,
-      result: taskResults,
-      attempt: resultAttempts,
-      item: resultItems,
-      coordinator: agents,
-    })
+  return tx
+    .select({ ...publishEvidenceSelection, ...selection })
     .from(resultAttempts)
     .innerJoin(taskResults, eq(taskResults.id, resultAttempts.resultId))
     .innerJoin(tasks, eq(tasks.id, resultAttempts.taskId))
@@ -190,8 +201,20 @@ async function loadPublishEvidenceOwners(
       ),
     )
     .limit(1);
-  if (
-    !owner ||
+}
+
+interface PublishEvidence {
+  item: typeof resultItems.$inferSelect;
+  attempt: typeof resultAttempts.$inferSelect;
+  result: typeof taskResults.$inferSelect;
+}
+
+function matchesPublishEvidence(
+  owner: PublishEvidence,
+  effect: TaskEffectRow,
+  payload: ResultPublishPayload,
+) {
+  return !(
     effect.taskId !== payload.taskId ||
     effect.target !== payload.attemptId ||
     owner.item.role !== "primary" ||
@@ -208,9 +231,33 @@ async function loadPublishEvidenceOwners(
     owner.item.projectId !== payload.projectId ||
     owner.item.snapshotSourceTaskId !== payload.taskId ||
     effect.originCycle !== owner.attempt.cycle
-  ) {
-    return null;
-  }
+  );
+}
+
+function matchesPublishOrigin(
+  owner: PublishEvidence,
+  payload: ResultPublishPayload,
+  origin: typeof events.$inferSelect.payload | null | undefined,
+) {
+  const parsedOrigin = taskLifecycleEventPayloadSchema.safeParse(origin);
+  return (
+    parsedOrigin.success &&
+    parsedOrigin.data.type === "ResultPublicationRequested" &&
+    parsedOrigin.data.resultId === payload.resultId &&
+    parsedOrigin.data.attemptId === payload.attemptId &&
+    parsedOrigin.data.itemId === payload.primaryItemId &&
+    parsedOrigin.data.cycle === owner.attempt.cycle
+  );
+}
+
+/** Immutable Result, item, effect, and lifecycle origin bound to this publication. */
+async function loadPublishEvidenceOwners(
+  tx: AppDbOrTx,
+  effect: TaskEffectRow,
+  payload: ResultPublishPayload,
+) {
+  const [owner] = await selectPublishEvidence(tx, payload, {});
+  if (!owner || !matchesPublishEvidence(owner, effect, payload)) return null;
   const originId = lifecycleOriginId(effect);
   if (!originId) return null;
   const [origin] = await tx
@@ -224,18 +271,18 @@ async function loadPublishEvidenceOwners(
       ),
     )
     .limit(1);
-  const parsedOrigin = taskLifecycleEventPayloadSchema.safeParse(origin?.payload);
-  if (
-    !parsedOrigin.success ||
-    parsedOrigin.data.type !== "ResultPublicationRequested" ||
-    parsedOrigin.data.resultId !== payload.resultId ||
-    parsedOrigin.data.attemptId !== payload.attemptId ||
-    parsedOrigin.data.itemId !== payload.primaryItemId ||
-    parsedOrigin.data.cycle !== owner.attempt.cycle
-  ) {
-    return null;
-  }
-  return owner;
+  return matchesPublishOrigin(owner, payload, origin?.payload) ? owner : null;
+}
+
+type PublishOwner = NonNullable<Awaited<ReturnType<typeof loadPublishEvidenceOwners>>>;
+
+function currentSubmission(owner: PublishOwner) {
+  return (
+    owner.result.state === "open" &&
+    owner.result.currentAttemptId === owner.attempt.id &&
+    owner.attempt.state === "submitted" &&
+    owner.state.cycle === owner.attempt.cycle
+  );
 }
 
 /** Current submission ownership lets dispatch eligibility failures reach the Result card. */
@@ -245,14 +292,43 @@ async function loadCurrentPublishOwners(
   payload: ResultPublishPayload,
 ) {
   const owner = await loadPublishEvidenceOwners(tx, effect, payload);
-  if (
-    owner?.result.state !== "open" ||
-    owner.result.currentAttemptId !== owner.attempt.id ||
-    owner.attempt.state !== "submitted" ||
-    owner.state.cycle !== owner.attempt.cycle
-  )
-    return null;
-  return owner;
+  return owner && currentSubmission(owner) ? owner : null;
+}
+
+function checkoutOwner(owner: PublishOwner, payload: ResultPublishPayload) {
+  const coordinator = owner.coordinator;
+  return coordinator &&
+    owner.task.deliveryCode === "required" &&
+    owner.task.goalTaskId === null &&
+    coordinator.id === payload.coordinatorAgentId &&
+    coordinator.taskId === payload.taskId &&
+    coordinator.executionGeneration === payload.executionGeneration &&
+    coordinator.branchName === payload.headBranch &&
+    owner.task.remoteId
+    ? coordinator
+    : null;
+}
+
+function matchesPublishCheckout(
+  owner: PublishOwner,
+  payload: ResultPublishPayload,
+  repo: Awaited<ReturnType<typeof resultCheckoutBinding>>,
+  purpose: "dispatch" | "designation",
+) {
+  return !(
+    repo?.kind !== "pinned" ||
+    owner.item.snapshotSourceTaskId !== payload.taskId ||
+    (purpose === "dispatch" &&
+      (owner.attempt.validationStanding === "running" ||
+        owner.attempt.validationStanding === "failed")) ||
+    owner.result.taskId !== payload.taskId ||
+    owner.result.cycle !== owner.state.cycle ||
+    owner.item.projectId !== payload.projectId ||
+    owner.state.phase === "closed" ||
+    repo.savedUrl !== payload.repoUrl ||
+    repo.verifiedOwner.provider !== payload.provider ||
+    owner.task.baseBranch !== payload.baseBranch
+  );
 }
 
 async function loadCurrentPublishCheckout(
@@ -262,35 +338,10 @@ async function loadCurrentPublishCheckout(
   purpose: "dispatch" | "designation",
 ) {
   const owner = await loadCurrentPublishOwners(tx, effect, payload);
-  if (
-    !owner?.coordinator ||
-    owner.task.deliveryCode !== "required" ||
-    owner.task.goalTaskId !== null ||
-    owner.coordinator.id !== payload.coordinatorAgentId ||
-    owner.coordinator.taskId !== payload.taskId ||
-    owner.coordinator.executionGeneration !== payload.executionGeneration ||
-    owner.coordinator.branchName !== payload.headBranch ||
-    !owner.task.remoteId
-  )
-    return null;
-  {
-    const repo = await resultCheckoutBinding(tx, owner.task, owner.coordinator.executionRepo);
-    if (
-      repo?.kind !== "pinned" ||
-      owner.item.snapshotSourceTaskId !== payload.taskId ||
-      (purpose === "dispatch" &&
-        (owner.attempt.validationStanding === "running" ||
-          owner.attempt.validationStanding === "failed")) ||
-      owner.result.taskId !== payload.taskId ||
-      owner.result.cycle !== owner.state.cycle ||
-      owner.item.projectId !== payload.projectId ||
-      owner.state.phase === "closed" ||
-      repo.savedUrl !== payload.repoUrl ||
-      repo.verifiedOwner.provider !== payload.provider ||
-      owner.task.baseBranch !== payload.baseBranch
-    )
-      return null;
-  }
+  const coordinator = owner && checkoutOwner(owner, payload);
+  if (!owner || !coordinator) return null;
+  const repo = await resultCheckoutBinding(tx, owner.task, coordinator.executionRepo);
+  if (!matchesPublishCheckout(owner, payload, repo, purpose)) return null;
   // That the frozen branch has coordinator commit evidence at all, and nothing
   // about which commit: the predicate the freeze and `loadResultPublishIntent`
   // use. This gate runs again before the push, after it, and at settlement, so
@@ -308,7 +359,7 @@ async function loadCurrentPublishCheckout(
   ) {
     return null;
   }
-  return { ...owner, coordinator: owner.coordinator };
+  return { ...owner, coordinator };
 }
 
 function loadExactPublishOwners(
@@ -1540,14 +1591,6 @@ export async function exactDesignationCurrent(db: AppDbOrTx, input: PublicationV
   return exactDesignation(db, input, "active");
 }
 
-/** Caller already proved a committed member review of this closed task. No dispatch authority. */
-export async function exactDesignationForClosedMemberMerge(
-  db: AppDbOrTx,
-  input: PublicationViewInput,
-) {
-  return exactDesignation(db, input, "settled");
-}
-
 async function exactDesignation(
   db: AppDbOrTx,
   input: PublicationViewInput,
@@ -1566,31 +1609,9 @@ async function exactDesignation(
       ),
     );
   if (!pub) return false;
-  const [effect] = await db
-    .select()
-    .from(taskEffects)
-    .where(
-      and(
-        eq(taskEffects.taskId, task.id),
-        eq(taskEffects.effectKind, "result_publish"),
-        eq(taskEffects.target, pub.attemptId),
-      ),
-    );
-  if (effect?.state !== "succeeded") return false;
-  const payload = parsePayload(effect);
-  if (
-    payload.resultId !== pub.resultId ||
-    payload.primaryItemId !== pub.primaryItemId ||
-    payload.provider !== pub.provider ||
-    payload.headBranch !== pub.headBranch ||
-    payload.baseBranch !== pub.baseBranch ||
-    payload.submittedHeadSha !== pub.submittedHeadSha ||
-    payload.publicationCommandId !== pub.publicationCommandId ||
-    pub.providerPullRequestId !== effect.resultPublishProviderPullRequestId ||
-    pub.providerPullRequestNumber !== effect.resultPublishProviderPullRequestNumber ||
-    pub.providerPullRequestUrl !== effect.resultPublishProviderPullRequestUrl
-  )
-    return false;
+  const proof = await designationEffect(db, task, pub);
+  if (!proof) return false;
+  const { effect, payload } = proof;
   const owner =
     use === "active"
       ? await loadCurrentPublishCheckout(db, effect, payload, "designation")
@@ -1644,6 +1665,135 @@ async function exactDesignation(
     )
     .limit(1);
   return !!operation;
+}
+
+async function designationEffect(
+  db: AppDbOrTx,
+  task: typeof tasks.$inferSelect,
+  pub: typeof resultAttemptPublications.$inferSelect,
+) {
+  const [effect] = await db
+    .select()
+    .from(taskEffects)
+    .where(
+      and(
+        eq(taskEffects.taskId, task.id),
+        eq(taskEffects.effectKind, "result_publish"),
+        eq(taskEffects.target, pub.attemptId),
+      ),
+    );
+  if (effect?.state !== "succeeded") return null;
+  const payload = parsePayload(effect);
+  if (
+    payload.resultId !== pub.resultId ||
+    payload.primaryItemId !== pub.primaryItemId ||
+    payload.provider !== pub.provider ||
+    payload.headBranch !== pub.headBranch ||
+    payload.baseBranch !== pub.baseBranch ||
+    payload.submittedHeadSha !== pub.submittedHeadSha ||
+    payload.publicationCommandId !== pub.publicationCommandId ||
+    pub.providerPullRequestId !== effect.resultPublishProviderPullRequestId ||
+    pub.providerPullRequestNumber !== effect.resultPublishProviderPullRequestNumber ||
+    pub.providerPullRequestUrl !== effect.resultPublishProviderPullRequestUrl
+  )
+    return null;
+  return { effect, payload };
+}
+
+/** The caller holds the exact task and publication rows, with no intervening writes. */
+export async function exactLockedMemberDesignation(
+  tx: Tx,
+  task: typeof tasks.$inferSelect,
+  pub: typeof resultAttemptPublications.$inferSelect,
+  use: "active" | "settled" = "active",
+) {
+  if (!task.remoteId || pub.taskId !== task.id || pub.projectId !== task.projectId) return false;
+  // Linked requests have a separate locking receipt proof.
+  if (task.codeTarget) return exactDesignation(tx, pub, use);
+  const proof = await designationEffect(tx, task, pub);
+  if (!proof) return false;
+  const { effect, payload } = proof;
+  const originId = lifecycleOriginId(effect);
+  if (!originId) return false;
+  const op = forgeSelfOperations;
+  const remote = projectGitRemotes;
+  const journal = tx
+    .select({ id: op.id })
+    .from(op)
+    .where(
+      and(
+        eq(op.taskId, task.id),
+        eq(op.accountId, remote.accountId),
+        eq(op.provider, pub.provider),
+        eq(op.repoId, remote.forgeRepoId),
+        eq(op.target, pub.headBranch),
+        inArray(op.kind, ["pr_open", "pr_adopt"]),
+        sql`${op.ownerKey} LIKE 'pinned-pr-v1:%' AND ${op.prEvidence}->>'completedAt' IS NOT NULL AND
+      ${op.prEvidence} @> ${JSON.stringify({
+        projectId: task.projectId,
+        repoUrl: payload.repoUrl,
+        headBranch: pub.headBranch,
+        baseBranch: pub.baseBranch,
+        request: {
+          id: pub.providerPullRequestId,
+          number: pub.providerPullRequestNumber,
+          url: pub.providerPullRequestUrl,
+        },
+      })}::jsonb AND
+      ${op.prEvidence}#>'{request,sourceRepositoryId}' = to_jsonb(${remote.forgeRepoId}) AND
+      ${op.prEvidence}#>'{request,targetRepositoryId}' = to_jsonb(${remote.forgeRepoId})`,
+      ),
+    );
+  // Read only post-lock witnesses; none of these reads takes ownership locks.
+  const [owner] = await selectPublishEvidence(tx, payload, {
+    remote,
+    originPayload: sql<
+      typeof events.$inferSelect.payload | null
+    >`(SELECT ${events.payload} FROM ${events} WHERE
+      ${events.id} = ${originId} AND ${events.taskId} = ${payload.taskId}
+      AND ${events.eventType} = 'ResultPublicationRequested' LIMIT 1)`,
+    ...coordinatorCommitEvidenceSelection(tx, {
+      taskId: payload.taskId,
+      agentId: payload.coordinatorAgentId,
+      branch: payload.headBranch,
+    }),
+    journal: sql<boolean>`EXISTS (${journal})`,
+  }).innerJoin(
+    remote,
+    and(
+      eq(remote.id, task.remoteId),
+      eq(remote.projectId, task.projectId),
+      eq(remote.accountId, projects.accountId),
+    ),
+  );
+  if (
+    !owner ||
+    !matchesPublishEvidence(owner, effect, payload) ||
+    !matchesPublishOrigin(owner, payload, owner.originPayload) ||
+    owner.remote.state !== "attached" ||
+    !owner.remote.forgeRepoId ||
+    owner.remote.repositoryConflictRevision !== null ||
+    owner.remote.gitProvider !== payload.provider ||
+    owner.remote.repoUrl !== payload.repoUrl ||
+    task.baseBranch !== payload.baseBranch ||
+    !owner.journal
+  )
+    return false;
+  if (use === "settled") return owner.state.phase === "closed";
+  const coordinator = checkoutOwner(owner, payload);
+  if (!coordinator || !currentSubmission(owner) || !(owner.artifact || owner.observed))
+    return false;
+  try {
+    const repo = taskRepositoryFromRemote(task, owner.remote);
+    return (
+      pinnedPushCheckoutMatches(repo, coordinator.executionRepo) &&
+      matchesPublishCheckout(owner, payload, repo, "designation")
+    );
+  } catch (error) {
+    if (error instanceof TaskRepositoryUnavailable || error instanceof GitProviderError)
+      return false;
+    throw error;
+  }
 }
 
 interface PublicationViewInput {

@@ -1,7 +1,8 @@
+import { normalWorkProjectAccount } from "@/server/db/normal-work-authority";
 import { selectedGrantSql } from "./connection-target";
 import { lockGitCoverageRead } from "./coverage-gates";
 import { originalPat, matchesOriginalPatAttachment } from "./legacy-authority";
-import { accounts } from "@/server/db/schema";
+import { accounts, projectGitRemotes } from "@/server/db/schema";
 import { restarting } from "@/server/git/forge-recovery";
 import type { RemoteAnchor } from "./remote-credential-contract";
 export type { RemoteAnchor } from "./remote-credential-contract";
@@ -868,23 +869,52 @@ export async function lockRemoteCoverage(tx: Tx, accountId: string, options: Cov
   return account;
 }
 
+async function lockRemoteFenceProject(
+  tx: Tx,
+  accountId: string,
+  projectId: string,
+  mode: "read" | "attach",
+) {
+  // Match insertProjectRemote up front: a later SHARE → UPDATE upgrade can wait past expiry.
+  const lock = mode === "attach" ? sql`FOR UPDATE` : sql`FOR SHARE`;
+  await tx.execute(
+    sql`SELECT id FROM projects WHERE account_id=${accountId} AND id=${projectId} ${lock} NOWAIT`,
+  );
+}
+
 /** Take owner locks before rechecking read or attachment authority. */
 export async function lockRemoteFenceTarget(
   tx: Tx,
   { accountId, projectId, remoteId }: Pick<RemoteAnchor, "accountId" | "projectId" | "remoteId">,
   mode: "read" | "attach" = "read",
 ) {
-  if (projectId !== null) {
-    // Match insertProjectRemote up front: a later SHARE → UPDATE upgrade can wait past expiry.
-    const lock = mode === "attach" ? sql`FOR UPDATE` : sql`FOR SHARE`;
-    await tx.execute(
-      sql`SELECT id FROM projects WHERE account_id=${accountId} AND id=${projectId} ${lock} NOWAIT`,
-    );
-  }
+  if (projectId !== null) await lockRemoteFenceProject(tx, accountId, projectId, mode);
   if (remoteId !== null)
     await tx.execute(
       sql`SELECT id FROM project_git_remotes WHERE account_id=${accountId} AND project_id=${projectId} AND id=${remoteId} FOR SHARE NOWAIT`,
     );
+}
+
+/** The normal provider fence already holds this exact project FOR SHARE or stronger. */
+export async function lockMemberPublicationRemote(
+  tx: Tx,
+  target: { accountId: string; projectId: string; remoteId: string },
+) {
+  const { accountId, projectId, remoteId } = target;
+  if (normalWorkProjectAccount(tx, projectId) !== accountId)
+    await lockRemoteFenceProject(tx, accountId, projectId, "read");
+  const [remote] = await tx
+    .select()
+    .from(projectGitRemotes)
+    .where(
+      and(
+        eq(projectGitRemotes.accountId, accountId),
+        eq(projectGitRemotes.projectId, projectId),
+        eq(projectGitRemotes.id, remoteId),
+      ),
+    )
+    .for("share", { noWait: true });
+  return remote;
 }
 
 /** Call under full or exact project coverage, immediately before the synchronous send or commit. */
