@@ -83,7 +83,7 @@ import { preCreateWorkflowAgents } from "@/server/engine/plan";
 
 import { resolveResultPolicy } from "@/server/engine/results/policy";
 import {
-  checkSelectedBaseBranch,
+  checkPinnedFirstStartBranch,
   isRuntimeEligibleForTask,
   runtimeTaskEligibilitySql,
 } from "@/server/engine/runtime-pinning";
@@ -1463,7 +1463,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       input.task.replacementSourceAttemptId === null
     ) {
       try {
-        const checked = await checkSelectedBaseBranch(db, taskRepository);
+        const checked = await checkPinnedFirstStartBranch(db, taskRepository, input.runtimeId);
         if (!checked.exists)
           throw new Error(`Branch "${taskRepository.baseBranch}" does not exist`);
       } catch (error) {

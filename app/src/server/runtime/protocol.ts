@@ -117,6 +117,7 @@ const REPOSITORY_BOUND_READS_CAPABILITY = "repository-bound-reads-v1" as const;
  */
 export const GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY = "github-branch-policy-evidence-v1" as const;
 export const BRANCH_RULE_CREDENTIALS_CAPABILITY = "branch-rule-credentials-v1" as const;
+export const PINNED_START_BRANCH_CHECK_CAPABILITY = "pinned-start-branch-check-v1" as const;
 /** Provision checks signing rules before checking or creating the branch. */
 export const REPOSITORY_BOUND_PROVISION_CAPABILITIES = [
   REPOSITORY_BOUND_BRANCHES_CAPABILITY,
@@ -823,6 +824,19 @@ export type GitlabProjectsCursor = z.infer<typeof gitlabProjectsCursorSchema>;
 
 export const providerOperationSchema = z.discriminatedUnion("type", [
   ...forgeOperationSchemas,
+  z.strictObject({
+    type: z.literal("checkStartBranch"),
+    expectedRepositoryId: forgeWireIdSchema,
+    branch: z
+      .string()
+      .min(1)
+      .max(256)
+      .refine((value) => {
+        const branch = normalizeBranchName(value);
+        return branch.ok && branch.value === value;
+      }),
+    credentialMode: z.enum(["signingOnly", "existenceOnly", "split"]).optional(),
+  }),
   z
     .object({
       type: z.literal("resolveUser"),
@@ -1109,6 +1123,7 @@ export const SCOPED_GITLAB_CI = "gitlab-ci-proof-v6";
 export const PINNED_GITLAB_CI = [GITLAB_CI_PROOF, SCOPED_GITLAB_CI] as const;
 /** Shared by runtime preference and the last physical-socket check. */
 export function providerOperationCapability(op: ProviderOperation) {
+  if (op.type === "checkStartBranch") return PINNED_START_BRANCH_CHECK_CAPABILITY;
   if (op.type === "mergePullRequest" && op.expectedRepositoryId) return "pinned-merge-v1";
   if (op.type === "readCommitChecks" && op.separatePipelines) return SCOPED_GITLAB_CI;
   if (op.type === "readCommitChecks" && op.verifyEmptyCommit) return GITLAB_CI_PROOF;
@@ -1430,6 +1445,15 @@ const providerOperationValueSchemas = {
     })
     .strict(),
   checkBranch: z.object({ exists: z.boolean() }).strict(),
+  checkStartBranch: z.strictObject({
+    signing: providerResultSchema(
+      z.strictObject({
+        requiresSignedCommits: z.boolean().nullable(),
+        credentialRejected: z.literal(true).optional(),
+      }),
+    ).nullable(),
+    existence: providerResultSchema(z.strictObject({ exists: z.boolean() })).nullable(),
+  }),
   pushBranch: pushBranchResultSchema,
   findWebhookRegistration: z.object({ id: z.string().nullable() }).strict(),
   registerWebhook: z
@@ -1598,6 +1622,7 @@ export const providerOpResultSchemas = {
   ),
   branch_rules: providerResultSchema(providerOperationValueSchemas.branch_rules),
   checkBranch: providerResultSchema(providerOperationValueSchemas.checkBranch),
+  checkStartBranch: providerResultSchema(providerOperationValueSchemas.checkStartBranch),
   pushBranch: providerResultSchema(providerOperationValueSchemas.pushBranch),
   findWebhookRegistration: providerResultSchema(
     providerOperationValueSchemas.findWebhookRegistration,
@@ -1864,6 +1889,7 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
       provider: z.enum(["github", "gitlab"]),
       repoUrl: z.string().min(1).max(4096),
       token: sealedEnvelopeSchema,
+      existenceToken: sealedEnvelopeSchema.optional(),
       authScheme: gitAuthSchemeSchema,
       deadlineMs: z.number().int().nonnegative(),
       op: providerOperationSchema,
@@ -1878,6 +1904,17 @@ export const runtimeCommandBodySchema = z.discriminatedUnion("type", [
           ? input.authScheme === "github_token"
           : input.authScheme !== "github_token",
       "authScheme does not match provider",
+    )
+    .refine(
+      (input) =>
+        input.op.type === "checkStartBranch"
+          ? !input.pinnedPublication &&
+            !input.resultFeatures &&
+            (input.op.credentialMode === "split"
+              ? input.provider === "github" && !!input.existenceToken
+              : input.existenceToken === undefined)
+          : input.existenceToken === undefined,
+      "Existence credential requires a split GitHub Start check",
     )
     .refine(
       (input) =>

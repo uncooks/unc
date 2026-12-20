@@ -6,6 +6,7 @@ import { z } from "zod";
 import { SessionSupersededError } from "./session-superseded-error";
 import { defineDispatchPolicy } from "./dispatch-policy-registry";
 export const PINNED_PR_POLICY = "git-pinned-publication-v1";
+export const REMOTE_READ_POLICY = "git-remote-read-v1";
 
 /** Neither a bare session nor a different policy can carry a publication command. */
 export function pinnedSocketPolicy(

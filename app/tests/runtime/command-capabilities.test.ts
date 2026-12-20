@@ -48,6 +48,7 @@ import {
 import {
   MCP_STDIO_CAPABILITY,
   REPOSITORY_BOUND_BRANCHES_CAPABILITY,
+  PINNED_START_BRANCH_CHECK_CAPABILITY,
   REPOSITORY_EDITOR_READS_CAPABILITY,
   providerOperationCapability,
   GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY,
@@ -1135,14 +1136,57 @@ describe("runtime command dispatch", () => {
         ops,
       );
 
+      const start = {
+        ...base,
+        op: { type: "checkStartBranch", branch: "topic", expectedRepositoryId: "7" },
+      } as const;
+      const missingStartCapability = {
+        name: "CommandNotDispatchedError",
+        missingCapabilities: [PINNED_START_BRANCH_CHECK_CAPABILITY],
+      };
+      await expect(sendRuntimeCommand(old.runtimeId, start)).rejects.toMatchObject(
+        missingStartCapability,
+      );
+      await expect(
+        pair.caller.send({
+          runtimeId: old.runtimeId,
+          timeoutMs: 2000,
+          requiredCapabilities: [],
+          message: {
+            v: RUNTIME_PROTOCOL_VERSION,
+            kind: "command",
+            commandId: newWireCommandId(),
+            command: start,
+          },
+        }),
+      ).rejects.toMatchObject(missingStartCapability);
+
       const socket = await connect(port, capable.runtimeId, capable.apiKey, [
         REPOSITORY_BOUND_BRANCHES_CAPABILITY,
         REPOSITORY_EDITOR_READS_CAPABILITY,
         GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY,
+        PINNED_START_BRANCH_CHECK_CAPABILITY,
       ]);
       const current = authorityForRuntime(capable.runtimeId);
       if (!current) throw new Error("Missing runtime authority");
       markRuntimeReady(capable.runtimeId, current.connectionId, current.activeConnectionSeq);
+      await expect(
+        selectRuntimeForProviderOp(db, {
+          accountId,
+          exactRuntimeId: old.runtimeId,
+          requiredCapability: PINNED_START_BRANCH_CHECK_CAPABILITY,
+        }),
+      ).rejects.toThrow("Connect a runtime to reach the repository");
+      await expect(
+        selectRuntimeForProviderOp(db, {
+          accountId,
+          exactRuntimeId: capable.runtimeId,
+          requiredCapability: PINNED_START_BRANCH_CHECK_CAPABILITY,
+        }),
+      ).resolves.toMatchObject({ id: capable.runtimeId });
+      await expect(sendRuntimeCommand(capable.runtimeId, start, 2000, current)).rejects.toThrow(
+        "Pinned Start requires its repository dispatch policy",
+      );
       const capableReceived = recordAndAck(socket);
       const boundOps = ops.map((op) => ({ ...op, expectedRepositoryId: "7" }));
       for (const op of boundOps) {

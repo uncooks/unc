@@ -310,7 +310,7 @@ async function settleOnlineSigningObservation(
   anchor: RemoteAnchor,
   branch: string,
   read: () => ReturnType<typeof observeSigningRule>,
-  options?: { branchIndependent?: true },
+  options?: { branchIndependent?: true; singleRead?: true },
 ): Promise<{ observed: boolean | null; stored: boolean | null; contended: boolean }> {
   assertRuntimeIoOutsideTransaction("ProviderOp");
   const { accountId, projectId, remoteId } = settlementTarget(anchor);
@@ -354,7 +354,7 @@ async function settleOnlineSigningObservation(
     if (refusal) throw refusal;
     if (settled.applied || required)
       return { observed: required, stored: settled.stored, contended: false };
-    if (attempt >= SIGNING_SETTLEMENT_ATTEMPTS)
+    if (options?.singleRead || attempt >= SIGNING_SETTLEMENT_ATTEMPTS)
       return { observed: null, stored: settled.stored, contended: true };
   }
 }
@@ -457,6 +457,54 @@ export async function assertSelectedRemoteBranchRules(
       "transient",
     );
   if (observed ?? stored) throw new SignedCommitsRequiredError(branch);
+}
+
+/** Use one matched-runtime response without allowing existence to bypass signing settlement. */
+export async function settleFirstStartBranch(
+  db: AppDb,
+  { anchor, provider }: SelectedBranchProvider,
+  input: { branch: string; runtimeId: string; taskId: string },
+): Promise<{ exists: boolean }> {
+  let existence: () => { exists: boolean } = () => {
+    throw new CoverageChangedError();
+  };
+  const { observed, stored, contended } = await settleOnlineSigningObservation(
+    db,
+    anchor,
+    input.branch,
+    () =>
+      observeSigningRule(
+        {
+          async branchRules() {
+            let result;
+            try {
+              result = await provider.checkStartBranch(input, classifyRuleReadFailure);
+            } catch (error) {
+              existence = () => {
+                throw error;
+              };
+              throw error;
+            }
+            existence = () => {
+              if (!result.existence.ok) throw result.existence.error;
+              return result.existence.value;
+            };
+            if (!result.signing.ok) throw result.signing.error;
+            return result.signing.value;
+          },
+        },
+        input.branch,
+      ),
+    { branchIndependent: true, singleRead: true },
+  );
+  if (contended)
+    throw new GitProviderError(
+      "The branch's signing policy could not be confirmed yet.",
+      503,
+      "transient",
+    );
+  if (observed ?? stored) throw new SignedCommitsRequiredError(input.branch);
+  return existence();
 }
 
 function refresh(db: AppDb, ref: RemoteRef, { anchor }: RemoteBranchTarget, branch: string) {
