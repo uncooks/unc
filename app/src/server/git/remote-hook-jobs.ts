@@ -5,6 +5,7 @@ import { and, asc, eq, gt, inArray, isNull, or, sql, type SQL } from "drizzle-or
 import type { AppDb } from "@/server/db/client";
 import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
 import { describeDbError } from "@/server/db/error";
+import { withoutJit } from "@/server/db/jit";
 import {
   accounts,
   integrationChangeEvents,
@@ -530,7 +531,7 @@ export async function claimRemoteHookCleanups(
     !(await remoteHookCleanupCandidates(db, 1, now ?? dbNow(), target, false)).length
   )
     return [];
-  return db.transaction(async (tx) => {
+  return withoutJit(db, async (tx) => {
     const at = await dueWorkTime(tx, now);
     const rows = await remoteHookCleanupCandidates(tx, limit, at, target);
     if (!rows.length) return [];
