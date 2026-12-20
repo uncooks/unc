@@ -525,8 +525,13 @@ export async function readRemoteCredentialConnection(
   db: AppDbOrTx,
   ref: RemoteRef,
 ): Promise<ProjectConnectionView | null> {
+  return (await readRemoteCredentialConnectionAndAnchor(db, ref))?.connection ?? null;
+}
+
+/** Advisory view and matching anchor, from one complete resolver snapshot. */
+export async function readRemoteCredentialConnectionAndAnchor(db: AppDbOrTx, ref: RemoteRef) {
   const [result] = await resolve(db, [ref], "automation");
-  return result?.view ?? null;
+  return result ? { connection: result.view, anchor: result.selection?.anchor ?? null } : null;
 }
 
 /** Known owner emails of selected PATs, in request order. No token is issued. */
@@ -810,6 +815,7 @@ interface CoverageOptions {
   sessionGate?: () => Promise<void>;
   deletionOwned?: boolean;
   nonWaiting?: true;
+  batchSpawnCredentialLocks?: true;
 }
 
 interface ProjectCoverage {
@@ -1075,11 +1081,38 @@ export async function lockRemoteCoverage(tx: Tx, accountId: string, options: Cov
   });
   if (!options.deletionOwned) assertAccountNotDeleting(account);
   await options.sessionGate?.();
-  await tx.execute(sql`SELECT id FROM account_integrations WHERE account_id=${accountId}
+  if (options.batchSpawnCredentialLocks) {
+    // The account UPDATE lock excludes inserts into the integration/secret/key
+    // inventory; integration UPDATE excludes new grants. Each stage completes
+    // before acquiring the next, including empty inventories. This acquires
+    // owners only: spawn separately reads the current key and credential winner.
+    await tx.execute(sql`
+      WITH locked_integrations AS MATERIALIZED (
+        SELECT id FROM account_integrations WHERE account_id=${accountId}
+          AND provider IN ('github_app','gitlab_bot','git_pat') ORDER BY id FOR UPDATE NOWAIT
+      ), locked_grants AS MATERIALIZED (
+        SELECT g.project_id FROM account_integration_projects g
+        JOIN locked_integrations i ON i.id=g.account_integration_id
+        WHERE (SELECT count(*) FROM locked_integrations) >= 0
+        FOR SHARE OF g NOWAIT
+      ), locked_secrets AS MATERIALIZED (
+        SELECT id FROM secrets WHERE account_id=${accountId} AND scope='account'
+          AND name IN (${SECRET_NAMES.gitPatToken},${SECRET_NAMES.gitlabBotToken})
+          AND (SELECT count(*) FROM locked_grants) >= 0 FOR SHARE NOWAIT
+      ), locked_keys AS MATERIALIZED (
+        SELECT id FROM account_keys WHERE account_id=${accountId}
+          AND (SELECT count(*) FROM locked_secrets) >= 0 FOR SHARE NOWAIT
+      )
+      SELECT (SELECT count(*) FROM locked_integrations), (SELECT count(*) FROM locked_grants),
+        (SELECT count(*) FROM locked_secrets), (SELECT count(*) FROM locked_keys)
+    `);
+  } else {
+    await tx.execute(sql`SELECT id FROM account_integrations WHERE account_id=${accountId}
  AND provider IN ('github_app','gitlab_bot','git_pat') ORDER BY id FOR UPDATE NOWAIT`);
-  await tx.execute(sql`SELECT g.project_id FROM account_integration_projects g JOIN account_integrations i ON i.id=g.account_integration_id
+    await tx.execute(sql`SELECT g.project_id FROM account_integration_projects g JOIN account_integrations i ON i.id=g.account_integration_id
  WHERE i.account_id=${accountId} AND i.provider IN ('github_app','gitlab_bot','git_pat') FOR SHARE OF g NOWAIT`);
-  await lockCredentialRows(tx, accountId);
+    await lockCredentialRows(tx, accountId);
+  }
   const held = coverageLocks.get(tx) ?? new Set<string>();
   held.add(accountId);
   coverageLocks.set(tx, held);
@@ -1104,8 +1137,17 @@ export async function lockRemoteFenceTarget(
   tx: Tx,
   { accountId, projectId, remoteId }: Pick<RemoteAnchor, "accountId" | "projectId" | "remoteId">,
   mode: "read" | "attach" = "read",
+  options?: { useHeldNormalProject?: true },
 ) {
-  if (projectId !== null) await lockRemoteFenceProject(tx, accountId, projectId, mode);
+  if (
+    projectId !== null &&
+    !(
+      mode === "read" &&
+      options?.useHeldNormalProject &&
+      normalWorkProjectAccount(tx, projectId) === accountId
+    )
+  )
+    await lockRemoteFenceProject(tx, accountId, projectId, mode);
   if (remoteId !== null)
     await tx.execute(
       sql`SELECT id FROM project_git_remotes WHERE account_id=${accountId} AND project_id=${projectId} AND id=${remoteId} FOR SHARE NOWAIT`,
@@ -1140,9 +1182,13 @@ export async function finishRemoteFence(
   anchor: RemoteAnchor,
   pinnedId?: string,
   mode: "read" | "attach" = "read",
-  options?: { branchIndependent?: true; expectedRecoveryVersion?: string },
+  options?: {
+    branchIndependent?: true;
+    expectedRecoveryVersion?: string;
+    useHeldNormalProject?: true;
+  },
 ) {
-  await lockRemoteFenceTarget(tx, anchor, mode);
+  await lockRemoteFenceTarget(tx, anchor, mode, options);
   const expectedRecoveryVersion = options?.expectedRecoveryVersion;
   if (expectedRecoveryVersion !== undefined) {
     if (!anchor.projectId || !anchor.remoteId) throw new CoverageChangedError();
