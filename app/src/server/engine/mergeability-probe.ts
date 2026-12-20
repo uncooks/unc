@@ -55,7 +55,7 @@ import { applyMergeabilityStatusInTransaction } from "@/server/integrations/forg
 
 export async function armMergeabilityProbe(
   tx: Tx,
-  project: RepoProject,
+  project: Pick<RepoProject, "id" | "repoUrl" | "gitProvider" | "forgeRepoId">,
   artifact: typeof artifacts.$inferSelect,
   episode: MergeabilityEpisode,
   targetBranch: string,

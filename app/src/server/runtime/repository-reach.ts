@@ -1,4 +1,3 @@
-import { scalarHookOwner } from "@/server/git/forge-due-sql";
 import {
   TAG_READ,
   dueProofSql,
@@ -321,11 +320,8 @@ export const repositoryReachAccounts = {
   prReconcile: projectAccount(sql`pr_reconciles.project_id`),
   artifact: taskAccount(sql`artifacts.task_id`),
   providerEventReceipt: projectAccount(sql`provider_event_receipts.project_id`),
-  projectWebhookReconcile: sql`case when ${scalarHookOwner(sql`project_webhook_reconciles.project_id`)} then ${projectAccount(sql`project_webhook_reconciles.project_id`)} end`,
-  projectHookReconcile: sql`case when project_hook_reconciles.remote_id is null and ${scalarHookOwner(sql`project_hook_reconciles.project_id`)} then ${projectAccount(sql`project_hook_reconciles.project_id`)} end`,
   forgeCiHead: sql`forge_ci_head_states.account_id`,
   forgeTagConfirmation: sql`forge_tag_confirmations.account_id`,
-  projectHookCleanup: sql`CASE WHEN project_hook_cleanups.remote_id IS NULL THEN project_hook_cleanups.account_id END`,
   integrationOutbox: sql`integration_outbox.account_id`,
 };
 
@@ -421,30 +417,12 @@ function repositoryAccountWorkSuppressedSql(account: SQL, now?: Date | SQL): SQL
       "repair_retry_first_failed_at",
       "id",
     ],
-    [
-      repositoryReachAccounts.projectWebhookReconcile,
-      "project_webhook_reconciles",
-      "retry_first_failed_at",
-      "project_id",
-    ],
     [repositoryReachAccounts.forgeCiHead, "forge_ci_head_states", "retry_first_failed_at", "id"],
     [
       repositoryReachAccounts.forgeTagConfirmation,
       "forge_tag_confirmations",
       "retry_first_failed_at",
       "id",
-    ],
-    [
-      repositoryReachAccounts.projectHookCleanup,
-      "project_hook_cleanups",
-      "retry_first_failed_at",
-      "id",
-    ],
-    [
-      repositoryReachAccounts.projectHookReconcile,
-      "project_hook_reconciles",
-      "retry_first_failed_at",
-      "project_id",
     ],
     [
       repositoryReachAccounts.integrationOutbox,
@@ -519,7 +497,7 @@ function dueRowEligibleSql(table: string, retryNotBefore: string, now?: Date | S
     ? "project_id"
     : "id";
   return sql`(${ownersClosed ? sql`NOT ${ownersClosed} AND ` : sql``}
-    NOT ${repositoryWorkSuppressedSql(table, retryNotBefore.replace("not_before", "first_failed_at"), id, now, "demand")})`;
+    NOT ${repositoryWorkSuppressedSql(table, retryNotBefore.replace("not_before", "first_failed_at"), id, now)})`;
 }
 
 /** Keep disjoint access paths on the time indexes, then plan the owner policy once. */
@@ -549,30 +527,6 @@ export const FORGE_CI_ELIGIBILITY_TTL_MS = 5 * 60_000;
  */
 export function forgeCiHeadCheckedSql(now?: Date | SQL): SQL {
   return sql`(forge_ci_head_states.eligible_checked_at > ${clockSql(now)} - make_interval(secs => ${FORGE_CI_ELIGIBILITY_TTL_MS / 1000}))`;
-}
-
-/** Predicate shared by the ordinary hook-cleanup claim and its wake arm. */
-export function ordinaryHookCleanupPredicateSql(): SQL {
-  return sql`(CASE WHEN project_hook_cleanups.remote_id IS NULL THEN true ELSE false END
-    AND ${scalarHookOwner(sql`project_hook_cleanups.project_id`)} AND project_hook_cleanups.completed_at IS NULL
-    AND project_hook_cleanups.deletion_request_id IS NULL
-    AND project_hook_cleanups.registration_id IS NULL
-    AND (SELECT true FROM projects p
-      WHERE p.id = project_hook_cleanups.project_id
-        AND (SELECT p.canvas_deletion_started_at IS NOT NULL OR a.deletion_started_at IS NOT NULL
-          FROM accounts a WHERE a.id = p.account_id) IS TRUE
-      LIMIT 1) IS NOT TRUE)`;
-}
-
-/** Deletion's claim and runtime demand share retry, completion and lease eligibility. */
-export function deletionHookCleanupReadySql(now?: Date | SQL): SQL {
-  const clock = clockSql(now);
-  return sql`(CASE WHEN project_hook_cleanups.remote_id IS NULL THEN true ELSE false END
-    AND ${scalarHookOwner(sql`project_hook_cleanups.project_id`)} AND project_hook_cleanups.completed_at IS NULL
-    AND project_hook_cleanups.deletion_request_id IS NOT NULL
-    AND project_hook_cleanups.retry_gave_up_at IS NULL
-    AND coalesce(project_hook_cleanups.retry_not_before, '-infinity'::timestamptz) <= ${clock}
-    AND (project_hook_cleanups.claim_token IS NULL OR project_hook_cleanups.claim_until < ${clock}))`;
 }
 
 const replyAllowed = sql`(NOT ${outboundLaneSql(true)} OR (${replyOwnersOpen}))`;

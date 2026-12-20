@@ -9,7 +9,6 @@ import "@/server/engine/planning-nudges";
 import "@/server/engine/poll-guardrails";
 import "@/server/engine/repo-fetch-due";
 import "@/server/engine/repo-runtime";
-import "@/server/engine/project-repo-warmup";
 import "@/server/engine/results/publication";
 import "@/server/engine/results/repository-lineage-probe";
 import "@/server/engine/session-export-dispatch";

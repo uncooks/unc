@@ -1,5 +1,6 @@
 import { canRecover, lockRemoteActor } from "@/server/git/setup-actor";
 import { fixtureRepositoryInput, prepareFixtureRepository } from "@/server/e2e/repository-fixture";
+import { PROJECT_DESCRIPTION_MAX } from "@/lib/project-description";
 import { projectSlugFieldSchema } from "@/lib/slug-regex";
 import { projectRepositoryMetadata } from "@/server/git/project-repository-metadata";
 import { clearResourceUsageOnProcessChange } from "@/server/db/agent-process-resource";
@@ -1043,7 +1044,7 @@ export const e2eRouter = router({
       z.strictObject({
         accountId: z.string().min(1),
         slug: projectSlugFieldSchema(),
-        description: z.string().max(2000).optional(),
+        description: z.string().max(PROJECT_DESCRIPTION_MAX).optional(),
         memoryEnabled: z.boolean().optional(),
         defaultKinds: z.boolean().optional(),
         playbookIds: z.array(z.string().min(1)).max(20).optional(),

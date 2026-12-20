@@ -369,13 +369,10 @@ export function useRepositoryCoverage(input: {
   deniedAt?: number;
 }): RepositoryCoverageState {
   const trimmed = input.repoUrl.trim();
-  const remoteUrl = useDebouncedValue(trimmed, 400);
-  const current = remoteUrl === trimmed;
-  const parseable =
-    (input.enabled ?? true) &&
-    current &&
-    remoteUrl !== "" &&
-    strictRepositoryUrl(remoteUrl).url === remoteUrl;
+  const debounced = useDebouncedValue(trimmed, 400);
+  const current = debounced === trimmed;
+  const remoteUrl = strictRepositoryUrl(debounced).url === debounced ? debounced : "";
+  const parseable = (input.enabled ?? true) && current && remoteUrl !== "";
   const scoped = trpc.projectRemotes.coverage.useQuery(
     {
       accountId: input.accountId,

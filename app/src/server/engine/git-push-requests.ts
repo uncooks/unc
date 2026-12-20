@@ -86,7 +86,6 @@ import {
 } from "@/lib/sealed-secret";
 import {
   PushCredentialMismatchError,
-  currentCredentialAuthority,
   verifyGitTransportOwner,
   type ResolvedGitCredential,
   validateGitCredentialEnvelope,
@@ -94,7 +93,8 @@ import {
 } from "@/server/git/credentials";
 import { RepoNotReadyError } from "@/server/engine/repo";
 import { lockProjectRow } from "@/server/engine/project-row-lock";
-import { readSshSignedCommitProblem } from "@/server/git/branch-rule-problems";
+import { projectBranchRules } from "@/server/db/schema";
+import { SIGNED_COMMITS_REQUIRED, SIGNED_COMMITS_SETTINGS_SUFFIX } from "@/lib/connection-label";
 import { matchesRepositoryRoute, readTaskPinnedRepository } from "@/server/git/repository-conflict";
 import { wireCommandId } from "@/server/runtime/command-id";
 import { rearmEffect } from "@/server/task-state/effects/rearm";
@@ -581,10 +581,26 @@ async function checkoutOwnerMatches(
   )
     return false;
 
-  const policy = { ...route, projectId: row.projectId };
-  const problem = await readSshSignedCommitProblem(db, policy);
-  if (problem) {
-    if (options.reportSignedPolicy) throw new RepoNotReadyError(project.slug, [problem]);
+  const [signed] = await db
+    .select({ remoteId: projectBranchRules.remoteId })
+    .from(projectBranchRules)
+    .where(
+      and(
+        eq(projectBranchRules.projectId, row.projectId),
+        eq(projectBranchRules.remoteId, route.remoteId),
+        eq(projectBranchRules.gitProvider, route.gitProvider),
+        eq(projectBranchRules.branch, route.defaultBranch),
+        eq(projectBranchRules.requiresSignedCommits, true),
+      ),
+    );
+  if (signed) {
+    if (options.reportSignedPolicy)
+      throw new RepoNotReadyError(project.slug, [
+        {
+          code: SIGNED_COMMITS_REQUIRED,
+          message: `Branch ${route.defaultBranch}${SIGNED_COMMITS_SETTINGS_SUFFIX}`,
+        },
+      ]);
     return false;
   }
   return true;
@@ -1126,22 +1142,6 @@ function isLinkedGitLabPush(row: GitPushRequestRow): boolean {
   );
 }
 
-function probeAuthorityMatches(
-  a: ProbeAuthority,
-  b: Awaited<ReturnType<typeof currentCredentialAuthority>>,
-): boolean {
-  return (
-    b?.kind === a.kind &&
-    b.secretId === a.secretId &&
-    b.secretUpdatedAt === a.secretUpdatedAt &&
-    (a.kind !== "bot" ||
-      (b.kind === "bot" &&
-        a.integrationId === b.integrationId &&
-        a.coverageFence.lifecycleRevision === b.coverageFence.lifecycleRevision &&
-        a.coverageFence.accessRevision === b.coverageFence.accessRevision))
-  );
-}
-
 async function assertPushEnvelopes(
   tx: AppDbOrTx,
   row: Pick<GitPushRequestRow, "projectId" | "credentialFence">,
@@ -1163,12 +1163,7 @@ async function assertPushEnvelopes(
   await lockAccountKeyGenerations(tx, project.accountId);
   if (
     probeAuthority &&
-    (command.probeCredential?.authScheme !== "gitlab_private_token" ||
-      (!pinnedFence(row) &&
-        !probeAuthorityMatches(
-          probeAuthority,
-          await currentCredentialAuthority(tx, row.projectId),
-        )))
+    (command.probeCredential?.authScheme !== "gitlab_private_token" || !pinnedFence(row))
   )
     throw new CoverageChangedError();
   for (const envelope of [command.gitToken, command.probeCredential?.gitToken]) {
