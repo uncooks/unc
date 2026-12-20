@@ -63,6 +63,13 @@ export interface TaskEntityLockedOwner {
   task: Pick<typeof tasks.$inferSelect, "id" | "projectId" | "cardChangeSeq" | "redNotifiedAt">;
 }
 
+/** Only row ownership, not a snapshot of task fields. Scoped to one mutation callback. */
+const taskEntityMutationTaskLocks = Symbol("TaskEntityMutationTaskLocks");
+export interface TaskEntityMutationTaskLocks {
+  readonly [taskEntityMutationTaskLocks]: true;
+  holds(tx: Tx, taskId: string): boolean;
+}
+
 export interface TaskEntityMutationFrame {
   taskId: string;
   projectId: string;
@@ -533,14 +540,17 @@ export class TaskEntityMutationBoundary {
   async mutateInTransaction<T>(
     tx: Tx,
     taskId: string,
-    mutate: (tx: Tx) => Promise<TaskEntitySingleMutation<T>>,
+    mutate: (
+      tx: Tx,
+      taskLocks: TaskEntityMutationTaskLocks,
+    ) => Promise<TaskEntitySingleMutation<T>>,
     lockedOwner?: TaskEntityLockedOwner,
   ): Promise<TaskEntityMutationCommit<T>> {
     return this.mutateBatchInTransaction(
       tx,
       [taskId],
-      async (ownerTx) => {
-        const mutation = await mutate(ownerTx);
+      async (ownerTx, taskLocks) => {
+        const mutation = await mutate(ownerTx, taskLocks);
         return {
           value: mutation.value,
           targets: [{ taskId, sources: mutation.sources }],
@@ -835,7 +845,7 @@ export class TaskEntityMutationBoundary {
   async mutateBatchInTransaction<T>(
     tx: Tx,
     taskIds: Iterable<string>,
-    mutate: (tx: Tx) => Promise<TaskEntityBatchMutation<T>>,
+    mutate: (tx: Tx, taskLocks: TaskEntityMutationTaskLocks) => Promise<TaskEntityBatchMutation<T>>,
     lockedOwners?: readonly TaskEntityLockedOwner[],
   ): Promise<TaskEntityMutationCommit<T>> {
     const orderedTaskIds = sortedTaskIds(taskIds);
@@ -891,7 +901,17 @@ export class TaskEntityMutationBoundary {
         }
       }
 
-      const mutation = await mutate(tx);
+      let activeMutation = true;
+      let mutation: TaskEntityBatchMutation<T>;
+      try {
+        mutation = await mutate(tx, {
+          [taskEntityMutationTaskLocks]: true,
+          holds: (candidateTx, taskId) =>
+            activeMutation && candidateTx === tx && existingIds.has(taskId),
+        });
+      } finally {
+        activeMutation = false;
+      }
       const sourcesByTask = new Map<string, Set<TaskEntityDependencySource>>();
       const armDueWork = new Set<string>();
       const committed = new Set<string>();

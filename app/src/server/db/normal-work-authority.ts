@@ -272,6 +272,39 @@ export async function assertNormalWorkProjectAuthorityHeld(
     throw new ProjectDeletionStartedError();
 }
 
+/** Fresh deletion facts for a dispatch that already holds this exact account and project. */
+export async function assertHeldNormalDispatchAuthority(
+  tx: Tx,
+  accountId: string,
+  projectId: string,
+): Promise<boolean> {
+  if (normalWorkProjectAccount(tx, projectId) !== accountId) return false;
+  assertAccountDeletionAuthorityHeldSync(tx, accountId);
+  const [authority] = await tx
+    .select({
+      account: { id: accounts.id, deletionStartedAt: accounts.deletionStartedAt },
+      project: {
+        accountId: projects.accountId,
+        deletionStartedAt: projects.canvasDeletionStartedAt,
+        flags: projects.flags,
+      },
+    })
+    .from(accounts)
+    .leftJoin(projects, eq(projects.id, projectId))
+    .where(eq(accounts.id, accountId))
+    .limit(1);
+  if (!authority) throw new Error("Account not found");
+  assertAccountNotDeleting(authority.account);
+  if (!authority.project) throw new Error("Project not found");
+  if (authority.project.accountId !== accountId) return false;
+  if (
+    authority.project.deletionStartedAt !== null ||
+    authority.project.flags?.providerReportDeletionToken
+  )
+    throw new ProjectDeletionStartedError();
+  return true;
+}
+
 /** Ordinary task-only roots have no subsequent provider or Canvas prefix. */
 export async function lockNormalTaskCreation(
   tx: Tx,

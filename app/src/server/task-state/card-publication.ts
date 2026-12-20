@@ -24,7 +24,10 @@ import {
 } from "@/server/task-state/card-cursor";
 import type { Tx } from "@/server/task-state/tx";
 import { lockTaskOwner, type OwnerContext } from "@/server/task-state/owner-context";
-import type { TaskEntityMutationCommit } from "@/server/task-state/entity-mutation";
+import type {
+  TaskEntityMutationCommit,
+  TaskEntityMutationTaskLocks,
+} from "@/server/task-state/entity-mutation";
 import { demandCardSettlement } from "@/server/task-state/owner-settlement";
 import type { TaskEntityDependencySource } from "@/server/task-state/entity-dependencies";
 
@@ -305,7 +308,10 @@ export async function commitOptionalTaskCardMutation<T>(
     /** Opt in only when the mutation and prelock callbacks contain DB work exclusively. */
     retryTerminalLease?: boolean;
   },
-  mutate: (tx: Tx) => Promise<{ changed: boolean; value: T }>,
+  mutate: (
+    tx: Tx,
+    taskLocks: TaskEntityMutationTaskLocks,
+  ) => Promise<{ changed: boolean; value: T }>,
 ): Promise<{ changed: boolean; value: T }> {
   const resolvedProjectId =
     args.projectId ??
@@ -325,13 +331,19 @@ export async function commitOptionalTaskCardMutation<T>(
   let collected = false as boolean;
   const commit = transact(db, async (tx) => {
     await args.beforeTaskLock?.(tx);
-    const committed = await boundary.mutateInTransaction(tx, args.taskId, async (ownerTx) => {
-      const mutation = await mutate(ownerTx);
-      return {
-        value: mutation,
-        sources: mutation.changed ? (args.entitySources ?? sourcesForWriter(args.writerKind)) : [],
-      };
-    });
+    const committed = await boundary.mutateInTransaction(
+      tx,
+      args.taskId,
+      async (ownerTx, taskLocks) => {
+        const mutation = await mutate(ownerTx, taskLocks);
+        return {
+          value: mutation,
+          sources: mutation.changed
+            ? (args.entitySources ?? sourcesForWriter(args.writerKind))
+            : [],
+        };
+      },
+    );
     collected =
       committed.value.changed && publishCardAfterCommit(boundary, tx, committed, publication);
     return committed;

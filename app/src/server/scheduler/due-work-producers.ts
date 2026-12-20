@@ -6,9 +6,10 @@ import {
   type RuntimeSignalLifecycleOwnerRows,
 } from "@/server/runtime/signal-owner-rows";
 import { mergeDueDemandForColumn } from "./retry-demand";
-import { and, or, eq, inArray, isNull, sql, type SQL } from "drizzle-orm";
+import { and, or, eq, getColumns, inArray, isNull, sql, type SQL } from "drizzle-orm";
 import { parentFirstTaskOrder } from "@/server/task-state/task-batch-locks";
 import type { PgColumn, PgTable } from "drizzle-orm/pg-core";
+import type { EventPayloadJson } from "@/server/db/json-types";
 import {
   agents,
   artifacts,
@@ -95,11 +96,11 @@ async function armLocked(
   table: PgTable,
   scope: SQL | undefined,
   writes: readonly DeadlineWrite[],
-  taskAlreadyLocked = false,
+  ownerAlreadyLocked = false,
   external?: { idColumn: PgColumn; observation: SQL<boolean> },
 ): Promise<{ id: string; external_observation: boolean }[]> {
   const run = async (tx: AppDbOrTx): Promise<{ id: string; external_observation: boolean }[]> => {
-    if (!taskAlreadyLocked)
+    if (!ownerAlreadyLocked)
       await tx.execute(
         sql`SELECT 1 FROM ${table} WHERE ${scope} ${lockOrder(table)} FOR NO KEY UPDATE`,
       );
@@ -192,6 +193,33 @@ export async function armProviderMergeRepair(
         ),
     [merge(providerEventReceipts.repairDueAt, clock(options.now))],
   );
+}
+
+/** Reconciliation locks this receipt before changing its owner. The armer retains only that lock's identity. */
+export async function lockProviderMergeRepairReceipt(
+  tx: Tx,
+  receiptId: string,
+  ingressEvent: SQL<{ id: string; payload: EventPayloadJson } | null>,
+) {
+  const [receipt] = await tx
+    .select({ ...getColumns(providerEventReceipts), ingressEvent })
+    .from(providerEventReceipts)
+    .where(eq(providerEventReceipts.id, receiptId))
+    .for("update")
+    .limit(1);
+  if (!receipt) return null;
+  return {
+    receipt,
+    async armRepair(now?: Date) {
+      await armLocked(
+        tx,
+        providerEventReceipts,
+        eq(providerEventReceipts.id, receiptId),
+        [merge(providerEventReceipts.repairDueAt, clock(now))],
+        true,
+      );
+    },
+  };
 }
 
 /** Owner writers collect demand in their transaction; uncollected handles arm immediately. */
