@@ -12,7 +12,7 @@ import {
 } from "@/server/engine/chat-routing-context";
 import { and, eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import { agents, projects, roles, tasks } from "@/server/db/schema";
+import { agents, roles, tasks } from "@/server/db/schema";
 import {
   joinMentionedRoles,
   routeChatMentions,
@@ -30,14 +30,8 @@ async function handleBrowserFollowupInner(
   db: AppDb,
   effect: TaskEffectRow,
 ): Promise<EffectHandlerResult> {
-  const [snapshot] = await db
-    .select({ task: tasks, project: { id: projects.id, accountId: projects.accountId } })
-    .from(tasks)
-    .innerJoin(projects, eq(projects.id, tasks.projectId))
-    .where(eq(tasks.id, effect.taskId))
-    .limit(1);
-  if (!snapshot) return { outcome: "compensated", error: "Task owner is missing" };
-  const { task, project } = snapshot;
+  const [task] = await db.select().from(tasks).where(eq(tasks.id, effect.taskId)).limit(1);
+  if (!task) return { outcome: "compensated", error: "Task owner is missing" };
   if (effect.effectKind === "base_branch_provision") {
     const payload = EFFECT_INTENT_SPECS.base_branch_provision.payloadSchema.parse(effect.payload);
     try {

@@ -42,7 +42,6 @@ export async function archiveFailedTaskClosure(
     beforeTaskLock?: (tx: import("@/server/task-state/tx").Tx) => Promise<void>;
     taskId: string;
     projectId: string;
-    repoUrl: string | null;
     commandId: string;
     ingress: ArchiveFailureIngress;
     actorUserId?: string;
@@ -72,7 +71,7 @@ export async function archiveFailedTaskClosure(
       .select({ id: agents.id })
       .from(agents)
       .where(and(eq(agents.taskId, input.taskId), eq(agents.stopReason, "archive_failure")));
-    await cleanupTaskWorktrees(db, input.taskId, input.repoUrl, {
+    await cleanupTaskWorktrees(db, input.taskId, null, {
       knownLiveAgentIds: new Set(retired.map((row) => row.id)),
     });
     await publishCommittedTaskMutationWithoutPreImage(db, {

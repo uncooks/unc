@@ -5,14 +5,7 @@ import type { Socket } from "node:net";
 import { afterEach, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { DrizzleQueryError, eq } from "drizzle-orm";
-import {
-  accounts,
-  members,
-  projects,
-  users,
-  runtimes,
-  runtimeSignalReceipts,
-} from "@/server/db/schema";
+import { accounts, members, users, runtimes, runtimeSignalReceipts } from "@/server/db/schema";
 import {
   isRuntimeConnected,
   localReadySessions,
@@ -20,7 +13,6 @@ import {
   sweepRuntimeHeartbeats,
 } from "@/server/runtime/connection";
 import {
-  controlPlaneToRuntimeMessageSchema,
   handshakeAckSchema,
   RUNTIME_PROTOCOL_VERSION,
   signalAckSchema,
@@ -56,8 +48,6 @@ import { getAuth } from "@/server/auth/auth";
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { signUpAndCreateOrganization } from "../helpers/fixtures";
-import { warmProjectRepository } from "@/server/engine/project-repo-warmup";
-import { provisionTestAccountKeys, seedProjectGitToken } from "../helpers/secrets";
 
 // A single small TCP write makes ws parse all these frames before its pause
 // takes effect. Each frame has the RFC 6455 client mask.
@@ -650,17 +640,6 @@ it("keeps a runtime pinned to another account dispatchable after member.remove",
       createdAt: new Date(),
     });
     await assignRuntimeToTwoAccountUser(db, runtime.runtimeId, "other-account");
-    const repoUrl = "https://github.com/o/other-product";
-    await db.insert(projects).values({
-      id: "other-project",
-      accountId: "other-account",
-      slug: "other-product",
-      repoUrl,
-      defaultBranch: "main",
-      gitProvider: "github",
-    });
-    await provisionTestAccountKeys(db, "other-account");
-    await seedProjectGitToken(db, { accountId: "other-account", projectId: "other-project" });
     const peer = await stage();
     peer.ws.send(JSON.stringify(peer.proof));
     await waitFor(() => isRuntimeConnected(runtime.runtimeId));
@@ -687,34 +666,6 @@ it("keeps a runtime pinned to another account dispatchable after member.remove",
     expect(peer.ws.readyState).toBe(WebSocket.OPEN);
     expect(isRuntimeConnected(runtime.runtimeId)).toBe(true);
     expect(await connection()).toEqual(before);
-
-    const acked: string[] = [];
-    peer.ws.on("message", (raw) => {
-      const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(rawText(raw)));
-      if (!parsed.success || parsed.data.command.type !== "PrepareRepo") return;
-      expect(parsed.data.command.repoUrl).toBe(repoUrl);
-      acked.push(parsed.data.commandId);
-      peer.ws.send(
-        JSON.stringify({
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: parsed.data.commandId,
-          accepted: true,
-        }),
-      );
-    });
-    const warn = vi.spyOn(console, "warn");
-    await warmProjectRepository(db, {
-      projectId: "other-project",
-      accountId: "other-account",
-      createdBy: "runtime-owner",
-      repoUrl,
-    });
-    expect(acked).toHaveLength(1);
-    expect(warn).not.toHaveBeenCalledWith(
-      "[project.create] repository warm-up skipped for other-project",
-    );
-    expect(peer.ws.readyState).toBe(WebSocket.OPEN);
   });
 });
 

@@ -96,6 +96,7 @@ export interface RemoteSelection {
 interface Result {
   view: ProjectConnectionView;
   selection: RemoteSelection | null;
+  patOwnerEmail: string | null;
   target: Target;
   nowMs: number;
   defaultRules: {
@@ -376,7 +377,7 @@ function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
       native.set(match.anchor.integrationId, match);
   }
   const candidates = Array.from(native.values()).flatMap((m) => (m.candidate ? [m.candidate] : []));
-  let connection = decideConnection(candidates, [], { hasPat: pats.length > 0 });
+  let connection = decideConnection(candidates, pats.length > 0);
   if (
     purpose === "webhook_admin" &&
     denied &&
@@ -384,7 +385,7 @@ function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
     denied.integrationId === connection.integrationId &&
     denied.lifecycleRevision === connection.candidate.lifecycleRevision
   )
-    connection = decideConnection([], [], { hasPat: pats.length > 0 });
+    connection = decideConnection([], pats.length > 0);
   const originals = pats.filter(
     ({ anchor }) =>
       originalPat(anchor) &&
@@ -406,9 +407,14 @@ function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
           ? { ...p, message: "No eligible credential. Check repository coverage in Integrations." }
           : p,
       );
+  const patRow =
+    selection?.anchor.kind === "pat"
+      ? rows.find((row) => row.integrationId === selection.anchor.integrationId)
+      : undefined;
   return {
     target,
     selection,
+    patOwnerEmail: patRow ? (readPatSnapshot(patRow).config?.owner.email ?? null) : null,
     nowMs,
     defaultRules: first.branchRulesObserved
       ? {
@@ -456,6 +462,11 @@ export async function readRemoteCredentialConnection(
 ): Promise<ProjectConnectionView | null> {
   const [result] = await resolve(db, [ref], "automation");
   return result?.view ?? null;
+}
+
+/** Known owner emails of selected PATs, in request order. No token is issued. */
+export async function remotePatOwnerEmails(db: AppDbOrTx, refs: readonly RemoteRef[]) {
+  return (await resolve(db, refs, "automation")).map((result) => result?.patOwnerEmail ?? null);
 }
 
 /**

@@ -5292,7 +5292,7 @@ export async function respawnAgent(
   let renderInitialPrompt: () => Promise<string>;
   // A FACTORY, not a value: every variant's `parentBranch` is derived from the
   // project's repo columns, which a repo-less project does not have. Deferring
-  // it to `buildSpawnGitConfig` means the branch is never computed for a spawn
+  // this branch lazily means it is never computed for a spawn
   // that will not carry a git config at all.
   let gitWorktree: (repo: RepoConfig) => GitConfigInput["worktree"];
   let branchName = executionTarget.snapshot.readOnly
