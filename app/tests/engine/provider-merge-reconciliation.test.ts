@@ -955,14 +955,15 @@ async function seedGoalChildPublishedResult(db: AppDb, n: number) {
     goalTaskId: goal.taskId,
     relatedTaskId: goal.taskId,
   });
-  await insertStalePrArtifact(db, f, 5100 + n);
+  await insertPrArtifact(db, f, 5100 + n, "0".repeat(40));
   return { ...f, goal };
 }
 
-async function insertStalePrArtifact(
+async function insertPrArtifact(
   db: AppDb,
   f: Awaited<ReturnType<typeof seedPublishedResult>>,
   prNumber: number,
+  headSha: string,
 ) {
   await db.insert(artifacts).values({
     ...(await allocateProjectArtifactSerial(db, f.seeded.taskId)),
@@ -977,7 +978,7 @@ async function insertStalePrArtifact(
       repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
       providerId: f.providerPullRequestId,
       headBranch: f.branch,
-      headSha: "0".repeat(40),
+      headSha,
       providerTargetBranch: "main",
     },
   });
@@ -8402,9 +8403,16 @@ describe("member merge effect admission and recovery", () => {
     },
   );
 
-  it.each(["dispatched", "ambiguous"] as const)(
-    "a %s merge revived while open reads once after close and ends on an unmerged PR",
-    async (mutation) => {
+  it.each([
+    ["dispatched", "untracked"],
+    ["ambiguous", "untracked"],
+    ["dispatched", "open"],
+    ["ambiguous", "open"],
+    ["dispatched", "closed"],
+    ["ambiguous", "closed"],
+  ] as const)(
+    "a %s merge revived while open reads once after close and ends on an unmerged PR (%s)",
+    async (mutation, tracked) => {
       const { db, pglite } = await createTestDatabase();
       try {
         const f = await seedPublishedResult(db, mutation === "dispatched" ? 1117 : 1118);
@@ -8439,7 +8447,13 @@ describe("member merge effect admission and recovery", () => {
           .update(taskEffects)
           .set({ availableAt: new Date(0) })
           .where(eq(taskEffects.id, effect.id));
-        const getPullRequestStatus = vi.fn().mockResolvedValue(statusFor(f, "open"));
+        const open = statusFor(f, "open");
+        if (tracked !== "untracked") await insertPrArtifact(db, f, open.number, f.submittedHeadSha);
+        const getPullRequestStatus = vi
+          .fn()
+          .mockResolvedValue(
+            tracked === "closed" ? { ...open, state: "closed", mergeable: false } : open,
+          );
         const mergePullRequest = vi.fn();
         vi.mocked(pinnedProvider).mockReturnValue({
           getPullRequestStatus,

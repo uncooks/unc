@@ -2407,6 +2407,17 @@ async function executeReservedMemberMerge(
       await abandonMemberMergeClaim(db, freshCommand.id, claim.token);
     throw new McpToolError(RESULT_MERGE_RETRY_MESSAGE);
   }
+  // A closed task permits this exact status read, not a mergeability write.
+  // End the command before touching a tracked PR; a later merge arrives by receipt.
+  if (
+    claim.outcome === "reconcile_only" &&
+    status.state !== "merged" &&
+    (await abandonOrphanedMemberMerge(db, freshCommand.id, {
+      effectId: ref.id,
+      code: MEMBER_MERGE_CLOSED_UNMERGED,
+    }))
+  )
+    throw new McpToolError(RESULT_MERGE_AUTHORITY_LOST_MESSAGE);
   const conflict = conflictSnapshot
     ? {
         project: {
@@ -2467,15 +2478,6 @@ async function executeReservedMemberMerge(
         `${freshCommand.provider} PR #${String(freshCommand.prNumber)} conflicts with ${frozen.baseBranch} and cannot merge`,
       );
     }
-    // A closed task's unmerged pull request is not polled until it merges: the
-    // read ends the command, and a later merge arrives as a provider event.
-    if (
-      await abandonOrphanedMemberMerge(db, freshCommand.id, {
-        effectId: ref.id,
-        code: MEMBER_MERGE_CLOSED_UNMERGED,
-      })
-    )
-      throw new McpToolError(RESULT_MERGE_AUTHORITY_LOST_MESSAGE);
     throw new McpToolError(RESULT_MERGE_UNRESOLVED_MESSAGE);
   }
   if (status.state !== "open") throw new McpToolError(RESULT_MERGE_RETRY_MESSAGE);
