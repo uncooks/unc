@@ -69,6 +69,7 @@ import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
 import {
   completeEffect,
   lockActiveEffectLeaseForCommit,
+  lockActiveEffectLeaseAtGrant,
   renewLease,
 } from "@/server/task-state/effects/lease";
 import { RepositoryEvidenceError } from "./repository-evidence";
@@ -1794,7 +1795,10 @@ async function finalizeMatched(
       slices: ["results"],
     },
     async (tx, taskLocks) => {
-      const lease = await lockActiveEffectLeaseForCommit(tx, {
+      const lockLease = archive?.pin.memberCommandId
+        ? lockActiveEffectLeaseAtGrant
+        : lockActiveEffectLeaseForCommit;
+      const lease = await lockLease(tx, {
         id: effect.id,
         leaseToken: effect.leaseToken ?? "",
       });

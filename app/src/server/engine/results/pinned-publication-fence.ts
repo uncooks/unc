@@ -39,7 +39,10 @@ import {
 } from "@/server/git/remote-connection";
 import { loadGoalPublicationOwner } from "@/server/task-state/effects/goal-publication-owner";
 import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
-import { lockActiveEffectLeaseForCommit } from "@/server/task-state/effects/lease";
+import {
+  lockActiveEffectLeaseAtGrant,
+  lockActiveEffectLeaseForCommit,
+} from "@/server/task-state/effects/lease";
 import type { Tx } from "@/server/task-state/tx";
 import type { ProviderOperation } from "@/server/runtime/protocol";
 import { pinnedKey, prMarker } from "./pinned-pr-key";
@@ -206,7 +209,12 @@ export async function pinnedGoalMode(tx: Tx, o: PublicationSource) {
   return goalMode(tx, o);
 }
 
-async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
+async function fencePinnedOwner(
+  tx: Tx,
+  anchor: RemoteAnchor,
+  o: PinnedOwner,
+  usePostLockClock = false,
+) {
   if (
     !anchor.remoteId ||
     !anchor.forgeRepoId ||
@@ -258,7 +266,11 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
     return refuse();
   await lockPinnedBranch(tx, anchor, o.headBranch);
   const ref = o.producer.effect;
-  const held = ref ? await lockActiveEffectLeaseForCommit(tx, ref) : null;
+  const held = ref
+    ? await (
+        usePostLockClock && member ? lockActiveEffectLeaseAtGrant : lockActiveEffectLeaseForCommit
+      )(tx, ref)
+    : null;
   const effect = held?.outcome === "applied" ? held.effect : null;
   if (ref && (!effect || effect.taskId !== task.id || effect.originCycle !== o.cycle))
     return refuse();
@@ -565,12 +577,16 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
   };
 }
 
-export async function lockPinnedPublication(tx: Tx, f: PinnedFence) {
+export async function lockPinnedPublication(
+  tx: Tx,
+  f: PinnedFence,
+  options: { usePostLockClock?: true } = {},
+) {
   const member = "terminal" in f.owner && f.owner.producer.kind === "member";
   // A member status may settle inside terminal ingress, which already owns full coverage.
   if (!member || !hasRemoteCoverageHeld(tx, f.anchor.accountId))
     await lockRemoteCoverage(tx, f.anchor.accountId);
-  const live = await fencePinnedOwner(tx, f.anchor, f.owner);
+  const live = await fencePinnedOwner(tx, f.anchor, f.owner, options.usePostLockClock);
   if (member) {
     // The exact project and remote remain share-locked; the credential winner is still fresh.
     await currentRemoteSelection(tx, f.anchor, { branchIndependent: true });
