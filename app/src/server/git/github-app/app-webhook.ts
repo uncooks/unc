@@ -27,7 +27,7 @@ import {
 import type { SyncInstallationInput } from "./installation-sync";
 import { lockIngressBinding, type InstallationBinding } from "./installation-binding";
 import { bumpInstallationReconcile } from "./reconcile-pending";
-import { fanOutProjectWebhook, GITHUB_APP_ROUTED_EVENTS } from "./project-fanout";
+import { GITHUB_APP_ROUTED_EVENTS } from "./routed-events";
 import type { RemoteHookInstallationEnvelope } from "../remote-hook-contracts";
 
 export type VerifiedGithubAppInstallationDelivery = RemoteHookInstallationEnvelope & {
@@ -86,8 +86,7 @@ function actionOf(payload: JsonValue): string | null {
 /**
  * `POST /api/webhooks/github-app`. Logs and spans carry event, action, scope,
  * delivery id, installation id and outcome; never the body, signature or tokens.
- * Scalar duplicates and live claims signal demand only for the admitting binding.
- * The remote adapter owns demand for native receipts under their original binding.
+ * Receipt replays may signal demand only for the admitting binding.
  */
 export async function handleGithubAppWebhook(
   request: Request,
@@ -144,7 +143,7 @@ export async function handleGithubAppWebhook(
     async (span) => {
       const inlineEvent = GITHUB_APP_LIFECYCLE_EVENTS.has(event);
       const verified =
-        deps.receiveInstallation && installationId !== null && isJsonObject(payload)
+        installationId !== null && isJsonObject(payload)
           ? {
               version: 1 as const,
               installationId: String(installationId),
@@ -158,6 +157,12 @@ export async function handleGithubAppWebhook(
             }
           : null;
       const routed = verified && GITHUB_APP_ROUTED_EVENTS.has(event);
+      const receiveInstallation =
+        deps.receiveInstallation ??
+        (routed
+          ? (await import("@/server/trpc/repository-root")).getRepositoryRoot(deps.db).machine
+              .installation
+          : undefined);
       const admit = () =>
         deps.db.transaction(async (tx) => {
           const id = incoming.installationId;
@@ -191,8 +196,10 @@ export async function handleGithubAppWebhook(
             verified ? GITHUB_APP_ROUTED_EVENTS : undefined,
           );
           if (routed && result.kind === "claimed") {
-            if (binding && deps.receiveInstallation)
-              await deps.receiveInstallation(tx, verified, binding);
+            if (binding) {
+              if (!receiveInstallation) throw Error("Installation receiver unavailable");
+              await receiveInstallation(tx, verified, binding);
+            }
             if (!(await finishWebhookDelivery(tx, result.receiptId, result.claimToken)))
               throw Error("Admission lost receipt");
           }
@@ -222,35 +229,17 @@ export async function handleGithubAppWebhook(
       if (routed) return reply(200, { status: "admitted" });
       let outcome: DeliveryOutcome;
       try {
-        if (
-          installationId !== null &&
-          GITHUB_APP_ROUTED_EVENTS.has(event) &&
-          isJsonObject(payload)
-        ) {
-          if (claim.binding)
-            await fanOutProjectWebhook(deps.db, {
-              binding: claim.binding,
-              installationId,
-              event,
-              payload,
-              deliveryId,
-              payloadHash: incoming.bodySha256,
-              appSlug: credentials.slug,
-            });
-          outcome = await finishWithoutEffect(deps.db, claim.receiptId, claim.claimToken);
-        } else {
-          outcome =
-            installationId === null
-              ? await finishWithoutEffect(deps.db, claim.receiptId, claim.claimToken)
-              : await processInstallationDelivery(deps.db, {
-                  claim,
-                  installationId,
-                  event,
-                  github: deps.github ?? {},
-                  syncHooks: deps.syncHooks,
-                  deadlineMs: deps.deadlineMs,
-                });
-        }
+        outcome =
+          installationId === null
+            ? await finishWithoutEffect(deps.db, claim.receiptId, claim.claimToken)
+            : await processInstallationDelivery(deps.db, {
+                claim,
+                installationId,
+                event,
+                github: deps.github ?? {},
+                syncHooks: deps.syncHooks,
+                deadlineMs: deps.deadlineMs,
+              });
       } catch (error) {
         console.error("[github-app] webhook processing failed", {
           deliveryId,

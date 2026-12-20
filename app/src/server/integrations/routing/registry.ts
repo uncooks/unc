@@ -621,13 +621,6 @@ export interface IdentityPendingInput {
   expiresAt: Date;
   witness: JsonValue | null;
 }
-/** Frozen local authority for publication, without fabricated inbox/source evidence. */
-export interface PublicationFenceResolution {
-  accountId: string;
-  connectionKey: string;
-  fence(tx: Tx): Promise<void>;
-}
-
 export interface HumanDocumentIngressInput {
   /** Canonical admitted source ids from the existing source-authorization proof, never payload discovery. */
   sourceChannelIds: readonly string[];
@@ -680,13 +673,6 @@ export interface IntegrationProvider {
   label?: string;
   source: TaskSource;
   ingress?: IntegrationIngress;
-  resolvePublicationFence?(
-    db: AppDb,
-    input: {
-      project: typeof import("@/server/db/schema").projects.$inferSelect;
-      connection: import("@/server/git/connection").ProjectConnection;
-    },
-  ): Promise<PublicationFenceResolution | null>;
   eventTypes: Record<string, EventTypeSpec>;
   channelKinds?: Record<string, ChannelKindSpec>;
   pruneOutboundProjections?(db: AppDb, input: { cutoff: Date; limit: number }): Promise<void>;

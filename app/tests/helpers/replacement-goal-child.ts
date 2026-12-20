@@ -1,7 +1,6 @@
 import type { AppDb } from "@/server/db/client";
 import {
   agents,
-  projects,
   roles,
   runtimes,
   taskStates,
@@ -16,10 +15,16 @@ import type { ResolvedMcpSession } from "@/server/mcp/session";
 import { markRuntimeReady, registerStubRuntimeSocket } from "@/server/runtime/connection";
 import type { SessionAuthority } from "@/server/runtime/session-authority";
 import { deferredPostCommitWork } from "@/server/task-state/effects/deferred-dispatch";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { ScaffoldResult } from "./fixtures";
-import { buildMcpSession, scaffoldTask, scaffoldTaskView, updateTaskPolicy } from "./fixtures";
+import {
+  buildMcpSession,
+  hostExecutionTarget,
+  scaffoldTask,
+  scaffoldTaskView,
+  updateTaskPolicy,
+} from "./fixtures";
 import {
   seedGoalChildResultAtAttemptFive,
   type SeedGoalChildResultAtAttemptFiveResult,
@@ -138,11 +143,6 @@ export async function connectReplacementRuntime(
   sourceTaskId: string,
   capabilities: readonly string[] = [],
 ): Promise<ConnectedReplacementRuntime> {
-  // These scenarios start real Git-backed children against a fixed fixture repository.
-  await db
-    .update(projects)
-    .set({ forgeRepoId: "7" })
-    .where(and(eq(projects.id, goal.projectId), isNull(projects.forgeRepoId)));
   const { runtimeId } = await createTestRuntime(db, {
     accountId: goal.accountId,
   });
@@ -157,7 +157,11 @@ export async function connectReplacementRuntime(
     })
     .where(eq(runtimes.id, runtimeId));
   markRuntimeReady(runtimeId, authority.connectionId, authority.activeConnectionSeq);
-  await db.update(agents).set({ runtimeId }).where(eq(agents.id, goal.coordinator.id));
+  const execution = await hostExecutionTarget(db, goal.projectId);
+  await db
+    .update(agents)
+    .set({ runtimeId, executionRepo: execution.snapshot })
+    .where(eq(agents.id, goal.coordinator.id));
   await db.update(agents).set({ runtimeId }).where(eq(agents.taskId, sourceTaskId));
   await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, sourceTaskId));
   await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, goal.taskId));

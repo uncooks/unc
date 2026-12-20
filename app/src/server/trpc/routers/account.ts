@@ -1,3 +1,4 @@
+import type { AppDb } from "@/server/db/client";
 import { publishProjectListChanged } from "@/server/engine/user-signals";
 import { MAX_INPUT_IDS } from "@/server/trpc/input-bounds";
 import { serverEnv } from "@/env/server";
@@ -19,7 +20,8 @@ import {
   retireHostedAccountKey,
 } from "@/server/kbs/release-authority-client";
 import {
-  deleteOrAcceptHardDeletion,
+  type HardDeletionInput,
+  type HardDeletionResult,
   loadAccountDeletionOutcomes,
   loadHardDeletionStates,
 } from "@/server/engine/hard-deletion";
@@ -40,7 +42,9 @@ import {
 import { protectedProcedure, requireActiveOrganizationId, router } from "@/server/trpc/init";
 import { previewSlackAccountTeardown } from "@/server/integrations/slack/teardown";
 
-export function accountDeletionProcedure(remove: typeof deleteOrAcceptHardDeletion) {
+export function accountDeletionProcedure(
+  remove: (db: AppDb, input: HardDeletionInput) => Promise<HardDeletionResult>,
+) {
   return protectedProcedure
     .input(
       z.object({
@@ -477,7 +481,10 @@ export const accountRouter = router({
     }),
 
   /** Delete an organization. Owner-only. Removes account runtimes before cascading delete. */
-  delete: accountDeletionProcedure(deleteOrAcceptHardDeletion),
+  delete: accountDeletionProcedure(async (db, input): Promise<HardDeletionResult> => {
+    const { getRepositoryRoot } = await import("../repository-root");
+    return getRepositoryRoot(db).automation.deletion.remove(input);
+  }),
 
   /**
    * Whether deleting this account would actually revoke every Slack app

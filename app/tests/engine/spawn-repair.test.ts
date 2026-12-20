@@ -57,6 +57,7 @@ import {
   gitPushRequests,
   pendingAgentInputs,
   plans,
+  projectGitRemotes,
   projects,
   runtimes,
   taskEffects,
@@ -414,7 +415,7 @@ beforeEach(() => {
 });
 
 /** A task whose worker was pre-created and has never spawned. */
-async function scaffoldNeverSpawnedWorker(db: AppDb): Promise<ScaffoldResult> {
+async function scaffoldNeverSpawnedWorker(db: AppDb, repository?: false): Promise<ScaffoldResult> {
   const { runtimeId } = await createTestRuntime(db, { accountId: "acct" });
   await db
     .update(runtimes)
@@ -438,8 +439,8 @@ async function scaffoldNeverSpawnedWorker(db: AppDb): Promise<ScaffoldResult> {
   vi.mocked(authorityForRuntime).mockImplementation((candidate) =>
     candidate === runtimeId ? sessionAuthority(runtimeId, "spawn-repair-connection", 1) : null,
   );
-  const s = await scaffoldTask(db, { withWorker: true, workerState: "unknown" });
-  await seedVerifiedGitTaskAgents(db, s);
+  const s = await scaffoldTask(db, { withWorker: true, workerState: "unknown", repository });
+  if (repository !== false) await seedVerifiedGitTaskAgents(db, s);
   const probe = vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(function (
     this: RuntimeGitProvider,
   ) {
@@ -733,7 +734,7 @@ describe("legacy parked resume", () => {
         repositorySelection: "selected",
       });
       try {
-        const f = await scaffoldNeverSpawnedWorker(db);
+        const f = await scaffoldNeverSpawnedWorker(db, false);
         if (!f.worker) throw new Error("Missing validator");
         const id = f.worker.id;
         const [rt] = await db
@@ -741,7 +742,6 @@ describe("legacy parked resume", () => {
           .from(runtimes)
           .where(eq(runtimes.activeConnectionId, "spawn-repair-connection"));
         if (!rt) throw new Error("Missing runtime");
-        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
         const effectiveRepoUrl = "https://github.com/o/pinned";
         const defaultPort =
           mode === "default-port" || mode === "ordered-wakes" || mode.startsWith("sibling-");
@@ -1072,6 +1072,7 @@ describe("legacy parked resume", () => {
                 userId: f.userId,
                 withWorker: true,
                 workerState: "unknown",
+                repository: false,
               });
               if (!other.worker) throw new Error("Missing sibling");
               const otherRemote = await db.transaction((tx) =>
@@ -1089,6 +1090,7 @@ describe("legacy parked resume", () => {
               );
               const [pinned] = await db.select().from(tasks).where(eq(tasks.id, f.taskId));
               await updateTaskPolicy(db, other.taskId, {
+                deliveryCode: "required",
                 remoteId: otherRemote.id,
                 baseBranch: "main",
                 runtimeId: rt.id,
@@ -1232,9 +1234,9 @@ describe("legacy parked resume", () => {
               "f".repeat(40),
             );
           await db
-            .update(projects)
+            .update(projectGitRemotes)
             .set({ defaultBranch: "unrelated" })
-            .where(eq(projects.id, f.projectId));
+            .where(eq(projectGitRemotes.id, remote.id));
           const clean = async () => {
             await db
               .update(agents)

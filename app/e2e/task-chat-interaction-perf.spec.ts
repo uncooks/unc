@@ -136,11 +136,10 @@ test("records long task-chat scroll and disclosure interactions", async ({ page 
   const cookieHeader = cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; ");
   const client = createTrpcClient(base, cookieHeader);
 
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: seed.organizationId,
     slug: `chat-interaction-${unique}`,
   });
-  if (!project) throw new Error("Failed to create project");
   const role = await client.role.create.mutate({
     projectId: project.id,
     name: "Coordinator",

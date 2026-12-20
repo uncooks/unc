@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { projectGitRemotes, projects } from "@/server/db/schema";
+import { projectGitRemotes } from "@/server/db/schema";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { getEnvelope, SECRET_NAMES } from "@/server/kbs/secrets-store";
@@ -177,11 +177,16 @@ async function withRuntime(
       executionIdentity: IDENTITY,
     });
     const fetches: PendingFetch[] = [];
-    if (holdFetches)
+    if (holdFetches) {
       await db
         .update(runtimes)
         .set({ accountId: seeded.accountId })
         .where(eq(runtimes.id, runtimeId));
+      await db
+        .update(agents)
+        .set(verifiedGitExecution(seeded.projectId))
+        .where(eq(agents.taskId, seeded.taskId));
+    }
     const connectionId = crypto.randomUUID();
     ws = new WebSocket(`ws://127.0.0.1:${String(port)}/ws/runtime`);
     const socket = ws;
@@ -357,7 +362,6 @@ function localCheckout(root: string, name: string, base: string) {
 
 it("refreshes both live pinned histories across a default switch without waiting on sibling ACKs", async () => {
   const root = mkdtempSync(join(tmpdir(), "passive-fetch-"));
-  vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
   try {
     await withRuntime(
       async (rig) => {
@@ -466,17 +470,13 @@ it("refreshes both live pinned histories across a default switch without waiting
             local: localCheckout(root, name, base),
           };
         }
-        const a = await pin("r", "123", "stable/a", taskId, first);
+        const a = await pin("first", "124", "stable/a", taskId, first);
         const b = await pin("other", "456", "stable/b", secondId, sibling);
         await db.transaction((tx) => setDefaultProjectRemote(tx, b.remote));
         await db
           .update(projectGitRemotes)
           .set({ defaultBranch: "new-base" })
           .where(eq(projectGitRemotes.projectId, projectId));
-        await db
-          .update(projects)
-          .set({ repoUrl: null, defaultBranch: null, gitProvider: null, forgeRepoId: null })
-          .where(eq(projects.id, projectId));
         a.local.advance();
         b.local.advance();
         b.local.advance();
@@ -520,7 +520,6 @@ it("refreshes both live pinned histories across a default switch without waiting
       true,
     );
   } finally {
-    vi.unstubAllEnvs();
     rmSync(root, { recursive: true, force: true });
   }
 });

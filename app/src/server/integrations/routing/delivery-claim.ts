@@ -2,6 +2,8 @@ import { inArray, sql, type SQL } from "drizzle-orm";
 import { ulid } from "ulid";
 import { compiledSql } from "@/server/db/compiled-sql";
 import { compiledClockArg } from "@/server/db/clock-arg";
+import { dbNow } from "@/server/db/sql-clock";
+import { effectiveDueAtSql } from "@/server/db/effective-due";
 import { integrationInbox as inbox, integrationInboxDeliveries as d } from "@/server/db/schema";
 import {
   joinedDeliveryNotHeldSql,
@@ -40,14 +42,9 @@ function laneJoin(lane: RoutingDeliveryLane) {
     AND (${mode} IN ('remote_ingress','pinned_machine')) IS NOT TRUE`;
 }
 
-const deliveryClaim = compiledSql<
-  { lane: RoutingDeliveryLane; injected: boolean },
-  { at: Date; token: string; limit: number; leaseSecs: number; clock: Date }
->(
-  "routing delivery claim",
-  ({ lane, injected }, args) => {
-    const now = sql`${args.at}::timestamptz`;
-    const due = effectiveDueReadySql(
+function deliveryReady(now: SQL) {
+  return {
+    due: effectiveDueReadySql(
       {
         due: d.dueAt,
         claimToken: d.claimToken,
@@ -55,8 +52,38 @@ const deliveryClaim = compiledSql<
         retryGaveUpAt: d.retryGaveUpAt,
       },
       now,
-    );
-    const expired = sql`(${d.claimUntil} IS NOT NULL AND ${d.claimUntil} < ${now})`;
+    ),
+    expired: sql`(${d.claimUntil} IS NOT NULL AND ${d.claimUntil} < ${now})`,
+  };
+}
+
+/** Unlocked negative witnesses. Any ready row, including suppressed work, reaches the locked claim. */
+export function stagedDeliveryCandidates(at?: Date) {
+  const now = at === undefined ? dbNow() : sql`${at}::timestamptz`;
+  const { due, expired } = deliveryReady(now);
+  // A bounded inbox point seek per delivery; never sweep the inbox to discover a lane.
+  const source = sql`${d} JOIN LATERAL (
+    SELECT * FROM ${inbox} WHERE ${inbox.id} >= ${d.inboxId} ORDER BY ${inbox.id} LIMIT 1
+  ) AS integration_inbox ON ${inbox.id} = ${d.inboxId}
+    AND ${inbox.accessTarget}#>>'{frozen,mode}' = 'remote_ingress'`;
+  const eligible = sql`${runnable("staged-forge", at)} AND ${unlinked()}`;
+  return sql`SELECT EXISTS (
+      (SELECT 1 FROM ${source} WHERE ${due} AND ${eligible}
+        ORDER BY ${effectiveDueAtSql(d.dueAt, d.retryNotBefore)}, ${d.id} LIMIT 1)
+      UNION ALL
+      (SELECT 1 FROM ${source} WHERE ${expired} AND ${eligible}
+        ORDER BY ${d.claimUntil}, ${d.id} LIMIT 1)
+    ) AS ready`;
+}
+
+const deliveryClaim = compiledSql<
+  { lane: RoutingDeliveryLane; injected: boolean },
+  { at: Date; token: string; limit: number; leaseSecs: number; clock: Date }
+>(
+  "routing delivery claim",
+  ({ lane, injected }, args) => {
+    const now = sql`${args.at}::timestamptz`;
+    const { due, expired } = deliveryReady(now);
     // Both arms share one inbox lookup. Correlate the ledger probes to
     // the joined pair, so foreign work never enters suppression or the sort.
     return sql`WITH eligible AS MATERIALIZED (
@@ -95,9 +122,14 @@ function defineDeliveryClaim() {
       name: string,
       private readonly lane: RoutingDeliveryLane,
       externalSettlement: (db: AppDbOrTx, row: InboxDelivery) => Promise<void>,
+      private readonly explicitMiss?: (db: AppDbOrTx, now?: Date) => Promise<boolean>,
     ) {
       super({ ...integrationDeliveryColumns, name, externalSettlement, directRangeClaim: true });
     }
+    override async idleMiss(db: AppDbOrTx, now?: Date) {
+      return this.explicitMiss ? this.explicitMiss(db, now) : super.idleMiss(db, now);
+    }
+
     override query(db: AppDbOrTx, options: DueClaimPollOptions & { at: Date }) {
       return deliveryClaim(
         db,

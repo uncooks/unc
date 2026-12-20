@@ -3,9 +3,12 @@ import { createHash } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
-import { credentialAccounts, projects, workflows } from "@/server/db/schema";
-import { projectRepoSelection, requireRepo, type RepoProject } from "@/server/engine/repo";
-import type { ProjectWebhookIngestInput } from "@/server/git/webhook-ingest";
+import { credentialAccounts, workflows } from "@/server/db/schema";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
+import type {
+  ProjectWebhookIngestInput,
+  ProjectWebhookSnapshot,
+} from "@/server/git/webhook-ingest";
 import { scaffoldTask } from "./fixtures";
 
 export async function seedCommentCommandProject(
@@ -13,7 +16,6 @@ export async function seedCommentCommandProject(
   options: { accountId?: string; userId?: string } = {},
 ) {
   const fixture = await scaffoldTask(db, { ...options, withWorker: false, taskStatus: "running" });
-  await db.update(projects).set({ forgeRepoId: "123" }).where(eq(projects.id, fixture.projectId));
   await db.update(workflows).set({ name: "solo" }).where(eq(workflows.id, fixture.workflowId));
   const { runtimeId } = await createTestRuntime(db, {
     accountId: fixture.accountId,
@@ -28,22 +30,26 @@ export async function seedCommentCommandProject(
       userId: fixture.userId,
     })
     .onConflictDoNothing();
-  const [project] = await db
-    .select(projectRepoSelection())
-    .from(projects)
-    .where(eq(projects.id, fixture.projectId));
-  if (!project) throw new Error("Comment project missing");
-  return { ...fixture, project, runtimeId };
+  const remote = await defaultProjectRemote(db, fixture);
+  if (!remote?.forgeRepoId) throw new Error("Missing comment fixture attachment");
+  const project = {
+    id: fixture.projectId,
+    accountId: fixture.accountId,
+    repoUrl: remote.repoUrl,
+    gitProvider: remote.gitProvider,
+    forgeRepoId: remote.forgeRepoId,
+  };
+  return { ...fixture, project, remote, runtimeId };
 }
 
 export function issueCommentInput(
-  project: RepoProject,
+  project: ProjectWebhookSnapshot,
   options: { id?: number; deliveryId?: string; body?: string; pr?: boolean } = {},
 ): ProjectWebhookIngestInput {
   const payload = {
     action: "created",
     sender: { id: 77, login: "writer", type: "User" },
-    repository: { id: 123 },
+    repository: { id: Number(project.forgeRepoId), html_url: project.repoUrl },
     issue: {
       number: 42,
       title: "Issue title",
@@ -58,7 +64,7 @@ export function issueCommentInput(
     },
   };
   return {
-    project: { ...project, ...requireRepo(project) },
+    project,
     route: "project",
     event: "issue_comment",
     payload,

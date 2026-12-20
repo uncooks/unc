@@ -29,10 +29,10 @@ import type { ChannelOutboundSpec, OutboundDestinationInput } from "../routing/r
 import {
   forgeSendCoordinatesSchema,
   forgeRemoteCoordinatesSchema,
+  forgeReplyCoordinatesSchema,
   forgeConnectionKey,
   type ForgeSendCoordinates,
 } from "./contracts";
-import { resolveForgeIdentityPromptOrigin, revalidateForgeConnection } from "./authority";
 import { defaultForgeClientFactory, type ForgeClientFactory } from "./runtime-client";
 import { revalidateForgeRemoteAuthority } from "./remote-authority";
 
@@ -44,21 +44,17 @@ export const forgeSendEvidenceSchema = z.strictObject({
   rootGeneration: z.number().int().nullable(),
   preparedAt: z.number().int(),
 });
-export async function forgeSendCoordinates(
-  db: Parameters<NonNullable<ChannelOutboundSpec["prepareSend"]>>[0],
-  input: OutboundDestinationInput,
-): Promise<ForgeSendCoordinates | null> {
+export function forgeSendCoordinates(input: OutboundDestinationInput): ForgeSendCoordinates | null {
   if (input.subject === "connection_user") {
     if (!("identity_hold" in input.authorization)) return null;
     if (stagedPrompt(input.outboxRow))
       return (
         forgePromptCoordinatesSchema.safeParse(input.outboxRow.destination.coordinates).data ?? null
       );
-    const origin = await resolveForgeIdentityPromptOrigin(db, input.authorization.identity_hold);
-    return origin?.coordinates ?? null;
+    return null;
   }
   if (input.subject === "task_user") return null;
-  const result = forgeSendCoordinatesSchema.safeParse(
+  const result = forgeReplyCoordinatesSchema.safeParse(
     input.subject === "task_channel" ? input.channelRow.coordinates : input.destination.coordinates,
   );
   return result.success ? result.data : null;
@@ -100,7 +96,6 @@ export async function remoteForgeSendRefusal(
   }
   const saved = forgeRemoteCoordinatesSchema.safeParse(destination.coordinates);
   const current = forgeRemoteCoordinatesSchema.safeParse(liveCoordinates);
-  if (!saved.success && !current.success) return null;
   if (!saved.success || !current.success || !isDeepStrictEqual(current.data, saved.data))
     return "destination_unauthorized";
   const { authority, connectionKey, host, repoId, repoPath } = saved.data;
@@ -196,18 +191,8 @@ export function createForgeSendPreparer(
       if (remoteRefusal) return { refused: remoteRefusal, providerContacted: false };
       if (!(await automaticDestinationAllowed(db, input)))
         return { refused: "origin_channel_only", providerContacted: false };
-      const coordinates = await forgeSendCoordinates(db, input);
+      const coordinates = forgeSendCoordinates(input);
       if (!coordinates) return { refused: "destination_unauthorized" };
-      if (
-        !("sourceAuthority" in coordinates) &&
-        !(await revalidateForgeConnection(
-          db,
-          coordinates.authority,
-          input.projectId ?? undefined,
-          false,
-        ))
-      )
-        return { refused: "destination_access_revoked" };
       if ("prompt" in coordinates && !(await preparePromptWriter(db, coordinates, signal)))
         return { refused: "destination_access_revoked", providerContacted: true };
       const preparedAt = Date.now();

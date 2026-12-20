@@ -41,11 +41,10 @@ test.describe("Slack messages in the transcript", () => {
     );
 
     const suffix = `${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `card-${suffix}`,
     });
-    if (!project) throw new Error("failed to create project");
     const coordinator = await client.role.create.mutate({
       projectId: project.id,
       name: "Coordinator",
@@ -161,6 +160,7 @@ for (const surface of ["native", "slack"] as const) {
       workflow: { name: "Implementation", coordinatorRole: "Coordinator", roleNames: [] },
       repo: {
         repoUrl: "https://github.com/fixture/handoff",
+        forgeRepoId: "1",
         defaultBranch: "main",
         gitProvider: "github",
         gitToken: "fixture-token",

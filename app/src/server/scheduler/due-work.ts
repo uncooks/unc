@@ -1,5 +1,13 @@
 import type { Tx } from "@/server/task-state/tx";
-import { idleProbeScope, idleClaimProbe } from "./idle-claim-probe";
+import {
+  dispatchIdleProbeTurn,
+  idleClaimProbe,
+  idleProbeScope,
+  readIdleCandidate,
+  sharesIdleProbeTurn,
+  type IdleProbeScope,
+  type IdleProbeTurn,
+} from "./idle-claim-probe";
 import { AsyncResource } from "node:async_hooks";
 import { context, ROOT_CONTEXT } from "@opentelemetry/api";
 import { runWithTickWatchdog } from "@/server/lib/tick-watchdog";
@@ -606,8 +614,7 @@ export class DueClaim<T extends PgTable = PgTable, K extends DueRowKey<T> = DueR
 
   async idleMiss(db: AppDbOrTx, now?: Date) {
     if (!idleClaimProbe(db)) return false;
-    // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- candidate() only reads the two due ranges.
-    return !(await db.execute(this.candidate(now))).rows.length;
+    return !(await hasDueRowCandidate(db, this.candidate(now)));
   }
 
   private candidate(now?: Date) {
@@ -654,6 +661,13 @@ export class DueClaim<T extends PgTable = PgTable, K extends DueRowKey<T> = DueR
   }
 }
 
+function hasDueRowCandidate(db: AppDbOrTx, candidate: SQL): Promise<boolean> {
+  return readIdleCandidate(db, candidate, async () => {
+    // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- candidate only reads the two due ranges.
+    return (await db.execute(candidate)).rows.length > 0;
+  });
+}
+
 /** Created once per job: the compiled statement cache lives on the claim. */
 export function defineDueClaim<T extends PgTable, K extends DueRowKey<T> = DueRowKey<T>>(
   definition: DueClaimDefinition<T, K>,
@@ -693,7 +707,7 @@ export async function claimDueRows<T extends PgTable, K extends DueRowKey<T>>(
   assertClaimInputs(source.limit, source.leaseMs);
   if (
     idleClaimProbe(db) &&
-    !(await db.execute(dueRowCandidateQuery(source, source.now))).rows.length
+    !(await hasDueRowCandidate(db, dueRowCandidateQuery(source, source.now)))
   )
     return [];
   return claimRows(db, source, source.now, (_tx, at) => claimDueRowsQuery(source, at));
@@ -1164,6 +1178,8 @@ export interface DueWorkJob<T> {
   /** Reset a poll's local budget on the interval, not on backlog refills. */
   onScheduledPoll?: () => void;
   claimUsesWatchdog?: boolean;
+  /** Explicit batches may use a fresh standalone negative witness before taking locks. */
+  probeExplicitBatch?: true;
   claim: (db: AppDb, options: { limit: number; now?: Date }, signal?: AbortSignal) => Promise<T[]>;
   runWatchdogMs?: number;
   run: (item: T, signal?: AbortSignal) => Promise<DueWorkOutcome>;
@@ -1198,8 +1214,8 @@ export interface DueWorkBatchResult {
 interface RegisteredJob {
   name: string;
   planCases: () => PlanCase[];
-  start: (db: AppDb, options: DueWorkRunnerOptions) => RunningJob;
-  idleClaim: (db: AppDb, now: Date) => Promise<boolean>;
+  start: (db: AppDb, options: DueWorkRunnerOptions, broker?: DueTimerBroker) => RunningJob;
+  idleClaim: (db: AppDb, now: Date, turn?: IdleProbeTurn) => Promise<boolean>;
   batch: (db: AppDb, options: { limit?: number; now?: Date }) => Promise<DueWorkBatchResult>;
 }
 interface RunningJob {
@@ -1221,6 +1237,7 @@ interface ClaimedDueWork<T> {
   items: T[];
   worked: boolean;
   nextDueInMs?: number;
+  candidateMiss: boolean;
 }
 
 function claimDueWork<T>(
@@ -1231,29 +1248,47 @@ function claimDueWork<T>(
   signal?: AbortSignal,
   idleStreak = 0,
   previousEmpty = idleStreak > 0,
+  turn?: IdleProbeTurn,
+  current = () => true,
 ): Promise<ClaimedDueWork<T>> {
   return withSpan("scheduler.due_work.claim", { "job.name": job.name, trigger }, async (span) => {
     const probe =
       trigger === "scheduled" && idleStreak > 0 && job.pollMs < DUE_WORK_IDLE_POLL_CAP_MS;
     span.setAttribute("backed_off", probe);
-    const scope: { database?: AppDb } | undefined =
-      trigger === "scheduled" && previousEmpty ? { database: db } : undefined;
+    const scope: IdleProbeScope | undefined =
+      trigger === "scheduled" && previousEmpty
+        ? (turn?.scope(db, { name: job.name, current, signal }) ?? { database: db })
+        : trigger === "batch" && job.probeExplicitBatch
+          ? { database: db, explicitBatch: true }
+          : undefined;
     const result = await idleProbeScope.run(scope, async () => {
       try {
         return await ("claimUsesWatchdog" in job && job.claimUsesWatchdog
           ? job.claim(db, options, signal)
           : job.claim(db, options));
       } finally {
-        if (scope) delete scope.database;
+        if (scope) {
+          delete scope.database;
+          delete scope.submit;
+        }
       }
     });
     if (Array.isArray(result)) {
       span.setAttribute("claimed", result.length);
-      return { items: result, worked: result.length > 0 };
+      return {
+        items: result,
+        worked: result.length > 0,
+        candidateMiss: scope?.candidateMiss === true,
+      };
     }
     span.setAttribute("claimed", 0);
     span.setAttribute("worked", result.worked);
-    return { items: [], worked: result.worked, nextDueInMs: result.nextDueInMs };
+    return {
+      items: [],
+      worked: result.worked,
+      nextDueInMs: result.nextDueInMs,
+      candidateMiss: scope?.candidateMiss === true,
+    };
   });
 }
 
@@ -1280,10 +1315,20 @@ function registerJob<T>(job: DueWorkJob<T> | DueWorkPassJob): () => void {
   const registered: RegisteredJob = {
     name: job.name,
     planCases: job.planCases,
-    start: (db, options) => startJob(db, job, options),
-    idleClaim: async (db, now) =>
-      (await claimDueWork(db, job, { limit: job.concurrency, now }, "scheduled", undefined, 1))
-        .worked,
+    start: (db, options, broker) => startJob(db, job, options, broker),
+    idleClaim: async (db, now, turn) =>
+      (
+        await claimDueWork(
+          db,
+          job,
+          { limit: job.concurrency, now },
+          "scheduled",
+          undefined,
+          1,
+          true,
+          turn,
+        )
+      ).worked,
     batch: async (db, options) => {
       const { items } = await runWithTickWatchdog(
         { name: `due-work claim ${job.name}`, deadlineMs: DUE_WORK_CLAIM_WATCHDOG_MS },
@@ -1341,6 +1386,32 @@ export function idleDueWorkPollForTests(db: AppDb, name: string, now: Date): Pro
   return job.idleClaim(db, now);
 }
 
+/** Measure a co-due steady turn without wall-clock timers or synthetic driver records. */
+export async function idleDueWorkTurnForTests(
+  db: AppDb,
+  now: Date,
+  run: (name: string, poll: () => Promise<boolean>) => Promise<boolean>,
+): Promise<{ worked: Map<string, boolean>; verdicts: ReadonlyMap<string, boolean> }> {
+  if (process.env.VITEST !== "true") throw new Error("test hook is unavailable");
+  let verdicts: ReadonlyMap<string, boolean> = new Map();
+  const worked = await dispatchIdleProbeTurn(
+    db,
+    (turn) =>
+      Promise.all(
+        [...jobs.values()]
+          .filter((job) => sharesIdleProbeTurn(job.name))
+          .map(
+            async (job) =>
+              [job.name, await run(job.name, () => job.idleClaim(db, now, turn))] as const,
+          ),
+      ),
+    (rows) => {
+      verdicts = rows;
+    },
+  );
+  return { worked: new Map(worked), verdicts };
+}
+
 /** Execute a bounded batch through a registered job's claim, run and completion protocol. */
 export async function runDueWorkJobBatch(
   db: AppDb,
@@ -1352,13 +1423,88 @@ export async function runDueWorkJobBatch(
   return job.batch(db, options);
 }
 
+/** One timer, independent deadlines. Only callbacks due at this turn's start participate. */
+class DueTimerBroker {
+  readonly startedAt = Date.now();
+  private readonly scope = new AsyncResource("due-work-shared-timer");
+  private readonly entries = new Set<{
+    at: number;
+    fire: (at: number, turn: IdleProbeTurn) => void;
+  }>();
+  private timer: { handle: NodeJS.Timeout; at: number } | undefined;
+
+  constructor(private readonly db: AppDb) {}
+
+  quietDeadline(earliest: number, deadline: number): number {
+    // At 1s base cadence the capped sequence starts after 1s, 2s and 4s gaps.
+    const origin = this.startedAt + 7_000;
+    const point =
+      origin +
+      Math.max(0, Math.ceil((earliest - origin) / DUE_WORK_IDLE_POLL_CAP_MS)) *
+        DUE_WORK_IDLE_POLL_CAP_MS;
+    if (point <= deadline) return point;
+    // A late tick can leave the preceding grid point inside the minimum gap.
+    // Leave slack to recheck quiet before the next point without delaying this poll.
+    const intermediate = point - DUE_WORK_IDLE_POLL_CAP_MS / 2;
+    return intermediate >= earliest && intermediate < deadline ? intermediate : deadline;
+  }
+
+  schedule(at: number, fire: (at: number, turn: IdleProbeTurn) => void): () => void {
+    const entry = { at, fire };
+    this.entries.add(entry);
+    this.arm();
+    return () => {
+      if (this.entries.delete(entry)) this.arm();
+    };
+  }
+
+  private arm(): void {
+    const at = Math.min(...[...this.entries].map((entry) => entry.at));
+    if (this.timer?.at === at) return;
+    if (this.timer) clearTimeout(this.timer.handle);
+    this.timer = undefined;
+    if (at === Infinity) return;
+    const handle = this.scope.runInAsyncScope(() =>
+      context.with(ROOT_CONTEXT, () =>
+        setTimeout(
+          () => {
+            this.dispatch();
+          },
+          Math.max(0, at - Date.now()),
+        ),
+      ),
+    );
+    handle.unref();
+    this.timer = { handle, at };
+  }
+
+  private dispatch(): void {
+    this.timer = undefined;
+    const now = Date.now();
+    const due = [...this.entries].filter((entry) => entry.at <= now);
+    for (const entry of due) this.entries.delete(entry);
+    dispatchIdleProbeTurn(this.db, (turn) => {
+      for (const entry of due) entry.fire(now, turn);
+    });
+    this.arm();
+  }
+
+  stop(): void {
+    if (this.timer) clearTimeout(this.timer.handle);
+    this.timer = undefined;
+    this.entries.clear();
+    this.scope.emitDestroy();
+  }
+}
+
 function startJob<T>(
   db: AppDb,
   job: DueWorkJob<T> | DueWorkPassJob,
   options: DueWorkRunnerOptions,
+  broker?: DueTimerBroker,
 ): RunningJob {
   const inFlight = new Set<Promise<void>>();
-  const timerScope = new AsyncResource("due-work-timer");
+  const timerScope = broker ? undefined : new AsyncResource("due-work-timer");
   const pollCap = Math.max(job.pollMs, DUE_WORK_IDLE_POLL_CAP_MS);
   let claiming: Promise<void> | null = null;
   let stopped = false;
@@ -1366,35 +1512,59 @@ function startJob<T>(
   let idleStreak = 0;
   let previousEmpty = false;
   let wakeGeneration = 0;
-  let lastScheduledStart = Date.now();
+  let lastScheduledStart = broker?.startedAt ?? Date.now();
   let scheduledClaim = false;
+  let alignQuiet = false;
   // Local time of the next known due time a claim reported. A failed claim keeps it,
   // so a missed due time retries at base cadence instead of the idle gap.
   let nextDueAt: number | undefined;
-  let timer: { handle: NodeJS.Timeout; at: number } | undefined;
+  let timer: { cancel: () => void; at: number } | undefined;
 
   const canClaim = () => !stopped && claiming === null && inFlight.size < job.concurrency;
 
   const armTimer = () => {
     if (stopped || scheduledClaim) return;
-    const idleAt = lastScheduledStart + Math.min(job.pollMs * 2 ** idleStreak, pollCap);
+    const idleGap = Math.min(job.pollMs * 2 ** idleStreak, pollCap);
+    const normalIdleAt = lastScheduledStart + idleGap;
+    const idleAt =
+      alignQuiet && broker && job.pollMs === 1_000 && idleGap === DUE_WORK_IDLE_POLL_CAP_MS
+        ? broker.quietDeadline(Math.max(Date.now(), lastScheduledStart + job.pollMs), normalIdleAt)
+        : normalIdleAt;
+    alignQuiet = false;
     const at =
       nextDueAt === undefined
         ? idleAt
         : Math.min(idleAt, Math.max(lastScheduledStart + job.pollMs, nextDueAt));
     if (timer && timer.at <= at) return;
-    if (timer) clearTimeout(timer.handle);
-    // A producer can shorten this timeout from a transaction, provider lease or span.
-    // Its async context must not become the scheduled worker's authority.
-    const handle = timerScope.runInAsyncScope(() =>
-      context.with(ROOT_CONTEXT, () => setTimeout(scheduledPoll, Math.max(0, at - Date.now()))),
-    );
-    handle.unref();
-    timer = { handle, at };
+    timer?.cancel();
+    if (timerScope) {
+      // A producer can shorten this timeout from a transaction, provider lease or span.
+      // Its async context must not become the scheduled worker's authority.
+      const handle = timerScope.runInAsyncScope(() =>
+        context.with(ROOT_CONTEXT, () =>
+          setTimeout(
+            () => {
+              scheduledPoll(Date.now());
+            },
+            Math.max(0, at - Date.now()),
+          ),
+        ),
+      );
+      handle.unref();
+      timer = {
+        cancel: () => {
+          clearTimeout(handle);
+        },
+        at,
+      };
+    } else if (broker) {
+      timer = { cancel: broker.schedule(at, scheduledPoll), at };
+    }
   };
   const resume = () => {
     if (stopped) return;
     wakeGeneration++;
+    alignQuiet = false;
     previousEmpty = false;
     idleStreak = 0;
     armTimer();
@@ -1406,7 +1576,7 @@ function startJob<T>(
     if (options.onError) options.onError(job.name, error);
     else console.error(`[due-work] ${job.name}:`, error);
   };
-  const poll = (trigger: ClaimTrigger): Promise<void> => {
+  const poll = (trigger: ClaimTrigger, turn?: IdleProbeTurn): Promise<void> => {
     if (!canClaim()) return claiming ?? Promise.resolve();
     const generation = wakeGeneration;
     const thisClaim = runWithTickWatchdog(
@@ -1415,7 +1585,8 @@ function startJob<T>(
         const limit = job.concurrency - inFlight.size;
         // The claim reads its clock after this sample, so a hint anchored here never arms late.
         const claimStartedAt = Date.now();
-        const { items, worked, nextDueInMs } = await claimDueWork(
+        const hadDueHint = nextDueAt !== undefined;
+        const { items, worked, nextDueInMs, candidateMiss } = await claimDueWork(
           db,
           job,
           { limit, now: options.now?.() },
@@ -1423,6 +1594,8 @@ function startJob<T>(
           signal,
           idleStreak,
           previousEmpty,
+          turn,
+          () => generation === wakeGeneration,
         );
         if (signal.aborted) return;
         nextDueAt = nextDueInMs === undefined ? undefined : claimStartedAt + nextDueInMs;
@@ -1430,6 +1603,8 @@ function startJob<T>(
         else if (trigger === "scheduled" && generation === wakeGeneration) {
           previousEmpty = true;
           if (job.pollMs * 2 ** idleStreak < pollCap) idleStreak++;
+          alignQuiet =
+            candidateMiss && !hadDueHint && nextDueInMs === undefined && inFlight.size === 0;
         }
         armTimer();
         backlogMayRemain = items.length === limit;
@@ -1453,6 +1628,7 @@ function startJob<T>(
     )
       .catch((error: Error) => {
         backlogMayRemain = false;
+        alignQuiet = false;
         report(error);
       })
       .finally(() => {
@@ -1462,10 +1638,11 @@ function startJob<T>(
     claiming = thisClaim;
     return thisClaim;
   };
-  function scheduledPoll(): void {
+  function scheduledPoll(startedAt: number, turn?: IdleProbeTurn): void {
     timer = undefined;
     if (stopped) return;
-    lastScheduledStart = Date.now();
+    lastScheduledStart = startedAt;
+    alignQuiet = false;
     scheduledClaim = true;
     const finish = () => {
       scheduledClaim = false;
@@ -1478,7 +1655,7 @@ function startJob<T>(
       report(error as Error);
       return;
     }
-    if (canClaim()) void poll("scheduled").finally(finish);
+    if (canClaim()) void poll("scheduled", turn).finally(finish);
     else finish();
   }
   const stopPoking = registerDueWorkPoll(job.name, () => poll("poke"), resume);
@@ -1490,9 +1667,9 @@ function startJob<T>(
       if (stopped) return;
       stopped = true;
       stopPoking();
-      if (timer) clearTimeout(timer.handle);
+      timer?.cancel();
       timer = undefined;
-      timerScope.emitDestroy();
+      timerScope?.emitDestroy();
     },
     drain: async () => {
       await claiming;
@@ -1509,13 +1686,17 @@ export function startDueWorkRunner(
   poll: () => Promise<void>;
   stop: () => Promise<void>;
 } {
-  const running = [...jobs.values()].map((job) => job.start(db, options));
+  const broker = new DueTimerBroker(db);
+  const running = [...jobs.values()].map((job) =>
+    job.start(db, options, sharesIdleProbeTurn(job.name) ? broker : undefined),
+  );
   return {
     poll: async () => {
       await Promise.all(running.map((job) => job.poll()));
     },
     stop: async () => {
       for (const job of running) job.stop();
+      broker.stop();
       await Promise.all(running.map((job) => job.drain()));
     },
   };

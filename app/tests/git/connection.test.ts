@@ -1,17 +1,18 @@
-import { refreshBranchRules, refreshProjectBranchRules } from "@/server/git/branch-rules";
 import {
   assertRemoteBranchRules,
   refreshRemoteBranchRules,
   refreshRemoteSettingsBranchRules,
 } from "@/server/git/remote-branch-rules";
-import { remoteConnections, requireRemoteSelection } from "@/server/git/remote-connection";
+import {
+  currentRemoteSelection,
+  remoteConnections,
+  requireRemoteSelection,
+} from "@/server/git/remote-connection";
 import { patSecretTimestamp } from "@/server/git/pat-storage";
 import { setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { GithubAppAdministrationReadRequiredError, GitProviderError } from "@/server/git/errors";
 import { RuntimeGitProvider } from "@/server/git/provider";
-import { checkBranchExists } from "@/server/git/validate-project-credentials";
-import { ensureBaseBranchAvailable } from "@/server/engine/runtime-pinning";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   forgeIdentityProviderId,
@@ -29,28 +30,17 @@ import {
 import { encryptGitlabInstanceSecret } from "@/server/app-secrets";
 import { eq, isNull, sql, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
-import { formatConnectionLabel, NOT_CONNECTED_LABEL } from "@/lib/connection-label";
-import { canCreateCodeDeliverable } from "@/lib/task-ui-capabilities";
+import { formatConnectionLabel } from "@/lib/connection-label";
 import {
   accountIntegrations,
+  accountIntegrationProjects,
   projects,
   projectBranchRules,
   projectGitRemotes,
   secrets,
 } from "@/server/db/schema";
-import { projectRepoSelection } from "@/server/engine/repo";
-import {
-  connectionReadySql,
-  projectConnectionTargetSql,
-  resolveProjectConnections,
-  resolveTargetConnection,
-  selectProjectConnections,
-  toConnectionView,
-} from "@/server/git/connection";
-import { selectedCredentialRelation } from "@/server/git/connection-candidates";
 import {
   GITLAB_BOT_PROJECT_SPECIFICITY,
-  GITLAB_BOT_REPOSITORY_UNRESOLVED,
   GITLAB_BOT_TOKEN_INVALID,
   gitlabBotCoverageSource,
   gitlabBotMatchPathsSql,
@@ -63,7 +53,6 @@ import {
   setGitlabHostOpsForTests,
   unsavedBotCredential,
 } from "@/server/git/gitlab-bot/host-ops";
-import { currentCredentialAuthority, resolveGitCredential } from "@/server/git/credentials";
 import {
   canonicalRepoUrl,
   parseGitHubRepoUrl,
@@ -71,35 +60,18 @@ import {
   repositoryCoordinates,
 } from "@/server/git/repo-url";
 import { canonicalGitlabBotHost } from "@/server/git/gitlab-bot/config";
-import { gitTokenBinding } from "@/lib/sealed-secret";
-import {
-  createTestDatabase,
-  destroyTestDatabase,
-  instrumentPgliteStatements,
-  type TestDb,
-} from "../helpers/db";
-import { createSqlStatementCounter } from "../helpers/sql-budget";
+import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import {
   fakeBotUser,
   installFakeGitlabHost,
   sealBotToken,
   seedGitlabBot,
 } from "../helpers/fake-gitlab-bot";
-import {
-  coverRepository,
-  grantFakeIntegration,
-  installFakeCoverage,
-  installFakeProjectProblem,
-  seedFakeIntegration,
-  uninstallFakeCoverage,
-} from "../helpers/fake-coverage";
+import { grantFakeIntegration } from "../helpers/fake-coverage";
 import { stubFakeGithubAppEnv } from "../helpers/fake-github-app";
-import { seedAccount, seedProjectGitToken } from "../helpers/secrets";
+import { seedAccount, seedTestGitPat } from "../helpers/secrets";
+import { attachFixtureRepository } from "../helpers/fixtures";
 
-import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
-import { GithubAppApiError } from "@/server/git/github-app/client";
-import { GITHUB_APP_OPERATION_PERMISSIONS } from "@/server/git/github-app/operation-permissions";
-import { GITHUB_APP_DEFAULT_PERMISSIONS } from "@/server/git/github-app/manifest";
 import { GITHUB_APP_ENV_KEYS } from "@/server/git/github-app/config";
 import {
   GITHUB_APP_ADMINISTRATION_READ_MESSAGE,
@@ -109,59 +81,92 @@ import {
 const ACCOUNT = "conn-account";
 const PROJECT = "conn-project";
 const REPO = "https://github.com/acme/platform";
+const OWNER = { accountId: ACCOUNT, projectId: PROJECT };
 
 let db: TestDb;
 let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
+let fixtureRepo: Awaited<ReturnType<typeof attachFixtureRepository>>;
+let repositoryNumber: number;
 
 beforeEach(async () => {
   ({ db, pglite } = await createTestDatabase());
   await seedAccount(db, { id: ACCOUNT, slug: ACCOUNT });
-  await db.insert(projects).values({
-    id: PROJECT,
-    slug: PROJECT,
-    accountId: ACCOUNT,
-    repoUrl: REPO,
-    defaultBranch: "main",
-    gitProvider: "github",
-  });
-  await installFakeCoverage(db);
+  await db.insert(projects).values({ id: PROJECT, slug: PROJECT, accountId: ACCOUNT });
+  repositoryNumber = 0;
 });
 
 afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
-  uninstallFakeCoverage();
   await destroyTestDatabase(pglite);
 });
 
-/** Both halves of the policy for the stored project; they must agree. */
-async function outcome() {
-  const [row] = await db
-    .select({ ...projectRepoSelection(), sqlReady: connectionReadySql() })
-    .from(projects)
-    .where(eq(projects.id, PROJECT));
-  if (!row) throw new Error("project missing");
-  const [connection] = await resolveProjectConnections(db, [row]);
-  if (!connection) throw new Error("connection missing");
-  const identities = await db.execute<{
-    kind: string;
-    integration_id: string | null;
-    credential_key: string;
-    narrow_key: string;
-  }>(sql`
-    SELECT identity.kind, identity.integration_id,identity.credential_key, narrow.credential_key AS narrow_key FROM projects
-    CROSS JOIN LATERAL (${selectedCredentialRelation(projectConnectionTargetSql())}) identity
-    CROSS JOIN LATERAL (${selectedCredentialRelation(projectConnectionTargetSql(), { identityOnly: true })}) narrow
-    WHERE projects.id = ${PROJECT}`);
-  expect(identities.rows[0]).toMatchObject({
-    kind: connection.kind ?? "none",
-    integration_id: connection.integrationId,
+async function pointAtUrl(repoUrl: string, forgeRepoId = "7") {
+  fixtureRepo = await attachFixtureRepository(db, OWNER, {
+    repoUrl,
+    forgeRepoId,
+    name: `peer-${++repositoryNumber}`,
   });
-  expect(identities.rows[0]?.narrow_key).toBe(identities.rows[0]?.credential_key);
-  expect(row.sqlReady).toBe(connection.ready);
-  expect(row.connectionReady).toBe(connection.ready);
-  return connection;
+  return fixtureRepo;
 }
+
+async function seedPat(remote = fixtureRepo) {
+  return seedTestGitPat(db, {
+    accountId: ACCOUNT,
+    gitProvider: remote.gitProvider,
+    origin: remote.origin,
+    projectIds: [PROJECT],
+    repositories: [remote],
+  });
+}
+
+async function outcome(remote = fixtureRepo) {
+  const [view] = await remoteConnections(db, [{ ...OWNER, remoteId: remote.id }]);
+  if (!view) throw new Error("Missing attachment view");
+  return view;
+}
+
+describe("exact repository readiness", () => {
+  it("uses only the covered attachment, regardless of which one is the project default", async () => {
+    const original = await pointAtUrl(REPO);
+    const peer = await pointAtUrl("https://github.com/acme/peer", "8");
+    const id = await seedPat(peer);
+    expect(await outcome(original)).toMatchObject({ kind: null, ready: false });
+    expect(await outcome(peer)).toMatchObject({ integrationId: id, kind: "pat", ready: true });
+    await db.transaction((tx) => setDefaultProjectRemote(tx, { ...OWNER, id: peer.id }));
+    expect(await outcome(original)).toMatchObject({ kind: null, ready: false });
+    expect(await outcome(peer)).toMatchObject({ integrationId: id, kind: "pat", ready: true });
+  });
+
+  it("invalidates a held selection when its winning grant is withdrawn", async () => {
+    const remote = await pointAtUrl(REPO);
+    const id = await seedPat();
+    const ref = { ...OWNER, remoteId: remote.id };
+    const { anchor } = await requireRemoteSelection(db, ref);
+    expect(anchor).toMatchObject({ integrationId: id, forgeRepoId: "7", kind: "pat" });
+    await db.transaction(async (tx) => {
+      await tx
+        .delete(accountIntegrationProjects)
+        .where(eq(accountIntegrationProjects.accountIntegrationId, id));
+      await tx
+        .update(accountIntegrations)
+        .set({ accessRevision: 1 })
+        .where(eq(accountIntegrations.id, id));
+    });
+    await expect(currentRemoteSelection(db, anchor)).rejects.toThrow(CoverageChangedError);
+    expect(await outcome()).toMatchObject({ ready: false });
+  });
+
+  it("does not choose a PAT arbitrarily when two cover the same attachment", async () => {
+    await pointAtUrl(REPO);
+    await seedPat();
+    await seedPat();
+    expect(await outcome()).toMatchObject({
+      ready: false,
+      problems: [{ code: "ambiguous_coverage" }],
+    });
+  });
+});
 
 describe("commenter identity and permission", () => {
   it("maps public hosts and account-scoped GitLab hosts while preserving non-default ports", async () => {
@@ -200,7 +205,8 @@ describe("commenter identity and permission", () => {
 
   it("uses instance GitHub sign-in independently of the project token", async () => {
     for (const key of GITHUB_APP_ENV_KEYS) vi.stubEnv(key, undefined);
-    await seedProjectGitToken(db, { accountId: ACCOUNT, projectId: PROJECT });
+    await pointAtUrl(REPO);
+    await seedPat();
     const input = { accountId: ACCOUNT, provider: "github", host: "github.com" } as const;
     expect(await forgeSenderLinkingAvailable(db, input)).toBe(false);
 
@@ -271,149 +277,6 @@ describe("commenter identity and permission", () => {
   });
 });
 
-describe("connection readiness parity", () => {
-  it("PAT only: ready on the PAT", async () => {
-    await seedProjectGitToken(db, { accountId: ACCOUNT, projectId: PROJECT });
-    const connection = await outcome();
-    expect(connection).toMatchObject({ kind: "pat", ready: true, problems: [], fence: null });
-    expect(connection.label).toBe("Personal access token (fallback)");
-  });
-
-  it("nothing configured: not ready with no_credential", async () => {
-    const connection = await outcome();
-    expect(connection).toMatchObject({ kind: null, ready: false, label: NOT_CONNECTED_LABEL });
-    expect(connection.problems.map((p) => p.code)).toEqual(["no_credential"]);
-  });
-
-  it("PAT plus a covering source: the source wins and carries its fence", async () => {
-    await seedProjectGitToken(db, { accountId: ACCOUNT, projectId: PROJECT });
-    const integrationId = await seedFakeIntegration(db, { accountId: ACCOUNT });
-    const { forgeRepoId } = await coverRepository(db, {
-      integrationId,
-      accountId: ACCOUNT,
-      repoUrl: REPO,
-    });
-    const connection = await outcome();
-    expect(connection).toMatchObject({
-      kind: "github_app",
-      integrationId,
-      ready: true,
-      forgeRepoId,
-      label: "GitHub App · installation acme",
-      fence: { integrationId, lifecycleRevision: 0, accessRevision: 0 },
-    });
-  });
-
-  it("selected access counts only for granted projects", async () => {
-    const integrationId = await seedFakeIntegration(db, {
-      accountId: ACCOUNT,
-      accessMode: "selected_projects",
-    });
-    await coverRepository(db, { integrationId, accountId: ACCOUNT, repoUrl: REPO });
-    expect((await outcome()).ready).toBe(false);
-    await grantFakeIntegration(db, { integrationId, accountId: ACCOUNT, projectId: PROJECT });
-    expect(await outcome()).toMatchObject({ kind: "github_app", ready: true });
-  });
-
-  it("a NULL project id sees all-projects coverage only", async () => {
-    const selected = await seedFakeIntegration(db, {
-      accountId: ACCOUNT,
-      accessMode: "selected_projects",
-    });
-    await coverRepository(db, { integrationId: selected, accountId: ACCOUNT, repoUrl: REPO });
-    await grantFakeIntegration(db, {
-      integrationId: selected,
-      accountId: ACCOUNT,
-      projectId: PROJECT,
-    });
-    const target = {
-      projectId: null,
-      accountId: ACCOUNT,
-      provider: "github" as const,
-      repoUrl: REPO,
-      forgeRepoId: null,
-    };
-    expect((await resolveTargetConnection(db, target, { hasPat: false })).candidates).toEqual([]);
-    const all = await seedFakeIntegration(db, { accountId: ACCOUNT });
-    await coverRepository(db, { integrationId: all, accountId: ACCOUNT, repoUrl: REPO });
-    const resolved = await resolveTargetConnection(db, target, { hasPat: false });
-    expect(resolved.connection).toMatchObject({ integrationId: all, ready: true });
-  });
-
-  it("a disabled integration covers nothing", async () => {
-    await seedProjectGitToken(db, { accountId: ACCOUNT, projectId: PROJECT });
-    const integrationId = await seedFakeIntegration(db, { accountId: ACCOUNT });
-    await coverRepository(db, { integrationId, accountId: ACCOUNT, repoUrl: REPO });
-    await db
-      .update(accountIntegrations)
-      .set({ disabledAt: new Date(), disabledReason: "revoked" })
-      .where(eq(accountIntegrations.id, integrationId));
-    expect(await outcome()).toMatchObject({ kind: "pat", ready: true });
-  });
-
-  it.each([false, true])("two top candidates are ambiguous (PAT stored: %s)", async (withPat) => {
-    if (withPat) await seedProjectGitToken(db, { accountId: ACCOUNT, projectId: PROJECT });
-    for (let i = 0; i < 2; i++) {
-      const integrationId = await seedFakeIntegration(db, { accountId: ACCOUNT });
-      await coverRepository(db, {
-        integrationId,
-        accountId: ACCOUNT,
-        repoUrl: REPO,
-        kind: "gitlab_bot",
-      });
-    }
-    const connection = await outcome();
-    expect(connection).toMatchObject({ kind: null, ready: false, candidate: null });
-    expect(connection.problems.map((p) => p.code)).toEqual(["ambiguous_coverage"]);
-  });
-
-  it("a lower-specificity second candidate does not compete", async () => {
-    const group = await seedFakeIntegration(db, { accountId: ACCOUNT });
-    const project = await seedFakeIntegration(db, { accountId: ACCOUNT });
-    await coverRepository(db, {
-      integrationId: group,
-      accountId: ACCOUNT,
-      repoUrl: REPO,
-      kind: "gitlab_bot",
-      specificity: 1,
-    });
-    await coverRepository(db, {
-      integrationId: project,
-      accountId: ACCOUNT,
-      repoUrl: REPO,
-      kind: "gitlab_bot",
-      specificity: 2,
-    });
-    expect(await outcome()).toMatchObject({ integrationId: project, ready: true });
-  });
-
-  it("a project problem blocks even with a PAT", async () => {
-    await seedProjectGitToken(db, { accountId: ACCOUNT, projectId: PROJECT });
-    installFakeProjectProblem(PROJECT, { code: "repo_moved", message: "The repository moved." });
-    const connection = await outcome();
-    expect(connection).toMatchObject({ kind: "pat", ready: false });
-    expect(connection.problems).toEqual([{ code: "repo_moved", message: "The repository moved." }]);
-  });
-
-  it("the browser view and capability follow readiness", async () => {
-    const notReady = toConnectionView(await outcome());
-    expect(canCreateCodeDeliverable({ repoUrl: REPO, connection: notReady })).toBe(false);
-    await seedProjectGitToken(db, { accountId: ACCOUNT, projectId: PROJECT });
-    const ready = toConnectionView(await outcome());
-    expect(ready).toEqual({
-      kind: "pat",
-      integrationId: null,
-      label: "Personal access token (fallback)",
-      ready: true,
-      problems: [],
-      warnings: [],
-    });
-    expect(canCreateCodeDeliverable({ repoUrl: REPO, connection: ready })).toBe(true);
-    expect(canCreateCodeDeliverable({ repoUrl: null, connection: ready })).toBe(false);
-    expect(canCreateCodeDeliverable({ repoUrl: REPO, connection: null })).toBe(false);
-  });
-});
-
 describe("formatConnectionLabel", () => {
   it("renders the frame 7 strings", () => {
     expect(formatConnectionLabel({ kind: "github_app", account: "acme" })).toBe(
@@ -437,7 +300,6 @@ describe("GitHub App coverage", () => {
   async function install(id = "app-42", externalId = "42") {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
-    uninstallFakeCoverage();
     await db.insert(accountIntegrations).values({
       id,
       externalId,
@@ -452,6 +314,12 @@ describe("GitHub App coverage", () => {
         suspendedAt: null,
         boundByUserId: null,
         coverageSyncedAt: new Date().toISOString(),
+        capabilities: {
+          permissions: { contents: "write", workflows: "write", metadata: "read" },
+          events: null,
+          appPermissions: null,
+          checkedAt: new Date().toISOString(),
+        },
       },
       coverage: [{ repoId: "7", fullName: "Acme/Platform", key: "acme/platform" }],
     });
@@ -460,51 +328,27 @@ describe("GitHub App coverage", () => {
     "matches a canonical key: %s",
     async (repoUrl) => {
       await install();
-      await db.update(projects).set({ repoUrl }).where(eq(projects.id, PROJECT));
+      await pointAtUrl(repoUrl);
       expect(await outcome()).toMatchObject({
         kind: "github_app",
         ready: true,
         label: "GitHub App · installation Acme",
-        candidate: { forgeRepoId: "7", specificity: 1 },
       });
     },
   );
-  it.each(["", ":443"])("selects GitHub App coverage for HTTP alias port %j", async (port) => {
+  it("requires the coverage name and immutable ID to agree", async () => {
     await install();
-    await db
-      .update(projects)
-      .set({ repoUrl: `http://github.com${port}/acme/platform` })
-      .where(eq(projects.id, PROJECT));
-    expect(await outcome()).toMatchObject({ kind: "github_app", ready: true });
+    const renamed = await pointAtUrl("https://github.com/renamed/repo");
+    const reused = await pointAtUrl(REPO, "8");
+    expect(await outcome(renamed)).toMatchObject({ ready: false });
+    expect(await outcome(reused)).toMatchObject({ ready: false });
   });
-  it("matches the numeric identity before the name", async () => {
-    await install();
-    await db
-      .update(projects)
-      .set({ repoUrl: "https://github.com/renamed/repo", forgeRepoId: "7" })
-      .where(eq(projects.id, PROJECT));
-    expect(await outcome()).toMatchObject({ kind: "github_app", ready: true });
-    await db
-      .update(projects)
-      .set({ repoUrl: REPO, forgeRepoId: "8" })
-      .where(eq(projects.id, PROJECT));
-    expect(await outcome()).toMatchObject({ ready: false, candidate: null });
-  });
-  it.each([
-    "http://github.com:80/acme/platform",
-    "https://github.com:8443/acme/platform",
-    "https://github.com/acme/platform/tree/main",
-    "https://github.com/acme/platform?x=1",
-  ])("leaves non-canonical URLs to the PAT: %s", async (repoUrl) => {
-    await install();
-    await db.update(projects).set({ repoUrl }).where(eq(projects.id, PROJECT));
-    await seedProjectGitToken(db, { accountId: ACCOUNT, projectId: PROJECT });
-    expect(await outcome()).toMatchObject({ kind: "pat", ready: true });
-  });
+
   it.each(["suspended", "sync_failed", "uninstalled", "ungranted"])(
     "excludes %s installations",
     async (state) => {
       await install();
+      await pointAtUrl(REPO);
       const [row] = await db
         .select()
         .from(accountIntegrations)
@@ -523,15 +367,18 @@ describe("GitHub App coverage", () => {
           ...(state === "ungranted" ? { accessMode: "selected_projects" as const } : {}),
         })
         .where(eq(accountIntegrations.id, "app-42"));
-      expect(await outcome()).toMatchObject({ ready: false, candidate: null });
+      expect(await outcome()).toMatchObject({ ready: false, kind: null });
     },
   );
   it("honors project grants and rejects ambiguous installations", async () => {
     await install();
+    await pointAtUrl(REPO);
+    await seedPat(); // Exact native coverage must take precedence, and a tie must fail closed.
     await db
       .update(accountIntegrations)
       .set({ accessMode: "selected_projects" })
       .where(eq(accountIntegrations.id, "app-42"));
+    expect(await outcome()).toMatchObject({ kind: "pat", ready: true });
     await grantFakeIntegration(db, {
       integrationId: "app-42",
       projectId: PROJECT,
@@ -549,38 +396,50 @@ describe("GitHub App coverage", () => {
 
 describe("GitLab bot coverage source", () => {
   const HOST = "gitlab.example";
-  const group = (path: string, accessLevel = 30) => ({ kind: "group" as const, path, accessLevel });
+  const group = (path: string, accessLevel = 30) => ({
+    kind: "group" as const,
+    path,
+    accessLevel,
+    membershipExpiresAt: null,
+  });
   const project = (path: string, accessLevel = 30) => ({
     kind: "project" as const,
     path,
     accessLevel,
-    projectId: "55",
+    projectId: "7",
+    membershipExpiresAt: null,
   });
 
   beforeEach(async () => {
-    vi.restoreAllMocks();
-    vi.unstubAllEnvs();
-    uninstallFakeCoverage();
-    // A resolved GitLab project id; the unresolved case has its own test.
-    await db
-      .update(projects)
-      .set({ gitProvider: "gitlab", repoUrl: `https://${HOST}/team/app`, forgeRepoId: "77" })
-      .where(eq(projects.id, PROJECT));
+    await pointAt("team/app", HOST, "99");
   });
 
   afterEach(() => {
     setGitlabHostOpsForTests(null);
   });
 
-  async function pointAt(path: string, host = HOST) {
+  function pointAt(path: string, host = HOST, forgeRepoId = "7") {
+    return pointAtUrl(`https://${host}/${path}`, forgeRepoId);
+  }
+
+  async function seedBot(connection: Parameters<typeof seedGitlabBot>[1]) {
+    const id = await seedGitlabBot(db, connection);
+    const [slot] = await db
+      .select({ secretId: secrets.id, updatedAt: patSecretTimestamp() })
+      .from(secrets)
+      .where(eq(secrets.scopeId, id));
+    if (!slot) throw new Error("Missing GitLab bot credential");
     await db
-      .update(projects)
-      .set({ repoUrl: `https://${host}/${path}` })
-      .where(eq(projects.id, PROJECT));
+      .update(accountIntegrations)
+      .set({
+        config: sql`jsonb_set(${accountIntegrations.config}, '{writeEvidence}', ${JSON.stringify({ ...slot, canPush: true })}::jsonb)`,
+      })
+      .where(eq(accountIntegrations.id, id));
+    return id;
   }
 
   it("knows the account's bot users on a host whatever their grants or health", async () => {
-    await seedGitlabBot(db, {
+    await seedBot({
       accountId: ACCOUNT,
       botUserId: "917",
       memberships: [group("team")],
@@ -602,27 +461,15 @@ describe("GitLab bot coverage source", () => {
   });
 
   it.each([
-    ["a literal dot segment", "team/../secret/repo"],
-    ["a percent-encoded dot segment", "team/%2e%2e/secret/repo"],
-    ["a mixed-encoding dot segment", "team/.%2E/secret/repo"],
-    ["a single dot segment", "team/./secret/repo"],
-  ])(
-    "%s never borrows the coverage of the group before it, stored or submitted",
-    async (_name, path) => {
-      await seedGitlabBot(db, { accountId: ACCOUNT, memberships: [group("team")] });
-      // A row stored before input canonicalization: the SQL guard refuses it.
-      await db
-        .update(projects)
-        .set({ repoUrl: `https://${HOST}/${path}` })
-        .where(eq(projects.id, PROJECT));
-      const stored = await outcome();
-      expect(stored.kind).not.toBe("gitlab_bot");
-      expect(stored.problems.map((p) => p.code)).toEqual(["no_credential"]);
-      // A submitted URL never reaches storage or dispatch.
-      expect(() => canonicalRepoUrl(`https://${HOST}/${path}`)).toThrow(/segments/);
-      expect(() => parseGitLabRepoUrl(`https://${HOST}/${path}`)).toThrow(/segments/);
-    },
-  );
+    "team/../secret/repo",
+    "team/%2e%2e/secret/repo",
+    "team/.%2E/secret/repo",
+    "team/./secret/repo",
+  ])("refuses traversal before attaching %s", async (path) => {
+    expect(() => canonicalRepoUrl(`https://${HOST}/${path}`)).toThrow(/segments/);
+    expect(() => parseGitLabRepoUrl(`https://${HOST}/${path}`)).toThrow(/segments/);
+    await expect(pointAt(path)).rejects.toThrow(/segments/);
+  });
 
   it("refuses a tab-split dot segment and an encoded separator on input", () => {
     expect(() => canonicalRepoUrl(`https://${HOST}/team/.\t./secret/repo`)).toThrow(/segments/);
@@ -634,16 +481,12 @@ describe("GitLab bot coverage source", () => {
   });
 
   it("an explicit default TLS port names the same host for coverage and the self-filter", async () => {
-    const bot = await seedGitlabBot(db, {
+    const bot = await seedBot({
       accountId: ACCOUNT,
       botUserId: "917",
       memberships: [group("team")],
     });
-    // A row stored before input canonicalization keeps its `:443`.
-    await db
-      .update(projects)
-      .set({ repoUrl: `https://${HOST}:443/team/app` })
-      .where(eq(projects.id, PROJECT));
+    await pointAt("team/alias", `${HOST}:443`);
     expect(await outcome()).toMatchObject({ kind: "gitlab_bot", integrationId: bot, ready: true });
     const host = repoUrlHost(`https://${HOST}:443/team/app`);
     expect(host).toBe(HOST);
@@ -653,63 +496,29 @@ describe("GitLab bot coverage source", () => {
     expect(canonicalRepoUrl(`https://${HOST}:443/team/app`)).toBe(`https://${HOST}/team/app`);
   });
 
-  it("selects GitLab bot coverage on the explicit TLS endpoint, not the HTTP default", async () => {
-    const bot = await seedGitlabBot(db, {
+  it("keeps the explicit non-default TLS endpoint", async () => {
+    const bot = await seedBot({
       accountId: ACCOUNT,
       host: `${HOST}:80`,
       memberships: [group("team")],
     });
-    const repoUrl = canonicalRepoUrl(`http://${HOST}:80/team/app`);
-    await db.update(projects).set({ repoUrl }).where(eq(projects.id, PROJECT));
-    expect(await outcome()).toMatchObject({ kind: "gitlab_bot", integrationId: bot });
-    await db
-      .update(projects)
-      .set({ repoUrl: `http://${HOST}/team/app` })
-      .where(eq(projects.id, PROJECT));
-    expect(await outcome()).toMatchObject({ candidate: null });
+    const usual = fixtureRepo;
+    const exact = await pointAt("team/app", `${HOST}:80`);
+    expect(await outcome(exact)).toMatchObject({ kind: "gitlab_bot", integrationId: bot });
+    expect(await outcome(usual)).toMatchObject({ kind: null });
   });
 
   it("an IPv6 literal host covers like any other host", async () => {
     const host = canonicalGitlabBotHost("https://[FD00:0::10]:8443");
     expect(host).toBe("[fd00::10]:8443");
-    const bot = await seedGitlabBot(db, { accountId: ACCOUNT, host, memberships: [group("team")] });
-    await db
-      .update(projects)
-      .set({ repoUrl: canonicalRepoUrl("https://[FD00:0::10]:8443/team/app") })
-      .where(eq(projects.id, PROJECT));
+    const bot = await seedBot({ accountId: ACCOUNT, host, memberships: [group("team")] });
+    await pointAt("team/app", "[FD00:0::10]:8443");
     expect(await outcome()).toMatchObject({ kind: "gitlab_bot", integrationId: bot, ready: true });
     expect(repoUrlHost("https://[fd00::10]:8443/team/app")).toBe(host);
   });
 
-  it("a stored project the bot covers is not ready until its GitLab project id is resolved", async () => {
-    await seedGitlabBot(db, { accountId: ACCOUNT, memberships: [group("team")] });
-    await db.update(projects).set({ forgeRepoId: null }).where(eq(projects.id, PROJECT));
-    const unresolved = await outcome();
-    expect(unresolved).toMatchObject({ kind: "gitlab_bot", ready: false });
-    expect(unresolved.problems).toEqual([
-      {
-        code: GITLAB_BOT_REPOSITORY_UNRESOLVED,
-        message:
-          "A GitLab bot covers this repository, but its GitLab project id is not resolved yet.",
-      },
-    ]);
-    // Validation before the project exists resolves the id itself.
-    const preProject = await resolveTargetConnection(
-      db,
-      {
-        projectId: null,
-        accountId: ACCOUNT,
-        provider: "gitlab",
-        repoUrl: `https://${HOST}/team/app`,
-        forgeRepoId: null,
-      },
-      { hasPat: false },
-    );
-    expect(preProject.connection.ready).toBe(true);
-  });
-
   it("a group membership covers a repository created under it after the last refresh", async () => {
-    const bot = await seedGitlabBot(db, {
+    const bot = await seedBot({
       accountId: ACCOUNT,
       botLogin: "group_9_bot_x",
       memberships: [group("team")],
@@ -719,9 +528,7 @@ describe("GitLab bot coverage source", () => {
       kind: "gitlab_bot",
       integrationId: bot,
       ready: true,
-      forgeRepoId: null,
       label: "GitLab bot · @group_9_bot_x (group team)",
-      fence: { integrationId: bot, lifecycleRevision: 0, accessRevision: 0 },
     });
   });
 
@@ -730,12 +537,12 @@ describe("GitLab bot coverage source", () => {
     ["a project entry beats a group entry", [group("team")], [project("team/sub/x")], "b"],
     ["equal top rank is ambiguous", [group("team")], [group("team")], null],
   ] as const)("%s", async (_name, a, b, winner) => {
-    const botA = await seedGitlabBot(db, {
+    const botA = await seedBot({
       accountId: ACCOUNT,
       botUserId: "1",
       memberships: [...a],
     });
-    const botB = await seedGitlabBot(db, {
+    const botB = await seedBot({
       accountId: ACCOUNT,
       botUserId: "2",
       memberships: [...b],
@@ -756,7 +563,7 @@ describe("GitLab bot coverage source", () => {
       ["project_3_bot_abc", "11"],
       ["service_account_build", "12"],
     ] as const)
-      await seedGitlabBot(db, {
+      await seedBot({
         accountId: ACCOUNT,
         botUserId: id,
         botLogin: login,
@@ -767,10 +574,10 @@ describe("GitLab bot coverage source", () => {
   });
 
   it("a Reporter membership is listed but covers nothing", async () => {
-    await seedGitlabBot(db, { accountId: ACCOUNT, memberships: [group("docs", 20)] });
+    await seedBot({ accountId: ACCOUNT, memberships: [group("docs", 20)] });
     await pointAt("docs/x");
     expect((await outcome()).problems.map((p) => p.code)).toEqual(["no_credential"]);
-    await seedProjectGitToken(db, { accountId: ACCOUNT, projectId: PROJECT });
+    await seedPat();
     expect(await outcome()).toMatchObject({ kind: "pat", ready: true });
   });
 
@@ -785,10 +592,10 @@ describe("GitLab bot coverage source", () => {
       }),
     );
     expect(host.calls.map((call) => call.op)).toEqual(["identity", "coverage"]);
-    await seedGitlabBot(db, { accountId: ACCOUNT, memberships: probe.namespaces });
+    await seedBot({ accountId: ACCOUNT, memberships: probe.namespaces });
     await pointAt("team/repo");
     expect((await outcome()).problems.map((p) => p.code)).toEqual(["no_credential"]);
-    await pointAt("tools/own");
+    await pointAt("tools/own", HOST, "8");
     expect(await outcome()).toMatchObject({ kind: "gitlab_bot", ready: true });
   });
 
@@ -797,48 +604,36 @@ describe("GitLab bot coverage source", () => {
     ["a rejected token", { healthError: GITLAB_BOT_TOKEN_INVALID }],
     ["an expired token", { tokenExpiresAt: "2020-01-01" }],
   ])("covers nothing on %s", async (_name, overrides) => {
-    await seedGitlabBot(db, { accountId: ACCOUNT, memberships: [group("team")], ...overrides });
+    await seedBot({ accountId: ACCOUNT, memberships: [group("team")], ...overrides });
     expect((await outcome()).problems.map((p) => p.code)).toEqual(["no_credential"]);
   });
 
-  it.each(["fetch", "push", "provider_read", "provider_write", "webhook_admin"] as const)(
-    "%s resolves the bot token with its fence over a project PAT",
-    async (op) => {
-      await seedProjectGitToken(db, { accountId: ACCOUNT, projectId: PROJECT });
-      const bot = await seedGitlabBot(db, {
-        accountId: ACCOUNT,
-        tokenExpiresAt: "2099-01-01",
-        memberships: [group("team")],
-      });
-      const credential = await resolveGitCredential(db, { projectId: PROJECT, op, actor: null });
-      expect(credential.authority).toMatchObject({
-        kind: "bot",
-        integrationId: bot,
-      });
-      if (credential.authority?.kind !== "bot") throw new Error("Bot authority missing");
-      expect(credential.authority.secretId).not.toBe("");
-      expect(credential.authority.secretUpdatedAt).toMatch(/^\d{4}-/);
-      expect(await currentCredentialAuthority(db, PROJECT)).toEqual(credential.authority);
-      expect(credential).toMatchObject({
-        authScheme: "gitlab_private_token",
-        principal: "gitlab_bot",
-        expiresAt: new Date("2099-01-01"),
-        coverageFence: { integrationId: bot, lifecycleRevision: 0, accessRevision: 0 },
-        envelope: { bind: gitTokenBinding(`https://${HOST}`) },
-      });
-    },
-  );
+  it("pins a verified bot slot and expiry rather than its PAT fallback", async () => {
+    const bot = await seedBot({
+      accountId: ACCOUNT,
+      tokenExpiresAt: "2099-01-01",
+      memberships: [group("team")],
+    });
+    await seedPat();
+    const { anchor } = await requireRemoteSelection(db, { ...OWNER, remoteId: fixtureRepo.id });
+    expect(anchor).toMatchObject({
+      kind: "gitlab_bot",
+      integrationId: bot,
+      forgeRepoId: "99",
+      lifecycleRevision: 0,
+      accessRevision: 0,
+      slot: { secretId: expect.any(String) as string, updatedAt: expect.any(String) as string },
+      expiresAt: "2099-01-01",
+    });
+  });
 
   it("a GitHub repository never matches a bot", async () => {
-    await seedGitlabBot(db, {
+    await seedBot({
       accountId: ACCOUNT,
       host: "github.com",
       memberships: [group("acme")],
     });
-    await db
-      .update(projects)
-      .set({ gitProvider: "github", repoUrl: REPO })
-      .where(eq(projects.id, PROJECT));
+    await pointAtUrl(REPO);
     expect((await outcome()).problems.map((p) => p.code)).toEqual(["no_credential"]);
   });
 
@@ -970,312 +765,6 @@ describe("canonical forge repository URLs", () => {
   });
 });
 
-describe("signed-commit readiness", () => {
-  // https://docs.github.com/en/rest/branches/branch-protection#get-commit-signature-protection
-  it.each(["issued", "403", "422"])(
-    "requests branch-rule permissions and explains a confirmed missing grant: %s",
-    async (failure) => {
-      vi.stubEnv("UNC_E2E_REAL_GIT", "1");
-      uninstallFakeCoverage();
-      await db.insert(accountIntegrations).values({
-        id: "branch-app",
-        accountId: ACCOUNT,
-        provider: "github_app",
-        externalId: "42",
-        displayName: "Branch App",
-        coverage: [{ repoId: "7", fullName: "acme/platform", key: "acme/platform" }],
-        config: {
-          targetLogin: "acme",
-          targetType: "Organization",
-          repositorySelection: "all",
-          suspendedAt: null,
-          boundByUserId: null,
-          coverageSyncedAt: null,
-        },
-      });
-      const minted = {
-        token: "ghs_branch",
-        repositorySelection: "selected" as const,
-        repositoryIds: [7],
-        expiresAt: new Date(Date.now() + 3600_000),
-        permissions: { metadata: "read" },
-      };
-      const mint = vi.spyOn(getForgeTokenMinter(), "mintInstallationToken");
-      if (failure === "issued") mint.mockResolvedValue(minted);
-      else mint.mockRejectedValue(new GithubAppApiError("installation token", Number(failure)));
-      const live = vi.spyOn(getForgeTokenMinter(), "getInstallation").mockResolvedValue({
-        id: 42,
-        targetLogin: "acme",
-        targetType: "Organization",
-        repositorySelection: "all",
-        suspendedAt: null,
-        permissions: { metadata: "read" },
-      });
-      const rules = vi
-        .spyOn(RuntimeGitProvider.prototype, "branchRules")
-        .mockResolvedValue({ requiresSignedCommits: false });
-      expect(GITHUB_APP_DEFAULT_PERMISSIONS.administration).toBe("read");
-      expect(GITHUB_APP_OPERATION_PERMISSIONS.branch_rules).toEqual({
-        metadata: "read",
-        administration: "read",
-      });
-      await refreshBranchRules(db, PROJECT);
-      expect(mint).toHaveBeenCalledWith(
-        42,
-        expect.objectContaining({
-          repositoryIds: [7],
-          permissions: { metadata: "read", administration: "read" },
-        }),
-      );
-      expect(rules).not.toHaveBeenCalled();
-      expect(toConnectionView(await outcome()).warnings).toEqual([
-        { code: "branch_rules_unchecked", message: GITHUB_APP_ADMINISTRATION_READ_MESSAGE },
-      ]);
-      if (failure !== "issued") {
-        expect(live).toHaveBeenCalledWith(42, undefined, expect.any(Function));
-        live.mockResolvedValue({
-          id: 42,
-          targetLogin: "acme",
-          targetType: "Organization",
-          repositorySelection: "all",
-          suspendedAt: null,
-          permissions: { administration: "read" },
-        });
-        await refreshBranchRules(db, PROJECT);
-        expect(toConnectionView(await outcome()).warnings[0]?.message).toContain(
-          "Couldn't read branch rules",
-        );
-      }
-      mint.mockResolvedValue({
-        ...minted,
-        permissions: { metadata: "read", administration: "read" },
-      });
-      await refreshBranchRules(db, PROJECT);
-      expect(rules).toHaveBeenCalledWith("main");
-      expect(toConnectionView(await outcome()).warnings).toEqual([]);
-      expect((await db.select().from(projectBranchRules))[0]?.readError).toBeNull();
-    },
-  );
-
-  it.each(["github", "gitlab"] as const)(
-    "keeps SQL and TS readiness equal for %s and ignores another base or repository",
-    async (gitProvider) => {
-      await seedProjectGitToken(db, { accountId: ACCOUNT, projectId: PROJECT });
-      await db.update(projects).set({ gitProvider }).where(eq(projects.id, PROJECT));
-      for (const [branch, repoUrl, required, ready, unchecked] of [
-        ["main", REPO, true, false, false],
-        ["main", REPO, false, true, false],
-        ["main", REPO, null, true, true],
-        ["custom", REPO, true, true, false],
-        ["main", "https://github.com/another/repo", true, true, false],
-        ["custom", REPO, null, true, false],
-        ["main", "https://github.com/another/repo", null, true, false],
-      ] as const) {
-        await db.delete(projectBranchRules);
-        await db.insert(projectBranchRules).values({
-          projectId: PROJECT,
-          repoUrl,
-          gitProvider,
-          branch,
-          requiresSignedCommits: required,
-          checkedAt: new Date(),
-        });
-        const connection = await outcome();
-        expect(connection.ready).toBe(ready);
-        expect(connection.problems.map((p) => p.code)).toEqual(
-          ready ? [] : ["signed_commits_required"],
-        );
-        expect(toConnectionView(connection).warnings.map((p) => p.code)).toEqual(
-          unchecked ? ["branch_rules_unchecked"] : [],
-        );
-        if (!ready)
-          expect(connection.problems[0]?.message).toBe(
-            "Branch main requires signed commits; unc cannot push to it. Remove the rule or change the default branch, then Refresh.",
-          );
-      }
-    },
-  );
-
-  it("selection picks the resolved connection without reading problem sources", async () => {
-    const integrationId = await seedFakeIntegration(db, { accountId: ACCOUNT });
-    await coverRepository(db, { integrationId, accountId: ACCOUNT, repoUrl: REPO });
-    await db.insert(projectBranchRules).values({
-      projectId: PROJECT,
-      repoUrl: REPO,
-      gitProvider: "github",
-      branch: "main",
-      requiresSignedCommits: true,
-      checkedAt: new Date(),
-    });
-    const [row] = await db.select(projectRepoSelection()).from(projects);
-    if (!row) throw new Error("project missing");
-    const [resolved] = await resolveProjectConnections(db, [row]);
-    expect(resolved?.problems.map((problem) => problem.code)).toEqual(["signed_commits_required"]);
-    const counter = createSqlStatementCounter();
-    const restore = instrumentPgliteStatements(pglite, counter);
-    let selected;
-    try {
-      [selected] = await selectProjectConnections(db, [row]);
-    } finally {
-      restore();
-    }
-    expect(selected).toEqual({
-      kind: resolved?.kind,
-      integrationId: integrationId,
-      labelParts: resolved?.labelParts,
-      label: resolved?.label,
-      forgeRepoId: resolved?.forgeRepoId,
-      fence: resolved?.fence,
-      candidate: resolved?.candidate,
-    });
-    expect(counter.queries).toHaveLength(1);
-    expect(counter.queries[0]?.sql).not.toContain("project_branch_rules");
-  });
-
-  it("refreshes blocked automation connections, clears removed rules and persists unknown reads", async () => {
-    vi.stubEnv("UNC_E2E_REAL_GIT", "1");
-    const integrationId = await seedFakeIntegration(db, { accountId: ACCOUNT });
-    await coverRepository(db, { integrationId, accountId: ACCOUNT, repoUrl: REPO });
-    const rules = vi
-      .spyOn(RuntimeGitProvider.prototype, "branchRules")
-      .mockResolvedValue({ requiresSignedCommits: true });
-    await refreshProjectBranchRules(db, PROJECT);
-    expect((await outcome()).ready).toBe(false);
-    rules.mockResolvedValue({ requiresSignedCommits: false });
-    await refreshProjectBranchRules(db, PROJECT);
-    expect((await outcome()).ready).toBe(true);
-    expect(toConnectionView(await outcome()).warnings).toEqual([]);
-    rules.mockResolvedValue({ requiresSignedCommits: true });
-    await refreshProjectBranchRules(db, PROJECT);
-    expect((await outcome()).ready).toBe(false);
-    rules.mockRejectedValue(new Error("rule read denied"));
-    await refreshProjectBranchRules(db, PROJECT);
-    expect(toConnectionView(await outcome())).toMatchObject({
-      ready: true,
-      problems: [],
-      warnings: [
-        {
-          code: "branch_rules_unchecked",
-          message:
-            "Couldn't read branch rules for main with this credential. Signed-commit requirements are unchecked.",
-        },
-      ],
-    });
-    expect((await db.select().from(projectBranchRules))[0]?.requiresSignedCommits).toBeNull();
-  });
-
-  it("re-reads every stored base after repoint and on subsequent Refresh", async () => {
-    vi.stubEnv("UNC_E2E_REAL_GIT", "1");
-    await seedProjectGitToken(db, { accountId: ACCOUNT, projectId: PROJECT });
-    const rules = vi
-      .spyOn(RuntimeGitProvider.prototype, "branchRules")
-      .mockResolvedValue({ requiresSignedCommits: false });
-    await refreshBranchRules(db, PROJECT, "release");
-    const nextRepo = "https://github.com/acme/next";
-    await db
-      .update(projects)
-      .set({ repoUrl: nextRepo, forgeRepoId: "next" })
-      .where(eq(projects.id, PROJECT));
-    rules.mockClear();
-    rules.mockImplementation((branch) =>
-      Promise.resolve({ requiresSignedCommits: branch === "release" }),
-    );
-    await refreshProjectBranchRules(db, PROJECT);
-    expect(rules.mock.calls.map(([branch]) => branch).sort()).toEqual(["main", "release"]);
-    expect(
-      await db
-        .select({
-          repoUrl: projectBranchRules.repoUrl,
-          branch: projectBranchRules.branch,
-          required: projectBranchRules.requiresSignedCommits,
-        })
-        .from(projectBranchRules)
-        .orderBy(projectBranchRules.branch),
-    ).toEqual([
-      { repoUrl: nextRepo, branch: "main", required: false },
-      { repoUrl: nextRepo, branch: "release", required: true },
-    ]);
-    expect((await outcome()).ready).toBe(true);
-    rules.mockClear();
-    rules.mockResolvedValue({ requiresSignedCommits: false });
-    await refreshProjectBranchRules(db, PROJECT);
-    expect(rules.mock.calls.map(([branch]) => branch).sort()).toEqual(["main", "release"]);
-    expect(
-      (await db.select().from(projectBranchRules)).every(
-        (fact) => fact.requiresSignedCommits === false,
-      ),
-    ).toBe(true);
-  });
-
-  it("rejects custom bases before existence checks or provisioning and keeps the local bypass", async () => {
-    vi.stubEnv("UNC_E2E_REAL_GIT", "1");
-    await seedProjectGitToken(db, { accountId: ACCOUNT, projectId: PROJECT });
-    vi.spyOn(RuntimeGitProvider.prototype, "branchRules").mockResolvedValue({
-      requiresSignedCommits: true,
-    });
-    const check = vi.spyOn(RuntimeGitProvider.prototype, "checkBranch");
-    const provision = vi.spyOn(RuntimeGitProvider.prototype, "pushBranch");
-    await expect(checkBranchExists({ projectId: PROJECT, branch: "release" }, db)).rejects.toThrow(
-      'Branch "release" requires signed commits. unc cannot push to it.',
-    );
-    expect((await db.select().from(projectBranchRules))[0]?.branch).toBe("release");
-    expect((await outcome()).ready).toBe(true);
-    const [project] = await db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, PROJECT));
-    if (!project) throw new Error("Missing project");
-    const repo = {
-      ...project,
-      repoUrl: REPO,
-      gitProvider: "github" as const,
-      defaultBranch: "main",
-    };
-    await expect(
-      ensureBaseBranchAvailable(repo, "release", { provisionIfMissing: true }, db),
-    ).rejects.toThrow("requires signed commits");
-    await ensureBaseBranchAvailable(
-      repo,
-      "local-goal",
-      { provisionIfMissing: true, bypassOriginCheck: true },
-      db,
-    );
-    expect(check).not.toHaveBeenCalled();
-    expect(provision).not.toHaveBeenCalled();
-  });
-
-  it("fences overlapping observations even when both start within the same clock tick", async () => {
-    vi.stubEnv("UNC_E2E_REAL_GIT", "1");
-    await seedProjectGitToken(db, { accountId: ACCOUNT, projectId: PROJECT });
-    const rules = vi.spyOn(RuntimeGitProvider.prototype, "branchRules");
-    rules.mockImplementationOnce(async () => {
-      rules.mockResolvedValue({ requiresSignedCommits: true });
-      await refreshBranchRules(db, PROJECT);
-      return { requiresSignedCommits: false };
-    });
-    await refreshBranchRules(db, PROJECT);
-    expect((await outcome()).ready).toBe(false);
-  });
-
-  it("discards a late response after a repository repoint", async () => {
-    vi.stubEnv("UNC_E2E_REAL_GIT", "1");
-    await seedProjectGitToken(db, { accountId: ACCOUNT, projectId: PROJECT });
-    vi.spyOn(RuntimeGitProvider.prototype, "branchRules").mockImplementation(async () => {
-      await db
-        .update(projects)
-        .set({ repoUrl: "https://github.com/new/repo" })
-        .where(eq(projects.id, PROJECT));
-      return { requiresSignedCommits: true };
-    });
-    await refreshBranchRules(db, PROJECT);
-    expect((await db.select().from(projectBranchRules))[0]).toMatchObject({
-      repoUrl: REPO,
-      requiresSignedCommits: null,
-    });
-    expect((await outcome()).ready).toBe(true);
-  });
-});
-
 describe("remote signed-commit readiness", () => {
   const first = { accountId: ACCOUNT, projectId: PROJECT, remoteId: "branch-r1" };
   const second = { accountId: ACCOUNT, projectId: PROJECT, remoteId: "branch-r2" };
@@ -1283,7 +772,6 @@ describe("remote signed-commit readiness", () => {
   const sibling = "https://github.com/acme/sibling";
 
   beforeEach(async () => {
-    uninstallFakeCoverage();
     await db.insert(projectGitRemotes).values([
       {
         id: first.remoteId,

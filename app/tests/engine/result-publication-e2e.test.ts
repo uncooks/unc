@@ -1,10 +1,22 @@
+import { createHash } from "node:crypto";
+import { encryptAppSecret } from "@/server/app-secrets";
+import { credentialAccountTokenRef } from "@/server/app-secrets/credential-accounts";
+import { gitTokenBinding } from "@/lib/sealed-secret";
+import { requireRemoteSelection } from "@/server/git/remote-connection";
+import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
+import {
+  forgeConnectionKey,
+  forgeAuthorityKind,
+  forgePullRequestPayloadSchema,
+  type ForgeRemoteAuthority,
+} from "@/server/integrations/forge/contracts";
+import { pinnedKey, pinnedPrCauseCoordinates } from "@/server/engine/results/pinned-pr-key";
 import { pinConvertedTask } from "../helpers/converted-task";
 import { publicFailureReason } from "@/server/engine/chat-failure-copy";
 import { IDLE_AGENT_PROCESS_TTL_MS } from "@/server/engine/idle-agent-rest";
 import * as prOperationLedger from "@/server/engine/results/pr-operation-ledger";
-import * as effectAdmission from "@/server/external-failure/effects";
 import { useFakeContentionClock, LOCK_TIMEOUT_POLICY_ATTEMPTS } from "../helpers/contention-clock";
-import * as publicationFence from "@/server/engine/results/publication-fence";
+import * as publicationFence from "@/server/engine/results/pinned-publication-fence";
 import * as goalPublicationOwner from "@/server/task-state/effects/goal-publication-owner";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import { ProviderDispatchLeaseExpired } from "@/server/db/provider-dispatch-contract";
@@ -15,16 +27,17 @@ import {
 } from "@/server/e2e/forge-fixture";
 import {
   recordExternalFailure,
+  externalCauseGate,
+  repositoryScopeKey,
   externalFailureReport,
-  prepareExternalEffectAdmission,
   clearExternalFailureCauses,
 } from "@/server/external-failure";
 import { GitProviderError } from "@/server/git/errors";
 import { forgeCiHeadStates, forgeSelfOperations, integrationInbox } from "@/server/db/schema";
-import { createForgeCiHeadJob } from "@/server/integrations/forge/ci-settle";
+import { withProviderEffectDispatch } from "@/server/task-state/effects/provider-dispatch";
+import { getScheduledForgeJobs } from "@/server/scheduler/repository-jobs";
 import { forgeCiPayloadSchema } from "@/server/integrations/forge/contracts";
 import { flushBackgroundWork } from "@/server/engine/background";
-import { deriveCiState, isCiRefDataKey } from "@/lib/ci-status";
 import type { AgentLifecycleEventPayload } from "@/lib/lifecycle-events";
 import { seedSlackIntegration, seedSlackTaskChannel } from "../helpers/slack";
 import {
@@ -36,6 +49,7 @@ import type { AppDb } from "@/server/db/client";
 import { getDb } from "@/server/db/client";
 import {
   agents,
+  accountIntegrations,
   artifacts,
   credentialAccounts,
   events,
@@ -43,6 +57,7 @@ import {
   externalFailureCauses,
   gitPushRequests,
   integrationOutbox,
+  integrationInboxDeliveries,
   pendingAgentInputs,
   projectGitRemotes,
   projects,
@@ -87,7 +102,6 @@ import {
   resolveStoredAgentExecutionTarget,
   verifySpawnExecutionGeneration,
 } from "@/server/engine/agent-execution-repo";
-import { projectRepoSelection } from "@/server/engine/repo";
 import { invalidateChangedFrozenResultInputs } from "@/server/engine/results/invalidation";
 import {
   handleResultPublishEffect,
@@ -96,51 +110,51 @@ import {
   PUBLICATION_CREDENTIAL_REJECTED,
   PUBLICATION_WORKFLOW_PERMISSION_REFUSED,
   retryResultPublication,
-  setResultPublishHeadLagRelookupMsForTests,
 } from "@/server/engine/results/publication";
 import { loadResultPublishIntent } from "@/server/engine/results/publication-intent";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { submitResult } from "@/server/engine/results/service";
 import { loadTaskResultViews } from "@/server/engine/results/task-view";
-import { maybeNotifyTaskReview } from "@/server/engine/review-notify";
 import { settleRoundIfTerminal } from "@/server/engine/validation-rounds";
-import { resolveGitCredential, setGitCredentialResolverForTests } from "@/server/git/credentials";
+import type { ResolvedGitCredential } from "@/server/git/credentials";
+import * as remoteCredentials from "@/server/git/remote-credentials";
 import { GitProviderRateLimitedError } from "@/server/git/errors";
 import * as prHooks from "@/server/git/pr-hooks";
-import { createGitProviderForProject, prepareForgeRuntimeProvider } from "@/server/git/provider";
+import { RuntimeGitProvider } from "@/server/git/provider";
+import { readTaskExecutionRepository } from "@/server/git/task-repository";
+import { attachFixtureRepository } from "../helpers/fixtures";
+import { setDefaultProjectRemote } from "@/server/git/project-remotes";
+import type { PullRequestStatus } from "@/server/git/provider-types";
 import type { PullRequestRef, UpdatePullRequestPatch } from "@/server/git/provider-types";
 import { RuntimeRequiredError } from "@/server/git/runtime-required";
-import {
-  handleCheckCompleted,
-  handleMergeConflictResolved,
-  handleCheckStarted,
-  handleGitLabJobProgress,
-} from "../helpers/forge-state";
+import { CI_KEY, REQUEST_KEY } from "@/server/integrations/forge/machine-inbox";
+import { executeDueWorkItem } from "@/server/scheduler/due-work";
 import { appendAndProjectAgentLifecycle } from "@/server/lifecycle/projector";
 import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
 import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
-import {
-  coverRepository,
-  installFakeCoverage,
-  seedFakeIntegration,
-  uninstallFakeCoverage,
-} from "../helpers/fake-coverage";
+import { userCredentialFence } from "@/server/git/user-credential-fence";
+import { syncInstallation } from "@/server/git/github-app/installation-sync";
+import { createFakeGithubApp, stubFakeGithubAppEnv } from "../helpers/fake-github-app";
 import {
   CommandAckLostError,
   CommandAckTimeoutError,
   CommandPayloadTooLargeError,
   authorityForRuntime,
   isRuntimeConnected,
+  markRuntimeUnready,
   registerStubRuntimeSocket,
   resetRuntimeConnectionsForTests,
   sendCommandWithAck,
 } from "@/server/runtime/connection";
-import { RUNTIME_PROTOCOL_VERSION, serializeControlPlaneMessage } from "@/server/runtime/protocol";
+import {
+  RUNTIME_PROTOCOL_VERSION,
+  serializeControlPlaneMessage,
+  providerOpErrorSchema,
+  type RuntimeCommandBody,
+} from "@/server/runtime/protocol";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { claimEffects } from "@/server/task-state/effects/claim";
-import { externalEffectKeysSql } from "@/server/task-state/effects/external-selection";
-import { userCredentialFence } from "@/server/git/user-credential-fence";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { sweepExpiredLeases } from "@/server/task-state/effects/recovery";
 import { resolveTaskState } from "@/server/task-state/resolve";
@@ -173,8 +187,8 @@ import { rollbackBeforeCommit } from "../helpers/rollback-before-commit";
 import {
   capturePushWithoutAck,
   expectFrozenPush,
-  acceptRuntimeCommand,
   wireEnvelopeOf,
+  runSendBoundary,
 } from "../helpers/runtime-command-mocks";
 import type {
   CreatePullRequestInput,
@@ -189,9 +203,22 @@ import {
 } from "../helpers/secrets";
 
 async function scaffoldTask(db: AppDb, opts: Parameters<typeof scaffoldTaskBase>[1]) {
-  const seeded = await scaffoldTaskBase(db, opts);
-  await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, seeded.projectId));
-  return seeded;
+  if (opts?.repository === false) throw new Error("Publication fixture requires a repository");
+  const repository = opts?.repository ?? { repoUrl: "https://github.com/o/r", forgeRepoId: "7" };
+  const seeded = await scaffoldTaskBase(db, { ...opts, repository });
+  await seedProjectGitToken(db, seeded);
+  await seedVerifiedGitCoordinator(db, seeded, {
+    repoUrl: repository.repoUrl,
+    verifiedOwner: {
+      provider: new URL(repository.repoUrl).hostname === "github.com" ? "github" : "gitlab",
+      forgeOrigin: new URL(repository.repoUrl).origin,
+      repositoryId: repository.forgeRepoId,
+    },
+  });
+  const [task] = await db.select().from(tasks).where(eq(tasks.id, seeded.taskId));
+  const selected = await readTaskExecutionRepository(db, must(task, "pinned fixture task"));
+  if (selected.kind !== "pinned") throw new Error("Missing fixture repository pin");
+  return { ...seeded, remote: selected.ref };
 }
 
 class MockWebSocket {
@@ -239,31 +266,129 @@ vi.mock("@/server/runtime/commands", async (importOriginal) => {
     sendRuntimeCommand: checkedRuntimeCommandMock(),
   };
 });
-vi.mock("@/server/git/provider", async () => ({
-  RuntimeGitProvider: class {
-    probe() {
-      return Promise.resolve({ gitProvider: "github", repoId: "7" });
+type ProviderReplies = Partial<
+  Pick<
+    RuntimeGitProvider,
+    | "createPullRequest"
+    | "findPullRequests"
+    | "getPullRequestStatus"
+    | "updatePullRequest"
+    | "recoverBranch"
+    | "readForgeItem"
+  >
+>;
+type RuntimeSend = typeof sendRuntimeCommand;
+type ProviderCommand = Extract<RuntimeCommandBody, { type: "ProviderOp" }>;
+
+let replies: ProviderReplies;
+let opened: PullRequestStatus | undefined;
+const providerSends = vi.fn<(command: ProviderCommand) => void>();
+
+function setProviderReplies(next: ProviderReplies) {
+  replies = next;
+}
+
+function mockRuntime(implementation: RuntimeSend) {
+  vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+    const [, command] = args;
+    if (command.type !== "ProviderOp") return implementation(...args);
+    const op = command.op;
+    if (!command.pinnedPublication && op.type !== "probe") return implementation(...args);
+    // Stand in for the socket only: a refusal before the write must not run a provider reply.
+    await runSendBoundary(args, () => {
+      providerSends(command);
+    });
+    const ack = {
+      v: RUNTIME_PROTOCOL_VERSION,
+      kind: "commandAck" as const,
+      commandId: args[4] ?? "provider-operation",
+      accepted: true as const,
+    };
+    let value: object | undefined;
+    try {
+      switch (op.type) {
+        case "probe":
+          value = { gitProvider: command.provider, repoId: "7", defaultBranch: "main" };
+          break;
+        case "findPullRequests":
+          value =
+            (await replies.findPullRequests?.({
+              headBranch: op.headBranch,
+              baseBranch: op.baseBranch,
+            })) ?? [];
+          break;
+        case "createPullRequest": {
+          if (!replies.createPullRequest) throw new Error("Unexpected PR creation");
+          const result = await replies.createPullRequest(
+            {
+              headBranch: op.headBranch,
+              baseBranch: op.baseBranch,
+              title: op.title,
+              body: op.body ?? undefined,
+            },
+            { deadlineAt: Date.now() + command.deadlineMs },
+          );
+          opened = {
+            ...result,
+            state: "open",
+            headBranch: op.headBranch,
+            targetBranch: op.baseBranch,
+            mergeable: true,
+            mergeCommitSha: null,
+            mergedAt: null,
+          };
+          value = result;
+          break;
+        }
+        case "listForgeItems":
+          if (!replies.recoverBranch || !op.recoveryBranch)
+            throw new Error("Unexpected request recovery listing");
+          value = await replies.recoverBranch(op.recoveryBranch);
+          break;
+        case "readForgeItem":
+          if (!replies.readForgeItem) throw new Error("Unexpected request recovery read");
+          value = await replies.readForgeItem({
+            targetKind: op.targetKind,
+            number: op.number,
+            allowConfidential: op.allowConfidential,
+            includeConversation: op.includeConversation,
+          });
+          break;
+        case "getPullRequest":
+          value = replies.getPullRequestStatus
+            ? await replies.getPullRequestStatus({ number: op.number })
+            : must(opened, "fixture PR for exact provider observation");
+          break;
+        case "updatePullRequest": {
+          if (!replies.updatePullRequest) throw new Error("Unexpected PR update");
+          await replies.updatePullRequest(
+            { number: op.number },
+            {
+              title: op.title ?? undefined,
+              body: op.body ?? undefined,
+              state: op.state ?? undefined,
+            },
+          );
+          break;
+        }
+        default:
+          throw new Error(`Unexpected publication provider operation ${op.type}`);
+      }
+    } catch (error) {
+      if (!(error instanceof GitProviderError)) throw error;
+      const response = providerOpErrorSchema.parse({
+        class: error.errorClass ?? "invalid",
+        message: error.message,
+        httpStatus: error.statusCode ?? undefined,
+        publicCode: error.publicCode,
+        diagnostic: error.wireDetail?.message,
+        unsent: error.mutationUnsent || undefined,
+      });
+      return { ...ack, result: { ok: false, error: response } };
     }
-    checkUserPushAccess() {
-      throw new Error("Unexpected linked-user probe");
-    }
-  },
-  createGitProviderForSnapshot: async (
-    ...args: Parameters<typeof import("@/server/git/provider").createGitProviderForSnapshot>
-  ) => {
-    const actual =
-      await vi.importActual<typeof import("@/server/git/provider")>("@/server/git/provider");
-    return actual.createGitProviderForSnapshot(...args);
-  },
-  RuntimeRequiredError: (await import("@/server/git/runtime-required")).RuntimeRequiredError,
-  prepareForgeRuntimeProvider: vi.fn(() => {
-    throw new Error("Unexpected forge provider I/O");
-  }),
-  createForgeRuntimeProvider: vi.fn(() => {
-    throw new Error("Unexpected forge provider I/O");
-  }),
-  createGitProviderForProject: vi.fn(),
-}));
+    return { ...ack, result: { ok: true, value } };
+  });
+}
 
 describe("exact Result publication outbox", () => {
   beforeEach(() => {
@@ -271,15 +396,19 @@ describe("exact Result publication outbox", () => {
     publicationAuthorities.clear();
     resetUiHubForTests();
     vi.mocked(sendRuntimeCommand).mockReset();
-    vi.mocked(sendRuntimeCommand).mockResolvedValue({
-      v: RUNTIME_PROTOCOL_VERSION,
-      kind: "commandAck",
-      commandId: "worktree-probe",
-      accepted: true,
-      result: { clean: true, headSha: null },
-    });
+    mockRuntime(() =>
+      Promise.resolve({
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId: "worktree-probe",
+        accepted: true,
+        result: { clean: true, headSha: null },
+      }),
+    );
     vi.mocked(isRuntimeConnected).mockReturnValue(true);
-    vi.mocked(createGitProviderForProject).mockReset();
+    replies = {};
+    opened = undefined;
+    providerSends.mockClear();
     vi.mocked(authorityForRuntime).mockImplementation(
       (runtimeId) => publicationAuthorities.get(runtimeId) ?? null,
     );
@@ -288,20 +417,294 @@ describe("exact Result publication outbox", () => {
   afterEach(() => {
     resetRuntimeConnectionsForTests();
     resetUiHubForTests();
-    setResultPublishHeadLagRelookupMsForTests(null);
-    setGitCredentialResolverForTests(null);
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
   });
+
+  const prepareCredential = remoteCredentials.prepareRemoteCredential;
+
+  /** Stub only credential issuance for push. The real prepared attachment and dispatch fence stay in force. */
+  function mockPushIssuance(
+    seeded: Awaited<ReturnType<typeof scaffoldTask>>,
+    issue: (credential: ResolvedGitCredential) => Promise<ResolvedGitCredential>,
+  ) {
+    return vi
+      .spyOn(remoteCredentials, "prepareRemoteCredential")
+      .mockImplementation(async (db, ref, op, actor) => {
+        if (op !== "push" || ref.remoteId !== seeded.remote.remoteId)
+          return prepareCredential(db, ref, op, actor);
+        const prepared = await prepareCredential(db, ref, op);
+        return { ...prepared, credential: await issue(prepared.credential) };
+      });
+  }
+
+  async function fixtureLinkedCredential(
+    db: AppDb,
+    seeded: Awaited<ReturnType<typeof scaffoldTask>>,
+    plaintext = "fixture-linked-writer",
+  ): Promise<ResolvedGitCredential> {
+    const seededFence = await seedTestUserCredentialFence(db, seeded.userId);
+    const [link] = await db
+      .update(credentialAccounts)
+      .set({ forgeLogin: "creator" })
+      .where(eq(credentialAccounts.id, seededFence.linkId))
+      .returning();
+    const userFence = userCredentialFence(must(link, "linked writer"));
+    const { anchor } = await requireRemoteSelection(db, seeded.remote, "automation");
+    const { envelope } = await sealTestSecret(
+      db,
+      seeded.accountId,
+      plaintext,
+      gitTokenBinding(anchor.repoUrl),
+    );
+    return {
+      envelope,
+      principal: `user:${userFence.linkId}`,
+      userFence,
+      authScheme: "github_token",
+      expiresAt: null,
+      authority: null,
+      coverageFence: null,
+    };
+  }
+
+  async function seedLinkedRequest(
+    db: AppDb,
+    seeded: Awaited<ReturnType<typeof scaffoldTask>>,
+    number = 6,
+  ) {
+    const { target } = await installTestCodeTarget(db, seeded.taskId, { forgeRepoId: "7" });
+    const authority: ForgeRemoteAuthority = must(
+      await prepareForgeRemoteAuthority(db, seeded.remote),
+      "trigger's admitted repository",
+    );
+    const provider = authority.provider;
+    const type = provider + ".pr.opened";
+    const occurred = new Date();
+    const actor = { providerUserId: "42", isBot: false, machine: false };
+    const payload = forgePullRequestPayloadSchema.parse({
+      kind: "pr",
+      repository: authority.repository,
+      action: "opened",
+      target: { kind: "pr", number },
+      title: "Trigger request",
+      body: "",
+      url: `${authority.repository.url}/pull/${number}`,
+      labels: [],
+      confidential: false,
+      command: null,
+      headBranch: target.branch,
+      headSha: target.initialHeadSha,
+      baseBranch: target.baseBranch,
+      headRepository: authority.repository,
+    });
+    const [inbox] = await db
+      .insert(integrationInbox)
+      .values({
+        accountId: seeded.accountId,
+        provider,
+        connectionKey: forgeConnectionKey(provider, authority.config),
+        occurrenceId: crypto.randomUUID(),
+        payloadHash: createHash("sha256").update(JSON.stringify(payload)).digest("hex"),
+        eventClass: "fresh",
+        eventType: type,
+        taskId: seeded.taskId,
+        payload,
+        actor,
+        envelope: {
+          provider,
+          type,
+          actor,
+          subject: payload.target,
+          receivedAt: occurred.toISOString(),
+        },
+        accessTarget: {
+          kind: forgeAuthorityKind(provider),
+          frozen: {
+            mode: "remote_ingress",
+            authority,
+            routing: {
+              semanticId: crypto.randomUUID(),
+              designation: null,
+              destinations: [authority],
+              createProjectId: seeded.projectId,
+              projectRefusal: null,
+              ownerRefusal: null,
+              owner: null,
+              candidates: [],
+            },
+          },
+        },
+        receivedAt: occurred,
+      })
+      .returning();
+    const [delivery] = await db
+      .insert(integrationInboxDeliveries)
+      .values({
+        inboxId: must(inbox, "trigger inbox").id,
+        accountId: seeded.accountId,
+        createProjectId: seeded.projectId,
+        destinationProjectId: seeded.projectId,
+        status: "settled",
+        decision: "created",
+        taskId: seeded.taskId,
+      })
+      .returning();
+    await db
+      .update(tasks)
+      .set({ inboxDeliveryId: must(delivery, "trigger delivery").id })
+      .where(eq(tasks.id, seeded.taskId));
+  }
+
+  async function createJournal(db: AppDb, taskId: string) {
+    return db
+      .select()
+      .from(forgeSelfOperations)
+      .where(and(eq(forgeSelfOperations.taskId, taskId), eq(forgeSelfOperations.kind, "pr_open")))
+      .orderBy(forgeSelfOperations.createdAt);
+  }
+
+  function recoveredRequest(status: PullRequestStatus, body: string): ProviderReplies {
+    const time = new Date().toISOString();
+    const item = {
+      targetKind: "pr" as const,
+      number: status.number,
+      title: "Test pull request",
+      state: status.state,
+      url: status.webUrl,
+      author: { login: "fixture", bot: false },
+      labels: [],
+      updatedAt: time,
+    };
+    return {
+      recoverBranch: vi.fn().mockResolvedValue({ items: [item], recoveryComplete: true }),
+      readForgeItem: vi.fn().mockResolvedValue({
+        item: { ...item, body, confidential: false, createdAt: time },
+        truncated: false,
+      }),
+      getPullRequestStatus: vi.fn().mockResolvedValue(status),
+    };
+  }
+
+  async function retainRequest(
+    db: AppDb,
+    seeded: Awaited<ReturnType<typeof scaffoldTask>>,
+    status: PullRequestStatus,
+  ) {
+    const repository = must(
+      await prepareForgeRemoteAuthority(db, seeded.remote),
+      "retained request owner",
+    );
+    const [row] = await db
+      .insert(artifacts)
+      .values({
+        id: ulid(),
+        projectId: seeded.projectId,
+        taskId: seeded.taskId,
+        agentId: seeded.coordinator.id,
+        type: "pr",
+        title: "Retained request",
+        prNumber: status.number,
+        prUrl: status.webUrl,
+        refData: {
+          providerId: status.id,
+          headBranch: status.headBranch,
+          headSha: status.headSha,
+          providerTargetBranch: status.targetBranch,
+          repository: {
+            provider: repository.provider,
+            host: repository.repository.host,
+            forgeRepoId: repository.repository.id,
+          },
+        },
+      })
+      .returning();
+    return must(row, "retained request artifact");
+  }
+
+  async function reportPushOutcome(
+    db: AppDb,
+    pushId: string,
+    outcome: Parameters<typeof settleGitPush>[1]["outcome"],
+  ) {
+    const [row] = await db
+      .select({
+        runtimeId: gitPushRequests.runtimeId,
+        branch: gitPushRequests.branch,
+      })
+      .from(gitPushRequests)
+      .where(eq(gitPushRequests.id, pushId));
+    if (!row) throw new Error("Missing durable push request");
+    return settleGitPush(db, {
+      pushId,
+      runtimeId: row.runtimeId,
+      authenticatedReport: { branch: row.branch },
+      outcome,
+    });
+  }
+
+  function reportSuccessfulPush(db: AppDb, pushId: string, headSha: string) {
+    return reportPushOutcome(db, pushId, { state: "succeeded", headSha });
+  }
+
+  async function exactCauseAdmission(
+    db: AppDb,
+    seeded: Awaited<ReturnType<typeof scaffoldTask>>,
+    row: Awaited<ReturnType<typeof effect>>,
+    operation: "findPullRequests" | "getPullRequest",
+  ) {
+    const { anchor } = await requireRemoteSelection(db, seeded.remote, "publication");
+    return externalCauseGate(
+      db,
+      { ...pinnedPrCauseCoordinates(anchor), workKind: "forge_publish:" + operation },
+      {
+        projectId: anchor.projectId,
+        integrationId: anchor.integrationId,
+        owner: { workKind: "task_effects", workId: row.id, taskId: seeded.taskId },
+        scopedOwnerLink: true,
+      },
+    );
+  }
+
+  async function reservePushCause(
+    db: AppDb,
+    seeded: Awaited<ReturnType<typeof scaffoldTask>>,
+    credentialKey: string,
+    firstFailedAt: Date,
+    failureCount = 1,
+  ) {
+    const { anchor } = await prepareCredential(db, seeded.remote, "push");
+    const id = ulid();
+    await db.insert(externalFailureCauses).values({
+      id,
+      accountId: anchor.accountId,
+      system: anchor.provider,
+      scopeKey: repositoryScopeKey({
+        provider: anchor.provider,
+        repoUrl: anchor.repoUrl,
+        repoId: anchor.forgeRepoId,
+      }),
+      workKind: "forge_publish:push",
+      credentialKey,
+      firstFailedAt,
+      failureCount,
+      disposition: "transient",
+    });
+    return id;
+  }
 
   async function fixture(
     number: number,
     validationEffort: "off" | "light" = "off",
     withWorker = false,
     taskStatus: "running" | "review" = "running",
+    repository?: NonNullable<Parameters<typeof scaffoldTaskBase>[1]>["repository"],
   ) {
     const database = await createTestDatabase();
     const seeded = await scaffoldTask(database.db, {
       withWorker,
       taskStatus,
+      repository,
       taskNumber: number,
       taskSlug: `result-publication-${String(number)}`,
       coordinatorState: "working",
@@ -335,11 +738,9 @@ describe("exact Result publication outbox", () => {
 
   /**
    * Submit as a connected coordinator. Submission asks the coordinator's
-   * runtime where the branch points, so for the call only, the coordinator
-   * has a connected runtime and a probe the spec does not answer gets a legacy
-   * status. The coordinator's runtime row fields and the spec's connection and
-   * command mocks come back afterwards: these specs are about publication,
-   * which resolves its host after the coordinator may have gone.
+   * runtime where the branch points. The fixture supplies the pinned branch
+   * probe and restores the coordinator's runtime identity and command mock
+   * before publication resolves its own host.
    */
   async function submit(
     db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
@@ -358,7 +759,7 @@ describe("exact Result publication outbox", () => {
     }
     const command = vi.mocked(sendRuntimeCommand).getMockImplementation();
     const connected = vi.mocked(isRuntimeConnected).getMockImplementation();
-    vi.mocked(sendRuntimeCommand).mockImplementation(
+    mockRuntime(
       answerResultProbe(command ?? (() => Promise.reject(new Error("no runtime answer")))),
     );
     vi.mocked(isRuntimeConnected).mockImplementation(
@@ -372,7 +773,7 @@ describe("exact Result publication outbox", () => {
         include: [],
       });
     } finally {
-      if (command) vi.mocked(sendRuntimeCommand).mockImplementation(command);
+      if (command) mockRuntime(command);
       if (connected) vi.mocked(isRuntimeConnected).mockImplementation(connected);
       await db
         .update(agents)
@@ -423,6 +824,7 @@ describe("exact Result publication outbox", () => {
       .update(agents)
       .set({ runtimeId, turnIncarnationId: crypto.randomUUID() })
       .where(eq(agents.id, seeded.coordinator.id));
+    return runtimeId;
   }
 
   async function runPublication(db: AppDb, taskId: string, beforeHandle?: () => void) {
@@ -442,7 +844,7 @@ describe("exact Result publication outbox", () => {
       throw new Error("publication claim missing");
     }
     beforeHandle?.();
-    return handleResultPublishEffect(db, claimed);
+    return withProviderEffectDispatch(db, claimed, () => handleResultPublishEffect(db, claimed));
   }
 
   /** Accept a push start and report its `GitPushFinished` at `headSha` first. */
@@ -455,7 +857,7 @@ describe("exact Result publication outbox", () => {
     await args[6]?.(() => undefined);
     await settleGitPush(getDb(), {
       pushId: id,
-      ...(args[1].type === "GitPush" && args[1].pinned
+      ...(args[1].type === "GitPush"
         ? { runtimeId: args[0], authenticatedReport: { branch: args[1].branch } }
         : {}),
       outcome: { state: "succeeded", headSha },
@@ -474,7 +876,7 @@ describe("exact Result publication outbox", () => {
    * `headSha` before the ACK returns. Other commands ACK as before.
    */
   function reportPush(headSha: string) {
-    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+    mockRuntime(async (...args) => {
       if (args[1].type === "GitPush") return acceptPushAt(args, headSha);
       const id = args[4];
       await args[6]?.(() => undefined);
@@ -508,7 +910,7 @@ describe("exact Result publication outbox", () => {
           }),
       ),
     };
-    vi.mocked(createGitProviderForProject).mockReturnValue(provider as never);
+    setProviderReplies(provider);
     return provider;
   }
 
@@ -549,11 +951,15 @@ describe("exact Result publication outbox", () => {
           getPullRequestStatus: vi.fn(() => Promise.resolve(current)),
           updatePullRequest: close,
         });
-        provider.createPullRequest.mockImplementationOnce(async () => {
+        provider.createPullRequest.mockImplementationOnce(async ({ body }) => {
           entered.resolve(true);
           await release.promise;
-          provider.findPullRequests.mockResolvedValue([current]);
-          if (mode === "lost") throw new Error("Create response lost");
+          if (mode === "lost") {
+            Object.assign(provider, recoveredRequest(live, body ?? ""), {
+              getPullRequestStatus: vi.fn(() => Promise.resolve(current)),
+            });
+            throw new Error("Create response lost");
+          }
           return identity;
         });
         const publishing = runPublication(db, seeded.taskId);
@@ -634,48 +1040,31 @@ describe("exact Result publication outbox", () => {
         await submit(db, seeded, "runtime-loss-before-create");
         cachedPush(headSha);
         const provider = providerForHead(headSha);
-        if (error instanceof CommandAckRejectedError) {
-          const actual =
-            await vi.importActual<typeof import("@/server/git/provider")>("@/server/git/provider");
-          const git = await actual.createGitProviderForProject(db, {
-            projectId: seeded.projectId,
-            taskId: seeded.taskId,
-            actor: null,
-          });
-          provider.createPullRequest.mockImplementationOnce((input, options) => {
-            vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => {
-              await acceptRuntimeCommand(...args);
-              throw error;
-            });
-            return git.createPullRequest(input, options);
-          });
-          provider.createPullRequest.mockImplementationOnce((input, options) => {
-            vi.mocked(sendRuntimeCommand).mockImplementationOnce(async (...args) => ({
-              ...(await acceptRuntimeCommand(...args)),
-              result: {
-                ok: true,
-                value: {
-                  id: "provider-retry",
-                  number: 95,
-                  webUrl: "https://github.com/o/r/pull/95",
-                  sourceRepositoryId: "7",
-                  targetRepositoryId: "7",
-                  headSha,
-                },
-              },
-            }));
-            return git.createPullRequest(input, options);
-          });
-        } else provider.createPullRequest.mockRejectedValueOnce(error);
-        if (interrupted) {
-          const original = prOperationLedger.markPrCreateUnsent;
-          const refund = vi
-            .spyOn(prOperationLedger, "markPrCreateUnsent")
-            .mockImplementationOnce(async (...args) => {
-              await original(...args);
-              throw new Error("Interrupted after durable no-send proof");
+        const refusalsAfterSocket =
+          error instanceof CommandAckRejectedError || error instanceof GitProviderError;
+        if (refusalsAfterSocket) provider.createPullRequest.mockRejectedValueOnce(error);
+        else {
+          const check = publicationFence.validatePinnedCall;
+          const fence = vi
+            .spyOn(publicationFence, "validatePinnedCall")
+            .mockImplementation((...args) => {
+              if (args[3].type === "createPullRequest" && !args[4]) {
+                fence.mockRestore();
+                return Promise.reject(error);
+              }
+              return check(...args);
             });
           restore = () => {
+            fence.mockRestore();
+          };
+        }
+        if (interrupted) {
+          const restoreFence = restore;
+          const refund = vi
+            .spyOn(prOperationLedger, "releasePinnedAttempt")
+            .mockRejectedValueOnce(new Error("Interrupted before recording no-send proof"));
+          restore = () => {
+            restoreFence?.();
             refund.mockRestore();
           };
         }
@@ -689,24 +1078,36 @@ describe("exact Result publication outbox", () => {
               eq(forgeSelfOperations.kind, "pr_open"),
             ),
           );
-        expect(journal?.prEvidence).toMatchObject({ knownUnsent: true });
-        const pending = await effect(db, seeded.taskId);
-        expect(pending.resultPublishCallAttempts).toBe(interrupted ? 1 : 0);
         restore?.();
         restore = undefined;
+        if (interrupted) {
+          // A lost proof cannot be reconstructed from the absence of a local send.
+          expect(journal?.ownerKey).toBe(
+            pinnedKey("possible", must(journal, "possible journal").id),
+          );
+          expect(journal?.prEvidence?.knownUnsent).not.toBe(true);
+          await db
+            .update(forgeSelfOperations)
+            .set({
+              prEvidence: {
+                ...must(journal?.prEvidence, "possible write"),
+                deadlineAt: new Date(0).toISOString(),
+              },
+            })
+            .where(eq(forgeSelfOperations.id, journal?.id ?? ""));
+          const recovery = vi.fn().mockResolvedValue({ items: [], recoveryComplete: true });
+          Object.assign(provider, { recoverBranch: recovery });
+          await runPublication(db, seeded.taskId);
+          expect(recovery).toHaveBeenCalledExactlyOnceWith("b1");
+          expect(provider.createPullRequest).not.toHaveBeenCalled();
+          expect(await db.select().from(resultAttemptPublications)).toEqual([]);
+          return;
+        }
+        expect(journal?.prEvidence).toMatchObject({ knownUnsent: true });
         await expect(runPublication(db, seeded.taskId)).resolves.toMatchObject({
           outcome: "settled",
         });
-        expect(provider.createPullRequest).toHaveBeenCalledTimes(2);
-        if (error instanceof CommandAckRejectedError) {
-          expect(
-            vi
-              .mocked(sendRuntimeCommand)
-              .mock.calls.filter(
-                ([, cmd]) => cmd.type === "ProviderOp" && cmd.op.type === "createPullRequest",
-              ),
-          ).toHaveLength(2);
-        }
+        expect(provider.createPullRequest).toHaveBeenCalledTimes(refusalsAfterSocket ? 2 : 1);
         expect(await db.select().from(resultAttemptPublications)).toHaveLength(1);
       } finally {
         restore?.();
@@ -724,20 +1125,31 @@ describe("exact Result publication outbox", () => {
         await submit(db, seeded, `contention-publication-${operation}`);
         const push = cachedPush(headSha);
         const provider = providerForHead(headSha);
-        const proof = new UnsentDispatchContentionError("provider dispatch fence", "55P03");
+        const proof = Object.assign(new Error("lock timeout"), { code: "55P03" });
         let observedCallStartedAt: Date | null = null;
-        provider.findPullRequests.mockImplementationOnce(async () => {
-          observedCallStartedAt = (await effect(db, seeded.taskId)).resultPublishCallStartedAt;
-          if (operation === "lookup") throw proof;
-          return [];
-        });
-        if (operation === "create") provider.createPullRequest.mockRejectedValueOnce(proof);
+        const validate = publicationFence.validatePinnedCall;
+        const selected = operation === "create" ? "createPullRequest" : "findPullRequests";
+        const fence = vi
+          .spyOn(publicationFence, "validatePinnedCall")
+          .mockImplementation(async (...args) => {
+            if (args[3].type === selected && !args[4]) {
+              fence.mockRestore();
+              const [current] = await args[0]
+                .select()
+                .from(taskEffects)
+                .where(eq(taskEffects.taskId, seeded.taskId));
+              observedCallStartedAt = current?.resultPublishCallStartedAt ?? null;
+              throw proof;
+            }
+            return validate(...args);
+          });
         const initial = await effect(db, seeded.taskId);
         const counts = await runEffectSweep(db, {
           kinds: ["result_publish"],
           effectIds: [initial.id],
           now: await effectRetryClock(db, { effectIds: [initial.id] }),
         });
+        fence.mockRestore();
         expect(counts).toMatchObject({ failed: 0 });
         const deferred = await effect(db, seeded.taskId);
         expect(deferred).toMatchObject({
@@ -768,7 +1180,7 @@ describe("exact Result publication outbox", () => {
           outcome: "settled",
         });
         expect(push.executions()).toBe(1);
-        expect(provider.createPullRequest).toHaveBeenCalledTimes(operation === "create" ? 2 : 1);
+        expect(provider.createPullRequest).toHaveBeenCalledOnce();
         expect(await db.select().from(gitPushRequests)).toHaveLength(1);
         expect(await db.select().from(resultAttemptPublications)).toHaveLength(1);
       } finally {
@@ -820,13 +1232,23 @@ describe("exact Result publication outbox", () => {
         expect(frozen?.command).not.toBeNull();
         expect(provider.createPullRequest).not.toHaveBeenCalled();
         expect(push.executions()).toBe(0);
+        if (refundBusy) {
+          // A counted start without a durable refund cannot prove it is safe to send again.
+          expect(await runPublication(db, seeded.taskId)).toEqual({ outcome: "retry_scheduled" });
+          expect(push.sentIds).toEqual([]);
+          expect(await db.select().from(gitPushRequests)).toMatchObject([
+            { id: frozen?.id, command: frozen?.command, sendAttempts: 1 },
+          ]);
+          expect(provider.createPullRequest).not.toHaveBeenCalled();
+          return;
+        }
         await expect(runPublication(db, seeded.taskId)).resolves.toEqual({ outcome: "settled" });
         expect(push.sentIds).toEqual([frozen?.id]);
         const [sent] = await db.select().from(gitPushRequests);
         expect(sent).toMatchObject({
           id: frozen?.id,
           state: "succeeded",
-          sendAttempts: refundBusy ? 2 : 1,
+          sendAttempts: 1,
           command: frozen?.command,
         });
       } finally {
@@ -846,7 +1268,7 @@ describe("exact Result publication outbox", () => {
       const push = cachedPush(headSha);
       const provider = providerForHead(headSha);
       const fence = vi
-        .spyOn(publicationFence, "fencePublicationFence")
+        .spyOn(publicationFence, "lockPinnedPublication")
         .mockRejectedValueOnce(Object.assign(new Error("lock timeout"), { code: "55P03" }));
       restoreFence = () => {
         fence.mockRestore();
@@ -873,8 +1295,8 @@ describe("exact Result publication outbox", () => {
     "preserves the repository connection refusal during publication %s",
     async (mode) => {
       const { db, pglite, seeded, headSha } = await fixture(2475);
-      const prepare = publicationFence.preparePublicationFence;
-      const prepareSpy = vi.spyOn(publicationFence, "preparePublicationFence");
+      const prepare = publicationFence.preparePinnedFence;
+      const prepareSpy = vi.spyOn(publicationFence, "preparePinnedFence");
       try {
         await attachRuntime(db, seeded);
         const result = await submit(db, seeded, "connection-change-publication");
@@ -882,9 +1304,9 @@ describe("exact Result publication outbox", () => {
         const provider = providerForHead(headSha);
         const changeConnection = async () => {
           await db
-            .update(projects)
+            .update(projectGitRemotes)
             .set({ forgeRepoId: "8" })
-            .where(eq(projects.id, seeded.projectId));
+            .where(eq(projectGitRemotes.id, seeded.remote.remoteId));
         };
         if (mode === "prepare") {
           prepareSpy.mockImplementationOnce(async (...args) => {
@@ -911,13 +1333,7 @@ describe("exact Result publication outbox", () => {
         const failed = await effect(db, seeded.taskId);
         expect(failed).toMatchObject({
           state: "pending",
-          resultPublishStage:
-            mode === "prepare"
-              ? "push_reconciliation"
-              : mode === "lookup"
-                ? "pr_lookup"
-                : "ambiguous_reconciliation",
-          resultPublishCallAttempts: mode === "after create" ? 1 : 0,
+          resultPublishStage: "pr_lookup",
           lastError: "Repository connection changed during publication",
           failureNotice: { reason: "Repository connection changed during publication" },
         });
@@ -939,34 +1355,25 @@ describe("exact Result publication outbox", () => {
             ),
           );
         if (mode === "after create") {
-          expect(journal).toMatchObject([
-            { kind: "pr_open", prEvidence: { request: { id: "provider-retry" } } },
-          ]);
-          provider.findPullRequests.mockResolvedValue([
-            {
-              id: "provider-retry",
-              number: 95,
-              state: "open",
-              webUrl: "https://github.com/o/r/pull/95",
-              sourceRepositoryId: "7",
-              targetRepositoryId: "7",
-              headSha,
-              headBranch: "b1",
-              targetBranch: "main",
-              mergeable: true,
-              mergedAt: null,
-              mergeCommitSha: null,
-            },
-          ]);
+          const [possible] = journal;
+          expect(journal).toHaveLength(1);
+          expect(possible?.ownerKey).toBe(
+            pinnedKey("possible", must(possible, "possible send").id),
+          );
+          expect(possible?.prEvidence?.knownUnsent).not.toBe(true);
+          expect(possible?.prEvidence?.request).toMatchObject({
+            id: "provider-retry",
+            number: 95,
+          });
         } else expect(journal).toEqual([]);
         expect(await db.select().from(externalFailureCauses)).toEqual([]);
         expect(await db.select().from(gitPushRequests)).toMatchObject([
           { state: "succeeded", headSha },
         ]);
         await db
-          .update(projects)
+          .update(projectGitRemotes)
           .set({ forgeRepoId: "7" })
-          .where(eq(projects.id, seeded.projectId));
+          .where(eq(projectGitRemotes.id, seeded.remote.remoteId));
         await expect(runPublication(db, seeded.taskId)).resolves.toEqual({ outcome: "settled" });
         expect(provider.createPullRequest).toHaveBeenCalledOnce();
         expect(push.executions()).toBe(1);
@@ -987,9 +1394,14 @@ describe("exact Result publication outbox", () => {
       cachedPush(headSha);
       const provider = providerForHead(headSha);
       provider.findPullRequests.mockImplementationOnce(() => {
+        const pinnedEvidence = prOperationLedger.pinnedEvidence;
         const journal = vi
-          .spyOn(prOperationLedger, "admitPrCreate")
-          .mockRejectedValueOnce(Object.assign(new Error("lock timeout"), { code: "55P03" }));
+          .spyOn(prOperationLedger, "pinnedEvidence")
+          .mockImplementationOnce((...args) => {
+            expect(args[2]).toBe("reserve");
+            return Promise.reject(Object.assign(new Error("lock timeout"), { code: "55P03" }));
+          })
+          .mockImplementation(pinnedEvidence);
         restoreJournal = () => {
           journal.mockRestore();
         };
@@ -1015,30 +1427,100 @@ describe("exact Result publication outbox", () => {
     }
   });
 
-  it("does not erase CREATE evidence when a newer checkpoint wins the contention restore CAS", async () => {
+  it("reconciles an exact CREATE when its socket callback precedes a failing commit", async () => {
+    const { db, pglite, seeded, headSha } = await fixture(2476);
+    try {
+      await attachRuntime(db, seeded);
+      const result = await submit(db, seeded, "create-commit-timeout");
+      const push = cachedPush(headSha);
+      const provider = providerForHead(headSha);
+      const socketCreates = () =>
+        providerSends.mock.calls
+          .map(([command]) => command.op)
+          .filter((op) => op.type === "createPullRequest");
+      let forcedCommitFailure = false;
+      const rolledBack = rollbackBeforeCommit(db, () => {
+        if (forcedCommitFailure || socketCreates().length === 0) return Promise.resolve(false);
+        forcedCommitFailure = true;
+        throw Object.assign(new Error("lock timeout after CREATE socket write"), { code: "55P03" });
+      });
+      expect(await runPublication(rolledBack, seeded.taskId)).toEqual({
+        outcome: "retry_scheduled",
+      });
+      expect(forcedCommitFailure).toBe(true);
+      expect(socketCreates()).toHaveLength(1);
+      const [possible] = await createJournal(db, seeded.taskId);
+      const journal = must(possible, "possible CREATE journal");
+      expect(journal.ownerKey).toBe(pinnedKey("possible", journal.id));
+      expect(journal.prEvidence?.knownUnsent).not.toBe(true);
+      expect(await db.select().from(resultAttemptPublications)).toEqual([]);
+
+      const [sent] = socketCreates();
+      Object.assign(
+        provider,
+        recoveredRequest(
+          {
+            id: "provider-retry",
+            number: 95,
+            state: "open",
+            headSha,
+            webUrl: "https://github.com/o/r/pull/95",
+            sourceRepositoryId: "7",
+            targetRepositoryId: "7",
+            headBranch: "b1",
+            targetBranch: "main",
+            mergeCommitSha: null,
+            mergeable: true,
+            mergedAt: null,
+          },
+          must(sent?.body, "exact CREATE marker"),
+        ),
+      );
+      await db
+        .update(forgeSelfOperations)
+        .set({
+          prEvidence: {
+            ...must(journal.prEvidence, "possible evidence"),
+            deadlineAt: new Date(0).toISOString(),
+          },
+        })
+        .where(eq(forgeSelfOperations.id, journal.id));
+      expect(await runPublication(db, seeded.taskId)).toEqual({ outcome: "settled" });
+      expect(socketCreates()).toHaveLength(1);
+      expect(push.executions()).toBe(1);
+      expect(
+        await loadResultPublicationView(db, {
+          taskId: seeded.taskId,
+          attemptId: result.attemptId,
+        }),
+      ).toMatchObject({ state: "designated", designation: { submittedHeadSha: headSha } });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("cannot mark a completed pinned CREATE journal known unsent", async () => {
     const { db, pglite, seeded, headSha } = await fixture(2474);
     try {
       await attachRuntime(db, seeded);
-      await submit(db, seeded, "contention-create-cas");
+      await submit(db, seeded, "create-settlement-cas");
       cachedPush(headSha);
       const provider = providerForHead(headSha);
-      const completedAt = new Date();
-      provider.createPullRequest.mockImplementationOnce(async () => {
-        const current = await effect(db, seeded.taskId);
-        await db
-          .update(taskEffects)
-          .set({ resultPublishCallAttempts: 2, resultPublishCallCompletedAt: completedAt })
-          .where(eq(taskEffects.id, current.id));
-        throw new UnsentDispatchContentionError("provider dispatch fence", "55P03");
+      await runPublication(db, seeded.taskId);
+      const [journal] = await createJournal(db, seeded.taskId);
+      const id = must(journal, "completed journal").id;
+      expect(journal).toMatchObject({
+        ownerKey: pinnedKey("possible", id),
+        prEvidence: { request: { id: "provider-retry" } },
       });
-      await expect(runPublication(db, seeded.taskId)).resolves.toEqual({ outcome: "lost_lease" });
-      expect(await effect(db, seeded.taskId)).toMatchObject({
-        state: "leased",
-        attempts: 1,
-        resultPublishStage: "create_dispatched",
-        resultPublishCallAttempts: 2,
-        resultPublishCallCompletedAt: completedAt,
-      });
+      expect(journal?.prEvidence?.completedAt).toEqual(expect.any(String));
+      for (const phase of ["reserved", "possible"] as const) {
+        expect(
+          await db.transaction((tx) => prOperationLedger.releasePinnedAttempt(tx, id, phase)),
+        ).toBe(false);
+      }
+      expect(await createJournal(db, seeded.taskId)).toEqual([journal]);
+      expect(provider.createPullRequest).toHaveBeenCalledOnce();
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -1050,7 +1532,10 @@ describe("exact Result publication outbox", () => {
     const release = Promise.withResolvers<boolean>();
     let running: ReturnType<typeof runPublication> | undefined;
     try {
-      await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, seeded.projectId));
+      await db
+        .update(projectGitRemotes)
+        .set({ forgeRepoId: "7" })
+        .where(eq(projectGitRemotes.id, seeded.remote.remoteId));
       await attachRuntime(db, seeded);
       const result = await submit(db, seeded, "forge-fixture-exact-completion");
       cachedPush(headSha);
@@ -1240,10 +1725,13 @@ describe("exact Result publication outbox", () => {
         reportPush(headSha);
         const send = vi.mocked(sendRuntimeCommand).getMockImplementation();
         if (!send) throw new Error("Missing push transport");
-        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        mockRuntime(async (...args) => {
           const ack = await send(...args);
           if (args[1].type === "GitPush")
-            await db.update(projects).set({ forgeRepoId }).where(eq(projects.id, seeded.projectId));
+            await db
+              .update(projectGitRemotes)
+              .set({ forgeRepoId })
+              .where(eq(projectGitRemotes.id, seeded.remote.remoteId));
           return ack;
         });
         const provider = providerForHead(headSha);
@@ -1272,15 +1760,13 @@ describe("exact Result publication outbox", () => {
   )(
     "$providerName Result publication $mode records the exact head without attaching a conversation or posting",
     async ({ providerName, mode }) => {
-      const { db, pglite, seeded, headSha } = await fixture(470);
+      const host = providerName === "github" ? "github.com" : "gitlab.example";
+      const repoUrl = `https://${host}/o/r`;
+      const { db, pglite, seeded, headSha } = await fixture(470, "off", false, "running", {
+        repoUrl,
+        forgeRepoId: "7",
+      });
       try {
-        const host = providerName === "github" ? "github.com" : "gitlab.example";
-        const repoUrl = `https://${host}/o/r`;
-        await db
-          .update(projects)
-          .set({ repoUrl, gitProvider: providerName, forgeRepoId: "7" })
-          .where(eq(projects.id, seeded.projectId));
-        await seedProjectGitToken(db, { accountId: seeded.accountId, projectId: seeded.projectId });
         await attachRuntime(db, seeded);
         await publishForgeAttachmentLoop(db, seeded, {
           provider: providerName,
@@ -1292,30 +1778,34 @@ describe("exact Result publication outbox", () => {
         reportPush(headSha);
         const provider = providerForHead(headSha);
         provider.createPullRequest.mockResolvedValue({
-          id: "provider-retry",
+          id: "9500",
           number: 95,
           webUrl: `${repoUrl}/${providerName === "github" ? "pull" : "-/merge_requests"}/95`,
           sourceRepositoryId: "7",
           targetRepositoryId: "7",
           headSha,
         });
-        if (mode === "adopt")
-          provider.findPullRequests.mockResolvedValue([
-            {
-              id: "existing-pr",
-              number: 95,
-              state: "open",
-              webUrl: `${repoUrl}/${providerName === "github" ? "pull" : "-/merge_requests"}/95`,
-              sourceRepositoryId: "7",
-              targetRepositoryId: "7",
-              headSha,
-              headBranch: "b1",
-              targetBranch: "main",
-              mergeable: true,
-              mergedAt: null,
-              mergeCommitSha: null,
-            },
-          ]);
+        if (mode === "adopt") {
+          const prior: PullRequestStatus = {
+            id: "9501",
+            number: 95,
+            state: "open",
+            webUrl: `${repoUrl}/${providerName === "github" ? "pull" : "-/merge_requests"}/95`,
+            sourceRepositoryId: "7",
+            targetRepositoryId: "7",
+            headSha,
+            headBranch: "b1",
+            targetBranch: "main",
+            mergeable: true,
+            mergedAt: null,
+            mergeCommitSha: null,
+          };
+          await retainRequest(db, seeded, prior);
+          setProviderReplies({
+            ...provider,
+            getPullRequestStatus: vi.fn().mockResolvedValue(prior),
+          });
+        }
         await runPublication(db, seeded.taskId);
         expect(
           await loadResultPublicationView(db, {
@@ -1460,7 +1950,7 @@ describe("exact Result publication outbox", () => {
             automaticResultChannelKey: "dm-origin",
           })
           .where(eq(tasks.id, seeded.taskId));
-        await submit(db, seeded, `private-result-${mode}`);
+        const result = await submit(db, seeded, `private-result-${mode}`);
         reportPush(headSha);
         const status = {
           id: "existing-pr",
@@ -1477,25 +1967,36 @@ describe("exact Result publication outbox", () => {
           mergeCommitSha: null,
         };
         const provider = {
-          findPullRequests: vi.fn(() => Promise.resolve(mode === "adopt" ? [status] : [])),
-          createPullRequest: vi.fn(
-            (_input: import("@/server/git/provider-types").CreatePullRequestInput) =>
-              Promise.resolve(status),
+          findPullRequests: vi.fn(() => Promise.resolve([])),
+          getPullRequestStatus: vi.fn(() => Promise.resolve(status)),
+          createPullRequest: vi.fn((_input: CreatePullRequestInput) =>
+            Promise.resolve({
+              id: status.id,
+              number: status.number,
+              webUrl: status.webUrl,
+              sourceRepositoryId: status.sourceRepositoryId,
+              targetRepositoryId: status.targetRepositoryId,
+              headSha,
+            }),
           ),
           updatePullRequest: vi.fn((_ref: PullRequestRef, _patch: UpdatePullRequestPatch) =>
             Promise.resolve(),
           ),
         };
-        vi.mocked(createGitProviderForProject).mockReturnValue(provider as never);
+        if (mode === "adopt") await retainRequest(db, seeded, status);
+        setProviderReplies(provider);
         await runPublication(db, seeded.taskId);
-        if (kind === "goal") {
-          expect(provider.updatePullRequest).toHaveBeenCalledOnce();
-          expect(provider.updatePullRequest.mock.calls[0]?.[0]).toEqual({ number: 95 });
-          expect(provider.updatePullRequest.mock.calls[0]?.[1].title).toBe(
-            "unc #472: SECRET TASK TITLE",
-          );
-          expect(provider.updatePullRequest.mock.calls[0]?.[1].body).toContain("Exact code Result");
-        } else expect(provider.updatePullRequest).not.toHaveBeenCalled();
+        expect(provider.updatePullRequest).not.toHaveBeenCalled();
+        expect(provider.createPullRequest).toHaveBeenCalledTimes(mode === "create" ? 1 : 0);
+        expect(
+          await loadResultPublicationView(db, {
+            taskId: seeded.taskId,
+            attemptId: result.attemptId,
+          }),
+        ).toMatchObject({
+          state: "designated",
+          designation: { pullRequestNumber: 95, submittedHeadSha: headSha },
+        });
         if (mode === "create") {
           expect(provider.createPullRequest.mock.calls[0]?.[0].title).toContain(
             "SECRET TASK TITLE",
@@ -1516,19 +2017,19 @@ describe("exact Result publication outbox", () => {
     },
   );
 
-  it.each(["open", "merged", "wrong head", "absent"] as const)(
+  it.each(["open", "merged", "wrong head", "wrong number", "absent"] as const)(
     "target Result links only an exact open PR without create or body update: %s",
     async (scenario) => {
       const { db, pglite, seeded, headSha } = await fixture(2900);
-      const ready = vi.spyOn(prHooks, "onPullRequestReady");
+      const ready = vi.spyOn(prHooks, "onPinnedRequestReady");
       try {
-        setResultPublishHeadLagRelookupMsForTests(1);
         await attachRuntime(db, seeded);
-        await installTestCodeTarget(db, seeded.taskId);
+        if (scenario === "absent") await installTestCodeTarget(db, seeded.taskId);
+        else await seedLinkedRequest(db, seeded);
         const result = await submit(db, seeded, `target-publication-${scenario}`);
         reportPush(headSha);
         const candidate = (number: number) => ({
-          id: `existing-${number}`,
+          id: String(1000 + number),
           number,
           state: "open" as const,
           webUrl: `https://github.com/o/r/pull/${number}`,
@@ -1541,24 +2042,23 @@ describe("exact Result publication outbox", () => {
           mergeCommitSha: null,
           mergedAt: null,
         });
-        const found =
-          scenario === "open"
-            ? [candidate(8), candidate(6), { ...candidate(1), state: "merged" as const }]
-            : scenario === "merged"
-              ? [{ ...candidate(1), state: "merged" as const }]
-              : scenario === "wrong head"
-                ? [{ ...candidate(1), headSha: "b".repeat(40) }]
-                : [];
+        const status =
+          scenario === "merged"
+            ? { ...candidate(6), state: "merged" as const }
+            : scenario === "wrong head"
+              ? { ...candidate(6), headSha: "b".repeat(40) }
+              : candidate(scenario === "wrong number" ? 8 : 6);
         const provider = {
-          findPullRequests: vi.fn(() => Promise.resolve(found)),
+          getPullRequestStatus: vi.fn(() => Promise.resolve(status)),
+          findPullRequests: vi.fn(),
           createPullRequest: vi.fn(),
           updatePullRequest: vi.fn(),
         };
-        vi.mocked(createGitProviderForProject).mockReturnValue(provider as never);
+        setProviderReplies(provider);
         await runPublication(db, seeded.taskId);
-        expect(provider.findPullRequests).toHaveBeenCalledWith(
-          expect.objectContaining({ headBranch: "b1", baseBranch: "main" }),
-        );
+        if (scenario === "absent") expect(provider.getPullRequestStatus).not.toHaveBeenCalled();
+        else expect(provider.getPullRequestStatus).toHaveBeenCalledExactlyOnceWith({ number: 6 });
+        expect(provider.findPullRequests).not.toHaveBeenCalled();
         expect(provider.createPullRequest).not.toHaveBeenCalled();
         expect(provider.updatePullRequest).not.toHaveBeenCalled();
         const publication = await loadResultPublicationView(db, {
@@ -1570,17 +2070,12 @@ describe("exact Result publication outbox", () => {
             state: "designated",
             designation: { pullRequestNumber: 6, submittedHeadSha: headSha },
           });
-          expect(ready).toHaveBeenCalledTimes(1);
-          expect(ready.mock.calls[0]?.[0]).toBe(db);
-          expect(ready.mock.calls[0]?.[1]).toMatchObject({
-            created: false,
-            pullRequest: { number: 6 },
-          });
+          expect(ready).not.toHaveBeenCalled();
         } else {
           expect(publication).toMatchObject({
             state: "failed",
-            retryable: false,
-            failure: "code_target_pr_not_found",
+            retryable: true,
+            failure: "Triggering pull request could not be verified",
           });
           expect(
             await db
@@ -1603,7 +2098,7 @@ describe("exact Result publication outbox", () => {
       await installTestCodeTarget(db, seeded.taskId);
       const result = await submit(db, seeded, "target-publication-refused");
       const provider = providerForHead("b".repeat(40));
-      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      mockRuntime(async (...args) => {
         if (args[1].type !== "GitPush") throw new Error(`Unexpected ${args[1].type}`);
         const pushId = args[4];
         if (!pushId) throw new Error("Missing publication push id");
@@ -1773,7 +2268,7 @@ describe("exact Result publication outbox", () => {
             Promise.resolve(),
           ),
         };
-        vi.mocked(createGitProviderForProject).mockReturnValue(provider as never);
+        setProviderReplies(provider);
         goalRun = mcpSetTaskProgress(
           db,
           buildMcpSession(seeded, "coordinator", {
@@ -1904,27 +2399,28 @@ describe("exact Result publication outbox", () => {
           retryNotBefore: null,
         });
         expect(woken.availableAt.getTime()).toBeLessThanOrEqual(Date.now());
-        created = false;
-        // The owner settles between the handler's first read and its locked wait decision:
-        // the locked recheck sees the settlement and publication proceeds instead of waiting.
+        // A stale pre-lock owner observation must not defer an already settled goal.
         const ownerRead = vi
           .spyOn(goalPublicationOwner, "loadGoalPublicationOwner")
           .mockResolvedValueOnce({ id: goalEffect.id, state: "leased" });
-        const lookupsBefore = provider.findPullRequests.mock.calls.length;
-        expect(await runPublication(db, seeded.taskId)).toEqual({ outcome: "retry_scheduled" });
-        expect(ownerRead).toHaveBeenCalledTimes(2);
-        ownerRead.mockRestore();
-        expect(provider.findPullRequests.mock.calls.length).toBeGreaterThan(lookupsBefore);
-        expect((await effect(db, seeded.taskId)).lastError).not.toBe(
-          "waiting for the goal publication owner",
-        );
+        try {
+          expect(await runPublication(db, seeded.taskId)).toEqual({ outcome: "settled" });
+          expect(
+            ownerRead.mock.calls
+              .slice(1)
+              .some(
+                ([tx, taskId, cycle]) =>
+                  !("$client" in tx) &&
+                  taskId === seeded.taskId &&
+                  cycle === goalEffect.originCycle,
+              ),
+          ).toBe(true);
+        } finally {
+          ownerRead.mockRestore();
+        }
+        expect(provider.findPullRequests).toHaveBeenCalledOnce();
         expect(provider.createPullRequest).toHaveBeenCalledOnce();
-        created = true;
-        expect(await runPublication(db, seeded.taskId)).toEqual({ outcome: "settled" });
-        expect(provider.createPullRequest).toHaveBeenCalledOnce();
-        expect(provider.updatePullRequest).toHaveBeenCalledOnce();
-        expect(provider.updatePullRequest.mock.calls[0]?.[0]).toEqual({ number: 1 });
-        expect(provider.updatePullRequest.mock.calls[0]?.[1].body).toContain("Exact code Result");
+        expect(provider.updatePullRequest).not.toHaveBeenCalled();
         if (originOnlyRouting)
           expect(provider.createPullRequest.mock.calls[0]?.[0].title).toContain(
             "PRIVATE GOAL TITLE",
@@ -1961,7 +2457,7 @@ describe("exact Result publication outbox", () => {
     const cache = new Map<string, { body: string; rejection: string | null }>();
     const sentIds: string[] = [];
     let executions = 0;
-    vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+    mockRuntime(async (...args) => {
       const id = args[4];
       if (!id || args[1].type !== "GitPush") throw new Error("expected durable GitPush");
       const dispatchState = { sent: false };
@@ -1996,6 +2492,8 @@ describe("exact Result publication outbox", () => {
       // CAS, so a cached re-ACK reports again without effect.
       await settleGitPush(getDb(), {
         pushId: id,
+        runtimeId: args[0],
+        authenticatedReport: { branch: args[1].branch },
         outcome: { state: "succeeded", headSha },
       });
       return {
@@ -2009,55 +2507,121 @@ describe("exact Result publication outbox", () => {
     return { sentIds, executions: () => executions };
   }
 
-  it.each(["idle_ttl", "dormancy_park", "respawned"])(
-    "publishes through the task pin after %s",
+  it.each(["idle_ttl", "dormancy_park", "respawned", "no exit", "mismatched exit"] as const)(
+    "requires exact parked checkout evidence for Result publication after %s",
     async (reason) => {
       const { db, pglite, seeded, headSha } = await fixture(2201);
       try {
         await attachRuntime(db, seeded);
-        const result = await submit(db, seeded, "parked-publication");
-        const [coordinator] = await db
-          .select()
-          .from(agents)
-          .where(eq(agents.id, seeded.coordinator.id));
-        if (!coordinator?.runtimeId) throw new Error("coordinator runtime missing");
+        const [agent] = await db.select().from(agents).where(eq(agents.id, seeded.coordinator.id));
+        const coordinator = must(agent, "coordinator");
+        const identity = {
+          agentId: coordinator.id,
+          runtimeId: must(coordinator.runtimeId, "coordinator runtime"),
+          executionGeneration: coordinator.executionGeneration,
+          spawnIncarnationId: crypto.randomUUID(),
+        };
+        async function append(payload: AgentLifecycleEventPayload) {
+          const [current] = await db.select().from(agents).where(eq(agents.id, identity.agentId));
+          const applied = await db.transaction((tx) =>
+            appendAndProjectAgentLifecycle(tx, {
+              taskId: seeded.taskId,
+              agentId: identity.agentId,
+              previousLifecycleEventId: current?.lastLifecycleEventId ?? null,
+              dedupeKey: ulid(),
+              source: "system",
+              payload,
+            }),
+          );
+          expect(applied.applied).toBe(true);
+        }
+        await db
+          .update(agents)
+          .set({ state: "unknown", turnIncarnationId: null, pid: null })
+          .where(eq(agents.id, identity.agentId));
+        await append({ type: "AgentLifecycleSpawnRequested", ...identity });
+        await append({ type: "AgentLifecycleSpawned", ...identity, pid: 123, turnEpoch: 1 });
         await db
           .update(tasks)
-          .set({ runtimeId: coordinator.runtimeId })
+          .set({ runtimeId: identity.runtimeId })
           .where(eq(tasks.id, seeded.taskId));
+        const result = await submit(db, seeded, "parked-publication");
+        const stopReason = reason === "dormancy_park" ? reason : "idle_ttl";
+        await append({ type: "AgentLifecycleStopRequested", ...identity, reason: stopReason });
+        await db
+          .update(agents)
+          .set({ intentionalStopAt: new Date(), stopReason })
+          .where(eq(agents.id, identity.agentId));
+        if (reason !== "no exit")
+          await append({
+            type: "AgentLifecycleExited",
+            ...identity,
+            exitCode: 0,
+            signal: null,
+            reason: "stopped",
+          });
         await db
           .update(agents)
           .set({
-            state: reason === "respawned" ? "working" : "idle",
-            intentionalStopAt: reason === "respawned" ? null : new Date(),
-            stopReason: reason === "respawned" ? null : reason,
-            runtimeId: reason === "respawned" ? coordinator.runtimeId : null,
-            turnIncarnationId: reason === "respawned" ? crypto.randomUUID() : null,
+            runtimeId: null,
+            turnIncarnationId: null,
+            state: "unknown",
+            pid: null,
           })
-          .where(eq(agents.id, seeded.coordinator.id));
+          .where(eq(agents.id, identity.agentId));
+        let incarnation = identity.spawnIncarnationId;
+        if (reason === "respawned") {
+          incarnation = crypto.randomUUID();
+          const resumed = { ...identity, spawnIncarnationId: incarnation };
+          await append({ type: "AgentLifecycleSpawnRequested", ...resumed });
+          await append({ type: "AgentLifecycleSpawned", ...resumed, pid: 456, turnEpoch: 1 });
+          await db
+            .update(agents)
+            .set({ intentionalStopAt: null, stopReason: null })
+            .where(eq(agents.id, identity.agentId));
+        } else if (reason === "mismatched exit") {
+          const different = await createTestRuntime(db, { accountId: seeded.accountId });
+          const authority = registerStubRuntimeSocket(different.runtimeId);
+          publicationAuthorities.set(different.runtimeId, authority);
+          await connectTestRuntime(db, different.runtimeId, { session: authority });
+          await db
+            .update(tasks)
+            .set({ runtimeId: different.runtimeId })
+            .where(eq(tasks.id, seeded.taskId));
+        }
         const push = cachedPush(headSha);
-        providerForHead(headSha);
-        await expect(runPublication(db, seeded.taskId)).resolves.toEqual({ outcome: "settled" });
-        expect(push.executions()).toBe(1);
-        expect(sendRuntimeCommand).toHaveBeenLastCalledWith(
-          coordinator.runtimeId,
-          expect.objectContaining({
-            credentialExpiresAt: null,
+        const provider = providerForHead(headSha);
+        await runPublication(db, seeded.taskId);
+        const sends = vi
+          .mocked(sendRuntimeCommand)
+          .mock.calls.filter(([, command]) => command.type === "GitPush");
+        const view = await loadResultPublicationView(db, {
+          taskId: seeded.taskId,
+          attemptId: result.attemptId,
+        });
+        if (reason === "no exit" || reason === "mismatched exit") {
+          expect(sends).toHaveLength(0);
+          expect(await db.select().from(gitPushRequests)).toEqual([]);
+          expect(provider.createPullRequest).not.toHaveBeenCalled();
+          expect(view).toMatchObject({ designation: null });
+        } else {
+          expect(push.executions()).toBe(1);
+          expect(sends).toHaveLength(1);
+          expect(sends[0]?.[0]).toBe(identity.runtimeId);
+          expect(sends[0]?.[1]).toMatchObject({
             type: "GitPush",
             branch: "b1",
-          }),
-          30_000,
-          expect.anything(),
-          expect.any(String),
-          undefined,
-          expect.any(Function),
-        );
-        expect(
-          await loadResultPublicationView(db, {
-            taskId: seeded.taskId,
-            attemptId: result.attemptId,
-          }),
-        ).toMatchObject({ state: "designated" });
+            pinned: {
+              expectedExecutionGeneration: identity.executionGeneration,
+              expectedSpawnIncarnationId: incarnation,
+              worktreePath: coordinator.worktreePath,
+            },
+          });
+          expect(view).toMatchObject({
+            state: "designated",
+            designation: { submittedHeadSha: headSha },
+          });
+        }
       } finally {
         await destroyTestDatabase(pglite);
       }
@@ -2189,6 +2753,7 @@ describe("exact Result publication outbox", () => {
             spawnIncarnationId: stoppedIdentity.spawnIncarnationId,
           },
         });
+        let publishedIncarnation: string;
         if (reason === "idle_ttl") {
           expect(
             await db
@@ -2209,6 +2774,7 @@ describe("exact Result publication outbox", () => {
           await flushBackgroundWork();
           const resumedIdentity = { ...stoppedIdentity, spawnIncarnationId: crypto.randomUUID() };
           expect(resumedIdentity.spawnIncarnationId).not.toBe(stoppedIdentity.spawnIncarnationId);
+          publishedIncarnation = resumedIdentity.spawnIncarnationId;
           await append({ type: "AgentLifecycleSpawnRequested", ...resumedIdentity });
           await append({
             type: "AgentLifecycleSpawned",
@@ -2224,14 +2790,59 @@ describe("exact Result publication outbox", () => {
             (await db.select().from(agents).where(eq(agents.id, coordinator.id)))[0],
           ).toMatchObject({ turnIncarnationId: resumedIdentity.spawnIncarnationId, pid: 456 });
         } else {
-          // A parked process can lose its runtime row association. The task pin owns publication.
+          // PASS wakes the coordinator. A later reversible stop needs its own
+          // canonical checkout witness; the predecessor's exit cannot authorize it.
+          await flushBackgroundWork();
+          const resumedIdentity = { ...stoppedIdentity, spawnIncarnationId: crypto.randomUUID() };
+          await db
+            .update(agents)
+            .set({ state: "unknown", pid: null, turnIncarnationId: null })
+            .where(eq(agents.id, coordinator.id));
+          await append({ type: "AgentLifecycleSpawnRequested", ...resumedIdentity });
+          await append({
+            type: "AgentLifecycleSpawned",
+            ...resumedIdentity,
+            pid: 456,
+            turnEpoch: 0,
+          });
+          await append({ type: "AgentLifecycleStopRequested", ...resumedIdentity, reason });
+          await db
+            .update(agents)
+            .set({ intentionalStopAt: new Date(), stopReason: reason })
+            .where(eq(agents.id, coordinator.id));
+          await append({
+            type: "AgentLifecycleExited",
+            ...resumedIdentity,
+            exitCode: 0,
+            signal: null,
+            reason: "stopped",
+          });
           await db
             .update(agents)
             .set({ runtimeId: null, turnIncarnationId: null })
             .where(eq(agents.id, coordinator.id));
+          publishedIncarnation = resumedIdentity.spawnIncarnationId;
         }
 
         const [beforePublish] = await db.select().from(agents).where(eq(agents.id, coordinator.id));
+        if (reason === "dormancy_park") {
+          const [last] = await db
+            .select({ type: events.eventType })
+            .from(events)
+            .where(
+              eq(events.id, must(beforePublish?.lastLifecycleEventId, "last lifecycle event")),
+            );
+          expect(last?.type).toBe("AgentLifecycleExited");
+          expect(beforePublish).toMatchObject({
+            state: "unknown",
+            pid: null,
+            processUnconfirmedAt: null,
+            shutdownRequestedAt: null,
+            runtimeId: null,
+            turnIncarnationId: null,
+            stopReason: reason,
+          });
+        }
         vi.mocked(sendRuntimeCommand).mockClear();
         const push = cachedPush(headSha);
         const provider = providerForHead(headSha);
@@ -2239,8 +2850,11 @@ describe("exact Result publication outbox", () => {
           runEffectSweep(db, { kinds: ["result_publish"], effectIds: [armed.id] }),
         ).resolves.toMatchObject({ claimed: 1, completed: 1 });
         expect(push.executions()).toBe(1);
-        expect(sendRuntimeCommand).toHaveBeenCalledOnce();
-        const sent = vi.mocked(sendRuntimeCommand).mock.calls[0];
+        const pushes = vi
+          .mocked(sendRuntimeCommand)
+          .mock.calls.filter(([, command]) => command.type === "GitPush");
+        expect(pushes).toHaveLength(1);
+        const [sent] = pushes;
         if (!sent) throw new Error("GitPush dispatch missing");
         const [sentRuntime, command] = sent;
         expect(sentRuntime).toBe(runtimeId);
@@ -2249,8 +2863,12 @@ describe("exact Result publication outbox", () => {
           type: "GitPush",
           branch: "b1",
         });
-        expect(command).not.toHaveProperty("expectedExecutionGeneration");
-        expect(command).not.toHaveProperty("expectedSpawnIncarnationId");
+        expect(command).toMatchObject({
+          pinned: {
+            expectedExecutionGeneration: stoppedIdentity.executionGeneration,
+            expectedSpawnIncarnationId: publishedIncarnation,
+          },
+        });
         const pushed = await db
           .select()
           .from(artifacts)
@@ -2308,7 +2926,6 @@ describe("exact Result publication outbox", () => {
   it.each(["identity", "path", "transport", "unsafe", "conflict after probe"])(
     "refuses a converted checkout before committing a Result: %s",
     async (reason) => {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const { db, pglite, seeded } = await fixture(9997);
       try {
         const { a, b } = await pinConvertedTask(db, seeded);
@@ -2363,7 +2980,6 @@ describe("exact Result publication outbox", () => {
           await db.select().from(taskEffects).where(eq(taskEffects.effectKind, "result_publish")),
         ).toEqual([]);
       } finally {
-        vi.unstubAllEnvs();
         await destroyTestDatabase(pglite);
       }
     },
@@ -2430,7 +3046,6 @@ describe("exact Result publication outbox", () => {
     "pinned Result (%s) claims and retries the B code target independently of retained PR blocks",
     async (mode) => {
       const { db, pglite, seeded, headSha } = await fixture(9988);
-      const { insertProjectRemote } = await import("@/server/git/project-remotes");
       const { createGitPat } = await import("@/server/git/pat-lifecycle");
       const { gitTokenBinding, sshKeyBinding } = await import("@/lib/sealed-secret");
       try {
@@ -2445,19 +3060,8 @@ describe("exact Result publication outbox", () => {
           mode === "resume" || mode === "stale-renewal" ? origin + "/O/R.git" : repoUrl;
         const [agent] = await db.select().from(agents).where(eq(agents.id, seeded.coordinator.id));
         const runtimeId = must(agent?.runtimeId, "runtime");
-        const remote = await db.transaction((tx) =>
-          insertProjectRemote(tx, {
-            accountId,
-            projectId,
-            origin,
-            repoUrl,
-            gitProvider: "github",
-            state: "attached",
-            defaultBranch: "main",
-            forgeRepoId: "7",
-          }),
-        );
-        await db.update(tasks).set({ remoteId: remote.id, runtimeId }).where(eq(tasks.id, taskId));
+        const remote = seeded.remote;
+        await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, taskId));
         await db
           .update(agents)
           .set({
@@ -2474,11 +3078,13 @@ describe("exact Result publication outbox", () => {
             },
           })
           .where(eq(agents.id, seeded.coordinator.id));
-        await db
-          .update(projects)
-          .set({ repoUrl: origin + "/o/a", forgeRepoId: "8" })
-          .where(eq(projects.id, projectId));
-        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        const sibling = await attachFixtureRepository(db, seeded, {
+          repoUrl: origin + "/o/a",
+          forgeRepoId: "8",
+          name: "sibling",
+        });
+        await db.transaction((tx) => setDefaultProjectRemote(tx, sibling));
+        mockRuntime(async (...args) => {
           const command = args[1];
           if (command.type !== "ProviderOp" || command.op.type !== "verifyGitPatRepository")
             throw new Error(command.type);
@@ -2501,6 +3107,16 @@ describe("exact Result publication outbox", () => {
             },
           };
         });
+        // Keep one eligible credential for B as this test installs a new verified PAT.
+        await db
+          .update(accountIntegrations)
+          .set({ disabledAt: new Date(), disabledReason: "disconnected" })
+          .where(
+            and(
+              eq(accountIntegrations.accountId, accountId),
+              eq(accountIntegrations.provider, "git_pat"),
+            ),
+          );
         const pat = await createGitPat(db, {
           accountId,
           actorUserId: seeded.userId,
@@ -2555,7 +3171,7 @@ describe("exact Result publication outbox", () => {
         vi.mocked(sendRuntimeCommand).mockClear();
         const entered = Promise.withResolvers<boolean>();
         const release = Promise.withResolvers<boolean>();
-        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        mockRuntime(async (...args) => {
           const command = args[1];
           await args[6]?.(() => undefined);
           if (command.type === "RefuseGitPushCredentialRenewal")
@@ -2618,7 +3234,7 @@ describe("exact Result publication outbox", () => {
             await db
               .update(projectGitRemotes)
               .set({ defaultBranch: "stable/v2" })
-              .where(eq(projectGitRemotes.id, remote.id));
+              .where(eq(projectGitRemotes.id, remote.remoteId));
           await db
             .update(externalFailureCauses)
             .set({ failureRevision: 1 })
@@ -2632,7 +3248,7 @@ describe("exact Result publication outbox", () => {
           if (!frozen) throw new Error("Missing frozen Result push");
           if (mode === "takeover-lost") {
             const capture = await capturePushWithoutAck(runtimeId);
-            vi.mocked(sendRuntimeCommand).mockImplementation(capture.send);
+            mockRuntime(capture.send);
             await runPublication(db, taskId);
             await runPublication(db, taskId);
             expect(await db.select().from(gitPushRequests)).toMatchObject([
@@ -2926,7 +3542,7 @@ describe("exact Result publication outbox", () => {
         await runPublication(db, taskId);
         expect(sendRuntimeCommand).toHaveBeenCalledTimes(2);
         expect(await db.select().from(externalFailureBlockedWork)).toEqual(links);
-        expect(createGitProviderForProject).not.toHaveBeenCalled();
+        expect(providerSends).not.toHaveBeenCalled();
       } finally {
         await destroyTestDatabase(pglite);
       }
@@ -2934,19 +3550,23 @@ describe("exact Result publication outbox", () => {
   );
 
   it("settles a blocked pending publication sibling with its lifecycle failure and no provider send", async () => {
-    const { db, pglite, seeded } = await fixture(9901);
+    const { db, pglite, seeded, headSha } = await fixture(9901);
     try {
+      await attachRuntime(db, seeded);
       const result = await submit(db, seeded, "external-blocked-publication");
+      const push = cachedPush(headSha);
+      const provider = providerForHead(headSha);
       const pending = await effect(db, seeded.taskId);
-      const admission = must(
-        await db.transaction((tx) => prepareExternalEffectAdmission(tx, pending, new Date())),
-        "admission",
-      );
+      const admission = await exactCauseAdmission(db, seeded, pending, "findPullRequests");
       // Another logical unit of this same repository operation discovers the access refusal.
       await recordExternalFailure(
         db,
         externalFailureReport(admission, new GitProviderError("private", 403, "forbidden")),
       );
+      await runPublication(db, seeded.taskId);
+      expect(push.executions()).toBe(1);
+      expect(provider.findPullRequests).not.toHaveBeenCalled();
+      expect(provider.createPullRequest).not.toHaveBeenCalled();
       expect(await effect(db, seeded.taskId)).toMatchObject({
         state: "dead",
         retryLastError: "external_cause_blocked",
@@ -2960,7 +3580,7 @@ describe("exact Result publication outbox", () => {
       expect(failed).toHaveLength(1);
       expect(failed[0]?.payload).toMatchObject({
         attemptId: pending.target,
-        reason: "External repository access is blocked; update credentials or Retry",
+        reason: "External failure cause is blocked",
       });
       expect(
         await loadResultPublicationView(db, { taskId: seeded.taskId, attemptId: result.attemptId }),
@@ -2980,10 +3600,10 @@ describe("exact Result publication outbox", () => {
       ).resolves.toMatchObject({ status: "blocked", replayed: true });
       expect(await effect(db, seeded.taskId)).toEqual(blocked);
       vi.mocked(sendRuntimeCommand).mockClear();
-      vi.mocked(createGitProviderForProject).mockClear();
+      providerSends.mockClear();
       await runEffectSweep(db, { kinds: ["result_publish"], effectIds: [pending.id] });
       expect(sendRuntimeCommand).not.toHaveBeenCalled();
-      expect(createGitProviderForProject).not.toHaveBeenCalled();
+      expect(providerSends).not.toHaveBeenCalled();
       expect(
         await db
           .select()
@@ -3085,7 +3705,7 @@ describe("exact Result publication outbox", () => {
     }
   });
 
-  it("adopts the exact PR another creator opened when the provider refuses a duplicate", async () => {
+  it("refuses to designate another creator’s PR after a duplicate CREATE refusal", async () => {
     const { db, pglite, seeded, headSha } = await fixture(9903);
     try {
       await attachRuntime(db, seeded);
@@ -3111,24 +3731,30 @@ describe("exact Result publication outbox", () => {
         },
       ]);
       provider.createPullRequest.mockRejectedValueOnce(
-        new GitProviderError(
-          "Another open merge request already exists for this source branch",
-          409,
-          "conflict",
-        ),
+        new GitProviderError("Another open request already exists", 422, "create_refused", {
+          mutationUnsent: true,
+        }),
       );
       await runPublication(db, seeded.taskId);
-      expect(await effect(db, seeded.taskId)).toMatchObject({ state: "succeeded" });
-      expect(provider.createPullRequest).toHaveBeenCalledTimes(1);
+      expect((await createJournal(db, seeded.taskId))[0]?.prEvidence?.knownUnsent).toBe(true);
+      await retryResultPublication(db, {
+        taskId: seeded.taskId,
+        projectId: seeded.projectId,
+        resultId: result.resultId,
+        attemptId: result.attemptId,
+      });
+      await runPublication(db, seeded.taskId);
+      expect(provider.findPullRequests).toHaveBeenCalledTimes(2);
+      expect(provider.createPullRequest).toHaveBeenCalledOnce();
       expect(
         await loadResultPublicationView(db, { taskId: seeded.taskId, attemptId: result.attemptId }),
-      ).toMatchObject({ state: "designated" });
+      ).toMatchObject({ state: "failed", designation: null });
       expect(
         await db
           .select({ prNumber: artifacts.prNumber })
           .from(artifacts)
           .where(and(eq(artifacts.taskId, seeded.taskId), eq(artifacts.type, "pr"))),
-      ).toEqual([{ prNumber: 96 }]);
+      ).toEqual([]);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -3143,6 +3769,7 @@ describe("exact Result publication outbox", () => {
       const provider = providerForHead(headSha);
       provider.createPullRequest.mockRejectedValueOnce(
         new GitProviderError("unselected error", 422, "invalid", {
+          mutationUnsent: true,
           publicCode: "provider_validation",
           wireProvider: "github",
           wireDetail: {
@@ -3286,44 +3913,18 @@ describe("exact Result publication outbox", () => {
     try {
       await attachRuntime(db, seeded);
       await submit(db, seeded, "phantom-push-cause");
-      await seedTestUserCredentialFence(db, seeded.userId);
-      const [link] = await db
-        .update(credentialAccounts)
-        .set({ forgeLogin: "creator" })
-        .where(eq(credentialAccounts.id, "link"))
-        .returning();
-      const userFence = userCredentialFence(must(link, "linked creator"));
-      const original = await resolveGitCredential(db, {
-        projectId: seeded.projectId,
-        op: "push",
-        actor: null,
-      });
-      setGitCredentialResolverForTests(() =>
-        Promise.resolve({ ...original, userFence, principal: "user:link" as const }),
+      const original = (await prepareCredential(db, seeded.remote, "push")).credential;
+      const linkedWriter = await fixtureLinkedCredential(db, seeded);
+      mockPushIssuance(seeded, () => Promise.resolve(linkedWriter));
+      const key = must(resolvedCredentialIdentity(original), "project credential key").key;
+      expect(key).not.toMatch(/^user:/);
+      const phantomId = await reservePushCause(
+        db,
+        seeded,
+        key,
+        new Date(Date.now() - 25 * 3600000),
+        0,
       );
-      const pending = await effect(db, seeded.taskId);
-      const [automation] = (
-        await db.execute<{
-          account_id: string;
-          system: "github";
-          scope_key: string;
-          credential_key: string;
-        }>(externalEffectKeysSql(sql`${pending.id}`, "findPullRequests"))
-      ).rows;
-      const key = must(automation, "project credential key");
-      expect(key.credential_key).not.toMatch(/^user:/);
-      const phantomId = ulid();
-      await db.insert(externalFailureCauses).values({
-        id: phantomId,
-        accountId: key.account_id,
-        system: key.system,
-        scopeKey: key.scope_key,
-        workKind: "forge_publish:push",
-        credentialKey: key.credential_key,
-        firstFailedAt: new Date(Date.now() - 25 * 3600000),
-        failureCount: 0,
-        disposition: "transient",
-      });
       const [phantom] = await db
         .select()
         .from(externalFailureCauses)
@@ -3372,22 +3973,9 @@ describe("exact Result publication outbox", () => {
           attemptId: result.attemptId,
         }),
       ).toMatchObject({ status: "queued", replayed: false });
-      // The stubbed first admission lets the expired clock reach the exhaustion
-      // pass, whose own admission clears it, so the pass must not dead-settle.
-      await db
-        .update(taskEffects)
-        .set({ ...expired, state: "pending", availableAt: new Date(0) })
-        .where(eq(taskEffects.id, row.id));
       const push = cachedPush(headSha);
       providerForHead(headSha);
-      const admission = vi
-        .spyOn(effectAdmission, "prepareExternalEffectAdmission")
-        .mockResolvedValueOnce(null);
-      try {
-        await runPublication(db, seeded.taskId);
-      } finally {
-        admission.mockRestore();
-      }
+      await runPublication(db, seeded.taskId);
       expect(await effect(db, seeded.taskId)).toMatchObject({ id: row.id, state: "succeeded" });
       expect(push.executions()).toBe(1);
       expect(await db.select().from(externalFailureCauses)).toEqual([]);
@@ -3400,7 +3988,7 @@ describe("exact Result publication outbox", () => {
     /** A runtime that ACKs every command and records its type; `onStart` runs before a GitPush ACK. */
     function pushRuntime(onStart?: (pushId: string) => Promise<void>) {
       const sent: string[] = [];
-      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      mockRuntime(async (...args) => {
         const id = args[4];
         await args[6]?.(() => undefined);
         sent.push(args[1].type);
@@ -3417,10 +4005,7 @@ describe("exact Result publication outbox", () => {
     }
 
     const failPush = (pushId: string, error = "remote hung up") =>
-      settleGitPush(getDb(), {
-        pushId,
-        outcome: { state: "failed", error, errorClass: "transient" },
-      });
+      reportPushOutcome(getDb(), pushId, { state: "failed", error, errorClass: "transient" });
 
     async function pushRow(db: AppDb, taskId: string) {
       const [row] = await db
@@ -3440,9 +4025,9 @@ describe("exact Result publication outbox", () => {
     }
 
     /** The project automation credential, which every push in this suite resolves. */
-    async function automationPush(db: AppDb, projectId: string) {
-      const credential = await resolveGitCredential(db, { projectId, op: "push", actor: null });
-      setGitCredentialResolverForTests(() => Promise.resolve(credential));
+    async function automationPush(db: AppDb, seeded: Awaited<ReturnType<typeof scaffoldTask>>) {
+      const { credential } = await prepareCredential(db, seeded.remote, "push");
+      mockPushIssuance(seeded, (current) => Promise.resolve(current));
       return must(resolvedCredentialIdentity(credential), "automation identity");
     }
 
@@ -3454,32 +4039,6 @@ describe("exact Result publication outbox", () => {
         .where(eq(credentialAccounts.id, "link"));
     }
 
-    async function seedPushCause(
-      db: AppDb,
-      effectId: string,
-      credentialKey: string,
-      firstFailedAt: Date,
-    ) {
-      const [key] = (
-        await db.execute<{ account_id: string; system: "github"; scope_key: string }>(
-          externalEffectKeysSql(sql`${effectId}`, "findPullRequests"),
-        )
-      ).rows;
-      const id = ulid();
-      await db.insert(externalFailureCauses).values({
-        id,
-        accountId: must(key, "cause key").account_id,
-        system: must(key, "cause key").system,
-        scopeKey: must(key, "cause key").scope_key,
-        workKind: "forge_publish:push",
-        credentialKey,
-        firstFailedAt,
-        failureCount: 1,
-        disposition: "transient",
-      });
-      return id;
-    }
-
     const dayAgo = () => new Date(Date.now() - 25 * 3600000);
 
     /** Replace the project token, so live selection names a different credential. */
@@ -3487,9 +4046,11 @@ describe("exact Result publication outbox", () => {
       db: AppDb,
       seeded: Awaited<ReturnType<typeof scaffoldTask>>,
     ) {
+      const { anchor } = await prepareCredential(db, seeded.remote, "push");
       await db
-        .delete(secrets)
-        .where(and(eq(secrets.scope, "project"), eq(secrets.scopeId, seeded.projectId)));
+        .update(accountIntegrations)
+        .set({ disabledAt: new Date(), disabledReason: "disconnected" })
+        .where(eq(accountIntegrations.id, anchor.integrationId));
       await seedProjectGitToken(db, {
         accountId: seeded.accountId,
         projectId: seeded.projectId,
@@ -3498,19 +4059,29 @@ describe("exact Result publication outbox", () => {
     }
 
     it.each(["linked before the push", "linked after the push"] as const)(
-      "charges an automation push failure to its frozen credential, never the creator's link (%s)",
+      "fences push attribution to the selected writer (%s)",
       async (when) => {
         const { db, pglite, seeded, headSha } = await fixture(2349);
         try {
           await attachRuntime(db, seeded);
           await submit(db, seeded, "exact-push-charge");
           if (when === "linked before the push") await linkCreator(db, seeded.userId);
-          const automation = await automationPush(db, seeded.projectId);
-          pushRuntime();
+          const automation = await automationPush(db, seeded);
+          const sent = pushRuntime();
           providerForHead(headSha);
           await runPublication(db, seeded.taskId);
+          if (when === "linked before the push") {
+            expect(sent).not.toContain("GitPush");
+            expect(await pushCauses(db)).toEqual([]);
+            expect(await pushRow(db, seeded.taskId)).toMatchObject({
+              state: "failed",
+              credentialIdentity: null,
+              sendAttempts: 0,
+            });
+            return;
+          }
           expect((await pushRow(db, seeded.taskId)).credentialIdentity).toEqual(automation);
-          if (when === "linked after the push") await linkCreator(db, seeded.userId);
+          await linkCreator(db, seeded.userId);
           await failPush((await pushRow(db, seeded.taskId)).id);
           await runPublication(db, seeded.taskId);
           expect(await pushCauses(db)).toEqual([
@@ -3527,22 +4098,20 @@ describe("exact Result publication outbox", () => {
       try {
         await attachRuntime(db, seeded);
         await submit(db, seeded, "switch-no-clear");
-        const frozen = await automationPush(db, seeded.projectId);
+        const frozen = await automationPush(db, seeded);
         pushRuntime();
         providerForHead(headSha);
         await runPublication(db, seeded.taskId);
         await replaceProjectToken(db, seeded);
-        const pending = await effect(db, seeded.taskId);
-        const [replacement] = (
-          await db.execute<{ credential_key: string }>(
-            externalEffectKeysSql(sql`${pending.id}`, "findPullRequests"),
-          )
-        ).rows;
-        const selectedKey = must(replacement, "replacement key").credential_key;
+        const selectedCredential = (await prepareCredential(db, seeded.remote, "push")).credential;
+        const selectedKey = must(
+          resolvedCredentialIdentity(selectedCredential),
+          "replacement key",
+        ).key;
         expect(selectedKey).not.toBe(frozen.key);
-        const selected = await seedPushCause(
+        const selected = await reservePushCause(
           db,
-          pending.id,
+          seeded,
           selectedKey,
           new Date(Date.now() - 3600000),
         );
@@ -3550,10 +4119,7 @@ describe("exact Result publication outbox", () => {
           .select()
           .from(externalFailureCauses)
           .where(eq(externalFailureCauses.id, selected));
-        await settleGitPush(db, {
-          pushId: (await pushRow(db, seeded.taskId)).id,
-          outcome: { state: "succeeded", headSha },
-        });
+        await reportSuccessfulPush(db, (await pushRow(db, seeded.taskId)).id, headSha);
         await runPublication(db, seeded.taskId);
         expect(await effect(db, seeded.taskId)).toMatchObject({ state: "succeeded" });
         expect(
@@ -3574,7 +4140,7 @@ describe("exact Result publication outbox", () => {
         try {
           await attachRuntime(db, seeded);
           await submit(db, seeded, "undelivered-renewal");
-          const automation = await automationPush(db, seeded.projectId);
+          const automation = await automationPush(db, seeded);
           const timedOut = async (pushId: string) => {
             await db
               .update(gitPushRequests)
@@ -3602,13 +4168,8 @@ describe("exact Result publication outbox", () => {
       try {
         await attachRuntime(db, seeded);
         await submit(db, seeded, "pre-send-block");
-        const automation = await automationPush(db, seeded.projectId);
-        const cause = await seedPushCause(
-          db,
-          (await effect(db, seeded.taskId)).id,
-          automation.key,
-          dayAgo(),
-        );
+        const automation = await automationPush(db, seeded);
+        const cause = await reservePushCause(db, seeded, automation.key, dayAgo());
         const sent = pushRuntime();
         providerForHead(headSha);
         await runPublication(db, seeded.taskId);
@@ -3627,37 +4188,41 @@ describe("exact Result publication outbox", () => {
       }
     });
 
-    it("reconciles a counted push whose replay is blocked instead of dead-settling its owner", async () => {
+    it("reconciles a counted push when its frozen cause expires", async () => {
       const { db, pglite, seeded, headSha } = await fixture(2357);
       try {
         await attachRuntime(db, seeded);
         await submit(db, seeded, "counted-replay-block");
-        const automation = await automationPush(db, seeded.projectId);
+        const automation = await automationPush(db, seeded);
+        const cause = await reservePushCause(
+          db,
+          seeded,
+          automation.key,
+          new Date(Date.now() - 3_600_000),
+        );
         const sent = pushRuntime();
         providerForHead(headSha);
         await runPublication(db, seeded.taskId);
         const pushed = await pushRow(db, seeded.taskId);
         expect(pushed.sendAttempts).toBe(1);
-        // The start ACK was lost: the counted row is driven again.
+        // Only the counted dispatch persisted when the first worker stopped.
         await db
           .update(gitPushRequests)
           .set({ state: "dispatching" })
           .where(eq(gitPushRequests.id, pushed.id));
-        const cause = await seedPushCause(
-          db,
-          (await effect(db, seeded.taskId)).id,
-          automation.key,
-          dayAgo(),
-        );
+        await db
+          .update(externalFailureCauses)
+          .set({ firstFailedAt: dayAgo() })
+          .where(eq(externalFailureCauses.id, cause));
         await runPublication(db, seeded.taskId);
         expect(sent.filter((type) => type === "GitPush")).toHaveLength(1);
         expect(await pushRow(db, seeded.taskId)).toMatchObject({
-          state: "awaiting_result",
+          state: "dispatching",
           sendAttempts: 1,
         });
         expect((await effect(db, seeded.taskId)).state).not.toBe("dead");
         expect(await db.select().from(externalFailureBlockedWork)).toEqual([]);
-        await settleGitPush(db, { pushId: pushed.id, outcome: { state: "succeeded", headSha } });
+        await reportSuccessfulPush(db, pushed.id, headSha);
         await runPublication(db, seeded.taskId);
         expect(await effect(db, seeded.taskId)).toMatchObject({ state: "succeeded" });
         expect(
@@ -3671,30 +4236,41 @@ describe("exact Result publication outbox", () => {
     });
 
     it.each(["failed", "succeeded"] as const)(
-      "neither charges nor clears a push credential selection dropped within the same lease (%s)",
+      "settles only the frozen push cause when a new writer takes over in the same lease (%s)",
       async (outcome) => {
         const { db, pglite, seeded, headSha } = await fixture(2358);
         try {
           await attachRuntime(db, seeded);
           await submit(db, seeded, `same-lease-switch-${outcome}`);
-          const automation = await automationPush(db, seeded.projectId);
-          const cause = await seedPushCause(
+          const automation = await automationPush(db, seeded);
+          const cause = await reservePushCause(
             db,
-            (await effect(db, seeded.taskId)).id,
+            seeded,
             automation.key,
             new Date(Date.now() - 3600000),
           );
+          let replacementKey: string | undefined;
           pushRuntime(async (pushId) => {
             await replaceProjectToken(db, seeded);
+            const { credential } = await prepareCredential(db, seeded.remote, "push");
+            replacementKey = must(resolvedCredentialIdentity(credential), "selected successor").key;
+            expect(replacementKey).not.toBe(automation.key);
+            await reservePushCause(db, seeded, replacementKey, dayAgo(), 3);
             if (outcome === "failed") await failPush(pushId);
-            else await settleGitPush(db, { pushId, outcome: { state: "succeeded", headSha } });
+            else await reportSuccessfulPush(db, pushId, headSha);
           });
           providerForHead(headSha);
           await runPublication(db, seeded.taskId);
           expect((await pushRow(db, seeded.taskId)).state).toBe(outcome);
-          expect(await pushCauses(db)).toEqual([
-            expect.objectContaining({ id: cause, failureCount: 1 }),
-          ]);
+          const causes = await pushCauses(db);
+          expect(causes).toHaveLength(2);
+          expect(causes.find(({ id }) => id === cause)).toMatchObject({
+            credentialKey: automation.key,
+            failureCount: outcome === "failed" ? 2 : 0,
+          });
+          expect(
+            causes.find(({ credentialKey }) => credentialKey === replacementKey),
+          ).toMatchObject({ failureCount: 3, blockedAt: null, failureRevision: 0 });
         } finally {
           await destroyTestDatabase(pglite);
         }
@@ -3708,8 +4284,8 @@ describe("exact Result publication outbox", () => {
         try {
           await attachRuntime(db, seeded);
           await submit(db, seeded, `no-job-${failure}`);
-          await automationPush(db, seeded.projectId);
-          vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+          await automationPush(db, seeded);
+          mockRuntime(async (...args) => {
             if (args[1].type !== "GitPush") throw new Error(`unexpected ${args[1].type}`);
             if (failure === "not dispatched")
               throw new CommandNotDispatchedError("runtime socket closed");
@@ -3734,7 +4310,7 @@ describe("exact Result publication outbox", () => {
       try {
         await attachRuntime(db, seeded);
         await submit(db, seeded, "preparation-failure");
-        setGitCredentialResolverForTests(() =>
+        mockPushIssuance(seeded, () =>
           Promise.reject(new GitProviderError("installation token unavailable", 503)),
         );
         const sent = pushRuntime();
@@ -3756,8 +4332,8 @@ describe("exact Result publication outbox", () => {
       try {
         await attachRuntime(db, seeded);
         await submit(db, seeded, "stale-no-send");
-        await automationPush(db, seeded.projectId);
-        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        await automationPush(db, seeded);
+        mockRuntime(async (...args) => {
           if (args[1].type !== "GitPush") throw new Error(`unexpected ${args[1].type}`);
           // A competing driver's send was ACKed while this attempt lost its socket.
           await db
@@ -3777,32 +4353,49 @@ describe("exact Result publication outbox", () => {
       }
     });
 
-    it("neither charges nor clears a still-stored PAT once a covering App took over selection", async () => {
+    it("never charges the covering App for failure of an earlier PAT push", async () => {
       const { db, pglite, seeded, headSha } = await fixture(2360);
       try {
         await attachRuntime(db, seeded);
         await submit(db, seeded, "pat-to-app");
-        const pat = await automationPush(db, seeded.projectId);
+        const pat = await automationPush(db, seeded);
         expect(pat.key).toMatch(/^pat:/);
         pushRuntime();
         providerForHead(headSha);
         await runPublication(db, seeded.taskId);
-        await installFakeCoverage(db);
-        const integrationId = await seedFakeIntegration(db, { accountId: seeded.accountId });
-        const [project] = await db
-          .select({ repoUrl: projects.repoUrl })
-          .from(projects)
-          .where(eq(projects.id, seeded.projectId));
-        await coverRepository(db, {
-          integrationId,
-          accountId: seeded.accountId,
-          repoUrl: must(project?.repoUrl, "repo url"),
+        stubFakeGithubAppEnv(vi.stubEnv);
+        const github = createFakeGithubApp();
+        github.install(42, { login: "o", repos: [{ id: 7, fullName: "o/r" }] });
+        github.setIntercept((request) =>
+          Promise.resolve(
+            request.path === "/app/installations/42"
+              ? Response.json({
+                  id: 42,
+                  account: { login: "o", type: "Organization" },
+                  target_type: "Organization",
+                  repository_selection: "all",
+                  suspended_at: null,
+                  permissions: { contents: "write", workflows: "write", metadata: "read" },
+                })
+              : undefined,
+          ),
+        );
+        const bound = await syncInstallation(db, {
+          installationId: 42,
+          trigger: "bind",
+          bind: { accountId: seeded.accountId, userId: seeded.userId },
+          github: github.deps,
         });
+        expect(bound.kind).toBe("bound");
+        expect((await requireRemoteSelection(db, seeded.remote, "automation")).anchor.kind).toBe(
+          "github_app",
+        );
         await failPush((await pushRow(db, seeded.taskId)).id);
         await runPublication(db, seeded.taskId);
-        expect(await pushCauses(db)).toEqual([]);
+        expect(await pushCauses(db)).toEqual([
+          expect.objectContaining({ credentialKey: pat.key, failureCount: 1 }),
+        ]);
       } finally {
-        uninstallFakeCoverage();
         await destroyTestDatabase(pglite);
       }
     });
@@ -3812,9 +4405,9 @@ describe("exact Result publication outbox", () => {
       try {
         await attachRuntime(db, seeded);
         await submit(db, seeded, "refunded-block");
-        const automation = await automationPush(db, seeded.projectId);
+        const automation = await automationPush(db, seeded);
         let sends = 0;
-        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        mockRuntime(async (...args) => {
           await args[6]?.(() => undefined);
           sends += 1;
           throw new UnsentDispatchContentionError("push dispatch fence", "55P03");
@@ -3828,7 +4421,7 @@ describe("exact Result publication outbox", () => {
         });
         expect((await pushRow(db, seeded.taskId)).command).not.toBeNull();
         await replaceProjectToken(db, seeded);
-        await seedPushCause(db, (await effect(db, seeded.taskId)).id, automation.key, dayAgo());
+        await reservePushCause(db, seeded, automation.key, dayAgo());
         await runPublication(db, seeded.taskId);
         expect(sends).toBe(1);
         expect(await pushRow(db, seeded.taskId)).toMatchObject({
@@ -3845,20 +4438,21 @@ describe("exact Result publication outbox", () => {
       try {
         await attachRuntime(db, seeded);
         await submit(db, seeded, "expired-own-cause");
-        const automation = await automationPush(db, seeded.projectId);
+        const automation = await automationPush(db, seeded);
+        const cause = await reservePushCause(
+          db,
+          seeded,
+          automation.key,
+          new Date(Date.now() - 3_600_000),
+        );
         pushRuntime();
         const provider = providerForHead(headSha);
         await runPublication(db, seeded.taskId);
-        const cause = await seedPushCause(
-          db,
-          (await effect(db, seeded.taskId)).id,
-          automation.key,
-          dayAgo(),
-        );
-        await settleGitPush(db, {
-          pushId: (await pushRow(db, seeded.taskId)).id,
-          outcome: { state: "succeeded", headSha },
-        });
+        await db
+          .update(externalFailureCauses)
+          .set({ firstFailedAt: dayAgo() })
+          .where(eq(externalFailureCauses.id, cause));
+        await reportSuccessfulPush(db, (await pushRow(db, seeded.taskId)).id, headSha);
         await runPublication(db, seeded.taskId);
         expect(await effect(db, seeded.taskId)).toMatchObject({ state: "succeeded" });
         expect(provider.createPullRequest).toHaveBeenCalledOnce();
@@ -3877,7 +4471,7 @@ describe("exact Result publication outbox", () => {
       try {
         await attachRuntime(db, seeded);
         await submit(db, seeded, "renewal-gate");
-        const automation = await automationPush(db, seeded.projectId);
+        const automation = await automationPush(db, seeded);
         const sent = pushRuntime();
         providerForHead(headSha);
         await runPublication(db, seeded.taskId);
@@ -3905,7 +4499,7 @@ describe("exact Result publication outbox", () => {
         });
         expect(delivered.renewalDeliveredAt).toBeInstanceOf(Date);
         expect(sent.filter((type) => type === "RenewGitPushCredential")).toHaveLength(1);
-        await seedPushCause(db, (await effect(db, seeded.taskId)).id, automation.key, dayAgo());
+        await reservePushCause(db, seeded, automation.key, dayAgo());
         expect(await renew()).toMatchObject({ renewalDeliveredAt: null });
         expect(sent.filter((type) => type === "RenewGitPushCredential")).toHaveLength(1);
         expect(sent).toContain("RefuseGitPushCredentialRenewal");
@@ -3919,7 +4513,7 @@ describe("exact Result publication outbox", () => {
       try {
         await attachRuntime(db, seeded);
         await submit(db, seeded, "stored-renewal-gate");
-        const automation = await automationPush(db, seeded.projectId);
+        const automation = await automationPush(db, seeded);
         const sent = pushRuntime();
         providerForHead(headSha);
         await runPublication(db, seeded.taskId);
@@ -3931,13 +4525,13 @@ describe("exact Result publication outbox", () => {
           Promise.reject(new CommandAckRejectedError(args[4] ?? "renewal", "runtime busy")),
         );
         await expect(sendGitPushCredentialRenewal(db, input)).rejects.toThrow("runtime busy");
-        if (ack) vi.mocked(sendRuntimeCommand).mockImplementation(ack);
+        if (ack) mockRuntime(ack);
         expect(await pushRow(db, seeded.taskId)).toMatchObject({
           renewalCredentialIdentity: automation,
           renewalDeliveredAt: null,
         });
         await replaceProjectToken(db, seeded);
-        await seedPushCause(db, (await effect(db, seeded.taskId)).id, automation.key, dayAgo());
+        await reservePushCause(db, seeded, automation.key, dayAgo());
         await sendGitPushCredentialRenewal(db, input);
         expect(sent).not.toContain("RenewGitPushCredential");
         expect(sent).toContain("RefuseGitPushCredentialRenewal");
@@ -3975,32 +4569,34 @@ describe("exact Result publication outbox", () => {
     }
   });
 
-  it("reconciles an exhausted ambiguous create after its external cause clears without another create", async () => {
+  it("reconciles an exhausted ambiguous create after its exact recovery cause clears", async () => {
     const { db, pglite, seeded, headSha } = await fixture(9913);
     try {
       await attachRuntime(db, seeded);
       const result = await submit(db, seeded, "cleared-create-publication");
-      cachedPush(headSha);
+      const push = cachedPush(headSha);
       const provider = providerForHead(headSha);
+      let body = "";
+      provider.createPullRequest.mockImplementationOnce((input) => {
+        body = input.body ?? "";
+        return Promise.reject(new Error("Response lost after CREATE"));
+      });
+      await runPublication(db, seeded.taskId);
+      const [journal] = await createJournal(db, seeded.taskId);
+      const proof = must(journal?.prEvidence, "possible CREATE");
+      expect(journal?.ownerKey).toBe(pinnedKey("possible", must(journal, "journal").id));
       const row = await effect(db, seeded.taskId);
-      const admission = must(
-        await db.transaction((tx) => prepareExternalEffectAdmission(tx, row, new Date())),
-        "admission",
-      );
+      const admission = await exactCauseAdmission(db, seeded, row, "findPullRequests");
       await recordExternalFailure(
         db,
         externalFailureReport(admission, new GitProviderError("private", 403, "forbidden")),
       );
-      const dispatchAt = new Date(Date.now() - 30000);
-      const until = new Date(Date.now() + 30000);
       await db
         .update(taskEffects)
         .set({
-          resultPublishStage: "create_dispatched",
-          resultPublishCallAttempts: 1,
-          resultPublishCallStartedAt: dispatchAt,
-          providerDispatchStartedAt: dispatchAt,
-          providerDispatchLeaseUntil: until,
+          state: "dead",
+          retryGaveUpAt: new Date(),
+          retryFirstFailedAt: new Date(0),
         })
         .where(eq(taskEffects.id, row.id));
       const input = {
@@ -4012,6 +4608,21 @@ describe("exact Result publication outbox", () => {
       const blocked = await effect(db, seeded.taskId);
       expect(await retryResultPublication(db, input)).toMatchObject({ status: "blocked" });
       expect(await effect(db, seeded.taskId)).toEqual(blocked);
+      const status = {
+        id: "provider-retry",
+        number: 95,
+        state: "open" as const,
+        headSha,
+        webUrl: "https://github.com/o/r/pull/95",
+        sourceRepositoryId: "7",
+        targetRepositoryId: "7",
+        headBranch: "b1",
+        targetBranch: "main",
+        mergeCommitSha: null,
+        mergeable: true,
+        mergedAt: null,
+      };
+      Object.assign(provider, recoveredRequest(status, body));
       await clearExternalFailureCauses(
         db,
         {
@@ -4023,23 +4634,21 @@ describe("exact Result publication outbox", () => {
       );
       const beforeView = await effect(db, seeded.taskId);
       const causesBeforeView = await db.select().from(externalFailureCauses);
-      expect(
-        await loadResultPublicationView(db, { taskId: seeded.taskId, attemptId: result.attemptId }),
-      ).toMatchObject({ retryable: true });
+      expect(await loadResultPublicationView(db, input)).toMatchObject({ retryable: true });
       expect(await effect(db, seeded.taskId)).toEqual(beforeView);
       expect(await db.select().from(externalFailureCauses)).toEqual(causesBeforeView);
       expect(await retryResultPublication(db, input)).toMatchObject({ status: "queued" });
-      expect(await effect(db, seeded.taskId)).toMatchObject({
-        resultPublishStage: "create_dispatched",
-        resultPublishCallAttempts: 1,
-        providerDispatchStartedAt: dispatchAt,
-        providerDispatchLeaseUntil: until,
-      });
+      expect(await createJournal(db, seeded.taskId)).toEqual([journal]);
+      await db
+        .update(forgeSelfOperations)
+        .set({ prEvidence: { ...proof, deadlineAt: new Date(0).toISOString() } })
+        .where(eq(forgeSelfOperations.id, journal?.id ?? ""));
       await runPublication(db, seeded.taskId);
-      expect(provider.createPullRequest).not.toHaveBeenCalled();
-      expect(await effect(db, seeded.taskId)).toMatchObject({
-        resultPublishStage: "ambiguous_reconciliation",
-        resultPublishCallAttempts: 1,
+      expect(provider.createPullRequest).toHaveBeenCalledOnce();
+      expect(push.executions()).toBe(1);
+      expect(await loadResultPublicationView(db, input)).toMatchObject({
+        state: "designated",
+        designation: { submittedHeadSha: headSha },
       });
     } finally {
       await destroyTestDatabase(pglite);
@@ -4047,40 +4656,45 @@ describe("exact Result publication outbox", () => {
   });
 
   it.each(["rejected", "timeout", "token rotation"] as const)(
-    "retries %s using the command cache contract",
+    "reconciles an exact push with %s without replaying a counted start",
     async (failure) => {
       const { db, pglite, seeded, headSha } = await fixture(2204);
       try {
         await attachRuntime(db, seeded);
         await submit(db, seeded, "cache-publication");
         const push = cachedPush(headSha, failure === "rejected" ? "rejected" : "timeout");
-        providerForHead(headSha);
+        const provider = providerForHead(headSha);
         await runPublication(db, seeded.taskId);
+        const [first] = await db.select().from(gitPushRequests);
         expect(await effect(db, seeded.taskId)).toMatchObject({
           resultPublishPushSequence: failure === "rejected" ? 1 : 0,
         });
-        if (failure === "token rotation") {
-          await seedProjectGitToken(db, {
-            accountId: seeded.accountId,
-            projectId: seeded.projectId,
-            plaintext: "rotated-token",
-          });
-        }
-        await expect(runPublication(db, seeded.taskId)).resolves.toEqual({ outcome: "settled" });
         if (failure === "rejected") {
-          expect(push.sentIds.at(-1)).not.toBe(push.sentIds[0]);
+          await expect(runPublication(db, seeded.taskId)).resolves.toEqual({ outcome: "settled" });
+          expect(push.sentIds).toHaveLength(2);
+          expect(push.sentIds[1]).not.toBe(push.sentIds[0]);
           expect(push.executions()).toBe(2);
         } else {
-          expect(new Set(push.sentIds).size).toBe(1);
-          expect(push.executions()).toBe(1);
           if (failure === "token rotation") {
-            const calls = vi
-              .mocked(sendRuntimeCommand)
-              .mock.calls.filter(([, command]) => command.type === "GitPush");
-            expect(calls).toHaveLength(2);
-            expect(calls[1]?.[1]).toEqual(calls[0]?.[1]);
+            await seedProjectGitToken(db, {
+              accountId: seeded.accountId,
+              projectId: seeded.projectId,
+              plaintext: "rotated-token",
+            });
           }
+          expect(await runPublication(db, seeded.taskId)).toEqual({ outcome: "retry_scheduled" });
+          expect(push.sentIds).toEqual([first?.id]);
+          expect(push.executions()).toBe(1);
+          expect(await db.select().from(gitPushRequests)).toMatchObject([
+            { id: first?.id, command: first?.command, state: "awaiting_result", sendAttempts: 1 },
+          ]);
+          expect(provider.createPullRequest).not.toHaveBeenCalled();
+          expect(
+            await reportSuccessfulPush(db, must(first, "awaiting push").id, headSha),
+          ).toMatchObject({ settled: true });
+          await expect(runPublication(db, seeded.taskId)).resolves.toEqual({ outcome: "settled" });
         }
+        expect(provider.createPullRequest).toHaveBeenCalledOnce();
       } finally {
         await destroyTestDatabase(pglite);
       }
@@ -4191,14 +4805,10 @@ describe("exact Result publication outbox", () => {
       provider.createPullRequest.mockRejectedValue(new Error("create response lost"));
       await runPublication(db, seeded.taskId);
       const row = await effect(db, seeded.taskId);
-      expect(row).toMatchObject({
-        resultPublishCallAttempts: 1,
-        resultPublishStage: "ambiguous_reconciliation",
-      });
-      await db
-        .update(taskEffects)
-        .set({ state: "dead", resultPublishStage: "create_dispatched" })
-        .where(eq(taskEffects.id, row.id));
+      const [possible] = await createJournal(db, seeded.taskId);
+      expect(possible?.ownerKey).toBe(pinnedKey("possible", must(possible, "possible CREATE").id));
+      expect(possible?.prEvidence?.knownUnsent).not.toBe(true);
+      await db.update(taskEffects).set({ state: "dead" }).where(eq(taskEffects.id, row.id));
       // A stopped publication with an ambiguous create still has no pull request to merge.
       expect((await loadTaskResultViews(db, seeded.taskId)).currentResult).toMatchObject({
         canMemberAcceptAndMerge: false,
@@ -4210,19 +4820,11 @@ describe("exact Result publication outbox", () => {
         resultId: result.resultId,
         attemptId: result.attemptId,
       });
-      expect(await effect(db, seeded.taskId)).toMatchObject({
-        resultPublishStage: "create_dispatched",
-        resultPublishCallAttempts: 1,
-      });
-      // The push already settled, so an offline runtime does not hold back the
-      // provider stage, and the create evidence still forbids a second create.
+      expect(await createJournal(db, seeded.taskId)).toEqual([possible]);
       vi.mocked(isRuntimeConnected).mockReturnValue(false);
       await runPublication(db, seeded.taskId);
       expect(provider.createPullRequest).toHaveBeenCalledOnce();
-      expect(await effect(db, seeded.taskId)).toMatchObject({
-        resultPublishStage: "ambiguous_reconciliation",
-        resultPublishCallAttempts: 1,
-      });
+      expect(await createJournal(db, seeded.taskId)).toEqual([possible]);
       vi.mocked(isRuntimeConnected).mockReturnValue(true);
       // Recover evidence from a regressed-stage row as well.
       await db
@@ -4244,16 +4846,16 @@ describe("exact Result publication outbox", () => {
         .update(taskEffects)
         .set({ leaseExpiresAt: new Date(0) })
         .where(eq(taskEffects.id, row.id));
-      await expect(handleResultPublishEffect(db, claimed)).resolves.toEqual({
+      await expect(
+        withProviderEffectDispatch(db, claimed, () => handleResultPublishEffect(db, claimed)),
+      ).resolves.toEqual({
         outcome: "lost_lease",
       });
       await sweepExpiredLeases(db);
       await runPublication(db, seeded.taskId);
       expect(provider.createPullRequest).toHaveBeenCalledOnce();
-      expect(await effect(db, seeded.taskId)).toMatchObject({
-        resultPublishCallAttempts: 1,
-        resultPublishStage: "ambiguous_reconciliation",
-      });
+      expect(await createJournal(db, seeded.taskId)).toEqual([possible]);
+      expect(await db.select().from(resultAttemptPublications)).toEqual([]);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -4278,7 +4880,7 @@ describe("exact Result publication outbox", () => {
           .where(eq(agents.id, seeded.coordinator.id));
         await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, seeded.taskId));
         let sent = false;
-        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        mockRuntime(async (...args) => {
           await db.delete(runtimes).where(eq(runtimes.id, runtimeId));
           await args[6]?.(() => {
             sent = true;
@@ -4302,10 +4904,10 @@ describe("exact Result publication outbox", () => {
         expect(await effect(db, seeded.taskId)).toMatchObject({
           state: "pending",
           attempts: 1,
-          resultPublishPushSequence: reachedDispatch ? 1 : 0,
+          resultPublishPushSequence: 0,
         });
         expect(await db.select().from(gitPushRequests)).toMatchObject(
-          reachedDispatch ? [{ state: "failed" }] : [],
+          reachedDispatch ? [{ state: "dispatching", sendAttempts: 0 }] : [],
         );
         expect(
           await db
@@ -4317,7 +4919,7 @@ describe("exact Result publication outbox", () => {
                 eq(events.eventType, "ResultPublicationFailed"),
               ),
             ),
-        ).toHaveLength(reachedDispatch ? 1 : 0);
+        ).toHaveLength(0);
       } finally {
         await destroyTestDatabase(pglite);
       }
@@ -4333,7 +4935,7 @@ describe("exact Result publication outbox", () => {
         await submit(db, seeded, "lost-lease-publication");
         cachedPush(headSha);
         const row = await effect(db, seeded.taskId);
-        vi.mocked(createGitProviderForProject).mockReturnValue({
+        setProviderReplies({
           findPullRequests: async () => {
             await db
               .update(taskEffects)
@@ -4349,13 +4951,15 @@ describe("exact Result publication outbox", () => {
                 sourceRepositoryId: "7",
                 targetRepositoryId: "7",
                 headBranch: "b1",
+                targetBranch: "main",
                 headSha,
                 mergeable: null,
                 mergeCommitSha: null,
+                mergedAt: null,
               },
             ];
           },
-        } as never);
+        });
         await expect(runPublication(db, seeded.taskId)).resolves.toEqual({ outcome: "lost_lease" });
         expect(
           await db
@@ -4411,7 +5015,7 @@ describe("exact Result publication outbox", () => {
         .where(eq(runtimes.id, coordinator.runtimeId));
       await connectTestRuntime(db, coordinator.runtimeId);
       vi.mocked(authorityForRuntime).mockReturnValue(authority);
-      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      mockRuntime(async (...args) => {
         const changeSocket = () => {
           if (change === "disconnected") resetRuntimeConnectionsForTests();
           else registerStubRuntimeSocket(args[0]);
@@ -4440,28 +5044,20 @@ describe("exact Result publication outbox", () => {
           args[6],
         );
       });
-      // A proven no-send refunds and fails the push row, and publication retries
-      // with the next push id.
       await expect(runPublication(db, seeded.taskId)).resolves.toEqual({
         outcome: "retry_scheduled",
       });
+      const parked = point === "before selection";
       expect(await effect(db, seeded.taskId)).toMatchObject({
         state: "pending",
         attempts: 1,
-        resultPublishPushSequence: 1,
+        resultPublishPushSequence: parked ? 0 : 1,
       });
       expect(await db.select().from(gitPushRequests)).toMatchObject([
-        { origin: "publication", state: "failed", sendAttempts: 0 },
+        { origin: "publication", state: parked ? "dispatching" : "failed", sendAttempts: 0 },
       ]);
-      expect(
-        await db
-          .select()
-          .from(events)
-          .where(
-            and(eq(events.taskId, seeded.taskId), eq(events.eventType, "ResultPublicationFailed")),
-          ),
-      ).toHaveLength(1);
-      expect(createGitProviderForProject).not.toHaveBeenCalled();
+      expect(await db.select().from(resultAttemptPublications)).toEqual([]);
+      expect(providerSends).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -4474,7 +5070,7 @@ describe("exact Result publication outbox", () => {
       try {
         await attachRuntime(db, seeded);
         await submit(db, seeded, "non-refusal-publication");
-        vi.mocked(sendRuntimeCommand).mockImplementation((...args) => {
+        mockRuntime((...args) => {
           const identity = {
             runtimeId: args[0],
             commandId: args[4] ?? ulid(),
@@ -4517,7 +5113,7 @@ describe("exact Result publication outbox", () => {
       try {
         await attachRuntime(db, seeded);
         const result = await submit(db, seeded, "publication-push-projection");
-        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        mockRuntime(async (...args) => {
           await args[6]?.(() => undefined);
           return {
             v: RUNTIME_PROTOCOL_VERSION,
@@ -4558,7 +5154,7 @@ describe("exact Result publication outbox", () => {
             ? { state: "pending", retryable: false, failure: null }
             : { state: "failed", failure: deferred.lastError },
         );
-        expect(vi.mocked(createGitProviderForProject)).not.toHaveBeenCalled();
+        expect(providerSends).not.toHaveBeenCalled();
       } finally {
         await destroyTestDatabase(pglite);
       }
@@ -4572,7 +5168,7 @@ describe("exact Result publication outbox", () => {
       try {
         await attachRuntime(db, seeded);
         await submit(db, seeded, "uncertain-publication");
-        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        mockRuntime(async (...args) => {
           await args[6]?.(() => undefined);
           const identity = {
             runtimeId: args[0],
@@ -4593,16 +5189,19 @@ describe("exact Result publication outbox", () => {
           resultPublishPushSequence: 0,
         });
         const [row] = await db.select().from(gitPushRequests);
-        expect(row).toMatchObject({ state: "dispatching", sendAttempts: 1 });
+        expect(row).toMatchObject({ state: "awaiting_result", sendAttempts: 1 });
         if (!row) throw new Error("push row missing");
 
-        // The next run re-sends the same command id, and the runtime's report
-        // lets publication finish.
-        reportPush(headSha);
-        providerForHead(headSha);
+        const provider = providerForHead(headSha);
+        expect(await runPublication(db, seeded.taskId)).toEqual({ outcome: "retry_scheduled" });
+        const pushes = vi
+          .mocked(sendRuntimeCommand)
+          .mock.calls.filter(([, cmd]) => cmd.type === "GitPush");
+        expect(pushes.map((call) => call[4])).toEqual([row.id]);
+        expect(provider.createPullRequest).not.toHaveBeenCalled();
+        expect(await reportSuccessfulPush(db, row.id, headSha)).toMatchObject({ settled: true });
         await expect(runPublication(db, seeded.taskId)).resolves.toEqual({ outcome: "settled" });
-        const sent = vi.mocked(sendRuntimeCommand).mock.calls.map((call) => call[4]);
-        expect(sent.at(-1)).toBe(row.id);
+        expect(provider.createPullRequest).toHaveBeenCalledOnce();
         expect(
           await db
             .select()
@@ -4621,14 +5220,14 @@ describe("exact Result publication outbox", () => {
   );
 
   it.each(["deadline failure", "success"] as const)(
-    "reads a settled push row (%s) while the runtime is offline",
+    "reads a settled push row (%s) without reconnecting its runtime",
     async (outcome) => {
       const { db, pglite, seeded, headSha } = await fixture(2216);
       try {
         await attachRuntime(db, seeded);
         await submit(db, seeded, "offline-settled-publication");
         // The runtime accepts the start and reports nothing.
-        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        mockRuntime(async (...args) => {
           const id = args[4] ?? "push";
           await args[6]?.(() => undefined);
           return {
@@ -4646,14 +5245,30 @@ describe("exact Result publication outbox", () => {
         if (!row) throw new Error("push row missing");
         expect(row.state).toBe("running");
 
-        await settleGitPush(db, {
-          pushId: row.id,
-          outcome:
-            outcome === "success"
-              ? { state: "succeeded", headSha }
-              : { state: "failed", error: "runtime did not report the push result" },
-        });
-        vi.mocked(isRuntimeConnected).mockReturnValue(false);
+        await reportPushOutcome(
+          db,
+          row.id,
+          outcome === "success"
+            ? { state: "succeeded", headSha }
+            : { state: "failed", error: "runtime did not report the push result" },
+        );
+        const forge = await createTestRuntime(db, { accountId: seeded.accountId });
+        const forgeAuthority = registerStubRuntimeSocket(forge.runtimeId);
+        publicationAuthorities.set(forge.runtimeId, forgeAuthority);
+        await connectTestRuntime(db, forge.runtimeId, { session: forgeAuthority });
+        const disconnected = must(publicationAuthorities.get(row.runtimeId), "push socket");
+        markRuntimeUnready(
+          row.runtimeId,
+          disconnected.connectionId,
+          disconnected.activeConnectionSeq,
+        );
+        publicationAuthorities.delete(row.runtimeId);
+        await db
+          .update(runtimes)
+          .set({ status: "disconnected" })
+          .where(eq(runtimes.id, row.runtimeId));
+        vi.mocked(isRuntimeConnected).mockImplementation((id) => id !== row.runtimeId);
+        reportPush(headSha);
         const provider = providerForHead(headSha);
         const failures = () =>
           db
@@ -4670,6 +5285,12 @@ describe("exact Result publication outbox", () => {
             outcome: "settled",
           });
           expect(provider.createPullRequest).toHaveBeenCalledTimes(1);
+          const creates = vi
+            .mocked(sendRuntimeCommand)
+            .mock.calls.filter(
+              ([, cmd]) => cmd.type === "ProviderOp" && cmd.op.type === "createPullRequest",
+            );
+          expect(creates.map(([runtimeId]) => runtimeId)).toEqual([forge.runtimeId]);
           expect(await failures()).toHaveLength(0);
         } else {
           await runPublication(db, seeded.taskId);
@@ -4702,7 +5323,7 @@ describe("exact Result publication outbox", () => {
       expect(vi.mocked(sendRuntimeCommand).mock.calls.map((call) => call[1].type)).toEqual([
         "WorktreeStatus",
       ]);
-      expect(createGitProviderForProject).not.toHaveBeenCalled();
+      expect(providerSends).not.toHaveBeenCalled();
       expect(
         await loadResultPublicationView(first.db, {
           taskId: first.seeded.taskId,
@@ -4872,8 +5493,11 @@ describe("exact Result publication outbox", () => {
         const beforeDesignation = await cardButtons();
         expect(beforeDesignation.labels).toEqual(["Request changes"]);
 
+        await flushBackgroundWork();
+        const runtimeId = await attachRuntime(db, seeded);
+        await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, seeded.taskId));
         reportPush(headSha);
-        vi.mocked(createGitProviderForProject).mockReturnValue(providerForHead(headSha) as never);
+        providerForHead(headSha);
         const row = await effect(db, seeded.taskId);
         await expect(
           runEffectSweep(db, {
@@ -4882,6 +5506,10 @@ describe("exact Result publication outbox", () => {
             now: await effectRetryClock(db, { effectIds: [row.id] }),
           }),
         ).resolves.toMatchObject({ claimed: 1, completed: 1 });
+        expect(await effect(db, seeded.taskId)).toMatchObject({
+          state: "succeeded",
+          lastError: null,
+        });
         const designated = await offered(db, seeded, result.attemptId);
         expect(designated).toMatchObject({ canMemberAccept: true, memberAcceptBlock: null });
         expect(designated.actions).toContain("accept");
@@ -5025,7 +5653,7 @@ describe("exact Result publication outbox", () => {
             .set({ memoryEnabled: false })
             .where(eq(projects.id, seeded.projectId));
         }
-        vi.mocked(sendRuntimeCommand).mockImplementation((...args) => {
+        mockRuntime((...args) => {
           if (args[1].type !== "WorktreeStatus") throw new Error(`unexpected ${args[1].type}`);
           expect(args[1]).toMatchObject({ baseBranch: expect.any(String) as string });
           return Promise.resolve({
@@ -5075,7 +5703,7 @@ describe("exact Result publication outbox", () => {
             .mocked(sendRuntimeCommand)
             .mock.calls.some(([, command]) => command.type === "GitPush"),
         ).toBe(false);
-        expect(createGitProviderForProject).not.toHaveBeenCalled();
+        expect(providerSends).not.toHaveBeenCalled();
         // No merge to wait for: an autonomous task accepts it by itself, any
         // other waits for a member.
         const [attempt] = await db
@@ -5147,7 +5775,7 @@ describe("exact Result publication outbox", () => {
             headSha,
           }),
       };
-      vi.mocked(createGitProviderForProject).mockReturnValue(provider as never);
+      setProviderReplies(provider);
       const row = await effect(db, seeded.taskId);
       const effectIds = [row.id];
       await runEffectSweep(db, { effectIds, now: await effectRetryClock(db, { effectIds }) });
@@ -5156,6 +5784,9 @@ describe("exact Result publication outbox", () => {
         resultPublishStage: "pr_lookup",
         resultPublishCallAttempts: 0,
       });
+      const [refused] = await createJournal(db, seeded.taskId);
+      expect(refused?.prEvidence).toMatchObject({ knownUnsent: true });
+      expect(refused?.prEvidence?.request).toBeUndefined();
       expect(await runEffectSweep(db, { effectIds, now: new Date(0) })).toMatchObject({
         claimed: 0,
       });
@@ -5163,6 +5794,10 @@ describe("exact Result publication outbox", () => {
       await runEffectSweep(db, { effectIds, now: await effectRetryClock(db, { effectIds }) });
       expect(provider.createPullRequest).toHaveBeenCalledTimes(2);
       expect(provider.findPullRequests).toHaveBeenCalledTimes(2);
+      expect(await createJournal(db, seeded.taskId)).toMatchObject([
+        { prEvidence: { knownUnsent: true } },
+        { prEvidence: { request: { number: 59, id: "provider-rate-retry" } } },
+      ]);
       expect(await effect(db, seeded.taskId)).toMatchObject({ state: "succeeded" });
     } finally {
       await destroyTestDatabase(pglite);
@@ -5172,7 +5807,7 @@ describe("exact Result publication outbox", () => {
   it("creates and designates one exact PR, recording the push that fed it", async () => {
     const fixtureValue = await fixture(2172);
     const { db, pglite, seeded, headSha } = fixtureValue;
-    const readyHook = vi.spyOn(prHooks, "onPullRequestReady");
+    const readyHook = vi.spyOn(prHooks, "onPinnedRequestReady");
     try {
       await attachRuntime(db, seeded);
       const result = await submit(db, seeded, "publish-success");
@@ -5194,7 +5829,7 @@ describe("exact Result publication outbox", () => {
           }),
         ),
       };
-      vi.mocked(createGitProviderForProject).mockReturnValue(provider as never);
+      setProviderReplies(provider);
       const row = await effect(db, seeded.taskId);
       await expect(
         runEffectSweep(db, {
@@ -5205,12 +5840,10 @@ describe("exact Result publication outbox", () => {
       ).resolves.toMatchObject({ claimed: 1, completed: 1 });
       expect(readyHook).toHaveBeenCalledOnce();
       expect(readyHook.mock.calls[0]?.[1]).toMatchObject({
-        projectId: seeded.projectId,
-        taskId: seeded.taskId,
-        actor: { userId: seeded.userId },
-        pullRequest: { headSha },
-        created: true,
+        owner: { projectId: seeded.projectId, taskId: seeded.taskId, headSha },
+        anchor: { remoteId: seeded.remote.remoteId, forgeRepoId: "7" },
       });
+      expect(readyHook.mock.calls[0]?.[3]).toBe(51);
       expect(provider.findPullRequests).toHaveBeenCalledOnce();
       expect(provider.createPullRequest).toHaveBeenCalledOnce();
       expect(
@@ -5292,14 +5925,13 @@ describe("exact Result publication outbox", () => {
     try {
       await attachRuntime(db, seeded);
       const [project] = await db
-        .select(projectRepoSelection())
-        .from(projects)
-        .where(eq(projects.id, seeded.projectId));
-      if (!project?.repoUrl || !project.gitProvider || !project.defaultBranch)
-        throw new Error("fixture project has no repository");
+        .select()
+        .from(projectGitRemotes)
+        .where(eq(projectGitRemotes.id, seeded.remote.remoteId));
+      if (!project) throw new Error("fixture project has no repository");
       const snapshot: AgentExecutionRepo = {
         kind: "git",
-        projectId: project.id,
+        projectId: seeded.projectId,
         effectiveRepoUrl: project.repoUrl,
         verifiedOwner: { provider: "github", forgeOrigin: "https://github.com", repositoryId: "7" },
         repoUrl: project.repoUrl,
@@ -5309,7 +5941,7 @@ describe("exact Result publication outbox", () => {
       };
       await db
         .update(agents)
-        .set({ executionRepo: snapshot, executionProjectId: project.id })
+        .set({ executionRepo: snapshot, executionProjectId: seeded.projectId })
         .where(eq(agents.id, seeded.coordinator.id));
       await submit(db, seeded, "publish-after-branch-edit");
       const [before] = await db.select().from(agents).where(eq(agents.id, seeded.coordinator.id));
@@ -5317,9 +5949,9 @@ describe("exact Result publication outbox", () => {
 
       // The row write a Default branch edit makes; it leaves execution ownership intact.
       await db
-        .update(projects)
+        .update(projectGitRemotes)
         .set({ defaultBranch: `${project.defaultBranch}-renamed` })
-        .where(eq(projects.id, project.id));
+        .where(eq(projectGitRemotes.id, project.id));
 
       await expect(resolveStoredAgentExecutionTarget(db, before)).resolves.toMatchObject({
         snapshot,
@@ -5334,7 +5966,7 @@ describe("exact Result publication outbox", () => {
       ).resolves.toBe("valid");
 
       reportPush(headSha);
-      vi.mocked(createGitProviderForProject).mockReturnValue({
+      setProviderReplies({
         findPullRequests: vi.fn(() => Promise.resolve([])),
         createPullRequest: vi.fn(() =>
           Promise.resolve({
@@ -5346,7 +5978,7 @@ describe("exact Result publication outbox", () => {
             headSha,
           }),
         ),
-      } as never);
+      });
       const row = await effect(db, seeded.taskId);
       await expect(
         runEffectSweep(db, {
@@ -5368,266 +6000,107 @@ describe("exact Result publication outbox", () => {
     }
   });
 
-  describe("CI events received before the PR artifact records the head", () => {
-    async function projectRow(
-      db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
-      id: string,
-    ) {
-      const [project] = await db
-        .select(projectRepoSelection())
-        .from(projects)
-        .where(eq(projects.id, id));
-      if (!project) throw new Error("project missing");
-      return project;
-    }
-
-    async function artifactsOf(
-      db: Awaited<ReturnType<typeof createTestDatabase>>["db"],
-      taskId: string,
-      type: "pr" | "branch-pushed",
-    ) {
-      // Newest first: a reused-mode task keeps its earlier PR row beside the published one.
-      return db
-        .select()
-        .from(artifacts)
-        .where(and(eq(artifacts.taskId, taskId), eq(artifacts.type, type)))
-        .orderBy(desc(artifacts.createdAt), desc(artifacts.id));
-    }
-
+  describe("exact CI demand before and after designation", () => {
     it.each(["new", "reused"] as const)(
-      "%s publication PR write arms CI in its transaction and rolls back with designation",
+      "%s request and its exact CI witness commit together with designation",
       async (mode) => {
         const { db, pglite, seeded, headSha } = await fixture(mode === "new" ? 2600 : 2601);
         try {
           await attachRuntime(db, seeded);
-          const reusedId = ulid();
-          if (mode === "reused")
-            await db.insert(artifacts).values({
-              id: reusedId,
-              projectId: seeded.projectId,
-              taskId: seeded.taskId,
-              agentId: seeded.coordinator.id,
-              type: "pr",
-              title: "Earlier PR",
-              prNumber: 95,
-              prUrl: "https://github.com/o/r/pull/95",
-              refData: { headBranch: "b1", headSha: "0".repeat(40) },
-            });
-          await submit(db, seeded, `ci-producer-${mode}`);
-          cachedPush(headSha);
-          const provider = providerForHead(headSha);
-          const project = await projectRow(db, seeded.projectId);
+          const oldStatus = {
+            id: "9500",
+            number: 95,
+            state: "open" as const,
+            headSha: "0".repeat(40),
+            webUrl: "https://github.com/o/r/pull/95",
+            sourceRepositoryId: "7",
+            targetRepositoryId: "7",
+            headBranch: "b1",
+            targetBranch: "main",
+            mergeCommitSha: null,
+            mergeable: true,
+            mergedAt: null,
+          };
+          const prior = mode === "reused" ? await retainRequest(db, seeded, oldStatus) : null;
+          const result = await submit(db, seeded, "exact-ci-transaction");
           const readHead = () =>
             db.select().from(forgeCiHeadStates).where(eq(forgeCiHeadStates.headSha, headSha));
           expect(await readHead()).toEqual([]);
-          let demandBeforeDesignation: Awaited<ReturnType<typeof readHead>> | undefined;
-          provider.findPullRequests.mockImplementation(async () => {
-            await handleCheckStarted(project, {
-              branchRef: "b1",
+          const push = cachedPush(headSha);
+          const provider = providerForHead(headSha);
+          const read = vi.fn(async () => {
+            expect(await readHead()).toMatchObject([
+              {
+                headSha,
+                prWitnesses: [],
+                pendingAttempts: [{ taskId: seeded.taskId, attemptId: result.attemptId }],
+              },
+            ]);
+            return {
+              ...oldStatus,
               headSha,
-              running: ["long-build"],
-            });
-            demandBeforeDesignation = await readHead();
-            return [];
+              id: mode === "reused" ? oldStatus.id : "provider-retry",
+            };
           });
+          setProviderReplies({ ...provider, getPullRequestStatus: read });
           let inspected = false;
-          expect(
-            await runPublication(
-              rollbackBeforeCommit(db, async (tx) => {
-                const [pr] = await tx
-                  .select()
-                  .from(artifacts)
-                  .where(and(eq(artifacts.taskId, seeded.taskId), eq(artifacts.type, "pr")))
-                  .orderBy(desc(artifacts.createdAt), desc(artifacts.id));
-                if (pr?.refData.headSha !== headSha || !deriveCiState(pr.refData).hasRunning)
-                  return false;
-                expect(pr.ciNextCheckAt).toBeNull();
-                const heads = await tx
-                  .select()
-                  .from(forgeCiHeadStates)
-                  .where(eq(forgeCiHeadStates.headSha, headSha));
-                expect(heads).toHaveLength(1);
-                expect(heads[0]?.dueAt).toBeInstanceOf(Date);
-                expect(heads[0]?.prWitnesses.map((witness) => witness.prNumber)).toContain(
-                  pr.prNumber,
-                );
-                expect(
-                  await tx
-                    .select()
-                    .from(resultAttemptPublications)
-                    .where(eq(resultAttemptPublications.taskId, seeded.taskId)),
-                ).toHaveLength(1);
-                inspected = true;
-                return true;
-              }),
-              seeded.taskId,
-            ),
-          ).toEqual({ outcome: "retry_scheduled" });
+          const rolledBack = rollbackBeforeCommit(db, async (tx) => {
+            const [publication] = await tx
+              .select()
+              .from(resultAttemptPublications)
+              .where(eq(resultAttemptPublications.taskId, seeded.taskId));
+            if (!publication) return false;
+            const [pr] = await tx
+              .select()
+              .from(artifacts)
+              .where(and(eq(artifacts.taskId, seeded.taskId), eq(artifacts.type, "pr")));
+            expect(pr).toMatchObject({
+              prNumber: 95,
+              refData: { headSha, repository: { forgeRepoId: "7" } },
+            });
+            expect(
+              await tx
+                .select()
+                .from(forgeCiHeadStates)
+                .where(eq(forgeCiHeadStates.headSha, headSha)),
+            ).toMatchObject([
+              {
+                headSha,
+                prWitnesses: [{ prNumber: 95 }],
+                dueAt: expect.any(Date) as Date,
+              },
+            ]);
+            inspected = true;
+            return true;
+          });
+          expect(await runPublication(rolledBack, seeded.taskId)).toEqual({
+            outcome: "retry_scheduled",
+          });
           expect(inspected).toBe(true);
-          expect(
-            await db.select().from(forgeCiHeadStates).where(eq(forgeCiHeadStates.headSha, headSha)),
-          ).toEqual(demandBeforeDesignation);
+          expect(await readHead()).toMatchObject([{ headSha, prWitnesses: [] }]);
+          expect(await db.select().from(resultAttemptPublications)).toEqual([]);
           expect(
             await db
               .select()
-              .from(resultAttemptPublications)
-              .where(eq(resultAttemptPublications.taskId, seeded.taskId)),
-          ).toHaveLength(0);
-          const [rolledBack] = await artifactsOf(db, seeded.taskId, "pr");
-          if (mode === "new") expect(rolledBack).toBeUndefined();
-          else
-            expect(rolledBack).toMatchObject({
-              id: reusedId,
-              ciNextCheckAt: null,
-              refData: { headSha: "0".repeat(40) },
-            });
-        } finally {
-          await destroyTestDatabase(pglite);
-        }
-      },
-    );
-
-    it.each(["new", "reused"] as const)(
-      "moves a push pipeline start onto the %s PR artifact and arms aggregate CI demand",
-      async (mode) => {
-        const { db, pglite, seeded, headSha } = await fixture(mode === "new" ? 2299 : 2602);
-        try {
-          await attachRuntime(db, seeded);
-          if (mode === "reused")
-            await db.insert(artifacts).values({
-              id: ulid(),
-              projectId: seeded.projectId,
-              taskId: seeded.taskId,
-              agentId: seeded.coordinator.id,
-              type: "pr",
-              title: "Earlier PR",
-              prNumber: 95,
-              prUrl: "https://github.com/o/r/pull/95",
-              refData: { headBranch: "b1", headSha: "0".repeat(40) },
-            });
-          await submit(db, seeded, "early-ci-start");
-          cachedPush(headSha);
-          const provider = providerForHead(headSha);
-          const project = await projectRow(db, seeded.projectId);
-          provider.findPullRequests.mockImplementation(async () => {
-            // Pipeline Hook, then a Job Hook, both before any PR artifact exists.
-            await handleCheckStarted(project, {
-              branchRef: "b1",
-              headSha,
-              running: ["long-build"],
-              progress: {
-                pipelineId: 700,
-                jobs: [{ key: "long-build", id: 1, name: "long-build", status: "queued" }],
-              },
-            });
-            await handleGitLabJobProgress(project, {
-              pipelineId: 700,
-              job: {
-                key: "long-build",
-                id: 1,
-                name: "long-build",
-                status: "running",
-                startedAt: "2026-10-18T08:00:00Z",
-              },
-            });
-            return [];
-          });
-          const before = Date.now();
+              .from(artifacts)
+              .where(and(eq(artifacts.taskId, seeded.taskId), eq(artifacts.type, "pr"))),
+          ).toEqual(prior ? [prior] : []);
           expect(await runPublication(db, seeded.taskId)).toEqual({ outcome: "settled" });
-
-          const [pr] = await artifactsOf(db, seeded.taskId, "pr");
-          if (!pr) throw new Error("PR artifact missing");
-          expect(deriveCiState(pr.refData).hasRunning).toBe(true);
-          const [demand] = await db
-            .select()
-            .from(forgeCiHeadStates)
-            .where(eq(forgeCiHeadStates.headSha, headSha));
-          const deadline = must(demand?.dueAt, "publication CI deadline");
-          expect(deadline.getTime()).toBeGreaterThanOrEqual(before + 30000);
-          expect(deadline.getTime()).toBeLessThanOrEqual(Date.now() + 30000);
-          expect(pr.refData.ciRun).toEqual({
-            pipelineId: 700,
-            jobs: {
-              "long-build": {
-                id: 1,
-                name: "long-build",
-                status: "running",
-                startedAt: "2026-10-18T08:00:00Z",
-              },
+          expect(await db.select().from(resultAttemptPublications)).toMatchObject([
+            {
+              attemptId: result.attemptId,
+              submittedHeadSha: headSha,
+              providerPullRequestNumber: 95,
             },
-          });
-          const [pushed] = await artifactsOf(db, seeded.taskId, "branch-pushed");
-          expect(Object.keys(pushed?.refData ?? {}).filter(isCiRefDataKey)).toEqual([]);
-          expect(
-            await maybeNotifyTaskReview(
-              db,
-              seeded.taskId,
-              new Date(pr.createdAt.getTime() + 61_000),
-            ),
-          ).toBe(false);
-
-          await handleMergeConflictResolved(project, {
-            prNumber: pr.prNumber ?? 95,
-          });
-          await handleCheckCompleted(project, {
-            branchRef: "b1",
-            headSha,
-            succeeded: ["long-build"],
-            failed: [],
-          });
-          // Webhook green badges do not establish authoritative inventory readiness.
-          const [task] = await db.select().from(tasks).where(eq(tasks.id, seeded.taskId));
-          expect(task?.ciGreenNotifiedAt).toBeNull();
-          expect(
-            await maybeNotifyTaskReview(db, seeded.taskId, new Date(Date.now() + 120_000)),
-          ).toBe(false);
+          ]);
+          expect(await readHead()).toMatchObject([{ headSha, prWitnesses: [{ prNumber: 95 }] }]);
+          expect(push.executions()).toBe(1);
+          expect(provider.createPullRequest).toHaveBeenCalledTimes(mode === "new" ? 1 : 0);
         } finally {
           await destroyTestDatabase(pglite);
         }
       },
     );
-
-    it("moves a failed check onto a reused PR artifact that names an older head", async () => {
-      const { db, pglite, seeded, headSha } = await fixture(2300);
-      try {
-        await attachRuntime(db, seeded);
-        await db.insert(artifacts).values({
-          id: ulid(),
-          projectId: seeded.projectId,
-          taskId: seeded.taskId,
-          agentId: seeded.coordinator.id,
-          type: "pr",
-          title: "Earlier cycle PR",
-          prNumber: 95,
-          prUrl: "https://github.com/o/r/pull/95",
-          refData: { headBranch: "b1", headSha: "0".repeat(40), ci_build: "success" },
-        });
-        await submit(db, seeded, "early-ci-failure");
-        cachedPush(headSha);
-        const provider = providerForHead(headSha);
-        const project = await projectRow(db, seeded.projectId);
-        provider.findPullRequests.mockImplementation(async () => {
-          await handleCheckCompleted(project, {
-            branchRef: "b1",
-            headSha,
-            succeeded: [],
-            failed: ["build"],
-            errorByCheck: { build: "compile error" },
-          });
-          return [];
-        });
-        expect(await runPublication(db, seeded.taskId)).toEqual({ outcome: "settled" });
-
-        const [pr] = await artifactsOf(db, seeded.taskId, "pr");
-        expect(pr?.refData).toMatchObject({ headSha, ci_build: "failure" });
-        expect(deriveCiState(pr?.refData ?? {}).hasFailure).toBe(true);
-        expect(await maybeNotifyTaskReview(db, seeded.taskId, new Date(Date.now() + 120_000))).toBe(
-          false,
-        );
-      } finally {
-        await destroyTestDatabase(pglite);
-      }
-    });
   });
 
   it("resets a reused PR artifact to the published head before designation", async () => {
@@ -5635,43 +6108,43 @@ describe("exact Result publication outbox", () => {
     const { db, pglite, seeded, headSha } = fixtureValue;
     try {
       await attachRuntime(db, seeded);
-      const reusedId = ulid();
-      await db.insert(artifacts).values({
-        id: reusedId,
-        projectId: seeded.projectId,
-        taskId: seeded.taskId,
-        agentId: seeded.coordinator.id,
-        type: "pr",
-        title: "Earlier cycle PR",
-        prNumber: 52,
-        prUrl: "https://github.com/o/r/pull/52",
-        refData: {
-          providerId: "provider-52",
-          repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
-          headBranch: "b1",
-          headSha: "0".repeat(40),
-          merge_conflict: "true",
-          merge_conflict_err: "old conflict",
-          ci_build: "success",
-          ci_test: "failure",
-          ci_test_err: "old failure",
-        },
-      });
+      const status = {
+        id: "provider-52",
+        number: 52,
+        webUrl: "https://github.com/o/r/pull/52",
+        sourceRepositoryId: "7",
+        targetRepositoryId: "7",
+        headSha: "0".repeat(40),
+        headBranch: "b1",
+        targetBranch: "main",
+        state: "open" as const,
+        mergeable: false,
+        mergeCommitSha: null,
+        mergedAt: null,
+      };
+      const prior = await retainRequest(db, seeded, status);
+      const reusedId = prior.id;
+      await db
+        .update(artifacts)
+        .set({
+          refData: {
+            ...prior.refData,
+            merge_conflict: "true",
+            merge_conflict_err: "old conflict",
+            ci_build: "success",
+            ci_test: "failure",
+            ci_test_err: "old failure",
+          },
+        })
+        .where(eq(artifacts.id, reusedId));
       const result = await submit(db, seeded, "publish-reused-artifact");
       reportPush(headSha);
-      vi.mocked(createGitProviderForProject).mockReturnValue({
-        findPullRequests: vi.fn(() => Promise.resolve([])),
-        createPullRequest: vi.fn(() =>
-          Promise.resolve({
-            id: "provider-52",
-            number: 52,
-            webUrl: "https://github.com/o/r/pull/52",
-            sourceRepositoryId: "7",
-            targetRepositoryId: "7",
-            headSha,
-          }),
-        ),
-      } as never);
+      const provider = {
+        findPullRequests: vi.fn(),
+        createPullRequest: vi.fn(),
+        getPullRequestStatus: vi.fn().mockResolvedValue({ ...status, headSha, mergeable: null }),
+      };
+      setProviderReplies(provider);
       const row = await effect(db, seeded.taskId);
       await expect(
         runEffectSweep(db, {
@@ -5696,142 +6169,120 @@ describe("exact Result publication outbox", () => {
         providerId: "provider-52",
         headBranch: "b1",
         headSha,
-        merge_conflict: "checking",
-        mergeabilityEpisode: { headSha, checkingObserved: false },
       });
       expect(prs[0]?.refData).not.toHaveProperty("merge_conflict_err");
-      expect(prs[0]?.mergeabilityNextCheckAt).not.toBeNull();
+      for (const scalar of ["merge_conflict", "mergeabilityEpisode", "ci_test", "ci_test_err"])
+        expect(prs[0]?.refData).not.toHaveProperty(scalar);
+      expect(
+        await db
+          .select({
+            payload: integrationInbox.payload,
+            state: integrationInboxDeliveries.status,
+            access: integrationInbox.accessTarget,
+          })
+          .from(integrationInbox)
+          .innerJoin(
+            integrationInboxDeliveries,
+            eq(integrationInboxDeliveries.inboxId, integrationInbox.id),
+          )
+          .where(
+            and(
+              eq(integrationInbox.taskId, seeded.taskId),
+              eq(integrationInbox.connectionKey, REQUEST_KEY),
+            ),
+          ),
+      ).toMatchObject([
+        {
+          payload: {
+            taskId: seeded.taskId,
+            artifactId: reusedId,
+            number: 52,
+            requestId: "provider-52",
+            remoteId: seeded.remote.remoteId,
+            repoId: "7",
+            sha: headSha,
+          },
+          state: "pending",
+          access: { frozen: { status: "checking" } },
+        },
+      ]);
+      expect(provider.getPullRequestStatus).toHaveBeenCalledExactlyOnceWith({ number: 52 });
+      expect(provider.findPullRequests).not.toHaveBeenCalled();
+      expect(provider.createPullRequest).not.toHaveBeenCalled();
+      expect(
+        await db.select().from(forgeCiHeadStates).where(eq(forgeCiHeadStates.headSha, headSha)),
+      ).toMatchObject([{ prWitnesses: [{ prNumber: 52 }] }]);
     } finally {
       await destroyTestDatabase(pglite);
     }
   });
 
-  // The provider list endpoint reports the pre-push head on the first lookup
-  // after a push whose ack matched the frozen sha.
-  it("looks once more when the provider still shows the pre-push head", async () => {
-    const fixtureValue = await fixture(2182);
-    const { db, pglite, seeded, headSha } = fixtureValue;
-    const readyHook = vi.spyOn(prHooks, "onPullRequestReady");
-    try {
-      setResultPublishHeadLagRelookupMsForTests(10);
-      await attachRuntime(db, seeded);
-      const result = await submit(db, seeded, "publish-head-lag");
-      reportPush(headSha);
-      const pullRequest = (sha: string) => ({
-        id: "provider-61",
-        number: 61,
-        state: "open" as const,
-        webUrl: "https://gitlab.com/o/r/-/merge_requests/61",
-        sourceRepositoryId: "7",
-        targetRepositoryId: "7",
-        mergeable: null,
-        headBranch: "b1",
-        headSha: sha,
-        mergeCommitSha: null,
-        targetBranch: "main",
-        mergedAt: null,
-      });
-      const provider = {
-        findPullRequests: vi
-          .fn()
-          .mockResolvedValueOnce([pullRequest("dfa5b73".padEnd(40, "0"))])
-          .mockResolvedValueOnce([pullRequest(headSha)]),
-        createPullRequest: vi.fn(),
-      };
-      vi.mocked(createGitProviderForProject).mockReturnValue(provider as never);
-      const row = await effect(db, seeded.taskId);
-      await expect(
-        runEffectSweep(db, {
-          kinds: ["result_publish"],
-          effectIds: [row.id],
-          now: await effectRetryClock(db, { effectIds: [row.id] }),
-        }),
-      ).resolves.toMatchObject({ claimed: 1, completed: 1, failed: 0 });
-      expect(readyHook).toHaveBeenCalledOnce();
-      expect(readyHook.mock.calls[0]?.[1]).toMatchObject({
-        projectId: seeded.projectId,
-        taskId: seeded.taskId,
-        actor: { userId: seeded.userId },
-        pullRequest: { headSha },
-        created: false,
-      });
-      expect(provider.findPullRequests).toHaveBeenCalledTimes(2);
-      expect(provider.createPullRequest).not.toHaveBeenCalled();
-      expect(
-        await loadResultPublicationView(db, {
-          taskId: seeded.taskId,
-          attemptId: result.attemptId,
-        }),
-      ).toMatchObject({ state: "designated", designation: { pullRequestNumber: 61 } });
-      const failures = await db
-        .select({ id: events.id })
-        .from(events)
-        .where(
-          and(eq(events.taskId, seeded.taskId), eq(events.eventType, "ResultPublicationFailed")),
-        );
-      expect(failures).toEqual([]);
-      const [settled] = await db.select().from(taskEffects).where(eq(taskEffects.id, row.id));
-      expect(settled).toMatchObject({ state: "succeeded", lastError: null });
-    } finally {
-      readyHook.mockRestore();
-      await destroyTestDatabase(pglite);
-    }
-  });
-
-  it("fails closed when the head still differs after the second lookup", async () => {
-    const fixtureValue = await fixture(2183);
-    const { db, pglite, seeded, headSha } = fixtureValue;
-    try {
-      setResultPublishHeadLagRelookupMsForTests(10);
-      await attachRuntime(db, seeded);
-      const result = await submit(db, seeded, "publish-foreign-head");
-      reportPush(headSha);
-      const provider = {
-        findPullRequests: vi.fn(() =>
-          Promise.resolve([
-            {
-              id: "provider-62",
-              number: 62,
-              state: "open" as const,
-              webUrl: "https://github.com/o/r/pull/62",
-              sourceRepositoryId: "7",
-              targetRepositoryId: "7",
-              mergeable: null,
-              headBranch: "b1",
-              headSha: "f".repeat(40),
-              mergeCommitSha: null,
-              targetBranch: "main",
-              mergedAt: null,
-            },
-          ]),
-        ),
-        createPullRequest: vi.fn(),
-      };
-      vi.mocked(createGitProviderForProject).mockReturnValue(provider as never);
-      const row = await effect(db, seeded.taskId);
-      await expect(
-        runEffectSweep(db, {
-          kinds: ["result_publish"],
-          effectIds: [row.id],
-          now: await effectRetryClock(db, { effectIds: [row.id] }),
-        }),
-      ).resolves.toMatchObject({ claimed: 1, failed: 1 });
-      expect(provider.findPullRequests).toHaveBeenCalledTimes(2);
-      expect(provider.createPullRequest).not.toHaveBeenCalled();
-      expect(
-        await loadResultPublicationView(db, {
-          taskId: seeded.taskId,
-          attemptId: result.attemptId,
-        }),
-      ).toMatchObject({
-        state: "failed",
-        retryable: true,
-        failure: "provider pull request head does not match the frozen Result",
-      });
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
+  it.each(["catches up", "still stale"] as const)(
+    "reconciles an exact retained request after its provider head %s",
+    async (mode) => {
+      const { db, pglite, seeded, headSha } = await fixture(2182);
+      try {
+        await attachRuntime(db, seeded);
+        const stale = "d".repeat(40);
+        const pr: PullRequestStatus = {
+          id: "provider-61",
+          number: 61,
+          webUrl: "https://github.com/o/r/pull/61",
+          state: "open",
+          sourceRepositoryId: "7",
+          targetRepositoryId: "7",
+          targetBranch: "main",
+          headBranch: "b1",
+          headSha: stale,
+          mergeable: null,
+          mergeCommitSha: null,
+          mergedAt: null,
+        };
+        await retainRequest(db, seeded, pr);
+        const result = await submit(db, seeded, "publish-head-lag");
+        cachedPush(headSha);
+        const provider = {
+          findPullRequests: vi.fn(),
+          createPullRequest: vi.fn(),
+          getPullRequestStatus: vi
+            .fn()
+            .mockResolvedValueOnce(pr)
+            .mockResolvedValue({ ...pr, headSha: mode === "catches up" ? headSha : stale }),
+        };
+        setProviderReplies(provider);
+        await runPublication(db, seeded.taskId);
+        const view = () =>
+          loadResultPublicationView(db, { taskId: seeded.taskId, attemptId: result.attemptId });
+        expect(await view()).toMatchObject({ designation: null });
+        await expect(
+          retryResultPublication(db, {
+            taskId: seeded.taskId,
+            projectId: seeded.projectId,
+            resultId: result.resultId,
+            attemptId: result.attemptId,
+          }),
+        ).resolves.toMatchObject({ status: "queued" });
+        await runPublication(db, seeded.taskId);
+        expect(provider.getPullRequestStatus.mock.calls).toEqual([
+          [{ number: 61 }],
+          [{ number: 61 }],
+        ]);
+        expect(provider.findPullRequests).not.toHaveBeenCalled();
+        expect(provider.createPullRequest).not.toHaveBeenCalled();
+        if (mode === "catches up") {
+          expect(await view()).toMatchObject({
+            state: "designated",
+            designation: { pullRequestNumber: 61, submittedHeadSha: headSha },
+          });
+        } else {
+          expect(await view()).toMatchObject({ state: "failed" });
+          expect(await db.select().from(resultAttemptPublications)).toEqual([]);
+        }
+      } finally {
+        await destroyTestDatabase(pglite);
+      }
+    },
+  );
 
   it("publishes a head the monitor never journaled, as a rebase leaves behind", async () => {
     // The freeze takes its head from the assigned branch ref, so after a rebase
@@ -5849,7 +6300,7 @@ describe("exact Result publication outbox", () => {
       // The probe answers with the post-rebase ref, and deliberately reports no
       // stream cursor: the fence then comes from our own applied high-water, so
       // this case is about the HEAD and nothing else.
-      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      mockRuntime(async (...args) => {
         if (args[1].type === "GitPush") return acceptPushAt(args, rebasedSha);
         return {
           v: RUNTIME_PROTOCOL_VERSION,
@@ -5896,7 +6347,7 @@ describe("exact Result publication outbox", () => {
           }),
         ),
       };
-      vi.mocked(createGitProviderForProject).mockReturnValue(provider as never);
+      setProviderReplies(provider);
       const row = await effect(db, seeded.taskId);
       await expect(
         runEffectSweep(db, {
@@ -5964,7 +6415,7 @@ describe("exact Result publication outbox", () => {
           }),
         ),
       };
-      vi.mocked(createGitProviderForProject).mockReturnValue(provider as never);
+      setProviderReplies(provider);
       const row = await effect(db, seeded.taskId);
       await expect(
         runEffectSweep(db, {
@@ -5998,12 +6449,12 @@ describe("exact Result publication outbox", () => {
           await updateTaskPolicy(db, seeded.taskId, { kind: "goal" });
         }
         const [project] = await db
-          .select({ defaultBranch: projects.defaultBranch })
-          .from(projects)
-          .where(eq(projects.id, seeded.projectId));
+          .select({ defaultBranch: projectGitRemotes.defaultBranch })
+          .from(projectGitRemotes)
+          .where(eq(projectGitRemotes.id, seeded.remote.remoteId));
         const refusal = "branch b1 conflicts with origin/main in 1 path: README; push refused";
         const pushes: Parameters<typeof sendRuntimeCommand>[1][] = [];
-        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        mockRuntime(async (...args) => {
           const id = args[4] ?? "command";
           await args[6]?.(() => undefined);
           if (args[1].type === "GitPush") {
@@ -6029,7 +6480,7 @@ describe("exact Result publication outbox", () => {
           };
         });
         const provider = { findPullRequests: vi.fn(), createPullRequest: vi.fn() };
-        vi.mocked(createGitProviderForProject).mockReturnValue(provider as never);
+        setProviderReplies(provider);
 
         await expect(runPublication(db, seeded.taskId)).resolves.toEqual({ outcome: "settled" });
 
@@ -6072,7 +6523,7 @@ describe("exact Result publication outbox", () => {
     try {
       await attachRuntime(db, seeded);
       const result = await submit(db, seeded, "publish-conflict-unassessed");
-      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      mockRuntime(async (...args) => {
         const id = args[4] ?? "command";
         await args[6]?.(() => undefined);
         await db
@@ -6150,7 +6601,7 @@ describe("exact Result publication outbox", () => {
       const result = await submit(db, seeded, "publish-moved-head");
       reportPush("e".repeat(40));
       const provider = { findPullRequests: vi.fn(), createPullRequest: vi.fn() };
-      vi.mocked(createGitProviderForProject).mockReturnValue(provider as never);
+      setProviderReplies(provider);
       const row = await effect(db, seeded.taskId);
       await expect(
         runEffectSweep(db, {
@@ -6194,9 +6645,9 @@ describe("exact Result publication outbox", () => {
         .from(tasks)
         .where(eq(tasks.id, seeded.taskId));
       reportPush(headSha);
-      vi.mocked(createGitProviderForProject).mockReturnValue({
+      setProviderReplies({
         findPullRequests: vi.fn(() => Promise.reject(new Error("provider unavailable"))),
-      } as never);
+      });
       const row = await effect(db, seeded.taskId);
       await expect(
         runEffectSweep(db, {
@@ -6240,38 +6691,48 @@ describe("exact Result publication outbox", () => {
         },
       ]);
       const settleCi = async () => {
-        vi.mocked(prepareForgeRuntimeProvider).mockResolvedValueOnce({
-          readCommitChecks: () =>
-            Promise.resolve({
-              status: "ok",
-              items: [
-                {
-                  kind: "run",
-                  id: "1",
-                  attempt: 1,
-                  name: "tests",
-                  status: "completed",
-                  conclusion: "success",
-                },
-              ],
-              settlements: [],
-              failedJobs: [],
-            }),
-        } as never);
-        await db.update(forgeCiHeadStates).set({ dueAt: new Date(0) });
-        const job = createForgeCiHeadJob(db);
-        const [claimed] = await job.claim(db, { limit: 1 });
-        if (!claimed) throw new Error("CI read not armed");
-        const outcome = await job.run(claimed);
-        expect(outcome).toMatchObject({ next: null });
-        await job.complete(claimed, outcome);
+        const read = vi.spyOn(RuntimeGitProvider.prototype, "readCommitChecks").mockResolvedValue({
+          status: "ok",
+          items: [
+            {
+              kind: "run",
+              id: "1",
+              attempt: 1,
+              name: "tests",
+              status: "completed",
+              conclusion: "success",
+            },
+          ],
+          settlements: [
+            { kind: "completed", succeeded: ["tests"], failed: [], failedJobs: [], cleared: [] },
+          ],
+          failedJobs: [],
+        });
+        try {
+          await db.update(forgeCiHeadStates).set({ dueAt: new Date(0) });
+          const jobs = getScheduledForgeJobs(db).jobs;
+          const check = must(
+            jobs.find(({ name }) => name === "forge-pinned-ci"),
+            "scheduled CI job",
+          );
+          const delivery = must(
+            jobs.find(({ name }) => name === "forge-pinned-delivery"),
+            "scheduled CI delivery",
+          );
+          for (const job of [check, delivery]) {
+            const found = await job.claim(db, { limit: 1 });
+            for (const claim of found) {
+              await executeDueWorkItem(job, claim);
+            }
+          }
+          expect(read).toHaveBeenCalled();
+        } finally {
+          read.mockRestore();
+        }
       };
       const outcomeTargets = async () =>
         (
-          await db
-            .select()
-            .from(integrationInbox)
-            .where(eq(integrationInbox.eventType, "github.ci"))
+          await db.select().from(integrationInbox).where(eq(integrationInbox.connectionKey, CI_KEY))
         ).map(({ payload }) => forgeCiPayloadSchema.parse(payload).settlement?.attempts);
       const originalTarget = [{ taskId: seeded.taskId, attemptId: result.attemptId }];
       await settleCi();
@@ -6329,7 +6790,7 @@ describe("exact Result publication outbox", () => {
       // Second pass over the same frozen head: it pushes again, and recording
       // that push finds its own artifact already there. No duplicate row, and
       // the card cursor moves only for the designation.
-      vi.mocked(createGitProviderForProject).mockReturnValue({
+      setProviderReplies({
         findPullRequests: vi.fn(() => Promise.resolve([])),
         createPullRequest: vi.fn(() =>
           Promise.resolve({
@@ -6341,7 +6802,7 @@ describe("exact Result publication outbox", () => {
             headSha,
           }),
         ),
-      } as never);
+      });
       const [beforeSecondPass] = await db
         .select({ seq: tasks.cardChangeSeq })
         .from(tasks)
@@ -6414,7 +6875,7 @@ describe("exact Result publication outbox", () => {
       await submit(db, seeded, "redaction-cap-publication");
       const provider = providerForHead(headSha);
       vi.mocked(sendRuntimeCommand).mockClear();
-      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      mockRuntime(async (...args) => {
         await args[6]?.(() => undefined);
         throw new CommandAckRejectedError(
           args[4] ?? "test",
@@ -6452,14 +6913,14 @@ describe("exact Result publication outbox", () => {
     }
   });
 
-  it("retries a deadline-settled publication with a new push id", async () => {
+  it("waits for authenticated landing evidence after a counted push passes its deadline", async () => {
     const { db, pglite, seeded, headSha } = await fixture(2379);
     try {
       await attachRuntime(db, seeded);
       await submit(db, seeded, "deadline-publication");
       const provider = providerForHead(headSha);
       vi.mocked(sendRuntimeCommand).mockClear();
-      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      mockRuntime(async (...args) => {
         await args[6]?.(() => undefined);
         const id = args[4] ?? "test";
         return {
@@ -6481,16 +6942,18 @@ describe("exact Result publication outbox", () => {
       await runPublication(db, seeded.taskId);
       expect(await effect(db, seeded.taskId)).toMatchObject({
         state: "pending",
-        resultPublishPushSequence: 1,
+        resultPublishPushSequence: 0,
       });
-      reportPush(headSha);
+      expect(await db.select().from(gitPushRequests)).toMatchObject([
+        { id: first.id, state: "failed", headSha: null, sendAttempts: 1 },
+      ]);
+      expect(provider.createPullRequest).not.toHaveBeenCalled();
+      expect(await reportSuccessfulPush(db, first.id, headSha)).toMatchObject({ settled: true });
       await runPublication(db, seeded.taskId);
-      const rows = await db.select().from(gitPushRequests);
-      expect(rows).toHaveLength(2);
-      expect(new Set(rows.map((row) => row.id)).size).toBe(2);
-      expect(rows.find((row) => row.id === first.id)?.state).toBe("failed");
-      expect(rows.find((row) => row.id !== first.id)?.state).toBe("succeeded");
-      expect(sendRuntimeCommand).toHaveBeenCalledTimes(2);
+      expect(await db.select().from(gitPushRequests)).toHaveLength(1);
+      expect(
+        vi.mocked(sendRuntimeCommand).mock.calls.filter(([, cmd]) => cmd.type === "GitPush"),
+      ).toHaveLength(1);
       expect(provider.createPullRequest).toHaveBeenCalledOnce();
       expect(await effect(db, seeded.taskId)).toMatchObject({ state: "succeeded" });
     } finally {
@@ -6505,16 +6968,9 @@ describe("exact Result publication outbox", () => {
       try {
         await attachRuntime(db, seeded);
         const result = await submit(db, seeded, `displaced-publication-${condition}`);
-        const credential = await resolveGitCredential(db, {
-          projectId: seeded.projectId,
-          op: "push",
-          actor: null,
-        });
-        const userFence = await seedTestUserCredentialFence(db, seeded.userId);
-        setGitCredentialResolverForTests(() =>
-          Promise.resolve({ ...credential, principal: "user:link", userFence }),
-        );
-        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        const credential = await fixtureLinkedCredential(db, seeded);
+        mockPushIssuance(seeded, () => Promise.resolve(credential));
+        mockRuntime(async (...args) => {
           await args[6]?.(() => undefined);
           const id = args[4] ?? "test";
           return {
@@ -6541,9 +6997,10 @@ describe("exact Result publication outbox", () => {
         } else {
           expect(await effect(db, seeded.taskId)).toMatchObject({ state: "pending" });
         }
-        await settleGitPush(db, {
-          pushId: running.id,
-          outcome: { state: "failed", error: "unauthorized", errorClass: "auth_rejected" },
+        await reportPushOutcome(db, running.id, {
+          state: "failed",
+          error: "unauthorized",
+          errorClass: "auth_rejected",
         });
         expect(await db.select().from(gitPushRequests)).toMatchObject([
           { id: running.id, state: "failed" },
@@ -6558,141 +7015,131 @@ describe("exact Result publication outbox", () => {
     },
   );
 
-  it.each([false, true])(
-    "retries an auth-rejected publication with linked=%s under a fresh push id",
-    async (linked) => {
-      const { db, pglite, seeded, headSha } = await fixture(2377);
-      try {
-        await attachRuntime(db, seeded);
-        const result = await submit(db, seeded, "expired-publication-token");
-        const original = await resolveGitCredential(db, {
-          projectId: seeded.projectId,
-          op: "push",
-          actor: null,
-        });
-        const replacement = await sealTestSecret(
-          db,
-          seeded.accountId,
-          "fresh-publication-token",
-          original.envelope.bind,
-        );
-        const userFence = linked ? await seedTestUserCredentialFence(db, seeded.userId) : null;
-        const first = {
-          ...original,
-          userFence,
-          principal: linked ? ("user:link" as const) : original.principal,
-          expiresAt: new Date(Date.now() + 60_000),
-        };
-        const next = { ...first, envelope: replacement.envelope };
-        const resolver = vi.fn(() => Promise.resolve(next)).mockResolvedValueOnce(first);
-        setGitCredentialResolverForTests(resolver);
-        const provider = providerForHead(headSha);
-        let pushes = 0;
-        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
-          await args[6]?.(() => undefined);
-          const id = args[4] ?? "command";
-          if (args[1].type === "GitPush") {
-            pushes += 1;
-            await settleGitPush(db, {
-              pushId: id,
-              outcome:
-                pushes === 1
-                  ? { state: "failed", error: "forge rejected token", errorClass: "auth_rejected" }
-                  : { state: "succeeded", headSha },
-            });
-            return {
-              v: RUNTIME_PROTOCOL_VERSION,
-              kind: "commandAck",
-              commandId: id,
-              accepted: true,
-              result: { pushId: id, started: true },
-            };
-          }
-          return {
-            v: RUNTIME_PROTOCOL_VERSION,
-            kind: "commandAck",
-            commandId: id,
-            accepted: true,
-            result: { clean: true, headSha: null },
-          };
-        });
-        await runPublication(db, seeded.taskId);
-        const initialPushes = await db
-          .select()
-          .from(gitPushRequests)
-          .where(eq(gitPushRequests.taskId, seeded.taskId));
-        const failed = initialPushes.find((row) => row.credentialReissueOf === null);
-        expect(failed).toMatchObject({
-          origin: "publication",
+  it("requires explicit Retry and a fresh push after a linked writer is rejected", async () => {
+    const { db, pglite, seeded, headSha } = await fixture(2377);
+    try {
+      await attachRuntime(db, seeded);
+      const result = await submit(db, seeded, "expired-publication-token");
+      const first = await fixtureLinkedCredential(db, seeded);
+      let current = first;
+      mockPushIssuance(seeded, () => Promise.resolve(current));
+      const provider = providerForHead(headSha);
+      mockRuntime(async (...args) => {
+        if (args[1].type !== "GitPush") throw new Error(`Unexpected ${args[1].type}`);
+        const id = must(args[4], "push id");
+        await runSendBoundary(args);
+        await reportPushOutcome(db, id, {
           state: "failed",
-          errorClass: "credential_expired",
-          command: { gitToken: first.envelope },
+          error: "forge rejected token",
+          errorClass: "auth_rejected",
         });
-        await runPublication(db, seeded.taskId);
-        const rows = await db
-          .select()
-          .from(gitPushRequests)
-          .where(eq(gitPushRequests.taskId, seeded.taskId));
-        expect(rows).toHaveLength(2);
-        expect(rows.find((row) => row.state === "succeeded")?.credentialReissueOf).toBe(
-          linked ? failed?.id : null,
-        );
-        expect(rows.find((row) => row.state === "succeeded")).toMatchObject({
-          headSha,
-          command: { gitToken: next.envelope },
-        });
-        expect(new Set(rows.map((row) => row.id)).size).toBe(2);
-        expect(resolver).toHaveBeenCalledTimes(2);
-        expect(provider.createPullRequest).toHaveBeenCalledOnce();
-        expect(
-          await loadResultPublicationView(db, {
-            taskId: seeded.taskId,
-            attemptId: result.attemptId,
-          }),
-        ).toMatchObject({ state: "designated", designation: { submittedHeadSha: headSha } });
-      } finally {
-        await destroyTestDatabase(pglite);
-      }
-    },
-  );
+        return {
+          v: RUNTIME_PROTOCOL_VERSION,
+          kind: "commandAck",
+          commandId: id,
+          accepted: true,
+          result: { pushId: id, started: true },
+        };
+      });
+      await runPublication(db, seeded.taskId);
+      const [old] = await db.select().from(gitPushRequests);
+      expect(old).toMatchObject({
+        origin: "publication",
+        state: "failed",
+        errorClass: "credential_rejected",
+        credentialPrincipal: "user:link",
+        command: { gitToken: first.envelope },
+        credentialReissueOf: null,
+      });
+      const rotatedToken = "rotated-linked-writer";
+      const { envelope } = await sealTestSecret(
+        db,
+        seeded.accountId,
+        rotatedToken,
+        first.envelope.bind,
+      );
+      const [rotated] = await db
+        .update(credentialAccounts)
+        .set({
+          accessToken: encryptAppSecret(
+            credentialAccountTokenRef("access_token_ciphertext", {
+              userId: seeded.userId,
+              providerId: "github",
+              accountId: "42",
+            }),
+            rotatedToken,
+          ),
+        })
+        .where(eq(credentialAccounts.id, "link"))
+        .returning();
+      current = {
+        ...first,
+        envelope,
+        userFence: userCredentialFence(must(rotated, "reauthorized link")),
+      };
+      reportPush(headSha);
+      await runPublication(db, seeded.taskId);
+      expect(await db.select().from(gitPushRequests)).toEqual([old]);
+      expect(provider.createPullRequest).not.toHaveBeenCalled();
+      const retry = {
+        taskId: seeded.taskId,
+        projectId: seeded.projectId,
+        resultId: result.resultId,
+        attemptId: result.attemptId,
+        actorUserId: seeded.userId,
+      };
+      expect(await retryResultPublication(db, retry)).toMatchObject({
+        status: "queued",
+        replayed: false,
+      });
+      expect(await retryResultPublication(db, retry)).toMatchObject({
+        status: "queued",
+        replayed: true,
+      });
+      await runPublication(db, seeded.taskId);
+      const rows = await db.select().from(gitPushRequests);
+      expect(rows).toHaveLength(2);
+      expect(rows.find(({ id }) => id !== old?.id)).toMatchObject({
+        state: "succeeded",
+        credentialPrincipal: "user:link",
+        credentialReissueOf: null,
+        command: { gitToken: envelope },
+        headSha,
+      });
+      expect(provider.createPullRequest).toHaveBeenCalledOnce();
+      expect(
+        await loadResultPublicationView(db, {
+          taskId: seeded.taskId,
+          attemptId: result.attemptId,
+        }),
+      ).toMatchObject({ state: "designated", designation: { submittedHeadSha: headSha } });
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
 
-  it.each(["permission_denied", "credential_rejected", "credential_reissue_exhausted"] as const)(
-    "stops only the publication refused with %s, explains the fix and retries under a fresh push",
-    async (refusal) => {
+  it.each([
+    { refusal: "permission_denied", repair: "browser retry" },
+    { refusal: "credential_rejected", repair: "browser retry" },
+    { refusal: "credential_rejected", repair: "rotate after authorization" },
+    { refusal: "credential_rejected", repair: "machine retry" },
+  ] as const)(
+    "reports $refusal on the exact publication and fences credential repair ($repair)",
+    async ({ refusal, repair }) => {
       const { db, pglite, seeded, headSha } = await fixture(2381);
       try {
         await attachRuntime(db, seeded);
         const result = await submit(db, seeded, `access-refusal-${refusal}`);
-        const original = await resolveGitCredential(db, {
-          projectId: seeded.projectId,
-          op: "push",
-          actor: null,
-        });
-        const reconnected = await sealTestSecret(
-          db,
-          seeded.accountId,
-          "reconnected-publication-token",
-          original.envelope.bind,
-        );
-        const linked = refusal === "credential_reissue_exhausted";
-        const userFence = linked ? await seedTestUserCredentialFence(db, seeded.userId) : null;
-        const first = {
-          ...original,
-          userFence,
-          principal: linked ? ("user:link" as const) : original.principal,
-          expiresAt: null,
-        };
-        let current = first;
-        setGitCredentialResolverForTests(() => Promise.resolve(current));
         const provider = providerForHead(headSha);
         let refusing = true;
-        vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+        mockRuntime(async (...args) => {
           await args[6]?.(() => undefined);
           const id = args[4] ?? "command";
           if (args[1].type === "GitPush") {
-            await settleGitPush(db, {
-              pushId: id,
-              outcome: !refusing
+            await reportPushOutcome(
+              db,
+              id,
+              !refusing
                 ? { state: "succeeded", headSha }
                 : refusal === "permission_denied"
                   ? {
@@ -6702,7 +7149,7 @@ describe("exact Result publication outbox", () => {
                       errorClass: "permission_denied",
                     }
                   : { state: "failed", error: "forge rejected token", errorClass: "auth_rejected" },
-            });
+            );
             return {
               v: RUNTIME_PROTOCOL_VERSION,
               kind: "commandAck",
@@ -6728,8 +7175,6 @@ describe("exact Result publication outbox", () => {
           projectId: seeded.projectId,
         });
         await runPublication(db, seeded.taskId);
-        // A linked token gets its one automatic replacement, which is refused too.
-        if (linked) await runPublication(db, seeded.taskId);
         const copy =
           refusal === "permission_denied"
             ? PUBLICATION_WORKFLOW_PERMISSION_REFUSED
@@ -6781,21 +7226,74 @@ describe("exact Result publication outbox", () => {
         ).toMatchObject({ state: "failed", retryable: true, failure: publicReason });
 
         // The member fixes the credential and reconnects it, then retries.
-        current = { ...first, envelope: reconnected.envelope };
+        const reconnected = await seedProjectGitToken(db, {
+          accountId: seeded.accountId,
+          projectId: seeded.projectId,
+          plaintext: "reconnected-test-pat",
+        });
+        const repaired = await requireRemoteSelection(db, seeded.remote, "automation");
+        const repairedSlot = must(repaired.anchor.slot, "reconnected PAT generation");
         refusing = false;
-        await retryResultPublication(db, {
+        await runPublication(db, seeded.taskId);
+        expect(await db.select().from(gitPushRequests)).toEqual(refused);
+        const retry = {
           projectId: seeded.projectId,
           taskId: seeded.taskId,
           resultId: result.resultId,
           attemptId: result.attemptId,
+          ...(repair === "machine retry" ? {} : { actorUserId: seeded.userId }),
+        };
+        expect(await retryResultPublication(db, retry)).toMatchObject({
+          status: "queued",
+          replayed: false,
         });
+        expect(await retryResultPublication(db, retry)).toMatchObject({
+          status: "queued",
+          replayed: true,
+        });
+        const reservations = (await db.select().from(gitPushRequests)).filter(
+          ({ id }) => !refused.some((prior) => prior.id === id),
+        );
+        if (repair === "machine retry") expect(reservations).toEqual([]);
+        else
+          expect(reservations).toMatchObject([
+            {
+              origin: "publication",
+              actorUserId: seeded.userId,
+              command: null,
+              sendAttempts: 0,
+              credentialFence: { generation: { slot: repairedSlot } },
+            },
+          ]);
+        if (repair === "rotate after authorization")
+          await seedProjectGitToken(db, {
+            accountId: seeded.accountId,
+            projectId: seeded.projectId,
+            plaintext: "another-rotation-after-authorization",
+          });
         await runPublication(db, seeded.taskId);
         const rows = await db
           .select()
           .from(gitPushRequests)
           .where(eq(gitPushRequests.taskId, seeded.taskId));
+        if (repair !== "browser retry") {
+          expect(rows.filter(({ sendAttempts }) => sendAttempts > 0).map(({ id }) => id)).toEqual(
+            refused.map(({ id }) => id),
+          );
+          expect(provider.createPullRequest).not.toHaveBeenCalled();
+          expect(await loadResultPublicationView(db, retry)).toMatchObject({
+            state: "failed",
+            designation: null,
+          });
+          return;
+        }
+        expect(rows).toHaveLength(2);
         const succeeded = rows.find((row) => row.state === "succeeded");
-        expect(succeeded).toMatchObject({ headSha, command: { gitToken: reconnected.envelope } });
+        expect(succeeded).toMatchObject({
+          id: reservations[0]?.id,
+          headSha,
+          command: { gitToken: reconnected.envelope },
+        });
         expect(refused.map((row) => row.id)).not.toContain(succeeded?.id);
         expect(provider.createPullRequest).toHaveBeenCalledOnce();
         expect(
@@ -6821,109 +7319,83 @@ describe("exact Result publication outbox", () => {
       expect(PUBLICATION_WORKFLOW_PERMISSION_REFUSED).toContain(direction);
   });
 
-  it("reconciles ambiguous creation against the exact submitted head", async () => {
-    const fixtureValue = await fixture(2174);
-    const { db, pglite, seeded, headSha } = fixtureValue;
-    try {
-      await attachRuntime(db, seeded);
-      const result = await submit(db, seeded, "ambiguous-create");
-      const commandIds: string[] = [];
-      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
-        commandIds.push(String(args[4]));
-        await settleGitPush(getDb(), {
-          pushId: String(args[4]),
-          outcome: { state: "succeeded", headSha },
-        });
-        return {
-          v: RUNTIME_PROTOCOL_VERSION,
-          kind: "commandAck",
-          commandId: String(args[4]),
-          accepted: true,
-          result: { pushId: String(args[4]), started: true },
-        };
-      });
-      let remoteCreated = false;
-      let postCreateLookups = 0;
-      const provider = {
-        findPullRequests: vi.fn(() => {
-          if (!remoteCreated) return Promise.resolve([]);
-          postCreateLookups += 1;
-          return Promise.resolve(
-            postCreateLookups <= 2
-              ? []
-              : [
-                  {
-                    id: "provider-52",
-                    number: 52,
-                    state: "open" as const,
-                    webUrl: "https://github.com/o/r/pull/52",
-                    targetBranch: "main",
-                    sourceRepositoryId: "7",
-                    targetRepositoryId: "7",
-                    mergeable: null,
-                    headBranch: "b1",
-                    headSha,
-                    mergeCommitSha: null,
-                  },
-                ],
+  it.each(["exact marker", "another writer"] as const)(
+    "recovers an ambiguous CREATE only from an exact marker (%s)",
+    async (proof) => {
+      const { db, pglite, seeded, headSha } = await fixture(2174);
+      try {
+        await attachRuntime(db, seeded);
+        const result = await submit(db, seeded, "ambiguous-create");
+        const push = cachedPush(headSha);
+        const provider = providerForHead(headSha);
+        let createBody = "";
+        provider.createPullRequest.mockImplementationOnce(({ body }) => {
+          createBody = body ?? "";
+          return Promise.reject(
+            new CommandAckLostError({
+              runtimeId: "test-runtime",
+              commandId: "create",
+              commandType: "ProviderOp",
+              dispatchedAt: new Date(),
+              message: "CREATE acknowledgement lost",
+            }),
           );
-        }),
-        createPullRequest: vi.fn(() => {
-          remoteCreated = true;
-          return Promise.reject(new GitProviderError("create response lost", null, "ambiguous"));
-        }),
-      };
-      vi.mocked(createGitProviderForProject).mockReturnValue(provider as never);
-      const row = await effect(db, seeded.taskId);
-      await runEffectSweep(db, {
-        kinds: ["result_publish"],
-        effectIds: [row.id],
-        now: await effectRetryClock(db, { effectIds: [row.id] }),
-      });
-      expect((await resolveTaskState(db, seeded.taskId))?.deliverableReviewOwner).toEqual({
-        kind: "result_attempt",
-        id: result.attemptId,
-      });
-      for (let retry = 0; retry < 3; retry += 1) {
-        await db
-          .update(taskEffects)
-          .set({ availableAt: new Date(0) })
-          .where(eq(taskEffects.id, row.id));
-        await expect(
-          runEffectSweep(db, {
-            kinds: ["result_publish"],
-            effectIds: [row.id],
-            now: await effectRetryClock(db, { effectIds: [row.id] }),
-          }),
-        ).resolves.toMatchObject(
-          retry < 2 ? { claimed: 1, failed: 1 } : { claimed: 1, completed: 1 },
+        });
+        await runPublication(db, seeded.taskId);
+        const [possible] = await createJournal(db, seeded.taskId);
+        expect(possible?.ownerKey).toBe(
+          pinnedKey("possible", must(possible, "possible journal").id),
         );
+        expect(possible?.prEvidence?.request).toBeUndefined();
+        expect(await db.select().from(resultAttemptPublications)).toEqual([]);
         expect((await resolveTaskState(db, seeded.taskId))?.deliverableReviewOwner).toEqual({
           kind: "result_attempt",
           id: result.attemptId,
         });
-        if (retry < 2) {
-          expect(
-            await db
-              .select()
-              .from(resultAttemptPublications)
-              .where(eq(resultAttemptPublications.attemptId, result.attemptId)),
-          ).toHaveLength(0);
+        const status: PullRequestStatus = {
+          id: "5200",
+          number: 52,
+          state: "open",
+          webUrl: "https://github.com/o/r/pull/52",
+          targetBranch: "main",
+          headBranch: "b1",
+          sourceRepositoryId: "7",
+          targetRepositoryId: "7",
+          headSha,
+          mergeable: null,
+          mergeCommitSha: null,
+          mergedAt: null,
+        };
+        const recovery = recoveredRequest(
+          status,
+          proof === "exact marker" ? createBody : "Unowned description",
+        );
+        setProviderReplies({ ...provider, ...recovery });
+        await runPublication(db, seeded.taskId);
+        expect(recovery.recoverBranch).toHaveBeenCalledExactlyOnceWith("b1");
+        expect(recovery.readForgeItem).toHaveBeenCalledOnce();
+        expect(provider.findPullRequests).toHaveBeenCalledOnce();
+        expect(provider.createPullRequest).toHaveBeenCalledOnce();
+        expect(push.executions()).toBe(1);
+        if (proof === "exact marker") {
+          expect(recovery.getPullRequestStatus).toHaveBeenCalledExactlyOnceWith({ number: 52 });
+          expect(await db.select().from(resultAttemptPublications)).toMatchObject([
+            {
+              attemptId: result.attemptId,
+              submittedHeadSha: headSha,
+              providerPullRequestNumber: 52,
+            },
+          ]);
+        } else {
+          expect(recovery.getPullRequestStatus).not.toHaveBeenCalled();
+          expect(await db.select().from(resultAttemptPublications)).toEqual([]);
+          expect(await createJournal(db, seeded.taskId)).toEqual([possible]);
         }
+      } finally {
+        await destroyTestDatabase(pglite);
       }
-      expect(provider.createPullRequest).toHaveBeenCalledOnce();
-      expect(provider.findPullRequests).toHaveBeenCalledTimes(4);
-      expect(new Set(commandIds).size).toBe(1);
-      expect(
-        await db
-          .select()
-          .from(resultAttemptPublications)
-          .where(eq(resultAttemptPublications.attemptId, result.attemptId)),
-      ).toHaveLength(1);
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
+    },
+  );
 
   it.each([
     "invalidated attempt",
@@ -6983,7 +7455,11 @@ describe("exact Result publication outbox", () => {
         limit: 1,
       });
       if (!leased) throw new Error("stale effect claim missing");
-      await expect(handleResultPublishEffect(stale.db, leased)).resolves.toEqual({
+      await expect(
+        withProviderEffectDispatch(stale.db, leased, () =>
+          handleResultPublishEffect(stale.db, leased),
+        ),
+      ).resolves.toEqual({
         outcome: "settled",
       });
       expect(await effect(stale.db, stale.seeded.taskId)).toMatchObject({
@@ -6992,7 +7468,7 @@ describe("exact Result publication outbox", () => {
         failureNotice: { reason: "Result publication owner is stale" },
       });
       expect(sendRuntimeCommand).not.toHaveBeenCalled();
-      expect(createGitProviderForProject).not.toHaveBeenCalled();
+      expect(providerSends).not.toHaveBeenCalled();
       expect(await chatFailures(stale.db, stale.seeded.taskId)).toEqual([]);
       expect(
         await stale.db
@@ -7149,7 +7625,7 @@ describe("exact Result publication outbox", () => {
     try {
       await fastForwardOntoWorkerHead(db, seeded, headSha, "b1");
       await attachRuntime(db, seeded);
-      vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      mockRuntime(async (...args) => {
         if (args[1].type === "GitPush") return acceptPushAt(args, headSha);
         return {
           v: RUNTIME_PROTOCOL_VERSION,
@@ -7196,7 +7672,7 @@ describe("exact Result publication outbox", () => {
           }),
         ),
       };
-      vi.mocked(createGitProviderForProject).mockReturnValue(provider as never);
+      setProviderReplies(provider);
       const row = await effect(db, seeded.taskId);
       await expect(
         runEffectSweep(db, {

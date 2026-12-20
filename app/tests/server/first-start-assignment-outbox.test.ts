@@ -11,6 +11,7 @@ import {
   integrationOutbox,
   integrationReceipts,
   pendingAgentInputs,
+  projectGitRemotes,
   projects,
   runtimes,
   spawnCredentialWitnesses,
@@ -30,10 +31,11 @@ import {
 import { publishInsertedTaskEvent } from "@/server/engine/events";
 import * as lifecycle from "@/server/engine/lifecycle";
 import { preCreateWorkflowAgents } from "@/server/engine/plan";
-import { projectRepoSelection, requireRepo } from "@/server/engine/repo";
 import { publishCommittedTaskMutationWithoutPreImage } from "@/server/engine/user-signals";
-import { ingestProjectWebhook } from "@/server/git/webhook-ingest";
-import { freezeForgeConnection } from "@/server/integrations/forge/authority";
+import { RuntimeGitProvider } from "@/server/git/provider";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
+import { seedProjectGitToken } from "../helpers/secrets";
+import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
 import { createForgeChannelKinds } from "@/server/integrations/forge/channel-kinds";
 import { object } from "@/server/integrations/forge/normalize";
 import { createForgeOutbound } from "@/server/integrations/forge/outbox-handlers";
@@ -46,30 +48,37 @@ import {
 } from "@/server/integrations/routing/admission";
 import {
   createIntegrationMailboxJob,
+  createStagedForgeMailboxJob,
   insertIntegrationInput,
 } from "@/server/integrations/routing/mailbox";
-import { processIntegrationDelivery } from "@/server/integrations/routing/processor";
+import { processStagedForgeDelivery } from "@/server/integrations/routing/processor";
 import { ensureRoutingProviders } from "@/server/integrations/routing/providers";
 import { getIntegrationProvider } from "@/server/integrations/routing/registry";
 import { setSlackRoutingClientFactory } from "@/server/integrations/slack/routing-provider";
-import { registerStubRuntimeSocket } from "@/server/runtime/connection";
-import { HOST_RUNTIME_CAPABILITIES } from "@/server/runtime/protocol";
+import { registerStubRuntimeSocket, runtimeHasCapability } from "@/server/runtime/connection";
+import {
+  HOST_RUNTIME_CAPABILITIES,
+  PINNED_START_BRANCH_CHECK_CAPABILITY,
+  REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+} from "@/server/runtime/protocol";
 import { runtimeSpawnAttemptFromEffect } from "@/server/task-state/effects/runtime-spawn";
 import * as launch from "@/server/task-state/effective-launch";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { executeCanonicalFirstStart } from "@/server/task-state/seams/first-start";
 import { and, asc, eq } from "drizzle-orm";
 import { createHash, randomUUID } from "node:crypto";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { installTestCodeTarget } from "../helpers/code-target";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { createFakeSlackClient } from "../helpers/fake-slack";
 import { fixtureOccurrence, registerFixtureProvider } from "../helpers/fixture-provider";
 import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
 import {
+  configureForgeAutomationFixture,
   fakeForgeClient,
   forgeGithubComment,
   forgeGitlabNote,
+  ingestForgeFixture,
   seedForgeTaskContinuation,
 } from "../helpers/forge-routing";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
@@ -109,6 +118,21 @@ vi.mock("@/server/engine/user-signals", { spy: true });
 vi.mock("@/server/engine/delivery", { spy: true });
 vi.mock("@/server/task-state/effective-launch", { spy: true });
 
+async function firstStartRuntime(db: AppDb, input: Parameters<typeof createTestRuntime>[1]) {
+  const { runtimeId } = await createTestRuntime(db, input);
+  const session = await reconnectFirstStartRuntime(db, runtimeId);
+  return { runtimeId, session };
+}
+
+async function reconnectFirstStartRuntime(db: AppDb, runtimeId: string) {
+  const session = registerStubRuntimeSocket(runtimeId, [
+    ...HOST_RUNTIME_CAPABILITIES,
+    ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+    PINNED_START_BRANCH_CHECK_CAPABILITY,
+  ]);
+  return connectTestRuntime(db, runtimeId, { session });
+}
+
 type FailurePoint = "mutation" | "effect" | "delivery";
 
 /** Fail the command's publication, independently of preceding transcript publications. */
@@ -129,8 +153,19 @@ function rejectFirstStartMutationOnce(taskId: string, error: Error) {
   return commandPublication;
 }
 
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.spyOn(RuntimeGitProvider.prototype, "checkStartBranch").mockImplementation(({ runtimeId }) => {
+    expect(runtimeHasCapability(runtimeId, PINNED_START_BRANCH_CHECK_CAPABILITY)).toBe(true);
+    return Promise.resolve({
+      signing: { ok: true, value: { requiresSignedCommits: false } },
+      existence: { ok: true, value: { exists: true } },
+    });
+  });
   vi.mocked(publishInsertedTaskEvent).mockImplementation(hooks.publishEvent);
   vi.mocked(preCreateWorkflowAgents).mockImplementation(hooks.preCreate);
   vi.mocked(runEffectSweep).mockImplementation(hooks.sweep);
@@ -141,7 +176,7 @@ beforeEach(() => {
   });
   vi.mocked(ensurePendingInputsDrainableForTask).mockResolvedValue(undefined);
   hooks.sentPayloads.length = 0;
-  hooks.preCreate.mockResolvedValue(undefined);
+  hooks.preCreate.mockReset().mockResolvedValue(undefined);
   hooks.sweep.mockResolvedValue({ claimed: 1, succeeded: 1, failed: 0 });
   hooks.publishMutation.mockResolvedValue(undefined);
   hooks.deliver.mockImplementation(async (db, opts) => {
@@ -196,7 +231,7 @@ describe("canonical first-start assignment outbox", () => {
         coordinatorState: "unknown",
         withWorker: false,
       });
-      const { runtimeId } = await createTestRuntime(db, { accountId: fixture.accountId });
+      const { runtimeId } = await firstStartRuntime(db, { accountId: fixture.accountId });
       const [task] = await db.select().from(tasks).where(eq(tasks.id, fixture.taskId));
       const [coordinator] = await db
         .select()
@@ -306,7 +341,6 @@ describe("canonical first-start assignment outbox", () => {
         forgeOrigin: "https://github.com",
         repositoryId: "123",
       } as const;
-      await db.update(projects).set({ forgeRepoId: "123" }).where(eq(projects.id, s.projectId));
       await db
         .update(agents)
         .set({
@@ -329,14 +363,11 @@ describe("canonical first-start assignment outbox", () => {
           models: [{ id: "opus", efforts: ["low", "medium"] }],
         },
       ];
-      const { runtimeId } = await createTestRuntime(db, {
+      const { runtimeId, session } = await firstStartRuntime(db, {
         accountId: s.accountId,
         availableAdapters: adapters,
       });
-      await db
-        .update(runtimes)
-        .set({ status: "connected", activeConnectionId: "connection-a", activeConnectionSeq: 1 })
-        .where(eq(runtimes.id, runtimeId));
+
       const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
       const [coordinator] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
       if (!task || !coordinator) throw new Error("missing effective launch fixture");
@@ -399,8 +430,8 @@ describe("canonical first-start assignment outbox", () => {
           version: 1,
           runtimeProtocolVersion: 35,
           runtimeId,
-          handshakeConnectionId: "connection-a",
-          handshakeConnectionSeq: 1,
+          handshakeConnectionId: session.connectionId,
+          handshakeConnectionSeq: session.activeConnectionSeq,
           adapterType: "claude",
           model: "opus",
           effort: "medium",
@@ -425,10 +456,7 @@ describe("canonical first-start assignment outbox", () => {
       const assignment = await getAssignments();
       expect(receipt).toHaveLength(1);
 
-      await db
-        .update(runtimes)
-        .set({ activeConnectionId: "connection-b", activeConnectionSeq: 2 })
-        .where(eq(runtimes.id, runtimeId));
+      await reconnectFirstStartRuntime(db, runtimeId);
       const bucket = "github.com-o-r";
       const worktreePath = `/repos/worktrees/${bucket}/${coordinator.id}`;
       const [parked] = await db
@@ -442,7 +470,10 @@ describe("canonical first-start assignment outbox", () => {
         .returning();
       if (!parked) throw new Error("Missing parked coordinator");
       // Current forge identity is not part of the retained command receipt.
-      await db.update(projects).set({ forgeRepoId: "456" }).where(eq(projects.id, s.projectId));
+      await db
+        .update(projectGitRemotes)
+        .set({ forgeRepoId: "456" })
+        .where(eq(projectGitRemotes.projectId, s.projectId));
       const [startedTask] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
       if (!startedTask) throw new Error("started task missing");
       await expect(
@@ -541,7 +572,7 @@ describe("canonical first-start assignment outbox", () => {
           .where(eq(taskChannels.id, channel.id));
         const slackClient = createFakeSlackClient();
         setSlackRoutingClientFactory(() => slackClient);
-        const { runtimeId } = await createTestRuntime(db, {
+        const { runtimeId } = await firstStartRuntime(db, {
           accountId: s.accountId,
         });
         const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId)).limit(1);
@@ -713,7 +744,7 @@ it("rolls back first-start admission when worker precreation fails", async () =>
       withWorker: false,
       coordinatorState: "unknown",
     });
-    const { runtimeId } = await createTestRuntime(db, {
+    const { runtimeId } = await firstStartRuntime(db, {
       accountId: s.accountId,
     });
     const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
@@ -751,7 +782,7 @@ it.each([false, true])(
         withWorker: false,
         coordinatorState: "unknown",
       });
-      const { runtimeId } = await createTestRuntime(db, {
+      const { runtimeId } = await firstStartRuntime(db, {
         accountId: s.accountId,
       });
       const keyId = randomUUID();
@@ -917,58 +948,58 @@ it.each([
       }),
     );
     try {
+      const repoUrl = `https://${host}/acme/api`;
       const s = await scaffoldTask(db, {
         taskStatus: "created",
         withWorker: true,
         coordinatorState: "unknown",
+        repository: { repoUrl, forgeRepoId: "7" },
       });
+      let continuationWorkflowId = s.workflowId;
       if (kind === "collab") {
-        await db
-          .update(workflows)
-          .set({ isCollabWorkflow: true })
-          .where(eq(workflows.id, s.workflowId));
+        const [workflow] = await db.select().from(workflows).where(eq(workflows.id, s.workflowId));
+        if (!workflow) throw new Error("Missing code workflow");
+        continuationWorkflowId = randomUUID();
+        await db.insert(workflows).values({
+          ...workflow,
+          id: continuationWorkflowId,
+          name: "Existing conversation",
+          isCollabWorkflow: true,
+        });
         await updateTaskPolicy(db, s.taskId, {
           kind,
+          workflowId: continuationWorkflowId,
           deliveryCode: "not_required",
           resultRequirement: "optional",
           requirePlanApproval: false,
         });
         await db
-          .update(projects)
-          .set({ gitProvider: provider, repoUrl: `https://${host}/acme/api`, forgeRepoId: "7" })
-          .where(eq(projects.id, s.projectId));
+          .update(tasks)
+          .set({ remoteId: null, baseBranch: null })
+          .where(eq(tasks.id, s.taskId));
       } else {
         await seedVerifiedGitCoordinator(db, s, {
-          repoUrl: `https://${host}/acme/api`,
+          repoUrl,
           verifiedOwner: { provider, forgeOrigin: `https://${host}`, repositoryId: "7" },
         });
       }
       await db
         .insert(credentialAccounts)
         .values({ id: randomUUID(), providerId: provider, accountId: "1", userId: s.userId });
-      const frozen = await freezeForgeConnection(db, {
-        accountId: s.accountId,
-        projectId: s.projectId,
-        provider,
-        repository: {
-          host,
-          id: "7",
-          fullPath: "acme/api",
-          url: `https://${host}/acme/api`,
-        },
-      });
+      const remote = await defaultProjectRemote(db, s);
+      if (!remote) throw new Error("Missing fixture attachment");
+      await seedProjectGitToken(db, s);
+      const frozen = await prepareForgeRemoteAuthority(db, { ...s, remoteId: remote.id });
       if (!frozen) throw new Error("Missing forge authority");
+      await configureForgeAutomationFixture(db, { ...s, remoteId: remote.id });
       const { channelId } = await seedForgeTaskContinuation(db, {
         ...s,
+        remoteId: remote.id,
+        workflowId: continuationWorkflowId,
         number: 1,
         kind: "issue",
         frozen,
       });
-      const [project] = await db
-        .select(projectRepoSelection())
-        .from(projects)
-        .where(eq(projects.id, s.projectId));
-      if (!project) throw new Error("Missing forge project");
       const messages = [
         "@unc " + "full context ".repeat(40) + "critical tail",
         "@dev second forge follow-up",
@@ -991,8 +1022,14 @@ it.each([
           };
         }
         expect(
-          await ingestProjectWebhook(db, {
-            project: { ...project, ...requireRepo(project) },
+          await ingestForgeFixture(db, {
+            project: {
+              id: s.projectId,
+              accountId: s.accountId,
+              repoUrl,
+              gitProvider: provider,
+              forgeRepoId: remote.forgeRepoId,
+            },
             route: "project",
             event: provider === "github" ? "issue_comment" : "Note Hook",
             payload,
@@ -1005,7 +1042,7 @@ it.each([
         );
         if (!delivery) throw new Error("Missing forge routing delivery");
         deliveryIds.push(delivery.id);
-        await processIntegrationDelivery(db, delivery.id);
+        await processStagedForgeDelivery(db, delivery.id);
         expect(
           await db
             .select()
@@ -1028,7 +1065,7 @@ it.each([
         messages.map(() => ({ dueAt: null, drainedAt: null, sourceChannelIds: [channelId] })),
       );
       expect(await db.select().from(pendingAgentInputs)).toEqual([]);
-      const { runtimeId } = await createTestRuntime(db, {
+      const { runtimeId } = await firstStartRuntime(db, {
         accountId: s.accountId,
       });
       const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
@@ -1058,10 +1095,14 @@ it.each([
         await executeCanonicalFirstStart(db, input);
         await flushBackgroundWork();
       }
-      const job = createIntegrationMailboxJob(db);
-      const claimed = await job.claim(db, { limit: 4 });
-      expect(claimed).toHaveLength(1);
-      for (const entry of claimed) await job.complete(entry, await job.run(entry));
+      const job = createStagedForgeMailboxJob(db);
+      for (const expected of held) {
+        const [entry, ...extra] = await job.claim(db, { limit: 4 });
+        expect(extra).toEqual([]);
+        expect(entry?.id).toBe(expected.id);
+        if (!entry) throw new Error("Missing staged mailbox entry");
+        await job.complete(entry, await job.run(entry));
+      }
       const inputs = await db
         .select()
         .from(pendingAgentInputs)
@@ -1103,7 +1144,7 @@ it("rechecks a code target added during prelaunch under the first-start task loc
       withWorker: false,
       coordinatorState: "unknown",
     });
-    const { runtimeId } = await createTestRuntime(db, {
+    const { runtimeId } = await firstStartRuntime(db, {
       accountId: s.accountId,
     });
     const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
@@ -1169,11 +1210,10 @@ it.each(["supported", "repointed", "read-only"] as const)(
         withWorker: false,
         coordinatorState: "unknown",
       });
-      const { runtimeId } = await createTestRuntime(db, {
+      const { runtimeId } = await firstStartRuntime(db, {
         accountId: s.accountId,
       });
-      registerStubRuntimeSocket(runtimeId, HOST_RUNTIME_CAPABILITIES);
-      await connectTestRuntime(db, runtimeId);
+
       const { task, target } = await installTestCodeTarget(db, s.taskId, {
         branch: "feature/existing-pr",
         remoteHeadSha: null,
@@ -1182,9 +1222,9 @@ it.each(["supported", "repointed", "read-only"] as const)(
       if (!coordinator) throw new Error("Missing coordinator");
       if (scenario === "repointed")
         await db
-          .update(projects)
-          .set({ repoUrl: "https://github.com/other/repointed" })
-          .where(eq(projects.id, s.projectId));
+          .update(projectGitRemotes)
+          .set({ forgeRepoId: "456" })
+          .where(eq(projectGitRemotes.projectId, s.projectId));
       if (scenario === "read-only") {
         const { resolveStoredAgentExecutionTarget } =
           await import("@/server/engine/agent-execution-repo");
@@ -1209,7 +1249,8 @@ it.each(["supported", "repointed", "read-only"] as const)(
       const beforeEvents = await db.select().from(events);
       if (scenario !== "supported") {
         await expect(executeCanonicalFirstStart(db, input)).rejects.toMatchObject({
-          code: "code_target_repository_mismatch",
+          code:
+            scenario === "repointed" ? "PRECONDITION_FAILED" : "code_target_repository_mismatch",
         });
         expect(await db.select().from(taskEffects)).toEqual([]);
         expect(await db.select().from(events)).toEqual(beforeEvents);
@@ -1271,7 +1312,6 @@ it.each([true, false])(
         .update(projects)
         .set({
           branchNameTemplate: "{label}/{number}-{channel}-{slug}",
-          forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
         })
         .where(eq(projects.id, s.projectId));
       if (labeled) {
@@ -1295,7 +1335,7 @@ it.each([true, false])(
       if (!coordinator) throw new Error("missing fixture coordinator");
       const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId));
       if (!task) throw new Error("missing fixture task");
-      const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+      const { runtimeId } = await firstStartRuntime(db, { accountId: s.accountId });
       await expect(
         executeCanonicalFirstStart(db, {
           task,

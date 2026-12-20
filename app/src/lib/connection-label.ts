@@ -9,7 +9,6 @@
 export type ConnectionKind = "github_app" | "gitlab_bot" | "pat";
 export type GitCredentialPrincipal = ConnectionKind | `user:${string}`;
 export type CoverageSourceKind = Exclude<ConnectionKind, "pat">;
-export const COVERAGE_SOURCE_KINDS = ["github_app", "gitlab_bot"] as const;
 
 /** Structured label input. Sources return parts; only this module formats them. */
 export type ConnectionLabelParts =

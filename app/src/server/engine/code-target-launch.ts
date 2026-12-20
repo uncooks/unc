@@ -15,7 +15,7 @@ import {
   resolveAgentSnapshotTarget,
   type AgentExecutionTarget,
 } from "./agent-execution-repo";
-import { gitOwnersMatch, projectGitRoute } from "./repo";
+import { gitOwnersMatch } from "./repo";
 import {
   effectiveGitRepoUrl,
   repositoryIdentityKey,
@@ -23,7 +23,6 @@ import {
 } from "@/server/git/repo-url";
 import {
   pinnedRepositoryMatchesSnapshot,
-  TaskRepositoryExecutionHeld,
   TaskRepositoryUnavailable,
   type TaskExecutionRepositoryInput,
 } from "@/server/git/task-repository";
@@ -88,13 +87,12 @@ export function assertCodeTargetRepository(
       `Code target ${targetRepo} needs a writable checkout; the agent's checkout is read-only`,
     );
   const checkout = executionGitRepository(target.snapshot);
-  const selected = target.pinnedRepository;
-  const route = selected ?? projectGitRoute(target.project, checkout?.verifiedOwner);
+  const route = target.pinnedRepository;
   if (
     !checkout ||
     !route ||
     target.snapshot.projectId !== target.project.id ||
-    (selected && !pinnedRepositoryMatchesSnapshot(selected, target.snapshot))
+    !pinnedRepositoryMatchesSnapshot(route, target.snapshot)
   ) {
     throw new CodeTargetRepositoryMismatchError(
       `Code target ${targetRepo} requires a verified writable checkout of the selected repository`,
@@ -228,9 +226,7 @@ export async function resolveCodeTargetExecutionTarget(
   } catch (error) {
     if (
       task.codeTarget &&
-      (error instanceof ExecutionRepoUnavailableError ||
-        error instanceof TaskRepositoryUnavailable ||
-        error instanceof TaskRepositoryExecutionHeld)
+      (error instanceof ExecutionRepoUnavailableError || error instanceof TaskRepositoryUnavailable)
     )
       throw new CodeTargetRepositoryMismatchError(
         `The code target checkout is unavailable: ${error.message}`,

@@ -10,7 +10,7 @@ import {
   residualHookCustody,
 } from "@/server/git/remote-lifecycle";
 import type { RemoteHookHardDeletion } from "@/server/git/remote-hook-cleanup";
-import { HookTeardownPending } from "@/server/git/hook-cleanup";
+import { HookTeardownPending } from "@/server/git/errors";
 import type { Tx } from "@/server/task-state/tx";
 import { HardDeleteCleanupPending } from "./hard-delete";
 import {
@@ -190,6 +190,6 @@ export function createRemoteDeletion<Work, Proof>(
     remove: (input: HardDeletionInput) =>
       deleteOrAcceptHardDeletion(db, input, bind(input.target, randomUUID())),
     complete: (row: Row) => completeHardDeletionRequest(db, row, resume(row)),
-    job: createHardDeletionCompletionJob(db, undefined, resume),
+    job: createHardDeletionCompletionJob(db, resume),
   };
 }

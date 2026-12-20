@@ -78,9 +78,9 @@ export interface RemoteHookCleanupAdmission {
 }
 
 export interface RemoteHookHardDeletion {
-  deletionClaim?: string;
-  prefix?: (tx: Tx) => Promise<void>;
-  drain?: () => Promise<void>;
+  deletionClaim: string;
+  prefix: (tx: Tx) => Promise<void>;
+  drain: () => Promise<void>;
   teardownForDeletion(
     db: AppDb,
     input: DeletionScope,
@@ -1713,7 +1713,7 @@ export function createRemoteHookCleanup(deps: {
   };
 }
 
-/** Final cascade recheck under the deletion graph's project locks; guard holds without activation. */
+/** Final remote custody recheck under the deletion graph's project locks. */
 export async function remoteHooksSettledForDeletion(
   tx: Tx,
   projectIds: readonly string[],
@@ -1771,16 +1771,12 @@ export async function remoteHooksSettledForDeletion(
 }
 
 // A positive receipt may precede adoption. Retain it until teardown consumes
-// the installed generation or the migrated scalar pointer disappears.
-export const freeOfInstalledPointer = sql`not exists (select from projects p
-  where p.id=${cleanups.remoteProjectId} and p.account_id=${cleanups.accountId}
-    and p.webhook_id=${cleanups.hookId} and ${cleanups.installedGeneration} is not null
-    and ${cleanups.outcome}='deleted')
-  and not exists (select from project_git_remotes r
-    where r.id=${cleanups.remoteId} and r.project_id=${cleanups.remoteProjectId}
-      and r.account_id=${cleanups.accountId} and r.webhook_id=${cleanups.hookId}
-      and r.webhook_installed_generation=${cleanups.installedGeneration}
-      and ${cleanups.outcome}='deleted')`;
+// that exact installed generation.
+export const freeOfInstalledPointer = sql`not exists (select from project_git_remotes r
+  where r.id=${cleanups.remoteId} and r.project_id=${cleanups.remoteProjectId}
+    and r.account_id=${cleanups.accountId} and r.webhook_id=${cleanups.hookId}
+    and r.webhook_installed_generation=${cleanups.installedGeneration}
+    and ${cleanups.outcome}='deleted')`;
 
 /** Only settled history expires. Unresolved evidence remains an owner. */
 export async function expireRemoteHookCleanup(
@@ -1861,6 +1857,21 @@ export async function recoverHookAttempt(tx: Tx, remote: Remote, attemptId?: str
 }
 
 /** A browser action may have no reconcile row. Scan durable journal demand directly. */
+export function remoteHookJournalEndQuery(db: AppDb) {
+  return db
+    .select({ stamp: sql<string>`${registrations.createdAt}::text`, id: registrations.id })
+    .from(registrations)
+    .where(
+      and(
+        isNotNull(registrations.remoteId),
+        sql`${registrations.createdAt} <= statement_timestamp()`,
+        expiredAttempt,
+      ),
+    )
+    .orderBy(sql`${registrations.createdAt} desc,${registrations.id} desc`)
+    .limit(1);
+}
+
 export async function recoverHookJournals(db: AppDb, limit: number) {
   if (limit <= 0) return false;
   const stamp = sql<string>`${registrations.createdAt}::text`;
@@ -1882,12 +1893,7 @@ export async function recoverHookJournals(db: AppDb, limit: number) {
         and s.id=${w}#>>'{slot,secretId}' and s.kid=${w}#>>'{slot,kid}'
         and to_char(s.updated_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')=${w}#>>'{slot,updatedAt}'))`;
   const position = sql`(${registrations.createdAt},${registrations.id})`;
-  const [last] = await db
-    .select({ stamp, id: registrations.id })
-    .from(registrations)
-    .where(and(isNotNull(registrations.remoteId), expiredAttempt))
-    .orderBy(sql`${registrations.createdAt} desc,${registrations.id} desc`)
-    .limit(1);
+  const [last] = await remoteHookJournalEndQuery(db);
   if (!last) return false;
   let cursor: typeof last | undefined;
   const pageSize = Math.max(limit, 32);

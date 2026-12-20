@@ -84,7 +84,7 @@ import {
 } from "@/server/engine/plan";
 import { handleWebhookMergeConflictNotice, handleWebhookCiCompletion } from "./webhook-followups";
 import { handleBrowserFollowup } from "./browser-followups";
-import { handleMergeabilityProbe } from "@/server/engine/mergeability-probe";
+
 import { handleRepositoryLineageProbe } from "@/server/engine/results/repository-lineage-probe";
 import { handleResultMemberMergeEffect } from "@/server/engine/results/member-merge";
 import { handleProviderMergeReconcileEffect } from "@/server/engine/results/provider-merge-reconciliation";
@@ -1968,8 +1968,11 @@ export const EFFECT_HANDLERS = {
     context ? handleBrowserFollowup(context.db, effect) : notImplemented(effect),
   agent_session_purge: (effect: TaskEffectRow, context?: { db: AppDb }) =>
     context ? purgeAgentSessionsEffect(context.db, effect) : notImplemented(effect),
-  repository_mergeability_probe: (effect: TaskEffectRow, context?: { db: AppDb }) =>
-    context ? handleMergeabilityProbe(context.db, effect) : notImplemented(effect),
+  repository_mergeability_probe: async (effect: TaskEffectRow, context?: { db: AppDb }) => {
+    if (!context) return notImplemented(effect);
+    const { getRepositoryRoot } = await import("@/server/trpc/repository-root");
+    return getRepositoryRoot(context.db).machine.probe(effect);
+  },
   repository_lineage_probe: (effect: TaskEffectRow, context?: { db: AppDb }) =>
     context ? handleRepositoryLineageProbe(context.db, effect) : notImplemented(effect),
   worktree_cleanup: (effect: TaskEffectRow, context?: EffectHandlerContext) =>

@@ -11,7 +11,8 @@ import { describeChannel, renderChannelAttachedBlock } from "@/server/engine/mes
 import { getTaskForUser } from "@/server/trpc/access";
 import { deferDispatchUntilCommit } from "@/server/scheduler/dispatch-collection";
 import type { Tx } from "@/server/task-state/tx";
-import { forgeChannelRevisions, revalidateForgeConnection } from "../forge/authority";
+import { forgeChannelRevisions } from "../forge/authority";
+import { lockForgeRemoteAuthority } from "../forge/remote-authority";
 import { ForgeItemsError, readProjectForgeItem } from "../forge/items";
 import { closeTaskChannel } from "../outbound/channels";
 import { announceChannelDetached } from "./channels";
@@ -87,7 +88,7 @@ async function lockForgeAttachmentAuthority(
   actorUserId: string,
 ) {
   await lockAccountNotDeleting(tx, prepared.frozen.accountId);
-  if (!(await revalidateForgeConnection(tx, prepared.frozen, prepared.projectId)))
+  if (!(await lockForgeRemoteAuthority(tx, prepared.frozen)))
     throw new ForgeItemsError("forge_connection_changed");
   await lockNormalWorkProjects(tx, [prepared.projectId]);
   await lockManualAttachmentMembership(tx, prepared.frozen.accountId, actorUserId);
@@ -171,7 +172,11 @@ export async function writeForgeItemAttachment(
       taskId: task.id,
       provider: channel.provider,
       kind: channel.kind,
-      coordinates: prepared.coordinates,
+      coordinates: {
+        ...prepared.coordinates,
+        // The authorized manual item read authenticated both ends of this reply.
+        sourceAuthority: prepared.frozen,
+      },
       logicalKey: prepared.logicalKey,
       status: "active",
       privacy: "public",

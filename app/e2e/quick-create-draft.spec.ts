@@ -1,4 +1,3 @@
-import { sealForAccount } from "./helpers/sealed-secrets";
 import { test, expect } from "@playwright/test";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { createTrpcClient } from "./helpers/trpc-client";
@@ -58,15 +57,17 @@ test.describe("quick-create draft persistence", () => {
     const client = createTrpcClient(origin, cookieHeader);
 
     const unique = `${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
-    const projectResult = await client.project.createForAccount.mutate({
+    const projectResult = await client.e2e.seedRepositoryProject.mutate({
       accountId: seed.organizationId,
       slug: `qcdraft-test-${unique}`,
-      repoUrl: "https://github.com/torvalds/linux",
-      defaultBranch: "master",
-      gitProvider: "github",
-      gitToken: await sealForAccount(client, seed.organizationId, "test-placeholder-token"),
+      repo: {
+        repoUrl: "https://github.com/torvalds/linux",
+        defaultBranch: "master",
+        gitProvider: "github",
+        forgeRepoId: "1",
+        gitToken: "test-placeholder-token",
+      },
     });
-    if (!projectResult) throw new Error("Failed to create project");
     projectId = projectResult.id;
 
     const coordinatorResult = await client.role.create.mutate({
@@ -106,15 +107,17 @@ test.describe("quick-create draft persistence", () => {
 
     // A second project in the org turns on project-row drag-to-reorder, which
     // is what a press inside the quick-create popover must not trigger.
-    const sibling = await client.project.createForAccount.mutate({
+    await client.e2e.seedRepositoryProject.mutate({
       accountId: seed.organizationId,
       slug: `qcdraft-sibling-${unique}`,
-      repoUrl: "https://github.com/torvalds/linux",
-      defaultBranch: "master",
-      gitProvider: "github",
-      gitToken: await sealForAccount(client, seed.organizationId, "test-placeholder-token"),
+      repo: {
+        repoUrl: "https://github.com/torvalds/linux",
+        defaultBranch: "master",
+        gitProvider: "github",
+        forgeRepoId: "1",
+        gitToken: "test-placeholder-token",
+      },
     });
-    if (!sibling) throw new Error("Failed to create sibling project");
   });
 
   test("workflow and Type controls stay distinct and keyboard reachable", async ({

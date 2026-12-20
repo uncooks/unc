@@ -149,7 +149,7 @@ export class LateForgeOwnerHandoff extends Error {
 export async function checkForgeCreateOwner(tx: Tx, inbox: InboxOccurrence) {
   const evidence = remoteRoutingEvidence(inbox);
   if (!evidence) return;
-  const owner = await readFrozenForgeOwner(tx, inbox);
+  const owner = await readFrozenForgeOwner(tx, inbox, { forCreate: true });
   if (!owner) return;
   if ("refused" in owner) throw new RoutingRefusal(owner.refused);
   if (evidence.routing.owner) throw new RoutingRefusal("owner_unauthorized");

@@ -4,9 +4,8 @@ import {
   patAttachmentEntrySql,
   remoteCandidateJoins,
 } from "@/server/git/remote-automation-winner";
-import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import { deferPublication } from "@/server/task-state/effects/deferred-dispatch";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import type { IntegrationChangeKind } from "@/server/db/json-types";
 import { integrationChangeEvents, type IntegrationProvider } from "@/server/db/schema";
@@ -42,7 +41,6 @@ export interface IntegrationChange {
 export async function emitIntegrationChange(tx: Tx, change: IntegrationChange): Promise<void> {
   await tx.insert(integrationChangeEvents).values(change);
   // The consumer backs off while idle; resume it once this change commits.
-  if (change.provider === "gitlab_bot") wakeDueWorkJobs(["gitlab-bot-change-consumer"]);
   if (
     change.provider === "github_app" ||
     change.provider === "gitlab_bot" ||
@@ -56,20 +54,6 @@ export async function emitIntegrationChange(tx: Tx, change: IntegrationChange): 
   }
 }
 
-/** One pending change of a provider, so its consumer's idle poll opens no transaction. */
-export function pendingIntegrationChangeQuery(db: AppDb, provider: IntegrationProvider) {
-  return db
-    .select({ id: integrationChangeEvents.id })
-    .from(integrationChangeEvents)
-    .where(
-      and(
-        eq(integrationChangeEvents.provider, provider),
-        isNull(integrationChangeEvents.consumedAt),
-      ),
-    )
-    .limit(1);
-}
-
 // Persist only changed attachment IDs. Neither revoked access nor the prior
 // reader preference can be reconstructed from current grants at retry time.
 const prefix = "access_changed:v1:";
@@ -80,7 +64,6 @@ export function changedRemotes(kind: IntegrationChangeKind) {
 }
 
 export async function captureGrantChange(tx: Tx, account: string, integration: string) {
-  if (!taskRepositoryExecutionEnabled()) return () => Promise.resolve("access_changed" as const);
   const eligible = async () => {
     const rows = await tx.execute<{ remote_id: string; preferred: boolean }>(sql`
       select distinct t.remote_id, ${originalPatPrioritySql} is true as preferred from (

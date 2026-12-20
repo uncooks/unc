@@ -1,8 +1,8 @@
+import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { members, tasks, userNotifications } from "@/server/db/schema";
-import { deleteProjectRows } from "@/server/engine/hard-deletion";
 import { memberRouter } from "@/server/trpc/routers/member";
 import { publishUserSignalToUser } from "@/server/ui/user-hub";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
@@ -73,7 +73,12 @@ describe("notification removal writers", () => {
           );
       },
     );
-    await deleteProjectRows(db, { accountId: deleted.accountId, projectId: deleted.projectId });
+    await createRepositoryDeletion(db).remove({
+      target: { kind: "project", accountId: deleted.accountId, projectId: deleted.projectId },
+      actorUserId: deleted.userId,
+      forceAbandonSlackCanvases: false,
+      forceAbandonSlackTokens: false,
+    });
     expect(
       await db.select().from(userNotifications).where(eq(userNotifications.id, card.id)),
     ).toEqual([]);

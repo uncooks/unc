@@ -1,5 +1,4 @@
 import { renderedAbandonActionCredentials } from "./helpers/task-action";
-import { sealForAccount } from "./helpers/sealed-secrets";
 import { expect, test, type Page } from "@playwright/test";
 import { gateCommandProcedure } from "./helpers/command-outbox";
 import { loginViaApi } from "./helpers/login";
@@ -43,15 +42,17 @@ interface Draft {
  *  the project with nothing archived. */
 async function projectWithDrafts(count: number, { keepOnboarding = false } = {}) {
   const slug = `qarch-${uniqueSuffix()}`;
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.e2e.seedRepositoryProject.mutate({
     accountId: seed.organizationId,
     slug,
-    repoUrl: "https://github.com/torvalds/linux",
-    defaultBranch: "master",
-    gitProvider: "github",
-    gitToken: await sealForAccount(client, seed.organizationId, "test-placeholder-token"),
+    repo: {
+      repoUrl: "https://github.com/torvalds/linux",
+      defaultBranch: "master",
+      gitProvider: "github",
+      forgeRepoId: "1",
+      gitToken: "test-placeholder-token",
+    },
   });
-  if (!project) throw new Error("Failed to create project");
   // Archive the project's onboarding Manager tasks so its rows are the drafts alone.
   for (const onboarding of keepOnboarding
     ? []

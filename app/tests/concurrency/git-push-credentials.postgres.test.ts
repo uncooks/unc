@@ -1,8 +1,3 @@
-import { credentialAccountTokenRef } from "@/server/app-secrets/credential-accounts";
-import { encryptAppSecret } from "@/server/app-secrets";
-import { getForgeUserToken } from "@/server/auth/forge-user-token";
-import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
-import { userCredentialFence } from "@/server/git/user-credential-fence";
 import { ulid } from "ulid";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -22,21 +17,19 @@ import {
   tasks,
   credentialAccounts,
 } from "@/server/db/schema";
-import { projectRepoSelection } from "@/server/engine/repo";
 import {
   driveGitPush,
   insertGitPushRequest,
+  pinnedFence,
   prepareGitPushCredentialRenewal,
   sendGitPushCredentialRenewal,
   settleGitPush,
 } from "@/server/engine/git-push-requests";
-import {
-  resolveGitCredential,
-  setGitCredentialResolverForTests,
-  type ResolvedGitCredential,
-} from "@/server/git/credentials";
 import { gitPushCommand, sendRuntimeCommand } from "@/server/runtime/commands";
-import { RUNTIME_PROTOCOL_VERSION, serializeControlPlaneMessage } from "@/server/runtime/protocol";
+import { registerStubRuntimeSocket } from "@/server/runtime/connection";
+import * as remoteCredentials from "@/server/git/remote-credentials";
+import { resolvedCredentialIdentity } from "@/server/git/credential-identity";
+import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { requestGitFetch } from "@/server/trpc/routers/task-orchestration";
 import { must } from "../helpers/assert";
 import { useFakeContentionClock } from "../helpers/contention-clock";
@@ -46,24 +39,18 @@ import { claimRuntimeAdmissionRow } from "@/server/runtime/runtime-row-lock";
 import { taskRouter } from "@/server/trpc/routers/task";
 import * as runtimePinning from "@/server/engine/runtime-pinning";
 import * as spawnRepair from "@/server/engine/spawn-repair";
+import { lockRemoteCoverage } from "@/server/git/remote-connection";
 import { insertProjectRemote } from "@/server/git/project-remotes";
 import {
   scaffoldVerifiedGitTask,
   seedPinnedGithubCredential,
+  seedVerifiedGitCoordinator,
   FIXTURE_GIT_ROUTE,
 } from "../helpers/verified-git-execution";
 import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
 import { createTestRuntime, connectTestRuntime } from "../helpers/runtime-fixtures";
-import {
-  sealTestSecret,
-  seedTestUserCredentialFence,
-  TEST_USER_CREDENTIAL_CLIENT_ID,
-} from "../helpers/secrets";
-import {
-  acceptRuntimeCommand,
-  runSendBoundary,
-  wireEnvelopeOf,
-} from "../helpers/runtime-command-mocks";
+import { sealTestSecret, seedTestUserCredentialFence } from "../helpers/secrets";
+import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-command-mocks";
 import {
   barrier,
   createPostgresTestEnv,
@@ -74,11 +61,6 @@ import {
   type PostgresTestEnv,
 } from "../helpers/postgres";
 
-vi.mock("@/server/runtime/connection", async (original) => {
-  const actual = await original<typeof import("@/server/runtime/connection")>();
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  return currentRuntimeConnectionMock(actual);
-});
 vi.mock("@/server/runtime/commands", async (original) => {
   const actual = await original<typeof import("@/server/runtime/commands")>();
   const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
@@ -91,6 +73,11 @@ describePostgres("Git push credential row locking", () => {
   let first: PostgresSession;
   let second: PostgresSession;
   let holder: PostgresSession;
+
+  async function connect(runtimeId: string) {
+    const session = registerStubRuntimeSocket(runtimeId, ["pinned-lineage-v1"]);
+    await connectTestRuntime(seed.db, runtimeId, { session });
+  }
 
   beforeEach(async () => {
     env = await createPostgresTestEnv({ label: "git_push_credentials", schema: { kind: "app" } });
@@ -113,7 +100,7 @@ describePostgres("Git push credential row locking", () => {
     });
   }, 120_000);
   afterEach(async () => {
-    setGitCredentialResolverForTests(null);
+    vi.restoreAllMocks();
     setTestDb(null);
     await holder.query("ROLLBACK");
     await env.destroy();
@@ -130,12 +117,16 @@ describePostgres("Git push credential row locking", () => {
     "retries only %s settlement behind a sibling runtime reconnect (%s)",
     async (operation, outcome) => {
       const { db } = seed;
-      const s = await scaffoldVerifiedGitTask(db, { withWorker: false, taskStatus: "running" });
+      const s = await scaffoldTask(db, {
+        repository: false,
+        withWorker: false,
+        taskStatus: "running",
+      });
       const { accountId, projectId, taskId, userId } = s;
       const { runtimeId } = await createTestRuntime(db, { accountId });
       const sibling = await createTestRuntime(db, { accountId });
-      await connectTestRuntime(db, runtimeId);
-      await connectTestRuntime(db, sibling.runtimeId);
+      await connect(runtimeId);
+      await connect(sibling.runtimeId);
       const remote = await db.transaction((tx) =>
         insertProjectRemote(tx, {
           accountId,
@@ -149,6 +140,7 @@ describePostgres("Git push credential row locking", () => {
         }),
       );
       const patId = await seedPinnedGithubCredential(db, accountId, [remote]);
+      await seedVerifiedGitCoordinator(db, s);
       await updateTaskPolicy(db, taskId, {
         runtimeId,
         kind: operation === "amend" ? "goal" : "regular",
@@ -165,7 +157,6 @@ describePostgres("Git push credential row locking", () => {
         operation === "amend"
           ? caller.amendGoalBase({ ...input, baseBranch: "" })
           : caller.gitRebase(input);
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const check = vi
         .spyOn(runtimePinning, "checkSelectedBaseBranch")
         .mockResolvedValue({ exists: true });
@@ -251,90 +242,114 @@ describePostgres("Git push credential row locking", () => {
         clock.restore();
         check.mockRestore();
         drain.mockRestore();
-        vi.unstubAllEnvs();
       }
     },
   );
 
-  async function fixture(frozen: boolean) {
-    const s = await scaffoldTask(seed.db, { withWorker: false, coordinatorState: "idle" });
+  async function fixture(frozen: boolean, withPushOwner = false) {
+    const s = await scaffoldVerifiedGitTask(seed.db, {
+      withWorker: false,
+      coordinatorState: "idle",
+    });
     const instanceId = crypto.randomUUID();
     const { runtimeId } = await createTestRuntime(seed.db, {
       accountId: s.accountId,
     });
+    await connect(runtimeId);
     await seed.db
       .update(runtimes)
-      .set({
-        status: "connected",
-        activeConnectionId: `test:${runtimeId}`,
-        activeConnectionSeq: 1,
-        activeInstanceId: instanceId,
-        connectionLeaseAt: new Date(),
-      })
+      .set({ activeInstanceId: instanceId })
       .where(eq(runtimes.id, runtimeId));
-    await seed.db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
-    const [project] = await seed.db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, s.projectId));
-    if (!project?.repoUrl || !project.defaultBranch) throw new Error("Missing repository");
-    const verifiedOwner = {
-      provider: "github",
-      forgeOrigin: new URL(project.repoUrl).origin,
-      repositoryId: "7",
-    } as const;
     await seed.db
       .update(agents)
-      .set({
-        runtimeId,
-        executionProjectId: project.id,
-        executionRepo: {
-          kind: "git",
-          projectId: project.id,
-          repoUrl: project.repoUrl,
-          defaultBranch: project.defaultBranch,
-          gitProvider: "github",
-          readOnly: false,
-          effectiveRepoUrl: project.repoUrl,
-          verifiedOwner,
-        },
-      })
+      .set({ runtimeId, turnIncarnationId: crypto.randomUUID() })
       .where(eq(agents.id, s.coordinator.id));
-    const credential = await resolveGitCredential(seed.db, {
+    await updateTaskPolicy(seed.db, s.taskId, { runtimeId });
+    const [project] = await seed.db.select().from(projects).where(eq(projects.id, s.projectId));
+    if (!project) throw new Error("Missing project");
+    const [task] = await seed.db.select().from(tasks).where(eq(tasks.id, s.taskId));
+    if (!task?.remoteId) throw new Error("Missing exact task pin");
+    const ref = {
+      accountId: s.accountId,
       projectId: s.projectId,
-      op: "push",
-      actor: null,
-    });
+      remoteId: task.remoteId,
+    };
+    const { credential } = await remoteCredentials.prepareRemoteCredential(seed.db, ref, "push");
+    const branch = "b1";
     const pushId = ulid();
-    await seed.db.transaction((tx) =>
-      insertGitPushRequest(tx, {
-        pushId,
-        origin: "auto",
+    const ownerEffectId = withPushOwner ? ulid() : null;
+    if (ownerEffectId) {
+      await seed.db.insert(taskEffects).values({
+        id: ownerEffectId,
         taskId: s.taskId,
-        project,
-        coordinator: { id: s.coordinator.id, branchName: "b1" },
-        runtimeId,
-        ownerEffectId: null,
-      }),
-    );
-    if (frozen)
+        originCycle: 1,
+        effectKind: "git_push",
+        target: pushId,
+        payload: { pushId },
+      });
+    }
+    expect(
+      await seed.db.transaction((tx) =>
+        insertGitPushRequest(tx, {
+          pushId,
+          origin: "auto",
+          taskId: s.taskId,
+          project,
+          coordinator: { id: s.coordinator.id, branchName: branch },
+          runtimeId,
+          ownerEffectId,
+        }),
+      ),
+    ).toBe("inserted");
+    if (frozen) {
+      const [row] = await seed.db
+        .select()
+        .from(gitPushRequests)
+        .where(eq(gitPushRequests.id, pushId));
+      const pin = must(pinnedFence(must(row, "missing push row")), "missing push fence");
       await seed.db
         .update(gitPushRequests)
         .set({
           state: "running",
           sendAttempts: 1,
           dispatchInstanceId: instanceId,
-          command: gitPushCommand(String(s.coordinator.id), project.repoUrl, credential, "b1", {
-            pushId,
-            prePushHookTimeoutSecs: 600,
-            verifiedOwner,
-          }),
+          credentialPrincipal: credential.principal,
+          credentialIdentity: resolvedCredentialIdentity(credential),
+          command: gitPushCommand(
+            String(s.coordinator.id),
+            FIXTURE_GIT_ROUTE.repoUrl,
+            credential,
+            branch,
+            {
+              pushId,
+              prePushHookTimeoutSecs: 600,
+              verifiedOwner: pin.checkout.verifiedOwner,
+              pinned: {
+                taskId: s.taskId,
+                worktreePath: pin.checkout.worktreePath,
+                expectedExecutionGeneration: pin.checkout.expectedExecutionGeneration,
+                expectedSpawnIncarnationId: pin.checkout.expectedSpawnIncarnationId,
+              },
+            },
+          ),
         })
         .where(eq(gitPushRequests.id, pushId));
-    return { ...s, runtimeId, pushId, credential, renewalId: crypto.randomUUID() };
+    }
+    return {
+      ...s,
+      ...ref,
+      runtimeId,
+      pushId,
+      credential,
+      report: {
+        runtimeId,
+        authenticatedReport: { branch },
+      },
+      renewalId: crypto.randomUUID(),
+    };
   }
 
-  it("admits one link replacement under concurrent original terminal reports after takeover", async () => {
+  it("settles one pinned terminal failure under concurrent original reports after takeover, without replacement", async () => {
     const f = await fixture(true);
     const effectId = ulid();
     await seed.db.insert(taskEffects).values({
@@ -362,13 +377,13 @@ describePostgres("Git push credential row locking", () => {
     await holder.query("SELECT id FROM git_push_requests WHERE id=$1 FOR UPDATE", [f.pushId]);
     const a = settleGitPush(first.db, {
       pushId: f.pushId,
-      runtimeId: f.runtimeId,
+      ...f.report,
       outcome: { state: "failed", error: "original terminal failure" },
     });
     expect(await env.waitUntilBlocked(first)).toContain(holder.pid);
     const b = settleGitPush(second.db, {
       pushId: f.pushId,
-      runtimeId: f.runtimeId,
+      ...f.report,
       outcome: { state: "failed", error: "original terminal failure" },
     });
     expect(await env.waitUntilBlocked(second)).toContain(first.pid);
@@ -376,15 +391,12 @@ describePostgres("Git push credential row locking", () => {
     const results = await Promise.all([a, b]);
     expect(results.filter((result) => result.settled)).toHaveLength(1);
     const rows = await seed.db.select().from(gitPushRequests);
-    expect(rows).toHaveLength(2);
+    expect(rows).toHaveLength(1);
     expect(rows.find((r) => r.id === f.pushId)).toMatchObject({
       state: "failed",
       error: "original terminal failure",
     });
-    expect(rows.find((r) => r.credentialReissueOf === f.pushId)).toMatchObject({
-      state: "dispatching",
-      credentialReissueReason: "link_changed",
-    });
+    expect(rows.find((r) => r.credentialReissueOf === f.pushId)).toBeUndefined();
   });
 
   it("honors the original terminal report ahead of a queued deadline release", async () => {
@@ -408,7 +420,7 @@ describePostgres("Git push credential row locking", () => {
     await holder.query("SELECT id FROM git_push_requests WHERE id=$1 FOR UPDATE", [f.pushId]);
     const terminal = settleGitPush(first.db, {
       pushId: f.pushId,
-      runtimeId: f.runtimeId,
+      ...f.report,
       outcome: { state: "succeeded", headSha: "a".repeat(40) },
     });
     expect(await env.waitUntilBlocked(first)).toContain(holder.pid);
@@ -426,7 +438,7 @@ describePostgres("Git push credential row locking", () => {
     ]);
   });
 
-  it("consumes one replacement budget under concurrent terminal user-auth reports", async () => {
+  it("settles one pinned user-auth refusal under concurrent terminal reports without handing the push to another writer", async () => {
     const f = await fixture(true);
     const effectId = ulid();
     await seed.db.insert(taskEffects).values({
@@ -445,6 +457,7 @@ describePostgres("Git push credential row locking", () => {
     await holder.query("SELECT id FROM git_push_requests WHERE id=$1 FOR UPDATE", [f.pushId]);
     const input = {
       pushId: f.pushId,
+      ...f.report,
       outcome: {
         state: "failed" as const,
         error: "unauthorized",
@@ -462,8 +475,7 @@ describePostgres("Git push credential row locking", () => {
       "SELECT id, credential_reissue_of FROM git_push_requests WHERE task_id=$1",
       [f.taskId],
     );
-    expect(rows).toHaveLength(2);
-    expect(rows.filter((row) => row.credential_reissue_of === f.pushId)).toHaveLength(1);
+    expect(rows).toEqual([{ id: f.pushId, credential_reissue_of: null }]);
   });
 
   it("waits for owner retirement and releases the active slot without a replacement", async () => {
@@ -485,6 +497,7 @@ describePostgres("Git push credential row locking", () => {
     await holder.query("UPDATE task_effects SET state='dead' WHERE id=$1", [effectId]);
     const settlement = settleGitPush(first.db, {
       pushId: f.pushId,
+      ...f.report,
       outcome: { state: "failed", error: "unauthorized", errorClass: "auth_rejected" },
     });
     expect(await env.waitUntilBlocked(first)).toContain(holder.pid);
@@ -494,10 +507,7 @@ describePostgres("Git push credential row locking", () => {
     expect(rows).toMatchObject([{ id: f.pushId, state: "failed" }]);
     const row = rows[0];
     if (!row) throw new Error("Missing terminal push");
-    const [project] = await seed.db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, f.projectId));
+    const [project] = await seed.db.select().from(projects).where(eq(projects.id, f.projectId));
     if (!project) throw new Error("Missing project");
     expect(
       await seed.db.transaction((tx) =>
@@ -521,59 +531,41 @@ describePostgres("Git push credential row locking", () => {
       .update(gitPushRequests)
       .set({
         state: "dispatching",
+        sendAttempts: 0,
         credentialPrincipal: "user:link",
         credentialUserFence: userFence,
+        credentialIdentity: resolvedCredentialIdentity({ ...f.credential, userFence }),
       })
       .where(eq(gitPushRequests.id, f.pushId));
     const [before] = await seed.db
       .select()
       .from(gitPushRequests)
       .where(eq(gitPushRequests.id, f.pushId));
-    await holder.query("BEGIN");
-    await holder.query("DELETE FROM credential_accounts WHERE id='link'");
-    const drive = driveGitPush(first.db, f.pushId, { credential: { kind: "token" } });
-    try {
-      expect(await env.waitUntilBlocked(first)).toContain(holder.pid);
-    } finally {
-      await holder.query("COMMIT");
-    }
-    await drive;
+    await holder.db.transaction(async (tx) => {
+      await lockRemoteCoverage(tx, f.accountId);
+      await tx.delete(credentialAccounts).where(eq(credentialAccounts.id, userFence.linkId));
+      await expect(
+        driveGitPush(first.db, f.pushId, { credential: { kind: "token" } }),
+      ).rejects.toBeInstanceOf(UnsentDispatchContentionError);
+      expect(sendRuntimeCommand).not.toHaveBeenCalled();
+    });
+    await driveGitPush(first.db, f.pushId, { credential: { kind: "token" } });
     const [after] = await seed.db
       .select()
       .from(gitPushRequests)
       .where(eq(gitPushRequests.id, f.pushId));
     expect(after).toMatchObject({
-      state: "awaiting_result",
-      linkChangePending: true,
+      state: "failed",
       command: before?.command,
+      sendAttempts: 0,
     });
     expect(sendRuntimeCommand).not.toHaveBeenCalled();
     expect(await seed.db.select().from(credentialAccounts)).toEqual([]);
   });
 
-  it("coalesces rejected-version refresh for concurrent candidates of one auth replacement", async () => {
+  it("does not refresh or replace a pinned writer after its authenticated auth refusal", async () => {
     const f = await fixture(true);
-    await seedTestUserCredentialFence(seed.db, f.userId);
-    await seed.db
-      .update(credentialAccounts)
-      .set({
-        refreshToken: encryptAppSecret(
-          credentialAccountTokenRef("refresh_token_ciphertext", {
-            userId: f.userId,
-            providerId: "github",
-            accountId: "42",
-          }),
-          "R0",
-        ),
-        accessTokenExpiresAt: new Date(Date.now() + 3600_000),
-      })
-      .where(eq(credentialAccounts.id, "link"));
-    const [link] = await seed.db
-      .select()
-      .from(credentialAccounts)
-      .where(eq(credentialAccounts.id, "link"));
-    if (!link) throw new Error("Missing rejected link");
-    const rejected = userCredentialFence(link);
+    const userFence = await seedTestUserCredentialFence(seed.db, f.userId);
     const effectId = ulid();
     await seed.db.insert(taskEffects).values({
       id: effectId,
@@ -588,109 +580,38 @@ describePostgres("Git push credential row locking", () => {
       .set({
         ownerEffectId: effectId,
         credentialPrincipal: "user:link",
-        credentialUserFence: rejected,
+        credentialUserFence: userFence,
+        credentialIdentity: resolvedCredentialIdentity({ ...f.credential, userFence }),
       })
       .where(eq(gitPushRequests.id, f.pushId));
-    await settleGitPush(seed.db, {
+    const prepare = vi.spyOn(remoteCredentials, "prepareRemoteCredential");
+    const refusal = {
       pushId: f.pushId,
+      ...f.report,
       outcome: { state: "failed", error: "unauthorized", errorClass: "auth_rejected" },
-    });
-    const [child] = await seed.db
-      .select()
-      .from(gitPushRequests)
-      .where(eq(gitPushRequests.credentialReissueOf, f.pushId));
-    if (!child) throw new Error("Missing auth replacement");
-    const requested = barrier();
-    const mayReply = barrier();
-    const minter = getForgeTokenMinter();
-    const client = vi
-      .spyOn(minter, "resolveOAuthClient")
-      .mockResolvedValue({ provider: "github", clientId: TEST_USER_CREDENTIAL_CLIENT_ID });
-    const refresh = vi
-      .spyOn(minter, "refreshOAuthToken")
-      .mockImplementation(async ({ refreshToken }) => {
-        expect(refreshToken).toBe("R0");
-        requested.release();
-        await mayReply.wait;
-        return {
-          clientId: TEST_USER_CREDENTIAL_CLIENT_ID,
-          accessToken: "coalesced-user-access-A1",
-          refreshToken: "R1",
-          accessTokenExpiresAt: new Date(Date.now() + 3600_000),
-          refreshTokenExpiresAt: null,
-          scope: null,
-        };
-      });
-    setGitCredentialResolverForTests(async (db, request) => {
-      expect(request).toMatchObject({ fresh: true, rejectedUserCredential: rejected });
-      const token = await getForgeUserToken(db, f.userId, "github", {
-        fresh: request.fresh,
-        replaces: request.rejectedUserCredential,
-        minter,
-      });
-      const envelope = await sealTestSecret(
-        db,
-        f.accountId,
-        token.accessToken,
-        f.credential.envelope.bind,
-      );
-      return {
-        ...f.credential,
-        envelope: envelope.envelope,
-        principal: "user:link",
-        userFence: token.userFence,
-        expiresAt: token.expiresAt,
-      };
-    });
-    try {
-      const a = driveGitPush(first.db, child.id, { credential: { kind: "token" } });
-      await requested.wait;
-      const b = driveGitPush(second.db, child.id, { credential: { kind: "token" } });
-      try {
-        expect(await env.waitUntilBlocked(second)).toContain(first.pid);
-      } finally {
-        mayReply.release();
-      }
-      await Promise.all([a, b]);
-      expect(refresh).toHaveBeenCalledTimes(1);
-      const [stored] = await seed.db
-        .select()
-        .from(gitPushRequests)
-        .where(eq(gitPushRequests.id, child.id));
-      const [current] = await seed.db
-        .select()
-        .from(credentialAccounts)
-        .where(eq(credentialAccounts.id, "link"));
-      if (!current) throw new Error("Missing refreshed link");
-      expect(stored?.credentialUserFence).toEqual(userCredentialFence(current));
-      expect(stored?.credentialUserFence).not.toEqual(rejected);
-      const sends = vi.mocked(sendRuntimeCommand).mock.calls;
-      expect(sends.length).toBeGreaterThan(0);
-      for (const [, command] of sends) expect(command).toEqual(stored?.command);
-      expect(JSON.stringify(stored)).not.toContain("coalesced-user-access-A1");
-    } finally {
-      mayReply.release();
-      client.mockRestore();
-      refresh.mockRestore();
-    }
+    } as const;
+
+    await expect(
+      settleGitPush(first.db, {
+        ...refusal,
+        authenticatedReport: { branch: "another-branch" },
+      }),
+    ).resolves.toMatchObject({ settled: false });
+    await expect(settleGitPush(first.db, refusal)).resolves.toMatchObject({ settled: true });
+    await expect(settleGitPush(second.db, refusal)).resolves.toMatchObject({ settled: false });
+
+    expect(await seed.db.select().from(gitPushRequests)).toMatchObject([
+      { id: f.pushId, state: "failed", credentialReissueOf: null, credentialUserFence: userFence },
+    ]);
+    const links = await seed.db.select().from(credentialAccounts);
+    expect(links).toHaveLength(1);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(sendRuntimeCommand).not.toHaveBeenCalled();
   });
 
   it("serializes concurrent copies of one renewal id and stores one reply", async () => {
-    const f = await fixture(true);
-    const replacement = await sealTestSecret(
-      seed.db,
-      f.accountId,
-      "renewal-winner",
-      f.credential.envelope.bind,
-    );
-    const resolver = vi.fn(() =>
-      Promise.resolve({
-        ...f.credential,
-        envelope: replacement.envelope,
-        expiresAt: new Date(Date.now() + 60_000),
-      }),
-    );
-    setGitCredentialResolverForTests(resolver);
+    const f = await fixture(true, true);
+    const renew = vi.spyOn(remoteCredentials, "renewRemoteCredential");
     await holder.query("BEGIN");
     await holder.query("SELECT id FROM git_push_requests WHERE id = $1 FOR UPDATE", [f.pushId]);
     const a = first.db.transaction((tx) => prepareGitPushCredentialRenewal(tx, f));
@@ -701,10 +622,10 @@ describePostgres("Git push credential row locking", () => {
     const [one, two] = await Promise.all([a, b]);
     expect(one).toBe(true);
     expect(two).toEqual(one);
-    expect(resolver).not.toHaveBeenCalled();
+    expect(renew).not.toHaveBeenCalled();
     await sendGitPushCredentialRenewal(first.db, f);
     await sendGitPushCredentialRenewal(second.db, f);
-    expect(resolver).toHaveBeenCalledTimes(1);
+    expect(renew).not.toHaveBeenCalled();
     const [stored] = await env.readCommitted<{
       renewal_command: typeof gitPushRequests.$inferSelect.renewalCommand;
       renewal_request_id: string;
@@ -712,41 +633,37 @@ describePostgres("Git push credential row locking", () => {
       f.pushId,
     ]);
     expect(stored?.renewal_request_id).toBe(f.renewalId);
-    expect(stored?.renewal_command?.body).toMatchObject({ gitToken: replacement.envelope });
+    expect(stored?.renewal_command?.body).toMatchObject({ gitToken: f.credential.envelope });
+    expect(
+      (await seed.db.select().from(gitPushRequests).where(eq(gitPushRequests.id, f.pushId)))[0]
+        ?.renewalDeliveredAt,
+    ).toBeInstanceOf(Date);
   });
 
-  it("stores one winning reply when two post-commit resolutions wait on the intent row", async () => {
-    const f = await fixture(true);
+  it("replays the one pinned renewal reply after a competing admission fails busy before send", async () => {
+    const f = await fixture(true, true);
     await seed.db.transaction((tx) => prepareGitPushCredentialRenewal(tx, f));
-    const aToken = await sealTestSecret(
-      seed.db,
-      f.accountId,
-      "candidate-a",
-      f.credential.envelope.bind,
-    );
-    const bToken = await sealTestSecret(
-      seed.db,
-      f.accountId,
-      "candidate-b",
-      f.credential.envelope.bind,
-    );
-    const resolver = vi
-      .fn()
-      .mockResolvedValueOnce({ ...f.credential, envelope: aToken.envelope })
-      .mockResolvedValueOnce({ ...f.credential, envelope: bToken.envelope });
-    setGitCredentialResolverForTests(resolver);
+    const renew = vi.spyOn(remoteCredentials, "renewRemoteCredential");
     await holder.query("BEGIN");
     await holder.query("SELECT id FROM git_push_requests WHERE id = $1 FOR UPDATE", [f.pushId]);
     const a = sendGitPushCredentialRenewal(first.db, f);
     await env.waitUntilBlocked(first);
     const b = sendGitPushCredentialRenewal(second.db, f);
-    await env.waitUntilBlockedBy([first, second], holder);
-    await holder.query("COMMIT");
-    await Promise.all([a, b]);
-    expect(resolver).toHaveBeenCalledTimes(2);
+    try {
+      await expect(b).rejects.toMatchObject({ cause: { code: "55P03" } });
+      expect(sendRuntimeCommand).not.toHaveBeenCalled();
+      await holder.query("COMMIT");
+      await a;
+      await sendGitPushCredentialRenewal(second.db, f);
+    } finally {
+      await holder.query("ROLLBACK");
+      await Promise.allSettled([a, b]);
+    }
+    expect(renew).not.toHaveBeenCalled();
     const commands = vi.mocked(sendRuntimeCommand).mock.calls.map((args) => args[1]);
     expect(commands).toHaveLength(2);
     expect(commands[0]).toEqual(commands[1]);
+    expect(commands[0]).toMatchObject({ pinned: true, gitToken: f.credential.envelope });
     const [stored] = await env.readCommitted<{
       renewal_command: typeof gitPushRequests.$inferSelect.renewalCommand;
     }>("SELECT renewal_command FROM git_push_requests WHERE id=$1", [f.pushId]);
@@ -760,7 +677,7 @@ describePostgres("Git push credential row locking", () => {
     const settlement = holder.db.transaction(async (tx) => {
       await settleGitPush(
         holder.db,
-        { pushId: f.pushId, outcome: { state: "succeeded", headSha: "a".repeat(40) } },
+        { pushId: f.pushId, ...f.report, outcome: { state: "succeeded", headSha: "a".repeat(40) } },
         tx,
       );
       entered.release();
@@ -787,34 +704,21 @@ describePostgres("Git push credential row locking", () => {
   });
 
   it("rechecks settlement under the dispatch lock for an already prepared reply", async () => {
-    const f = await fixture(true);
+    const f = await fixture(true, true);
     await first.db.transaction((tx) => prepareGitPushCredentialRenewal(tx, f));
     await sendGitPushCredentialRenewal(first.db, f);
     vi.mocked(sendRuntimeCommand).mockClear();
-    const entered = barrier();
-    const commit = barrier();
-    const retrying = barrier();
-    const retry = barrier();
-    const clock = useFakeContentionClock();
-    clock.sleep.mockImplementationOnce(() => {
-      retrying.release();
-      return retry.wait;
-    });
-    const observed = instrumentPostgresPool(second.db.$client);
-    const settlement = holder.db.transaction(async (tx) => {
-      await settleGitPush(
-        holder.db,
-        { pushId: f.pushId, outcome: { state: "succeeded", headSha: "a".repeat(40) } },
-        tx,
-      );
-      entered.release();
-      await commit.wait;
-    });
-    let delivery: Promise<void> | undefined;
-    let dispatches = 0;
+
+    const prepared = barrier();
+    const dispatch = barrier();
+    const sent: Parameters<typeof sendRuntimeCommand>[1][] = [];
     vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
+      if (args[1].type === "RenewGitPushCredential") {
+        prepared.release();
+        await dispatch.wait;
+      }
       await runSendBoundary(args, () => {
-        dispatches += 1;
+        sent.push(args[1]);
       });
       return {
         v: RUNTIME_PROTOCOL_VERSION,
@@ -823,38 +727,41 @@ describePostgres("Git push credential row locking", () => {
         accepted: true,
       };
     });
+
+    const delivery = sendGitPushCredentialRenewal(second.db, f);
     try {
-      await entered.wait;
-      observed.start();
-      const pending = (delivery = sendGitPushCredentialRenewal(second.db, f));
       await Promise.race([
-        retrying.wait,
-        pending.then(() => {
-          throw new Error("renewal completed before the fence retried");
+        prepared.wait,
+        delivery.then(() => {
+          throw new Error("Renewal completed before reaching its dispatch fence");
         }),
       ]);
-      expect(
-        rolledBackSkip(observed.queries, (sql) => /from "tasks".*for no key update/i.test(sql)),
-      ).toBeDefined();
-      expect(observed.queries.filter((q) => q.errorCode !== undefined)).toEqual([]);
-      commit.release();
-      await settlement;
-      retry.release();
-      await expect(pending).rejects.toThrow("push is no longer awaiting this credential");
-      expect(dispatches).toBe(0);
-      expect(observed.queries.filter((q) => q.errorCode !== undefined)).toEqual([]);
+      await expect(
+        settleGitPush(holder.db, {
+          pushId: f.pushId,
+          ...f.report,
+          outcome: { state: "succeeded", headSha: "a".repeat(40) },
+        }),
+      ).resolves.toMatchObject({ settled: true });
+      dispatch.release();
+      await delivery;
+      expect(vi.mocked(sendRuntimeCommand).mock.calls.map((args) => args[1].type)).toEqual([
+        "RenewGitPushCredential",
+      ]);
+      expect(sent).toEqual([]);
+      const [stored] = await env.readCommitted<{ state: string }>(
+        "SELECT state FROM git_push_requests WHERE id = $1",
+        [f.pushId],
+      );
+      expect(stored?.state).toBe("succeeded");
     } finally {
-      commit.release();
-      retry.release();
-      await settlement;
+      dispatch.release();
       await Promise.allSettled([delivery]);
-      clock.restore();
-      observed.restore();
     }
   });
 
-  it("freezes one candidate under two first drives and sends identical bytes", async () => {
-    const f = await fixture(false);
+  it("counts one pinned send after a busy competing writer and does not send again", async () => {
+    const f = await fixture(false, true);
     const replacement = await sealTestSecret(
       seed.db,
       f.accountId,
@@ -866,21 +773,21 @@ describePostgres("Git push credential row locking", () => {
       envelope: replacement.envelope,
       expiresAt: new Date(Date.now() + 60_000),
     };
+    const prepared = await remoteCredentials.prepareRemoteCredential(seed.db, f, "push");
     const resolver = vi
-      .fn<() => Promise<ResolvedGitCredential>>(() => Promise.resolve(other))
-      .mockResolvedValueOnce(f.credential);
-    setGitCredentialResolverForTests(resolver);
+      .spyOn(remoteCredentials, "prepareRemoteCredential")
+      .mockResolvedValueOnce(prepared)
+      .mockResolvedValueOnce({ ...prepared, credential: other });
     const ack = barrier();
+    const firstSent = barrier();
     const sent: Parameters<typeof sendRuntimeCommand>[1][] = [];
     const ids: (string | undefined)[] = [];
-    const wireBytes: string[] = [];
     vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
       await runSendBoundary(args, () => {
         sent.push(args[1]);
         ids.push(args[4]);
-        wireBytes.push(serializeControlPlaneMessage(wireEnvelopeOf(args)));
       });
-      if (sent.length === 2) ack.release();
+      firstSent.release();
       await ack.wait;
       return {
         v: RUNTIME_PROTOCOL_VERSION,
@@ -895,15 +802,28 @@ describePostgres("Git push credential row locking", () => {
     const a = driveGitPush(first.db, f.pushId, { credential: { kind: "token" } });
     await env.waitUntilBlocked(first);
     const b = driveGitPush(second.db, f.pushId, { credential: { kind: "token" } });
+    let replay: ReturnType<typeof driveGitPush> | undefined;
     try {
-      await env.waitUntilBlockedBy([first, second], holder);
+      await expect(b).rejects.toBeInstanceOf(UnsentDispatchContentionError);
       expect(resolver).toHaveBeenCalledTimes(2);
+      expect(sendRuntimeCommand).not.toHaveBeenCalled();
       await holder.query("COMMIT");
-      await Promise.all([a, b]);
-      expect(sent).toHaveLength(2);
-      expect(wireBytes[0]).toBe(wireBytes[1]);
-      expect(sent[0]).toEqual(sent[1]);
-      expect(ids).toEqual([f.pushId, f.pushId]);
+      await Promise.race([
+        firstSent.wait,
+        a.then((row) => {
+          throw new Error(
+            `First writer completed without sending: ${row?.state}/${row?.errorClass}/${row?.failureCause}/${row?.sendAttempts}`,
+          );
+        }),
+      ]);
+      replay = driveGitPush(second.db, f.pushId, { credential: { kind: "token" } });
+      await replay;
+      ack.release();
+      await a;
+      expect(resolver).toHaveBeenCalledTimes(2);
+      expect(sent).toHaveLength(1);
+      expect(ids).toEqual([f.pushId]);
+      expect(sent[0]).toMatchObject({ type: "GitPush", gitToken: f.credential.envelope });
       const [stored] = await env.readCommitted<{
         command: typeof gitPushRequests.$inferSelect.command;
         send_attempts: number;
@@ -913,12 +833,12 @@ describePostgres("Git push credential row locking", () => {
         [f.pushId],
       );
       expect(stored?.command).toEqual(sent[0]);
-      expect(stored?.send_attempts).toBe(2);
+      expect(stored?.send_attempts).toBe(1);
       expect(stored?.credential_expires_at).toBeNull();
     } finally {
       ack.release();
       await holder.query("ROLLBACK");
-      await Promise.allSettled([a, b]);
+      await Promise.allSettled([a, b, replay]);
     }
   });
 
@@ -926,10 +846,7 @@ describePostgres("Git push credential row locking", () => {
     "fetches through a fresh repo fence or reports busy without driver errors when the project holder %s",
     async (mode) => {
       const f = await fixture(false);
-      const [project] = await seed.db
-        .select(projectRepoSelection())
-        .from(projects)
-        .where(eq(projects.id, f.projectId));
+      const [project] = await seed.db.select().from(projects).where(eq(projects.id, f.projectId));
       const [task] = await seed.db.select().from(tasks).where(eq(tasks.id, f.taskId));
       const context = {
         project: must(project, "missing project"),
@@ -937,9 +854,11 @@ describePostgres("Git push credential row locking", () => {
       };
       // Load the provider after the runtime connection mock resolves its module graph.
       const { RuntimeGitProvider } = await import("@/server/git/provider");
-      const probe = vi
-        .spyOn(RuntimeGitProvider.prototype, "probe")
-        .mockResolvedValue({ gitProvider: "github", defaultBranch: "main", repoId: "7" });
+      const probe = vi.spyOn(RuntimeGitProvider.prototype, "probe").mockResolvedValue({
+        gitProvider: "github",
+        defaultBranch: "main",
+        repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+      });
       const retrying = barrier();
       const retry = barrier();
       const clock = useFakeContentionClock();

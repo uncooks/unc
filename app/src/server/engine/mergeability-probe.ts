@@ -2,19 +2,11 @@ import { forgeFailureNotice } from "@/server/engine/chat-failure-stages/forge";
 import { reportPublicFailure } from "@/server/public-error";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import { ProjectRepositoryMismatchError } from "@/server/git/errors";
-import {
-  assertEffectExternalOperation,
-  externalEffectAdmissionSql,
-  captureEffectExternalOperation,
-  withExternalEffect,
-  runEffectExternalOperation,
-  effectExternalFailure,
-} from "@/server/task-state/effects/external";
-import { freezeForgeProjectConnection } from "@/server/integrations/forge/authority";
-import { lockForgeProjectConnection } from "@/server/integrations/forge/state-facts";
+import { withExternalEffect, effectExternalFailure } from "@/server/task-state/effects/external";
 import { authorizesPrArtifactRepository } from "./pr-artifact-repository";
 import { and, eq, inArray, lte, or } from "drizzle-orm";
 import { z } from "zod";
+import type { ForgeSource } from "@/server/git/source-authority";
 import type { AppDb } from "@/server/db/client";
 import {
   artifacts,
@@ -44,7 +36,6 @@ import type { EffectHandlerResult } from "@/server/task-state/effects/routing";
 import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
 import { defineDispatchOwnerPolicy } from "@/server/runtime/dispatch-policy";
 import { gitMergeabilityResultSchema } from "@/server/runtime/protocol";
-import { resolveGitCredential } from "@/server/git/credentials";
 import { executionGitRepository } from "@/server/git/verified-repository-owner";
 import { publishProjectWebhookResult } from "@/server/git/webhook-ingest";
 import { emptyWebhookCoreResult } from "@/server/integrations/forge/state-result";
@@ -58,14 +49,20 @@ import {
   assertAccessRevisions,
   finishRemoteFence,
 } from "@/server/git/remote-connection";
-import { sendPinnedTaskFetchRepo, sendTaskFetchRepo } from "./repo-fetch";
-import { projectRepoSelection, type RepoProject } from "./repo";
+import { sendPinnedTaskFetchRepo } from "./repo-fetch";
 import { mergeabilityEpisode, sameHead, type MergeabilityEpisode } from "./mergeability-state";
 import { applyMergeabilityStatusInTransaction } from "@/server/integrations/forge/artifact-state";
 
+export interface MergeabilityRepository {
+  id: string;
+  repoUrl: string;
+  gitProvider: ForgeSource["provider"];
+  forgeRepoId: string;
+}
+
 export async function armMergeabilityProbe(
   tx: Tx,
-  project: RepoProject,
+  project: MergeabilityRepository,
   artifact: typeof artifacts.$inferSelect,
   episode: MergeabilityEpisode,
   targetBranch: string,
@@ -91,7 +88,6 @@ export async function armMergeabilityProbe(
   if (
     !coordinator ||
     !state ||
-    !project.repoUrl ||
     typeof artifact.refData.headSha !== "string" ||
     typeof artifact.refData.headBranch !== "string" ||
     typeof artifact.refData.providerId !== "string"
@@ -172,7 +168,6 @@ const ownerPolicy = defineDispatchOwnerPolicy(
 async function handleMergeabilityProbeInner(
   db: AppDb,
   effect: TaskEffectRow,
-  pinned: boolean,
 ): Promise<EffectHandlerResult> {
   const payload = EFFECT_INTENT_SPECS.repository_mergeability_probe.payloadSchema.parse(
     effect.payload,
@@ -182,8 +177,11 @@ async function handleMergeabilityProbeInner(
       .select({
         artifact: artifacts,
         task: tasks,
-        project: projectRepoSelection(),
-        externalAdmission: externalEffectAdmissionSql(effect, "VerifyMergeability"),
+        project: {
+          id: projects.id,
+          accountId: projects.accountId,
+          nudgeOnMergeConflict: projects.nudgeOnMergeConflict,
+        },
       })
       .from(artifacts)
       .innerJoin(tasks, eq(tasks.id, artifacts.taskId))
@@ -195,26 +193,23 @@ async function handleMergeabilityProbeInner(
           eq(projects.id, payload.projectId),
         ),
       );
-    if (owner && pinned) {
-      const repo = await readTaskExecutionRepository(tx, owner.task);
-      if (repo.kind !== "pinned" || repo.baseBranch !== payload.targetBranch) return null;
-      owner.project = {
-        ...owner.project,
-        repoUrl: repo.repoUrl,
-        gitProvider: repo.verifiedOwner.provider,
-        forgeRepoId: repo.verifiedOwner.repositoryId,
-        effectiveForgeRepoId: repo.verifiedOwner.repositoryId,
-      };
-    } else if (owner?.task.remoteId) return null;
-    const episode = owner && mergeabilityEpisode(owner.artifact.refData);
+    if (!owner) return null;
+    const repo = await readTaskExecutionRepository(tx, owner.task);
+    if (repo.kind !== "pinned" || repo.baseBranch !== payload.targetBranch) return null;
+    const project = {
+      ...owner.project,
+      repoUrl: repo.repoUrl,
+      gitProvider: repo.verifiedOwner.provider,
+      forgeRepoId: repo.verifiedOwner.repositoryId,
+    };
+    const episode = mergeabilityEpisode(owner.artifact.refData);
     const state = await readTaskLifecycleState(tx, effect.taskId);
     if (
-      !owner ||
       !episode ||
       state?.phase === "closed" ||
-      owner.project.repoUrl !== payload.repoUrl ||
-      owner.project.gitProvider !== payload.provider ||
-      owner.project.forgeRepoId !== payload.repoId ||
+      project.repoUrl !== payload.repoUrl ||
+      project.gitProvider !== payload.provider ||
+      project.forgeRepoId !== payload.repoId ||
       owner.artifact.refData.providerId !== payload.providerId ||
       owner.artifact.refData.headBranch !== payload.branch ||
       episode.probeId !== effect.id ||
@@ -224,24 +219,20 @@ async function handleMergeabilityProbeInner(
       episode.targetBranch !== payload.targetBranch
     )
       return null;
-    return owner;
+    return { ...owner, project, repo };
   };
   const owner = await readOwner(db);
   if (!owner) return { outcome: "succeeded" };
-  const selected = pinned ? await readTaskExecutionRepository(db, owner.task) : null;
-  if (selected && selected.kind !== "pinned") throw new ProjectRepositoryMismatchError();
-  const frozen = selected
-    ? {
-        provider: selected.verifiedOwner.provider,
-        repository: {
-          id: selected.verifiedOwner.repositoryId,
-          url: selected.repoUrl,
-          host: new URL(selected.repoUrl).host,
-        },
-      }
-    : await freezeForgeProjectConnection(db, owner.project);
+  const selected = owner.repo;
+  const frozen = {
+    provider: selected.verifiedOwner.provider,
+    repository: {
+      id: selected.verifiedOwner.repositoryId,
+      url: selected.repoUrl,
+      host: new URL(selected.repoUrl).host,
+    },
+  };
   if (
-    !frozen ||
     !authorizesPrArtifactRepository(owner.artifact, {
       provider: frozen.provider,
       host: frozen.repository.host,
@@ -257,10 +248,6 @@ async function handleMergeabilityProbeInner(
         "VerifyMergeability",
       ),
     };
-  if (!pinned) {
-    await captureEffectExternalOperation("VerifyMergeability", owner.externalAdmission);
-    await assertEffectExternalOperation("VerifyMergeability");
-  }
   const coordinator = await getCoordinatorAgentForTask(db, effect.taskId);
   const repository = executionGitRepository(coordinator?.executionRepo ?? null);
   if (
@@ -283,40 +270,16 @@ async function handleMergeabilityProbeInner(
       ),
     };
   const target = resolution.target;
-  const ref = { pinned, id: effect.id, leaseToken: effect.leaseToken ?? "" };
+  const ref = { pinned: true, id: effect.id, leaseToken: effect.leaseToken ?? "" };
   if ((await renewLease(db, ref, 60)).outcome !== "applied") return { outcome: "lost_lease" };
-  const credential = selected
-    ? await prepareExecutionFetchCredential(db, selected)
-    : await resolveGitCredential(db, {
-        projectId: payload.projectId,
-        op: "fetch",
-        actor: null,
-      });
+  const credential = await prepareExecutionFetchCredential(db, selected);
   const inspect = async () => {
-    if ("witness" in credential && selected)
-      await sendPinnedTaskFetchRepo(
-        db,
-        target,
-        {
-          agentId: String(payload.agentId),
-          selected,
-          repository,
-          credential,
-          deferReconcile: true,
-        },
-        { timeoutMs: 20000, nonWaiting: true, lockOwners: ownerPolicy.bind(ref) },
-      );
-    else if (!("witness" in credential))
-      await sendTaskFetchRepo(
-        db,
-        target,
-        { agentId: String(payload.agentId), repository, credential },
-        {
-          timeoutMs: 20_000,
-          nonWaiting: true,
-          lockOwners: ownerPolicy.bind(ref),
-        },
-      );
+    await sendPinnedTaskFetchRepo(
+      db,
+      target,
+      { agentId: String(payload.agentId), selected, repository, credential, deferReconcile: true },
+      { timeoutMs: 20000, nonWaiting: true, lockOwners: ownerPolicy.bind(ref) },
+    );
     const ack = await sendRepoRuntimeCommand(
       db,
       target,
@@ -329,9 +292,8 @@ async function handleMergeabilityProbeInner(
         expectedHeadSha: payload.headSha,
       },
       {
-        ...(selected && "witness" in credential
-          ? { pinnedRepository: selected, executionFetchCredential: credential }
-          : {}),
+        pinnedRepository: selected,
+        executionFetchCredential: credential,
         timeoutMs: 10_000,
         nonWaiting: true,
 
@@ -343,21 +305,10 @@ async function handleMergeabilityProbeInner(
       throw new Error("Mergeability inspection head mismatch");
     return verdict;
   };
-  const verdict =
-    "witness" in credential
-      ? await inspect()
-      : await runEffectExternalOperation("VerifyMergeability", credential, inspect);
+  const verdict = await inspect();
   const result = await db.transaction(async (tx) => {
-    if ("witness" in credential) {
-      await lockProjectCoverage(tx, credential.anchor.accountId, [payload.projectId]);
-      await finishRemoteFence(tx, credential.anchor, undefined, "read", {
-        branchIndependent: true,
-      });
-    } else if (
-      !("config" in frozen) ||
-      !(await lockForgeProjectConnection(tx, frozen, payload.projectId))
-    )
-      return { connectionChanged: true as const };
+    await lockProjectCoverage(tx, credential.anchor.accountId, [payload.projectId]);
+    await finishRemoteFence(tx, credential.anchor, undefined, "read", { branchIndependent: true });
     await tx
       .select({ id: tasks.id })
       .from(tasks)
@@ -449,19 +400,18 @@ async function handleMergeabilityProbeInner(
         },
       );
     }
-    if ("witness" in credential) await assertAccessRevisions(tx, [credential.anchor]);
+    await assertAccessRevisions(tx, [credential.anchor]);
     return core;
   });
   if (!result) return { outcome: "lost_lease" };
-  if ("connectionChanged" in result) return { outcome: "retryable", error: "connection_changed" };
   await publishProjectWebhookResult(db, result);
   return { outcome: "settled" };
 }
 
-export function handleMergeabilityProbe(db: AppDb, effect: TaskEffectRow, pinned = false) {
+export function handleMergeabilityProbe(db: AppDb, effect: TaskEffectRow, _pinned?: boolean) {
   return withExternalEffect(db, effect, async () => {
     try {
-      return await handleMergeabilityProbeInner(db, effect, pinned);
+      return await handleMergeabilityProbeInner(db, effect);
     } catch (error) {
       if (error instanceof UnsentDispatchContentionError)
         return { outcome: "contention_waiting" as const, site: error.site };

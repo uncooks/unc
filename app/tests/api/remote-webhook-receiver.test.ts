@@ -1,6 +1,11 @@
 import { createHmac, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { POST as postLegacyCallback } from "@/app/api/webhooks/[projectId]/route";
+import { POST as postRemoteCallback } from "@/app/api/webhooks/[projectId]/[remoteId]/route";
+import { POST as postAppCallback } from "@/app/api/webhooks/github-app/route";
+import { stubFakeGithubAppEnv } from "../helpers/fake-github-app";
+import { resetServerEnvCache } from "@/env/server";
 import { encryptAppSecret } from "@/server/app-secrets";
 import {
   accountIntegrationProjects,
@@ -21,6 +26,8 @@ import {
 } from "@/server/git/remote-hook-contracts";
 import { recoverRemoteHookDeliveries, remoteHookDelivery } from "@/server/git/remote-hook-delivery";
 import { receiveRemoteWebhook } from "@/server/git/remote-webhook-receiver";
+import { createForgeRepositoryAuthority } from "@/server/integrations/forge/authority";
+import { prepareLoopCreation } from "@/server/integrations/routing/metadata-authority";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 
 const site = "https://unc.example";
@@ -37,6 +44,11 @@ const consumer: RemoteHookConsumer = () => Promise.resolve("admitted");
 let db: TestDb;
 let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
 
+vi.mock("@/server/db/client", async (original) => ({
+  ...(await original<typeof import("@/server/db/client")>()),
+  getDb: () => db,
+}));
+
 beforeEach(async () => {
   ({ db, pglite } = await createTestDatabase());
   await db.insert(accounts).values([
@@ -49,7 +61,11 @@ beforeEach(async () => {
     { id: "foreign-project", accountId: "foreign-account", slug: "foreign-project" },
   ]);
 });
-afterEach(async () => destroyTestDatabase(pglite));
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  resetServerEnvCache();
+  await destroyTestDatabase(pglite);
+});
 
 function secret(remoteId: string, value: string) {
   return encryptAppSecret(
@@ -297,6 +313,44 @@ describe("verified direct remote receiver", () => {
   });
 });
 
+it("serves both original and qualified callbacks with isolated durable retries", async () => {
+  await seedDirect();
+  await db
+    .update(projectGitRemotes)
+    .set({ isDefault: false })
+    .where(eq(projectGitRemotes.id, original));
+  await db
+    .update(projectGitRemotes)
+    .set({ isDefault: true })
+    .where(eq(projectGitRemotes.id, other));
+  const projectId = owner.projectId;
+  const legacy = () =>
+    postLegacyCallback(
+      request(originUrl, push(70, "https://github.com/acme/a"), "original-secret"),
+      {
+        params: Promise.resolve({ projectId }),
+      },
+    );
+  const remote = () =>
+    postRemoteCallback(gitlabRequest("https://gitlab.example"), {
+      params: Promise.resolve({ projectId, remoteId: other }),
+    });
+  expect(await (await legacy()).json()).toEqual({ status: "admitted" });
+  expect(await (await remote()).json()).toEqual({ status: "admitted" });
+  expect(await (await legacy()).json()).toEqual({ status: "duplicate" });
+  expect(await (await remote()).json()).toEqual({ status: "duplicate" });
+  expect(
+    await db
+      .select({ scope: webhookDeliveries.scope, remote: webhookDeliveries.remoteId })
+      .from(webhookDeliveries),
+  ).toEqual(
+    expect.arrayContaining([
+      { scope: "remote", remote: original },
+      { scope: "remote", remote: other },
+    ]),
+  );
+});
+
 async function seedNative() {
   const template = {
     repoUrl: "https://github.com/acme/a",
@@ -381,6 +435,92 @@ function receive(event: string, admit: RemoteHookConsumer = consumer) {
     receiveInstallation: createRemoteGithubAppInstallationReceiver({ consumer: admit }),
   });
 }
+
+it("serves one native installation receipt without rebinding a retry after a grant change", async () => {
+  stubFakeGithubAppEnv(vi.stubEnv);
+  vi.stubEnv("GITHUB_APP_WEBHOOK_SECRET", appSecret);
+  resetServerEnvCache();
+  await seedNative();
+  const native = () => postAppCallback(request(appUrl, appBody, appSecret));
+  expect(await (await native()).json()).toEqual({ status: "admitted" });
+  await db.delete(accountIntegrationProjects);
+  expect(await (await native()).json()).toEqual({ status: "duplicate" });
+  expect(
+    await db
+      .select({ scope: webhookDeliveries.scope, status: webhookDeliveries.status })
+      .from(webhookDeliveries),
+  ).toEqual([{ scope: "installation", status: "done" }]);
+});
+
+it("prepares Forge loop metadata for the chosen repository, not the connection's default", async () => {
+  stubFakeGithubAppEnv(vi.stubEnv);
+  resetServerEnvCache();
+  await seedNative();
+  await db
+    .update(projectGitRemotes)
+    .set({ isDefault: true })
+    .where(eq(projectGitRemotes.id, "selected"));
+  const authority = createForgeRepositoryAuthority("github");
+  const config = {
+    via: "installation",
+    integrationId: "github-installation",
+    repository: { host: "github.com", id: "71" },
+  };
+  const draft = {
+    projectId: owner.projectId,
+    name: "Sibling follow-up",
+    action: "follow_up" as const,
+    trigger: {
+      provider: "github",
+      eventTypes: ["github.comment.created"],
+      authorityConfig: config,
+    },
+    config: { ownerResolver: "pr_owner", messages: {} },
+  };
+  const check = {
+    ...owner,
+    provider: "github",
+    subscriptionId: randomUUID(),
+    config,
+    stage: "publish" as const,
+    placeholderContext: {
+      event: { type: "object" as const },
+      payload: { type: "object" as const },
+    },
+  };
+  await db.transaction(async (tx) => {
+    await expect(authority.validateSubscriptionConfig(tx, check)).resolves.toEqual({
+      refused: "connection_unbound",
+    });
+    const options = await authority.listConnections?.(tx, owner);
+    expect(options).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ authorityConfig: config }),
+        expect.objectContaining({
+          authorityConfig: { ...config, repository: { host: "github.com", id: "70" } },
+        }),
+      ]),
+    );
+    expect(
+      await authority.listConnections?.(tx, { ...owner, projectId: "ungranted-project" }),
+    ).toEqual([]);
+    await prepareLoopCreation(tx, draft);
+    await expect(authority.validateSubscriptionConfig(tx, check)).resolves.toMatchObject({
+      ok: true,
+      normalized: config,
+    });
+    await expect(
+      authority.validateSubscriptionConfig(tx, {
+        ...check,
+        config: { ...config, repository: { ...config.repository, id: "70" } },
+      }),
+    ).resolves.toEqual({ refused: "repository_identity_mismatch" });
+  });
+  await db.delete(accountIntegrationProjects);
+  await expect(db.transaction((tx) => prepareLoopCreation(tx, draft))).rejects.toThrow(
+    "Forge connection is no longer available for this repository",
+  );
+});
 
 describe("verified GitHub installation adapter", () => {
   it("admits matching grants once and rejects changed headers without refreshing demand", async () => {

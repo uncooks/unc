@@ -5,9 +5,15 @@ export type GithubAppPermissions = NonNullable<InstallationTokenOptions["permiss
 export function hasPushPermissions(
   permissions: Record<string, string> | null | undefined,
 ): boolean {
-  return Object.entries(GITHUB_APP_OPERATION_PERMISSIONS.push).every(([name, level]) => {
+  return missingPushPermissions(permissions).length === 0;
+}
+
+export function missingPushPermissions(permissions: Record<string, string> | null | undefined) {
+  return Object.entries(GITHUB_APP_OPERATION_PERMISSIONS.push).flatMap(([name, level]) => {
     const actual = permissions?.[name];
-    return actual === level || actual === "write" || actual === "admin";
+    return actual === level || actual === "write" || actual === "admin"
+      ? []
+      : [`${name.charAt(0).toUpperCase()}${name.slice(1)} ${level}`];
   });
 }
 
@@ -44,6 +50,8 @@ export const GITHUB_APP_OPERATION_PERMISSIONS = {
   validateCredentials: repoRead,
   verifyGitPatRepository: null,
   checkBranch: repoRead,
+  // Start uses the existing per-component operation grants, never a union.
+  checkStartBranch: null,
   branch_rules: { metadata: "read", administration: "read" },
   listRepoFiles: repoRead,
   pushBranch: { contents: "write", metadata: "read" },

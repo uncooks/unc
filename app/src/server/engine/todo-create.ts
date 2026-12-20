@@ -415,10 +415,10 @@ export async function insertTodoWithSeq<TPrepared = undefined>(
           const validationPrelock = prelockReviewExit
             ? await prelockReviewExitValidation(tx, taskId)
             : undefined;
-          const commit = await boundary.mutateInTransaction(tx, taskId, async (ownerTx) => {
+          const commit = await boundary.mutateInTransaction(tx, taskId, async (ownerTx, locks) => {
             if (authority) await authority.assertHeld(ownerTx);
             // The entity boundary holds the task lock through this check and insert.
-            await assertChatRoutingActive(ownerTx, taskId);
+            await assertChatRoutingActive(ownerTx, taskId, locks);
             await beforeInsert?.(ownerTx);
             const rows = await ownerTx
               .select({ m: max(todos.seq) })

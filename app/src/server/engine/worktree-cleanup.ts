@@ -1667,7 +1667,6 @@ async function cleanupPermanentTaskOwners(
 export async function cleanupProjectWorktrees(
   db: AppDb,
   projectId: string,
-  repoUrl: string | null,
   deletion?: WorkspaceDeletion,
 ): Promise<void> {
   const taskRows = await db
@@ -1677,7 +1676,7 @@ export async function cleanupProjectWorktrees(
   let unresolved = 0;
   for (const task of taskRows) {
     try {
-      await cleanupTaskWorktrees(db, task.id, repoUrl, {
+      await cleanupTaskWorktrees(db, task.id, null, {
         deletion,
         deleteAllUploads: true,
         purgeSessions: true,

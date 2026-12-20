@@ -1,4 +1,3 @@
-import { sealTestSecret } from "../helpers/secrets";
 import { resolvePublicOrigin } from "@/server/lib/public-origin";
 import { describe, expect, it } from "vitest";
 import WebSocket from "ws";
@@ -84,13 +83,9 @@ describe("/ws/ui verbosity filtering", () => {
       const caller = appRouter.createCaller(await createTRPCContext(callerHeaders));
 
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "v-proj",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(getDb(), organizationId, "tok"),
         }),
         "project",
       );

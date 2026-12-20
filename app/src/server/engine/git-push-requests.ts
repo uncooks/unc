@@ -1,17 +1,17 @@
 import { AUTO_PUSH_RETRY_LIMIT, retryPushId } from "./persisted-push";
+import { agentLifecycleEventPayloadSchema } from "@/lib/lifecycle-events";
+import { DORMANCY_PARK_STOP_REASON, IDLE_TTL_STOP_REASON } from "./idle-agent-rest";
 import { beforeTagOwnerChange } from "@/server/integrations/forge/tag-owner";
 import { applicableForgeAutomation } from "@/lib/forge-automation";
 import { loadGoalPublicationOwner } from "@/server/task-state/effects/goal-publication-owner";
-import {
-  pinnedPushCheckoutMatches,
-  taskRepositoryExecutionEnabled,
-} from "@/server/git/task-repository";
+import { pinnedPushCheckoutMatches } from "@/server/git/task-repository";
 import { isDeepStrictEqual } from "node:util";
 import { normalizeBranchName } from "@/lib/git-ref";
 import { findLinkedForgeActor } from "@/server/git/linked-user";
 import { credentialAccounts, users } from "@/server/db/schema";
 import {
   requireRemoteSelection,
+  observeRemoteAutomationAnchor,
   currentRemoteSelection,
   lockRemoteCoverage,
   finishRemoteFence,
@@ -29,7 +29,7 @@ import {
   verifiedRepositoryOwnerSchema,
 } from "@/server/git/verified-repository-owner";
 import { sshPushExecutionSchema } from "@/server/task-state/effects/git-push-witness";
-import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
+import { idleClaimProbe, readIdleCandidate } from "@/server/scheduler/idle-claim-probe";
 import { publicationConnectionChangedReason } from "@/server/engine/results/publication-fence";
 import { lockAccountKeyGenerations } from "@/server/kbs/account-custody";
 import { describeLockContention } from "@/server/db/error";
@@ -89,24 +89,15 @@ import {
 } from "@/lib/sealed-secret";
 import {
   PushCredentialMismatchError,
-  currentCredentialAuthority,
   verifyGitTransportOwner,
   type ResolvedGitCredential,
-  resolveGitCredential,
-  resolveOptionalGitCredential,
   validateGitCredentialEnvelope,
   type GitActor,
 } from "@/server/git/credentials";
-import {
-  projectRepoSelection,
-  type RepoProject,
-  hasRepo,
-  RepoNotReadyError,
-  requireReadyRepo,
-  requireRepo,
-} from "@/server/engine/repo";
+import { RepoNotReadyError } from "@/server/engine/repo";
 import { lockProjectRow } from "@/server/engine/project-row-lock";
-import { readSshSignedCommitProblem } from "@/server/git/branch-rule-problems";
+import { projectBranchRules } from "@/server/db/schema";
+import { SIGNED_COMMITS_REQUIRED, SIGNED_COMMITS_SETTINGS_SUFFIX } from "@/lib/connection-label";
 import { matchesRepositoryRoute, readTaskPinnedRepository } from "@/server/git/repository-conflict";
 import { wireCommandId } from "@/server/runtime/command-id";
 import { rearmEffect } from "@/server/task-state/effects/rearm";
@@ -155,12 +146,7 @@ import { dbNow, dbNowPlus } from "@/server/db/sql-clock";
 import { getCoordinatorAgentForTask } from "@/server/engine/coordinator";
 import { executionRepoIsReadOnly } from "@/server/engine/agent-execution-repo";
 
-import {
-  assertCoverageFence,
-  CoverageChangedError,
-  resolveProjectRepositoryId,
-  selectProjectConnections,
-} from "@/server/git/connection";
+import { assertCoverageFence, CoverageChangedError } from "@/server/git/connection";
 import {
   RepoRuntimeTargetError,
   resolveRepoRuntimeTarget,
@@ -217,6 +203,140 @@ export type GitPushRequestRow = typeof gitPushRequests.$inferSelect;
 export function pinnedFence(row: Pick<GitPushRequestRow, "credentialFence">) {
   const f = row.credentialFence;
   return f && "checkout" in f ? f : null;
+}
+
+function terminalPublicationAccessRefusal(row: GitPushRequestRow) {
+  return (
+    row.origin === "publication" &&
+    row.state === "failed" &&
+    row.completedAt !== null &&
+    row.failureCause !== "runtime_no_report" &&
+    (row.errorClass === "permission_denied" ||
+      row.errorClass === "credential_rejected" ||
+      row.errorClass === "credential_reissue_exhausted")
+  );
+}
+
+function publicationPushId(runtimeCommandId: string, sequence: number) {
+  return sequence === 0
+    ? runtimeCommandId
+    : derivedWireCommandId(`result-publish-push:${runtimeCommandId}:${String(sequence)}`);
+}
+
+async function refusedPublicationPush(
+  db: AppDbOrTx,
+  effectId: string,
+  runtimeCommandId: string,
+  nextSequence: number,
+) {
+  if (nextSequence < 1) return null;
+  const [failed] = await db
+    .select()
+    .from(gitPushRequests)
+    .where(
+      and(
+        eq(gitPushRequests.id, publicationPushId(runtimeCommandId, nextSequence - 1)),
+        eq(gitPushRequests.ownerEffectId, effectId),
+      ),
+    )
+    .limit(1);
+  return failed && terminalPublicationAccessRefusal(failed) ? failed : null;
+}
+
+/** Reserve the new operation during browser Retry, under the exact Result owner locks. */
+export async function reserveRepairedPublicationPush(
+  tx: Tx,
+  input: {
+    effect: TaskEffectRow;
+    runtimeCommandId: string;
+    task: TaskRow;
+    project: GitPushRequestInsert["project"];
+    coordinator: typeof agents.$inferSelect;
+    actorUserId: string;
+    sourceSha: string;
+    headBranch: string;
+    baseBranch: string;
+  },
+) {
+  const { task, project, coordinator, effect } = input;
+  const sequence = effect.resultPublishPushSequence;
+  const failed = await refusedPublicationPush(tx, effect.id, input.runtimeCommandId, sequence);
+  const pin = failed && pinnedFence(failed);
+  if (
+    !pin ||
+    failed.taskId !== task.id ||
+    failed.projectId !== project.id ||
+    pin.actorId !== task.createdBy ||
+    pin.sourceSha !== input.sourceSha ||
+    (task.kind === "goal" && (await loadGoalPublicationOwner(tx, task.id, effect.originCycle)))
+  )
+    return;
+  const checkout = await publicationCheckout(tx, task, coordinator);
+  if (!checkout || !sameCheckoutGeneration(pin.checkout, checkout.execution)) return;
+  if (
+    !task.remoteId ||
+    !(await observeRemoteAutomationAnchor(tx, {
+      accountId: project.accountId,
+      projectId: project.id,
+      remoteId: task.remoteId,
+    }))
+  )
+    return;
+  await insertGitPushRequest(tx, {
+    pushId: publicationPushId(input.runtimeCommandId, sequence),
+    origin: "publication",
+    actorUserId: input.actorUserId,
+    sourceSha: input.sourceSha,
+    taskId: task.id,
+    project,
+    coordinator: { id: coordinator.id, branchName: input.headBranch },
+    runtimeId: checkout.runtimeId,
+    ownerEffectId: effect.id,
+    mergeCheckBase: project.nudgeOnMergeConflict ? input.baseBranch : null,
+  });
+}
+
+async function repairedPublicationWriterAuthorized(
+  db: AppDbOrTx,
+  row: GitPushRequestRow,
+  pin: NonNullable<ReturnType<typeof pinnedFence>>,
+) {
+  // For publication, actorUserId identifies the browser command that reserved
+  // this successor; the credential actor remains the task creator.
+  if (row.origin !== "publication" || !row.actorUserId || !row.ownerEffectId) return false;
+  const [effect] = await db
+    .select({
+      runtimeCommandId: sql<string | null>`${taskEffects.payload}->>'runtimeCommandId'`,
+      sequence: taskEffects.resultPublishPushSequence,
+    })
+    .from(taskEffects)
+    .where(and(eq(taskEffects.id, row.ownerEffectId), eq(taskEffects.effectKind, "result_publish")))
+    .limit(1);
+  if (
+    !effect?.runtimeCommandId ||
+    row.id !== publicationPushId(effect.runtimeCommandId, effect.sequence)
+  )
+    return false;
+  const failed = await refusedPublicationPush(
+    db,
+    row.ownerEffectId,
+    effect.runtimeCommandId,
+    effect.sequence,
+  );
+  const prior = failed && pinnedFence(failed);
+  return (
+    !!prior &&
+    failed.taskId === row.taskId &&
+    failed.projectId === row.projectId &&
+    failed.repoUrl === row.repoUrl &&
+    failed.branch === row.branch &&
+    failed.defaultBranch === row.defaultBranch &&
+    failed.codeTargetEpoch === row.codeTargetEpoch &&
+    failed.expectedRemoteHeadSha === row.expectedRemoteHeadSha &&
+    prior.actorId === pin.actorId &&
+    prior.sourceSha === pin.sourceSha &&
+    sameCheckoutGeneration(prior.checkout, pin.checkout)
+  );
 }
 
 // Each pinned reservation freezes its task base.
@@ -280,7 +400,14 @@ async function lockWriterChoice(
   if (link?.id !== linkId) throw new CoverageChangedError();
 }
 
-type ProjectRow = RepoProject;
+const pushProjectSelection = {
+  id: projects.id,
+  accountId: projects.accountId,
+  slug: projects.slug,
+  prePushHookTimeoutSeconds: projects.prePushHookTimeoutSeconds,
+  nudgeOnMergeConflict: projects.nudgeOnMergeConflict,
+};
+type ProjectRow = Pick<typeof projects.$inferSelect, keyof typeof pushProjectSelection>;
 type TaskRow = typeof tasks.$inferSelect;
 type SshPushExecution = z.infer<typeof sshPushExecutionSchema>;
 
@@ -333,15 +460,22 @@ async function landingReview(tx: AppDbOrTx, task: TaskRow, push: GitPushRequestR
   );
 }
 
-function sshExecutionFor(task: TaskRow, coordinator: typeof agents.$inferSelect) {
+function sshExecutionFor(
+  task: TaskRow,
+  coordinator: typeof agents.$inferSelect,
+  identity: { runtimeId: string | null; spawnIncarnationId: string | null } = {
+    runtimeId: coordinator.runtimeId,
+    spawnIncarnationId: coordinator.turnIncarnationId,
+  },
+) {
   const snapshot = coordinator.executionRepo;
   if (
     snapshot?.kind !== "git" ||
     snapshot.readOnly ||
     snapshot.projectId !== task.projectId ||
     coordinator.taskId !== task.id ||
-    coordinator.runtimeId === null ||
-    (task.runtimeId !== null && task.runtimeId !== coordinator.runtimeId) ||
+    identity.runtimeId === null ||
+    (task.runtimeId !== null && task.runtimeId !== identity.runtimeId) ||
     !snapshot.verifiedOwner ||
     snapshot.verifiedOwner.provider !== snapshot.gitProvider ||
     snapshot.effectiveRepoUrl !== effectiveGitRepoUrl(snapshot.repoUrl) ||
@@ -352,31 +486,83 @@ function sshExecutionFor(task: TaskRow, coordinator: typeof agents.$inferSelect)
   const parsed = sshPushExecutionSchema.safeParse({
     worktreePath: coordinator.worktreePath,
     expectedExecutionGeneration: coordinator.executionGeneration,
-    expectedSpawnIncarnationId: coordinator.turnIncarnationId,
+    expectedSpawnIncarnationId: identity.spawnIncarnationId,
     verifiedOwner: snapshot.verifiedOwner,
   });
-  return parsed.success ? { execution: parsed.data, snapshot } : null;
+  return parsed.success
+    ? { execution: parsed.data, snapshot, runtimeId: identity.runtimeId }
+    : null;
 }
 
-type SshRoute = {
+/** Result publication can use the retained checkout of a proved reversible exit.
+ * The runtime still checks the exact exit's keep-worktree inode witness. */
+async function publicationCheckout(
+  db: AppDbOrTx,
+  task: TaskRow,
+  coordinator: typeof agents.$inferSelect,
+) {
+  const live = sshExecutionFor(task, coordinator);
+  if (live) return live;
+  if (
+    !task.runtimeId ||
+    !coordinator.lastLifecycleEventId ||
+    coordinator.runtimeId !== null ||
+    coordinator.turnIncarnationId !== null ||
+    coordinator.state !== "unknown" ||
+    coordinator.pid !== null ||
+    coordinator.processUnconfirmedAt !== null ||
+    coordinator.intentionalStopAt === null ||
+    coordinator.shutdownRequestedAt !== null ||
+    (coordinator.stopReason !== IDLE_TTL_STOP_REASON &&
+      coordinator.stopReason !== DORMANCY_PARK_STOP_REASON)
+  )
+    return null;
+  const [event] = await db
+    .select({ payload: events.payload })
+    .from(events)
+    .where(
+      and(
+        eq(events.id, coordinator.lastLifecycleEventId),
+        eq(events.taskId, task.id),
+        eq(events.lifecycleSubjectKind, "agent"),
+        eq(events.lifecycleAgentId, coordinator.id),
+        eq(events.eventType, "AgentLifecycleExited"),
+      ),
+    )
+    .limit(1);
+  const parsed = agentLifecycleEventPayloadSchema.safeParse(event?.payload);
+  if (
+    !parsed.success ||
+    parsed.data.type !== "AgentLifecycleExited" ||
+    parsed.data.reason !== "stopped" ||
+    parsed.data.agentId !== coordinator.id ||
+    parsed.data.runtimeId !== task.runtimeId ||
+    parsed.data.executionGeneration !== coordinator.executionGeneration ||
+    parsed.data.spawnIncarnationId === null
+  )
+    return null;
+  return sshExecutionFor(task, coordinator, {
+    runtimeId: parsed.data.runtimeId,
+    spawnIncarnationId: parsed.data.spawnIncarnationId,
+  });
+}
+
+interface SshRoute {
   repoUrl: string;
   gitProvider: GitProvider;
   defaultBranch: string;
-} & (
-  | { remoteId: string; origin: string; forgeRepoId: string }
-  | { remoteId: null; origin: null; forgeRepoId: string | null }
-);
+  remoteId: string;
+  origin: string;
+  forgeRepoId: string;
+}
 
 interface SshAdmission {
   binding: SecretBinding;
   expectedRoute?: Pick<SshRoute, "remoteId" | "repoUrl">;
 }
 
-type SshProject = Pick<
-  ProjectRow,
-  "id" | "accountId" | "repoUrl" | "gitProvider" | "defaultBranch" | "forgeRepoId"
->;
-type SshTask = Pick<TaskRow, "id" | "projectId" | "remoteId">;
+type SshProject = Pick<ProjectRow, "id" | "accountId">;
+type SshTask = Pick<TaskRow, "id" | "projectId" | "remoteId" | "baseBranch">;
 
 /** Router preflight; push admission rechecks the route under the project and task locks. */
 export async function readSshPushRoute(
@@ -395,7 +581,7 @@ async function readSshPushIdentityRoute(
   lock?: "share" | "nowait",
 ): Promise<(SshRoute & { conflicted: boolean }) | null> {
   if (task.projectId !== project.id) return null;
-  if (task.remoteId !== null) {
+  if (task.remoteId && task.baseBranch) {
     const remote = await readTaskPinnedRepository(
       db,
       {
@@ -412,25 +598,11 @@ async function readSshPushIdentityRoute(
       origin: remote.origin,
       repoUrl: remote.repoUrl,
       gitProvider: remote.gitProvider,
-      defaultBranch: remote.defaultBranch,
+      defaultBranch: task.baseBranch,
       forgeRepoId: remote.forgeRepoId,
     };
   }
-  const [history] = await db
-    .select({ id: projectGitRemotes.id })
-    .from(projectGitRemotes)
-    .where(eq(projectGitRemotes.projectId, project.id))
-    .limit(1);
-  if (history || !project.repoUrl || !project.gitProvider || !project.defaultBranch) return null;
-  return {
-    conflicted: false,
-    remoteId: null,
-    origin: null,
-    repoUrl: project.repoUrl,
-    gitProvider: project.gitProvider,
-    defaultBranch: project.defaultBranch,
-    forgeRepoId: project.forgeRepoId,
-  };
+  return null;
 }
 
 function sshBindingMatches(binding: SecretBinding, repoUrl: string): boolean {
@@ -508,6 +680,7 @@ async function checkoutOwnerMatches(
   lock: boolean,
   options: {
     tokenCheckout?: SshPushExecution;
+    resultPublication?: true;
     transport?: string;
     historical?: true;
     sshCheckoutOnly?: true;
@@ -534,13 +707,15 @@ async function checkoutOwnerMatches(
     task.projectId !== row.projectId ||
     coordinator.id !== row.coordinatorAgentId ||
     coordinator.branchName !== row.branch ||
-    coordinator.runtimeId !== row.runtimeId ||
     (task.codeTarget !== null && task.codeTargetEpoch !== row.codeTargetEpoch)
   )
     return false;
-  const current = sshExecutionFor(task, coordinator);
+  const current = options.resultPublication
+    ? await publicationCheckout(db, task, coordinator)
+    : sshExecutionFor(task, coordinator);
   if (
     !current ||
+    current.runtimeId !== row.runtimeId ||
     (options.tokenCheckout
       ? pinnedCheckoutTransport(row, frozen, current.snapshot) !==
         (options.transport ?? current.snapshot.effectiveRepoUrl)
@@ -568,7 +743,7 @@ async function checkoutOwnerMatches(
   )
     return false;
   const projectQuery = db
-    .select(projectRepoSelection())
+    .select(pushProjectSelection)
     .from(projects)
     .where(eq(projects.id, row.projectId))
     .limit(1);
@@ -588,13 +763,11 @@ async function checkoutOwnerMatches(
   )
     return false;
   if (
-    route.remoteId === null
-      ? route.repoUrl !== row.repoUrl ||
-        (route.forgeRepoId && route.forgeRepoId !== row.forgeRepoId)
-      : route.forgeRepoId !== row.forgeRepoId ||
-        canonicalVerifiedForgeOrigin(effectiveGitRepoUrl(route.repoUrl), route.gitProvider) !==
-          current.execution.verifiedOwner.forgeOrigin ||
-        !matchesRepositoryRoute(route, row)
+    route.forgeRepoId !== row.forgeRepoId ||
+    canonicalVerifiedForgeOrigin(effectiveGitRepoUrl(route.repoUrl), route.gitProvider) !==
+      current.execution.verifiedOwner.forgeOrigin ||
+    route.defaultBranch !== row.defaultBranch ||
+    !matchesRepositoryRoute(route, row)
   )
     return false;
   // Terminal bookkeeping checks checkout ownership, not permission for another write.
@@ -610,20 +783,29 @@ async function checkoutOwnerMatches(
   )
     return false;
 
-  const policy = { ...route, projectId: row.projectId };
-  const problem =
-    (await readSshSignedCommitProblem(db, policy)) ??
-    (route.remoteId !== null && route.defaultBranch !== row.defaultBranch
-      ? await readSshSignedCommitProblem(db, { ...policy, defaultBranch: row.defaultBranch })
-      : undefined);
-  if (problem) {
-    if (options.reportSignedPolicy) throw new RepoNotReadyError(project.slug, [problem]);
+  const [signed] = await db
+    .select({ remoteId: projectBranchRules.remoteId })
+    .from(projectBranchRules)
+    .where(
+      and(
+        eq(projectBranchRules.projectId, row.projectId),
+        eq(projectBranchRules.remoteId, route.remoteId),
+        eq(projectBranchRules.gitProvider, route.gitProvider),
+        eq(projectBranchRules.branch, route.defaultBranch),
+        eq(projectBranchRules.requiresSignedCommits, true),
+      ),
+    );
+  if (signed) {
+    if (options.reportSignedPolicy)
+      throw new RepoNotReadyError(project.slug, [
+        {
+          code: SIGNED_COMMITS_REQUIRED,
+          message: `Branch ${route.defaultBranch}${SIGNED_COMMITS_SETTINGS_SUFFIX}`,
+        },
+      ]);
     return false;
   }
-  if (route.remoteId !== null) return true;
-  // The scalar lane is available only before any remote exists.
-  const [coverage] = await selectProjectConnections(db, [{ ...project, forgeRepoId: null }]);
-  return !coverage?.forgeRepoId || coverage.forgeRepoId === row.forgeRepoId;
+  return true;
 }
 
 function sameSshExecution(a: SshPushExecution, b: SshPushExecution): boolean {
@@ -759,22 +941,9 @@ export function isTerminalCodeTargetPushFailure(reason: string): boolean {
 }
 
 /** Admission refuses unsafe target pushes before credential or runtime availability matters. */
-export function codeTargetPushAdmissionRefusal(
-  task: TaskRow,
-  project: ProjectRow,
-): CodeTargetPushRefusal | null {
+export function codeTargetPushAdmissionRefusal(task: TaskRow): CodeTargetPushRefusal | null {
   if (!isCodeTargetTask(task)) return null;
-  if (task.remoteId) return codeTargetPushBlockedReason(task);
-  if (
-    !project.repoUrl ||
-    !sameRepositoryUrl(
-      project.repoUrl,
-      task.codeTarget.repository.repoUrl,
-      task.codeTarget.repository.provider,
-    ) ||
-    project.gitProvider !== task.codeTarget.repository.provider
-  )
-    return "code_target_repository_mismatch";
+  if (!task.remoteId) return "code_target_repository_mismatch";
   return codeTargetPushBlockedReason(task);
 }
 
@@ -787,7 +956,10 @@ export interface GitPushRequestInsert {
   pushId: string;
   origin: GitPushRequestOrigin;
   taskId: string;
-  project: ProjectRow;
+  project: Pick<
+    ProjectRow,
+    "id" | "accountId" | "prePushHookTimeoutSeconds" | "nudgeOnMergeConflict"
+  >;
   coordinator: { id: number; branchName: string };
   runtimeId: string;
   ownerEffectId: string | null;
@@ -855,32 +1027,31 @@ export async function insertGitPushRequest(
     .where(eq(tasks.id, input.taskId))
     .for(TASK_ROW_LOCK)
     .limit(1);
-  if (!task || task.projectId !== input.project.id) return "code_target_repository_mismatch";
-  const pinned = !!task.remoteId && input.origin !== "ssh";
-  if (!task.remoteId && !(await readSshPushIdentityRoute(tx, input.project, task)))
+  if (!task?.remoteId || task.projectId !== input.project.id)
     return "code_target_repository_mismatch";
-  const [sshAgent] =
-    pinned || input.origin === "ssh"
-      ? await tx
-          .select()
-          .from(agents)
-          .where(and(eq(agents.id, input.coordinator.id), eq(agents.wireName, "coordinator")))
-          .for("share")
-          .limit(1)
-      : [];
-  const ssh = sshAgent ? sshExecutionFor(task, sshAgent) : null;
+  const pinned = input.origin !== "ssh";
+  const [sshAgent] = await tx
+    .select()
+    .from(agents)
+    .where(and(eq(agents.id, input.coordinator.id), eq(agents.wireName, "coordinator")))
+    .for("share")
+    .limit(1);
+  const ssh = !sshAgent
+    ? null
+    : input.origin === "publication"
+      ? await publicationCheckout(tx, task, sshAgent)
+      : sshExecutionFor(task, sshAgent);
   if (
-    (pinned || input.origin === "ssh") &&
-    (!ssh ||
-      !sshAgent ||
-      sshAgent.runtimeId !== input.runtimeId ||
-      sshAgent.branchName !== input.coordinator.branchName)
+    !ssh ||
+    !sshAgent ||
+    ssh.runtimeId !== input.runtimeId ||
+    sshAgent.branchName !== input.coordinator.branchName
   )
     return "code_target_repository_mismatch";
   // The attachment URL identifies the durable reservation.
   const repo = pinned
     ? await readSshPushIdentityRoute(tx, input.project, task, "nowait")
-    : (ssh?.snapshot ?? requireRepo(input.project));
+    : ssh.snapshot;
   if (!repo) return "code_target_repository_mismatch";
   const defaultBranch = checkoutBase(task, repo.defaultBranch);
   if (defaultBranch === null) return "code_target_repository_mismatch";
@@ -896,27 +1067,20 @@ export async function insertGitPushRequest(
     defaultBranch,
     branch: input.coordinator.branchName,
     codeTargetEpoch: task.codeTarget ? task.codeTargetEpoch : null,
-    forgeRepoId:
-      ssh?.execution.verifiedOwner.repositoryId ??
-      task.codeTarget?.repository.forgeRepoId ??
-      (await resolveProjectRepositoryId(tx, input.project)),
+    forgeRepoId: ssh.execution.verifiedOwner.repositoryId,
   };
   if (
-    ssh &&
     !(await checkoutOwnerMatches(tx, owner, true, {
       tokenCheckout: pinned ? ssh.execution : undefined,
+      resultPublication: input.origin === "publication" ? true : undefined,
       sentExecution: ssh.execution,
       admission: input.sshAdmission,
       reportSignedPolicy: true,
     }))
   )
     return "code_target_repository_mismatch";
-  {
-    const refusal = ssh
-      ? codeTargetPushBlockedReason(task)
-      : codeTargetPushAdmissionRefusal(task, input.project);
-    if (refusal) return refusal;
-  }
+  const refusal = codeTargetPushBlockedReason(task);
+  if (refusal) return refusal;
   if (
     pinned &&
     input.origin === "publication" &&
@@ -949,15 +1113,14 @@ export async function insertGitPushRequest(
     .insert(gitPushRequests)
     .values({
       ...owner,
-      credentialFence:
-        pinned && ssh
-          ? {
-              checkout: ssh.execution,
-              generation,
-              sourceSha: input.sourceSha,
-              actorId: input.origin === "manual" ? (input.actorUserId ?? null) : task.createdBy,
-            }
-          : null,
+      credentialFence: pinned
+        ? {
+            checkout: ssh.execution,
+            generation,
+            sourceSha: input.sourceSha,
+            actorId: input.origin === "manual" ? (input.actorUserId ?? null) : task.createdBy,
+          }
+        : null,
       origin: input.origin,
       actorUserId: input.actorUserId ?? null,
       mergeCheckBase: input.mergeCheckBase ?? null,
@@ -971,32 +1134,6 @@ export async function insertGitPushRequest(
     .returning();
   if (inserted.length > 0) return "inserted";
   return (await loadGitPushRequest(tx, input.pushId)) ? "exists" : "push-in-progress";
-}
-
-async function pushRepositoryMatches(
-  db: AppDbOrTx,
-  row: Pick<
-    GitPushRequestRow,
-    "projectId" | "repoUrl" | "gitProvider" | "forgeRepoId" | "defaultBranch"
-  >,
-  lock: boolean,
-): Promise<boolean> {
-  const projectQuery = db
-    .select(projectRepoSelection())
-    .from(projects)
-    .where(eq(projects.id, row.projectId))
-    .limit(1);
-  const [project] = lock ? await projectQuery.for("share") : await projectQuery;
-  if (
-    project?.repoUrl !== row.repoUrl ||
-    project.gitProvider !== row.gitProvider ||
-    !row.forgeRepoId ||
-    (await resolveProjectRepositoryId(db, project)) !== row.forgeRepoId ||
-    project.defaultBranch !== row.defaultBranch
-  ) {
-    return false;
-  }
-  return true;
 }
 
 /** Whether the live project and coordinator still own the frozen push. */
@@ -1018,26 +1155,12 @@ export async function gitPushOwnerMatches(
     return checkoutOwnerMatches(db, row, lock, {
       ...options,
       tokenCheckout: pin.checkout,
+      resultPublication: row.origin === "publication" ? true : undefined,
       transport: row.command?.repoUrl ?? options?.transport,
       sshCheckoutOnly: options?.historical ?? options?.sshCheckoutOnly,
     });
-  const [converted] = await db
-    .select({ id: projectGitRemotes.id })
-    .from(projectGitRemotes)
-    .where(eq(projectGitRemotes.projectId, row.projectId))
-    .limit(1);
-  if (converted) return (await convertedPushOwner(db, row, lock)) !== null;
-  if (!(await pushRepositoryMatches(db, row, lock))) return false;
-  const agentQuery = db
-    .select()
-    .from(agents)
-    .where(and(eq(agents.taskId, row.taskId), eq(agents.wireName, "coordinator")))
-    .limit(1);
-  const [coordinator] = lock ? await agentQuery.for("share") : await agentQuery;
-  if (coordinator?.id !== row.coordinatorAgentId || executionRepoIsReadOnly(coordinator)) {
-    return false;
-  }
-  return coordinator.branchName === row.branch;
+  // Converted rows can prove historical landings, not fresh sends.
+  return (await convertedPushOwner(db, row, lock)) !== null;
 }
 
 /** The caller holds the task and push locks before locking this effect. */
@@ -1226,22 +1349,6 @@ function isLinkedGitLabPush(row: GitPushRequestRow): boolean {
   );
 }
 
-function probeAuthorityMatches(
-  a: ProbeAuthority,
-  b: Awaited<ReturnType<typeof currentCredentialAuthority>>,
-): boolean {
-  return (
-    b?.kind === a.kind &&
-    b.secretId === a.secretId &&
-    b.secretUpdatedAt === a.secretUpdatedAt &&
-    (a.kind !== "bot" ||
-      (b.kind === "bot" &&
-        a.integrationId === b.integrationId &&
-        a.coverageFence.lifecycleRevision === b.coverageFence.lifecycleRevision &&
-        a.coverageFence.accessRevision === b.coverageFence.accessRevision))
-  );
-}
-
 async function assertPushEnvelopes(
   tx: AppDbOrTx,
   row: Pick<GitPushRequestRow, "projectId" | "credentialFence">,
@@ -1263,12 +1370,7 @@ async function assertPushEnvelopes(
   await lockAccountKeyGenerations(tx, project.accountId);
   if (
     probeAuthority &&
-    (command.probeCredential?.authScheme !== "gitlab_private_token" ||
-      (!pinnedFence(row) &&
-        !probeAuthorityMatches(
-          probeAuthority,
-          await currentCredentialAuthority(tx, row.projectId),
-        )))
+    (command.probeCredential?.authScheme !== "gitlab_private_token" || !pinnedFence(row))
   )
     throw new CoverageChangedError();
   for (const envelope of [command.gitToken, command.probeCredential?.gitToken]) {
@@ -1334,13 +1436,7 @@ async function prepareTokenPushBinding(
   });
   const reader =
     writer.authScheme === "gitlab_oauth"
-      ? anchor
-        ? await pinnedPushProbeCredential(db, anchor)
-        : await resolveOptionalGitCredential(db, {
-            projectId: row.projectId,
-            op: "provider_read",
-            actor: null,
-          })
+      ? anchor && (await pinnedPushProbeCredential(db, anchor))
       : undefined;
   if (writer.authScheme === "gitlab_oauth" && !reader)
     throw new GitPushFenceError("GitLab push requires an authorized repository identity probe");
@@ -1451,6 +1547,7 @@ async function driveGitPushInner(
   };
 
   if (
+    (!pin && row.origin !== "ssh") ||
     (options.credential.kind === "ssh" &&
       !sshBindingMatches(options.credential.privateKey.bind, row.repoUrl)) ||
     !(await gitPushOwnerMatches(db, row, false))
@@ -1458,7 +1555,7 @@ async function driveGitPushInner(
     return fenceFailed(GIT_PUSH_OBSOLETE_REASON);
   const [task] = await db.select().from(tasks).where(eq(tasks.id, row.taskId)).limit(1);
   const [project] = await db
-    .select(projectRepoSelection())
+    .select(pushProjectSelection)
     .from(projects)
     .where(eq(projects.id, row.projectId))
     .limit(1);
@@ -1498,23 +1595,17 @@ async function driveGitPushInner(
   const prepared = await (async () => {
     if (options.credential.kind !== "token" || row.command !== null) return { credential: null };
     try {
-      if (anchor && task.remoteId) {
-        await currentRemoteSelection(db, anchor, { branchIndependent: true });
-        const prepared = await prepareRemoteCredential(
-          db,
-          { accountId: project.accountId, projectId: row.projectId, remoteId: task.remoteId },
-          "push",
-          request.actor,
-        );
-        if (!isDeepStrictEqual(anchor, { ...prepared.anchor, defaultBranch: row.defaultBranch }))
-          throw new CoverageChangedError();
-        return { credential: prepared.credential };
-      }
-      return {
-        credential: await (automationOnly
-          ? resolveOptionalGitCredential(db, request)
-          : resolveGitCredential(db, request)),
-      };
+      if (!anchor || !task.remoteId) throw new CoverageChangedError();
+      await currentRemoteSelection(db, anchor, { branchIndependent: true });
+      const prepared = await prepareRemoteCredential(
+        db,
+        { accountId: project.accountId, projectId: row.projectId, remoteId: task.remoteId },
+        "push",
+        request.actor,
+      );
+      if (!isDeepStrictEqual(anchor, { ...prepared.anchor, defaultBranch: row.defaultBranch }))
+        throw new CoverageChangedError();
+      return { credential: prepared.credential };
     } catch (error) {
       if (!(error instanceof Error) || isLockContention(error)) throw error;
       const refusal =
@@ -1625,6 +1716,7 @@ async function driveGitPushInner(
     ? (resolvedCredentialIdentity(candidateCredential) ?? row.credentialIdentity)
     : null;
   if (pin && !pinnedIdentity) throw new CoverageChangedError();
+  let repairedWriter = false;
   if (pin && row.ownerEffectId && !row.command) {
     // A retry is still the same writer's operation, including the grant behind a linked probe.
     const [prior] = await db
@@ -1648,11 +1740,16 @@ async function driveGitPushInner(
       if (
         !witness ||
         witness.actorId !== pin.actorId ||
-        !checkoutMatches(witness.checkout, pin.checkout) ||
-        !isDeepStrictEqual(witness.generation, pin.generation) ||
-        !isDeepStrictEqual(prior.credentialIdentity, pinnedIdentity)
+        !checkoutMatches(witness.checkout, pin.checkout)
       )
         throw new CoverageChangedError();
+      if (
+        !isDeepStrictEqual(witness.generation, pin.generation) ||
+        !isDeepStrictEqual(prior.credentialIdentity, pinnedIdentity)
+      ) {
+        repairedWriter = !!anchor && (await repairedPublicationWriterAuthorized(db, row, pin));
+        if (!repairedWriter) throw new CoverageChangedError();
+      }
     }
   }
   const externalAdmission = pinnedIdentity
@@ -1807,6 +1904,14 @@ async function driveGitPushInner(
       if (current?.state !== "dispatching" || current.ownerEffectId !== row.ownerEffectId)
         return null;
       if (
+        repairedWriter &&
+        (!pin ||
+          !anchor ||
+          !(await replacementOwnerMatches(tx, current)) ||
+          !(await repairedPublicationWriterAuthorized(tx, current, pin)))
+      )
+        throw new CoverageChangedError();
+      if (
         current.sendAttempts > 0 &&
         (current.origin === "ssh" || !current.command || legacyPushCommand(current))
       )
@@ -1848,10 +1953,7 @@ async function driveGitPushInner(
       const writeCommand = liftLegacy || current.command === null;
       const { probeAuthority: frozenProbe, ...stored } = current.command ?? {};
       const probeAuthority = writeCommand ? preparedProbe : frozenProbe;
-      if (
-        probeAuthority &&
-        (!expectedProbe || !probeAuthorityMatches(expectedProbe, probeAuthority))
-      )
+      if (probeAuthority && (!expectedProbe || !isDeepStrictEqual(expectedProbe, probeAuthority)))
         return null;
       const command = writeCommand ? candidate : (stored as TokenCommand);
       if (!command) return null;
@@ -2839,11 +2941,11 @@ export async function claimGitPushDeadlines(
   db: AppDb,
   options: { limit: number; now?: Date },
 ): Promise<ClaimedGitPushDeadline[]> {
-  if (
-    idleClaimProbe(db) &&
-    !(await gitPushDeadlineCandidatesQuery(db, { ...options, limit: 1 }, false)).length
-  )
-    return [];
+  if (idleClaimProbe(db)) {
+    const candidate = gitPushDeadlineCandidatesQuery(db, { ...options, limit: 1 }, false);
+    if (!(await readIdleCandidate(db, candidate, async () => (await candidate).length > 0)))
+      return [];
+  }
   return db.transaction(async (tx) => {
     const rows = await gitPushDeadlineCandidatesQuery(tx, options);
     const claims: ClaimedGitPushDeadline[] = [];
@@ -3166,16 +3268,15 @@ export async function applyGitPushOutcome(
   if (row.state === "succeeded" && row.headSha) {
     const [task] = await db.select().from(tasks).where(eq(tasks.id, row.taskId)).limit(1);
     const [project] = await db
-      .select(projectRepoSelection())
+      .select(pushProjectSelection)
       .from(projects)
       .where(eq(projects.id, row.projectId))
       .limit(1);
-    if (!task || !project || (!ssh && !task.remoteId && !hasRepo(project))) return "obsolete";
+    if (!task || !project) return "obsolete";
 
     const recorded = await recordSuccessfulPush(
       db,
       row.taskId,
-      task,
       project,
       { id: row.coordinatorAgentId, branchName: row.branch },
       row.headSha,
@@ -3187,14 +3288,10 @@ export async function applyGitPushOutcome(
           provider: row.gitProvider,
           forgeRepoId: row.forgeRepoId,
         },
-        actor: gitPushActor(row, task),
         stillOwned: (tx) =>
           pinnedFence(row)
             ? pinnedLandingOwned(tx, row)
             : gitPushOwnerMatches(tx, row, true, historical),
-        stillOwnedForPublication: ssh ? (tx) => isCurrentOwner(tx, row) : undefined,
-        pullRequestOwnerEffectId: row.ownerEffectId,
-        pushRequestId: row.id,
       },
     );
     if (recorded === "not-owned") {
@@ -3207,8 +3304,7 @@ export async function applyGitPushOutcome(
       row.ownerEffectId === effect.id &&
       task.deliveryCode === "required" &&
       !task.codeTarget &&
-      row.defaultBranch &&
-      taskRepositoryExecutionEnabled()
+      row.defaultBranch
     ) {
       const checkout = ssh ? await frozenSshExecution(db, row) : pinnedFence(row)?.checkout;
       const owner = checkout
@@ -3408,13 +3504,7 @@ export async function handleGitPushEffect(
     return pullRequestStageRetry(error, row);
   });
   if (typeof applied !== "string") return applied;
-  if (
-    applied === "obsolete" &&
-    (pinnedFence(row) ||
-      !(row.origin === "ssh"
-        ? await gitPushOwnerMatches(db, row, false, failedSshSettlement(row))
-        : await pushRepositoryMatches(db, row, false)))
-  ) {
+  if (applied === "obsolete") {
     await recordPushFailedEvent(db, row, GIT_PUSH_IGNORED_REASON, false);
     return { outcome: "compensated", error: GIT_PUSH_IGNORED_REASON };
   }
@@ -3656,25 +3746,14 @@ export async function startCoordinatorPush(
     return { started: false, reason: "task-paused" };
   if (input.origin === "auto" && !task.dirty) return { started: false, reason: "not-dirty" };
   const [project] = await db
-    .select(projectRepoSelection())
+    .select(pushProjectSelection)
     .from(projects)
     .where(eq(projects.id, task.projectId))
     .limit(1);
   if (!project) return { started: false, reason: "project-not-found" };
-  if (!hasRepo(project) && task.remoteId === null)
-    return { started: false, reason: "project-missing-git-config" };
-  if (input.origin === "ssh") {
-    if (codeTargetPushBlockedReason(task))
-      return { started: false, reason: "code_target_push_blocked" };
-  } else {
-    const targetRefusal = codeTargetPushAdmissionRefusal(task, project);
-    if (targetRefusal) return { started: false, reason: targetRefusal };
-    if (!task.remoteId) {
-      if (!(await readSshPushIdentityRoute(db, project, task)))
-        return { started: false, reason: "project-missing-git-config" };
-      await requireReadyRepo(db, project);
-    }
-  }
+  if (!task.remoteId) return { started: false, reason: "project-missing-git-config" };
+  const targetRefusal = codeTargetPushAdmissionRefusal(task);
+  if (targetRefusal) return { started: false, reason: targetRefusal };
   const coordinator = await getCoordinatorAgentForTask(db, input.taskId);
   if (!coordinator) return { started: false, reason: "no-coordinator" };
   if (executionRepoIsReadOnly(coordinator)) return { started: false, reason: "read-only" };
@@ -4020,10 +4099,7 @@ export async function runGoalPush(
     return pullRequestStageRetry(error, row);
   });
   if (typeof applied !== "string") return applied;
-  if (
-    applied === "obsolete" &&
-    (pinnedFence(row) || !(await pushRepositoryMatches(db, row, false)))
-  ) {
+  if (applied === "obsolete") {
     await recordPushFailedEvent(db, row, GIT_PUSH_IGNORED_REASON, false);
     return { outcome: "compensated", error: GIT_PUSH_IGNORED_REASON };
   }
@@ -4152,7 +4228,11 @@ async function resolveGitPushRenewal(
   if (row.linkChangePending || row.renewalCommand) return row;
   if (!(await gitPushOwnerMatches(db, row, false))) return null;
   const [task] = await db.select().from(tasks).where(eq(tasks.id, row.taskId)).limit(1);
-  const [project] = await db.select().from(projects).where(eq(projects.id, row.projectId)).limit(1);
+  const [project] = await db
+    .select(pushProjectSelection)
+    .from(projects)
+    .where(eq(projects.id, row.projectId))
+    .limit(1);
   if (!task || !project) return null;
   const coordinator = await getCoordinatorAgentForTask(db, row.taskId);
   if (!coordinator) return null;
@@ -4160,22 +4240,10 @@ async function resolveGitPushRenewal(
   const linkedGitLab = isLinkedGitLabPush(row);
   if (linkedGitLab && (automationOnly || !row.credentialUserFence || !row.credentialPrincipal))
     return null;
-  const request = {
-    projectId: row.projectId,
-    op: "push" as const,
-    actor: automationOnly ? null : gitPushActor(row, task),
-  };
   const anchor = pushAnchor(row, task);
-  const credential = anchor
-    ? await renewPinnedWriter(db, row, anchor)
-    : await (automationOnly || linkedGitLab
-        ? resolveOptionalGitCredential(db, request)
-        : resolveGitCredential(db, request));
-  if (!credential) {
-    if (anchor || linkedGitLab) return null;
-    await failRow(db, row.id, NO_LINK_FALLBACK, "credential_reissue_exhausted");
-    return null;
-  }
+  if (!anchor) return null;
+  const credential = await renewPinnedWriter(db, row, anchor);
+  if (!credential) return null;
   if (
     linkedGitLab &&
     (credential.authScheme !== "gitlab_oauth" ||
@@ -4188,14 +4256,14 @@ async function resolveGitPushRenewal(
   if (
     linkedGitLab &&
     (!row.command?.probeAuthority ||
-      !probeAuthorityMatches(row.command.probeAuthority, binding.probeAuthority ?? null))
+      !isDeepStrictEqual(row.command.probeAuthority, binding.probeAuthority ?? null))
   )
     return null;
   const reply: NonNullable<GitPushRequestRow["renewalCommand"]> = {
     commandId: derivedWireCommandId(`git-push-renewal:${row.id}:${input.renewalId}`),
     body: {
       type: "RenewGitPushCredential",
-      pinned: anchor ? true : undefined,
+      pinned: true,
       pushId: row.id,
       renewalId: input.renewalId,
       repoUrl: binding.repoUrl,
@@ -4209,16 +4277,10 @@ async function resolveGitPushRenewal(
   };
   return db
     .transaction(async (tx) => {
-      if (anchor) {
-        await lockRemoteCoverage(tx, anchor.accountId, { nonWaiting: true });
-        await lockWriterChoice(tx, row, anchor, row.credentialUserFence?.linkId);
-        await lockProjectRow(tx, row.projectId, "no key update", { nonWaiting: true });
-        await finishRemoteFence(tx, anchor, undefined, "read", { branchIndependent: true });
-      } else
-        await assertCoverageFence(
-          tx,
-          probeCoverage(reply.probeAuthority) ?? credential.coverageFence,
-        );
+      await lockRemoteCoverage(tx, anchor.accountId, { nonWaiting: true });
+      await lockWriterChoice(tx, row, anchor, row.credentialUserFence?.linkId);
+      await lockProjectRow(tx, row.projectId, "no key update", { nonWaiting: true });
+      await finishRemoteFence(tx, anchor, undefined, "read", { branchIndependent: true });
       await assertUserCredentialFence(tx, credential.principal, credential.userFence);
       if (reply.probeAuthority) await lockProjectRow(tx, row.projectId, "share");
       const [locked] = await tx
@@ -4244,9 +4306,7 @@ async function resolveGitPushRenewal(
           renewalCredentialFence: credential.coverageFence,
           renewalCredentialPrincipal: credential.principal,
           renewalCredentialUserFence: credential.userFence ?? null,
-          renewalCredentialIdentity: anchor
-            ? row.credentialIdentity
-            : resolvedCredentialIdentity(credential),
+          renewalCredentialIdentity: row.credentialIdentity,
           credentialExpiresAt: credential.expiresAt,
         })
         .where(eq(gitPushRequests.id, row.id))
@@ -4531,6 +4591,7 @@ async function recordedCauseBlocked(
 
 async function renewalOwnerMatches(tx: AppDbOrTx, row: GitPushRequestRow): Promise<boolean> {
   if (!(await gitPushOwnerMatches(tx, row, true))) return false;
+  if (row.origin === "publication" && pinnedFence(row)) return true;
   const [coordinator] = await tx
     .select({ runtimeId: agents.runtimeId })
     .from(agents)

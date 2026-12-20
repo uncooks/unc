@@ -215,6 +215,6 @@ export function createForgeMachine(
     probe: (effect: Parameters<typeof handleMergeabilityProbe>[1]) =>
       handleMergeabilityProbe(db, effect, true),
     demand: (runtimeId: string, now?: Date, mode?: "exact" | "candidate") =>
-      runtimeRepositoryDemandSql(runtimeId, now, mode, { hooks: "external", pinnedCi: true }),
+      runtimeRepositoryDemandSql(runtimeId, now, mode),
   };
 }

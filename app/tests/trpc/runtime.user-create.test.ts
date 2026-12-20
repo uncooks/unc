@@ -440,10 +440,10 @@ describe("onboarding resource transactions", () => {
       await caller.bootstrap.save({ revision: 0, step: "git" });
       await caller.bootstrap.save({ revision: 1, step: "project" });
       await expect(
-        caller.project.createForAccount({
+        caller.projectRemotes.createOnboarding({
           accountId: other.organizationId,
           slug: "wrong-org",
-          onboarding: { revision: 2 },
+          revision: 2,
         }),
       ).rejects.toMatchObject({ code: "CONFLICT" });
       expect(await db.select().from(projects)).toEqual([]);
@@ -551,12 +551,16 @@ describe("onboarding resource transactions", () => {
         caller.bootstrap.replaceOnboardingRuntime({ revision: 2 }),
       ).rejects.toMatchObject({ code: "CONFLICT" });
       await caller.bootstrap.save({ revision: 2, step: "git" });
-      await caller.bootstrap.save({ revision: 3, step: "project" });
+      await caller.bootstrap.save({
+        revision: 3,
+        step: "project",
+        draft: { connectRepository: false },
+      });
       await expect(
-        caller.project.createForAccount({
+        caller.projectRemotes.createOnboarding({
           accountId: owner.organizationId,
           slug: "stale",
-          onboarding: { revision: 3 },
+          revision: 3,
         }),
       ).rejects.toMatchObject({ code: "CONFLICT" });
       expect(await db.select().from(projects)).toEqual([]);
@@ -564,10 +568,10 @@ describe("onboarding resource transactions", () => {
         .spyOn(signals, "publishProjectListChanged")
         .mockRejectedValueOnce(new Error("project publication failed"));
       await expect(
-        caller.project.createForAccount({
+        caller.projectRemotes.createOnboarding({
           accountId: owner.organizationId,
           slug: "done",
-          onboarding: { revision: 4 },
+          revision: 4,
         }),
       ).rejects.toThrow("project publication failed");
       projectPublish.mockRestore();

@@ -36,7 +36,6 @@ export function SettingsModalHost() {
         projectId={target.projectId}
         tab={target.tab}
         focusMemoryId={target.memoryId}
-        focus={target.focus}
         onTabChange={setTab}
         open
         onOpenChange={onOpenChange}

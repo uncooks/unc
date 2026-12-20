@@ -856,15 +856,14 @@ test("an org project deletion shows Deleting… until its lease ends, and a bloc
     .join("; ");
   const client = createTrpcClient(new URL(page.url()).origin, cookie);
   const accountId = seed.organizationId;
-  const leased = await client.project.createForAccount.mutate({
+  const leased = await client.projectRemotes.createForAccount.mutate({
     accountId,
     slug: `leased-${unique}`,
   });
-  const blocked = await client.project.createForAccount.mutate({
+  const blocked = await client.projectRemotes.createForAccount.mutate({
     accountId,
     slug: `blocked-${unique}`,
   });
-  if (!leased || !blocked) throw new Error("fixture projects missing");
   const { leaseId } = await client.e2e.holdProjectDispatchLease.mutate({
     accountId,
     projectId: leased.id,
@@ -1277,11 +1276,10 @@ async function seedUncoverActivityTask(
   client: Awaited<ReturnType<typeof forgeClient>>,
   input: { baseURL: string; accountId: string; slug: string; title: string },
 ) {
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: input.accountId,
     slug: input.slug,
   });
-  if (!project) throw new Error("Missing activity project");
   const role = await client.role.create.mutate({
     projectId: project.id,
     name: "Coordinator",
@@ -2535,11 +2533,10 @@ test.describe("Sidebar profile menu", () => {
     // The seeded org stays projectless; the project lives in another org, so
     // an absent project row means the menu dropped projects, not missing data.
     const other = await client.account.create.mutate({ slug: `menu-proj-${unique}` });
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: other.id,
       slug: `menu-project-${unique}`,
     });
-    if (!project) throw new Error("fixture project missing");
     await page.goto("/home");
 
     const trigger = page.getByTestId("sidebar-account-menu-trigger");

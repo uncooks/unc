@@ -3,7 +3,7 @@ import { buildCoordinatorInitialPrompt } from "@/server/engine/lifecycle";
 import { resolveNewAgentExecutionTarget } from "@/server/engine/agent-execution-repo";
 import { resolveFollowupBase } from "@/server/engine/followup-base";
 import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
-import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
+import { attachFixtureRepository, scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { seedAccount, seedProjectGitToken } from "../helpers/secrets";
 /**
@@ -57,11 +57,15 @@ async function seedBase(db: Awaited<ReturnType<typeof createTestDatabase>>["db"]
     id: projectId,
     slug: `proj-${accountId.slice(0, 8)}`,
     accountId,
-    repoUrl: "https://github.com/acme/effort-fixture",
-    defaultBranch: "main",
-    gitProvider: "github",
-    forgeRepoId: "612",
   });
+  await attachFixtureRepository(
+    db,
+    { accountId, projectId },
+    {
+      repoUrl: "https://github.com/acme/effort-fixture",
+      forgeRepoId: "612",
+    },
+  );
   await seedProjectGitToken(db, { accountId: accountId, projectId: projectId, plaintext: "t" });
   return { accountId, userId, projectId };
 }
@@ -333,7 +337,6 @@ describe("worker and validator repository capture", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const fixture = await scaffoldTask(db, { withWorker: false, taskStatus: "created" });
-        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
         const attach = (name: string, forgeRepoId: string) =>
           db.transaction((tx) =>
             insertProjectRemote(tx, {

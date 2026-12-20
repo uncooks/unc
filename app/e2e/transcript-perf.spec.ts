@@ -180,11 +180,10 @@ test.describe("Large transcript initial-load profile", () => {
     const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
     const client = createTrpcClient(base, cookieHeader);
 
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `transcript-perf-${unique}`,
     });
-    if (!project) throw new Error("Failed to create project");
     const role = await client.role.create.mutate({
       projectId: project.id,
       name: "Coordinator",

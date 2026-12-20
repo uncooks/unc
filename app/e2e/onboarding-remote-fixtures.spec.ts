@@ -75,7 +75,6 @@ const saveInput = z.object({
   draft: z.object({ repoUrl: z.string().optional() }).optional(),
 });
 const savedProgress = z.object({ revision: z.number() });
-const surfacesRead = z.object({ remotes: z.boolean() });
 
 function last4(token: string): string {
   const tail = computeLast4(token);
@@ -187,8 +186,6 @@ test("first-run Git and Project steps on the project remotes contract", async ({
   await page.getByTestId("settings-runtime-submit").click();
   const apiKeyField = page.getByTestId("settings-runtime-api-key");
   await expect(apiKeyField).toBeVisible();
-  // Holding the first surfaces read keeps the Git form unmounted until the served contract is known.
-  const firstSurfaces = fixtures.holdSurfaces();
   runtime = await connectFakeRuntime(client, appBaseURL(), {
     created: {
       id: await page.getByTestId("settings-runtime-id").inputValue(),
@@ -201,13 +198,7 @@ test("first-run Git and Project steps on the project remotes contract", async ({
   const projectHeading = page.getByRole("heading", { name: "Create your first project" });
   await expect(gitHeading).toBeVisible({ timeout: RUNTIME_CONNECT_TIMEOUT_MS });
   const repoUrl = page.getByTestId("onboarding-repo-url");
-  // No form exists to take a draft that resolving the contract would discard.
-  await firstSurfaces.arrived;
-  await expect(page.getByTestId("onboarding-surfaces-loading")).toBeVisible();
-  await expect(repoUrl).toHaveCount(0);
-  firstSurfaces.release();
   await expect(repoUrl).toBeEditable();
-  await expect(page.getByTestId("onboarding-surfaces-loading")).toHaveCount(0);
   const token = page.getByTestId("onboarding-token");
   const stagedToken = page.getByTestId("onboarding-token-replace");
   const gitContinue = page.getByTestId("onboarding-git-continue");
@@ -432,61 +423,8 @@ test("first-run Git and Project steps on the project remotes contract", async ({
     expect(fixtures.requestsContaining(URL_SECRET)).toEqual([]);
   });
 
-  await test.step("7. a held-open Git step sends nothing once the surfaces flip off", async () => {
+  await test.step("a failed native coverage read offers Retry, then Continue verifies once", async () => {
     await backToGit();
-    await expect(gitContinue).toBeEnabled();
-    // Marks this mount of the form: a remount drops the attribute.
-    await repoUrl.evaluate((input) => {
-      input.setAttribute("data-e2e-held-open", "");
-    });
-    fixtures.surfaces = {
-      remotes: false,
-      removal: false,
-      recovery: false,
-      branchEditing: false,
-      hooks: false,
-      forge: false,
-    };
-    const from = fixtures.mark();
-    await gitContinue.click();
-    // The page remounts the step on the path the server now serves.
-    await expect(page.locator("[data-e2e-held-open]")).toHaveCount(0);
-    await expect(repoUrl).toHaveValue(CLEAN_URL);
-    // The first read after the click is the fence the submit forces.
-    const [fenced] = fixtures.callsTo("remoteCutover.surfaces", from);
-    if (!fenced) throw new Error("Submit read no surfaces");
-    const read = await answered(fenced);
-    expect(read.kind === "result" ? surfacesRead.parse(read.data) : read).toEqual({
-      remotes: false,
-    });
-    // The remounted form reads legacy coverage, so it is on the legacy path.
-    await expect
-      .poll(() => fixtures.callsTo("project.repositoryCoverage", from).length)
-      .toBeGreaterThan(0);
-    expect(probesAfter(fixtures, from)).toEqual([]);
-    expect(fixtures.callsTo("project.probeRepository", from)).toEqual([]);
-    expect(fixtures.callsTo("project.createForAccount", from)).toEqual([]);
-    const writes = fixtures.calls.filter((call) => call.seq > from && call.type === "mutation");
-    expect(writes.filter((call) => call.path !== "bootstrap.save")).toEqual([]);
-    await expect(gitHeading).toBeVisible();
-  });
-
-  await test.step("8. a failed native coverage read offers Retry, then Continue verifies once", async () => {
-    fixtures.surfaces = {
-      remotes: true,
-      removal: true,
-      recovery: true,
-      branchEditing: true,
-      hooks: false,
-      forge: false,
-    };
-    const reload = fixtures.mark();
-    await page.reload();
-    await expect(gitHeading).toBeVisible();
-    // Remotes coverage is read only by a form opened on the remotes path.
-    await expect
-      .poll(() => fixtures.callsTo("projectRemotes.coverage", reload).length)
-      .toBeGreaterThan(0);
     fixtures.coverageFails = true;
     await repoUrl.fill(NATIVE_URL);
     await gitlabSwitch.click();
@@ -513,17 +451,17 @@ test("first-run Git and Project steps on the project remotes contract", async ({
     expect(probe.input.revision).toBe(await savedRevisionBefore(fixtures, probe.call.seq));
   });
 
-  await test.step("9. an edit during Continue's held contract read sends no probe and no step move", async () => {
+  await test.step("an edit during a held Continue probe prevents the old draft from advancing", async () => {
     await backToGit();
     await expect(gitContinue).toBeEnabled();
-    const held = fixtures.holdSurfaces();
+    const held = fixtures.hold("probeOnboarding");
     const from = fixtures.mark();
     await gitContinue.click();
     await held.arrived;
     await repoUrl.fill(EDITED_URL);
     const released = held.release();
     await expect(gitContinue).toBeEnabled();
-    expect(probesAfter(fixtures, from)).toEqual([]);
+    expect(probesAfter(fixtures, from).map(({ input }) => input.repoUrl)).toEqual([NATIVE_URL]);
     const steps = () =>
       fixtures
         .callsTo("bootstrap.save", from)
@@ -536,110 +474,13 @@ test("first-run Git and Project steps on the project remotes contract", async ({
     await gitContinue.click();
     await expect(projectHeading).toBeVisible();
     const probes = probesAfter(fixtures, from);
-    expect(probes.map(({ input }) => input.repoUrl)).toEqual([EDITED_URL]);
-    expect(only(probes, "probe").call.seq).toBeGreaterThan(Math.max(again, released));
+    expect(probes.map(({ input }) => input.repoUrl)).toEqual([NATIVE_URL, EDITED_URL]);
+    expect(only(probesAfter(fixtures, again), "retried probe").call.seq).toBeGreaterThan(released);
     expect(steps().map((call) => saveInput.parse(call.input).step)).toEqual(["project"]);
     expect(await progressOf(client)).toMatchObject({
       step: "project",
       draft: { repoUrl: EDITED_URL, source: "gitlab" },
     });
-  });
-
-  await test.step("10. a missing first-run probe re-reads the served contract", async () => {
-    await backToGit();
-    fixtures.refuseNext(
-      "probeOnboarding",
-      "NOT_FOUND",
-      'No procedure found on path "projectRemotes.probeOnboarding"',
-    );
-    const from = fixtures.mark();
-    await gitContinue.click();
-    await expect.poll(() => probesAfter(fixtures, from).length).toBe(1);
-    const refused = only(probesAfter(fixtures, from), "refused probe");
-    expect(await answered(refused.call)).toMatchObject({ kind: "error", code: "NOT_FOUND" });
-    await expect
-      .poll(() => fixtures.callsTo("remoteCutover.surfaces", refused.call.seq).length)
-      .toBeGreaterThan(0);
-    await expect(gitHeading).toBeVisible();
-    expect(
-      fixtures
-        .callsTo("bootstrap.save", from)
-        .filter((call) => saveInput.parse(call.input).step !== undefined),
-    ).toEqual([]);
-    await expect(gitContinue).toBeEnabled();
-    await gitContinue.click();
-    await expect(projectHeading).toBeVisible();
-    expect(probesAfter(fixtures, from)).toHaveLength(2);
-  });
-
-  await test.step("a served-path change retains unsaved Project fields on Create and focus", async () => {
-    const slug = page.getByTestId("new-project-slug");
-    const description = page.getByTestId("new-project-description");
-    const create = page.getByTestId("new-project-save");
-    await expect(create).toBeEnabled();
-    const before = fixtures.mark();
-    const held = fixtures.holdSurfaces();
-    fixtures.surfaces = {
-      remotes: false,
-      removal: false,
-      recovery: false,
-      branchEditing: false,
-      hooks: false,
-      forge: false,
-    };
-    // Dispatch the edit and submit in one turn, before any autosave timer can run.
-    await slug.evaluate(async (input) => {
-      if (!(input instanceof HTMLInputElement)) throw new Error("Missing slug");
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set?.call(
-        input,
-        "before-autosave",
-      );
-      input.dispatchEvent(new Event("input", { bubbles: true }));
-      await Promise.resolve();
-      input.form?.requestSubmit();
-    });
-    await held.arrived;
-    expect(fixtures.callsTo("bootstrap.save", before)).toEqual([]);
-    held.release();
-    await expect(page.getByTestId("new-project-path-changed")).toBeVisible();
-    await expect(slug).toHaveValue("before-autosave");
-    await expect(create).toBeEnabled();
-    await expect.poll(async () => (await progressOf(client))?.draft.slug).toBe("before-autosave");
-    // An invalid slug holds the entire local patch back while a visibility
-    // refresh switches the form back, without any submit or reload.
-    const longSlug = "z".repeat(129);
-    await slug.fill(longSlug);
-    await description.fill("Local description");
-    fixtures.surfaces = {
-      remotes: true,
-      removal: true,
-      recovery: true,
-      branchEditing: true,
-      hooks: false,
-      forge: false,
-    };
-    const focus = fixtures.holdSurfaces();
-    await page.evaluate(() =>
-      document.dispatchEvent(new Event("visibilitychange", { bubbles: true })),
-    );
-    await focus.arrived;
-    const refreshed = page.waitForResponse((r) => r.url().includes("remoteCutover.surfaces"));
-    focus.release();
-    await refreshed;
-    await expect(slug).toHaveValue(longSlug);
-    await expect(description).toHaveValue("Local description");
-    expect((await progressOf(client))?.draft.description).not.toBe("Local description");
-    await slug.fill("focus-edit");
-    await expect
-      .poll(async () => (await progressOf(client))?.draft)
-      .toMatchObject({ slug: "focus-edit", description: "Local description" });
-    for (const path of [
-      "project.createForAccount",
-      "project.probeRepository",
-      "projectRemotes.createOnboarding",
-      "projectRemotes.probeOnboarding",
-    ])
-      expect(fixtures.callsTo(path, before)).toEqual([]);
   });
 
   await test.step("Skip queued behind an autosave cannot complete another tab's Project draft", async () => {

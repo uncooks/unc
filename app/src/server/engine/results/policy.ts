@@ -3,7 +3,6 @@ import {
   resolveTaskMemoryWriteDestination,
   type MemoryWriteTaskSnapshot,
 } from "@/server/engine/memory/stage-context";
-import { readTaskBinding } from "@/server/git/task-repository-metadata";
 import type { AppDb } from "@/server/db/client";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { eq } from "drizzle-orm";
@@ -16,6 +15,7 @@ import { codeValidationTopologyIsEligible } from "@/lib/task-state/validation-fr
 import { isAutonomousTask, hasConversationRetention } from "@/lib/task-policy";
 import { validationEffortBudget } from "@/lib/validation-effort";
 import { validationBudgetState } from "@/server/engine/validation-budget";
+import { readTaskBinding } from "@/server/git/task-repository-metadata";
 import type { ResultPolicy } from "./types";
 
 type ResultPolicyTask = typeof tasks.$inferSelect;
@@ -53,19 +53,14 @@ async function resultValidationIsDispatchable(
 }
 
 /** Result subject axes do not depend on validation dispatch or credentials. */
-export function resolveResultPolicySubject(
-  task: ResultPolicyTask,
-  binding: Awaited<ReturnType<typeof readTaskBinding>>,
-) {
+export function resolveResultPolicySubject(task: ResultPolicyTask) {
   const { deliveryCode, requirement, autonomous } = resolveResultPolicyAxes(task);
   const conversation = hasConversationRetention(task);
   const primaryKind: ResultPolicy["primaryKind"] =
     deliveryCode === "required"
       ? task.goalTaskId !== null
         ? "goal_child"
-        : binding.kind !== "legacy" || binding.hasRepository
-          ? "repository"
-          : "itemless"
+        : "repository"
       : "itemless";
   return {
     deliveryCode,
@@ -94,9 +89,8 @@ export async function resolveResultPolicy(
     (await db.select({ task: tasks }).from(tasks).where(eq(tasks.id, taskId)).limit(1))[0];
   if (!row) throw new McpToolError("task not found");
   const task = row.task;
-  const binding = await readTaskBinding(db, task);
   const { deliveryCode, requirement, autonomous, conversation, primaryKind, goalParent } =
-    resolveResultPolicySubject(task, binding);
+    resolveResultPolicySubject(task);
   // Goal verification belongs to the goalie path, and a Manager task has no
   // validation. Completed passes consume the effort budget across repair
   // submissions, just as they do at the plan gate.
@@ -115,7 +109,7 @@ export async function resolveResultPolicy(
     ).exhausted;
   const validationDispatchable =
     validationRequired &&
-    (primaryKind === "itemless" || binding.kind !== "unbound") &&
+    (primaryKind === "itemless" || (await readTaskBinding(db, task)).kind !== "unbound") &&
     (await resultValidationIsDispatchable(
       db,
       task,

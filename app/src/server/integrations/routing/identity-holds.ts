@@ -10,7 +10,7 @@ import { RoutingIdentityChanged, RoutingRefusal } from "./settlement-errors";
 import { lockRemoteRouting, routingSubjectNamespace } from "../forge/remote-routing";
 import { tryRecordOwnedSourceContext } from "./passive-context";
 import { isAddressed } from "./address";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, isNull, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import type { AppDb } from "@/server/db/client";
 import {
@@ -42,7 +42,12 @@ import {
   settleRoutingDelivery,
   RoutingRetry,
 } from "./settlement";
-import { processIntegrationDelivery, type RoutingStageHook } from "./processor";
+import {
+  processIntegrationDelivery,
+  processStagedForgeDelivery,
+  type RoutingStageHook,
+} from "./processor";
+import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { readSenderLinkingUnavailable, senderLinkUnavailableReason } from "./sender-linking";
 import {
   isStagedForgeDelivery,
@@ -306,7 +311,38 @@ export async function resumeIdentityHolds(
   db: AppDb,
   connection: ConnectionIdentity,
   providerUserId: string,
+  staged?: InboxDelivery,
 ): Promise<void> {
+  if (staged) {
+    if (!hasHeldRouteKey(staged) || !staged.identityKey) return;
+    // The staged worker owns the transition from awaiting_identity to a linked
+    // pending row. Wake the original occurrence without touching its activation,
+    // sender witness, lease, retry budget or frozen destination.
+    const [armed] = await db
+      .update(integrationInboxDeliveries)
+      .set({ dueAt: dbNow() })
+      .where(
+        and(
+          eq(integrationInboxDeliveries.id, staged.id),
+          eq(integrationInboxDeliveries.inboxId, staged.inboxId),
+          eq(integrationInboxDeliveries.identityKey, staged.identityKey),
+          eq(integrationInboxDeliveries.status, "awaiting_identity"),
+          isNull(integrationInboxDeliveries.claimToken),
+          routingDeliveryLaneSql("staged-forge"),
+        ),
+      )
+      .returning({ id: integrationInboxDeliveries.id });
+    if (armed) {
+      try {
+        // Poll the link here; a separately leased worker revalidates it
+        // against the original route before accepting it.
+        await processStagedForgeDelivery(db, armed.id);
+      } finally {
+        wakeDueWorkJobs(["staged-forge-inbox-delivery"]);
+      }
+    }
+    return;
+  }
   const snapshots = await db
     .select({ delivery: integrationInboxDeliveries, inbox: integrationInbox })
     .from(integrationInboxDeliveries)

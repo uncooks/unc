@@ -18,8 +18,20 @@ import {
   type SealedSecretInput,
 } from "@/lib/sealed-secret";
 import { generateAccountKeyPair } from "@/server/kbs/hpke-node";
-import { eq } from "drizzle-orm";
-import { accounts, projects, accountIntegrations } from "@/server/db/schema";
+import { and, eq, isNull } from "drizzle-orm";
+import {
+  accounts,
+  projects,
+  accountIntegrations,
+  accountIntegrationProjects,
+  secrets,
+  type GitProvider,
+} from "@/server/db/schema";
+import { patSecretTimestamp } from "@/server/git/pat-storage";
+import { gitPatConfigSchema, gitPatCoverageSchema } from "@/server/db/json-types";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
+import { requireRemoteSelection } from "@/server/git/remote-connection";
+import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { LocalKbsBroker, type PublicAccountKey } from "@/server/kbs/key-broker";
 import {
   getEnvelope,
@@ -95,10 +107,13 @@ async function seedSecretImpl(
   if (input.scope === "runtime") bind = runtimeEnvBinding(input.name);
   else if (input.scope === "project") {
     const [project] = await db
-      .select({ repoUrl: projects.repoUrl })
+      .select({ accountId: projects.accountId })
       .from(projects)
       .where(eq(projects.id, input.scopeId));
-    bind = gitTokenBinding(project?.repoUrl ?? "https://github.com");
+    const remote = project
+      ? await defaultProjectRemote(db, { accountId: project.accountId, projectId: input.scopeId })
+      : null;
+    bind = gitTokenBinding(remote?.origin ?? "https://github.com");
   } else if (input.name === SECRET_NAMES.gitlabBotToken) {
     const [integration] = await db
       .select({ config: accountIntegrations.config })
@@ -136,16 +151,150 @@ export const seedProjectGitToken = sqlProfileFixture(
   seedProjectGitTokenImpl,
 );
 
-function seedProjectGitTokenImpl(
+/** Provision an account PAT with an exact stored slot witness, without a provider call. */
+export async function seedTestGitPat(
+  db: AppDbOrTx,
+  input: {
+    accountId: string;
+    gitProvider: GitProvider;
+    origin: string;
+    plaintext?: string;
+    projectIds?: readonly string[];
+    repositories: readonly { repoUrl: string; repoUrlKey: string; forgeRepoId: string | null }[];
+  },
+): Promise<string> {
+  const { accountId, gitProvider, origin, projectIds, repositories } = input;
+  const id = randomUUID();
+  const sealed = await sealTestSecret(
+    db,
+    accountId,
+    input.plaintext ?? "fixture-repo-token",
+    gitTokenBinding(origin),
+  );
+  const initialConfig = {
+    provider: gitProvider,
+    origin,
+    owner: { login: "fixture", email: null },
+    expiresAt: null,
+    refreshSeq: 0,
+    verifiedSecret: null,
+  } as const;
+  await db.transaction(async (tx) => {
+    await tx.insert(accountIntegrations).values({
+      id,
+      accountId,
+      provider: "git_pat",
+      displayName: "Fixture Git PAT",
+      accessMode: projectIds === undefined ? "all_projects" : "selected_projects",
+      config: initialConfig,
+      coverage: [],
+    });
+    await putSealedSecret(tx, {
+      ...sealed,
+      accountId,
+      scope: "account",
+      scopeId: id,
+      name: SECRET_NAMES.gitPatToken,
+    });
+    const [verifiedSecret] = await tx
+      .select({ id: secrets.id, updatedAt: patSecretTimestamp() })
+      .from(secrets)
+      .where(and(eq(secrets.scopeId, id), eq(secrets.name, SECRET_NAMES.gitPatToken)));
+    if (!verifiedSecret) throw new Error("Missing fixture PAT slot");
+    const verifiedAt = new Date().toISOString();
+    await tx
+      .update(accountIntegrations)
+      .set({
+        config: { ...initialConfig, verifiedSecret },
+        coverage: repositories.map(({ repoUrl, repoUrlKey, forgeRepoId }) => {
+          if (!forgeRepoId) throw new Error("Missing fixture repository ID");
+          return { repoUrl, repoUrlKey, forgeRepoId, verifiedAt };
+        }),
+      })
+      .where(eq(accountIntegrations.id, id));
+    if (projectIds?.length) {
+      await tx
+        .insert(accountIntegrationProjects)
+        .values(
+          projectIds.map((projectId) => ({ accountId, projectId, accountIntegrationId: id })),
+        );
+    }
+  });
+  return id;
+}
+
+/** Seed or replace the fixture account PAT scoped to this project and its exact default. */
+async function seedProjectGitTokenImpl(
   db: AppDbOrTx,
   input: { accountId: string; projectId: string; plaintext?: string },
 ): Promise<SealedSecretInput> {
-  return seedSecret(db, {
-    accountId: input.accountId,
-    scope: "project",
-    scopeId: input.projectId,
-    name: SECRET_NAMES.gitToken,
-    plaintext: input.plaintext ?? "synthetic-project-git-token",
+  const { accountId, projectId } = input;
+  const remote = await defaultProjectRemote(db, input);
+  if (!remote?.forgeRepoId) throw new Error("Missing verified fixture attachment");
+  const plaintext = input.plaintext ?? "synthetic-project-git-token";
+  return db.transaction(async (tx) => {
+    const rows = await tx
+      .select({ integration: accountIntegrations })
+      .from(accountIntegrationProjects)
+      .innerJoin(
+        accountIntegrations,
+        eq(accountIntegrations.id, accountIntegrationProjects.accountIntegrationId),
+      )
+      .where(
+        and(
+          eq(accountIntegrationProjects.projectId, projectId),
+          eq(accountIntegrations.accountId, accountId),
+          eq(accountIntegrations.provider, "git_pat"),
+          eq(accountIntegrations.displayName, "Fixture Git PAT"),
+          isNull(accountIntegrations.disabledAt),
+        ),
+      );
+    const matches = rows.filter(({ integration }) => {
+      const coverage = gitPatCoverageSchema.safeParse(integration.coverage).data;
+      return (
+        coverage?.length === 1 &&
+        coverage[0]?.repoUrlKey === remote.repoUrlKey &&
+        coverage[0].forgeRepoId === remote.forgeRepoId
+      );
+    });
+    if (matches.length > 1) throw new Error("Ambiguous fixture PAT");
+    const existing = matches[0]?.integration;
+    if (!existing) {
+      const scopeId = await seedTestGitPat(tx, {
+        accountId,
+        gitProvider: remote.gitProvider,
+        origin: remote.origin,
+        plaintext,
+        projectIds: [projectId],
+        repositories: [remote],
+      });
+      const envelope = await getEnvelope(tx, {
+        scope: "account",
+        scopeId,
+        name: SECRET_NAMES.gitPatToken,
+      });
+      if (!envelope) throw new Error("Missing fixture envelope");
+      return { envelope, last4: computeLast4(plaintext) };
+    }
+    const sealed = await sealTestSecret(tx, accountId, plaintext, gitTokenBinding(remote.origin));
+    await putSealedSecret(tx, {
+      accountId,
+      scope: "account",
+      scopeId: existing.id,
+      name: SECRET_NAMES.gitPatToken,
+      ...sealed,
+    });
+    const [verifiedSecret] = await tx
+      .select({ id: secrets.id, updatedAt: patSecretTimestamp() })
+      .from(secrets)
+      .where(and(eq(secrets.scopeId, existing.id), eq(secrets.name, SECRET_NAMES.gitPatToken)));
+    if (!verifiedSecret) throw new Error("Missing fixture PAT slot");
+    const config = gitPatConfigSchema.parse(existing.config);
+    await tx
+      .update(accountIntegrations)
+      .set({ config: { ...config, verifiedSecret } })
+      .where(eq(accountIntegrations.id, existing.id));
+    return sealed;
   });
 }
 
@@ -278,11 +427,29 @@ async function openTestSecretImpl(
   }
 }
 
-/** Read the sealed project token seeded by a fixture. */
+/** Read the selected PAT envelope for the fixture's exact default attachment. */
 export const projectGitEnvelope = sqlProfileFixture("projectGitEnvelope", projectGitEnvelopeImpl);
 
-function projectGitEnvelopeImpl(db: AppDbOrTx, projectId: string) {
-  return getEnvelope(db, { scope: "project", scopeId: projectId, name: SECRET_NAMES.gitToken });
+async function projectGitEnvelopeImpl(db: AppDbOrTx, projectId: string) {
+  const [project] = await db
+    .select({ accountId: projects.accountId })
+    .from(projects)
+    .where(eq(projects.id, projectId));
+  if (!project) return null;
+  const ref = { ...project, projectId };
+  const remote = await defaultProjectRemote(db, ref);
+  if (!remote) return null;
+  try {
+    const selection = await requireRemoteSelection(
+      db,
+      { ...ref, remoteId: remote.id },
+      "publication",
+    );
+    return selection.anchor.kind === "pat" ? selection.envelope : null;
+  } catch (error) {
+    if (error instanceof CoverageChangedError) return null;
+    throw error;
+  }
 }
 
 /** The OAuth client recorded on links from `seedTestUserCredentialFence`. */

@@ -1,4 +1,3 @@
-import { sealForAccount } from "./helpers/sealed-secrets";
 /**
  * Verification spec: the mobile layout rules that a phone screenshot
  * caught and nothing else guards.
@@ -231,15 +230,17 @@ test.describe("mobile layout", () => {
 
       const unique = `${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
 
-      const project = await client.project.createForAccount.mutate({
+      const project = await client.e2e.seedRepositoryProject.mutate({
         accountId: seed.organizationId,
         slug: `mobile-${unique}`,
-        repoUrl: "https://github.com/torvalds/linux",
-        defaultBranch: "master",
-        gitProvider: "github",
-        gitToken: await sealForAccount(client, seed.organizationId, "test-placeholder-token"),
+        repo: {
+          repoUrl: "https://github.com/torvalds/linux",
+          defaultBranch: "master",
+          gitProvider: "github",
+          forgeRepoId: "1",
+          gitToken: "test-placeholder-token",
+        },
       });
-      if (!project) throw new Error("Failed to create project");
       projectId = project.id;
 
       const role = await client.role.create.mutate({

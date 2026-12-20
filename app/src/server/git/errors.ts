@@ -62,14 +62,7 @@ export class WebhookRegistrationChangedError extends GitProviderError {
   }
 }
 
-/**
- * Thrown when the project row moved out from under a registration — the repo
- * was re-pointed (or another registration landed) between the snapshot this
- * call read and its write. The freshly created hook is deleted before this
- * throws — and if that delete itself fails, the hook is reported through
- * {@link reportOrphanedWebhook} rather than dropped. The caller only has to
- * tell the user to try again against the current repository.
- */
+/** The reviewed repository or installed hook owner changed before settlement. */
 export class WebhookTargetChangedError extends Error {
   constructor() {
     super(
@@ -256,5 +249,15 @@ export class SignedCommitsRequiredError extends GitProviderError {
 export class SigningCredentialRefusal extends GitProviderError {
   constructor() {
     super("GitHub rejected the signing policy credential.", 401, "unauthorized");
+  }
+}
+
+export class HookTeardownPending extends Error {
+  /** The earliest backoff a pending target waits for; null when another caller holds it. */
+  readonly notBefore: Date | null;
+  constructor(notBefore: Date | null = null) {
+    super("Repository webhook cleanup is still running");
+    this.name = "HookTeardownPending";
+    this.notBefore = notBefore;
   }
 }

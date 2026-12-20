@@ -1,4 +1,3 @@
-import { suppressToastPointerEvents } from "./helpers/toasts";
 import { githubAppManifestErrorMessage } from "@/lib/github-app-manifest-return";
 import { z } from "zod";
 import { jsonValueSchema, type JsonValue } from "@/lib/json-value";
@@ -14,7 +13,7 @@ import {
   openVerificationLink,
   seedAuthUserAndOrg,
 } from "./helpers/seed-auth-user";
-import { scriptForgeIdentity } from "./helpers/fake-forge-oauth";
+import { registerGithubInstallation, scriptForgeIdentity } from "./helpers/fake-forge-oauth";
 import { connectFakeRuntime } from "./helpers/fake-runtime";
 import {
   startFakeGitLabProvider,
@@ -55,10 +54,10 @@ function routeTracker() {
  * server's idle close can race a reused socket, which fails before the request
  * reaches the server, so only that failure is retried, and only for queries.
  */
-async function fetchRoute(route: Route) {
+async function fetchRoute(route: Route, postData?: string) {
   for (let attempt = 1; ; attempt++) {
     try {
-      return await route.fetch();
+      return await route.fetch({ postData });
     } catch (error) {
       const reset =
         error instanceof Error && /socket hang up|ECONNRESET/.test(error.message) && attempt < 3;
@@ -669,6 +668,7 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
   const createProject = page.getByTestId("new-project-save");
   const tokenInput = page.getByTestId("onboarding-token");
   const resumeRepo = "https://github.com/e2e-owner/resume-project";
+  const otherRepo = "https://github.com/e2e-other/web-app";
   const coveredRepo = "https://github.com/e2e-owner/web-app";
   const patRepo = "https://github.com/pat-owner/web-app";
   const secretMarker = "url-secret-must-not-persist";
@@ -888,17 +888,35 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
             repoId: command.repoUrl === patRepo ? "3" : "1",
           },
         }),
+        verifyGitPatRepository: ({ repoUrl, op }) => {
+          if (repoUrl !== patRepo || (op.expectedRepositoryId && op.expectedRepositoryId !== "3"))
+            throw new Error("Unexpected onboarding PAT repository");
+          return {
+            ok: true,
+            value: {
+              gitProvider: "github",
+              repoUrl,
+              repoId: "3",
+              owner: { userId: "42", login: "fixture-owner", email: "fixture-owner@unc.invalid" },
+              expiresAt: null,
+              membershipExpiresAt: null,
+            },
+          };
+        },
         probe: (command) => ({
           ok: true,
           value: {
+            repoUrl: command.repoUrl,
             gitProvider: new URL(command.repoUrl).hostname === "github.com" ? "github" : "gitlab",
             defaultBranch: "main",
             repoId:
-              command.repoUrl === patRepo
-                ? "3"
-                : new URL(command.repoUrl).pathname.endsWith("/api")
-                  ? "2"
-                  : "1",
+              command.repoUrl === otherRepo
+                ? "4"
+                : command.repoUrl === patRepo
+                  ? "3"
+                  : new URL(command.repoUrl).pathname.endsWith("/api")
+                    ? "2"
+                    : "1",
           },
         }),
       },
@@ -951,10 +969,10 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     const storedRepoUrl = async () =>
       (await client.bootstrap.status.query()).progress?.draft.repoUrl;
     await repoInput.fill(ownerOnlyUrl);
-    await expectFieldError(repoInput, "GitHub repo URL must include owner and repository");
+    await expectFieldError(repoInput, "Enter an HTTPS repository URL.");
     await expect(gitContinue).toBeDisabled();
-    // Stored first, so the next poll can only pass on the corrective save.
-    await expect.poll(storedRepoUrl).toBe(ownerOnlyUrl);
+    // The browser keeps the invalid text in the field, not in the saved draft.
+    await expect.poll(storedRepoUrl).toBe("");
     await repoInput.fill(coveredRepo);
     await expectFieldCleared(repoInput);
     await expect.poll(storedRepoUrl).toBe(coveredRepo);
@@ -1054,7 +1072,11 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     );
     await capture("onboarding-git-link-error");
     await page.reload();
-    await scriptForgeIdentity(page, { ...identity, login: "onboarding-owner" });
+    await scriptForgeIdentity(page, {
+      ...identity,
+      login: "onboarding-owner",
+      additionalInstallationIds: [43, 44],
+    });
     await page.getByRole("button", { name: "Reconnect GitHub", exact: true }).click();
     await expect(
       page.getByRole("button", { name: "Install on GitHub", exact: true }),
@@ -1064,7 +1086,7 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     const connect = page.getByTestId("settings-github-app-connect");
     await expect(connect).toBeVisible();
     await expect(connect.getByRole("button", { name: "Cancel", exact: true })).toHaveCount(0);
-    await expect(connect.getByRole("radio")).toBeChecked();
+    await expect(connect.locator('input[value="42"]')).toBeChecked();
     expect(
       (
         await client.directory.listAccountIntegrations.query({
@@ -1081,6 +1103,121 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     await page.reload();
     await expect(page.getByTestId("onboarding-github-installed")).toBeVisible();
     await expect(gitContinue).toBeEnabled();
+
+    const installation = {
+      installationId: 42,
+      repositories: [{ id: 1, fullName: "e2e-owner/web-app" }],
+    };
+    const installed = async () =>
+      (await client.directory.listAccountIntegrations.query({ accountId })).filter(
+        (row) => row.provider === "github_app",
+      );
+    const [original] = await installed();
+    if (!original) throw new Error("Missing GitHub installation");
+    await registerGithubInstallation({
+      ...installation,
+      permissions: { contents: "write", metadata: "read" },
+    });
+    await client.accountGithubApp.refreshCoverage.mutate({ integrationId: original.id });
+    const otherInstallation = {
+      installationId: 43,
+      repositories: [{ id: 4, fullName: "e2e-other/web-app" }],
+      permissions: { contents: "write", metadata: "read" } as const,
+    };
+    await registerGithubInstallation(otherInstallation);
+    const connections = count("accountGithubApp.connectInstallation");
+    const deniedCoverage = page.waitForResponse(
+      (response) =>
+        procedures(response.request()).includes("projectRemotes.coverage") && response.ok(),
+    );
+    await page.goto("/onboarding?githubApp=connect&installationId=43");
+    expect(await (await deniedCoverage).text()).toContain("Workflows write");
+    await expect(connect.locator('input[value="43"]')).toBeChecked();
+    await expect(gitContinue).toBeDisabled();
+    expect(count("accountGithubApp.connectInstallation")).toBe(connections);
+    expect(await installed()).toHaveLength(1);
+    await page.getByTestId("settings-github-app-connect-submit").click();
+    await expect(page).toHaveURL(/\/onboarding$/);
+    expect(await installed()).toHaveLength(2);
+    await expect(page.getByRole("alert").filter({ hasText: "Workflows write" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Install on GitHub", exact: true })).toHaveCount(
+      0,
+    );
+    await expect(gitContinue).toBeDisabled();
+    const corrected = {
+      ...installation,
+      permissions: { contents: "write", metadata: "read", workflows: "write" } as const,
+    };
+    const refreshInstallation = async (name: string, integrationId: string) => {
+      const response = page.waitForResponse((reply) =>
+        procedures(reply.request()).includes("accountGithubApp.refreshCoverage"),
+      );
+      await page.getByRole("button", { name, exact: true }).click();
+      const reply = await response;
+      expect(reply.request().postDataJSON()).toMatchObject({
+        "0": { json: { integrationId } },
+      });
+      return reply;
+    };
+    await registerGithubInstallation({ ...corrected, failureStatus: 503 });
+    expect((await refreshInstallation("Refresh installation", original.id)).status()).toBe(412);
+    const failedRefresh = page
+      .getByRole("alert")
+      .filter({ hasText: "GitHub could not be reached" });
+    await expect(failedRefresh).toBeVisible();
+    await expect(gitContinue).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Install on GitHub", exact: true })).toHaveCount(
+      0,
+    );
+    await registerGithubInstallation(corrected);
+    expect((await refreshInstallation("Retry installation refresh", original.id)).ok()).toBe(true);
+    await expect(failedRefresh).toHaveCount(0);
+    expect(count("accountGithubApp.connectInstallation")).toBe(connections + 1);
+    await expect(page.getByTestId("onboarding-github-installed")).toBeVisible();
+    await expect(gitContinue).toBeEnabled();
+
+    const other = (await installed()).find((row) => row.id !== original.id);
+    if (!other) throw new Error("Missing second GitHub installation");
+    await repoInput.fill(otherRepo);
+    await expect(page.getByRole("alert").filter({ hasText: "Workflows write" })).toBeVisible();
+    await registerGithubInstallation({ ...otherInstallation, failureStatus: 404 });
+    const removed = await refreshInstallation("Refresh installation", other.id);
+    expect(removed.status()).toBe(400);
+    expect(await removed.text()).toContain("uninstalled");
+    const unavailable = page
+      .getByRole("alert")
+      .filter({ hasText: "installation is no longer available" });
+    await expect(unavailable).toBeVisible();
+    await expect(page.getByRole("button", { name: "Retry installation refresh" })).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Install on GitHub", exact: true }),
+    ).toBeEnabled();
+    const connectExisting = page.getByRole("button", {
+      name: "Connect existing installation",
+      exact: true,
+    });
+    await expect(connectExisting).toBeEnabled();
+    await expect(gitContinue).toBeDisabled();
+
+    const replacement = { ...otherInstallation, installationId: 44 };
+    await registerGithubInstallation(replacement);
+    await connectExisting.click();
+    await connect.locator('input[value="44"]').check();
+    await page.getByTestId("settings-github-app-connect-submit").click();
+    await expect(connect).toHaveCount(0);
+    await expect(repoInput).toHaveValue(otherRepo);
+    await expect(unavailable).toHaveCount(0);
+    await expect(page.getByRole("alert").filter({ hasText: "Workflows write" })).toBeVisible();
+    await expect(gitContinue).toBeDisabled();
+    const bound = (await installed()).find((row) => row.id !== original.id && row.id !== other.id);
+    if (!bound) throw new Error("Missing replacement GitHub installation");
+    await registerGithubInstallation({ ...replacement, permissions: corrected.permissions });
+    expect((await refreshInstallation("Refresh installation", bound.id)).ok()).toBe(true);
+    await expect(gitContinue).toBeEnabled();
+    await gitContinue.click();
+    await expect(projectHeading).toBeVisible();
+    await projectBack.click();
+    await expect(repoInput).toHaveValue(otherRepo);
     await repoInput.fill(resumeRepo);
     await expect(
       page.getByRole("button", { name: "Install on GitHub", exact: true }),
@@ -1092,7 +1229,7 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     await expect(page.getByTestId("onboarding-github-installed")).toBeVisible();
     await expect(gitContinue).toBeEnabled();
     const appProbeSent = page.waitForRequest((sent) =>
-      procedures(sent).includes("project.probeRepository"),
+      procedures(sent).includes("projectRemotes.probeOnboarding"),
     );
     await gitContinue.click();
     const appProbe = z
@@ -1101,10 +1238,8 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
         z.object({
           json: z.object({
             repoUrl: z.string(),
-            connection: z.object({
-              kind: z.literal("github_app"),
-              integrationId: z.string().min(1),
-            }),
+            step: z.literal("git"),
+            revision: z.number().int(),
             gitToken: z.null().optional(),
           }),
         }),
@@ -1179,15 +1314,22 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     await expect(linkingNote).toContainText("Set up GitLab sign-in");
     await repoInput.fill("https://github.com/acme");
     await expect(linkingNote).toHaveCount(0);
-    const ownerOnlyRefusal = "GitHub repo URL must include owner and repository";
+    const ownerOnlyRefusal = "Enter an HTTPS repository URL.";
     await expectFieldError(repoInput, ownerOnlyRefusal);
-    // The local hint has the parser's copy; the probe's structured refusal is
-    // rewritten to its own copy so the field shows which of the two it routed.
+    await expect(gitContinue).toBeDisabled();
+    // Send a valid draft, then substitute the owner-only URL on the wire to
+    // exercise the server's structured field refusal independently of local validation.
+    await repoInput.fill(resumeRepo);
+    await expectFieldCleared(repoInput);
     const probeRefusal = "The repository probe refused this URL";
     let probeRefused = false;
     const probeRoute = async (route: Route) => {
-      if (!procedures(route.request()).includes("project.probeRepository")) return route.continue();
-      const response = await fetchRoute(route);
+      if (!procedures(route.request()).includes("projectRemotes.probeOnboarding"))
+        return route.continue();
+      const response = await fetchRoute(
+        route,
+        route.request().postData()?.replace(resumeRepo, ownerOnlyUrl),
+      );
       const body = await response.text();
       probeRefused = body.includes(
         JSON.stringify({ inputErrors: { repoUrl: ownerOnlyRefusal } }).slice(1, -1),
@@ -1222,12 +1364,13 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
 
     const probeInput = z.object({
       repoUrl: z.string(),
-      connection: z.object({ kind: z.literal("pat") }),
+      step: z.enum(["git", "project"]),
+      revision: z.number().int(),
       gitToken: sealedSecretInputSchema,
     });
     async function continuePat() {
       const probeSent = page.waitForRequest((sent) =>
-        procedures(sent).includes("project.probeRepository"),
+        procedures(sent).includes("projectRemotes.probeOnboarding"),
       );
       await gitContinue.click();
       const probe = z
@@ -1235,7 +1378,7 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
         .parse((await probeSent).postDataJSON())["0"]?.json;
       expect(probe).toMatchObject({
         repoUrl: patRepo,
-        connection: { kind: "pat" },
+        step: "git",
         gitToken: { last4: pat.slice(-4) },
       });
       if (!probe) throw new Error("Missing repository probe input");
@@ -1251,8 +1394,8 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
         sentTrpc
           .filter(
             (sent) =>
-              !sent.includes("project.probeRepository") &&
-              !sent.includes("project.createForAccount"),
+              !sent.includes("projectRemotes.probeOnboarding") &&
+              !sent.includes("projectRemotes.createOnboarding"),
           )
           .join("\n"),
       ).not.toContain(secret);
@@ -1406,38 +1549,6 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     await capture("onboarding-project");
     await expect(page.getByTestId("onboarding-step-5")).toBeInViewport();
 
-    await suppressToastPointerEvents(page);
-    for (const retired of ["project.probeRepository", "project.createForAccount"]) {
-      const arrived = Promise.withResolvers<undefined>();
-      const release = Promise.withResolvers<undefined>();
-      const held = async (route: Route) => {
-        if (!procedures(route.request()).includes(retired)) return route.fallback();
-        arrived.resolve(undefined);
-        await release.promise;
-        // A missing endpoint, after the last served-contract check.
-        const response = await route.fetch({
-          url: route.request().url().replace(retired, "project.retired"),
-        });
-        await route.fulfill({ response });
-      };
-      await page.route("**/api/trpc/**", held);
-      try {
-        await createProject.click();
-        await arrived.promise;
-        const surfaces = count("remoteCutover.surfaces");
-        const progressReads = count("bootstrap.status");
-        release.resolve(undefined);
-        await expect.poll(() => count("remoteCutover.surfaces")).toBeGreaterThan(surfaces);
-        await expect.poll(() => count("bootstrap.status")).toBeGreaterThan(progressReads);
-        await expect(createProject).toBeEnabled();
-        await expect(page.getByTestId("new-project-slug")).toHaveValue("web-app");
-        expect(await client.project.listForAccount.query({ accountId })).toEqual([]);
-      } finally {
-        release.resolve(undefined);
-        await page.unroute("**/api/trpc/**", held);
-      }
-    }
-
     // A second tab saves the Project draft while this tab's Create is in flight:
     // the held create carries this tab's flushed revision and completes nothing.
     const tabTwoSlug = "tab-two-app";
@@ -1445,7 +1556,7 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     const releaseCreate = Promise.withResolvers<undefined>();
     const raceRoutes = routeTracker();
     const holdCreate = raceRoutes.track(async (route) => {
-      if (!procedures(route.request()).includes("project.createForAccount")) {
+      if (!procedures(route.request()).includes("projectRemotes.createOnboarding")) {
         await route.fallback();
         return;
       }
@@ -1462,12 +1573,12 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
         .record(
           z.string(),
           z.object({
-            json: z.object({ slug: z.string(), onboarding: z.object({ revision: z.number() }) }),
+            json: z.object({ slug: z.string(), revision: z.number() }),
           }),
         )
         .parse(held.postDataJSON())["0"]?.json;
       const flushed = (await client.bootstrap.status.query()).progress?.revision;
-      expect(heldPayload).toEqual({ slug: "web-app", onboarding: { revision: flushed } });
+      expect(heldPayload).toEqual({ slug: "web-app", revision: flushed });
 
       await otherTab.goto("/onboarding");
       const secondSlug = otherTab.getByTestId("new-project-slug");
@@ -1514,24 +1625,31 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
       .poll(async () => (await client.bootstrap.status.query()).progress?.draft.slug)
       .toBe("web-app");
     const createSent = page.waitForRequest((sent) =>
-      procedures(sent).includes("project.createForAccount"),
+      procedures(sent).includes("projectRemotes.createOnboarding"),
     );
     const reprobeSent = page.waitForRequest((sent) =>
-      procedures(sent).includes("project.probeRepository"),
+      procedures(sent).includes("projectRemotes.probeOnboarding"),
     );
     await createProject.click();
     const reprobePayload = z
       .record(z.string(), z.object({ json: probeInput }))
       .parse((await reprobeSent).postDataJSON())["0"]?.json;
-    expect(reprobePayload?.gitToken).toEqual(staged);
+    expect(reprobePayload).toMatchObject({ repoUrl: patRepo, step: "project", gitToken: staged });
     const createPayload = z
       .record(
         z.string(),
-        z.object({ json: probeInput.extend({ description: z.string(), slug: z.string() }) }),
+        z.object({
+          json: z.object({
+            description: z.string(),
+            slug: z.string(),
+            preview: z.object({ repoUrl: z.string(), forgeRepoId: z.string() }),
+            gitToken: sealedSecretInputSchema,
+          }),
+        }),
       )
       .parse((await createSent).postDataJSON())["0"]?.json;
     expect(createPayload).toMatchObject({
-      repoUrl: patRepo,
+      preview: { repoUrl: patRepo, forgeRepoId: "3" },
       slug: "web-app",
       description,
       gitToken: staged,
@@ -1543,13 +1661,21 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     const [project] = await client.project.listForAccount.query({ accountId });
     expect(project).toMatchObject({ slug: "web-app", repoUrl: patRepo });
     if (!project) throw new Error("Missing created onboarding project");
-    expect(await client.project.getWebhookStatus.query({ id: project.id })).toEqual({
-      isSet: true,
-      source: "project",
+    expect(await client.project.get.query({ id: project.id })).toMatchObject({ description });
+    expect(
+      await client.projectRemotes.get.query({ accountId, projectId: project.id }),
+    ).toMatchObject({
+      remotes: [{ name: "origin", repoUrl: patRepo, forgeRepoId: "3" }],
     });
-    expect(await client.project.get.query({ id: project.id })).toMatchObject({
-      description,
-      gitToken: { last4: pat.slice(-4) },
+    const [credential] = await client.accountGitPat.list.query({ accountId });
+    if (!credential) throw new Error("Missing first-run PAT");
+    expect(
+      await client.accountGitPat.get.query({ accountId, integrationId: credential.id }),
+    ).toMatchObject({
+      accessMode: "selected_projects",
+      grantedProjectIds: [project.id],
+      secretLast4: pat.slice(-4),
+      coverage: [{ repoUrl: patRepo, forgeRepoId: "3" }],
     });
     await page.goto("/home");
     await page.setViewportSize({ width: 1280, height: 900 });

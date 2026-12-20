@@ -748,6 +748,7 @@ export async function lockFrozenResultInputCursors(
       "registeredType" | "documentId" | "providerObservationId"
     >[];
     attempt: { projectId: string; taskId: string };
+    assertDiscoveredBindings?: (ids: ReadonlySet<string>) => void;
   },
 ): Promise<void> {
   const items =
@@ -770,6 +771,7 @@ export async function lockFrozenResultInputCursors(
   await lockResultInputRows(tx, {
     bindingIds: await frozenObservationBindingIds(tx, items),
     documentModes,
+    assertDiscoveredBindings: known?.assertDiscoveredBindings,
   });
 
   const [attempt] = known

@@ -55,6 +55,8 @@ import { integrationOutbox, forgeChannelComments } from "@/server/db/schema";
 import { deferredPendingInputTargets } from "@/server/task-state/effects/deferred-dispatch";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { settleTransportReceipt } from "@/server/engine/input-transport";
+import { wakeScalarSuccessors } from "@/server/integrations/routing/owed-input";
+import { withStagedDeliveryRunner } from "../helpers/staged-delivery-runner";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { and, eq, inArray, like, ne, sql } from "drizzle-orm";
 import { gitTokenBinding } from "@/lib/sealed-secret";
@@ -71,7 +73,7 @@ import { lockRemoteSettings, removalBlockers } from "@/server/git/remote-setting
 import { setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { lockRemoteCoverage, requireRemoteSelection } from "@/server/git/remote-connection";
 import { receiveRemoteWebhook } from "@/server/git/remote-webhook-receiver";
-import { WEBHOOK_EVENTS_VERSION } from "@/server/git/webhook-setup";
+import { WEBHOOK_EVENTS_VERSION } from "@/server/git/hook-policy";
 import {
   connectRemoteForgeAutomation,
   disconnectRemoteForgeAutomation,
@@ -137,6 +139,7 @@ import { runTasklessExpiry } from "@/server/scheduler/taskless-expiry";
 import { authorityForRuntime, markRuntimeReady } from "@/server/runtime/connection";
 import {
   PINNED_GITLAB_CI,
+  PINNED_START_BRANCH_CHECK_CAPABILITY,
   type ControlPlaneToRuntimeMessage,
   controlPlaneToRuntimeMessageSchema,
   RUNTIME_PROTOCOL_VERSION,
@@ -179,7 +182,7 @@ import {
   remoteHookDelivery,
 } from "@/server/git/remote-hook-delivery";
 import { canonicalJson } from "@/server/task-state/effective-launch";
-import { handoffStagedForgeRepositoryFact } from "@/server/integrations/forge/state-facts";
+import { handoffStagedForgeRepositoryFact } from "@/server/integrations/forge/staged-repository-facts";
 import { digest, legacyOriginId } from "@/server/git/legacy-authority";
 import type {
   RemoteHookConsumer,
@@ -573,6 +576,7 @@ describePostgres("remote webhook transport", () => {
     let launches:
       | {
           commandId: string;
+          runtimeId: string;
           command: Extract<ControlPlaneToRuntimeMessage["command"], { type: "SpawnAgent" }>;
         }[]
       | undefined;
@@ -590,7 +594,7 @@ describePostgres("remote webhook transport", () => {
     let markerResult: "found" | "wrong" | "incomplete" | "ambiguous";
     let socketClosed: Promise<void>;
     let disconnectRuntime: () => Promise<void>;
-    let reconnect: () => Promise<void>;
+    let reconnect: (host?: Awaited<ReturnType<typeof createTestRuntime>>) => Promise<void>;
     let operations: { repoUrl: string; op: ProviderOperation }[];
 
     beforeEach(async () => {
@@ -656,7 +660,7 @@ describePostgres("remote webhook transport", () => {
         },
       });
       closeRuntime = server.close;
-      reconnect = async () => {
+      reconnect = async (host = runtime) => {
         closed = Promise.withResolvers<undefined>();
         socketClosed = closed.promise;
         const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/runtime`);
@@ -683,7 +687,8 @@ describePostgres("remote webhook transport", () => {
             command.type === "RemoveWorktree" ||
             command.type === "PurgeAgentSession"
           ) {
-            if (command.type === "SpawnAgent") launches?.push({ command, commandId });
+            if (command.type === "SpawnAgent")
+              launches?.push({ command, commandId, runtimeId: host.runtimeId });
             if (command.type === "SendInput") inputFrames.push(command.text);
             ws.send(
               JSON.stringify({
@@ -811,7 +816,21 @@ describePostgres("remote webhook transport", () => {
                                         mergeCommitSha: null,
                                         mergedAt: null,
                                       }
-                                    : null;
+                                    : op.type === "checkStartBranch"
+                                      ? {
+                                          signing:
+                                            op.credentialMode === "existenceOnly"
+                                              ? null
+                                              : {
+                                                  ok: true,
+                                                  value: { requiresSignedCommits: false },
+                                                },
+                                          existence:
+                                            op.credentialMode === "signingOnly"
+                                              ? null
+                                              : { ok: true, value: { exists: true } },
+                                        }
+                                      : null;
           const ack = () => {
             if (op.type === "postComment" && refusePost) {
               ws.send(
@@ -854,7 +873,7 @@ describePostgres("remote webhook transport", () => {
               type: "Handshake",
               store: { encrypted: false, tokenKid: null },
               connectionId: randomUUID(),
-              ...runtime,
+              ...host,
               version: "test",
               availableAdapters: [
                 { id: "claude", name: "Claude", models: [{ id: "sonnet", efforts: [] }] },
@@ -864,6 +883,7 @@ describePostgres("remote webhook transport", () => {
                 "repository-bound-branches-v1",
                 "settings-branch-proof-v1",
                 ...PINNED_GITLAB_CI,
+                PINNED_START_BRANCH_CHECK_CAPABILITY,
               ],
             }),
           ),
@@ -873,8 +893,8 @@ describePostgres("remote webhook transport", () => {
           ws.close();
           await socketClosed;
         };
-        const session = must(authorityForRuntime(runtimeId), "ready owning runtime");
-        markRuntimeReady(runtimeId, session.connectionId, session.activeConnectionSeq);
+        const session = must(authorityForRuntime(host.runtimeId), "ready test runtime");
+        markRuntimeReady(host.runtimeId, session.connectionId, session.activeConnectionSeq);
       };
       await reconnect();
     });
@@ -1281,7 +1301,6 @@ describePostgres("remote webhook transport", () => {
         });
         if (mode === "history100" || mode === "history10000") {
           const size = mode === "history100" ? 100 : 10000;
-          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
           consumer = createForgeRemoteIngress({ stageVerified });
           const { reconcilePinnedCiDemand } = await import("@/server/integrations/forge/ci-demand");
           await reconcilePinnedCiDemand(first.db, original);
@@ -1462,7 +1481,6 @@ describePostgres("remote webhook transport", () => {
         }
         const { observeCiView } = await import("../helpers/forge-state");
         if (resident) {
-          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
           const { reconcilePinnedCiDemand } = await import("@/server/integrations/forge/ci-demand");
           await reconcilePinnedCiDemand(first.db, original);
           await first.query(`update forge_ci_head_states set covered_demand_revision=demand_revision, due_at=null, inventory_status='failed',
@@ -1482,7 +1500,6 @@ describePostgres("remote webhook transport", () => {
           ? "d".repeat(40)
           : headSha;
         if (mode === "witnessed" || mode === "common" || mode === "ambiguous") {
-          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
           const { reconcilePinnedCiDemand } = await import("@/server/integrations/forge/ci-demand");
           await reconcilePinnedCiDemand(first.db, original);
           await first.query(
@@ -1537,7 +1554,6 @@ describePostgres("remote webhook transport", () => {
         };
         const send = () => signedDirect(row, "synthetic", raw, event);
         if (mode === "cleanup") {
-          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
           expect((await send()).status).toBe(200);
           const fact = () =>
             first.query(
@@ -1584,7 +1600,6 @@ describePostgres("remote webhook transport", () => {
             [patId],
           );
         if (expires) {
-          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
           if (mode.endsWith("expired-before")) await expire();
           expect((await send()).status).toBe(200);
           if (mode.endsWith("expired-after")) await expire();
@@ -1610,7 +1625,6 @@ describePostgres("remote webhook transport", () => {
             ),
           ).toEqual([]);
         } else if (exact) {
-          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
           const current = consumer;
           consumer = Object.assign(() => Promise.reject(Error("stop after bind")), {
             firstBind: current.firstBind,
@@ -1833,7 +1847,10 @@ describePostgres("remote webhook transport", () => {
         forgeLogin: actor.login,
       });
       await installPat(row);
-      const binding = await activate(row);
+      // The provider socket stays available for signed recovery while the
+      // loop's pinned execution host is genuinely disconnected.
+      const execution = await createTestRuntime(first.db, { accountId });
+      const binding = await activate(row, "comment.created", { runtimeId: execution.runtimeId });
       const note = (id: number) =>
         signedDirect(
           row,
@@ -1863,8 +1880,25 @@ describePostgres("remote webhook transport", () => {
       expect(await first.db.$count(tasks), await reportDeliveries()).toBe(1);
       const task = await assertCreated(binding);
       expect(task.autoStartRequestedAt).not.toBeNull();
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
-      expect(await startRoutedTask(second.db, task.id)).toBe("started");
+      expect(await first.db.$count(agents)).toBe(0);
+      expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+      await disconnectRuntime();
+      launches = [];
+      await reconnect(execution);
+      const startWork: DeferredPostCommitWork[] = [];
+      expect(
+        await deferredPostCommitWork.run(startWork, () => startRoutedTask(second.db, task.id)),
+      ).toBe("started");
+      for (const work of startWork) await work.run(first.db);
+      expect(launches).toMatchObject([
+        {
+          runtimeId: execution.runtimeId,
+          command: {
+            taskId: task.id,
+            gitConfig: { repoUrl: row.target.repoUrl, verifiedOwner: { repositoryId: repoId } },
+          },
+        },
+      ]);
       expect(await first.db.select().from(pendingAgentInputs)).toMatchObject([
         { taskId: task.id, dispatchGuard: { kind: "forge_assignment" } },
       ]);
@@ -2392,7 +2426,6 @@ describePostgres("remote webhook transport", () => {
       await h.poll();
       await processPending(second.db);
       const task = await assertCreated(h.selected);
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       launches = [];
       const work: DeferredPostCommitWork[] = [];
       expect(
@@ -2610,7 +2643,6 @@ describePostgres("remote webhook transport", () => {
         ).length,
       ).toBeGreaterThanOrEqual(2);
       expect(await first.db.$count(integrationOutbox)).toBe(0);
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       await startRoutedTask(second.db, task.id);
       expect(await first.db.$count(agents)).toBe(1);
     });
@@ -2677,7 +2709,6 @@ describePostgres("remote webhook transport", () => {
       await first.query("update integration_inbox_deliveries set due_at=now()-interval '1 second'");
       await processPending(second.db);
       const task = await assertCreated(h.selected);
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       await startRoutedTask(second.db, task.id);
       expect(await first.db.$count(agents)).toBe(1);
       expect(operations.filter((x) => x.op.type === "postComment")).toHaveLength(1);
@@ -3433,6 +3464,103 @@ describePostgres("remote webhook transport", () => {
           expect(await first.db.$count(taskInputMailbox)).toBe(replace ? 0 : 1);
         },
       );
+    it.each(["active", "already consumed"] as const)(
+      "registered staged inbox observes a committed wake with %s work",
+      async (kind) => {
+        const h = await identityFixture("github", { beforeArm: true });
+        await h.link();
+        const { insertTaskWithBaselineState } = await import("../helpers/postgres-task-state");
+        const taskId = await insertTaskWithBaselineState(
+          first,
+          { accountId, projectId: "b", userId, roleId: "b-coordinator", workflowId: "b-code" },
+          { number: 99 },
+        );
+        // Put a real admitted occurrence in the durable scalar-predecessor deferral state.
+        const [parked] = await first.db
+          .update(integrationInboxDeliveries)
+          .set({
+            dueAt: null,
+            failureOwnerTaskId: taskId,
+            routingTrace: [{ step: "deferred", reason: "scalar_predecessor" }],
+          })
+          .where(eq(integrationInboxDeliveries.id, h.held.id))
+          .returning();
+        expect(parked?.status).toBe("pending");
+        const read = async () => {
+          const [row] = await second.db
+            .select()
+            .from(integrationInboxDeliveries)
+            .where(eq(integrationInboxDeliveries.id, h.held.id));
+          return must(row, "staged delivery");
+        };
+        await withStagedDeliveryRunner(env, async (worker) => {
+          await worker.advance(1000);
+          await worker.advance(2000);
+          const rolledBack = new Error("producer rolled back");
+          await expect(
+            first.db.transaction(async (tx) => {
+              expect(await wakeScalarSuccessors(tx, taskId)).toBe(true);
+              throw rolledBack;
+            }),
+          ).rejects.toBe(rolledBack);
+          await worker.advance(1000);
+          expect((await read()).dueAt).toBeNull();
+          expect(worker.scheduled).toEqual([1000, 3000]);
+
+          const staged = barrier();
+          const allowCommit = barrier();
+          const producer = first.db.transaction(async (tx) => {
+            expect(await wakeScalarSuccessors(tx, taskId)).toBe(true);
+            staged.release();
+            await allowCommit.wait;
+          });
+          const producerDone = Promise.allSettled([producer]);
+          try {
+            await Promise.race([staged.wait, producer]);
+            await worker.advance(250);
+            expect(worker.scheduled).toEqual([1000, 3000]);
+            expect((await read()).dueAt).toBeNull();
+          } finally {
+            allowCommit.release();
+            await producerDone;
+          }
+          await producer;
+          expect((await read()).dueAt).not.toBeNull();
+          expect(worker.scheduled).toEqual([1000, 3000]);
+          const active = kind === "active";
+          if (!active) {
+            // A second owner may consume the armed row before the scheduled poll.
+            await processStagedForgeDelivery(second.db, h.held.id);
+            expect(await read()).toMatchObject({ status: "settled", claimToken: null });
+          }
+          await worker.advance(1);
+          expect(worker.scheduled).toEqual([1000, 3000, 4250]);
+          expect(worker.turns.at(-1)).toMatchObject({
+            source: "scheduled",
+            at: 4250,
+            claimed: active ? [h.held.id] : [],
+          });
+          if (active) {
+            await worker.firstCompletion;
+            expect(await read()).toMatchObject({ status: "settled", claimToken: null });
+            expect(worker.turns.at(-1)?.lockedClaim).toBe(true);
+          }
+          expect(worker.ran).toEqual(active ? [h.held.id] : []);
+          expect(worker.completed).toEqual(worker.ran);
+          if (active) await worker.advance(999);
+          await worker.advance(2000);
+          expect(worker.scheduled).toEqual(
+            active ? [1000, 3000, 4250, 5250, 7250] : [1000, 3000, 4250, 6250],
+          );
+          expect(worker.turns.slice(1).map(({ source, at }) => [source, at])).toEqual(
+            worker.scheduled.map((at) => ["scheduled", at]),
+          );
+          expect(worker.turns.at(-1)).toMatchObject({ source: "scheduled", claimed: [] });
+          console.info("LIVE_STAGED_INBOX", kind, JSON.stringify(worker.turns));
+        });
+      },
+    );
+
     it.each(["runner", "batch"])(
       "does not claim after watchdog abort during staged expiry (%s)",
       async (mode) => {
@@ -3819,23 +3947,14 @@ describePostgres("remote webhook transport", () => {
             : undefined,
         );
       const b = await activate(row, event);
-      const a = await remote("project", "a", "scalar", "github", "101");
+      const a = await remote("project", "a", "default", "github", "101");
       const [aRemote] = await first.db
         .select()
         .from(projectGitRemotes)
         .where(eq(projectGitRemotes.id, a.target.remoteId));
       await first.db.transaction((tx) =>
-        setDefaultProjectRemote(tx, must(aRemote, "scalar default")),
+        setDefaultProjectRemote(tx, must(aRemote, "sibling default")),
       );
-      await first.db
-        .update(projects)
-        .set({
-          repoUrl: a.target.repoUrl,
-          forgeRepoId: a.target.forgeRepoId,
-          gitProvider: "github",
-          defaultBranch: "main",
-        })
-        .where(eq(projects.id, b.target.projectId));
       const revision = await publishPinnedPrFollowup(b, event, resolverOnly);
       const taskId = ulid();
       const artifactId = randomUUID();
@@ -4306,7 +4425,6 @@ describePostgres("remote webhook transport", () => {
     it.each(["same", "different"])(
       "held tag recreated GitHub objects resolve to the %s commit",
       async (mode) => {
-        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
         const { b, taskId } = await preparePinnedPrOwner("comment.created", headSha);
         await publishPinnedPrFollowup(b, "release", true);
         await first.query(
@@ -4342,7 +4460,6 @@ describePostgres("remote webhook transport", () => {
     it.each(["current", "skew", "missing", "late", "mismatch", "damaged", "disabled"] as const)(
       "held tag immediate pinned release with %s observation",
       async (mode) => {
-        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
         const { b, taskId } = await preparePinnedPrOwner("comment.created", headSha);
         await publishPinnedPrFollowup(b, "release", true);
         await first.query(
@@ -5053,7 +5170,6 @@ describePostgres("remote webhook transport", () => {
       "task",
       "commit",
     ] as const)("held tag restart crosses a contended %s barrier", async (mode) => {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const { createForgeMachine } = await import("@/server/integrations/forge/machine");
       const machine = createForgeMachine(second.db, { upgrade: () => Promise.resolve() });
       const { owner, a, host } = await departing();
@@ -5160,7 +5276,6 @@ describePostgres("remote webhook transport", () => {
     });
 
     it("held tag restart reports failed direct admission after healthy siblings progress", async () => {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const { createForgeMachine } = await import("@/server/integrations/forge/machine");
       const machine = createForgeMachine(second.db, { upgrade: () => Promise.resolve() });
       const { a, owner } = await departing();
@@ -5190,7 +5305,6 @@ describePostgres("remote webhook transport", () => {
     });
 
     it("held tag restart passes a locked legacy installation parent before due direct work", async () => {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const { createForgeMachine } = await import("@/server/integrations/forge/machine");
       const healthy = await stageHealthyTagAndCi(true);
       const direct = await first.query<{ delivery_id: string }>(
@@ -5227,7 +5341,6 @@ describePostgres("remote webhook transport", () => {
     });
 
     async function checkDeletionIsolation(mode: "drain" | "restart") {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const { createForgeMachine } = await import("@/server/integrations/forge/machine");
       const { AccountDeletionStartedError } =
         await import("@/server/db/account-deletion-authority");
@@ -5293,7 +5406,6 @@ describePostgres("remote webhook transport", () => {
       checkProjectDeletionIsolation("contended"));
 
     async function checkProjectDeletionIsolation(fence: "committed" | "contended") {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const { markProjectHardDeletionStarted } = await import("@/server/engine/hard-delete");
       const { createForgeMachine } = await import("@/server/integrations/forge/machine");
       const machine = createForgeMachine(second.db, { upgrade: () => Promise.resolve() });
@@ -5363,7 +5475,6 @@ describePostgres("remote webhook transport", () => {
         // Build the probe paths before any stage updates. Each planner
         // comparison runs in a fresh database with the same signed input.
         if (indexed) await first.query(machineProbes);
-        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
         const { b } = await preparePinnedPrOwner("comment.created", headSha);
         await publishPinnedPrFollowup(b, "release", true);
         await first.query(
@@ -5432,7 +5543,6 @@ describePostgres("remote webhook transport", () => {
       return { job, claim, tick, api, machine };
     }
     it("bounded Forge restart reclaims direct and CI leases; tags wait for reconnect", async () => {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const healthy = await stageHealthyTagAndCi(true);
       await first.query(
         "update webhook_deliveries set next_attempt_at=to_timestamp(1) where status='failed'",
@@ -5482,7 +5592,6 @@ describePostgres("remote webhook transport", () => {
     });
 
     it("bounded Forge CI admits a later capable account ahead of sleeping readers", async () => {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       await stageHealthyTagAndCi();
       const sleep = await createTestRuntime(first.db, { accountId: "sleeping" });
       await first.query(
@@ -5502,7 +5611,6 @@ describePostgres("remote webhook transport", () => {
     });
 
     it("bounded Forge sleeping signed proofs do not occupy a ready slot", async () => {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const { b } = await stageHealthyTagAndCi();
       const s = scheduler();
       consumer = s.machine.consumer;
@@ -5533,7 +5641,6 @@ describePostgres("remote webhook transport", () => {
       expect(await s.claim("tags")).toEqual([]);
     });
     it("bounded Forge discards late discovery after abort and wraps maintenance under arrivals", async () => {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       await stageHealthyTagAndCi();
       await first.query(
         "update webhook_deliveries set created_at=to_timestamp(4),completed_at=to_timestamp(4)",
@@ -5568,7 +5675,6 @@ describePostgres("remote webhook transport", () => {
       expect(await s.claim("retention")).toMatchObject([{ id: "behind", source: "page" }]);
     }, 60000);
     it("bounded Forge offline expired proof settles without a provider", async () => {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       await stageHealthyTagAndCi();
       await first.query("update runtimes set status='idle'");
       await first.query(
@@ -5587,7 +5693,6 @@ describePostgres("remote webhook transport", () => {
     it.each([100, 10000])(
       "bounded Forge reservation recovers an orphan only after loss of the pending binding among %i other receipts",
       async (size) => {
-        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
         await stageHealthyTagAndCi(true);
         const s = scheduler();
         expect(await s.tick("reservations")).toHaveLength(0);
@@ -5621,7 +5726,6 @@ describePostgres("remote webhook transport", () => {
     );
 
     it("bounded Forge rechecks a contended middle direct receipt at one free slot", async () => {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       await stageHealthyTagAndCi(true);
       const [row] = await first.query<{ id: string }>(
         "update webhook_deliveries set next_attempt_at=to_timestamp(5) returning id",
@@ -5718,7 +5822,6 @@ describePostgres("remote webhook transport", () => {
     }
 
     it("hosted tag worker confirms the original owner under an unrelated grant lock", async () => {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const { createForgeMachine } = await import("@/server/integrations/forge/machine");
       const machine = createForgeMachine(second.db, { upgrade: () => Promise.resolve() });
       consumer = machine.consumer;
@@ -5743,7 +5846,6 @@ describePostgres("remote webhook transport", () => {
     it.each([100, 10000])(
       "bounded Forge tag birth and prior expiry across %i old pushes",
       async (size) => {
-        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
         const { b, taskId } = await preparePinnedPrOwner("comment.created", headSha);
         const s = scheduler();
         consumer = s.machine.consumer;
@@ -5885,7 +5987,6 @@ describePostgres("remote webhook transport", () => {
     it.each(["preparation", "dispatch"])(
       "bounded Forge reoffers a release exactly after %s contention",
       async (phase) => {
-        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
         const { b } = await preparePinnedPrOwner("comment.created", headSha);
         await publishPinnedPrFollowup(b, "release", true);
         await first.query(
@@ -5973,7 +6074,6 @@ describePostgres("remote webhook transport", () => {
       },
     );
     it("held tag restart yields after claim at physical dispatch without starting a retry episode", async () => {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const { b, taskId } = await gitlabReleaseOwner();
       const { createForgeMachine } = await import("@/server/integrations/forge/machine");
       const m = createForgeMachine(second.db, { upgrade: () => Promise.resolve() });
@@ -6125,11 +6225,8 @@ describePostgres("remote webhook transport", () => {
         (await first.db.execute(sql`select ${m.demand(id, undefined, mode)} is true as wake`))
           .rows[0]?.wake;
       const busy = async (id: string) =>
-        (
-          await first.db.execute(
-            sql`select ${runtimeRepositoryInFlightSql(id, undefined, "external")} as busy`,
-          )
-        ).rows[0]?.busy;
+        (await first.db.execute(sql`select ${runtimeRepositoryInFlightSql(id)} as busy`)).rows[0]
+          ?.busy;
       expect(await wake(runtimeId)).toBe(true);
       expect(await wake(other.runtimeId)).toBe(false);
       const [row] = await first.query<{ id: string }>(
@@ -6457,7 +6554,7 @@ describePostgres("remote webhook transport", () => {
           const worker = root.automation.jobs.deletion;
           const item = must((await worker.claim(first.db, { limit: 1 }))[0], "retry");
           expect(item.row.id).toBe("departing");
-          await worker.complete(item, await worker.run(item));
+          await worker.run(item);
           expect(spy).toHaveBeenCalledTimes(2);
           expect(await first.query("select id from projects where id='departing'")).toEqual([]);
           expect(
@@ -6890,7 +6987,6 @@ describePostgres("remote webhook transport", () => {
     it.each(resolverMailScenarios)(
       "drains resolver mail without Run as through checkout: %s",
       async (mode) => {
-        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
         const { b, taskId, artifactId, revisionId } = await preparePinnedPrOwner(
           "comment.created",
           headSha,
@@ -7780,7 +7876,8 @@ describePostgres("remote webhook transport", () => {
       const rb = await remote("b", "rb", "shared");
       await installApp(["a", "b"]);
       const a = await activate(ra);
-      const b = await activate(rb);
+      const execution = await createTestRuntime(first.db, { accountId });
+      const b = await activate(rb, "comment.created", { runtimeId: execution.runtimeId });
       await first.db.transaction(async (tx) => {
         await lockRemoteCoverage(tx, accountId);
         await setForgeRepositoryDefaultProject(tx, a.connection, { origin, id: repoId }, "a");
@@ -7842,7 +7939,6 @@ describePostgres("remote webhook transport", () => {
     ] as const)("reached staged delivery history %i foreign=%s", async (size, foreign) => {
       const { createStagedForgeDeliveryJob } =
         await import("@/server/integrations/routing/processor");
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const row = await remote("a", "ra", "shared");
       await installApp(["a"]);
       const binding = await activate(row);
@@ -7866,7 +7962,6 @@ describePostgres("remote webhook transport", () => {
     it.each(["coverage", "canonical", "receipt"] as const)(
       "runs a healthy staged delivery while an exhausted %s lock is busy",
       async (lock) => {
-        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
         const row = await remote("a", "ra", "shared");
         await installApp(["a"]);
         const binding = await activate(row);
@@ -9266,8 +9361,7 @@ describePostgres("remote webhook transport", () => {
       },
     );
 
-    it("leaves pending staged work to the staged processor and starts the winner only in the converted lane", async () => {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    it("starts a staged Forge task only through its own processor", async () => {
       const row = await remote("a", "ra", "shared");
       await installApp(["a"]);
       const a = await activate(row);
@@ -9276,8 +9370,8 @@ describePostgres("remote webhook transport", () => {
           .status,
       ).toBe(200);
       const pending = must((await deliveries())[0], "staged delivery");
-      const scalarWorker = createIntegrationDeliveryJob(first.db);
-      expect(await scalarWorker.claim(first.db, { limit: 10 })).toEqual([]);
+      const genericWorker = createIntegrationDeliveryJob(first.db);
+      expect(await genericWorker.claim(first.db, { limit: 10 })).toEqual([]);
       await processIntegrationDelivery(first.db, pending.id);
       expect(await deliveries()).toEqual([pending]);
       await processStagedForgeDelivery(first.db, pending.id);
@@ -9307,26 +9401,26 @@ describePostgres("remote webhook transport", () => {
       expect(reasons).toContainEqual(expect.stringContaining("pending Forge assignment"));
       await processStagedForgeDelivery(first.db, pending.id);
 
-      const scalarId = ulid();
+      const genericId = ulid();
       await first.db.transaction(async (tx) => {
         await createTaskWithLifecycle(tx, {
           task: withTaskExecutionPolicy({
-            id: scalarId,
+            id: genericId,
             projectId: a.target.projectId,
             number: task.number + 1,
-            slug: "scalar-start-control",
-            title: "Scalar start control",
+            slug: "generic-start-control",
+            title: "Generic start control",
             content: "Eligible for the normal routed start scan",
             kind: "regular",
             workflowId: a.choices.converseWorkflowId,
             createdBy: userId,
             ...taskCreationPolicy({ product: "other" }),
           }),
-          commandId: `fixture:scalar-start:${scalarId}`,
+          commandId: `fixture:generic-start:${genericId}`,
           ingress: "browser",
           receipt: { scope: "project", scopeId: a.target.projectId },
         });
-        await setCreatedTaskRouting(tx, scalarId, runtimeId, { autoStart: true });
+        await setCreatedTaskRouting(tx, genericId, runtimeId, { autoStart: true });
       });
       const swept = await startRoutedTaskBatch(
         first.db,
@@ -9335,7 +9429,7 @@ describePostgres("remote webhook transport", () => {
         new Date(Date.now() + 60_000),
       );
       expect(swept.outcomes).toEqual(["started"]);
-      expect(await first.db.select().from(agents).where(eq(agents.taskId, scalarId))).toHaveLength(
+      expect(await first.db.select().from(agents).where(eq(agents.taskId, genericId))).toHaveLength(
         1,
       );
       expect(
@@ -9343,7 +9437,7 @@ describePostgres("remote webhook transport", () => {
           .select()
           .from(taskEffects)
           .where(
-            and(eq(taskEffects.taskId, scalarId), eq(taskEffects.effectKind, "runtime_spawn")),
+            and(eq(taskEffects.taskId, genericId), eq(taskEffects.effectKind, "runtime_spawn")),
           ),
       ).toHaveLength(1);
       expect(await first.db.select().from(agents).where(eq(agents.taskId, task.id))).toHaveLength(
@@ -9824,7 +9918,6 @@ describePostgres("remote webhook transport", () => {
       historySize?: number,
       grantCount?: number,
     ) {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const row = await remote("a", "ra", "shared", provider);
       const replying =
         mode === "deleteReply" ||
@@ -10424,7 +10517,7 @@ describePostgres("remote webhook transport", () => {
           const worker = restart.jobs.deletion;
           const item = must((await worker.claim(second.db, { limit: 1 }))[0], "account recovery");
           expect(item.row.id).toBe(accountId);
-          await worker.complete(item, await worker.run(item));
+          await worker.run(item);
           expect(await journal()).toMatchObject({
             status: "unconfirmed",
             reconcileDueAt: null,
@@ -10505,7 +10598,7 @@ describePostgres("remote webhook transport", () => {
           expect(await api.idle.hasRuntimeDueWork(second.db, runtimeId)).toBe(!local);
           const worker = createRemoteAutomation(first.db).jobs.deletion;
           const item = must((await worker.claim(first.db, { limit: 1 }))[0], "remaining work");
-          await worker.complete(item, await worker.run(item));
+          await worker.run(item);
           expect(await count()).toBe(local ? 33 : 5);
           expect(operations.filter((x) => x.op.type === "postComment")).toHaveLength(1);
           expect(
@@ -10550,7 +10643,7 @@ describePostgres("remote webhook transport", () => {
           const runDeletion = async () => {
             const worker = recoveryOwner.jobs.deletion;
             const item = must((await worker.claim(second.db, { limit: 1 }))[0], "due deletion");
-            await worker.complete(item, await worker.run(item));
+            await worker.run(item);
             expect(
               await second.query("select blocked_reason from hard_deletion_requests where id='a'"),
             ).toEqual([{ blocked_reason: null }]);
@@ -13304,14 +13397,15 @@ describePostgres("remote webhook transport", () => {
         await remote("c", "rc", "unrelated", "github", "101");
         await installApp(["a", "b", "c"]);
         await activate(source);
-        const binding = await activate(dest);
+        const execution = await createTestRuntime(first.db, { accountId });
+        const binding = await activate(dest, "comment.created", { runtimeId: execution.runtimeId });
         expect(
           (await signedDirect(source, "blocked", comment(65, 356, "@unc b implement owner")))
             .status,
         ).toBe(200);
         await processPending();
         const task = await assertCreated(binding);
-        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+        expect(task.autoStartRequestedAt).not.toBeNull();
         const [runtime] = await first.query<{ adapters: string }>(
           "select available_adapters::text adapters from runtimes where id=$1",
           [task.runtimeId],
@@ -13390,14 +13484,17 @@ describePostgres("remote webhook transport", () => {
         await remote("c", "rc", "unrelated", "github", "101");
         await installApp(["a", "b", "c"]);
         await activate(source);
-        const binding = await activate(dest);
+        const execution = await createTestRuntime(first.db, { accountId });
+        const binding = await activate(dest, "comment.created", { runtimeId: execution.runtimeId });
         expect(
           (await signedDirect(source, "routed", comment(65, 356, "@unc b implement owner"))).status,
         ).toBe(200);
         await processPending();
         const task = await assertCreated(binding);
-        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+        expect(task.autoStartRequestedAt).not.toBeNull();
+        await disconnectRuntime();
         launches = [];
+        await reconnect(execution);
         const keeper = await env.session("sibling");
         await keeper.query("begin");
         try {
@@ -13410,7 +13507,7 @@ describePostgres("remote webhook transport", () => {
           expect(
             await deferredPostCommitWork.run([], () => startRoutedTask(second.db, task.id)),
           ).toBe("started");
-          expect(operations.map((o) => o.op.type)).toContain("branch_rules");
+          expect(operations.map((o) => o.op.type)).toContain("checkStartBranch");
           const effect = must(
             (
               await first.db
@@ -13445,7 +13542,9 @@ describePostgres("remote webhook transport", () => {
           );
           expect(launches).toHaveLength(mode === "launch" ? 1 : 0);
           if (mode === "launch")
-            expect(launches).toMatchObject([{ command: { taskId: task.id, projectSlug: "b" } }]);
+            expect(launches).toMatchObject([
+              { runtimeId: execution.runtimeId, command: { taskId: task.id, projectSlug: "b" } },
+            ]);
         } finally {
           await keeper.query("rollback");
         }
@@ -14473,7 +14572,6 @@ describePostgres("remote webhook transport", () => {
     ] as const)(
       "holds all accepted mailbox sources and only the actual destination (%s edit, deletion=%s)",
       async (timing, deleting) => {
-        vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
         const ra = await remote("a", "ra", "shared");
         const rb = await remote("b", "rb", "shared");
         const rc = await remote("c", "rc", "shared");
@@ -14713,8 +14811,6 @@ describePostgres("remote webhook transport", () => {
       "checks signed changes against B's committed comment (%s, %s)",
       async (mode, action) => {
         const separate = mode === "different grant";
-        if (mode === "consumed" || mode === "pending")
-          vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
         const staged = mode === "staged before replacement";
         const replaced = staged || mode === "different task";
         const ra = await remote("a", "ra", "shared");

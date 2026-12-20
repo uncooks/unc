@@ -1,10 +1,8 @@
-import { forgeDueAdmission } from "@/server/git/forge-retry";
-import { forgeDueSuppressedSql } from "@/server/git/forge-due-sql";
-import { externalCauseGate, externalFailureReport } from "@/server/external-failure";
-import { GitProviderError } from "@/server/git/errors";
+import { setTestDb, type AppDb } from "@/server/db/client";
 import {
-  externalFailureCauses,
   artifacts,
+  integrationInboxDeliveries,
+  projectGitRemotes,
   projects,
   taskEffects,
   events,
@@ -13,14 +11,15 @@ import {
   resultMemberMergeCommands,
   runtimes,
 } from "@/server/db/schema";
-import { runMergeabilityRecheck } from "@/server/engine/mergeability-recheck";
-import { projectRepoSelection } from "@/server/engine/repo";
+import { admitEvidence } from "@/server/integrations/forge/ci-demand";
+import { getScheduledForgeJobs } from "@/server/scheduler/repository-jobs";
+import { RuntimeGitProvider } from "@/server/git/provider";
 import type { PullRequestStatus } from "@/server/git/provider-types";
 import {
-  applyMergeabilityStatus,
   applyMergeabilityStatusInTransaction,
   updateWebhookArtifactInTransaction,
-} from "../helpers/forge-state";
+} from "@/server/integrations/forge/artifact-state";
+import { applyMergeabilityStatus } from "../helpers/forge-state";
 import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import {
@@ -38,13 +37,12 @@ import { mergeabilityEpisode, withMergeabilityHead } from "@/server/engine/merge
 import { must } from "../helpers/assert";
 import { EffectOriginConflictError } from "@/server/task-state/effects/arm";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { ulid } from "ulid";
 
-import { claimDueRows, completeDueRow } from "@/server/scheduler/due-work";
-import { mergeabilityRecheckColumns } from "@/server/scheduler/due-work-jobs";
-
 import { scaffoldTask } from "../helpers/fixtures";
+import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
+import { seedTestGitPat } from "../helpers/secrets";
 import {
   barrier,
   createPostgresTestEnv,
@@ -58,33 +56,44 @@ import {
 const inspection = vi.hoisted(() =>
   vi.fn<typeof import("@/server/engine/repo-runtime").sendRepoRuntimeCommand>(),
 );
-vi.mock("@/server/engine/repo-runtime", async (original) => ({
-  ...(await original<typeof import("@/server/engine/repo-runtime")>()),
-  resolveRepoRuntimeTarget: () =>
-    Promise.resolve({ outcome: "available", target: { runtimeId: "probe-runtime" } }),
-  sendRepoRuntimeCommand: inspection,
-}));
-vi.mock("@/server/engine/repo-fetch", () => ({ sendTaskFetchRepo: () => Promise.resolve() }));
+vi.mock("@/server/engine/repo-runtime", async (original) => {
+  const actual = await original<typeof import("@/server/engine/repo-runtime")>();
+  const resolveRepoRuntimeTarget: typeof actual.resolveRepoRuntimeTarget = (_db, task) => {
+    const authority = authorityForRuntime("probe-runtime");
+    if (!authority || !isRuntimeConnected("probe-runtime"))
+      return Promise.resolve({ outcome: "unavailable", reason: "fixture runtime disconnected" });
+    return Promise.resolve({
+      outcome: "available",
+      target: {
+        taskId: task.id,
+        projectId: task.projectId,
+        runtimeId: authority.runtimeId,
+        taskRuntimeId: task.runtimeId,
+        fallbackAgentId: null,
+        authority,
+      },
+    });
+  };
+  const sendRepoRuntimeCommand: typeof actual.sendRepoRuntimeCommand = (...args) => {
+    const command = args[2];
+    if (command.type === "InspectGitMergeability") return inspection(...args);
+    if (command.type !== "FetchRepo")
+      throw new Error(`Unexpected runtime command: ${command.type}`);
+    return Promise.resolve({
+      v: RUNTIME_PROTOCOL_VERSION,
+      kind: "commandAck",
+      commandId: ulid(),
+      accepted: true,
+    });
+  };
+  return { ...actual, resolveRepoRuntimeTarget, sendRepoRuntimeCommand };
+});
 vi.mock("@/server/git/credentials", async (original) => ({
   ...(await original<typeof import("@/server/git/credentials")>()),
   resolveGitCredential: () => Promise.resolve({}),
 }));
 
 const getPullRequestStatus = vi.hoisted(() => vi.fn<() => Promise<PullRequestStatus>>());
-vi.mock("@/server/git/provider", async () => {
-  const { RuntimeRequiredError } = await import("@/server/git/runtime-required");
-  const unexpected = () => {
-    throw new Error("Unexpected repository provider factory in mergeability fixture");
-  };
-  return {
-    RuntimeRequiredError,
-    RuntimeGitProvider: vi.fn(unexpected),
-    createGitProviderForProject: vi.fn(unexpected),
-    createGitProviderForSnapshot: vi.fn(unexpected),
-    createGitlabHostProvider: vi.fn(unexpected),
-    prepareForgeRuntimeProvider: () => ({ getPullRequestStatus }),
-  };
-});
 function required<T>(rows: T[]): T {
   if (!rows[0]) throw new Error("row missing");
   return rows[0];
@@ -92,9 +101,17 @@ function required<T>(rows: T[]): T {
 
 beforeEach(() => {
   inspection.mockReset();
+  getPullRequestStatus.mockReset();
+  vi.spyOn(RuntimeGitProvider.prototype, "getPullRequestStatus").mockImplementation(
+    getPullRequestStatus,
+  );
   resetRuntimeConnectionsForTests();
 });
-afterEach(resetRuntimeConnectionsForTests);
+afterEach(() => {
+  setTestDb(null);
+  vi.restoreAllMocks();
+  resetRuntimeConnectionsForTests();
+});
 
 async function connectProbeRuntime(db: PostgresSession["db"], accountId: string) {
   const { runtimeId } = await createTestRuntime(db, {
@@ -115,6 +132,102 @@ async function connectProbeRuntime(db: PostgresSession["db"], accountId: string)
   });
 }
 
+const repoUrl = "https://github.com/o/r";
+const repository = { provider: "github", host: "github.com", forgeRepoId: "7" } as const;
+const headSha = "a".repeat(40);
+const prUrl = repoUrl + "/pull/42";
+
+async function seedMergeability(db: PostgresSession["db"]) {
+  setTestDb(db);
+  const s = await scaffoldTask(db, {
+    withWorker: false,
+    repository: { repoUrl, forgeRepoId: repository.forgeRepoId },
+  });
+  const verifiedOwner = {
+    provider: repository.provider,
+    forgeOrigin: "https://github.com",
+    repositoryId: repository.forgeRepoId,
+  };
+  await seedVerifiedGitCoordinator(db, s, { repoUrl, verifiedOwner });
+  const remote = required(
+    await db.select().from(projectGitRemotes).where(eq(projectGitRemotes.projectId, s.projectId)),
+  );
+  await seedTestGitPat(db, {
+    accountId: s.accountId,
+    gitProvider: repository.provider,
+    origin: verifiedOwner.forgeOrigin,
+    projectIds: [s.projectId],
+    repositories: [remote],
+  });
+  const project = {
+    ...required(await db.select().from(projects).where(eq(projects.id, s.projectId))),
+    repoUrl,
+    gitProvider: repository.provider,
+    forgeRepoId: repository.forgeRepoId,
+  };
+  const artifact = required(
+    await db
+      .insert(artifacts)
+      .values({
+        id: ulid(),
+        projectId: s.projectId,
+        taskId: s.taskId,
+        agentId: s.coordinator.id,
+        type: "pr",
+        title: "PR",
+        prNumber: 42,
+        prUrl,
+        refData: withMergeabilityHead(
+          {},
+          {
+            repository,
+            headSha,
+            providerId: "123",
+            headBranch: "feature",
+            providerTargetBranch: "main",
+          },
+          "main",
+        ),
+      })
+      .returning(),
+  );
+  return { s, project, artifact };
+}
+
+async function preparePoll(
+  seed: PostgresSession["db"],
+  worker: AppDb,
+  artifact: typeof artifacts.$inferSelect,
+) {
+  expect(
+    await seed.transaction((tx) =>
+      admitEvidence(tx, { taskId: artifact.taskId, artifactId: artifact.id, sha: headSha }),
+    ),
+  ).toBe(true);
+  const job = must(
+    getScheduledForgeJobs(worker).jobs.find((job) => job.name === "forge-pinned-delivery"),
+    "pinned delivery job",
+  );
+  const claim = required(await job.claim(worker, { limit: 1 }));
+  return { claim, run: () => job.run(claim) };
+}
+
+const mergeableStatus: PullRequestStatus = {
+  id: "123",
+  number: 42,
+  state: "open",
+  webUrl: prUrl,
+  mergeable: true,
+  mergeabilityState: "settled",
+  headBranch: "feature",
+  headSha,
+  mergeCommitSha: null,
+  targetBranch: "main",
+  mergedAt: null,
+  sourceRepositoryId: "7",
+  targetRepositoryId: "7",
+};
+
 describePostgres("mergeability due settlement against webhook projection", () => {
   let env: PostgresTestEnv;
   let seed: PostgresSession;
@@ -126,183 +239,25 @@ describePostgres("mergeability due settlement against webhook projection", () =>
     due = await env.session("due");
     webhook = await env.session("webhook");
     for (const session of [due, webhook]) await session.query("SET statement_timeout = '10s'");
-    getPullRequestStatus.mockReset();
   }, 180000);
   afterEach(async () => {
     await env.destroy();
   });
 
-  it("keeps domain retry history out of the external episode and suppression", async () => {
-    const fixture = await scaffoldTask(seed.db, { withWorker: false });
-    await seed.db
-      .update(projects)
-      .set({ forgeRepoId: "7" })
-      .where(eq(projects.id, fixture.projectId));
-    const now = new Date();
-    const domainStart = new Date(now.getTime() - 86_400_001);
-    const artifact = required(
-      await seed.db
-        .insert(artifacts)
-        .values({
-          id: ulid(),
-          taskId: fixture.taskId,
-          agentId: fixture.coordinator.id,
-          type: "pr",
-          title: "PR",
-          prNumber: 42,
-          refData: {},
-          mergeabilityRetryFirstFailedAt: domainStart,
-          mergeabilityRetryLastError: "domain_retry",
-          mergeabilityClaimToken: "domain-lease",
-          mergeabilityClaimUntil: new Date(now.getTime() + 60_000),
-        })
-        .returning(),
-    );
-    const admission = must(
-      await forgeDueAdmission(due.db, "artifacts", artifact.id, now),
-      "admission",
-    );
-    expect(admission.firstFailedAt).toBeNull();
-    expect(await seed.db.select().from(externalFailureCauses)).toEqual([]);
-    const [observation] = await seed.db
-      .select({
-        suppressed: forgeDueSuppressedSql("artifacts", sql`${artifact.id}`, now),
-      })
-      .from(artifacts)
-      .where(eq(artifacts.id, artifact.id));
-    expect(observation?.suppressed).toBe(false);
-    await seed.db
-      .update(artifacts)
-      .set({
-        mergeabilityClaimToken: null,
-        mergeabilityClaimUntil: null,
-        mergeabilityNextCheckAt: now,
-      })
-      .where(eq(artifacts.id, artifact.id));
-    expect(await claimDueRows(due.db, { ...mergeabilityRecheckColumns, now, limit: 1 })).toEqual(
-      [],
-    );
-    expect(await seed.db.select().from(externalFailureCauses)).toEqual([]);
-    await seed.db
-      .update(artifacts)
-      .set({
-        mergeabilityClaimToken: "domain-lease",
-        mergeabilityClaimUntil: new Date(now.getTime() + 60_000),
-      })
-      .where(eq(artifacts.id, artifact.id));
-    expect(
-      await completeDueRow(due.db, {
-        ...mergeabilityRecheckColumns,
-        id: artifact.id,
-        token: "domain-lease",
-        now,
-        outcome: {
-          retryable: "unknown_local_error",
-          external: externalFailureReport(admission, new Error("local failure")),
-        },
-      }),
-    ).toBe(true);
-    expect(await seed.db.select().from(externalFailureCauses)).toEqual([]);
-    const [localRetry] = await seed.db
-      .select()
-      .from(artifacts)
-      .where(eq(artifacts.id, artifact.id));
-    expect(localRetry?.mergeabilityRetryFirstFailedAt).toEqual(domainStart);
-    await seed.db
-      .update(artifacts)
-      .set({ mergeabilityClaimToken: "domain-lease" })
-      .where(eq(artifacts.id, artifact.id));
-    expect(
-      await completeDueRow(due.db, {
-        ...mergeabilityRecheckColumns,
-        id: artifact.id,
-        token: "domain-lease",
-        now,
-        outcome: {
-          retryable: "provider_transient",
-          external: externalFailureReport(
-            admission,
-            new GitProviderError("private", 503, "transient"),
-          ),
-        },
-      }),
-    ).toBe(true);
-    const causes = await seed.db.select().from(externalFailureCauses);
-    expect(causes).toHaveLength(1);
-    expect(causes[0]).toMatchObject({ firstFailedAt: now, blockedAt: null });
-    const [retried] = await seed.db.select().from(artifacts).where(eq(artifacts.id, artifact.id));
-    expect(retried?.mergeabilityRetryFirstFailedAt).toEqual(now);
-    expect(
-      (
-        await externalCauseGate(due.db, admission.key, {
-          now: new Date(now.getTime() + 86_400_000),
-        })
-      ).blocked,
-    ).toBe(true);
-  });
-
-  it("a concurrent checking webhook waits for settlement and commits fresh demand without deadlock", async () => {
-    const s = await scaffoldTask(seed.db, { withWorker: false });
-    await seed.db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
-    const project = required(
-      await seed.db
-        .select(projectRepoSelection())
-        .from(projects)
-        .where(eq(projects.id, s.projectId)),
-    );
-    const now = required(
-      await seed.query<{ now: Date }>(
-        "SELECT date_trunc('milliseconds', clock_timestamp()) AS now",
-      ),
-    ).now;
-    const artifact = required(
-      await seed.db
-        .insert(artifacts)
-        .values({
-          id: ulid(),
-          taskId: s.taskId,
-          agentId: s.coordinator.id,
-          type: "pr",
-          title: "PR",
-          prNumber: 42,
-          refData: withMergeabilityHead(
-            {},
-            {
-              repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
-              headSha: "a".repeat(40),
-              providerId: "123",
-              headBranch: "feature",
-            },
-            "main",
-          ),
-          mergeabilityNextCheckAt: now,
-        })
-        .returning(),
-    );
-    const claimed = required(
-      await claimDueRows(due.db, { ...mergeabilityRecheckColumns, now, limit: 1 }),
-    );
+  it("a checking webhook waits for exact poll settlement and preserves recurring demand", async () => {
+    const { s, project, artifact } = await seedMergeability(seed.db);
+    await connectProbeRuntime(seed.db, s.accountId);
+    // Gate the exact request settlement transaction after its provider read.
+    const gate = gateBeforeCommit(due, [], "core");
+    const { claim, run } = await preparePoll(seed.db, gate.db, artifact);
     const readStarted = barrier();
     const releaseRead = barrier();
     getPullRequestStatus.mockImplementation(async () => {
       readStarted.release();
       await releaseRead.wait;
-      return {
-        id: "123",
-        number: 42,
-        state: "open",
-        webUrl: "https://github.com/o/r/pull/42",
-        mergeable: true,
-        headBranch: "feature",
-        headSha: "a".repeat(40),
-        mergeCommitSha: null,
-        targetBranch: "main",
-        mergedAt: null,
-      };
+      return mergeableStatus;
     });
-    // Gate the state-application transaction that owns settlement.
-    const gate = gateBeforeCommit(due, [], "result");
-    const settling = runMergeabilityRecheck(gate.db, claimed, now);
+    const settling = run();
     void settling.catch(() => undefined);
     let projecting: Promise<string> | undefined;
     try {
@@ -313,7 +268,12 @@ describePostgres("mergeability due settlement against webhook projection", () =>
         }),
       ]);
       releaseRead.release();
-      await gate.entered;
+      await Promise.race([
+        gate.entered,
+        settling.then(() => {
+          throw new Error("poll exited before exact settlement");
+        }),
+      ]);
       projecting = applyMergeabilityStatus(webhook.db, project, artifact, "checking", {
         prNumber: 42,
         targetBranch: "main",
@@ -326,27 +286,21 @@ describePostgres("mergeability due settlement against webhook projection", () =>
       gate.release();
       await Promise.allSettled([settling, projecting]);
     }
-    const settled = await settling;
-    expect(settled).toEqual({ next: null, externalSuccesses: settled.externalSuccesses });
-    expect(settled.externalSuccesses?.map(({ key }) => key.workKind)).toEqual([
-      "forge_mergeability_read:getPullRequest",
-    ]);
+    await settling;
+    expect(getPullRequestStatus).toHaveBeenCalledTimes(1);
     expect(await projecting).toBe("applied");
-    await completeDueRow(due.db, {
-      ...mergeabilityRecheckColumns,
-      id: artifact.id,
-      token: must(claimed.mergeabilityClaimToken, "claim token"),
-      nextDueAt: null,
-    });
     const row = required(
       await seed.db.select().from(artifacts).where(eq(artifacts.id, artifact.id)),
     );
-    expect(row).toMatchObject({
-      refData: { merge_conflict: "checking" },
-      mergeabilityCheckAttempts: 0,
-      mergeabilityClaimToken: null,
-    });
-    expect(row.mergeabilityNextCheckAt).not.toBeNull();
+    expect(row.refData).toMatchObject({ merge_conflict: "checking" });
+    const request = required(
+      await seed.db
+        .select()
+        .from(integrationInboxDeliveries)
+        .where(eq(integrationInboxDeliveries.id, claim.id)),
+    );
+    expect(request).toMatchObject({ status: "pending", claimToken: null });
+    expect(request.dueAt).not.toBeNull();
   });
   it.each([
     { settlement: "mergeable", lateStatus: "checking" },
@@ -356,37 +310,7 @@ describePostgres("mergeability due settlement against webhook projection", () =>
   ] as const)(
     "$settlement commit fences an older $lateStatus observation waiting on its task lock",
     async ({ settlement, lateStatus }) => {
-      const s = await scaffoldTask(seed.db, { withWorker: false });
-      await seed.db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
-      const project = required(
-        await seed.db
-          .select(projectRepoSelection())
-          .from(projects)
-          .where(eq(projects.id, s.projectId)),
-      );
-      const artifact = required(
-        await seed.db
-          .insert(artifacts)
-          .values({
-            id: ulid(),
-            taskId: s.taskId,
-            agentId: s.coordinator.id,
-            type: "pr",
-            title: "PR",
-            prNumber: 42,
-            refData: withMergeabilityHead(
-              {},
-              {
-                repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
-                headSha: "a".repeat(40),
-                providerId: "123",
-                headBranch: "feature",
-              },
-              "main",
-            ),
-          })
-          .returning(),
-      );
+      const { project, artifact } = await seedMergeability(seed.db);
       const payload = {
         prNumber: 42,
         targetBranch: "main",
@@ -432,7 +356,6 @@ describePostgres("mergeability due settlement against webhook projection", () =>
         merge_conflict: settlement === "mergeable" ? "false" : "true",
         mergeabilityEpisode: { checkingObserved: settlement === "conflict" },
       });
-      expect(current.mergeabilityNextCheckAt).toBeNull();
       await applyMergeabilityStatus(seed.db, project, current, "conflict", {
         ...payload,
         mergeabilityState: "settled",
@@ -449,37 +372,7 @@ describePostgres("mergeability due settlement against webhook projection", () =>
     },
   );
   it("a false read waiting behind the first checking witness still requires Git verification", async () => {
-    const s = await scaffoldTask(seed.db, { withWorker: false });
-    await seed.db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
-    const project = required(
-      await seed.db
-        .select(projectRepoSelection())
-        .from(projects)
-        .where(eq(projects.id, s.projectId)),
-    );
-    const snapshot = required(
-      await seed.db
-        .insert(artifacts)
-        .values({
-          id: ulid(),
-          taskId: s.taskId,
-          agentId: s.coordinator.id,
-          type: "pr",
-          title: "PR",
-          prNumber: 42,
-          refData: withMergeabilityHead(
-            {},
-            {
-              repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
-              headSha: "a".repeat(40),
-              headBranch: "feature",
-              providerId: "123",
-            },
-            "main",
-          ),
-        })
-        .returning(),
-    );
+    const { project, artifact: snapshot } = await seedMergeability(seed.db);
     const payload = {
       prNumber: 42,
       targetBranch: "main",
@@ -546,67 +439,25 @@ describePostgres("mergeability freshness versus committed head writers", () => {
       const writer = await env.session("head-writer");
       const reader = await env.session("provider-reader");
       try {
-        const s = await scaffoldTask(writer.db, { withWorker: false });
-        await writer.db
-          .update(projects)
-          .set({ forgeRepoId: "7" })
-          .where(eq(projects.id, s.projectId));
-        const [project] = await writer.db
-          .select(projectRepoSelection())
-          .from(projects)
-          .where(eq(projects.id, s.projectId));
-        if (!project) throw new Error("project missing");
-        const now = new Date();
-        const [artifact] = await writer.db
-          .insert(artifacts)
-          .values({
-            id: ulid(),
-            taskId: s.taskId,
-            agentId: s.coordinator.id,
-            type: "pr",
-            title: "PR",
-            prNumber: 42,
-            refData: withMergeabilityHead(
-              {},
-              {
-                repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
-                headSha: "a".repeat(40),
-                headBranch: "feature",
-                providerId: "123",
-              },
-              "main",
-            ),
-            mergeabilityNextCheckAt: new Date(now.getTime() - 1000),
-          })
-          .returning();
-        if (!artifact) throw new Error("artifact missing");
-        const claimed = required(
-          await claimDueRows(reader.db, { ...mergeabilityRecheckColumns, now, limit: 1 }),
-        );
+        const { s, project, artifact } = await seedMergeability(writer.db);
+        await connectProbeRuntime(writer.db, s.accountId);
+        const { claim, run } = await preparePoll(writer.db, reader.db, artifact);
         const started = barrier(),
           release = barrier();
         getPullRequestStatus.mockImplementation(async () => {
           started.release();
           await release.wait;
-          return {
-            id: "123",
-            number: 42,
-            state: "open",
-            webUrl: "https://github.com/o/r/pull/42",
-            mergeable: true,
-            mergeabilityState: "settled",
-            headBranch: "feature",
-            headSha: "a".repeat(40),
-            targetBranch: "main",
-            mergedAt: null,
-            mergeCommitSha: null,
-          };
+          return mergeableStatus;
         });
-        const pending = runMergeabilityRecheck(reader.db, claimed, now);
-        await started.wait;
+        const pending = run();
+        await Promise.race([
+          started.wait,
+          pending.then(() => {
+            throw new Error("poll exited before provider read");
+          }),
+        ]);
         try {
           if (changedHead) {
-            const { updateWebhookArtifactInTransaction } = await import("../helpers/forge-state");
             await writer.db.transaction((tx) =>
               updateWebhookArtifactInTransaction(
                 tx,
@@ -628,14 +479,21 @@ describePostgres("mergeability freshness versus committed head writers", () => {
           release.release();
         }
         await pending;
+        expect(getPullRequestStatus).toHaveBeenCalledTimes(1);
         const [current] = await writer.db
           .select()
           .from(artifacts)
           .where(eq(artifacts.id, artifact.id));
         expect(current?.refData.merge_conflict).toBe("checking");
         expect(current?.refData.headSha).toBe((changedHead ? "b" : "a").repeat(40));
-        expect(current?.mergeabilityCheckAttempts).toBe(0);
-        expect(current?.mergeabilityNextCheckAt).not.toBeNull();
+        const request = required(
+          await writer.db
+            .select()
+            .from(integrationInboxDeliveries)
+            .where(eq(integrationInboxDeliveries.id, claim.id)),
+        );
+        expect(request.claimToken).toBeNull();
+        if (!changedHead) expect(request.dueAt).not.toBeNull();
       } finally {
         await env.destroy();
       }
@@ -650,41 +508,8 @@ describePostgres("mergeability freshness versus committed head writers", () => {
     const writer = await env.session("publisher"),
       reader = await env.session("probe");
     try {
-      const s = await scaffoldTask(writer.db, { withWorker: false });
+      const { s, project, artifact } = await seedMergeability(writer.db);
       await connectProbeRuntime(writer.db, s.accountId);
-      await writer.db
-        .update(projects)
-        .set({ forgeRepoId: "7" })
-        .where(eq(projects.id, s.projectId));
-      const project = required(
-        await writer.db
-          .select(projectRepoSelection())
-          .from(projects)
-          .where(eq(projects.id, s.projectId)),
-      );
-      const artifact = required(
-        await writer.db
-          .insert(artifacts)
-          .values({
-            id: ulid(),
-            taskId: s.taskId,
-            agentId: s.coordinator.id,
-            type: "pr",
-            title: "PR",
-            prNumber: 42,
-            refData: withMergeabilityHead(
-              {},
-              {
-                repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
-                headSha: "a".repeat(40),
-                headBranch: "feature",
-                providerId: "123",
-              },
-              "main",
-            ),
-          })
-          .returning(),
-      );
       const core = await writer.db.transaction((tx) =>
         applyMergeabilityStatusInTransaction(
           tx,
@@ -752,7 +577,7 @@ describePostgres("mergeability freshness versus committed head writers", () => {
       try {
         await published.wait;
         releaseInspection.release();
-        expect(await env.waitUntilBlocked(reader)).toContain(writer.pid);
+        expect(await env.waitUntilBlocked(reader, { operation: verifying })).toContain(writer.pid);
         expect(await settleState(verifying)).toBe("pending");
       } finally {
         releaseInspection.release();
@@ -789,41 +614,8 @@ describePostgres("mergeability freshness versus committed head writers", () => {
       const writer = await env.session("observer"),
         reader = await env.session("probe");
       try {
-        const s = await scaffoldTask(writer.db, { withWorker: false });
+        const { s, project, artifact } = await seedMergeability(writer.db);
         await connectProbeRuntime(writer.db, s.accountId);
-        await writer.db
-          .update(projects)
-          .set({ forgeRepoId: "7" })
-          .where(eq(projects.id, s.projectId));
-        const project = required(
-          await writer.db
-            .select(projectRepoSelection())
-            .from(projects)
-            .where(eq(projects.id, s.projectId)),
-        );
-        const artifact = required(
-          await writer.db
-            .insert(artifacts)
-            .values({
-              id: ulid(),
-              taskId: s.taskId,
-              agentId: s.coordinator.id,
-              type: "pr",
-              title: "PR",
-              prNumber: 42,
-              refData: withMergeabilityHead(
-                {},
-                {
-                  repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
-                  headSha: "a".repeat(40),
-                  headBranch: "feature",
-                  providerId: "123",
-                },
-                "main",
-              ),
-            })
-            .returning(),
-        );
         const core = await writer.db.transaction((tx) =>
           applyMergeabilityStatusInTransaction(
             tx,
@@ -947,8 +739,8 @@ describePostgres("mergeability freshness versus committed head writers", () => {
         try {
           await Promise.race([
             gate.entered,
-            verifying.then(() => {
-              throw new Error("probe exited before commit gate");
+            verifying.then((result) => {
+              throw new Error(`probe exited before commit gate: ${JSON.stringify(result)}`);
             }),
           ]);
           const pendingParent = required(

@@ -360,10 +360,26 @@ export function withLoopEventTypes(
       : (resolvers[0]?.key ?? ""),
   };
 }
+/** One credential can serve several attached repositories. Keep the picker identity local. */
+export function connectionOptionValue(option: ConnectionOption): string {
+  const repository = isJsonObject(option.authorityConfig)
+    ? option.authorityConfig.repository
+    : undefined;
+  return repository !== undefined &&
+    isJsonObject(repository) &&
+    typeof repository.host === "string" &&
+    typeof repository.id === "string"
+    ? JSON.stringify([option.key, repository.host, repository.id])
+    : option.key;
+}
+
+function selectedConnection(config: JsonObject, options: ConnectionOption[]) {
+  return options.find((option) => stableJson(option.authorityConfig) === stableJson(config));
+}
+
 export function connectionOptionKey(config: JsonObject, options: ConnectionOption[]): string {
-  return (
-    options.find((option) => stableJson(option.authorityConfig) === stableJson(config))?.key ?? ""
-  );
+  const option = selectedConnection(config, options);
+  return option ? connectionOptionValue(option) : "";
 }
 /** Availability is connection-specific and never changes an existing loop selection. */
 export function loopEventAvailability(
@@ -372,8 +388,7 @@ export function loopEventAvailability(
   options: ConnectionOption[],
 ): EventAvailability | null {
   if (!type.hasConnections) return null;
-  const key = connectionOptionKey(config, options);
-  const connection = options.find((option) => option.key === key);
+  const connection = selectedConnection(config, options);
   return (
     connection?.eventAvailability[type.type] ?? {
       state: "unknown",

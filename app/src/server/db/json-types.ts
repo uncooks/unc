@@ -1515,7 +1515,7 @@ export function gitlabBotCoverageEntries(
   return (coverage ?? []).filter((entry): entry is GitlabBotCoverageEntry => "kind" in entry);
 }
 
-/** `projects.webhook_bot_denied`: the bot got 403 on hook admin at this lifecycle revision. */
+/** `project_git_remotes.webhook_bot_denied`: the bot got 403 on hook admin at this lifecycle revision. */
 export const webhookBotDeniedSchema = z
   .object({ integrationId: z.string().min(1), lifecycleRevision: z.number().int().nonnegative() })
   .strict();

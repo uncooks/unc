@@ -4,7 +4,6 @@ import { lockNormalTaskCreation } from "@/server/db/normal-work-authority";
 import {
   readPinnedRepositoryReadiness,
   readTaskExecutionRepository,
-  taskRepositoryExecutionEnabled,
   taskRepositoryMode,
   setupRepositoryPatch,
   type TaskExecutionRepositoryInput,
@@ -103,15 +102,11 @@ import {
 } from "@/lib/task-schemas";
 import {
   getTaskForUser,
-  getProjectForDeliverable,
+  getMetadataProject,
   getProjectForUser,
   withProjectReadSnapshot,
 } from "@/server/trpc/access";
-import {
-  codeDeliverableNotReady,
-  supportsTaskDeliverable,
-  taskDeliverableEnum,
-} from "@/server/engine/repo";
+import { taskDeliverableEnum } from "@/server/engine/repo";
 import {
   lockWorkflowForKind,
   resolveGeneralTaskKindForWorkflow,
@@ -185,7 +180,7 @@ const taskDeliverableSchema = z.enum(taskDeliverableEnum);
 const taskSlugSchema = slugFieldSchema(31);
 
 async function assertTaskSetupRepositoryReady(tx: Tx, task: TaskExecutionRepositoryInput) {
-  if (!taskRepositoryExecutionEnabled() || task.remoteId === null) return;
+  if (task.remoteId === null) return;
   const selected = await readTaskExecutionRepository(tx, task);
   if (selected.kind !== "pinned") throw new Error("Missing pinned setup repository");
   if (!(await readPinnedRepositoryReadiness(tx, selected))?.ready) {
@@ -281,7 +276,7 @@ const taskCrudRouter = router({
         .strict(),
     )
     .query(async ({ ctx, input }) => {
-      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      await getMetadataProject(ctx.db, ctx.session.user.id, input.projectId);
       return ctx.db.transaction(
         async (tx) => {
           const [task] = await tx
@@ -795,7 +790,7 @@ const taskCrudRouter = router({
         .strict(),
     )
     .mutation(async ({ ctx, input }) => {
-      const project = await getProjectForDeliverable(ctx.db, ctx.session.user.id, input.projectId);
+      const project = await getMetadataProject(ctx.db, ctx.session.user.id, input.projectId);
       await assertTrpcMarkdownDiagrams([{ field: "content", markdown: input.content }]);
       const id = crypto.randomUUID();
       const commandId = ulid();
@@ -852,9 +847,8 @@ const taskCrudRouter = router({
           kind = workflowKind;
         }
         const mode = await taskRepositoryMode(tx, input.projectId);
-        const legacy = mode === "legacy";
         const scratchDefault =
-          kind === "regular" && mode === "history" && !input.remoteId && !input.baseBranch?.trim();
+          kind === "regular" && mode !== "attached" && !input.remoteId && !input.baseBranch?.trim();
         const deliverable =
           input.deliverable ?? (kind === "collab" || scratchDefault ? "answer" : "code");
         if (kind === "collab" && deliverable === "code") {
@@ -864,15 +858,6 @@ const taskCrudRouter = router({
           });
         }
 
-        const notReady = legacy && (await codeDeliverableNotReady(tx, project, deliverable));
-        if (notReady)
-          throw new TRPCError({ code: "PRECONDITION_FAILED", message: notReady.message });
-        if (legacy && !supportsTaskDeliverable(project, deliverable)) {
-          throw new TRPCError({
-            code: "BAD_REQUEST",
-            message: "Code tasks require a project with a repository",
-          });
-        }
         const number = await allocateProjectOwnedSerial(tx, input.projectId, "task");
         const policy = taskCreationPolicy({ product: deliverable === "code" ? "code" : "other" });
         const preferredEffort = await preferredValidationEffort(tx, {
@@ -961,7 +946,7 @@ const taskCrudRouter = router({
       }),
     )
     .mutation(async ({ ctx, input }) => {
-      const project = await getProjectForDeliverable(ctx.db, ctx.session.user.id, input.projectId);
+      const project = await getMetadataProject(ctx.db, ctx.session.user.id, input.projectId);
       const brief = normalizeMarkdown(input.brief);
       await assertTrpcMarkdownDiagrams([{ field: "brief", markdown: brief }]);
       const slug = slugFromBrief(brief);
@@ -1029,10 +1014,9 @@ const taskCrudRouter = router({
             });
           }
           const mode = await taskRepositoryMode(tx, input.projectId);
-          const legacy = mode === "legacy";
           const scratchDefault =
             kind === "regular" &&
-            mode === "history" &&
+            mode !== "attached" &&
             !input.remoteId &&
             !input.baseBranch?.trim();
           const deliverable =
@@ -1044,15 +1028,6 @@ const taskCrudRouter = router({
             });
           }
 
-          const notReady = legacy && (await codeDeliverableNotReady(tx, project, deliverable));
-          if (notReady)
-            throw new TRPCError({ code: "PRECONDITION_FAILED", message: notReady.message });
-          if (legacy && !supportsTaskDeliverable(project, deliverable)) {
-            throw new TRPCError({
-              code: "BAD_REQUEST",
-              message: "Code tasks require a project with a repository",
-            });
-          }
           if (kind === "goal" && deliverable === "answer") {
             throw new TRPCError({
               code: "BAD_REQUEST",
@@ -1103,14 +1078,14 @@ const taskCrudRouter = router({
             resultInvalidationPostcommit,
           };
           const hasDocuments = (input.documentRefs?.length ?? 0) > 0;
-          const convertedDraft = !legacy && input.draftId !== undefined;
-          if (hasDocuments || convertedDraft) {
+          const repositoryDraft = input.draftId !== undefined;
+          if (hasDocuments || repositoryDraft) {
             // Scalar drafts encode omitted regular deliverables as Code, even
             // when the converted project now has only retired repositories.
             const taskPayloadHash = deriveCreateReplayIdentity({
               ...createRequest,
               task:
-                convertedDraft && scratchDefault && input.deliverable === undefined
+                repositoryDraft && scratchDefault && input.deliverable === undefined
                   ? { ...createRequest.task, ...taskCreationPolicy({ product: "code" }) }
                   : createRequest.task,
             });
@@ -1121,7 +1096,7 @@ const taskCrudRouter = router({
                   documentRefs: input.documentRefs,
                 })
               : taskPayloadHash;
-            if (convertedDraft) {
+            if (repositoryDraft) {
               createRequest.receiptPayloadHash = hashTaskStatePayload({
                 kind: "browser_repository_draft",
                 ...input,
@@ -1274,7 +1249,7 @@ const taskCrudRouter = router({
         ),
     )
     .mutation(async ({ ctx, input }) => {
-      const project = await getProjectForDeliverable(ctx.db, ctx.session.user.id, input.projectId);
+      const project = await getMetadataProject(ctx.db, ctx.session.user.id, input.projectId);
       await assertTrpcMarkdownDiagrams([
         {
           field: "brief",
@@ -1311,8 +1286,6 @@ const taskCrudRouter = router({
             {
               ...input,
               requireSetup: input.documentRefs !== undefined ? true : undefined,
-              projectSupportsDeliverable: (deliverable) =>
-                supportsTaskDeliverable(project, deliverable),
             },
             {
               ...(input.goalBaseProvision
@@ -1360,14 +1333,6 @@ const taskCrudRouter = router({
                 await prelockDirectHumanTaskRefsInTransaction(tx, preparedRefs);
               },
               beforeCommit: async (tx, finalTask, previousTask) => {
-                if (
-                  input.deliverable !== undefined &&
-                  (await taskRepositoryMode(tx, input.projectId)) === "legacy"
-                ) {
-                  const notReady = await codeDeliverableNotReady(tx, project, input.deliverable);
-                  if (notReady)
-                    throw new TRPCError({ code: "PRECONDITION_FAILED", message: notReady.message });
-                }
                 if (finalTask.remoteId !== previousTask.remoteId)
                   await assertTaskSetupRepositoryReady(tx, finalTask);
                 await recordHumanTaskAction(tx, {
@@ -1484,7 +1449,7 @@ const taskCrudRouter = router({
         }),
     )
     .mutation(async ({ ctx, input }) => {
-      const project = await getProjectForDeliverable(ctx.db, ctx.session.user.id, input.projectId);
+      await getMetadataProject(ctx.db, ctx.session.user.id, input.projectId);
       const existing = await ctx.db
         .select({ id: tasks.id })
         .from(tasks)
@@ -1589,24 +1554,12 @@ const taskCrudRouter = router({
             input,
             deliverable === "code" ? "required" : "not_required",
           );
-          if (pair && pair.remoteId !== task.remoteId)
+          if (pair.remoteId !== task.remoteId)
             await assertTaskSetupRepositoryReady(tx, {
               ...task,
               ...pair,
               deliveryCode: deliverable === "code" ? "required" : "not_required",
             });
-          if (!pair && deliverable === "code" && currentDeliverable !== "code") {
-            const notReady = await codeDeliverableNotReady(tx, project, deliverable);
-            if (notReady)
-              throw new TRPCError({ code: "PRECONDITION_FAILED", message: notReady.message });
-            if (!supportsTaskDeliverable(project, deliverable)) {
-              throw new TRPCError({
-                code: "BAD_REQUEST",
-                message: "Code tasks require a project with a repository",
-              });
-            }
-          }
-
           // Resolve candidates by stored identity, not "non-goal": collab is a
           // distinct workflow kind and must never become a regular task's default.
           // Lock and revalidate each candidate before writing so an identity flip
@@ -1668,11 +1621,6 @@ const taskCrudRouter = router({
           // so only the code-only options are cleared.
           const answerFields =
             deliverable === "answer" ? { baseBranch: null, runDevServer: false } : {};
-          const repositoryPatch =
-            pair ??
-            (deliverable === "code" && input.baseBranch !== undefined
-              ? { baseBranch: input.baseBranch.trim() || null }
-              : {});
           // The preference applies to a new kind or workflow; a product
           // toggle on the same workflow keeps the task's chosen effort.
           const preferredEffort =
@@ -1713,7 +1661,7 @@ const taskCrudRouter = router({
               ...childPolicyReset,
               ...policy,
               ...answerFields,
-              ...repositoryPatch,
+              ...pair,
               ...(preferredEffort !== null
                 ? {
                     validationEffort: preferredEffort,
@@ -1725,9 +1673,8 @@ const taskCrudRouter = router({
           if (
             task.kind === "goal" &&
             (input.kind !== task.kind ||
-              (pair && pair.remoteId !== task.remoteId) ||
-              (repositoryPatch.baseBranch !== undefined &&
-                repositoryPatch.baseBranch !== task.baseBranch))
+              pair.remoteId !== task.remoteId ||
+              pair.baseBranch !== task.baseBranch)
           )
             await revokeGoalBaseProvisionIntent(tx, task.id, ctx.session.user.id);
           await recordHumanTaskAction(tx, { taskId: input.taskId, userId: ctx.session.user.id });
@@ -2253,7 +2200,7 @@ const taskCrudRouter = router({
   sidebarContext: protectedProcedure
     .input(z.object({ projectId: z.string().min(1), taskId: z.string().min(1) }))
     .query(async ({ ctx, input }) => {
-      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const project = await getMetadataProject(ctx.db, ctx.session.user.id, input.projectId);
       const trow = (
         await ctx.db
           .select()
@@ -2268,7 +2215,7 @@ const taskCrudRouter = router({
   snapshot: protectedProcedure
     .input(z.object({ projectId: z.string().min(1), taskId: z.string().min(1) }))
     .query(async ({ ctx, input }) => {
-      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const project = await getMetadataProject(ctx.db, ctx.session.user.id, input.projectId);
       const trow = (
         await ctx.db
           .select({ id: tasks.id, projectId: tasks.projectId })

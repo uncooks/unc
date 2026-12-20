@@ -17,7 +17,8 @@ const now = sql`statement_timestamp()`;
 const due = effectiveDueAtSql(sql`due_at`, sql`retry_not_before`);
 const unclaimed = sql`due_at is not null and claim_token is null and retry_gave_up_at is null and ${due}<=${now}`;
 const expired = sql`claim_until is not null and claim_until<=${now}`;
-const directClock = sql`greatest(next_attempt_at,lease_until,recovery_claim_until,'-infinity'::timestamptz)`;
+const noDirectDeadline = sql`'-infinity'::timestamptz`;
+const directReady = sql`greatest(next_attempt_at,lease_until,recovery_claim_until,${noDirectDeadline})<=${now}`;
 const stage = sql`connection_key='forge_staged_fact:v1' and access_target#>>'{frozen,completion}' is null`;
 const tag = sql`${stage} and access_target#>>'{frozen,version}'='2'`;
 const tagClock = sql`greatest((access_target#>>'{frozen,due}')::numeric,(access_target#>>'{frozen,claim,until}')::numeric)`;
@@ -25,19 +26,15 @@ const ci = sql`forge_ci_head_states`;
 const delivery = sql`integration_inbox_deliveries`;
 const inbox = sql`integration_inbox`;
 const receipts = sql`webhook_deliveries`;
+const directScope = sql`scope='remote' and retry_gave_up_at is null`;
 
-export type Lane = keyof typeof ranges;
+export type Lane = "direct" | keyof typeof ranges;
 interface Range {
   table: SQL;
   key: SQL;
   predicate: SQL;
 }
 const ranges = {
-  direct: {
-    table: receipts,
-    key: directClock,
-    predicate: sql`scope='remote' and status in ('claimed','failed') and retry_gave_up_at is null and ${directClock}<=${now}`,
-  },
   facts: {
     table: inbox,
     key: sql`created_at`,
@@ -133,9 +130,63 @@ export function parkedForAccount(account: string) {
   return sql`account_id>=${account} and account_id<=${account} and ${parkedPredicate}`;
 }
 
+function discoverDirect(round?: Round, hint?: string, retry?: string) {
+  const cutoff = sql`(select ${now})`;
+  const attempt = sql`next_attempt_at`;
+  const lease = sql`lease_until`;
+  // Remote claimReceipt clears retry and recovery clocks; fail clears the
+  // primary lease and sets the retry clock. Legacy recovery cannot own remote
+  // rows. The native clock is therefore the served order; all clocks still
+  // fence eligibility, including on an inconsistent retained row.
+  const clocks = [
+    { key: attempt, status: sql`status='failed'` },
+    { key: lease, status: sql`status='claimed'` },
+  ];
+  const scope = (status: SQL) => sql`${directScope} and ${status}`;
+
+  const page = (source: Candidate["source"], reverse = false, window?: Round) => {
+    const order = reverse ? sql`desc` : sql`asc`;
+    const bounds = (key: SQL) =>
+      window
+        ? sql`and ${key}>=${window.after.stamp} and ${key}<=${window.end.stamp}
+        and (${key},id)>(${window.after.stamp},${window.after.id})
+        and (${key},id)<=(${window.end.stamp},${window.end.id})`
+        : sql.empty();
+    const native = clocks.map(({ key, status }) => {
+      // The clock index does not contain id. Include the boundary cohort
+      // before applying the existing id tiebreaker to the bounded windows.
+      return sql`(select id,${key} as sort_key from ${receipts}
+        where ${scope(status)} and ${key}<=${cutoff} and ${directReady} ${bounds(key)}
+        order by ${key} ${order} fetch first 32 rows with ties)`;
+    });
+    const unscheduled = sql`(select id,${noDirectDeadline} as sort_key from (
+      select id from ${receipts} where ${scope(sql`status='failed'`)}
+        and ${attempt} is null and ${directReady} ${bounds(noDirectDeadline)}
+      order by ${attempt} offset 0
+    ) missing_deadline order by id ${order} limit 32)`;
+    return sql`(select ${source}::text as source,id,sort_key from (
+      ${sql.join([...native, unscheduled], sql` union all `)}
+    ) ready order by sort_key ${order},id ${order} limit 32)`;
+  };
+  const point = (source: "hint" | "retry", id: string) => sql`(select ${source}::text as source,id,
+    case when status='claimed' then ${lease} else coalesce(${attempt},${noDirectDeadline}) end as sort_key
+    from ${receipts}
+    where id=${id} and ${directScope} and status in ('claimed','failed') and ${directReady} limit 1)`;
+  const windows = [
+    page("page", false, round),
+    page("recent", true),
+    ...(round ? [page("front")] : []),
+    ...(hint ? [point("hint", hint)] : []),
+    ...(retry ? [point("retry", retry)] : []),
+  ];
+  return sql`select source,id,sort_key::text stamp,'direct'::text as action,null::text as readers
+    from (${sql.join(windows, sql` union all `)}) samples order by source,sort_key,id`;
+}
+
 // Return the raw keys even for held or foreign rows. Eligibility must not
 // push a filter below the page cap or strand the cursor on a rejected page.
 export function discover(lane: Lane, round?: Round, hint?: string, retry?: string) {
+  if (lane === "direct") return discoverDirect(round, hint, retry);
   const { table, key, predicate } = ranges[lane];
   const fields =
     table === ci
@@ -144,7 +195,7 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
         ? sql`,inbox_id,machine_kind`
         : lane === "tags"
           ? sql`,account_id,provider,access_target,payload`
-          : lane === "facts"
+          : lane === "facts" || lane === "reservations"
             ? sql`,access_target`
             : lane === "retention"
               ? sql`,scope,status,completed_at,claim_token,recovery_claim_token`
@@ -155,7 +206,7 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
     // where PG18 can otherwise filter the entire shared range before sorting.
     const cap = table === delivery ? sql`(select ${limit}::int)` : limit;
     return sql`(select ${source}::text as source,id,${key} as sort_key${fields} from ${table}
- where ${predicate} and ${condition} order by ${key} ${order},id ${order} limit ${cap})`;
+ where ${predicate} and ${condition} ${lane === "parked" && (!round || source !== "page") ? sql`and account_id >= ''` : sql.empty()} order by ${key} ${order},id ${order} limit ${cap})`;
   };
   const recent = page("recent", sql`true`, true, lane === "retention" ? 1 : 32);
   const sampling = lane === "parked" ? sql`with recent_heads as materialized (${recent})` : sql``;
@@ -207,6 +258,7 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
   const binding = sql`d.retry_repo_snapshot#>>'{forgeRouting,machine,binding}'`;
   if (lane === "reservations")
     eligible = sql`(select 1 from webhook_deliveries d where ${open}
+      and d.remote_id=integration_inbox.access_target#>>'{frozen,target,remoteId}'
       and ${binding}=integration_inbox.id::text limit 1) is null`;
   if (lane === "facts")
     eligible = sql`access_target#>>'{frozen,machine,state}'='admitted' or
@@ -255,10 +307,14 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
     ), witnesses as materialized (
       select h.id,json_agg(distinct jsonb_build_object('accountId',h.account_id,'projectId',tasks.project_id,'remoteId',tasks.remote_id))::text refs
       from members h
-      join projects p on p.id=h.project_id and p.account_id=h.account_id and p.canvas_deletion_started_at is null
-      join tasks on tasks.project_id=p.id
-      join task_states ts on ts.task_id=tasks.id and ts.phase<>'closed'
-      join project_git_remotes r on r.id=tasks.remote_id and r.project_id=p.id and r.account_id=h.account_id
+      join lateral (select id,account_id,canvas_deletion_started_at from projects
+        where id>=h.project_id order by id limit 1) p
+        on p.id=h.project_id and p.account_id=h.account_id and p.canvas_deletion_started_at is null
+      join lateral (select * from tasks where project_id=p.id offset 0) tasks on true
+      join lateral (select task_id,phase from task_states where task_id>=tasks.id order by task_id limit 1) ts
+        on ts.task_id=tasks.id and ts.phase<>'closed'
+      join lateral (select * from project_git_remotes where id>=tasks.remote_id order by id limit 1) r
+        on r.id=tasks.remote_id and r.project_id=p.id and r.account_id=h.account_id
         and r.state='attached' and r.git_provider=h.provider and r.forge_repo_id=h.forge_repo_id and split_part(r.origin,'://',2)=h.host
       where ${participantWitnessSql(sql`h.head_sha`)}
       group by h.id

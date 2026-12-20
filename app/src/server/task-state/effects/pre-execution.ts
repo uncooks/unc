@@ -5,7 +5,10 @@ import {
 import { RESULT_ACCEPT_OUTCOME_ORIGIN_PREFIX } from "@/lib/result-accept-outcome";
 import { isTaskPauseStopPayload } from "@/server/runtime/task-pause";
 import { readTaskInputExecutionBlocked } from "@/server/task-state/input-readiness";
-import { readTaskExecutionPaused } from "@/server/task-state/pause-policy";
+import {
+  readTaskExecutionPaused,
+  taskExecutionUnpausedSql,
+} from "@/server/task-state/pause-policy";
 import type { JsonObject, JsonValue } from "@/lib/json-value";
 import {
   agentLifecycleEventPayloadSchema,
@@ -600,13 +603,34 @@ export async function recheckEffectExecution(
   return recheckEffectExecutionOnConnection(db, effect, lockedState, resumeBound);
 }
 
+/** Advisory Start cut: pause takes priority over an obsolete dispatch origin. */
+export function recheckRuntimeSpawnBeforeDispatch(db: AppDb, effect: TaskEffectRow) {
+  return withReadConnection(db, (reader) =>
+    recheckEffectExecutionOnConnection(reader, effect, undefined, undefined, true),
+  );
+}
+
 async function recheckEffectExecutionOnConnection(
   db: AppDb | Tx,
   effect: TaskEffectRow,
   /** The task's state row this transaction already read under its update lock. */
   lockedState?: typeof taskStates.$inferSelect,
   resumeBound?: boolean,
-): Promise<EffectExecutionFenceResult> {
+): Promise<EffectExecutionFenceResult>;
+async function recheckEffectExecutionOnConnection(
+  db: AppDb | Tx,
+  effect: TaskEffectRow,
+  lockedState: undefined,
+  resumeBound: undefined,
+  checkPause: true,
+): Promise<EffectExecutionFenceResult | { outcome: "paused" }>;
+async function recheckEffectExecutionOnConnection(
+  db: AppDb | Tx,
+  effect: TaskEffectRow,
+  lockedState?: typeof taskStates.$inferSelect,
+  resumeBound?: boolean,
+  checkPause?: true,
+): Promise<EffectExecutionFenceResult | { outcome: "paused" }> {
   if (effect.effectKind === "runtime_stop" && isTaskPauseStopPayload(effect.payload)) {
     // Retained old-process obligations can outlive task pins, cycles and the agent's successor.
     // Their socket command remains fenced to the frozen predecessor generation/incarnation.
@@ -628,6 +652,9 @@ async function recheckEffectExecutionOnConnection(
     : null;
   const firstStartPayload =
     effect.effectKind === "runtime_spawn" && payloadBoolean(effect.payload, "firstStart");
+  if (checkPause && !firstStartPayload && (await runtimeEffectExecutionPaused(db, effect)))
+    return { outcome: "paused" };
+  const agentId = Number(effect.agentId ?? effect.target.split(":")[0]);
   const stateSelection = {
     lastLifecycleEventId: taskStates.lastLifecycleEventId,
     revision: taskStates.lifecycleVersion,
@@ -649,6 +676,16 @@ async function recheckEffectExecutionOnConnection(
               errorArchivedAt: tasks.errorArchivedAt,
             },
             origin: { id: events.id, eventType: events.eventType, payload: events.payload },
+            ...(checkPause
+              ? {
+                  unpaused: taskExecutionUnpausedSql({
+                    taskId: sql`${effect.taskId}`,
+                    ...(Number.isSafeInteger(agentId) && agentId > 0
+                      ? { agentId: sql`${agentId}` }
+                      : {}),
+                  }),
+                }
+              : {}),
           })
           .from(tasks)
           .leftJoin(taskStates, eq(taskStates.taskId, tasks.id))
@@ -664,6 +701,13 @@ async function recheckEffectExecutionOnConnection(
           .limit(1)
       )[0]
     : undefined;
+  if (
+    checkPause &&
+    firstStartPayload &&
+    (preparation?.unpaused === false ||
+      (!preparation && (await runtimeEffectExecutionPaused(db, effect))))
+  )
+    return { outcome: "paused" };
   const recovery = firstStartPayload ? readFirstStartRecovery(effect.payload) : null;
   const boundFirstStart =
     firstStartPayload && preparation?.origin == null

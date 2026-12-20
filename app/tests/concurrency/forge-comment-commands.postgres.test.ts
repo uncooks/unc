@@ -18,13 +18,18 @@ import {
   agents,
   credentialAccounts,
   members,
-  projects,
+  projectGitRemotes,
   runtimes,
   users,
   projectLoops,
   workflows,
 } from "@/server/db/schema";
-import { ingestProjectWebhook } from "@/server/git/webhook-ingest";
+import { ingestForgeFixture } from "../helpers/forge-routing";
+import { repositoryCoordinates } from "@/server/git/repo-url";
+import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
+import { forgeConnectionKey } from "@/server/integrations/forge/contracts";
+import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
+import { removeGitPat, replaceGitPat } from "@/server/git/pat-lifecycle";
 import { object } from "@/server/integrations/forge/normalize";
 import { createForgeRoutingProvider } from "@/server/integrations/forge/routing-provider";
 import { createForgeOutbound } from "@/server/integrations/forge/outbox-handlers";
@@ -34,24 +39,21 @@ import { createPreparedForgeSeedLoops as createForgeSeedLoops } from "../helpers
 import { ensureRoutingProviders } from "@/server/integrations/routing/providers";
 import { getIntegrationProvider, getAuthorityKind } from "@/server/integrations/routing/registry";
 import {
-  connectForgeAutomation,
-  currentForgeConnection,
+  connectRemoteForgeAutomation,
+  remoteForgeAuthorityVersion,
 } from "@/server/integrations/forge/automation";
 import { forgeAutomationChoices } from "../helpers/forge-routing";
 import { FORGE_OWNER_RESOLVER } from "@/server/integrations/forge/routing-types";
 import { handleGithubAppWebhook } from "@/server/git/github-app/app-webhook";
 import { FAKE_GITHUB_APP_CREDENTIALS, stubFakeGithubAppEnv } from "../helpers/fake-github-app";
 import { loopRouter } from "@/server/trpc/routers/loop";
-import { deleteSecrets } from "@/server/kbs/secrets-store";
-import { processIntegrationDelivery } from "@/server/integrations/routing/processor";
+import { processStagedForgeDelivery } from "@/server/integrations/routing/processor";
 import { integrationInboxDeliveries } from "@/server/db/schema";
 import { fakeForgeClient } from "../helpers/forge-routing";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { linkedAccountsRouter } from "@/server/trpc/routers/linked-accounts";
 import { directoryRouter } from "@/server/trpc/routers/directory";
 import { removeGitlabBot } from "@/server/git/gitlab-bot/lifecycle";
-import { projectRepoSelection } from "@/server/engine/repo";
-import { putSealedSecret, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { memberRouter } from "@/server/trpc/routers/member";
 import type { TRPCContext } from "@/server/trpc/init";
 import { createTRPCContext } from "@/server/trpc/context";
@@ -94,6 +96,56 @@ describePostgres("forge comment command commit order", () => {
   let runtimeId: string;
   let client: ReturnType<typeof fakeForgeClient>;
   const restoreProviders: (() => void)[] = [];
+  type Fixture = Awaited<ReturnType<typeof seedCommentCommandProject>>;
+  function repoRef(f: Fixture = fixture) {
+    return { accountId: f.accountId, projectId: f.projectId, remoteId: f.remote.id };
+  }
+  async function connection(f: Fixture = fixture) {
+    const ref = repoRef(f);
+    const frozen = must(await prepareForgeRemoteAuthority(seed.db, ref), "exact fixture authority");
+    return {
+      ref,
+      frozen,
+      connectionKey: forgeConnectionKey(frozen.provider, frozen.config),
+      fence: {
+        ...ref,
+        expectedEpoch: frozen.activationEpoch,
+        expectedAuthorityVersion: remoteForgeAuthorityVersion(frozen),
+      },
+    };
+  }
+  async function changeRepository(
+    db: AppDb,
+    repoUrl: string,
+    forgeRepoId: string,
+    f: Fixture = fixture,
+  ) {
+    await db
+      .update(projectGitRemotes)
+      .set({
+        ...repositoryCoordinates(repoUrl),
+        forgeRepoId,
+        forgeAutomationEpoch: randomUUID(),
+      })
+      .where(eq(projectGitRemotes.id, f.remote.id));
+  }
+  async function connect(
+    db: AppDb,
+    f: Fixture,
+    choices: Awaited<ReturnType<typeof forgeAutomationChoices>>,
+  ) {
+    return connectRemoteForgeAutomation(
+      db,
+      { ...(await connection(f)).fence, ...choices },
+      f.userId,
+    );
+  }
+  async function setDefault(f: Fixture) {
+    return projectRemotesRouter
+      .createCaller(context)
+      .setForgeRoutingDefault((await connection(f)).fence);
+  }
+
   async function seedRouting(provider: "github" | "gitlab") {
     const [code] = await seed.db
       .select()
@@ -107,27 +159,23 @@ describePostgres("forge comment command commit order", () => {
       name: `Conversation ${converseWorkflowId}`,
       isCollabWorkflow: true,
     });
-    const [project] = await seed.db
-      .select()
-      .from(projects)
-      .where(eq(projects.id, fixture.projectId));
-    if (!project?.repoUrl || !project.forgeRepoId) throw new Error("Missing repository");
+    const current = await connection();
+    expect(current.frozen.provider).toBe(provider);
     await seed.db
-      .update(projects)
+      .update(projectGitRemotes)
       .set({
         forgeAutomation: {
           provider,
-          host: new URL(project.repoUrl).host,
-          repositoryId: project.forgeRepoId,
-          connectionKey:
-            provider === "github" ? `pat:${fixture.projectId}` : `gitlab_bot:${botIntegrationId}`,
+          host: current.frozen.repository.host,
+          repositoryId: current.frozen.repository.id,
+          connectionKey: current.connectionKey,
           runtimeId: fixture.runtimeId,
           implementWorkflowId: fixture.workflowId,
           converseWorkflowId,
           runAsUserId: fixture.userId,
         },
       })
-      .where(eq(projects.id, fixture.projectId));
+      .where(eq(projectGitRemotes.id, fixture.remote.id));
     await seed.db.transaction((tx) =>
       createForgeSeedLoops(provider)(tx, {
         projectId: fixture.projectId,
@@ -135,9 +183,9 @@ describePostgres("forge comment command commit order", () => {
         connection: {
           accountId: fixture.accountId,
           provider,
-          connectionKey:
-            provider === "github" ? `pat:${fixture.projectId}` : `gitlab_bot:${botIntegrationId}`,
+          connectionKey: current.connectionKey,
         },
+        remoteAuthority: current.frozen,
       }),
     );
   }
@@ -236,7 +284,7 @@ describePostgres("forge comment command commit order", () => {
         updated_at: "2026-10-20T10:03:00.000Z",
       },
     };
-    await ingestProjectWebhook(seed.db, {
+    await ingestForgeFixture(seed.db, {
       ...input,
       payload,
       payloadHash: createHash("sha256").update(JSON.stringify(payload)).digest("hex"),
@@ -244,20 +292,17 @@ describePostgres("forge comment command commit order", () => {
     return must((await seed.db.select().from(integrationInboxDeliveries))[0], "Missing edit");
   }
 
-  async function reconnectStagingProject() {
-    const current = must(
-      await currentForgeConnection(seed.db, fixture.projectId),
-      "Missing connection",
-    );
-    const saved = must(current.project.forgeAutomation, "Missing activation");
-    await connectForgeAutomation(
-      seed.db,
+  async function reconnectStagingProject(db: AppDb = seed.db) {
+    const [remote] = await seed.db
+      .select()
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.id, fixture.remote.id));
+    const saved = must(remote?.forgeAutomation, "existing exact automation");
+    return connectRemoteForgeAutomation(
+      db,
       {
-        projectId: fixture.projectId,
-        connectionKey: current.connectionKey,
-        host: current.host,
-        repositoryId: must(current.repositoryId, "Missing repository"),
-        runtimeId: must(saved.runtimeId, "Missing runtime"),
+        ...(await connection()).fence,
+        runtimeId: must(saved.runtimeId, "configured runtime"),
         implementWorkflowId: saved.implementWorkflowId,
         converseWorkflowId: saved.converseWorkflowId,
         runAsUserId: saved.runAsUserId,
@@ -267,7 +312,7 @@ describePostgres("forge comment command commit order", () => {
   }
 
   async function admitLateOriginal() {
-    await ingestProjectWebhook(
+    await ingestForgeFixture(
       seed.db,
       issueCommentInput(fixture.project, {
         id: 999,
@@ -330,28 +375,14 @@ describePostgres("forge comment command commit order", () => {
         await resume.wait;
         return { permission: "write", userId: "77" };
       });
-      const processing = processIntegrationDelivery(first.db, admitted.id);
+      const processing = processStagedForgeDelivery(first.db, admitted.id);
       const observed = Promise.allSettled([processing]);
       await Promise.race([lookup.wait, processing]);
       try {
         await assertSessionConnectionFree(first);
-        await second.db
-          .update(projects)
-          .set({
-            repoUrl: "https://github.com/other/moved",
-            forgeRepoId: "999",
-            forgeAutomationEpoch: randomUUID(),
-          })
-          .where(eq(projects.id, fixture.projectId));
+        await changeRepository(second.db, "https://github.com/other/moved", "999");
         if (reconnectDuringLookup) {
-          await second.db
-            .update(projects)
-            .set({
-              repoUrl: fixture.project.repoUrl,
-              forgeRepoId: "123",
-              forgeAutomationEpoch: randomUUID(),
-            })
-            .where(eq(projects.id, fixture.projectId));
+          await changeRepository(second.db, fixture.project.repoUrl, "123");
           await reconnectStagingProject();
         }
         expect(await env.readCommitted("SELECT * FROM integration_subjects")).toEqual([]);
@@ -364,17 +395,10 @@ describePostgres("forge comment command commit order", () => {
         reason: "forge_automation_not_configured",
       });
       expect(await env.readCommitted("SELECT * FROM integration_subjects")).toEqual([]);
-      await seed.db
-        .update(projects)
-        .set({
-          repoUrl: fixture.project.repoUrl,
-          forgeRepoId: "123",
-          forgeAutomationEpoch: randomUUID(),
-        })
-        .where(eq(projects.id, fixture.projectId));
+      await changeRepository(seed.db, fixture.project.repoUrl, "123");
       await reconnectStagingProject();
       const original = await admitLateOriginal();
-      await processIntegrationDelivery(first.db, original.id);
+      await processStagedForgeDelivery(first.db, original.id);
       const [settled] = await seed.db
         .select()
         .from(integrationInboxDeliveries)
@@ -391,18 +415,10 @@ describePostgres("forge comment command commit order", () => {
   it("staging holds destination authority through commit and reconnect invalidates its marker", async () => {
     const admitted = await admitUnknownMutation();
     const gate = holdSettlement(first, admitted.id, "followup");
-    const processing = processIntegrationDelivery(gate.db, admitted.id);
+    const processing = processStagedForgeDelivery(gate.db, admitted.id);
     const observed = Promise.allSettled([processing]);
     await Promise.race([gate.entered, processing]);
-    const changing = second.db
-      .update(projects)
-      .set({
-        repoUrl: "https://github.com/other/moved",
-        forgeRepoId: "999",
-        forgeAutomationEpoch: randomUUID(),
-      })
-      .where(eq(projects.id, fixture.projectId))
-      .then(() => undefined);
+    const changing = changeRepository(second.db, "https://github.com/other/moved", "999");
     const changed = Promise.allSettled([changing]);
     try {
       expect(await env.waitUntilBlocked(second, { operation: changing })).toContain(first.pid);
@@ -414,17 +430,10 @@ describePostgres("forge comment command commit order", () => {
     expect((await changed)[0].status).toBe("fulfilled");
     const [staged] = await seed.db.select().from(integrationSubjects);
     expect(staged?.winningContent?.stagingAuthority).toBeTruthy();
-    await seed.db
-      .update(projects)
-      .set({
-        repoUrl: fixture.project.repoUrl,
-        forgeRepoId: "123",
-        forgeAutomationEpoch: randomUUID(),
-      })
-      .where(eq(projects.id, fixture.projectId));
+    await changeRepository(seed.db, fixture.project.repoUrl, "123");
     await reconnectStagingProject();
     const original = await admitLateOriginal();
-    await processIntegrationDelivery(first.db, original.id);
+    await processStagedForgeDelivery(first.db, original.id);
     const [settled] = await seed.db
       .select()
       .from(integrationInboxDeliveries)
@@ -439,31 +448,13 @@ describePostgres("forge comment command commit order", () => {
 
   it("staged-content consumption holds activation authority until its task commits", async () => {
     const admitted = await admitUnknownMutation();
-    await processIntegrationDelivery(first.db, admitted.id);
+    await processStagedForgeDelivery(first.db, admitted.id);
     const original = await admitLateOriginal();
     const gate = holdSettlement(first, original.id, "created");
-    const processing = processIntegrationDelivery(gate.db, original.id);
+    const processing = processStagedForgeDelivery(gate.db, original.id);
     const observed = Promise.allSettled([processing]);
     await Promise.race([gate.entered, processing]);
-    const current = must(
-      await currentForgeConnection(seed.db, fixture.projectId),
-      "Missing connection",
-    );
-    const saved = must(current.project.forgeAutomation, "Missing activation");
-    const reconnecting = connectForgeAutomation(
-      second.db,
-      {
-        projectId: fixture.projectId,
-        connectionKey: current.connectionKey,
-        host: current.host,
-        repositoryId: must(current.repositoryId, "Missing repository"),
-        runtimeId: must(saved.runtimeId, "Missing runtime"),
-        implementWorkflowId: saved.implementWorkflowId,
-        converseWorkflowId: saved.converseWorkflowId,
-        runAsUserId: saved.runAsUserId,
-      },
-      fixture.userId,
-    );
+    const reconnecting = reconnectStagingProject(second.db);
     const reconnected = Promise.allSettled([reconnecting]);
     try {
       expect(await env.waitUntilBlocked(second, { operation: reconnecting })).toContain(first.pid);
@@ -520,39 +511,34 @@ describePostgres("forge comment command commit order", () => {
         suspendedAt: null,
         boundByUserId: fixture.userId,
         coverageSyncedAt: new Date().toISOString(),
+        capabilities: {
+          checkedAt: new Date().toISOString(),
+          events: ["issues", "issue_comment", "pull_request", "deployment"],
+          permissions: {
+            contents: "write",
+            workflows: "write",
+            metadata: "read",
+            issues: "read",
+            pull_requests: "read",
+            deployments: "read",
+          },
+          appPermissions: null,
+        },
       },
       coverage: [{ repoId: "123", fullName: "acme/shared", key: "acme/shared" }],
       createdBy: fixture.userId,
     });
-    for (const projectId of [fixture.projectId, other.projectId]) {
+    for (const f of [fixture, other]) {
+      await changeRepository(seed.db, repoUrl, "123", f);
       await seed.db
-        .update(projects)
-        .set({ repoUrl, forgeRepoId: "123", forgeAutomation: null })
-        .where(eq(projects.id, projectId));
-      await seed.db.transaction((tx) =>
-        deleteSecrets(tx, "project", projectId, [SECRET_NAMES.gitToken]),
-      );
+        .update(projectGitRemotes)
+        .set({ forgeAutomation: null })
+        .where(eq(projectGitRemotes.id, f.remote.id));
     }
     const choices = await forgeAutomationChoices(seed.db, fixture);
-    const current = await currentForgeConnection(seed.db, fixture.projectId);
-    if (!current) throw new Error("Missing App authority");
-    await connectForgeAutomation(
-      seed.db,
-      {
-        projectId: fixture.projectId,
-        connectionKey: current.connectionKey,
-        host: current.host,
-        repositoryId: "123",
-        ...choices,
-      },
-      fixture.userId,
-    );
+    await connect(seed.db, fixture, choices);
     const caller = loopRouter.createCaller(context);
-    await caller.setConnectionDefaultProject({
-      projectId: fixture.projectId,
-      provider: "github",
-      connectionKey: current.connectionKey,
-    });
+    await setDefault(fixture);
     const followUp = await caller.create({
       projectId: other.projectId,
       name: "Deployment for B",
@@ -585,17 +571,7 @@ describePostgres("forge comment command commit order", () => {
         ? await forgeAutomationChoices(seed.db, other)
         : null;
     if (mode === "revoked before materialization" || activatedDefault) {
-      await connectForgeAutomation(
-        seed.db,
-        {
-          projectId: other.projectId,
-          connectionKey: current.connectionKey,
-          host: current.host,
-          repositoryId: "123",
-          ...must(otherChoices, "Missing B choices"),
-        },
-        other.userId,
-      );
+      await connect(seed.db, other, must(otherChoices, "Missing B choices"));
     }
     const createWins = mode === "create before unconnected follow-up";
     let preferredCreateId: string | null = null;
@@ -663,19 +639,9 @@ describePostgres("forge comment command commit order", () => {
         0,
       );
       if (mode === "single project without loops") {
-        await seed.db
-          .update(projects)
-          .set({
-            repoUrl: "https://github.com/acme/elsewhere",
-            forgeRepoId: "456",
-          })
-          .where(eq(projects.id, fixture.projectId));
+        await changeRepository(seed.db, "https://github.com/acme/elsewhere", "456");
       } else {
-        await caller.setConnectionDefaultProject({
-          projectId: other.projectId,
-          provider: "github",
-          connectionKey: current.connectionKey,
-        });
+        await setDefault(other);
       }
       if (!mode.endsWith("loops")) {
         const bChoices = must(otherChoices, "Missing B choices");
@@ -770,7 +736,7 @@ describePostgres("forge comment command commit order", () => {
         }
         return lock(tx, input);
       });
-      const processing = processIntegrationDelivery(first.db, delivery.id);
+      const processing = processStagedForgeDelivery(first.db, delivery.id);
       void processing.catch(() => undefined);
       try {
         await Promise.race([
@@ -780,14 +746,14 @@ describePostgres("forge comment command commit order", () => {
           }),
         ]);
         await second.db
-          .update(projects)
-          .set({ forgeAutomation: null })
-          .where(eq(projects.id, other.projectId));
+          .update(projectGitRemotes)
+          .set({ forgeAutomation: null, forgeAutomationEpoch: randomUUID() })
+          .where(eq(projectGitRemotes.id, other.remote.id));
       } finally {
         release.release();
       }
       await processing;
-    } else await processIntegrationDelivery(first.db, delivery.id);
+    } else await processStagedForgeDelivery(first.db, delivery.id);
     const [settled] = await seed.db
       .select()
       .from(integrationInboxDeliveries)
@@ -839,7 +805,10 @@ describePostgres("forge comment command commit order", () => {
       vi.mocked(sendRuntimeCommand).mock.calls.filter((c) => c[1].type === "SendInput"),
     ).toEqual([]);
     const activation = (
-      await seed.db.select().from(projects).where(eq(projects.id, other.projectId))
+      await seed.db
+        .select()
+        .from(projectGitRemotes)
+        .where(eq(projectGitRemotes.id, other.remote.id))
     )[0]?.forgeAutomation;
     if (activatedDefault) expect(activation).not.toBeNull();
     else expect(activation).toBeNull();
@@ -866,17 +835,17 @@ describePostgres("forge comment command commit order", () => {
   }
   async function drain(db: AppDb = seed.db) {
     for (const item of await db.select().from(integrationInboxDeliveries))
-      if (item.status === "pending") await processIntegrationDelivery(db, item.id);
+      if (item.status === "pending") await processStagedForgeDelivery(db, item.id);
   }
   it.each(["same-delivery", "different-delivery"] as const)(
     "converges concurrent %s webhook copies before routing once",
     async (mode) => {
       const input = issueCommentInput(fixture.project, { deliveryId: "first" });
-      const gate = gateBeforeCommit(first, [], "outcome");
-      const winning = ingestProjectWebhook(gate.db, input);
+      const gate = gateBeforeCommit(first, [], "claimed");
+      const winning = ingestForgeFixture(gate.db, input);
       const observed = Promise.allSettled([winning]);
       await Promise.race([gate.entered, winning]);
-      const waiting = ingestProjectWebhook(second.db, {
+      const waiting = ingestForgeFixture(second.db, {
         ...input,
         deliveryId: mode === "same-delivery" ? "first" : "second",
       });
@@ -891,15 +860,13 @@ describePostgres("forge comment command commit order", () => {
       expect((await waitingObserved)[0].status).toBe("fulfilled");
       await drain();
       const result = await state();
-      expect(result.inbox).toHaveLength(1);
-      expect(result.deliveries).toEqual([
-        expect.objectContaining({ status: "settled", decision: "created" }),
+      expect(result.inbox).toHaveLength(mode === "same-delivery" ? 1 : 2);
+      expect(result.deliveries.filter((row) => row.decision === "created")).toEqual([
+        expect.objectContaining({ status: "settled" }),
       ]);
+      expect(result.deliveries.every((row) => row.status === "settled")).toBe(true);
       expect(result.tasks).toHaveLength(1);
       expect(result.channels).toHaveLength(1);
-      expect(result.deliveries).toEqual([
-        expect.objectContaining({ status: "settled", decision: "created" }),
-      ]);
       expect(result.receipts.every((item) => item.status === "done")).toBe(true);
     },
   );
@@ -916,18 +883,9 @@ describePostgres("forge comment command commit order", () => {
   async function botProject() {
     vi.stubEnv("GITLAB_COM_OAUTH_CLIENT_ID", "fixture-client");
     vi.stubEnv("GITLAB_COM_OAUTH_CLIENT_SECRET", "fixture-secret");
-    await seed.db
-      .update(projects)
-      .set({
-        gitProvider: "gitlab",
-        repoUrl: "https://gitlab.com/team/app",
-      })
-      .where(eq(projects.id, fixture.projectId));
-    const [project] = await seed.db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, fixture.projectId));
-    fixture.project = must(project, "GitLab project missing");
+    const repoUrl = "https://gitlab.com/team/app";
+    await changeRepository(seed.db, repoUrl, "123");
+    fixture.project = { ...fixture.project, repoUrl, gitProvider: "gitlab" };
     await seed.db.insert(credentialAccounts).values({
       id: ulid(),
       providerId: "gitlab",
@@ -969,27 +927,23 @@ describePostgres("forge comment command commit order", () => {
         });
     }
     if (kind === "pat-rotate" || kind === "pat-remove") {
-      if (kind === "pat-remove")
-        return () =>
-          db.transaction((tx) =>
-            deleteSecrets(tx, "project", fixture.projectId, [SECRET_NAMES.gitToken]),
-          );
-      const replacement = await sealTestSecret(
+      const { frozen } = await connection();
+      const anchor = frozen.anchor;
+      const pat = {
+        accountId: fixture.accountId,
+        actorUserId: fixture.userId,
+        integrationId: anchor.integrationId,
+        lifecycleRevision: anchor.lifecycleRevision,
+        accessRevision: anchor.accessRevision,
+      };
+      if (kind === "pat-remove") return () => removeGitPat(db, pat);
+      const token = await sealTestSecret(
         seed.db,
         fixture.accountId,
         "rotated-token",
-        gitTokenBinding(fixture.project.repoUrl ?? ""),
+        gitTokenBinding(frozen.repository.url),
       );
-      return () =>
-        db.transaction((tx) =>
-          putSealedSecret(tx, {
-            accountId: fixture.accountId,
-            scope: "project",
-            scopeId: fixture.projectId,
-            name: SECRET_NAMES.gitToken,
-            ...replacement,
-          }),
-        );
+      return () => replaceGitPat(db, { ...pat, token });
     }
     if (kind === "unlink")
       return () =>
@@ -1111,11 +1065,11 @@ describePostgres("forge comment command commit order", () => {
   ]);
   async function admitTarget(existing: boolean) {
     if (existing) {
-      await ingestProjectWebhook(seed.db, input());
+      await ingestForgeFixture(seed.db, input());
       await drain();
     }
     const event = input(existing ? 101 : 100);
-    await ingestProjectWebhook(seed.db, event);
+    await ingestForgeFixture(seed.db, event);
     return (await seed.db.select().from(integrationInboxDeliveries)).find(
       (item) => item.status === "pending",
     );
@@ -1141,7 +1095,7 @@ describePostgres("forge comment command commit order", () => {
         await resume.wait;
         return witness;
       };
-      const running = processIntegrationDelivery(first.db, delivery.id);
+      const running = processStagedForgeDelivery(first.db, delivery.id);
       const observed = Promise.allSettled([running]);
       await Promise.race([prepared.wait, running]);
       const deleting = remove();
@@ -1196,8 +1150,8 @@ describePostgres("forge comment command commit order", () => {
       .createHash("sha256")
       .update(JSON.stringify(two.payload))
       .digest("hex");
-    await ingestProjectWebhook(seed.db, one);
-    await ingestProjectWebhook(seed.db, two);
+    await ingestForgeFixture(seed.db, one);
+    await ingestForgeFixture(seed.db, two);
     const deliveries = await seed.db
       .select()
       .from(integrationInboxDeliveries)
@@ -1209,13 +1163,13 @@ describePostgres("forge comment command commit order", () => {
     );
     await keeper.query("BEGIN");
     await keeper.query("SELECT pg_advisory_xact_lock(46371440)");
-    const attaching = processIntegrationDelivery(
+    const attaching = processStagedForgeDelivery(
       first.db,
       must(deliveries[0], "first delivery missing").id,
     );
     const observed = Promise.allSettled([attaching]);
     await env.waitUntilBlocked(first, { operation: attaching });
-    const competing = processIntegrationDelivery(
+    const competing = processStagedForgeDelivery(
       second.db,
       must(deliveries[1], "second delivery missing").id,
     );
@@ -1258,8 +1212,6 @@ describePostgres("forge comment command commit order", () => {
   });
   it("concurrent first Connect publishes only the winning explicit defaults", async () => {
     const { forgeAutomationChoices } = await import("../helpers/forge-routing");
-    const { connectForgeAutomation, currentForgeConnection } =
-      await import("@/server/integrations/forge/automation");
     const unconfigured = await seedCommentCommandProject(seed.db, {
       accountId: fixture.accountId,
       userId: fixture.userId,
@@ -1268,15 +1220,8 @@ describePostgres("forge comment command commit order", () => {
       forgeAutomationChoices(seed.db, unconfigured),
       forgeAutomationChoices(seed.db, unconfigured),
     ]);
-    const current = await currentForgeConnection(seed.db, unconfigured.projectId);
-    if (!current?.repositoryId) throw new Error("Missing Connect authority");
-    const inputs = choices.map((choice) => ({
-      projectId: unconfigured.projectId,
-      ...choice,
-      connectionKey: current.connectionKey,
-      host: current.host,
-      repositoryId: current.repositoryId ?? "",
-    }));
+    const current = await connection(unconfigured);
+    const inputs = choices.map((choice) => ({ ...current.fence, ...choice }));
     // A holds the project while it waits on the keeper's workflow row. A rival
     // Connect must queue at the project, not be admitted FOR SHARE: two holders
     // that each UPDATE the project row afterwards deadlock.
@@ -1286,16 +1231,18 @@ describePostgres("forge comment command commit order", () => {
     await keeper.query("SELECT id FROM workflows WHERE id = $1 FOR UPDATE", [
       must(inputs[0], "First Connect input missing").implementWorkflowId,
     ]);
-    const connectingA = connectForgeAutomation(
+    const connectingA = connectRemoteForgeAutomation(
       first.db,
       must(inputs[0], "First Connect input missing"),
       fixture.userId,
     );
     const observedA = Promise.allSettled([connectingA]);
-    let observedB: Promise<PromiseSettledResult<{ configured: true }>[]> | undefined;
+    let observedB:
+      | Promise<PromiseSettledResult<Awaited<ReturnType<typeof connectRemoteForgeAutomation>>>[]>
+      | undefined;
     try {
       expect(await env.waitUntilBlocked(first, { operation: connectingA })).toContain(keeper.pid);
-      const connectingB = connectForgeAutomation(
+      const connectingB = connectRemoteForgeAutomation(
         second.db,
         must(inputs[1], "Second Connect input missing"),
         fixture.userId,
@@ -1308,13 +1255,13 @@ describePostgres("forge comment command commit order", () => {
     expect((await observedA)[0].status).toBe("fulfilled");
     const [rival] = await must(observedB, "Second Connect missing");
     if (rival?.status !== "rejected") throw new Error("Second Connect was not refused");
-    expect(String(rival.reason)).toContain("Automation is already configured");
+    expect(String(rival.reason)).toContain("Repository or automation changed");
     expect(await deadlockCount(env, [first, second])).toBe(beforeDeadlocks);
     const winning = must(inputs[0], "Winning Connect input missing");
     const [saved] = await seed.db
       .select()
-      .from(projects)
-      .where(eq(projects.id, unconfigured.projectId));
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.id, unconfigured.remote.id));
     expect(saved?.forgeAutomation).toMatchObject(
       must(choices[inputs.indexOf(winning)], "Winning choices missing"),
     );
@@ -1339,15 +1286,12 @@ describePostgres("forge comment command commit order", () => {
     "Connect refuses a %s invalidation that commits while publication waits",
     async (kind) => {
       const { forgeAutomationChoices } = await import("../helpers/forge-routing");
-      const { connectForgeAutomation, currentForgeConnection } =
-        await import("@/server/integrations/forge/automation");
       const choices = await forgeAutomationChoices(seed.db, fixture);
       await seed.db
-        .update(projects)
+        .update(projectGitRemotes)
         .set({ forgeAutomation: null })
-        .where(eq(projects.id, fixture.projectId));
-      const current = await currentForgeConnection(seed.db, fixture.projectId);
-      if (!current?.repositoryId) throw new Error("Missing Connect authority");
+        .where(eq(projectGitRemotes.id, fixture.remote.id));
+      const current = await connection();
       const before = await seed.db
         .select()
         .from(projectLoops)
@@ -1370,22 +1314,20 @@ describePostgres("forge comment command commit order", () => {
           await tx.delete(members).where(eq(members.userId, choices.runAsUserId));
         else
           await tx
-            .update(projects)
-            .set({ repoUrl: "https://github.com/o/rebound", forgeRepoId: "124" })
-            .where(eq(projects.id, fixture.projectId));
+            .update(projectGitRemotes)
+            .set({
+              ...repositoryCoordinates("https://github.com/o/rebound"),
+              forgeRepoId: "124",
+              forgeAutomationEpoch: randomUUID(),
+            })
+            .where(eq(projectGitRemotes.id, fixture.remote.id));
         held.release();
         await release.wait;
       });
       await held.wait;
-      const connecting = connectForgeAutomation(
+      const connecting = connectRemoteForgeAutomation(
         first.db,
-        {
-          projectId: fixture.projectId,
-          ...choices,
-          connectionKey: current.connectionKey,
-          host: current.host,
-          repositoryId: current.repositoryId,
-        },
+        { ...current.fence, ...choices },
         fixture.userId,
       );
       const observed = Promise.allSettled([connecting]);
@@ -1397,8 +1339,12 @@ describePostgres("forge comment command commit order", () => {
       await writer;
       expect((await observed)[0].status).toBe("rejected");
       expect(
-        (await seed.db.select().from(projects).where(eq(projects.id, fixture.projectId)))[0]
-          ?.forgeAutomation,
+        (
+          await seed.db
+            .select()
+            .from(projectGitRemotes)
+            .where(eq(projectGitRemotes.id, fixture.remote.id))
+        )[0]?.forgeAutomation,
       ).toBeNull();
       expect(
         await seed.db

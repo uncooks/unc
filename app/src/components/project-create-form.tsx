@@ -3,18 +3,11 @@ import {
   useKbsKeyPending,
   KbsKeyPendingNotice,
 } from "@/components/settings/kbs-key-pending-notice";
-import { useSealGitToken } from "@/hooks/use-seal-git-token";
 import { useRequestErrorMessage } from "@/hooks/use-request-error-message";
-import { errorText } from "@/lib/error-text";
 import type { OnboardingDraft, OnboardingDraftPatch } from "@/lib/onboarding";
-import { gitTransportTokenBinding, type SealedSecretInput } from "@/lib/sealed-secret";
-import type { ConnectionInput } from "@/server/git/select-validation-credential";
+import { type SealedSecretInput } from "@/lib/sealed-secret";
 
-import {
-  RepositoryRuntimeRequired,
-  repositorySetupError,
-  REPOSITORY_RUNTIME_REQUIRED,
-} from "@/components/repository-runtime-required";
+import { RepositoryRuntimeRequired } from "@/components/repository-runtime-required";
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { getQueryKey } from "@trpc/react-query";
@@ -40,44 +33,31 @@ import { inputErrors } from "@/lib/trpc-input-errors";
 import {
   CREDENTIAL_URL_MESSAGE,
   HTTPS_REPOSITORY_URL_MESSAGE,
-  GitTokenRow,
   RepoUrlRow,
   RepositoryCoverageStatus,
   coverageProblemText,
-  gitProviderFromUrl,
-  repositoryUrlError,
-  gitTokenRequiredError,
   strictRepositoryUrl,
   useRepositoryCoverage,
 } from "@/components/repository-fields";
-import {
-  ReconcileRetry,
-  RemoteFormFailureNotice,
-  RemoteSurfacesRetry,
-  StaleRepositoryForm,
-} from "@/components/repository-cutover";
+import { ReconcileRetry, RemoteFormFailureNotice } from "@/components/repository-form-feedback";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import {
   type ActionGuard,
-  RemoteSurfacesCheckError,
-  StaleRepositoryFormError,
   SupersededActionError,
-  isMissingProcedure,
-  useCutoverFence,
   useFormActions,
-  useRemoteSurfaces,
-} from "@/hooks/use-remote-surfaces";
+  requireCurrentAction,
+} from "@/hooks/use-form-actions";
 import {
   UNVERIFIED_REPOSITORY_MESSAGE,
   useRemoteVerification,
 } from "@/hooks/use-remote-verification";
-import { verificationFailure, writeOutcome } from "@/lib/write-outcome";
+import { verificationFailure } from "@/lib/write-outcome";
 import { readAuthoritative } from "@/lib/authoritative-read";
 
 export interface OnboardingProjectRepository {
   repoUrl: string;
   // A selected repository can have an incomplete connection after a reload.
-  connection: ConnectionInput | null;
+  connection: { kind: "pat" } | { kind: "github_app" | "gitlab_bot"; integrationId: string } | null;
   gitToken?: SealedSecretInput;
 }
 
@@ -146,7 +126,6 @@ const SLUG_TOO_LONG_MESSAGE = `Slug must be at most ${String(PROJECT_SLUG_MAX)} 
 export const UNCONFIRMED_PROJECT_MESSAGE =
   "Couldn't confirm the project was created. Check the project list before trying again.";
 const UNCONFIRMED_ONBOARDING_PROJECT_MESSAGE = "Couldn't confirm the project was created.";
-const PATH_CHANGED_MESSAGE = "Repository setup changed. Review the form and create again.";
 
 function normalizeSlug(slug: string): string {
   return slug.trim().toLowerCase().replace(/\s+/g, "-");
@@ -206,7 +185,6 @@ export function ProjectCreateForm({
   const kbsKeyPending = useKbsKeyPending(accountId);
   const utils = trpc.useUtils();
   const queryClient = useQueryClient();
-  const probeRepo = trpc.project.probeRepository.useMutation();
   async function projectCreated(p: { id: string; slug: string } | null | undefined) {
     if (!p) return;
     await Promise.all([
@@ -217,22 +195,6 @@ export function ProjectCreateForm({
     if (onboarding) setCreated(true);
     onCreated?.({ id: p.id, slug: p.slug });
   }
-  const createProject = trpc.project.createForAccount.useMutation({ onSuccess: projectCreated });
-
-  async function create(input: Parameters<typeof createProject.mutateAsync>[0]) {
-    onCreatingChange?.(true);
-    try {
-      if (onboarding) {
-        // The staged token belongs to the page, not the mutation cache.
-        await projectCreated(await utils.client.project.createForAccount.mutate(input));
-      } else {
-        await createProject.mutateAsync(input);
-      }
-    } finally {
-      onCreatingChange?.(false);
-    }
-  }
-
   const [connectRepository, setConnectRepository] = useState(true);
   const [playbookIds, setPlaybookIds] = useState<string[]>(
     onboarding?.initialDraft.playbookIds ?? [],
@@ -245,31 +207,13 @@ export function ProjectCreateForm({
   const [slugTouched, setSlugTouched] = useState(false);
   const [description, setDescription] = useState(onboarding?.initialDraft.description ?? "");
   const [repoUrl, setRepoUrl] = useState("");
-  const [gitToken, setGitToken] = useState("");
   const [created, setCreated] = useState(false);
   const hasRepository = onboarding ? repository !== null : connectRepository;
   const safeRepoUrl = onboarding ? (repository?.repoUrl ?? "") : repoUrl.trim();
-  // Follow a served-contract change without replacing the local Project draft.
-  // In-flight actions retain the fence for the path that started them.
-  const remoteSurfaces = useRemoteSurfaces();
-  const liveRemotes = remoteSurfaces.surfaces?.remotes;
-  const [openedRemotes, setOpenedRemotes] = useState<boolean | undefined>(liveRemotes);
-  const [pathChanged, setPathChanged] = useState(false);
-  if (openedRemotes === undefined && liveRemotes !== undefined) setOpenedRemotes(liveRemotes);
-  const fence = useCutoverFence("remotes", openedRemotes);
-  if (fence.stale && liveRemotes !== undefined && liveRemotes !== openedRemotes) {
-    setOpenedRemotes(liveRemotes);
-    setPathChanged(true);
-  }
-  const remotesPath = openedRemotes === true;
-  const pathUnresolved = openedRemotes === undefined;
   const verification = useRemoteVerification(accountId);
   const [unconfirmed, setUnconfirmed] = useState(false);
-  /** The served contract could not be read before a request, so that request was not sent. */
-  const [checkFailed, setCheckFailed] = useState(false);
   const trimmedRepoUrl = repoUrl.trim();
-  const strict =
-    !onboarding && remotesPath && trimmedRepoUrl ? strictRepositoryUrl(trimmedRepoUrl) : null;
+  const strict = !onboarding && trimmedRepoUrl ? strictRepositoryUrl(trimmedRepoUrl) : null;
   const typedRepoUrl = useDebouncedValue(trimmedRepoUrl, 400);
   // A credential is refused at once; any other shape once typing stops.
   const strictError =
@@ -288,17 +232,14 @@ export function ProjectCreateForm({
   const runtimeRequired = !onboarding && connectRepository && runtime.data?.connected === false;
   const coverage = useRepositoryCoverage({
     accountId,
-    repoUrl: remotesPath ? (strict?.url ?? "") : safeRepoUrl,
-    enabled: !onboarding && connectRepository && !pathUnresolved,
-    path: remotesPath ? "remotes" : "legacy",
+    repoUrl: strict?.url ?? "",
+    enabled: !onboarding && connectRepository,
     deniedAt: verification.deniedAt,
   });
   const coverageReady = !!strict?.url && coverage.ready && coverage.settledFor === strict.url;
   const connection = repository?.connection;
-  // A repository saved on the legacy path may not pass the remotes contract's
-  // stricter URL rules; it is never rewritten, only sent back to Git.
   const savedUrlError =
-    onboarding && remotesPath && safeRepoUrl ? strictRepositoryUrl(safeRepoUrl).error : undefined;
+    onboarding && safeRepoUrl ? strictRepositoryUrl(safeRepoUrl).error : undefined;
   const repositoryAttention =
     onboarding && repository && !created
       ? !safeRepoUrl ||
@@ -344,7 +285,7 @@ export function ProjectCreateForm({
     return () => {
       clearTimeout(t);
     };
-  }, [draftKey, slugTooLong, composedRevision, openedRemotes]);
+  }, [draftKey, slugTooLong, composedRevision]);
   /**
    * Onboarding: resolves to the revision the flush saved, or null when it was
    * refused. A submit's flush carries the submit's `current`, so a Skip or an
@@ -356,17 +297,10 @@ export function ProjectCreateForm({
       draftTimer.current = null;
     }
     if (!onboarding) return undefined;
-    // A refused capability check saves nothing. Keep that patch dirty so
-    // autosave on the new contract still carries the original form revision.
     const saved = await onboarding.saveDraft(
       draft,
       composedRevision,
-      current
-        ? {
-            current,
-            check: () => fence.ensure(current),
-          }
-        : undefined,
+      current ? { current } : undefined,
     );
     if (saved != null) queuedDraft.current = draftKey;
     return saved;
@@ -405,13 +339,8 @@ export function ProjectCreateForm({
   // eslint-disable-next-line @typescript-eslint/no-restricted-types -- caught values are formatted by requestErrorMessage.
   const fail = (error: unknown, format?: (error: unknown) => string) => {
     // The form already shows the switch: it follows the new contract or remounts.
-    if (error instanceof StaleRepositoryFormError) return;
     // The user left or replaced the action before anything was sent.
     if (error instanceof SupersededActionError) return;
-    if (error instanceof RemoteSurfacesCheckError) {
-      setCheckFailed(true);
-      return;
-    }
     const refused = inputErrors(error);
     const next: Partial<Record<ProjectField, string>> = {};
     const slugRefusal = refused.slug ?? refused["draft.slug"];
@@ -423,8 +352,6 @@ export function ProjectCreateForm({
     if (Object.keys(next).length) setFieldErrors(next);
     else showError(error, format);
   };
-
-  const sealGitToken = useSealGitToken(accountId);
 
   async function remotesCreated(p: { id: string; slug: string }) {
     await Promise.all([
@@ -493,7 +420,7 @@ export function ProjectCreateForm({
         verification.setFailure({ kind: "runtime" });
         return;
       }
-      await fence.ensure(current);
+      requireCurrentAction(current);
       try {
         preview = await utils.client.projectRemotes.probe.mutate({ accountId, repoUrl: url });
       } catch (error) {
@@ -502,7 +429,7 @@ export function ProjectCreateForm({
         return;
       }
     }
-    await fence.ensure(current);
+    requireCurrentAction(current);
     onCreatingChange?.(true);
     try {
       const created = await utils.client.projectRemotes.createForAccount.mutate({
@@ -549,7 +476,7 @@ export function ProjectCreateForm({
     try {
       let preview;
       if (url) {
-        await fence.ensure(current);
+        requireCurrentAction(current);
         preview = await utils.client.projectRemotes.probeOnboarding.mutate({
           accountId,
           repoUrl: url,
@@ -558,7 +485,7 @@ export function ProjectCreateForm({
           ...(gitToken ? { gitToken } : {}),
         });
       }
-      await fence.ensure(current);
+      requireCurrentAction(current);
       createSent = true;
       const p = await utils.client.projectRemotes.createOnboarding.mutate({
         accountId,
@@ -576,12 +503,6 @@ export function ProjectCreateForm({
     } catch (error) {
       // The user left before anything was sent.
       if (error instanceof SupersededActionError) return;
-      // The check stopped the create before it was sent: nothing is uncertain.
-      if (error instanceof RemoteSurfacesCheckError) {
-        setCheckFailed(true);
-        return;
-      }
-      if (isMissingProcedure(error)) void utils.remoteCutover.surfaces.invalidate();
       const verdict = verificationFailure(error);
       if (createSent && verdict.kind === "uncertain") {
         // Setup may have completed: the create stays pending until a status
@@ -593,7 +514,6 @@ export function ProjectCreateForm({
       // navigates to the project, and a status read that already shows setup
       // complete would send it home first.
       void setup.refresh();
-      if (error instanceof StaleRepositoryFormError) return;
       if (verdict.kind === "runtime") verification.setFailure({ kind: "runtime" });
       else if (verdict.kind === "uncertain")
         verification.setFailure({ kind: "message", message: UNVERIFIED_REPOSITORY_MESSAGE });
@@ -604,15 +524,8 @@ export function ProjectCreateForm({
   }
 
   async function handleCreate(current: () => boolean): Promise<void> {
-    if (pathUnresolved) return;
     verification.clear();
     setUnconfirmed(false);
-    setCheckFailed(false);
-    if (!onboarding && remotesPath) {
-      if (description.length > PROJECT_DESCRIPTION_MAX || slugTooLong) return;
-      await createOnRemotes(current);
-      return;
-    }
     if (
       created ||
       repositoryAttention ||
@@ -620,138 +533,16 @@ export function ProjectCreateForm({
       slugTooLong
     )
       return;
+    if (!onboarding) {
+      await createOnRemotes(current);
+      return;
+    }
     const flushed = await persistDraft(current);
-    if (onboarding && (flushed === null || flushed === undefined)) {
-      // Newer progress or another step owns the draft now: nothing is sent.
+    if (flushed == null) {
       void onboarding.refresh();
       return;
     }
-    if (onboarding && remotesPath && typeof flushed === "number") {
-      await createOnboardingOnRemotes(onboarding, flushed, current);
-      return;
-    }
-    // A first-run create is bound to the revision its own flush saved, never a
-    // later one another tab or step wrote.
-    const intent = typeof flushed === "number" ? { revision: flushed } : undefined;
-    let createSent = false;
-    const send = async (input: Parameters<typeof createProject.mutateAsync>[0]) => {
-      await fence.ensure(current);
-      createSent = true;
-      await create(input);
-    };
-    // eslint-disable-next-line @typescript-eslint/no-restricted-types -- caught values are formatted by requestErrorMessage.
-    const settleFailure = async (error: unknown, format: (failure: unknown) => string) => {
-      if (error instanceof SupersededActionError) return;
-      if (createSent && writeOutcome(error).kind === "uncertain") {
-        // The create may have committed: read before Create is offered again.
-        await reconcileCreate();
-        return;
-      }
-      if (onboarding) {
-        if (isMissingProcedure(error)) void utils.remoteCutover.surfaces.invalidate();
-        void onboarding.refresh();
-      }
-      fail(error, format);
-    };
-    if (!hasRepository) {
-      if (!slug.trim()) {
-        setFieldErrors({ slug: "Slug is required" });
-        return;
-      }
-      try {
-        await send({
-          accountId,
-          slug: slug.trim().toLowerCase().replace(/\s+/g, "-"),
-          description,
-          memoryEnabled,
-          playbookIds,
-          defaultKinds,
-          onboarding: intent,
-        });
-      } catch (error) {
-        await settleFailure(error, (failure) => errorText(failure, "Could not create project"));
-      }
-      return;
-    }
-    if (runtimeRequired) {
-      toast.error(REPOSITORY_RUNTIME_REQUIRED);
-      return;
-    }
-    if (!slug.trim() || !safeRepoUrl) {
-      setFieldErrors({
-        ...(!slug.trim() && { slug: "Slug is required" }),
-        ...(!safeRepoUrl && { repoUrl: "Repository URL is required" }),
-      });
-      return;
-    }
-    // The URL is judged before its credential, as the server does: a URL that names
-    // no repository has no coverage, which is not a reason to ask for a token.
-    const urlError = onboarding ? null : repositoryUrlError(safeRepoUrl);
-    if (urlError) {
-      setFieldErrors({ repoUrl: urlError });
-      return;
-    }
-    const tokenError = onboarding ? null : gitTokenRequiredError(gitToken.trim(), coverage);
-    if (tokenError) {
-      setFieldErrors({ gitToken: tokenError });
-      return;
-    }
-    if (!onboarding && gitToken.trim()) {
-      // Sealing binds the token to the repository's origin; a URL it cannot bind
-      // (another scheme, embedded credentials, a fragment) is the URL's error.
-      try {
-        gitTransportTokenBinding(safeRepoUrl);
-      } catch (error) {
-        setFieldErrors({ repoUrl: errorText(error, "Invalid repository URL") });
-        return;
-      }
-    }
-    try {
-      // Each request seals its own envelope before the capability check, so the
-      // check is the last await before the request is sent.
-      const probeToken = onboarding
-        ? repository?.gitToken
-        : await sealGitToken(gitToken, safeRepoUrl);
-      await fence.ensure(current);
-      // The project starts on the remote's default branch; Settings can change it.
-      const result = onboarding
-        ? await utils.client.project.probeRepository.mutate({
-            accountId,
-            repoUrl: safeRepoUrl,
-            gitToken: probeToken,
-            connection: connection ?? undefined,
-          })
-        : await probeRepo.mutateAsync({
-            accountId,
-            repoUrl: safeRepoUrl,
-            gitToken: probeToken,
-            connection: undefined,
-          });
-      const createToken = onboarding
-        ? repository?.gitToken
-        : await sealGitToken(gitToken, safeRepoUrl);
-      await send({
-        accountId,
-        slug: slug.trim().toLowerCase().replace(/\s+/g, "-"),
-        repoUrl: safeRepoUrl,
-        defaultBranch: result.defaultBranch,
-        gitProvider: result.gitProvider,
-        gitToken: createToken,
-        description,
-        connection: onboarding ? (connection ?? undefined) : undefined,
-        memoryEnabled,
-        playbookIds,
-        defaultKinds,
-        onboarding: intent,
-      });
-      setGitToken("");
-    } catch (error) {
-      await settleFailure(error, (failure) =>
-        failure instanceof Error
-          ? repositorySetupError(failure, "Could not seal git token")
-          : errorText(failure, "Could not seal git token"),
-      );
-    }
+    await createOnboardingOnRemotes(onboarding, flushed, current);
   }
 
   function submit(e: React.SyntheticEvent<HTMLFormElement>): void {
@@ -926,8 +717,6 @@ export function ProjectCreateForm({
   );
 
   if (kbsKeyPending) return <KbsKeyPendingNotice />;
-  if (!onboarding && fence.stale)
-    return <StaleRepositoryForm onClose={onCancel ? cancel : undefined} />;
   return (
     <form onSubmit={submit} className="settings-col flex flex-col">
       <CreateField label="Slug" htmlFor="proj-slug" description="Lowercase, [a-z0-9-]">
@@ -960,7 +749,7 @@ export function ProjectCreateForm({
                 disabled={pending}
                 error={fieldErrors.repoUrl ?? strictError}
                 status={
-                  remotesPath && !strictError ? (
+                  !strictError ? (
                     <RepositoryCoverageStatus
                       coverage={coverage}
                       onOpenIntegrations={onOpenIntegrations}
@@ -969,21 +758,6 @@ export function ProjectCreateForm({
                   ) : undefined
                 }
               />
-              {pathUnresolved || remotesPath ? null : (
-                <GitTokenRow
-                  id="proj-token"
-                  testId="new-project-token"
-                  value={gitToken}
-                  onChange={(next) => {
-                    setGitToken(next);
-                    clearFieldErrors("gitToken");
-                  }}
-                  provider={gitProviderFromUrl(repoUrl)}
-                  coveredBy={coverage.coveredBy}
-                  disabled={pending}
-                  error={fieldErrors.gitToken ?? null}
-                />
-              )}
             </>
           ) : null}
         </>
@@ -1004,11 +778,6 @@ export function ProjectCreateForm({
       {repositoryAttention ? (
         <SettingsAttentionCallout>{repositoryAttention}</SettingsAttentionCallout>
       ) : null}
-      {pathChanged ? (
-        <SettingsAttentionCallout className="mt-4" data-testid="new-project-path-changed">
-          {PATH_CHANGED_MESSAGE}
-        </SettingsAttentionCallout>
-      ) : null}
       {unconfirmed ? (
         <SettingsAttentionCallout className="mt-4" data-testid="new-project-unconfirmed">
           {onboarding ? UNCONFIRMED_ONBOARDING_PROJECT_MESSAGE : UNCONFIRMED_PROJECT_MESSAGE}
@@ -1021,15 +790,6 @@ export function ProjectCreateForm({
             pending={pending}
             testId="new-project-reconcile-failed"
           />
-        </div>
-      ) : null}
-      {remoteSurfaces.error && pathUnresolved ? (
-        <div className="mt-4">
-          <RemoteSurfacesRetry onRetry={remoteSurfaces.retry} />
-        </div>
-      ) : checkFailed ? (
-        <div className="mt-4" data-testid="new-project-check-failed">
-          <RemoteSurfacesRetry onRetry={startCreate} />
         </div>
       ) : null}
       {/* Back rides the left slot — the same slot the workflow and role forms
@@ -1046,8 +806,7 @@ export function ProjectCreateForm({
           runtimeRequired ||
           !!repositoryAttention ||
           description.length > PROJECT_DESCRIPTION_MAX ||
-          pathUnresolved ||
-          (!onboarding && remotesPath && connectRepository && !coverageReady)
+          (!onboarding && connectRepository && !coverageReady)
         }
         submitTestId="new-project-save"
       >

@@ -32,7 +32,8 @@ export const remoteInbox = (id: SQL) => sql`(SELECT id=${id}
 
 export const remoteInboxIds = (source: SQL) => sql`
   WITH sample AS MATERIALIZED (
-    SELECT id,access_target#>>'{frozen,mode}' AS mode FROM integration_inbox LIMIT 100)
+    SELECT id,access_target#>>'{frozen,mode}' AS mode FROM integration_inbox
+    WHERE id >= (SELECT inbox_id FROM ${source} ORDER BY inbox_id LIMIT 1) ORDER BY id LIMIT (SELECT 100))
   SELECT inbox_id FROM ${source} s WHERE CASE WHEN ${completeChild(sql`sample`)}
     THEN s.inbox_id IN (SELECT id FROM sample WHERE mode='remote_ingress')
     ELSE ${remoteInbox(sql`s.inbox_id`)}
@@ -61,7 +62,12 @@ export function stagedRepairPage(source: {
   const key = source.key && sql.identifier(source.key);
   const type = source.key === "sequence" ? sql`bigint` : sql`timestamptz`;
   const order = key ? sql`${key}, id` : sql`id`;
-  const firstRange = source.key === "sequence" ? sql` AND ${stagedMailRange()}` : sql.empty();
+  const firstRange =
+    source.key === "sequence"
+      ? sql` AND ${stagedMailRange()}`
+      : !key
+        ? sql` AND id >= (select '00000000-0000-0000-0000-000000000000'::uuid)`
+        : sql.empty();
   // Use runtime bounds and a shared runtime limit so the planner costs
   // ordered startup rather than sorting a whole estimated short range.
   const bound = (p: Position) =>

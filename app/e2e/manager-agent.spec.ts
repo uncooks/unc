@@ -6,7 +6,6 @@ import { openQuickCreate, revealRowControl } from "./helpers/sidebar";
 import { createE2eMcpClient } from "./helpers/mcp";
 import { gateCommandProcedure, REFUSAL_MESSAGE } from "./helpers/command-outbox";
 import { renderedAbandonActionCredentials } from "./helpers/task-action";
-import { sealForAccount } from "./helpers/sealed-secrets";
 
 test.describe("Manager conversational tasks", () => {
   test.describe.configure({ timeout: 120_000 });
@@ -314,19 +313,17 @@ test.describe("Manager conversational tasks", () => {
     page,
     baseURL,
   }, info) => {
-    const project = await fixture.client.project.createForAccount.mutate({
+    const project = await fixture.client.e2e.seedRepositoryProject.mutate({
       accountId: fixture.user.organizationId,
       slug: `mobile-manager-${Date.now()}`,
-      repoUrl: "https://github.com/torvalds/linux",
-      defaultBranch: "master",
-      gitProvider: "github",
-      gitToken: await sealForAccount(
-        fixture.client,
-        fixture.user.organizationId,
-        "test-placeholder-token",
-      ),
+      repo: {
+        repoUrl: "https://github.com/torvalds/linux",
+        defaultBranch: "master",
+        gitProvider: "github",
+        forgeRepoId: "1",
+        gitToken: "test-placeholder-token",
+      },
     });
-    if (!project) throw new Error("project missing");
     const onboardingTasks = await fixture.client.task.list.query({
       projectId: project.id,
       kinds: ["manager"],
@@ -538,11 +535,10 @@ test.describe("Manager conversational tasks", () => {
     page,
     baseURL,
   }) => {
-    const project = await fixture.client.project.createForAccount.mutate({
+    const project = await fixture.client.projectRemotes.createForAccount.mutate({
       accountId: fixture.user.organizationId,
       slug: `onboarding-${Date.now()}`,
     });
-    if (!project) throw new Error("project missing");
     const onboarding = await fixture.client.task.list.query({
       projectId: project.id,
       kinds: ["manager"],
@@ -591,12 +587,11 @@ test.describe("Manager conversational tasks", () => {
   });
 
   test("a memory-off project starts without memory onboarding", async () => {
-    const project = await fixture.client.project.createForAccount.mutate({
+    const project = await fixture.client.projectRemotes.createForAccount.mutate({
       accountId: fixture.user.organizationId,
       slug: `memory-off-${Date.now()}`,
       memoryEnabled: false,
     });
-    if (!project) throw new Error("project missing");
     const onboarding = await fixture.client.task.list.query({
       projectId: project.id,
       kinds: ["manager"],

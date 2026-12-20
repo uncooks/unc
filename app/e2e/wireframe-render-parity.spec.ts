@@ -449,11 +449,10 @@ test("saved viewer and private capture render exact revisions pixel-for-pixel", 
     origin,
     cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; "),
   );
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: seed.organizationId,
     slug: `wireframe-parity-${suffix}`,
   });
-  if (!project) throw new Error("Missing project");
   const role = await client.role.create.mutate({
     projectId: project.id,
     name: "parity-renderer",

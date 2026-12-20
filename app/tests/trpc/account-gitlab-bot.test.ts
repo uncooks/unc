@@ -1,13 +1,13 @@
 import * as userSignals from "@/server/engine/user-signals";
 import { randomUUID } from "node:crypto";
 import { users, workflows } from "@/server/db/schema";
-import { scaffoldTask } from "../helpers/fixtures";
+import { attachFixtureRepository, scaffoldTask } from "../helpers/fixtures";
 import { forgeAutomationChoices } from "../helpers/forge-routing";
 import { projectLoops } from "@/server/db/schema";
 import { reconcileIntegrationLoopSeeds } from "@/server/integrations/routing/loop-seeds";
 import { and, eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createGitlabBotChangeConsumerJob } from "@/server/scheduler/due-work-jobs";
+import { createRemoteHookChangeConsumerJob } from "@/server/git/remote-hook-jobs";
 import { registerDueWorkPoll } from "@/server/scheduler/due-work-poke";
 import { createTRPCClient, httpLink } from "@trpc/client";
 import { fetchRequestHandler } from "@trpc/server/adapters/fetch";
@@ -23,10 +23,12 @@ import {
   integrationChangeEvents,
   members,
   projects,
-  projectWebhookReconciles,
+  projectGitRemotes,
+  projectHookReconciles,
   secrets,
 } from "@/server/db/schema";
 import { setGitlabHostOpsForTests } from "@/server/git/gitlab-bot/host-ops";
+import { changedRemotes } from "@/server/integrations/change-events";
 import { refreshGitlabBot } from "@/server/git/gitlab-bot/lifecycle";
 import * as commands from "@/server/runtime/commands";
 import {
@@ -91,20 +93,23 @@ async function create(
   });
 }
 
-/** A stored GitLab project with a resolved GitLab project id unless `forgeRepoId` is null. */
-async function seedProject(
-  id: string,
-  repoUrl = `https://${HOST}/team/app`,
-  forgeRepoId: string | null = `id-${id}`,
+async function seedProject(id: string, repoUrl = `https://${HOST}/team/app`, forgeRepoId = "7") {
+  await db.insert(projects).values({ id, slug: id, accountId });
+  return attachFixtureRepository(db, { accountId, projectId: id }, { repoUrl, forgeRepoId });
+}
+
+async function connect(
+  repository: { projectId: string; remoteId: string },
+  choices: Awaited<ReturnType<typeof forgeAutomationChoices>>,
 ) {
-  await db.insert(projects).values({
-    id,
-    slug: id,
-    accountId,
-    repoUrl,
-    defaultBranch: "main",
-    gitProvider: "gitlab",
-    forgeRepoId,
+  const ref = { accountId, ...repository };
+  const { status } = await caller.projectRemotes.forgeAutomation(ref);
+  if (!status.authorityVersion) throw new Error("Missing exact automation authority");
+  await caller.projectRemotes.connectForgeAutomation({
+    ...ref,
+    expectedEpoch: status.epoch,
+    expectedAuthorityVersion: status.authorityVersion,
+    ...choices,
   });
 }
 
@@ -260,10 +265,20 @@ describe("accountGitlabBot.create", () => {
   });
 
   it("wakes the change consumer, whose claim consumes the bound event and then idles", async () => {
-    const job = createGitlabBotChangeConsumerJob(db);
+    const covered = await seedProject("covered");
+    const sibling = await attachFixtureRepository(
+      db,
+      { accountId, projectId: covered.projectId },
+      { repoUrl: `https://${HOST}/uncovered/app`, forgeRepoId: "8", name: "sibling" },
+    );
+    const job = createRemoteHookChangeConsumerJob();
     expect(await job.claim(db, { limit: 1 })).toEqual({ worked: false });
     const resume = vi.fn();
-    const stop = registerDueWorkPoll("gitlab-bot-change-consumer", () => Promise.resolve(), resume);
+    const stop = registerDueWorkPoll(
+      "remote-hook-change-consumer",
+      () => Promise.resolve(),
+      resume,
+    );
     try {
       await create();
       expect(resume).toHaveBeenCalled();
@@ -272,6 +287,10 @@ describe("accountGitlabBot.create", () => {
     }
     expect(await job.claim(db, { limit: 1 })).toEqual({ worked: true });
     expect(await job.claim(db, { limit: 1 })).toEqual({ worked: false });
+    const reconciles = await db.select().from(projectHookReconciles);
+    expect(reconciles.map(({ remoteId }) => remoteId)).toEqual([covered.id]);
+    expect(reconciles[0]?.dueAt).toBeInstanceOf(Date);
+    expect(sibling.id).not.toBe(covered.id);
   });
 
   it("refuses a duplicate bot on the same host", async () => {
@@ -399,66 +418,79 @@ describe("accountGitlabBot.create", () => {
 
 describe("accountGitlabBot.refresh", () => {
   it.each(["repository removal", "permission change"] as const)(
-    "seed semantics: stable real GitLab refreshes stay clean until a %s",
+    "stable refreshes keep seeds settled; a %s suspends only the affected attachment",
     async (change) => {
       const initialMemberships = [
-        { kind: "project" as const, path: "team/one", accessLevel: 40, projectId: "7" },
-        { kind: "project" as const, path: "team/two", accessLevel: 40, projectId: "8" },
+        {
+          kind: "project" as const,
+          path: "team/one",
+          accessLevel: 40,
+          projectId: "7",
+          membershipExpiresAt: null,
+        },
+        {
+          kind: "project" as const,
+          path: "team/two",
+          accessLevel: 40,
+          projectId: "8",
+          membershipExpiresAt: null,
+        },
       ];
-      fake.user = fakeBotUser({ memberships: initialMemberships });
+      fake.canPush = true;
+      fake.user = fakeBotUser({ memberships: [...initialMemberships] });
       const { integrationId } = await create();
       const [owner] = await db.select().from(members).where(eq(members.organizationId, accountId));
       if (!owner) throw new Error("missing owner");
       const targets = [];
       for (const membership of initialMemberships) {
-        const target = await scaffoldTask(db, { accountId, userId: owner.userId });
-        await db
-          .update(projects)
-          .set({
+        const fixture = await scaffoldTask(db, {
+          accountId,
+          userId: owner.userId,
+          repository: {
             repoUrl: `https://${HOST}/${membership.path}`,
-            gitProvider: "gitlab",
             forgeRepoId: membership.projectId,
-          })
-          .where(eq(projects.id, target.projectId));
-        const choices = await forgeAutomationChoices(db, target);
-        await caller.project.connectForgeAutomation({
-          projectId: target.projectId,
-          connectionKey: `gitlab_bot:${integrationId}`,
-          host: HOST,
-          repositoryId: membership.projectId,
-          ...choices,
+          },
         });
-        targets.push(target);
+        const [remote] = await db
+          .select({ id: projectGitRemotes.id })
+          .from(projectGitRemotes)
+          .where(eq(projectGitRemotes.projectId, fixture.projectId));
+        if (!remote) throw new Error("missing attachment");
+        const ref = { accountId, projectId: fixture.projectId, remoteId: remote.id };
+        await connect(ref, await forgeAutomationChoices(db, fixture));
+        targets.push(ref);
       }
-      const pending = async () =>
-        (
-          await db
-            .selectDistinct({ projectId: integrationLoopSeedDemands.projectId })
-            .from(integrationLoopSeedDemands)
-        )
-          .map((row) => row.projectId)
-          .sort();
-      expect(await db.select().from(integrationLoopSeedStates)).toHaveLength(2);
-      expect(await pending()).toEqual([]);
+      const [one, two] = targets;
+      if (!one || !two) throw new Error("missing targets");
+      const states = await db
+        .select()
+        .from(integrationLoopSeedStates)
+        .orderBy(integrationLoopSeedStates.projectId);
+      expect(states).toHaveLength(2);
       for (let refresh = 0; refresh < 2; refresh++) {
         fake.user.memberships.reverse();
-        const outcome = await caller.accountGitlabBot.refresh({ integrationId });
-        expect(outcome.changed).toBe(false);
-        expect(await pending()).toEqual([]);
-        expect(await reconcileIntegrationLoopSeeds(db)).toEqual({ attempted: 0, failed: 0 });
+        expect((await caller.accountGitlabBot.refresh({ integrationId })).changed).toBe(false);
+        expect(await db.select().from(integrationLoopSeedDemands)).toEqual([]);
+        expect(await reconcileIntegrationLoopSeeds(db, { mode: "remote-forge" })).toEqual({
+          attempted: 0,
+          failed: 0,
+        });
+        expect(
+          await db
+            .select()
+            .from(integrationLoopSeedStates)
+            .orderBy(integrationLoopSeedStates.projectId),
+        ).toEqual(states);
       }
-      const firstMembership = initialMemberships.find((membership) => membership.projectId === "7");
-      if (!firstMembership || !targets[0]) throw new Error("missing target");
       fake.user.memberships =
         change === "repository removal"
-          ? [firstMembership]
+          ? initialMemberships.filter((membership) => membership.projectId === "7")
           : initialMemberships.map((membership) =>
-              membership.projectId === "8" ? { ...membership, accessLevel: 30 } : membership,
+              membership.projectId === "8" ? { ...membership, accessLevel: 20 } : membership,
             );
       expect((await caller.accountGitlabBot.refresh({ integrationId })).changed).toBe(true);
-      const second = targets[1];
-      if (!second) throw new Error("missing second target");
-      expect(await pending()).toEqual([second.projectId]);
+      expect((await caller.projectRemotes.forgeAutomation(one)).status.state).toBe("configured");
+      expect((await caller.projectRemotes.forgeAutomation(two)).status.state).toBe("suspended");
     },
   );
 
@@ -534,40 +566,52 @@ describe("accountGitlabBot.refresh", () => {
     expect(row?.config).toMatchObject({ refreshSeq: 2 });
   });
 
-  it("a revision bump clears the bot's hook denials and arms their reconciles in the same write", async () => {
+  it("a revision bump re-arms exact registrar denial evidence without touching an uncovered sibling", async () => {
     const { integrationId } = await create();
-    await seedProject("p-denied");
-    await seedProject("p-other", `https://${HOST}/team/other`);
+    const job = createRemoteHookChangeConsumerJob();
+    expect(await job.claim(db, { limit: 1 })).toEqual({ worked: true });
+    const covered = await seedProject("p-denied");
+    const sibling = await attachFixtureRepository(
+      db,
+      { accountId, projectId: covered.projectId },
+      { repoUrl: `https://${HOST}/outside/app`, forgeRepoId: "8", name: "sibling" },
+    );
+    const denial = { integrationId, lifecycleRevision: 0 };
     await db
-      .update(projects)
-      .set({ webhookBotDenied: { integrationId, lifecycleRevision: 0 } })
-      .where(eq(projects.id, "p-denied"));
+      .update(projectGitRemotes)
+      .set({ webhookBotDenied: denial })
+      .where(eq(projectGitRemotes.id, covered.id));
     await db
-      .update(projects)
+      .update(projectGitRemotes)
       .set({ webhookBotDenied: { integrationId: "another-bot", lifecycleRevision: 0 } })
-      .where(eq(projects.id, "p-other"));
+      .where(eq(projectGitRemotes.id, sibling.id));
     fake.user = fakeBotUser({ memberships: [{ kind: "group", path: "team", accessLevel: 40 }] });
-    await caller.accountGitlabBot.refresh({ integrationId });
-    const rows = await db
-      .select({ id: projects.id, denied: projects.webhookBotDenied })
-      .from(projects)
-      .orderBy(projects.id);
-    expect(rows).toEqual([
-      { id: "p-denied", denied: null },
-      { id: "p-other", denied: { integrationId: "another-bot", lifecycleRevision: 0 } },
-    ]);
-    const armed = await db.select().from(projectWebhookReconciles);
-    expect(armed.map((row) => row.projectId)).toEqual(["p-denied"]);
-    expect(armed[0]?.dueAt).not.toBeNull();
+    await expect(caller.accountGitlabBot.refresh({ integrationId })).resolves.toMatchObject({
+      changed: true,
+    });
+    expect((await botRows())[0]?.lifecycleRevision).toBe(1);
+    expect(await db.select().from(projectHookReconciles)).toEqual([]);
+    expect(await job.claim(db, { limit: 1 })).toEqual({ worked: true });
+    const reconciles = await db.select().from(projectHookReconciles);
+    expect(reconciles.map(({ remoteId }) => remoteId)).toEqual([covered.id]);
+    expect(reconciles[0]?.dueAt).toBeInstanceOf(Date);
+    const evidence = await db
+      .select()
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.id, covered.id));
+    expect(evidence[0]?.webhookBotDenied).toEqual(denial);
   });
 
-  it("every successful refresh arms the account's GitLab projects without a GitLab project id", async () => {
+  it("an unchanged refresh does not create hook demand for unattached projects", async () => {
     const { integrationId } = await create();
-    await seedProject("p-unresolved", `https://${HOST}/team/new`, null);
-    await seedProject("p-resolved", `https://${HOST}/team/old`);
-    await caller.accountGitlabBot.refresh({ integrationId });
-    const armed = await db.select().from(projectWebhookReconciles);
-    expect(armed.map((row) => row.projectId)).toEqual(["p-unresolved"]);
+    const job = createRemoteHookChangeConsumerJob();
+    expect(await job.claim(db, { limit: 1 })).toEqual({ worked: true });
+    await db.insert(projects).values({ id: "unattached", slug: "unattached", accountId });
+    await expect(caller.accountGitlabBot.refresh({ integrationId })).resolves.toMatchObject({
+      changed: false,
+    });
+    expect(await job.claim(db, { limit: 1 })).toEqual({ worked: false });
+    expect(await db.select().from(projectHookReconciles)).toEqual([]);
   });
 });
 
@@ -633,17 +677,22 @@ describe("directory writers on a GitLab bot", () => {
   it("selected-to-All grants, refresh and reconciliation never activate covered projects", async () => {
     const [owner] = await db.select().from(members).where(eq(members.organizationId, accountId));
     if (!owner) throw new Error("Missing owner");
-    const one = await scaffoldTask(db, { accountId, userId: owner.userId });
-    await db
-      .update(projects)
-      .set({
-        repoUrl: `https://${HOST}/team/one`,
-        defaultBranch: "main",
-        gitProvider: "gitlab",
-        forgeRepoId: "7",
-      })
-      .where(eq(projects.id, one.projectId));
-    await seedProject("p-two", `https://${HOST}/team/two`, "8");
+    fake.canPush = true;
+    fake.user = fakeBotUser({
+      memberships: [{ kind: "group", path: "team", accessLevel: 30, membershipExpiresAt: null }],
+    });
+    const one = await scaffoldTask(db, {
+      accountId,
+      userId: owner.userId,
+      repository: { repoUrl: `https://${HOST}/team/one`, forgeRepoId: "7" },
+    });
+    const [remote] = await db
+      .select({ id: projectGitRemotes.id })
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.projectId, one.projectId));
+    if (!remote) throw new Error("Missing attachment");
+    const two = await seedProject("p-two", `https://${HOST}/team/two`, "8");
+    const ref = { accountId, projectId: one.projectId, remoteId: remote.id };
     const { integrationId } = await create({
       access: { mode: "selected_projects", projectIds: [one.projectId] },
     });
@@ -654,11 +703,12 @@ describe("directory writers on a GitLab bot", () => {
       accessRevision: 0,
     });
     await refreshGitlabBot(db, { integrationId });
-    await reconcileIntegrationLoopSeeds(db);
-    for (const id of [one.projectId, "p-two"]) {
-      expect(
-        (await db.select().from(projects).where(eq(projects.id, id)))[0]?.forgeAutomation,
-      ).toBeNull();
+    await reconcileIntegrationLoopSeeds(db, { mode: "remote-forge" });
+    for (const attachment of [ref, { accountId, projectId: two.projectId, remoteId: two.id }]) {
+      const id = attachment.projectId;
+      expect((await caller.projectRemotes.forgeAutomation(attachment)).status.state).toBe(
+        "unconfigured",
+      );
       expect(
         await db.select().from(projectLoops).where(eq(projectLoops.projectId, id)),
       ).toHaveLength(0);
@@ -688,22 +738,16 @@ describe("directory writers on a GitLab bot", () => {
       userId: explicitMember,
       workflowId: explicitCode,
     });
-    await caller.project.connectForgeAutomation({
-      projectId: one.projectId,
-      connectionKey: `gitlab_bot:${integrationId}`,
-      host: HOST,
-      repositoryId: "7",
-      ...choices,
+    await connect(ref, choices);
+    const { status } = await caller.projectRemotes.forgeAutomation(ref);
+    if (!status.authorityVersion) throw new Error("Missing routing default authority");
+    await caller.projectRemotes.setForgeRoutingDefault({
+      ...ref,
+      expectedEpoch: status.epoch,
+      expectedAuthorityVersion: status.authorityVersion,
     });
-    await expect(
-      caller.loop.setConnectionDefaultProject({
-        projectId: one.projectId,
-        provider: "gitlab",
-        connectionKey: `gitlab_bot:${integrationId}`,
-      }),
-    ).resolves.toEqual({ ok: true });
     await refreshGitlabBot(db, { integrationId });
-    await reconcileIntegrationLoopSeeds(db);
+    await reconcileIntegrationLoopSeeds(db, { mode: "remote-forge" });
     const seeded = await caller.loop.list({ projectId: one.projectId });
     expect(seeded).toHaveLength(15);
     for (const seed of seeded) {
@@ -717,8 +761,14 @@ describe("directory writers on a GitLab bot", () => {
         });
     }
     expect(
-      (await db.select().from(projects).where(eq(projects.id, "p-two")))[0]?.forgeAutomation,
-    ).toBeNull();
+      (
+        await caller.projectRemotes.forgeAutomation({
+          accountId,
+          projectId: two.projectId,
+          remoteId: two.id,
+        })
+      ).status.state,
+    ).toBe("unconfigured");
     expect(await caller.loop.list({ projectId: "p-two" })).toHaveLength(0);
   });
 
@@ -756,7 +806,7 @@ describe("directory writers on a GitLab bot", () => {
   });
 
   it("grant and revoke emit access_changed; disconnect is refused", async () => {
-    await seedProject("p-grant");
+    const attached = await seedProject("p-grant");
     const { integrationId } = await create({
       access: { mode: "selected_projects", projectIds: [] },
     });
@@ -771,11 +821,9 @@ describe("directory writers on a GitLab bot", () => {
       projectId: "p-grant",
       accessRevision: granted?.accessRevision ?? -1,
     });
-    expect((await events()).map((event) => event.kind)).toEqual([
-      "bound",
-      "access_changed",
-      "access_changed",
-    ]);
+    const kinds = (await events()).map((event) => event.kind);
+    expect(kinds[0]).toBe("bound");
+    expect(kinds.slice(1).map(changedRemotes)).toEqual([[attached.id], [attached.id]]);
     await expect(
       caller.directory.disconnectIntegration({ accountIntegrationId: integrationId }),
     ).rejects.toMatchObject({

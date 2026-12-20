@@ -1,5 +1,4 @@
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
-import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import { visibleIntegrationProvider } from "@/server/integrations/visible-provider";
 import {
   externalMutationTransaction,
@@ -52,19 +51,14 @@ export const externalFailureRouter = router({
       };
       // Retry can atomically replace a blocked credential between eligibility
       // and the public read. Both queries must see the same linked cause.
-      const failures = taskRepositoryExecutionEnabled()
-        ? await ctx.db.transaction(
-            async (tx) => {
-              const { pinnedProjectCauses } =
-                await import("@/server/integrations/forge/ci-pinned-links");
-              return summaries(
-                tx,
-                await pinnedProjectCauses(tx, project.accountId, input.projectId),
-              );
-            },
-            { isolationLevel: "repeatable read", accessMode: "read only" },
-          )
-        : await summaries(ctx.db);
+      const failures = await ctx.db.transaction(
+        async (tx) => {
+          const { pinnedProjectCauses } =
+            await import("@/server/integrations/forge/ci-pinned-links");
+          return summaries(tx, await pinnedProjectCauses(tx, project.accountId, input.projectId));
+        },
+        { isolationLevel: "repeatable read", accessMode: "read only" },
+      );
       return {
         canRetry: ["admin", "owner"].includes(membership.role),
         failures,

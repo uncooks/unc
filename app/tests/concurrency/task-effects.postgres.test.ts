@@ -47,6 +47,7 @@ import {
   completeEffect,
   markDispatched,
   renewLease,
+  lockActiveEffectLeaseAtGrant,
   lockActiveEffectLeaseForCommit,
 } from "@/server/task-state/effects/lease";
 import { sweepExpiredLeases } from "@/server/task-state/effects/recovery";
@@ -484,6 +485,73 @@ describePostgres("task effect outbox under real concurrency", () => {
       }
     },
   );
+
+  it("samples the materialized lease clock after the row wait and rechecks the exact owner", async () => {
+    const scope = await freshScope();
+    const id = await insertPendingEffect(seeder, {
+      ...scope,
+      kind: "web_push",
+      target: "materialized-lease-clock",
+    });
+    const holder = await env.session("materialized-lease-holder");
+    const verifier = await env.session("materialized-lease-verifier");
+    const beforeExpiry = new Date("2026-01-01T00:00:00.000Z");
+    const expiresAt = new Date(beforeExpiry.getTime() + 1);
+    const setClock = (at: Date) =>
+      seeder.query("SELECT setval('effect_lock_clock.millis', $1::bigint)", [at.getTime()]);
+    try {
+      await seeder.query("CREATE SCHEMA effect_lock_clock");
+      await seeder.query("CREATE SEQUENCE effect_lock_clock.millis");
+      await seeder.query(`
+        CREATE FUNCTION effect_lock_clock.clock_timestamp() RETURNS timestamptz LANGUAGE SQL VOLATILE AS
+        $$ SELECT pg_catalog.to_timestamp(last_value / 1000.0) FROM effect_lock_clock.millis $$
+      `);
+      await verifier.query("SET search_path TO effect_lock_clock, public, pg_catalog");
+      for (const change of ["none", "clock", "token", "attempt"] as const) {
+        await seeder.query(
+          "UPDATE task_effects SET state='leased', lease_token='owner', attempt_state='dispatched', lease_expires_at=$2 WHERE id=$1",
+          [id, expiresAt],
+        );
+        await setClock(beforeExpiry);
+        const sampled = await verifier.query("SELECT clock_timestamp() AS at");
+        expect(sampled).toEqual([{ at: beforeExpiry }]);
+        await holder.query("BEGIN");
+        await holder.query("SELECT id FROM task_effects WHERE id=$1 FOR UPDATE", [id]);
+        const checking = verifier.db.transaction((tx) =>
+          lockActiveEffectLeaseAtGrant(tx, { id, leaseToken: "owner", attemptState: "dispatched" }),
+        );
+        void checking.catch(() => undefined);
+        expect(await env.waitUntilBlocked(verifier, { operation: checking })).toContain(holder.pid);
+        if (change === "clock") {
+          // Leave the lease tuple untouched; only wall time advances to expiry.
+          await setClock(expiresAt);
+        } else if (change === "token") {
+          await holder.query("UPDATE task_effects SET lease_token='replacement' WHERE id=$1", [id]);
+        } else if (change === "attempt") {
+          await holder.query("UPDATE task_effects SET attempt_state='acked' WHERE id=$1", [id]);
+        }
+        await holder.query("COMMIT");
+        if (change === "none") {
+          expect(await checking).toMatchObject({
+            outcome: "applied",
+            effect: {
+              id,
+              leaseToken: "owner",
+              attemptState: "dispatched",
+              leaseExpiresAt: expiresAt,
+            },
+          });
+        } else {
+          expect(await checking, change).toEqual({ outcome: "lost_lease" });
+        }
+      }
+    } finally {
+      await holder.query("ROLLBACK");
+      await Promise.all([holder.end(), verifier.end()]);
+      await seeder.query("DROP SCHEMA IF EXISTS effect_lock_clock CASCADE");
+      await seeder.db.delete(taskEffects).where(eq(taskEffects.id, id));
+    }
+  });
 
   it.each(["authority", "generation", "lease"] as const)(
     "remote send holds %s ownership, then releases every transaction before ACK",

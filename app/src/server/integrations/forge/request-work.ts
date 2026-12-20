@@ -39,6 +39,8 @@ import { readTaskExecutionRepository } from "@/server/git/task-repository";
 import { publishProjectWebhookResult } from "@/server/git/webhook-ingest";
 import { armTaskDueWork } from "@/server/scheduler/due-work-producers";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
+import { dbNow } from "@/server/db/sql-clock";
+import type { LockedLifecycleTaskPrefix } from "@/server/lifecycle/owner-locks";
 import { declareTaskEntitySources } from "@/server/task-state/entity-source-declarations";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import type { Tx } from "@/server/task-state/tx";
@@ -77,7 +79,10 @@ export async function retireSupersededRequests(
   tx: Tx,
   taskId: string,
   selected?: { id: string; inboxId: string; token?: string },
+  taskPrefix?: LockedLifecycleTaskPrefix,
 ) {
+  const memberCloseOwner =
+    !selected && taskPrefix?.transaction === tx && taskPrefix.taskId === taskId;
   if (restarting()) {
     const [scope] = await tx
       .select({ account: projects.accountId, project: projects.id })
@@ -87,11 +92,12 @@ export async function retireSupersededRequests(
     if (!scope) throw new RetiredOwner();
     await lockLiveProjects(tx, scope.account, [scope.project]);
   }
-  await tx
-    .select({ id: tasks.id })
-    .from(tasks)
-    .where(eq(tasks.id, taskId))
-    .for(TASK_ROW_LOCK, restarting() ? { noWait: true } : undefined);
+  if (!memberCloseOwner)
+    await tx
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(eq(tasks.id, taskId))
+      .for(TASK_ROW_LOCK, restarting() ? { noWait: true } : undefined);
   // Only a task lifecycle handoff owns retained proof outside the selected poll.
   if (!selected) {
     // A PR can own proof without a poll or Result. Closure ends that ownership,
@@ -117,7 +123,7 @@ export async function retireSupersededRequests(
     .set({
       status: "settled",
       decision: "ignored",
-      settledAt: await dueWorkTime(tx),
+      settledAt: memberCloseOwner ? dbNow() : await dueWorkTime(tx),
       claimToken: null,
       claimUntil: null,
       dueAt: null,
@@ -597,12 +603,20 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
         artifact &&
         (state === "checking" || state === "conflict" || state === "mergeable")
       ) {
-        const [p] = await tx.select().from(projects).where(eq(projects.id, r.projectId));
+        const [p] = await tx
+          .select({
+            id: projects.id,
+            accountId: projects.accountId,
+            nudgeOnMergeConflict: projects.nudgeOnMergeConflict,
+          })
+          .from(projects)
+          .where(eq(projects.id, r.projectId));
         if (!p) throw new CoverageChangedError();
         const original = owner.prs.find((a) => a.id === artifact.id);
         if (
-          mergeabilityEpisode(original?.refData ?? {})?.observation !==
-          mergeabilityEpisode(artifact.refData)?.observation
+          !original ||
+          mergeabilityEpisode(original.refData)?.observation !==
+            mergeabilityEpisode(artifact.refData)?.observation
         )
           throw new CoverageChangedError();
         if (state !== "mergeable" || artifact.refData.merge_conflict !== "false")
@@ -613,11 +627,8 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
               repoUrl: source.repoUrl,
               gitProvider: source.provider,
               forgeRepoId: r.repoId,
-              hasGitToken: false,
-              connectionReady: true,
-              effectiveForgeRepoId: r.repoId,
             },
-            artifact,
+            original,
             state,
             {
               prNumber: r.number,
@@ -655,20 +666,16 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
         const publish = await lockPinnedCiProjection(tx, [
           { ...source, accountId: owner.pin.accountId, headSha: r.sha },
         ]);
-        await mergeCiHeadDemand(
-          tx,
-          {
-            authority: ciReaderAuthority(owner.pin),
-            sha: r.sha,
-            projectIds: [r.projectId],
-            prNumber: r.number,
-            requestId: r.requestId,
-            pendingAttempt: current.owner.attempt?.link,
-            settled: true,
-            observation: true,
-          },
-          "pinned",
-        );
+        await mergeCiHeadDemand(tx, {
+          authority: ciReaderAuthority(owner.pin),
+          sha: r.sha,
+          projectIds: [r.projectId],
+          prNumber: r.number,
+          requestId: r.requestId,
+          pendingAttempt: current.owner.attempt?.link,
+          settled: true,
+          observation: true,
+        });
         await publish();
       }
       await armTaskDueWork(tx, r.taskId);

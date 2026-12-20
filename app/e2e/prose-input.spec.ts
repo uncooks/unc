@@ -95,11 +95,10 @@ async function ensureFixture(request: APIRequestContext, page: Page): Promise<vo
   client = createTrpcClient(baseURL(), cookies.map((c) => `${c.name}=${c.value}`).join("; "));
 
   projectSlug = `prose-${unique}`;
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: seeded.organizationId,
     slug: projectSlug,
   });
-  if (!project) throw new Error("project missing");
   projectId = project.id;
   const role = await client.role.create.mutate({
     projectId,

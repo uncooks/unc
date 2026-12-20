@@ -3,10 +3,34 @@ import { createHmac, randomUUID } from "node:crypto";
 import type { JsonObject } from "@/lib/json-value";
 import type { FakeGitLabProvider } from "./fake-gitlab";
 
+import type { createTrpcClient } from "./trpc-client";
+
+type Client = ReturnType<typeof createTrpcClient>;
+type Remotes = Client["projectRemotes"];
 interface WebhookClient {
   project: {
-    getWebhookStatus: { query: (input: { id: string }) => Promise<{ isSet: boolean }> };
-    setupWebhook: { mutate: (input: { id: string }) => Promise<object> };
+    get: {
+      query: (input: Parameters<Client["project"]["get"]["query"]>[0]) => Promise<{
+        accountId: string;
+      }>;
+    };
+  };
+  projectRemotes: {
+    get: {
+      query: (input: Parameters<Remotes["get"]["query"]>[0]) => Promise<{
+        remotes: { id: string; repoUrl: string }[];
+      }>;
+    };
+    hookStatus: {
+      query: (input: Parameters<Remotes["hookStatus"]["query"]>[0]) => Promise<{
+        isSet: boolean;
+        registrationPending: boolean;
+        version: string;
+      }>;
+    };
+    registerHook: {
+      mutate: Remotes["registerHook"]["mutate"];
+    };
   };
 }
 
@@ -216,22 +240,34 @@ export function noteHook(
 /** Delivers to the real ingress route. Registration must precede delivery. */
 export function createGitLabWebhooks(options: { provider: FakeGitLabProvider; baseURL: string }) {
   const { provider } = options;
-  let registered: { projectId: string; token: string } | null = null;
+  let registered: { projectId: string; remoteId: string; pathname: string; token: string } | null =
+    null;
 
   async function ensureRegistered(client: WebhookClient, projectId: string) {
-    if (!(await client.project.getWebhookStatus.query({ id: projectId })).isSet) {
-      await client.project.setupWebhook.mutate({ id: projectId });
+    const { accountId } = await client.project.get.query({ id: projectId });
+    const project = { accountId, projectId };
+    const settings = await client.projectRemotes.get.query(project);
+    const remote = settings.remotes.find(({ repoUrl }) => repoUrl === provider.repoUrl);
+    if (!remote) throw new Error("Missing attachment for the fake GitLab repository");
+    const ref = { ...project, remoteId: remote.id };
+    const status = () => client.projectRemotes.hookStatus.query(ref);
+    const initial = await status();
+    if (!initial.isSet && !initial.registrationPending) {
+      await client.projectRemotes.registerHook.mutate({ ...ref, version: initial.version });
     }
-    if (!(await client.project.getWebhookStatus.query({ id: projectId })).isSet) {
-      throw new Error("Project webhook is unset. Check the E2E server's UNC_PUBLIC_URL");
-    }
-    const pathname = `/api/webhooks/${projectId}`;
+    await expect
+      .poll(async () => (await status()).isSet, {
+        timeout: 60_000,
+        message: "Exact GitLab attachment's registered hook",
+      })
+      .toBe(true);
+    const pathname = `/api/webhooks/${encodeURIComponent(projectId)}/${encodeURIComponent(remote.id)}`;
     const hook = provider.registeredWebhook(pathname);
     const secret = hook?.signingToken ?? hook?.token;
     if (!hook || !secret || !Object.values(hook.events).some(Boolean)) {
       throw new Error(`No enabled authenticated fake GitLab webhook for project ${projectId}`);
     }
-    registered = { projectId, token: secret };
+    registered = { projectId, remoteId: remote.id, pathname, token: secret };
     return { ...registered };
   }
 
@@ -288,10 +324,10 @@ export function createGitLabWebhooks(options: { provider: FakeGitLabProvider; ba
             : hook.event === "Note Hook"
               ? "note_events"
               : "push_events";
-      if (!provider.registeredWebhook(`/api/webhooks/${registered.projectId}`)?.events[event])
+      if (!provider.registeredWebhook(registered.pathname)?.events[event])
         throw new Error(`Fake GitLab webhook subscription is disabled: ${hook.event}`);
       return send({
-        url: `${options.baseURL.replace(/\/$/, "")}/api/webhooks/${registered.projectId}`,
+        url: `${options.baseURL.replace(/\/$/, "")}${registered.pathname}`,
         token: registered.token,
         event: hook.event,
         uuid: randomUUID(),

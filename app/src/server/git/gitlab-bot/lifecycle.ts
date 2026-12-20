@@ -8,7 +8,7 @@ import {
   lockAccountDeletionAuthority,
   lockAccountNotDeleting,
 } from "@/server/db/account-deletion-authority";
-import { and, eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import { ulid } from "ulid";
 import { gitlabAccessCanPush } from "@/lib/gitlab-bot";
 import { gitTokenBinding, type SealedEnvelope, type SealedSecretInput } from "@/lib/sealed-secret";
@@ -51,7 +51,6 @@ import {
   unsavedBotCredential,
   type GitlabBotProbe,
 } from "./host-ops";
-import { armProjectWebhookReconciles, armUnresolvedGitlabProjects } from "./webhook-reconcile";
 
 import { patSecretTimestamp } from "../pat-storage";
 import {
@@ -248,22 +247,6 @@ export async function createGitlabBot(
     throw error;
   }
   return { integrationId: id, probe };
-}
-
-/**
- * After a bot's revision bump: drop the hook denials that name it and arm a
- * due-now hook reconcile for each of those projects, in the bump's transaction.
- */
-async function releaseWebhookDenials(tx: Tx, integrationId: string): Promise<void> {
-  const cleared = await tx
-    .update(projects)
-    .set({ webhookBotDenied: null })
-    .where(sql`${projects.webhookBotDenied}->>'integrationId' = ${integrationId}`)
-    .returning({ id: projects.id });
-  await armProjectWebhookReconciles(
-    tx,
-    cleared.map((row) => row.id),
-  );
 }
 
 export type RefreshOutcome =
@@ -492,7 +475,6 @@ export async function refreshGitlabBot(
           lifecycleRevision,
           accessRevision: row.accessRevision,
         });
-        await releaseWebhookDenials(tx, row.id);
       }
       if (fetched.ok) {
         await bumpCredentialEpoch(tx, row.accountId, `gitlab_bot:${row.id}`);
@@ -501,7 +483,6 @@ export async function refreshGitlabBot(
           { accountId: row.accountId, credentialKey: `gitlab_bot:${row.id}` },
           "bot_refreshed",
         );
-        await armUnresolvedGitlabProjects(tx, row.accountId);
       }
       return fetched.ok
         ? ({ kind: "synced", changed, namespaces: config.namespaces } as const)

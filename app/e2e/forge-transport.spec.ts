@@ -79,9 +79,7 @@ test.describe("Forge signed running-app journeys", () => {
       const { forge, client, projectId } = f;
       try {
         expect(await client.loop.list.query({ projectId })).toHaveLength(0);
-        expect((await client.project.forgeAutomation.query({ projectId })).status?.state).toBe(
-          "unconfigured",
-        );
+        expect((await forge.readAutomation()).status.state).toBe("unconfigured");
         for (const sender of [forge.writerId, forge.writerId + 1]) {
           const result = await forge.deliver(
             provider === "github" ? "issues" : "Issue Hook",
@@ -119,7 +117,7 @@ test.describe("Forge signed running-app journeys", () => {
           "Forge automation isn't connected for this project.",
         );
         await expect(page.getByTestId("loop-events-view")).toContainText("Ignored");
-        await client.project.connectForgeAutomation.mutate(forge.automationInput);
+        await forge.connectAutomation();
         // Event sets mirror the authored catalog in forge/seed-definitions.ts.
         const commandEvents = [
           "comment.created",
@@ -152,13 +150,10 @@ test.describe("Forge signed running-app journeys", () => {
             .map((event) => `${provider}.${event}`)
             .sort(),
         );
-        await expect(
-          client.project.connectForgeAutomation.mutate({
-            ...forge.automationInput,
-            repositoryId: "8",
-          }),
-        ).rejects.toThrow("Repository changed");
-        await client.project.connectForgeAutomation.mutate(forge.automationInput);
+        await expect(forge.connectAutomation("0".repeat(64))).rejects.toThrow(
+          "Repository or automation changed",
+        );
+        await forge.connectAutomation();
         expect((await client.loop.list.query({ projectId })).map((row) => row.name).sort()).toEqual(
           catalogNames,
         );
@@ -175,21 +170,23 @@ test.describe("Forge signed running-app journeys", () => {
     const f = await setup(origin, "github");
     const { forge, client, projectId } = f;
     try {
-      const other = await client.project.createForAccount.mutate({
+      const other = await client.projectRemotes.createForAccount.mutate({
         accountId: f.user.accountId,
         slug: `other-${f.unique}`,
       });
-      if (!other || !forge.seed.integrationId) throw new Error("Missing shared App project");
+      if (!forge.seed.integrationId) throw new Error("Missing shared App project");
       await client.directory.setIntegrationAccess.mutate({
         accountIntegrationId: forge.seed.integrationId,
         mode: "all_projects",
         projects: [],
         accessRevision: 0,
       });
-      await client.project.update.mutate({
-        id: other.id,
+      const otherRemote = await client.e2e.attachProjectRemote.mutate({
+        projectId: other.id,
+        name: "origin",
         repoUrl: forge.rest.repoUrl,
         defaultBranch: "main",
+        forgeRepoId: forge.automationInput.repositoryId,
       });
       await client.loop.setConnectionDefaultProject.mutate({
         projectId,
@@ -295,7 +292,13 @@ test.describe("Forge signed running-app journeys", () => {
         .toBe(true);
       expect((await forge.inspect()).tasks).toHaveLength(1);
       expect(
-        (await client.project.forgeAutomation.query({ projectId: other.id })).status?.state,
+        (
+          await client.projectRemotes.forgeAutomation.query({
+            accountId: f.user.accountId,
+            projectId: other.id,
+            remoteId: otherRemote.id,
+          })
+        ).status.state,
       ).toBe("unconfigured");
       expect(await client.loop.list.query({ projectId: other.id })).toHaveLength(0);
       const feed = await client.loop.listProjectForgeEvents.query({ projectId: other.id });
@@ -1291,10 +1294,6 @@ test.describe("Forge signed running-app journeys", () => {
         ).toEqual([
           { operation: "getPullRequest", reason: "repository_identity_mismatch" },
           { operation: "getPullRequestTarget", reason: "repository_identity_mismatch" },
-          { operation: "readCommitChecks", reason: "repository_identity_mismatch" },
-          { operation: "readFailedJobDetails", reason: "repository_identity_mismatch" },
-          { operation: "listCiJobArtifacts", reason: "repository_identity_mismatch" },
-          { operation: "uploadCiArtifacts", reason: "repository_identity_mismatch" },
         ]);
         const state = await forge.inspect();
         expect(state.channels).toHaveLength(0);
@@ -1306,14 +1305,7 @@ test.describe("Forge signed running-app journeys", () => {
         expect(forge.rest.boundOperations).toContainEqual(
           expect.objectContaining({ expectedRepositoryId: "7", refused: true }),
         );
-        for (const type of [
-          "getPullRequest",
-          "getPullRequestTarget",
-          "readCommitChecks",
-          "readFailedJobDetails",
-          "listCiJobArtifacts",
-          "uploadCiArtifacts",
-        ])
+        for (const type of ["getPullRequest", "getPullRequestTarget"])
           expect(forge.rest.boundOperations).toContainEqual(
             expect.objectContaining({ type, expectedRepositoryId: "7", refused: true }),
           );

@@ -1,9 +1,9 @@
-import { sealTestSecret } from "../helpers/secrets";
-import { gitTokenBinding } from "@/lib/sealed-secret";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
+import { seedTestGitPat } from "../helpers/secrets";
 /* eslint-disable @typescript-eslint/no-restricted-types */
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import * as userSignals from "@/server/engine/user-signals";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { getAuth } from "@/server/auth/auth";
@@ -27,7 +27,12 @@ import { appRouter } from "@/server/trpc/router";
 import { must } from "../helpers/assert";
 import { scaffoldLinkedChildSurvival } from "../helpers/dev-task";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
-import { buildMcpSession, scaffoldTask, signUpAndCreateOrganization } from "../helpers/fixtures";
+import {
+  attachFixtureRepository,
+  buildMcpSession,
+  scaffoldTask,
+  signUpAndCreateOrganization,
+} from "../helpers/fixtures";
 
 interface Result {
   content: { type: "text"; text: string }[];
@@ -154,22 +159,22 @@ describe("project link permission grants", () => {
       organizationHandle: "project-links-outsider-org",
     });
     outsiderCaller = await callerFor(db, outsider.headers);
-    const outsiderProject = await outsiderCaller.project.createForAccount({
+    const outsiderProject = await outsiderCaller.projectRemotes.createForAccount({
       accountId: outsider.organizationId,
       slug: "foreign-target",
     });
-    outsiderProjectId = outsiderProject?.id ?? "";
+    outsiderProjectId = outsiderProject.id;
   });
 
   afterAll(async () => destroyTestDatabase(pglite));
 
   it("owner CRUD is directed and fenced while member, self, and cross-account grants are refused", async () => {
-    const source = await ownerCaller.project.createForAccount({ accountId, slug: "source" });
-    const target = await ownerCaller.project.createForAccount({ accountId, slug: "target" });
-    const other = await ownerCaller.project.createForAccount({ accountId, slug: "other" });
-    const sourceId = source?.id ?? "";
-    const targetId = target?.id ?? "";
-    const otherId = other?.id ?? "";
+    const source = await ownerCaller.projectRemotes.createForAccount({ accountId, slug: "source" });
+    const target = await ownerCaller.projectRemotes.createForAccount({ accountId, slug: "target" });
+    const other = await ownerCaller.projectRemotes.createForAccount({ accountId, slug: "other" });
+    const sourceId = source.id;
+    const targetId = target.id;
+    const otherId = other.id;
 
     await Promise.all([
       ownerCaller.project.addLink({ projectId: sourceId, targetProjectId: targetId }),
@@ -249,42 +254,60 @@ describe("project link permission grants", () => {
     });
     if (!s.worker) throw new Error("expected worker");
     await db.update(roles).set({ scopeProjectId: targetId }).where(eq(roles.id, s.workerRoleId));
-    await db.execute(sql`alter table agents add column if not exists execution_repo jsonb`);
-    await db.execute(sql`alter table agents add column if not exists execution_project_id text`);
-    await db.execute(sql`
-      update agents set execution_repo = ${JSON.stringify({
-        kind: "git",
-        projectId: targetId,
-        repoUrl: `https://github.com/o/${suffix}`,
-        defaultBranch: "main",
-        gitProvider: "github",
-        readOnly: true,
-      })}::jsonb, execution_project_id = ${targetId} where id = ${s.worker.id}
-    `);
+    const pin = await defaultProjectRemote(db, { accountId, projectId: targetId });
+    if (!pin?.forgeRepoId) throw new Error("Missing execution pin");
+    await db
+      .update(agents)
+      .set({
+        worktreePath: "",
+        executionProjectId: targetId,
+        executionRepo: {
+          kind: "git",
+          projectId: targetId,
+          repoUrl: pin.repoUrl,
+          effectiveRepoUrl: pin.repoUrl,
+          gitProvider: pin.gitProvider,
+          defaultBranch: pin.defaultBranch,
+          readOnly: true,
+          verifiedOwner: {
+            provider: pin.gitProvider,
+            forgeOrigin: pin.origin,
+            repositoryId: pin.forgeRepoId,
+          },
+        },
+      })
+      .where(eq(agents.id, s.worker.id));
     return s;
   }
 
   async function makeRepoTarget(slug: string) {
-    return must(
-      await ownerCaller.project.createForAccount({
-        accountId,
-        slug,
+    const project = await ownerCaller.projectRemotes.createForAccount({ accountId, slug });
+    const first = await attachFixtureRepository(
+      db,
+      { accountId, projectId: project.id },
+      {
         repoUrl: `https://github.com/o/${slug}`,
+        forgeRepoId: "42",
         defaultBranch: "main",
-        gitProvider: "github",
-        gitToken: await sealTestSecret(db, accountId, "token-1"),
-      }),
-      "target",
+      },
     );
+    await seedTestGitPat(db, {
+      accountId,
+      gitProvider: first.gitProvider,
+      origin: first.origin,
+      projectIds: [project.id],
+      repositories: [first],
+    });
+    return { ...project, first };
   }
 
   it("an account admin can add, list and remove links without crossing the account fence", async () => {
     const source = must(
-      await ownerCaller.project.createForAccount({ accountId, slug: "admin-source" }),
+      await ownerCaller.projectRemotes.createForAccount({ accountId, slug: "admin-source" }),
       "source",
     );
     const target = must(
-      await ownerCaller.project.createForAccount({ accountId, slug: "admin-target" }),
+      await ownerCaller.projectRemotes.createForAccount({ accountId, slug: "admin-target" }),
       "target",
     );
     const input = { projectId: source.id, targetProjectId: target.id };
@@ -349,17 +372,24 @@ describe("project link permission grants", () => {
     ).toMatchObject({ state: "errored" });
   });
 
-  it("keeps token rotation live but invalidates repository identity changes", async () => {
+  it("keeps the scoped worker live when a different attachment becomes default", async () => {
     const edited = await makeRepoTarget(`edited-${ulid().toLowerCase()}`);
+    const scope = { accountId, projectId: edited.id };
     const editedTask = await scopedWorkerFor(edited.id, "edited");
     await ownerCaller.project.addLink({
       projectId: editedTask.projectId,
       targetProjectId: edited.id,
     });
-    await ownerCaller.project.update({
-      id: edited.id,
-      gitToken: await sealTestSecret(db, accountId, "token-2"),
+    const alternate = await attachFixtureRepository(db, scope, {
+      repoUrl: "https://github.com/o/alternate",
+      forgeRepoId: "43",
+      defaultBranch: "main",
+      name: "alternate",
     });
+    const api = ownerCaller.projectRemotes;
+    const { version } = await api.get(scope);
+    await api.setDefault({ ...scope, version, remoteId: alternate.id });
+    await expect(api.get(scope)).resolves.toMatchObject({ defaultRemoteId: alternate.id });
     expect(
       (
         await db
@@ -368,30 +398,31 @@ describe("project link permission grants", () => {
           .where(eq(agents.id, editedTask.worker?.id ?? -1))
       )[0]?.state,
     ).toBe("idle");
-    await expect(
-      ownerCaller.project.update({ id: edited.id, repoUrl: "https://gitlab.com/o/rebound" }),
-    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
-    await ownerCaller.project.update({
-      id: edited.id,
-      repoUrl: "https://gitlab.com/o/rebound",
-      gitToken: await sealTestSecret(
-        db,
-        accountId,
-        "token-3",
-        gitTokenBinding("https://gitlab.com/o/rebound"),
-      ),
-    });
     expect(
-      (
-        await db
-          .select()
-          .from(agents)
-          .where(eq(agents.id, editedTask.worker?.id ?? -1))
-      )[0],
-    ).toMatchObject({ state: "errored" });
+      (await ownerCaller.project.listLinks({ projectId: editedTask.projectId })).links.map(
+        ({ id }) => id,
+      ),
+    ).toContain(edited.id);
   });
 
-  it("invalidates host agents scoped to a target before deleting that target", async () => {
+  it("keeps the target while its linked worker's checkout cannot be cleaned", async () => {
+    const target = await makeRepoTarget(`pending-${ulid().toLowerCase()}`);
+    const host = await scopedWorkerFor(target.id, "pending");
+    const worker = must(host.worker, "host worker");
+    await db.update(agents).set({ worktreePath: "/w2" }).where(eq(agents.id, worker.id));
+    await ownerCaller.project.addLink({ projectId: host.projectId, targetProjectId: target.id });
+    await expect(
+      ownerCaller.project.deleteForAccount({ accountId, id: target.id }),
+    ).resolves.toEqual({
+      status: "deleting",
+    });
+    expect(await db.select().from(projects).where(eq(projects.id, target.id))).toHaveLength(1);
+    expect((await db.select().from(agents).where(eq(agents.id, worker.id)))[0]).toMatchObject({
+      state: "errored",
+    });
+  });
+
+  it("removes the target's memory history without deleting its host project", async () => {
     const deleted = await makeRepoTarget(`deleted-${ulid().toLowerCase()}`);
     const deletedTask = await scopedWorkerFor(deleted.id, "deleted");
     await ownerCaller.project.addLink({
@@ -409,7 +440,9 @@ describe("project link permission grants", () => {
       .insert(memorySeqCounters)
       .values({ projectId: deleted.id, nextSeq: 42 })
       .onConflictDoUpdate({ target: memorySeqCounters.projectId, set: { nextSeq: 42 } });
-    await ownerCaller.project.deleteForAccount({ accountId, id: deleted.id });
+    await expect(
+      ownerCaller.project.deleteForAccount({ accountId, id: deleted.id }),
+    ).resolves.toEqual({ status: "deleted" });
     expect(
       await db.select().from(memorySeqCounters).where(eq(memorySeqCounters.projectId, deleted.id)),
     ).toHaveLength(0);
@@ -423,29 +456,29 @@ describe("project link permission grants", () => {
           .from(agents)
           .where(eq(agents.id, deletedTask.worker?.id ?? -1))
       )[0],
-    ).toMatchObject({ state: "errored" });
+    ).toMatchObject({ taskId: deletedTask.taskId });
     expect(await db.select().from(projects).where(eq(projects.id, deleted.id))).toHaveLength(0);
   }, 30_000);
 
   it("a tRPC grant authorizes explicit memory and kind reads for unscoped and differently scoped host sessions only", async () => {
     const host = await scaffoldTask(db, { accountId, userId: ownerUserId, withWorker: false });
     // No default kinds: the test inserts its own `entity` kind.
-    const target = await ownerCaller.project.createForAccount({
+    const target = await ownerCaller.projectRemotes.createForAccount({
       accountId,
       slug: "read-target",
       defaultKinds: false,
     });
-    const otherScope = await ownerCaller.project.createForAccount({
+    const otherScope = await ownerCaller.projectRemotes.createForAccount({
       accountId,
       slug: "other-scope",
     });
-    const transitive = await ownerCaller.project.createForAccount({
+    const transitive = await ownerCaller.projectRemotes.createForAccount({
       accountId,
       slug: "transitive-only",
     });
-    const targetId = target?.id ?? "";
-    const otherScopeId = otherScope?.id ?? "";
-    const transitiveId = transitive?.id ?? "";
+    const targetId = target.id;
+    const otherScopeId = otherScope.id;
+    const transitiveId = transitive.id;
     const kindId = ulid();
     await db.insert(memoryKinds).values({
       id: kindId,

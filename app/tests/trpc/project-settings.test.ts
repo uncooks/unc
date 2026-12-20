@@ -55,38 +55,39 @@ describe("project-description", () => {
     afterAll(async () => destroyTestDatabase(pglite));
 
     it("creates, reads, edits, and whitespace-clears a repo-less project description", async () => {
-      const created = await caller.project.createForAccount({
+      const created = await caller.projectRemotes.createForAccount({
         accountId,
         slug: "described",
         description: "  Shared product context  ",
       });
-      expect(created?.description).toBe("Shared product context");
-      expect((await caller.project.get({ id: created?.id ?? "" })).description).toBe(
+      expect((await caller.project.get({ id: created.id })).description).toBe(
         "Shared product context",
       );
-      expect((await caller.project.list()).find((p) => p.id === created?.id)?.description).toBe(
+      expect((await caller.project.list()).find((p) => p.id === created.id)?.description).toBe(
         "Shared product context",
       );
 
       const edited = await caller.project.update({
-        id: created?.id ?? "",
+        id: created.id,
         description: "  Revised context  ",
       });
-      expect(edited?.description).toBe("Revised context");
-      const cleared = await caller.project.update({ id: created?.id ?? "", description: " \n\t " });
-      expect(cleared?.description).toBeNull();
+      expect(edited.description).toBe("Revised context");
+      const cleared = await caller.project.update({ id: created.id, description: " \n\t " });
+      expect(cleared.description).toBeNull();
     });
 
     it("accepts 333 characters, rejects 334 atomically, and fences membership", async () => {
       expect(PROJECT_DESCRIPTION_MAX).toBe(333);
-      const created = await caller.project.createForAccount({
+      const created = await caller.projectRemotes.createForAccount({
         accountId,
         slug: "description-bound",
         description: "x".repeat(PROJECT_DESCRIPTION_MAX),
       });
-      expect(created?.description).toHaveLength(PROJECT_DESCRIPTION_MAX);
+      expect((await caller.project.get({ id: created.id })).description).toHaveLength(
+        PROJECT_DESCRIPTION_MAX,
+      );
       await expect(
-        caller.project.createForAccount({
+        caller.projectRemotes.createForAccount({
           accountId,
           slug: "description-over-cap",
           description: "y".repeat(PROJECT_DESCRIPTION_MAX + 1),
@@ -94,31 +95,31 @@ describe("project-description", () => {
       ).rejects.toMatchObject({ code: "BAD_REQUEST" });
       await expect(
         caller.project.update({
-          id: created?.id ?? "",
+          id: created.id,
           description: "y".repeat(PROJECT_DESCRIPTION_MAX + 1),
         }),
       ).rejects.toMatchObject({ code: "BAD_REQUEST" });
-      expect((await caller.project.get({ id: created?.id ?? "" })).description).toBe(
+      expect((await caller.project.get({ id: created.id })).description).toBe(
         "x".repeat(PROJECT_DESCRIPTION_MAX),
       );
       await expect(
-        outsider.project.update({ id: created?.id ?? "", description: "stolen" }),
+        outsider.project.update({ id: created.id, description: "stolen" }),
       ).rejects.toMatchObject({ code: "NOT_FOUND" });
     });
 
     it("keeps a legacy long description readable until explicitly shortened or cleared", async () => {
-      const created = await caller.project.createForAccount({
+      const created = await caller.projectRemotes.createForAccount({
         accountId,
         slug: "legacy-description",
       });
-      const id = created?.id ?? "";
+      const id = created.id;
       const longDescription = "x".repeat(PROJECT_DESCRIPTION_MAX + 1);
       await db.update(projects).set({ description: longDescription }).where(eq(projects.id, id));
       expect((await caller.project.get({ id })).description).toBe(longDescription);
       expect((await caller.project.list()).find((row) => row.id === id)?.description).toBe(
         longDescription,
       );
-      expect((await caller.project.update({ id, memoryEnabled: false }))?.description).toBe(
+      expect((await caller.project.update({ id, memoryEnabled: false })).description).toBe(
         longDescription,
       );
       await expect(
@@ -126,15 +127,18 @@ describe("project-description", () => {
       ).rejects.toMatchObject({ code: "BAD_REQUEST" });
       expect((await caller.project.get({ id })).description).toBe(longDescription);
       const shortened = longDescription.slice(0, PROJECT_DESCRIPTION_MAX);
-      expect((await caller.project.update({ id, description: shortened }))?.description).toBe(
+      expect((await caller.project.update({ id, description: shortened })).description).toBe(
         shortened,
       );
-      expect((await caller.project.update({ id, description: "" }))?.description).toBeNull();
+      expect((await caller.project.update({ id, description: "" })).description).toBeNull();
     });
 
     it("validates, reads, and resets branch name templates atomically", async () => {
-      const created = await caller.project.createForAccount({ accountId, slug: "branch-template" });
-      const id = created?.id ?? "";
+      const created = await caller.projectRemotes.createForAccount({
+        accountId,
+        slug: "branch-template",
+      });
+      const id = created.id;
       expect((await caller.project.get({ id })).branchNameTemplate).toBeNull();
       const valid = [
         "{label}/{number}-{slug}",
@@ -145,7 +149,7 @@ describe("project-description", () => {
       for (const template of valid) {
         expect(
           (await caller.project.update({ id, branchNameTemplate: "  " + template + "  " }))
-            ?.branchNameTemplate,
+            .branchNameTemplate,
         ).toBe(template);
         expect((await caller.project.get({ id })).branchNameTemplate).toBe(template);
       }
@@ -172,21 +176,22 @@ describe("project-description", () => {
       for (const reset of [DEFAULT_BRANCH_NAME_TEMPLATE, "", "  ", null]) {
         await caller.project.update({ id, branchNameTemplate: "work/{number}" });
         expect(
-          (await caller.project.update({ id, branchNameTemplate: reset }))?.branchNameTemplate,
+          (await caller.project.update({ id, branchNameTemplate: reset })).branchNameTemplate,
         ).toBeNull();
         expect((await caller.project.get({ id })).branchNameTemplate).toBeNull();
       }
     });
 
-    it("keeps repository columns all-or-none when description is supplied", async () => {
-      await expect(
-        caller.project.createForAccount({
-          accountId,
-          slug: "partial-repo",
-          description: "context",
-          repoUrl: "https://github.com/o/r",
-        }),
-      ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    it("rejects unverified repository fields even with valid project details", async () => {
+      const input = {
+        accountId,
+        slug: "partial-repo",
+        description: "context",
+        repoUrl: "https://github.com/o/r",
+      };
+      await expect(caller.projectRemotes.createForAccount(input)).rejects.toMatchObject({
+        code: "BAD_REQUEST",
+      });
       expect(
         await db.select().from(projects).where(eq(projects.slug, "partial-repo")),
       ).toHaveLength(0);
@@ -392,7 +397,7 @@ describe("project-harness-settings", () => {
         };
         expect(
           (await caller.update({ id: scaffold.projectId, harnessSettings: settings }))
-            ?.harnessSettings,
+            .harnessSettings,
         ).toEqual(settings);
         await expect(
           caller.update({
@@ -479,7 +484,7 @@ describe("project-update-validator-max-todos", () => {
 
         for (const value of [1, 7, 50]) {
           const updated = await caller.update({ id: s.projectId, validatorMaxTodos: value });
-          expect(updated?.validatorMaxTodos).toBe(value);
+          expect(updated.validatorMaxTodos).toBe(value);
         }
       } finally {
         await destroyTestDatabase(pglite);

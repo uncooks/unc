@@ -1,3 +1,4 @@
+import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { fixtureGitProbe, seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
 import { AUTO_START_MAX } from "@/server/engine/auto-start-budget";
@@ -22,7 +23,7 @@ import {
   currentPublicationBatch,
   publishInPublicationBatch,
 } from "@/server/replica/publication-batch";
-import { requestHardDeletion, deleteOrAcceptHardDeletion } from "@/server/engine/hard-deletion";
+import { requestHardDeletion } from "@/server/engine/hard-deletion";
 import { executeSpawnWorker } from "@/server/engine/lifecycle";
 import { tryAutoRespawn } from "@/server/engine/lifecycle";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
@@ -211,15 +212,18 @@ describePostgres("agent spawn claim uniqueness", () => {
     await env.destroy();
   });
 
-  async function fixture(): Promise<ScaffoldResult> {
+  async function fixture({
+    repository = true,
+  }: { repository?: boolean } = {}): Promise<ScaffoldResult> {
     taskNumber += 1;
     const task = await scaffoldTask(first.db, {
+      ...(repository ? {} : { repository: false }),
       withWorker: true,
       workerState: "unknown",
       taskNumber,
       taskSlug: `agent-spawn-repair-${String(taskNumber)}`,
     });
-    await seedVerifiedGitTaskAgents(first.db, task);
+    if (repository) await seedVerifiedGitTaskAgents(first.db, task);
     await first.db.insert(runtimes).values({
       id: `spawn-repair-runtime-${String(taskNumber)}`,
       accountId: task.accountId,
@@ -248,13 +252,10 @@ describePostgres("agent spawn claim uniqueness", () => {
   }
 
   it("reads a sibling park consistently when the sibling commits its wake before history replay", async () => {
-    const f = await fixture();
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
-    onTestFinished(() => {
-      vi.unstubAllEnvs();
-    });
+    const f = await fixture({ repository: false });
     const runtimeId = "spawn-repair-runtime-" + String(taskNumber);
     const other = await scaffoldTask(first.db, {
+      repository: false,
       accountId: f.accountId,
       userId: f.userId,
       taskNumber: ++taskNumber,
@@ -588,7 +589,7 @@ describePostgres("agent spawn claim uniqueness", () => {
           );
           expect(active).toEqual([{ count: 0 }]);
         }
-        expect(await deleteOrAcceptHardDeletion(second.db, deletion)).toEqual({
+        expect(await createRepositoryDeletion(second.db).remove(deletion)).toEqual({
           status: "deleted",
         });
         expect(

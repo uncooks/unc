@@ -1,4 +1,4 @@
-import { runtimeSessionLiveSql } from "@/server/runtime/connection-lease";
+import { runtimeLeaseDeadlineSql, runtimeSessionLiveSql } from "@/server/runtime/connection-lease";
 import { PINNED_GITLAB_CI } from "@/server/runtime/protocol";
 import { isDeepStrictEqual } from "node:util";
 import { liveRequestOwnerSql } from "@/server/scheduler/due-owner-liveness";
@@ -23,10 +23,10 @@ export function requestRuntimeReady(account: SQL, provider: SQL) {
     PINNED_GITLAB_CI.map((c) => sql`${c}`),
     sql`,`,
   );
-  return sql<boolean>`exists(select from runtimes poll_rt
-    where poll_rt.account_id=${account} and poll_rt.status='connected'
+  return sql<boolean>`(select true from runtimes poll_rt
+    where poll_rt.account_id=${account} and poll_rt.status='connected' and coalesce(poll_rt.connection_lease_at,'-infinity'::timestamptz) > ${runtimeLeaseDeadlineSql(sql`statement_timestamp()`)}
     and ${runtimeSessionLiveSql({ alias: "poll_rt", now: sql`statement_timestamp()` })}
-    and (${provider}<>'gitlab' or poll_rt.capabilities @> array[${required}]::text[]))`;
+    and (${provider}<>'gitlab' or poll_rt.capabilities @> array[${required}]::text[]) order by poll_rt.account_id limit 1) is true`;
 }
 
 export const requestSchema = z.strictObject({

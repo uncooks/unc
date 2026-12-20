@@ -1,11 +1,14 @@
+import { InstallationTokenCache } from "@/server/git/github-app/installation-token-cache";
 // First: the branch-check mock below must be what first-start binds. Loading
 // it through a module that reaches the real runtime-pinning first would let a
 // circular import hand first-start the unmocked check.
 import { executeCanonicalFirstStart } from "@/server/task-state/seams/first-start";
 import {
+  PINNED_START_BRANCH_CHECK_CAPABILITY,
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
   type RuntimeCommandBody,
 } from "@/server/runtime/protocol";
+import { must } from "../helpers/assert";
 import { saveStableBranch } from "../helpers/remote-branch-edit";
 import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
 import * as commands from "@/server/runtime/commands";
@@ -13,6 +16,8 @@ import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import { forgeChatFailureOwner } from "@/server/engine/chat-failure-stages/forge";
 import { startRoutedTask } from "@/server/engine/routed-task-start";
 import { refreshRemoteBranchRules } from "@/server/git/remote-branch-rules";
+import { fullGitShaSchema } from "@/server/db/json-types";
+import { prepareEffectExternalOperation } from "@/server/task-state/effects/external";
 import { requireRemoteSelection } from "@/server/git/remote-connection";
 import { taskRouter } from "@/server/trpc/routers/task";
 import { projectRouter } from "@/server/trpc/routers/project";
@@ -28,7 +33,6 @@ import {
   FIRST_START_PROVISION_UNVERIFIED,
 } from "@/lib/agent-error-copy";
 import { updateTaskPolicy } from "../helpers/fixtures";
-import { seedProjectGitToken } from "../helpers/secrets";
 import { seedSlackIntegration, seedSlackTaskChannel } from "../helpers/slack";
 import { loadSlackBindingContext } from "@/server/integrations/slack/access";
 import { actionCredentials } from "../helpers/action-envelope";
@@ -42,7 +46,6 @@ import {
   externalFailureBlockedWork,
   runtimes,
   integrationOutbox,
-  projects,
   projectGitRemotes,
   projectBranchRules,
   pendingAgentInputs,
@@ -68,6 +71,9 @@ import { RuntimeRequiredError } from "@/server/git/runtime-required";
 import { GithubAppAdministrationReadRequiredError, GitProviderError } from "@/server/git/errors";
 import { isTransientProviderError } from "@/server/external-failure/classify";
 import { RuntimeGitProvider } from "@/server/git/provider";
+import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
+import { GithubAppApiError } from "@/server/git/github-app/client";
+import { CommandAckLostError } from "@/server/runtime/command-errors";
 import * as branchCredentials from "@/server/git/e2e-branch-operations";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -82,60 +88,116 @@ import {
 
 const baseBranch = vi.hoisted(() => ({
   actualCheck: undefined as
-    | typeof import("@/server/engine/runtime-pinning").checkSelectedBaseBranch
+    | typeof import("@/server/engine/runtime-pinning").checkPinnedFirstStartBranch
     | undefined,
   actual: undefined as
-    | typeof import("@/server/engine/runtime-pinning").ensureBaseBranchAvailable
+    | typeof import("@/server/engine/runtime-pinning").ensureSelectedBaseBranchAvailable
     | undefined,
 }));
 
 vi.mock("@/server/engine/runtime-pinning", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/server/engine/runtime-pinning")>();
-  baseBranch.actual = actual.ensureBaseBranchAvailable;
-  baseBranch.actualCheck = actual.checkSelectedBaseBranch;
+  baseBranch.actual = actual.ensureSelectedBaseBranchAvailable;
+  baseBranch.actualCheck = actual.checkPinnedFirstStartBranch;
   return {
     ...actual,
-    checkSelectedBaseBranch: vi.fn<typeof actual.checkSelectedBaseBranch>(),
-    ensureBaseBranchAvailable: vi
-      .spyOn(actual, "ensureBaseBranchAvailable")
+    checkPinnedFirstStartBranch: vi.fn<typeof actual.checkPinnedFirstStartBranch>(),
+    ensureSelectedBaseBranchAvailable: vi
+      .spyOn(actual, "ensureSelectedBaseBranchAvailable")
       .mockResolvedValue(undefined),
   };
 });
 vi.mock("@/server/engine/lifecycle", { spy: true });
 import {
-  checkSelectedBaseBranch,
-  ensureBaseBranchAvailable,
+  checkPinnedFirstStartBranch,
+  ensureSelectedBaseBranchAvailable,
 } from "@/server/engine/runtime-pinning";
 import { respawnAgent } from "@/server/engine/lifecycle";
 
 beforeEach(() => {
-  vi.mocked(ensureBaseBranchAvailable).mockReset().mockResolvedValue(undefined);
+  vi.mocked(ensureSelectedBaseBranchAvailable).mockReset().mockResolvedValue(undefined);
+  vi.mocked(checkPinnedFirstStartBranch).mockReset().mockResolvedValue({ exists: true });
   vi.mocked(respawnAgent).mockReset().mockResolvedValue(undefined);
 });
 
-async function fixture(db: Parameters<typeof scaffoldTask>[0]) {
+function mockStartBranchLanes() {
+  async function lane<T>(read: () => Promise<T>) {
+    try {
+      return { ok: true, value: await read() } as const;
+    } catch (error) {
+      return { ok: false, error: error as Error } as const;
+    }
+  }
+  return vi
+    .spyOn(RuntimeGitProvider.prototype, "checkStartBranch")
+    .mockImplementation(async function (this: RuntimeGitProvider, { branch }) {
+      return {
+        signing: await lane(() => this.branchRules(branch)),
+        existence: await lane(() => this.checkBranch(branch)),
+      };
+    });
+}
+
+async function fixture(
+  db: Parameters<typeof scaffoldTask>[0],
+  repository: "goal" | "none" = "goal",
+) {
+  const checkout = { repoUrl: "https://github.com/o/r", defaultBranch: "main", forgeRepoId: "7" };
   const s = await scaffoldTask(db, {
     taskStatus: "created",
     coordinatorState: "unknown",
     withWorker: false,
+    repository: repository === "goal" ? checkout : false,
   });
   const { runtimeId } = await createTestRuntime(db, {
     accountId: s.accountId,
     availableAdapters: [{ id: "claude", name: "Claude", models: [{ efforts: [], id: "opus" }] }],
   });
-  await connectTestRuntime(db, runtimeId);
-  await db.update(runtimes).set({ status: "connected" }).where(eq(runtimes.id, runtimeId));
-  await updateTaskPolicy(db, s.taskId, { baseBranch: "goal-release", kind: "goal" });
-  await seedVerifiedGitCoordinator(db, s, {
-    repoUrl: "https://github.com/o/r",
-    verifiedOwner: { provider: "github", forgeOrigin: "https://github.com", repositoryId: "7" },
+  const capabilities = [...REPOSITORY_BOUND_PROVISION_CAPABILITIES, "settings-branch-proof-v1"];
+  await db.update(runtimes).set({ capabilities }).where(eq(runtimes.id, runtimeId));
+  await connectTestRuntime(db, runtimeId, {
+    session: registerStubRuntimeSocket(runtimeId, capabilities),
   });
-  await seedProjectGitToken(db, {
-    accountId: s.accountId,
-    projectId: s.projectId,
-    plaintext: "test-token",
-  });
+  if (repository === "goal") {
+    await seedVerifiedGitCoordinator(db, s, {
+      repoUrl: checkout.repoUrl,
+      verifiedOwner: {
+        provider: "github",
+        forgeOrigin: "https://github.com",
+        repositoryId: checkout.forgeRepoId,
+      },
+    });
+    await seedPinnedGithubCredential(db, s.accountId, [
+      { ...checkout, repoUrlKey: "github.com/o/r" },
+    ]);
+    await updateTaskPolicy(db, s.taskId, { baseBranch: "goal-release", kind: "goal" });
+  }
   const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+  if (task?.remoteId && repository === "goal") {
+    // Fixture for a persisted consent captured before agent preparation.
+    await db.insert(events).values({
+      id: ulid(),
+      taskId: task.id,
+      eventType: "GoalBaseProvisionIntent",
+      source: "user",
+      payload: {
+        type: "GoalBaseProvisionIntent",
+        actorId: s.userId,
+        intent: {
+          kind: "grant",
+          remoteId: task.remoteId,
+          repoUrl: checkout.repoUrl,
+          repositoryOwner: {
+            provider: "github",
+            forgeOrigin: "https://github.com",
+            repositoryId: checkout.forgeRepoId,
+          },
+          branch: "goal-release",
+          sourceRef: "main",
+        },
+      },
+    });
+  }
   const [coordinator] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
   if (!task || !coordinator) throw new Error("first-start fixture missing");
   return {
@@ -226,11 +288,169 @@ async function seedPinnedInstallation(
 }
 
 describe("first-start durable admission", () => {
-  it("uses the saved repository and arms only explicitly authorized goal provisioning after a default switch", async () => {
+  it.each([
+    ["split", undefined, false],
+    ["missing", undefined, false],
+    ["existenceOnly", undefined, null],
+    ["signingOnly", "GitHub App", false],
+    ["neither", "GitHub App", null],
+    ["mixed", "signing policy credential", true],
+    ["unauthorized", "Rejected", null],
+    ["bind401", "Rejected", null],
+    ["sign401", "Rejected", null],
+    ["exist401", "Rejected", false],
+    ["lost", "outcome is unconfirmed", null],
+    ["superseded", "could not be confirmed yet", null],
+  ] as const)("checks GitHub App Start with one frame (%s)", async (mode, refusal, stored) => {
     const { db, pglite } = await createTestDatabase();
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const cache = new InstallationTokenCache();
+    const issued: boolean[] = [];
+    const mint = vi
+      .spyOn(getForgeTokenMinter(), "mintInstallationToken")
+      .mockImplementation((_installation, options) => {
+        const signing = options?.permissions?.administration === "read";
+        if (!signing && (mode === "signingOnly" || mode === "neither"))
+          return Promise.reject(new GithubAppApiError("mint", 422));
+        return cache.mint(_installation, options ?? {}, () => {
+          issued.push(signing);
+          return Promise.resolve({
+            token: signing ? "test-signing-token" : "test-existence-token",
+            expiresAt: new Date(Date.now() + 3600_000),
+            repositorySelection: "selected",
+            repositoryIds: [7],
+            permissions:
+              signing && (mode === "bind401" || mode === "existenceOnly" || mode === "neither")
+                ? { metadata: "read" }
+                : { ...options?.permissions },
+          });
+        });
+      });
+    const send = checkedSpyOn(commands, "sendRuntimeCommand");
     try {
       const { s, input } = await fixture(db);
+      const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+      const selected = await readTaskExecutionRepository(db, must(task, "Start task"));
+      if (selected.kind !== "pinned") throw new Error("Missing test pin");
+      await seedPinnedInstallation(db, s.accountId, "7", "o/r", { administration: true });
+      expect((await requireRemoteSelection(db, selected.ref)).anchor.kind).toBe("github_app");
+      const capabilities = [
+        ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+        PINNED_START_BRANCH_CHECK_CAPABILITY,
+      ];
+      await connectTestRuntime(db, input.runtimeId, {
+        session: registerStubRuntimeSocket(input.runtimeId, capabilities),
+      });
+      const rules = and(
+        eq(projectBranchRules.remoteId, selected.ref.remoteId),
+        eq(projectBranchRules.branch, selected.baseBranch),
+      );
+      send.mockImplementation(async (...args) => {
+        const ack = await acceptRuntimeCommand(...args);
+        if (mode === "lost")
+          throw new CommandAckLostError({
+            runtimeId: input.runtimeId,
+            commandId: ack.commandId,
+            commandType: "ProviderOp",
+            dispatchedAt: new Date(),
+            message: "timeout",
+          });
+        if (mode === "superseded")
+          await db
+            .update(projectBranchRules)
+            .set({ checkedAt: new Date(Date.now() + 1000) })
+            .where(rules);
+        return {
+          ...ack,
+          result:
+            mode === "unauthorized" || mode === "bind401"
+              ? {
+                  ok: false,
+                  error: { class: "unauthorized", httpStatus: 401, message: "Rejected" },
+                }
+              : {
+                  ok: true,
+                  value: {
+                    signing:
+                      mode === "sign401"
+                        ? {
+                            ok: false,
+                            error: { class: "unauthorized", httpStatus: 401, message: "Rejected" },
+                          }
+                        : mode === "existenceOnly"
+                          ? null
+                          : {
+                              ok: true,
+                              value: {
+                                requiresSignedCommits: mode === "mixed",
+                                ...(mode === "mixed" ? { credentialRejected: true } : {}),
+                              },
+                            },
+                    existence:
+                      mode === "exist401"
+                        ? {
+                            ok: false,
+                            error: { class: "unauthorized", httpStatus: 401, message: "Rejected" },
+                          }
+                        : mode === "signingOnly"
+                          ? null
+                          : { ok: true, value: { exists: mode !== "missing" } },
+                  },
+                },
+        };
+      });
+      const check = () =>
+        must(baseBranch.actualCheck, "Start branch check")(db, selected, input.runtimeId);
+      if (refusal) await expect(check()).rejects.toThrow(refusal);
+      else await expect(check()).resolves.toEqual({ exists: mode !== "missing" });
+      if (mode === "neither") expect(send).not.toHaveBeenCalled();
+      else {
+        expect(send).toHaveBeenCalledOnce();
+        const [runtimeId, command] = must(send.mock.calls[0], "Start provider dispatch");
+        expect(runtimeId).toBe(input.runtimeId);
+        expect(command).toMatchObject({
+          type: "ProviderOp",
+          repoUrl: selected.repoUrl,
+          op: {
+            type: "checkStartBranch",
+            expectedRepositoryId: "7",
+            branch: selected.baseBranch,
+            credentialMode:
+              mode === "bind401"
+                ? "existenceOnly"
+                : mode === "signingOnly" || mode === "existenceOnly"
+                  ? mode
+                  : "split",
+          },
+        });
+        if (command.type !== "ProviderOp") throw new Error("Missing provider command");
+        if (mode === "bind401" || mode === "signingOnly" || mode === "existenceOnly")
+          expect(command.existenceToken).toBeUndefined();
+        else expect(command.existenceToken).not.toEqual(command.token);
+      }
+      expect(mint.mock.calls.map(([, options]) => options?.permissions)).toEqual([
+        { metadata: "read", administration: "read" },
+        { metadata: "read", contents: "read" },
+      ]);
+      expect(await db.select().from(projectBranchRules).where(rules)).toMatchObject([
+        { requiresSignedCommits: stored },
+      ]);
+      if (mode === "mixed" || mode === "bind401" || mode === "sign401" || mode === "exist401") {
+        expect(issued).toEqual([true, false]);
+        await expect(check()).rejects.toThrow(refusal);
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(issued).toEqual([true, false, mode === "mixed" || mode === "sign401"]);
+      }
+    } finally {
+      send.mockRestore();
+      mint.mockRestore();
+      await destroyTestDatabase(pglite);
+    }
+  });
+
+  it("uses the saved repository and arms only explicitly authorized goal provisioning after a default switch", async () => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const { s, input } = await fixture(db, "none");
       const owned = { accountId: s.accountId, projectId: s.projectId };
       const [a, b] = await db.transaction(async (tx) => {
         const common = {
@@ -295,7 +515,6 @@ describe("first-start durable admission", () => {
         {
           projectId: s.projectId,
           taskId: goalId,
-          projectSupportsDeliverable: () => true,
         },
         {
           goalBaseProvision: {
@@ -331,19 +550,20 @@ describe("first-start durable admission", () => {
         requireRoutedStartDemand: true,
       };
       const regularStart = { ...start, action: { commandId: ulid() }, task: await read(regularId) };
-      vi.mocked(checkSelectedBaseBranch).mockResolvedValue({ exists: false });
+      vi.mocked(checkPinnedFirstStartBranch).mockResolvedValue({ exists: false });
       await expect(executeCanonicalFirstStart(db, regularStart)).rejects.toThrow(/does not exist/);
-      expect(checkSelectedBaseBranch).toHaveBeenLastCalledWith(
+      expect(checkPinnedFirstStartBranch).toHaveBeenLastCalledWith(
         db,
         expect.objectContaining({
           baseBranch: "main",
           ref: { ...owned, remoteId: b.id },
         }),
+        input.runtimeId,
       );
       expect(await db.select().from(taskEffects).where(eq(taskEffects.taskId, regularId))).toEqual(
         [],
       );
-      vi.mocked(checkSelectedBaseBranch).mockResolvedValue({ exists: true });
+      vi.mocked(checkPinnedFirstStartBranch).mockResolvedValue({ exists: true });
       await expect(
         executeCanonicalFirstStart(db, {
           ...regularStart,
@@ -355,7 +575,6 @@ describe("first-start durable admission", () => {
                 remoteId: a.id,
                 baseBranch: "main",
                 expectedCardChangeSeq: regularStart.task.cardChangeSeq ?? undefined,
-                projectSupportsDeliverable: () => true,
               });
             },
           },
@@ -433,7 +652,7 @@ describe("first-start durable admission", () => {
       } finally {
         send.mockRestore();
       }
-      vi.mocked(checkSelectedBaseBranch).mockClear();
+      vi.mocked(checkPinnedFirstStartBranch).mockClear();
       const first = await deferredPostCommitWork.run([], () =>
         executeCanonicalFirstStart(db, goalStart),
       );
@@ -465,8 +684,8 @@ describe("first-start durable admission", () => {
       expect(
         await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, goalId)),
       ).toHaveLength(1);
-      expect(checkSelectedBaseBranch).not.toHaveBeenCalled();
-      expect(ensureBaseBranchAvailable).not.toHaveBeenCalled();
+      expect(checkPinnedFirstStartBranch).not.toHaveBeenCalled();
+      expect(ensureSelectedBaseBranchAvailable).not.toHaveBeenCalled();
 
       if (!provision) throw new Error("Missing bound provision");
       const rules = vi
@@ -479,6 +698,8 @@ describe("first-start durable admission", () => {
         .spyOn(RuntimeGitProvider.prototype, "pushBranch")
         .mockRejectedValue(new GitProviderError("Unauthorized", 401, "unauthorized"));
       try {
+        if (!baseBranch.actual) throw new Error("Missing actual branch provision");
+        vi.mocked(ensureSelectedBaseBranchAvailable).mockImplementation(baseBranch.actual);
         await runEffectSweep(db, { effectIds: [provision.id] });
         const [failed] = await db
           .select()
@@ -521,7 +742,7 @@ describe("first-start durable admission", () => {
   });
   it("persists writable custom-base policy across App replacements and keeps it separate from a signed default", async () => {
     const { db, pglite } = await createTestDatabase();
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const combined = mockStartBranchLanes();
     const rules = vi
       .spyOn(RuntimeGitProvider.prototype, "branchRules")
       .mockImplementation(function (this: RuntimeGitProvider, branch) {
@@ -533,8 +754,8 @@ describe("first-start durable admission", () => {
     });
     try {
       if (!baseBranch.actualCheck) throw new Error("Missing actual branch check");
-      vi.mocked(checkSelectedBaseBranch).mockImplementation(baseBranch.actualCheck);
-      const { s, input } = await fixture(db);
+      vi.mocked(checkPinnedFirstStartBranch).mockImplementation(baseBranch.actualCheck);
+      const { s, input } = await fixture(db, "none");
       await db
         .update(runtimes)
         .set({
@@ -666,7 +887,11 @@ describe("first-start durable admission", () => {
       await expect(start(main)).rejects.toThrow('Branch "main" requires signed commits');
       await expect(start(release)).rejects.toThrow('Branch "release/v2" requires signed commits');
       expect(await readReleaseRules()).toMatchObject([{ requiresSignedCommits: true }]);
-      expect(check).not.toHaveBeenCalled();
+      expect(combined.mock.calls.map(([input]) => input.branch)).toEqual([
+        "release/v2",
+        "main",
+        "release/v2",
+      ]);
       expect(await db.select().from(taskEffects).where(eq(taskEffects.taskId, release.id))).toEqual(
         [],
       );
@@ -687,13 +912,20 @@ describe("first-start durable admission", () => {
         deferredPostCommitWork.run([], () => startRoutedTask(db, release.id)),
       ).resolves.toBe("started");
       expect(await readReleaseRules()).toMatchObject([{ requiresSignedCommits: false }]);
-      expect(check.mock.calls).toEqual([["release/v2"], ["release/v2"]]);
+      expect(combined.mock.calls.map(([input]) => input.branch)).toEqual([
+        "release/v2",
+        "main",
+        "release/v2",
+        "release/v2",
+        "release/v2",
+      ]);
       const effects = await db.select().from(taskEffects).where(eq(taskEffects.taskId, release.id));
       expect(effects.map((effect) => effect.effectKind)).toEqual(["runtime_spawn"]);
     } finally {
       rules.mockRestore();
       check.mockRestore();
-      vi.mocked(checkSelectedBaseBranch).mockReset();
+      combined.mockRestore();
+      vi.mocked(checkPinnedFirstStartBranch).mockReset();
       vi.unstubAllEnvs();
       await destroyTestDatabase(pglite);
     }
@@ -757,11 +989,6 @@ describe("first-start durable admission", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { s, input } = await fixture(db);
-      await updateTaskPolicy(db, s.taskId, { kind: "collab" });
-      input.task.kind = "collab";
-      const [currentTask] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
-      if (!currentTask) throw new Error("task missing");
-      input.task.executionPolicy = currentTask.executionPolicy;
       const { binding } = await seedSlackIntegration(db, s);
       const context = await loadSlackBindingContext(db, {
         bindingId: binding.id,
@@ -793,15 +1020,17 @@ describe("first-start durable admission", () => {
         state: "started",
         text: "",
       });
-      expect(ensureBaseBranchAvailable).not.toHaveBeenCalled();
+      expect(ensureSelectedBaseBranchAvailable).not.toHaveBeenCalled();
       const spawn = effects.find((effect) => effect.effectKind === "runtime_spawn");
       await runEffectSweep(db, { effectIds: [spawn?.id ?? ""], limit: 1 });
-      expect(ensureBaseBranchAvailable).toHaveBeenCalledWith(
-        expect.objectContaining({ defaultBranch: "main" }),
-        "goal-release",
-        { provisionIfMissing: true, taskId: s.taskId, actor: { userId: s.userId } },
-        db,
+      const [effectDb, provisionTask, request] = must(
+        vi.mocked(ensureSelectedBaseBranchAvailable).mock.calls.at(-1),
+        "branch provision request",
       );
+      expect(effectDb).toBe(db);
+      expect(provisionTask).toMatchObject({ baseBranch: "goal-release" });
+      expect(request).toMatchObject({ branch: "goal-release", defaultBranch: "main" });
+      expect(request.bound).toBeDefined();
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -855,9 +1084,12 @@ describe("first-start durable admission", () => {
           model: "opus",
           effort: "medium",
           runtimeId: input.runtimeId,
+          ...(procedure === "startTask"
+            ? { expectedCardChangeSeq: input.task.cardChangeSeq ?? undefined }
+            : {}),
           ...(await actionCredentials(db, s.taskId, "start_task")),
         };
-        vi.mocked(ensureBaseBranchAvailable).mockImplementation(async () => {
+        vi.mocked(ensureSelectedBaseBranchAvailable).mockImplementation(async () => {
           begun.resolve(undefined);
           await gate.promise;
         });
@@ -874,7 +1106,7 @@ describe("first-start durable admission", () => {
             timeout,
           ]),
         ).resolves.toMatchObject({ commandOutcome: { state: "accepted" } });
-        await begun.promise;
+        await Promise.race([begun.promise, timeout]);
         expect(respawnAgent).not.toHaveBeenCalled();
       } finally {
         if (timer) clearTimeout(timer);
@@ -889,7 +1121,7 @@ describe("first-start durable admission", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { s, input } = await fixture(db);
-      vi.mocked(ensureBaseBranchAvailable).mockRejectedValue(new Error("token rejected"));
+      vi.mocked(ensureSelectedBaseBranchAvailable).mockRejectedValue(new Error("token rejected"));
       await executeCanonicalFirstStart(db, input);
       await flushBackgroundWork();
       const [spawn] = await db
@@ -934,7 +1166,7 @@ describe("first-start durable admission", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const { s, input } = await fixture(db);
-        vi.mocked(ensureBaseBranchAvailable).mockRejectedValueOnce(error());
+        vi.mocked(ensureSelectedBaseBranchAvailable).mockRejectedValueOnce(error());
         await executeCanonicalFirstStart(db, input);
         await flushBackgroundWork();
         const byKind = async () => {
@@ -961,7 +1193,7 @@ describe("first-start durable admission", () => {
           ),
         });
         expect((await byKind()).get("base_branch_provision")?.state).toBe("succeeded");
-        expect(ensureBaseBranchAvailable).toHaveBeenCalledTimes(2);
+        expect(ensureSelectedBaseBranchAvailable).toHaveBeenCalledTimes(2);
       } finally {
         await destroyTestDatabase(pglite);
       }
@@ -977,6 +1209,9 @@ describe("first-start durable admission", () => {
     const skipBranchOperations = vi
       .spyOn(branchCredentials, "skipE2EBranchOperations")
       .mockReturnValue(false);
+    const policy = vi
+      .spyOn(RuntimeGitProvider.prototype, "branchPolicyEvidence")
+      .mockResolvedValue({ requiresSignedCommits: false });
     const branchRules = vi
       .spyOn(RuntimeGitProvider.prototype, "branchRules")
       .mockResolvedValue({ requiresSignedCommits: false });
@@ -986,7 +1221,7 @@ describe("first-start durable admission", () => {
       .mockRejectedValue(error);
     try {
       if (!baseBranch.actual) throw new Error("Real branch provision implementation missing");
-      vi.mocked(ensureBaseBranchAvailable).mockImplementation(baseBranch.actual);
+      vi.mocked(ensureSelectedBaseBranchAvailable).mockImplementation(baseBranch.actual);
       const { s, input } = await fixture(db);
       expect(isTransientProviderError(error)).toBe(false);
       await executeCanonicalFirstStart(db, input);
@@ -1002,7 +1237,7 @@ describe("first-start durable admission", () => {
       expect(respawnAgent).not.toHaveBeenCalled();
       expect(pushBranch).toHaveBeenCalledExactlyOnceWith({
         branchName: "goal-release",
-        baseShaOrRef: "main",
+        baseShaOrRef: "refs/heads/main",
       });
 
       await runEffectSweep(db, {
@@ -1022,6 +1257,7 @@ describe("first-start durable admission", () => {
       ).not.toContainEqual(expect.objectContaining({ state: "failed" }));
     } finally {
       branchCheck.mockRestore();
+      policy.mockRestore();
       branchRules.mockRestore();
       skipBranchOperations.mockRestore();
       pushBranch.mockRestore();
@@ -1033,9 +1269,17 @@ describe("first-start durable admission", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { s, input } = await fixture(db);
-      vi.mocked(ensureBaseBranchAvailable).mockRejectedValue(
-        new GitProviderError("GitLab API error: 401 Unauthorized", 401, "unauthorized"),
-      );
+      vi.mocked(ensureSelectedBaseBranchAvailable).mockImplementation(async (source, selected) => {
+        const { anchor } = await requireRemoteSelection(source, selected.ref);
+        if (!anchor.slot) throw new Error("Missing exact fixture PAT slot");
+        await prepareEffectExternalOperation(
+          "checkBranch",
+          `pat:${anchor.slot.secretId}`,
+          undefined,
+          { recordedKey: true },
+        );
+        throw new GitProviderError("GitHub API error: 401 Unauthorized", 401, "unauthorized");
+      });
       await executeCanonicalFirstStart(db, input);
       await flushBackgroundWork();
       const rows = await db.select().from(taskEffects).where(eq(taskEffects.taskId, s.taskId));
@@ -1058,7 +1302,7 @@ describe("first-start durable admission", () => {
           },
         },
       ]);
-      expect(ensureBaseBranchAvailable).toHaveBeenCalledTimes(1);
+      expect(ensureSelectedBaseBranchAvailable).toHaveBeenCalledTimes(1);
       expect(respawnAgent).not.toHaveBeenCalled();
       expect(Object.fromEntries(rows.map((row) => [row.effectKind, row.state]))).toEqual({
         base_branch_provision: "dead",
@@ -1134,7 +1378,7 @@ describe("first-start durable admission", () => {
           commandId: crypto.randomUUID(),
         };
         vi.mocked(respawnAgent).mockImplementationOnce(async () => {
-          expect(ensureBaseBranchAvailable).toHaveBeenCalledTimes(1);
+          expect(ensureSelectedBaseBranchAvailable).toHaveBeenCalledTimes(1);
           const effects = await db
             .select()
             .from(taskEffects)
@@ -1193,9 +1437,9 @@ describe("first-start durable admission", () => {
         await db.delete(taskEffects).where(eq(taskEffects.id, original.id));
         if (!retainProvision) await db.delete(taskEffects).where(eq(taskEffects.id, provision.id));
         await db
-          .update(projects)
+          .update(projectGitRemotes)
           .set({ defaultBranch: "release" })
-          .where(eq(projects.id, s.projectId));
+          .where(eq(projectGitRemotes.id, input.task.remoteId ?? ""));
         await resumeTaskExecution(db, { taskId: s.taskId, userId: s.userId, commandId: ulid() });
         const [owner] = await db
           .select()
@@ -1217,18 +1461,17 @@ describe("first-start durable admission", () => {
         if (retainProvision) {
           await requestBrowserAgentRespawn(db, manual);
           await flushBackgroundWork();
-          expect(ensureBaseBranchAvailable).toHaveBeenCalledExactlyOnceWith(
-            expect.objectContaining({ defaultBranch: "main" }),
-            "goal-release",
-            expect.anything(),
+          expect(ensureSelectedBaseBranchAvailable).toHaveBeenCalledExactlyOnceWith(
             db,
+            expect.objectContaining({ baseBranch: "goal-release" }),
+            expect.objectContaining({ defaultBranch: "main", branch: "goal-release" }),
           );
           expect(respawnAgent).toHaveBeenCalledTimes(1);
         } else {
           await expect(requestBrowserAgentRespawn(db, manual)).rejects.toThrow(
             FIRST_START_PROVISION_UNVERIFIED,
           );
-          expect(ensureBaseBranchAvailable).not.toHaveBeenCalled();
+          expect(ensureSelectedBaseBranchAvailable).not.toHaveBeenCalled();
           expect(respawnAgent).not.toHaveBeenCalled();
         }
       } finally {
@@ -1251,7 +1494,7 @@ describe("first-start durable admission", () => {
         .set({ state: "dead", lastError: "provider refused" })
         .where(eq(taskEffects.id, provision.id));
       await runEffectSweep(db, { effectIds: [spawn.id], limit: 1 });
-      expect(ensureBaseBranchAvailable).not.toHaveBeenCalled();
+      expect(ensureSelectedBaseBranchAvailable).not.toHaveBeenCalled();
       const [settled] = await db.select().from(taskEffects).where(eq(taskEffects.id, spawn.id));
       expect(settled?.state).toBe("dead");
       await expectFencedWithoutReplacement(db, s);
@@ -1269,7 +1512,7 @@ describe("first-start durable admission", () => {
       const spawn = effects.find((row) => row.effectKind === "runtime_spawn");
       if (!spawn) throw new Error("first-start spawn missing");
       let afterPause: typeof agents.$inferSelect | undefined;
-      vi.mocked(ensureBaseBranchAvailable).mockImplementationOnce(async () => {
+      vi.mocked(ensureSelectedBaseBranchAvailable).mockImplementationOnce(async () => {
         await pauseTaskExecution(db, {
           taskId: s.taskId,
           userId: s.userId,
@@ -1279,7 +1522,7 @@ describe("first-start durable admission", () => {
         throw new GitProviderError("GitLab API error: 401 Unauthorized", 401, "unauthorized");
       });
       await runEffectSweep(db, { effectIds: [spawn.id], limit: 1 });
-      expect(ensureBaseBranchAvailable).toHaveBeenCalledTimes(1);
+      expect(ensureSelectedBaseBranchAvailable).toHaveBeenCalledTimes(1);
       if (!afterPause) throw new Error("pause did not run inside the provision");
       const [afterRefusal] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
       const fields = (agent: typeof agents.$inferSelect | undefined) => ({
@@ -1313,7 +1556,7 @@ describe("first-start durable admission", () => {
       await runEffectSweep(db, { effectIds: [resumed.id], limit: 1 });
       const [settled] = await db.select().from(taskEffects).where(eq(taskEffects.id, resumed.id));
       expect(settled?.state).toBe("dead");
-      expect(ensureBaseBranchAvailable).toHaveBeenCalledTimes(1);
+      expect(ensureSelectedBaseBranchAvailable).toHaveBeenCalledTimes(1);
       await expectFencedWithoutReplacement(db, s);
     } finally {
       await destroyTestDatabase(pglite);
@@ -1321,30 +1564,28 @@ describe("first-start durable admission", () => {
   });
 });
 
-import { installTestCodeTarget } from "../helpers/code-target";
-
 it.each(["startTask", "spawnCoordinator"] as const)(
   "browser %s refuses a mismatched target before lifecycle writes",
   async (procedure) => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { s, input } = await fixture(db);
-      await installTestCodeTarget(db, s.taskId, { remoteHeadSha: null });
-      const [targetRow] = await db
-        .select({ codeTarget: tasks.codeTarget })
-        .from(tasks)
-        .where(eq(tasks.id, s.taskId));
-      if (!targetRow?.codeTarget) throw new Error("missing target");
       await db
         .update(tasks)
         .set({
+          baseBranch: "main",
           codeTarget: {
-            ...targetRow.codeTarget,
+            kind: "trigger_pr_head",
             repository: {
-              ...targetRow.codeTarget.repository,
               repoUrl: "https://github.com/o/mismatched.git",
+              provider: "github",
+              forgeRepoId: "7",
             },
+            branch: "b1",
+            baseBranch: "main",
+            initialHeadSha: fullGitShaSchema.parse("a".repeat(40)),
           },
+          codeTargetEpoch: 1,
         })
         .where(eq(tasks.id, s.taskId));
       if (procedure === "startTask") {
@@ -1385,6 +1626,9 @@ it.each(["startTask", "spawnCoordinator"] as const)(
         adapterType: "claude" as const,
         model: "opus",
         runtimeId: input.runtimeId,
+        ...(procedure === "startTask"
+          ? { expectedCardChangeSeq: input.task.cardChangeSeq ?? undefined }
+          : {}),
         ...(await actionCredentials(db, s.taskId, "start_task")),
       };
       const before = await db.select().from(events);
@@ -1392,11 +1636,11 @@ it.each(["startTask", "spawnCoordinator"] as const)(
         procedure === "startTask" ? caller.startTask(command) : caller.spawnCoordinator(command),
       ).rejects.toMatchObject({
         code: "PRECONDITION_FAILED",
-        message: expect.stringContaining("does not match") as string,
+        message: "Task repository or base branch is unavailable",
       });
       expect(await db.select().from(events)).toEqual(before);
       expect(await db.select().from(taskEffects)).toEqual([]);
-      expect(ensureBaseBranchAvailable).not.toHaveBeenCalled();
+      expect(ensureSelectedBaseBranchAvailable).not.toHaveBeenCalled();
       expect(respawnAgent).not.toHaveBeenCalled();
     } finally {
       await destroyTestDatabase(pglite);
@@ -1412,7 +1656,7 @@ type TestDb = Parameters<typeof scaffoldTask>[0];
  * told otherwise; the routers run as the project's member.
  */
 async function pinnedProject(db: TestDb, { withB = true } = {}) {
-  const { s, input } = await fixture(db);
+  const { s, input } = await fixture(db, "none");
   const owned = { accountId: s.accountId, projectId: s.projectId };
   const common = {
     ...owned,
@@ -1560,6 +1804,109 @@ async function pinnedProject(db: TestDb, { withB = true } = {}) {
   };
 }
 
+it.each(["idle", "queued"] as const)(
+  "verifies asleep execution via peer and wakes only the %s pin",
+  async (status) => {
+    const { db, pglite } = await createTestDatabase();
+    const send = checkedSpyOn(commands, "sendRuntimeCommand");
+    try {
+      const p = await pinnedProject(db);
+      const pin = p.input.runtimeId;
+      const { runtimeId: peer } = await createTestRuntime(db, { accountId: p.s.accountId });
+      await connectTestRuntime(db, peer, {
+        session: registerStubRuntimeSocket(peer, [PINNED_START_BRANCH_CHECK_CAPABILITY]),
+      });
+      await db
+        .update(runtimes)
+        .set({
+          status,
+          activeConnectionId: null,
+          activeConnectionSeq: null,
+          connectionLeaseAt: null,
+          availableAdapters: [
+            {
+              id: "claude",
+              name: "Claude",
+              models: [
+                { id: "opus", efforts: [] },
+                { id: "sonnet", efforts: [] },
+              ],
+            },
+          ],
+        })
+        .where(eq(runtimes.id, pin));
+      const routed = status === "queued";
+      const task = await p.create(
+        "regular",
+        "main",
+        routed ? { runtimeId: pin, autoStartRequestedAt: new Date() } : {},
+      );
+      vi.mocked(checkPinnedFirstStartBranch).mockImplementation(
+        must(baseBranch.actualCheck, "branch check"),
+      );
+      send.mockImplementation(async (...args) => {
+        const ack = await acceptRuntimeCommand(...args);
+        return args[1].type === "ProviderOp" && args[1].op.type === "checkStartBranch"
+          ? {
+              ...ack,
+              result: {
+                ok: true,
+                value: {
+                  signing: { ok: true, value: { requiresSignedCommits: false } },
+                  existence: { ok: true, value: { exists: true } },
+                },
+              },
+            }
+          : ack;
+      });
+      if (routed)
+        expect(await deferredPostCommitWork.run([], () => startRoutedTask(db, task.id))).toBe(
+          "started",
+        );
+      else {
+        const command = {
+          ...(await p.command(task)),
+          expectedCardChangeSeq: task.cardChangeSeq ?? undefined,
+        };
+        expect(
+          await deferredPostCommitWork.run([], () => p.browser.startTask(command)),
+        ).toMatchObject({ commandOutcome: { state: "accepted" } });
+      }
+      expect(
+        send.mock.calls
+          .filter(([, cmd]) => cmd.type === "ProviderOp" && cmd.op.type === "checkStartBranch")
+          .map(([id]) => id),
+      ).toEqual([peer]);
+      expect(await p.read(task.id)).toMatchObject({ runtimeId: pin, remoteId: task.remoteId });
+      const spawn = must(
+        (await p.effectsOf(task)).find((row) => row.effectKind === "runtime_spawn"),
+        "demand",
+      );
+      const spawns = () =>
+        send.mock.calls.filter(([, cmd]) => cmd.type === "SpawnAgent").map(([id]) => id);
+      expect(spawns()).toEqual([]);
+      await connectTestRuntime(db, pin, {
+        session: registerStubRuntimeSocket(pin, [
+          ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+          "settings-branch-proof-v1",
+        ]),
+      });
+      vi.mocked(respawnAgent).mockImplementation(
+        (
+          await vi.importActual<typeof import("@/server/engine/lifecycle")>(
+            "@/server/engine/lifecycle",
+          )
+        ).respawnAgent,
+      );
+      await runEffectSweep(db, { effectIds: [spawn.id] });
+      expect(spawns()).toEqual([pin]);
+    } finally {
+      send.mockRestore();
+      await destroyTestDatabase(pglite);
+    }
+  },
+);
+
 function present<T>(value: T | null): T {
   if (value === null) throw new Error("Missing fixture value");
   return value;
@@ -1578,10 +1925,9 @@ function held<T>() {
 const policyDeadline = () => new GitProviderError("Branch policy read timed out", null, "deadline");
 
 describe("goal base consent and branch policy", () => {
-  it("records one grant for the saved pair with the execution flag unset, and the first start stays held", async () => {
+  it("records one grant for the saved pair and admits the exact provision before the first start", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      expect(process.env.UNC_TASK_REPOSITORY_EXECUTION).toBeUndefined();
       const p = await pinnedProject(db);
       const b = present(p.b);
       const goal = await p.create("goal", "feat/x-y");
@@ -1615,10 +1961,16 @@ describe("goal base consent and branch policy", () => {
         branch: "feat/x-y",
         sourceRef: "main",
       });
-      await expect(
+      await deferredPostCommitWork.run([], async () =>
         executeCanonicalFirstStart(db, p.startInput(await p.read(goal.id))),
-      ).rejects.toThrow("Pinned task repositories require upgraded Git consumers");
-      expect(await p.effectsOf(goal)).toEqual([]);
+      );
+      const effects = await p.effectsOf(goal);
+      expect(effects.find((effect) => effect.effectKind === "base_branch_provision")).toMatchObject(
+        {
+          payload: { branch: "feat/x-y", defaultBranch: "main", bound: { remoteId: b.id } },
+        },
+      );
+      expect(effects.some((effect) => effect.effectKind === "runtime_spawn")).toBe(true);
     } finally {
       await destroyTestDatabase(pglite);
     }
@@ -1794,10 +2146,9 @@ describe("goal base consent and branch policy", () => {
 
   it("rejects stale and cursorless editor starts across competing pair and Type saves", async () => {
     const { db, pglite } = await createTestDatabase();
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     try {
       const p = await pinnedProject(db);
-      vi.mocked(checkSelectedBaseBranch).mockResolvedValue({ exists: true });
+      vi.mocked(checkPinnedFirstStartBranch).mockResolvedValue({ exists: true });
       const target = await p.create("regular", "main");
       const queue = async () => ({
         ...(await p.command(target)),
@@ -1848,7 +2199,7 @@ describe("goal base consent and branch policy", () => {
 
   it("provisions a consented missing base only after its own fresh clear, from the consented source", async () => {
     const { db, pglite } = await createTestDatabase();
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const combined = mockStartBranchLanes();
     const existing = new Set<string>();
     const ordinary = new Map<string, boolean | null>();
     let evidence: (branch: string) => Promise<{ requiresSignedCommits: boolean } | null> = () =>
@@ -1869,7 +2220,9 @@ describe("goal base consent and branch policy", () => {
     } as never);
     try {
       if (!baseBranch.actualCheck) throw new Error("Missing actual branch check");
-      vi.mocked(checkSelectedBaseBranch).mockImplementation(baseBranch.actualCheck);
+      vi.mocked(checkPinnedFirstStartBranch).mockImplementation(baseBranch.actualCheck);
+      if (!baseBranch.actual) throw new Error("Missing actual branch provision");
+      vi.mocked(ensureSelectedBaseBranchAvailable).mockImplementation(baseBranch.actual);
       const p = await pinnedProject(db);
       const b = present(p.b);
       const ref = { ...p.owned, remoteId: b.id };
@@ -2146,9 +2499,10 @@ describe("goal base consent and branch policy", () => {
     } finally {
       rules.mockRestore();
       lookup.mockRestore();
+      combined.mockRestore();
       policy.mockRestore();
       push.mockRestore();
-      vi.mocked(checkSelectedBaseBranch).mockReset();
+      vi.mocked(checkPinnedFirstStartBranch).mockReset();
       vi.unstubAllEnvs();
       await destroyTestDatabase(pglite);
     }
@@ -2156,7 +2510,7 @@ describe("goal base consent and branch policy", () => {
 
   it("clears a retained signing veto only by a Recheck's own observation, which the real start then honours", async () => {
     const { db, pglite } = await createTestDatabase();
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
+    const combined = mockStartBranchLanes();
     let ordinary: boolean | null | Error = null;
     let evidence: () => Promise<{ requiresSignedCommits: boolean } | null> = () =>
       Promise.resolve(null);
@@ -2176,7 +2530,7 @@ describe("goal base consent and branch policy", () => {
       .mockImplementation(() => evidence());
     try {
       if (!baseBranch.actualCheck) throw new Error("Missing actual branch check");
-      vi.mocked(checkSelectedBaseBranch).mockImplementation(baseBranch.actualCheck);
+      vi.mocked(checkPinnedFirstStartBranch).mockImplementation(baseBranch.actualCheck);
       const p = await pinnedProject(db);
       const b = present(p.b);
       const ref = { ...p.owned, remoteId: b.id };
@@ -2271,8 +2625,9 @@ describe("goal base consent and branch policy", () => {
     } finally {
       rules.mockRestore();
       lookup.mockRestore();
+      combined.mockRestore();
       policy.mockRestore();
-      vi.mocked(checkSelectedBaseBranch).mockReset();
+      vi.mocked(checkPinnedFirstStartBranch).mockReset();
       vi.unstubAllEnvs();
       await destroyTestDatabase(pglite);
     }

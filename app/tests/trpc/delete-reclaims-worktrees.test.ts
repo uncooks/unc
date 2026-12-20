@@ -1,44 +1,19 @@
 import { insertFixtureCredential } from "../helpers/fixture-authority";
-import { seedSecret, sealTestSecret } from "../helpers/secrets";
+import { seedSecret, seedTestGitPat } from "../helpers/secrets";
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import { eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { createWireframe as createNeutralElements, wireframeCopy } from "@/lib/wireframe/model";
 
-// ——— Mocks ———
-// Keep the real (pure) command builders so we can assert exact command shapes;
-// only stub the network send and the connection check.
-vi.mock("@/server/runtime/connection", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/runtime/connection")>();
-  return {
-    ...actual,
-    isRuntimeConnected: vi.fn(() => true),
-    authorityForRuntime: (runtimeId: string) =>
-      ({
-        runtimeId,
-        connectionId: "test-runtime",
-        activeConnectionSeq: 1,
-        assertHeld: () => Promise.resolve(),
-        runFenced: (db, callback) => db.transaction(callback),
-      }) satisfies import("@/server/runtime/session-authority").SessionAuthority,
-  };
-});
-
-vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const { acceptRuntimeCommand, checkedRuntimeCommandMock } =
-    await import("../helpers/runtime-command-mocks");
-  const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock(acceptRuntimeCommand),
-  };
-});
-
 import { admitAndProcessNow } from "@/server/integrations/routing/admission";
 import { processIntegrationDelivery } from "@/server/integrations/routing/processor";
 import { POST as postWebhook } from "@/app/api/hooks/w/[endpointId]/route";
 import { fixtureOccurrence, registerFixtureProvider } from "../helpers/fixture-provider";
-import { scaffoldTask, createValidatorTopology } from "../helpers/fixtures";
+import {
+  scaffoldTask,
+  createValidatorTopology,
+  attachFixtureRepository,
+} from "../helpers/fixtures";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { seedValidationRound } from "../helpers/validation-v2-schema";
 import * as validationPublication from "@/server/engine/validation-entity-publication";
@@ -48,10 +23,10 @@ import { getDb } from "@/server/db/client";
 import type { AppDb } from "@/server/db/client";
 import {
   classifyHardDeletionError,
-  createHardDeletionCompletionJob,
   requestHardDeletion,
   type HardDeletionTarget,
 } from "@/server/engine/hard-deletion";
+import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { beginResultCardDeletion } from "@/server/db/wave1-deletion";
 import { LockContentionBusyError } from "@/server/db/lock-contention-busy";
 import { drainDueJob } from "../helpers/drain-due-job";
@@ -84,9 +59,14 @@ import {
 import { associateWireframeWithTask, createWireframe } from "@/server/engine/wireframes";
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
-import { isRuntimeConnected } from "@/server/runtime/connection";
-import { CommandAckRejectedError, sendRuntimeCommand } from "@/server/runtime/commands";
-import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import {
+  RUNTIME_PROTOCOL_VERSION,
+  controlPlaneToRuntimeMessageSchema,
+  type RuntimeCommandBody,
+} from "@/server/runtime/protocol";
+import WebSocket from "../helpers/runtime-test-websocket";
+import { TEST_RUNTIME_INSTANCE_ID, signalEnvelope } from "../helpers/runtime-signal";
+import { startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { signUpAndCreateOrganization } from "../helpers/fixtures";
 import { createTestRuntime } from "../helpers/runtime-fixtures";
@@ -106,16 +86,27 @@ async function seedTaskWithLiveAgent(opts: {
   const { caller, accountId, slug, runtimeId, worktreePath } = opts;
   const db = getDb();
   const project = must(
-    await caller.project.createForAccount({
+    await caller.projectRemotes.createForAccount({
       accountId,
       slug,
-      repoUrl: "https://github.com/o/r",
-      defaultBranch: "main",
-      gitProvider: "github",
-      gitToken: await sealTestSecret(db, accountId, "tok"),
     }),
     "project",
   );
+  const repository = await attachFixtureRepository(
+    db,
+    { accountId, projectId: project.id },
+    {
+      repoUrl: "https://github.com/o/r",
+      forgeRepoId: "123",
+    },
+  );
+  await seedTestGitPat(db, {
+    accountId,
+    gitProvider: "github",
+    origin: repository.origin,
+    repositories: [repository],
+    projectIds: [project.id],
+  });
   const coord = must(
     await caller.role.create({
       projectId: project.id,
@@ -153,6 +144,7 @@ async function seedTaskWithLiveAgent(opts: {
       runtimeId,
       roleId: coord.id,
       state: "working",
+      pid: 1,
       agentConfig: { type: "claude", model: "opus" },
       worktreePath,
       branchName: "b",
@@ -172,10 +164,69 @@ async function seedTaskWithLiveAgent(opts: {
   };
 }
 
-beforeEach(() => {
-  vi.clearAllMocks();
-  vi.mocked(isRuntimeConnected).mockReturnValue(true);
-});
+const testServers: Awaited<ReturnType<typeof startRuntimeWsTestServer>>[] = [];
+
+async function closeDeletionDatabase(pglite: Parameters<typeof destroyTestDatabase>[0]) {
+  try {
+    await Promise.all(testServers.splice(0).map((server) => server.close()));
+  } finally {
+    await destroyTestDatabase(pglite);
+  }
+}
+
+/** Capture real fenced command frames and reply at the transport boundary. */
+async function openCleanupRuntime(
+  runtime: { runtimeId: string; apiKey: string },
+  options: { refusePurge?: boolean; onCommand?: (cmd: RuntimeCommandBody) => void } = {},
+) {
+  const commands: RuntimeCommandBody[] = [];
+  const server = await startRuntimeWsTestServer();
+  testServers.push(server);
+  const ws = new WebSocket(`ws://127.0.0.1:${String(server.port)}/ws/runtime`);
+  await new Promise<void>((resolve, reject) => {
+    ws.once("open", resolve);
+    ws.once("error", reject);
+  });
+  ws.on("message", (raw) => {
+    const bytes = Array.isArray(raw) ? Buffer.concat(raw) : Buffer.from(raw as ArrayBuffer);
+    const parsed = controlPlaneToRuntimeMessageSchema.safeParse(JSON.parse(bytes.toString("utf8")));
+    if (!parsed.success) return;
+    const { command, commandId } = parsed.data;
+    commands.push(command);
+    options.onCommand?.(command);
+    const refused = options.refusePurge && command.type === "PurgeAgentSession";
+    ws.send(
+      JSON.stringify({
+        v: RUNTIME_PROTOCOL_VERSION,
+        kind: "commandAck",
+        commandId,
+        accepted: !refused,
+        ...(refused ? { error: "Session retirement is temporarily unavailable" } : {}),
+      }),
+    );
+  });
+  ws.send(
+    JSON.stringify(
+      signalEnvelope({
+        type: "Handshake",
+        version: "test",
+        store: { encrypted: false, tokenKid: null },
+        capabilities: [],
+        instanceId: TEST_RUNTIME_INSTANCE_ID,
+        runtimeId: runtime.runtimeId,
+        connectionId: crypto.randomUUID(),
+        apiKey: runtime.apiKey,
+        availableAdapters: [
+          { id: "claude", name: "Claude", models: [{ id: "sonnet", efforts: [] }] },
+        ],
+      }),
+    ),
+  );
+  await ws.waitForAdmission();
+  return commands;
+}
+
+beforeEach(() => vi.clearAllMocks());
 
 describe("project/account delete reclaims task worktrees", () => {
   it("project delete stops the live agent on a reachable runtime and leaves no orphan rows", async () => {
@@ -192,7 +243,7 @@ describe("project/account delete reclaims task worktrees", () => {
       const ctx = await createTRPCContext(headers);
       const caller = appRouter.createCaller(ctx);
       const db = getDb();
-      const { runtimeId } = await createTestRuntime(testDb, {
+      const runtime = await createTestRuntime(testDb, {
         accountId: organizationId,
       });
 
@@ -200,7 +251,7 @@ describe("project/account delete reclaims task worktrees", () => {
         caller,
         accountId: organizationId,
         slug: "p-reclaim",
-        runtimeId,
+        runtimeId: runtime.runtimeId,
         worktreePath: "/repos/worktrees/r/1",
       });
       const elements = createNeutralElements();
@@ -223,37 +274,43 @@ describe("project/account delete reclaims task worktrees", () => {
         }),
       );
 
+      const order: string[] = [];
+      const commands = await openCleanupRuntime(runtime, {
+        onCommand: (cmd) => order.push(cmd.type),
+      });
       const listedAtPublish: string[][] = [];
       const publishListChanged = vi
         .spyOn(userSignals, "publishProjectListChanged")
         .mockImplementation(async () => {
+          order.push("publish");
           listedAtPublish.push((await caller.project.list()).map((project) => project.id));
         });
-      let publishOrders: number[] = [];
       try {
-        await caller.project.deleteForAccount({ accountId: organizationId, id: projectId });
+        expect(
+          await caller.project.deleteForAccount({
+            accountId: organizationId,
+            id: projectId,
+          }),
+        ).toEqual({ status: "deleted" });
       } finally {
-        publishOrders = [...publishListChanged.mock.invocationCallOrder];
         publishListChanged.mockRestore();
       }
 
-      // A StopAgent (keepWorktree:false) reached the owning runtime for the live agent.
-      const sendMock = vi.mocked(sendRuntimeCommand);
-      const stopCalls = sendMock.mock.calls.filter(([, cmd]) => cmd.type === "StopAgent");
-      expect(stopCalls.length).toBe(1);
-      // Clients hear the list change once the access fence hides the project,
-      // before worktree cleanup, not only after the rows are gone.
-      const stopOrder =
-        sendMock.mock.invocationCallOrder[
-          sendMock.mock.calls.findIndex(([, cmd]) => cmd.type === "StopAgent")
-        ];
-      expect(publishOrders[0]).toBeLessThan(stopOrder ?? 0);
+      // Clients see the hidden project before the exact runtime session is retired.
+      expect(order.slice(0, 3)).toEqual(["publish", "StopAgent", "PurgeAgentSession"]);
       expect(listedAtPublish[0]).not.toContain(projectId);
-      expect(stopCalls[0]?.[0]).toBe(runtimeId);
-      expect(stopCalls[0]?.[1]).toMatchObject({
+      expect(commands[0]).toMatchObject({
         type: "StopAgent",
         agentId: String(agentId),
         keepWorktree: false,
+        expectedExecutionGeneration: 0,
+        expectedSpawnIncarnationId: turnIncarnationId,
+      });
+      expect(commands[1]).toMatchObject({
+        type: "PurgeAgentSession",
+        taskId,
+        agentId: String(agentId),
+        worktreePath: "/repos/worktrees/r/1",
         expectedExecutionGeneration: 0,
         expectedSpawnIncarnationId: turnIncarnationId,
       });
@@ -284,7 +341,7 @@ describe("project/account delete reclaims task worktrees", () => {
           .where(eq(taskAttachments.wireframeId, wireframe.wireframeId)),
       ).toHaveLength(0);
     } finally {
-      await destroyTestDatabase(pglite);
+      await closeDeletionDatabase(pglite);
     }
   });
 
@@ -293,7 +350,6 @@ describe("project/account delete reclaims task worktrees", () => {
     async (connected) => {
       const { db: testDb, pglite } = await createTestDatabase();
       try {
-        vi.mocked(isRuntimeConnected).mockReturnValue(connected);
         const auth = await getAuth();
         const { headers, organizationId } = await signUpAndCreateOrganization({
           auth,
@@ -305,7 +361,7 @@ describe("project/account delete reclaims task worktrees", () => {
         const ctx = await createTRPCContext(headers);
         const caller = appRouter.createCaller(ctx);
         const db = getDb();
-        const { runtimeId } = await createTestRuntime(testDb, {
+        const runtime = await createTestRuntime(testDb, {
           accountId: organizationId,
         });
 
@@ -313,23 +369,16 @@ describe("project/account delete reclaims task worktrees", () => {
           caller,
           accountId: organizationId,
           slug: "p-offline",
-          runtimeId,
+          runtimeId: runtime.runtimeId,
           worktreePath: "/repos/worktrees/r/1",
         });
 
-        const send = vi.mocked(sendRuntimeCommand);
-        if (connected) {
-          send
-            .mockImplementationOnce(acceptRuntimeCommand)
-            .mockRejectedValueOnce(
-              new CommandAckRejectedError("purge", "Session retirement is temporarily unavailable"),
-            );
-        }
+        const commands = connected ? await openCleanupRuntime(runtime, { refusePurge: true }) : [];
         await expect(
           caller.project.deleteForAccount({ accountId: organizationId, id: projectId }),
         ).resolves.toEqual({ status: "deleting" });
 
-        expect(send.mock.calls.map((call) => call[1].type)).toEqual(
+        expect(commands.map((cmd) => cmd.type)).toEqual(
           connected ? ["StopAgent", "PurgeAgentSession"] : [],
         );
         expect(
@@ -339,7 +388,7 @@ describe("project/account delete reclaims task worktrees", () => {
           await db.select({ id: agents.id }).from(agents).where(eq(agents.id, agentId)),
         ).toHaveLength(1);
       } finally {
-        await destroyTestDatabase(pglite);
+        await closeDeletionDatabase(pglite);
       }
     },
   );
@@ -358,7 +407,7 @@ describe("project/account delete reclaims task worktrees", () => {
       const ctx = await createTRPCContext(headers);
       const caller = appRouter.createCaller(ctx);
       const db = getDb();
-      const { runtimeId } = await createTestRuntime(testDb, {
+      const runtime = await createTestRuntime(testDb, {
         accountId: organizationId,
       });
 
@@ -366,37 +415,35 @@ describe("project/account delete reclaims task worktrees", () => {
         caller,
         accountId: organizationId,
         slug: "p-a",
-        runtimeId,
+        runtimeId: runtime.runtimeId,
         worktreePath: "/repos/worktrees/r/1",
       });
       const b = await seedTaskWithLiveAgent({
         caller,
         accountId: organizationId,
         slug: "p-b",
-        runtimeId,
+        runtimeId: runtime.runtimeId,
         worktreePath: "/repos/worktrees/r/2",
       });
 
+      const commands = await openCleanupRuntime(runtime);
       const result = await caller.account.delete({ accountId: organizationId });
       expect(result.status).toBe("deleted");
 
-      const sendMock = vi.mocked(sendRuntimeCommand);
       const stopped = new Set(
-        sendMock.mock.calls
-          .filter(([, cmd]) => cmd.type === "StopAgent")
-          .map(([, cmd]) => (cmd as { agentId: string }).agentId),
+        commands.filter((cmd) => cmd.type === "StopAgent").map((cmd) => cmd.agentId),
       );
       expect(stopped.has(String(a.agentId))).toBe(true);
       expect(stopped.has(String(b.agentId))).toBe(true);
 
       expect(await db.select({ id: agents.id }).from(agents)).toHaveLength(0);
     } finally {
-      await destroyTestDatabase(pglite);
+      await closeDeletionDatabase(pglite);
     }
   });
 });
 
-async function routingDeletionFixture() {
+async function routingDeletionFixture({ connectCleanupRuntime = true } = {}) {
   const identity = await signUpAndCreateOrganization({
     auth: await getAuth(),
     email: "routing-delete@example.com",
@@ -492,11 +539,13 @@ async function routingDeletionFixture() {
   );
   expect(repeat).toMatchObject({ decision: "followup", taskId: materialized?.id });
   expect(await db.select().from(taskInputMailbox)).not.toHaveLength(0);
+  if (connectCleanupRuntime) await openCleanupRuntime(runtime);
   return {
     ...identity,
     db,
     caller,
     runtimeId: runtime.runtimeId,
+    runtime,
     project,
 
     keyId,
@@ -659,7 +708,7 @@ describe("routing hard deletion", () => {
         expect(await f.db.select().from(integrationInboxDeliveries)).toEqual([]);
         expect(await f.db.select().from(integrationSubjects)).toEqual([]);
       } finally {
-        await destroyTestDatabase(pglite);
+        await closeDeletionDatabase(pglite);
       }
     },
   );
@@ -669,7 +718,7 @@ describe("routing hard deletion", () => {
     async (scope) => {
       const { pglite } = await createTestDatabase();
       try {
-        const f = await routingDeletionFixture();
+        const f = await routingDeletionFixture({ connectCleanupRuntime: false });
         const definition = {
           ...f.definition,
           name: "Webhook deletion",
@@ -767,6 +816,7 @@ describe("routing hard deletion", () => {
           ]),
         );
 
+        await openCleanupRuntime(f.runtime);
         if (scope === "project")
           await f.caller.project.deleteForAccount({ accountId: f.organizationId, id: projectId });
         else await f.caller.account.delete({ accountId: f.organizationId });
@@ -789,7 +839,7 @@ describe("routing hard deletion", () => {
         expect(await f.db.select().from(integrationInbox)).toEqual([]);
         expect(await f.db.select().from(integrationReceipts)).toEqual([]);
       } finally {
-        await destroyTestDatabase(pglite);
+        await closeDeletionDatabase(pglite);
       }
     },
   );
@@ -931,7 +981,7 @@ describe("routing hard deletion", () => {
         "surviving",
       ]);
     } finally {
-      await destroyTestDatabase(pglite);
+      await closeDeletionDatabase(pglite);
     }
   });
 
@@ -958,7 +1008,7 @@ describe("routing hard deletion", () => {
       expect(await f.db.select().from(projectLoopRevisions)).toEqual([]);
       expect(await f.db.select().from(validations)).toEqual([]);
     } finally {
-      await destroyTestDatabase(pglite);
+      await closeDeletionDatabase(pglite);
     }
   });
 
@@ -1012,7 +1062,7 @@ describe("routing hard deletion", () => {
       spy.mockRestore();
       await db.execute(sql`drop trigger if exists reject_account_delete on accounts`);
       await db.execute(sql`drop function if exists reject_account_delete()`);
-      await destroyTestDatabase(pglite);
+      await closeDeletionDatabase(pglite);
     }
   });
 });
@@ -1040,7 +1090,7 @@ describe("background hard deletion", () => {
     const caller = appRouter.createCaller(await createTRPCContext(identity.headers));
     const accountId = identity.organizationId;
     const project = must(
-      await caller.project.createForAccount({ accountId, slug: `${organizationHandle}-p` }),
+      await caller.projectRemotes.createForAccount({ accountId, slug: `${organizationHandle}-p` }),
       "project",
     );
     return { testDb, pglite, caller, accountId, projectId: project.id };
@@ -1190,7 +1240,9 @@ describe("background hard deletion", () => {
       });
 
       // While the lease is live the job keeps deferring.
-      await drainDueJob(f.testDb, "hard-deletion-completion", new Date(Date.now() + LATER));
+      await drainDueJob(f.testDb, "hard-deletion-completion", new Date(Date.now() + LATER), {
+        maxBatches: 1,
+      });
       expect(await projectExists(f.testDb, f.projectId)).toBe(true);
 
       await lease.expire();
@@ -1215,7 +1267,7 @@ describe("background hard deletion", () => {
       await lease.expire();
       const firstClaim = new Date(Date.now() + LATER);
       // A worker claims the request, then dies before it runs or reports back.
-      const abandoned = await createHardDeletionCompletionJob(f.testDb).claim(f.testDb, {
+      const abandoned = await createRepositoryDeletion(f.testDb).job.claim(f.testDb, {
         limit: 10,
         now: firstClaim,
       });

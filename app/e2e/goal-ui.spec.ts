@@ -1,6 +1,5 @@
 import { gitLabWebhookRegistrationRequests } from "./helpers/gitlab-webhooks";
 import { fakeGitLabRuntimeResults } from "./helpers/fake-gitlab-runtime";
-import { sealForAccount } from "./helpers/sealed-secrets";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import { test, expect, type Page } from "@playwright/test";
@@ -150,20 +149,17 @@ test.describe("Goals B5 — goal UI", () => {
       capabilities: [],
       results: { ProviderOp: fakeGitLabRuntimeResults(fakeGitLab) },
     });
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.e2e.seedRepositoryProject.mutate({
       accountId: seed.organizationId,
       slug: `goalui-${unique}`,
-      repoUrl: fakeGitLab.repoUrl,
-      defaultBranch: "master",
-      gitProvider: "gitlab",
-      gitToken: await sealForAccount(
-        client,
-        seed.organizationId,
-        "loopback-fixture-token",
-        fakeGitLab.repoUrl,
-      ),
+      repo: {
+        repoUrl: fakeGitLab.repoUrl,
+        defaultBranch: "master",
+        gitProvider: "gitlab",
+        forgeRepoId: "1",
+        gitToken: "loopback-fixture-token",
+      },
     });
-    if (!project) throw new Error("Failed to create project");
     projectId = project.id;
 
     const coordinator = await client.role.create.mutate({
@@ -204,14 +200,13 @@ test.describe("Goals B5 — goal UI", () => {
 
     // A repo-less goal still presents operational progress and child state,
     // but must not imply that a Git base branch exists or can be amended.
-    const repoLessProject = await client.project.createForAccount.mutate({
+    const repoLessProject = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `goalui-repoless-${uniqueSuffix()}`,
     });
-    if (!repoLessProject) throw new Error("Failed to create repo-less project");
     const repoLessGoal = await client.e2e.seedGoalWithChildren.mutate({
       projectId: repoLessProject.id,
-      childStatuses: ["running", "completed"],
+      childStatuses: [],
       progressPct: 67,
       progressNote: "Coordinating work without a source repository",
       baseBranch: null,
@@ -674,16 +669,15 @@ test.describe("Goals B5 — goal UI", () => {
     const origin = projectBaseURL();
     await loginViaApi(page, { email: seed.email, password: seed.password });
 
-    const hub = await client.project.createForAccount.mutate({
+    const hub = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `collab-hub-${uniqueSuffix()}`,
     });
-    const linked = await client.project.createForAccount.mutate({
+    const linked = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       // A long, valid slug, for the narrow-row checks below.
       slug: `product-platform-release-automation-service-${uniqueSuffix()}`,
     });
-    if (!hub || !linked) throw new Error("Failed to create collab projects");
     const seeded = await client.e2e.seedCollabWithLinkedChildren.mutate({
       projectId: hub.id,
       targetProjectId: linked.id,
@@ -989,11 +983,10 @@ test.describe("Goals B5 — goal UI", () => {
 
   test("Quick Create waits for the current default without losing the brief", async ({ page }) => {
     await loginViaApi(page, { email: seed.email, password: seed.password });
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: "defaults-" + uniqueSuffix(),
     });
-    if (!project) throw new Error("Missing project");
     const id = project.id;
     const role = await client.role.create.mutate({
       projectId: id,
@@ -1085,7 +1078,7 @@ test.describe("Goals B5 — goal UI", () => {
     await loginViaApi(page, { email: seed.email, password: seed.password });
     const [hub, linked] = await Promise.all(
       ["setup-hub", "setup-linked"].map((prefix) =>
-        client.project.createForAccount.mutate({
+        client.projectRemotes.createForAccount.mutate({
           accountId: seed.organizationId,
           slug: `${prefix}-${uniqueSuffix()}`,
         }),

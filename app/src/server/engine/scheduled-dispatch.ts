@@ -32,14 +32,12 @@ import {
   pinnedRepositoryMatchesSnapshot,
   readPinnedRepositoryReadiness,
   readTaskExecutionRepository,
-  TaskRepositoryExecutionHeld,
   TaskRepositoryUnavailable,
 } from "@/server/git/task-repository";
 import { isFinalDeliberateStop } from "@/server/engine/agent-input-capability";
 import { RESUME_CONTINUE_NUDGE } from "@/server/engine/messages";
 import { recordRetryContinueTranscript } from "@/server/engine/recovery-continue";
 import type { Tx } from "@/server/task-state/tx";
-import { projectRepoSelection } from "@/server/engine/repo";
 import { activeConversationBranchRolloverSql } from "@/server/engine/results/conversation-branch-rollover-query";
 import { lockRuntimeEligibilityForTask } from "@/server/engine/runtime-pinning";
 import { requestTaskDispatch } from "@/server/engine/scheduler-dispatch";
@@ -148,7 +146,6 @@ async function retryCheckoutEntitled(
     // oxlint-disable-next-line unc/no-swallowed-tx-catch -- Only typed checkout refusals become a hold; SQL errors escape.
   } catch (error) {
     if (
-      error instanceof TaskRepositoryExecutionHeld ||
       error instanceof TaskRepositoryUnavailable ||
       error instanceof ExecutionRepoUnavailableError
     )
@@ -168,7 +165,7 @@ export async function readScheduledDispatchConfigurations(
       taskId: tasks.id,
       workflow: workflows,
       coordinatorRole: roles,
-      project: projectRepoSelection(),
+      project: projects,
     })
     .from(tasks)
     .innerJoin(workflows, eq(workflows.id, tasks.workflowId))

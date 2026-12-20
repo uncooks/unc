@@ -10,10 +10,3 @@ export const GIT_PROVIDER_LABELS = {
   github: "GitHub",
   gitlab: "GitLab",
 } as const satisfies Record<GitProviderValue, string>;
-
-export function gitProviderLabel(value: string | null | undefined): string {
-  if (value !== "github" && value !== "gitlab") {
-    return "—";
-  }
-  return GIT_PROVIDER_LABELS[value];
-}

@@ -5,28 +5,18 @@ import { ownerMachineUserId } from "../routing/owner-principal";
 import { readWakeBotPrincipal, canWakeTask, hasWakeBotCandidate } from "../routing/wake-bots";
 import { readSenderLinkingUnavailable } from "../routing/sender-linking";
 import { GitProviderError } from "@/server/git/errors";
-import { and, eq, inArray, ne, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import {
-  artifacts,
-  gitPushRequests,
-  integrationInbox,
-  integrationInboxDeliveries,
-  projects,
-  tasks,
-} from "@/server/db/schema";
-import { canonicalRepoUrl, sameRepositoryUrl } from "@/server/git/repo-url";
+import { integrationInboxDeliveries } from "@/server/db/schema";
 import { readCodeOwnershipArtifacts, resolveCodeOwnership } from "../routing/code-ownership";
 import type { InboxOccurrence, IntegrationProvider } from "../routing/registry";
 import {
   forgePayloadSchema,
   type ForgePayload,
-  type ForgeFrozenAuthority,
-  type ForgeRoutingAuthority,
+  type ForgeRemoteAuthority,
   type ForgePushOwnerProof,
 } from "./contracts";
-import type { ForgeRoutingClient, ForgeRoutingClientFactory } from "./client";
-import { inboxForgeRoutingAuthority } from "./sender";
+import type { ForgeRoutingClientFactory } from "./client";
 import {
   frozenForgeReadAuthority,
   lockRemoteRouting,
@@ -36,209 +26,37 @@ import {
 import type { ForgeRoutingEvidence } from "./remote-ingress-contracts";
 import { forgeHeadOwnerLookup } from "./remote-head-owner";
 import type { Tx } from "@/server/task-state/tx";
-import { FORGE_STAGED_FACT_CONNECTION_KEY } from "./staged-fact-namespace";
 
-function remoteOwnership(frozen: ForgeRoutingAuthority) {
-  return {
+/** Capture before provider I/O so a concurrent reconciliation cannot renew an older proof. */
+async function observePullRequestHeads(
+  db: Tx,
+  frozen: ForgeRemoteAuthority,
+  target: { branch: string } | { prNumber: number },
+  taskId?: string,
+) {
+  const rows = await readCodeOwnershipArtifacts(db, {
     accountId: frozen.accountId,
     provider: frozen.provider,
     host: frozen.repository.host,
     repoId: frozen.repository.id,
     repoUrl: frozen.repository.url,
-    ...("mode" in frozen ? { remoteMode: true as const } : {}),
-  };
-}
-
-/** Capture before provider I/O so a concurrent reconciliation cannot renew an older proof. */
-async function observePullRequestHeads(
-  db: AppDb | Tx,
-  frozen: ForgeRoutingAuthority,
-  target: { branch: string } | { prNumber: number },
-  taskId?: string,
-) {
-  if ("mode" in frozen) {
-    const rows = await readCodeOwnershipArtifacts(db, remoteOwnership(frozen));
-    return rows
-      .filter(
-        ({ artifact }) =>
-          artifact.type === "pr" &&
-          (!taskId || artifact.taskId === taskId) &&
-          ("prNumber" in target
-            ? artifact.prNumber === target.prNumber
-            : artifact.refData.headBranch === target.branch),
-      )
-      .map(({ artifact }) => ({
-        artifactId: artifact.id,
-        headSha: typeof artifact.refData.headSha === "string" ? artifact.refData.headSha : null,
-      }));
-  }
-  const rows = await db
-    .select({
-      artifactId: artifacts.id,
-      refData: artifacts.refData,
-      codeTarget: tasks.codeTarget,
-      provider: projects.gitProvider,
-      repoUrl: projects.repoUrl,
-      forgeRepoId: projects.forgeRepoId,
-    })
-    .from(artifacts)
-    .innerJoin(tasks, eq(tasks.id, artifacts.taskId))
-    .innerJoin(projects, eq(projects.id, tasks.projectId))
-    .where(
-      and(
-        eq(projects.accountId, frozen.accountId),
-        eq(artifacts.type, "pr"),
-        "prNumber" in target
-          ? eq(artifacts.prNumber, target.prNumber)
-          : sql`${artifacts.refData}->>'headBranch' = ${target.branch}`,
-      ),
-    );
+    remoteMode: true,
+  });
   return rows
-    .filter((row) => {
-      const repo = row.codeTarget?.repository ?? row;
-      if (repo.provider !== frozen.provider || !repo.repoUrl) return false;
-      try {
-        return (
-          new URL(canonicalRepoUrl(repo.repoUrl)).host === frozen.repository.host &&
-          (repo.forgeRepoId === frozen.repository.id ||
-            (repo.forgeRepoId === null &&
-              sameRepositoryUrl(repo.repoUrl, frozen.repository.url, frozen.provider)))
-        );
-      } catch {
-        return false;
-      }
-    })
-    .map(({ artifactId, refData }) => ({
-      artifactId,
-      headSha: typeof refData.headSha === "string" ? refData.headSha : null,
+    .filter(
+      ({ artifact }) =>
+        artifact.type === "pr" &&
+        (!taskId || artifact.taskId === taskId) &&
+        ("prNumber" in target
+          ? artifact.prNumber === target.prNumber
+          : artifact.refData.headBranch === target.branch),
+    )
+    .map(({ artifact }) => ({
+      artifactId: artifact.id,
+      headSha: typeof artifact.refData.headSha === "string" ? artifact.refData.headSha : null,
     }));
 }
 
-/** A candidate gate only: authoritative ownership is resolved after live enrichment. */
-async function hasPushBranchCandidate(
-  db: AppDb,
-  frozen: ForgeFrozenAuthority,
-  branch: string,
-): Promise<boolean> {
-  function matchesRepository(repo: {
-    provider: string | null;
-    repoUrl: string | null;
-    forgeRepoId: string | null;
-  }) {
-    if (repo.provider !== frozen.provider || !repo.repoUrl) return false;
-    try {
-      const url = new URL(canonicalRepoUrl(repo.repoUrl));
-      return (
-        url.host === frozen.repository.host &&
-        (repo.forgeRepoId === frozen.repository.id ||
-          sameRepositoryUrl(repo.repoUrl, frozen.repository.url, frozen.provider))
-      );
-    } catch {
-      return false;
-    }
-  }
-  const pushes = await db
-    .select({
-      provider: gitPushRequests.gitProvider,
-      repoUrl: gitPushRequests.repoUrl,
-      forgeRepoId: gitPushRequests.forgeRepoId,
-    })
-    .from(gitPushRequests)
-    .innerJoin(tasks, eq(tasks.id, gitPushRequests.taskId))
-    .innerJoin(projects, eq(projects.id, tasks.projectId))
-    .where(
-      and(
-        eq(projects.accountId, frozen.accountId),
-        eq(gitPushRequests.branch, branch),
-        eq(gitPushRequests.gitProvider, frozen.provider),
-      ),
-    );
-  if (pushes.some(matchesRepository)) return true;
-  const rows = await db
-    .select({
-      codeTarget: tasks.codeTarget,
-      provider: projects.gitProvider,
-      repoUrl: projects.repoUrl,
-      forgeRepoId: projects.forgeRepoId,
-    })
-    .from(artifacts)
-    .innerJoin(tasks, eq(tasks.id, artifacts.taskId))
-    .innerJoin(projects, eq(projects.id, tasks.projectId))
-    .where(
-      and(
-        eq(projects.accountId, frozen.accountId),
-        inArray(artifacts.type, ["pr", "branch-pushed"]),
-        sql`coalesce(${artifacts.refData}->>'headBranch', ${artifacts.refData}->>'branch') = ${branch}`,
-      ),
-    );
-  return rows.some((row) => matchesRepository(row.codeTarget?.repository ?? row));
-}
-
-async function immutableTagSha(
-  client: ForgeRoutingClient,
-  frozen: ForgeFrozenAuthority,
-  objectSha: string,
-): Promise<string | null> {
-  if (frozen.provider === "gitlab") return objectSha;
-  const result = await client.resolveTagCommit({ objectSha });
-  return "sha" in result ? result.sha : null;
-}
-/** Evidence spans all connections/admission orders; no mutable target_commitish is consulted. */
-async function releaseSha(
-  db: AppDb,
-  payload: Extract<ForgePayload, { kind: "release" | "tag" }>,
-  frozen: ForgeFrozenAuthority,
-  client: ForgeRoutingClient,
-): Promise<{ sha: string } | { refused: string }> {
-  if (
-    payload.kind === "release" &&
-    (!payload.publishedAt ||
-      (frozen.provider === "github" &&
-        !["published", "released", "prereleased"].includes(payload.action)))
-  )
-    return { refused: "tag_commit_unverified" };
-  let eventSha = payload.headSha ? await immutableTagSha(client, frozen, payload.headSha) : null;
-  if (!eventSha) {
-    const rows = await db
-      .select({ payload: integrationInbox.payload })
-      .from(integrationInbox)
-      .where(
-        and(
-          eq(integrationInbox.accountId, frozen.accountId),
-          eq(integrationInbox.provider, frozen.provider),
-          ne(integrationInbox.connectionKey, FORGE_STAGED_FACT_CONNECTION_KEY),
-          eq(integrationInbox.eventType, `${frozen.provider}.tag`),
-          sql`${integrationInbox.payload}->'repository'->>'host' = ${frozen.repository.host}`,
-          sql`${integrationInbox.payload}->'repository'->>'id' = ${frozen.repository.id}`,
-          sql`${integrationInbox.payload}->>'tag' = ${payload.tag}`,
-        ),
-      )
-      .limit(501);
-    if (!rows.length || rows.length > 500 || !payload.publishedAt)
-      return { refused: "tag_commit_unverified" };
-    const distinct = new Set<string>();
-    for (const row of rows) {
-      const parsed = forgePayloadSchema.safeParse(row.payload);
-      if (
-        !parsed.success ||
-        parsed.data.kind !== "tag" ||
-        !parsed.data.headSha ||
-        !parsed.data.providerTime ||
-        Date.parse(parsed.data.providerTime) > Date.parse(payload.publishedAt)
-      )
-        return { refused: "tag_commit_unverified" };
-      const resolved = await immutableTagSha(client, frozen, parsed.data.headSha);
-      if (!resolved) return { refused: "tag_commit_unverified" };
-      distinct.add(resolved);
-    }
-    if (distinct.size !== 1) return { refused: "tag_commit_unverified" };
-    eventSha = [...distinct][0] ?? null;
-  }
-  if (!eventSha) return { refused: "tag_commit_unverified" };
-  const current = await client.resolveTagCommit({ tag: payload.tag });
-  if (!("sha" in current)) return { refused: "tag_commit_unverified" };
-  return current.sha === eventSha ? { sha: eventSha } : { refused: "stale_tag" };
-}
 async function enrichRemoteHead(
   db: AppDb,
   inbox: InboxOccurrence,
@@ -353,8 +171,6 @@ export function createForgeOccurrenceEnricher(
   return async (db, { inbox, signal, senderLinkingUnavailable }) => {
     const payload = forgePayloadSchema.parse(inbox.payload);
     const projection = { envelope: inbox.envelope, payload };
-    const frozen = inboxForgeRoutingAuthority(inbox);
-    if (!frozen) throw new Error("forge_authority_missing");
     try {
       if (
         inbox.eventClass === "provider_state_fact" ||
@@ -400,100 +216,16 @@ export function createForgeOccurrenceEnricher(
         payload.kind !== "push"
       )
         return projection;
+      if (payload.kind !== "push" && payload.kind !== "pr")
+        return {
+          ...projection,
+          payload: { ...payload, routingRefusal: "tag_commit_unverified" },
+        };
       const evidence = remoteRoutingEvidence(inbox);
-      if ("mode" in frozen) {
-        if (payload.kind !== "push" && payload.kind !== "pr")
-          return {
-            ...projection,
-            payload: { ...payload, routingRefusal: "tag_commit_unverified" },
-          };
-        if (!evidence) throw new RoutingRefusal("destination_access_revoked");
-        return {
-          ...projection,
-          payload: await enrichRemoteHead(db, inbox, evidence, payload, clientFactory, signal),
-        };
-      }
-      const readAuthority = frozen;
-      if (payload.kind === "push") {
-        if (!payload.branch || !payload.headSha) return projection;
-        const hasCandidate = await hasPushBranchCandidate(db, frozen, payload.branch);
-        if (!hasCandidate) return projection;
-        const artifactHeads = await observePullRequestHeads(db, readAuthority, {
-          branch: payload.branch,
-        });
-        ensureInboundFailureRegistry();
-        const client = inboundForgeClient(db, readAuthority, clientFactory, { signal });
-        const result = await client.listOpenPullRequestsByHead({ headBranch: payload.branch });
-        if (result.truncated || result.pullRequests.length > 1)
-          return { ...projection, payload: { ...payload, routingRefusal: "ambiguous_pr" } };
-        const [pr] = result.pullRequests;
-        if (pr && (pr.headSha !== payload.headSha || pr.headRepository.id !== frozen.repository.id))
-          return { ...projection, payload: { ...payload, routingRefusal: "stale_head" } };
-        const livePullRequestHead = pr
-          ? { prNumber: pr.number, headSha: pr.headSha, artifactHeads }
-          : undefined;
-        const owner = await db.transaction((tx) =>
-          resolveCodeOwnership(tx, {
-            ...remoteOwnership(frozen),
-            branch: payload.branch ?? undefined,
-            headSha: payload.headSha ?? undefined,
-            livePullRequestHead,
-            requireConfirmedPush: true,
-          }),
-        );
-        if (owner.kind === "none") return projection;
-        if (owner.kind !== "owner")
-          return { ...projection, payload: { ...payload, routingRefusal: owner.reason } };
-        if (!pr) return projection;
-        return {
-          ...projection,
-          payload: {
-            ...payload,
-            livePullRequestHead: { prNumber: pr.number, headSha: pr.headSha, artifactHeads },
-            discoveredPullRequest: {
-              number: pr.number,
-              headSha: pr.headSha,
-              headRepository: { ...frozen.repository, fullPath: pr.headRepository.fullPath },
-            },
-          },
-        };
-      }
-      if (payload.kind === "pr") {
-        const artifactHeads = await observePullRequestHeads(db, readAuthority, {
-          prNumber: payload.target.number,
-        });
-        ensureInboundFailureRegistry();
-        const client = inboundForgeClient(db, readAuthority, clientFactory, { signal });
-        const pr = await client.getPullRequestTarget({ number: payload.target.number });
-        if (
-          !pr.headRepository ||
-          pr.headRepository.id !== frozen.repository.id ||
-          pr.headSha !== payload.headSha ||
-          pr.headBranch !== payload.headBranch
-        )
-          return { ...projection, payload: { ...payload, routingRefusal: "stale_head" } };
-        return {
-          ...projection,
-          payload: {
-            ...payload,
-            livePullRequestHead: {
-              prNumber: payload.target.number,
-              headSha: pr.headSha,
-              artifactHeads,
-            },
-            headRepository: { ...frozen.repository, fullPath: pr.headRepository.fullPath },
-          },
-        };
-      }
-      ensureInboundFailureRegistry();
-      const client = inboundForgeClient(db, readAuthority, clientFactory, { signal });
-      const resolved = await releaseSha(db, payload, frozen, client);
+      if (!evidence) throw new RoutingRefusal("destination_access_revoked");
       return {
         ...projection,
-        payload:
-          "refused" in resolved
-            ? { ...payload, routingRefusal: resolved.refused }
-            : { ...payload, headSha: resolved.sha },
+        payload: await enrichRemoteHead(db, inbox, evidence, payload, clientFactory, signal),
       };
     } catch (error) {
       if (error instanceof RoutingDeferred) throw error;

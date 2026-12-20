@@ -1,5 +1,5 @@
 import { adoptedGitlabMrHostSql } from "@/server/engine/results/pinned-pr-key";
-import { liveCiAttemptSql } from "@/server/integrations/forge/ci-attempt-liveness";
+import { liveCiAttemptForOpenTaskSql } from "@/server/integrations/forge/ci-attempt-liveness";
 import { sql, type SQL } from "drizzle-orm";
 
 /**
@@ -19,11 +19,10 @@ export function closedTaskSql(taskId: SQL): SQL<boolean> {
  * A CI head belongs to the tasks of its pending Result attempts, of PR artifacts
  * it witnessed by number (which survive the PR advancing to another head), and of
  * PR/branch-pushed artifacts at its sha. Yields one `task_id` per linked task.
- * Closed-owner retirement uses all links; polling filters pending links to live attempts.
  */
-function forgeCiHeadOwnerLinksSql(pendingFilter = sql``): SQL {
+function forgeCiHeadOwnerLinksSql(): SQL {
   return sql`SELECT owner_pa->>'taskId' AS task_id
-        FROM jsonb_array_elements(forge_ci_head_states.pending_attempts) owner_pa ${pendingFilter}
+        FROM jsonb_array_elements(forge_ci_head_states.pending_attempts) owner_pa
       UNION
       SELECT owner_a.task_id
       FROM jsonb_array_elements(forge_ci_head_states.pr_witnesses) owner_w
@@ -59,19 +58,6 @@ function forgeCiHeadOwnersClosedSql(): SQL<boolean> {
       WHERE ts.task_id = owner_links.task_id LIMIT 1) owner_ts) IS TRUE)`;
 }
 
-/** The `forge_ci_head_states` row in scope links at least one task. */
-export function forgeCiHeadHasOwnerSql(): SQL<boolean> {
-  const livePending = liveCiAttemptSql(
-    {
-      taskId: sql`owner_pa->>'taskId'`,
-      attemptId: sql`owner_pa->>'attemptId'`,
-      projectId: sql`owner_pa->>'projectId'`,
-    },
-    sql`forge_ci_head_states.head_sha`,
-  );
-  return sql<boolean>`EXISTS (${forgeCiHeadOwnerLinksSql(sql`WHERE ${livePending}`)})`;
-}
-
 /** Frozen request owners, independent of the current credential or runtime. */
 export function liveRequestOwnerSql(i: SQL): SQL<boolean> {
   const r = sql`${i}.payload`;
@@ -89,7 +75,8 @@ export function liveRequestOwnerSql(i: SQL): SQL<boolean> {
         AND rp.provider_pull_request_number::text=${r}->>'number'
         AND rp.provider_pull_request_id=${r}->>'requestId'
         AND rp.provider_pull_request_url=${r}->>'url'
-        AND ${liveCiAttemptSql({ attemptId: sql`rp.attempt_id`, taskId: sql`rp.task_id`, projectId: sql`rp.project_id` }, sha)}
+        AND ${liveCiAttemptForOpenTaskSql(sql`rp.attempt_id`, sql`rt.id`, sha)}
+      OFFSET 0
     ) publication ON true
     WHERE rt.id=${i}.task_id AND rt.id=${r}->>'taskId' AND rt.project_id=${r}->>'projectId'
       AND rt.base_branch=${r}->>'base' AND rm.id=${r}->>'remoteId'
@@ -101,13 +88,17 @@ export function liveRequestOwnerSql(i: SQL): SQL<boolean> {
         publication.id IS NOT NULL AND lower(rt.code_target_remote_head_sha)=${sha}
         AND rt.code_target->>'branch'=${r}->>'branch' AND rt.code_target->>'baseBranch'=rt.base_branch
         AND rt.code_target#>>'{repository,forgeRepoId}'=rm.forge_repo_id
-        AND EXISTS (SELECT 1 FROM integration_inbox_deliveries link
-          JOIN integration_inbox src ON src.id=link.inbox_id
-          WHERE link.id=rt.inbox_delivery_id AND link.task_id=rt.id AND link.status='settled'
-            AND link.decision='created' AND src.payload#>>'{target,number}'=${r}->>'number')
+        AND EXISTS (SELECT 1 FROM (
+          SELECT * FROM integration_inbox_deliveries WHERE id=rt.inbox_delivery_id LIMIT 1
+        ) link
+        WHERE link.task_id=rt.id AND link.status='settled' AND link.decision='created'
+          AND (SELECT src.payload#>>'{target,number}' FROM integration_inbox src
+            WHERE src.id=link.inbox_id LIMIT 1)=${r}->>'number')
       ELSE EXISTS (
-        SELECT 1 FROM artifacts pr WHERE pr.task_id=rt.id AND pr.project_id=rt.project_id
-          AND pr.type='pr' AND pr.id=${r}->>'artifactId' AND ${artifactHeadShaSql(sql`pr`)}=${sha}
+        SELECT 1 FROM (
+          SELECT * FROM artifacts WHERE id=${r}->>'artifactId' AND task_id=rt.id LIMIT 1
+        ) pr WHERE pr.project_id=rt.project_id
+          AND pr.type='pr' AND ${artifactHeadShaSql(sql`pr`)}=${sha}
           AND pr.pr_number::text=${r}->>'number' AND pr.pr_url=${r}->>'url'
           AND pr.ref_data->>'providerId'=${r}->>'requestId' AND pr.ref_data->>'headBranch'=${r}->>'branch'
           AND pr.ref_data#>>'{repository,forgeRepoId}'=rm.forge_repo_id

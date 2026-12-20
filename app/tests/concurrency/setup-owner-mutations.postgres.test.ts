@@ -2,7 +2,7 @@ import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { fullGitShaSchema } from "@/server/db/json-types";
 import { resolvePreparedNewAgentExecutionTarget } from "@/server/engine/agent-execution-repo";
-import { projectRepoSelection } from "@/server/engine/repo";
+import { readProjectDefaultExecutionRepository } from "@/server/git/task-repository";
 import {
   attachTestRemote,
   insertPendingEffect,
@@ -20,6 +20,7 @@ import { ulid } from "ulid";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 
 import {
+  accountIntegrationProjects,
   accountIntegrations,
   agents,
   appRelations,
@@ -59,6 +60,7 @@ import {
   scaffoldVerifiedGitTask,
   seedPinnedGithubCredential,
 } from "../helpers/verified-git-execution";
+import { seedTestGitPat } from "../helpers/secrets";
 import { expectRowLockWait } from "../helpers/postgres-lock-probes";
 import {
   acceptRuntimeCommand,
@@ -68,6 +70,7 @@ import {
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
 import {
   HOST_RUNTIME_CAPABILITIES,
+  PINNED_START_BRANCH_CHECK_CAPABILITY,
   REPOSITORY_BOUND_BRANCHES_CAPABILITY,
   type RuntimeCommandBody,
 } from "@/server/runtime/protocol";
@@ -418,7 +421,6 @@ describePostgres("setup task owner mutation authority", () => {
       pending = commitSetupTaskEdit(editor.db, {
         ...stale,
         remoteId: second.id,
-        projectSupportsDeliverable: () => true,
       });
       expect(await env.waitUntilBlocked(editor, { operation: pending })).toContain(seeder.pid);
     } finally {
@@ -479,7 +481,7 @@ describePostgres("setup task owner mutation authority", () => {
               await commitSetupTaskEdit(seeder.db, {
                 projectId: f.projectId,
                 taskId: task.id,
-                projectSupportsDeliverable: () => true,
+
                 ...(change === "branch"
                   ? { baseBranch: "different/base" }
                   : { deliverable: change }),
@@ -492,18 +494,35 @@ describePostgres("setup task owner mutation authority", () => {
     },
   );
 
-  async function seedConvertedStart(secondBase = "other/main", kind?: "goal") {
+  async function seedConvertedStart(
+    secondBase = "other/main",
+    kind?: "goal",
+    selected = false,
+    combined = false,
+  ) {
     const { registerStubRuntimeSocket } = await import("@/server/runtime/connection");
-    const f = await scaffoldTask(seeder.db, { taskStatus: "created", withWorker: false });
+    const f = await scaffoldTask(seeder.db, {
+      taskStatus: "created",
+      withWorker: false,
+      repository: false,
+    });
     const a = await attachTestRemote(seeder, f, "origin", "main");
     const b = await attachTestRemote(seeder, f, "other", secondBase);
-    const credential = await seedPinnedGithubCredential(seeder.db, f.accountId, [a, b]);
+    const credential = selected
+      ? await seedTestGitPat(seeder.db, {
+          accountId: f.accountId,
+          gitProvider: "github",
+          origin: "https://github.com",
+          projectIds: [f.projectId],
+          repositories: [a, b],
+        })
+      : await seedPinnedGithubCredential(seeder.db, f.accountId, [a, b]);
     const { runtimeId } = await createTestRuntime(seeder.db, { accountId: f.accountId });
-    await seeder.db
-      .update(runtimes)
-      .set({ capabilities: boundBranchHostCapabilities })
-      .where(eq(runtimes.id, runtimeId));
-    const session = registerStubRuntimeSocket(runtimeId, boundBranchHostCapabilities);
+    const capabilities = combined
+      ? [...boundBranchHostCapabilities, PINNED_START_BRANCH_CHECK_CAPABILITY]
+      : boundBranchHostCapabilities;
+    await seeder.db.update(runtimes).set({ capabilities }).where(eq(runtimes.id, runtimeId));
+    const session = registerStubRuntimeSocket(runtimeId, capabilities);
     await connectTestRuntime(seeder.db, runtimeId, { session });
     if (kind === "goal")
       await seeder.db
@@ -527,7 +546,6 @@ describePostgres("setup task owner mutation authority", () => {
   }
 
   it("holds bound branch work for a capable host and records only the selected remote's failure", async () => {
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const { registerStubRuntimeSocket, resetRuntimeConnectionsForTests } =
       await import("@/server/runtime/connection");
     const commands = await import("@/server/runtime/commands");
@@ -562,20 +580,9 @@ describePostgres("setup task owner mutation authority", () => {
         forgeOrigin: b.origin,
         repositoryId: b.forgeRepoId,
       } as const;
-      // Keep the legacy project coordinates and active default on A.
-      await seeder.db
-        .update(projects)
-        .set({
-          repoUrl: a.repoUrl,
-          defaultBranch: "main",
-          gitProvider: "github",
-          forgeRepoId: a.forgeRepoId,
-        })
-        .where(eq(projects.id, f.projectId));
       const setup = {
         projectId: f.projectId,
         taskId: task.id,
-        projectSupportsDeliverable: () => true,
       };
       const branch = "goal/delivery";
       await commitSetupTaskEdit(seeder.db, {
@@ -754,7 +761,6 @@ describePostgres("setup task owner mutation authority", () => {
   it.each(["edit first", "start first"] as const)(
     "serializes a converted setup pair edit against first-start admission: %s",
     async (order) => {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const { resetRuntimeConnectionsForTests } = await import("@/server/runtime/connection");
       const commands = await import("@/server/runtime/commands");
       const send = checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(
@@ -783,7 +789,6 @@ describePostgres("setup task owner mutation authority", () => {
           expectedCardChangeSeq: task.cardChangeSeq ?? 0,
           remoteId: b.id,
           baseBranch: "other/main",
-          projectSupportsDeliverable: () => true,
         };
         // Stop at the durable first-start boundary, before postlude sends.
         const committed = new Error("test stopped after committed first start");
@@ -896,10 +901,16 @@ describePostgres("setup task owner mutation authority", () => {
     },
   );
 
-  it.each(["new default", "credential revoked", "send before default switch"] as const)(
+  it.each([
+    "new default",
+    "credential revoked",
+    "send before default switch",
+    "grant removed",
+    "grant busy before mark",
+    "key busy before send",
+  ] as const)(
     "rechecks the original pin and credential at the physical spawn boundary: %s",
     async (change) => {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const { resetRuntimeConnectionsForTests } = await import("@/server/runtime/connection");
       const commands = await import("@/server/runtime/commands");
       const readyToSend = barrier();
@@ -917,6 +928,19 @@ describePostgres("setup task owner mutation authority", () => {
             });
             return acceptRuntimeCommand(args[0], command);
           }
+          if (command.type === "ProviderOp" && command.op.type === "checkStartBranch") {
+            await runSendBoundary(args, () => undefined);
+            return {
+              ...(await acceptRuntimeCommand(...args)),
+              result: {
+                ok: true,
+                value: {
+                  signing: { ok: true, value: { requiresSignedCommits: false } },
+                  existence: { ok: true, value: { exists: true } },
+                },
+              },
+            };
+          }
           const ack = await acceptRuntimeCommand(...args);
           if (command.type === "ProviderOp" && command.op.type === "checkBranch")
             return { ...ack, result: { ok: true, value: { exists: true } } };
@@ -928,8 +952,14 @@ describePostgres("setup task owner mutation authority", () => {
       let background: Promise<void> | undefined;
       let written: Promise<void> | undefined;
       let heldAgent: PostgresSession | undefined;
+      let heldCredential: PostgresSession | undefined;
       try {
-        const fixture = await seedConvertedStart("main");
+        const fixture = await seedConvertedStart(
+          "main",
+          undefined,
+          change.startsWith("grant"),
+          true,
+        );
         const { f, a, b, task, credential } = fixture;
         const starter = await env.session("marked pinned spawn");
         const writer = await env.session("repository writer at physical spawn");
@@ -946,6 +976,16 @@ describePostgres("setup task owner mutation authority", () => {
           .from(taskEffects)
           .where(and(eq(taskEffects.taskId, task.id), eq(taskEffects.effectKind, "runtime_spawn")));
         if (!effect) throw new Error("Missing first-start spawn effect");
+        if (change === "grant busy before mark") {
+          heldCredential = await env.session("hold the exact selected grant");
+          await heldCredential.query("BEGIN");
+          expect(
+            await heldCredential.query(
+              "SELECT project_id FROM account_integration_projects WHERE account_integration_id=$1 AND project_id=$2 FOR UPDATE",
+              [credential, f.projectId],
+            ),
+          ).toHaveLength(1);
+        }
         background = runEffectSweep(starter.db, {
           effectIds: [effect.id],
           kinds: ["runtime_spawn"],
@@ -958,13 +998,33 @@ describePostgres("setup task owner mutation authority", () => {
         }).then((sweep) => {
           expect(sweep.claimed).toBe(1);
         });
+        if (change === "grant busy before mark") {
+          await background;
+          expect(sent).not.toHaveBeenCalled();
+          const [current] = await seeder.db
+            .select()
+            .from(taskEffects)
+            .where(eq(taskEffects.id, effect.id));
+          expect(current).toMatchObject({ state: "pending", dispatchedAt: null });
+          return;
+        }
         await Promise.race([
           readyToSend.wait,
           background.then(() => {
             throw new Error("No spawn reached the physical fence");
           }),
         ]);
-        if (change === "send before default switch") {
+        if (change === "key busy before send") {
+          heldCredential = await env.session("hold the exact credential key");
+          await heldCredential.query("BEGIN");
+          expect(
+            await heldCredential.query(
+              "SELECT k.id FROM account_keys k JOIN secrets s ON s.kid=k.id WHERE s.scope='account' AND s.scope_id=$1 FOR UPDATE OF k",
+              [credential],
+            ),
+          ).toHaveLength(1);
+          allowSend.release();
+        } else if (change === "send before default switch") {
           const [coordinator] = await seeder.db
             .select({ id: agents.id })
             .from(agents)
@@ -1002,7 +1062,20 @@ describePostgres("setup task owner mutation authority", () => {
           const write = writer.db.transaction(async (tx) => {
             await lockAccountDeletionAuthority(tx, f.accountId, "update");
             if (change === "new default") await setDefaultProjectRemote(tx, b);
-            else {
+            else if (change === "grant removed") {
+              await tx
+                .update(accountIntegrations)
+                .set({ accessRevision: sql`${accountIntegrations.accessRevision} + 1` })
+                .where(eq(accountIntegrations.id, credential));
+              await tx
+                .delete(accountIntegrationProjects)
+                .where(
+                  and(
+                    eq(accountIntegrationProjects.accountIntegrationId, credential),
+                    eq(accountIntegrationProjects.projectId, f.projectId),
+                  ),
+                );
+            } else {
               await tx
                 .update(accountIntegrations)
                 .set({
@@ -1037,7 +1110,7 @@ describePostgres("setup task owner mutation authority", () => {
           await write;
         }
         await background;
-        if (change !== "credential revoked") {
+        if (change === "new default" || change === "send before default switch") {
           const [current] = await seeder.db
             .select()
             .from(projectGitRemotes)
@@ -1058,6 +1131,7 @@ describePostgres("setup task owner mutation authority", () => {
         allowSend.release();
         allowCommit.release();
         await heldAgent?.query("ROLLBACK");
+        await heldCredential?.query("ROLLBACK");
         await written;
         await background;
         await flushBackgroundWork();
@@ -1141,7 +1215,7 @@ describePostgres("setup task owner mutation authority", () => {
       taskStatus: "created",
     });
     const [project] = await seeder.db
-      .select(projectRepoSelection())
+      .select({ id: projects.id, accountId: projects.accountId, slug: projects.slug })
       .from(projects)
       .where(eq(projects.id, linked.projectId));
     if (!project) throw new Error("Missing advisory project");
@@ -1151,6 +1225,7 @@ describePostgres("setup task owner mutation authority", () => {
         scopeProjectId: linked.projectId,
         linkId: "link",
         deliveryCode: scratch.deliveryCode,
+        selection: await readProjectDefaultExecutionRepository(seeder.db, project),
       }).snapshot,
     ).toMatchObject({ kind: "git", projectId: linked.projectId, readOnly: true });
   });
@@ -1179,7 +1254,6 @@ describePostgres("setup task owner mutation authority", () => {
         content: `${mcpRole} content committed before start`,
         brief: `${mcpRole} brief committed before start`,
         requireSetup: true,
-        projectSupportsDeliverable: () => true,
       },
       hooks,
     );
@@ -1230,7 +1304,6 @@ describePostgres("setup task owner mutation authority", () => {
       content: `${mcpRole} must not write after start`,
       brief: `${mcpRole} must not write after start`,
       requireSetup: true,
-      projectSupportsDeliverable: () => true,
     });
     const rejectedMutation = expect(mutation).rejects.toMatchObject({
       name: "SetupTaskMutationRejectedError",
@@ -1330,7 +1403,6 @@ describePostgres("setup task owner mutation authority", () => {
       content: "must-not-write",
       brief: "must-not-write",
       requireSetup: true,
-      projectSupportsDeliverable: () => true,
     });
     await expect(attempt).rejects.toThrow(InvalidTaskStateProjectionError);
 
@@ -1411,7 +1483,6 @@ describePostgres("setup task owner mutation authority", () => {
         content: "must-not-write",
         brief: "must-not-write",
         requireSetup: true,
-        projectSupportsDeliverable: () => true,
       }),
     ).rejects.toMatchObject({ name: "SetupTaskMutationRejectedError", reason: "not_setup" });
 

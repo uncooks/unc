@@ -242,6 +242,8 @@ export async function lockResultInputRows(
   input: {
     bindingIds: Iterable<string>;
     documentModes: ReadonlyMap<string, "update" | "share">;
+    /** A prelocked acceptance checks this fresh set before it can acquire any input lock. */
+    assertDiscoveredBindings?: (ids: ReadonlySet<string>) => void;
   },
 ): Promise<void> {
   const bindingIds = new Set(input.bindingIds);
@@ -255,6 +257,7 @@ export async function lockResultInputRows(
       .where(inArray(documentBindings.documentId, updatedDocumentIds));
     for (const row of attached) bindingIds.add(row.id);
   }
+  input.assertDiscoveredBindings?.(bindingIds);
   if (bindingIds.size > 0) {
     await lockDocumentBindingAuthorities(db, [...bindingIds]);
     await db

@@ -1,9 +1,9 @@
+import { prepareExecutionFetchCredential } from "@/server/git/remote-credentials";
+import { goalChildLineageDispatchOwner } from "./goal-child-lineage-dispatch";
 import {
   assertPinnedRepositoryReady,
   pinnedRepositoryMatchesSnapshot,
   readTaskExecutionRepository,
-  taskRepositoryExecutionEnabled,
-  taskRepositoryMode,
   selectTaskRepository,
   TaskRepositoryUnavailable,
 } from "@/server/git/task-repository";
@@ -40,14 +40,9 @@ import {
   worktreeStatusCommand,
 } from "@/server/runtime/commands";
 import { isMcpToolError } from "@/server/engine/mcp-tool-error";
-import {
-  projectRepoSelection,
-  codeDeliverableNotReady,
-  supportsTaskDeliverable,
-} from "@/server/engine/repo";
 import { runAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
 import { armTaskDataRetention } from "@/server/scheduler/due-work-producers";
-import { resolveRepoRuntimeTarget, sendRepoRuntimeCommand } from "@/server/engine/repo-runtime";
+import { resolveGoalChildLineageRoute, sendRepoRuntimeCommand } from "@/server/engine/repo-runtime";
 import {
   executionGitRepository,
   sameVerifiedGitRepository,
@@ -73,7 +68,6 @@ import type { AppDb } from "@/server/db/client";
 import {
   agents,
   plans,
-  projects,
   events,
   resultItems,
   resultAttempts,
@@ -183,7 +177,6 @@ import {
   assertGoalChildResultReviewAuthority,
   findGoalCompletionReviewReplay,
   goalCompletionReviewRequestHash,
-  preflightGoalChildResultAcceptance,
   requestGoalChildResultChanges,
   reserveGoalCompletionReviewCommand,
   GOAL_CHILD_RESULT_ATTEMPT_CAP,
@@ -860,21 +853,6 @@ export async function mcpCreateGoalChild(
     await withNotificationPublicationTransaction(db, async (tx) => {
       await lockNormalTaskCreation(tx, session.projectId);
       await lockProjectInsertFence(tx, session.projectId);
-      if ((await taskRepositoryMode(tx, session.projectId)) === "legacy") {
-        const projectRows = await tx
-          .select(projectRepoSelection())
-          .from(projects)
-          .where(eq(projects.id, session.projectId))
-          .limit(1);
-        const project = projectRows[0];
-        if (!project) throw new McpToolError("project not found");
-        const notReady = await codeDeliverableNotReady(tx, project, "code");
-        if (notReady) throw new McpToolError(notReady.message);
-        if (!supportsTaskDeliverable(project, "code")) {
-          throw new McpToolError("Goal children require a project with a repository");
-        }
-      }
-
       const lockedWorkflow = await lockWorkflowForKind(tx, wf.id, "share");
       if (
         lockedWorkflow?.projectId !== session.projectId ||
@@ -951,18 +929,15 @@ export async function mcpCreateGoalChild(
       ) {
         throw new McpToolError("goalie session is no longer authoritative");
       }
-      if (taskRepositoryExecutionEnabled()) {
-        const selected = await readTaskExecutionRepository(tx, lockedGoal);
-        if (selected.kind === "pinned") {
-          if (
-            !lockedGoalie.executionRepo ||
-            lockedGoalie.executionRepo.readOnly ||
-            !pinnedRepositoryMatchesSnapshot(selected, lockedGoalie.executionRepo)
-          )
-            throw new TaskRepositoryUnavailable();
-          await assertPinnedRepositoryReady(tx, selected);
-        }
-      }
+      const selected = await readTaskExecutionRepository(tx, lockedGoal);
+      if (
+        selected.kind !== "pinned" ||
+        !lockedGoalie.executionRepo ||
+        lockedGoalie.executionRepo.readOnly ||
+        !pinnedRepositoryMatchesSnapshot(selected, lockedGoalie.executionRepo)
+      )
+        throw new TaskRepositoryUnavailable();
+      await assertPinnedRepositoryReady(tx, selected);
       if (replacementSource !== null && normalizedFromResult !== undefined) {
         const [lockedSource] = await tx
           .select()
@@ -1891,7 +1866,7 @@ export async function mcpPromoteTaskToBacklog(
     let detachedBase = {};
     if (locked.goalTaskId) {
       if (locked.remoteId !== authority.goal.remoteId) throw new TaskRepositoryUnavailable();
-      detachedBase = (await selectTaskRepository(tx, { ...locked, baseBranch: null }, true)) ?? {};
+      detachedBase = await selectTaskRepository(tx, { ...locked, baseBranch: null }, true);
     }
     await tx
       .update(tasks)
@@ -2213,29 +2188,42 @@ async function verifyGoalChildLineage(
     const childRepository = executionGitRepository(childCoordinator.executionRepo);
     if (!repository || !childRepository || !sameVerifiedGitRepository(repository, childRepository))
       throw new McpToolError("goal and child repository ownership could not be verified");
-    const [goalTask] = await db
-      .select()
-      .from(tasks)
-      .where(eq(tasks.id, session.scopeTaskId))
-      .limit(1);
-    if (!goalTask) throw new McpToolError("goal repository owner is unavailable");
-    const resolution = await resolveRepoRuntimeTarget(db, goalTask, {
-      id: session.agentId,
-      taskId: goalie.taskId,
-      runtimeId: goalie.runtimeId,
-    });
+    const resolution = await resolveGoalChildLineageRoute(
+      db,
+      session.scopeTaskId,
+      goalie.runtimeId,
+      goalie.executionRepo,
+    );
+    if (resolution.outcome === "owner-unavailable")
+      throw new McpToolError("goal repository owner is unavailable");
+    if (resolution.outcome === "invalid-pin")
+      throw new McpToolError("goal worktree repository pin could not be verified", {
+        cause: resolution.cause,
+      });
     if (resolution.outcome !== "available") throw new McpToolError(resolution.reason);
+    const selected = resolution.pinned;
     const lineageAck = await sendRepoRuntimeCommand(
       db,
       resolution.target,
       inspectGitMergeCommand({
         agentId: String(session.agentId),
-        ...repository,
+        repoUrl: selected.repoUrl,
+        verifiedOwner: selected.verifiedOwner,
         submittedSha: frozen.headSha,
         mergeSha: suppliedMergeSha.trim(),
         canonicalBranchRef: `refs/heads/${goalie.branchName}`,
       }),
-      { timeoutMs: 5_000 },
+      {
+        timeoutMs: 5_000,
+        pinnedRepository: selected,
+        executionFetchCredential: await prepareExecutionFetchCredential(db, selected),
+        lockOwners: goalChildLineageDispatchOwner.bind({
+          review: reviewAuthority,
+          freeze: writerFreeze,
+          goalBranch: goalie.branchName,
+          headSha: frozen.headSha,
+        }),
+      },
     );
     const lineage = gitMergeLineageResultSchema.parse(lineageAck.result);
     const refusal = await goalMergeLineageRefusal(db, {
@@ -2375,14 +2363,6 @@ export async function mcpAcceptResult(
     if (safetyBlocker !== null) {
       throw new McpToolError(resultAssessmentSafetyMessage(safetyBlocker));
     }
-    await preflightGoalChildResultAcceptance(db, {
-      taskId: child.id,
-      resultId: attempt.resultId,
-      attemptId: attempt.attemptId,
-      goalTaskId,
-      goalieAgentId: session.agentId,
-      goalieProcess,
-    });
     const reserved = await reserveGoalCompletionReviewCommand(db, {
       taskId: child.id,
       resultId: attempt.resultId,
@@ -2411,7 +2391,9 @@ export async function mcpAcceptResult(
       ? hooks.freezeWriter(freezeInput)
       : freezeGoalChildWriter(db, freezeInput));
     await hooks?.beforeLineageIo?.();
-    await assertGoalChildResultReviewAuthority(db, reviewAuthority);
+    if (hooks?.verifyResultLineage) {
+      await assertGoalChildResultReviewAuthority(db, reviewAuthority);
+    }
     lineage = await (
       hooks?.verifyResultLineage ??
       ((verifyInput) =>

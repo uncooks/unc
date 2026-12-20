@@ -105,12 +105,6 @@ export function roleSlug(name: string): string {
     .replace(/^_|_$/g, "");
 }
 
-async function loadTask(db: AppDb | Tx, taskId: string): Promise<TaskRow> {
-  const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
-  if (!task) throw new McpToolError("task not found");
-  return task;
-}
-
 /**
  * Project roles that may join this task. Empty before start, after close, for
  * a task with no workflow or coordinator, and for a Manager task, which never
@@ -243,11 +237,22 @@ export async function joinColleague(
   db: AppDb,
   input: { taskId: string; roleId: string; participantUserId?: string },
 ): Promise<JoinOutcome> {
-  const task = await loadTask(db, input.taskId);
-  const [role] = await db.select().from(roles).where(eq(roles.id, input.roleId)).limit(1);
-  if (role?.projectId !== task.projectId) throw new McpToolError("role not found");
-
-  const existing = await firstAgentOfRole(db, input.taskId, role.id);
+  const first = db
+    .select({ id: agents.id })
+    .from(agents)
+    .where(and(eq(agents.taskId, tasks.id), eq(agents.roleId, roles.id)))
+    .orderBy(agents.instanceIndex, agents.id)
+    .limit(1);
+  const [owner] = await db
+    .select({ task: tasks, role: roles, existing: agents })
+    .from(tasks)
+    .leftJoin(roles, and(eq(roles.id, input.roleId), eq(roles.projectId, tasks.projectId)))
+    .leftJoin(agents, eq(agents.id, first))
+    .where(eq(tasks.id, input.taskId))
+    .limit(1);
+  if (!owner) throw new McpToolError("task not found");
+  const { task, role, existing } = owner;
+  if (!role) throw new McpToolError("role not found");
   if (existing) return { agent: existing, role, joined: false };
 
   const joinable = await listJoinableRoles(db, input.taskId);
@@ -354,20 +359,6 @@ export async function joinColleague(
   const inserted = settlement.value;
   if (inserted.joined && !publication.collected) await publishJoined(db, settlement);
   return { agent: inserted.agent, role, joined: inserted.joined };
-}
-
-export async function firstAgentOfRole(
-  db: AppDb,
-  taskId: string,
-  roleId: string,
-): Promise<AgentRow | null> {
-  const [row] = await db
-    .select()
-    .from(agents)
-    .where(and(eq(agents.taskId, taskId), eq(agents.roleId, roleId)))
-    .orderBy(agents.instanceIndex, agents.id)
-    .limit(1);
-  return row ?? null;
 }
 
 /**

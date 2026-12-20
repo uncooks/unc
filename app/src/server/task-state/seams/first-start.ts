@@ -31,6 +31,7 @@ import {
   members,
   pendingAgentInputs,
   projects,
+  projectGitRemotes,
   resultAttempts,
   resultItems,
   roles,
@@ -80,21 +81,22 @@ import { COORDINATOR_WIRE_NAME } from "@/lib/task-status-agent";
 import type { EventRow } from "@/server/engine/pending-input-insert";
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 import { preCreateWorkflowAgents } from "@/server/engine/plan";
-import { hasRepo, isForgeBrowsable, projectRepoSelection, requireRepo } from "@/server/engine/repo";
+
 import { resolveResultPolicy } from "@/server/engine/results/policy";
 import {
-  checkSelectedBaseBranch,
+  checkPinnedFirstStartBranch,
   isRuntimeEligibleForTask,
   runtimeTaskEligibilitySql,
 } from "@/server/engine/runtime-pinning";
 import {
+  taskRepositoryFromRemote,
+  assertPinnedRepositoryConnection,
   taskRepositoryIdentity,
   assertPinnedRepositoryReady,
   pinnedRepositoryMatchesSnapshot,
   readPinnedRepositoryReadiness,
   readTaskExecutionRepository,
   repositoryFactsSelection,
-  taskRepositoryExecutionEnabled,
   TaskRepositoryUnavailable,
 } from "@/server/git/task-repository";
 import { readSelectedBaseProvisionIntent } from "@/server/task-state/goal-base-provision-intent";
@@ -1072,8 +1074,9 @@ async function prepareFirstStart(
         cycle: taskStates.cycle,
       },
       memoryRepairOnly: terminalMemoryRepairOnlySql(db, input.task.id),
-      project: projectRepoSelection(),
+      project: projects,
       repositoryFacts: repositoryFactsSelection(),
+      savedRemote: projectGitRemotes,
       runtime: runtimes,
       runtimeEligible: runtimeTaskEligibilitySql(),
       recordedAgent: agents,
@@ -1082,6 +1085,14 @@ async function prepareFirstStart(
     })
     .from(tasks)
     .innerJoin(projects, eq(projects.id, tasks.projectId))
+    .leftJoin(
+      projectGitRemotes,
+      and(
+        eq(projectGitRemotes.accountId, projects.accountId),
+        eq(projectGitRemotes.projectId, projects.id),
+        input.task.remoteId === null ? sql`false` : eq(projectGitRemotes.id, input.task.remoteId),
+      ),
+    )
     .leftJoin(taskStates, eq(taskStates.taskId, tasks.id))
     .leftJoin(workflows, eq(workflows.id, tasks.workflowId))
     .leftJoin(roles, eq(roles.id, workflows.coordinatorRoleId))
@@ -1137,7 +1148,9 @@ async function prepareFirstStart(
   // required for new admission and again by every dispatch of a pending receipt.
   const taskRepository = recordedLaunchOwner
     ? null
-    : await readTaskExecutionRepository(db, input.task, project, preparation?.repositoryFacts);
+    : project.id === input.task.projectId && input.task.remoteId && preparation?.savedRemote
+      ? taskRepositoryFromRemote(input.task, preparation.savedRemote)
+      : await readTaskExecutionRepository(db, input.task, project, preparation?.repositoryFacts);
   const managerAuthority = hasManagerAuthority({
     source: "runtime",
     role: "coordinator",
@@ -1226,14 +1239,11 @@ async function prepareFirstStart(
   if (!recordedLaunchOwner) assertCodeTargetRepository(input.task, executionTarget);
   const firstStartForgeAvailable =
     canBrowseForge &&
-    (recordedLaunchOwner || !taskRepositoryExecutionEnabled()
-      ? (input.task.remoteId !== null && executionTarget.snapshot.kind === "git") ||
-        isForgeBrowsable(project)
-      : executionTarget.snapshot.kind === "git" &&
-        (executionTarget.pinnedRepository
-          ? (await readPinnedRepositoryReadiness(db, executionTarget.pinnedRepository))?.ready ===
-            true
-          : isForgeBrowsable(executionTarget.project)));
+    (recordedLaunchOwner
+      ? input.task.remoteId !== null && executionTarget.snapshot.kind === "git"
+      : executionTarget.pinnedRepository !== undefined &&
+        (await readPinnedRepositoryReadiness(db, executionTarget.pinnedRepository))?.ready ===
+          true);
   let assignmentPayload = buildTaskAssignment({
     ...input.task,
     ref: taskRef,
@@ -1419,14 +1429,46 @@ async function executeCanonicalFirstStartInOutboxBoundary(
 ): Promise<{ agentId: number; spawned: true; replayed: boolean }> {
   // The legacy backfill is a writer, not an advisory read.
   const prepare = async (reader: AppDb, allowLegacyBackfill = false) => {
-    return prepareFirstStart(reader, input, allowLegacyBackfill);
+    const prepared = await prepareFirstStart(reader, input, allowLegacyBackfill);
+    const { taskRepository, currentGoalStartWitness } = prepared;
+    const boundProvision =
+      taskRepository?.kind === "pinned" &&
+      input.task.codeTarget === null &&
+      input.task.goalTaskId === null &&
+      input.task.startPointRequestSha === null &&
+      input.task.replacementSourceAttemptId === null
+        ? await readSelectedBaseProvisionIntent(reader, input.task, taskRepository)
+        : null;
+    if (taskRepository?.kind === "pinned") {
+      // A grant admits an exact prerequisite, not a write. The prerequisite
+      // checks signing and confirms absence before it can create anything.
+      // Inherited local branches and exact SHAs are checked by checkout, not
+      // a forge lookup of a possibly unrelated branch with the same name.
+      if (
+        !boundProvision &&
+        currentGoalStartWitness.goalTaskId === null &&
+        input.task.startPointRequestSha === null &&
+        input.task.replacementSourceAttemptId === null
+      ) {
+        const { readSelectedStartBranch } = await import("@/server/git/remote-credentials");
+        const selected = await readSelectedStartBranch(reader, taskRepository);
+        assertPinnedRepositoryConnection(taskRepository, selected.connection);
+        return {
+          prepared,
+          boundProvision,
+          branchCheck: { ...taskRepository, prepareProvider: () => selected.provider(db) },
+        };
+      }
+      await assertPinnedRepositoryReady(reader, taskRepository);
+    }
+    return { prepared, boundProvision, branchCheck: null };
   };
-  const prepared = await withReadConnection(db, (reader) => prepare(reader)).catch(
-    (error: Error) => {
-      if (!(error instanceof FirstStartLegacySnapshotRequired)) throw error;
-      return prepare(db, true);
-    },
-  );
+  const { prepared, boundProvision, branchCheck } = await withReadConnection(db, (reader) =>
+    prepare(reader),
+  ).catch((error: Error) => {
+    if (!(error instanceof FirstStartLegacySnapshotRequired)) throw error;
+    return prepare(db, true);
+  });
   const {
     action,
     firstStartLinkedRepos,
@@ -1446,38 +1488,16 @@ async function executeCanonicalFirstStartInOutboxBoundary(
     resultContract,
     launchRuntime,
   } = prepared;
-  const boundProvision =
-    taskRepository?.kind === "pinned" &&
-    input.task.codeTarget === null &&
-    input.task.goalTaskId === null &&
-    input.task.startPointRequestSha === null &&
-    input.task.replacementSourceAttemptId === null
-      ? await readSelectedBaseProvisionIntent(db, input.task, taskRepository)
-      : null;
-  if (taskRepository?.kind === "pinned") {
-    await assertPinnedRepositoryReady(db, taskRepository);
-    // A grant admits an exact prerequisite, not a write. The prerequisite
-    // checks signing and confirms absence before it can create anything.
-    // Inherited local branches and exact SHAs are checked by checkout, not
-    // a forge lookup of a possibly unrelated branch with the same name.
-    if (
-      !boundProvision &&
-      currentGoalStartWitness.goalTaskId === null &&
-      input.task.startPointRequestSha === null &&
-      input.task.replacementSourceAttemptId === null
-    ) {
-      try {
-        const checked = await checkSelectedBaseBranch(db, taskRepository);
-        if (!checked.exists)
-          throw new Error(`Branch "${taskRepository.baseBranch}" does not exist`);
-      } catch (error) {
-        throw new TRPCError({
-          code: "PRECONDITION_FAILED",
-          message:
-            error instanceof Error ? error.message : "Repository branch could not be checked",
-          cause: error,
-        });
-      }
+  if (branchCheck) {
+    try {
+      const checked = await checkPinnedFirstStartBranch(db, branchCheck, input.runtimeId);
+      if (!checked.exists) throw new Error(`Branch "${branchCheck.baseBranch}" does not exist`);
+    } catch (error) {
+      throw new TRPCError({
+        code: "PRECONDITION_FAILED",
+        message: error instanceof Error ? error.message : "Repository branch could not be checked",
+        cause: error,
+      });
     }
   }
   await input.hooks?.afterPromptPreparation?.();
@@ -2080,25 +2100,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
               payload: boundProvision,
             },
           ])[0]
-        : lockedRepository.kind === "legacy" &&
-            task.codeTarget === null &&
-            task.baseBranch &&
-            task.goalTaskId === null &&
-            firstStartParentBranch === undefined &&
-            hasRepo(project)
-          ? preallocateEffectIntents([
-              {
-                kind: "base_branch_provision",
-                target: task.baseBranch,
-                payload: {
-                  projectId: project.id,
-                  branch: task.baseBranch,
-                  defaultBranch: requireRepo(project).defaultBranch,
-                  repoUrl: requireRepo(project).repoUrl,
-                },
-              },
-            ])[0]
-          : undefined;
+        : undefined;
       const effectIntents = [
         ...(provisionIntent ? [provisionIntent] : []),
         ...preallocateEffectIntents([

@@ -1,4 +1,3 @@
-import { sealForAccount } from "./helpers/sealed-secrets";
 import { z } from "zod";
 import { connectFakeRuntime, type FakeRuntime } from "./helpers/fake-runtime";
 import { expect, test, type Page } from "@playwright/test";
@@ -38,15 +37,17 @@ let sourceRuntime: FakeRuntime | null = null;
  *  Tasks pane has an archive and the Docs pane lists the project. */
 async function seedProject() {
   const slug = `fold-${uniqueSuffix()}`;
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.e2e.seedRepositoryProject.mutate({
     accountId: seed.organizationId,
     slug,
-    repoUrl: "https://github.com/torvalds/linux",
-    defaultBranch: "master",
-    gitProvider: "github",
-    gitToken: await sealForAccount(client, seed.organizationId, "test-placeholder-token"),
+    repo: {
+      repoUrl: "https://github.com/torvalds/linux",
+      defaultBranch: "master",
+      gitProvider: "github",
+      forgeRepoId: "1",
+      gitToken: "test-placeholder-token",
+    },
   });
-  if (!project) throw new Error("Failed to create project");
   const coordinator = await client.role.create.mutate({
     projectId: project.id,
     name: "Coordinator-E2E",
@@ -439,11 +440,10 @@ test.describe("Left sidebar: remembered folds", () => {
     page,
     browser,
   }) => {
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `sources-${uniqueSuffix()}`,
     });
-    if (!project) throw new Error("Missing source project");
     const projectId = project.id;
     const role = await client.role.create.mutate({
       projectId,

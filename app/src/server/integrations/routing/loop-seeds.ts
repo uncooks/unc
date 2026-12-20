@@ -1,4 +1,4 @@
-import { forgeSeedTargetsQuery, listRemoteForgeSeedTargets } from "../forge/loop-seeds";
+import { listRemoteForgeSeedTargets, remoteForgeSeedTargetsQuery } from "../forge/loop-seeds";
 import { forgeConnectionKey } from "../forge/contracts";
 import { lockForgeRemoteAuthority } from "../forge/remote-authority";
 import { lockRemoteCoverage } from "@/server/git/remote-connection";
@@ -176,8 +176,8 @@ export async function reconcileIntegrationLoopSeeds(
     maxMs?: number;
     progress?: SeedRecoveryProgress;
     startup?: boolean;
-    /** Explicit staged Forge lane; keep scalar Forge and Slack on their own job. */
-    mode?: "scalar" | "remote-forge" | "slack";
+    /** Forge and Slack use independent recovery lanes. */
+    mode?: "remote-forge" | "slack";
   } = {},
 ): Promise<{ attempted: number; failed: number }> {
   const limit = options.pageSize ?? 25;
@@ -192,7 +192,7 @@ export async function reconcileIntegrationLoopSeeds(
   if (progress.done) Object.assign(progress, { providerIndex: 0, cursor: undefined, done: false });
   const providers = listIntegrationProviders().filter(
     (p) =>
-      p.listSeedTargets !== undefined &&
+      (p.id === "github" || p.id === "gitlab" || p.listSeedTargets !== undefined) &&
       p.seedLoops !== undefined &&
       (options.mode === "remote-forge"
         ? p.id === "github" || p.id === "gitlab"
@@ -207,7 +207,7 @@ export async function reconcileIntegrationLoopSeeds(
     options.signal?.throwIfAborted();
     if (visited >= maxTargets || pages >= maxPages || performance.now() - started >= maxMs) break;
     const provider = providers[progress.providerIndex];
-    if (!provider?.listSeedTargets) break;
+    if (!provider) break;
     if (!progress.pending) {
       try {
         const pageInput = {
@@ -216,7 +216,7 @@ export async function reconcileIntegrationLoopSeeds(
           ...(options.startup ? { includeSettled: true } : {}),
         };
         const page =
-          options.mode === "remote-forge" && (provider.id === "github" || provider.id === "gitlab")
+          provider.id === "github" || provider.id === "gitlab"
             ? await listRemoteForgeSeedTargets(
                 db,
                 provider.id,
@@ -227,7 +227,8 @@ export async function reconcileIntegrationLoopSeeds(
                     }
                   : undefined,
               )
-            : await provider.listSeedTargets(db, pageInput);
+            : await provider.listSeedTargets?.(db, pageInput);
+        if (!page) throw new Error("seed_provider_unavailable");
         options.signal?.throwIfAborted();
         pages++;
         progress.pending = page.targets;
@@ -351,7 +352,7 @@ export function requestIntegrationLoopSeedReconciliation(): void {
 
 export function createIntegrationLoopSeedJob(
   db: AppDb,
-  mode: "scalar" | "remote-forge" | "slack" = "scalar",
+  mode: "remote-forge" | "slack" = "slack",
 ): DueWorkPassJob {
   let nextSweep = 0;
   let seenGeneration = -1;
@@ -360,37 +361,43 @@ export function createIntegrationLoopSeedJob(
   return {
     planCases: () =>
       mode === "remote-forge"
-        ? []
-        : (["github", "gitlab", "slack"] as const)
-            .filter((p) => mode !== "slack" || p === "slack")
-            .flatMap((provider) =>
-              (["first", "resume", "project", "settled"] as const).map((variant) => ({
-                key: `integration-loop-seeds:${provider}:${variant}`,
-                selectiveOn:
-                  provider === "slack"
-                    ? [
-                        "account_integrations.provider",
-                        "project_integrations.account_integration_id",
-                        "project_integrations.project_id",
-                      ]
-                    : variant === "project"
-                      ? ["projects.git_provider", "projects.id"]
-                      : ["projects.git_provider"],
-                build: (db: AppDb) => {
-                  const input = {
+        ? (["github", "gitlab"] as const).flatMap((provider) =>
+            (["first", "resume", "project", "settled"] as const).map((variant) => ({
+              key: `integration-remote-forge-loop-seeds:${provider}:${variant}`,
+              selectiveOn: ["project_git_remotes.git_provider", "project_git_remotes.id"],
+              build: (db: AppDb) =>
+                remoteForgeSeedTargetsQuery(
+                  db,
+                  provider,
+                  {
                     limit: 4,
                     cursor: variant === "resume" ? "plan-cursor" : undefined,
                     projectId: variant === "project" ? "plan-project" : undefined,
                     includeSettled: variant === "settled",
-                  };
-                  return (
-                    provider === "slack"
-                      ? slackSeedTargetsQuery(db, input, 4)
-                      : forgeSeedTargetsQuery(db, provider, input, 4)
-                  ).getSQL();
+                  },
+                  4,
+                ).getSQL(),
+            })),
+          )
+        : (["first", "resume", "project", "settled"] as const).map((variant) => ({
+            key: `integration-loop-seeds:slack:${variant}`,
+            selectiveOn: [
+              "account_integrations.provider",
+              "project_integrations.account_integration_id",
+              "project_integrations.project_id",
+            ],
+            build: (db: AppDb) =>
+              slackSeedTargetsQuery(
+                db,
+                {
+                  limit: 4,
+                  cursor: variant === "resume" ? "plan-cursor" : undefined,
+                  projectId: variant === "project" ? "plan-project" : undefined,
+                  includeSettled: variant === "settled",
                 },
-              })),
-            ),
+                4,
+              ).getSQL(),
+          })),
     name:
       mode === "remote-forge" ? "integration-remote-forge-loop-seeds" : "integration-loop-seeds",
     pollMs: 1000,

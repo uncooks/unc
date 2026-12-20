@@ -26,11 +26,10 @@ test("edits a text model matcher and project harness settings without a runtime"
     baseURL,
     cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; "),
   );
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: user.organizationId,
     slug: `models-${unique}`,
   });
-  if (!project) throw new Error("Project was not created");
 
   await page.goto("/home");
   await openProjectSettings(page, project.id, "models");
@@ -102,11 +101,10 @@ test("previews matching models from every Dedicated runtime in all model filter 
     baseURL,
     (await page.context().cookies()).map((cookie) => `${cookie.name}=${cookie.value}`).join("; "),
   );
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: user.organizationId,
     slug: `csv-${unique}`,
   });
-  if (!project) throw new Error("Project was not created");
   const self = await client.user.getSelf.query();
   if (!self) throw new Error("Missing runtime assignee");
   const connected: FakeRuntime[] = [];

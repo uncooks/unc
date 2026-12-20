@@ -18,10 +18,12 @@ const identitySchema = z.object({
   verified: z.boolean().default(true),
   refuse: z.boolean().default(false),
   githubInstallationId: z.number().int().positive().default(42),
+  additionalInstallationIds: z.array(z.number().int().positive()).default([]),
 });
 export type FakeForgeIdentity = z.input<typeof identitySchema>;
 const permissionLevelSchema = z.enum(["read", "write"]);
 const githubInstallationSchema = z.strictObject({
+  failureStatus: z.union([z.literal(404), z.literal(503)]).optional(),
   installationId: z.number().int().positive(),
   permissions: z.record(z.string(), permissionLevelSchema),
   repositories: z
@@ -139,6 +141,10 @@ export async function startFakeForgeOAuth(caDirectory: string, port = 0, callbac
         registered &&
         url.pathname === `/app/installations/${String(registered.installationId)}`
       ) {
+        if (registered.failureStatus) {
+          json(registered.failureStatus, { message: "Installation unavailable" });
+          return;
+        }
         json(200, {
           id: registered.installationId,
           account: { login: "e2e-owner", type: "Organization" },
@@ -302,7 +308,7 @@ export async function startFakeForgeOAuth(caDirectory: string, port = 0, callbac
           name: "unc e2e",
           html_url: "https://github.com/apps/unc-e2e",
           owner: { login: "e2e-owner", type: "Organization" },
-          permissions: { contents: "write", metadata: "read" },
+          permissions: { contents: "write", workflows: "write", metadata: "read" },
           events: ["push"],
         });
         return;
@@ -315,7 +321,7 @@ export async function startFakeForgeOAuth(caDirectory: string, port = 0, callbac
           target_type: "Organization",
           repository_selection: "selected",
           suspended_at: null,
-          permissions: { contents: "write", metadata: "read" },
+          permissions: { contents: "write", workflows: "write", metadata: "read" },
           events: ["push"],
         });
         return;
@@ -324,7 +330,7 @@ export async function startFakeForgeOAuth(caDirectory: string, port = 0, callbac
         json(201, {
           token: "e2e-installation",
           expires_at: new Date(Date.now() + 3600_000).toISOString(),
-          permissions: { contents: "write", metadata: "read" },
+          permissions: { contents: "write", workflows: "write", metadata: "read" },
           repository_selection: "selected",
         });
         return;
@@ -357,6 +363,10 @@ export async function startFakeForgeOAuth(caDirectory: string, port = 0, callbac
                     id: identity.githubInstallationId,
                     account: { login: "e2e-owner", type: "Organization" },
                   },
+                  ...identity.additionalInstallationIds.map((id) => ({
+                    id,
+                    account: { login: "e2e-other", type: "Organization" },
+                  })),
                 ],
               },
         );

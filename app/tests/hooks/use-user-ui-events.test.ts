@@ -1455,7 +1455,6 @@ describe("connection edge during visibility catch-up", () => {
         })),
       });
       const setup = (pinned: boolean): RepositorySetup => ({
-        legacy: false,
         local: false,
         fixed: false,
         cardChangeSeq: 3,
@@ -1565,7 +1564,6 @@ describe("connection edge during visibility catch-up", () => {
         expect(defaultRepositoryPair(other())?.remoteId).toBe("A");
       } else {
         const integrationId = "token";
-        let recovery = false;
         const creation = mount(getQueryKey(trpc.projectRemotes.coverage, url, "query"), () => ({
           ready,
         }));
@@ -1576,16 +1574,10 @@ describe("connection edge during visibility catch-up", () => {
           getQueryKey(trpc.accountGitPat.get, { ...account, integrationId }, "query"),
           () => ({ grantedProjectIds: ready ? [projectId] : [] }),
         );
-        const surfaces = mount(
-          getQueryKey(trpc.remoteCutover.surfaces, undefined, "query"),
-          () => ({ recovery }),
-        );
         expect(creation().ready).toBe(true);
         expect(tokens()[0]?.status).toBe("verified");
         expect(token().grantedProjectIds).toEqual([projectId]);
-        expect(surfaces().recovery).toBe(false);
         socket.onDisconnect(null);
-        recovery = true;
         pendingOnB = true;
         primary = "B";
         ready = false;
@@ -1595,7 +1587,6 @@ describe("connection edge during visibility catch-up", () => {
         expect(creation().ready).toBe(false);
         expect(tokens()[0]?.status).toBe("unhealthy");
         expect(token().grantedProjectIds).toEqual([]);
-        expect(surfaces().recovery).toBe(true);
       }
       expectSettings("B");
       expectChoice("B");

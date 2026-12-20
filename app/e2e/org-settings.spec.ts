@@ -525,7 +525,7 @@ test.describe("Org settings GitHub App installation", () => {
     const kept = `gh-kept-${unique}`;
     const dropped = `gh-dropped-${unique}`;
     for (const slug of [kept, dropped])
-      await client.project.createForAccount.mutate({ accountId: seed.organizationId, slug });
+      await client.projectRemotes.createForAccount.mutate({ accountId: seed.organizationId, slug });
     const acmeInstallationId = randomInstallationId();
     await client.e2e.seedGithubAppInstallation.mutate({
       accountId: seed.organizationId,
@@ -767,14 +767,18 @@ test.describe("Org settings GitLab bot", () => {
     await expect(row).toContainText(`${new URL(fakeGitLab.repoUrl).host} · fixture`);
     await expect(table).not.toContainText(token);
 
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.e2e.seedRepositoryProject.mutate({
       accountId: seed.organizationId,
       slug: `bot-covered-${unique}`,
-      repoUrl: fakeGitLab.repoUrl,
-      defaultBranch: "main",
-      gitProvider: "gitlab",
+      repo: {
+        repoUrl: fakeGitLab.repoUrl,
+        defaultBranch: "main",
+        gitProvider: "gitlab",
+        forgeRepoId: "1",
+        gitToken: null,
+      },
     });
-    expect(project?.connection).toMatchObject({
+    expect(project.connection).toMatchObject({
       kind: "gitlab_bot",
       label: `GitLab bot · @${FAKE_GITLAB_BOT_LOGIN} (group fixture)`,
       ready: true,

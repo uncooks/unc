@@ -1,9 +1,10 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import {
   createParticipationPeer,
   expectTaskParticipation,
   participationContext,
 } from "../helpers/task-participation";
-import { sealTestSecret } from "../helpers/secrets";
+import { seedProjectGitToken } from "../helpers/secrets";
 import { resolveAgentCommandAttempts } from "@/server/engine/agent-command-attempts";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
@@ -42,7 +43,7 @@ import { must } from "../helpers/assert";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { signUpAndCreateOrganization } from "../helpers/fixtures";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
-import { TEST_CONNECTION_ID, TEST_SPAWN_INCARNATION_ID } from "../helpers/runtime-signal";
+import { TEST_SPAWN_INCARNATION_ID } from "../helpers/runtime-signal";
 import { seedAgentLifecycleProjection } from "../helpers/lifecycle";
 import {
   appendAndProjectAgentLifecycle,
@@ -56,16 +57,10 @@ vi.mock("@/server/runtime/connection", async () => {
   const actual = await vi.importActual<typeof import("@/server/runtime/connection")>(
     "@/server/runtime/connection",
   );
-  const authority = await vi.importActual<typeof import("@/server/runtime/session-authority")>(
-    "@/server/runtime/session-authority",
-  );
   return {
     ...actual,
     isRuntimeConnected: vi.fn(() => true),
     runtimeHasCapability: vi.fn(() => true),
-    authorityForRuntime: vi.fn((runtimeId: string) =>
-      authority.sessionAuthority(runtimeId, TEST_CONNECTION_ID, 1),
-    ),
   };
 });
 
@@ -128,16 +123,18 @@ async function setupProject(
   accountId: string,
 ) {
   const project = must(
-    await caller.project.createForAccount({
+    await caller.projectRemotes.createForAccount({
       accountId,
       slug: `p-${Date.now()}`,
-      repoUrl: "https://github.com/o/r",
-      defaultBranch: "main",
-      gitProvider: "github",
-      gitToken: await sealTestSecret(db, accountId, "tok"),
     }),
     "project",
   );
+  await attachFixtureRepository(
+    db,
+    { accountId, projectId: project.id },
+    { repoUrl: "https://github.com/o/r", forgeRepoId: "123" },
+  );
+  await seedProjectGitToken(db, { accountId, projectId: project.id, plaintext: "tok" });
   const coordRole = must(
     await caller.role.create({
       projectId: project.id,
@@ -192,8 +189,6 @@ async function seedConnectedRuntime(d: TestDb, accountId: string) {
     name: "rt",
     apiKeyHash: "x",
     status: "connected",
-    activeConnectionId: TEST_CONNECTION_ID,
-    activeConnectionSeq: 1,
     availableAdapters: [
       {
         id: "claude",

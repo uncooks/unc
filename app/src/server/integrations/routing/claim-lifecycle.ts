@@ -32,7 +32,7 @@ import { dbNow } from "@/server/db/sql-clock";
 import type { Tx } from "@/server/task-state/tx";
 import { lockRoutingKeys, releaseRoutingClaim } from "./claims";
 import { lockIntegrationSubject } from "./subject-lock";
-import { forgeSubscriptionConfigSchema } from "../forge/contracts";
+import { forgeRemoteSubscriptionConfigSchema } from "../forge/contracts";
 import { forgeSenderLinkingAvailable, loopNeedsLinkedSender } from "../forge/sender-linking";
 
 function sameEventTypes(left: readonly string[] | null, right: readonly string[]): boolean {
@@ -510,9 +510,9 @@ async function currentBusinessSubscription(
     (provider === "github" || provider === "gitlab") &&
     loopNeedsLinkedSender(provider, subscription.eventTypes)
   ) {
-    const config = forgeSubscriptionConfigSchema.safeParse(subscription.authorityConfig);
+    const config = forgeRemoteSubscriptionConfigSchema.safeParse(subscription.authorityConfig);
     if (
-      config.success &&
+      !config.success ||
       !(await forgeSenderLinkingAvailable(tx, {
         accountId: subscription.accountId,
         provider,

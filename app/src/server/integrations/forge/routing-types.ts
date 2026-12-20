@@ -18,8 +18,7 @@ import {
   forgeAuthorityKind,
   forgeConnectionKey,
   forgePayloadSchema,
-  forgeCoreStatePayloadSchema,
-  parseForgeConnectionKey,
+  forgeRemoteSubscriptionConfigSchema,
   type ForgePayload,
   type ForgeProvider,
   type ForgeRemoteAuthority,
@@ -154,7 +153,7 @@ export function deriveForgeTriggerChannel(inbox: InboxOccurrence): ChannelSpec |
     },
   };
 }
-/** First binding freezes a branch/push-qualified owner, not a live head verdict. */
+/** First binding freezes the owner or refusal, not a live PR head verdict. */
 export async function identifyForgeCodeOwner(
   tx: Tx,
   frozen: ForgeRemoteAuthority,
@@ -172,6 +171,13 @@ export async function identifyForgeCodeOwner(
     if (!owner.pushOwner) return { refused: "stale_head" };
     return { taskId: owner.taskId, pushOwner: owner.pushOwner };
   }
+  if (payload.kind === "deployment" && payload.headSha)
+    return codeOwnershipFollowUpOwner(
+      await resolveCodeOwnership(tx, {
+        ...forgeRemoteOwnerRepository(frozen),
+        headSha: payload.headSha,
+      }),
+    );
   if (payload.kind !== "pr" && !(payload.kind === "comment" && payload.target.kind === "pr"))
     return null;
   return codeOwnershipFollowUpOwner(
@@ -482,19 +488,11 @@ export function createForgeEventTypes(
     deployment: "Deployment",
     release: "Release",
     tag: "Tag",
-    "pr.state": provider === "github" ? "Pull request state" : "Merge request state",
-    "push.state": "Push state",
-    "ci.state": "CI run status",
-    "deployment.state": "Deployment status",
-    "release.state": "Release status",
-    "tag.state": "Tag status",
   };
   return Object.fromEntries(
     Object.entries(labels).map(([name, label]) => {
       const type = `${provider}.${name}`;
-      const machine =
-        name.endsWith(".state") ||
-        machineTypes.some((prefix) => name === prefix || name === `${prefix}.state`);
+      const machine = machineTypes.includes(name);
       const eventName = name.startsWith("issue")
         ? "issues"
         : name.startsWith("pr") || (provider === "gitlab" && name === "review.submitted")
@@ -514,14 +512,10 @@ export function createForgeEventTypes(
             ? "Settled CI for a verified repository SHA. The branch comes from authenticated provider runs; differing branches on one SHA yield null, so branch filters do not match."
             : undefined,
         machineAuthenticated: machine,
-        eventClass: name.endsWith(".state")
-          ? "provider_state_fact"
-          : name === "comment.edited" || name === "comment.deleted"
-            ? "input_mutation"
-            : "fresh",
+        eventClass:
+          name === "comment.edited" || name === "comment.deleted" ? "input_mutation" : "fresh",
         authorityKind: forgeAuthorityKind(provider),
-        loopTrigger:
-          !name.endsWith(".state") && !["comment.edited", "comment.deleted"].includes(name),
+        loopTrigger: !["comment.edited", "comment.deleted"].includes(name),
         filterSchema,
         catalogPayloadSchema: payloadSchema,
         payloadSchema: () => payloadSchema,
@@ -532,10 +526,6 @@ export function createForgeEventTypes(
           ? { subjectFields: { actorLogin: { type: "string", description: "Sender's login" } } }
           : {}),
         normalizeSample(sample) {
-          if (["pr.state", "push.state", "ci.state"].includes(name)) {
-            const payload = forgeCoreStatePayloadSchema.parse(sample);
-            return forgeEventFields(payload, { machine, eventType: type });
-          }
           const payload = forgePayloadSchema.parse(sample);
           const expectedKind = name.startsWith("issue")
             ? "issue"
@@ -596,22 +586,22 @@ export function createForgeEventTypes(
         ],
         resolveFollowUpOwner: resolveForgeFollowUpOwner,
         async availability(db, { accountId, connection }) {
-          const config = parseForgeConnectionKey(provider, connection.key);
-          if (!config)
+          const config = forgeRemoteSubscriptionConfigSchema.safeParse(connection.authorityConfig);
+          if (!config.success || forgeConnectionKey(provider, config.data) !== connection.key)
             return {
               state: "unavailable",
               reasonCode: "invalid_connection",
               message: "Connection unavailable",
               checkedAt: null,
             };
-          if (provider !== "github" || config.via === "pat")
+          if (provider !== "github" || config.data.via !== "installation")
             return { state: "available", reasonCode: null, message: null, checkedAt: null };
           const [integration] = await db
             .select({ config: accountIntegrations.config })
             .from(accountIntegrations)
             .where(
               and(
-                eq(accountIntegrations.id, config.integrationId),
+                eq(accountIntegrations.id, config.data.integrationId),
                 eq(accountIntegrations.accountId, accountId),
               ),
             )

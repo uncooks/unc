@@ -123,7 +123,6 @@ import {
   type PendingInputTranscript,
 } from "@/server/engine/pending-input-insert";
 import { readTaskBinding, matchesTaskPr } from "@/server/git/task-repository-metadata";
-import { projectRepoSelection } from "@/server/engine/repo";
 import {
   loadResultAssessmentSafetyFacts,
   resultAssessmentSafetyBlocker,
@@ -607,7 +606,7 @@ export async function handleTaskQuiescence(
       .catch(absorbQuiescenceError(options, `goal branch push idle check task ${taskId}`, false)));
   if (goalieIdle) {
     const binding = await readTaskBinding(db, task);
-    if (binding.kind === "pinned" || (binding.kind === "legacy" && binding.hasRepository)) {
+    if (binding.kind === "pinned") {
       await pushCoordinatorIfDirty(db, taskId).catch(
         absorbQuiescenceError(options, `goal branch push task ${taskId}`),
       );
@@ -1939,7 +1938,12 @@ async function reopenCompletedTaskForAgentInOutboxBoundary(
   }
 
   const projectRows = await db
-    .select(projectRepoSelection())
+    .select({
+      id: projects.id,
+      accountId: projects.accountId,
+      branchNameTemplate: projects.branchNameTemplate,
+      autoResumeOnQuota: projects.autoResumeOnQuota,
+    })
     .from(projects)
     .where(eq(projects.id, task.projectId))
     .limit(1);
@@ -2406,8 +2410,6 @@ async function reopenCompletedTaskForAgentInOutboxBoundary(
           )
           .returning();
         if (!claimed) throw new Error("successful follow-up lost its replacement owner");
-        const { reopenPinnedCi } = await import("@/server/integrations/forge/ci-demand");
-        await reopenPinnedCi(tx, taskId);
         await requestTaskDispatch(tx, taskId);
 
         await recordTaskCardUpsert(tx, {
@@ -2566,7 +2568,12 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
   if (!agent) return { reopened: false, respawned: false };
 
   const projectRows = await db
-    .select(projectRepoSelection())
+    .select({
+      id: projects.id,
+      accountId: projects.accountId,
+      branchNameTemplate: projects.branchNameTemplate,
+      autoResumeOnQuota: projects.autoResumeOnQuota,
+    })
     .from(projects)
     .where(eq(projects.id, task.projectId))
     .limit(1);
@@ -3415,7 +3422,7 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
 export async function maybeReopenCoordinatorForFollowup(
   db: AppDb,
   task: typeof tasks.$inferSelect,
-  project: Pick<typeof projects.$inferSelect, "gitProvider" | "defaultBranch">,
+  _project: Pick<typeof projects.$inferSelect, "id">,
   coord: typeof agents.$inferSelect,
   opts: {
     userId: string;
@@ -3451,13 +3458,8 @@ export async function maybeReopenCoordinatorForFollowup(
     .limit(1);
   const binding = candidate ? await readTaskBinding(db, task) : null;
   const prArt =
-    candidate &&
-    (binding?.kind === "legacy" ||
-      (binding?.kind === "pinned" && matchesTaskPr(binding, candidate)))
-      ? candidate
-      : null;
-  const provider =
-    binding?.kind === "pinned" ? binding.verifiedOwner.provider : project.gitProvider;
+    candidate && binding?.kind === "pinned" && matchesTaskPr(binding, candidate) ? candidate : null;
+  const provider = binding?.kind === "pinned" ? binding.verifiedOwner.provider : null;
   const prRef = prArt?.prNumber != null ? prRefLabel(provider, prArt.prNumber) : undefined;
   if (stateBefore?.phase === "execute") {
     const owner = await getFollowupCycleOwner(db, task.id, stateBefore.cycle);

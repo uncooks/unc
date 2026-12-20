@@ -3,7 +3,6 @@ import { events, pendingAgentInputs, projects, taskStates, tasks, users } from "
 import { readCodeTargetRecoveryClosedOwner } from "@/server/engine/code-target-launch";
 import { getCoordinatorAgentForTask } from "@/server/engine/coordinator";
 import { formatUserChatInput } from "@/server/engine/messages";
-import { projectRepoSelection } from "@/server/engine/repo";
 import { resolveFollowupBase } from "@/server/engine/followup-base";
 import { maybeReopenCoordinatorForFollowup } from "@/server/engine/review";
 import { readTaskLifecycleState } from "@/server/engine/task-lifecycle-state";
@@ -26,7 +25,7 @@ export async function recoverSuccessfulFollowupInput(
   eventId: string,
 ): Promise<SuccessfulFollowupRepairResult> {
   const [snapshot] = await db
-    .select({ event: events, task: tasks, project: projectRepoSelection(), state: taskStates })
+    .select({ event: events, task: tasks, project: projects, state: taskStates })
     .from(events)
     .innerJoin(tasks, eq(tasks.id, events.taskId))
     .innerJoin(projects, eq(projects.id, tasks.projectId))
@@ -78,7 +77,7 @@ export async function recoverSuccessfulFollowupInput(
   const reopened = await maybeReopenCoordinatorForFollowup(
     db,
     snapshot.task,
-    base ? { ...snapshot.project, gitProvider: base.gitProvider } : snapshot.project,
+    snapshot.project,
     coordinator,
     {
       userId: payload.userId,

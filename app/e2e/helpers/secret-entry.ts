@@ -1,6 +1,8 @@
 import { expect, type Page } from "@playwright/test";
 import { openOrgSettings, openProjectSettings } from "./sidebar";
 import { suppressToastPointerEvents } from "./toasts";
+import { createTrpcClient } from "./trpc-client";
+import { sealForAccount } from "./sealed-secrets";
 
 export async function enterMcpBearer(
   page: Page,
@@ -24,37 +26,45 @@ export async function enterMcpBearer(
   await expect(form).toBeHidden({ timeout: 30_000 });
 }
 
+export async function connectTestGitLabPat(
+  page: Page,
+  input: { accountId: string; projectId?: string; repoUrl: string; token: string },
+) {
+  const cookie = (await page.context().cookies()).map((c) => `${c.name}=${c.value}`).join("; ");
+  const client = createTrpcClient(new URL(page.url()).origin, cookie);
+  const { accountId, projectId, repoUrl, token } = input;
+  return client.accountGitPat.create.mutate({
+    accountId,
+    gitProvider: "gitlab",
+    repoUrls: [repoUrl],
+    access: projectId
+      ? { mode: "selected_projects", projectIds: [projectId] }
+      : { mode: "all_projects" },
+    token: await sealForAccount(client, accountId, token, repoUrl),
+  });
+}
+
 export async function attachRepositoryWithToken(
   page: Page,
   projectId: string,
   repoUrl: string,
   token: string,
 ): Promise<void> {
+  const cookie = (await page.context().cookies()).map((c) => `${c.name}=${c.value}`).join("; ");
+  const client = createTrpcClient(new URL(page.url()).origin, cookie);
+  const { accountId } = await client.project.get.query({ id: projectId });
+  const covering = await client.projectRemotes.coverage.query({ accountId, projectId, repoUrl });
+  if (!covering.ready) await connectTestGitLabPat(page, { accountId, projectId, repoUrl, token });
+
   await page.goto("/home");
   await openProjectSettings(page, projectId);
   await suppressToastPointerEvents(page);
-  await page.getByTestId("project-repo-attach-open").click();
-  const panel = page.getByTestId("project-repo-attach-panel");
-  await panel.getByTestId("project-repo-attach-url").fill(repoUrl);
-  await panel.getByTestId("project-repo-attach-token").fill(token);
-  await panel.getByTestId("project-repo-attach-next").click();
-  const branch = panel.getByTestId("project-repo-attach-branch");
-  await expect(branch).toBeVisible({ timeout: 30_000 });
-  await branch.focus();
-  await page.evaluate(
-    () =>
-      new Promise<void>((resolve) =>
-        requestAnimationFrame(() => {
-          requestAnimationFrame(() => {
-            resolve();
-          });
-        }),
-      ),
-  );
-  await branch.fill("main");
-  await expect(branch).toHaveValue("main");
-  await panel.getByTestId("project-repo-attach-submit").click();
-  await page.getByTestId("project-repo-attach-confirm-submit").click();
+  await page.getByTestId("project-remote-attach-open").click();
+  const panel = page.getByTestId("project-remote-form");
+  await panel.getByTestId("project-remote-url-input").fill(repoUrl);
+  const attach = panel.getByTestId("project-remote-submit");
+  await expect(attach).toBeEnabled({ timeout: 30_000 });
+  await attach.click();
   await expect(panel).toBeHidden({ timeout: 30_000 });
 }
 

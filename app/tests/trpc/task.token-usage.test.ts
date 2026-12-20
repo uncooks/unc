@@ -1,4 +1,3 @@
-import { sealTestSecret } from "../helpers/secrets";
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-explicit-any, @typescript-eslint/restrict-loop-expressions */
 import { describe, expect, it } from "vitest";
 import { ulid } from "ulid";
@@ -34,13 +33,9 @@ describe("task.sidebarContext — token usage and context length", () => {
 
       // Create project via tRPC
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "p-token-usage",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -158,13 +153,9 @@ describe("task.sidebarContext — token usage and context length", () => {
       const { caller, organizationId } = await adminCaller(db);
 
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "p-agent-msg-sum",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -284,13 +275,9 @@ describe("task.sidebarContext — token usage and context length", () => {
       const { caller, organizationId } = await adminCaller(db);
 
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "p-mixed-agents",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -464,13 +451,9 @@ describe("task.sidebarContext — token usage and context length", () => {
       const { caller, organizationId } = await adminCaller(db);
 
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "p-context-length",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -565,13 +548,9 @@ describe("task.sidebarContext — token usage and context length", () => {
       const { caller, organizationId } = await adminCaller(db);
 
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "p-no-events",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );

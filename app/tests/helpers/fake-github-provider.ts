@@ -584,6 +584,8 @@ export function createFakeGithubProvider(input: {
         }
         case "verifyGitPatRepository":
           return { denied: "unverified" };
+        case "checkStartBranch":
+          throw new Error("Pinned Start requires an explicit runtime result fixture");
         case "listForgeItems":
         case "readForgeItem":
         case "getPostingIdentity":

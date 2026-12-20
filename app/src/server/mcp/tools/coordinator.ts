@@ -4,10 +4,6 @@ import {
   remoteIdentityColumns,
   taskPinColumns,
 } from "@/server/git/task-repository-metadata";
-import {
-  mountedMetadataMode,
-  projectRepositoryMetadata,
-} from "@/server/git/project-repository-metadata";
 import { executionGitRepository } from "@/server/git/verified-repository-owner";
 import {
   pinnedRepository,
@@ -50,8 +46,6 @@ import {
   withoutUntrustedNotice,
 } from "@/server/engine/messages/untrusted-input";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
-
-import { projectRepoSelection } from "@/server/engine/repo";
 
 import { publishPostCommitTaskMutation } from "@/server/engine/user-signals";
 
@@ -130,8 +124,6 @@ import {
 } from "@/server/engine/workflow-kind";
 
 import { loadAgentRoleName } from "@/server/mcp/session";
-
-import { codeDeliverableNotReady, defaultTaskDeliverable } from "@/server/engine/repo";
 
 import { taskCreationPolicy } from "@/lib/task-policy";
 
@@ -602,7 +594,6 @@ export function registerCoordinatorTools(
             const empty = { slug, repoUrl: null, gitProvider: null, defaultBranch: null };
             if (!scoped) {
               const binding = await readTaskBinding(tx, task);
-              if (binding.kind === "legacy") return { slug, ...binding.summary };
               if (
                 binding.kind !== "pinned" ||
                 (snapshot && !pinnedRepositoryMatchesSnapshot(binding, snapshot))
@@ -626,12 +617,6 @@ export function registerCoordinatorTools(
                 ),
               );
             if (!link) throw new McpToolError("project not found");
-            const metadata = (
-              await projectRepositoryMetadata(tx, [ownerProjectId], mountedMetadataMode, {
-                accountId: session.accountId,
-              })
-            ).get(ownerProjectId);
-            if (metadata?.legacy) return { slug, ...metadata.summary };
             const owner = executionGitRepository(snapshot)?.verifiedOwner;
             if (!owner || snapshot?.kind !== "git" || !snapshot.readOnly) return empty;
             const [remote] = await tx
@@ -882,7 +867,7 @@ export function registerCoordinatorTools(
             if (!parent?.createdBy) throw new McpToolError("task not found");
 
             const projectRows = await db
-              .select(projectRepoSelection())
+              .select()
               .from(projects)
               .where(eq(projects.id, session.projectId))
               .limit(1);
@@ -949,16 +934,7 @@ export function registerCoordinatorTools(
                   | undefined;
                 const mode = await taskRepositoryMode(tx, session.projectId);
                 const deliverable =
-                  kind === "collab"
-                    ? "answer"
-                    : mode === "legacy"
-                      ? defaultTaskDeliverable(project)
-                      : mode === "attached"
-                        ? "code"
-                        : "answer";
-                const notReady =
-                  mode === "legacy" && (await codeDeliverableNotReady(tx, project, deliverable));
-                if (notReady) throw new McpToolError(notReady.message);
+                  kind === "collab" ? "answer" : mode === "attached" ? "code" : "answer";
                 const num = await allocateProjectOwnedSerial(tx, session.projectId, "task");
                 newNumber = num;
                 const creationPolicy = taskCreationPolicy({
@@ -1178,7 +1154,6 @@ export function registerCoordinatorTools(
             // scoped to brief-created tasks.
             requireSetup: false,
             requireBrief: true,
-            projectSupportsDeliverable: () => true,
           },
           {
             beforeCommit: async (tx) => {
@@ -1394,7 +1369,6 @@ export function registerCoordinatorTools(
             content: input.content,
             brief: input.brief,
             requireSetup: true,
-            projectSupportsDeliverable: () => true,
           },
           {
             beforeCommit: async (tx) => {

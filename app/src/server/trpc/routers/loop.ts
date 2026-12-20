@@ -1,3 +1,7 @@
+import {
+  forgeAuthorityKind,
+  forgeRemoteSubscriptionConfigSchema,
+} from "@/server/integrations/forge/contracts";
 import { publishLoopChanged } from "@/server/engine/user-signals";
 import {
   currentLoopInvalidReason,
@@ -5,7 +9,6 @@ import {
   unsupportedLoopProviderReader,
 } from "@/server/integrations/routing/loop-validity";
 import { senderLinkUnavailableLoopCopy } from "@/lib/sender-linking";
-import { currentForgeConnection } from "@/server/integrations/forge/automation";
 import {
   prepareLoopCreation,
   prepareLoopRevision,
@@ -38,6 +41,7 @@ import { jsonValueSchema } from "@/lib/json-value";
 import {
   integrationInbox,
   integrationInboxDeliveries,
+  projectGitRemotes,
   projectSubscriptions,
   projectLoopRevisions,
   projectLoops,
@@ -236,7 +240,6 @@ export const loopRouter = router({
     )
     .query(async ({ ctx, input }) => {
       const project = await authorize(ctx.db, ctx.session.user.id, input.projectId, false);
-      const current = await currentForgeConnection(ctx.db, project.id);
       // Selected mutations belong to their origin, not every project sharing its repo.
       const mutationProject = sql`coalesce(${integrationInboxDeliveries.destinationProjectId}, ${integrationInboxDeliveries.createProjectId})`;
       // An unconfigured attachment can refuse before any destination or loop is selected.
@@ -255,7 +258,7 @@ export const loopRouter = router({
         AND ${frozen}->'routing'->'owner'->>'projectId' IS NULL)`;
       const scope = sql`CASE WHEN ${integrationInbox.eventClass} = 'input_mutation' AND ${mutationProject} IS NOT NULL
         THEN ${mutationProject} = ${project.id}
-        ELSE (${sourceRefusal} OR ${integrationInboxDeliveries.createProjectId} = ${project.id} OR ${integrationInboxDeliveries.destinationProjectId} = ${project.id} OR ${integrationInboxDeliveries.candidates} @> ${JSON.stringify([{ projectId: project.id }])}::jsonb OR (${integrationInbox.provider} = ${current?.provider ?? ""} AND ${integrationInbox.connectionKey} = ${current?.connectionKey ?? ""} AND ${integrationInbox.accessTarget}->'frozen'->'repository'->>'host' = ${current?.host ?? ""} AND ${integrationInbox.accessTarget}->'frozen'->'repository'->>'id' = ${current?.repositoryId ?? ""})) END`;
+        ELSE (${sourceRefusal} OR ${integrationInboxDeliveries.createProjectId} = ${project.id} OR ${integrationInboxDeliveries.destinationProjectId} = ${project.id} OR ${integrationInboxDeliveries.candidates} @> ${JSON.stringify([{ projectId: project.id }])}::jsonb) END`;
       const cursor = input.cursor;
       const rows = await ctx.db
         .select({
@@ -306,10 +309,61 @@ export const loopRouter = router({
       );
     }),
   triggerCatalog: protectedProcedure
-    .input(z.strictObject({ projectId: z.string().min(1) }))
+    .input(z.strictObject({ projectId: z.string().min(1), loopId: z.uuid().optional() }))
     .query(async ({ ctx, input }) => {
       const project = await authorize(ctx.db, ctx.session.user.id, input.projectId, false);
-      return loopTriggerCatalog(project);
+      const catalogProject = {
+        id: project.id,
+        slug: project.slug,
+        repoUrl: null,
+        forgeRepoId: null,
+      };
+      if (!input.loopId) return loopTriggerCatalog(catalogProject);
+      const [subscription] = await ctx.db
+        .select({
+          provider: projectSubscriptions.provider,
+          config: projectSubscriptions.authorityConfig,
+        })
+        .from(projectSubscriptions)
+        .innerJoin(projectLoops, eq(projectLoops.id, projectSubscriptions.loopId))
+        .where(
+          and(
+            eq(projectLoops.id, input.loopId),
+            eq(projectLoops.projectId, project.id),
+            eq(projectLoops.accountId, project.accountId),
+            eq(projectSubscriptions.projectId, project.id),
+            eq(projectSubscriptions.accountId, project.accountId),
+            isNull(projectLoops.deletedAt),
+          ),
+        )
+        .limit(1);
+      const provider = subscription?.provider;
+      if (provider !== "github" && provider !== "gitlab") return loopTriggerCatalog(catalogProject);
+      const config = forgeRemoteSubscriptionConfigSchema.safeParse(subscription?.config).data;
+      if (!config) return loopTriggerCatalog(catalogProject);
+      const r = projectGitRemotes;
+      const candidates = await ctx.db
+        .select({ repoUrl: r.repoUrl, origin: r.origin, forgeRepoId: r.forgeRepoId })
+        .from(r)
+        .where(
+          and(
+            eq(r.accountId, project.accountId),
+            eq(r.projectId, project.id),
+            eq(r.state, "attached"),
+            eq(r.gitProvider, provider),
+            eq(r.forgeRepoId, config.repository.id),
+            isNull(r.repositoryConflictRevision),
+          ),
+        );
+      const matching = candidates.filter(
+        (row) => new URL(row.origin).host === config.repository.host,
+      );
+      const [remote] = matching;
+      return loopTriggerCatalog(
+        matching.length === 1 && remote
+          ? { ...catalogProject, repoUrl: remote.repoUrl, forgeRepoId: remote.forgeRepoId }
+          : catalogProject,
+      );
     }),
   listConnections: protectedProcedure
     .input(
@@ -748,12 +802,26 @@ export const loopRouter = router({
         ? await ctx.db.transaction(async (tx) => {
             const authority = getAuthorityKind(subscription.authorityKind);
             if (!authority.listConnections) return null;
+            const forge = (["github", "gitlab"] as const).some(
+              (provider) => forgeAuthorityKind(provider) === subscription.authorityKind,
+            );
+            const pin = forge
+              ? forgeRemoteSubscriptionConfigSchema.safeParse(subscription.authorityConfig).data
+                  ?.repository
+              : undefined;
             const connection = (
               await authority.listConnections(tx, {
                 accountId: subscription.accountId,
                 projectId: head.projectId,
               })
-            ).find((option) => option.key === subscription.connectionKey);
+            ).find((option) => {
+              if (option.key !== subscription.connectionKey) return false;
+              if (!forge) return true;
+              const candidate = forgeRemoteSubscriptionConfigSchema.safeParse(
+                option.authorityConfig,
+              ).data?.repository;
+              return !!pin && candidate?.host === pin.host && candidate.id === pin.id;
+            });
             return connection
               ? Object.fromEntries(
                   Object.entries(

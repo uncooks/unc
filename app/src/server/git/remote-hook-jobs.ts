@@ -1,10 +1,12 @@
 import { changedRemotes } from "@/server/integrations/change-events";
 import { boundWait, busy } from "./forge-recovery";
 import { hookEndpoint } from "./legacy-authority";
-import { and, asc, eq, gt, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
 import { describeDbError } from "@/server/db/error";
+import { effectiveDueAtSql } from "@/server/db/effective-due";
+import { withoutJit } from "@/server/db/jit";
 import {
   accounts,
   integrationChangeEvents,
@@ -14,11 +16,14 @@ import {
   projects,
   projectHookReconciles as reconciles,
 } from "@/server/db/schema";
+import { timestamptzArg } from "@/server/db/clock-arg";
 import { dbNow } from "@/server/db/sql-clock";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { Tx } from "@/server/task-state/tx";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import type { DueWorkJob, DueWorkOutcome, DueWorkPassJob } from "@/server/scheduler/due-work";
+import { remoteHookReachRanges } from "./remote-hook-reach-sql";
+import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { RETRY_GIVE_UP_MS, retryAfterFailure } from "@/server/retry-policy";
 import {
@@ -30,6 +35,7 @@ import { REPOSITORY_BOUND_HOOKS_CAPABILITY } from "@/server/runtime/protocol";
 import {
   runTasklessExpiry,
   TASKLESS_EXPIRY_CUTOFF,
+  tasklessExpiryPlanCases,
   type TasklessExpiryEntry,
 } from "@/server/scheduler/taskless-expiry";
 import { repositoryRuntimeWaitableSql } from "@/server/runtime/repository-reach";
@@ -72,7 +78,7 @@ interface RemoteHookCleanupReach {
   resolveCleanupWitness: ResolveRemoteHookCleanupWitness;
   deletionRequestId?: string;
 }
-const LEASE_MS = 180_000;
+export const REMOTE_HOOK_LEASE_MS = 180_000;
 const WAIT_MS = 5_000;
 const changeProviders = ["github_app", "gitlab_bot", "git_pat"] as const;
 const jobs = [
@@ -173,7 +179,7 @@ export function seedRemoteHookReconciles(tx: Tx, accountId: string): Promise<num
   return armAccountRemoteHooks(tx, accountId);
 }
 
-async function armAccountRemoteHooks(tx: Tx, accountId: string, affected?: SQL, scope?: SQL) {
+async function armAccountRemoteHooks(tx: Tx, accountId: string, affected?: SQL) {
   const owners = await tx
     .select({ id: projects.id })
     .from(projects)
@@ -181,8 +187,9 @@ async function armAccountRemoteHooks(tx: Tx, accountId: string, affected?: SQL, 
       and(
         eq(projects.accountId, accountId),
         isNull(projects.canvasDeletionStartedAt),
-        scope &&
-          sql`exists(select from project_git_remotes where project_id=${projects.id} and ${scope})`,
+        affected &&
+          sql`exists(select from project_git_remotes
+            where project_id=${projects.id} and state='attached' and ${affected})`,
       ),
     )
     .orderBy(asc(projects.id))
@@ -241,11 +248,7 @@ function affectedByChanges(ids: readonly string[]): SQL {
         AND failure.scope_key = concat('["remote-hook-v1",', to_json(project_git_remotes.project_id)::text,
           ',', to_json(project_git_remotes.id)::text, ',', to_json(project_git_remotes.origin)::text,
           ',', to_json(project_git_remotes.forge_repo_id)::text, ']'))
-    OR (project_git_remotes.webhook_id IS NULL
-      AND NOT EXISTS (SELECT 1 FROM project_hook_reconciles work WHERE work.remote_id = project_git_remotes.id
-        AND (work.claim_token IS NOT NULL OR work.due_at IS NOT NULL OR work.retry_last_error IS NOT NULL))
-      AND NOT EXISTS (SELECT 1 FROM project_webhook_registrations owned WHERE owned.remote_id = project_git_remotes.id
-        AND owned.state <> 'retired'))
+
   )`;
 }
 
@@ -336,12 +339,7 @@ async function consumeAccountChanges(db: AppDb, eventIds: number[]) {
           await grantAccessChanged(tx, id, remoteIds);
           if (remoteIds.length) {
             const scope = sql`${remotes.id} in (select jsonb_array_elements_text(${JSON.stringify(remoteIds)}::jsonb))`;
-            await armAccountRemoteHooks(
-              tx,
-              id,
-              and(scope, affectedByChanges(integrationIds)),
-              scope,
-            );
+            await armAccountRemoteHooks(tx, id, scope);
           }
         } else {
           await integrationAccessChanged(tx, id, integrationIds);
@@ -370,24 +368,37 @@ async function consumeAccountChanges(db: AppDb, eventIds: number[]) {
   });
 }
 
+function pendingHookChangeQuery(db: AppDb) {
+  return db
+    .select({ id: integrationChangeEvents.id })
+    .from(integrationChangeEvents)
+    .where(
+      and(
+        inArray(integrationChangeEvents.provider, [...changeProviders]),
+        isNull(integrationChangeEvents.consumedAt),
+      ),
+    )
+    .limit(1);
+}
+
 /** @public Installed only by the post-cutover scheduler. */
 export function createRemoteHookChangeConsumerJob(): DueWorkPassJob {
   return {
     name: jobs[0],
     pollMs: 1_000,
     concurrency: 1,
-    planCases: () => [],
+    planCases: () => [
+      {
+        key: "remote-hook-change-consumer:claim",
+        selectiveOn: [
+          "integration_change_events.consumed_at",
+          "integration_change_events.provider",
+        ],
+        build: (db) => pendingHookChangeQuery(db).getSQL(),
+      },
+    ],
     async claim(db, { limit }) {
-      const [pending] = await db
-        .select({ id: integrationChangeEvents.id })
-        .from(integrationChangeEvents)
-        .where(
-          and(
-            inArray(integrationChangeEvents.provider, [...changeProviders]),
-            isNull(integrationChangeEvents.consumedAt),
-          ),
-        )
-        .limit(1);
+      const [pending] = await pendingHookChangeQuery(db);
       return { worked: !!pending && (await consumeRemoteHookChanges(db, limit)) > 0 };
     },
   };
@@ -404,52 +415,60 @@ interface ClaimItem<Row> {
   expired: boolean;
 }
 
-function dueAt(
-  due: typeof reconciles.dueAt | typeof cleanups.dueAt,
-  retry: typeof reconciles.retryNotBefore | typeof cleanups.retryNotBefore,
-  at: Date,
-) {
-  return sql`${due} IS NOT NULL AND greatest(${due}, coalesce(${retry}, ${due})) <= ${at}::timestamptz`;
+function remoteHookReconcileCandidates(limit: number, at: Date | SQL, lock = true) {
+  const clock = sql`${at}::timestamptz`;
+  const due = effectiveDueAtSql(reconciles.dueAt, reconciles.retryNotBefore);
+  const ready = sql`${reconciles.claimToken} IS NULL AND ${reconciles.dueAt} IS NOT NULL AND ${due} <= ${clock}`;
+  const expired = sql`${reconciles.claimUntil} <= ${clock}
+    AND (${reconciles.dueAt} IS NULL OR ${reconciles.dueAt} <= ${clock})
+    AND (${reconciles.retryNotBefore} IS NULL OR ${reconciles.retryNotBefore} <= ${clock})`;
+  const scope = sql`${reconciles.remoteId} IS NOT NULL AND ${reconciles.retryGaveUpAt} IS NULL`;
+  const range = (predicate: SQL, order: SQL) => sql`(SELECT ${reconciles}.ctid AS row_tid,
+    ${reconciles.dueAt} AS original_due, ${reconciles.remoteId} AS id FROM ${reconciles}
+    WHERE ${predicate} AND ${scope} ORDER BY ${order})`;
+  // Discover from the queue clocks before touching attachments. A live newer
+  // generation on a leased row still orders by its original due timestamp.
+  return sql`SELECT candidate.id, candidate.expired FROM (
+    SELECT row_tid, original_due, id FROM (
+      ${range(ready, sql`${due}, ${reconciles.remoteId}`)}
+      UNION ALL
+      ${range(expired, sql`${reconciles.claimUntil}`)}
+    ) AS ranges ORDER BY original_due, id OFFSET 0
+  ) AS work
+  CROSS JOIN LATERAL (
+    SELECT ${reconciles}.ctid AS row_tid, ${reconciles.remoteId} AS id,
+      (${reconciles.claimUntil} <= ${clock} AND ${reconciles.dueAt} IS NULL) IS TRUE AS expired
+    FROM ${reconciles}
+    JOIN ${remotes} ON ${remotes.id} = ${reconciles.remoteId}
+    JOIN ${projects} ON ${projects.id} = ${remotes.projectId}
+    JOIN ${accounts} ON ${accounts.id} = ${remotes.accountId}
+    WHERE ${reconciles}.ctid = work.row_tid
+      AND ${remotes.state} = 'attached'
+      AND ${projects.canvasDeletionStartedAt} IS NULL AND ${accounts.deletionStartedAt} IS NULL
+      AND (SELECT (${scope} AND (${ready} OR ${expired}))) IS TRUE
+    LIMIT 1 ${lock ? sql`FOR UPDATE OF ${reconciles} SKIP LOCKED` : sql.empty()}
+  ) AS candidate WHERE candidate.row_tid = work.row_tid
+  ORDER BY work.original_due, work.id LIMIT ${limit}`;
 }
 
 async function claimReconciles(db: AppDb, limit: number, now?: Date) {
+  if (
+    idleClaimProbe(db) &&
+    !(await db.execute(remoteHookReconcileCandidates(1, now ?? dbNow(), false))).rows.length
+  )
+    return [];
   return db.transaction(async (tx) => {
     const at = await dueWorkTime(tx, now);
-    const rows = await tx
-      .select({
-        id: remotes.id,
-        // Producer demand on a leased row belongs to its newer generation.
-        expired: sql<boolean>`(${reconciles.claimUntil} <= ${at}::timestamptz AND ${reconciles.dueAt} IS NULL) IS TRUE`,
-      })
-      .from(reconciles)
-      .innerJoin(remotes, eq(remotes.id, reconciles.remoteId))
-      .innerJoin(projects, eq(projects.id, remotes.projectId))
-      .innerJoin(accounts, eq(accounts.id, remotes.accountId))
-      .where(
-        and(
-          eq(remotes.state, "attached"),
-          isNull(projects.canvasDeletionStartedAt),
-          isNull(accounts.deletionStartedAt),
-          isNull(reconciles.retryGaveUpAt),
-          or(
-            and(
-              isNull(reconciles.claimToken),
-              dueAt(reconciles.dueAt, reconciles.retryNotBefore, at),
-            ),
-            sql`${reconciles.claimUntil} <= ${at}::timestamptz and (${reconciles.dueAt} is null or ${reconciles.dueAt}<=${at}::timestamptz) and (${reconciles.retryNotBefore} is null or ${reconciles.retryNotBefore}<=${at}::timestamptz)`,
-          ),
-        ),
-      )
-      .orderBy(asc(reconciles.dueAt), asc(reconciles.remoteId))
-      .limit(limit)
-      .for("update", { of: reconciles, skipLocked: true });
+    const { rows } = await tx.execute<{ id: string; expired: boolean }>(
+      remoteHookReconcileCandidates(limit, at),
+    );
     if (!rows.length) return [];
     const claimed = await tx
       .update(reconciles)
       .set({
         dueAt: null,
         claimToken: sql`gen_random_uuid()::text`,
-        claimUntil: new Date(at.getTime() + LEASE_MS),
+        claimUntil: new Date(at.getTime() + REMOTE_HOOK_LEASE_MS),
         updatedAt: at,
       })
       .where(
@@ -467,44 +486,74 @@ async function claimReconciles(db: AppDb, limit: number, now?: Date) {
   });
 }
 
+function remoteHookCleanupCandidates(
+  limit: number,
+  at: Date | SQL,
+  target?: RemoteRef,
+  lock = true,
+) {
+  const clock = sql`${at}::timestamptz`;
+  const due = effectiveDueAtSql(cleanups.dueAt, cleanups.retryNotBefore);
+  const ready = sql`${cleanups.claimToken} IS NULL AND ${cleanups.dueAt} IS NOT NULL AND ${due} <= ${clock}`;
+  const expired = sql`${cleanups.claimUntil} <= ${clock}`;
+  const scope = and(
+    target && eq(cleanups.accountId, target.accountId),
+    target && eq(cleanups.projectId, target.projectId),
+    target && eq(cleanups.remoteId, target.remoteId),
+    isNotNull(cleanups.remoteId),
+    isNull(cleanups.deletionRequestId),
+    isNull(cleanups.completedAt),
+    isNull(cleanups.retryGaveUpAt),
+    sql`${cleanups.retryLastError} IS DISTINCT FROM 'deletion_dispatch_unknown'`,
+  );
+  const range = (predicate: SQL, order: SQL) => sql`(SELECT ${cleanups}.ctid AS row_tid,
+    ${cleanups.dueAt} AS original_due, ${cleanups.id} AS id FROM ${cleanups}
+    WHERE ${predicate} AND ${scope} ORDER BY ${order})`;
+  // Keep the FIFO order above discovery and below SKIP LOCKED. A lock conflict
+  // or failed exact owner check must not consume the batch limit.
+  return sql`SELECT candidate.id, candidate.interrupted, candidate.expired FROM (
+    SELECT row_tid, original_due, id FROM (
+      ${range(ready, sql`${due}, ${cleanups.id}`)}
+      UNION ALL
+      ${range(expired, sql`${cleanups.claimUntil}`)}
+    ) AS ranges ORDER BY original_due, id OFFSET 0
+  ) AS work
+  CROSS JOIN LATERAL (
+    SELECT ${cleanups}.ctid AS row_tid, ${cleanups.id} AS id,
+      (${cleanups.registrationId} IS NULL AND ${cleanups.claimToken} IS NOT NULL
+        AND ${cleanups.providerDispatchStartedAt} IS NOT NULL) AS interrupted,
+      (${expired}) IS TRUE AS expired
+    FROM ${cleanups}
+    JOIN ${remotes} ON ${remotes.id} = ${cleanups.remoteId}
+    JOIN ${projects} ON ${projects.id} = ${cleanups.projectId}
+    JOIN ${accounts} ON ${accounts.id} = ${cleanups.accountId}
+    WHERE ${cleanups}.ctid = work.row_tid
+      AND ${remotes.state} IN ('attached','retiring')
+      AND ${projects.canvasDeletionStartedAt} IS NULL AND ${accounts.deletionStartedAt} IS NULL
+      AND (SELECT (${scope} AND (${ready} OR ${expired})
+        AND (${cleanups.providerDispatchLeaseUntil} IS NULL
+          OR ${cleanups.providerDispatchLeaseUntil} <= clock_timestamp()))) IS TRUE
+    LIMIT 1 ${lock ? sql`FOR UPDATE OF ${cleanups} SKIP LOCKED` : sql.empty()}
+  ) AS candidate WHERE candidate.row_tid = work.row_tid
+  ORDER BY work.original_due, work.id LIMIT ${limit}`;
+}
+
 export async function claimRemoteHookCleanups(
   db: AppDb,
   { limit, now, target }: { limit: number; now?: Date; target?: RemoteRef },
 ) {
-  return db.transaction(async (tx) => {
+  // An idle miss is read-only. A hit grants no authority; claim against fresh
+  // eligibility under the row lock, including interrupted dispatch recovery.
+  if (
+    idleClaimProbe(db) &&
+    !(await db.execute(remoteHookCleanupCandidates(1, now ?? dbNow(), target, false))).rows.length
+  )
+    return [];
+  return withoutJit(db, async (tx) => {
     const at = await dueWorkTime(tx, now);
-    const rows = await tx
-      .select({
-        id: cleanups.id,
-        interrupted: sql<boolean>`${cleanups.registrationId} is null and ${cleanups.claimToken} is not null and ${cleanups.providerDispatchStartedAt} is not null`,
-        expired: sql<boolean>`(${cleanups.claimUntil} <= ${at}::timestamptz) IS TRUE`,
-      })
-      .from(cleanups)
-      .innerJoin(remotes, eq(remotes.id, cleanups.remoteId))
-      .innerJoin(projects, eq(projects.id, cleanups.projectId))
-      .innerJoin(accounts, eq(accounts.id, cleanups.accountId))
-      .where(
-        and(
-          target && eq(cleanups.accountId, target.accountId),
-          target && eq(cleanups.projectId, target.projectId),
-          target && eq(cleanups.remoteId, target.remoteId),
-          inArray(remotes.state, ["attached", "retiring"]),
-          isNull(projects.canvasDeletionStartedAt),
-          isNull(accounts.deletionStartedAt),
-          isNull(cleanups.deletionRequestId),
-          isNull(cleanups.completedAt),
-          isNull(cleanups.retryGaveUpAt),
-          sql`${cleanups.retryLastError} is distinct from 'deletion_dispatch_unknown'`,
-          sql`(${cleanups.providerDispatchLeaseUntil} IS NULL OR ${cleanups.providerDispatchLeaseUntil} <= clock_timestamp())`,
-          or(
-            and(isNull(cleanups.claimToken), dueAt(cleanups.dueAt, cleanups.retryNotBefore, at)),
-            sql`${cleanups.claimUntil} <= ${at}::timestamptz`,
-          ),
-        ),
-      )
-      .orderBy(asc(cleanups.dueAt), asc(cleanups.id))
-      .limit(limit)
-      .for("update", { of: cleanups, skipLocked: true });
+    const { rows } = await tx.execute<{ id: string; interrupted: boolean; expired: boolean }>(
+      remoteHookCleanupCandidates(limit, at, target),
+    );
     if (!rows.length) return [];
     // Keep the reservation token so a delayed reply can still prove its outcome.
     for (const row of rows) {
@@ -526,7 +575,7 @@ export async function claimRemoteHookCleanups(
         dueAt: null,
         providerDispatchStartedAt: null,
         claimToken: sql`gen_random_uuid()::text`,
-        claimUntil: new Date(at.getTime() + LEASE_MS),
+        claimUntil: new Date(at.getTime() + REMOTE_HOOK_LEASE_MS),
         updatedAt: at,
       })
       .where(
@@ -1000,7 +1049,18 @@ export function createRemoteHookReconcileJob(
     name: jobs[1],
     pollMs: 1_000,
     concurrency: 2,
-    planCases: () => [],
+    planCases: () => [
+      {
+        key: "remote-hook-reconcile:claim",
+        selectiveOn: ["project_hook_reconciles.due_at", "project_hook_reconciles.claim_until"],
+        build: () => remoteHookReconcileCandidates(2, new Date()),
+      },
+      {
+        key: "remote-hook-reconcile:candidate",
+        selectiveOn: ["project_hook_reconciles.due_at", "project_hook_reconciles.claim_until"],
+        build: () => remoteHookReconcileCandidates(1, new Date(), false),
+      },
+    ],
     claim: (connection, { limit, now }) => claimReconciles(connection, limit, now),
     run: (item) => runReconcile(db, item, dependencies.registration, dependencies.cleanup),
     complete: (item, outcome) => completeReconcile(db, item, outcome),
@@ -1062,7 +1122,18 @@ export function createRemoteHookCleanupJob(
     name: jobs[2],
     pollMs: 1_000,
     concurrency: 2,
-    planCases: () => [],
+    planCases: () => [
+      {
+        key: "remote-hook-cleanup:claim",
+        selectiveOn: ["project_hook_cleanups.due_at", "project_hook_cleanups.claim_until"],
+        build: () => remoteHookCleanupCandidates(2, new Date()),
+      },
+      {
+        key: "remote-hook-cleanup:candidate",
+        selectiveOn: ["project_hook_cleanups.due_at", "project_hook_cleanups.claim_until"],
+        build: () => remoteHookCleanupCandidates(1, new Date(), undefined, false),
+      },
+    ],
     claim: claimRemoteHookCleanups,
     async run({ row, now, expired }) {
       try {
@@ -1120,21 +1191,21 @@ export async function remoteHookRuntimeDemand(
   const repository = remote.project_git_remotes;
   const target = targetOf(repository);
   if (!target) return false;
-  const cleanupRows = await db
-    .select()
-    .from(cleanups)
-    .where(
-      and(
-        eq(cleanups.remoteId, ref.remoteId),
-        deletionRequestId === undefined
-          ? isNull(cleanups.deletionRequestId)
-          : eq(cleanups.deletionRequestId, deletionRequestId),
-        isNull(cleanups.completedAt),
-        isNull(cleanups.retryGaveUpAt),
-        sql`${cleanups.retryLastError} is distinct from 'deletion_dispatch_unknown'`,
-        or(dueAt(cleanups.dueAt, cleanups.retryNotBefore, now), gt(cleanups.claimUntil, now)),
-      ),
-    );
+  const clock = timestamptzArg(now);
+  const cleanupRange = remoteHookReachRanges("project_hook_cleanups", clock);
+  const cleanupOwnerScope = and(
+    eq(cleanups.accountId, ref.accountId),
+    eq(cleanups.projectId, ref.projectId),
+    eq(cleanups.remoteId, ref.remoteId),
+    deletionRequestId === undefined
+      ? isNull(cleanups.deletionRequestId)
+      : eq(cleanups.deletionRequestId, deletionRequestId),
+  );
+  const cleanupQuery = (range: SQL) =>
+    db.select().from(cleanups).where(and(cleanupOwnerScope, range));
+  const cleanupRows = await cleanupQuery(cleanupRange.ready)
+    .unionAll(cleanupQuery(cleanupRange.expired))
+    .unionAll(cleanupQuery(cleanupRange.live));
   for (const row of cleanupRows) {
     const frozen = cleanupTarget(row);
     if (
@@ -1158,14 +1229,14 @@ export async function remoteHookRuntimeDemand(
       return true;
   }
   if (deletionRequestId !== undefined || repository.state !== "attached") return false;
+  const reconcileRange = remoteHookReachRanges("project_hook_reconciles", clock);
   const [row] = await db
     .select()
     .from(reconciles)
     .where(
       and(
         eq(reconciles.remoteId, ref.remoteId),
-        isNull(reconciles.retryGaveUpAt),
-        or(dueAt(reconciles.dueAt, reconciles.retryNotBefore, now), gt(reconciles.claimUntil, now)),
+        or(reconcileRange.ready, reconcileRange.expired, reconcileRange.live),
       ),
     );
   if (
@@ -1207,7 +1278,7 @@ const remoteHookCleanupExpiry: TasklessExpiryEntry = {
   createdColumn: cleanups.createdAt,
   // Unresolved operation evidence remains retained. Terminal known deletes/cancellations
   // have no retry authority once both claim and dispatch leases are gone.
-  ownerFree: sql`${cleanups.remoteId} IS NOT NULL AND ${cleanups.outcome} IN ('deleted', 'cancelled')
+  ownerFree: sql`(${cleanups.remoteId} IS NOT NULL) IS TRUE AND ${cleanups.outcome} IN ('deleted', 'cancelled')
     AND ${cleanups.deletionRequestId} IS NULL AND ${freeOfInstalledPointer}`,
   discoveryPredicate: (now) => sql`${cleanups.completedAt} <= ${now} - ${TASKLESS_EXPIRY_CUTOFF}`,
   leaseColumns: [cleanups.claimUntil, cleanups.providerDispatchLeaseUntil],
@@ -1227,7 +1298,7 @@ export function createRemoteHookCleanupExpiryJob(): DueWorkPassJob {
     name: "remote-hook-cleanup-expiry",
     pollMs: 60_000,
     concurrency: 1,
-    planCases: () => [],
+    planCases: () => tasklessExpiryPlanCases(remoteHookCleanupExpiry, "remote-hook-cleanup-expiry"),
     async claim(db, { now }) {
       const result = await runTasklessExpiry(db, { tables: [remoteHookCleanupExpiry], now });
       return { worked: result.deleted > 0 };

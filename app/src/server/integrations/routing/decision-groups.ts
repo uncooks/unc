@@ -1159,6 +1159,7 @@ export function createDecisionGroupJob(db: AppDb): DueWorkJob<InboxDelivery> {
   const claim = defineDueClaim({
     ...columns,
     name: "integration-decision-group",
+    directRangeClaim: true,
     extraPredicate: and(
       routingDeliveryLaneSql("scalar"),
       isNull(integrationInboxDeliveries.decisionGroupId),

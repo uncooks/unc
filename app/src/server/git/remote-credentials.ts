@@ -1,10 +1,10 @@
+import { withDbRetry } from "@/server/db/retry";
 import type { PinnedCall } from "@/server/engine/results/pinned-publication-fence";
 import { lockBranchTarget } from "./remote-settings-lock";
 import {
   executionFetchCredentialWitnessSchema,
   type ExecutionFetchCredentialWitness,
 } from "./remote-credential-contract";
-export type { ExecutionFetchCredentialWitness } from "./remote-credential-contract";
 import { createHash } from "node:crypto";
 import type { BaseBranchProvisionPayload } from "@/lib/task-state/first-start-provision";
 import { and, eq, isNull, ne, sql } from "drizzle-orm";
@@ -46,6 +46,7 @@ import { resolveLinkedUserPushCredential } from "./linked-user";
 import { narrowsPatMembership } from "./pat-verification";
 import { lockHistoricalRead, type HistoricalRead } from "./historical-read";
 import { RuntimeGitProvider } from "./provider";
+import type { ConfidentialForgeChannel } from "@/server/integrations/forge/channel-read-authority";
 import type { ForgeOperationOptions } from "./provider-types";
 import {
   lockProjectCoverage,
@@ -53,6 +54,7 @@ import {
   originalReplySelection,
   finishRemoteFence,
   lockRemoteCoverage,
+  readRemoteCredentialConnectionAndAnchor,
   requireRemoteSelection,
   type RemoteAnchor,
   type RemoteRef,
@@ -76,6 +78,7 @@ import {
   type SetupActor,
 } from "./setup-actor";
 import { assertUserCredentialFence } from "./user-credential-fence";
+export type { ExecutionFetchCredentialWitness } from "./remote-credential-contract";
 
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import {
@@ -237,6 +240,7 @@ function provider(
     | {
         kind: "forge";
         branchIndependent?: true;
+        confidentialChannel?: ConfidentialForgeChannel;
         readOptions: Pick<ForgeOperationOptions, "deadlineAt" | "signal"> | undefined;
       }
     | {
@@ -294,6 +298,7 @@ function provider(
     db,
     {
       remote: anchor,
+      confidentialChannel: options?.kind === "forge" ? options.confidentialChannel : undefined,
       reply: options?.kind === "reply",
       replyDeletion: deletion,
       publication,
@@ -309,7 +314,7 @@ function provider(
       provider: anchor.provider,
       repoUrl: anchor.repoUrl,
       forgeRepoId: anchor.forgeRepoId,
-      resolve: (op, operation, fresh, targetKind) =>
+      resolve: (op, operation, fresh, targetKind, reader) =>
         operation === "probe" && anchor.kind === "github_app"
           ? issue(db, anchor, {
               op: "push",
@@ -319,7 +324,7 @@ function provider(
               mintFence,
             })
           : issue(
-              db,
+              reader ?? db,
               anchor,
               { op, operation, fresh, actor: null, targetKind, mintFence },
               deletion
@@ -409,10 +414,15 @@ export async function createRemoteProvider(
   db: AppDb,
   ref: RemoteRef,
   expectedAnchor?: RemoteAnchor,
-  options?: Pick<ForgeOperationOptions, "deadlineAt" | "signal"> & { branchIndependent?: true },
+  options?: Pick<ForgeOperationOptions, "deadlineAt" | "signal"> & {
+    branchIndependent?: true;
+    confidentialChannel?: ConfidentialForgeChannel;
+  },
 ): Promise<
   Pick<
     RuntimeGitProvider,
+    | "listForgeItems"
+    | "readForgeItem"
     | "getPullRequestStatus"
     | "findPullRequests"
     | "checkUserPushAccess"
@@ -437,23 +447,26 @@ export async function createRemoteProvider(
       expectedAnchor.purpose !== "automation"
     )
       throw new CoverageChangedError();
-    const { branchIndependent, ...readOptions } = options ?? {};
+    const { branchIndependent, confidentialChannel, ...readOptions } = options ?? {};
     await currentRemoteSelection(db, expectedAnchor, { branchIndependent });
     return provider(db, expectedAnchor, undefined, {
       kind: "forge",
       branchIndependent,
+      confidentialChannel,
       readOptions,
     });
   }
+  if (options?.confidentialChannel) throw new CoverageChangedError();
   const { anchor } = await requireRemoteSelection(db, ref);
   return provider(db, anchor, undefined, { kind: "forge", readOptions: options });
 }
 
 export interface SelectedBranchProvider {
   anchor: RemoteAnchor;
+  tryStaticStartPat?: true;
   provider: Pick<
     RuntimeGitProvider,
-    "branchRules" | "branchPolicyEvidence" | "checkBranch" | "pushBranch"
+    "branchRules" | "branchPolicyEvidence" | "checkBranch" | "checkStartBranch" | "pushBranch"
   >;
 }
 
@@ -464,7 +477,35 @@ export async function createSelectedBranchProvider(
   recipe?: BaseBranchProvisionPayload,
 ): Promise<SelectedBranchProvider> {
   const { anchor } = await requireRemoteSelection(db, selected.ref);
+  return bindSelectedBranchProvider(db, selected, anchor, recipe);
+}
+
+/** Pinned Start uses one matching advisory readiness and credential snapshot. Its
+ * provider still obtains independent reservation and socket authority. */
+export async function readSelectedStartBranch(db: AppDb, selected: PinnedExecutionRepository) {
+  const resolved = await readRemoteCredentialConnectionAndAnchor(db, selected.ref, true);
+  return {
+    connection: resolved?.connection ?? null,
+    provider: (owner: AppDb) =>
+      bindSelectedBranchProvider(
+        owner,
+        selected,
+        resolved?.anchor ?? null,
+        undefined,
+        resolved?.tryStaticStartPat,
+      ),
+  };
+}
+
+function bindSelectedBranchProvider(
+  db: AppDb,
+  selected: PinnedExecutionRepository,
+  anchor: RemoteAnchor | null,
+  recipe?: BaseBranchProvisionPayload,
+  tryStaticStartPat?: boolean,
+): SelectedBranchProvider {
   if (
+    !anchor ||
     anchor.repoUrl !== selected.repoUrl ||
     anchor.provider !== selected.verifiedOwner.provider ||
     anchor.forgeRepoId !== selected.verifiedOwner.repositoryId
@@ -472,6 +513,7 @@ export async function createSelectedBranchProvider(
     throw new CoverageChangedError();
   return {
     anchor,
+    ...(tryStaticStartPat ? { tryStaticStartPat: true as const } : {}),
     provider: provider(db, anchor, undefined, {
       kind: "execution",
       taskId: selected.taskWitness?.id,
@@ -702,20 +744,23 @@ export async function lockExecutionCredentialCoverage(
   credentials: readonly { anchor: { accountId: string } }[],
   assertSessionGate: () => Promise<void>,
   routedProjects?: readonly string[],
+  options?: { batchSpawnCredentialLocks?: true },
 ) {
   if (credentials.some(({ anchor }) => anchor.accountId !== accountId))
     throw new CoverageChangedError();
   if (routedProjects)
-    await lockProjectCoverage(tx, accountId, routedProjects, { sessionGate: assertSessionGate });
-  else if (credentials.length)
-    await lockRemoteCoverage(tx, accountId, { sessionGate: assertSessionGate });
-  else await assertSessionGate();
+    return lockProjectCoverage(tx, accountId, routedProjects, { sessionGate: assertSessionGate });
+  if (credentials.length)
+    return lockRemoteCoverage(tx, accountId, { ...options, sessionGate: assertSessionGate });
+  await assertSessionGate();
+  return null;
 }
 
 /** @public After runtime admission and before synchronous send. Fetch never uses linked-user tokens. */
 export async function assertExecutionCredentialFences(
   tx: Tx,
   credentials: readonly ExecutionFetchCredential[],
+  options?: { useHeldNormalProject?: true },
 ) {
   for (const { anchor, witness, envelope, expiresAt } of credentials) {
     await validateGitCredentialEnvelope(tx, {
@@ -723,7 +768,10 @@ export async function assertExecutionCredentialFences(
       repoUrl: witness.transportUrl,
       envelope,
     });
-    const now = await finishRemoteFence(tx, anchor, undefined, "read", branchIndependent);
+    const now = await finishRemoteFence(tx, anchor, undefined, "read", {
+      ...branchIndependent,
+      ...options,
+    });
     if (expiresAt && expiresAt.getTime() <= now) throw new CoverageChangedError();
   }
 }
@@ -1288,32 +1336,36 @@ export async function currentHistoricalRepositorySource(
     const handle = await prepareRemoteProbe(db, request, { history });
     const proof = proofs.get(handle);
     if (!proof) return null;
-    return await db.transaction(async (tx) => {
-      // Admit the displayed commit while the reader, pin and winning grant are
-      // still fenced. All provider I/O finishes before this transaction.
-      await confirmRemoteProbe(
-        tx,
-        request,
-        handle,
-        admitCommit
-          ? () =>
-              lockHistoricalRead(tx, proof.anchor, {
-                ...history,
-                appGeneration: proof.appGeneration,
-              })
-          : undefined,
-        { nonWaiting: true },
-      );
-      const current = await readTaskPinnedRepository(tx, target, { lock: "nowait" });
-      if (
-        current?.id !== remote.id ||
-        (admitCommit && !(await admitCommit(tx))) ||
-        (await wallClockMs(tx)) >= proof.deadline ||
-        performance.now() - proof.started >= SETUP_PROOF_TTL_MS
-      )
-        return null;
-      return historicalRepositoryCoordinates(current, frozen, proof.observation);
-    });
+    return await withDbRetry(
+      () =>
+        db.transaction(async (tx) => {
+          // Admit the displayed commit while the reader, pin and winning grant are
+          // still fenced. All provider I/O finishes before this transaction.
+          await confirmRemoteProbe(
+            tx,
+            request,
+            handle,
+            admitCommit
+              ? () =>
+                  lockHistoricalRead(tx, proof.anchor, {
+                    ...history,
+                    appGeneration: proof.appGeneration,
+                  })
+              : undefined,
+            { nonWaiting: true },
+          );
+          const current = await readTaskPinnedRepository(tx, target, { lock: "nowait" });
+          if (
+            current?.id !== remote.id ||
+            (admitCommit && !(await admitCommit(tx))) ||
+            (await wallClockMs(tx)) >= proof.deadline ||
+            performance.now() - proof.started >= SETUP_PROOF_TTL_MS
+          )
+            return null;
+          return historicalRepositoryCoordinates(current, frozen, proof.observation);
+        }),
+      { extraRetryableCodes: new Set(["55P03"]) },
+    );
   } catch {
     // Refusal, unavailable proof and contention all leave history intact.
     return null;

@@ -1,4 +1,3 @@
-import { retainedGitlabMrSql } from "./results/pinned-pr-key";
 import { taskChildRouting } from "@/server/engine/child-routing";
 import { isManagerTask } from "@/lib/manager-task";
 import {
@@ -13,7 +12,7 @@ import {
   raiseNotification,
   type RaiseNotificationInput,
 } from "@/server/notifications/notifications";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { resultAttemptPublications, taskResults, taskStates, tasks } from "@/server/db/schema";
@@ -25,7 +24,7 @@ import { serializeProjectionMutationInput } from "@/server/task-state/transition
 import { classifyTaskConsumer } from "@/lib/task-policy";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
-import { readReviewReadiness, machineReviewReady } from "./review-readiness";
+import { machineReviewReady } from "./review-readiness";
 
 export { readReviewReadiness } from "./review-readiness";
 
@@ -51,20 +50,7 @@ export { readReviewReadiness } from "./review-readiness";
  * preview on, so the coordinator gets it exactly when the review notification
  * is issued.
  */
-// Routing only: even broken journal evidence must reach the locked request
-// gate rather than release a notification from historical badges.
-const retainedMr = sql<boolean>`EXISTS (
-  SELECT FROM artifacts a
-  LEFT JOIN task_results tr ON tr.task_id=a.task_id AND tr.state='open'
-  LEFT JOIN result_attempt_publications rp ON rp.attempt_id=tr.current_attempt_id
-  WHERE a.task_id=tasks.id AND ${retainedGitlabMrSql(sql`a`)}
-    AND CASE WHEN rp.id IS NOT NULL THEN a.pr_number=rp.provider_pull_request_number
-      ELSE a.id=(SELECT id FROM artifacts WHERE task_id=tasks.id AND type='pr'
-        ORDER BY created_at DESC,id DESC LIMIT 1) END
-)`;
-
 const reviewNotifyTaskSelect = {
-  retainedMr,
   id: tasks.id,
   kind: tasks.kind,
   workflowId: tasks.workflowId,
@@ -77,10 +63,7 @@ const reviewNotifyTaskSelect = {
   createdBy: tasks.createdBy,
   title: tasks.title,
 };
-type ReviewNotifyTask = Pick<
-  typeof tasks.$inferSelect,
-  Exclude<keyof typeof reviewNotifyTaskSelect, "retainedMr">
-> & { retainedMr: boolean };
+type ReviewNotifyTask = Pick<typeof tasks.$inferSelect, keyof typeof reviewNotifyTaskSelect>;
 
 export async function maybeNotifyTaskReview(
   db: AppDb,
@@ -148,12 +131,8 @@ export async function maybeNotifyTaskReview(
   // review→running bounce (`resumeTaskFromReview` no longer clears it), so the
   // same ready state is never re-announced. Only the caller that wins the
   // null→now flip actually sends.
-  const machine = options.machine === true || task.retainedMr;
   let sentPush = false;
-  if (
-    task.ciGreenNotifiedAt == null &&
-    (machine || (await readReviewReadiness(db, taskId, state.phaseChangedAt, now)))
-  ) {
+  if (task.ciGreenNotifiedAt == null) {
     const url = (await buildTaskPath(db, taskId)) ?? "/";
     sentPush = await claimReviewNotification(
       db,
@@ -171,7 +150,7 @@ export async function maybeNotifyTaskReview(
         url,
       },
       options.claimToken,
-      machine ? state.phaseChangedAt : undefined,
+      state.phaseChangedAt,
     );
   }
 
@@ -243,7 +222,6 @@ async function claimReviewNotification(
               assessMode: taskStates.assessMode,
               cycle: taskStates.cycle,
               phaseChangedAt: taskStates.phaseChangedAt,
-              retainedMr,
             })
             .from(taskStates)
             .innerJoin(tasks, eq(tasks.id, taskStates.taskId))
@@ -253,11 +231,8 @@ async function claimReviewNotification(
             locked?.phase !== "assess" ||
             !(await assessModeAdmitsResultDecision(tx, task.id, locked.assessMode)) ||
             locked.cycle !== cycle ||
-            locked.retainedMr !== task.retainedMr ||
             (notification !== undefined &&
-              (machinePhase
-                ? locked.phaseChangedAt.getTime() !== machinePhase.getTime()
-                : !(await readReviewReadiness(tx, task.id, locked.phaseChangedAt, now))))
+              locked.phaseChangedAt.getTime() !== machinePhase?.getTime())
           ) {
             throw new ReviewNotReadyError(task.id);
           }
@@ -313,7 +288,6 @@ export async function runReviewNotificationJob(
   }
   const [current] = await db
     .select({
-      retainedMr,
       notifiedAt: tasks.ciGreenNotifiedAt,
       phase: taskStates.phase,
       mode: taskStates.assessMode,
@@ -345,8 +319,5 @@ export async function runReviewNotificationJob(
   const anchor = Math.max(current.changedAt.getTime(), publication?.createdAt.getTime() ?? 0);
   const dwell = new Date(anchor + REVIEW_RELEASE_GRACE_MS);
   if (dwell > now) return dwell;
-  if (machine || current.retainedMr) return new Date(now.getTime() + REVIEW_RELEASE_GRACE_MS);
-  return (await readReviewReadiness(db, task.id, current.changedAt, now))
-    ? { retryable: "review_notification_no_progress" }
-    : null;
+  return new Date(now.getTime() + REVIEW_RELEASE_GRACE_MS);
 }

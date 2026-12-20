@@ -5,13 +5,11 @@ import { keepPreviousData } from "@tanstack/react-query";
 
 import { trpc } from "@/components/providers";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
-import { useMissingProcedureRecheck } from "@/hooks/use-remote-surfaces";
 import {
   AMBIGUOUS_COVERAGE_PROBLEM,
   AMBIGUOUS_COVERAGE_MESSAGE,
   NO_CREDENTIAL_PROBLEM,
   NO_INTEGRATION_COVERS_MESSAGE,
-  UNCOVERED_REPOSITORY_MESSAGE,
   type ConnectionProblem,
 } from "@/lib/connection-label";
 import { errorText } from "@/lib/error-text";
@@ -236,36 +234,6 @@ export function GitTokenRow({
   );
 }
 
-export function DefaultBranchRow(props: FieldProps) {
-  return (
-    <SettingsRow
-      label="Default branch"
-      htmlFor={props.id}
-      description="New tasks use this remote branch as their base by default. You can pick a different base branch when creating or configuring individual tasks."
-    >
-      <InlineEdit
-        id={props.id}
-        value={props.value}
-        onChange={props.onChange}
-        disabled={props.disabled}
-        placeholder="main"
-        ariaLabel="Default branch"
-        data-testid={props.testId}
-      />
-    </SettingsRow>
-  );
-}
-
-/** A full http(s) URL, the only shape the coverage lookup and the probe accept. */
-export function isHttpRepositoryUrl(value: string): boolean {
-  try {
-    const parsed = new URL(value);
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
-  } catch {
-    return false;
-  }
-}
-
 export const CREDENTIAL_URL_MESSAGE =
   "Remove the username or token from the URL. Access comes from org integrations.";
 export const HTTPS_REPOSITORY_URL_MESSAGE = "Enter an HTTPS repository URL.";
@@ -349,6 +317,8 @@ export interface RepositoryCoverageState {
   ready: boolean;
   /** Project remotes path: what blocks the settled answer. */
   problems: readonly ConnectionProblem[];
+  missingAppPermissions?: readonly string[];
+  appRefreshIntegrationId?: string;
   /** The URL the settled answer is for, or null while none is. */
   settledFor: string | null;
   retry: () => void;
@@ -358,9 +328,7 @@ export interface RepositoryCoverageState {
  * Whether an integration covers the repository URL being typed, looked up
  * 400ms after the last keystroke. `projectId` counts that project's grants.
  *
- * `path` is the contract the form was opened under. On `remotes` the caller
- * passes a URL that already passed `strictRepositoryUrl` (or "" while it
- * fails), and `deniedAt` is when the form's last verification was refused:
+ * Callers pass a canonical HTTPS URL. After a denial,
  * only an answer fetched after it can be ready.
  */
 export function useRepositoryCoverage(input: {
@@ -369,36 +337,13 @@ export function useRepositoryCoverage(input: {
   projectId?: string;
   enabled?: boolean;
   refetchOnMount?: "always";
-  path?: "legacy" | "remotes";
   deniedAt?: number;
 }): RepositoryCoverageState {
-  const remotes = input.path === "remotes";
   const trimmed = input.repoUrl.trim();
-  // The URL settles together with the path it was typed under, so a value
-  // debounced on one contract is never sent to the other after a switch.
-  const typed = `${remotes ? "remotes" : "legacy"}\n${trimmed}`;
-  const settledTyped = useDebouncedValue(typed, 400);
-  const settledRemotes = settledTyped.startsWith("remotes\n");
-  const debounced = settledTyped.slice(settledTyped.indexOf("\n") + 1);
-  const current = settledTyped === typed;
-  const enabled = input.enabled ?? true;
-  // The scoped lookup only ever sees the canonical value the strict check returns:
-  // a credential URL or any other refused value keys no request.
-  const remoteUrl =
-    settledRemotes && debounced !== "" && strictRepositoryUrl(debounced).url === debounced
-      ? debounced
-      : "";
-  const legacyUrl = !settledRemotes && isHttpRepositoryUrl(debounced) ? debounced : "";
-  const parseable = enabled && current && (remotes ? remoteUrl !== "" : legacyUrl !== "");
-  const legacy = trpc.project.repositoryCoverage.useQuery(
-    { accountId: input.accountId, repoUrl: legacyUrl, projectId: input.projectId },
-    {
-      enabled: parseable && !remotes,
-      placeholderData: keepPreviousData,
-      retry: false,
-      refetchOnMount: input.refetchOnMount,
-    },
-  );
+  const debounced = useDebouncedValue(trimmed, 400);
+  const current = debounced === trimmed;
+  const remoteUrl = strictRepositoryUrl(debounced).url === debounced ? debounced : "";
+  const parseable = (input.enabled ?? true) && current && remoteUrl !== "";
   const scoped = trpc.projectRemotes.coverage.useQuery(
     {
       accountId: input.accountId,
@@ -406,17 +351,15 @@ export function useRepositoryCoverage(input: {
       ...(input.projectId ? { projectId: input.projectId } : {}),
     },
     {
-      enabled: parseable && remotes,
+      enabled: parseable,
       placeholderData: keepPreviousData,
       retry: false,
       staleTime: 0,
-      refetchOnMount: true,
+      refetchOnMount: input.refetchOnMount ?? true,
       refetchOnWindowFocus: true,
     },
   );
-  useMissingProcedureRecheck(scoped.error);
-  const query = remotes ? scoped : legacy;
-  const { refetch } = query;
+  const { refetch } = scoped;
   const retry = () => {
     void refetch();
   };
@@ -433,34 +376,21 @@ export function useRepositoryCoverage(input: {
       settledFor: null,
       retry,
     };
-  if (remotes) {
-    const settled =
-      scoped.isSuccess && !scoped.isPlaceholderData && scoped.dataUpdatedAt > (input.deniedAt ?? 0);
-    const data = settled ? scoped.data : undefined;
-    return {
-      coveredBy: data?.ready ? data.label : null,
-      kind: data?.ready ? data.kind : null,
-      integrationId: data?.ready ? data.integrationId : null,
-      error: scoped.isError ? scoped.error : null,
-      pending: !settled && !scoped.isError,
-      uncovered: !!data && !data.ready,
-      ready: !!data?.ready,
-      problems: data?.problems ?? [],
-      settledFor: data ? debounced : null,
-      retry,
-    };
-  }
-  const pending = legacy.isFetching || legacy.isPlaceholderData;
+  const settled =
+    scoped.isSuccess && !scoped.isPlaceholderData && scoped.dataUpdatedAt > (input.deniedAt ?? 0);
+  const data = settled ? scoped.data : undefined;
   return {
-    coveredBy: legacy.data?.label ?? null,
-    kind: pending || legacy.isError ? null : (legacy.data?.kind ?? null),
-    integrationId: pending || legacy.isError ? null : (legacy.data?.integrationId ?? null),
-    error: legacy.error ?? null,
-    pending: pending || (legacy.data === undefined && !legacy.isError),
-    uncovered: !pending && legacy.isSuccess && legacy.data === null,
-    ready: false,
-    problems: [],
-    settledFor: null,
+    coveredBy: data?.ready ? data.label : null,
+    kind: data?.ready ? data.kind : null,
+    integrationId: data?.ready ? data.integrationId : null,
+    error: scoped.isError ? scoped.error : null,
+    pending: !settled && !scoped.isError,
+    uncovered: !!data && !data.ready,
+    ready: !!data?.ready,
+    problems: data?.problems ?? [],
+    missingAppPermissions: data?.missingAppPermissions,
+    appRefreshIntegrationId: data?.appRefreshIntegrationId,
+    settledFor: data ? remoteUrl : null,
     retry,
   };
 }
@@ -530,19 +460,4 @@ export function RepositoryCoverageStatus({
       </div>
     );
   return null;
-}
-
-/**
- * The token check every repository form shares: the server decides while the
- * lookup is pending, a covered repository needs no token, and an uncovered one
- * without a token gets the copy that names both ways out.
- */
-export type LegacyCoverage = Pick<
-  RepositoryCoverageState,
-  "pending" | "coveredBy" | "uncovered" | "kind" | "integrationId" | "error"
->;
-
-export function gitTokenRequiredError(token: string, coverage: LegacyCoverage) {
-  if (token || coverage.pending || coverage.coveredBy) return null;
-  return coverage.uncovered ? UNCOVERED_REPOSITORY_MESSAGE : null;
 }

@@ -18,7 +18,6 @@ import type {
 } from "../routing/registry";
 import { RoutingRefusal, RoutingIdentityChanged } from "../routing/settlement-errors";
 import {
-  forgeFrozenAuthoritySchema,
   forgePayloadSchema,
   forgeConnectionKey,
   forgeAuthorityKind,
@@ -26,7 +25,6 @@ import {
   forgeRoutingAuthoritySchema,
   type ForgeRoutingAuthority,
 } from "./contracts";
-import { revalidateForgeConnection } from "./authority";
 import { hasRemoteCoverageHeld } from "@/server/git/remote-connection";
 import { lockForgeRemoteAuthority } from "./remote-authority";
 import { forgeRoutingEvidenceSchema } from "./remote-ingress-contracts";
@@ -107,12 +105,7 @@ function readForgeAuthority(
 ): ForgeRoutingAuthority | null {
   const remote = forgeRoutingEvidenceSchema.safeParse(evidence);
   if (remote.success) return remote.data.authority;
-  return forgeFrozenAuthoritySchema.safeParse(evidence).data ?? null;
-}
-
-export function inboxForgeAuthority(inbox: InboxOccurrence) {
-  const parsed = forgeFrozenAuthoritySchema.safeParse(inbox.accessTarget.frozen);
-  return parsed.success && matchesInboxAuthority(inbox, parsed.data) ? parsed.data : null;
+  return null;
 }
 
 function matchesInboxAuthority(
@@ -214,7 +207,7 @@ export async function verifyForgeWriteWitness(
   witness: ForgePermissionWitness,
   frozen: ForgeRoutingAuthority,
   providerUserId: string,
-  projectId?: string,
+  _projectId?: string,
   userId?: string,
   activation: "enabled" | "epoch" = "epoch",
 ): Promise<boolean> {
@@ -234,7 +227,7 @@ export async function verifyForgeWriteWitness(
           coverageHeld: hasRemoteCoverageHeld(tx, frozen.accountId),
           activation,
         }))
-      : await revalidateForgeConnection(tx, frozen, projectId))
+      : false)
   )
     return false;
   const link = await resolveForgeIdentity(tx, frozen, providerUserId, true);

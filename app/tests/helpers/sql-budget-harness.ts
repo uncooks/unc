@@ -102,9 +102,20 @@ import {
 } from "@/server/runtime/protocol";
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import * as dueWork from "@/server/scheduler/due-work";
-import * as forgeCiSettle from "@/server/integrations/forge/ci-settle";
+import { discover, type Lane } from "@/server/integrations/forge/machine-discovery";
+import { listRemoteForgeSeedTargets } from "@/server/integrations/forge/loop-seeds";
+import {
+  projectGitRemotes,
+  projectHookCleanups,
+  projectHookReconciles,
+  projectWebhookRegistrations,
+  accountIntegrations,
+  githubAppInstallationReconciles,
+} from "@/server/db/schema";
 import * as dueWorkColumns from "@/server/scheduler/due-work-columns";
 import { registerSchedulerDueWorkJobs } from "@/server/scheduler/due-work-jobs";
+import { idleClaimProbe, sharesIdleProbeTurn } from "@/server/scheduler/idle-claim-probe";
+import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import * as deferredDispatch from "@/server/task-state/effects/deferred-dispatch";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import * as effectSettlement from "@/server/task-state/effects/settlement";
@@ -126,6 +137,7 @@ import type { ScaffoldResult } from "./fixtures";
 import { seedAgentLifecycleProjection } from "./lifecycle";
 import { createPostgresTestEnv, instrumentPostgresPool, type PostgresTestEnv } from "./postgres";
 import { replicaTestNetwork } from "./replica";
+import { withStagedDeliveryRunner } from "./staged-delivery-runner";
 import { seedVerifiedGitAgents, FIXTURE_GIT_ROUTE } from "./verified-git-execution";
 import { createTestRuntime } from "./runtime-fixtures";
 import { formatTaskSessionClaimForTest } from "./session-claims";
@@ -162,6 +174,214 @@ export const SQL_BUDGET_ADAPTERS = [
 const PASSWORD = "sql-budget-password";
 
 export type Trace = ReturnType<typeof instrumentPostgresPool>;
+
+/** Drive the real registry and timer through one wake, counting physical PostgreSQL I/O. */
+async function assertPostWakeIdleSweep(
+  env: PostgresTestEnv,
+  backgroundRefresh: boolean,
+  matched: SqlSlice,
+) {
+  const pool = env.pool(20);
+  const connection = withDispatchCollection(drizzle({ client: pool, relations: appRelations }));
+  const verdicts = new Map<SqlQuery, unknown[]>();
+  const isBundle = (query: SqlQuery) => query.sql.includes(" AS idle_probe_job, EXISTS(");
+  const driver = instrumentPostgresPool(pool, {
+    label: sqlPhaseLabel,
+    captureParameters: (query) => {
+      const positions = [
+        ...query.matchAll(/SELECT \$(\d+)::text AS idle_probe_job, EXISTS\(/g),
+      ].map(([, parameter]) => Number(parameter) - 1);
+      return positions.length ? positions : false;
+    },
+    captureFixtureOwnership: (query, rows) => {
+      if (isBundle(query)) verdicts.set(query, [...rows]);
+      return undefined;
+    },
+  });
+  const claims: { name: string; at: number; label: string; idle: boolean; worked: boolean }[] = [];
+  const pending = new Set<Promise<void>>();
+  const failures: { name: string; error: Error }[] = [];
+  // The runner uses wall time; per-lane sweep throttles use monotonic time.
+  vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
+  const origin = Date.now();
+  function record<T extends dueWork.DueWorkClaimPass | readonly unknown[]>(
+    name: string,
+    handle: AppDb,
+    claim: () => Promise<T>,
+  ): Promise<T> {
+    const at = Date.now() - origin;
+    const label = `runner:${at}:${name}`;
+    const idle = idleClaimProbe(handle);
+    // Some jobs return a lazy Drizzle query. Await it inside the attribution scope.
+    const result = inSqlPhase(label, async () => await claim(), { absolute: true });
+    const settled = result.then(
+      (value) => {
+        const worked = "worked" in value ? value.worked : value.length > 0;
+        claims.push({ name, at, label, idle, worked });
+      },
+      () => undefined,
+    );
+    pending.add(settled);
+    void settled.then(() => {
+      pending.delete(settled);
+    });
+    return result;
+  }
+  const registerJob = dueWork.registerDueWorkJob;
+  const registerPass = dueWork.registerDueWorkPassJob;
+  const jobSpy = vi.spyOn(dueWork, "registerDueWorkJob").mockImplementation((job) =>
+    registerJob({
+      ...job,
+      claim: (db, args, signal) => record(job.name, db, () => job.claim(db, args, signal)),
+    }),
+  );
+  const passSpy = vi.spyOn(dueWork, "registerDueWorkPassJob").mockImplementation((job) =>
+    registerPass({
+      ...job,
+      claim: (db, args) => record(job.name, db, () => job.claim(db, args)),
+    }),
+  );
+  let stopJobs: (() => void) | undefined;
+  let runner: ReturnType<typeof dueWork.startDueWorkRunner> | undefined;
+  const settle = async () => {
+    // At a fixed timer instant let the actual driver and the watchdog promises finish.
+    await new Promise<void>((done) => setImmediate(done));
+    while (pending.size) await Promise.all(pending);
+    await new Promise<void>((done) => setImmediate(done));
+  };
+  try {
+    stopJobs = registerSchedulerDueWorkJobs(connection, {
+      includeBackgroundRefresh: backgroundRefresh,
+    });
+    jobSpy.mockRestore();
+    passSpy.mockRestore();
+    const names = dueWork.registeredDueWorkJobs();
+    const cohort = names.filter(sharesIdleProbeTurn).sort();
+    expect(cohort).toHaveLength(16);
+    const independent = new Set(names.filter((name) => !sharesIdleProbeTurn(name)));
+    const expected = new Map(
+      [...independent].map((name) => {
+        const label = `backoff:${name}`;
+        return [
+          name,
+          {
+            statements: matched.queries.filter((q) => q.label === label).length,
+            checkouts: matched.checkouts.filter((c) => c.label === label).length,
+          },
+        ] as const;
+      }),
+    );
+    const measured = new Map<string, SqlSlice>();
+    const sweep: SqlSlice = { queries: [], checkouts: [] };
+    const target = "git-push-deadline";
+    const completeTurns: number[] = [];
+    driver.start();
+    runner = dueWork.startDueWorkRunner(connection, {
+      now: () => new Date(0),
+      onError: (name, error) => {
+        failures.push({ name, error });
+      },
+    });
+    await settle();
+    for (let at = 500; at <= 180_000; at += 500) {
+      const priorClaims = claims.length;
+      const mark = sqlMark(driver);
+      await vi.advanceTimersByTimeAsync(500);
+      await settle();
+      const tickClaims = claims.slice(priorClaims);
+      expect(failures).toEqual([]);
+      expect(tickClaims.filter((claim) => claim.worked)).toEqual([]);
+      if (at === 23_500) wakeDueWorkJobs([target]);
+      if (at < 39_000) continue;
+      const tick = sqlSlice(driver, mark);
+      const reads = tick.queries.filter(isBundle);
+      if (at === 39_000 || at === 47_000) {
+        const bundle = must(reads[0], `post-wake bundle at ${at}`);
+        expect(reads).toHaveLength(1);
+        expect(bundle.parameters?.filter((value) => typeof value === "string").sort()).toEqual(
+          cohort,
+        );
+        expect(bundle.rowCount).toBe(cohort.length);
+        expect(verdicts.get(bundle)).toEqual(
+          expect.arrayContaining(cohort.map((name) => ({ idle_probe_job: name, present: false }))),
+        );
+        expect(
+          tickClaims
+            .filter(({ name }) => sharesIdleProbeTurn(name))
+            .map(({ name }) => name)
+            .sort(),
+        ).toEqual(cohort);
+        const sharedCheckouts = tick.checkouts.filter(({ label }) => label === bundle.label);
+        expect(sharedCheckouts).toHaveLength(1);
+        expect(tick.queries.filter(({ label }) => label === bundle.label)).toEqual([bundle]);
+        expect(
+          tick.queries.filter(({ label }) =>
+            tickClaims.some((claim) => label === claim.label && sharesIdleProbeTurn(claim.name)),
+          ),
+        ).toEqual([]);
+        if (at === 39_000) {
+          sweep.queries.push(bundle);
+          sweep.checkouts.push(...sharedCheckouts);
+        }
+        completeTurns.push(at);
+      }
+      expect(
+        tick.queries.filter(
+          (query) => !isBundle(query) && !tickClaims.some(({ label }) => label === query.label),
+        ),
+      ).toEqual([]);
+      for (const { name, label, idle } of tickClaims) {
+        if (!idle || !independent.has(name)) continue;
+        const poll = {
+          queries: tick.queries.filter((q) => q.label === label && !isBundle(q)),
+          checkouts: tick.checkouts.filter((c) => c.label === label),
+        };
+        // Include each job's periodic subpasses when their natural cadence makes them due.
+        if (poll.queries.length >= (measured.get(name)?.queries.length ?? 0))
+          measured.set(name, poll);
+      }
+      if (
+        at >= 47_000 &&
+        [...expected].every(
+          ([name, count]) => (measured.get(name)?.queries.length ?? -1) >= count.statements,
+        )
+      )
+        break;
+    }
+    expect(completeTurns).toEqual([39_000, 47_000]);
+    expect(
+      claims
+        .filter(({ name, at }) => name === target && at > 23_500 && at <= 47_000)
+        .map(({ at }) => at),
+    ).toEqual([24_000, 26_000, 30_000, 31_000, 39_000, 47_000]);
+    expect(new Set(measured.keys())).toEqual(independent);
+    for (const [name, poll] of measured) {
+      sweep.queries.push(...poll.queries);
+      sweep.checkouts.push(...poll.checkouts);
+      expect({ statements: poll.queries.length, checkouts: poll.checkouts.length }, name).toEqual(
+        expected.get(name),
+      );
+    }
+    console.info(
+      "POST_WAKE_IDLE_SWEEP",
+      backgroundRefresh,
+      sqlCounts(sweep.queries, sweep.checkouts),
+    );
+    assertSqlBudget(
+      "post-wake steady scheduled idle sweep",
+      sweep.queries,
+      backgroundRefresh ? SQL_BUDGETS.backedOffSweepBackgroundRefresh : SQL_BUDGETS.backedOffSweep,
+      sweep.checkouts,
+    );
+  } finally {
+    await runner?.stop();
+    stopJobs?.();
+    jobSpy.mockRestore();
+    passSpy.mockRestore();
+    driver.restore();
+    vi.useRealTimers();
+  }
+}
 
 export function rawText(raw: RawData): string {
   if (Buffer.isBuffer(raw)) return raw.toString("utf8");
@@ -205,10 +425,6 @@ async function dueCatalog(backgroundRefresh: boolean): Promise<Map<string, DueDe
     "engine/hard-deletion": await import("@/server/engine/hard-deletion"),
     "engine/project-quota-policy": await import("@/server/engine/project-quota-policy"),
     "mcp/live-config": await import("@/server/mcp/live-config"),
-    "git/github-app/project-cutover": await import("@/server/git/github-app/project-cutover"),
-    "integrations/forge/tag-confirmation":
-      await import("@/server/integrations/forge/tag-confirmation"),
-    "integrations/forge/ci-settle": await import("@/server/integrations/forge/ci-settle"),
     "integrations/slack/due-work/housekeeping":
       await import("@/server/integrations/slack/due-work/housekeeping"),
     "integrations/slack/due-work/canvas":
@@ -243,10 +459,25 @@ async function dueCatalog(backgroundRefresh: boolean): Promise<Map<string, DueDe
 
 /**
  * Jobs whose claim does not go through `claimDueRows`, mapped to the special
- * queue the inventory reads for them (`specialQueues`) or, for
- * `project-hook-cleanup`, to its cataloged descriptor. Every special queue is
- * read by its real deadline/claim columns and drained like the catalog.
+ * queue the inventory reads for them (`specialQueues`) or to a cataloged
+ * descriptor. Every special queue is read by its real deadline/claim columns
+ * and drained like the catalog.
  */
+const FORGE_LANES = [
+  "direct",
+  "facts",
+  "reservations",
+  "tags",
+  "ciWake",
+  "ciLeaseWake",
+  "ci",
+  "ciLease",
+  "parked",
+  "delivery",
+  "deliveryLease",
+  "retention",
+] as const satisfies readonly Lane[];
+
 const SPECIAL_DUE_JOBS: Record<string, string> = {
   "pat-host-retirement": "agents.pat_host_retirement",
   "socket-free-effects": "task_effects",
@@ -264,16 +495,25 @@ const SPECIAL_DUE_JOBS: Record<string, string> = {
   "git-push-deadline": "git_push_requests",
   "integration-outbox-dispatch": "integration_outbox",
   "integration-outbox-reconcile": "integration_outbox",
+  "staged-forge-outbox-dispatch": "integration_outbox",
+  "staged-forge-outbox-reconcile": "integration_outbox",
   "integration-delivery-failures": "integration_delivery_failures",
   "task-handoff-return": "task_handoffs",
-  "project-hook-cleanup": "git/github-app/project-cutover.projectHookCleanupColumns",
+  "integration-remote-forge-loop-seeds": "integration_loop_seed_demands.remote",
+  "remote-hook-cleanup": "project_hook_cleanups.remote",
+  "remote-hook-reconcile": "project_hook_reconciles.remote",
+  "remote-hook-journal": "project_webhook_registrations.remote",
+  "remote-hook-change-consumer": "integration_change_events.forge",
+  "remote-hook-cleanup-expiry": "project_hook_cleanups.expiry",
+  "remote-app-permission-refresh": "account_integrations.app_permissions",
+  ...(Object.fromEntries(
+    FORGE_LANES.map((lane) => [`forge-pinned-${lane}`, `forge-pinned-${lane}`]),
+  ) as Record<string, string>),
   "mcp-oauth-refresh-replay": "integration_oauth_tokens.refresh",
   "integration-schedule-tick": "project_subscriptions.schedule",
   "integration-channel-status-refresh": "integration_status_refreshes",
   "integration-channel-rebind": "integration_channel_rebinds",
   "webhook-delivery-recovery": "webhook_deliveries.claimed",
-  "github-app-cutover-consumer": "integration_change_events.github_app",
-  "gitlab-bot-change-consumer": "integration_change_events.gitlab_bot",
   // Process-local request generation with no durable row; its polls are only
   // excluded from the flow when they match the empty-poll fingerprint.
   "integration-loop-seeds": "in-process",
@@ -611,6 +851,8 @@ export interface LiveTaskFixture {
 
 export interface LiveTaskOptions {
   verifiedGit?: boolean;
+  /** Capabilities of this fixture's runtime beyond the suite's defaults. */
+  extraCapabilities?: readonly string[];
   scaffold?: Omit<ScaffoldOpts, "accountId" | "userId" | "withRuntime">;
   /** Agents (beyond the coordinator) to report running on the runtime. */
   liveWorker?: boolean;
@@ -774,16 +1016,8 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
       checkouts: SqlCheckout[];
     }
   >();
-  /** The parked-head wake sweep's own idle run (see `setForgeCiParkedWakeFromClaimForTests`). */
-  const idleWake: { queries: SqlQuery[]; checkouts: SqlCheckout[] } = {
-    queries: [],
-    checkouts: [],
-  };
-  /** Every phase `SQL_BUDGETS.idleSweep` gates, shared by its assertion and the generated report. */
-  const idleSweepPhases = (): [string, { queries: SqlQuery[]; checkouts: SqlCheckout[] }][] => [
-    ...emptyPolls,
-    ["forge-ci-head-settle parked wake", idleWake],
-  ];
+  /** Every registered empty poll is measured once, including the exact parked CI lane. */
+  const idleSweepPhases = () => [...emptyPolls];
   const state = {
     measuring: false,
     /** `browser` broadcasts handed to a replica transport while measuring. */
@@ -940,29 +1174,32 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
     // Statements issued inside a committed publication group are tagged.
     trace = instrumentPostgresPool(pool, {
       label: sqlPhaseLabel,
+      captureParameters: (query): boolean | readonly number[] => {
+        if (query.startsWith("SELECT ") && query.includes(" AS idle_probe_job, EXISTS("))
+          return [...query.matchAll(/SELECT \$(\d+)::text AS idle_probe_job, EXISTS\(/g)].map(
+            ([, parameter]) => Number(parameter) - 1,
+          );
+        if (!options.publicationMarkerOrigins) return false;
+        if (/^(?:insert into|delete from) "replica_publication_recoveries"/i.test(query))
+          return true;
+        if (!options.mentionOwnership) return false;
+        if (query.startsWith('insert into "runtime_signal_receipts"')) return [0, 1, 2, 4, 5, 6, 7];
+        if (query.includes("WITH card_input (ordinal, project_id, task_id")) return [0, 1, 2];
+        if (
+          (query.startsWith('select "tasks"."id"') && query.includes("project_loop_revisions")) ||
+          query.startsWith("select task_states.phase <> 'closed' AND EXISTS") ||
+          (query.startsWith('select "id", "project_id", "card_change_seq"') &&
+            query.includes('from "tasks"'))
+        ) {
+          const taskBinding = [...query.matchAll(/where "tasks"\."id" (?:= |in \()\$(\d+)/g)].at(
+            -1,
+          );
+          return taskBinding ? [Number(taskBinding[1]) - 1] : false;
+        }
+        return false;
+      },
       ...(options.publicationMarkerOrigins
         ? {
-            captureParameters: (query: string): boolean | readonly number[] => {
-              if (/^(?:insert into|delete from) "replica_publication_recoveries"/i.test(query))
-                return true;
-              if (!options.mentionOwnership) return false;
-              if (query.startsWith('insert into "runtime_signal_receipts"'))
-                return [0, 1, 2, 4, 5, 6, 7];
-              if (query.includes("WITH card_input (ordinal, project_id, task_id")) return [0, 1, 2];
-              if (
-                (query.startsWith('select "tasks"."id"') &&
-                  query.includes("project_loop_revisions")) ||
-                query.startsWith("select task_states.phase <> 'closed' AND EXISTS") ||
-                (query.startsWith('select "id", "project_id", "card_change_seq"') &&
-                  query.includes('from "tasks"'))
-              ) {
-                const taskBinding = [
-                  ...query.matchAll(/where "tasks"\."id" (?:= |in \()\$(\d+)/g),
-                ].at(-1);
-                return taskBinding ? [Number(taskBinding[1]) - 1] : false;
-              }
-              return false;
-            },
             ...(options.mentionOwnership
               ? {
                   captureFixtureOwnership: (query: SqlQuery, rows: readonly unknown[]) => {
@@ -1081,7 +1318,6 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
         tryHandleUiUpgrade(req, socket, head, observeSocketWork) ||
         tryHandleUserUpgrade(req, socket, head),
     });
-    forgeCiSettle.setForgeCiParkedWakeFromClaimForTests(false);
     disposeJobs = registerSchedulerDueWorkJobs(db, {
       includeBackgroundRefresh: options.backgroundRefresh === true,
     });
@@ -1172,9 +1408,7 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
           normalizeSql(q.sql),
         );
       }
-      if (name === "forge-ci-head-settle") {
-        // Historical artifact demand is transferred by the migration. Even the
-        // first empty poll is only the transaction-local due-head claim.
+      if (FORGE_LANES.some((lane) => name === `forge-pinned-${lane}`)) {
         const label = `empty-steady:${name}`;
         const result = await inSqlPhase(label, () =>
           dueWork.runDueWorkJobBatch(db, name, { now: new Date(0) }),
@@ -1184,52 +1418,54 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
         expect(steady.map((q) => normalizeSql(q.sql))).toEqual(
           poll.map((q) => normalizeSql(q.sql)),
         );
-        for (const [phase, queries] of [
-          [`empty:${name}`, poll],
-          [label, steady],
-        ] as const) {
-          expect(queries.map((q) => q.kind)).toEqual(["begin", "statement", "statement", "commit"]);
-          expect(queries[1]?.sql).toBe("SET LOCAL jit = off");
-          expect(normalizeSql(queries[2]?.sql ?? "")).toMatch(
-            /^WITH\b.*\bcandidates AS MATERIALIZED \(.*\), claimed AS \( UPDATE "forge_ci_head_states" SET "claim_token" = .* WHERE "forge_ci_head_states"\.ctid = ANY\(ARRAY\(SELECT candidate_ctid FROM candidates\)\)/i,
-          );
-          expect(queries[2]?.rowCount).toBe(0);
-          expect(trace.checkouts.filter((c) => c.label === phase)).toHaveLength(1);
-        }
-        // The parked-head wake sweep, started from the claim at most every 5s,
-        // recorded once in its own phase and pinned with the idle polls.
-        const wakeLabel = `empty-wake:${name}`;
-        await inSqlPhase(wakeLabel, () => forgeCiSettle.wakeParkedCiHeads(db));
-        idleWake.queries = trace.queries.filter((q) => q.label === wakeLabel);
-        idleWake.checkouts = trace.checkouts.filter((c) => c.label === wakeLabel);
-        expect(idleWake.checkouts).toHaveLength(1);
+        expect(poll.map((q) => q.kind)).toEqual(["statement"]);
+        expect(poll[0]?.rowCount).toBe(0);
+        expect(trace.checkouts.filter((c) => c.label === label)).toHaveLength(1);
       }
     }
     // Model the runner's steady idle cadence separately from an explicit batch.
     // Fresh per-job sweep gates include periodic checks even on a fast test machine.
-    // Keep the separately scheduled parked-head sweep in both inventories.
     disposeJobs = registerSchedulerDueWorkJobs(db, {
       includeBackgroundRefresh: options.backgroundRefresh === true,
     });
+    const backoffMark = sqlMark(trace);
+    const turnLabel = "backoff:idle-probe-turn";
+    const turn = await inSqlPhase(turnLabel, () =>
+      dueWork.idleDueWorkTurnForTests(db, new Date(0), (name, poll) =>
+        inSqlPhase(`backoff:${name}`, poll, { absolute: true }),
+      ),
+    );
     for (const name of dueWork.registeredDueWorkJobs()) {
-      const worked = await inSqlPhase(`backoff:${name}`, () =>
-        dueWork.idleDueWorkPollForTests(db, name, new Date(0)),
-      );
+      const worked = turn.worked.has(name)
+        ? turn.worked.get(name)
+        : await inSqlPhase(`backoff:${name}`, () =>
+            dueWork.idleDueWorkPollForTests(db, name, new Date(0)),
+          );
       expect(worked, `empty scheduled poll of ${name}`).toBe(false);
     }
-    const probed = trace.queries.filter((q) => q.label?.startsWith("backoff:"));
-    const checkouts = trace.checkouts.filter((c) => c.label?.startsWith("backoff:"));
+    const { queries: probed, checkouts } = sqlSlice(trace, backoffMark);
+    const bundled = probed.filter((q) => q.label === turnLabel);
+    expect(bundled.map((q) => q.kind)).toEqual(["statement"]);
+    expect(checkouts.filter((checkout) => checkout.label === turnLabel)).toHaveLength(1);
+    const bundle = must(bundled[0], "physical idle probe turn");
+    const armNames = [
+      ...bundle.sql.matchAll(/SELECT \$(\d+)::text AS idle_probe_job, EXISTS\(/g),
+    ].map(([, parameter]) => bundle.parameters?.[Number(parameter) - 1]);
+    expect(armNames).toHaveLength(16);
+    expect(armNames.toSorted()).toEqual([...turn.worked.keys()].toSorted());
+    expect(bundle.rowCount).toBe(16);
+    expect(turn.verdicts).toEqual(new Map([...turn.worked.keys()].map((name) => [name, false])));
     for (const name of [
       "external-failure-unblock-sweep",
       "git-push-deadline",
       "integration-outbox-reconcile",
-      "project-hook-cleanup",
+      "remote-hook-cleanup",
       "result-input-invalidation",
       "slack-canvas-binding-work",
       "slack-canvas-import",
       "slack-canvas-pull",
       "web-push",
-      "forge-ci-head-settle",
+      ...FORGE_LANES.map((lane) => `forge-pinned-${lane}`),
       "integration-inbox-delivery",
       "integration-outbox-dispatch",
       "memory-graph-refresh",
@@ -1241,19 +1477,22 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
       "integration-inbox-retention",
     ]) {
       const idle = probed.filter((q) => q.label === `backoff:${name}`);
-      if (dueWork.registeredDueWorkJobs().includes(name))
+      if (turn.worked.has(name)) {
+        expect(armNames, name).toContain(name);
+        expect(turn.verdicts.get(name), name).toBe(false);
+      } else if (dueWork.registeredDueWorkJobs().includes(name)) {
         expect(idle.length, name).toBeGreaterThan(0);
+      }
       expect(
         idle.filter((q) => q.kind === "begin"),
         name,
       ).toEqual([]);
     }
-    expect(idleWake.queries.map((q) => q.kind)).toEqual(["statement"]);
     const reseal = probed.filter((q) => q.label === "backoff:account-key-reseal");
     expect(reseal).toHaveLength(1);
     expect(reseal[0]?.sql).toContain("AS due_candidate LIMIT 1");
-    const sweep = [...probed, ...idleWake.queries];
-    const connections = [...checkouts, ...idleWake.checkouts];
+    const sweep = probed;
+    const connections = checkouts;
     console.info("BACKED_OFF_SWEEP", options.label, sqlCounts(sweep, connections));
     assertSqlBudget(
       "steady scheduled idle sweep",
@@ -1267,11 +1506,17 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
     for (const job of Object.keys(PRIVATE_DESCRIPTORS))
       for (const [index, captured] of (claimsByJob.get(job) ?? []).entries())
         catalog.set(`${job}#${String(index)}`, captured.descriptor);
+    await assertPostWakeIdleSweep(env, options.backgroundRefresh === true, {
+      queries: probed,
+      checkouts,
+    });
+    disposeJobs = registerSchedulerDueWorkJobs(db, {
+      includeBackgroundRefresh: options.backgroundRefresh === true,
+    });
   }, 180_000);
 
   afterAll(async () => {
     disposeJobs?.();
-    forgeCiSettle.setForgeCiParkedWakeFromClaimForTests(true);
     for (const restore of restoreHandlers.splice(0)) restore();
     vi.restoreAllMocks();
     try {
@@ -1340,6 +1585,20 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
     throw new Error(
       `settle did not quiesce in 50 rounds\n${formatSqlReport("last round", trace.queries.slice(before))}`,
     );
+  }
+
+  /** Run live staged observations outside budget capture and without a catalog batch. */
+  async function observeStagedDelivery<T>(
+    body: Parameters<typeof withStagedDeliveryRunner<T>>[1],
+  ): Promise<T> {
+    disposeJobs?.();
+    try {
+      return await withStagedDeliveryRunner(must(env, "PostgreSQL environment"), body);
+    } finally {
+      disposeJobs = registerSchedulerDueWorkJobs(db, {
+        includeBackgroundRefresh: options.backgroundRefresh === true,
+      });
+    }
   }
 
   /**
@@ -1439,12 +1698,29 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
             .select()
             .from(integrationOutbox)
             .where(
-              or(isNotNull(integrationOutbox.dueAt), isNotNull(integrationOutbox.reconcileDueAt)),
+              or(
+                and(eq(integrationOutbox.status, "pending"), isNotNull(integrationOutbox.dueAt)),
+                and(
+                  inArray(integrationOutbox.status, ["pending", "sending"]),
+                  isNotNull(integrationOutbox.claimExpiresAt),
+                ),
+                and(
+                  eq(integrationOutbox.status, "unconfirmed"),
+                  sql`${integrationOutbox.resolution} IS DISTINCT FROM 'dismissed'`,
+                  or(
+                    isNotNull(integrationOutbox.reconcileDueAt),
+                    isNotNull(integrationOutbox.reconcileClaimExpiresAt),
+                  ),
+                ),
+              ),
             )
         ).map((row) => ({
           id: row.id,
-          deadline: earliest(row.dueAt, row.reconcileDueAt),
-          detail: `${row.op} due=${iso(row.dueAt)} reconcile=${iso(row.reconcileDueAt)}`,
+          deadline:
+            row.status === "unconfirmed"
+              ? (row.reconcileClaimExpiresAt ?? latest(row.reconcileDueAt, row.reconcileRetryAfter))
+              : (row.claimExpiresAt ?? latest(row.dueAt, row.retryAfter)),
+          detail: `${row.op} ${row.status} due=${iso(row.dueAt)} claim=${iso(row.claimExpiresAt)} reconcile=${iso(row.reconcileDueAt)} reconcileClaim=${iso(row.reconcileClaimExpiresAt)}`,
         })),
     },
     {
@@ -1658,8 +1934,8 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
           detail: `claimed lease=${iso(row.leaseUntil)}`,
         })),
     },
-    ...(["github_app", "gitlab_bot"] as const).map((provider) => ({
-      name: `integration_change_events.${provider}`,
+    {
+      name: "integration_change_events.forge",
       read: async () =>
         (
           await observer
@@ -1667,12 +1943,147 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
             .from(integrationChangeEvents)
             .where(
               and(
-                eq(integrationChangeEvents.provider, provider),
+                inArray(integrationChangeEvents.provider, ["github_app", "gitlab_bot", "git_pat"]),
                 isNull(integrationChangeEvents.consumedAt),
               ),
             )
-        ).map((row) => ({ id: String(row.id), deadline: NOW, detail: "unconsumed change" })),
+        ).map(({ id }) => ({
+          id: String(id),
+          deadline: NOW,
+          detail: "unconsumed Forge integration change",
+        })),
+    },
+    ...FORGE_LANES.map((lane) => ({
+      name: `forge-pinned-${lane}`,
+      read: async () =>
+        (await observer.execute<{ id: string; action: string | null }>(discover(lane))).rows
+          .filter((row) => row.action !== null)
+          .map(({ id }) => ({ id, deadline: NOW, detail: `actionable Forge lane ${lane}` })),
     })),
+    {
+      name: "integration_loop_seed_demands.remote",
+      read: async () => {
+        const due: Awaited<ReturnType<SpecialQueue["read"]>> = [];
+        for (const provider of ["github", "gitlab"] as const) {
+          let cursor: string | undefined;
+          do {
+            // The registered lane discovers attached, activated owners whose
+            // catalog versions or durable demands need publication and whose
+            // retry pause has elapsed. Its claim fence is transaction-local.
+            const page = await listRemoteForgeSeedTargets(observer, provider, {
+              cursor,
+              limit: 500,
+            });
+            for (const target of page.targets) {
+              const { remoteId } = must(target.remoteAuthority, "Forge seed authority").anchor;
+              due.push({
+                id: remoteId,
+                deadline: NOW,
+                detail: `${provider} ${target.connection.connectionKey}`,
+              });
+            }
+            cursor = page.nextCursor ?? undefined;
+          } while (cursor !== undefined);
+        }
+        return due;
+      },
+    },
+    {
+      name: "project_hook_cleanups.remote",
+      read: async () =>
+        (
+          await observer
+            .select()
+            .from(projectHookCleanups)
+            .innerJoin(projectGitRemotes, eq(projectGitRemotes.id, projectHookCleanups.remoteId))
+            .where(
+              and(
+                inArray(projectGitRemotes.state, ["attached", "retiring"]),
+                isNull(projectHookCleanups.completedAt),
+                isNull(projectHookCleanups.retryGaveUpAt),
+                isNull(projectHookCleanups.deletionRequestId),
+                sql`${projectHookCleanups.retryLastError} IS DISTINCT FROM 'deletion_dispatch_unknown'`,
+              ),
+            )
+        ).map(({ project_hook_cleanups: row }) => ({
+          id: row.id,
+          deadline: row.claimToken ? row.claimUntil : latest(row.dueAt, row.retryNotBefore),
+          detail: "exact hook cleanup",
+        })),
+    },
+    {
+      name: "project_hook_reconciles.remote",
+      read: async () =>
+        (
+          await observer
+            .select()
+            .from(projectHookReconciles)
+            .where(isNotNull(projectHookReconciles.remoteId))
+        ).map((row) => ({
+          id: row.remoteId ?? row.projectId,
+          deadline: row.claimToken ? row.claimUntil : latest(row.dueAt, row.retryNotBefore),
+          detail: "exact hook reconciliation",
+        })),
+    },
+    {
+      name: "project_webhook_registrations.remote",
+      read: async () =>
+        (
+          await observer
+            .select()
+            .from(projectWebhookRegistrations)
+            .where(isNotNull(projectWebhookRegistrations.remoteId))
+        ).map((row) => ({
+          id: row.id,
+          deadline: row.providerDispatchLeaseUntil,
+          detail: "hook registration journal lease",
+        })),
+    },
+    {
+      name: "project_hook_cleanups.expiry",
+      read: async () =>
+        (
+          await observer
+            .select()
+            .from(projectHookCleanups)
+            .where(
+              and(
+                isNotNull(projectHookCleanups.remoteId),
+                isNotNull(projectHookCleanups.completedAt),
+              ),
+            )
+        ).map((row) => ({
+          id: row.id,
+          deadline: null,
+          detail: `retained completed cleanup ${iso(row.completedAt)}`,
+        })),
+    },
+    {
+      name: "account_integrations.app_permissions",
+      read: async () =>
+        (
+          await observer
+            .select({
+              id: accountIntegrations.id,
+              settled: githubAppInstallationReconciles.updatedAt,
+            })
+            .from(accountIntegrations)
+            .leftJoin(
+              githubAppInstallationReconciles,
+              eq(githubAppInstallationReconciles.installationId, accountIntegrations.externalId),
+            )
+            .where(
+              and(
+                eq(accountIntegrations.provider, "github_app"),
+                isNull(accountIntegrations.disabledAt),
+              ),
+            )
+        ).map((row) => ({
+          id: row.id,
+          deadline: null,
+          detail: `periodic App permission refresh (installation settled ${iso(row.settled)})`,
+        })),
+    },
   ];
 
   async function demand(): Promise<DemandItem[]> {
@@ -2060,7 +2471,10 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
 
   let fixtureSeq = 0;
 
-  async function connectPeer(runtime: { runtimeId: string; apiKey: string }): Promise<Peer> {
+  async function connectPeer(
+    runtime: { runtimeId: string; apiKey: string },
+    extraCapabilities: readonly string[] = [],
+  ): Promise<Peer> {
     const ws = new WebSocket(
       `ws://127.0.0.1:${String(must(server, "runtime server").port)}/ws/runtime`,
     );
@@ -2337,7 +2751,7 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
         connectionId: peer.connectionId,
         instanceId: TEST_RUNTIME_INSTANCE_ID,
         version: "test",
-        capabilities: options.capabilities ?? [],
+        capabilities: [...new Set([...(options.capabilities ?? []), ...extraCapabilities])],
         availableAdapters: SQL_BUDGET_ADAPTERS,
       }),
     );
@@ -2479,7 +2893,7 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
       .update(runtimes)
       .set({ lastUsageProbeAt: new Date() })
       .where(eq(runtimes.id, runtime.runtimeId));
-    const peer = await connectPeer(runtime);
+    const peer = await connectPeer(runtime, opts.extraCapabilities);
     await reportLiveAgents(peer, live, incarnation);
     const ui = await openBrowserSocket(`/ws/ui?taskId=${scaffold.taskId}`, account.cookie);
     await settle([ui.ws, account.user]);
@@ -3030,8 +3444,13 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
         "task-notification-conditions",
         "review-ready-notification",
         "effect-lease-recovery",
+        "remote-hook-change-consumer",
+        "staged-forge-outbox-dispatch",
+        "staged-forge-outbox-reconcile",
       ]),
     );
+    expect(registered).not.toContain("gitlab-bot-change-consumer");
+    expect(registered).not.toContain("github-app-cutover-consumer");
     // Each job claims a cataloged queue or is a listed special protocol.
     expect(registered.filter((job) => !claimsByJob.has(job) && !(job in SPECIAL_DUE_JOBS))).toEqual(
       [],
@@ -3072,7 +3491,7 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
     // Idle polls of the 1-2 s claim-only jobs: autocommit reads only, no explicit transaction.
     for (const [job, statements] of [
       ["integration-schedule-tick", 1],
-      ["gitlab-bot-change-consumer", 1],
+      ["remote-hook-change-consumer", 1],
       ["effect-lease-recovery", 2],
     ] as const) {
       const poll = must(emptyPolls.get(job), `${job} idle poll`);
@@ -3086,7 +3505,22 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
         checkouts: statements,
       });
     }
+    const changePoll = must(
+      emptyPolls.get("remote-hook-change-consumer"),
+      "remote hook change discovery",
+    );
+    expect(changePoll.queries[0]?.sql).toMatch(
+      /^select .* from "integration_change_events" where .*"provider" in .*"consumed_at" is null.* limit /,
+    );
     const sweep = idleSweepPhases().map(([, poll]) => poll);
+    console.info(
+      "EXPLICIT_IDLE_SWEEP",
+      options.label,
+      sqlCounts(
+        sweep.flatMap((poll) => poll.queries),
+        sweep.flatMap((poll) => poll.checkouts),
+      ),
+    );
     assertSqlBudget(
       "idleSweep",
       sweep.flatMap((poll) => poll.queries),
@@ -3123,6 +3557,7 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
       return ownershipFrames;
     },
     settle,
+    observeStagedDelivery,
     waitForRuntimeSignals,
     dbNow,
     drainDue,

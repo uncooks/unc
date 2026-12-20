@@ -18,9 +18,9 @@ import {
 } from "./helpers/fake-runtime";
 import { readTaskEventRows, writeClientCacheRows } from "./helpers/client-db";
 import { waitForCheckpointedTask } from "./helpers/cache-first";
-import { loginViaApi, signInThroughForm } from "./helpers/login";
+import { loginViaApi, signInThroughForm, skipEmptyWelcome } from "./helpers/login";
 import { sealForAccount } from "./helpers/sealed-secrets";
-import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
+import { E2E_INSTANCE_ADMIN_EMAIL, seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { openQuickCreate } from "./helpers/sidebar";
 import { suppressToastPointerEvents } from "./helpers/toasts";
 import { gateCommandProcedure } from "./helpers/command-outbox";
@@ -75,6 +75,24 @@ function baseURL(): string {
   return base;
 }
 
+test.beforeAll(async ({ browser, request }) => {
+  if (!(await createTrpcClient(baseURL()).bootstrap.status.query()).isFirstRun) return;
+  const admin = await seedAuthUserAndOrg(request, {
+    email: E2E_INSTANCE_ADMIN_EMAIL,
+    password: "history-instance-setup",
+    handle: "history-instance-admin",
+    organizationHandle: "history-instance-org",
+  });
+  const page = await browser.newPage({ baseURL: baseURL() });
+  try {
+    await loginViaApi(page, admin);
+    await page.goto("/onboarding");
+    await skipEmptyWelcome(page);
+  } finally {
+    await page.close();
+  }
+});
+
 function uniqueSuffix(): string {
   return `${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
 }
@@ -110,15 +128,11 @@ async function projectScenario(page: Page, seed: Seed, forge?: FakeProviderOpRes
     .join("; ");
   const client = createTrpcClient(origin, cookieHeader);
   const unique = uniqueSuffix();
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.e2e.seedRepositoryProject.mutate({
     accountId: seed.organizationId,
     slug: `histbranch-${unique}`,
-    repoUrl: "https://github.com/torvalds/linux",
-    defaultBranch: "master",
-    gitProvider: "github",
-    gitToken: await sealForAccount(client, seed.organizationId, "test-placeholder-token"),
+    repo: { ...A, defaultBranch: "master", gitProvider: "github", gitToken: null },
   });
-  if (!project) throw new Error("Failed to create project");
   const role = await client.role.create.mutate({
     projectId: project.id,
     name: "Coordinator",
@@ -140,6 +154,7 @@ async function projectScenario(page: Page, seed: Seed, forge?: FakeProviderOpRes
     slug: `task-histbranch-${unique}`,
     title: "Historical branch links",
     content: "Pushed branches from this task's history.",
+    deliverable: "answer",
     requirePlanApproval: false,
   });
   await client.e2e.setTaskStatePreset.mutate({
@@ -160,7 +175,6 @@ async function projectScenario(page: Page, seed: Seed, forge?: FakeProviderOpRes
             "repository-bound-reads-v1",
             "repository-editor-reads-v1",
             "repository-bound-branches-v1",
-            "repository-bound-hooks-v1",
           ],
           results: { ProviderOp: forge },
         }
@@ -1567,11 +1581,10 @@ test("shared Markdown renders without access to the private manager task", async
       taskId: null,
       isDraft: false,
     });
-    const other = await client.project.createForAccount.mutate({
+    const other = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: "other-" + uniqueSuffix(),
     });
-    if (!other) throw new Error("Missing second project");
     const frames = userFrames(reader);
     const held = Promise.withResolvers<undefined>();
     let reads = 0;
@@ -1629,7 +1642,7 @@ async function watchFileLinks(page: Page) {
   return { file, opened };
 }
 
-for (const mode of ["legacy", "converted", "delayed first reply"]) {
+for (const mode of ["one attached remote", "sibling default", "delayed first reply"]) {
   test(
     "private Manager adoption revokes a shared draft: " + mode,
     async ({ page, request, browser }) => {
@@ -1640,27 +1653,28 @@ for (const mode of ["legacy", "converted", "delayed first reply"]) {
       const releaseFirst = Promise.withResolvers<undefined>();
       try {
         const { client, projectId, fixture } = s;
-        const converted = mode === "converted";
+        const siblingDefault = mode === "sibling default";
         const delayFirst = mode === "delayed first reply";
-        if (converted)
+        if (siblingDefault)
           await fixture({ kind: "sibling-default", projectId, ...SIBLING, convert: true });
-        const legacy = { repoUrl: "https://github.com/torvalds/linux", defaultBranch: "master" };
-        const attached = { repoUrl: SIBLING.repoUrl, defaultBranch: "new-base" };
-        expect(await fixture({ kind: "shape", projectId })).toEqual(
-          converted
-            ? {
-                repoUrl: null,
-                defaultBranch: null,
-                remotes: [{ ...attached, isDefault: true, state: "attached" }],
-              }
-            : { ...legacy, remotes: [] },
-        );
+        const firstRemote = {
+          repoUrl: A.repoUrl,
+          defaultBranch: siblingDefault ? "new-base" : "master",
+        };
+        const sibling = { repoUrl: SIBLING.repoUrl, defaultBranch: "new-base" };
+        const initial = siblingDefault ? sibling : firstRemote;
+        expect(await fixture({ kind: "shape", projectId })).toMatchObject({
+          ...initial,
+          remotes: expect.arrayContaining([
+            { ...firstRemote, isDefault: !siblingDefault, state: "attached" },
+            ...(siblingDefault ? [{ ...sibling, isDefault: true, state: "attached" }] : []),
+          ]),
+        });
         const draftId = crypto.randomUUID();
         const id = await shareMarkdown(page, s, { draftId }, "draft.md");
         const { reader, teammate } = await loginTeammate(client, peer);
         const frames = userFrames(reader);
         const { file, opened } = await watchFileLinks(reader);
-        const initial = converted ? attached : legacy;
         const destination = initial.repoUrl + "/blob/" + initial.defaultBranch + "/README.md";
         const expected = delayFirst ? [] : [destination];
         const first = Promise.withResolvers<string>();
@@ -1876,10 +1890,6 @@ test("converted coordinator badge follows a fresh pinned fetch on runtime reconn
   page,
   request,
 }) => {
-  test.skip(
-    process.env.UNC_TASK_REPOSITORY_EXECUTION !== "1",
-    "Requires the isolated pinned execution lane",
-  );
   const s = await coveredScenario(page, await seedUser(request, "badge"));
   const { client, projectId, taskId } = s;
   let runtime = s.runtime;
@@ -2178,7 +2188,7 @@ test.describe("historical branch links — desktop lifecycle", () => {
   test("[real router] with A retired and no repository left, a retained PR does not hide the branch, and its opens are denied before and after reload", async ({
     page,
   }) => {
-    const s = await scenario(page, seed);
+    const s = await coveredScenario(page, seed);
     const pushed = await s.push("none", "a");
     const pr = await s.client.e2e.injectPrArtifact.mutate({
       projectId: s.projectId,
@@ -2208,7 +2218,8 @@ test.describe("historical branch links — desktop lifecycle", () => {
       await expect(sidebarBranch(page)).toContainText(BRANCH);
       await expect(page.getByRole("heading", { name: "Git", exact: true })).toBeVisible();
       await expect(page.getByRole("button", { name: "Git actions" })).toHaveCount(0);
-      await expect(prRow).toHaveCount(0);
+      await expect(prRow).toContainText("#77");
+      await expect(prRow.getByRole("link")).toHaveCount(0);
       await expectDenied(page, tabs, () => sidebarBranch(page).click(), calls);
       expect(calls.at(-1)?.body).toEqual(
         superjson.serialize({ taskId: s.taskId, artifactId: pushed.artifactId }),

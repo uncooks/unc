@@ -1,7 +1,6 @@
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { lockLiveProjects, restarting } from "@/server/git/forge-recovery";
 import { readCiRun } from "@/lib/ci-status";
-import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import { and, asc, desc, eq, inArray, ne, sql, type SQL } from "drizzle-orm";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
@@ -194,7 +193,6 @@ async function attemptEvidence(
   if (task.codeTarget) {
     const { exactDesignationCurrent } = await import("@/server/engine/results/publication");
     if (
-      !taskRepositoryExecutionEnabled() ||
       task.codeTargetRemoteHeadSha?.toLowerCase() !== sha ||
       task.codeTarget.branch !== publication.headBranch ||
       task.codeTarget.baseBranch !== publication.baseBranch ||
@@ -328,7 +326,7 @@ function requestWitnessSql(sha: string | SQL, mrOnly: boolean) {
        AND a.ref_data->>'providerId' ~ '^[1-9][0-9]{0,19}$'`
         : sql.empty()
     }
-    AND a.type='pr' AND ${artifactHeadShaSql(sql`a`)}=${sha})`;
+    AND a.type='pr' AND ${artifactHeadShaSql(sql`a`)}=${sha} ORDER BY a.created_at DESC NULLS LAST, a.id DESC NULLS LAST LIMIT 1 OFFSET 0)`;
   // PRs qualify independently. A local snapshot alone never owns remote work:
   // linked tasks need their designation; unlinked ones can retain a landed
   // snapshot even after the coordinator branch advances.
@@ -742,6 +740,11 @@ export async function reopenEvidence(tx: Tx, taskId: string) {
         and a.type='branch-pushed' and a.ref_data->>'branch'=ag.branch_name
       order by a.seq desc nulls last,a.created_at desc,a.id desc limit 1) fallback on true
     where t.id=${taskId}
+      -- The projected cycle already owns the follow-up branch before the
+      -- spawn updates the agent. Only a continuing branch retains push evidence.
+      and not exists (select from task_states s
+        join task_followup_cycle_owners f on f.task_id=s.task_id and f.cycle=s.cycle
+        where s.task_id=t.id and f.agent_id=ag.id and f.branch_name is distinct from ag.branch_name)
   order by sha`)
   ).rows.filter((r) => r.sha);
 }

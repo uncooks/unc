@@ -1,5 +1,4 @@
 import type { AppDb } from "@/server/db/client";
-import { prepareForgeRuntimeProvider } from "@/server/git/provider";
 import { createRemoteProvider, createRemoteReplyProvider } from "@/server/git/remote-credentials";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { RoutingRefusal } from "../routing/settlement-errors";
@@ -13,8 +12,8 @@ export type ForgeClientFactory = (
   frozen: ForgeRoutingAuthority,
   options?: ForgeOperationOptions & { projectId?: string },
 ) => ForgeRuntimeProvider | Promise<ForgeRuntimeProvider>;
-export const defaultForgeClientFactory: ForgeClientFactory = async (db, frozen, options) => {
-  if (!("mode" in frozen)) return prepareForgeRuntimeProvider(db, frozen, options);
+export const defaultForgeClientFactory: ForgeClientFactory = (db, frozen, options) => {
+  if (!("mode" in frozen)) throw new CoverageChangedError();
   if (!options?.dispatchLease || options.projectId !== frozen.anchor.projectId)
     throw new CoverageChangedError();
   return createRemoteReplyProvider(db, frozen.anchor, options);
@@ -26,7 +25,7 @@ export const createForgeRoutingRuntimeClient: ForgeRoutingClientFactory = async 
   frozen,
   options,
 ) => {
-  if (!("mode" in frozen)) return prepareForgeRuntimeProvider(db, frozen, options);
+  if (!("mode" in frozen)) throw new RoutingRefusal("connection_changed");
   try {
     const ref = forgeRemoteRef(frozen);
     if (

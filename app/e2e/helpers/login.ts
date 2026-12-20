@@ -24,9 +24,10 @@ const ORIGIN = resolveBaseURL();
 export async function loginViaApi(
   page: Page,
   opts: { email: string; password: string },
+  origin = ORIGIN,
 ): Promise<void> {
-  const headers = { "content-type": "application/json", Origin: ORIGIN };
-  const auth = await request.newContext({ baseURL: ORIGIN });
+  const headers = { "content-type": "application/json", Origin: origin };
+  const auth = await request.newContext({ baseURL: origin });
   try {
     const signIn = await auth.post("/api/auth/sign-in/email", {
       headers,
@@ -67,4 +68,17 @@ export async function signInThroughForm(page: Page, user: { email: string; passw
   await page.getByTestId("login-email").fill(user.email);
   await page.getByTestId("login-password").fill(user.password);
   await page.getByTestId("login-submit").click();
+}
+
+/** Leave first-run onboarding without creating a runtime or project. */
+export async function skipEmptyWelcome(page: Page) {
+  const skip = page.getByRole("button", { name: "Skip", exact: true });
+  await expect(page.getByRole("heading", { name: "Create a runtime", exact: true })).toBeVisible();
+  await skip.click();
+  await page.getByTestId("onboarding-git-skip").click();
+  await expect(
+    page.getByRole("heading", { name: "Create your first project", exact: true }),
+  ).toBeVisible();
+  await skip.click();
+  await page.waitForURL((url) => url.pathname !== "/onboarding");
 }

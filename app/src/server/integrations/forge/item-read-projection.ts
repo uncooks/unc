@@ -7,11 +7,11 @@ import {
 } from "@/server/engine/messages/untrusted-input";
 import { forgeIdentityProviderId } from "@/server/git/forge-identity";
 import type { Tx } from "@/server/task-state/tx";
-import type { ForgeRuntimeOperations, ForgeFrozenAuthority } from "./contracts";
+import type { ForgeRuntimeOperations, ForgeRoutingAuthority } from "./contracts";
 
 async function forgeMemberAuthors(
   tx: Tx,
-  frozen: ForgeFrozenAuthority,
+  frozen: ForgeRoutingAuthority,
   authorIds: readonly string[],
 ): Promise<Set<string>> {
   if (!authorIds.length) return new Set();
@@ -82,7 +82,7 @@ type ReadResult = ForgeRuntimeOperations["readForgeItem"]["result"];
 
 export async function projectForgeChannelConversation(
   tx: Tx,
-  frozen: ForgeFrozenAuthority,
+  frozen: ForgeRoutingAuthority,
   result: ReadResult,
   links: Omit<ForgeReadHeader, "truncated">,
 ) {

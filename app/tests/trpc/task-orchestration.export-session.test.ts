@@ -1,3 +1,5 @@
+import { setDefaultProjectRemote } from "@/server/git/project-remotes";
+import { attachFixtureRepository } from "../helpers/fixtures";
 import assert from "node:assert/strict";
 import os from "node:os";
 /**
@@ -27,7 +29,7 @@ import JSZip from "jszip";
 import { ulid } from "ulid";
 import { getAuth } from "@/server/auth/auth";
 import { resetServerEnvCache } from "@/env/server";
-import { agents, events, projects, runtimes, sessionExports } from "@/server/db/schema";
+import { agents, events, runtimes, sessionExports } from "@/server/db/schema";
 import { installRuntimeReplicaPort } from "@/server/replica/runtime-port";
 import { RuntimeReplicaRouter } from "@/server/replica/runtime";
 import { ReplicaTransport } from "@/server/replica/transport";
@@ -72,6 +74,19 @@ import {
 } from "@/server/runtime/connection";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { RUNTIME_PROTOCOL_VERSION, type RuntimeCommandBody } from "@/server/runtime/protocol";
+
+async function selectReplacementDefault(
+  db: TestDb,
+  owner: { accountId: string; projectId: string },
+) {
+  const replacement = await attachFixtureRepository(db, owner, {
+    repoUrl: "https://github.com/o/replacement",
+    forgeRepoId: "8",
+    name: "replacement",
+  });
+  await db.transaction((tx) => setDefaultProjectRemote(tx, replacement));
+  return replacement.repoUrl;
+}
 
 const connectedMock = vi.mocked(isRuntimeConnected);
 const sendMock = vi.mocked(sendRuntimeCommand);
@@ -181,11 +196,7 @@ async function terminallyCleanedGitSession(label: string) {
       turnIncarnationId: TEST_SPAWN_INCARNATION_ID,
     })
     .where(eq(agents.id, agentId));
-  const replacementUrl = "https://github.com/o/replacement";
-  await db
-    .update(projects)
-    .set({ repoUrl: replacementUrl, forgeRepoId: "8" })
-    .where(eq(projects.id, s.projectId));
+  const replacementUrl = await selectReplacementDefault(db, s);
 
   const remove = vi.fn<(runtime: string, command: RuntimeCommandBody) => void>();
   sendMock.mockImplementationOnce(async (...args) => {
@@ -323,10 +334,7 @@ describe("task.exportAgentSession — runtime-fed happy path", () => {
   it("hands the runtime two working capability URLs and returns the delivered ZIP", async () => {
     const { caller, s } = await setup("exp");
     const ids = await seedEvents(s.taskId, s.coordinator.id, 4);
-    await db
-      .update(projects)
-      .set({ repoUrl: "https://github.com/o/replacement", forgeRepoId: "8" })
-      .where(eq(projects.id, s.projectId));
+    await selectReplacementDefault(db, s);
     // A sibling agent's rows, to prove the capability is scoped to one agent.
     await seedEvents(s.taskId, s.worker?.id ?? 0, 3);
 

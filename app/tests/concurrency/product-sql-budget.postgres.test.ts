@@ -1,7 +1,13 @@
+import { seedTestGitPat } from "../helpers/secrets";
+import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
+import { lockGitCoverageChange } from "@/server/git/coverage-gates";
+import { seedGithubAppInstallationFixture } from "@/server/integrations/github-app-e2e-fixtures";
+import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { runtimeReservationCountSql } from "@/server/task-state/runtime-capacity";
 import { MAX_RUNTIME_AGENTS } from "@/lib/runtime-limits";
 import { runtimeSlotWakeCandidatesSql } from "@/server/task-state/runtime-slot-wake";
 import { createPostgresTestEnv } from "../helpers/postgres";
+import { seedCompletedResultPublication } from "../helpers/completed-result-publication";
 import {
   seedProjectFixture,
   insertTaskWithBaselineState,
@@ -9,7 +15,12 @@ import {
 } from "../helpers/postgres-task-state";
 import { nodes, planRoot, expectBoundedScans, type ExplainRow } from "../helpers/postgres-plan";
 import type { SQL } from "drizzle-orm";
-import { registerDueWorkJob, runDueWorkJobBatch } from "@/server/scheduler/due-work";
+import {
+  idleDueWorkPollForTests,
+  registerDueWorkJob,
+  runDueWorkJobBatch,
+} from "@/server/scheduler/due-work";
+import { registerSchedulerDueWorkJobs } from "@/server/scheduler/due-work-jobs";
 import {
   admissibleDueFrontier,
   createCatalogDriver,
@@ -55,12 +66,21 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { setTestDb } from "@/server/db/client";
 import { withReadConnection } from "@/server/db/read-connection";
 import { handleMcpRequest } from "@/server/mcp/handler";
-import { installRuntimeReplicaPort, type RuntimePresence } from "@/server/replica/runtime-port";
-import { sendRuntimeCommand } from "@/server/runtime/commands";
+import {
+  installRuntimeReplicaPort,
+  type RuntimePresence,
+  type RuntimeRelayRequest,
+} from "@/server/replica/runtime-port";
+import {
+  executeDispatchPolicy,
+  validateDispatchPolicy,
+  type DispatchPolicy,
+} from "@/server/runtime/dispatch-policy";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { ulid } from "ulid";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { createGitProviderForProject } from "@/server/git/provider";
+import { pinnedProvider } from "@/server/git/remote-credentials";
+import { projectGitRemotes } from "@/server/db/schema";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { resetAuthForTests } from "@/server/auth/auth";
 import {
@@ -68,14 +88,15 @@ import {
   appRelations,
   artifacts,
   events,
+  integrationChangeEvents,
   memories,
   memoryKinds,
   pendingAgentInputs,
-  projects,
+  projectBranchRules,
   runtimes,
   runtimeSignalReceipts,
-  resultAttemptPublications,
   resultItems,
+  spawnCredentialWitnesses,
   taskEffects,
   taskEffectOrigins,
   taskStates,
@@ -105,18 +126,31 @@ import {
   localReadySessions,
   localRuntimePresence,
   resetRuntimeConnectionsForTests,
+  sendCommandWithAckLocal,
 } from "@/server/runtime/connection";
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import type { CommandAckMessage } from "@/server/runtime/protocol";
-import { HOST_RUNTIME_CAPABILITIES, TOOLCHAINS_CAPABILITY } from "@/server/runtime/protocol";
+import {
+  HOST_RUNTIME_CAPABILITIES,
+  REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+  PINNED_START_BRANCH_CHECK_CAPABILITY,
+  runtimeCommandBodySchema,
+  TOOLCHAINS_CAPABILITY,
+} from "@/server/runtime/protocol";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
 import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { actionCredentials } from "../helpers/action-envelope";
 import { must } from "../helpers/assert";
+import { expectIndependentStagedDelivery } from "../helpers/staged-delivery-runner";
 import { verifiedGitExecution, FIXTURE_GIT_ROUTE } from "../helpers/verified-git-execution";
-import { buildMcpSession, createValidatorTopology, updateTaskPolicy } from "../helpers/fixtures";
+import {
+  attachFixtureRepository,
+  buildMcpSession,
+  createValidatorTopology,
+  updateTaskPolicy,
+} from "../helpers/fixtures";
 import { describePostgres } from "../helpers/postgres";
 import { seedSubmittedGoalChildResult, seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import {
@@ -137,6 +171,7 @@ import {
   type Measurement,
   type OpenRun,
   type RunScope,
+  type RuntimeFrame,
 } from "../helpers/sql-budget-harness";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import {
@@ -226,10 +261,10 @@ vi.mock("@/server/engine/memory/embedding/embed", async (original) => ({
 vi.mock("@/server/engine/results/memory-application", { spy: true });
 
 /** The fake provider installed for one acceptance fixture; the real factory otherwise. */
-type TestProvider = Awaited<ReturnType<typeof createGitProviderForProject>>;
+type TestProvider = ReturnType<typeof pinnedProvider>;
 const fakeProvider = vi.hoisted(() => ({ current: null as null | TestProvider }));
 // Keep cyclic engine consumers on the same spy without mutating the actual factory.
-vi.mock("@/server/git/provider", { spy: true });
+vi.mock("@/server/git/remote-credentials", { spy: true });
 beforeAll(async () => {
   const memoryActual = await vi.importActual<
     typeof import("@/server/engine/results/memory-application")
@@ -237,28 +272,12 @@ beforeAll(async () => {
   vi.mocked(runResultMemoryApplication).mockImplementation((...args) =>
     inSqlPhase("memory-apply", () => memoryActual.runResultMemoryApplication(...args)),
   );
-  const actual =
-    await vi.importActual<typeof import("@/server/git/provider")>("@/server/git/provider");
-  vi.mocked(createGitProviderForProject).mockImplementation(
-    async (...args) => fakeProvider.current ?? actual.createGitProviderForProject(...args),
+  const actual = await vi.importActual<typeof import("@/server/git/remote-credentials")>(
+    "@/server/git/remote-credentials",
   );
-});
-
-/** The parent owns the real runtime socket; subprocesses forward only its transport I/O. */
-vi.mock("@/server/runtime/commands", async (original) => {
-  const actual = await original<typeof import("@/server/runtime/commands")>();
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  return {
-    ...actual,
-    sendRuntimeCommand: checkedRuntimeCommandMock((...args) => {
-      const bridge = process.env.UNC_ACCEPT_RESTART_BRIDGE;
-      if (!bridge) return actual.sendRuntimeCommand(...args);
-      return fetch(bridge, { method: "POST", body: JSON.stringify(args) }).then(async (r) => {
-        if (!r.ok) throw new Error(await r.text());
-        return r.json() as Promise<CommandAckMessage>;
-      });
-    }),
-  };
+  vi.mocked(pinnedProvider).mockImplementation(
+    (...args) => fakeProvider.current ?? actual.pinnedProvider(...args),
+  );
 });
 
 /**
@@ -366,8 +385,8 @@ interface Flow<R> {
   run: ProductRun;
   fixture: LiveTaskFixture;
   scope: RunScope;
-  /** Runs after the fixture drained, before recording (observer reads only). */
-  before?: () => Promise<void>;
+  /** Runs after the fixture drained, before recording. */
+  before?: (run: OpenRun) => Promise<void>;
   invoke: () => Promise<R>;
   /** Fixture signals emitted after the real response checkpoint. */
   afterResponse?: () => Promise<void>;
@@ -405,7 +424,27 @@ it.skipIf(!process.env.UNC_ACCEPT_RESTART_FIXTURE)(
       remote: (id) => (id === fixture.runtime.runtimeId ? fixture.runtime : undefined),
       remoteIds: () => [fixture.runtime.runtimeId],
       presenceComplete: () => true,
-      send: () => Promise.reject(new Error("restart worker must send through the owner bridge")),
+      send: ({ authority, beforeDispatch, dispatchFence, ...request }) => {
+        const bridge = must(process.env.UNC_ACCEPT_RESTART_BRIDGE, "owner bridge");
+        if ((beforeDispatch && !beforeDispatch.policy) || (dispatchFence && !dispatchFence.policy))
+          throw new Error("Unregistered policy cannot cross the owner bridge");
+        return fetch(bridge, {
+          method: "POST",
+          body: JSON.stringify({
+            ...request,
+            authority: authority && {
+              runtimeId: authority.runtimeId,
+              connectionId: authority.connectionId,
+              activeConnectionSeq: authority.activeConnectionSeq,
+            },
+            before: beforeDispatch?.policy,
+            fence: dispatchFence?.policy,
+          }),
+        }).then(async (reply) => {
+          if (!reply.ok) throw new Error(await reply.text());
+          return reply.json() as Promise<CommandAckMessage>;
+        });
+      },
     });
     try {
       const response = await handleMcpRequest(
@@ -521,7 +560,10 @@ describePostgres("product SQL budgets", () => {
 
   async function measure<R>(spec: Flow<R>): Promise<{ m: Measurement; response: R; run: OpenRun }> {
     const run = await h.openRun(spec.scope);
-    await spec.before?.();
+    await spec.before?.(run);
+    // Rendering fixture actions enters tRPC unmeasured. The measured request
+    // must supply its own procedure boundary.
+    h.state.procedureEntry = null;
     return h.withReplicaPort(async () => {
       h.startRecording(spec.run === "cold");
       const response = await spec.invoke();
@@ -833,14 +875,28 @@ describePostgres("product SQL budgets", () => {
     const firstDelivery = all.queries.filter((q) => q.label === FIRST_START_DELIVERY);
     const policyCuts = (queries: readonly SqlQuery[]) => {
       const policy = queries.filter(
-        (q) => q.sql.startsWith("SELECT (") && q.sql.includes("WITH RECURSIVE applicable"),
+        (q) =>
+          q.sql.includes("WITH RECURSIVE applicable") &&
+          (q.sql.startsWith("SELECT (") ||
+            q.sql.includes('AS "hasReservation"') ||
+            (q.transaction === null &&
+              (q.sql.includes('from "tasks" left join "task_states"') ||
+                (q.label === "effect:runtime_spawn" &&
+                  (q.sql.includes('from "tasks" left join "task_effects"') ||
+                    q.sql.includes('from "runtimes" left join "tasks"') ||
+                    q.sql.includes('from "agents" left join "tasks"')))))),
       );
       return {
         policy: policy.length,
         advisory: policy.filter((q) => q.transaction === null).length,
         readiness: policy.filter((q) => q.sql.startsWith("SELECT ((")).length,
-        resumeOwners: queries.filter((q) => q.sql.includes('from "task_agent_resume_owners"'))
-          .length,
+        resumeOwners: queries.filter(
+          (q) =>
+            q.sql.includes('from "task_agent_resume_owners"') ||
+            q.sql.includes('AS locked_first_start left join "task_agent_resume_owners"') ||
+            (q.sql.includes('AS "hasReservation"') &&
+              q.sql.includes("FROM task_agent_resume_owners WHERE agent_id=")),
+        ).length,
       };
     };
     // The accepted ACK sends no input: the spawn owner runs no send fence.
@@ -1334,78 +1390,8 @@ describePostgres("product SQL budgets", () => {
       );
       stageIds.push(staged.stageId);
     }
-    const attempt = await commitResultSubmission(h.db, {
-      taskId: s.taskId,
-      projectId: s.projectId,
-      coordinatorAgentId: s.coordinator.id,
-      executionGeneration: 1,
-      expectedCycle: 1,
-      request: {
-        commandId: `submit-${s.taskId}`,
-        summary: "Repository Result",
-        include: [proposal.result_ref],
-      },
-      repository: {
-        kind: "repository_snapshot",
-        branch,
-        headSha: head,
-        provider: "github",
-        prNumber: null,
-        prUrl: null,
-        mergeCommitSha: null,
-        providerReceipt: { state: "open" },
-      },
-    });
-    const [item] = await h.db
-      .select()
-      .from(resultItems)
-      .where(
-        and(
-          eq(resultItems.attemptId, attempt.attemptId),
-          eq(resultItems.registeredType, "repository_snapshot"),
-        ),
-      );
-    const primary = must(item, "primary item");
-    // Publication is not under test: settle its effect and record the PR.
-    await h.db
-      .update(taskEffects)
-      .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
-      .where(and(eq(taskEffects.taskId, s.taskId), eq(taskEffects.effectKind, "result_publish")));
-    const publicationId = ulid();
     const prId = `provider-pr-${s.taskId}`;
     const prNumber = 4242;
-    await h.db.insert(resultAttemptPublications).values({
-      id: publicationId,
-      projectId: s.projectId,
-      taskId: s.taskId,
-      resultId: attempt.resultId,
-      attemptId: attempt.attemptId,
-      primaryItemId: primary.id,
-      provider: "github",
-      providerPullRequestId: prId,
-      providerPullRequestNumber: prNumber,
-      providerPullRequestUrl: `https://github.com/o/r/pull/${String(prNumber)}`,
-      baseBranch: "main",
-      headBranch: branch,
-      submittedHeadSha: head,
-      publicationCommandId: `publish-${s.taskId}`,
-    });
-    const opened = await openRound(h.db, {
-      target: {
-        kind: "result",
-        taskId: s.taskId,
-        resultId: attempt.resultId,
-        attemptId: attempt.attemptId,
-      },
-      requester: { kind: "system", validatorOwnerTaskId: s.taskId },
-      passes: [{ assignment: "Review the repository Result" }],
-    });
-    const pass = must(opened.validations[0], "validation pass");
-    const finding = await seedPendingDecisionFinding(h.db, s, {
-      validationId: pass.validationId,
-      validatorAgentId: validatorId,
-      proposal: "Rename the flag.",
-    });
     let state: "open" | "merged" = "open";
     const status = () => ({
       id: prId,
@@ -1415,6 +1401,8 @@ describePostgres("product SQL budgets", () => {
       targetBranch: "main",
       headBranch: branch,
       headSha: head,
+      sourceRepositoryId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+      targetRepositoryId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
       mergeCommitSha: state === "merged" ? MERGE_SHA : null,
       mergeable: true,
     });
@@ -1426,17 +1414,89 @@ describePostgres("product SQL budgets", () => {
       getPullRequestStatus: vi.fn(() => Promise.resolve(status())),
       mergePullRequest: merge,
     });
-    return {
+    const f: AcceptFixture = {
       fixture,
-      resultId: attempt.resultId,
-      attemptId: attempt.attemptId,
-      publicationId,
-      roundId: opened.roundId,
-      findingId: finding.findingId,
+      resultId: "",
+      attemptId: "",
       memoryStageId: must(stageIds[0], "staged memory"),
       memories: descriptions,
       merge,
     };
+    f.beforeMeasure = async () => {
+      // Review readiness needs exact CI for this PR. Submit inside the
+      // fixture boundary so the measured merge closes the pending notice.
+      const attempt = await commitResultSubmission(h.db, {
+        taskId: s.taskId,
+        projectId: s.projectId,
+        coordinatorAgentId: s.coordinator.id,
+        executionGeneration: 1,
+        expectedCycle: 1,
+        request: {
+          commandId: `submit-${s.taskId}`,
+          summary: "Repository Result",
+          include: [proposal.result_ref],
+        },
+        repository: {
+          kind: "repository_snapshot",
+          branch,
+          headSha: head,
+          provider: "github",
+          prNumber: null,
+          prUrl: null,
+          mergeCommitSha: null,
+          providerReceipt: { state: "open" },
+        },
+      });
+      const [item] = await h.db
+        .select()
+        .from(resultItems)
+        .where(
+          and(
+            eq(resultItems.attemptId, attempt.attemptId),
+            eq(resultItems.registeredType, "repository_snapshot"),
+          ),
+        );
+      const primary = must(item, "primary item");
+      // Merge measurement begins from a completed, journal-backed publication.
+      const publicationId = ulid();
+      await seedCompletedResultPublication(h.db, {
+        id: publicationId,
+        projectId: s.projectId,
+        taskId: s.taskId,
+        resultId: attempt.resultId,
+        attemptId: attempt.attemptId,
+        primaryItemId: primary.id,
+        provider: "github",
+        providerPullRequestId: prId,
+        providerPullRequestNumber: prNumber,
+        providerPullRequestUrl: `https://github.com/o/r/pull/${String(prNumber)}`,
+        baseBranch: "main",
+        headBranch: branch,
+        submittedHeadSha: head,
+      });
+      f.resultId = attempt.resultId;
+      f.attemptId = attempt.attemptId;
+      f.publicationId = publicationId;
+      const opened = await openRound(h.db, {
+        target: {
+          kind: "result",
+          taskId: s.taskId,
+          resultId: attempt.resultId,
+          attemptId: attempt.attemptId,
+        },
+        requester: { kind: "system", validatorOwnerTaskId: s.taskId },
+        passes: [{ assignment: "Review the repository Result" }],
+      });
+      const pass = must(opened.validations[0], "validation pass");
+      const finding = await seedPendingDecisionFinding(h.db, s, {
+        validationId: pass.validationId,
+        validatorAgentId: validatorId,
+        proposal: "Rename the flag.",
+      });
+      f.roundId = opened.roundId;
+      f.findingId = finding.findingId;
+    };
+    return f;
   }
 
   /** A provider whose unlisted methods fail the run. */
@@ -1447,7 +1507,7 @@ describePostgres("product SQL budgets", () => {
           throw new Error(`unexpected git provider call: ${key}`);
         return Reflect.get(target, key) as unknown;
       },
-    }) as unknown as TestProvider;
+    }) as TestProvider;
   }
 
   /** A live fixture whose `count` validators (default one) are live on the fixture runtime. */
@@ -1466,6 +1526,7 @@ describePostgres("product SQL budgets", () => {
     let roleNames: string[] = [];
     const fixture = await h.createLiveTask(await freshAccount(), {
       verifiedGit,
+      scaffold: verifiedGit ? undefined : { repository: false },
       beforeConnect: async (scaffold, runtimeId) => {
         const topology = await createValidatorTopology(h.db, scaffold, {
           count,
@@ -1501,7 +1562,9 @@ describePostgres("product SQL budgets", () => {
     const { fixture, validatorIds, roleIds, roleNames } = opts.round
       ? await liveTaskWithValidator(Math.max(sets, 1))
       : {
-          fixture: await h.createLiveTask(await freshAccount()),
+          fixture: await h.createLiveTask(await freshAccount(), {
+            scaffold: { repository: false },
+          }),
           validatorIds: [],
           roleIds: [],
           roleNames: [],
@@ -1525,79 +1588,84 @@ describePostgres("product SQL budgets", () => {
         refData: { sha: "e".repeat(40), branch: "work", message: "Work" },
         createdAt: sql`date_trunc('milliseconds', now()) - interval '1 second'`,
       });
-    const result = await seedSubmittedResultV2(h.db, taskId);
     fakeProvider.current = strictProvider({});
-    if (!opts.round) return { fixture, resultId: result.resultId, attemptId: result.attemptId };
-    const opened = await openRound(h.db, {
-      target: { kind: "result", taskId, resultId: result.resultId, attemptId: result.attemptId },
-      requester: { kind: "system", validatorOwnerTaskId: taskId },
-      passes: Array.from({ length: Math.max(sets, 1) }, (_, i) => ({
-        assignment: `Review the Result ${String(i + 1)}`,
-        ...(sets > 0 ? { roleSlug: must(roleNames[i], "pass role") } : {}),
-      })),
-    });
-    if (sets === 0)
-      return {
-        fixture,
-        resultId: result.resultId,
-        attemptId: result.attemptId,
-        roundId: opened.roundId,
-      };
-    // `accept-sets-N`: a settled earlier round left one open finding per
-    // validator, seeded after the live round opens so the live validators
-    // are still never-reviewed and take its passes. The acceptance's
-    // target-wide cancellation closes them with the live round's findings.
-    const findingIds: string[] = [];
-    const prior = await seedValidationRound(h.db, fixture.scaffold, {
-      target: { targetKind: "result", resultId: result.resultId, attemptId: result.attemptId },
-      status: "settled",
-      noticeSentAt: new Date(),
-      passes: validatorIds.map((validatorAgentId, i) => ({
-        kind: "result" as const,
-        status: "completed" as const,
-        requestedRoleId: must(roleIds[i], "pass role"),
-        requestedRoleSlug: must(roleNames[i], "pass role"),
-        purpose: "fresh" as const,
-        isReverification: false,
-        requesterKind: "system" as const,
-        validatorAgentId,
-        result: "fail",
-      })),
-    });
-    for (const [i, pass] of prior.passes.entries()) {
-      const finding = await seedValidationFinding(h.db, fixture.scaffold, {
-        validationId: pass.id,
-        attemptId: result.attemptId,
-        title: `Earlier ${String(i + 1)}`,
-      });
-      findingIds.push(finding.findingId);
+    if (!opts.round) {
+      const result = await seedSubmittedResultV2(h.db, taskId);
+      return { fixture, resultId: result.resultId, attemptId: result.attemptId };
     }
-    // Each pass runs on its own live validator.
-    for (const [i, pass] of opened.validations.entries()) {
-      const validatorAgentId = must(validatorIds[i], "pass validator");
-      const [validator] = await h.db
-        .select({ executionGeneration: agents.executionGeneration })
-        .from(agents)
-        .where(eq(agents.id, validatorAgentId));
-      await h.db
-        .update(validations)
-        .set({
+
+    const f: AcceptFixture = { fixture, resultId: "", attemptId: "" };
+    // Live validation intentionally delays the review-ready notification.
+    // Open it after the required pre-action drain so this run owns that demand.
+    f.beforeMeasure = async () => {
+      const result = await seedSubmittedResultV2(h.db, taskId);
+      f.resultId = result.resultId;
+      f.attemptId = result.attemptId;
+      const opened = await openRound(h.db, {
+        target: { kind: "result", taskId, resultId: result.resultId, attemptId: result.attemptId },
+        requester: { kind: "system", validatorOwnerTaskId: taskId },
+        passes: Array.from({ length: Math.max(sets, 1) }, (_, i) => ({
+          assignment: `Review the Result ${String(i + 1)}`,
+          ...(sets > 0 ? { roleSlug: must(roleNames[i], "pass role") } : {}),
+        })),
+      });
+      f.roundId = opened.roundId;
+      if (sets === 0) return;
+      // `accept-sets-N`: a settled earlier round left one open finding per
+      // validator, seeded after the live round opens so the live validators
+      // are still never-reviewed and take its passes. The acceptance's
+      // target-wide cancellation closes them with the live round's findings.
+      const findingIds: string[] = [];
+      const prior = await seedValidationRound(h.db, fixture.scaffold, {
+        target: { targetKind: "result", resultId: result.resultId, attemptId: result.attemptId },
+        status: "settled",
+        noticeSentAt: new Date(),
+        passes: validatorIds.map((validatorAgentId, i) => ({
+          kind: "result" as const,
+          status: "completed" as const,
+          requestedRoleId: must(roleIds[i], "pass role"),
+          requestedRoleSlug: must(roleNames[i], "pass role"),
+          purpose: "fresh" as const,
+          isReverification: false,
+          requesterKind: "system" as const,
           validatorAgentId,
-          validatorExecutionGeneration: must(validator, "validator row").executionGeneration,
-          status: "running",
-        })
-        .where(eq(validations.id, pass.validationId));
-      for (let k = 0; k < 2; k++) {
-        const finding = await seedPendingDecisionFinding(h.db, fixture.scaffold, {
-          validationId: pass.validationId,
-          validatorAgentId,
-          proposal: `Change ${String(i + 1)}.${String(k + 1)}`,
+          result: "fail",
+        })),
+      });
+      for (const [i, pass] of prior.passes.entries()) {
+        const finding = await seedValidationFinding(h.db, fixture.scaffold, {
+          validationId: pass.id,
+          attemptId: result.attemptId,
+          title: `Earlier ${String(i + 1)}`,
         });
         findingIds.push(finding.findingId);
       }
-    }
-    // Queued after the pre-measurement drain, which would deliver them.
-    const beforeMeasure = async () => {
+      // Each pass runs on its own live validator.
+      for (const [i, pass] of opened.validations.entries()) {
+        const validatorAgentId = must(validatorIds[i], "pass validator");
+        const [validator] = await h.db
+          .select({ executionGeneration: agents.executionGeneration })
+          .from(agents)
+          .where(eq(agents.id, validatorAgentId));
+        await h.db
+          .update(validations)
+          .set({
+            validatorAgentId,
+            validatorExecutionGeneration: must(validator, "validator row").executionGeneration,
+            status: "running",
+          })
+          .where(eq(validations.id, pass.validationId));
+        for (let k = 0; k < 2; k++) {
+          const finding = await seedPendingDecisionFinding(h.db, fixture.scaffold, {
+            validationId: pass.validationId,
+            validatorAgentId,
+            proposal: `Change ${String(i + 1)}.${String(k + 1)}`,
+          });
+          findingIds.push(finding.findingId);
+        }
+      }
+      f.findingId = findingIds[0];
+      f.findingIds = findingIds;
       const now = await h.dbNow();
       await h.db.insert(pendingAgentInputs).values(
         Array.from({ length: sets }, (_, i) => ({
@@ -1610,24 +1678,21 @@ describePostgres("product SQL budgets", () => {
         })),
       );
     };
-    return {
-      beforeMeasure,
-      fixture,
-      resultId: result.resultId,
-      attemptId: result.attemptId,
-      roundId: opened.roundId,
-      findingId: findingIds[0],
-      findingIds,
-    };
+    return f;
   }
 
-  async function reviewResult(
+  function reviewResult(
     f: AcceptFixture,
     decision: "accept" | "accept_and_merge",
     commandId: string,
   ) {
     const s = f.fixture.scaffold;
-    const { action } = await actionCredentials(h.db, s.taskId, "accept_deliverable", commandId);
+    let action: Awaited<ReturnType<typeof actionCredentials>>["action"] | undefined;
+    const prepare = f.beforeMeasure;
+    f.beforeMeasure = async () => {
+      await prepare?.();
+      ({ action } = await actionCredentials(h.db, s.taskId, "accept_deliverable", commandId));
+    };
     return () =>
       trpc(f.fixture, (caller) =>
         caller.task.reviewResult({
@@ -1638,7 +1703,7 @@ describePostgres("product SQL budgets", () => {
           commandId,
           decision,
           ...(f.publicationId ? { resultPublicationId: f.publicationId } : {}),
-          action,
+          action: must(action, "rendered acceptance action"),
         }),
       );
   }
@@ -1863,6 +1928,28 @@ describePostgres("product SQL budgets", () => {
       );
       return { queries, checkouts };
     };
+    const reviewNotice = async () => {
+      const taskId = f.fixture.scaffold.taskId;
+      const [row] = await h.observer
+        .select({
+          dueAt: tasks.reviewNotifyDueAt,
+          token: tasks.reviewNotifyClaimToken,
+          notifiedAt: tasks.ciGreenNotifiedAt,
+          roundStatus: validationRounds.status,
+          roundNoticeSentAt: validationRounds.noticeSentAt,
+        })
+        .from(tasks)
+        .innerJoin(
+          validationRounds,
+          and(
+            eq(validationRounds.taskId, tasks.id),
+            eq(validationRounds.id, must(f.roundId, "the live validation round")),
+            eq(validationRounds.attemptId, f.attemptId),
+          ),
+        )
+        .where(eq(tasks.id, taskId));
+      return must(row, "notice for the exact task and validation round");
+    };
     const {
       m,
       response,
@@ -1872,7 +1959,57 @@ describePostgres("product SQL budgets", () => {
       run,
       fixture: f.fixture,
       scope: { ...h.scopeOf(f.fixture), ...dreamTurn(f), exactRuntimeSignals: true },
-      before: f.beforeMeasure,
+      before: async (opening) => {
+        await f.beforeMeasure?.();
+        if (f.roundId) {
+          const roundId = f.roundId;
+          const assignments = () =>
+            h.observer
+              .select({
+                agentId: pendingAgentInputs.targetAgentId,
+                attemptId: pendingAgentInputs.deliveryAttemptId,
+              })
+              .from(pendingAgentInputs)
+              .innerJoin(
+                validations,
+                and(
+                  eq(validations.taskId, pendingAgentInputs.taskId),
+                  eq(validations.roundId, roundId),
+                  eq(validations.assignmentTodoId, pendingAgentInputs.refId),
+                  eq(validations.validatorAgentId, pendingAgentInputs.targetAgentId),
+                ),
+              )
+              .where(eq(pendingAgentInputs.kind, "question"));
+          // Finish the fixture's exact assignment handoffs, not a catalog lap:
+          // the still-pending review notification belongs to measured acceptance.
+          for (const agentId of new Set((await assignments()).map((row) => row.agentId))) {
+            await dispatchPendingInputsForAgent(h.db, agentId);
+          }
+          await h.waitForRuntimeSignals();
+          await h.settle(opening.scope.sockets);
+          const initial = await assignments();
+          expect(initial.length).toBeGreaterThan(0);
+          expect(
+            h
+              .runFrames(opening)
+              .filter((frame) => frame.type === "SendInput")
+              .map((frame) => `${frame.agentId ?? ""}:${frame.deliveryAttemptId ?? ""}`)
+              .sort(),
+          ).toEqual(
+            initial
+              .map((row) => `${String(row.agentId)}:${must(row.attemptId, "assignment delivered")}`)
+              .sort(),
+          );
+          opening.framesBefore = h.frames.length;
+          expect(await reviewNotice()).toMatchObject({
+            dueAt: expect.any(Date) as unknown,
+            token: null,
+            notifiedAt: null,
+            roundStatus: "running",
+            roundNoticeSentAt: null,
+          });
+        }
+      },
       extra: (): Record<string, SqlSlice> => (f.memories ? { memoryApply: memoryApply() } : {}),
       invoke: () => {
         from = sqlMark(h.trace);
@@ -1889,6 +2026,15 @@ describePostgres("product SQL budgets", () => {
           settled,
         }),
     });
+    if (f.roundId) {
+      expect(await reviewNotice()).toMatchObject({
+        dueAt: null,
+        token: null,
+        notifiedAt: null,
+        roundStatus: "cancelled",
+        roundNoticeSentAt: expect.any(Date) as unknown,
+      });
+    }
     // The frame must land inside the exact owner's socket authority transaction.
     const stops = h
       .runFrames(measured)
@@ -2669,7 +2815,7 @@ describePostgres("product SQL budgets", () => {
     for (const recycleOrder of ["ack-first", "exit-first-once"] as const) {
       const f = await plainAcceptFixture({ round: true, sets: 3 });
       f.fixture.peer.validatorRecycleOrder = recycleOrder;
-      const invoke = await reviewResult(f, "accept", ulid());
+      const invoke = reviewResult(f, "accept", ulid());
       const { m } = await acceptRun("accept-sets-3", "warm", f, invoke, "ack-first");
       assertBudgets(m, { teardown: true });
       assertTerminalPauseAuthority(m);
@@ -2701,11 +2847,12 @@ describePostgres("product SQL budgets", () => {
         // Status-refresh discovery shares the task-lock checkout.
         // Exact prior-exit, retirement-witness and pass-capture reads: +3 in teardown.
         // The close retires the task's ambiguous runtime inputs: +1 statement.
-        statements: 1171,
+        // Direct Accept binds under the exact task lock and projects the round per discovery.
+        statements: 1163,
         transactions: 97,
         savepoints: 19,
         releases: 19,
-        checkouts: 319,
+        checkouts: 318,
       });
       finals.push(unscopedPublicationFinals(m).length);
     }
@@ -2720,7 +2867,7 @@ describePostgres("product SQL budgets", () => {
       // Isolate coordinator teardown ordering from the independently covered
       // validator recycle confirmation race and its publication finalization.
       f.fixture.peer.validatorRecycleOrder = "ack-first";
-      const invoke = await reviewResult(f, "accept", ulid());
+      const invoke = reviewResult(f, "accept", ulid());
       const { m } = await acceptRun("accept-sets-3", "warm", f, invoke, order);
       const audit = process.env.UNC_SQL_BUDGET_AUDIT;
       if (audit)
@@ -2750,11 +2897,12 @@ describePostgres("product SQL budgets", () => {
         // Status-refresh discovery shares the task-lock checkout in either order.
         // Exact prior-exit, retirement-witness and pass-capture reads: +3 in teardown.
         // The close retires the task's ambiguous runtime inputs: +1 statement.
-        statements: order === "ack-first" ? 1171 : 1175,
+        // Direct Accept binds under its exact task lock in either stop order.
+        statements: order === "ack-first" ? 1163 : 1167,
         transactions: 97,
         savepoints: 19,
         releases: 19,
-        checkouts: 319,
+        checkouts: 318,
       });
       expect(sqlCounts(due.queries, due.checkouts)).toMatchObject({
         // One required postcommit slot wake adds 4 statements / 1 transaction,
@@ -2781,40 +2929,43 @@ describePostgres("product SQL budgets", () => {
   );
 
   it.each([
-    ["accept", "ack-first"],
-    ["accept", "exit-first"],
-    ["accept-merge", "ack-first"],
-    ["accept-merge", "exit-first"],
+    ["accept", "ack-first", "cold/warm", ["cold", "warm"]],
+    ["accept", "exit-first", "cold/warm", ["cold", "warm"]],
+    ...(["ack-first", "exit-first"] as const).flatMap((order) =>
+      (["cold", "warm"] as const).map((run) => ["accept-merge", order, run, [run]] as const),
+    ),
   ] as const)(
-    "socket validator recycle %s / %s converges with one publication and exact closed costs",
-    async (flow, order) => {
-      for (const run of ["cold", "warm"] as const) {
+    "socket validator recycle %s / %s / %s converges with one publication and exact closed costs",
+    async (flow, order, _runName, runs) => {
+      for (const run of runs) {
         const f =
           flow === "accept-merge"
             ? await heavyAcceptFixture()
             : await plainAcceptFixture({ round: true });
         f.fixture.peer.validatorRecycleOrder = order;
-        const invoke = await reviewResult(
+        const invoke = reviewResult(
           f,
           flow === "accept-merge" ? "accept_and_merge" : "accept",
           ulid(),
         );
-        const { m } = await acceptRun(flow, run, f, invoke);
+        const { m, response } = await acceptRun(flow, run, f, invoke);
+        const merging = flow === "accept-merge";
         const audit = process.env.UNC_SQL_BUDGET_AUDIT;
         if (audit)
           writeFileSync(
             `${audit}.validator-${order}.${flow}.${run}.json`,
             readFileSync(`${audit}.${flow}.${run}.json`),
           );
-        assertBudgets(m, { teardown: true });
+        if (!merging) assertBudgets(m, { teardown: true });
         const total = must(m.buckets.total, "recycle closed total");
         const due = must(m.buckets.due, "recycle due");
         // Empty integration-change-event and runtime-effect inventory polls are
         // counted independently as idle overhead, not as acceptance work.
         const idle = must(m.buckets.idle, "recycle idle polls");
-        const cutover = idle.queries.filter((q) => q.label === "idle:github-app-cutover-consumer");
-        // An idle cutover tick is its claim select alone: no transaction.
-        const ticks = cutover.length;
+        const changeLabel = "idle:remote-hook-change-consumer";
+        const changes = idle.queries.filter((q) => q.label === changeLabel);
+        // An idle change-consumer tick is its discovery select alone: no transaction.
+        const ticks = changes.length;
         expect(ticks).toBeGreaterThanOrEqual(1);
         // The harness admits at most twelve deadline frontiers, one poll per job.
         expect(ticks).toBeLessThanOrEqual(12);
@@ -2833,8 +2984,8 @@ describePostgres("product SQL budgets", () => {
         });
         expect(
           sqlCounts(
-            cutover,
-            idle.checkouts.filter((c) => c.label === "idle:github-app-cutover-consumer"),
+            changes,
+            idle.checkouts.filter((c) => c.label === changeLabel),
           ),
         ).toMatchObject({
           statements: ticks,
@@ -2845,24 +2996,12 @@ describePostgres("product SQL budgets", () => {
         // in either order, without a recycle confirmation or card publication.
         // Notification snapshots skip unchanged mutations; retained state signals
         // reuse their locked owner facts. Refresh discovery shares its lock query.
-        const merging = flow === "accept-merge";
         const cold = run === "cold";
-        expect(sqlCounts(total.queries, total.checkouts)).toMatchObject({
-          // Three owner-locked loss-decision reads on the ordinary coordinator exit.
-          // The close retires the task's ambiguous runtime inputs: +1 statement.
-          // The merge's memory graph refresh scans the project for short chunks
-          // in its own statement: +1 statement and checkout.
-          statements: merging ? (cold ? 1354 : 1347) : cold ? 884 : 877,
-          transactions: merging ? (cold ? 112 : 111) : cold ? 74 : 73,
-          checkouts: merging ? (cold ? 344 : 342) : cold ? 245 : 243,
-          savepoints: merging ? 12 : 11,
-          releases: merging ? 12 : 11,
-          rollbacks: 0,
-        });
         expect(sqlCounts(due.queries, due.checkouts)).toMatchObject({
-          statements: merging ? 550 : 328,
-          transactions: merging ? 58 : 39,
-          checkouts: merging ? 134 : 101,
+          // Direct cancellation retires the round's unleased obsolete-repair demand.
+          statements: merging ? 539 : 328,
+          transactions: merging ? 56 : 39,
+          checkouts: merging ? 130 : 101,
           savepoints: merging ? 5 : 4,
           releases: merging ? 5 : 4,
           rollbacks: 0,
@@ -2961,9 +3100,40 @@ describePostgres("product SQL budgets", () => {
           { state: "succeeded", lastError: null },
           { state: "succeeded", lastError: null },
         ]);
+        expect(response).toMatchObject({
+          commandOutcome: {
+            replayed: false,
+            state: expect.stringMatching(/^accepted/) as unknown,
+          },
+        });
+        expect(await acceptanceState(f)).toMatchObject({
+          ...ACCEPTED,
+          ...RESOLVED_NOTICE,
+          ...(merging ? { merge_command: "committed" } : {}),
+        });
+        const merge = merging ? must(f.merge, "provider merge") : undefined;
+        if (merge) expect(merge).toHaveBeenCalledTimes(1);
+        const replay = await acceptReplay(flow, f, invoke, [f.fixture.scaffold.taskId]);
+        expect(replay.response).toMatchObject({ commandOutcome: { replayed: true } });
+        expect(replay.after, "replay created nothing").toEqual(replay.counts);
+        if (merge) expect(merge, "replay did not merge again").toHaveBeenCalledTimes(1);
+        assertBudgets(replay.m);
         console.log(
           `VALIDATOR_ORDER_PROOF ${JSON.stringify({ flow, run, order, total: sqlCounts(total.queries, total.checkouts), due: sqlCounts(due.queries, due.checkouts), actions })}`,
         );
+        if (merging) assertBudgets(m, { teardown: true });
+        expect(sqlCounts(total.queries, total.checkouts)).toMatchObject({
+          // Three owner-locked loss-decision reads on the ordinary coordinator exit.
+          // The close retires the task's ambiguous runtime inputs: +1 statement.
+          // The merge's memory graph refresh scans the project for short chunks
+          // in its own statement: +1 statement and checkout.
+          statements: merging ? (cold ? 1341 : 1334) : cold ? 876 : 869,
+          transactions: merging ? (cold ? 110 : 109) : cold ? 74 : 73,
+          checkouts: merging ? (cold ? 336 : 334) : cold ? 244 : 242,
+          savepoints: merging ? 12 : 11,
+          releases: merging ? 12 : 11,
+          rollbacks: 0,
+        });
       }
     },
     180_000,
@@ -3046,7 +3216,7 @@ describePostgres("product SQL budgets", () => {
     async (flow, c) => {
       for (const run of c.runs ?? (["cold", "warm"] as const)) {
         const f = await c.fixture();
-        const invoke = await reviewResult(f, c.decision, ulid());
+        const invoke = reviewResult(f, c.decision, ulid());
         const { m, response } = await acceptRun(flow, run, f, invoke);
         expect(response).toMatchObject({
           commandOutcome: { replayed: false, state: expect.stringMatching(/^accepted/) as unknown },
@@ -3094,6 +3264,11 @@ describePostgres("product SQL budgets", () => {
       verifiedGit: true,
       beforeConnect: async (scaffold, runtimeId) => {
         childId = ulid();
+        const [owner] = await h.db
+          .select({ remoteId: tasks.remoteId, baseBranch: tasks.baseBranch })
+          .from(tasks)
+          .where(eq(tasks.id, scaffold.taskId));
+        if (!owner?.remoteId || !owner.baseBranch) throw new Error("Missing goalie repository pin");
         await createTaskWithLifecycle(h.db, {
           task: withTaskExecutionPolicy({
             id: childId,
@@ -3107,6 +3282,8 @@ describePostgres("product SQL budgets", () => {
             parentTaskId: scaffold.taskId,
             relatedTaskId: scaffold.taskId,
             runtimeId,
+            remoteId: owner.remoteId,
+            baseBranch: owner.baseBranch,
             slug: `c-${childId.slice(-8).toLowerCase()}`,
             title: "Goal child",
             content: "Finish the child",
@@ -3299,6 +3476,48 @@ describePostgres("product SQL budgets", () => {
     }
   }, 300_000);
 
+  it.each(["missing", "wrong repository"] as const)(
+    "goalie accept rejects a %s pin without sending InspectGitMerge",
+    async (kind) => {
+      const g = await goalieAcceptFixture();
+      const s = g.fixture.scaffold;
+      g.fixture.peer.freezeStopAgentId = g.childCoordinatorId;
+      await h.openRun(h.scopeOf(g.fixture, [g.childId]));
+      const remote =
+        kind === "wrong repository"
+          ? await attachFixtureRepository(
+              h.db,
+              { accountId: s.accountId, projectId: s.projectId },
+              {
+                repoUrl: "https://github.com/o/other",
+                forgeRepoId: "999",
+                name: "other",
+              },
+            )
+          : null;
+      await h.db
+        .update(tasks)
+        .set({ remoteId: remote?.id ?? null, baseBranch: remote?.defaultBranch ?? null })
+        .where(eq(tasks.id, s.taskId));
+      const response = await h.callMcpTool(g.token, "accept", { ref: g.attemptRef }, ulid());
+      expect(response.result).toMatchObject({
+        isError: true,
+        content: [
+          {
+            text: expect.stringContaining(
+              "goal worktree repository pin could not be verified",
+            ) as unknown,
+          },
+        ],
+      });
+      const types = g.fixture.peer.commands.map((command) => command.type);
+      expect(types).toContain("WorktreeStatus");
+      expect(types).not.toContain("InspectGitMerge");
+      expect(await goalieState(g)).toMatchObject({ result: "open", attempt: "submitted" });
+      await h.openRun(h.scopeOf(g.fixture, [g.childId]));
+    },
+  );
+
   it("goalie accept replays durable acceptance after a pre-journal process restart", async () => {
     const g = await goalieAcceptFixture();
     const requestId = `goalie-restart-${ulid()}`;
@@ -3312,21 +3531,48 @@ describePostgres("product SQL budgets", () => {
     const bridge = createServer((request, response) => {
       void (async () => {
         try {
-          const serialized = JSON.parse((await buffer(request)).toString()) as Parameters<
-            typeof sendRuntimeCommand
-          >;
-          const args = serialized.map((value) => value ?? undefined) as Parameters<
-            typeof sendRuntimeCommand
-          >;
-          const authority = args[3];
-          if (authority)
-            args[3] = sessionAuthority(
-              authority.runtimeId,
-              authority.connectionId,
-              authority.activeConnectionSeq,
+          const relay = JSON.parse((await buffer(request)).toString()) as Omit<
+            RuntimeRelayRequest,
+            "beforeDispatch" | "dispatchFence"
+          > & { before?: DispatchPolicy; fence?: DispatchPolicy };
+          const owner =
+            relay.authority ??
+            must(
+              localRuntimePresence().find((presence) => presence.runtimeId === relay.runtimeId),
+              "relay session",
             );
-          commands.push(args[1].type);
-          const ack = await sendRuntimeCommand(...args);
+          const authority = sessionAuthority(
+            owner.runtimeId,
+            owner.connectionId,
+            owner.activeConnectionSeq,
+          );
+          const context = { db: h.db, authority, command: relay.message.command };
+          const { before, fence } = relay;
+          if (before) validateDispatchPolicy(before);
+          if (fence) validateDispatchPolicy(fence);
+          if (relay.message.command.type === "InspectGitMerge")
+            expect(fence?.kind).toBe("repo-runtime");
+          commands.push(relay.message.command.type);
+          const ack = await sendCommandWithAckLocal(
+            relay.runtimeId,
+            relay.message,
+            relay.timeoutMs,
+            relay.requiredCapabilities,
+            authority,
+            before
+              ? async () => {
+                  await executeDispatchPolicy(context, before);
+                }
+              : undefined,
+            fence
+              ? Object.assign(
+                  async (dispatch: () => void) => {
+                    await executeDispatchPolicy(context, fence, dispatch);
+                  },
+                  { policy: fence },
+                )
+              : undefined,
+          );
           response.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(ack));
         } catch (error) {
           response.writeHead(500).end(String(error));
@@ -3423,6 +3669,7 @@ describePostgres("product SQL budgets", () => {
       const first = await runWithRuntimeOwner(true);
       expect(first.code, first.output).not.toBe(0);
       expect(first.output).toContain("Worker exited unexpectedly");
+      expect(commands).toContain("InspectGitMerge");
       // This observer is independent of both dead/request processes.
       expect(await goalieState(g)).toMatchObject(ACCEPTED);
       const ids = [g.fixture.scaffold.taskId, g.childId];
@@ -3662,6 +3909,7 @@ describePostgres("product SQL budgets", () => {
     expected: Record<string, unknown>;
     /** The run's own runtime command (default: the SendInput of the one input it created). */
     frame?: (run: OpenRun) => SqlMark;
+    startPin?: { remoteId: string; baseBranch: string };
   }
 
   async function approvePlanFixture(): Promise<MutationFixture> {
@@ -3702,6 +3950,50 @@ describePostgres("product SQL budgets", () => {
     };
   }
 
+  it.each(["ask-agent", "assign", "approve-plan"] as const)(
+    "%s settles without waking the registered staged inbox timer",
+    async (flow) => {
+      const approval = flow === "approve-plan" ? await approvePlanFixture() : undefined;
+      const fixture =
+        approval?.fixture ?? (await h.createLiveTask(await freshAccount(), { liveWorker: true }));
+      const s = fixture.scaffold;
+      const kind = flow === "approve-plan" ? "plan_verdict" : TODO_KINDS[flow];
+      const invoke = async () => {
+        if (approval) {
+          await (
+            await approval.request(ulid())
+          )();
+        } else if (flow !== "approve-plan") {
+          const token = await h.mcpToken(s, s.coordinator, "coordinator");
+          const result = await h.callMcpTool(
+            token,
+            MCP_TOOLS[flow],
+            { agent_id: must(s.worker, "worker").wireName, content: "Check the migration." },
+            `${flow}-${ulid()}`,
+          );
+          expect(result.result).toMatchObject(mcpCreated(1));
+        }
+      };
+      const run = await h.openRun(approval?.scope ?? h.scopeOf(fixture));
+      const before = await inputIds(run.scope.taskIds);
+      await h.withReplicaPort(() =>
+        h.observeStagedDelivery(async (worker) => {
+          await expectIndependentStagedDelivery(worker, async () => {
+            await invoke();
+            await h.settle(run.scope.sockets);
+            await h.waitForRuntimeSignals();
+            await ownSendInput(run, before, flow);
+            const [input] = await newInputs(run.scope.taskIds, before);
+            expect(input).toMatchObject({ kind, integrationDeliveryId: null });
+            if (approval) expect(await mutationState(approval)).toMatchObject(approval.expected);
+          });
+          console.info("LIVE_STAGED_INBOX", flow, JSON.stringify(worker.turns));
+        }),
+      );
+      await h.openRun(run.scope);
+    },
+  );
+
   async function answerQuestionFixture(): Promise<MutationFixture> {
     const fixture = await h.createLiveTask(await freshAccount());
     const s = fixture.scaffold;
@@ -3737,43 +4029,107 @@ describePostgres("product SQL budgets", () => {
     };
   }
 
+  let nextStartInstallation = 870;
+
   /** A second, never-started task in a live fixture's project: its first start spawns the coordinator. */
   async function startTaskFixture(
     unrelatedOwners = 0,
     withRepositoryId = true,
+    competitors: ("retained-app" | "unrelated-pat")[] = [],
   ): Promise<MutationFixture> {
-    const fixture = await h.createLiveTask(await freshAccount());
-    if (withRepositoryId) {
-      // The same code Start requires the repository's immutable identity.
-      await h.db
-        .update(projects)
-        .set({ forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId })
-        .where(eq(projects.id, fixture.scaffold.projectId));
+    const fixture = await h.createLiveTask(await freshAccount(), {
+      extraCapabilities: [
+        ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+        PINNED_START_BRANCH_CHECK_CAPABILITY,
+      ],
+    });
+    const s = fixture.scaffold;
+    if (competitors.includes("retained-app")) {
+      const previousE2E = process.env.E2E_DB;
+      vi.stubEnv("E2E_DB", "postgres");
+      try {
+        await seedGithubAppInstallationFixture(h.db, s.userId, {
+          accountId: s.accountId,
+          installationId: nextStartInstallation++,
+          targetLogin: "unrelated",
+          targetType: "User",
+          repositorySelection: "selected",
+          repositories: [{ fullName: "unrelated/remote", repoId: "870" }],
+          state: "uninstalled",
+          pushReady: true,
+        });
+      } finally {
+        vi.stubEnv("E2E_DB", previousE2E);
+      }
     }
+    if (competitors.includes("unrelated-pat"))
+      await h.db.transaction(async (tx) => {
+        await lockAccountDeletionAuthority(tx, s.accountId);
+        await lockGitCoverageChange(tx, s.accountId);
+        await seedTestGitPat(tx, {
+          accountId: s.accountId,
+          gitProvider: "github",
+          origin: "https://github.com",
+          repositories: [
+            {
+              repoUrl: "https://github.com/unrelated/remote",
+              repoUrlKey: "github.com/unrelated/remote",
+              forgeRepoId: "870",
+            },
+          ],
+        });
+      });
+    const [existingOwner] = await h.db
+      .select({ remoteId: tasks.remoteId, baseBranch: tasks.baseBranch })
+      .from(tasks)
+      .where(eq(tasks.id, s.taskId));
+    const owner = must(existingOwner, "live fixture owner");
+    const pin = {
+      remoteId: must(owner.remoteId, "saved start remote"),
+      baseBranch: must(owner.baseBranch, "saved start base"),
+    };
     fixture.peer.responders.set("ProviderOp", {
-      ackResult: (command) => {
+      ackResult: (wire) => {
+        const command = runtimeCommandBodySchema.parse(wire);
+        if (command.type !== "ProviderOp") throw new Error("expected a provider command");
         expect(command).toMatchObject({
           repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
           provider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
-          op: { type: "probe" },
         });
-        return {
-          ok: true,
-          value: {
-            gitProvider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
-            repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
-            defaultBranch: "main",
-          },
-        };
+        switch (command.op.type) {
+          case "checkStartBranch":
+            expect(command.op).toMatchObject({
+              branch: pin.baseBranch,
+              expectedRepositoryId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+            });
+            return {
+              ok: true,
+              value: {
+                signing: { ok: true, value: { requiresSignedCommits: false } },
+                existence: { ok: true, value: { exists: true } },
+              },
+            };
+          case "probe":
+            return {
+              ok: true,
+              value: {
+                gitProvider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+                repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+                defaultBranch: pin.baseBranch,
+              },
+            };
+          default:
+            throw new Error(`Unexpected Start provider operation: ${command.op.type}`);
+        }
       },
     });
-    const s = fixture.scaffold;
     const unrelatedTaskIds: string[] = [];
     for (let index = 0; index < unrelatedOwners; index++) {
       const id = ulid();
       unrelatedTaskIds.push(id);
       await createTaskWithLifecycle(h.db, {
         task: withTaskExecutionPolicy({
+          ...pin,
           id,
           projectId: s.projectId,
           number: s.taskNumber + 2 + index,
@@ -3807,6 +4163,7 @@ describePostgres("product SQL budgets", () => {
     const taskId = ulid();
     await createTaskWithLifecycle(h.db, {
       task: withTaskExecutionPolicy({
+        ...pin,
         id: taskId,
         projectId: s.projectId,
         number: s.taskNumber + 1,
@@ -3823,6 +4180,13 @@ describePostgres("product SQL budgets", () => {
       ingress: "browser",
       receipt: { scope: "project", scopeId: s.projectId },
     });
+    if (!withRepositoryId) {
+      // Converted unavailable evidence keeps the saved task pin but cannot authorize Start.
+      await h.db
+        .update(projectGitRemotes)
+        .set({ state: "quarantined", isDefault: false, forgeRepoId: null })
+        .where(eq(projectGitRemotes.id, pin.remoteId));
+    }
     const ui = await h.openBrowserSocket(`/ws/ui?taskId=${taskId}`, fixture.cookie);
     return {
       fixture,
@@ -3832,6 +4196,7 @@ describePostgres("product SQL budgets", () => {
         sockets: [ui.ws, fixture.user],
       },
       taskId,
+      startPin: pin,
       // Planning started: the coordinator is spawned (the runtime's pid) and got its start notice.
       expected: {
         phase: "plan",
@@ -3844,6 +4209,11 @@ describePostgres("product SQL budgets", () => {
       },
       request: async (commandId) => {
         const { action } = await actionCredentials(h.db, taskId, "start_task", commandId);
+        const [editor] = await h.observer
+          .select({ cardChangeSeq: tasks.cardChangeSeq })
+          .from(tasks)
+          .where(eq(tasks.id, taskId));
+        const expectedCardChangeSeq = must(editor?.cardChangeSeq, "Task Setup editor version");
         return () =>
           trpc(fixture, (caller) =>
             caller.task.startTask({
@@ -3851,6 +4221,7 @@ describePostgres("product SQL budgets", () => {
               taskId,
               adapterType: "claude",
               model: "opus",
+              expectedCardChangeSeq,
               action,
               commandId,
             }),
@@ -3882,84 +4253,280 @@ describePostgres("product SQL budgets", () => {
     return must(row, "task state");
   }
 
-  /** Charge the ownership probe only on a fresh Start, inside the spawn owner.
-   * Keep the physical write between the locked authority read and its commit. */
-  function assertGitOwnershipProbe(m: Measurement, sentAt: number) {
+  async function assertGitOwnershipProbe(
+    m: Measurement,
+    f: MutationFixture,
+    probe: RuntimeFrame,
+    spawn: RuntimeFrame,
+  ): Promise<Measurement> {
     const settled = must(m.buckets.toSettled, "first-start settlement");
     const audit = process.env.UNC_FIRST_START_AUDIT;
     if (audit) writeFileSync(`${audit}.${m.run}.raw.json`, JSON.stringify(m));
-    const owner = "effect:runtime_spawn";
-    const queries = settled.queries.filter((q) => q.label === owner);
-    const writes = queries.filter((q) =>
-      q.sql.startsWith('update "task_effects" set "provider_dispatch_started_at"'),
-    );
-    expect(writes).toHaveLength(1);
-    const leaseId = must(writes[0], "provider lease").transaction;
-    expect(leaseId).not.toBeNull();
-    const lease = queries.filter((q) => q.transaction === leaseId);
-    expect(lease.some((q) => q.sql.includes("WITH dispatch_clock"))).toBe(true);
-    const gate = queries.filter(
-      (q) =>
-        q.sql.includes('from "runtime_authority_gates"') &&
-        (q.completedAt ?? Infinity) <= sentAt &&
-        queries.some(
-          (c) => c.kind === "commit" && c.transaction === q.transaction && c.issuedAt >= sentAt,
-        ),
-    );
-    expect(gate).toHaveLength(1);
-    const authority = must(gate[0], "provider send authority");
-    expect(authority.sql).toMatch(/for share/i);
-    const fence = queries.filter((q) => q.transaction === authority.transaction);
-    const start = queries.indexOf(must(lease[0], "lease begin"));
-    const end = queries.indexOf(must(fence.at(-1), "socket commit"));
-    const reads = queries.slice(start + lease.length, end + 1 - fence.length);
-    expect(reads.map((q) => q.sql)).toEqual([
-      expect.stringContaining("EXTRACT(EPOCH"),
-      expect.stringContaining('from "runtimes"'),
-      expect.stringContaining('from "account_keys"'),
-    ]);
-    const checkouts = settled.checkouts.filter((c) => c.label === owner);
-    const cuts = [lease, reads, fence].map((part) => {
-      const before = must(
-        queries[queries.indexOf(must(part[0], "probe start")) - 1],
-        "preceding query",
-      );
-      const last = must(part.at(-1), "probe end");
-      return {
-        queries: part,
-        checkouts: checkouts.filter(
-          (c) => c.issuedAt > before.issuedAt && c.issuedAt <= last.issuedAt,
-        ),
-      };
-    });
-    const costs = cuts.map(({ queries, checkouts }) => {
-      const counts = sqlCounts(queries, checkouts);
-      return [
-        counts.statements,
-        counts.transactions,
-        guardrailQueries(queries).size,
-        counts.checkouts,
-      ];
-    });
-    expect(costs).toEqual([
-      [14, 1, 0, 1],
-      [3, 0, 0, 3],
-      [12, 1, 1, 1],
-    ]);
-    const proofQueries = new Set(cuts.flatMap((cut) => cut.queries));
-    const proofCheckouts = new Set(cuts.flatMap((cut) => cut.checkouts));
-    expect(queries.slice(start, end + 1)).toEqual([...proofQueries]);
-    expect(proofCheckouts.size).toBe(5);
-    expect(sqlCounts([...proofQueries], [...proofCheckouts])).toMatchObject({
-      statements: 29,
-      transactions: 2,
-      commits: 2,
-      rollbacks: 0,
-      checkouts: 5,
+    const pin = must(f.startPin, "saved Start repository and branch");
+    expect(probe.sqlPhase).toBe("pre-tx");
+    expect(probe.command).toMatchObject({
+      repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+      provider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+      op: {
+        type: "checkStartBranch",
+        branch: pin.baseBranch,
+        expectedRepositoryId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+      },
     });
 
-    // Subtract the actual observations before existing dev categories are applied:
-    // the probe's one authority gate must not also receive ordinary guardrail credit.
+    const one = (queries: readonly SqlQuery[], pattern: RegExp, name: string, rows = 1) => {
+      const matches = queries.filter((q) => pattern.test(q.sql));
+      expect(matches, name).toHaveLength(1);
+      const query = must(matches[0], name);
+      expect(query.rowCount, name).toBe(rows);
+      return query;
+    };
+    const completed = (q: SqlQuery) => must(q.completedAt, "SQL completed");
+    const inTx = (anchor: SqlQuery) => {
+      expect(anchor.transaction, "physical transaction").not.toBeNull();
+      const queries = settled.queries.filter((q) => q.transaction === anchor.transaction);
+      const begin = must(queries[0], "transaction begin");
+      const commit = must(queries.at(-1), "transaction commit");
+      expect(begin.kind).toBe("begin");
+      expect(commit.kind).toBe("commit");
+      expect(queries.map((q) => q.label)).toEqual(queries.map(() => anchor.label));
+      return { queries, begin, commit };
+    };
+    const socketTx = (queries: readonly SqlQuery[], frame: RuntimeFrame) => {
+      const gates = queries.filter(
+        (q) =>
+          q.sql.includes('from "runtime_authority_gates"') &&
+          /for share/i.test(q.sql) &&
+          completed(q) <= frame.sentAt &&
+          settled.queries.some(
+            (c) =>
+              c.kind === "commit" && c.transaction === q.transaction && c.issuedAt >= frame.sentAt,
+          ),
+      );
+      expect(gates.length, `${frame.type}: locked socket authority`).toBeGreaterThan(0);
+      expect(new Set(gates.map((q) => q.transaction)).size).toBe(1);
+      for (const gate of gates) expect(gate.rowCount).toBe(1);
+      const tx = inTx(must(gates[0], "socket gate"));
+      expect(completed(must(tx.queries.at(-2), "last socket-fence query"))).toBeLessThanOrEqual(
+        frame.sentAt,
+      );
+      one(
+        tx.queries,
+        /join "runtime_state_stream_cursors".*"active_connection_seq"/,
+        "live session",
+      );
+      return { ...tx, gates };
+    };
+
+    const pre = settled.queries.filter((q) => q.label === "pre-tx");
+    const coverage = (queries: readonly SqlQuery[]) =>
+      queries.filter((q) => q.sql.includes("WITH targets AS") && q.rowCount === 1);
+    const revision = (queries: readonly SqlQuery[]) =>
+      one(queries, /access_revision IS DISTINCT FROM/, "unchanged access revision", 0);
+    const write = one(
+      pre,
+      /^insert into "project_branch_rules"[\s\S]*on conflict \("remote_id","branch"\) do update/,
+      "reserve exact branch rules",
+    );
+    const reserve = inTx(write);
+    expect(write.sql).toMatch(/greatest\(.*"project_branch_rules"\."checked_at" \+/);
+    expect(write.sql).toMatch(/returning to_char\("checked_at"[\s\S]*"requires_signed_commits"/);
+    expect(coverage(reserve.queries)).toHaveLength(1);
+    expect(revision(reserve.queries).issuedAt).toBeGreaterThan(completed(write));
+
+    const send = socketTx(pre, probe);
+    expect(completed(reserve.commit)).toBeLessThan(send.begin.issuedAt);
+    expect(send.gates).toHaveLength(1);
+    expect(guardrailQueries(send.queries).size).toBe(1);
+    one(
+      send.queries,
+      /from "tasks" where .*"tasks"\."id".*"project_id".*"remote_id".*"base_branch".*"runtime_id".*for share nowait/,
+      "exact task/project/remote/branch eligibility",
+    );
+    one(
+      send.queries,
+      /'connected'.*"connection_lease_at".*from "runtimes" where .*for share skip locked/,
+      "live predicate on the locked runtime",
+    );
+    for (const { queries } of [reserve, send]) {
+      const locks = one(queries, /^WITH start_pat_competitors AS MATERIALIZED/, "credential locks");
+      const target = one(
+        queries,
+        /^\s*WITH start_pat_project_owner AS MATERIALIZED/,
+        "target locks",
+      );
+      expect(target.sql).toMatch(/FROM project_git_remotes r[\s\S]*FOR SHARE NOWAIT/);
+      const fresh = must(coverage(queries)[0], "fresh locked authority");
+      expect(fresh.sql).toContain('"disjointGitDefinitions"');
+      expect(fresh.sql).toContain('"gitDefinitions"');
+      expect(locks.sql).toMatch(/ORDER BY i\.id FOR SHARE NOWAIT/);
+      expect(locks.sql).toContain("jsonb_array_length(definitions) FROM start_pat_inventory");
+      expect(completed(locks)).toBeLessThan(target.issuedAt);
+      expect(completed(target)).toBeLessThan(fresh.issuedAt);
+    }
+    one(
+      send.queries,
+      /from "account_keys" where .*"account_keys"\."account_id"/,
+      "send credential authority",
+    );
+    expect(coverage(send.queries)).toHaveLength(2);
+    revision(send.queries);
+
+    const lockCompetitors = one(
+      pre,
+      /^SELECT pg_try_advisory_lock_shared\(hashtextextended/,
+      "exclude competing definitions before the CAS snapshot",
+    );
+    const update = one(
+      pre,
+      /^WITH start_pat_account AS MATERIALIZED [\s\S]*UPDATE project_branch_rules b SET requires_signed_commits=[\s\S]*b\.remote_id=\(SELECT remote_id FROM start_pat_rule\) AND b\.project_id=[\s\S]*b\.branch=[\s\S]*b\.checked_at=\$\d+::timestamptz\s+RETURNING /,
+      "apply signing result only for the reserved stamp",
+    );
+    const unlockCompetitors = one(
+      pre,
+      /^SELECT pg_advisory_unlock_shared\(hashtextextended/,
+      "release the competitor barrier",
+    );
+    expect(update.sql).toMatch(/i\.access_revision=\$\d+ AND i\.version=\$\d+::jsonb/);
+    expect(update.sql).toMatch(/i\.provider IN \('github_app','gitlab_bot','git_pat'\)/);
+    expect(update.sql).toMatch(/ORDER BY i\.id FOR SHARE NOWAIT/);
+    expect(update.sql).toMatch(/definitions FROM start_pat_inventory\)=\$\d+::jsonb/);
+    expect(update.sql).toMatch(/FROM account_integration_projects g\s+[\s\S]*FOR SHARE NOWAIT/);
+    expect(update.sql).toMatch(
+      /FROM project_branch_rules b\s+[\s\S]*b\.checked_at=[\s\S]*FOR NO KEY UPDATE NOWAIT/,
+    );
+    const cas = [lockCompetitors, update, unlockCompetitors];
+    expect(cas.every((q) => q.transaction === null)).toBe(true);
+    expect(new Set(cas.map((q) => q.client)).size).toBe(1);
+    expect(completed(send.commit)).toBeLessThan(lockCompetitors.issuedAt);
+    expect(completed(lockCompetitors)).toBeLessThan(update.issuedAt);
+    expect(completed(update)).toBeLessThan(unlockCompetitors.issuedAt);
+    const [actor, member] = firstStartActorLockQueries(m, pre);
+    const admission = inTx(must(actor, "Start runtime actor lock"));
+    expect(actor?.rowCount).toBe(1);
+    expect(member?.rowCount).toBe(1);
+    one(admission.queries, /with "armed_start" as \(insert into "task_effects"/, "arm spawn");
+    expect(completed(unlockCompetitors)).toBeLessThan(admission.begin.issuedAt);
+    expect(completed(admission.commit)).toBeLessThan(spawn.sentAt);
+    expect(
+      await h.observer
+        .select()
+        .from(projectBranchRules)
+        .where(
+          and(
+            eq(projectBranchRules.projectId, f.fixture.scaffold.projectId),
+            eq(projectBranchRules.remoteId, pin.remoteId),
+            eq(projectBranchRules.branch, pin.baseBranch),
+          ),
+        ),
+    ).toMatchObject([
+      {
+        remoteId: pin.remoteId,
+        branch: pin.baseBranch,
+        repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
+        requiresSignedCommits: false,
+        readError: null,
+      },
+    ]);
+
+    expect(spawn.sqlPhase).toBe("effect:runtime_spawn");
+    const owner = settled.queries.filter((q) => q.label === spawn.sqlPhase);
+    const dispatch = socketTx(owner, spawn);
+    const witness = one(
+      owner,
+      /^insert into "spawn_credential_witnesses"/,
+      "persist spawn witness",
+    );
+    expect(completed(admission.commit)).toBeLessThan(inTx(witness).begin.issuedAt);
+    expect(completed(inTx(witness).commit)).toBeLessThan(dispatch.begin.issuedAt);
+    one(
+      dispatch.queries,
+      /from "task_effects" where "task_effects"\."id" = \$\d+ for update/,
+      "exact spawn effect",
+    );
+    one(dispatch.queries, /from "spawn_credential_witnesses".*for share/, "exact spawn witness");
+    expect(
+      owner.some((q) =>
+        q.sql.startsWith('update "task_effects" set "provider_dispatch_started_at"'),
+      ),
+    ).toBe(false);
+
+    const command = runtimeCommandBodySchema.parse(spawn.command);
+    if (command.type !== "SpawnAgent") throw new Error("expected SpawnAgent");
+    expect(command.taskId).toBe(f.taskId);
+    expect(command.gitConfig).toMatchObject(FIXTURE_GIT_ROUTE);
+    const wire = f.fixture.peer.commands.filter(
+      (c) => c.type === "SpawnAgent" && c.command.agentId === command.agentId,
+    );
+    expect(wire).toHaveLength(1);
+    const commandId = must(wire[0], "received SpawnAgent").commandId;
+    expect(
+      await h.observer
+        .select({
+          witness: spawnCredentialWitnesses,
+          effect: { effectKind: taskEffects.effectKind, state: taskEffects.state },
+        })
+        .from(spawnCredentialWitnesses)
+        .innerJoin(taskEffects, eq(taskEffects.id, spawnCredentialWitnesses.effectId))
+        .where(eq(spawnCredentialWitnesses.commandId, commandId)),
+    ).toMatchObject([
+      {
+        witness: {
+          rootCommandId: commandId,
+          taskId: f.taskId,
+          agentId: Number(command.agentId),
+          runtimeId: f.fixture.runtime.runtimeId,
+          generation: command.executionGeneration,
+          incarnation: command.spawnIncarnationId,
+          reissued: false,
+          kind: "start",
+        },
+        effect: { effectKind: "runtime_spawn", state: "succeeded" },
+      },
+    ]);
+
+    const reads = pre.filter(
+      (q) => q.issuedAt > completed(reserve.commit) && q.issuedAt < send.begin.issuedAt,
+    );
+    expect(reads.map((q) => q.sql)).toEqual([
+      expect.stringContaining('from "runtimes"'),
+      expect.stringContaining("WITH targets AS"),
+      expect.stringContaining('from "account_keys"'),
+      expect.stringContaining('from "account_keys"'),
+    ]);
+    expect(reads.every((q) => q.transaction === null)).toBe(true);
+    const checkouts = settled.checkouts.filter((c) => c.label === "pre-tx");
+    const cuts = Object.fromEntries(
+      Object.entries({
+        reserve: reserve.queries,
+        credentialReads: reads,
+        send: send.queries,
+        cas,
+      }).map(([name, queries]) => {
+        const first = pre.indexOf(must(queries[0], name));
+        const previous = must(pre[first - 1], "preceding pre-admission query");
+        const last = must(queries.at(-1), "last pre-admission query");
+        return [
+          name,
+          {
+            queries,
+            checkouts: checkouts.filter(
+              (c) => c.issuedAt > completed(previous) && c.issuedAt <= last.issuedAt,
+            ),
+          },
+        ];
+      }),
+    );
+    const proofQueries = new Set(Object.values(cuts).flatMap((cut) => cut.queries));
+    const proofCheckouts = new Set(Object.values(cuts).flatMap((cut) => cut.checkouts));
+    expect(pre.slice(pre.indexOf(reserve.begin), pre.indexOf(unlockCompetitors) + 1)).toEqual([
+      ...proofQueries,
+    ]);
+    const probeCost = sqlCounts([...proofQueries], [...proofCheckouts]);
+
+    // The operation and the rest of Start each keep their own strict gate.
+    // Charge every observation once; a gate in the branch check earns no
+    // ordinary Start guardrail credit.
     const buckets = Object.fromEntries(
       Object.entries(m.buckets).map(([name, bucket]) => [
         name,
@@ -3969,21 +4536,39 @@ describePostgres("product SQL budgets", () => {
         },
       ]),
     );
-    const remaining = must(buckets.toSettled, "settled outside repository probe");
+    const total = must(buckets.total, "total outside branch check");
     console.info(
       "PRODUCT_START_GIT_PROBE",
       m.run,
       JSON.stringify({
-        cuts: costs,
-        raw: sqlCounts(settled.queries, settled.checkouts),
-        remaining: sqlCounts(remaining.queries, remaining.checkouts),
+        cuts: Object.fromEntries(
+          Object.entries(cuts).map(([name, cut]) => [name, sqlCounts(cut.queries, cut.checkouts)]),
+        ),
+        probe: probeCost,
+        raw: Object.fromEntries(
+          Object.entries(m.buckets).map(([name, bucket]) => [
+            name,
+            sqlCounts(bucket.queries, bucket.checkouts),
+          ]),
+        ),
+        remaining: Object.fromEntries(
+          Object.entries(buckets).map(([name, bucket]) => [
+            name,
+            sqlCounts(bucket.queries, bucket.checkouts),
+          ]),
+        ),
       }),
     );
-    return {
-      ...m,
-      buckets,
-      checkouts: must(buckets.total, "total outside repository probe").checkouts.length,
-    };
+    expect(probeCost.rollbacks).toBe(0);
+    // Keep reporting settlement/replay and the ordinary Start ceiling even if
+    // the separately charged pre-admission work fails its original gate.
+    expect.soft(probeCost, `${m.run}: pre-admission branch-check SQL budget`).toMatchObject({
+      statements: 29,
+      transactions: 2,
+      commits: 2,
+      checkouts: 5,
+    });
+    return { ...m, buckets, checkouts: total.checkouts.length };
   }
 
   async function mutationRun(
@@ -4016,18 +4601,25 @@ describePostgres("product SQL budgets", () => {
     });
     assertClassified(measured.m);
     if (flow !== "start-task" || run === "replay") return measured;
-    const probes = h.runFrames(measured.run).filter((frame) => frame.type === "ProviderOp");
-    expect(probes).toHaveLength(1);
+    const frames = h.runFrames(measured.run);
+    const probes = frames.filter((frame) => frame.type === "ProviderOp");
+    const spawns = frames.filter((frame) => frame.type === "SpawnAgent");
+    expect(probes, "one Start branch check").toHaveLength(1);
+    expect(spawns, "one independent SpawnAgent").toHaveLength(1);
     return {
       ...measured,
-      m: assertGitOwnershipProbe(measured.m, must(probes[0], "Git ownership check").sentAt),
+      m: await assertGitOwnershipProbe(
+        measured.m,
+        f,
+        must(probes[0], "Start branch check"),
+        must(spawns[0], "SpawnAgent"),
+      ),
     };
   }
 
   const MUTATIONS: [MutationFlow, () => Promise<MutationFixture>][] = [
     ["approve-plan", approvePlanFixture],
     ["answer-question", answerQuestionFixture],
-    ["start-task", startTaskFixture],
   ];
 
   it.each([false, true])(
@@ -4196,24 +4788,118 @@ describePostgres("product SQL budgets", () => {
     },
     300_000,
   );
+  it.each(["cold", "warm"] as const)(
+    "start-task: %s checks the pinned branch once before admission and spawn",
+    async (run) => {
+      const f = await startTaskFixture();
+      const invoke = await f.request(ulid());
+      const { m } = await mutationRun("start-task", run, f, invoke);
+      expect(await mutationState(f), `start-task/${run}: settled state`).toMatchObject(f.expected);
+      if (run === "warm") {
+        const taskIds = f.scope.taskIds;
+        const counts = await rowCounts(taskIds);
+        const replay = await measure({
+          flow: "start-task",
+          run: "replay",
+          fixture: f.fixture,
+          scope: f.scope,
+          invoke,
+          cut: responseCut,
+        });
+        expect(runCommandTypes(replay.run), "replay wrote no runtime command").toEqual([]);
+        expect(replay.response).toMatchObject({ commandOutcome: { replayed: true } });
+        expect(await rowCounts(taskIds), "replay created nothing").toEqual(counts);
+        assertBudgets(replay.m);
+      }
+      assertBudgets(m);
+    },
+    300_000,
+  );
+
+  it.each([
+    ["cold", "retained App", ["retained-app"]],
+    ["warm", "retained App", ["retained-app"]],
+    ["cold", "enabled unrelated PAT", ["unrelated-pat"]],
+    ["warm", "enabled unrelated PAT", ["unrelated-pat"]],
+    ["cold", "retained App and enabled unrelated PAT", ["retained-app", "unrelated-pat"]],
+    ["warm", "retained App and enabled unrelated PAT", ["retained-app", "unrelated-pat"]],
+  ] as const)(
+    "start-task: %s checks the pinned branch once with %s",
+    async (run, competition, competitors) => {
+      const fixture = await startTaskFixture(0, true, [...competitors]);
+      const { m } = await mutationRun("start-task", run, fixture, await fixture.request(ulid()));
+      expect(await mutationState(fixture), competition).toMatchObject(fixture.expected);
+      assertBudgets(m);
+    },
+    300_000,
+  );
+
   it("start-task: no repository identity stops Start before dispatch", async () => {
     const f = await startTaskFixture(0, false);
     const run = await h.openRun(f.scope);
     const invoke = await f.request(ulid());
     await expect(invoke()).rejects.toMatchObject({
-      message: "Spawn failed",
-      cause: {
-        cause: {
-          cause: {
-            name: "ExecutionRepoUnavailableError",
-            message: "Verified repository identity is unavailable",
-          },
-        },
-      },
+      code: "PRECONDITION_FAILED",
+      message: "Task repository or base branch is unavailable",
     });
     await h.settle(f.scope.sockets);
     expect(runCommandTypes(run)).toEqual([]);
     expect(await mutationState(f)).toMatchObject({ phase: "setup", agents: null, inputs: null });
+  });
+});
+
+describePostgres("registered Forge integration change claim", () => {
+  it("consumes all and only pending Forge integration changes", async () => {
+    const env = await createPostgresTestEnv({
+      label: "remote-hook-change-inventory",
+      schema: { kind: "app" },
+    });
+    let disposeJobs: (() => void) | undefined;
+    try {
+      const session = await env.session("worker");
+      const observer = await env.session("observer");
+      const { accountId } = await seedProjectFixture(session);
+      disposeJobs = registerSchedulerDueWorkJobs(session.db);
+      const consumedAt = new Date(0);
+      const seeded = await session.db
+        .insert(integrationChangeEvents)
+        .values(
+          (
+            [
+              { provider: "github_app" },
+              { provider: "gitlab_bot" },
+              { provider: "git_pat" },
+              { provider: "slack" },
+              { provider: "github_app", consumedAt },
+            ] as const
+          ).map((event) => ({
+            accountId,
+            integrationId: ulid(),
+            kind: "lifecycle" as const,
+            lifecycleRevision: 1,
+            ...event,
+          })),
+        )
+        .returning();
+      const ids = seeded.map(({ id }) => id);
+      await runDueWorkJobBatch(session.db, "remote-hook-change-consumer", { limit: seeded.length });
+      const observed = await observer.db
+        .select({ id: integrationChangeEvents.id, consumedAt: integrationChangeEvents.consumedAt })
+        .from(integrationChangeEvents)
+        .where(inArray(integrationChangeEvents.id, ids))
+        .orderBy(integrationChangeEvents.id);
+      expect(observed.map(({ id }) => id)).toEqual(ids);
+      for (const row of observed.slice(0, 3)) {
+        expect(row.consumedAt).toBeInstanceOf(Date);
+      }
+      expect(observed.slice(3).map((row) => row.consumedAt)).toEqual([null, consumedAt]);
+      await expect(
+        idleDueWorkPollForTests(session.db, "remote-hook-change-consumer", new Date()),
+      ).resolves.toBe(false);
+    } finally {
+      disposeJobs?.();
+      await env.destroy();
+    }
   });
 });
 

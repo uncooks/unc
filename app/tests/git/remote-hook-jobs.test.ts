@@ -317,10 +317,15 @@ describe("remote hook jobs", () => {
 
   it("isolates eligibility loss and default changes; a superseded claim cannot register", async () => {
     const { db } = instance;
+    await db
+      .update(projectGitRemotes)
+      .set({ webhookCutoverIntegrationId: "removed" })
+      .where(eq(projectGitRemotes.id, a.remoteId));
+    await db.transaction((tx) => armRemoteHookReconcile(tx, b));
     await db.insert(integrationChangeEvents).values({
       accountId: owner.accountId,
       integrationId: "removed",
-      provider: "git_pat",
+      provider: "github_app",
       kind: "removed",
       lifecycleRevision: 2,
     });
@@ -571,6 +576,86 @@ describe("remote hook jobs", () => {
     const { credentialWitness } = await remoteHookDispatch.prepare(db, a);
     return { db, pat, credentialWitness };
   }
+
+  it("keeps converted restore demand through registered expiry and reconciles only its owner", async () => {
+    const { db } = await setupVerifiedPat();
+    const { registerSchedulerDueWorkJobs } = await import("@/server/scheduler/due-work-jobs");
+    const { runDueWorkJobBatch } = await import("@/server/scheduler/due-work");
+    const at = new Date();
+    const old = new Date(at.getTime() - 24 * 60 * 60_000);
+    const later = new Date(at.getTime() + 60_000);
+    const attached = eq(projectGitRemotes.id, a.remoteId);
+    await db.update(projectGitRemotes).set({ webhookCutoverIntegrationId: "app" }).where(attached);
+    await db.insert(projectHookReconciles).values([
+      { projectId: a.projectId, remoteId: a.remoteId, createdAt: old, demandGeneration: 8 },
+      { projectId: b.projectId, remoteId: b.remoteId, createdAt: old, dueAt: later },
+      { projectId: a.projectId, createdAt: old },
+    ]);
+    await db.insert(integrationChangeEvents).values({
+      accountId: a.accountId,
+      integrationId: "app",
+      provider: "github_app",
+      kind: "removed",
+      lifecycleRevision: 2,
+    });
+    const unregister = registerSchedulerDueWorkJobs(db, { includePlanCatalog: true });
+    try {
+      await runDueWorkJobBatch(db, "remote-hook-change-consumer", { now: at });
+      await runDueWorkJobBatch(db, "taskless-expiry", { now: at });
+      const readDemand = () =>
+        db
+          .select({
+            remoteId: projectHookReconciles.remoteId,
+            generation: projectHookReconciles.demandGeneration,
+            due: projectHookReconciles.dueAt,
+          })
+          .from(projectHookReconciles)
+          .orderBy(projectHookReconciles.remoteId);
+      expect(await readDemand()).toEqual([
+        { remoteId: a.remoteId, generation: 9, due: expect.any(Date) as Date },
+        { remoteId: b.remoteId, generation: 0, due: later },
+      ]);
+
+      const capabilities = [REPOSITORY_BOUND_HOOKS_CAPABILITY];
+      const id = "serving";
+      await db.insert(runtimes).values({
+        id,
+        name: id,
+        accountId: a.accountId,
+        apiKeyHash: id,
+        type: "unc_cloud",
+        status: "idle",
+        capabilities,
+      });
+      const session = registerStubRuntimeSocket(id, capabilities);
+      await connectTestRuntime(db, id, { session });
+      const transport = checkedSpyOn(commands, "sendRuntimeCommand");
+      try {
+        transport.mockImplementationOnce(async (...args) => ({
+          ...(await acceptRuntimeCommand(...args)),
+          result: { ok: true, value: { id: "141" } },
+        }));
+        await runDueWorkJobBatch(db, "remote-hook-reconcile", {
+          limit: 1,
+          now: new Date(at.getTime() + 1000),
+        });
+        expect((await db.select().from(projectGitRemotes).where(attached))[0]).toMatchObject({
+          webhookCutoverIntegrationId: null,
+          webhookId: "141",
+        });
+        expect(await readDemand()).toEqual([
+          { remoteId: a.remoteId, generation: 9, due: null },
+          { remoteId: b.remoteId, generation: 0, due: later },
+        ]);
+        expect(transport).toHaveBeenCalledOnce();
+      } finally {
+        transport.mockRestore();
+        resetRuntimeConnectionsForTests();
+      }
+    } finally {
+      unregister();
+    }
+  });
 
   it.each(["compatible", "becomes compatible", "at expiry", "incompatible", "direct reconnect"])(
     "reconciles the same PAT after App removal: %s",
@@ -981,6 +1066,8 @@ describe("remote hook jobs", () => {
       retryLastError: "external_cause_blocked",
       dueAt: null,
     });
+    expect(await job.claim(db, { limit: 1 })).toEqual([]);
+    await db.transaction((tx) => armRemoteHookReconcile(tx, b));
     const [sibling] = await job.claim(db, { limit: 1 });
     expect(sibling?.row.remoteId).toBe(b.remoteId);
     await job.complete(must(sibling, "claim"), await job.run(must(sibling, "claim")));

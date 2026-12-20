@@ -1,4 +1,3 @@
-import { scalarHookOwner } from "@/server/git/forge-due-sql";
 import { withDbRetry as retryInstallationCompletion } from "@/server/db/retry";
 import { lockLiveInstallationClaim, liveDeadline } from "@/server/git/github-app/reconcile-pending";
 import {
@@ -15,10 +14,6 @@ import { retainedDocumentApplicationCandidatesQuery } from "@/server/engine/resu
 import { runtimeEffectDueSql } from "./runtime-probes";
 import { pendingInputCancellationDeadlineSql } from "@/server/engine/pending-input-cancellations";
 import {
-  taskRepositoryExecutionEnabled,
-  taskRowRepositoryLaunchAllowedSql,
-} from "@/server/git/task-repository";
-import {
   runUncCloudCapabilities,
   UNC_CLOUD_SYNC_LEASE_MS,
   uncCloudCapabilitiesJobEnabled,
@@ -32,21 +27,18 @@ import {
   type TelemetryRunOptions,
 } from "@/server/telemetry/schedule";
 import { createAccountKeyResealJob } from "@/server/engine/account-key-reseal";
-import { e2eFixturesEnabled, repositoryCutoverFixture } from "@/lib/e2e-mode";
+import { e2eFixturesEnabled } from "@/lib/e2e-mode";
 import { isRetryEnabledSql, quotaAutoResumeForProjectSql } from "@/server/db/agent-retry";
 import type { AppDb } from "@/server/db/client";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
   agents,
-  artifacts,
   events,
   githubAppInstallationReconciles,
   memoryGraphWork,
   ownerNotificationIntents,
   pollGuardrailEpisodes,
-  projectWebhookReconciles,
   providerEventReceipts,
-  prReconciles,
   runtimes,
   storageMaintenance,
   telemetryHeartbeat,
@@ -64,7 +56,6 @@ import { emailExternalObservation, emailExternalSuppressed } from "@/server/emai
 import { serverEnv } from "@/env/server";
 import { compiledClockArg, timestamptzArg } from "@/server/db/clock-arg";
 import { compiledSql, type SqlArgs } from "@/server/db/compiled-sql";
-import * as ciReconcileModule from "@/server/engine/ci-demand-transfer";
 import * as followupRepairModule from "@/server/engine/followup-repair";
 import {
   createForkSlotAdmissionJob,
@@ -73,20 +64,17 @@ import {
 import * as gitPushRequestsModule from "@/server/engine/git-push-requests";
 import * as goalBridgeModule from "@/server/engine/goal-bridge";
 import { createHandoffReturnJob } from "@/server/engine/handoff-notices";
-import { createHardDeletionCompletionJob } from "@/server/engine/hard-deletion";
 import * as lostRuntimeCommandsModule from "@/server/engine/lost-runtime-commands";
 import * as connectionLeaseExpiryModule from "@/server/runtime/connection-lease-expiry";
 import { createMcpOAuthRefreshRetryJob } from "@/server/engine/mcp-oauth-refresh-retry";
 import type { MemoryGraphRefreshDependencies } from "@/server/engine/memory/embedding/graph-refresh";
 import * as graphRefreshModule from "@/server/engine/memory/embedding/graph-refresh";
 import { readChunkGraphClaim } from "@/server/engine/memory/embedding/graph-refresh";
-import * as mergeabilityRecheckModule from "@/server/engine/mergeability-recheck";
 import { createPatHostRetirementJob } from "@/server/engine/pat-host-retirement";
 import * as pendingInputOutboxModule from "@/server/engine/pending-input-outbox";
 import * as recycleWedgedCleanupRepairModule from "@/server/engine/recycle-wedged-cleanup-repair";
 import * as resultPublicationRequestModule from "@/server/engine/results/publication-request";
 import * as pollGuardrailsModule from "@/server/engine/poll-guardrails";
-import * as prReconcileModule from "@/server/engine/pr-reconcile";
 import {
   publishProjectQuotaPolicyPage,
   quotaPolicyWorkColumns,
@@ -95,7 +83,6 @@ import * as inputInvalidationIntentsModule from "@/server/engine/results/input-i
 import * as providerMergeBindingRepairModule from "@/server/engine/results/provider-merge-binding-repair";
 import * as conversationRetentionModule from "@/server/engine/retention/conversation-retention";
 import * as taskDataRetentionModule from "@/server/engine/retention/task-data-retention";
-import * as reviewNotifyModule from "@/server/engine/review-notify";
 import {
   routedStartCandidatesQuery,
   startRoutedTaskBatch,
@@ -114,25 +101,27 @@ import { createExternalFailureUnblockSweepJob } from "@/server/external-failure/
 import { forgeDueAdmission } from "@/server/git/forge-retry";
 import * as installationLifecycleModule from "@/server/git/github-app/installation-lifecycle";
 import type { SyncInstallationInput } from "@/server/git/github-app/installation-sync";
-import {
-  createGithubAppCutoverConsumerJob,
-  createProjectHookCleanupJob,
-  createProjectHookReconcileJob,
-} from "@/server/git/github-app/project-cutover";
-import * as projectWebhookReconcileModule from "@/server/git/project-webhook-reconcile";
-import { pendingIntegrationChangeQuery } from "@/server/integrations/change-events";
 import { createWebhookDeliveryRecoveryJob } from "@/server/git/webhook-delivery-recovery";
-import { createForgeCiHeadJob } from "@/server/integrations/forge/ci-settle";
-import { createForgeTagConfirmationJob } from "@/server/integrations/forge/tag-confirmation";
 import { createIntegrationDeliveryFailuresJob } from "@/server/integrations/outbound/delivery-failures";
-import { registerIntegrationOutboxJobs } from "@/server/integrations/outbound/processor";
+import {
+  createStagedForgeOutboxDispatchJob,
+  createStagedForgeOutboxReconcileJob,
+  registerIntegrationOutboxJobs,
+} from "@/server/integrations/outbound/processor";
 import { createIntegrationOutboxRetentionJob } from "@/server/integrations/outbound/retention";
-import { createIntegrationLoopSeedJob } from "@/server/integrations/routing/loop-seeds";
-import { registerIntegrationMailboxJob } from "@/server/integrations/routing/mailbox";
-import { registerIntegrationRoutingJobs } from "@/server/integrations/routing/processor";
+import {
+  createStagedForgeMailboxJob,
+  registerIntegrationMailboxJob,
+} from "@/server/integrations/routing/mailbox";
+import {
+  createStagedForgeDeliveryJob,
+  registerIntegrationRoutingJobs,
+} from "@/server/integrations/routing/processor";
 import { createIntegrationRetentionJob } from "@/server/integrations/routing/retention";
 import { createScheduleTickJob } from "@/server/integrations/schedule/due-work";
 import { registerSlackDueWorkJobs } from "@/server/integrations/slack/due-work";
+import { getRepositoryRoot } from "@/server/trpc/repository-root";
+import { getScheduledForgeJobs } from "./repository-jobs";
 import { createTasklessExpiryJob, tasklessExpiryEnabled } from "./taskless-expiry";
 import { createMcpConfigDeliveryJob } from "@/server/mcp/live-config";
 import * as pushSenderModule from "@/server/notifications/push-sender";
@@ -152,14 +141,7 @@ import * as recoveryModule from "@/server/task-state/effects/recovery";
 import type { SQL } from "drizzle-orm";
 import { eq, isNull, sql } from "drizzle-orm";
 import type { PgTable } from "drizzle-orm/pg-core";
-import type {
-  DueRow,
-  DueRowColumns,
-  DueRowKey,
-  DueWorkJob,
-  DueWorkOutcome,
-  DueWorkPassJob,
-} from "./due-work";
+import type { DueRow, DueRowColumns, DueRowKey, DueWorkJob, DueWorkOutcome } from "./due-work";
 import {
   claimDueRows,
   completeDueRow,
@@ -206,11 +188,6 @@ export {
 export { dueWorkTime } from "./due-work-time";
 
 export const providerMergeRepairColumns = {
-  externalAdmission: (
-    db: AppDbOrTx,
-    row: typeof providerEventReceipts.$inferSelect,
-    options: { now: Date },
-  ) => forgeDueAdmission(db, "provider_event_receipts", row.id, options.now),
   table: providerEventReceipts,
   idColumn: providerEventReceipts.id,
   dueColumn: providerEventReceipts.repairDueAt,
@@ -258,79 +235,6 @@ export const conversationRetentionColumns = {
   claimUntilColumn: tasks.conversationRetentionClaimUntil,
 };
 
-export const ciReconcileColumns = {
-  table: artifacts,
-  idColumn: artifacts.id,
-  dueColumn: artifacts.ciNextCheckAt,
-  retryAttemptsColumn: artifacts.ciRetryAttempts,
-  retryNotBeforeColumn: artifacts.ciRetryNotBefore,
-  retryLastErrorColumn: artifacts.ciRetryLastError,
-  retryFirstFailedAtColumn: artifacts.ciRetryFirstFailedAt,
-  retryGaveUpAtColumn: artifacts.ciRetryGaveUpAt,
-  claimTokenColumn: artifacts.ciClaimToken,
-  rowLock: "update" as const,
-  claimUntilColumn: artifacts.ciClaimUntil,
-};
-export const mergeabilityRecheckColumns = {
-  externalAdmission: (db: AppDbOrTx, row: typeof artifacts.$inferSelect, options: { now: Date }) =>
-    forgeDueAdmission(db, "artifacts", row.id, options.now),
-  table: artifacts,
-  idColumn: artifacts.id,
-  dueColumn: artifacts.mergeabilityNextCheckAt,
-  retryAttemptsColumn: artifacts.mergeabilityRetryAttempts,
-  retryNotBeforeColumn: artifacts.mergeabilityRetryNotBefore,
-  retryLastErrorColumn: artifacts.mergeabilityRetryLastError,
-  retryFirstFailedAtColumn: artifacts.mergeabilityRetryFirstFailedAt,
-  retryGaveUpAtColumn: artifacts.mergeabilityRetryGaveUpAt,
-  claimTokenColumn: artifacts.mergeabilityClaimToken,
-  rowLock: "update" as const,
-  claimUntilColumn: artifacts.mergeabilityClaimUntil,
-};
-
-export const prReconcileColumns = {
-  externalAdmission: (
-    db: AppDbOrTx,
-    row: typeof prReconciles.$inferSelect,
-    options: { now: Date },
-  ) => forgeDueAdmission(db, "pr_reconciles", row.id, options.now),
-  table: prReconciles,
-  idColumn: prReconciles.id,
-  dueColumn: prReconciles.dueAt,
-  claimTokenColumn: prReconciles.claimToken,
-  rowLock: "update" as const,
-  claimUntilColumn: prReconciles.claimUntil,
-  retryAttemptsColumn: prReconciles.retryAttempts,
-  retryNotBeforeColumn: prReconciles.retryNotBefore,
-  retryLastErrorColumn: prReconciles.retryLastError,
-  retryFirstFailedAtColumn: prReconciles.retryFirstFailedAt,
-  retryGaveUpAtColumn: prReconciles.retryGaveUpAt,
-};
-export function createPrReconcileJob(db: AppDb) {
-  const job = rowJob(db, {
-    name: "pr-reconcile",
-    columns: prReconcileColumns,
-    id: (row) => row.id,
-    token: (row) => row.claimToken,
-    predicate: (now) => repositoryRuntimeNotHeldSql(repositoryReachAccounts.prReconcile, now),
-    concurrency: 2,
-    leaseMs: 180_000,
-    run: async (row, now) => prReconcileModule.runPrReconcile(db, row, now),
-  });
-  return {
-    ...job,
-    // A lost owner-prefix race rolls the claim back with its demand intact; a later poll retries.
-    claim: async (...args: Parameters<typeof job.claim>) => {
-      try {
-        return await job.claim(...args);
-      } catch (error) {
-        if (!(error instanceof Error && prReconcileModule.isPrOwnerSuperseded(error))) throw error;
-        console.info("[pr-reconcile] admission superseded", { reason: "owner" });
-        return [];
-      }
-    },
-  };
-}
-
 export function createProviderMergeBindingRepairJob(db: AppDb) {
   return rowJob(db, {
     name: "provider-merge-binding-repair",
@@ -349,31 +253,6 @@ export function createProviderMergeBindingRepairJob(db: AppDb) {
           console.warn(`[provider-result-repair] ${message}`);
         },
       }),
-  });
-}
-
-export function createCiDemandTransferJob(db: AppDb, deps: { now?: () => Date } = {}) {
-  return rowJob(db, {
-    name: "ci-demand-transfer",
-    columns: ciReconcileColumns,
-    leaseMs: 300_000,
-    id: (row) => row.id,
-    token: (row) => row.ciClaimToken,
-    clock: deps.now,
-    run: async (row, now) =>
-      ciReconcileModule.transferArtifactCiDemand(db, row.id, now, row.ciClaimToken ?? undefined),
-  });
-}
-
-export function createMergeabilityRecheckJob(db: AppDb, deps: { now?: () => Date } = {}) {
-  return rowJob(db, {
-    name: "pr-mergeability-recheck",
-    columns: mergeabilityRecheckColumns,
-    predicate: (now) => repositoryRuntimeNotHeldSql(repositoryReachAccounts.artifact, now),
-    id: (row) => row.id,
-    token: (row) => row.mergeabilityClaimToken,
-    clock: deps.now,
-    run: async (row, now) => mergeabilityRecheckModule.runMergeabilityRecheck(db, row, now),
   });
 }
 
@@ -401,6 +280,7 @@ interface RowJobOptions<T extends PgTable, K extends DueRowKey<T>> {
   pollMs?: number;
   concurrency?: number;
   drainBacklog?: boolean;
+  probeExplicitBatch?: true;
   leaseMs?: number;
   clock?: () => Date;
   completionOwnerLock?: "skip";
@@ -437,6 +317,7 @@ function rowJob<T extends PgTable, K extends DueRowKey<T> = DueRowKey<T>>(
     pollMs: options.pollMs ?? 1000,
     concurrency: options.concurrency ?? 4,
     drainBacklog: options.drainBacklog,
+    probeExplicitBatch: options.probeExplicitBatch,
     claim: async (connection, { limit, now }) =>
       (await claimDueRows(connection, claim, { limit, now, leaseMs: options.leaseMs })).map(
         (row) => ({ row, now }),
@@ -473,14 +354,18 @@ function rowJob<T extends PgTable, K extends DueRowKey<T> = DueRowKey<T>>(
   };
 }
 
-export function createReviewReadyNotificationJob(db: AppDb, machine = false) {
+export function createReviewReadyNotificationJob(
+  db: AppDb,
+  run: ReturnType<typeof getRepositoryRoot>["machine"]["notify"] = getRepositoryRoot(db).machine
+    .notify,
+) {
   return rowJob(db, {
     name: "review-ready-notification",
     columns: reviewNotifyColumns,
     id: (r) => r.id,
     token: (r) => r.reviewNotifyClaimToken,
     completionOwnerLock: "skip",
-    run: (r, now) => reviewNotifyModule.runReviewNotificationJob(db, r, now, machine),
+    run: (r, now) => run(r, now),
   });
 }
 
@@ -506,6 +391,7 @@ export function createTaskNotificationConditionsJob(db: AppDb) {
 export function createEmailOutboxJob(db: AppDb) {
   return rowJob(db, {
     name: "email-outbox",
+    probeExplicitBatch: true,
     concurrency: 4,
     leaseMs: EMAIL_OUTBOX_LEASE_MS,
     columns: emailOutboxColumns,
@@ -698,71 +584,6 @@ export function createGithubAppInstallationReconcileJob(
   return { ...job, complete };
 }
 
-export const projectWebhookReconcileColumns = {
-  externalAdmission: (
-    db: AppDbOrTx,
-    row: typeof projectWebhookReconciles.$inferSelect,
-    options: { now: Date },
-  ) => forgeDueAdmission(db, "project_webhook_reconciles", row.projectId, options.now),
-  table: projectWebhookReconciles,
-  idColumn: projectWebhookReconciles.projectId,
-  dueColumn: projectWebhookReconciles.dueAt,
-  retryAttemptsColumn: projectWebhookReconciles.retryAttempts,
-  retryNotBeforeColumn: projectWebhookReconciles.retryNotBefore,
-  retryLastErrorColumn: projectWebhookReconciles.retryLastError,
-  retryFirstFailedAtColumn: projectWebhookReconciles.retryFirstFailedAt,
-  retryGaveUpAtColumn: projectWebhookReconciles.retryGaveUpAt,
-  claimTokenColumn: projectWebhookReconciles.claimToken,
-  rowLock: "update" as const,
-  claimUntilColumn: projectWebhookReconciles.claimUntil,
-};
-
-/** Re-registers project hooks whose registrar no longer matches the selected credential. */
-export function createProjectWebhookReconcileJob(db: AppDb) {
-  return rowJob(db, {
-    name: "project-webhook-reconcile",
-    columns: projectWebhookReconcileColumns,
-    id: (r) => r.projectId,
-    token: (r) => r.claimToken,
-    predicate: (now) =>
-      sql`${scalarHookOwner(sql`${projectWebhookReconciles.projectId}`)} and ${repositoryRuntimeNotHeldSql(repositoryReachAccounts.projectWebhookReconcile, now)}`,
-    pollMs: 5000,
-    concurrency: 2,
-    leaseMs: 120_000,
-    run: async (r, now) =>
-      projectWebhookReconcileModule.reconcileProjectWebhook(db, r.projectId, now),
-  });
-}
-
-/** Turns pending gitlab_bot change events into hook reconcile demand. */
-export function createGitlabBotChangeConsumerJob(db: AppDb): DueWorkPassJob {
-  return {
-    planCases: () => [
-      {
-        key: "gitlab-bot-change-consumer:probe",
-        selectiveOn: ["provider"],
-        build: (db) => pendingIntegrationChangeQuery(db, "gitlab_bot").getSQL(),
-      },
-      {
-        key: "gitlab-bot-change-consumer:claim",
-        selectiveOn: ["provider"],
-        build: () => projectWebhookReconcileModule.claimGitlabBotChangesSql(4),
-      },
-    ],
-    name: "gitlab-bot-change-consumer",
-    pollMs: 2000,
-    concurrency: 1,
-    // Consume only when a change is pending, so an idle poll opens no transaction.
-    claim: async (connection) => {
-      const [pending] = await pendingIntegrationChangeQuery(connection, "gitlab_bot");
-      if (!pending) return { worked: false };
-      // The claim transaction consumes and arms in one write.
-      const consumed = await projectWebhookReconcileModule.consumeGitlabBotChanges(db);
-      return { worked: consumed > 0 };
-    },
-  };
-}
-
 export function createMemoryGraphRefreshJob(db: AppDb, deps: MemoryGraphRefreshDependencies = {}) {
   const columns = {
     table: memoryGraphWork,
@@ -875,7 +696,7 @@ export function runtimeDueWorkArmsSql(
         AND a.error_type IS DISTINCT FROM 'nudge_loop'
         AND (a.stop_reason IS DISTINCT FROM 'retired' OR a.intentional_stop_at IS NULL)
         AND (a.validator_recycle_token IS NULL OR a.validator_recycle_stop_confirmed_at IS NOT NULL)
-        AND (SELECT s.phase IN ('plan','execute','assess') AND ${taskRowRepositoryLaunchAllowedSql(sql`t`)}
+        AND (SELECT s.phase IN ('plan','execute','assess')
           AND ${isRetryEnabledSql("a", quotaAutoResumeForProjectSql(sql`t.project_id`))}
           FROM task_states s JOIN tasks t ON t.id = s.task_id WHERE s.task_id = a.task_id) IS TRUE
       ORDER BY a.retry_not_before LIMIT 1
@@ -887,7 +708,6 @@ export function runtimeDueWorkArmsSql(
       SELECT true FROM tasks routed_task
       WHERE routed_task.auto_start_requested_at IS NOT NULL
         AND routed_task.runtime_id = ${runtimeId}
-        AND ${taskRowRepositoryLaunchAllowedSql(sql`routed_task`)}
         AND (SELECT routed_state.phase = 'setup' FROM task_states routed_state
           WHERE routed_state.task_id = routed_task.id) IS TRUE
         AND (SELECT ${
@@ -999,7 +819,7 @@ const runtimeSafetyStatement = compiledSql(
       args.runtimeId,
       clock === "bound" ? compiledClockArg(args.now) : undefined,
     ),
-  (clock) => `${clock}:${String(taskRepositoryExecutionEnabled())}`,
+  (clock) => clock,
 );
 
 const runtimeServiceSafetyStatement = compiledSql(
@@ -1179,17 +999,20 @@ export function registerSchedulerDueWorkJobs(
   const backgroundRefreshJobs = backgroundRefreshDueWorkEnabled(options)
     ? [registerDueWorkJob(createProviderMergeBindingRepairJob(db))]
     : [];
+  const { automation, machine } = getRepositoryRoot(db);
+  const forge = getScheduledForgeJobs(db);
   const unregister = [
     ...(tasklessExpiryEnabled(options)
-      ? [registerDueWorkJob(createTasklessExpiryJob(db, options))]
+      ? [registerDueWorkJob(createTasklessExpiryJob(db, options, machine.expireHead))]
       : []),
-    registerDueWorkJob(createForgeCiHeadJob(db)),
+    ...forge.jobs.map((job) => registerDueWorkJob(job)),
     registerDueWorkJob(createMcpConfigDeliveryJob(db)),
     registerDueWorkJob(createMcpOAuthRefreshRetryJob(db)),
     registerDueWorkJob(createAccountKeyResealJob(db)),
     registerDueWorkJob(
       rowJob(db, {
         name: "project-quota-policy-publication",
+        probeExplicitBatch: true,
         columns: quotaPolicyWorkColumns,
         id: (row) => row.projectId,
         token: (row) => row.claimToken,
@@ -1203,10 +1026,15 @@ export function registerSchedulerDueWorkJobs(
     registerSlackDueWorkJobs(db, { ungated: options.includePlanCatalog }),
     registerDueWorkPassJob(createScheduleTickJob(db)),
     registerIntegrationRoutingJobs(db),
-    registerDueWorkPassJob(createIntegrationLoopSeedJob(db)),
+    registerDueWorkJob(createStagedForgeDeliveryJob(db)),
+    registerDueWorkPassJob(automation.jobs.forge),
+    registerDueWorkPassJob(automation.jobs.slack),
     registerIntegrationOutboxJobs(db),
+    registerDueWorkJob(createStagedForgeOutboxDispatchJob(db)),
+    registerDueWorkJob(createStagedForgeOutboxReconcileJob(db)),
     registerDueWorkJob(createIntegrationDeliveryFailuresJob(db)),
     registerIntegrationMailboxJob(db),
+    registerDueWorkJob(createStagedForgeMailboxJob(db)),
     registerDueWorkJob(createStorageMaintenanceJob(db)),
     ...(options.includePlanCatalog || telemetryEnvState(currentTelemetryEnv()).enabled
       ? [registerDueWorkJob(createTelemetryHeartbeatJob(db))]
@@ -1219,8 +1047,6 @@ export function registerSchedulerDueWorkJobs(
       ? [registerDueWorkJob(createMemoryGraphRefreshJob(db))]
       : []),
     ...backgroundRefreshJobs,
-    registerDueWorkJob(createCiDemandTransferJob(db)),
-    registerDueWorkJob(createMergeabilityRecheckJob(db)),
     registerDueWorkJob(
       rowJob(db, {
         name: "followup-recovery",
@@ -1258,6 +1084,7 @@ export function registerSchedulerDueWorkJobs(
     registerDueWorkJob(
       rowJob(db, {
         name: "obsolete-validation-round-repair",
+        probeExplicitBatch: true,
         columns: validationRepairColumns,
         id: (r) => r.id,
         token: (r) => r.repairClaimToken,
@@ -1316,6 +1143,7 @@ export function registerSchedulerDueWorkJobs(
     registerDueWorkJob(
       rowJob(db, {
         name: "null-runtime-stranded-repair",
+        probeExplicitBatch: true,
         columns: nullRuntimeRepairColumns,
         id: (r) => r.id,
         token: (r) => r.strandedRepairClaimToken,
@@ -1616,18 +1444,15 @@ export function registerSchedulerDueWorkJobs(
     registerDueWorkJob(createTaskQuiescenceJob(db)),
     registerDueWorkJob(createForkSpawnReissueJob(db)),
     registerDueWorkJob(createForkSlotAdmissionJob(db)),
+    registerDueWorkPassJob(automation.jobs.journal),
+    registerDueWorkPassJob(automation.jobs.permissions),
+    registerDueWorkJob(automation.jobs.installation),
     registerDueWorkJob(createWebhookDeliveryRecoveryJob(db)),
-    registerDueWorkJob(createPrReconcileJob(db)),
-    registerDueWorkJob(createForgeTagConfirmationJob(db)),
-    registerDueWorkJob(createGithubAppInstallationReconcileJob(db)),
-    registerDueWorkJob(createGithubAppCutoverConsumerJob(db)),
-    registerDueWorkJob(createProjectHookReconcileJob(db)),
-    registerDueWorkJob(createProjectHookCleanupJob(db)),
-    ...(repositoryCutoverFixture()
-      ? []
-      : [registerDueWorkJob(createHardDeletionCompletionJob(db))]),
-    registerDueWorkPassJob(createGitlabBotChangeConsumerJob(db)),
-    registerDueWorkJob(createProjectWebhookReconcileJob(db)),
+    registerDueWorkPassJob(automation.jobs.changes),
+    registerDueWorkJob(automation.jobs.reconcile),
+    registerDueWorkJob(automation.jobs.cleanup),
+    registerDueWorkPassJob(automation.jobs.expiry),
+    registerDueWorkJob(automation.jobs.deletion),
     registerDueWorkJob({
       planCases: () => [
         {
@@ -1688,6 +1513,7 @@ export function registerSchedulerDueWorkJobs(
         },
       ],
       name: "git-push-deadline",
+      probeExplicitBatch: true,
       pollMs: 1000,
       concurrency: 4,
       claim: async (connection, options) =>

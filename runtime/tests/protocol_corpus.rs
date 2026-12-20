@@ -791,6 +791,7 @@ fn provider_operation_name(op: &unc_runtime::types::ProviderOperation) -> &'stat
         ValidateCredentials { .. } => "validateCredentials",
         VerifyGitPatRepository { .. } => "verifyGitPatRepository",
         CheckBranch { .. } => "checkBranch",
+        CheckStartBranch { .. } => "checkStartBranch",
         PushBranch { .. } => "pushBranch",
         RegisterWebhook { .. } => "registerWebhook",
         FindWebhookRegistration { .. } => "findWebhookRegistration",
@@ -1126,6 +1127,7 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
             Command::ProviderOp {
                 op,
                 token,
+                existence_token,
                 deadline_ms,
                 ..
             } => {
@@ -1196,6 +1198,19 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
                         case["message"]["command"]["op"]["expectedRepositoryId"],
                         "17"
                     );
+                }
+                if name == "checkStartBranch" {
+                    let operation = &case["message"]["command"]["op"];
+                    assert_eq!(operation["expectedRepositoryId"], "17");
+                    assert_eq!(operation["credentialMode"], "split");
+                    assert!(!existence_token
+                        .expect("sealed existence credential")
+                        .is_empty());
+                    let mixed = &acks[1]["result"]["value"];
+                    assert_eq!(mixed["signing"]["value"]["credentialRejected"], true);
+                    assert_eq!(mixed["existence"]["error"]["httpStatus"], 403);
+                } else {
+                    assert!(existence_token.is_none());
                 }
                 if name == "pushBranch" {
                     assert_eq!(
@@ -1404,6 +1419,7 @@ fn secret_operation_corpus_admits_every_command_and_round_trips_acks() {
             "validateCredentials",
             "verifyGitPatRepository",
             "checkBranch",
+            "checkStartBranch",
             "pushBranch",
             "registerWebhook",
             "findWebhookRegistration",

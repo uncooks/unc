@@ -1,4 +1,3 @@
-import { sealForAccount } from "./helpers/sealed-secrets";
 import { test, expect } from "@playwright/test";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { createTrpcClient } from "./helpers/trpc-client";
@@ -52,15 +51,17 @@ test.describe("File uploads", () => {
 
     // Create project with a placeholder GitHub repo URL
     const unique = `${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
-    const projectResult = await client.project.createForAccount.mutate({
+    const projectResult = await client.e2e.seedRepositoryProject.mutate({
       accountId: seed.organizationId,
       slug: `uploads-test-${unique}`,
-      repoUrl: "https://github.com/torvalds/linux",
-      defaultBranch: "master",
-      gitProvider: "github",
-      gitToken: await sealForAccount(client, seed.organizationId, "test-placeholder-token"),
+      repo: {
+        repoUrl: "https://github.com/torvalds/linux",
+        defaultBranch: "master",
+        gitProvider: "github",
+        forgeRepoId: "1",
+        gitToken: "test-placeholder-token",
+      },
     });
-    if (!projectResult) throw new Error("Failed to create project");
     projectId = projectResult.id;
 
     // Create coordinator role

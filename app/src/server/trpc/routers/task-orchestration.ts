@@ -17,7 +17,6 @@ import {
 import { recover, inspect, pinnedAction } from "@/server/engine/results/pinned-request";
 import { projectGitRemotes } from "@/server/db/schema";
 import { readTaskExecutionRepository, taskRepositoryIdentity } from "@/server/git/task-repository";
-import { resolveProjectRepositoryId } from "@/server/git/connection";
 import { authorizesPrArtifactRepository } from "@/server/engine/pr-artifact-repository";
 import { lockProjectRow } from "@/server/engine/project-row-lock";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
@@ -235,6 +234,7 @@ import { acceptAndMergeResult } from "@/server/engine/results/member-merge";
 import {
   acceptResultAsMember,
   bindExactTaskAction,
+  MemberReviewTaskNotFoundError,
   requestResultChangesAsMember,
 } from "@/server/engine/results/member-decision";
 import { retryResultPublication } from "@/server/engine/results/publication";
@@ -270,15 +270,12 @@ import { taskSupportsValidation } from "@/lib/validation-effort";
 import { pushCoordinator, pushCoordinatorWithSshKey } from "@/server/engine/push";
 import { readSshPushRoute } from "@/server/engine/git-push-requests";
 import { resolveTaskRuntime } from "@/server/engine/runtime-pinning";
-import { hasRepo, projectRepoSelection, requireRepo } from "@/server/engine/repo";
-import { createGitProviderForProject } from "@/server/git/provider";
 import { GitProviderError } from "@/server/git/errors";
 import type { GitActor } from "@/server/git/credentials";
 import type { PullRequestStatus } from "@/server/git/schemas";
 import {
   ingestProviderTerminalEvent,
   providerStatusTerminalInput,
-  freezeProviderTerminalRepository,
 } from "@/server/engine/results/provider-terminal";
 
 import {
@@ -349,6 +346,7 @@ import {
   assertExplicitRuntimeEligible,
   assertRuntimeActorAssignment,
   assertRuntimeActorEligible,
+  getMetadataProject,
   getProjectForUser,
   getTaskForUser,
 } from "@/server/trpc/access";
@@ -676,23 +674,17 @@ async function readArchivePullRequestMerge(
 ) {
   let { number } = reference;
   const selected = await readTaskExecutionRepository(db, task, project);
-  if (selected.kind === "scratch" || (selected.kind === "legacy" && !hasRepo(project)))
-    throw archiveRepositoryChanged();
-  const providerName =
-    selected.kind === "pinned" ? selected.verifiedOwner.provider : requireRepo(project).gitProvider;
-  const repoUrl = selected.kind === "pinned" ? selected.repoUrl : requireRepo(project).repoUrl;
-  const repository =
-    selected.kind === "pinned"
-      ? {
-          host: new URL(selected.verifiedOwner.forgeOrigin).host,
-          forgeRepoId: selected.verifiedOwner.repositoryId,
-        }
-      : await db.transaction((tx) => freezeProviderTerminalRepository(tx, project.id, project));
-  if (!repository) throw archiveRepositoryChanged();
+  if (selected.kind !== "pinned") throw archiveRepositoryChanged();
+  const providerName = selected.verifiedOwner.provider;
+  const repoUrl = selected.repoUrl;
+  const repository = {
+    host: new URL(selected.verifiedOwner.forgeOrigin).host,
+    forgeRepoId: selected.verifiedOwner.repositoryId,
+  };
   const source = { ...repository, provider: providerName, repoUrl };
   if (
     reference.kind === "journal" || reference.kind === "linked"
-      ? selected.kind !== "pinned"
+      ? false
       : reference.kind === "artifact"
         ? !authorizesPrArtifactRepository(reference.artifact, source)
         : reference.provider !== providerName ||
@@ -725,7 +717,6 @@ async function readArchivePullRequestMerge(
         },
       });
       if (
-        selected.kind !== "pinned" ||
         fence.anchor.remoteId !== selected.ref.remoteId ||
         fence.anchor.forgeRepoId !== repository.forgeRepoId
       )
@@ -757,20 +748,11 @@ async function readArchivePullRequestMerge(
       number ??= verified.number;
     } else {
       if (!reference.providerId || number === null) throw archiveRepositoryChanged();
-      const provider =
-        selected.kind === "pinned"
-          ? await createRemoteProvider(db, selected.ref)
-          : await createGitProviderForProject(db, {
-              projectId: project.id,
-              taskId: task.id,
-              actor,
-              expectedRepository: source,
-            });
+      const provider = await createRemoteProvider(db, selected.ref);
       if (
-        selected.kind === "pinned" &&
-        (provider.repository.provider !== providerName ||
-          provider.repository.forgeRepoId !== repository.forgeRepoId ||
-          effectiveGitRepoUrl(provider.repository.repoUrl) !== repoUrl)
+        provider.repository.provider !== providerName ||
+        provider.repository.forgeRepoId !== repository.forgeRepoId ||
+        effectiveGitRepoUrl(provider.repository.repoUrl) !== repoUrl
       )
         throw archiveRepositoryChanged();
       status = await provider.getPullRequestStatus({ number });
@@ -817,7 +799,6 @@ async function readArchivePullRequestMerge(
       cycle,
       status.id,
       mergedAt,
-      selected.kind === "pinned",
     )
   )
     return { verification, merge: null };
@@ -869,7 +850,7 @@ async function archiveEvidenceStillCurrent(
     return false;
   if (!verification) return true;
   const [currentProject] = await tx
-    .select(projectRepoSelection())
+    .select({ id: projects.id, accountId: projects.accountId })
     .from(projects)
     .where(eq(projects.id, project.id));
   if (!currentProject || currentProject.accountId !== project.accountId) return false;
@@ -886,13 +867,7 @@ async function archiveEvidenceStillCurrent(
     if (reference?.kind === "journal")
       await settleJournalProof(tx, verification.fence, reference.operationId, verification.status);
   }
-  if (selection.kind !== "legacy") return true;
-  const { source } = verification;
-  return (
-    currentProject.repoUrl === source.repoUrl &&
-    currentProject.gitProvider === source.provider &&
-    (await resolveProjectRepositoryId(tx, currentProject)) === source.forgeRepoId
-  );
+  return true;
 }
 
 /**
@@ -905,32 +880,29 @@ async function archiveEvidenceStillCurrent(
  */
 async function isArchiveMergeConsumed(
   db: AppDb,
-  project: typeof projects.$inferSelect,
+  project: { id: string; gitProvider: "github" | "gitlab" },
   taskId: string,
   cycle: number,
   providerPullRequestId: string,
   mergedAt: Date,
-  pinned: boolean,
 ): Promise<boolean> {
-  if (project.gitProvider !== null) {
-    const [applied] = await db
-      .select({ id: providerEventReceipts.id })
-      .from(providerEventReceipts)
-      .innerJoin(events, eq(events.id, providerEventReceipts.ingressLifecycleEventId))
-      .where(
-        and(
-          eq(providerEventReceipts.projectId, project.id),
-          eq(providerEventReceipts.provider, project.gitProvider),
-          eq(providerEventReceipts.providerSubjectId, providerPullRequestId),
-          eq(providerEventReceipts.eventKind, "pull_request_merged"),
-          eq(providerEventReceipts.taskId, taskId),
-          pinned ? eq(events.eventType, "TaskCompleted") : undefined,
-          ne(providerEventReceipts.resolution, "ignored"),
-        ),
-      )
-      .limit(1);
-    if (applied !== undefined) return true;
-  }
+  const [applied] = await db
+    .select({ id: providerEventReceipts.id })
+    .from(providerEventReceipts)
+    .innerJoin(events, eq(events.id, providerEventReceipts.ingressLifecycleEventId))
+    .where(
+      and(
+        eq(providerEventReceipts.projectId, project.id),
+        eq(providerEventReceipts.provider, project.gitProvider),
+        eq(providerEventReceipts.providerSubjectId, providerPullRequestId),
+        eq(providerEventReceipts.eventKind, "pull_request_merged"),
+        eq(providerEventReceipts.taskId, taskId),
+        eq(events.eventType, "TaskCompleted"),
+        ne(providerEventReceipts.resolution, "ignored"),
+      ),
+    )
+    .limit(1);
+  if (applied !== undefined) return true;
   if (cycle <= 1) return false;
   const [reopened] = await db
     .select({ createdAt: events.createdAt })
@@ -1979,23 +1951,17 @@ async function sendTaskChat(ctx: TaskChatContext, input: TaskChatInput): Promise
           const coord = await getCoordinatorAgentForTask(db, input.taskId);
           if (!task || !coord) return;
           const base = await resolveFollowupBase(db, task, project);
-          const followup = await maybeReopenCoordinatorForFollowup(
-            db,
-            task,
-            { ...project, gitProvider: base.gitProvider },
-            coord,
-            {
-              userId: ctx.session.user.id,
-              source: "user",
-              pendingUserChat: {
-                id: pendingInputId,
-                notificationId: committed.notificationId,
-                triggeringEventId: committed.event.id,
-                userText: agentPayload,
-                ...base,
-              },
+          const followup = await maybeReopenCoordinatorForFollowup(db, task, project, coord, {
+            userId: ctx.session.user.id,
+            source: "user",
+            pendingUserChat: {
+              id: pendingInputId,
+              notificationId: committed.notificationId,
+              triggeringEventId: committed.event.id,
+              userText: agentPayload,
+              ...base,
             },
-          );
+          });
           if (followup.outcome !== "reopened" && followup.outcome !== "already_open") {
             return;
           }
@@ -2414,44 +2380,41 @@ export const taskOrchestrationRouter = router({
             }),
             participantUserId: ctx.session.user.id,
           },
-          selected.kind === "pinned"
-            ? {
-                archiveTaskPin: {
-                  repository: selected,
-                  assertRequestEvidence,
-                  // Explicit Archive holds the revalidated task, branch and journal locks
-                  // through close. A later branch can have a reservation but no send.
-                  afterClose: async (tx) => {
-                    for (const row of journal) {
-                      const ev = row.prEvidence;
-                      if (row.ownerKey !== pinnedKey("reserved", row.id) || ev?.knownUnsent)
-                        continue;
-                      if (
-                        !ev ||
-                        ev.projectId !== selected.ref.projectId ||
-                        row.accountId !== selected.ref.accountId ||
-                        row.provider !== selected.verifiedOwner.provider ||
-                        row.repoId !== selected.verifiedOwner.repositoryId ||
-                        row.host !== new URL(selected.repoUrl).host ||
-                        ev.repoUrl !== selected.savedUrl ||
-                        row.target !== ev.headBranch ||
-                        !(await releasePinnedAttempt(tx, row.id, "reserved"))
-                      )
-                        throw archiveRepositoryChanged();
-                    }
-                  },
-                  ...(verification.fence
-                    ? {
-                        request: {
-                          journalId: reference?.kind === "journal" ? reference.operationId : null,
-                          url: mergedStatus.webUrl,
-                          baseBranch: mergedStatus.targetBranch,
-                        },
-                      }
-                    : {}),
-                },
-              }
-            : { assertLockedTask: assertRequestEvidence },
+          {
+            archiveTaskPin: {
+              repository: selected,
+              assertRequestEvidence,
+              // Explicit Archive holds the revalidated task, branch and journal locks
+              // through close. A later branch can have a reservation but no send.
+              afterClose: async (tx) => {
+                for (const row of journal) {
+                  const ev = row.prEvidence;
+                  if (row.ownerKey !== pinnedKey("reserved", row.id) || ev?.knownUnsent) continue;
+                  if (
+                    !ev ||
+                    ev.projectId !== selected.ref.projectId ||
+                    row.accountId !== selected.ref.accountId ||
+                    row.provider !== selected.verifiedOwner.provider ||
+                    row.repoId !== selected.verifiedOwner.repositoryId ||
+                    row.host !== new URL(selected.repoUrl).host ||
+                    ev.repoUrl !== selected.savedUrl ||
+                    row.target !== ev.headBranch ||
+                    !(await releasePinnedAttempt(tx, row.id, "reserved"))
+                  )
+                    throw archiveRepositoryChanged();
+                }
+              },
+              ...(verification.fence
+                ? {
+                    request: {
+                      journalId: reference?.kind === "journal" ? reference.operationId : null,
+                      url: mergedStatus.webUrl,
+                      baseBranch: mergedStatus.targetBranch,
+                    },
+                  }
+                : {}),
+            },
+          },
         );
         // The merge fact must close this task through this command; a task
         // closed meanwhile, or a receipt the reducer ignored, is not a completion
@@ -2567,7 +2530,7 @@ export const taskOrchestrationRouter = router({
         .strict(),
     )
     .mutation(async ({ ctx, input }) => {
-      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      await getMetadataProject(ctx.db, ctx.session.user.id, input.projectId);
       const [task] = await ctx.db
         .select()
         .from(tasks)
@@ -2596,7 +2559,6 @@ export const taskOrchestrationRouter = router({
           actorUserId: ctx.session.user.id,
           taskId: input.id,
           projectId: input.projectId,
-          repoUrl: project.repoUrl,
           commandId: input.commandId,
           ingress: "browser",
           actionOwner: { ownerKind: "task", ownerId: null },
@@ -4566,18 +4528,21 @@ export const taskOrchestrationRouter = router({
             throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
           }
           try {
-            const state = await resolveTaskState(ctx.db, input.taskId);
-            if (!state) throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
-            const action = bindExactTaskAction(state, input.action);
-            if (
-              input.action.kind !==
-                (input.decision === "approve" ? "approve_deliverable" : "accept_deliverable") ||
-              input.action.ownerKind !== "result" ||
-              input.action.ownerId !== input.attemptId
-            ) {
+            const exactAction =
+              input.action.kind ===
+                (input.decision === "approve" ? "approve_deliverable" : "accept_deliverable") &&
+              input.action.ownerKind === "result" &&
+              input.action.ownerId === input.attemptId;
+            const closeTask = "closeTask" in input ? input.closeTask : undefined;
+            // Direct Accept binds the original action under its write locks.
+            // Keep the eager task/projection check on other or malformed actions.
+            const bindsInWriter = input.decision === "accept" && !closeTask && exactAction;
+            const state = bindsInWriter ? null : await resolveTaskState(ctx.db, input.taskId);
+            if (!bindsInWriter && !state)
+              throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+            if (!exactAction) {
               throw new TRPCError({ code: "BAD_REQUEST", message: "Expected exact Result action" });
             }
-            const closeTask = "closeTask" in input ? input.closeTask : undefined;
             if (closeTask && input.decision !== "accept") {
               throw new TRPCError({
                 code: "BAD_REQUEST",
@@ -4596,6 +4561,8 @@ export const taskOrchestrationRouter = router({
                   message: "Accept and merge requires the exact Result publication",
                 });
               }
+              if (!state) throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
+              const action = bindExactTaskAction(state, input.action);
               return await acceptAndMergeResult(ctx.db, {
                 projectId: input.projectId,
                 taskId: input.taskId,
@@ -4624,6 +4591,8 @@ export const taskOrchestrationRouter = router({
               ...(closeTask ? { closeTask } : {}),
             });
           } catch (error) {
+            if (input.decision === "accept" && error instanceof MemberReviewTaskNotFoundError)
+              throw new TRPCError({ code: "NOT_FOUND", message: "Task not found" });
             if (error instanceof Error && isMcpToolError(error) && !error.failure) {
               throw new TRPCError({ code: "CONFLICT", message: error.message });
             }

@@ -26,11 +26,10 @@ test("pending plan auto-opens once per plan and stays closed across reload", asy
   await loginViaApi(page, { email: seed.email, password: seed.password });
   const cookies = await page.context().cookies();
   const client = createTrpcClient(baseURL, cookies.map((c) => `${c.name}=${c.value}`).join("; "));
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: seed.organizationId,
     slug: `plan-auto-${unique}`,
   });
-  if (!project) throw new Error("project missing");
   const role = await client.role.create.mutate({
     projectId: project.id,
     name: "Coordinator",

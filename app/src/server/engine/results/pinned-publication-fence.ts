@@ -7,6 +7,8 @@ import { z } from "zod";
 import { applicableForgeAutomation } from "@/lib/forge-automation";
 import type { AppDb } from "@/server/db/client";
 import { assertNormalProviderDispatch } from "@/server/db/provider-dispatch-lease";
+import { assertHeldNormalDispatchAuthority } from "@/server/db/normal-work-authority";
+import type { ProviderTerminalTaskLock } from "./provider-terminal";
 import {
   agents,
   gitPushRequests,
@@ -20,13 +22,18 @@ import {
   projectGitRemotes,
   credentialAccounts,
   gitReviewRequests,
+  providerEventReceipts,
+  resultReviews,
 } from "@/server/db/schema";
 import { effectiveGitRepoUrl } from "@/server/git/repo-url";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
 import {
+  currentRemoteSelection,
   finishRemoteFence,
+  hasRemoteCoverageHeld,
+  lockMemberPublicationRemote,
   lockRemoteCoverage,
   lockRemoteFenceTarget,
   requireRemoteSelection,
@@ -34,10 +41,17 @@ import {
 } from "@/server/git/remote-connection";
 import { loadGoalPublicationOwner } from "@/server/task-state/effects/goal-publication-owner";
 import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
-import { lockActiveEffectLeaseForCommit } from "@/server/task-state/effects/lease";
+import {
+  lockActiveEffectLeaseAtGrant,
+  lockActiveEffectLeaseForCommit,
+} from "@/server/task-state/effects/lease";
 import type { Tx } from "@/server/task-state/tx";
 import type { ProviderOperation } from "@/server/runtime/protocol";
 import { pinnedKey, prMarker } from "./pinned-pr-key";
+import {
+  providerMergeReceiptSelection,
+  providerReviewHasExactBinding,
+} from "./provider-merge-checkpoint";
 
 const lease = z.strictObject({ id: z.string(), leaseToken: z.string() });
 const source = z.strictObject({
@@ -103,23 +117,41 @@ function refuse(): never {
   throw new CoverageChangedError();
 }
 
-export async function preparePinnedFence(db: AppDb, input: PinnedOwner) {
+export const pinnedFenceRemoteSelection = {
+  remoteId: projectGitRemotes.id,
+  accountId: projectGitRemotes.accountId,
+  repoUrl: projectGitRemotes.repoUrl,
+};
+export interface MemberPinnedFenceRemote {
+  taskId: string;
+  projectId: string;
+  remote: { remoteId: string; accountId: string; repoUrl: string } | null;
+}
+
+export async function preparePinnedFence(
+  db: AppDb,
+  input: PinnedOwner,
+  memberScope?: MemberPinnedFenceRemote,
+) {
   const owner = pinnedOwnerSchema.parse(input);
-  const [remote] = await db
-    .select({
-      remoteId: projectGitRemotes.id,
-      accountId: projectGitRemotes.accountId,
-      repoUrl: projectGitRemotes.repoUrl,
-    })
-    .from(tasks)
-    .innerJoin(projectGitRemotes, eq(tasks.remoteId, projectGitRemotes.id))
-    .where(
-      and(
-        eq(tasks.id, owner.taskId),
-        eq(tasks.projectId, owner.projectId),
-        eq(projectGitRemotes.projectId, owner.projectId),
-      ),
-    );
+  const [remote] =
+    memberScope &&
+    "terminal" in owner &&
+    owner.producer.kind === "member" &&
+    memberScope.taskId === owner.taskId &&
+    memberScope.projectId === owner.projectId
+      ? [memberScope.remote]
+      : await db
+          .select(pinnedFenceRemoteSelection)
+          .from(tasks)
+          .innerJoin(projectGitRemotes, eq(tasks.remoteId, projectGitRemotes.id))
+          .where(
+            and(
+              eq(tasks.id, owner.taskId),
+              eq(tasks.projectId, owner.projectId),
+              eq(projectGitRemotes.projectId, owner.projectId),
+            ),
+          );
   if (!remote) return refuse();
   const { anchor } = await requireRemoteSelection(
     db,
@@ -179,7 +211,15 @@ export async function pinnedGoalMode(tx: Tx, o: PublicationSource) {
   return goalMode(tx, o);
 }
 
-async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
+async function fencePinnedOwner(
+  tx: Tx,
+  anchor: RemoteAnchor,
+  o: PinnedOwner,
+  options: {
+    usePostLockClock?: true;
+    terminalTask?: { task: typeof tasks.$inferSelect; lock: ProviderTerminalTaskLock };
+  } = {},
+) {
   if (
     !anchor.remoteId ||
     !anchor.forgeRepoId ||
@@ -187,13 +227,38 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
     anchor.purpose !== "publication"
   )
     return refuse();
-  await assertNormalProviderDispatch(tx, anchor.accountId, o.projectId);
-  await lockRemoteFenceTarget(tx, anchor);
-  const [remote] = await tx
-    .select()
-    .from(projectGitRemotes)
-    .where(eq(projectGitRemotes.id, anchor.remoteId));
-  const [task] = await tx.select().from(tasks).where(eq(tasks.id, o.taskId)).for(TASK_ROW_LOCK);
+  const remoteId = anchor.remoteId;
+  const member = "terminal" in o && o.producer.kind === "member";
+  const terminalTask =
+    member &&
+    options.terminalTask?.task.id === o.taskId &&
+    options.terminalTask.lock.holds(tx, o.taskId)
+      ? options.terminalTask.task
+      : undefined;
+  if (
+    !terminalTask ||
+    !(await assertHeldNormalDispatchAuthority(tx, anchor.accountId, o.projectId, {
+      terminalProjectWriteLock: true,
+    }))
+  )
+    await assertNormalProviderDispatch(tx, anchor.accountId, o.projectId);
+  const remote = member
+    ? await lockMemberPublicationRemote(tx, {
+        accountId: anchor.accountId,
+        projectId: o.projectId,
+        remoteId,
+      })
+    : await (async () => {
+        await lockRemoteFenceTarget(tx, anchor);
+        const [row] = await tx
+          .select()
+          .from(projectGitRemotes)
+          .where(eq(projectGitRemotes.id, remoteId));
+        return row;
+      })();
+  const task =
+    terminalTask ??
+    (await tx.select().from(tasks).where(eq(tasks.id, o.taskId)).for(TASK_ROW_LOCK))[0];
   const [state] = await tx
     .select()
     .from(taskStates)
@@ -220,7 +285,13 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
     return refuse();
   await lockPinnedBranch(tx, anchor, o.headBranch);
   const ref = o.producer.effect;
-  const held = ref ? await lockActiveEffectLeaseForCommit(tx, ref) : null;
+  const held = ref
+    ? await (
+        options.usePostLockClock && member
+          ? lockActiveEffectLeaseAtGrant
+          : lockActiveEffectLeaseForCommit
+      )(tx, ref)
+    : null;
   const effect = held?.outcome === "applied" ? held.effect : null;
   if (ref && (!effect || effect.taskId !== task.id || effect.originCycle !== o.cycle))
     return refuse();
@@ -288,8 +359,40 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
           : c.state !== "reconciling" && c.providerMutationState === "not_started")
       )
         return refuse();
-      const { exactDesignationCurrent } = await import("./publication");
-      if (!(await exactDesignationCurrent(tx, c))) return refuse();
+      const { exactLockedMemberDesignation } = await import("./publication");
+      if (state.phase !== "closed") {
+        if (!(await exactLockedMemberDesignation(tx, task, pub))) return refuse();
+      } else {
+        // Only a read-only reconciliation of this committed merge can outlive
+        // the live Result. This path can never establish a fresh PUT owner.
+        if (producer.claim !== null || c.state !== "reconciling") return refuse();
+        const [proof] = await tx
+          .select({ receipt: providerMergeReceiptSelection(), review: resultReviews })
+          .from(resultReviews)
+          .innerJoin(
+            providerEventReceipts,
+            eq(providerEventReceipts.id, resultReviews.providerEventReceiptId),
+          )
+          .where(
+            and(
+              eq(resultReviews.taskId, c.taskId),
+              eq(resultReviews.projectId, c.projectId),
+              eq(resultReviews.resultId, c.resultId),
+              eq(resultReviews.attemptId, c.attemptId),
+              eq(resultReviews.resultPublicationId, pub.id),
+              eq(resultReviews.decision, "provider_merge"),
+              eq(resultReviews.state, "committed"),
+              eq(providerEventReceipts.resolution, "matched"),
+            ),
+          )
+          .limit(1);
+        if (
+          !proof ||
+          !(await providerReviewHasExactBinding(tx, proof.receipt, proof.review)) ||
+          !(await exactLockedMemberDesignation(tx, task, pub, "settled"))
+        )
+          return refuse();
+      }
     }
     return { task, automation: false, mode: producer.kind, actor: null };
   }
@@ -360,7 +463,12 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
     push.id !== o.pushRequestId ||
     !push.completedAt ||
     push.coordinatorAgentId !== agent.id ||
-    push.runtimeId !== agent.runtimeId ||
+    (push.runtimeId !== agent.runtimeId &&
+      !(
+        push.origin === "publication" &&
+        push.credentialFence &&
+        "checkout" in push.credentialFence
+      )) ||
     push.projectId !== task.projectId ||
     push.headSha?.toLowerCase() !== o.headSha ||
     push.repoUrl !== remote.repoUrl ||
@@ -490,10 +598,22 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
   };
 }
 
-export async function lockPinnedPublication(tx: Tx, f: PinnedFence) {
-  await lockRemoteCoverage(tx, f.anchor.accountId);
-  const live = await fencePinnedOwner(tx, f.anchor, f.owner);
-  await finishRemoteFence(tx, f.anchor, undefined, "read", { branchIndependent: true });
+export async function lockPinnedPublication(
+  tx: Tx,
+  f: PinnedFence,
+  options: NonNullable<Parameters<typeof fencePinnedOwner>[3]> = {},
+) {
+  const member = "terminal" in f.owner && f.owner.producer.kind === "member";
+  // A member status may settle inside terminal ingress, which already owns full coverage.
+  if (!member || !hasRemoteCoverageHeld(tx, f.anchor.accountId))
+    await lockRemoteCoverage(tx, f.anchor.accountId);
+  const live = await fencePinnedOwner(tx, f.anchor, f.owner, options);
+  if (member) {
+    // The exact project and remote remain share-locked; the credential winner is still fresh.
+    await currentRemoteSelection(tx, f.anchor, { branchIndependent: true });
+  } else {
+    await finishRemoteFence(tx, f.anchor, undefined, "read", { branchIndependent: true });
+  }
   return live;
 }
 

@@ -12,11 +12,7 @@ import { NORMAL_RUNTIME_EFFECT_KINDS } from "@/server/task-state/effects/lanes";
 import { armAgentAttentionNotice } from "@/server/integrations/outbound/agent-attention";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { endedSpawnReservationValues } from "@/server/engine/spawn-reservation";
-import {
-  resolveGitCredential,
-  verifyGitTransportOwner,
-  type GitActor,
-} from "@/server/git/credentials";
+import type { GitActor } from "@/server/git/credentials";
 import {
   assertPinnedRepositoryReady,
   pinnedRepositoryMatchesSnapshot,
@@ -25,8 +21,7 @@ import {
   readProjectDefaultExecutionRepository,
   readTaskExecutionRepository,
   repositoryFactsSelection,
-  taskRepositoryExecutionEnabled,
-  TaskRepositoryExecutionHeld,
+  taskRepositoryFromRemote,
   TaskRepositoryUnavailable,
   type PinnedExecutionRepository,
   type TaskExecutionRepository,
@@ -61,17 +56,7 @@ import {
   type AgentExecutionRepo,
 } from "@/server/db/schema";
 import type { GitConfigInput } from "@/server/runtime/commands";
-import {
-  hasRepo,
-  isRepoNotReadyError,
-  requireReadyRepo,
-  requireRepo,
-  projectRepoSelection,
-  projectGitRoute,
-  gitOwnersMatch,
-  type RepoProject,
-  type RepoConfig,
-} from "@/server/engine/repo";
+import { isRepoNotReadyError, gitOwnersMatch, type RepoConfig } from "@/server/engine/repo";
 import {
   collectTaskEventPublication,
   insertTaskEventRow,
@@ -81,6 +66,7 @@ import { runningTimeFor, stoppedAtFor } from "@/server/db/lifecycle";
 import { authorityForRuntime } from "@/server/runtime/connection";
 import type { AppDbOrTx, SessionAuthority } from "@/server/runtime/session-authority";
 import { mutateTaskPresentationInTransaction } from "@/server/task-state/presentation-mutation";
+import { canonicalOwnerMutationDate } from "@/server/task-state/owner-mutations";
 import { serializeProjectionMutationInput } from "@/server/task-state/transition-input";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { commitOptionalTaskCardMutation } from "@/server/task-state/card-publication";
@@ -169,20 +155,24 @@ export class TaskRuntimePinChangedError extends Error {
   }
 }
 
+const executionProjectColumns = {
+  id: projects.id,
+  accountId: projects.accountId,
+  slug: projects.slug,
+};
+type ExecutionProject = Pick<typeof projects.$inferSelect, keyof typeof executionProjectColumns>;
+
 export interface AgentExecutionTarget {
   snapshot: AgentExecutionRepo;
-  project: RepoProject;
+  project: ExecutionProject;
   pinnedRepository?: PinnedExecutionRepository;
 }
 
 function targetForSelection(
-  project: RepoProject,
+  project: ExecutionProject,
   selection: TaskExecutionRepository,
   readOnly: boolean,
-  deliveryCode: "required" | "not_required",
 ): AgentExecutionTarget {
-  if (selection.kind === "legacy")
-    return { snapshot: snapshotFor(project, readOnly, deliveryCode), project };
   if (selection.kind === "scratch")
     return { snapshot: { kind: "scratch", projectId: project.id, readOnly }, project };
   if (selection.ref.projectId !== project.id || selection.ref.accountId !== project.accountId)
@@ -203,29 +193,6 @@ function targetForSelection(
   };
 }
 
-function snapshotFor(
-  project: RepoProject,
-  readOnly: boolean,
-  deliveryCode: "required" | "not_required" = "required",
-): AgentExecutionRepo {
-  if ((!readOnly && deliveryCode === "not_required") || !hasRepo(project))
-    return { kind: "scratch", projectId: project.id, readOnly };
-  const repo = requireRepo(project);
-  const route = projectGitRoute(project);
-  if (!route)
-    throw new ExecutionRepoUnavailableError("Verified repository identity is unavailable");
-  return {
-    kind: "git",
-    verifiedOwner: route.verifiedOwner,
-    effectiveRepoUrl: route.repoUrl,
-    projectId: project.id,
-    repoUrl: repo.repoUrl,
-    defaultBranch: repo.defaultBranch,
-    gitProvider: repo.gitProvider,
-    readOnly,
-  };
-}
-
 /**
  * Writable identity is independent of the current task base. For a detached
  * checkout the saved branch is part of the checkout's authority.
@@ -243,25 +210,6 @@ export function snapshotsMatch(left: AgentExecutionRepo, right: AgentExecutionRe
         left.effectiveRepoUrl !== undefined &&
         left.effectiveRepoUrl === right.effectiveRepoUrl &&
         gitOwnersMatch(left.verifiedOwner, right.verifiedOwner)))
-  );
-}
-
-/** An imported historical owner is independent proof. A current provider
- * identity can corroborate it or veto it, but cannot fill a missing snapshot owner. */
-function snapshotMatchesProject(
-  snapshot: AgentExecutionRepo,
-  project: RepoProject,
-  deliveryCode: "required" | "not_required" = "required",
-): boolean {
-  if (project.id !== snapshot.projectId) return false;
-  const git = (snapshot.readOnly || deliveryCode === "required") && hasRepo(project);
-  if (snapshot.kind === "scratch") return !git;
-  if (!git || !snapshot.verifiedOwner || !snapshot.effectiveRepoUrl) return false;
-  const route = projectGitRoute(project, snapshot.verifiedOwner);
-  return (
-    route?.repoUrl === snapshot.effectiveRepoUrl &&
-    project.repoUrl === snapshot.repoUrl &&
-    project.gitProvider === snapshot.gitProvider
   );
 }
 
@@ -289,7 +237,7 @@ export async function resolveNewAgentExecutionTarget(
   const [target] = await db
     .select({
       scopeProjectId: roles.scopeProjectId,
-      project: projectRepoSelection(),
+      project: executionProjectColumns,
     })
     .from(roles)
     .leftJoin(projects, eq(projects.id, sql`coalesce(${roles.scopeProjectId}, ${hostProjectId})`))
@@ -307,10 +255,9 @@ export async function resolveNewAgentExecutionTarget(
   else {
     // Callers without a task witness cannot authorize writable converted Git.
     if (deliveryCode === "required" && (await projectHasRepositoryRows(db, hostProjectId))) {
-      if (!taskRepositoryExecutionEnabled()) throw new TaskRepositoryExecutionHeld();
       throw new TaskRepositoryUnavailable();
     }
-    selection = { kind: deliveryCode === "not_required" ? "scratch" : "legacy" };
+    selection = { kind: "scratch" };
   }
   return resolvePreparedNewAgentExecutionTarget({
     ...target,
@@ -322,7 +269,7 @@ export async function resolveNewAgentExecutionTarget(
 
 /** Configuration only; callers must discover the role, target project and host link together. */
 export function resolvePreparedNewAgentExecutionTarget(target: {
-  project: RepoProject | null;
+  project: ExecutionProject | null;
   scopeProjectId: string | null;
   linkId: string | null;
   deliveryCode: "required" | "not_required";
@@ -333,24 +280,19 @@ export function resolvePreparedNewAgentExecutionTarget(target: {
     throw new ExecutionRepoUnavailableError("Agent execution project is unavailable");
   if (scopeProjectId !== null && linkId === null)
     throw new ExecutionRepoUnavailableError("Agent scope link is invalid or unavailable");
-  if (
-    !target.selection &&
-    taskRepositoryExecutionEnabled() &&
-    (scopeProjectId !== null || target.deliveryCode === "required")
-  )
+  if (!target.selection && (scopeProjectId !== null || target.deliveryCode === "required"))
     throw new TaskRepositoryUnavailable();
   return targetForSelection(
     project,
-    target.selection ?? { kind: "legacy" },
+    target.selection ?? { kind: "scratch" },
     scopeProjectId !== null,
-    target.deliveryCode,
   );
 }
 
 async function assertDirectExecutionLink(
   db: AppDbOrTx,
   hostProjectId: string,
-  targetProject: RepoProject,
+  targetProject: ExecutionProject,
 ) {
   const [link] = await db
     .select({ id: projectLinks.id })
@@ -372,9 +314,9 @@ async function assertDirectExecutionLink(
   if (!link) throw new ExecutionRepoUnavailableError("Agent scope link is invalid or unavailable");
 }
 
-async function readExecutionProject(db: AppDbOrTx, projectId: string): Promise<RepoProject> {
+async function readExecutionProject(db: AppDbOrTx, projectId: string): Promise<ExecutionProject> {
   const [project] = await db
-    .select(projectRepoSelection())
+    .select(executionProjectColumns)
     .from(projects)
     .where(eq(projects.id, projectId))
     .limit(1);
@@ -390,7 +332,7 @@ export async function resolveNewReadOnlyExecutionTarget(
   const project = await readExecutionProject(db, targetProjectId);
   await assertDirectExecutionLink(db, hostProjectId, project);
   const selection = await readProjectDefaultExecutionRepository(db, project);
-  return targetForSelection(project, selection, true, "required");
+  return targetForSelection(project, selection, true);
 }
 
 export async function resolveStoredReadOnlyExecutionTarget(
@@ -402,14 +344,13 @@ export async function resolveStoredReadOnlyExecutionTarget(
   const project = await readExecutionProject(db, snapshot.projectId);
   await assertDirectExecutionLink(db, hostProjectId, project);
   const selection = await readFrozenProjectExecutionRepository(db, project, snapshot);
-  return assertStoredSelection(snapshot, project, selection, "required");
+  return assertStoredSelection(snapshot, project, selection);
 }
 
 function assertStoredSelection(
   snapshot: AgentExecutionRepo,
-  project: RepoProject,
+  project: ExecutionProject,
   selection: TaskExecutionRepository,
-  deliveryCode: "required" | "not_required",
 ): AgentExecutionTarget {
   switch (selection.kind) {
     case "pinned":
@@ -419,22 +360,14 @@ function assertStoredSelection(
     case "scratch":
       if (snapshot.kind !== "scratch") throw new ExecutionRepoUnavailableError();
       return { snapshot, project };
-    case "legacy":
-      if (!snapshotMatchesProject(snapshot, project, deliveryCode))
-        throw new ExecutionRepoUnavailableError();
-      return { snapshot, project };
   }
-}
-
-function effectiveDelivery(task: TaskExecutionRepositoryInput) {
-  return task.codeTarget === null ? task.deliveryCode : "required";
 }
 
 export async function resolveAgentSnapshotTarget(
   db: AppDbOrTx,
   task: TaskExecutionRepositoryInput,
   snapshot: AgentExecutionRepo,
-  projectSnapshot?: RepoProject,
+  projectSnapshot?: ExecutionProject,
   freshFacts?: RepositoryFacts,
 ): Promise<AgentExecutionTarget> {
   if (snapshot.readOnly) {
@@ -448,14 +381,14 @@ export async function resolveAgentSnapshotTarget(
       ? { project: projectSnapshot, facts: freshFacts }
       : (
           await db
-            .select({ project: projectRepoSelection(), facts: repositoryFactsSelection() })
+            .select({ project: executionProjectColumns, facts: repositoryFactsSelection() })
             .from(projects)
             .where(eq(projects.id, task.projectId))
         )[0];
   if (!current) throw new ExecutionRepoUnavailableError("Agent execution project is unavailable");
   const { project, facts } = current;
   const selection = await readTaskExecutionRepository(db, task, project, facts);
-  return assertStoredSelection(snapshot, project, selection, effectiveDelivery(task));
+  return assertStoredSelection(snapshot, project, selection);
 }
 
 /**
@@ -468,7 +401,7 @@ export async function legacyAgentExecutionSnapshot(
 ): Promise<AgentExecutionRepo | null> {
   const [host] = await db
     .select({
-      project: projectRepoSelection(),
+      project: executionProjectColumns,
       task: tasks,
     })
     .from(projects)
@@ -482,11 +415,11 @@ export async function legacyAgentExecutionSnapshot(
 async function canRecoverScratchSnapshot(
   db: AppDbOrTx,
   task: TaskExecutionRepositoryInput,
-  project: RepoProject,
+  project: ExecutionProject,
 ) {
   if (task.remoteId !== null || task.codeTarget !== null) return false;
   const selection = await readTaskExecutionRepository(db, task, project);
-  return selection.kind === "scratch" || (selection.kind === "legacy" && !hasRepo(project));
+  return selection.kind === "scratch";
 }
 
 /** Load an agent's immutable target and current credentials; never consult role edits. */
@@ -496,9 +429,28 @@ export async function resolveStoredAgentExecutionTarget(
     typeof agents.$inferSelect,
     "id" | "taskId" | "roleId" | "executionRepo" | "errorType" | "executionGeneration"
   >,
-  projectSnapshot?: RepoProject,
+  projectSnapshot?: ExecutionProject,
+  pinnedProjection?: {
+    task: TaskExecutionRepositoryInput;
+    project: ExecutionProject;
+    remote: Parameters<typeof taskRepositoryFromRemote>[1];
+  },
 ): Promise<AgentExecutionTarget> {
   if (agent.errorType === EXECUTION_REPO_INVALIDATED) throw new ExecutionRepoUnavailableError();
+  const snapshot = agent.executionRepo;
+  // The advisory launch query projects one exact writable attachment. All
+  // mutable bindings are checked again by the dispatch owner transaction.
+  if (
+    pinnedProjection &&
+    snapshot?.kind === "git" &&
+    !snapshot.readOnly &&
+    pinnedProjection.task.id === agent.taskId &&
+    pinnedProjection.task.projectId === snapshot.projectId &&
+    pinnedProjection.project.id === snapshot.projectId
+  ) {
+    const { task, project, remote } = pinnedProjection;
+    return assertStoredSelection(snapshot, project, taskRepositoryFromRemote(task, remote));
+  }
   const [hostTask] = await db
     .select({ task: tasks, facts: repositoryFactsSelection() })
     .from(tasks)
@@ -507,7 +459,6 @@ export async function resolveStoredAgentExecutionTarget(
     .limit(1);
   if (!hostTask) throw new ExecutionRepoUnavailableError("Agent task not found");
   const task = hostTask.task;
-  const snapshot = agent.executionRepo;
   if (!snapshot) {
     // Defensive compatibility for a row created before the snapshot migration:
     // it is always pinned to the task's writable HOST. Consulting the role here
@@ -618,76 +569,32 @@ export async function buildExecutionSpawnGitConfig(
   if (target.snapshot.kind === "scratch") return null;
   const { effectiveRepoUrl, verifiedOwner } = target.snapshot;
   if (!effectiveRepoUrl || !verifiedOwner) throw new ExecutionRepoUnavailableError();
-  let repo: RepoConfig;
-  let credentials: Pick<
-    GitConfigInput,
-    "gitToken" | "authScheme" | "expiresAt" | "coverageFence" | "remoteCredential"
-  >;
-  if (target.pinnedRepository) {
-    const pinned = target.pinnedRepository;
-    if (
-      !pinnedRepositoryMatchesSnapshot(pinned, target.snapshot) ||
-      (args.fresh && !args.renew) ||
-      (args.renew && args.renew.witness.transportUrl !== effectiveRepoUrl) ||
-      (args.retained && args.retained.witness.transportUrl !== effectiveRepoUrl)
-    )
-      throw new ExecutionRepoUnavailableError();
-    await assertPinnedRepositoryReady(db, pinned);
-    const credential = args.renew
-      ? await renewExecutionFetchCredential(db, pinned, args.renew)
-      : (args.retained ??
-        (await prepareExecutionFetchCredential(db, pinned, args.actor, effectiveRepoUrl)));
-    repo = {
-      repoUrl: effectiveRepoUrl,
-      gitProvider: verifiedOwner.provider,
-      defaultBranch: pinned.baseBranch,
-    };
-    credentials = {
-      gitToken: credential.envelope,
-      authScheme: credential.authScheme,
-      expiresAt: credential.expiresAt,
-      remoteCredential: credential.witness,
-    };
-  } else {
-    if (
-      args.renew ||
-      args.retained ||
-      !snapshotMatchesProject(target.snapshot, target.project) ||
-      taskRepositoryExecutionEnabled() ||
-      (!target.project.connectionReady && (await projectHasRepositoryRows(db, target.project.id)))
-    )
-      throw new ExecutionRepoUnavailableError();
-    repo = await requireReadyRepo(db, target.project);
-    const credential = await resolveGitCredential(
-      db,
-      {
-        projectId: target.project.id,
-        op: "fetch",
-        actor: args.actor ?? null,
-        fresh: args.fresh,
-      },
-      () => {
-        throw new ExecutionRepoUnavailableError();
-      },
-    );
-    await verifyGitTransportOwner(db, {
-      accountId: target.project.accountId,
-      provider: verifiedOwner.provider,
-      repoUrl: effectiveRepoUrl,
-      forgeRepoId: verifiedOwner.repositoryId,
-      credential,
-    });
-    credentials = {
-      gitToken: credential.envelope,
-      authScheme: credential.authScheme,
-      coverageFence: credential.coverageFence,
-      expiresAt: credential.expiresAt,
-    };
-  }
+  const pinned = target.pinnedRepository;
+  if (
+    !pinned ||
+    !pinnedRepositoryMatchesSnapshot(pinned, target.snapshot) ||
+    (args.fresh && !args.renew) ||
+    (args.renew && args.renew.witness.transportUrl !== effectiveRepoUrl) ||
+    (args.retained && args.retained.witness.transportUrl !== effectiveRepoUrl)
+  )
+    throw new ExecutionRepoUnavailableError();
+  await assertPinnedRepositoryReady(db, pinned);
+  const credential = args.renew
+    ? await renewExecutionFetchCredential(db, pinned, args.renew)
+    : (args.retained ??
+      (await prepareExecutionFetchCredential(db, pinned, args.actor, effectiveRepoUrl)));
+  const repo = {
+    repoUrl: effectiveRepoUrl,
+    gitProvider: verifiedOwner.provider,
+    defaultBranch: pinned.baseBranch,
+  };
   return {
     repoUrl: effectiveRepoUrl,
     verifiedOwner,
-    ...credentials,
+    gitToken: credential.envelope,
+    authScheme: credential.authScheme,
+    expiresAt: credential.expiresAt,
+    remoteCredential: credential.witness,
     ...(target.snapshot.legacyPark ? { legacyPark: target.snapshot.legacyPark } : {}),
     credentialProjectId: target.project.id,
     worktree: target.snapshot.readOnly
@@ -1281,7 +1188,7 @@ async function armExecutionInvalidationReconciliationStop(
             executionGeneration: current.executionGeneration,
             turnIncarnationId: current.turnIncarnationId,
             errorType: current.errorType,
-            retryNotBefore: current.retryNotBefore,
+            retryNotBefore: canonicalOwnerMutationDate(current.retryNotBefore),
             retryReason: current.retryReason,
             worktreePath: current.worktreePath,
           },
@@ -1418,13 +1325,13 @@ async function armExecutionInvalidationStop(
           state: agent.state,
           pid: agent.pid,
           errorType: agent.errorType,
-          retryNotBefore: agent.retryNotBefore,
+          retryNotBefore: canonicalOwnerMutationDate(agent.retryNotBefore),
           retryReason: agent.retryReason,
-          intentionalStopAt: agent.intentionalStopAt,
+          intentionalStopAt: canonicalOwnerMutationDate(agent.intentionalStopAt),
           stopReason: agent.stopReason,
-          stoppedAt: agent.stoppedAt,
+          stoppedAt: canonicalOwnerMutationDate(agent.stoppedAt),
           runningMs: agent.runningMs,
-          runningSince: agent.runningSince,
+          runningSince: canonicalOwnerMutationDate(agent.runningSince),
         },
         changes: {
           runtimeId: agent.runtimeId,
@@ -1437,9 +1344,9 @@ async function armExecutionInvalidationStop(
           // for the retry pass to resume.
           retryNotBefore: null,
           retryReason: null,
-          intentionalStopAt: now,
+          intentionalStopAt: canonicalOwnerMutationDate(now),
           stopReason: EXECUTION_REPO_INVALIDATED,
-          stoppedAt: now,
+          stoppedAt: canonicalOwnerMutationDate(now),
           runningMs,
           runningSince: null,
         },
@@ -1815,7 +1722,7 @@ export async function verifySpawnExecutionGeneration(
       executionRepo: agents.executionRepo,
       executionProjectId: agents.executionProjectId,
       task: tasks,
-      project: projectRepoSelection(),
+      project: executionProjectColumns,
       facts: repositoryFactsSelection(),
     })
     .from(agents)
@@ -1847,7 +1754,6 @@ export async function verifySpawnExecutionGeneration(
       );
       return "valid";
     } catch (error) {
-      if (error instanceof TaskRepositoryExecutionHeld) return "stale";
       if (
         !(
           error instanceof ExecutionRepoUnavailableError ||

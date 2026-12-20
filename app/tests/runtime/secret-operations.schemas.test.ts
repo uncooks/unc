@@ -202,6 +202,13 @@ const samples = {
     },
   ],
   checkBranch: [{ type: "checkBranch", branch: "main" }, { exists: true }],
+  checkStartBranch: [
+    { type: "checkStartBranch", branch: "main", expectedRepositoryId: "7" },
+    {
+      signing: { ok: true, value: { requiresSignedCommits: true, credentialRejected: true } },
+      existence: { ok: true, value: { exists: false } },
+    },
+  ],
   pushBranch: [
     { type: "pushBranch", branchName: "topic", baseShaOrRef: "main" },
     { branchName: "topic", tipSha: sha },
@@ -749,6 +756,22 @@ describe("secret-consuming runtime operation schemas", () => {
         .success,
     ).toBe(false);
     expect(runtimeCommandBodySchema.safeParse({ ...command, deadlineMs: -1 }).success).toBe(false);
+  });
+
+  it("allows an extra sealed credential only for a split GitHub Start check", () => {
+    const command = providerCommand(samples.checkStartBranch[0]);
+    const split = { ...command, op: { ...samples.checkStartBranch[0], credentialMode: "split" } };
+    const pair = { ...split, existenceToken: TEST_SEALED_ENVELOPE };
+    expect(runtimeCommandBodySchema.parse(pair)).toEqual(pair);
+    for (const invalid of [
+      split,
+      { ...pair, provider: "gitlab", authScheme: "gitlab_private_token" },
+      { ...pair, op: samples.checkStartBranch[0] },
+      { ...pair, op: { ...split.op, credentialMode: "signingOnly" } },
+      { ...command, op: { ...samples.checkStartBranch[0], expectedRepositoryId: undefined } },
+      { ...command, op: { ...samples.checkStartBranch[0], branch: "bad branch" } },
+    ])
+      expect(runtimeCommandBodySchema.safeParse(invalid).success).toBe(false);
   });
 
   it.each([

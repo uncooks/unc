@@ -23,6 +23,7 @@ import {
   lockAccountDeletionAuthority,
 } from "./account-deletion-authority";
 import {
+  assertHeldNormalDispatchAuthority,
   assertNormalWorkProjectAuthorityHeld,
   lockNormalWorkProjects,
 } from "./normal-work-authority";
@@ -315,11 +316,20 @@ export async function beginProviderDispatchLease(
   if (!Number.isSafeInteger(maxCallMs) || maxCallMs <= 0 || maxCallMs > SLACK_PROVIDER_CALL_MAX_MS)
     throw new Error("Invalid provider call duration");
   const row = await readOwner(tx, owner);
-  const account = await assertAccountDeletionAuthorityHeld(tx, row.accountId);
-  await assertCanvasCredentialNotDisabled(tx, row);
-  if (!row.original) {
-    assertAccountNotDeleting(account);
-    if (row.projectId !== null) await assertNormalWorkProjectAuthorityHeld(tx, row.projectId);
+  if (
+    !(
+      owner.kind === "member_merge" &&
+      !row.original &&
+      row.projectId !== null &&
+      (await assertHeldNormalDispatchAuthority(tx, row.accountId, row.projectId))
+    )
+  ) {
+    const account = await assertAccountDeletionAuthorityHeld(tx, row.accountId);
+    await assertCanvasCredentialNotDisabled(tx, row);
+    if (!row.original) {
+      assertAccountNotDeleting(account);
+      if (row.projectId !== null) await assertNormalWorkProjectAuthorityHeld(tx, row.projectId);
+    }
   }
   // Keep PostgreSQL microseconds through storage and the serialized descriptor.
   const budget = await tx.execute<{

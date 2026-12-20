@@ -45,25 +45,26 @@ export async function seedVerifiedCi(
   refData: import("@/server/db/json-types").ArtifactRefData,
 ): Promise<import("@/server/db/json-types").ArtifactRefData> {
   const { tasks, projects, forgeCiHeadStates } = await import("@/server/db/schema");
-  const { eq } = await import("drizzle-orm");
-  const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId));
+  const [task] = await db
+    .select({ projectId: tasks.projectId, accountId: projects.accountId })
+    .from(tasks)
+    .innerJoin(projects, eq(projects.id, tasks.projectId))
+    .where(eq(tasks.id, taskId));
   if (!task) throw new Error("CI task missing");
-  const { projectRepoSelection } = await import("@/server/engine/repo");
-  const [project] = await db
-    .select(projectRepoSelection())
-    .from(projects)
-    .where(eq(projects.id, task.projectId));
-  if (!project?.repoUrl) return refData;
-  await db
-    .update(projects)
-    .set({ forgeRepoId: project.forgeRepoId ?? "7" })
-    .where(eq(projects.id, project.id));
-  const { freezeForgeProjectConnection } = await import("@/server/integrations/forge/authority");
-  const authority = await freezeForgeProjectConnection(db, {
-    ...project,
-    forgeRepoId: project.forgeRepoId ?? "7",
+  const { readTaskPinnedRepository } = await import("@/server/git/repository-conflict");
+  const remote = await readTaskPinnedRepository(db, { ...task, taskId });
+  if (!remote) return refData;
+  const { prepareForgeRemoteAuthority } =
+    await import("@/server/integrations/forge/remote-authority");
+  const { ciReaderAuthority } = await import("@/server/integrations/forge/ci-pinned-owners");
+  const selected = await prepareForgeRemoteAuthority(db, { ...task, remoteId: remote.id });
+  if (!selected || !remote.forgeRepoId) throw new Error("Pinned CI reader authority missing");
+  const authority = ciReaderAuthority({
+    ...selected.anchor,
+    projectId: task.projectId,
+    remoteId: remote.id,
+    forgeRepoId: remote.forgeRepoId,
   });
-  if (!authority) throw new Error("CI authority missing");
   const headSha =
     typeof refData.headSha === "string" ? refData.headSha.toLowerCase() : "a".repeat(40);
   const { deriveCiState, isCiAllGreen } = await import("@/lib/ci-status");
@@ -80,13 +81,13 @@ export async function seedVerifiedCi(
   await db
     .insert(forgeCiHeadStates)
     .values({
-      accountId: project.accountId,
+      accountId: task.accountId,
       provider: authority.provider,
       host: authority.repository.host,
       forgeRepoId: authority.repository.id,
       headSha,
       authority,
-      projectIds: [project.id],
+      projectIds: [task.projectId],
       inventoryStatus,
       coveredDemandRevision: 1,
       demandRevision: 1,

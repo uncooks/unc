@@ -1,6 +1,7 @@
 import type { AppDb } from "@/server/db/client";
 import { acquireRowLocks } from "./row-lock-busy";
 import { isDeepStrictEqual } from "node:util";
+import { holdsProjectWriteLock } from "@/server/engine/project-row-lock";
 import { asc, eq, inArray, sql, type SQL, type SQLWrapper } from "drizzle-orm";
 import { accounts, projects } from "./schema";
 import type { Tx } from "@/server/task-state/tx";
@@ -13,6 +14,8 @@ import {
 
 /** Projects this transaction holds FOR SHARE or stronger, mapped to their account. */
 const normalProjects = new WeakMap<Tx, Map<string, string>>();
+type NormalProjectIdentity = Pick<typeof projects.$inferSelect, "id" | "accountId" | "slug">;
+const normalProjectIdentities = new WeakMap<Tx, Map<string, NormalProjectIdentity>>();
 
 export class NormalWorkPreparationChangedError extends Error {
   constructor() {
@@ -176,7 +179,7 @@ export async function lockNormalWorkProjects(
   tx: Tx,
   projectIds: readonly string[],
   projectRowLock: NormalProjectRowLock = "share",
-  options: Readonly<{ nonWaiting?: true }> = {},
+  options: Readonly<{ nonWaiting?: true; retainIdentity?: true }> = {},
 ): Promise<void> {
   const ids = [...new Set(projectIds)].sort();
   const participants = normalParticipants.get(tx);
@@ -195,6 +198,7 @@ export async function lockNormalWorkProjects(
       deletionStartedAt: projects.canvasDeletionStartedAt,
       flags: projects.flags,
       accountDeletionStartedAt: accounts.deletionStartedAt,
+      ...(options.retainIdentity ? { slug: projects.slug } : {}),
     })
     .from(projects)
     .innerJoin(accounts, eq(accounts.id, projects.accountId))
@@ -237,6 +241,16 @@ export async function lockNormalWorkProjects(
     const held = normalProjects.get(tx) ?? new Map<string, string>();
     held.set(project.id, project.accountId);
     normalProjects.set(tx, held);
+    if (project.slug !== undefined) {
+      const identities =
+        normalProjectIdentities.get(tx) ?? new Map<string, NormalProjectIdentity>();
+      identities.set(project.id, {
+        id: project.id,
+        accountId: project.accountId,
+        slug: project.slug,
+      });
+      normalProjectIdentities.set(tx, identities);
+    }
   }
 }
 
@@ -248,6 +262,11 @@ export function isNormalWorkProjectAuthorityHeld(tx: Tx, projectId: string): boo
 /** The account of a project this exact transaction holds through `lockNormalWorkProjects`. */
 export function normalWorkProjectAccount(tx: Tx, projectId: string): string | undefined {
   return normalProjects.get(tx)?.get(projectId);
+}
+
+/** Scope and slug retained by an exact project row lock, not repository evidence. */
+export function normalWorkProjectIdentity(tx: Tx, projectId: string) {
+  return normalProjectIdentities.get(tx)?.get(projectId);
 }
 
 /** Leaf constructors can recheck retained authority, never acquire an earlier project/account lock. */
@@ -270,6 +289,49 @@ export async function assertNormalWorkProjectAuthorityHeld(
   assertAccountNotDeleting(await assertAccountDeletionAuthorityHeld(tx, project.accountId));
   if (project.deletionStartedAt !== null || project.flags?.providerReportDeletionToken)
     throw new ProjectDeletionStartedError();
+}
+
+/** Fresh deletion facts for a dispatch that already holds this exact account and project. */
+export async function assertHeldNormalDispatchAuthority(
+  tx: Tx,
+  accountId: string,
+  projectId: string,
+  options: { terminalProjectWriteLock?: true } = {},
+): Promise<boolean> {
+  const projectWriteLock =
+    options.terminalProjectWriteLock &&
+    !normalParticipants.has(tx) &&
+    holdsProjectWriteLock(tx, projectId);
+  if (!projectWriteLock && normalWorkProjectAccount(tx, projectId) !== accountId) return false;
+  assertAccountDeletionAuthorityHeldSync(tx, accountId);
+  const [authority] = await tx
+    .select({
+      account: { id: accounts.id, deletionStartedAt: accounts.deletionStartedAt },
+      project: {
+        accountId: projects.accountId,
+        deletionStartedAt: projects.canvasDeletionStartedAt,
+        flags: projects.flags,
+      },
+    })
+    .from(accounts)
+    .leftJoin(projects, eq(projects.id, projectId))
+    .where(eq(accounts.id, accountId))
+    .limit(1);
+  if (!authority) throw new Error("Account not found");
+  assertAccountNotDeleting(authority.account);
+  if (!authority.project) throw new Error("Project not found");
+  if (authority.project.accountId !== accountId) return false;
+  if (
+    authority.project.deletionStartedAt !== null ||
+    authority.project.flags?.providerReportDeletionToken
+  )
+    throw new ProjectDeletionStartedError();
+  if (projectWriteLock) {
+    const held = normalProjects.get(tx) ?? new Map<string, string>();
+    held.set(projectId, accountId);
+    normalProjects.set(tx, held);
+  }
+  return true;
 }
 
 /** Ordinary task-only roots have no subsequent provider or Canvas prefix. */

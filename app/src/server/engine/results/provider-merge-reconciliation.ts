@@ -28,13 +28,14 @@ import type { ResultDocumentPublicationRef } from "@/server/db/json-types";
 import { hasUnsettledHeads } from "@/server/engine/memory/stage-apply";
 import { reportPublicFailure } from "@/server/public-error";
 import { appendUserResultDecision } from "./user-decisions";
-import { armProviderMergeRepair } from "@/server/scheduler/due-work-producers";
+import { lockProviderMergeRepairReceipt } from "@/server/scheduler/due-work-producers";
+import type { TaskEntityMutationTaskLocks } from "@/server/task-state/entity-mutation";
 import {
   resolveStaleMergeNotificationsForTask,
   resolveNotificationSubjects,
 } from "@/server/notifications/notifications";
 import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
-import { and, desc, eq, inArray, lte, sql } from "drizzle-orm";
+import { and, desc, eq, exists, inArray, lte, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { taskLifecycleEventPayloadSchema } from "@/lib/lifecycle-events";
 import { parseProviderEventPayload } from "@/lib/provider-event-receipts";
@@ -42,6 +43,7 @@ import { bumpResultCards } from "@/server/db/result-card-bumps";
 import type { AppDb } from "@/server/db/client";
 import {
   events,
+  projectGitRemotes,
   providerEventReceipts,
   resultAttemptPublications,
   resultAttempts,
@@ -67,6 +69,7 @@ import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
 import {
   completeEffect,
   lockActiveEffectLeaseForCommit,
+  lockActiveEffectLeaseAtGrant,
   renewLease,
 } from "@/server/task-state/effects/lease";
 import { RepositoryEvidenceError } from "./repository-evidence";
@@ -207,16 +210,55 @@ export async function candidatePublications(
   return db
     .select()
     .from(resultAttemptPublications)
-    .where(
-      and(
-        eq(resultAttemptPublications.projectId, receipt.projectId),
-        eq(resultAttemptPublications.provider, receipt.provider),
-        eq(resultAttemptPublications.providerPullRequestId, payload.providerPullRequestId),
-        eq(resultAttemptPublications.headBranch, payload.headBranch),
-        lte(resultAttemptPublications.createdAt, new Date(payload.occurredAt)),
-      ),
-    )
+    .where(candidatePublicationScope(receipt, payload, receipt.provider))
     .orderBy(desc(resultAttemptPublications.createdAt), desc(resultAttemptPublications.id));
+}
+
+function candidatePublicationScope(
+  receipt: Receipt,
+  payload: ReturnType<typeof parseProviderEventPayload>,
+  provider: Publication["provider"],
+) {
+  return and(
+    eq(resultAttemptPublications.projectId, receipt.projectId),
+    eq(resultAttemptPublications.provider, provider),
+    eq(resultAttemptPublications.providerPullRequestId, payload.providerPullRequestId),
+    eq(resultAttemptPublications.headBranch, payload.headBranch),
+    lte(resultAttemptPublications.createdAt, new Date(payload.occurredAt)),
+  );
+}
+
+/** Unlocked discovery only; matching reconciles again under the existing owner locks. */
+async function memberArchiveCandidates(
+  db: AppDb,
+  receipt: Receipt,
+  terminal: ReturnType<typeof parseProviderEventPayload>,
+  provider: Publication["provider"],
+  commandId: string,
+) {
+  const command = db
+    .select()
+    .from(resultMemberMergeCommands)
+    .where(eq(resultMemberMergeCommands.id, commandId))
+    .as("archive_member_command");
+  const publication = db
+    .select()
+    .from(resultAttemptPublications)
+    .where(candidatePublicationScope(receipt, terminal, provider))
+    .as("archive_publication_candidate");
+  // Neither absence hides the other side: mismatching candidates take
+  // precedence over a missing command in the caller's evidence checks.
+  const rows = await db
+    .select()
+    .from(command)
+    .fullJoin(publication, sql`true`)
+    .orderBy(desc(publication.createdAt), desc(publication.id));
+  return {
+    command: rows[0]?.archive_member_command ?? undefined,
+    publications: rows.flatMap((row) =>
+      row.archive_publication_candidate ? [row.archive_publication_candidate] : [],
+    ),
+  };
 }
 
 function lifecycleOriginId(effect: typeof taskEffects.$inferSelect): string | null {
@@ -243,11 +285,19 @@ function exactHeadCandidate(
 export async function exactHeadPublicationForReceipt(
   db: AppDb | Tx,
   receipt: Receipt,
+  options: { projectIntentEvidence?: boolean } = {},
 ): Promise<Publication | null> {
   if (receipt.eventKind !== "pull_request_merged" || !receipt.taskId) return null;
   const candidates = await candidatePublications(db, receipt);
   for (const candidate of candidates) {
-    const intent = await loadCurrentPublicationIntent(db, receipt, candidate);
+    const intent = await loadCurrentPublicationIntent(
+      db,
+      receipt,
+      candidate,
+      false,
+      false,
+      options.projectIntentEvidence,
+    );
     if (intent.kind === "live" || intent.kind === "recoverable") return null;
   }
   const payload = parseProviderEventPayload(receipt.eventKind, receipt.eventPayload);
@@ -605,11 +655,36 @@ export async function originalPollPin(db: AppDb, receipt: Receipt) {
   return undefined;
 }
 
+/** In the settlement transaction the entity boundary already holds the task row. */
+async function readPinnedMemberArchiveTarget(
+  db: AppDb | Tx,
+  taskId: string,
+  projectId: string,
+  accountId: string,
+) {
+  const remote = projectGitRemotes;
+  const query = db
+    .select({ task: tasks, remote })
+    .from(tasks)
+    .innerJoin(remote, and(eq(remote.id, tasks.remoteId), eq(remote.projectId, tasks.projectId)))
+    .where(
+      and(
+        eq(tasks.id, taskId),
+        eq(tasks.projectId, projectId),
+        eq(remote.accountId, accountId),
+        eq(remote.state, "attached"),
+      ),
+    );
+  const [target] = "$client" in db ? await query : await query.for("share", { of: remote });
+  return target;
+}
+
 /** Select the current missing designation before considering older attempts. */
 async function selectPinnedArchivePublication(
   db: AppDb | Tx,
   receipt: Receipt,
   archive: PinnedArchiveSettlement,
+  lockedMember?: typeof resultMemberMergeCommands.$inferSelect,
 ): Promise<Publication | null> {
   const { pin } = archive;
   const taskId = receipt.taskId;
@@ -631,11 +706,16 @@ async function selectPinnedArchivePublication(
     receipt.providerSubjectNumber !== terminal.number
   )
     throw new PinnedArchivePendingError("Pinned Archive receipt evidence changed");
-  const remote = await readTaskPinnedRepository(
-    db,
-    { accountId: pin.accountId, projectId: receipt.projectId, taskId },
-    "$client" in db ? {} : { lock: "share" },
-  );
+  const target = pin.memberCommandId
+    ? await readPinnedMemberArchiveTarget(db, taskId, receipt.projectId, pin.accountId)
+    : undefined;
+  const remote = pin.memberCommandId
+    ? target?.remote
+    : await readTaskPinnedRepository(
+        db,
+        { accountId: pin.accountId, projectId: receipt.projectId, taskId },
+        "$client" in db ? {} : { lock: "share" },
+      );
   if (
     remote?.id !== pin.remoteId ||
     remote.origin !== owner.forgeOrigin ||
@@ -649,9 +729,13 @@ async function selectPinnedArchivePublication(
     throw new PinnedArchivePendingError("Pinned Archive repository evidence changed");
   await checkArchiveRequest(db, receipt, pin);
   if (pin.poll && receipt.eventKind === "pull_request_closed") return null;
-  const candidates = (await candidatePublications(db, receipt)).filter(
-    (row) => row.taskId === taskId,
-  );
+  const discovered =
+    "$client" in db && pin.memberCommandId && !pin.poll
+      ? await memberArchiveCandidates(db, receipt, terminal, owner.provider, pin.memberCommandId)
+      : undefined;
+  const candidates = (
+    discovered?.publications ?? (await candidatePublications(db, receipt))
+  ).filter((row) => row.taskId === taskId);
   const matching = candidates.filter(
     (row) =>
       row.providerPullRequestNumber === terminal.number &&
@@ -693,10 +777,14 @@ async function selectPinnedArchivePublication(
     return exact;
   }
   if (pin.memberCommandId) {
-    const [command] = await db
-      .select()
-      .from(resultMemberMergeCommands)
-      .where(eq(resultMemberMergeCommands.id, pin.memberCommandId));
+    const [command] = discovered
+      ? [discovered.command]
+      : lockedMember?.id === pin.memberCommandId
+        ? [lockedMember]
+        : await db
+            .select()
+            .from(resultMemberMergeCommands)
+            .where(eq(resultMemberMergeCommands.id, pin.memberCommandId));
     const publication = matching.find((row) => row.id === command?.resultPublicationId);
     if (
       !command ||
@@ -712,7 +800,7 @@ async function selectPinnedArchivePublication(
       command.provider !== receipt.provider
     )
       throw new PinnedArchivePendingError("Member merge command changed");
-    const [task] = await db.select().from(tasks).where(eq(tasks.id, taskId));
+    const task = target?.task;
     if (
       !task ||
       task.baseBranch !== publication.baseBranch ||
@@ -753,6 +841,7 @@ async function assertPinnedArchiveSelection(
   expected: Receipt,
   archive: PinnedArchiveSettlement,
   publicationId: string | null,
+  lockedMember?: typeof resultMemberMergeCommands.$inferSelect,
 ) {
   if (
     locked.projectId !== expected.projectId ||
@@ -766,7 +855,7 @@ async function assertPinnedArchiveSelection(
     cycle: archive.cycle,
     repairAttemptId: archive.repairAttemptId,
   };
-  const selected = await selectPinnedArchivePublication(tx, locked, current);
+  const selected = await selectPinnedArchivePublication(tx, locked, current, lockedMember);
   if (
     !isDeepStrictEqual(current.repair, archive.repair) ||
     (selected?.id ?? null) !== publicationId
@@ -790,9 +879,25 @@ export async function loadCurrentPublicationIntent(
   sourcePublication: Publication,
   lock = false,
   pinnedLineage = false,
+  projectEvidence = false,
 ): Promise<CurrentPublicationIntent> {
   if (receipt.eventKind !== "pull_request_merged" || !receipt.taskId) return { kind: "none" };
   const terminal = parseProviderEventPayload(receipt.eventKind, receipt.eventPayload);
+  const project = projectEvidence && !lock;
+  const designationQuery = (
+    attempt: string | typeof resultAttempts.id,
+    item: string | typeof resultItems.id,
+  ) =>
+    db
+      .select({ id: resultAttemptPublications.id })
+      .from(resultAttemptPublications)
+      .where(
+        and(
+          eq(resultAttemptPublications.attemptId, attempt),
+          eq(resultAttemptPublications.primaryItemId, item),
+        ),
+      )
+      .limit(1);
   const query = db
     .select({
       result: taskResults,
@@ -800,6 +905,10 @@ export async function loadCurrentPublicationIntent(
       item: resultItems,
       effect: taskEffects,
       state: taskStates,
+      origin: project ? { payload: events.payload, createdAt: events.createdAt } : sql<null>`NULL`,
+      hasDesignation: project
+        ? sql<boolean>`${exists(designationQuery(resultAttempts.id, resultItems.id))}`
+        : sql<null>`NULL`,
     })
     .from(taskResults)
     .innerJoin(resultAttempts, eq(resultAttempts.id, taskResults.currentAttemptId))
@@ -820,6 +929,19 @@ export async function loadCurrentPublicationIntent(
       ),
     )
     .innerJoin(taskStates, eq(taskStates.taskId, resultAttempts.taskId))
+    .$dynamic();
+  if (project) {
+    query.leftJoin(
+      events,
+      and(
+        sql`${events.id} = CASE WHEN left(${taskEffects.originKey}, 10) = 'lifecycle:'
+          THEN substring(${taskEffects.originKey} from 11) END`,
+        eq(events.taskId, receipt.taskId),
+        eq(events.eventType, "ResultPublicationRequested"),
+      ),
+    );
+  }
+  const candidates = query
     .where(
       and(
         eq(taskResults.id, sourcePublication.resultId),
@@ -828,7 +950,7 @@ export async function loadCurrentPublicationIntent(
       ),
     )
     .limit(2);
-  const rows = lock ? await query.for("update") : await query;
+  const rows = lock ? await candidates.for("update") : await candidates;
   if (rows.length !== 1) return { kind: "none" };
   const row = rows[0];
   if (!row) return { kind: "none" };
@@ -848,18 +970,13 @@ export async function loadCurrentPublicationIntent(
       ),
     )
     .limit(1);
-  const [origin] = lock ? await originQuery.for("update") : await originQuery;
+  const origin = project
+    ? row.origin
+    : (lock ? await originQuery.for("update") : await originQuery)[0];
   const parsedOrigin = taskLifecycleEventPayloadSchema.safeParse(origin?.payload);
-  const [designation] = await db
-    .select({ id: resultAttemptPublications.id })
-    .from(resultAttemptPublications)
-    .where(
-      and(
-        eq(resultAttemptPublications.attemptId, row.attempt.id),
-        eq(resultAttemptPublications.primaryItemId, row.item.id),
-      ),
-    )
-    .limit(1);
+  const designation = project
+    ? row.hasDesignation
+    : (await designationQuery(row.attempt.id, row.item.id))[0];
   const occurredAt = new Date(terminal.occurredAt);
   if (
     designation ||
@@ -1368,6 +1485,7 @@ async function acceptProviderMergeInTransaction(
     resultOwner: typeof taskResults.$inferSelect;
     review: { id: string; commandId: string; requestHash: string };
     memberMerge: MemberMergeCommand | undefined;
+    taskLocks?: TaskEntityMutationTaskLocks;
   },
 ): Promise<ProviderMergeAcceptance> {
   const { attempt, publication, receipt, resultOwner, memberMerge } = input;
@@ -1447,15 +1565,19 @@ async function acceptProviderMergeInTransaction(
     .limit(1);
   if (proposal || goalDocumentHead || (await hasUnsettledHeads(tx, input.taskId))) {
     const repositoryMerge = matchedRepositoryMergeSatisfaction(input);
-    await prepareProviderResultDocumentApplicationInTransaction(tx, {
-      projectId: publication.projectId,
-      taskId: publication.taskId,
-      resultId: publication.resultId,
-      attemptId: publication.attemptId,
-      eventSource: "system",
-      eventAgentId: null,
-      repositoryMerge,
-    });
+    await prepareProviderResultDocumentApplicationInTransaction(
+      tx,
+      {
+        projectId: publication.projectId,
+        taskId: publication.taskId,
+        resultId: publication.resultId,
+        attemptId: publication.attemptId,
+        eventSource: "system",
+        eventAgentId: null,
+        repositoryMerge,
+      },
+      input.taskLocks,
+    );
     collectNotificationPublicationKeys(
       tx,
       await resolveNotificationSubjects(tx, [`merge-blocked:${receipt.id}`]),
@@ -1556,21 +1678,13 @@ export async function documentApplicationHoldsMemberMerge(
 export async function settleMemberMergeFromProviderReview(
   db: AppDb,
   input: {
-    commandRowId: string;
+    command: Pick<MemberMergeCommand, "id" | "taskId" | "projectId">;
     reviewId: string;
     /** Status-read values for a review that stored no head or merge SHA. */
     fallback: { acceptedHeadSha: string; mergeSha: string };
   },
 ): Promise<MemberMergeProviderReviewSettlement> {
-  const [owner] = await db
-    .select({
-      taskId: resultMemberMergeCommands.taskId,
-      projectId: resultMemberMergeCommands.projectId,
-    })
-    .from(resultMemberMergeCommands)
-    .where(eq(resultMemberMergeCommands.id, input.commandRowId))
-    .limit(1);
-  if (!owner) throw new McpToolError("Result merge command is missing");
+  const owner = input.command;
   const settled = await commitOptionalTaskCardMutation<MemberMergeProviderReviewSettlement>(
     db,
     {
@@ -1585,10 +1699,11 @@ export async function settleMemberMergeFromProviderReview(
       const [command] = await tx
         .select()
         .from(resultMemberMergeCommands)
-        .where(eq(resultMemberMergeCommands.id, input.commandRowId))
+        .where(eq(resultMemberMergeCommands.id, owner.id))
         .for("update")
         .limit(1);
-      if (!command) throw new McpToolError("Result merge command is missing");
+      if (!command || command.taskId !== owner.taskId || command.projectId !== owner.projectId)
+        throw new McpToolError("Result merge command is missing");
       if (command.state === "committed") {
         await assertMergedGoalDocumentsRecoverable(tx, command.taskId);
         return { changed: false, value: "committed" as const };
@@ -1759,8 +1874,11 @@ async function finalizeMatched(
       signals: [{ tag: "taskChanged" }, { tag: "taskListChanged" }],
       slices: ["results"],
     },
-    async (tx) => {
-      const lease = await lockActiveEffectLeaseForCommit(tx, {
+    async (tx, taskLocks) => {
+      const lockLease = archive?.pin.memberCommandId
+        ? lockActiveEffectLeaseAtGrant
+        : lockActiveEffectLeaseForCommit;
+      const lease = await lockLease(tx, {
         id: effect.id,
         leaseToken: effect.leaseToken ?? "",
       });
@@ -1786,12 +1904,12 @@ async function finalizeMatched(
         )
         .for("update")
         .limit(1);
-      const [lockedReceipt] = await tx
-        .select(providerMergeReceiptSelection())
-        .from(providerEventReceipts)
-        .where(eq(providerEventReceipts.id, receipt.id))
-        .for("update")
-        .limit(1);
+      const receiptOwner = await lockProviderMergeRepairReceipt(
+        tx,
+        receipt.id,
+        providerMergeReceiptSelection().ingressEvent,
+      );
+      const lockedReceipt = receiptOwner?.receipt;
       const [lockedPublication] =
         archive?.repair && selection.kind === "recover"
           ? [selectedPublication]
@@ -1801,7 +1919,7 @@ async function finalizeMatched(
               .where(eq(resultAttemptPublications.id, selectedPublication.id))
               .for("update")
               .limit(1);
-      if (!lockedReceipt || !lockedPublication) {
+      if (!receiptOwner || !lockedReceipt || !lockedPublication) {
         return { changed: false, value: { outcome: "lost_lease" as const } };
       }
       if (archive && lockedReceipt.resolution === "pending")
@@ -1811,6 +1929,7 @@ async function finalizeMatched(
           receipt,
           archive,
           lockedPublication.id,
+          lockedMemberMerge,
         );
       let boundPublication = lockedPublication;
       if (selection.kind === "recover") {
@@ -2052,6 +2171,7 @@ async function finalizeMatched(
             requestHash: providerReviewRequestHash,
           },
           memberMerge,
+          taskLocks,
         });
         // An open member merge command keeps a finding-held Result open: its
         // retry reruns this acceptance once the decision lands. Anything else
@@ -2129,7 +2249,7 @@ async function finalizeMatched(
         id: effect.id,
         leaseToken: effect.leaseToken ?? "",
       });
-      await armProviderMergeRepair(tx, { receiptId: lockedReceipt.id });
+      await receiptOwner.armRepair();
       // The review, attempt and result rows are written by this point whatever the
       // effect row does, so the card version and the frame are owed either way.
       return {

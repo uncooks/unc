@@ -10,7 +10,6 @@ import {
   type LinkedRepoOwner,
 } from "@/server/task-state/spawn-dispatch-contract";
 import {
-  assertLegacyLinkedSpawnAllowed,
   assertParkedSpawn,
   assertSpawnRepositoryCredentials,
   hasBoundMainCredential,
@@ -147,6 +146,7 @@ import {
   memoryKinds,
   pendingAgentInputs,
   pendingInputCancellations,
+  projectGitRemotes,
   projects,
   roles,
   runtimes,
@@ -200,8 +200,6 @@ import { classifyAgentAudience, loadAgentRuleContext } from "@/server/engine/age
 import { agentScopeProjectId } from "@/server/engine/agent-scope";
 import { formatOrgDirectoryBlock, loadOrgDirectory } from "@/server/engine/directory";
 import {
-  assertLinkedRepoWorkspaceOwners,
-  assertSpawnGitProject,
   spawnRepoOwner,
   refreshFrozenLinkedRepoCredentials,
   loadScratchManagerLinkedRepos,
@@ -268,13 +266,7 @@ import {
 } from "@/server/engine/memory/dream-metrics";
 import { buildCoordinatorReviewPrompt, buildWorkerReviewPrompt } from "@/server/engine/messages";
 import { readPinnedRepositoryReadiness } from "@/server/git/task-repository";
-import {
-  gitOwnersMatch,
-  isForgeBrowsable,
-  projectRepoSelection,
-  type RepoConfig,
-  type RepoProject,
-} from "@/server/engine/repo";
+import { gitOwnersMatch, type RepoConfig } from "@/server/engine/repo";
 import { runningResultValidationRoundId } from "@/server/engine/result-validation-running";
 import { resultAssessmentSafetyBlocker } from "@/server/engine/results/assessment-safety";
 import {
@@ -1011,7 +1003,7 @@ async function buildSharedContext(
      */
     executionTarget: AgentExecutionTarget;
     model: string;
-    projectSnapshot?: RepoProject;
+    projectSnapshot?: typeof projects.$inferSelect;
     taskSnapshot?: typeof tasks.$inferSelect;
     roleSnapshot?: typeof roles.$inferSelect;
     promptRoster?: CoordinatorPromptRoster;
@@ -1240,21 +1232,11 @@ function projectRemotePromptLine(name?: string): string {
   return name ? `Project remote: ${name}. In this checkout it is named origin.` : "";
 }
 
-async function executionTargetForgeBrowsable(
-  db: AppDbOrTx,
-  target: AgentExecutionTarget,
-  project: RepoProject | undefined,
-) {
-  if (target.snapshot.kind === "scratch") return false;
-  if (target.pinnedRepository)
-    return (await readPinnedRepositoryReadiness(db, target.pinnedRepository))?.ready === true;
+async function executionTargetForgeBrowsable(db: AppDbOrTx, target: AgentExecutionTarget) {
   return (
-    project?.id === target.snapshot.projectId &&
-    project.repoUrl === target.snapshot.repoUrl &&
-    project.gitProvider === target.snapshot.gitProvider &&
-    (!target.snapshot.verifiedOwner ||
-      project.effectiveForgeRepoId === target.snapshot.verifiedOwner.repositoryId) &&
-    isForgeBrowsable(project)
+    target.snapshot.kind === "git" &&
+    target.pinnedRepository !== undefined &&
+    (await readPinnedRepositoryReadiness(db, target.pinnedRepository))?.ready === true
   );
 }
 
@@ -1583,7 +1565,7 @@ export async function buildCoordinatorInitialPrompt(
      */
     executionTarget: AgentExecutionTarget;
     model?: string;
-    projectSnapshot?: RepoProject;
+    projectSnapshot?: typeof projects.$inferSelect;
     stagesMemory?: boolean;
     workflowPreparation?: CoordinatorWorkflowPreparation;
     promptChannels?: TaskPromptChannels;
@@ -1597,13 +1579,7 @@ export async function buildCoordinatorInitialPrompt(
   if (!wfCtx) throw new McpToolError("task has no workflow");
   const project =
     opts.projectSnapshot ??
-    (
-      await db
-        .select(projectRepoSelection())
-        .from(projects)
-        .where(eq(projects.id, opts.projectId))
-        .limit(1)
-    )[0];
+    (await db.select().from(projects).where(eq(projects.id, opts.projectId)).limit(1))[0];
   const promptRole =
     wfCtx.role.id === opts.roleId
       ? wfCtx.role
@@ -1714,7 +1690,7 @@ export async function buildCoordinatorInitialPrompt(
       forgeBrowsable:
         !managerAuthority &&
         !promptRole?.isValidator &&
-        (await executionTargetForgeBrowsable(db, target, project)),
+        (await executionTargetForgeBrowsable(db, target)),
       slackDocuments: await slackDocumentsGuidance(db, task, opts.promptChannels),
       uncoverMode: await resolveTaskUncoverMode(db, task, promptRole?.isValidator ?? true),
       descriptionBlock,
@@ -2457,7 +2433,7 @@ export interface ForkAgentSpawnClaim {
   slotWaitMessage: string | null;
   fork: typeof agents.$inferSelect;
   task: typeof tasks.$inferSelect;
-  project: RepoProject;
+  project: typeof projects.$inferSelect;
   runtime: Awaited<ReturnType<typeof resolveTaskRuntime>>;
   /** Session that owns the spawn send; null only for a runtime without a durable session. */
   authority: SessionAuthority | null;
@@ -2569,7 +2545,7 @@ export async function claimForkAgentSpawn(
   }
 
   const projectRows = await db
-    .select(projectRepoSelection())
+    .select()
     .from(projects)
     .where(eq(projects.id, task.projectId))
     .limit(1);
@@ -4908,22 +4884,14 @@ export async function dispatchSpawnFenced(
       ...expiries.flatMap(({ remote }) => (remote ? [remote.witness.anchor.projectId] : [])),
     ]);
     if (opts.gitRepoOwner && !hasBoundMainCredential(expiries))
-      await assertSpawnGitProject(tx, scope.projectId, opts.gitRepoOwner);
+      throw new SessionSupersededError("Spawn repository requires bound credential evidence");
     const legacyLinked = (opts.linkedRepoOwners ?? []).filter(
       (repo) => !isBoundLinkedCredential(expiries, repo),
     );
-    if (legacyLinked.length) {
-      if (!runtimeId)
-        throw new SessionSupersededError("Linked repository runtime owner is missing");
-      for (const repo of legacyLinked)
-        await assertLegacyLinkedSpawnAllowed(tx, repo.credentialProjectId);
-      await assertLinkedRepoWorkspaceOwners(tx, {
-        taskId: opts.taskId,
-        runtimeId,
-        repos: legacyLinked,
-        requireCurrentSlug: opts.requireCurrentLinkedSlug,
-      });
-    }
+    if (legacyLinked.length)
+      throw new SessionSupersededError(
+        "Linked spawn repository requires bound credential evidence",
+      );
     const [task] = await tx
       .select()
       .from(tasks)
@@ -5053,12 +5021,18 @@ export async function respawnAgent(
   const commitProjectId = sql<
     string | null
   >`coalesce(${agents.executionRepo}->>'projectId', ${tasks.projectId})`;
+  const projectPinnedDispatch = opts?.spawnAttempt !== undefined;
   const [snapshot] = await db
     .select({
       agent: agents,
       managerAuthority: agentManagerAuthoritySql(agents.id),
       task: tasks,
-      project: projectRepoSelection(),
+      project: projects,
+      savedRemote: projectGitRemotes,
+      unpaused: taskExecutionUnpausedSql({
+        taskId: sql`${agents.taskId}`,
+        agentId: sql`${agentId}`,
+      }),
       workflow: workflows,
       user: users,
       commitProjectId,
@@ -5075,6 +5049,16 @@ export async function respawnAgent(
     .from(agents)
     .leftJoin(tasks, eq(tasks.id, agents.taskId))
     .leftJoin(projects, eq(projects.id, tasks.projectId))
+    .leftJoin(
+      projectGitRemotes,
+      projectPinnedDispatch
+        ? and(
+            eq(projectGitRemotes.id, tasks.remoteId),
+            eq(projectGitRemotes.projectId, tasks.projectId),
+            eq(projectGitRemotes.accountId, projects.accountId),
+          )
+        : sql`false`,
+    )
     .leftJoin(workflows, eq(workflows.id, tasks.workflowId))
     .leftJoin(users, eq(users.id, tasks.createdBy))
     .leftJoin(runtimes, eq(runtimes.id, tasks.runtimeId))
@@ -5089,10 +5073,9 @@ export async function respawnAgent(
     )
     .where(eq(agents.id, agentId))
     .limit(1);
-  let agent = snapshot?.agent;
-  if (!agent) throw new McpToolError("agent not found");
-  if (await readTaskExecutionPaused(db, { taskId: agent.taskId, agentId }))
-    throw new TaskExecutionPausedBeforeDispatchError();
+  if (!snapshot) throw new McpToolError("agent not found");
+  let agent = snapshot.agent;
+  if (!snapshot.unpaused) throw new TaskExecutionPausedBeforeDispatchError();
   if (
     opts?.expectedExecutionGeneration !== undefined &&
     agent.executionGeneration !== opts.expectedExecutionGeneration
@@ -5108,7 +5091,7 @@ export async function respawnAgent(
     throw new McpToolError(VALIDATOR_RECYCLE_STOP_PENDING);
   }
 
-  const task = snapshot?.task;
+  const task = snapshot.task;
   if (!task) throw new McpToolError("task not found");
   if (isPatHost(task)) throw new McpToolError("PAT hosts cannot run agents");
 
@@ -5160,7 +5143,12 @@ export async function respawnAgent(
     let executionTarget: AgentExecutionTarget;
     let freshExecutionReset = false;
     try {
-      executionTarget = await resolveStoredAgentExecutionTarget(db, agent, project);
+      executionTarget = await resolveStoredAgentExecutionTarget(
+        db,
+        agent,
+        project,
+        snapshot.savedRemote ? { task, project, remote: snapshot.savedRemote } : undefined,
+      );
     } catch (err) {
       if (
         task.codeTarget &&
@@ -5325,7 +5313,7 @@ export async function respawnAgent(
   let renderInitialPrompt: () => Promise<string>;
   // A FACTORY, not a value: every variant's `parentBranch` is derived from the
   // project's repo columns, which a repo-less project does not have. Deferring
-  // it to `buildSpawnGitConfig` means the branch is never computed for a spawn
+  // this branch lazily means it is never computed for a spawn
   // that will not carry a git config at all.
   let gitWorktree: (repo: RepoConfig) => GitConfigInput["worktree"];
   let branchName = executionTarget.snapshot.readOnly

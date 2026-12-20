@@ -62,12 +62,6 @@ export const APP_SECRET_COLUMNS: readonly AppSecretColumnSpec[] = [
     identityColumns: ["id"],
   },
   {
-    table: "projects",
-    ciphertextColumn: "webhook_secret_ciphertext",
-    primaryKeyColumn: "id",
-    identityColumns: ["id"],
-  },
-  {
     table: "credential_accounts",
     ciphertextColumn: "access_token_ciphertext",
     primaryKeyColumn: "id",

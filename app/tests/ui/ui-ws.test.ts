@@ -1,4 +1,3 @@
-import { sealTestSecret } from "../helpers/secrets";
 import { resolvePublicOrigin } from "@/server/lib/public-origin";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RawData } from "ws";
@@ -216,13 +215,9 @@ async function seedCatchUpFixture(port: number, seq: string): Promise<CatchUpFix
   const caller = appRouter.createCaller(await createTRPCContext(callerHeaders));
 
   const project = must(
-    await caller.project.createForAccount({
+    await caller.projectRemotes.createForAccount({
       accountId: organizationId,
       slug: `collapse-proj-${seq}`,
-      repoUrl: "https://github.com/o/r",
-      defaultBranch: "main",
-      gitProvider: "github",
-      gitToken: await sealTestSecret(getDb(), organizationId, "tok"),
     }),
     "project",
   );
@@ -867,13 +862,9 @@ describe("UI WebSocket /ws/ui", () => {
         const { appRouter } = await import("@/server/trpc/router");
         const caller = appRouter.createCaller(await createTRPCContext(callerHeaders));
         const project = must(
-          await caller.project.createForAccount({
+          await caller.projectRemotes.createForAccount({
             accountId: organizationId,
             slug: "ui-offboard-project",
-            repoUrl: "https://github.com/o/r",
-            defaultBranch: "main",
-            gitProvider: "github",
-            gitToken: await sealTestSecret(getDb(), organizationId, "tok"),
           }),
           "project",
         );
@@ -1030,13 +1021,9 @@ describe("UI WebSocket /ws/ui", () => {
         const { appRouter } = await import("@/server/trpc/router");
         const caller = appRouter.createCaller(await createTRPCContext(callerHeaders));
         const project = must(
-          await caller.project.createForAccount({
+          await caller.projectRemotes.createForAccount({
             accountId: organizationId,
             slug: `ui-${suffix}-project`,
-            repoUrl: "https://github.com/o/r",
-            defaultBranch: "main",
-            gitProvider: "github",
-            gitToken: await sealTestSecret(getDb(), organizationId, "tok"),
           }),
           "project",
         );
@@ -1203,13 +1190,9 @@ describe("UI WebSocket /ws/ui", () => {
       const { appRouter } = await import("@/server/trpc/router");
       const caller = appRouter.createCaller(await createTRPCContext(callerHeaders));
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "ui-pty-owner-project",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(getDb(), organizationId, "tok"),
         }),
         "project",
       );
@@ -1433,13 +1416,9 @@ describe("UI WebSocket /ws/ui", () => {
       const { appRouter } = await import("@/server/trpc/router");
       const caller = appRouter.createCaller(await createTRPCContext(callerHeaders));
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "ui-pty-two-project",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(getDb(), organizationId, "tok"),
         }),
         "project",
       );
@@ -1617,13 +1596,9 @@ describe("UI WebSocket /ws/ui", () => {
       const { appRouter } = await import("@/server/trpc/router");
       const caller = appRouter.createCaller(await createTRPCContext(callerHeaders));
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "ui-pty-outage-project",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(getDb(), organizationId, "tok"),
         }),
         "project",
       );
@@ -1812,13 +1787,9 @@ describe("UI WebSocket /ws/ui", () => {
       const { appRouter } = await import("@/server/trpc/router");
       const caller = appRouter.createCaller(await createTRPCContext(callerHeaders));
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "ui-pty-output-project",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(getDb(), organizationId, "tok"),
         }),
         "project",
       );
@@ -2123,13 +2094,9 @@ describe("UI WebSocket /ws/ui", () => {
       const caller = appRouter.createCaller(ctx);
 
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "ui-proj",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(getDb(), organizationId, "tok"),
         }),
         "project",
       );

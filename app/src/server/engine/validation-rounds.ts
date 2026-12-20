@@ -29,6 +29,7 @@ import {
 import { armTaskQuiescence } from "@/server/scheduler/due-work-producers";
 import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import type { ProviderTerminalTaskLock } from "@/server/engine/results/provider-terminal";
 import { readLifecycleOwnerIds } from "@/server/engine/task-owner-state";
 import { strandedRepairEpisodeValues } from "@/server/scheduler/stranded-retry";
 import { assertChatRoutingActive } from "@/server/engine/chat-routing-context";
@@ -639,6 +640,13 @@ type CapturedPendingInput = Pick<
   "id" | "deliveryAttemptId" | "sentSpawnIncarnationId"
 >;
 
+const validationRemovalLocksBrand = Symbol("ValidationRemovalLocks");
+export interface ValidationRemovalLocks {
+  readonly [validationRemovalLocksBrand]: true;
+  holdsInput(tx: Tx, inputId: string): boolean;
+  holdsAgent(tx: Tx, agentId: number): boolean;
+}
+
 export interface LockedValidationCancellation {
   request: ValidationCancellationRequest;
   round: typeof validationRounds.$inferSelect;
@@ -649,6 +657,7 @@ export interface LockedValidationCancellation {
   validatorOwnerPhases: ReadonlyMap<string, (typeof taskStates.$inferSelect)["phase"]>;
   assignmentTodos: readonly (typeof todos.$inferSelect)[];
   pendingInputs: readonly CapturedPendingInput[];
+  removalLocks?: ValidationRemovalLocks;
   findings: readonly (typeof validationFindings.$inferSelect)[];
   lineageRoots: readonly (typeof validationFindings.$inferSelect)[];
   decisions: readonly (typeof findingDecisions.$inferSelect)[];
@@ -661,6 +670,7 @@ export interface ValidationCancellationPrelock {
   prefixTaskIds: readonly string[];
   validatorAgents: readonly (typeof agents.$inferSelect)[];
 }
+const terminalValidationPrelockTransactions = new WeakMap<ValidationCancellationPrelock, Tx>();
 
 export interface ValidationCancellationResult extends ValidationRoundSettlement {
   replayed: boolean;
@@ -735,44 +745,75 @@ export interface ValidationCancellationOwnerHints {
 async function tryReadValidationCancellationOwnerHints(
   tx: AppDb | Tx,
   request: ValidationCancellationRequest,
+  projectOwners = false,
 ): Promise<{ owners: ValidationCancellationOwnerHints } | { refusal: string }> {
   const invalidRequest = cancellationRequestShapeError(request);
   if (invalidRequest !== null) return { refusal: invalidRequest };
-  const [roundHint] = await tx
-    .select()
-    .from(validationRounds)
-    .where(eq(validationRounds.id, request.roundId))
-    .limit(1);
+  const projection = projectOwners
+    ? await tx
+        .select({
+          round: validationRounds,
+          target: { id: tasks.id, goalTaskId: tasks.goalTaskId },
+          validatorAgentId: validations.validatorAgentId,
+          agent: { id: agents.id, taskId: agents.taskId, runtimeId: agents.runtimeId },
+        })
+        .from(validationRounds)
+        .leftJoin(tasks, eq(tasks.id, request.target.taskId))
+        .leftJoin(
+          validations,
+          and(
+            eq(validations.roundId, validationRounds.id),
+            inArray(validations.status, ["queued", "running"]),
+          ),
+        )
+        .leftJoin(agents, eq(agents.id, validations.validatorAgentId))
+        .where(eq(validationRounds.id, request.roundId))
+    : undefined;
+  const roundHint = projection
+    ? projection[0]?.round
+    : (
+        await tx
+          .select()
+          .from(validationRounds)
+          .where(eq(validationRounds.id, request.roundId))
+          .limit(1)
+      )[0];
   const hintMismatch = cancellationTargetMismatch(request, roundHint);
   if (hintMismatch !== null || !roundHint) {
     return { refusal: hintMismatch ?? `Validation round ${request.roundId} not found` };
   }
-  const hintedRoundPasses = await tx
-    .select({
-      id: validations.id,
-      status: validations.status,
-      validatorAgentId: validations.validatorAgentId,
-    })
-    .from(validations)
-    .where(eq(validations.roundId, roundHint.id));
-  const hintedLivePasses = hintedRoundPasses.filter(
-    (pass) => pass.status === "queued" || pass.status === "running",
-  );
+  const hintedLivePasses =
+    projection ??
+    (
+      await tx
+        .select({ status: validations.status, validatorAgentId: validations.validatorAgentId })
+        .from(validations)
+        .where(eq(validations.roundId, roundHint.id))
+    ).filter((pass) => pass.status === "queued" || pass.status === "running");
   const hintedAgentIds = [
     ...new Set(hintedLivePasses.flatMap((pass) => pass.validatorAgentId ?? [])),
   ].sort((left, right) => left - right);
-  const hintedAgents =
-    hintedAgentIds.length === 0
+  const hintedAgents = projection
+    ? [
+        ...new Map(
+          projection.flatMap(({ agent }) => (agent ? [[agent.id, agent] as const] : [])),
+        ).values(),
+      ]
+    : hintedAgentIds.length === 0
       ? []
       : await tx
           .select({ id: agents.id, taskId: agents.taskId, runtimeId: agents.runtimeId })
           .from(agents)
           .where(inArray(agents.id, hintedAgentIds));
-  const [targetTaskHint] = await tx
-    .select({ goalTaskId: tasks.goalTaskId })
-    .from(tasks)
-    .where(eq(tasks.id, request.target.taskId))
-    .limit(1);
+  const targetTaskHint = projection
+    ? projection[0]?.target
+    : (
+        await tx
+          .select({ goalTaskId: tasks.goalTaskId })
+          .from(tasks)
+          .where(eq(tasks.id, request.target.taskId))
+          .limit(1)
+      )[0];
   if (!targetTaskHint) return { refusal: "validation task not found" };
 
   const prefixTaskIds = [
@@ -854,12 +895,14 @@ export interface ReadValidationCancellationOwnerHints {
  * `known` is the caller's already-read live round witness for `taskId`; it is
  * reused when its policy selects the same owners as an invalidation.
  * `knownGoalTaskId` is the task's goal read by the caller in the same discovery.
+ * The joined projection changes only the unlocked discovery reads.
  */
 export async function readResultInvalidationOwners(
   db: AppDb | Tx,
   taskId: string,
   known?: ValidationCancellationRequest | null,
   knownGoalTaskId?: string | null,
+  options?: { projectOwners: boolean },
 ): Promise<ResultInvalidationOwners> {
   const request =
     known !== undefined &&
@@ -871,7 +914,9 @@ export async function readResultInvalidationOwners(
         });
   // A round that settles between these unlocked reads has no owners left to
   // lock. The fence rediscovers under its task lock and retries on a change.
-  const discovery = request ? await tryReadValidationCancellationOwnerHints(db, request) : null;
+  const discovery = request
+    ? await tryReadValidationCancellationOwnerHints(db, request, options?.projectOwners)
+    : null;
   const hints = discovery && "owners" in discovery ? discovery.owners : null;
   if (hints && request) {
     // The hints' prefix already carries the goal task.
@@ -1009,17 +1054,22 @@ export async function prelockValidationCancellationOwners(
      * as unlocked as a fresh read; the post-lock recheck catches a change.
      */
     hints?: ReadValidationCancellationOwnerHints;
+    terminalTaskLock?: ProviderTerminalTaskLock;
     /** A root batch already fixed the task set; never acquire a newly discovered owner late. */
     heldTaskIds?: readonly string[];
   } = {},
 ): Promise<ValidationCancellationPrelock> {
+  const targetAlreadyLocked = options.terminalTaskLock?.holds(tx, request.target.taskId);
+  const discovery =
+    options.hints?.request === request
+      ? { owners: options.hints.owners }
+      : await tryReadValidationCancellationOwnerHints(tx, request, targetAlreadyLocked);
+  if ("refusal" in discovery) throw new ValidationCancellationConflictError(discovery.refusal);
   const {
     prefixTaskIds,
     validatorAgentIds: hintedAgentIds,
     targetTaskValidatorAgentIds,
-  } = options.hints?.request === request
-    ? options.hints.owners
-    : await readValidationCancellationOwnerHints(tx, request);
+  } = discovery.owners;
   if (options.heldTaskIds && prefixTaskIds.some((id) => !options.heldTaskIds?.includes(id)))
     throw new ValidationCancellationConflictError("Validation cancellation owner set grew; retry");
   // `noWait` serves a caller whose enclosing transaction may already hold the
@@ -1028,6 +1078,11 @@ export async function prelockValidationCancellationOwners(
   const lock = noWait ? { noWait: true as const } : undefined;
   const targetTaskAgentIds = new Set(targetTaskValidatorAgentIds);
   const prefixAgentIds = hintedAgentIds.filter((agentId) => !targetTaskAgentIds.has(agentId));
+  const retain = (validatorAgents: ValidationCancellationPrelock["validatorAgents"]) => {
+    const prelock = { request, prefixTaskIds, validatorAgents };
+    if (targetAlreadyLocked) terminalValidationPrelockTransactions.set(prelock, tx);
+    return prelock;
+  };
   try {
     if (prefixTaskIds.length > 0) {
       await tx
@@ -1053,20 +1108,21 @@ export async function prelockValidationCancellationOwners(
             .orderBy(agents.id)
             .for("update", lock);
     if (targetTaskValidatorAgentIds.length === 0) {
-      return { request, prefixTaskIds, validatorAgents: prefixAgents };
+      return retain(prefixAgents);
     }
-    await tx
-      .select({ id: tasks.id })
-      .from(tasks)
-      .where(eq(tasks.id, request.target.taskId))
-      .for(TASK_ROW_LOCK);
+    if (!targetAlreadyLocked)
+      await tx
+        .select({ id: tasks.id })
+        .from(tasks)
+        .where(eq(tasks.id, request.target.taskId))
+        .for(TASK_ROW_LOCK);
     const targetTaskAgents = await tx
       .select()
       .from(agents)
       .where(inArray(agents.id, targetTaskValidatorAgentIds))
       .orderBy(agents.id)
       .for("update");
-    return { request, prefixTaskIds, validatorAgents: [...prefixAgents, ...targetTaskAgents] };
+    return retain([...prefixAgents, ...targetTaskAgents]);
   } catch (error) {
     if (noWait && describeDbError(error)?.code === LOCK_NOT_AVAILABLE) {
       throw new ValidationCancellationConflictError(
@@ -1086,6 +1142,7 @@ export async function discoverAndLockValidationCancellation(
   tx: Tx,
   request: ValidationCancellationRequest,
   existingPrelock?: ValidationCancellationPrelock,
+  terminalTaskLock?: ProviderTerminalTaskLock,
 ): Promise<LockedValidationCancellation> {
   assertCancellationRequestShape(request);
   const prelock = existingPrelock ?? (await prelockValidationCancellationOwners(tx, request));
@@ -1105,11 +1162,13 @@ export async function discoverAndLockValidationCancellation(
     );
   }
   const { prefixTaskIds, validatorAgents } = prelock;
-  await tx
-    .select({ id: tasks.id })
-    .from(tasks)
-    .where(eq(tasks.id, request.target.taskId))
-    .for(TASK_ROW_LOCK);
+  const targetAlreadyLocked = terminalTaskLock?.holds(tx, request.target.taskId);
+  if (!targetAlreadyLocked)
+    await tx
+      .select({ id: tasks.id })
+      .from(tasks)
+      .where(eq(tasks.id, request.target.taskId))
+      .for(TASK_ROW_LOCK);
   const ownerStates = await tx
     .select({ taskId: taskStates.taskId, cycle: taskStates.cycle, phase: taskStates.phase })
     .from(taskStates)
@@ -1216,6 +1275,11 @@ export async function discoverAndLockValidationCancellation(
           .select({
             id: validationFindings.id,
             lineageRootFindingId: validationFindings.lineageRootFindingId,
+            notificationDecisionIds: targetAlreadyLocked
+              ? sql<string[]>`ARRAY(SELECT ${ownerNotificationIntents.decisionId}
+                  FROM ${ownerNotificationIntents}
+                  WHERE ${ownerNotificationIntents.findingId} = "validation_findings"."id")`
+              : sql<null>`NULL`,
           })
           .from(validationFindings)
           .where(
@@ -1233,8 +1297,11 @@ export async function discoverAndLockValidationCancellation(
   const lineageRootFindingIds = [
     ...new Set(findingHints.map((finding) => finding.lineageRootFindingId)),
   ].sort();
-  const notificationIntentHints =
-    findingIds.length === 0
+  const notificationIntentHints = targetAlreadyLocked
+    ? findingHints.flatMap((finding) =>
+        (finding.notificationDecisionIds ?? []).map((decisionId) => ({ decisionId })),
+      )
+    : findingIds.length === 0
       ? []
       : await tx
           .select({ decisionId: ownerNotificationIntents.decisionId })
@@ -1314,6 +1381,9 @@ export async function discoverAndLockValidationCancellation(
           .orderBy(ownerNotificationIntents.id)
           .for("update");
 
+  const inputIds = targetAlreadyLocked ? new Set(pendingInputs.map((input) => input.id)) : null;
+  const validatorIds =
+    terminalValidationPrelockTransactions.get(prelock) === tx ? new Set(lockedAgentIds) : null;
   return {
     request,
     round,
@@ -1324,6 +1394,13 @@ export async function discoverAndLockValidationCancellation(
     validatorOwnerPhases: new Map(ownerStates.map((state) => [state.taskId, state.phase])),
     assignmentTodos,
     pendingInputs,
+    removalLocks: inputIds
+      ? {
+          [validationRemovalLocksBrand]: true,
+          holdsInput: (owner, id) => owner === tx && inputIds.has(id),
+          holdsAgent: (owner, id) => owner === tx && (validatorIds?.has(id) ?? false),
+        }
+      : undefined,
     findings,
     lineageRoots,
     decisions,
@@ -1435,6 +1512,7 @@ export async function applyLockedValidationCancellation(
     identities: locked.pendingInputs.map(pendingInputIdentity),
     reason: "dropped",
     cause: "refused",
+    validationLocks: locked.removalLocks,
   });
   if (locked.findings.length > 0) {
     const updated = await tx
@@ -1613,6 +1691,10 @@ export async function applyLockedValidationCancellation(
         status: "cancelled",
         settlementReason: request.reason,
         settledAt: now,
+        // An obsolete-target repair needs a running round. A leased callback
+        // still owns its deadline until token-guarded completion or recovery.
+        repairDueAt: sql`CASE WHEN ${validationRounds.repairClaimToken} IS NULL
+          THEN NULL ELSE ${validationRounds.repairDueAt} END`,
         ...(request.replanning ? { noticeSentAt: now } : {}),
         ...(request.replay
           ? {
@@ -1664,22 +1746,21 @@ export async function cancelValidationRoundInTransaction(
   return applyLockedValidationCancellation(tx, locked);
 }
 
-/** Read the exact live Result round witness without taking owner locks. */
-export async function readCurrentResultValidationCancellationRequest(
-  db: AppDb | Tx,
-  input: {
-    taskId: string;
-    reason: string;
-    policy?: "obsolete_target_wide" | "result_changes_exact_round";
-    findingClosedReason?: "cancelled" | "accepted";
-    replanning?: boolean;
-  },
-): Promise<ValidationCancellationRequest | null> {
-  const [row] = await db
+interface CurrentResultValidationInput {
+  taskId: string;
+  reason: string;
+  policy?: "obsolete_target_wide" | "result_changes_exact_round";
+  findingClosedReason?: "cancelled" | "accepted";
+  replanning?: boolean;
+}
+
+/** The exact live Result round witness; also used within an advisory projection. */
+export function currentResultValidationRoundQuery(db: AppDb | Tx, taskId: string) {
+  return db
     .select({
-      roundId: validationRounds.id,
-      resultId: taskResults.id,
-      attemptId: resultAttempts.id,
+      roundId: sql<string>`${validationRounds.id}`.as("review_round_id"),
+      resultId: sql<string>`${taskResults.id}`.as("review_result_id"),
+      attemptId: sql<string>`${resultAttempts.id}`.as("review_attempt_id"),
     })
     .from(taskResults)
     .innerJoin(
@@ -1699,9 +1780,18 @@ export async function readCurrentResultValidationCancellationRequest(
         eq(validationRounds.status, "running"),
       ),
     )
-    .where(and(eq(taskResults.taskId, input.taskId), eq(taskResults.state, "open")))
+    .where(and(eq(taskResults.taskId, taskId), eq(taskResults.state, "open")))
     .limit(1);
-  if (!row) return null;
+}
+
+export function currentResultValidationCancellationRequest(
+  input: CurrentResultValidationInput,
+  row:
+    | { roundId: string | null; resultId: string | null; attemptId: string | null }
+    | null
+    | undefined,
+): ValidationCancellationRequest | null {
+  if (!row?.roundId || !row.resultId || !row.attemptId) return null;
   return {
     roundId: row.roundId,
     target: {
@@ -1715,6 +1805,15 @@ export async function readCurrentResultValidationCancellationRequest(
     ...(input.replanning ? { replanning: true } : {}),
     ...(input.findingClosedReason ? { findingClosedReason: input.findingClosedReason } : {}),
   };
+}
+
+/** Read the exact live Result round witness without taking owner locks. */
+export async function readCurrentResultValidationCancellationRequest(
+  db: AppDb | Tx,
+  input: CurrentResultValidationInput,
+): Promise<ValidationCancellationRequest | null> {
+  const [row] = await currentResultValidationRoundQuery(db, input.taskId);
+  return currentResultValidationCancellationRequest(input, row);
 }
 
 type ExactRoundCancellationInput = Omit<ValidationCancellationRequest, "policy" | "replay">;
@@ -3066,7 +3165,12 @@ export async function prelockCancelRoundOwnerTasks(tx: Tx, taskId: string): Prom
 }
 
 export async function readCancelRoundOwnerTaskIds(tx: Tx, taskId: string): Promise<string[]> {
-  const owners = await tx
+  const owners = await cancelRoundOwnerTaskIdsQuery(tx, taskId);
+  return [...new Set(owners.map((owner) => owner.taskId))].sort();
+}
+
+function cancelRoundOwnerTaskIdsQuery(tx: Tx, taskId: string) {
+  return tx
     .selectDistinct({ taskId: agents.taskId })
     .from(validations)
     .innerJoin(validationRounds, eq(validationRounds.id, validations.roundId))
@@ -3079,7 +3183,32 @@ export async function readCancelRoundOwnerTaskIds(tx: Tx, taskId: string): Promi
         ne(agents.taskId, taskId),
       ),
     );
-  return [...new Set(owners.map((owner) => owner.taskId))].sort();
+}
+
+/**
+ * No external validator owners means there is no prefix wait. In that case the
+ * replacement hint can share the discovery statement; otherwise read it anew.
+ */
+export async function prelockCancelRoundOwnersWithReplacementHint(tx: Tx, taskId: string) {
+  const [discovered] = await tx
+    .select({
+      taskId: tasks.id,
+      goalTaskId: tasks.goalTaskId,
+      parentTaskId: tasks.parentTaskId,
+      replacementSourceAttemptId: tasks.replacementSourceAttemptId,
+      prefixTaskIds: sql<string[]>`ARRAY(${cancelRoundOwnerTaskIdsQuery(tx, taskId)})`,
+    })
+    .from(tasks)
+    .where(eq(tasks.id, taskId))
+    .limit(1);
+  if (!discovered) {
+    await prelockCancelRoundOwnerTasks(tx, taskId);
+    return undefined;
+  }
+  const { prefixTaskIds, ...replacement } = discovered;
+  if (prefixTaskIds.length === 0) return replacement;
+  await lockCancelRoundOwnerTasks(tx, prefixTaskIds.sort());
+  return undefined;
 }
 
 export async function lockCancelRoundOwnerTasks(tx: Tx, taskIds: readonly string[]): Promise<void> {

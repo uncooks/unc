@@ -22,12 +22,11 @@ async function setupDocumentProject(page: Page, request: APIRequestContext) {
     .join("; ");
   const client = createTrpcClient(baseURL, cookieHeader);
   const projectSlug = `documents-project-${suffix}`;
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: seed.organizationId,
     slug: projectSlug,
     defaultKinds: false,
   });
-  if (!project) throw new Error("failed to create document project");
   const coordinator = await client.role.create.mutate({
     projectId: project.id,
     name: "documents-coordinator",

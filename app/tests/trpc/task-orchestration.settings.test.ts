@@ -1,3 +1,4 @@
+import { appRouter } from "@/server/trpc/router";
 import { insertProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
 import { workflowRouter } from "@/server/trpc/routers/workflow";
 import { countChildPoliciesBlockingWorkflowKindChange } from "@/server/engine/workflow-kind";
@@ -380,17 +381,26 @@ describe("task-orchestration settings mutations", () => {
         expect((await taskRow(db, s.taskId))?.requirePlanApproval).toBe(false);
         expect((await taskRow(db, s.taskId))?.executionPolicy.planApproval).toBe(false);
 
-        const changeToAnswer = ({ taskId, projectId }: Scaffold) =>
+        const changeToAnswer = async ({ taskId, projectId }: Scaffold) =>
           commitSetupTaskEdit(db, {
             taskId,
             projectId,
             deliverable: "answer",
             requireSetup: false,
-            projectSupportsDeliverable: () => true,
+            expectedCardChangeSeq: (await taskRow(db, taskId))?.cardChangeSeq ?? undefined,
           });
         await expect(changeToAnswer(s)).rejects.toMatchObject({ reason: "not_setup" });
 
-        const setup = await scaffoldTask(db, { taskStatus: "created", requirePlanApproval: true });
+        const project = await scaffoldTask(db, { taskStatus: "created" });
+        const draft = await appRouter.createCaller(buildCtx(db, project)).task.create({
+          projectId: project.projectId,
+          slug: "approval-draft",
+          title: "Approval draft",
+          content: "Draft",
+          deliverable: "code",
+          requirePlanApproval: true,
+        });
+        const setup = { ...project, taskId: draft.id };
         const setupCaller = taskOrchestrationRouter.createCaller(buildCtx(db, setup));
         await setupCaller.setRequirePlanApproval({
           projectId: setup.projectId,
@@ -878,6 +888,7 @@ describe("collab child-workflow policy", () => {
       userId: s.userId,
       withWorker: false,
       taskNumber: 1,
+      repository: false,
     });
     const linkId = ulid();
     await db.insert(projectLinks).values({
@@ -1031,10 +1042,6 @@ describe("collab child-workflow policy", () => {
         coordinatorRoleId: t.coordinatorRoleId,
         isGoalWorkflow: true,
       });
-      await db
-        .update(projects)
-        .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-        .where(eq(projects.id, t.projectId));
       await expect(
         write(
           { ...own, ...linked, [`${goalWf}:${t.coordinatorRoleId}`]: cfg },

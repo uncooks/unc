@@ -1,4 +1,3 @@
-import { sealForAccount } from "./helpers/sealed-secrets";
 import { gotoResolved } from "./helpers/nav";
 /** Preview button gating and dialog lease recovery in the browser. */
 import { test, expect, type WebSocketRoute } from "@playwright/test";
@@ -56,15 +55,17 @@ test.describe("playwright preview button gating", () => {
 
     const unique = `${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
 
-    const projectResult = await client.project.createForAccount.mutate({
+    const projectResult = await client.e2e.seedRepositoryProject.mutate({
       accountId: seed.organizationId,
       slug: `preview-gate-${unique}`,
-      repoUrl: "https://github.com/torvalds/linux",
-      defaultBranch: "master",
-      gitProvider: "github",
-      gitToken: await sealForAccount(client, seed.organizationId, "test-placeholder-token"),
+      repo: {
+        repoUrl: "https://github.com/torvalds/linux",
+        defaultBranch: "master",
+        gitProvider: "github",
+        forgeRepoId: "1",
+        gitToken: "test-placeholder-token",
+      },
     });
-    if (!projectResult) throw new Error("Failed to create project");
     projectId = projectResult.id;
 
     const coordinatorRole = await client.role.create.mutate({

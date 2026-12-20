@@ -1,5 +1,4 @@
 import { installSignalGate, publishUserSignal } from "./helpers/remote-fixtures";
-import { sealForAccount } from "./helpers/sealed-secrets";
 import { expect, test, type Browser, type Page } from "@playwright/test";
 import { loginViaApi } from "./helpers/login";
 import { gotoResolved } from "./helpers/nav";
@@ -155,19 +154,18 @@ async function remountDetails(page: Page): Promise<void> {
 
 /** A project with a coordinator-only workflow. */
 async function createProjectWithCoordinator(prefix: string, withRepo = true) {
-  const project = await client.project.createForAccount.mutate({
-    accountId: seed.organizationId,
-    slug: `${prefix}-${uniqueSuffix()}`,
-    ...(withRepo
-      ? {
+  const projectInput = { accountId: seed.organizationId, slug: `${prefix}-${uniqueSuffix()}` };
+  const project = withRepo
+    ? await client.e2e.seedRepositoryProject.mutate({
+        ...projectInput,
+        repo: {
           repoUrl: "https://github.com/torvalds/linux",
           defaultBranch: "master",
-          gitProvider: "github" as const,
-          gitToken: await sealForAccount(client, seed.organizationId, "test-placeholder-token"),
-        }
-      : {}),
-  });
-  if (!project) throw new Error("Failed to create project");
+          gitProvider: "github",
+          forgeRepoId: "1",
+        },
+      })
+    : await client.projectRemotes.createForAccount.mutate(projectInput);
   const coordinator = await client.role.create.mutate({
     projectId: project.id,
     name: "Coordinator-E2E",

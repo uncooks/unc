@@ -1,4 +1,3 @@
-import { taskRepositoryExecutionEnabled } from "./task-repository";
 import { restartDeferral, restarting, settleResponse } from "@/server/git/forge-recovery";
 import {
   forgeFailureDetail,
@@ -19,7 +18,6 @@ import {
   descriptor,
   physical,
   idColumn,
-  projectColumn,
   ownerQuery,
   forgeDueClaimStateSql,
   forgeDueKeyProjection,
@@ -27,7 +25,6 @@ import {
   forgeDueSuppressedSql,
   type Descriptor,
 } from "./forge-due-sql";
-export { forgeDueObservationSql } from "./forge-due-sql";
 import { registerDueExternalPolicy } from "@/server/scheduler/due-external-policy";
 import {
   externalBlockedWorkSql,
@@ -46,18 +43,12 @@ import {
   settleOutstandingRemoteHookFailure,
   unblockRemoteHookFailureOwners,
 } from "./remote-hook-failure-owners";
-import type { RepoProject } from "@/server/engine/repo";
-import { loadProjectHookMode } from "./github-app/project-hook-mode";
-import { sameRepositoryUrl } from "@/server/git/repo-url";
 import { GitProviderError } from "./errors";
 import { classifyRepositoryNotFound } from "@/server/external-failure/classify";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { and, eq, getColumns, getTableName, sql, type SQL } from "drizzle-orm";
 import * as schema from "@/server/db/schema";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
-import { projectRepoSelection } from "@/server/engine/repo";
-import { resolveProjectConnections } from "./connection";
-import { SECRET_NAMES } from "@/server/kbs/secret-names";
 import type { ForgeFrozenAuthority } from "@/server/integrations/forge/contracts";
 import {
   ExternalCauseBlockedError,
@@ -105,61 +96,6 @@ export function forgeAuthorityFailureKey(
   };
 }
 
-/** Credential selection metadata only: no token issuance or provider I/O. */
-export async function projectForgeFailureKey(
-  db: AppDbOrTx,
-  projectId: string,
-  kind: string,
-  operation: string,
-  options: {
-    forcePat?: boolean;
-    preferPat?: boolean;
-    repoUrl?: string;
-    provider?: "github" | "gitlab";
-  } = {},
-): Promise<ExternalCauseKey | null> {
-  const [project] = await db
-    .select(projectRepoSelection())
-    .from(schema.projects)
-    .where(eq(schema.projects.id, projectId));
-  const provider = options.provider ?? project?.gitProvider;
-  const repoUrl = options.repoUrl ?? project?.repoUrl;
-  if (!project || !provider || !repoUrl) return null;
-  const [secret] = await db
-    .select({ id: schema.secrets.id })
-    .from(schema.secrets)
-    .where(
-      and(
-        eq(schema.secrets.scope, "project"),
-        eq(schema.secrets.scopeId, project.id),
-        eq(schema.secrets.name, SECRET_NAMES.gitToken),
-      ),
-    );
-  const [connection] =
-    (options.forcePat && (kind !== "forge_webhook_admin" || provider === "github")) ||
-    (options.preferPat && secret)
-      ? []
-      : await resolveProjectConnections(db, [project]);
-  const candidate = connection?.candidate;
-  return {
-    accountId: project.accountId,
-    system: provider,
-    scopeKey: repositoryScopeKey({
-      provider,
-      repoId: sameRepositoryUrl(repoUrl, project.repoUrl ?? "", provider)
-        ? project.forgeRepoId
-        : null,
-      repoUrl,
-    }),
-    credentialKey: candidate
-      ? `${candidate.kind === "github_app" ? "app" : "gitlab_bot"}:${candidate.integrationId}`
-      : secret
-        ? `pat:${secret.id}`
-        : "none",
-    workKind: `${kind}:${operation}`,
-  };
-}
-
 interface Owner extends Record<string, string | boolean | ForgeFrozenAuthority | null> {
   id: string;
   account_id: string | null;
@@ -168,13 +104,7 @@ interface Owner extends Record<string, string | boolean | ForgeFrozenAuthority |
   first: string | null;
   live: boolean;
   authority: ForgeFrozenAuthority | null;
-  repo_url: string | null;
-  provider: "github" | "gitlab" | null;
   installation_id: string | null;
-  deletion_request_id: string | null;
-  hook_id: string | null;
-  orphan_reported_at: string | null;
-  registration_id: string | null;
 }
 async function owner(db: AppDbOrTx, d: Descriptor, id: string, now?: Date): Promise<Owner | null> {
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- ownerQuery is a pure SELECT projection shared with admission and claim SQL.
@@ -654,7 +584,7 @@ export async function runForgeDueUnit(
 }
 
 function pinned(table: string) {
-  return table === "forge_ci_head_states" && taskRepositoryExecutionEnabled();
+  return table === "forge_ci_head_states";
 }
 
 function sameKey(
@@ -701,12 +631,6 @@ async function lockPrefix(tx: AppDbOrTx, d: Descriptor, row: Owner): Promise<boo
     ).locked.length
   )
     return false;
-  if (
-    row.deletion_request_id &&
-    !(await lockOwnersSkipLocked(tx, schema.hardDeletionRequests, [row.deletion_request_id])).locked
-      .length
-  )
-    return false;
   const column = Object.values(getColumns(d.table)).find((col) => col.name === (d.id ?? "id"));
   return (
     (await lockOwnersSkipLocked(tx, d.table, [row.id], { idColumn: column })).locked.length > 0
@@ -722,9 +646,9 @@ async function lockLinks(tx: AppDbOrTx, links: readonly BlockedExternalWork[]) {
       else locked.push(link);
       continue;
     }
-    const d = descriptor(link.workKind),
-      row = await owner(tx, d, link.workId);
-    if (!row || (await lockPrefix(tx, d, row))) locked.push(link);
+    const d = descriptors.find((entry) => getTableName(entry.table) === link.workKind);
+    const row = d ? await owner(tx, d, link.workId) : null;
+    if (!row || !d || (await lockPrefix(tx, d, row))) locked.push(link);
     else skipped.push(link);
   }
   return { locked, skipped };
@@ -791,54 +715,16 @@ async function park(
     fields.push(set(`${p}retry_first_failed_at`, sql`NULL`), set(`${p}retry_attempts`, sql`0`));
   if (table === "forge_ci_head_states")
     fields.push(set("eligible_checked_at", sql`NULL`), set("runtime_unplaceable_since", sql`NULL`));
-  if (table === "project_hook_cleanups")
-    fields.push(
-      set("completed_at", blocked ? clock : sql`NULL`),
-      set("outcome", blocked ? sql`'gave_up'` : sql`NULL`),
-      ...(blocked ? [set("orphan_reported_at", clock)] : []),
-    );
-  if (blocked && table === "project_hook_cleanups") {
-    if (!row.orphan_reported_at && row.repo_url && row.hook_id) {
-      const { reportOrphanedWebhook } = await import("./webhook-setup");
-      reportOrphanedWebhook(
-        row.project_id ?? "<deleted>",
-        row.repo_url,
-        row.hook_id,
-        new Error("External cause blocked"),
-      );
-    }
-    if (row.project_id && row.repo_url && row.provider && row.hook_id)
-      await tx
-        .update(schema.projects)
-        .set({ webhookId: null, webhookSecret: null, webhookEventsVersion: 0 })
-        .where(
-          and(
-            eq(schema.projects.id, row.project_id),
-            eq(schema.projects.repoUrl, row.repo_url),
-            eq(schema.projects.gitProvider, row.provider),
-            eq(schema.projects.webhookId, row.hook_id),
-          ),
-        );
-    if (row.deletion_request_id && row.project_id && row.repo_url && row.hook_id)
-      await tx
-        .update(schema.hardDeletionRequests)
-        .set({
-          abandonedHooks: sql`${schema.hardDeletionRequests.abandonedHooks} || ${JSON.stringify([{ projectId: row.project_id, repoUrl: row.repo_url, hookId: row.hook_id, reason: "external_cause_blocked", at: (await dueWorkTime(tx)).toISOString() }])}::jsonb`,
-        })
-        .where(
-          and(
-            eq(schema.hardDeletionRequests.id, row.deletion_request_id),
-            // Blocking and completion report the same hook identity idempotently.
-            sql`NOT (${schema.hardDeletionRequests.abandonedHooks} @> ${JSON.stringify([{ projectId: row.project_id, repoUrl: row.repo_url, hookId: row.hook_id }])}::jsonb)`,
-          ),
-        );
-  }
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Ordered SKIP LOCKED prefix above authorizes only this source's scheduler retry metadata.
   await tx.execute(
     sql`UPDATE ${d.table} SET ${sql.join(fields, sql`, `)} WHERE ${idColumn(d)} = ${row.id}`,
   );
 }
-for (const kind of [...new Set(descriptors.map((d) => d.kind))])
+for (const kind of new Set([
+  ...descriptors.map((d) => d.kind),
+  "forge_webhook_admin",
+  "forge_hook_cleanup",
+]))
   registerExternalWorkKind(kind, {
     settleOutstanding: async (tx, cause) => {
       if (isRemoteHookFailureCause(cause)) return settleOutstandingRemoteHookFailure(tx, cause);
@@ -849,12 +735,9 @@ for (const kind of [...new Set(descriptors.map((d) => d.kind))])
             cause.workKind.slice(cause.workKind.indexOf(":") + 1),
           ),
       )) {
-        const accountScope =
-          d.authority || getTableName(d.table) === "project_hook_cleanups"
-            ? sql`${physical(d, "account_id")} = ${cause.accountId}`
-            : d.installation
-              ? sql`${physical(d, "installation_id")} IN (SELECT external_id FROM account_integrations WHERE account_id = ${cause.accountId} AND id = ${cause.scopeKey.slice("integration:".length)})`
-              : sql`${projectColumn(d)} IN (SELECT id FROM projects WHERE account_id = ${cause.accountId})`;
+        const accountScope = d.installation
+          ? sql`${physical(d, "installation_id")} IN (SELECT external_id FROM account_integrations WHERE account_id = ${cause.accountId} AND id = ${cause.scopeKey.slice("integration:".length)})`
+          : sql`${physical(d, "account_id")} = ${cause.accountId}`;
         // The last separator isolates the immutable numeric ID even on hosts with ports.
         const end = cause.scopeKey.lastIndexOf(":");
         const identity = pinned(getTableName(d.table))
@@ -870,17 +753,6 @@ for (const kind of [...new Set(descriptors.map((d) => d.kind))])
         for (const { id } of ids.rows) {
           const row = await owner(tx, d, id);
           if (!row) continue;
-          if (
-            getTableName(d.table) === "project_hook_reconciles" &&
-            (await loadProjectHookMode(tx, row.id))?.mode !== "restore"
-          )
-            continue;
-          if (
-            getTableName(d.table) === "project_hook_cleanups" &&
-            !row.registration_id &&
-            cause.workKind.endsWith(":findWebhookRegistration")
-          )
-            continue;
           const key = await ownerKey(
             tx,
             { ...d, operation: cause.workKind.slice(cause.workKind.indexOf(":") + 1) },
@@ -951,8 +823,9 @@ for (const kind of [...new Set(descriptors.map((d) => d.kind))])
           await resumePinned(tx, link);
           continue;
         }
-        const d = descriptor(link.workKind),
-          row = await owner(tx, d, link.workId);
+        const d = descriptors.find((entry) => getTableName(entry.table) === link.workKind);
+        if (!d) continue;
+        const row = await owner(tx, d, link.workId);
         if (!row) continue;
         if (row.live) {
           await markUnblockPending(tx, [link]);
@@ -1018,13 +891,9 @@ export async function gateForgeDueDemand(
   }
   const row = await owner(tx, d, id, now);
   if (!row || row.live || !(await lockPrefix(tx, d, row))) return;
-  let admitted = false;
   for (const operation of required ?? d.operations ?? [d.operation]) {
-    if (table === "project_hook_cleanups" && !row.registration_id && operation !== d.operation)
-      continue;
     const admission = await forgeDueAdmission(tx, table, id, now, operation, credentialKeyOverride);
     if (!admission) continue;
-    admitted = true;
     if (admission.pendingUnblock && !admission.blocked) {
       // Only the changed-credential/pending path removes historical credential links.
       await tx
@@ -1066,15 +935,6 @@ export async function gateForgeDueDemand(
         WHERE ${idColumn(d)} = ${id} AND (${retryColumns(d).first} IS NULL OR ${retryColumns(d).first} > ${admission.firstFailedAt})`);
     }
   }
-  if (!admitted && table === "project_hook_reconciles")
-    await tx
-      .delete(schema.externalFailureBlockedWork)
-      .where(
-        and(
-          eq(schema.externalFailureBlockedWork.workKind, table),
-          eq(schema.externalFailureBlockedWork.workId, id),
-        ),
-      );
 }
 
 /** Bounded filtered claim candidates have no lease; recheck beneath SKIP LOCKED owner prefixes. */
@@ -1209,24 +1069,4 @@ export async function forgeOptionalReadDetailed<T>(
       forgeDetail: forgeFailureDetail(error instanceof Error ? error : null),
     };
   }
-}
-
-/** Root-only identity preparation precedes every DB-only frozen snapshot. */
-export async function prepareForgeDueProject(
-  db: AppDbOrTx,
-  project: RepoProject,
-  expectedRepoId?: string | null,
-): Promise<RepoProject> {
-  if (project.forgeRepoId?.trim()) return project;
-  const { ensureProjectRepositoryId } = await import("./probe-repository");
-  await forgeDueCall(
-    () => ensureProjectRepositoryId(db, project, undefined, expectedRepoId),
-    () => false,
-  );
-  const [fresh] = await db
-    .select(projectRepoSelection())
-    .from(schema.projects)
-    .where(eq(schema.projects.id, project.id));
-  if (!fresh) throw new GitProviderError("Project no longer exists", 404, "not_found");
-  return fresh;
 }

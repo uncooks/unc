@@ -1,17 +1,11 @@
-import * as metadata from "@/server/git/project-repository-metadata";
 import {
   insertProjectRemote,
   retireProjectRemote,
   setDefaultProjectRemote,
 } from "@/server/git/project-remotes";
+import { onboardingDraftSchema } from "@/lib/onboarding";
 import { projectRepositoryMetadata } from "@/server/git/project-repository-metadata";
-import * as warmup from "@/server/engine/project-repo-warmup";
-import * as validation from "@/server/git/validate-project-credentials";
-import * as branchRules from "@/server/git/branch-rules";
-import { flushBackgroundWork } from "@/server/engine/background";
-import { sealTestSecret } from "../helpers/secrets";
-import { gitTokenBinding } from "@/lib/sealed-secret";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { and, asc, eq, isNull } from "drizzle-orm";
 import { ulid } from "ulid";
 import {
@@ -26,7 +20,8 @@ import {
   workflowRoles,
   workflows,
 } from "@/server/db/schema";
-import { projectRouter } from "@/server/trpc/routers/project";
+import { projectRouter, setupAccountProject } from "@/server/trpc/routers/project";
+import { appRouter } from "@/server/trpc/router";
 import { playbookRouter } from "@/server/trpc/routers/playbook";
 import { playbookSource, setPlaybookSourceForTests } from "@/server/playbooks/source";
 import type { Playbook } from "@/server/playbooks/schema";
@@ -65,7 +60,7 @@ async function withAccount(
       id: ulid(),
       organizationId: accountId,
       userId,
-      role: "admin",
+      role: "owner",
       createdAt: new Date(),
     });
     await run({ db, accountId, userId }, () => observeTestDatabase(pglite));
@@ -78,25 +73,47 @@ function ctx(db: TestDb, userId: string) {
   return { db, session: { user: { id: userId }, session: {} } } as never;
 }
 
-type CreateInput = Parameters<ReturnType<typeof projectRouter.createCaller>["createForAccount"]>[0];
+type CreateInput = Parameters<
+  ReturnType<typeof appRouter.createCaller>["projectRemotes"]["createForAccount"]
+>[0];
 
 async function create(env: Env, input: Partial<Omit<CreateInput, "accountId">>) {
-  const project = await projectRouter
-    .createCaller(ctx(env.db, env.userId))
-    .createForAccount({ accountId: env.accountId, slug: "p", ...input });
-  if (!project) throw new Error("project not created");
-  return project.id;
+  const account = appRouter.createCaller(ctx(env.db, env.userId));
+  return (
+    await account.projectRemotes.createForAccount({
+      ...input,
+      accountId: env.accountId,
+      slug: input.slug ?? "p",
+    })
+  ).id;
 }
 
 async function createWithRepository(env: Env, input: Partial<CreateInput> = {}) {
-  const repoUrl = "https://github.com/o/r";
-  return create(env, {
-    repoUrl,
-    defaultBranch: "main",
-    gitProvider: "github",
-    gitToken: await sealTestSecret(env.db, env.accountId, "test-pat", gitTokenBinding(repoUrl)),
-    ...input,
-  });
+  return setupAccountProject(
+    env.db,
+    env.accountId,
+    {
+      ...input,
+      slug: input.slug ?? "p",
+      createdBy: env.userId,
+    },
+    {
+      hasRepository: true,
+      lock: () => Promise.resolve(),
+      attach: async (tx, projectId) => {
+        await insertProjectRemote(tx, {
+          projectId,
+          accountId: env.accountId,
+          state: "attached",
+          repoUrl: "https://github.com/o/r",
+          defaultBranch: "main",
+          gitProvider: "github",
+          origin: "https://github.com",
+          forgeRepoId: "42",
+        });
+      },
+    },
+  );
 }
 
 async function roleNames(db: TestDb, projectId: string) {
@@ -290,16 +307,20 @@ describe("project creation", () => {
         list: () => Promise.resolve([broken]),
         get: (id) => Promise.resolve(id === "broken" ? broken : null),
       });
-      await env.db
-        .insert(onboardingProgress)
-        .values({ userId: env.userId, accountId: env.accountId, step: "project", revision: 3 });
+      await env.db.insert(onboardingProgress).values({
+        userId: env.userId,
+        accountId: env.accountId,
+        step: "project",
+        revision: 3,
+        draft: onboardingDraftSchema.parse({ connectRepository: false }),
+      });
 
       await expect(
-        projectRouter.createCaller(ctx(env.db, env.userId)).createForAccount({
+        appRouter.createCaller(ctx(env.db, env.userId)).projectRemotes.createOnboarding({
           accountId: env.accountId,
           slug: "broken",
           playbookIds: ["broken"],
-          onboarding: { revision: 3 },
+          revision: 3,
         }),
       ).rejects.toThrow('unknown role "ghost"');
 
@@ -311,7 +332,7 @@ describe("project creation", () => {
 });
 
 describe("installing from Settings", () => {
-  it("enables Git on disconnected attachment and never revives stale scalar metadata from history", async () => {
+  it("enables Git on disconnected attachment and ignores retiring and retired repository history", async () => {
     await withAccount(async (env) => {
       const { db, userId, accountId } = env;
       const projectId = await create(env, {});
@@ -344,16 +365,6 @@ describe("installing from Settings", () => {
       await expect(library.install({ projectId, playbookId: "solo" })).resolves.toEqual({
         installed: ["solo"],
       });
-      await db
-        .update(projects)
-        .set({
-          repoUrl: "https://github.com/team/stale",
-          gitProvider: "github",
-          defaultBranch: "stale",
-          gitTokenLogin: "old-owner",
-          webhookId: "stale",
-        })
-        .where(eq(projects.id, projectId));
       for (const state of ["retiring", "retired"] as const) {
         await db.transaction((tx) => retireProjectRemote(tx, remote, state));
         expect(await solo()).toBe(false);
@@ -362,9 +373,8 @@ describe("installing from Settings", () => {
           defaultBranch: null,
           gitProvider: null,
           connection: null,
-          gitTokenLogin: null,
         });
-        expect(await browser.list()).toMatchObject([{ repoUrl: null, webhookId: null }]);
+        expect(await browser.list()).toMatchObject([{ repoUrl: null }]);
         await expect(library.install({ projectId, playbookId: "feature" })).rejects.toThrow(
           "needs a repository",
         );
@@ -404,45 +414,30 @@ describe("installing from Settings", () => {
       const { db: observed, queries } = observe();
       const browser = projectRouter.createCaller(ctx(observed, userId));
       const library = playbookRouter.createCaller(ctx(observed, userId));
-      const mode = vi.spyOn(metadata, "mountedMetadataMode", "get").mockReturnValue("remote-only");
-      try {
-        const expected = { repoUrl: b.repoUrl, defaultBranch: "release" };
-        expect(await browser.get({ id: projectId })).toMatchObject({ ...expected, gitToken: null });
-        expect(await browser.list()).toMatchObject([expected]);
-        expect(await browser.listForAccount({ accountId })).toMatchObject([expected]);
-        expect((await library.listForProject({ projectId })).some((p) => p.id === "solo")).toBe(
-          true,
+      const expected = { repoUrl: b.repoUrl, defaultBranch: "release" };
+      expect(await browser.get({ id: projectId })).toMatchObject(expected);
+      expect(await browser.list()).toMatchObject([expected]);
+      expect(await browser.listForAccount({ accountId })).toMatchObject([expected]);
+      expect((await library.listForProject({ projectId })).some((p) => p.id === "solo")).toBe(true);
+      await expect(library.install({ projectId, playbookId: "solo" })).resolves.toEqual({
+        installed: ["solo"],
+      });
+      await expect(browser.get({ id: ulid() })).rejects.toMatchObject({ code: "NOT_FOUND" });
+      for (const q of queries) {
+        expect(q.sql).not.toMatch(
+          /"projects"\."(?:repo_url|default_branch|git_provider|forge_repo_id|git_token_\w+|webhook_\w+|forge_automation\w*)"/,
         );
-        await expect(library.install({ projectId, playbookId: "solo" })).resolves.toEqual({
-          installed: ["solo"],
-        });
-        await expect(browser.get({ id: ulid() })).rejects.toMatchObject({ code: "NOT_FOUND" });
-        for (const q of queries) {
-          expect(q.sql).not.toMatch(
-            /"projects"\."(?:repo_url|default_branch|git_provider|forge_repo_id|git_token_\w+|webhook_\w+|forge_automation\w*)"/,
-          );
-          expect(q.params).not.toContain("git-token");
-        }
-      } finally {
-        mode.mockRestore();
+        expect(q.params).not.toContain("git-token");
       }
     });
   });
 
-  it("requires explicit compatibility for zero rows, never for quarantine, and filters scope", async () => {
+  it("does not grant repository presence to empty or quarantined projects and filters scope", async () => {
     await withAccount(async (env) => {
       const { db, userId, accountId } = env;
-      const projectId = await createWithRepository(env);
-      const read = async (mode: "remote-only" | "pre-cutover") =>
-        (await projectRepositoryMetadata(db, [projectId], mode)).get(projectId);
-      expect(await read("remote-only")).toMatchObject({
-        hasRepository: false,
-        summary: { repoUrl: null },
-      });
-      expect(await read("pre-cutover")).toMatchObject({
-        hasRepository: true,
-        summary: { repoUrl: "https://github.com/o/r" },
-      });
+      const projectId = await create(env, {});
+      const read = async () => (await projectRepositoryMetadata(db, [projectId])).get(projectId);
+      expect(await read()).toMatchObject({ hasRepository: false, summary: { repoUrl: null } });
       await db.transaction((tx) =>
         insertProjectRemote(tx, {
           accountId,
@@ -455,18 +450,13 @@ describe("installing from Settings", () => {
           defaultBranch: "main",
         }),
       );
-      for (const mode of ["remote-only", "pre-cutover"] as const)
-        expect(await read(mode)).toMatchObject({
-          hasRepository: false,
-          summary: { repoUrl: null },
-        });
+      expect(await read()).toMatchObject({ hasRepository: false, summary: { repoUrl: null } });
       expect(
         await projectRouter.createCaller(ctx(db, userId)).get({ id: projectId }),
-      ).toMatchObject({ gitToken: null, repoUrl: null, connection: null });
-      expect(
-        (await projectRepositoryMetadata(db, [projectId], "pre-cutover", { accountId: ulid() }))
-          .size,
-      ).toBe(0);
+      ).toMatchObject({ repoUrl: null, connection: null });
+      expect((await projectRepositoryMetadata(db, [projectId], { accountId: ulid() })).size).toBe(
+        0,
+      );
       async function denied(actor: string) {
         const browser = projectRouter.createCaller(ctx(db, actor));
         const library = playbookRouter.createCaller(ctx(db, actor));
@@ -488,10 +478,10 @@ describe("installing from Settings", () => {
     });
   });
 
-  it("batches mixed legacy and attached project lists regardless of page size", async () => {
+  it("batches mixed repository-less and attached project lists regardless of page size", async () => {
     await withAccount(async (env, observe) => {
       const { db, userId, accountId } = env;
-      await createWithRepository(env);
+      const emptyId = await create(env, {});
       async function measure() {
         const { db: observed, queries } = observe();
         const browser = projectRouter.createCaller(ctx(observed, userId));
@@ -499,7 +489,7 @@ describe("installing from Settings", () => {
         const cost = queries.length;
         const org = await browser.listForAccount({ accountId });
         expect(org).toHaveLength(list.length);
-        for (const row of [...list, ...org]) expect(row.repoUrl).toBeTruthy();
+        for (const row of [...list, ...org]) expect(Boolean(row.repoUrl)).toBe(row.id !== emptyId);
         return [cost, queries.length - cost];
       }
       async function add(slug: string) {
@@ -654,70 +644,22 @@ describe("installing from Settings", () => {
       expect(await workflowShapes(env.db, projectId)).toEqual([]);
 
       // Repository metadata suffices even if a credential has not been configured.
-      await env.db
-        .update(projects)
-        .set({
+      await env.db.transaction((tx) =>
+        insertProjectRemote(tx, {
+          accountId: env.accountId,
+          projectId,
+          state: "attached",
           repoUrl: "https://github.com/o/r",
           defaultBranch: "main",
           gitProvider: "github",
-        })
-        .where(eq(projects.id, projectId));
+          origin: "https://github.com",
+          forgeRepoId: "42",
+        }),
+      );
       expect((await playbooks.listForProject({ projectId })).map((p) => p.id)).toContain("solo");
       await expect(playbooks.install({ projectId, playbookId: "solo" })).resolves.toEqual({
         installed: ["solo"],
       });
-    });
-  });
-});
-
-describe("repository creation warm-up admission", () => {
-  it("warms only repository projects after their rows commit", async () => {
-    await withAccount(async (env) => {
-      const validate = vi
-        .spyOn(validation, "validateProjectGitCredentials")
-        .mockResolvedValue({ login: null, email: null });
-      const refresh = vi
-        .spyOn(branchRules, "refreshProjectBranchRules")
-        .mockResolvedValue(undefined);
-      const warm = vi
-        .spyOn(warmup, "warmProjectRepository")
-        .mockImplementation(async (db, input) => {
-          const [project] = await db
-            .select()
-            .from(projects)
-            .where(eq(projects.id, input.projectId));
-          expect(project?.repoUrl).toBe(input.repoUrl);
-        });
-      try {
-        await create(env, { slug: "scratch" });
-        await flushBackgroundWork();
-        expect(warm).not.toHaveBeenCalled();
-        const repoUrl = "https://github.com/o/warm";
-        const id = await create(env, {
-          slug: "warm",
-          repoUrl,
-          gitProvider: "github",
-          defaultBranch: "main",
-          gitToken: await sealTestSecret(
-            env.db,
-            env.accountId,
-            "warm-pat",
-            gitTokenBinding(repoUrl),
-          ),
-        });
-        await flushBackgroundWork();
-        expect(warm).toHaveBeenCalledExactlyOnceWith(env.db, {
-          projectId: id,
-          accountId: env.accountId,
-          repoUrl,
-          createdBy: env.userId,
-        });
-      } finally {
-        await flushBackgroundWork();
-        warm.mockRestore();
-        refresh.mockRestore();
-        validate.mockRestore();
-      }
     });
   });
 });

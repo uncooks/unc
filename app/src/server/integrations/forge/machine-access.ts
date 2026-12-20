@@ -4,7 +4,6 @@ import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { repositoryRuntimeWaitableSql } from "@/server/runtime/repository-reach";
 import { PINNED_GITLAB_CI } from "@/server/runtime/protocol";
 import { remoteCandidateJoins } from "@/server/git/remote-automation-winner";
-import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import { participantWitnessSql } from "./ci-pinned-owners";
 import { parkedForAccount } from "./machine-discovery";
 import { recheckCiAccess, placementKey } from "./ci-pinned-job";
@@ -64,7 +63,6 @@ async function refresh(
   hint?: (id: string) => void,
   repo?: Attachment,
 ) {
-  if (!taskRepositoryExecutionEnabled()) return;
   let after: string | undefined;
   for (;;) {
     const page: { id: string }[] = (
@@ -120,7 +118,7 @@ export async function integrationAccessChanged(
   ids: string[],
   removedSlot?: string,
 ) {
-  if (!taskRepositoryExecutionEnabled() || !ids.length) return;
+  if (!ids.length) return;
   const changed = sql`(${sql.join(
     [...new Set(ids)].map((id) => sql`${id}`),
     sql`,`,

@@ -24,11 +24,15 @@ export type ProjectWebhookCore =
   | { kind: "ci_completed"; payload: handlers.CheckCompletedPayload }
   | {
       kind: "github_progress";
-      payload: Parameters<typeof handlers.handleGithubProgressInTransaction>[2];
+      payload: {
+        branchRef?: string;
+        headSha?: string;
+        progress: import("@/lib/ci-status").CiRunUpdate;
+      };
     }
   | {
       kind: "gitlab_progress";
-      payload: Parameters<typeof handlers.handleGitlabProgressInTransaction>[2];
+      payload: { pipelineId: number; job: import("@/lib/ci-status").CiJobUpdate };
     }
   | { kind: "push"; payload: { branch: string } };
 

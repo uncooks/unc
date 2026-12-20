@@ -131,6 +131,14 @@ pub enum BranchPolicyAuthority {
     Account,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum StartBranchCredentialMode {
+    SigningOnly,
+    ExistenceOnly,
+    Split,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(
     tag = "type",
@@ -286,6 +294,17 @@ pub enum ProviderOperation {
         )]
         expected_repository_id: Option<String>,
         branch: String,
+    },
+    CheckStartBranch {
+        #[serde(deserialize_with = "required_repository_id")]
+        expected_repository_id: String,
+        branch: String,
+        #[serde(
+            default,
+            deserialize_with = "present_start_branch_credential_mode",
+            skip_serializing_if = "Option::is_none"
+        )]
+        credential_mode: Option<StartBranchCredentialMode>,
     },
     PushBranch {
         #[serde(
@@ -473,11 +492,23 @@ pub(crate) fn valid_git_pat_id(id: &str) -> bool {
 fn present_repository_id<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<String>, D::Error> {
+    required_repository_id(deserializer).map(Some)
+}
+
+fn required_repository_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<String, D::Error> {
     let id = String::deserialize(deserializer)?;
     if !valid_git_pat_id(&id) {
         return Err(serde::de::Error::custom("invalid expected repository id"));
     }
-    Ok(Some(id))
+    Ok(id)
+}
+
+fn present_start_branch_credential_mode<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<StartBranchCredentialMode>, D::Error> {
+    StartBranchCredentialMode::deserialize(deserializer).map(Some)
 }
 
 fn present_branch_policy_authority<'de, D: serde::Deserializer<'de>>(
@@ -495,6 +526,20 @@ pub struct ExpectedBotGrant {
 }
 
 impl ProviderOperation {
+    pub(crate) fn valid_existence_token(
+        &self,
+        provider: GitProviderKind,
+        has_existence_token: bool,
+    ) -> bool {
+        match self {
+            Self::CheckStartBranch {
+                credential_mode: Some(StartBranchCredentialMode::Split),
+                ..
+            } => provider == GitProviderKind::Github && has_existence_token,
+            _ => !has_existence_token,
+        }
+    }
+
     /// Host operations run against a bare origin and root API paths only.
     pub fn is_host_op(&self) -> bool {
         matches!(

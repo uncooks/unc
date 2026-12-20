@@ -189,11 +189,10 @@ test("page route contract: home, project, and task pages navigate", async ({ pag
     .join("; ");
   const client = createTrpcClient(baseURL, cookieHeader);
   const projectSlug = `route-project-${suffix}`;
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: seed.organizationId,
     slug: projectSlug,
   });
-  if (!project) throw new Error("failed to create route-contract project");
   const coordinator = await client.role.create.mutate({
     projectId: project.id,
     name: "route-coordinator",

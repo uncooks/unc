@@ -1,11 +1,12 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { updateTaskPolicy } from "../helpers/fixtures";
-import { sealTestSecret } from "../helpers/secrets";
+import { seedProjectGitToken } from "../helpers/secrets";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { createWireframe, wireframeCopy } from "@/lib/wireframe/model";
 import { wireframeDocumentSchema } from "@/lib/wireframe/document-schema";
 import { getAuth } from "@/server/auth/auth";
-import { projects, tasks, wireframes } from "@/server/db/schema";
+import { tasks, wireframes } from "@/server/db/schema";
 import { GitProviderError } from "@/server/git/errors";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { createTRPCContext } from "@/server/trpc/context";
@@ -70,13 +71,9 @@ describe("mention router", () => {
     accountId = mine.organizationId;
     outsider = (await callerFor("mention-outsider")).caller;
     projectId = must(
-      await caller.project.createForAccount({
+      await caller.projectRemotes.createForAccount({
         accountId: mine.organizationId,
         slug,
-        repoUrl: "https://github.com/o/r",
-        defaultBranch: "main",
-        gitProvider: "github",
-        gitToken: await sealTestSecret(db, mine.organizationId, "tok"),
       }),
       "project",
     ).id;
@@ -95,7 +92,15 @@ describe("mention router", () => {
         items: [],
       });
       expect(list).not.toHaveBeenCalled();
-      await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, projectId));
+      await attachFixtureRepository(
+        db,
+        { accountId, projectId },
+        {
+          repoUrl: "https://github.com/o/r",
+          forgeRepoId: "7",
+        },
+      );
+      await seedProjectGitToken(db, { accountId, projectId, plaintext: "tok" });
       list.mockImplementation(({ targetKind }) =>
         Promise.resolve({
           items: Array.from({ length: 12 }, (_, index) => ({
@@ -137,7 +142,6 @@ describe("mention router", () => {
       expect(list).toHaveBeenCalledTimes(2);
     } finally {
       list.mockRestore();
-      await db.update(projects).set({ forgeRepoId: null }).where(eq(projects.id, projectId));
     }
   });
 
@@ -146,7 +150,6 @@ describe("mention router", () => {
     const updatedAt = "2026-11-01T00:00:00.000Z";
     const list = vi.spyOn(RuntimeGitProvider.prototype, "listForgeItems");
     try {
-      await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, projectId));
       list.mockImplementation(({ targetKind }) =>
         targetKind === "issue"
           ? Promise.reject(denied)
@@ -190,7 +193,6 @@ describe("mention router", () => {
       });
     } finally {
       list.mockRestore();
-      await db.update(projects).set({ forgeRepoId: null }).where(eq(projects.id, projectId));
     }
   });
 
@@ -336,16 +338,18 @@ describe("mention router", () => {
 
     beforeAll(async () => {
       siblingId = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId,
           slug: siblingSlug,
-          repoUrl: "https://github.com/o/sibling",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, accountId, "tok"),
         }),
         "sibling project",
       ).id;
+      await attachFixtureRepository(
+        db,
+        { accountId, projectId: siblingId },
+        { repoUrl: "https://github.com/o/sibling", forgeRepoId: "123" },
+      );
+      await seedProjectGitToken(db, { accountId, projectId: siblingId, plaintext: "tok" });
       await caller.task.create({
         projectId: siblingId,
         slug: "sibling-only",

@@ -26,11 +26,9 @@ import {
   savedGitRepoUrlSchema,
 } from "./verified-repository-owner";
 import { agentLifecycleEventPayloadSchema } from "@/lib/lifecycle-events";
-import { canonicalRepoUrl, effectiveGitRepoUrl } from "./repo-url";
-import { resolveProjectRepositoryId } from "./connection";
+import { effectiveGitRepoUrl } from "./repo-url";
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
-import type { ConnectionProjectInput } from "./connection";
 import type { SourceRepositoryIdentity } from "@/server/db/json-types";
 
 /** Project-independent projection of evidence frozen by a push/publication owner. */
@@ -58,21 +56,6 @@ export function sameForgeSource(
       !observed.pullRequestId ||
       frozen.pullRequestId === observed.pullRequestId),
   );
-}
-
-/** Caller supplies the project protected by its authenticated source/connection fence. */
-export async function projectForgeSource(
-  db: AppDb | Tx,
-  project: ConnectionProjectInput,
-): Promise<(ForgeSource & { repoUrl: string }) | null> {
-  const forgeRepoId = await resolveProjectRepositoryId(db, project);
-  if (!forgeRepoId || !project.repoUrl || !project.gitProvider) return null;
-  return {
-    provider: project.gitProvider,
-    host: new URL(canonicalRepoUrl(project.repoUrl)).host,
-    forgeRepoId,
-    repoUrl: project.repoUrl,
-  };
 }
 
 export { currentHistoricalRepositorySource };
