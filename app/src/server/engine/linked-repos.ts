@@ -9,7 +9,6 @@ import {
   restoreExecutionFetchCredential,
 } from "@/server/git/remote-credentials";
 import {
-  projectHasRepositoryRows,
   readPinnedRepositoryReadiness,
   readProjectDefaultExecutionRepository,
   readFrozenProjectExecutionRepository,
@@ -30,12 +29,7 @@ import {
 } from "./spawn-repository-credentials";
 import { derivedWireCommandIdSql } from "@/server/task-state/effects/current-push";
 import { credentialRepoIdentity } from "./credential-expiry";
-import {
-  resolveGitCredential,
-  verifyGitTransportOwner,
-  type GitActor,
-} from "@/server/git/credentials";
-import { projectGitRoute, projectRepoSelection } from "@/server/engine/repo";
+import type { GitActor } from "@/server/git/credentials";
 /**
  * Linked-repo workspaces: read-only checkouts of directly linked projects'
  * repositories, placed inside a REPO-LESS manager-authority coordinator's scratch workspace.
@@ -83,13 +77,6 @@ import {
   tasks,
 } from "@/server/db/schema";
 import type { LinkedRepoInput } from "@/server/runtime/commands";
-import {
-  hasRepo,
-  requireRepo,
-  type MaybeRepoProject,
-  type RepoProject,
-} from "@/server/engine/repo";
-
 /**
  * A resolved linked checkout. Identical to the wire payload on purpose:
  * `dirName` IS the linked project's slug, so the prompt has everything it needs
@@ -97,20 +84,13 @@ import {
  */
 export type LinkedRepoWorkspace = LinkedRepoInput;
 
-/**
- * The host project columns this resolver reads. All four repo columns are
- * required (nullable, but present) for the same reason `MaybeRepoProject`
- * requires them: a caller that selected fewer would silently look repo-less.
- */
-export type LinkedRepoHostProject = MaybeRepoProject & {
-  id: string;
-  accountId: string;
+export type LinkedRepoHostProject = Pick<typeof projects.$inferSelect, "id" | "accountId">;
+const linkedProjectColumns = {
+  id: projects.id,
+  accountId: projects.accountId,
+  slug: projects.slug,
 };
-
-async function hostHasRepository(
-  db: AppDbOrTx,
-  host: Pick<LinkedRepoHostProject, "id" | "accountId" | "repoUrl">,
-): Promise<boolean> {
+async function hostHasRepository(db: AppDbOrTx, host: LinkedRepoHostProject): Promise<boolean> {
   const [remote] = await db
     .select({
       hasLiveRemote: sql<boolean | null>`bool_or(${projectGitRemotes.state} <> 'retired')`,
@@ -123,13 +103,13 @@ async function hostHasRepository(
       ),
     );
   // Remote history establishes authority even when every remote is retired.
-  return remote?.hasLiveRemote ?? host.repoUrl !== null;
+  return remote?.hasLiveRemote ?? false;
 }
 
 /** Call under the project lock that also fences repository attachment. */
 export async function assertLinkedRepoScratchHost(tx: AppDbOrTx, projectId: string) {
   const [host] = await tx
-    .select({ id: projects.id, accountId: projects.accountId, repoUrl: projects.repoUrl })
+    .select(linkedProjectColumns)
     .from(projects)
     .where(eq(projects.id, projectId));
   if (!host || (await hostHasRepository(tx, host)))
@@ -155,9 +135,7 @@ export async function resolveLinkedRepoWorkspaces(
   const { hostProject } = opts;
   if (await hostHasRepository(db, hostProject)) return [];
   const rows = await db
-    .select({
-      ...projectRepoSelection(),
-    })
+    .select(linkedProjectColumns)
     .from(projectLinks)
     .innerJoin(projects, eq(projects.id, projectLinks.targetProjectId))
     .where(
@@ -178,50 +156,18 @@ export async function resolveLinkedRepoWorkspaces(
     if (!SLUG_REGEX.test(row.slug)) throw missingLinkedManifest();
     const selected = await readProjectDefaultExecutionRepository(db, row);
     if (selected.kind === "scratch") continue;
-    if (selected.kind === "pinned") {
-      if (!(await readPinnedRepositoryReadiness(db, selected))?.ready) continue;
-      const credential = await prepareExecutionFetchCredential(db, selected, opts.actor);
-      result.push({
-        dirName: row.slug,
-        repoUrl: selected.repoUrl,
-        verifiedOwner: selected.verifiedOwner,
-        defaultBranch: selected.baseBranch,
-        credentialProjectId: row.id,
-        gitToken: credential.envelope,
-        authScheme: credential.authScheme,
-        expiresAt: credential.expiresAt,
-        remoteCredential: credential.witness,
-      });
-      continue;
-    }
-    // A linked collab project or an unready legacy repository is context only.
-    if (!hasRepo(row) || !row.connectionReady) continue;
-    const repo = requireRepo(row);
-    const route = projectGitRoute(row);
-    if (!route)
-      throw new SessionSupersededError("Linked repository verified identity is unavailable");
-    const credential = await resolveGitCredential(db, {
-      projectId: row.id,
-      op: "fetch",
-      actor: opts.actor ?? null,
-      fresh: opts.fresh,
-    });
-    await verifyGitTransportOwner(db, {
-      accountId: row.accountId,
-      provider: route.verifiedOwner.provider,
-      repoUrl: route.repoUrl,
-      forgeRepoId: route.verifiedOwner.repositoryId,
-      credential,
-    });
+    if (!(await readPinnedRepositoryReadiness(db, selected))?.ready) continue;
+    const credential = await prepareExecutionFetchCredential(db, selected, opts.actor);
     result.push({
       dirName: row.slug,
-      ...route,
+      repoUrl: selected.repoUrl,
+      verifiedOwner: selected.verifiedOwner,
+      defaultBranch: selected.baseBranch,
+      credentialProjectId: row.id,
       gitToken: credential.envelope,
       authScheme: credential.authScheme,
-      defaultBranch: repo.defaultBranch,
-      coverageFence: credential.coverageFence,
       expiresAt: credential.expiresAt,
-      credentialProjectId: row.id,
+      remoteCredential: credential.witness,
     });
   }
   return result;
@@ -237,36 +183,6 @@ export function spawnRepoOwner(repo: LinkedRepoOwner): LinkedRepoOwner {
   };
 }
 
-export async function assertSpawnGitProject(
-  tx: AppDbOrTx,
-  hostProjectId: string,
-  repo: LinkedRepoOwner,
-): Promise<void> {
-  if (!repo.credentialProjectId || !repo.verifiedOwner)
-    throw new SessionSupersededError("Spawn repository owner is missing");
-  const [project] = await tx
-    .select(projectRepoSelection())
-    .from(projects)
-    .where(eq(projects.id, repo.credentialProjectId))
-    .for("share");
-  if (!project || projectGitRoute(project, repo.verifiedOwner)?.repoUrl !== repo.repoUrl)
-    throw new SessionSupersededError("Spawn project repository owner changed");
-  if (repo.credentialProjectId !== hostProjectId) {
-    const [link] = await tx
-      .select({ id: projectLinks.id })
-      .from(projectLinks)
-      .where(
-        and(
-          eq(projectLinks.sourceProjectId, hostProjectId),
-          eq(projectLinks.targetProjectId, repo.credentialProjectId),
-          eq(projectLinks.accountId, project.accountId),
-        ),
-      )
-      .for("share");
-    if (!link) throw new SessionSupersededError("Spawn repository scope link changed");
-  }
-}
-
 /** Hold direct link and repository ownership through the synchronous socket send. */
 export async function assertLinkedRepoWorkspaceOwners(
   tx: AppDbOrTx,
@@ -279,7 +195,7 @@ export async function assertLinkedRepoWorkspaceOwners(
 ): Promise<void> {
   if (opts.repos.length === 0) return;
   const [host] = await tx
-    .select({ id: projects.id, accountId: projects.accountId, repoUrl: projects.repoUrl })
+    .select(linkedProjectColumns)
     .from(tasks)
     .innerJoin(projects, eq(projects.id, tasks.projectId))
     .where(eq(tasks.id, opts.taskId));
@@ -293,7 +209,7 @@ export async function assertLinkedRepoWorkspaceOwners(
     if (!repo.dirName || !SLUG_REGEX.test(repo.dirName))
       throw new SessionSupersededError("Linked repository directory is invalid");
     const [target] = await tx
-      .select(projectRepoSelection())
+      .select(linkedProjectColumns)
       .from(projects)
       .where(eq(projects.id, repo.credentialProjectId))
       .for("share");
@@ -324,25 +240,23 @@ function missingLinkedManifest() {
   );
 }
 
-async function readFrozenLinkedTarget(db: AppDbOrTx, target: RepoProject, repo: LinkedRepoOwner) {
-  if (!repo.verifiedOwner) return null;
-  if (await projectHasRepositoryRows(db, target.id)) {
-    if (!repo.defaultBranch) return null;
-    const selection = await readFrozenProjectExecutionRepository(db, target, {
-      kind: "git",
-      projectId: target.id,
-      repoUrl: repo.repoUrl,
-      effectiveRepoUrl: repo.repoUrl,
-      verifiedOwner: repo.verifiedOwner,
-      gitProvider: repo.verifiedOwner.provider,
-      defaultBranch: repo.defaultBranch,
-      readOnly: true,
-    });
-    return selection.kind === "pinned" ? selection : null;
-  }
-  return projectGitRoute(target, repo.verifiedOwner)?.repoUrl === repo.repoUrl
-    ? { kind: "legacy" as const }
-    : null;
+async function readFrozenLinkedTarget(
+  db: AppDbOrTx,
+  target: LinkedRepoHostProject,
+  repo: LinkedRepoOwner,
+) {
+  if (!repo.verifiedOwner || !repo.defaultBranch) return null;
+  const selection = await readFrozenProjectExecutionRepository(db, target, {
+    kind: "git",
+    projectId: target.id,
+    repoUrl: repo.repoUrl,
+    effectiveRepoUrl: repo.repoUrl,
+    verifiedOwner: repo.verifiedOwner,
+    gitProvider: repo.verifiedOwner.provider,
+    defaultBranch: repo.defaultBranch,
+    readOnly: true,
+  });
+  return selection.kind === "pinned" ? selection : null;
 }
 
 const manifestPayloadSchema = z.object({
@@ -692,7 +606,7 @@ export async function loadScratchManagerLinkedRepos(
       )
         throw missingLinkedManifest();
       const [target] = await db
-        .select(projectRepoSelection())
+        .select(linkedProjectColumns)
         .from(projects)
         .innerJoin(
           projectLinks,
@@ -713,7 +627,6 @@ export async function loadScratchManagerLinkedRepos(
       if (!selection) throw missingLinkedManifest();
       const captured = { ...repo, expiresAt: repo.expiresAt ? new Date(repo.expiresAt) : null };
       if (repo.remoteCredential) {
-        if (selection.kind !== "pinned") throw missingLinkedManifest();
         const original = restoreExecutionFetchCredential(
           selection,
           repo.remoteCredential,
@@ -725,24 +638,17 @@ export async function loadScratchManagerLinkedRepos(
           original.expiresAt?.toISOString() !== captured.expiresAt?.toISOString()
         )
           throw missingLinkedManifest();
-      } else if (
-        selection.kind === "pinned" &&
-        !bindingMatches(repo.gitToken.bind, gitTokenBinding(repo.repoUrl))
-      ) {
+      } else if (!bindingMatches(repo.gitToken.bind, gitTokenBinding(repo.repoUrl))) {
         throw missingLinkedManifest();
       }
-      return { captured, target, selection, owner: repo.verifiedOwner };
+      return { captured, selection };
     }),
   );
-  if (
-    resolved.some(
-      ({ captured, selection }) => selection.kind === "pinned" && !captured.remoteCredential,
-    )
-  )
+  if (resolved.some(({ captured }) => !captured.remoteCredential))
     await assertAcceptedLegacyLinkedManifest(db, acceptedEffectIds, manifest);
   if (
     credentialUse &&
-    (resolved.some(({ selection }) => selection.kind === "pinned") ||
+    (resolved.length ||
       credentialUse.expiries.some(({ remote }) => remote?.linkedBranch !== undefined))
   ) {
     return restoreLinkedSpawnCredentials(
@@ -755,41 +661,20 @@ export async function loadScratchManagerLinkedRepos(
   }
   if (!prepareCredentials) return resolved.map(({ captured }) => captured);
   return Promise.all(
-    resolved.map(async ({ captured, target, selection, owner }) => {
-      if (selection.kind === "pinned") {
-        const credential = await prepareExecutionFetchCredential(
-          db,
-          selection,
-          actor,
-          captured.repoUrl,
-        );
-        return {
-          ...captured,
-          gitToken: credential.envelope,
-          authScheme: credential.authScheme,
-          expiresAt: credential.expiresAt,
-          coverageFence: null,
-          remoteCredential: credential.witness,
-        };
-      }
-      const credential = await resolveGitCredential(db, {
-        projectId: target.id,
-        op: "fetch",
-        actor: actor ?? null,
-      });
-      await verifyGitTransportOwner(db, {
-        accountId: target.accountId,
-        provider: owner.provider,
-        repoUrl: captured.repoUrl,
-        forgeRepoId: owner.repositoryId,
-        credential,
-      });
+    resolved.map(async ({ captured, selection }) => {
+      const credential = await prepareExecutionFetchCredential(
+        db,
+        selection,
+        actor,
+        captured.repoUrl,
+      );
       return {
         ...captured,
         gitToken: credential.envelope,
         authScheme: credential.authScheme,
         expiresAt: credential.expiresAt,
-        coverageFence: credential.coverageFence,
+        coverageFence: null,
+        remoteCredential: credential.witness,
       };
     }),
   );
@@ -812,48 +697,25 @@ export async function refreshFrozenLinkedRepoCredentials(
     if (!repo.credentialProjectId || !repo.verifiedOwner)
       throw new Error("Frozen checkout credential owner is missing");
     const [target] = await db
-      .select(projectRepoSelection())
+      .select(linkedProjectColumns)
       .from(projects)
       .where(eq(projects.id, repo.credentialProjectId));
     const selection = target && (await readFrozenLinkedTarget(db, target, repo));
     if (!target || !selection) throw new Error("Frozen checkout repository changed");
-    if (selection.kind === "pinned") {
-      if (!repo.remoteCredential || !repo.gitToken) throw missingLinkedManifest();
-      const original = restoreExecutionFetchCredential(
-        selection,
-        repo.remoteCredential,
-        repo.gitToken,
-        repo.repoUrl,
-      );
-      const refreshedCredential = await renewExecutionFetchCredential(db, selection, original);
-      refreshed.push({
-        ...repo,
-        gitToken: refreshedCredential.envelope,
-        authScheme: refreshedCredential.authScheme,
-        expiresAt: refreshedCredential.expiresAt,
-        remoteCredential: refreshedCredential.witness,
-      });
-      continue;
-    }
-    const credential = await resolveGitCredential(db, {
-      projectId: repo.credentialProjectId,
-      op: "fetch",
-      actor: null,
-      fresh: true,
-    });
-    await verifyGitTransportOwner(db, {
-      accountId: target.accountId,
-      provider: repo.verifiedOwner.provider,
-      repoUrl: repo.repoUrl,
-      forgeRepoId: repo.verifiedOwner.repositoryId,
-      credential,
-    });
+    if (!repo.remoteCredential || !repo.gitToken) throw missingLinkedManifest();
+    const original = restoreExecutionFetchCredential(
+      selection,
+      repo.remoteCredential,
+      repo.gitToken,
+      repo.repoUrl,
+    );
+    const refreshedCredential = await renewExecutionFetchCredential(db, selection, original);
     refreshed.push({
       ...repo,
-      gitToken: credential.envelope,
-      authScheme: credential.authScheme,
-      coverageFence: credential.coverageFence,
-      expiresAt: credential.expiresAt,
+      gitToken: refreshedCredential.envelope,
+      authScheme: refreshedCredential.authScheme,
+      expiresAt: refreshedCredential.expiresAt,
+      remoteCredential: refreshedCredential.witness,
     });
   }
   if (matched !== 1) throw new Error("Expired frozen checkout owner is not unique");

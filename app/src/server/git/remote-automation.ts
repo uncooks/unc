@@ -25,7 +25,7 @@ import { bumpInstallationReconcile } from "./github-app/reconcile-pending";
 
 import { cleanup, registration } from "./remote-lifecycle";
 import { remoteHookDemand } from "./remote-hook-runtime";
-import { recoverHookJournals } from "./remote-hook-cleanup";
+import { recoverHookJournals, remoteHookJournalEndQuery } from "./remote-hook-cleanup";
 import {
   createRemoteHookChangeConsumerJob,
   createRemoteHookCleanupExpiryJob,
@@ -38,26 +38,42 @@ const journal: DueWorkPassJob = {
   name: "remote-hook-journal",
   pollMs: 5000,
   concurrency: 1,
-  planCases: () => [],
+  planCases: () => [
+    {
+      key: "remote-hook-journal:resume",
+      selectiveOn: ["project_webhook_registrations.created_at"],
+      build: (db) => remoteHookJournalEndQuery(db).getSQL(),
+    },
+  ],
   async claim(db, { limit }) {
     return { worked: await recoverHookJournals(db, limit) };
   },
 };
-const permissions: DueWorkPassJob = {
-  name: "remote-app-permission-refresh",
-  pollMs: 60000,
-  concurrency: 1,
-  planCases: () => [],
-  claim: (db, { limit }) =>
-    db.transaction(async (tx) => {
-      const rows = await tx.execute<{ id: string }>(sql`
+function permissionRefreshSql(limit: number) {
+  return sql`
       select i.external_id id from account_integrations i join accounts a on a.id=i.account_id
       left join github_app_installation_reconciles r on r.installation_id=i.external_id
       where i.provider='github_app' and i.external_id is not null and i.disabled_at is null and a.deletion_started_at is null
         and (r.installation_id is null or (r.generation=r.reconciled_generation and r.due_at is null
           and r.claim_token is null and r.retry_gave_up_at is null and r.updated_at < now()-interval '10 minutes'))
         and coalesce(i.config#>>'{capabilities,permissionsCheckedAt}',i.config#>>'{capabilities,checkedAt}','-infinity')::timestamptz < now()-interval '16 hours'
-      order by i.external_id limit ${limit} for no key update of a skip locked for update of i skip locked`);
+      order by i.external_id limit ${limit} for no key update of a skip locked for update of i skip locked`;
+}
+
+const permissions: DueWorkPassJob = {
+  name: "remote-app-permission-refresh",
+  pollMs: 60000,
+  concurrency: 1,
+  planCases: () => [
+    {
+      key: "remote-app-permission-refresh:claim",
+      selectiveOn: ["account_integrations.provider", "account_integrations.external_id"],
+      build: () => permissionRefreshSql(1),
+    },
+  ],
+  claim: (db, { limit }) =>
+    db.transaction(async (tx) => {
+      const rows = await tx.execute<{ id: string }>(permissionRefreshSql(limit));
       for (const row of rows.rows)
         await bumpInstallationReconcile(tx, row.id, { inlineReconcile: false });
       return { worked: rows.rows.length > 0 };

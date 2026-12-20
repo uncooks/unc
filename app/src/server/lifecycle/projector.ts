@@ -898,8 +898,8 @@ export async function appendAndProjectTaskLifecycle<TApplied = never>(
     await retirePinnedRequests(tx, input.taskId);
   }
   if (reduction.applied && input.payload.type === "TaskReopened") {
-    const { demandTaskArtifactCi } = await import("@/server/integrations/forge/ci-demand");
-    await demandTaskArtifactCi(tx, input.taskId);
+    const { reopenPinnedCi } = await import("@/server/integrations/forge/ci-demand");
+    await reopenPinnedCi(tx, input.taskId);
   }
   return {
     status: "inserted",

@@ -1,7 +1,4 @@
-import {
-  mountedMetadataMode,
-  projectRepositoryMetadata,
-} from "@/server/git/project-repository-metadata";
+import { projectRepositoryMetadata } from "@/server/git/project-repository-metadata";
 import { TRPCError } from "@trpc/server";
 import { and, eq, isNull } from "drizzle-orm";
 import { z } from "zod";
@@ -24,7 +21,7 @@ function unavailable(): never {
 }
 
 async function repositoryPresent(db: AppDbOrTx, project: { id: string; accountId: string }) {
-  const repos = await projectRepositoryMetadata(db, [project.id], mountedMetadataMode, {
+  const repos = await projectRepositoryMetadata(db, [project.id], {
     accountId: project.accountId,
   });
   return repos.get(project.id)?.hasRepository ?? unavailable();

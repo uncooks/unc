@@ -9,10 +9,6 @@ import {
 export { runtimeForkSlotRequirementSql, runtimeCommittedAgentSql } from "./runtime-occupancy-sql";
 import { sql, type SQL } from "drizzle-orm";
 import {
-  taskRepositoryExecutionEnabled,
-  taskRowRepositoryLaunchAllowedSql,
-} from "@/server/git/task-repository";
-import {
   spawnRequestConversionEligibilitySql,
   spawnRequestRuntimeEligibleSql,
 } from "@/server/engine/spawn-request-eligibility";
@@ -79,16 +75,12 @@ export function eligibleRuntimeStartDemandSql(input: {
     WHERE (SELECT true FROM ok_task WHERE id=e.task_id) AND a.id = ${effectAgentIdIntegerSql(sql`e.agent_id`)}
       AND ${runtimeUnsentStartOwnerSql({ effect: sql`e`, agent: sql`a`, state: sql`s` })}
       AND ${agentOwnTaskUnpausedSql(sql`a`, sql`s`)}
-      ${
-        taskRepositoryExecutionEnabled()
-          ? sql`AND NOT EXISTS (SELECT 1 FROM task_effects provision
+AND NOT EXISTS (SELECT 1 FROM task_effects provision
         WHERE provision.id = e.payload->>'firstStartProvisionEffectId'
           AND provision.task_id = e.task_id
           AND provision.effect_kind = 'base_branch_provision'
           AND provision.payload ? 'bound'
-          AND provision.state IN ('pending','leased','ambiguous'))`
-          : sql``
-      }
+          AND provision.state IN ('pending','leased','ambiguous'))
       ${input.includeCommittedReplacements ? sql`` : sql`AND a.process_unconfirmed_at IS NULL`}
       ${ordinaryReady}
     `,
@@ -152,7 +144,7 @@ export function eligibleRuntimeStartDemandSql(input: {
     ${input.agentId ? sql`` : sql`ORDER BY ${i === 2 ? sql`f.demand_at,coalesce(f.demand_order_id,f.attempt_id)` : sql`e.demand_at,coalesce(e.demand_order_id,e.id)`}`}
     LIMIT ${input.prefixLimit ?? null})`;
   });
-  return sql`WITH ok_task AS NOT MATERIALIZED (SELECT id,project_id,created_by,runtime_id FROM tasks t WHERE ${taskRowRepositoryLaunchAllowedSql(sql`t`)})
+  return sql`WITH ok_task AS NOT MATERIALIZED (SELECT id,project_id,created_by,runtime_id FROM tasks)
     SELECT * FROM (${sql.join(boundedArms, sql` UNION ALL `)}) fifo("effectId","agentId","demandAt","demandOrderId","requiredSlots",kind,"sourceAgentId"${input.includeProcessReservation ? sql`,"processUnconfirmed"` : sql``})
     ${input.agentId ? sql`` : sql`ORDER BY "demandAt", "demandOrderId"`} LIMIT ${input.prefixLimit ?? null}`;
 }

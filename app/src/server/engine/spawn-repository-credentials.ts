@@ -20,11 +20,7 @@ import {
   renewExecutionFetchCredential,
   restoreExecutionFetchCredential,
 } from "@/server/git/remote-credentials";
-import {
-  projectHasRepositoryRows,
-  taskRepositoryExecutionEnabled,
-  type TaskExecutionRepositoryInput,
-} from "@/server/git/task-repository";
+import { type TaskExecutionRepositoryInput } from "@/server/git/task-repository";
 import {
   assertSpawnGitExecution,
   resolveAgentSnapshotTarget,
@@ -249,15 +245,6 @@ export async function assertSpawnRepositoryCredentials(
     );
   }
   await assertExecutionCredentialFences(tx, credentials);
-}
-
-export async function assertLegacyLinkedSpawnAllowed(tx: Tx, projectId?: string) {
-  if (
-    !projectId ||
-    taskRepositoryExecutionEnabled() ||
-    (await projectHasRepositoryRows(tx, projectId))
-  )
-    throw new SessionSupersededError("Linked spawn repository requires bound credential evidence");
 }
 
 export function restoreSpawnRepoCredential(target: AgentExecutionTarget, expiry: SpawnRepoExpiry) {

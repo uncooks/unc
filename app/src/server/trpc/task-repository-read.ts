@@ -16,13 +16,13 @@ import {
 import { readGoalBaseProvisionGrant } from "@/server/task-state/goal-base-provision-intent";
 import {
   repositoryFixed,
-  selectTaskRepository,
+  readTaskExecutionRepository,
   setupRepositoryPatch,
   TaskRepositoryUnavailable,
 } from "@/server/git/task-repository";
 import { canEditSetupDeliverable } from "@/server/task-state/setup-owner-mutation";
 import type { Tx } from "@/server/task-state/tx";
-import { getProjectForUser } from "./access";
+import { getMetadataProject } from "./access";
 
 const id = z.string().min(1);
 export const repositorySetupInput = z.strictObject({ projectId: id, taskId: id });
@@ -51,7 +51,7 @@ async function visibleTask(tx: Tx, userId: string, projectId: string, taskId: st
 }
 
 async function projectContext(tx: Tx, userId: string, projectId: string) {
-  const project = await getProjectForUser(tx, userId, projectId);
+  const project = await getMetadataProject(tx, userId, projectId);
   const rows = await tx
     .select({
       id: remotes.id,
@@ -68,14 +68,12 @@ async function projectContext(tx: Tx, userId: string, projectId: string) {
     .orderBy(remotes.name);
   const attached = rows.filter((r) => r.state === "attached");
   const primary = attached.find((r) => r.isDefault);
-  const legacy = !rows.length;
   return {
     project,
-    legacy,
     attached,
     defaultPair: {
       remoteId: primary?.id ?? null,
-      baseBranch: legacy ? project.defaultBranch : (primary?.defaultBranch ?? null),
+      baseBranch: primary?.defaultBranch ?? null,
     },
   };
 }
@@ -93,11 +91,7 @@ export function repositorySetup(
 ) {
   return db.transaction(
     async (tx) => {
-      const { project, legacy, attached, defaultPair } = await projectContext(
-        tx,
-        userId,
-        projectId,
-      );
+      const { project, attached, defaultPair } = await projectContext(tx, userId, projectId);
       const { task, phase, cardChangeSeq } = await visibleTask(tx, userId, projectId, taskId);
       // Readiness is credential health and identity only: the exact branch
       // check owns branch policy.
@@ -110,11 +104,11 @@ export function repositorySetup(
           ? defaultPair
           : {
               remoteId: task.remoteId,
-              baseBranch: task.baseBranch ?? (legacy ? project.defaultBranch : null),
+              baseBranch: task.baseBranch,
             };
       const pinned = attached.find(({ id }) => id === task.remoteId);
       return {
-        legacy,
+        legacy: false as boolean,
         cardChangeSeq,
         // Other and Collab can share a null pair. Go needs the identity of
         // this exact card, not a separately refreshed task metadata slice.
@@ -172,8 +166,10 @@ function stale(): never {
 async function taskPair(tx: Tx, task: Task, scope: z.infer<typeof repositoryScope>) {
   const draft = scope.draft;
   if (!draft) {
-    if (task.remoteId && !task.baseBranch) throw new TaskRepositoryUnavailable();
-    return selectTaskRepository(tx, task, true);
+    const selected = await readTaskExecutionRepository(tx, task);
+    return selected.kind === "pinned"
+      ? { remoteId: selected.ref.remoteId, baseBranch: selected.baseBranch }
+      : { remoteId: null, baseBranch: null };
   }
   const deliveryCode = draft.deliverable === "code" ? "required" : "not_required";
   // A product transition may be saved by task.update or as part of a Type/workflow change.
@@ -203,12 +199,7 @@ export function editorRepository(
 ) {
   return db.transaction(
     async (tx) => {
-      const { project, legacy, attached, defaultPair } = await projectContext(
-        tx,
-        userId,
-        projectId,
-      );
-      if (!scope && legacy) return { kind: "legacy" as const, project };
+      const { project, attached, defaultPair } = await projectContext(tx, userId, projectId);
       let pair = defaultPair;
       let local = false;
       if (scope) {
@@ -219,25 +210,18 @@ export function editorRepository(
           scope.taskId,
         );
         if (cardChangeSeq !== scope.expectedCardChangeSeq) stale();
-        if (scope.draft && (phase !== "setup" || task.kind === "manager" || legacy))
+        if (scope.draft && (phase !== "setup" || task.kind === "manager"))
           throw new TaskRepositoryUnavailable();
         if (task.kind !== "manager") {
           local = localBase(task);
-          if (legacy)
-            pair = { remoteId: null, baseBranch: task.baseBranch ?? project.defaultBranch };
-          else {
-            const selected = await taskPair(tx, task, scope);
-            if (!selected) throw new TaskRepositoryUnavailable();
-            pair = selected;
-          }
+          pair = await taskPair(tx, task, scope);
         }
         if (
           scope.remoteId !== pair.remoteId ||
           (ref !== undefined && ref.trim() !== pair.baseBranch)
         )
           stale();
-        if (local || (!legacy && !pair.remoteId)) return { kind: "empty" as const };
-        if (legacy) return { kind: "legacy" as const, project, baseBranch: pair.baseBranch };
+        if (local || !pair.remoteId) return { kind: "empty" as const };
       }
       const remote = attached.find((r) => r.id === pair.remoteId);
       if (!remote) {

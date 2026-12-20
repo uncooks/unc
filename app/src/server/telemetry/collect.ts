@@ -1,4 +1,4 @@
-import { mountedMetadataMode, projectPresenceSql } from "@/server/git/project-repository-metadata";
+import { projectPresenceSql } from "@/server/git/project-repository-metadata";
 import { sql } from "drizzle-orm";
 import { patHostSql } from "@/lib/manager-task";
 import {
@@ -78,7 +78,7 @@ async function collectAccounts(db: AppDbOrTx, from: string, to: string) {
     WITH eligible_accounts AS MATERIALIZED (
       SELECT id FROM ${accounts} WHERE deletion_started_at IS NULL
     ), eligible_projects AS MATERIALIZED (
-      SELECT projects.id, projects.account_id, projects.memory_enabled, ${projectPresenceSql(mountedMetadataMode)} AS has_repo, projects.task_data_retention_days
+      SELECT projects.id, projects.account_id, projects.memory_enabled, ${projectPresenceSql()} AS has_repo, projects.task_data_retention_days
       FROM ${projects} JOIN eligible_accounts a ON a.id = projects.account_id
     ), recent_tasks AS MATERIALIZED (
       SELECT p.account_id, t.id, t.kind, t.source::text AS source, false AS archived

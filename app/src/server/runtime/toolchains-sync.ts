@@ -69,12 +69,11 @@ export async function readToolchainsConfiguration(
             // retired remotes remain. Include it so owner validation refuses
             // the entire scope rather than guessing a retention policy.
             sql`(${agents.executionRepo}->>'kind' = 'git' or
-                 (${agents.executionRepo} is null and (
-                   ${projects.repoUrl} is not null or exists (
+                 (${agents.executionRepo} is null and exists (
                      select 1 from ${projectGitRemotes}
                      where ${projectGitRemotes.projectId} = ${tasks.projectId}
                    )
-                 )))`,
+                 ))`,
           ),
         )
         .groupBy(url, owner)

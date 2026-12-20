@@ -386,7 +386,18 @@ describe("B row-family leases", () => {
     unregister = registerSchedulerDueWorkJobs(db);
     previous();
     expect(registeredDueWorkJobs().filter((name) => !name.startsWith("slack-"))).toEqual([
-      "forge-ci-head-settle",
+      "forge-pinned-direct",
+      "forge-pinned-facts",
+      "forge-pinned-reservations",
+      "forge-pinned-tags",
+      "forge-pinned-ciWake",
+      "forge-pinned-ciLeaseWake",
+      "forge-pinned-ci",
+      "forge-pinned-ciLease",
+      "forge-pinned-parked",
+      "forge-pinned-delivery",
+      "forge-pinned-deliveryLease",
+      "forge-pinned-retention",
       "mcp-config-delivery",
       "mcp-oauth-refresh-replay",
       "account-key-reseal",
@@ -395,16 +406,19 @@ describe("B row-family leases", () => {
       "integration-schedule-tick",
       "integration-inbox-delivery",
       "integration-decision-group",
+      "staged-forge-inbox-delivery",
+      "integration-remote-forge-loop-seeds",
       "integration-loop-seeds",
       "integration-outbox-dispatch",
       "integration-channel-status-refresh",
       "integration-channel-rebind",
       "integration-outbox-reconcile",
+      "staged-forge-outbox-dispatch",
+      "staged-forge-outbox-reconcile",
       "integration-delivery-failures",
       "integration-mailbox-drain",
+      "staged-forge-mailbox",
       "file-storage-maintenance",
-      "ci-demand-transfer",
-      "pr-mergeability-recheck",
       "followup-recovery",
       "goalie-owner-intents",
       "obsolete-validation-round-repair",
@@ -429,16 +443,14 @@ describe("B row-family leases", () => {
       "task-quiescence",
       "fork-spawn-reissue",
       "fork-slot-admission",
-      "webhook-delivery-recovery",
-      "pr-reconcile",
-      "forge-tag-confirmation",
+      "remote-hook-journal",
+      "remote-app-permission-refresh",
       "github-app-installation-reconcile",
-      "github-app-cutover-consumer",
-      "project-hook-reconcile",
-      "project-hook-cleanup",
+      "remote-hook-change-consumer",
+      "remote-hook-reconcile",
+      "remote-hook-cleanup",
+      "remote-hook-cleanup-expiry",
       "hard-deletion-completion",
-      "gitlab-bot-change-consumer",
-      "project-webhook-reconcile",
       "result-input-invalidation",
       "git-push-deadline",
     ]);
@@ -756,7 +768,10 @@ describe("compiled due claims", () => {
         );
         if (!claimed) continue;
         claiming.push(name);
-        const expected = name === "integration-inbox-delivery" ? deliveryQuery : query;
+        const expected =
+          name === "integration-inbox-delivery" || name === "staged-forge-inbox-delivery"
+            ? deliveryQuery
+            : query;
         if (expected.mock.calls.length === 0) uncompiled.push(name);
       }
     } finally {
@@ -767,20 +782,18 @@ describe("compiled due claims", () => {
     expect(claiming).toEqual(
       expect.arrayContaining([
         "email-outbox",
-        "forge-ci-head-settle",
         "mcp-config-delivery",
         "account-key-reseal",
         "project-quota-policy-publication",
         "integration-inbox-delivery",
+        "staged-forge-inbox-delivery",
         "integration-decision-group",
         "integration-mailbox-drain",
+        "staged-forge-mailbox",
         "task-quiescence",
         "fork-spawn-reissue",
         "fork-slot-admission",
-        "pr-reconcile",
-        "forge-tag-confirmation",
-        "project-hook-reconcile",
-        "project-hook-cleanup",
+        "github-app-installation-reconcile",
         "hard-deletion-completion",
       ]),
     );
