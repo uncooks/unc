@@ -959,29 +959,32 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
     // Statements issued inside a committed publication group are tagged.
     trace = instrumentPostgresPool(pool, {
       label: sqlPhaseLabel,
+      captureParameters: (query): boolean | readonly number[] => {
+        if (query.startsWith("SELECT ") && query.includes(" AS idle_probe_job, EXISTS("))
+          return [...query.matchAll(/SELECT \$(\d+)::text AS idle_probe_job, EXISTS\(/g)].map(
+            ([, parameter]) => Number(parameter) - 1,
+          );
+        if (!options.publicationMarkerOrigins) return false;
+        if (/^(?:insert into|delete from) "replica_publication_recoveries"/i.test(query))
+          return true;
+        if (!options.mentionOwnership) return false;
+        if (query.startsWith('insert into "runtime_signal_receipts"')) return [0, 1, 2, 4, 5, 6, 7];
+        if (query.includes("WITH card_input (ordinal, project_id, task_id")) return [0, 1, 2];
+        if (
+          (query.startsWith('select "tasks"."id"') && query.includes("project_loop_revisions")) ||
+          query.startsWith("select task_states.phase <> 'closed' AND EXISTS") ||
+          (query.startsWith('select "id", "project_id", "card_change_seq"') &&
+            query.includes('from "tasks"'))
+        ) {
+          const taskBinding = [...query.matchAll(/where "tasks"\."id" (?:= |in \()\$(\d+)/g)].at(
+            -1,
+          );
+          return taskBinding ? [Number(taskBinding[1]) - 1] : false;
+        }
+        return false;
+      },
       ...(options.publicationMarkerOrigins
         ? {
-            captureParameters: (query: string): boolean | readonly number[] => {
-              if (/^(?:insert into|delete from) "replica_publication_recoveries"/i.test(query))
-                return true;
-              if (!options.mentionOwnership) return false;
-              if (query.startsWith('insert into "runtime_signal_receipts"'))
-                return [0, 1, 2, 4, 5, 6, 7];
-              if (query.includes("WITH card_input (ordinal, project_id, task_id")) return [0, 1, 2];
-              if (
-                (query.startsWith('select "tasks"."id"') &&
-                  query.includes("project_loop_revisions")) ||
-                query.startsWith("select task_states.phase <> 'closed' AND EXISTS") ||
-                (query.startsWith('select "id", "project_id", "card_change_seq"') &&
-                  query.includes('from "tasks"'))
-              ) {
-                const taskBinding = [
-                  ...query.matchAll(/where "tasks"\."id" (?:= |in \()\$(\d+)/g),
-                ].at(-1);
-                return taskBinding ? [Number(taskBinding[1]) - 1] : false;
-              }
-              return false;
-            },
             ...(options.mentionOwnership
               ? {
                   captureFixtureOwnership: (query: SqlQuery, rows: readonly unknown[]) => {
@@ -1210,14 +1213,33 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
     disposeJobs = registerSchedulerDueWorkJobs(db, {
       includeBackgroundRefresh: options.backgroundRefresh === true,
     });
+    const backoffMark = sqlMark(trace);
+    const turnLabel = "backoff:idle-probe-turn";
+    const turn = await inSqlPhase(turnLabel, () =>
+      dueWork.idleDueWorkTurnForTests(db, new Date(0), (name, poll) =>
+        inSqlPhase(`backoff:${name}`, poll, { absolute: true }),
+      ),
+    );
     for (const name of dueWork.registeredDueWorkJobs()) {
-      const worked = await inSqlPhase(`backoff:${name}`, () =>
-        dueWork.idleDueWorkPollForTests(db, name, new Date(0)),
-      );
+      const worked = turn.worked.has(name)
+        ? turn.worked.get(name)
+        : await inSqlPhase(`backoff:${name}`, () =>
+            dueWork.idleDueWorkPollForTests(db, name, new Date(0)),
+          );
       expect(worked, `empty scheduled poll of ${name}`).toBe(false);
     }
-    const probed = trace.queries.filter((q) => q.label?.startsWith("backoff:"));
-    const checkouts = trace.checkouts.filter((c) => c.label?.startsWith("backoff:"));
+    const { queries: probed, checkouts } = sqlSlice(trace, backoffMark);
+    const bundled = probed.filter((q) => q.label === turnLabel);
+    expect(bundled.map((q) => q.kind)).toEqual(["statement"]);
+    expect(checkouts.filter((checkout) => checkout.label === turnLabel)).toHaveLength(1);
+    const bundle = must(bundled[0], "physical idle probe turn");
+    const armNames = [
+      ...bundle.sql.matchAll(/SELECT \$(\d+)::text AS idle_probe_job, EXISTS\(/g),
+    ].map(([, parameter]) => bundle.parameters?.[Number(parameter) - 1]);
+    expect(armNames).toHaveLength(16);
+    expect(armNames.toSorted()).toEqual([...turn.worked.keys()].toSorted());
+    expect(bundle.rowCount).toBe(16);
+    expect(turn.verdicts).toEqual(new Map([...turn.worked.keys()].map((name) => [name, false])));
     for (const name of [
       "external-failure-unblock-sweep",
       "git-push-deadline",
@@ -1240,8 +1262,12 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
       "integration-inbox-retention",
     ]) {
       const idle = probed.filter((q) => q.label === `backoff:${name}`);
-      if (dueWork.registeredDueWorkJobs().includes(name))
+      if (turn.worked.has(name)) {
+        expect(armNames, name).toContain(name);
+        expect(turn.verdicts.get(name), name).toBe(false);
+      } else if (dueWork.registeredDueWorkJobs().includes(name)) {
         expect(idle.length, name).toBeGreaterThan(0);
+      }
       expect(
         idle.filter((q) => q.kind === "begin"),
         name,

@@ -1,4 +1,4 @@
-import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
+import { idleClaimProbe, readIdleCandidate } from "@/server/scheduler/idle-claim-probe";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import {
   flushFrozenResultInvalidationPostcommit,
@@ -298,11 +298,11 @@ async function claimIntents(
   ids: readonly string[] | undefined,
   now?: Date,
 ): Promise<IntentRow[]> {
-  if (
-    idleClaimProbe(db) &&
-    !(await invalidationIntentCandidatesQuery(db, 1, ids, now, false)).length
-  )
-    return [];
+  if (idleClaimProbe(db)) {
+    const candidate = invalidationIntentCandidatesQuery(db, 1, ids, now, false);
+    if (!(await readIdleCandidate(db, candidate, async () => (await candidate).length > 0)))
+      return [];
+  }
   return db.transaction(async (tx) => {
     const rows = await invalidationIntentCandidatesQuery(tx, limit, ids, now);
     if (rows.length === 0) return [];

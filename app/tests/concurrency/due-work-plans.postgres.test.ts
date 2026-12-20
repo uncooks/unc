@@ -33,6 +33,7 @@ import { armRequest } from "@/server/integrations/forge/request-work";
 import { discover } from "@/server/integrations/forge/machine-discovery";
 import {
   defineDueClaim,
+  idleDueWorkTurnForTests,
   registeredDueWorkJobs,
   registeredDueWorkPlanCases,
   runDueWorkJobBatch,
@@ -1270,6 +1271,50 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
       await observer.query("ROLLBACK");
     }
   });
+
+  it("bounds and indexes the actual co-due idle probe turn", async () => {
+    if (!observer || !pool) throw new Error("missing probe turn clients");
+    const recorder = instrumentPostgresPool(pool, { captureParameters: catchableSql });
+    let participating: ReadonlyMap<string, boolean>;
+    try {
+      recorder.start();
+      const turn = await idleDueWorkTurnForTests(db, new Date(0), (_name, poll) => poll());
+      participating = turn.verdicts;
+    } finally {
+      recorder.restore();
+    }
+    const [statement] = recorder.queries;
+    expect(recorder.queries.map(({ kind }) => kind)).toEqual(["statement"]);
+    expect(recorder.checkouts).toHaveLength(1);
+    expect(participating.size).toBe(16);
+    if (!statement) throw new Error("missing co-due idle statement");
+    const key = "idle-probe-turn";
+    const budget = statementBudget(key);
+    expect(sqlSizeViolation(statement.sql, budget.sqlBytes)).toBeUndefined();
+    const selectiveOn = [...participating.keys()].flatMap(
+      (job) => cases.find((item) => item.key === `${job}:candidate`)?.selectiveOn ?? [],
+    );
+    const fixture = await scaffoldTask(db, { withWorker: false });
+    await observer.query("BEGIN");
+    try {
+      await seedStructuralBacklog(observer, fixture);
+      const usedKiB = await planningMemoryKiB(observer, statement.sql, true);
+      expect(planningMemoryViolation(usedKiB, budget.planningKiB)).toBeUndefined();
+      const rules = guardRulesFor(relations, { key, selectiveOn });
+      const generic = await explain(observer, statement.sql, { withinTransaction: true });
+      const reached = await explain(observer, statement.sql, {
+        values: statement.parameters ?? [],
+        withinTransaction: true,
+      });
+      expect(duePlanViolations(generic, rules)).toEqual([]);
+      expect(duePlanViolations(reached, rules)).toEqual([]);
+      expect(nodes(reached).map((node) => node["Node Type"])).not.toContain("LockRows");
+      console.info("IDLE_PROBE_TURN_PLAN", { bytes: Buffer.byteLength(statement.sql), usedKiB });
+    } finally {
+      await observer.query("ROLLBACK");
+      await reclaimStructuralBacklog(observer);
+    }
+  }, 120_000);
 
   it("uses index-driven discovery in every registered generic plan", async () => {
     if (!observer) throw new Error("missing plan observer");
