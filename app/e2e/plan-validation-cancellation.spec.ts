@@ -152,7 +152,6 @@ test.describe("Plan validation cancellation", () => {
       accountId: seed.organizationId,
       slug: `plan-cancel-${uniqueSuffix()}`,
     });
-    if (!project) throw new Error("Failed to create project");
     projectId = project.id;
 
     const coordinator = await client.role.create.mutate({

@@ -30,7 +30,6 @@ test("pending plan auto-opens once per plan and stays closed across reload", asy
     accountId: seed.organizationId,
     slug: `plan-auto-${unique}`,
   });
-  if (!project) throw new Error("project missing");
   const role = await client.role.create.mutate({
     projectId: project.id,
     name: "Coordinator",

@@ -72,7 +72,6 @@ test.describe("Right sidebar — plans and validation passes", () => {
       accountId: seed.organizationId,
       slug: `sidebar-plans-${unique}`,
     });
-    if (!projectResult) throw new Error("Failed to create project");
     projectId = projectResult.id;
 
     const coordinatorResult = await client.role.create.mutate({

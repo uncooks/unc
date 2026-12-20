@@ -864,7 +864,6 @@ test("an org project deletion shows Deleting… until its lease ends, and a bloc
     accountId,
     slug: `blocked-${unique}`,
   });
-  if (!leased || !blocked) throw new Error("fixture projects missing");
   const { leaseId } = await client.e2e.holdProjectDispatchLease.mutate({
     accountId,
     projectId: leased.id,
@@ -1281,7 +1280,6 @@ async function seedUncoverActivityTask(
     accountId: input.accountId,
     slug: input.slug,
   });
-  if (!project) throw new Error("Missing activity project");
   const role = await client.role.create.mutate({
     projectId: project.id,
     name: "Coordinator",
@@ -2539,7 +2537,6 @@ test.describe("Sidebar profile menu", () => {
       accountId: other.id,
       slug: `menu-project-${unique}`,
     });
-    if (!project) throw new Error("fixture project missing");
     await page.goto("/home");
 
     const trigger = page.getByTestId("sidebar-account-menu-trigger");

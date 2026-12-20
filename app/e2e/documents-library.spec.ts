@@ -27,7 +27,6 @@ async function setupDocumentProject(page: Page, request: APIRequestContext) {
     slug: projectSlug,
     defaultKinds: false,
   });
-  if (!project) throw new Error("failed to create document project");
   const coordinator = await client.role.create.mutate({
     projectId: project.id,
     name: "documents-coordinator",

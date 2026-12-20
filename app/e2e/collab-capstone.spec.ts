@@ -875,7 +875,6 @@ test.describe("signed Slack ingest to spec and canvas mirror", () => {
       accountId: seed.organizationId,
       slug: sourceProjectSlug,
     });
-    if (!project) throw new Error("source project was not created");
     sourceProjectId = project.id;
 
     const coordinator = await client.role.create.mutate({
@@ -2349,7 +2348,6 @@ test.describe("linked development task terminal join-back", () => {
         gitToken: "loopback-fixture-token",
       },
     });
-    if (!target) throw new Error("target project was not created");
     targetProjectId = target.id;
     targetProjectSlug = target.slug;
     const role = await client.role.create.mutate({

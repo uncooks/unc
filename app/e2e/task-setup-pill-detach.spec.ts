@@ -37,7 +37,6 @@ test("deleting the only content pill, saving, then undoing re-attaches the docum
     accountId: seed.organizationId,
     slug: projectSlug,
   });
-  if (!project) throw new Error("project missing");
   const role = await client.role.create.mutate({
     projectId: project.id,
     name: "Coordinator",

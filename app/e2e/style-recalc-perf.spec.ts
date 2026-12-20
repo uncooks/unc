@@ -182,7 +182,6 @@ test("records style recalculation cost on a long task chat", async ({
     accountId: seed.organizationId,
     slug: `style-perf-${unique}`,
   });
-  if (!project) throw new Error("Failed to create project");
   const role = await client.role.create.mutate({
     projectId: project.id,
     name: "Coordinator",

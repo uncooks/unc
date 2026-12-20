@@ -53,7 +53,6 @@ async function projectWithDrafts(count: number, { keepOnboarding = false } = {})
       gitToken: "test-placeholder-token",
     },
   });
-  if (!project) throw new Error("Failed to create project");
   // Archive the project's onboarding Manager tasks so its rows are the drafts alone.
   for (const onboarding of keepOnboarding
     ? []

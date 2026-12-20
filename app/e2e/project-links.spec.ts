@@ -38,7 +38,6 @@ test("an owner grants, sees, and removes explicit cross-project read access", as
     accountId: seed.organizationId,
     slug: "api-service-permission-target",
   });
-  if (!source || !target) throw new Error("failed to create link projects");
 
   await page.goto("/home");
   await openProjectSettings(page, source.id);
@@ -149,7 +148,6 @@ test("task chat opens linked-project tool calls in their own project", async ({
       accountId: seed.organizationId,
       slug: `linked-rows-${side}-${unique}`,
     });
-    if (!project) throw new Error(`${side} project missing`);
     const task = await client.task.create.mutate({
       projectId: project.id,
       slug: `linked-rows-${side}-${unique.slice(0, 8)}`,

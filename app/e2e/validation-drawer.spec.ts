@@ -75,7 +75,6 @@ test.describe("Validation-results drawer", () => {
       accountId: seed.organizationId,
       slug: `validation-drawer-${unique}`,
     });
-    if (!projectResult) throw new Error("Failed to create project");
     projectId = projectResult.id;
 
     const coordinatorResult = await client.role.create.mutate({

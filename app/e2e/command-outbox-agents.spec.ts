@@ -478,7 +478,6 @@ test.describe("Manager status recovery", () => {
         accountId: fixture.user.organizationId,
         slug: `other-manager-${crypto.randomUUID()}`,
       });
-      if (!other) throw new Error("second project missing");
       await fixture.client.tokens.create.mutate({
         projectId: other.id,
         label: "Other external client",

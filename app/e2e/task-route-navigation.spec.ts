@@ -52,7 +52,6 @@ async function seedTasks(browser: Browser, request: APIRequestContext, origin: s
     accountId: user.organizationId,
     slug: projectSlug,
   });
-  if (!project) throw new Error("project missing");
   const role = await client.role.create.mutate({
     projectId: project.id,
     name: "Coordinator",

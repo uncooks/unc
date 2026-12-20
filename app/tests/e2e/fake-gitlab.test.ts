@@ -972,7 +972,9 @@ describe("fake GitLab provider", () => {
     expect(
       await api(`${immutablePath}/repository/commits/${"0".repeat(40)}`, { authenticated: true }),
     ).toMatchObject({ status: 404, json: { message: "404 Commit Not Found" } });
-    expect(() => repo.live.assertNoErrors()).toThrow("Fake GitLab returned 404");
+    expect(() => {
+      repo.live.assertNoErrors();
+    }).toThrow("Fake GitLab returned 404");
   });
 
   it("serves the seeded main branch over smart HTTPS Git", async () => {

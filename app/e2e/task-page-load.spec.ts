@@ -29,7 +29,6 @@ async function seedProject(page: Page, request: APIRequestContext, baseURL: stri
     accountId: seed.organizationId,
     slug: `page-load-${unique}`,
   });
-  if (!project) throw new Error("project missing");
   const role = await client.role.create.mutate({
     projectId: project.id,
     name: "Coordinator",

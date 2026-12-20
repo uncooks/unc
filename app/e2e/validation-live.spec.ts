@@ -142,7 +142,6 @@ test.describe("Live validation projections", () => {
       accountId: seed.organizationId,
       slug: `validation-live-${unique}`,
     });
-    if (!project) throw new Error("Failed to create validation-live project");
     projectId = project.id;
 
     const coordinator = await client.role.create.mutate({

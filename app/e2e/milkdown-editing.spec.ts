@@ -106,7 +106,6 @@ test.describe("Milkdown editing", () => {
       accountId: seed.organizationId,
       slug: `md-editing-${uniqueSuffix()}`,
     });
-    if (!project) throw new Error("Failed to create project");
     projectId = project.id;
 
     const role = await client.role.create.mutate({

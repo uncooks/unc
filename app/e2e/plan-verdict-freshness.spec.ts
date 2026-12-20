@@ -111,7 +111,6 @@ test.describe("plan verdict freshness", () => {
       accountId: seed.organizationId,
       slug: `plan-fresh-${unique}`,
     });
-    if (!project) throw new Error("project missing");
     projectId = project.id;
     const role = await client.role.create.mutate({
       projectId,

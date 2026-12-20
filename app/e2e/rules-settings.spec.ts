@@ -33,7 +33,6 @@ async function seedProject(page: Page, request: APIRequestContext): Promise<stri
     slug: `rules-${unique}`,
     description: "Rules UI test project without a connected runtime",
   });
-  if (!project) throw new Error("Could not create rules test project");
   return project.id;
 }
 

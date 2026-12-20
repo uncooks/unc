@@ -45,7 +45,6 @@ test.describe("Slack messages in the transcript", () => {
       accountId: seed.organizationId,
       slug: `card-${suffix}`,
     });
-    if (!project) throw new Error("failed to create project");
     const coordinator = await client.role.create.mutate({
       projectId: project.id,
       name: "Coordinator",

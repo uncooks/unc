@@ -112,7 +112,6 @@ test.describe("Composer live draft", () => {
         gitToken: "test-placeholder-token",
       },
     });
-    if (!project) throw new Error("Failed to create project");
     projectId = project.id;
 
     const coordinatorRole = await client.role.create.mutate({

@@ -281,7 +281,7 @@ describe("versioned task heavy slices", () => {
       const { task: caller } = appRouter.createCaller(ctxFor(observed, f.userId, f.accountId));
       const input = { projectId: f.projectId, taskId: f.taskId };
       expect(await caller.snapshot(input)).toMatchObject({ task: { id: f.taskId } });
-      expect(await caller.actions(input)).toMatchObject({ availableActions: expect.any(Array) });
+      expect(Array.isArray((await caller.actions(input)).availableActions)).toBe(true);
       const read = async () =>
         (await caller.taskMetaSlice({ projectId: f.projectId, taskId: f.taskId })).repository;
       expect(await read()).toMatchObject({

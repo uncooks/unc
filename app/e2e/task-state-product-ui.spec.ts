@@ -62,7 +62,6 @@ test.describe("composite task state in product UI", () => {
         gitToken: "test-placeholder-token",
       },
     });
-    if (!project) throw new Error("Project creation failed");
     projectId = project.id;
     const role = await client.role.create.mutate({
       projectId,

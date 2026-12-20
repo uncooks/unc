@@ -35,7 +35,6 @@ export async function seedCommandFixture(
     accountId: user.organizationId,
     slug: `outbox-${unique}`,
   });
-  if (!project) throw new Error("Outbox project missing");
   const role = await client.role.create.mutate({
     projectId: project.id,
     name: "Coordinator",

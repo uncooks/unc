@@ -58,7 +58,6 @@ test("reports update an open tooltip without HTTP, and newer seeds survive same-
     accountId: seed.organizationId,
     slug: `usage-${unique}`,
   });
-  if (!project) throw new Error("Missing project");
   const role = await client.role.create.mutate({
     projectId: project.id,
     name: "coordinator",

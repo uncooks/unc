@@ -214,7 +214,6 @@ test.describe("task.list reconnect delta (B1/N1/N2)", () => {
         gitToken: "test-placeholder-token",
       },
     });
-    if (!project) throw new Error("Failed to create project");
     projectId = project.id;
 
     const role = await client.role.create.mutate({

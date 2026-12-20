@@ -300,7 +300,6 @@ test.describe("Dormancy park", () => {
         gitToken: "loopback-fixture-token",
       },
     });
-    if (!project) throw new Error("Failed to create project");
     projectId = project.id;
     expect(fakeGitLab.requests).toEqual(
       gitLabWebhookRegistrationRequests(

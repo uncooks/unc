@@ -185,7 +185,6 @@ test.describe("Background task warm-up", () => {
         gitToken: "test-placeholder-token",
       },
     });
-    if (!other) throw new Error("project missing");
     const role = await a.client.role.create.mutate({
       projectId: other.id,
       name: "Warm-Coordinator",

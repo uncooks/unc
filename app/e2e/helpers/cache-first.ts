@@ -259,7 +259,6 @@ export async function seedCacheFixture(
     accountId: seed.organizationId,
     slug: `cache-first-${unique}`,
   });
-  if (!project) throw new Error("project missing");
   const role = await client.role.create.mutate({
     projectId: project.id,
     name: "Cache-Coordinator",

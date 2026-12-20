@@ -46,7 +46,6 @@ test("GitLab registration stores ciphertext and verifies deliveries with the sav
         gitToken: "loopback-fixture-token",
       },
     });
-    if (!project) throw new Error("Project creation failed");
     const hooks = createGitLabWebhooks({ provider, baseURL });
     const registration = await hooks.ensureRegistered(client, project.id);
     expect(registration.token).toMatch(/^whsec_[A-Za-z0-9+/]{43}=$/);

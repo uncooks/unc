@@ -70,7 +70,6 @@ test.describe("Chat transcript — agent status line from runtime signals", () =
         gitToken: "test-placeholder-token",
       },
     });
-    if (!project) throw new Error("Failed to create project");
 
     const role = await client.role.create.mutate({
       projectId: project.id,

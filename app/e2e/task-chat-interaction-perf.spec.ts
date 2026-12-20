@@ -140,7 +140,6 @@ test("records long task-chat scroll and disclosure interactions", async ({ page 
     accountId: seed.organizationId,
     slug: `chat-interaction-${unique}`,
   });
-  if (!project) throw new Error("Failed to create project");
   const role = await client.role.create.mutate({
     projectId: project.id,
     name: "Coordinator",
