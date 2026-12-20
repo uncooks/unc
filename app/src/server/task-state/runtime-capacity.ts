@@ -558,7 +558,30 @@ export async function admitRuntimeLiveTransitions(
     throw new Error("runtime live admission candidate targets another runtime");
   }
 
-  if (input.observedProcesses !== true)
+  // Ordinary single-agent dispatch checks all three admission facts after the
+  // owner locks. Any reservation takes the full typed path below.
+  const singleton = input.candidates.length === 1 ? input.candidates[0] : undefined;
+  const ordinary =
+    singleton &&
+    input.runtimeSpawnAdmissionEffectId !== undefined &&
+    input.capacity.kind === "unreserved" &&
+    input.observedProcesses !== true
+      ? (
+          await tx.execute<{ unpaused: boolean; hasReservation: boolean }>(sql`
+          SELECT ${taskExecutionUnpausedSql({
+            taskId: sql`${singleton.taskId}`,
+            agentId: sql`${singleton.agentId}`,
+          })} AS unpaused,
+          (EXISTS (SELECT 1 FROM task_agent_resume_owners WHERE agent_id=${singleton.agentId})
+            OR EXISTS (SELECT 1 FROM validations v JOIN tasks t ON t.id=v.task_id
+              WHERE v.validator_agent_id=${singleton.agentId} AND v.status='running'
+                AND v.reserved_runtime_id IS NOT NULL)) AS "hasReservation"
+        `)
+        ).rows[0]
+      : undefined;
+  if (ordinary?.unpaused === false) throw new TaskExecutionPausedError();
+  const unreserved = ordinary?.unpaused === true && !ordinary.hasReservation;
+  if (!unreserved && input.observedProcesses !== true)
     for (const candidate of input.candidates) {
       if (
         await readTaskExecutionPaused(tx, { taskId: candidate.taskId, agentId: candidate.agentId })
@@ -568,10 +591,12 @@ export async function admitRuntimeLiveTransitions(
 
   // The agent locks are held by admission callers. A resume hold is not a
   // generic permission to start: only its one bound launch can consume it.
-  const resumeOwners = await tx
-    .select()
-    .from(taskAgentResumeOwners)
-    .where(inArray(taskAgentResumeOwners.agentId, candidateIds));
+  const resumeOwners = unreserved
+    ? []
+    : await tx
+        .select()
+        .from(taskAgentResumeOwners)
+        .where(inArray(taskAgentResumeOwners.agentId, candidateIds));
   let usesResumeReservation = false;
   if (
     input.observedProcesses !== true &&
@@ -647,8 +672,9 @@ export async function admitRuntimeLiveTransitions(
     }
   }
 
-  const automaticallyOwnedValidationReservations =
-    input.capacity.kind === "validation_reservation"
+  const automaticallyOwnedValidationReservations = unreserved
+    ? []
+    : input.capacity.kind === "validation_reservation"
       ? validationReservation === undefined
         ? []
         : [validationReservation]

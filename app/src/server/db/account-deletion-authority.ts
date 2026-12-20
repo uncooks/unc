@@ -5,6 +5,7 @@ import type { Tx } from "@/server/task-state/tx";
 
 const admittedAccounts = new WeakMap<object, Set<string>>();
 const heldAccounts = new WeakMap<object, Set<string>>();
+const shareAdmissionReads = new WeakMap<AccountDeletionAuthority, Tx>();
 
 export interface AccountDeletionAuthority {
   id: string;
@@ -50,6 +51,7 @@ export async function lockAccountDeletionAuthority(
   const held = heldAccounts.get(tx) ?? new Set<string>();
   held.add(accountId);
   heldAccounts.set(tx, held);
+  if (mode !== "key share") shareAdmissionReads.set(account, tx);
   return account;
 }
 
@@ -81,14 +83,22 @@ export async function lockAccountNotDeleting(
   accountId: string,
 ): Promise<AccountDeletionAuthority> {
   const account = await lockAccountDeletionAuthority(tx, accountId);
+  admitLockedAccountNotDeleting(tx, account);
+  return account;
+}
+
+/** Reuse a live row just locked SHARE or stronger in this exact transaction.
+ * The caller must not mutate the account between the lock read and admission. */
+export function admitLockedAccountNotDeleting(tx: Tx, account: AccountDeletionAuthority): void {
+  if (shareAdmissionReads.get(account) !== tx)
+    throw new Error("Missing locked account admission read");
   assertAccountNotDeleting(account);
   let admitted = admittedAccounts.get(tx);
   if (!admitted) {
     admitted = new Set();
     admittedAccounts.set(tx, admitted);
   }
-  admitted.add(accountId);
-  return account;
+  admitted.add(account.id);
 }
 
 /** Constructors require admission from this exact transaction, never acquire it after owner locks. */

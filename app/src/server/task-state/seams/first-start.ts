@@ -31,6 +31,7 @@ import {
   members,
   pendingAgentInputs,
   projects,
+  projectGitRemotes,
   resultAttempts,
   resultItems,
   roles,
@@ -88,6 +89,8 @@ import {
   runtimeTaskEligibilitySql,
 } from "@/server/engine/runtime-pinning";
 import {
+  taskRepositoryFromRemote,
+  assertPinnedRepositoryConnection,
   taskRepositoryIdentity,
   assertPinnedRepositoryReady,
   pinnedRepositoryMatchesSnapshot,
@@ -1073,6 +1076,7 @@ async function prepareFirstStart(
       memoryRepairOnly: terminalMemoryRepairOnlySql(db, input.task.id),
       project: projects,
       repositoryFacts: repositoryFactsSelection(),
+      savedRemote: projectGitRemotes,
       runtime: runtimes,
       runtimeEligible: runtimeTaskEligibilitySql(),
       recordedAgent: agents,
@@ -1081,6 +1085,14 @@ async function prepareFirstStart(
     })
     .from(tasks)
     .innerJoin(projects, eq(projects.id, tasks.projectId))
+    .leftJoin(
+      projectGitRemotes,
+      and(
+        eq(projectGitRemotes.accountId, projects.accountId),
+        eq(projectGitRemotes.projectId, projects.id),
+        input.task.remoteId === null ? sql`false` : eq(projectGitRemotes.id, input.task.remoteId),
+      ),
+    )
     .leftJoin(taskStates, eq(taskStates.taskId, tasks.id))
     .leftJoin(workflows, eq(workflows.id, tasks.workflowId))
     .leftJoin(roles, eq(roles.id, workflows.coordinatorRoleId))
@@ -1136,7 +1148,9 @@ async function prepareFirstStart(
   // required for new admission and again by every dispatch of a pending receipt.
   const taskRepository = recordedLaunchOwner
     ? null
-    : await readTaskExecutionRepository(db, input.task, project, preparation?.repositoryFacts);
+    : project.id === input.task.projectId && input.task.remoteId && preparation?.savedRemote
+      ? taskRepositoryFromRemote(input.task, preparation.savedRemote)
+      : await readTaskExecutionRepository(db, input.task, project, preparation?.repositoryFacts);
   const managerAuthority = hasManagerAuthority({
     source: "runtime",
     role: "coordinator",
@@ -1451,7 +1465,6 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       ? await readSelectedBaseProvisionIntent(db, input.task, taskRepository)
       : null;
   if (taskRepository?.kind === "pinned") {
-    await assertPinnedRepositoryReady(db, taskRepository);
     // A grant admits an exact prerequisite, not a write. The prerequisite
     // checks signing and confirms absence before it can create anything.
     // Inherited local branches and exact SHAs are checked by checkout, not
@@ -1462,8 +1475,15 @@ async function executeCanonicalFirstStartInOutboxBoundary(
       input.task.startPointRequestSha === null &&
       input.task.replacementSourceAttemptId === null
     ) {
+      const { readSelectedStartBranch } = await import("@/server/git/remote-credentials");
+      const selected = await readSelectedStartBranch(db, taskRepository);
+      assertPinnedRepositoryConnection(taskRepository, selected.connection);
       try {
-        const checked = await checkPinnedFirstStartBranch(db, taskRepository, input.runtimeId);
+        const checked = await checkPinnedFirstStartBranch(
+          db,
+          { ...taskRepository, prepareProvider: selected.provider },
+          input.runtimeId,
+        );
         if (!checked.exists)
           throw new Error(`Branch "${taskRepository.baseBranch}" does not exist`);
       } catch (error) {
@@ -1474,7 +1494,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
           cause: error,
         });
       }
-    }
+    } else await assertPinnedRepositoryReady(db, taskRepository);
   }
   await input.hooks?.afterPromptPreparation?.();
   let { assignmentPayload, firstStartParentBranch, firstStartExpectedParentSha, effectiveLaunch } =

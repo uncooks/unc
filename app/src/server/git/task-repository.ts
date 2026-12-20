@@ -128,17 +128,6 @@ export async function projectHasRepositoryRows(db: AppDbOrTx, projectId: string)
   return facts?.hasRemotes ?? false;
 }
 
-async function executionProject(db: AppDbOrTx, projectId: string, project?: ExecutionProject) {
-  if (project?.id === projectId) return project;
-  const [row] = await db
-    .select({ id: projects.id, accountId: projects.accountId })
-    .from(projects)
-    .where(eq(projects.id, projectId))
-    .limit(1);
-  if (!row) throw new TaskRepositoryUnavailable();
-  return row;
-}
-
 /** Existing work supplies its own pair. Defaults are never read to repair it. */
 export async function readTaskExecutionRepository(
   db: AppDbOrTx,
@@ -165,12 +154,24 @@ export async function readTaskRepositoryIdentity(
   project?: ExecutionProject,
 ): Promise<PinnedExecutionRepository> {
   if (task.remoteId === null) throw new TaskRepositoryUnavailable();
-  const owner = await executionProject(db, task.projectId, project);
-  const row = await readProjectRemote(db, {
-    accountId: owner.accountId,
-    projectId: owner.id,
-    id: task.remoteId,
-  });
+  const owner = project?.id === task.projectId ? project : undefined;
+  const row = owner
+    ? await readProjectRemote(db, {
+        accountId: owner.accountId,
+        projectId: owner.id,
+        id: task.remoteId,
+      })
+    : (
+        await db
+          .select({ remote: remotes })
+          .from(projects)
+          .innerJoin(
+            remotes,
+            and(eq(remotes.projectId, projects.id), eq(remotes.accountId, projects.accountId)),
+          )
+          .where(and(eq(projects.id, task.projectId), eq(remotes.id, task.remoteId)))
+          .limit(1)
+      )[0]?.remote;
   if (!row) throw new TaskRepositoryUnavailable();
   return taskRepositoryFromRemote(task, row);
 }
@@ -313,7 +314,13 @@ export async function assertPinnedRepositoryReady(
   db: AppDbOrTx,
   target: PinnedExecutionRepository,
 ) {
-  const connection = await readPinnedRepositoryReadiness(db, target);
+  assertPinnedRepositoryConnection(target, await readPinnedRepositoryReadiness(db, target));
+}
+
+export function assertPinnedRepositoryConnection(
+  target: PinnedExecutionRepository,
+  connection: Awaited<ReturnType<typeof readPinnedRepositoryReadiness>>,
+) {
   if (!connection) throw new TaskRepositoryUnavailable();
   if (!connection.ready) throw new RepoNotReadyError(target.ref.projectId, connection.problems);
 }
