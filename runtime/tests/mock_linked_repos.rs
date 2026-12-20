@@ -641,11 +641,98 @@ async fn a_linked_checkout_is_refused_when_the_bare_store_has_no_origin() {
     let config_before = fs::read_to_string(bare.join("config")).unwrap();
     assert!(refs_before.contains("refs/heads/main"));
 
-    let result = RuntimeEngine::new().try_with_repos_dir(Some(repos_dir.path().to_path_buf()));
-    let error = result
-        .err()
-        .expect("unclassified Git store must block volume admission");
-    assert!(error.to_string().contains("no local origin"), "{error}");
+    use unc_runtime::types::{ExitReason, RuntimeFailureScope, RuntimeOperation};
+
+    let engine = RuntimeEngine::new()
+        .try_with_repos_dir(Some(repos_dir.path().to_path_buf()))
+        .unwrap();
+    let mut signals = engine.subscribe_signals();
+    let mut command = spawn_command("5113", vec![linked("be", &be)]);
+    let token = uuid::Uuid::new_v4();
+    let Command::SpawnAgent { spawn, .. } = &mut command else {
+        unreachable!()
+    };
+    spawn.execution_generation = Some(1);
+    spawn.spawn_incarnation_id = Some(token);
+    engine
+        .handle_command(command)
+        .await
+        .expect("scratch spawn ACK");
+
+    // Non-auth linked failures are best effort and reported independently
+    // of scratch startup. Both must identify this execution.
+    let mut reported = false;
+    let mut spawned = false;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !reported || !spawned {
+            match signals.recv().await.unwrap() {
+                Signal::RuntimeOperationFailed(failure) => {
+                    assert!(!reported);
+                    assert_eq!(failure.operation, RuntimeOperation::LinkedRepoCheckout);
+                    assert!(failure.error.contains("unclassified bucket"), "{failure:?}");
+                    assert!(matches!(failure.scope, RuntimeFailureScope::Execution {
+                        agent_id, execution_generation: 1, spawn_incarnation_id, ..
+                    } if agent_id.0 == "5113" && spawn_incarnation_id == token));
+                    reported = true;
+                }
+                Signal::AgentSpawned {
+                    agent_id,
+                    execution_generation,
+                    spawn_incarnation_id,
+                    worktree_path,
+                    ..
+                } => {
+                    assert!(!spawned);
+                    assert_eq!(agent_id.0, "5113");
+                    assert_eq!(execution_generation, Some(1));
+                    assert_eq!(spawn_incarnation_id, Some(token));
+                    assert_eq!(
+                        worktree_path.unwrap(),
+                        repos_dir
+                            .path()
+                            .canonicalize()
+                            .unwrap()
+                            .join("agents/5113/scratch")
+                    );
+                    spawned = true;
+                }
+                signal @ (Signal::SpawnFailed { .. } | Signal::AgentExited { .. }) => {
+                    panic!("{signal:?}")
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .unwrap();
+    engine
+        .handle_command(Command::StopAgent {
+            agent_id: AgentId::new("5113"),
+            reason: None,
+            keep_worktree: true,
+            expected_execution_generation: Some(1),
+            expected_spawn_incarnation_id: Some(token),
+        })
+        .await
+        .unwrap();
+    let mut stopped = false;
+    while let Ok(signal) = signals.try_recv() {
+        match signal {
+            Signal::AgentExited {
+                agent_id,
+                execution_generation: Some(1),
+                spawn_incarnation_id: Some(id),
+                exit_reason: ExitReason::Stopped,
+                ..
+            } if agent_id.0 == "5113" && id == token && !stopped => stopped = true,
+            Signal::AgentSpawned { .. }
+            | Signal::AgentExited { .. }
+            | Signal::SpawnFailed { .. }
+            | Signal::RuntimeOperationFailed(_) => panic!("unexpected signal: {signal:?}"),
+            _ => {}
+        }
+    }
+    assert!(stopped);
     assert!(!repos_dir.path().join("agents/5113/scratch/be").exists());
     assert!(manifest_entries(repos_dir.path(), "5113").is_empty());
     assert_eq!(
