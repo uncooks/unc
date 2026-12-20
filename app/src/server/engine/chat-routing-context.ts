@@ -5,6 +5,8 @@ import type { AppDb } from "@/server/db/client";
 import type { ChatInputOrigin, RouteFailure } from "@/server/db/json-types";
 import { events, taskResults, tasks } from "@/server/db/schema";
 import type { Tx } from "@/server/task-state/tx";
+import type { TaskEntityMutationTaskLocks } from "@/server/task-state/entity-mutation";
+import { OwnerContext } from "@/server/task-state/owner-context";
 import type { ChatMentionWitness } from "@/server/task-state/effects/intents";
 import { resolveTaskState } from "@/server/task-state/resolve";
 
@@ -53,11 +55,30 @@ export async function chatIsCancelled(
   return cancelled !== undefined;
 }
 
+/** Only lock ownership; cancellation, state and target facts still come from fresh reads. */
+export function holdsChatRoutingTaskLock(
+  tx: Tx,
+  taskId: string,
+  proof?: OwnerContext | TaskEntityMutationTaskLocks,
+): boolean {
+  if (proof instanceof OwnerContext)
+    return (
+      OwnerContext.bound(tx) === proof &&
+      proof.held(tx, "task", taskId, { lock: "no_key_update", fields: ["id"] }) !== null
+    );
+  return proof?.holds(tx, taskId) ?? false;
+}
+
 /** Task locking serializes Discard against every new routing obligation. */
-export async function assertChatRoutingActive(tx: Tx, taskId: string): Promise<void> {
+export async function assertChatRoutingActive(
+  tx: Tx,
+  taskId: string,
+  proof?: OwnerContext | TaskEntityMutationTaskLocks,
+): Promise<void> {
   const context = chatRoutingContext.getStore();
   if (!context || context.taskId !== taskId) return;
-  await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, taskId)).for(TASK_ROW_LOCK);
+  if (!holdsChatRoutingTaskLock(tx, taskId, proof))
+    await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, taskId)).for(TASK_ROW_LOCK);
   if (await chatIsCancelled(tx, taskId, context.origin.userChatEventId))
     throw new ChatRoutingCancelled();
   if (context.validateWitness) await assertChatValidationWitness(tx, taskId, context.witness);
