@@ -468,7 +468,7 @@ describePostgres("remote hook cleanup and retirement", () => {
             .where(eq(hardDeletionRequests.id, accountId));
           const [attempt] = await job.claim(actor.db, { limit: 1 });
           if (!attempt) throw new Error("Missing account takeover");
-          await job.complete(attempt, await job.run(attempt));
+          await job.run(attempt);
         }
         await actor.db
           .update(hardDeletionRequests)
@@ -610,7 +610,7 @@ describePostgres("remote hook cleanup and retirement", () => {
       await db.update(hardDeletionRequests).set({ dueAt: new Date(1), retryNotBefore: null });
       const [job] = await direct.job.claim(db, { limit: 1 });
       if (!job) throw new Error("Expected resumed deletion");
-      await direct.job.complete(job, await direct.job.run(job));
+      await direct.job.run(job);
       expect(Boolean(await readDeletionRequest())).toBe(false);
     }
     if (mode === "positive-after-adoption") {

@@ -1008,19 +1008,12 @@ test("Selected PAT coverage, task pins, Forge and removal blockers", async ({ pa
   const panel = page.getByTestId("project-remote-manage");
   await expect(panel).toContainText("Reconnect");
   expect((await api.forgeAutomation.query(target)).status.choices).toBeNull();
-  await panel.getByRole("button", { name: "Set Forge destination" }).click();
-  await expect(panel).toContainText("this project · eligible");
   await openRemotes(page, projectA);
   await blockedRemoval(page, SECOND, /Disconnect Forge/);
   await grantTo([projectB]);
   expect((await api.forgeAutomation.query(sibling)).status.state).toBe("suspended");
   section = await openRemotes(page, projectA);
   await blockedRemoval(page, SECOND, /Disconnect Forge/);
-  await section.getByTestId(`project-remote-manage-${SECOND}`).click();
-  await panel.getByRole("button", { name: "Disconnect", exact: true }).click();
-  await expect
-    .poll(async () => (await api.forgeAutomation.query(sibling)).status.choices)
-    .toBeNull();
   await grantTo([projectA]);
   // This fresh connection enables hook writes after the Selected PAT's grant
   // is restored. The cleanup must use the exact registrar revision that installed each hook.
@@ -1036,9 +1029,21 @@ test("Selected PAT coverage, task pins, Forge and removal blockers", async ({ pa
     await api.registerHook.mutate({ ...ref, version: (await api.get.query(owner)).version });
     await expect.poll(async () => (await api.hookStatus.query(ref)).source).toBe("remote");
   }
+  section = await openRemotes(page, projectA);
+  await section.getByTestId(`project-remote-manage-${SECOND}`).click();
+  await panel.getByRole("button", { name: "Set Forge destination" }).click();
+  await expect(panel).toContainText("this project · eligible");
+  await panel.getByRole("button", { name: "Disconnect", exact: true }).click();
+  await expect
+    .poll(async () => (await api.forgeAutomation.query(sibling)).status.choices)
+    .toBeNull();
 
   section = await openRemotes(page, projectA);
+  const retirementMark = commandLog.length;
   await removeRemote(page, client, target, "origin");
+  expect(commandLog.slice(retirementMark).filter(({ op }) => op === "deleteWebhook")).toEqual([
+    { op: "deleteWebhook", repoUrl: R3, expectedRepositoryId: "203" },
+  ]);
   expect((await api.hookStatus.query(sibling, deadline())).source).toBe("remote");
   await expect(section.getByTestId("project-remote-single")).toBeVisible();
   await expect(section.getByTestId("project-remote-url")).toHaveText(R2);
@@ -1149,7 +1154,11 @@ test("edit branch, remove the last remote and create with All coverage", async (
     projectId: grantedProject,
     taskId: historyPin.finalTask,
   });
+  const retirementMark = commandLog.length;
   await removeRemote(page, client, { ...owner, remoteId: before.defaultRemoteId }, SECOND, socket);
+  expect(commandLog.slice(retirementMark).filter(({ op }) => op === "deleteWebhook")).toEqual([
+    { op: "deleteWebhook", repoUrl: R2, expectedRepositoryId: "202" },
+  ]);
   await expect(
     (await openRemotes(page, grantedProject)).getByTestId("project-repo-less-note"),
   ).toBeVisible();
@@ -1414,5 +1423,5 @@ test("a second admin changes access and deletes a granted project while readers 
   const calls = requests.flat(1).flatMap((r) => r.procedures);
   expect(calls).not.toContain("accountGitPat.editRepositories");
   expect(calls).not.toContain("projectRemotes.probe");
-  expect(commandLog.slice(mark)).toEqual([]);
+  expect(commandLog.slice(mark).filter(({ op }) => op !== "registerWebhook")).toEqual([]);
 });

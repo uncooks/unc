@@ -1,3 +1,5 @@
+import { retireProjectRemote } from "@/server/git/project-remotes";
+import { seedTestGitPat } from "../helpers/secrets";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
@@ -8,7 +10,7 @@ import {
   pendingAgentInputs,
   projectIntegrations,
   projectWebhookDestinations,
-  projects,
+  projectGitRemotes,
   taskChannels,
   taskSubscriptions,
   tasks,
@@ -300,11 +302,23 @@ describe("manual forge channels", () => {
   const issueUrl = repoUrl + "/-/issues/13";
   async function fixture(db: TestDb) {
     ensureRoutingProviders();
-    const s = await scaffoldTask(db, { taskStatus: "running", withWorker: false });
-    await db
-      .update(projects)
-      .set({ repoUrl, gitProvider: "gitlab", forgeRepoId: "7" })
-      .where(eq(projects.id, s.projectId));
+    const s = await scaffoldTask(db, {
+      taskStatus: "running",
+      withWorker: false,
+      repository: { repoUrl, forgeRepoId: "7" },
+    });
+    const [remote] = await db
+      .select()
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.projectId, s.projectId));
+    if (!remote) throw new Error("Missing exact fixture repository");
+    await seedTestGitPat(db, {
+      accountId: s.accountId,
+      gitProvider: remote.gitProvider,
+      origin: remote.origin,
+      projectIds: [s.projectId],
+      repositories: [remote],
+    });
     const read = vi.spyOn(RuntimeGitProvider.prototype, "readForgeItem");
     read.mockResolvedValue({
       item: {
@@ -325,6 +339,7 @@ describe("manual forge channels", () => {
     const caller = taskRouter.createCaller(buildCtx(db, s));
     return {
       s,
+      remote,
       caller,
       read,
       attach: () =>
@@ -490,7 +505,7 @@ describe("manual forge channels", () => {
   it("rechecks the prepared connection and refuses applying its item to a different project's task", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const { s } = await fixture(db);
+      const { s, remote } = await fixture(db);
       const foreign = await scaffoldTask(db, {
         accountId: s.accountId,
         userId: s.userId,
@@ -516,7 +531,7 @@ describe("manual forge channels", () => {
         }),
       ).rejects.toMatchObject({ code: "channel_attachment_target_changed" });
 
-      await db.update(projects).set({ forgeRepoId: "8" }).where(eq(projects.id, s.projectId));
+      await db.transaction((tx) => retireProjectRemote(tx, remote, "retiring"));
       await expect(
         db.transaction((tx) => acquireForgeAttachmentAuthorities(tx, [prepared], s.userId)),
       ).rejects.toMatchObject({ code: "forge_connection_changed" });

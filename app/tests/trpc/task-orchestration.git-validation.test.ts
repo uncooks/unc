@@ -37,7 +37,7 @@ import { McpToolError } from "@/server/engine/delivery";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";
 import type { TestDb } from "../helpers/db";
-import { projects, roles, secrets, tasks } from "@/server/db/schema";
+import { roles, secrets, tasks } from "@/server/db/schema";
 
 vi.mock("@/server/engine/validation", () => ({
   requestValidation: vi.fn(),
@@ -384,10 +384,6 @@ describe("gitPushWithSshKey", () => {
       ).rejects.toMatchObject({ code: "BAD_REQUEST" });
       expect(pushCoordinatorWithSshKey).not.toHaveBeenCalled();
 
-      await db
-        .update(projects)
-        .set({ repoUrl: null, gitProvider: null, defaultBranch: null })
-        .where(eq(projects.id, s.projectId));
       const correct = await sealTestSecret(db, s.accountId, "key", sshKeyBinding(repoUrl));
       for (const expectedRoute of [
         undefined,

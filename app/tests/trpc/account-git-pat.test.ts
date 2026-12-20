@@ -831,9 +831,9 @@ describe("account Git PAT administration", () => {
       expect((await api.get(target)).remotes.find((r) => r.id !== remoteId)?.defaultBranch).toBe(
         "main",
       );
-      expect((await db.select().from(projects).where(eq(projects.id, projectId)))[0]).toMatchObject(
-        { defaultBranch: null, repoUrl: null, forgeAutomation: null },
-      );
+      expect((await api.get(target)).remotes.find((r) => r.id === remoteId)).toMatchObject({
+        defaultBranch: "stable/v2",
+      });
     },
   );
 
@@ -2328,9 +2328,11 @@ describe("account Git PAT administration", () => {
     expect(
       await remoteConnections(db, [{ accountId, projectId: p1, remoteId: matched.id }]),
     ).toMatchObject([{ ready: true, kind: "pat", integrationId }]);
-    expect(
-      await db.select().from(integrationChangeEvents).orderBy(integrationChangeEvents.id),
-    ).toMatchObject([
+    const changes = await db
+      .select()
+      .from(integrationChangeEvents)
+      .orderBy(integrationChangeEvents.id);
+    expect(changes).toMatchObject([
       {
         accountId,
         integrationId,
@@ -2344,12 +2346,12 @@ describe("account Git PAT administration", () => {
         accountId,
         integrationId,
         provider: "git_pat",
-        kind: expect.stringMatching(/^access_changed:v1:/),
         lifecycleRevision: 0,
         accessRevision: 1,
         consumedAt: null,
       },
     ]);
+    expect(changes[1]?.kind).toMatch(/^access_changed:v1:/);
 
     await putSealedSecret(db, { accountId, ...slot(integrationId), ...(await token(secondToken)) });
     expect(await verifiedPatCoverage(db, accountId, integrationId)).toEqual([]);
@@ -2371,7 +2373,7 @@ describe("account Git PAT administration", () => {
           transformer: superjson,
           fetch: async (url, init) => {
             const req = new Request(url, { ...init, headers: new Headers(init?.headers) });
-            ctx.requestHeaders.forEach((value, key) => {
+            ctx.requestHeaders?.forEach((value, key) => {
               if (key === "cookie" || key === "authorization") req.headers.set(key, value);
             });
             const response = await (req.method === "POST" ? POST(req) : GET(req));

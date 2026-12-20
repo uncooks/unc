@@ -18,7 +18,13 @@ import { deferredPostCommitWork } from "@/server/task-state/effects/deferred-dis
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { ScaffoldResult } from "./fixtures";
-import { buildMcpSession, scaffoldTask, scaffoldTaskView, updateTaskPolicy } from "./fixtures";
+import {
+  buildMcpSession,
+  hostExecutionTarget,
+  scaffoldTask,
+  scaffoldTaskView,
+  updateTaskPolicy,
+} from "./fixtures";
 import {
   seedGoalChildResultAtAttemptFive,
   type SeedGoalChildResultAtAttemptFiveResult,
@@ -151,7 +157,11 @@ export async function connectReplacementRuntime(
     })
     .where(eq(runtimes.id, runtimeId));
   markRuntimeReady(runtimeId, authority.connectionId, authority.activeConnectionSeq);
-  await db.update(agents).set({ runtimeId }).where(eq(agents.id, goal.coordinator.id));
+  const execution = await hostExecutionTarget(db, goal.projectId);
+  await db
+    .update(agents)
+    .set({ runtimeId, executionRepo: execution.snapshot })
+    .where(eq(agents.id, goal.coordinator.id));
   await db.update(agents).set({ runtimeId }).where(eq(agents.taskId, sourceTaskId));
   await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, sourceTaskId));
   await db.update(tasks).set({ runtimeId }).where(eq(tasks.id, goal.taskId));

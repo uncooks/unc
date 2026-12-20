@@ -25,7 +25,6 @@ import {
   forgeDueSuppressedSql,
   type Descriptor,
 } from "./forge-due-sql";
-export { forgeDueObservationSql } from "./forge-due-sql";
 import { registerDueExternalPolicy } from "@/server/scheduler/due-external-policy";
 import {
   externalBlockedWorkSql,

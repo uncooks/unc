@@ -336,11 +336,14 @@ export async function seedForgeTaskContinuation(
     workflowId: string;
     userId: string;
     number: number;
-    frozen: ForgeFrozenAuthority;
+    frozen:
+      | ForgeFrozenAuthority
+      | import("@/server/integrations/forge/contracts").ForgeRemoteAuthority;
+    remoteId?: string;
     kind?: "issue" | "pr";
   },
 ) {
-  await configureForgeAutomationFixture(db, input);
+  const current = await configureForgeAutomationFixture(db, input);
   const { randomUUID } = await import("node:crypto");
   const { projectLoops, projectLoopRevisions, taskChannels, taskSubscriptions, workflows } =
     await import("@/server/db/schema");
@@ -348,8 +351,12 @@ export async function seedForgeTaskContinuation(
   ensureRoutingProviders();
   const { channelLogicalKey } = await import("@/server/integrations/routing/channel-identity");
   const { scopedKey } = await import("@/server/integrations/routing/registry");
-  const { forgeCoordinatesSchema, forgeConnectionKey, forgeConversationKey } =
-    await import("@/server/integrations/forge/contracts");
+  const {
+    forgeCoordinatesSchema,
+    forgeRemoteCoordinatesSchema,
+    forgeConnectionKey,
+    forgeConversationKey,
+  } = await import("@/server/integrations/forge/contracts");
   const { eq } = await import("drizzle-orm");
   const { resolveTaskKindForWorkflow } = await import("@/server/engine/workflow-kind");
   const [workflow] = await db.select().from(workflows).where(eq(workflows.id, input.workflowId));
@@ -357,16 +364,19 @@ export async function seedForgeTaskContinuation(
   const workflowKind = resolveTaskKindForWorkflow(workflow);
   if (workflowKind === "goal" || workflowKind === "manager")
     throw new Error("Forge continuation requires a regular or collab workflow");
-  const provider = input.frozen.provider;
-  const connectionKey = forgeConnectionKey(provider, input.frozen.config);
+  const authority = "anchor" in input.frozen ? current : input.frozen;
+  const provider = authority.provider;
+  const connectionKey = forgeConnectionKey(provider, authority.config);
   const kind = input.kind ?? "pr";
   const channelKind = kind === "pr" ? "pr_comment" : "issue_comment";
-  const coordinates = forgeCoordinatesSchema.parse({
+  const coordinates = (
+    "anchor" in authority ? forgeRemoteCoordinatesSchema : forgeCoordinatesSchema
+  ).parse({
     connectionKey,
-    authority: input.frozen,
-    host: input.frozen.repository.host,
-    repoId: input.frozen.repository.id,
-    repoPath: input.frozen.repository.fullPath,
+    authority,
+    host: authority.repository.host,
+    repoId: authority.repository.id,
+    repoPath: authority.repository.fullPath,
     targetKind: kind,
     number: input.number,
     confidential: false,
@@ -462,7 +472,7 @@ export async function seedForgeTaskContinuation(
       "conversation",
       channelKind,
     ),
-    key: forgeConversationKey(input.frozen.repository, { kind, number: input.number }),
+    key: forgeConversationKey(authority.repository, { kind, number: input.number }),
     channelId,
     acceptance: { eventTypes: [type] },
   });
@@ -471,39 +481,163 @@ export async function seedForgeTaskContinuation(
 
 /** Drain machine facts only: fresh loop routing remains an independent test decision. */
 export async function drainForgeStateFacts(db: AppDb): Promise<void> {
-  const { and, eq } = await import("drizzle-orm");
-  const { integrationInboxDeliveries } = await import("@/server/db/schema");
-  const { processIntegrationDelivery } = await import("@/server/integrations/routing/processor");
-  const pending = await db
-    .select({ id: integrationInboxDeliveries.id })
-    .from(integrationInboxDeliveries)
-    .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
-    .where(
-      and(
-        eq(integrationInbox.eventClass, "provider_state_fact"),
-        eq(integrationInboxDeliveries.status, "pending"),
-      ),
-    );
-  for (const row of pending) await processIntegrationDelivery(db, row.id);
+  const { recoverMachineFacts } =
+    await import("@/server/integrations/forge/staged-repository-facts");
+  await recoverMachineFacts(db);
 }
 
-/** Minimal signed repository evidence for engine fixtures that exercise the transport cutover. */
+async function fixtureWebhookRemote(
+  db: AppDb,
+  project: import("@/server/git/webhook-ingest").ProjectWebhookSnapshot,
+) {
+  const { and, eq } = await import("drizzle-orm");
+  const { projectGitRemotes } = await import("@/server/db/schema");
+  const { repositoryCoordinates } = await import("@/server/git/repo-url");
+  const { repoUrlKey } = repositoryCoordinates(project.repoUrl);
+  const [remote] = await db
+    .select()
+    .from(projectGitRemotes)
+    .where(
+      and(
+        eq(projectGitRemotes.accountId, project.accountId),
+        eq(projectGitRemotes.projectId, project.id),
+        eq(projectGitRemotes.gitProvider, project.gitProvider),
+        eq(projectGitRemotes.repoUrlKey, repoUrlKey),
+        eq(projectGitRemotes.state, "attached"),
+        ...(project.forgeRepoId ? [eq(projectGitRemotes.forgeRepoId, project.forgeRepoId)] : []),
+      ),
+    );
+  if (!remote?.forgeRepoId) throw new Error("Missing exact fixture webhook attachment");
+  return remote;
+}
+
+/** Send a provider-shaped fixture through the authenticated repository receiver. */
+export async function ingestForgeFixture(
+  db: AppDb,
+  input: import("@/server/git/webhook-ingest").ProjectWebhookIngestInput,
+) {
+  const { createHmac, randomUUID } = await import("node:crypto");
+  const { accountIntegrations, projectGitRemotes } = await import("@/server/db/schema");
+  const { createForgeRemoteIngress, stageVerified } =
+    await import("@/server/integrations/forge/remote-ingress");
+  const { handleGithubAppWebhook } = await import("@/server/git/github-app/app-webhook");
+  const { createRemoteGithubAppInstallationReceiver } =
+    await import("@/server/git/github-app/remote-webhook-fanout");
+  const { FAKE_GITHUB_APP_CREDENTIALS } = await import("./fake-github-app");
+  const { WEBHOOK_EVENTS_VERSION } = await import("@/server/git/hook-policy");
+  const { remoteHookDelivery } = await import("@/server/git/remote-hook-delivery");
+  const { receiveRemoteWebhook } = await import("@/server/git/remote-webhook-receiver");
+  const { encryptAppSecret, decryptAppSecret } = await import("@/server/app-secrets/aead");
+  const remote = await fixtureWebhookRemote(db, input.project);
+  const consumer = createForgeRemoteIngress({ stageVerified });
+  const repository = {
+    id: Number(remote.forgeRepoId),
+    full_name: new URL(remote.repoUrl).pathname.slice(1).replace(/\.git$/, ""),
+    html_url: remote.repoUrl,
+    web_url: remote.repoUrl,
+  };
+  const payload =
+    remote.gitProvider === "github"
+      ? { ...input.payload, repository: { ...repository, ...object(input.payload.repository) } }
+      : { ...input.payload, project: { ...repository, ...object(input.payload.project) } };
+  let body: string;
+  let response: Response;
+  const headers = new Headers({ "content-type": "application/json" });
+  if (input.route === "app") {
+    const fence = input.fence;
+    const [integration] = fence
+      ? await db
+          .select()
+          .from(accountIntegrations)
+          .where(eq(accountIntegrations.id, fence.integrationId))
+      : [];
+    body = JSON.stringify({
+      ...payload,
+      installation: input.payload.installation ?? { id: Number(integration?.externalId) },
+    });
+    const credentials = FAKE_GITHUB_APP_CREDENTIALS;
+    headers.set("x-github-event", input.event);
+    headers.set("x-github-delivery", input.deliveryId);
+    headers.set(
+      "x-hub-signature-256",
+      "sha256=" +
+        createHmac("sha256", credentials.webhookSecret ?? "")
+          .update(body)
+          .digest("hex"),
+    );
+    response = await handleGithubAppWebhook(
+      new Request("https://unc.test/api/webhooks/github-app", {
+        method: "POST",
+        headers,
+        body,
+      }),
+      {
+        db,
+        loadCredentials: () => Promise.resolve(credentials),
+        receiveInstallation: createRemoteGithubAppInstallationReceiver({ consumer }),
+      },
+    );
+  } else {
+    const callback = `https://unc.test/api/webhooks/${encodeURIComponent(remote.projectId)}/${encodeURIComponent(remote.id)}`;
+    const field = {
+      table: "project_git_remotes",
+      column: "webhook_secret_ciphertext",
+      rowId: remote.id,
+    } as const;
+    const secret = remote.webhookSecret
+      ? decryptAppSecret(field, remote.webhookSecret)
+      : "fixture-repository-hook";
+    if (!remote.webhookSecret || remote.webhookCallbackUrl !== callback) {
+      await db
+        .update(projectGitRemotes)
+        .set({
+          webhookSecret: encryptAppSecret(field, secret),
+          webhookCallbackUrl: callback,
+          webhookInstalledGeneration: remote.webhookInstalledGeneration ?? randomUUID(),
+          webhookId: remote.webhookId ?? "1",
+          webhookEventsVersion: WEBHOOK_EVENTS_VERSION,
+        })
+        .where(eq(projectGitRemotes.id, remote.id));
+    }
+    body = JSON.stringify(payload);
+    if (remote.gitProvider === "github") {
+      headers.set("x-github-event", input.event);
+      headers.set("x-github-delivery", input.deliveryId);
+      headers.set(
+        "x-hub-signature-256",
+        "sha256=" + createHmac("sha256", secret).update(body).digest("hex"),
+      );
+    } else {
+      headers.set("x-gitlab-event", input.event);
+      headers.set("idempotency-key", input.deliveryId);
+      if (secret.startsWith("whsec_")) {
+        const timestamp = String(Math.floor(Date.now() / 1000));
+        const digest = createHmac("sha256", Buffer.from(secret.slice(6), "base64"))
+          .update(`${input.deliveryId}.${timestamp}.${body}`)
+          .digest("base64");
+        headers.set("webhook-id", input.deliveryId);
+        headers.set("webhook-timestamp", timestamp);
+        headers.set("webhook-signature", `v1,${digest}`);
+      } else {
+        headers.set("x-gitlab-token", secret);
+      }
+    }
+    response = await receiveRemoteWebhook(
+      new Request(callback, { method: "POST", headers, body }),
+      { kind: "remote", projectId: remote.projectId, remoteId: remote.id },
+      { db, consumer, delivery: remoteHookDelivery, upgrade: () => Promise.resolve() },
+    );
+  }
+  const status = object((await response.json()) as JsonObject).status;
+  return { outcome: status === "admitted" ? "done" : (status ?? "rejected") };
+}
+
+/** Fresh loop routing remains an independent test decision. */
 export async function ingestAndDrainForgeFacts(
   db: AppDb,
   input: import("@/server/git/webhook-ingest").ProjectWebhookIngestInput,
 ) {
-  const { ingestProjectWebhook } = await import("@/server/git/webhook-ingest");
-  const url = new URL(input.project.repoUrl);
-  const repository = {
-    id: Number(input.project.forgeRepoId ?? "7"),
-    html_url: url.href,
-    web_url: url.href,
-  };
-  const payload =
-    input.project.gitProvider === "github"
-      ? { repository, ...input.payload }
-      : { project: repository, ...input.payload };
-  const result = await ingestProjectWebhook(db, { ...input, payload });
+  const result = await ingestForgeFixture(db, input);
   await drainForgeStateFacts(db);
   return result;
 }
@@ -519,10 +653,16 @@ export async function stoppedGitlabMrPipeline(
   retry?: "running" | "failed",
 ) {
   const { projects, forgeCiHeadStates: heads } = await import("@/server/db/schema");
+  const { defaultProjectRemote } = await import("@/server/git/project-remotes");
   const { and } = await import("drizzle-orm");
-  const [project] = await db.select().from(projects).where(eq(projects.id, projectId));
-  if (!project?.repoUrl || !project.forgeRepoId || project.gitProvider !== "gitlab")
-    throw Error("Missing GitLab project");
+  const [owner] = await db
+    .select({ accountId: projects.accountId })
+    .from(projects)
+    .where(eq(projects.id, projectId));
+  const remote = owner && (await defaultProjectRemote(db, { ...owner, projectId }));
+  if (!remote?.forgeRepoId || remote.gitProvider !== "gitlab")
+    throw Error("Missing GitLab attachment");
+  const project = { ...remote, id: projectId, forgeRepoId: remote.forgeRepoId };
   const repo = new URL(project.repoUrl);
   const fullName = repo.pathname.slice(1).replace(/\.git$/, "");
   const event = "Pipeline Hook";
@@ -587,8 +727,31 @@ export function createPreparedForgeSeedLoops(provider: ForgeProvider) {
   ) => {
     const { prepareLoopSeed } = await import("@/server/integrations/routing/metadata-authority");
     const { createForgeSeedLoops } = await import("@/server/integrations/forge/loop-seeds");
-    await prepareLoopSeed(tx, target);
-    return createForgeSeedLoops(provider)(tx, target);
+    const { lockRemoteCoverage } = await import("@/server/git/remote-connection");
+    const { defaultProjectRemote } = await import("@/server/git/project-remotes");
+    const { prepareForgeRemoteAuthority } =
+      await import("@/server/integrations/forge/remote-authority");
+    const { forgeConnectionKey } = await import("@/server/integrations/forge/contracts");
+    const owner = { accountId: target.connection.accountId, projectId: target.projectId };
+    await lockRemoteCoverage(tx, owner.accountId);
+    const remoteAuthority =
+      target.remoteAuthority ??
+      (await (async () => {
+        const row = await defaultProjectRemote(tx, owner);
+        return row && prepareForgeRemoteAuthority(tx, { ...owner, remoteId: row.id });
+      })());
+    if (!remoteAuthority || remoteAuthority.provider !== provider)
+      throw new Error("Missing exact fixture seed authority");
+    const exact = {
+      ...target,
+      remoteAuthority,
+      connection: {
+        ...target.connection,
+        connectionKey: forgeConnectionKey(provider, remoteAuthority.config),
+      },
+    };
+    await prepareLoopSeed(tx, exact);
+    return createForgeSeedLoops(provider)(tx, exact);
   };
 }
 
