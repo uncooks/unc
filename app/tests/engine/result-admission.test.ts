@@ -1,10 +1,8 @@
-import { projectRepoSelection } from "@/server/engine/repo";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { eq, sql } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
 import {
   agents,
-  projects,
   taskStates,
   roles,
   tasks,
@@ -44,15 +42,13 @@ describe("result-policy-admission", () => {
       try {
         const seeded = await scaffoldTask(db, { withWorker: false });
         const [row] = await db
-          .select({ task: tasks, project: projectRepoSelection(), state: taskStates })
+          .select({ task: tasks, state: taskStates })
           .from(tasks)
-          .innerJoin(projects, eq(projects.id, tasks.projectId))
           .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
           .where(eq(tasks.id, seeded.taskId));
         if (!row) throw new Error("policy fixture missing");
         const preparation = {
           task: row.task,
-          project: row.project,
           memoryWriteTask: { ...row.task, ...row.state, id: row.task.id },
           memoryRepairOnly: false,
         };

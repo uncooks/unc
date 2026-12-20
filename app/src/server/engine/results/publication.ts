@@ -134,6 +134,7 @@ import type { ResultPublicationView } from "./types";
 import { requestChangesForPublicationConflict } from "./provider-signal-review";
 import { formatPublicationConflictMessage } from "@/server/engine/messages/webhooks";
 import { hasCoordinatorCommitEvidence } from "./coordinator-commit-evidence";
+import { withResultNoticeBatch } from "@/server/integrations/outbound/result-notices";
 
 const RESULT_PUSH_LEASE_SECONDS = 150;
 type ResultPublishPayload = ReturnType<
@@ -718,98 +719,101 @@ async function settlePublicationSuccess(
     ) {
       throw new McpToolError("Result publication designation conflicts with immutable evidence");
     }
-    let ordinaryEvent: Awaited<ReturnType<typeof insertTaskEventRow>>;
-    if (!owner.task.codeTarget) {
-      const changed = await upsertRequestArtifact(
-        tx,
-        {
-          taskId: payload.taskId,
+    const ordinaryEvent = await withResultNoticeBatch(tx, async () => {
+      let ordinaryEvent: Awaited<ReturnType<typeof insertTaskEventRow>>;
+      if (!owner.task.codeTarget) {
+        const changed = await upsertRequestArtifact(
+          tx,
+          {
+            taskId: payload.taskId,
+            projectId: payload.projectId,
+            task: owner.task,
+            agentId: payload.coordinatorAgentId,
+            title: automaticPullRequestTitle(owner.task),
+            branch: payload.headBranch,
+            prepared,
+            pr: status,
+          },
+          reservation,
+          postcommit,
+          true,
+        );
+        if (changed && changed !== "advanced") ordinaryEvent = changed;
+      }
+      const publicationId = existingPublication?.id ?? ulid();
+      if (!existingPublication) {
+        await tx.insert(resultAttemptPublications).values({
+          id: publicationId,
           projectId: payload.projectId,
-          task: owner.task,
-          agentId: payload.coordinatorAgentId,
-          title: automaticPullRequestTitle(owner.task),
-          branch: payload.headBranch,
-          prepared,
-          pr: status,
-        },
-        reservation,
-        postcommit,
-        true,
-      );
-      if (changed && changed !== "advanced") ordinaryEvent = changed;
-    }
-    const publicationId = existingPublication?.id ?? ulid();
-    if (!existingPublication) {
-      await tx.insert(resultAttemptPublications).values({
-        id: publicationId,
-        projectId: payload.projectId,
-        taskId: payload.taskId,
-        resultId: payload.resultId,
-        attemptId: payload.attemptId,
-        primaryItemId: payload.primaryItemId,
-        provider: payload.provider,
-        providerPullRequestId: status.id,
-        providerPullRequestNumber: status.number,
-        providerPullRequestUrl: status.webUrl,
-        baseBranch: payload.baseBranch,
-        headBranch: payload.headBranch,
-        submittedHeadSha: payload.submittedHeadSha,
-        publicationCommandId: payload.publicationCommandId,
-      });
-    }
-    const lifecycle = await appendAndProjectTaskLifecycle(tx, {
-      taskId: payload.taskId,
-      dedupeKey: `result-published:${payload.attemptId}`,
-      previousLifecycleEventId: owner.state.lastLifecycleEventId,
-      source: "system",
-      payload: {
-        type: "ResultPublished",
-        cycle: owner.attempt.cycle,
-        resultId: payload.resultId,
-        attemptId: payload.attemptId,
-        itemId: payload.primaryItemId,
-        publicationId,
-      },
-      lockOwners: async (ownerTx) => ({
-        ...(await readLifecycleOwnerIds(ownerTx, payload.taskId, owner.attempt.cycle)),
-        currentResultId: owner.result.id,
-        currentResultAttemptId: owner.attempt.id,
-      }),
-      onApplied: () => Promise.resolve({ value: undefined, taskViewsChanged: true }),
-    });
-    if (!lifecycle.applied) throw new Error("Result publication owner became stale");
-    await tx
-      .update(taskEffects)
-      .set({
-        resultPublishStage: "finalize",
-        resultPublishCallCompletedAt: new Date(),
-        resultPublishProviderPullRequestId: status.id,
-        resultPublishProviderPullRequestNumber: status.number,
-        resultPublishProviderPullRequestUrl: status.webUrl,
-      })
-      .where(
-        and(eq(taskEffects.id, effect.id), eq(taskEffects.leaseToken, effect.leaseToken ?? "")),
-      );
-    const completed = await completeEffect(tx, {
-      id: effect.id,
-      leaseToken: effect.leaseToken ?? "",
-    });
-    if (completed.outcome === "lost_lease") throw new PublicationLeaseLostError();
-    {
-      const { admitEvidence, retirePinnedRequests } =
-        await import("@/server/integrations/forge/ci-demand");
-      await retirePinnedRequests(tx, payload.taskId);
-      if (
-        !(await admitEvidence(tx, {
           taskId: payload.taskId,
+          resultId: payload.resultId,
           attemptId: payload.attemptId,
-          sha: payload.submittedHeadSha,
-        }))
-      )
-        throw Error("Missing pinned publication evidence");
-    }
-    await tx.update(tasks).set({ dirty: false }).where(eq(tasks.id, payload.taskId));
-    await recordTaskCardUpsert(tx, card);
+          primaryItemId: payload.primaryItemId,
+          provider: payload.provider,
+          providerPullRequestId: status.id,
+          providerPullRequestNumber: status.number,
+          providerPullRequestUrl: status.webUrl,
+          baseBranch: payload.baseBranch,
+          headBranch: payload.headBranch,
+          submittedHeadSha: payload.submittedHeadSha,
+          publicationCommandId: payload.publicationCommandId,
+        });
+      }
+      const lifecycle = await appendAndProjectTaskLifecycle(tx, {
+        taskId: payload.taskId,
+        dedupeKey: `result-published:${payload.attemptId}`,
+        previousLifecycleEventId: owner.state.lastLifecycleEventId,
+        source: "system",
+        payload: {
+          type: "ResultPublished",
+          cycle: owner.attempt.cycle,
+          resultId: payload.resultId,
+          attemptId: payload.attemptId,
+          itemId: payload.primaryItemId,
+          publicationId,
+        },
+        lockOwners: async (ownerTx) => ({
+          ...(await readLifecycleOwnerIds(ownerTx, payload.taskId, owner.attempt.cycle)),
+          currentResultId: owner.result.id,
+          currentResultAttemptId: owner.attempt.id,
+        }),
+        onApplied: () => Promise.resolve({ value: undefined, taskViewsChanged: true }),
+      });
+      if (!lifecycle.applied) throw new Error("Result publication owner became stale");
+      await tx
+        .update(taskEffects)
+        .set({
+          resultPublishStage: "finalize",
+          resultPublishCallCompletedAt: new Date(),
+          resultPublishProviderPullRequestId: status.id,
+          resultPublishProviderPullRequestNumber: status.number,
+          resultPublishProviderPullRequestUrl: status.webUrl,
+        })
+        .where(
+          and(eq(taskEffects.id, effect.id), eq(taskEffects.leaseToken, effect.leaseToken ?? "")),
+        );
+      const completed = await completeEffect(tx, {
+        id: effect.id,
+        leaseToken: effect.leaseToken ?? "",
+      });
+      if (completed.outcome === "lost_lease") throw new PublicationLeaseLostError();
+      {
+        const { admitEvidence, retirePinnedRequests } =
+          await import("@/server/integrations/forge/ci-demand");
+        await retirePinnedRequests(tx, payload.taskId);
+        if (
+          !(await admitEvidence(tx, {
+            taskId: payload.taskId,
+            attemptId: payload.attemptId,
+            sha: payload.submittedHeadSha,
+          }))
+        )
+          throw Error("Missing pinned publication evidence");
+      }
+      await tx.update(tasks).set({ dirty: false }).where(eq(tasks.id, payload.taskId));
+      await recordTaskCardUpsert(tx, card);
+      return ordinaryEvent;
+    });
     // The owner frame carries every completion dependency before drawn events adopt its cursor.
     const publication = await boundary.captureCommittedBatchInTransaction(tx, [
       {

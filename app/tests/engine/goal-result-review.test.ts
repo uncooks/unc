@@ -48,6 +48,7 @@ import { seedValidationFinding, seedValidationRound } from "../helpers/validatio
 import { goalChildReviewBudget } from "@/server/engine/results/goal-review-budget";
 import { loadGoalResultValidationHint } from "@/server/engine/results/goal-validation-hint";
 import { formatGoalChildStatusNotice } from "@/server/engine/messages/notices";
+import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 
 describe("goal-review-audit", () => {
   function roleSlug(name: string): string {
@@ -69,15 +70,22 @@ describe("goal-review-audit", () => {
       userId: goal.userId,
       withWorker: false,
       taskNumber: 2,
+      repository: false,
       taskSlug: "audit-child",
     });
+    const [goalTask] = await db.select().from(tasks).where(eq(tasks.id, goal.taskId));
+    if (!goalTask?.remoteId || !goalTask.baseBranch) throw new Error("Missing goal task pin");
     await updateTaskPolicy(db, child.taskId, {
       projectId: goal.projectId,
+      remoteId: goalTask.remoteId,
+      baseBranch: goalTask.baseBranch,
       goalTaskId: goal.taskId,
       parentTaskId: goal.taskId,
       relatedTaskId: goal.taskId,
     });
     child.projectId = goal.projectId;
+    await seedVerifiedGitCoordinator(db, goal);
+    await seedVerifiedGitCoordinator(db, child);
     return { goal, child };
   }
 
@@ -721,27 +729,30 @@ describe("user-managed goal child member approval", () => {
     await updateTaskPolicy(db, goal.taskId, { kind: "goal" });
     const child = await scaffoldTask(db, {
       withWorker: false,
+      repository: false,
       accountId: goal.accountId,
       userId: goal.userId,
       taskNumber: 2,
       taskSlug: "guard-child",
     });
+    const [goalTask] = await db.select().from(tasks).where(eq(tasks.id, goal.taskId));
+    if (!goalTask?.remoteId || !goalTask.baseBranch) throw new Error("Missing goal task pin");
     await updateTaskPolicy(db, child.taskId, {
       projectId: goal.projectId,
+      remoteId: goalTask.remoteId,
+      baseBranch: goalTask.baseBranch,
       goalTaskId: goal.taskId,
       parentTaskId: goal.taskId,
       relatedTaskId: goal.taskId,
       userManaged: true,
     });
     child.projectId = goal.projectId;
+    await seedVerifiedGitCoordinator(db, goal);
+    await seedVerifiedGitCoordinator(db, child);
     const [coordinator] = await db.select().from(agents).where(eq(agents.id, child.coordinator.id));
     if (!coordinator) throw new Error("child coordinator missing");
 
-    const [project] = await db
-      .update(projects)
-      .set({ repoUrl: "https://github.com/o/r", defaultBranch: "main", gitProvider: "github" })
-      .where(eq(projects.id, goal.projectId))
-      .returning();
+    const [project] = await db.select().from(projects).where(eq(projects.id, goal.projectId));
     if (!project) throw new Error("goal project missing");
     vi.mocked(resolveRepoRuntimeTarget).mockResolvedValue({
       outcome: "available",

@@ -177,7 +177,7 @@ export async function maybeFireUnsubmittedResultNudge(
     if (await restOwnsIgnoredReminders(tx, locked, lockedRows.ignoredReminder)) return null;
 
     const binding = await readTaskBinding(tx, locked);
-    const policy = resolveResultPolicySubject(locked, binding);
+    const policy = resolveResultPolicySubject(locked);
     if (binding.kind === "unbound" && (policy.primaryKind !== "itemless" || policy.goalParent))
       return null;
     const subject = resultSubjectFor(policy.goalParent, policy.primaryKind);
