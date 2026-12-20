@@ -420,6 +420,22 @@ async function writePatToken(
   return { id: slot.id, updatedAt: slot.updatedAt };
 }
 
+/** Store a verified replacement and invalidate old cause admissions in the caller's transaction. */
+export async function replaceVerifiedPatSlot(
+  tx: Tx,
+  accountId: string,
+  integrationId: string,
+  token: SealedSecretInput,
+) {
+  const slot = await writePatToken(tx, accountId, integrationId, token);
+  const { bumpCredentialEpoch, clearExternalFailureCauses } =
+    await import("@/server/external-failure/cause");
+  const credentialKey = "pat:" + slot.id;
+  await bumpCredentialEpoch(tx, accountId, credentialKey);
+  await clearExternalFailureCauses(tx, { accountId, credentialKey }, "credential_replaced");
+  return slot;
+}
+
 function newConfig(proof: PatProof): PatConfig {
   return {
     provider: proof.gitProvider,
@@ -783,20 +799,9 @@ async function verifyStoredPat(db: AppDb, input: StoredPatInput, change: StoredC
       }
       const verifiedSecret =
         change.kind === "replace"
-          ? await writePatToken(tx, target.accountId, target.integrationId, token)
+          ? await replaceVerifiedPatSlot(tx, target.accountId, target.integrationId, token)
           : current.slot && { id: current.slot.id, updatedAt: current.slot.updatedAt };
       if (!verifiedSecret) throw changed();
-      if (change.kind === "replace") {
-        const { bumpCredentialEpoch, clearExternalFailureCauses } =
-          await import("@/server/external-failure/cause");
-        const credentialKey = "pat:" + verifiedSecret.id;
-        await bumpCredentialEpoch(tx, target.accountId, credentialKey);
-        await clearExternalFailureCauses(
-          tx,
-          { accountId: target.accountId, credentialKey },
-          "credential_replaced",
-        );
-      }
       await tx
         .update(integrations)
         .set({
