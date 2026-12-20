@@ -12,7 +12,6 @@ import {
   pollGuardrailEpisodes,
   resultAttempts,
   validations,
-  projects,
   runtimes,
   schedulerWakeups,
   taskEffects,
@@ -59,8 +58,8 @@ import {
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { retryResultPublication } from "@/server/engine/results/publication";
 import { invalidateChangedFrozenResultInputs } from "@/server/engine/results/invalidation";
-import { createGitProviderForProject, RuntimeGitProvider } from "@/server/git/provider";
-import { sealTestSecret } from "../helpers/secrets";
+import { seedProjectGitToken } from "../helpers/secrets";
+import { hostExecutionTarget, type TestRepository } from "../helpers/fixtures";
 import { openRound } from "@/server/engine/validation-rounds";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
@@ -82,7 +81,13 @@ vi.mock("@/server/runtime/connection", async (original) => {
       {
         authorityForRuntime: (id) => localSockets.get(id) ?? null,
         isRuntimeConnected: (id) => localSockets.has(id),
-        runtimeHasCapability: (_id, capability) => capability === "mcp-stdio-v1",
+        runtimeHasCapability: (_id, capability) =>
+          [
+            "mcp-stdio-v1",
+            "repository-bound-reads-v1",
+            "repository-bound-push-v1",
+            "pinned-publication-v1",
+          ].includes(capability),
       },
     ),
     localReadySessions: readySessions,
@@ -96,10 +101,6 @@ vi.mock("@/server/runtime/commands", async (original) => {
     sendRuntimeCommand: checkedRuntimeCommandMock(),
   };
 });
-vi.mock("@/server/git/provider", async (original) => ({
-  ...(await original<typeof import("@/server/git/provider")>()),
-  createGitProviderForProject: vi.fn(),
-}));
 let db: TestDb;
 let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
 beforeEach(async () => {
@@ -127,12 +128,13 @@ afterEach(async () => {
   await destroyTestDatabase(pglite);
 });
 
-async function fixture(withWorker = false) {
+async function fixture(withWorker = false, repository?: TestRepository) {
   const f = await scaffoldTask(db, {
     withWorker,
     coordinatorState: "idle",
     workerState: "idle",
     requirePlanApproval: false,
+    repository,
   });
   const sessions: LocalReadySession[] = [];
   for (const label of ["a", "b"]) {
@@ -572,8 +574,16 @@ describe("foreign manual spawn handoff", () => {
 
 describe("foreign recovery producers commit their wakeups", () => {
   it("explicit publication retry on A wakes B, rolls back with its caller, and B publishes", async () => {
-    const f = await fixture();
-    await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, f.projectId));
+    const f = await fixture(false, { repoUrl: "https://github.com/o/r", forgeRepoId: "7" });
+    await seedProjectGitToken(db, f);
+    const execution = await hostExecutionTarget(db, f.projectId);
+    await db
+      .update(agents)
+      .set({
+        executionRepo: execution.snapshot,
+        worktreePath: "/tmp/foreign-publication",
+      })
+      .where(eq(agents.id, f.coordinator.id));
     const headSha = "a".repeat(40);
     await updateTaskPolicy(db, f.taskId, {
       deliveryCode: "required",
@@ -676,22 +686,6 @@ describe("foreign recovery producers commit their wakeups", () => {
     ).toEqual(NOW);
     await poll(f.a);
     expect(sendRuntimeCommand).not.toHaveBeenCalled();
-    vi.mocked(createGitProviderForProject).mockResolvedValue(
-      new RuntimeGitProvider(db, {
-        accountId: f.accountId,
-        provider: "github",
-        repoUrl: "https://github.com/o/r",
-        forgeRepoId: "7",
-        resolve: async () => ({
-          envelope: (await sealTestSecret(db, f.accountId, "test-token")).envelope,
-          authScheme: "github_token",
-          principal: "pat",
-          expiresAt: null,
-          coverageFence: null,
-          authority: null,
-        }),
-      }),
-    );
     vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
       const ack = await acceptRuntimeCommand(...args);
       const command = args[1];

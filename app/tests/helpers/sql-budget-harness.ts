@@ -102,7 +102,15 @@ import {
 } from "@/server/runtime/protocol";
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import * as dueWork from "@/server/scheduler/due-work";
-import * as forgeCiSettle from "@/server/integrations/forge/ci-settle";
+import { discover, type Lane } from "@/server/integrations/forge/machine-discovery";
+import {
+  projectGitRemotes,
+  projectHookCleanups,
+  projectHookReconciles,
+  projectWebhookRegistrations,
+  accountIntegrations,
+  githubAppInstallationReconciles,
+} from "@/server/db/schema";
 import * as dueWorkColumns from "@/server/scheduler/due-work-columns";
 import { registerSchedulerDueWorkJobs } from "@/server/scheduler/due-work-jobs";
 import * as deferredDispatch from "@/server/task-state/effects/deferred-dispatch";
@@ -205,10 +213,6 @@ async function dueCatalog(backgroundRefresh: boolean): Promise<Map<string, DueDe
     "engine/hard-deletion": await import("@/server/engine/hard-deletion"),
     "engine/project-quota-policy": await import("@/server/engine/project-quota-policy"),
     "mcp/live-config": await import("@/server/mcp/live-config"),
-    "git/github-app/project-cutover": await import("@/server/git/github-app/project-cutover"),
-    "integrations/forge/tag-confirmation":
-      await import("@/server/integrations/forge/tag-confirmation"),
-    "integrations/forge/ci-settle": await import("@/server/integrations/forge/ci-settle"),
     "integrations/slack/due-work/housekeeping":
       await import("@/server/integrations/slack/due-work/housekeeping"),
     "integrations/slack/due-work/canvas":
@@ -247,6 +251,21 @@ async function dueCatalog(backgroundRefresh: boolean): Promise<Map<string, DueDe
  * `project-hook-cleanup`, to its cataloged descriptor. Every special queue is
  * read by its real deadline/claim columns and drained like the catalog.
  */
+const FORGE_LANES = [
+  "direct",
+  "facts",
+  "reservations",
+  "tags",
+  "ciWake",
+  "ciLeaseWake",
+  "ci",
+  "ciLease",
+  "parked",
+  "delivery",
+  "deliveryLease",
+  "retention",
+] as const satisfies readonly Lane[];
+
 const SPECIAL_DUE_JOBS: Record<string, string> = {
   "pat-host-retirement": "agents.pat_host_retirement",
   "socket-free-effects": "task_effects",
@@ -266,14 +285,20 @@ const SPECIAL_DUE_JOBS: Record<string, string> = {
   "integration-outbox-reconcile": "integration_outbox",
   "integration-delivery-failures": "integration_delivery_failures",
   "task-handoff-return": "task_handoffs",
-  "project-hook-cleanup": "git/github-app/project-cutover.projectHookCleanupColumns",
+  "remote-hook-cleanup": "project_hook_cleanups.remote",
+  "remote-hook-reconcile": "project_hook_reconciles.remote",
+  "remote-hook-journal": "project_webhook_registrations.remote",
+  "remote-hook-change-consumer": "integration_change_events.forge",
+  "remote-hook-cleanup-expiry": "project_hook_cleanups.expiry",
+  "remote-app-permission-refresh": "account_integrations.app_permissions",
+  ...(Object.fromEntries(
+    FORGE_LANES.map((lane) => [`forge-pinned-${lane}`, `forge-pinned-${lane}`]),
+  ) as Record<string, string>),
   "mcp-oauth-refresh-replay": "integration_oauth_tokens.refresh",
   "integration-schedule-tick": "project_subscriptions.schedule",
   "integration-channel-status-refresh": "integration_status_refreshes",
   "integration-channel-rebind": "integration_channel_rebinds",
   "webhook-delivery-recovery": "webhook_deliveries.claimed",
-  "github-app-cutover-consumer": "integration_change_events.github_app",
-  "gitlab-bot-change-consumer": "integration_change_events.gitlab_bot",
   // Process-local request generation with no durable row; its polls are only
   // excluded from the flow when they match the empty-poll fingerprint.
   "integration-loop-seeds": "in-process",
@@ -774,16 +799,8 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
       checkouts: SqlCheckout[];
     }
   >();
-  /** The parked-head wake sweep's own idle run (see `setForgeCiParkedWakeFromClaimForTests`). */
-  const idleWake: { queries: SqlQuery[]; checkouts: SqlCheckout[] } = {
-    queries: [],
-    checkouts: [],
-  };
-  /** Every phase `SQL_BUDGETS.idleSweep` gates, shared by its assertion and the generated report. */
-  const idleSweepPhases = (): [string, { queries: SqlQuery[]; checkouts: SqlCheckout[] }][] => [
-    ...emptyPolls,
-    ["forge-ci-head-settle parked wake", idleWake],
-  ];
+  /** Every registered empty poll is measured once, including the exact parked CI lane. */
+  const idleSweepPhases = () => [...emptyPolls];
   const state = {
     measuring: false,
     /** `browser` broadcasts handed to a replica transport while measuring. */
@@ -1081,7 +1098,6 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
         tryHandleUiUpgrade(req, socket, head, observeSocketWork) ||
         tryHandleUserUpgrade(req, socket, head),
     });
-    forgeCiSettle.setForgeCiParkedWakeFromClaimForTests(false);
     disposeJobs = registerSchedulerDueWorkJobs(db, {
       includeBackgroundRefresh: options.backgroundRefresh === true,
     });
@@ -1172,9 +1188,7 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
           normalizeSql(q.sql),
         );
       }
-      if (name === "forge-ci-head-settle") {
-        // Historical artifact demand is transferred by the migration. Even the
-        // first empty poll is only the transaction-local due-head claim.
+      if (FORGE_LANES.some((lane) => name === `forge-pinned-${lane}`)) {
         const label = `empty-steady:${name}`;
         const result = await inSqlPhase(label, () =>
           dueWork.runDueWorkJobBatch(db, name, { now: new Date(0) }),
@@ -1184,30 +1198,13 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
         expect(steady.map((q) => normalizeSql(q.sql))).toEqual(
           poll.map((q) => normalizeSql(q.sql)),
         );
-        for (const [phase, queries] of [
-          [`empty:${name}`, poll],
-          [label, steady],
-        ] as const) {
-          expect(queries.map((q) => q.kind)).toEqual(["begin", "statement", "statement", "commit"]);
-          expect(queries[1]?.sql).toBe("SET LOCAL jit = off");
-          expect(normalizeSql(queries[2]?.sql ?? "")).toMatch(
-            /^WITH\b.*\bcandidates AS MATERIALIZED \(.*\), claimed AS \( UPDATE "forge_ci_head_states" SET "claim_token" = .* WHERE "forge_ci_head_states"\.ctid = ANY\(ARRAY\(SELECT candidate_ctid FROM candidates\)\)/i,
-          );
-          expect(queries[2]?.rowCount).toBe(0);
-          expect(trace.checkouts.filter((c) => c.label === phase)).toHaveLength(1);
-        }
-        // The parked-head wake sweep, started from the claim at most every 5s,
-        // recorded once in its own phase and pinned with the idle polls.
-        const wakeLabel = `empty-wake:${name}`;
-        await inSqlPhase(wakeLabel, () => forgeCiSettle.wakeParkedCiHeads(db));
-        idleWake.queries = trace.queries.filter((q) => q.label === wakeLabel);
-        idleWake.checkouts = trace.checkouts.filter((c) => c.label === wakeLabel);
-        expect(idleWake.checkouts).toHaveLength(1);
+        expect(poll.map((q) => q.kind)).toEqual(["statement"]);
+        expect(poll[0]?.rowCount).toBe(0);
+        expect(trace.checkouts.filter((c) => c.label === label)).toHaveLength(1);
       }
     }
     // Model the runner's steady idle cadence separately from an explicit batch.
     // Fresh per-job sweep gates include periodic checks even on a fast test machine.
-    // Keep the separately scheduled parked-head sweep in both inventories.
     disposeJobs = registerSchedulerDueWorkJobs(db, {
       includeBackgroundRefresh: options.backgroundRefresh === true,
     });
@@ -1223,13 +1220,13 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
       "external-failure-unblock-sweep",
       "git-push-deadline",
       "integration-outbox-reconcile",
-      "project-hook-cleanup",
+      "remote-hook-cleanup",
       "result-input-invalidation",
       "slack-canvas-binding-work",
       "slack-canvas-import",
       "slack-canvas-pull",
       "web-push",
-      "forge-ci-head-settle",
+      ...FORGE_LANES.map((lane) => `forge-pinned-${lane}`),
       "integration-inbox-delivery",
       "integration-outbox-dispatch",
       "memory-graph-refresh",
@@ -1248,12 +1245,11 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
         name,
       ).toEqual([]);
     }
-    expect(idleWake.queries.map((q) => q.kind)).toEqual(["statement"]);
     const reseal = probed.filter((q) => q.label === "backoff:account-key-reseal");
     expect(reseal).toHaveLength(1);
     expect(reseal[0]?.sql).toContain("AS due_candidate LIMIT 1");
-    const sweep = [...probed, ...idleWake.queries];
-    const connections = [...checkouts, ...idleWake.checkouts];
+    const sweep = probed;
+    const connections = checkouts;
     console.info("BACKED_OFF_SWEEP", options.label, sqlCounts(sweep, connections));
     assertSqlBudget(
       "steady scheduled idle sweep",
@@ -1271,7 +1267,6 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
 
   afterAll(async () => {
     disposeJobs?.();
-    forgeCiSettle.setForgeCiParkedWakeFromClaimForTests(true);
     for (const restore of restoreHandlers.splice(0)) restore();
     vi.restoreAllMocks();
     try {
@@ -1658,8 +1653,8 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
           detail: `claimed lease=${iso(row.leaseUntil)}`,
         })),
     },
-    ...(["github_app", "gitlab_bot"] as const).map((provider) => ({
-      name: `integration_change_events.${provider}`,
+    {
+      name: "integration_change_events.forge",
       read: async () =>
         (
           await observer
@@ -1667,12 +1662,119 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
             .from(integrationChangeEvents)
             .where(
               and(
-                eq(integrationChangeEvents.provider, provider),
+                inArray(integrationChangeEvents.provider, ["github_app", "gitlab_bot", "git_pat"]),
                 isNull(integrationChangeEvents.consumedAt),
               ),
             )
-        ).map((row) => ({ id: String(row.id), deadline: NOW, detail: "unconsumed change" })),
+        ).map(({ id }) => ({
+          id: String(id),
+          deadline: NOW,
+          detail: "unconsumed Forge integration change",
+        })),
+    },
+    ...FORGE_LANES.map((lane) => ({
+      name: `forge-pinned-${lane}`,
+      read: async () =>
+        (await observer.execute<{ id: string; action: string | null }>(discover(lane))).rows
+          .filter((row) => row.action !== null)
+          .map(({ id }) => ({ id, deadline: NOW, detail: `actionable Forge lane ${lane}` })),
     })),
+    {
+      name: "project_hook_cleanups.remote",
+      read: async () =>
+        (
+          await observer
+            .select()
+            .from(projectHookCleanups)
+            .innerJoin(projectGitRemotes, eq(projectGitRemotes.id, projectHookCleanups.remoteId))
+            .where(
+              and(
+                inArray(projectGitRemotes.state, ["attached", "retiring"]),
+                isNull(projectHookCleanups.completedAt),
+                isNull(projectHookCleanups.retryGaveUpAt),
+                isNull(projectHookCleanups.deletionRequestId),
+                sql`${projectHookCleanups.retryLastError} IS DISTINCT FROM 'deletion_dispatch_unknown'`,
+              ),
+            )
+        ).map(({ project_hook_cleanups: row }) => ({
+          id: row.id,
+          deadline: row.claimToken ? row.claimUntil : latest(row.dueAt, row.retryNotBefore),
+          detail: "exact hook cleanup",
+        })),
+    },
+    {
+      name: "project_hook_reconciles.remote",
+      read: async () =>
+        (
+          await observer
+            .select()
+            .from(projectHookReconciles)
+            .where(isNotNull(projectHookReconciles.remoteId))
+        ).map((row) => ({
+          id: row.remoteId ?? row.projectId,
+          deadline: row.claimToken ? row.claimUntil : latest(row.dueAt, row.retryNotBefore),
+          detail: "exact hook reconciliation",
+        })),
+    },
+    {
+      name: "project_webhook_registrations.remote",
+      read: async () =>
+        (
+          await observer
+            .select()
+            .from(projectWebhookRegistrations)
+            .where(isNotNull(projectWebhookRegistrations.remoteId))
+        ).map((row) => ({
+          id: row.id,
+          deadline: row.providerDispatchLeaseUntil,
+          detail: "hook registration journal lease",
+        })),
+    },
+    {
+      name: "project_hook_cleanups.expiry",
+      read: async () =>
+        (
+          await observer
+            .select()
+            .from(projectHookCleanups)
+            .where(
+              and(
+                isNotNull(projectHookCleanups.remoteId),
+                isNotNull(projectHookCleanups.completedAt),
+              ),
+            )
+        ).map((row) => ({
+          id: row.id,
+          deadline: null,
+          detail: `retained completed cleanup ${iso(row.completedAt)}`,
+        })),
+    },
+    {
+      name: "account_integrations.app_permissions",
+      read: async () =>
+        (
+          await observer
+            .select({
+              id: accountIntegrations.id,
+              settled: githubAppInstallationReconciles.updatedAt,
+            })
+            .from(accountIntegrations)
+            .leftJoin(
+              githubAppInstallationReconciles,
+              eq(githubAppInstallationReconciles.installationId, accountIntegrations.externalId),
+            )
+            .where(
+              and(
+                eq(accountIntegrations.provider, "github_app"),
+                isNull(accountIntegrations.disabledAt),
+              ),
+            )
+        ).map((row) => ({
+          id: row.id,
+          deadline: null,
+          detail: `periodic App permission refresh (installation settled ${iso(row.settled)})`,
+        })),
+    },
   ];
 
   async function demand(): Promise<DemandItem[]> {

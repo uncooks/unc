@@ -13,7 +13,8 @@ import {
   exhaustedRoutingDeliveryCandidates,
   createIntegrationDeliveryJob,
 } from "@/server/integrations/routing/processor";
-import { createProjectHookCleanupJob } from "@/server/git/github-app/project-cutover";
+import { getRepositoryRoot } from "@/server/trpc/repository-root";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
 import { backendAnonymousKiB, measurePolling } from "../helpers/postgres-polling-benchmark";
 import { seedSyntheticCorpus } from "../helpers/synthetic-corpus";
 import { scaffoldTask } from "../helpers/fixtures";
@@ -458,11 +459,15 @@ describePostgres("idle inbox settle sweep and hook-cleanup claim", () => {
       FROM n`,
       [fixture.accountId, SETTLED_COUNT, OPEN_COUNT],
     );
+    const remote = await defaultProjectRemote(session.db, fixture);
+    if (!remote) throw new Error("Missing cleanup attachment");
     await session.query(
       `INSERT INTO project_hook_cleanups (id, account_id, project_id, provider,
-      repo_url, hook_id, due_at) VALUES ('perf-cleanup', $1, $2, 'github',
-      'https://github.com/acme/perf', 'hook-perf', now() - interval '1 second')`,
-      [fixture.accountId, fixture.projectId],
+      repo_url, hook_id, due_at, remote_id, remote_project_id, forge_repo_id, callback_url, credential_witness)
+      VALUES ('perf-cleanup', $1, $2, 'github', $3, 'hook-perf', now() - interval '1 second',
+              $4, $2, $5, 'https://unc.test/api/webhooks/perf',
+              '{"kind":"git_pat","integrationId":"fixture","lifecycleRevision":0,"accessRevision":0,"slot":{"secretId":"test","updatedAt":"2026-01-01T00:00:00Z","kid":"test"}}'::jsonb)`,
+      [fixture.accountId, fixture.projectId, remote.repoUrl, remote.id, remote.forgeRepoId],
     );
     for (const table of [
       "project_hook_cleanups",
@@ -563,7 +568,9 @@ describePostgres("idle inbox settle sweep and hook-cleanup claim", () => {
   it("claims hook cleanup with JIT off and restores the session policy", async () => {
     const drop = await installJitTrigger("project_hook_cleanups", "claim_token");
     try {
-      const items = await createProjectHookCleanupJob(session.db).claim(session.db, { limit: 1 });
+      const items = await getRepositoryRoot(session.db).automation.jobs.cleanup.claim(session.db, {
+        limit: 1,
+      });
       expect(items.map((item) => item.row.id)).toEqual(["perf-cleanup"]);
     } finally {
       await drop();
