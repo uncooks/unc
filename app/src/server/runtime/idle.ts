@@ -164,7 +164,7 @@ const pollScreen = compiledSql(
         WHEN ${runtimeRepositoryInFlightSql(id, now, "none-leased")} THEN true`
           : sql``
       }
-      ELSE false END AS busy, ${remoteHookCandidateSql(id, now)} AS "hookCandidate"
+      ELSE false END AS busy, ${remoteHookCandidateSql(id, now, quiet)} AS "hookCandidate"
       FROM ${runtimes} WHERE ${runtimes.id} = ${id}`;
   },
   (variant) => variant,
