@@ -7,7 +7,7 @@ import type { createTrpcClient } from "./trpc-client";
 
 type Client = ReturnType<typeof createTrpcClient>;
 type Remotes = Client["projectRemotes"];
-type WebhookClient = {
+interface WebhookClient {
   project: {
     get: {
       query: (input: Parameters<Client["project"]["get"]["query"]>[0]) => Promise<{
@@ -29,10 +29,10 @@ type WebhookClient = {
       }>;
     };
     registerHook: {
-      mutate: (input: Parameters<Remotes["registerHook"]["mutate"]>[0]) => Promise<unknown>;
+      mutate: Remotes["registerHook"]["mutate"];
     };
   };
-};
+}
 
 export interface GitLabHook {
   event: "Pipeline Hook" | "Merge Request Hook" | "Push Hook" | "Note Hook" | "Deployment Hook";
