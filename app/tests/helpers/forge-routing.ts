@@ -235,23 +235,14 @@ export function fakeForgeClient() {
 /** A repository-bound item provider double, retaining the real attachment service and DB writes. */
 export async function seedForgeItemReads(
   db: AppDb,
-  fixture: { accountId: string; projectId: string },
+  fixture: { accountId: string; projectId: string; taskId: string },
 ) {
-  const { eq } = await import("drizzle-orm");
-  const { projects } = await import("@/server/db/schema");
-  const { seedProjectGitToken } = await import("./secrets");
+  const { readTaskPinnedRepository } = await import("@/server/git/repository-conflict");
   const { RuntimeGitProvider } = await import("@/server/git/provider");
-  const repository = { host: "github.com", repoId: "7" };
-  const repoUrl = "https://github.com/acme/api";
-  await db
-    .update(projects)
-    .set({
-      gitProvider: "github",
-      repoUrl,
-      forgeRepoId: repository.repoId,
-    })
-    .where(eq(projects.id, fixture.projectId));
-  await seedProjectGitToken(db, fixture);
+  const remote = await readTaskPinnedRepository(db, fixture);
+  if (!remote) throw new Error("Missing pinned repository for Forge item reads");
+  const { repoUrl } = remote;
+  const repository = { host: new URL(remote.origin).host, repoId: remote.forgeRepoId };
   const read = vi
     .spyOn(RuntimeGitProvider.prototype, "readForgeItem")
     .mockImplementation(({ targetKind, number }) =>
@@ -274,6 +265,7 @@ export async function seedForgeItemReads(
     );
   return {
     repoUrl,
+    remote,
     read,
     restore: () => {
       read.mockRestore();
@@ -642,27 +634,41 @@ export async function forgeAutomationChoices(
 /** Explicit activation snapshot for tests that author their own policies instead of seeds. */
 export async function configureForgeAutomationFixture(
   db: AppDb,
-  fixture: { projectId: string; workflowId: string; userId: string; accountId: string },
+  fixture: {
+    projectId: string;
+    workflowId: string;
+    userId: string;
+    accountId: string;
+    remoteId?: string;
+  },
 ) {
-  const { eq } = await import("drizzle-orm");
-  const { projects } = await import("@/server/db/schema");
-  const { currentForgeConnection } = await import("@/server/integrations/forge/automation");
-  const current = await currentForgeConnection(db, fixture.projectId);
-  if (!current?.repositoryId) throw new Error("Missing fixture repository");
-  if (current.project.forgeAutomation) return;
-  const choices = await forgeAutomationChoices(db, fixture);
-  await db
-    .update(projects)
-    .set({
-      forgeAutomation: {
-        ...choices,
-        provider: current.provider,
-        host: current.host,
-        repositoryId: current.repositoryId,
-        connectionKey: current.connectionKey,
-      },
-    })
-    .where(eq(projects.id, fixture.projectId));
+  const { defaultProjectRemote } = await import("@/server/git/project-remotes");
+  const { connectRemoteForgeAutomation, remoteForgeAuthorityVersion } =
+    await import("@/server/integrations/forge/automation");
+  const { isForgeRemoteActivated, prepareForgeRemoteAuthority, readForgeRemote } =
+    await import("@/server/integrations/forge/remote-authority");
+  const remoteId = fixture.remoteId ?? (await defaultProjectRemote(db, fixture))?.id;
+  if (!remoteId) throw new Error("Missing fixture repository");
+  const ref = { accountId: fixture.accountId, projectId: fixture.projectId, remoteId };
+  const load = async () => {
+    const frozen = await prepareForgeRemoteAuthority(db, ref);
+    if (!frozen) throw new Error("Missing fixture Forge authority");
+    return frozen;
+  };
+  const current = await load();
+  const remote = await readForgeRemote(db, ref);
+  if (remote && isForgeRemoteActivated(remote, current)) return current;
+  await connectRemoteForgeAutomation(
+    db,
+    {
+      ...ref,
+      ...(await forgeAutomationChoices(db, fixture)),
+      expectedEpoch: current.activationEpoch,
+      expectedAuthorityVersion: remoteForgeAuthorityVersion(current),
+    },
+    fixture.userId,
+  );
+  return load();
 }
 
 /**
