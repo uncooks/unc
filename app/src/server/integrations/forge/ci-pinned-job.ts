@@ -14,6 +14,7 @@ import {
   lockLiveProjects,
   restarting,
   bindClaim,
+  checkClaim,
   machineTransaction,
   settleResponse,
   RetiredOwner,
@@ -632,10 +633,15 @@ async function restoreDemand(
       for (const admission of prior) await clearExternalFailureCause(tx, admission);
     });
   await machineTransaction(db, async (tx) => {
-    await lockProjectCoverage(tx, row.accountId, []);
-    const participants = await lockCiReadParticipants(tx, reader, fence);
-    if (!participants) return;
-    const publish = await lockPinnedCiProjection(tx, [participants.sample]);
+    // A certified unsent restart only returns the leased deadline. Taking
+    // the contested credential lock here would strand the claim. The next
+    // claim selects and verifies the reader before any provider operation.
+    const unsent = restarting() && !outcome.externalSuccesses?.length;
+    await checkClaim(tx);
+    if (!unsent) await lockProjectCoverage(tx, row.accountId, []);
+    const participants = unsent ? null : await lockCiReadParticipants(tx, reader, fence);
+    if (!unsent && !participants) return;
+    const publish = await lockPinnedCiProjection(tx, [participants?.sample ?? row]);
     const [current] = await tx
       .select()
       .from(heads)
@@ -651,7 +657,18 @@ async function restoreDemand(
         !isDeepStrictEqual(row.authority, current.authority))
     )
       return;
-    await releaseUnsettled(tx, current, participants, due ?? (await dueWorkTime(tx)));
+    if (participants)
+      await releaseUnsettled(tx, current, participants, due ?? (await dueWorkTime(tx)));
+    else
+      await update(tx, current.id, {
+        claimToken: null,
+        claimUntil: null,
+        dueAt:
+          current.dueAt ??
+          (current.demandRevision === fence.demandRevision && !current.runtimeUnplaceableSince
+            ? (due ?? (await dueWorkTime(tx)))
+            : null),
+      });
     await publish();
   });
 }

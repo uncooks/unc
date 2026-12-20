@@ -17,7 +17,6 @@ import { sharedSourceAdmission } from "./source-admission";
 import { RuntimeAlreadyConnectedError, StaleAdmissionError } from "@/server/kbs/admission-errors";
 import { finalizeRuntimeCompletion } from "./completion-finalizer";
 import { restoreRuntimeRelayError } from "@/server/replica/runtime";
-import { drainTaskTelemetryPublications } from "@/server/engine/task-telemetry-publication";
 import { advanceRuntimeSignalPrefix } from "./state-stream-order";
 import {
   RuntimeSignalLanes,
@@ -1016,6 +1015,8 @@ function wireRuntimeClient(
   drainSocketWork.set(ws, drain);
   deps.observeSocketWork?.(ws, async () => {
     await drain();
+    const { drainTaskTelemetryPublications } =
+      await import("@/server/engine/task-telemetry-publication");
     await drainTaskTelemetryPublications();
   });
   // Durable and best-effort telemetry share arrival order but have separate

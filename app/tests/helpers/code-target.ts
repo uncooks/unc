@@ -2,6 +2,7 @@ import { eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { projects, tasks } from "@/server/db/schema";
 import { taskCodeTargetSchema } from "@/server/db/json-types";
+import { fixtureCodePin } from "./fixtures";
 import { readTaskPinnedRepository } from "@/server/git/repository-conflict";
 
 /** Bind a trigger-head task to its actual fixture repository. Null lease models an unconfirmed checkout. */
@@ -9,6 +10,7 @@ export async function installTestCodeTarget(
   db: AppDb,
   taskId: string,
   options: {
+    selectDefault?: boolean;
     branch?: string;
     forgeRepoId?: string;
     initialHeadSha?: string;
@@ -29,6 +31,12 @@ export async function installTestCodeTarget(
     .from(projects)
     .where(eq(projects.id, before.projectId));
   if (!owner) throw new Error("Missing target fixture owner");
+  if (!before.remoteId && options.selectDefault) {
+    await db
+      .update(tasks)
+      .set(await fixtureCodePin(db, before.projectId))
+      .where(eq(tasks.id, taskId));
+  }
   const remote = await readTaskPinnedRepository(db, { ...owner, projectId: owner.id, taskId });
   if (!remote) throw new Error("Missing exact target fixture repository");
   const project = {

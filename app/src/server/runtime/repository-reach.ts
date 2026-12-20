@@ -534,8 +534,12 @@ export function runtimeRepositoryDemandSql(
       ),
     ]);
     return sql`EXISTS (SELECT 1 FROM ${source}
-      WHERE ${replyAllowed} AND ${candidate ? sql`true` : sql`NOT ${repositoryWorkSuppressedSql("integration_outbox", outboxFirstFailed, "id", now)}`}
-        AND ${serves(accounts.integrationOutbox, taskPin(sql`integration_outbox.task_id`))})`;
+      WHERE ${replyAllowed} ${
+        candidate
+          ? sql.empty()
+          : sql`AND NOT ${repositoryWorkSuppressedSql("integration_outbox", outboxFirstFailed, "id", now)}
+        AND ${serves(accounts.integrationOutbox, taskPin(sql`integration_outbox.task_id`))}`
+      })`;
   };
   const openDelivery = openIntegrationDeliveryStatusSql(integrationInboxDeliveries.status);
   const deliveryRanges = dueRowRanges("integration_inbox_deliveries", STANDARD_DUE, clock);
@@ -568,9 +572,15 @@ export function runtimeRepositoryDemandSql(
           AND ${serves(sql`delivery_demand.account_id`, null, TAG_READ)}
       `);
   const routingDemand = candidate
-    ? sql`EXISTS (SELECT 1 FROM integration_inbox_deliveries WHERE ${openDelivery}
-        AND retry_gave_up_at IS NULL AND (${deliveryRanges[0]} OR ${deliveryRanges[1]})
-        AND ${routingWaitCandidateSql} AND ${deliveryAccount} = (SELECT account_id FROM runtimes WHERE id = ${runtimeId}))`
+    ? // One screen for both request and routing work. A candidate only
+      // triggers the exact owner check; it never grants a wake on its own.
+      sql`EXISTS (SELECT 1 FROM integration_inbox_deliveries
+        WHERE account_id = (SELECT account_id FROM runtimes WHERE id = ${runtimeId})
+        AND ((status='pending' AND EXISTS (SELECT FROM integration_inbox WHERE id=inbox_id AND connection_key='forge_machine:request:v1')) OR
+          (${openDelivery} AND retry_gave_up_at IS NULL AND ${routingWaitCandidateSql}))
+        AND ((due_at IS NOT NULL AND claim_token IS NULL AND retry_gave_up_at IS NULL
+          AND greatest(due_at,retry_not_before) <= ${clock})
+          OR claim_until <= ${clock}))`
     : sql`EXISTS (SELECT 1 FROM delivery_demand WHERE routing->'tagProof' IS NULL
         AND ${serves(sql`delivery_demand.account_id`, null)})`;
   const mailboxRanges = dueRowRanges("task_input_mailbox", STANDARD_DUE, clock);
@@ -616,30 +626,35 @@ export function runtimeRepositoryDemandSql(
       forgeCiHeadCheckedSql(now),
       sql`(CASE WHEN forge_ci_head_states.provider='gitlab' THEN ${capabilityArraySql(PINNED_GITLAB_CI)} END)`,
     )}
-    OR EXISTS (SELECT 1 FROM (${sql.join(
-      [
-        effectiveDueReadySql(
-          {
-            due: sql`due_at`,
-            claimToken: sql`claim_token`,
-            retryNotBefore: sql`retry_not_before`,
-            retryGaveUpAt: sql`retry_gave_up_at`,
-          },
-          clock,
-        ),
-        sql`claim_token IS NOT NULL AND claim_until <= ${clock}`,
-      ].map(
-        (range) => sql`SELECT inbox_id, account_id FROM integration_inbox_deliveries
+    ${
+      candidate
+        ? sql.empty()
+        : sql`OR EXISTS (SELECT 1 FROM (${sql.join(
+            [
+              effectiveDueReadySql(
+                {
+                  due: sql`due_at`,
+                  claimToken: sql`claim_token`,
+                  retryNotBefore: sql`retry_not_before`,
+                  retryGaveUpAt: sql`retry_gave_up_at`,
+                },
+                clock,
+              ),
+              sql`claim_token IS NOT NULL AND claim_until <= ${clock}`,
+            ].map(
+              (range) => sql`SELECT inbox_id, account_id FROM integration_inbox_deliveries
         WHERE status='pending' AND ${range}`,
-      ),
-      sql` UNION ALL `,
-    )} OFFSET 0) d
+            ),
+            sql` UNION ALL `,
+          )} OFFSET 0) d
       CROSS JOIN LATERAL (
         SELECT * FROM integration_inbox WHERE id=d.inbox_id LIMIT 1
       ) i
       WHERE i.connection_key='forge_machine:request:v1' AND i.access_target#>>'{frozen,mode}'='pinned_machine'
-        AND ${candidate ? sql`true` : liveRequestOwnerSql(sql`i`)}
+        AND ${liveRequestOwnerSql(sql`i`)}
         AND ${serves(sql`d.account_id`, null, sql`(CASE WHEN i.provider='gitlab' THEN ${capabilityArraySql(PINNED_GITLAB_CI)} END)`)})
+    `
+    }
     OR ${tagDemand}
     OR ${routingDemand}
     OR EXISTS (SELECT 1 FROM (

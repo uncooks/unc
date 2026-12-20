@@ -33,7 +33,7 @@ import { installLegacyTaskStatusPreset, type NonCreatedTaskStatus } from "./task
 import { TEST_EXECUTION_IDENTITY } from "./runtime-signal";
 import { seedAgentLifecycleProjection } from "./lifecycle";
 import { seedAccount, seedTestGitPat } from "./secrets";
-import { attachFixtureRepository, DEFAULT_FIXTURE_REPOSITORY } from "./fixtures";
+import { fixtureExecution, attachFixtureRepository, DEFAULT_FIXTURE_REPOSITORY } from "./fixtures";
 
 /** Seed authority gates for fixtures that insert runtime rows directly. */
 export const seedRuntimeAuthorityGates = sqlProfileFixture(
@@ -232,6 +232,7 @@ export const seedWorkflowWithTwoAgents = sqlProfileFixture(
 async function seedWorkflowWithTwoAgentsImpl(
   db: TestDb,
   opts: {
+    freezeGitExecution?: boolean;
     workerRuntimeId: string;
     coordinatorRuntimeId: string;
     executionIdentity?: {
@@ -352,10 +353,12 @@ async function seedWorkflowWithTwoAgentsImpl(
 
   const testAgentConfig = { type: "claude" as const, model: "opus" };
 
+  const execution = opts.freezeGitExecution ? await fixtureExecution(db, taskId) : {};
   const [coordAgent] = await db
     .insert(agents)
     .values({
       taskId,
+      ...execution,
       runtimeId: opts.coordinatorRuntimeId,
       roleId: coordRoleId,
       state: terminalTask ? "unknown" : "idle",
@@ -376,6 +379,7 @@ async function seedWorkflowWithTwoAgentsImpl(
     .insert(agents)
     .values({
       taskId,
+      ...execution,
       runtimeId: opts.workerRuntimeId,
       roleId: workerRoleId,
       state: terminalTask ? "unknown" : (opts.workerState ?? "working"),

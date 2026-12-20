@@ -156,6 +156,7 @@ describePostgres("Canvas sync request arming races", () => {
   async function seedSlackTask() {
     taskNumber += 1;
     const scaffold = await scaffoldTask(seeder.db, {
+      withoutCheckout: true,
       taskNumber,
       taskSlug: `canvas-sync-arming-${String(taskNumber)}`,
       withWorker: false,
@@ -397,6 +398,7 @@ describePostgres("Canvas sync request arming races", () => {
     const fixture = await seedBoundCanvas();
     taskNumber += 1;
     const destination = await scaffoldTask(seeder.db, {
+      withoutCheckout: true,
       accountId: fixture.scaffold.accountId,
       userId: fixture.scaffold.userId,
       taskNumber,

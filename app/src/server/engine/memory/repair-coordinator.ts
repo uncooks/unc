@@ -160,6 +160,7 @@ export async function provisionRepairCoordinator(
         input.projectId,
         role.id,
         task.codeTarget ? "required" : task.deliveryCode,
+        task,
       );
       return { runtime, target };
     },

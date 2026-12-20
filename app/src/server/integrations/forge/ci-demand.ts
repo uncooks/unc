@@ -27,6 +27,7 @@ import {
   gitPushRequests,
   integrationInbox,
   resultAttemptPublications,
+  resultAttempts,
   tasks,
 } from "@/server/db/schema";
 import { dbNow } from "@/server/db/sql-clock";
@@ -351,6 +352,15 @@ async function writeDemand(
   if (!input.artifactId && !input.attemptId && !owner.pushId && !producer) return false;
   let attempt = owner.attempt;
   if (replay && attempt) {
+    // An isolated restart must not recreate linked publication demand
+    // from a designation whose validation has failed.
+    if (owner.linked) {
+      const [row] = await tx
+        .select({ standing: resultAttempts.validationStanding })
+        .from(resultAttempts)
+        .where(eq(resultAttempts.id, attempt.link.attemptId));
+      if (!row || row.standing === "failed") return false;
+    }
     const { exactDesignationCurrent } = await import("@/server/engine/results/publication");
     if (!attempt.designation || !(await exactDesignationCurrent(tx, attempt.designation))) {
       if (input.attemptId) return false;

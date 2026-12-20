@@ -1,4 +1,5 @@
 import { sql, type SQL } from "drizzle-orm";
+import { runtimes } from "@/server/db/schema";
 import { timestamptzArg } from "@/server/db/clock-arg";
 import { dbNow } from "@/server/db/sql-clock";
 import { replyDeletionDemand } from "@/server/integrations/forge/deletion-replies";
@@ -45,18 +46,29 @@ const exactRemoteOwnerSql = sql`LATERAL (
   LIMIT 1
 ) owner`;
 
-/** A negative skips credential and deletion-proof reads on ordinary hosted polls. */
-export function remoteHookCandidateSql(
-  runtimeId: string | SQL,
-  now?: Date | SQL,
-  quiet = false,
-): SQL<boolean> {
+/** On the outer runtimes row, a negative skips credential and deletion-proof reads on ordinary hosted polls. */
+export function remoteHookCandidateSql(now?: Date | SQL, quiet = false): SQL<boolean> {
   const clock = now === undefined ? dbNow() : timestamptzArg(now);
-  return sql<boolean>`EXISTS (SELECT 1 FROM runtimes sender WHERE sender.id = ${runtimeId}
-    AND ((${capability} = ANY(sender.capabilities) AND EXISTS (SELECT 1 FROM (${hookDemandRows(clock, quiet)}) d
-      CROSS JOIN ${exactRemoteOwnerSql}))
-      OR EXISTS (SELECT 1 FROM hard_deletion_requests d
-        WHERE d.blocked_reason IS NULL AND d.account_id = sender.account_id)))`;
+  // Probe index heads only. Exact eligibility, ownership and live credentials
+  // are checked in remoteHookDemand before the runtime can wake.
+  const due = (table: "project_hook_reconciles" | "project_hook_cleanups") => {
+    const relation = sql.raw(table);
+    return sql`((SELECT greatest(due_at, coalesce(retry_not_before, due_at)) FROM ${relation}
+        WHERE due_at IS NOT NULL AND claim_token IS NULL
+          ${table === "project_hook_reconciles" ? sql`AND retry_gave_up_at IS NULL` : sql.empty()}
+        ORDER BY 1 LIMIT 1) <= ${clock}
+      OR EXISTS (SELECT 1 FROM ${relation} WHERE claim_until IS NOT NULL))`;
+  };
+  return sql<boolean>`((${capability} = ANY(${runtimes.capabilities}) AND (
+      ${due("project_hook_reconciles")} OR ${due("project_hook_cleanups")}
+      ${
+        quiet
+          ? sql`OR EXISTS (SELECT 1 FROM project_hook_cleanups WHERE provider_dispatch_lease_until > ${clock})
+        OR EXISTS (SELECT 1 FROM project_webhook_registrations WHERE provider_dispatch_lease_until > ${clock})`
+          : sql.empty()
+      }
+    )) OR EXISTS (SELECT 1 FROM hard_deletion_requests d
+        WHERE d.blocked_reason IS NULL AND d.account_id = ${runtimes.accountId}))`;
 }
 
 export async function remoteHookDemand(tx: Tx, runtimeId: string, now: Date, quiet: boolean) {

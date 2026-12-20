@@ -546,6 +546,46 @@ describePostgres("SSH final permission against repository replacement and signed
             value: { gitProvider: command.provider, defaultBranch: "main", repoId: "41" },
           },
         };
+      if (
+        command.op.type === "findPullRequests" ||
+        command.op.type === "createPullRequest" ||
+        command.op.type === "getPullRequest"
+      ) {
+        expect(command.repoUrl).toBe(REPO);
+        const status = {
+          id: "500",
+          number: 3,
+          webUrl: REPO + "/pull/3",
+          state: "open",
+          headSha: "b".repeat(40),
+          headBranch: "b1",
+          targetBranch: "maintenance/v1",
+          mergeable: true,
+          mergeCommitSha: null,
+          mergedAt: null,
+          sourceRepositoryId: "41",
+          targetRepositoryId: "41",
+        };
+        if (command.op.type === "createPullRequest") {
+          expect(command.op).toMatchObject({
+            headBranch: "b1",
+            baseBranch: "maintenance/v1",
+            expectedHeadSha: status.headSha,
+          });
+          const { id, number, webUrl, headSha, sourceRepositoryId, targetRepositoryId } = status;
+          return {
+            ...ack,
+            result: {
+              ok: true,
+              value: { id, number, webUrl, headSha, sourceRepositoryId, targetRepositoryId },
+            },
+          };
+        }
+        return {
+          ...ack,
+          result: { ok: true, value: command.op.type === "findPullRequests" ? [] : status },
+        };
+      }
       if (command.op.type !== "verifyGitPatRepository")
         throw new Error(`Unexpected SSH fixture provider operation: ${command.op.type}`);
       expect(command.repoUrl).toBe(command.provider === "github" ? REPO : PINNED_GITLAB);
@@ -606,6 +646,7 @@ describePostgres("SSH final permission against repository replacement and signed
     const instanceId = crypto.randomUUID();
     const { runtimeId } = await createTestRuntime(seed.db, { accountId: s.accountId });
     const authority = registerStubRuntimeSocket(runtimeId, [
+      "pinned-publication-v1",
       "repository-bound-reads-v1",
       "repository-bound-branches-v1",
       "settings-branch-proof-v1",
@@ -2425,6 +2466,8 @@ describePostgres("SSH final permission against repository replacement and signed
     async (branch) => {
       const f = await pinnedFixture();
       await savePinnedDefault(f);
+      // Signing follows the saved checkout base, not a floating default.
+      await seed.db.update(tasks).set({ baseBranch: branch }).where(eq(tasks.id, f.taskId));
       const start = await startCoordinatorPush(seed.db, { taskId: f.taskId, origin: "auto" });
       if (!start.started) throw new Error(start.reason);
       atStartBoundary = async (args) => {
@@ -3703,6 +3746,11 @@ describePostgres("account Git PAT authority races", () => {
         .filter(([, cmd]) => cmd.type === "ProviderOp" && cmd.op.type === "verifyGitPatRepository"),
     ).toHaveLength(2);
     expect((await snapshot(f.baseline.integrationId)).secret?.id).toBe(secret?.id);
+    const { createExternalFailureUnblockSweepJob } =
+      await import("@/server/external-failure/unblock-sweep");
+    const recovery = createExternalFailureUnblockSweepJob(f.db);
+    for (const item of await recovery.claim(f.db, { now: clock, limit: 10 }))
+      await recovery.run(item);
     expect(await f.run()).toMatchObject({ inventoryStatus: "passed" });
   });
 
@@ -12067,9 +12115,8 @@ describePostgres("account Git PAT authority races", () => {
         {
           id: artifactId,
           taskId,
-          projectId,
+          ...(await allocateProjectArtifactSerial(db, taskId)),
           type: "pr",
-          seq: 1,
           prUrl,
           prNumber: number,
           refData: data,
@@ -12077,9 +12124,8 @@ describePostgres("account Git PAT authority races", () => {
         {
           id: sibling,
           taskId,
-          projectId,
+          ...(await allocateProjectArtifactSerial(db, taskId)),
           type: "pr",
-          seq: 2,
           prUrl: prUrl.replace(repoUrl, otherUrl),
           prNumber: number,
           refData: { ...data, repository: { ...data.repository, forgeRepoId: "42" } },
@@ -14404,7 +14450,12 @@ describePostgres("account Git PAT authority races", () => {
       const takeover = scenario === "pat-takeover";
       const retryAccess = takeover || portRetry;
       const survivingPush = scenario.startsWith("linked-result-")
-        ? await scaffoldTask(db, { accountId, userId: actorUserId, withWorker: false })
+        ? await scaffoldTask(db, {
+            accountId,
+            userId: actorUserId,
+            repository: false,
+            withWorker: false,
+          })
         : null;
       let refusePublisher = retryAccess;
       let rolloverPat: Baseline | undefined;
@@ -14843,6 +14894,12 @@ describePostgres("account Git PAT authority races", () => {
         if (late) {
           if (!observeSpawn) throw Error("Missing delayed observation");
           await db.update(tasks).set({ dirty: true }).where(eq(tasks.id, taskId));
+          const root = validateRoot(target, target.defaultBranch, projectId);
+          const id = legacyOriginId({ accountId, projectId });
+          await db
+            .insert(projectGitRemotes)
+            .values({ ...target, ...root, id, name: "origin", isDefault: true });
+          await db.update(tasks).set({ remoteId: id, baseBranch }).where(eq(tasks.id, taskId));
           const started = await startCoordinatorPush(
             db,
             manual
@@ -14852,6 +14909,13 @@ describePostgres("account Git PAT authority races", () => {
           if (!started.started) throw Error(started.reason);
           source.pushRequestId = started.pushId;
           reservedEffect = started.effectId;
+          // Preserve the reservation identity and generation witnesses, but
+          // persist the historical push shape consumed by conversion.
+          await db
+            .update(gitPushRequests)
+            .set({ credentialFence: null, defaultBranch: "main" })
+            .where(eq(gitPushRequests.id, started.pushId));
+          await db.update(tasks).set({ dirty: false }).where(eq(tasks.id, taskId));
           await observeSpawn();
           if (!reserved)
             await db
@@ -14988,13 +15052,14 @@ describePostgres("account Git PAT authority races", () => {
         if (landed || resumed) {
           const root = validateRoot(target, target.defaultBranch, projectId);
           await db.transaction(async (tx) => {
-            await tx.insert(projectGitRemotes).values({
-              ...target,
-              ...root,
-              id: legacyOriginId({ accountId, projectId }),
-              name: "origin",
-              isDefault: true,
-            });
+            if (!late)
+              await tx.insert(projectGitRemotes).values({
+                ...target,
+                ...root,
+                id: legacyOriginId({ accountId, projectId }),
+                name: "origin",
+                isDefault: true,
+              });
             await convertPins(tx, accountId, projectId, root);
           });
         }
@@ -16160,9 +16225,13 @@ describePostgres("account Git PAT authority races", () => {
           const read = () => db.select().from(forgeCiHeadStates);
           const restart = () => reconcilePinnedCiDemand(db, taskId);
           const committed = await read();
-          expect(committed).toMatchObject([
-            { headSha: sha, pendingAttempts: designated ? [{ taskId, attemptId, projectId }] : [] },
-          ]);
+          expect(committed.map((h) => h.headSha).sort()).toEqual(
+            (designated ? [sha] : [source.headSha, sha]).sort(),
+          );
+          expect(committed.find((h) => h.headSha === sha)).toMatchObject({
+            headSha: sha,
+            pendingAttempts: designated ? [{ taskId, attemptId, projectId }] : [],
+          });
           // Exercise isolated recovery independently of the real producer.
           await writer.query("delete from forge_ci_head_states");
           await coverage(false);
@@ -16174,6 +16243,7 @@ describePostgres("account Git PAT authority races", () => {
             if (!task?.inboxDeliveryId) throw Error("Missing admission");
             await db.update(tasks).set({ inboxDeliveryId: null }).where(eq(tasks.id, taskId));
             await restart();
+            expect(await read()).toHaveLength(0);
             await db
               .update(tasks)
               .set({
@@ -16182,6 +16252,7 @@ describePostgres("account Git PAT authority races", () => {
               })
               .where(eq(tasks.id, taskId));
             await restart();
+            expect(await read()).toHaveLength(0);
             await db
               .update(tasks)
               .set({ codeTargetRemoteHeadSha: sha })
@@ -16310,8 +16381,20 @@ describePostgres("account Git PAT authority races", () => {
             taskDataRetentionClaimToken: token,
           });
         };
+        async function settlePublishedDemand() {
+          await writer.query(
+            "update integration_inbox_deliveries set status='settled',due_at=null where task_id=$1 and claim_token is null and inbox_id in(select id from integration_inbox where task_id=$1 and connection_key like 'forge_machine:%')",
+            [taskId],
+          );
+          // The removal check needs both completed effects and a settled CI generation.
+          await writer.query(
+            "update forge_ci_head_states set covered_demand_revision=demand_revision,inventory_status='passed',pending_attempts='[]',terminal_demand=false,due_at=null where account_id=$1 and provider=$2 and forge_repo_id=$3 and $4=any(project_ids) and claim_token is null",
+            [accountId, provider, b.forgeRepoId, projectId],
+          );
+        }
         const retire = async () => {
           await settleEffects();
+          await settlePublishedDemand();
           const remove = async () => {
             expect(await removal()).toEqual([]);
             const api = settingsCaller(db, actorUserId);
@@ -16489,7 +16572,7 @@ describePostgres("account Git PAT authority races", () => {
           await installLegacyTaskStatusPreset(db, fresh, "running");
           await db
             .update(tasks)
-            .set({ runtimeId, remoteId: replacement.id, baseBranch })
+            .set({ runtimeId, remoteId: replacement.id, baseBranch, deliveryCode: "required" })
             .where(eq(tasks.id, fresh));
           if (agent.executionRepo?.kind !== "git") throw Error("No checkout");
           const [coordinator] = await db
@@ -16719,12 +16802,22 @@ describePostgres("account Git PAT authority races", () => {
               deliveryId = randomUUID(),
               receivedAt = new Date();
             const actor = { providerUserId: "7", isBot: false, machine: false };
+            const { prepareForgeRemoteAuthority } =
+              await import("@/server/integrations/forge/remote-authority");
+            const { forgeAuthorityKind, forgeConnectionKey } =
+              await import("@/server/integrations/forge/contracts");
+            const authority = await prepareForgeRemoteAuthority(db, {
+              accountId,
+              projectId,
+              remoteId: b.id,
+            });
+            if (!authority) throw new Error("Missing linked inbox authority");
             await db.insert(integrationInbox).values({
               id: inboxId,
               accountId,
               provider,
               receivedAt,
-              connectionKey: "pat:" + projectId,
+              connectionKey: forgeConnectionKey(provider, authority.config),
               occurrenceId: randomUUID(),
               payloadHash: "a".repeat(64),
               actor,
@@ -16738,16 +16831,20 @@ describePostgres("account Git PAT authority races", () => {
                 receivedAt: receivedAt.toISOString(),
               },
               accessTarget: {
-                kind: provider + "_repository",
+                kind: forgeAuthorityKind(provider),
                 frozen: {
-                  provider,
-                  accountId,
-                  repository,
-                  config: { via: "pat", projectId },
-                  lifecycleRevision: null,
-                  accessRevision: null,
-                  secretId: null,
-                  secretUpdatedAt: null,
+                  mode: "remote_ingress",
+                  authority,
+                  routing: {
+                    semanticId: inboxId,
+                    designation: null,
+                    destinations: [authority],
+                    createProjectId: projectId,
+                    projectRefusal: null,
+                    ownerRefusal: null,
+                    owner: null,
+                    candidates: [],
+                  },
                 },
               },
               payload: {
@@ -17558,6 +17655,12 @@ describePostgres("account Git PAT authority races", () => {
               await writer.db.transaction(async (tx) => {
                 await lockRemoteCoverage(tx, accountId);
                 await tx.execute(sql`savepoint isolated_task`);
+                await tx.execute(
+                  sql`update integration_inbox_deliveries set status='settled',due_at=null where task_id=${taskId} and claim_token is null`,
+                );
+                await tx.execute(
+                  sql`update forge_ci_head_states set covered_demand_revision=demand_revision,inventory_status='passed',pending_attempts='[]',terminal_demand=false,due_at=null where account_id=${accountId} and claim_token is null`,
+                );
                 await tx.execute(sql`update tasks set remote_id=null where id=${taskId}`);
                 await tx.execute(
                   sql`update provider_event_receipts set repair_due_at=null where task_id=${taskId} and resolution='matched'`,
@@ -17661,8 +17764,17 @@ describePostgres("account Git PAT authority races", () => {
                     });
                   }
                 };
-                // A scalar acceptance contains the route, base and replacement IDs, not a remote.
+                // Conversion may recover a task selection, not rewrite a frozen owner.
                 const [saved] = await db
+                  .select()
+                  .from(taskEffects)
+                  .where(
+                    and(
+                      eq(taskEffects.taskId, taskId),
+                      eq(taskEffects.effectKind, "conversation_branch_rollover"),
+                    ),
+                  );
+                const [unbound] = await db
                   .update(taskEffects)
                   .set({ payload: sql`payload-'pinned'` })
                   .where(
@@ -17672,7 +17784,7 @@ describePostgres("account Git PAT authority races", () => {
                     ),
                   )
                   .returning();
-                if (!saved) throw Error("Missing acceptance");
+                if (!saved || !unbound) throw Error("Missing acceptance");
                 await db.update(tasks).set({ remoteId: null }).where(eq(tasks.id, taskId));
                 const migrate = () =>
                   db.transaction((tx) =>
@@ -17700,6 +17812,12 @@ describePostgres("account Git PAT authority races", () => {
                   (
                     await writer.db.select().from(taskEffects).where(eq(taskEffects.id, saved.id))
                   )[0];
+                expect((await read())?.payload).toEqual(unbound.payload);
+                // Only the exact original acceptance may resume on access recovery.
+                await db
+                  .update(taskEffects)
+                  .set({ payload: saved.payload })
+                  .where(eq(taskEffects.id, saved.id));
                 const claim = () => claimEffects(db, { effectIds: [saved.id], limit: 1 });
                 await consumeRemoteHookChanges(writer.db, 100);
                 if (!gh) {
@@ -18034,6 +18152,7 @@ describePostgres("account Git PAT authority races", () => {
                 );
                 await clearHookWork();
                 await drainMatchedReceipts();
+                await settlePublishedDemand();
                 expect((await removal()).join(" ")).toContain("pending PR operation");
                 Object.assign(status, mergedX);
                 const cmd = {
@@ -18273,7 +18392,7 @@ describePostgres("account Git PAT authority races", () => {
                 );
                 await db
                   .update(tasks)
-                  .set({ remoteId: remote.id, baseBranch })
+                  .set({ remoteId: remote.id, baseBranch, deliveryCode: "required" })
                   .where(eq(tasks.id, survivingPush.taskId));
 
                 if (
@@ -19622,9 +19741,15 @@ describePostgres("account Git PAT authority races", () => {
             [taskId],
           );
           await db.transaction((tx) => armPrCleanup(tx, taskId));
-          expect(
-            await db.select().from(taskEffects).where(eq(taskEffects.effectKind, "pr_close")),
-          ).toHaveLength(scenario === "legacy" ? 1 : 0);
+          const closesForTask = await db
+            .select()
+            .from(taskEffects)
+            .where(eq(taskEffects.effectKind, "pr_close"));
+          if (scenario === "legacy") expect(closesForTask).toEqual([]);
+          else
+            expect(closesForTask).toMatchObject([
+              { taskId, target: "operation:" + (await journal())[0]?.id, state: "pending" },
+            ]);
           expect(posts).toBe(0);
           return;
         }
@@ -19737,7 +19862,7 @@ describePostgres("account Git PAT authority races", () => {
           await writer.query("update task_states set phase='assess' where task_id=$1", [taskId]);
           // The verified evidence transaction returns the shared operation ID.
           // Queue the reached owner behind it and ahead of artifact settlement.
-          const gate = gateBeforeCommit(reader, [], "operationId");
+          const gate = gateBeforeCommit(reader, [], "known");
           const attempt = withProviderEffectDispatch(gate.db, effect, () =>
             continuePinnedPublication(gate.db, input),
           );
@@ -20053,16 +20178,17 @@ describePostgres("account Git PAT authority races", () => {
             const locked = await lockPrTask(tx, taskId);
             if (locked) await armLatePrCleanup(tx, locked, row);
           });
-          expect(
-            await db.select().from(taskEffects).where(eq(taskEffects.effectKind, "pr_close")),
-          ).toHaveLength(0);
+          const closeEffects = await db
+            .select()
+            .from(taskEffects)
+            .where(eq(taskEffects.effectKind, "pr_close"));
+          expect(closeEffects).toMatchObject([
+            { taskId, target: "operation:" + row.id, state: "pending" },
+          ]);
+          const armed = closeEffects[0];
+          if (!armed) throw Error("Missing terminal closure");
           const close = {
-            id: await insertPendingEffect(reader, {
-              taskId,
-              lifecycleEventId,
-              kind: "pr_close",
-              target: "operation:" + row.id,
-            }),
+            id: armed.id,
             leaseToken: randomUUID(),
           };
           const [queued] = await db
@@ -20080,7 +20206,10 @@ describePostgres("account Git PAT authority races", () => {
             .returning();
           if (!queued) throw new Error("missing effect");
           const calls = vi.mocked(sendRuntimeCommand).mock.calls.length;
-          await handlePrCloseEffect(db, queued);
+          // An obsolete closure has no authority even on this exact operation.
+          expect(
+            await handlePrCloseEffect(db, { ...queued, originCycle: queued.originCycle + 1 }),
+          ).toEqual({ outcome: "succeeded" });
           expect(sendRuntimeCommand).toHaveBeenCalledTimes(calls);
           const cleanup = () =>
             withProviderEffectDispatch(db, close, () =>

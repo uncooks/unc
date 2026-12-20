@@ -76,6 +76,12 @@ const REASONLESS_DECISIONS: Record<string, string> = {
   pending: "Processing.",
 };
 export const LOOP_REASON_LABELS: Record<string, string> = {
+  tag_proof_expired: "The verification for this tag expired.",
+  tag_history_incomplete: "The forge did not return enough history to verify this tag.",
+  tag_admission_pending: "Waiting for permission to verify this tag.",
+  tag_observation_changed: "The tag changed during verification.",
+  owner_unverified: "unc could not verify the repository owner.",
+  tag_evidence_busy: "Another check is verifying this tag.",
   forge_automation_not_configured:
     "Forge automation isn't connected for this project. Connect it in Project Settings → Repository & Git.",
   no_pull_request: "No open pull or merge request was found for this branch.",

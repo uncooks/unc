@@ -164,7 +164,7 @@ const pollScreen = compiledSql(
         WHEN ${runtimeRepositoryInFlightSql(id, now, "none-leased")} THEN true`
           : sql``
       }
-      ELSE false END AS busy, ${remoteHookCandidateSql(id, now, quiet)} AS "hookCandidate"
+      ELSE false END AS busy, ${remoteHookCandidateSql(now, quiet)} AS "hookCandidate"
       FROM ${runtimes} WHERE ${runtimes.id} = ${id}`;
   },
   (variant) => variant,
@@ -190,11 +190,11 @@ function runtimeNeeded(db: AppDbOrTx, runtimeId: string, now: Date | undefined, 
     const args = now === undefined ? { runtimeId } : { runtimeId, now };
     const wake = now === undefined ? "wake" : "wake-bound";
     // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- A compiled read-only SELECT.
-    const screen = await tx.execute<{ busy: boolean | null; hookCandidate: boolean }>(
+    const screen = await tx.execute<{ busy: boolean | null; hookCandidate: boolean | null }>(
       pollScreen(tx, quiet ? "quiet" : wake, args),
     );
     const row = screen.rows[0];
-    if (!row) return quiet;
+    if (!row) return false;
     if (row.busy === true) return true;
     if (row.busy === null) {
       if (quiet) {
@@ -208,7 +208,8 @@ function runtimeNeeded(db: AppDbOrTx, runtimeId: string, now: Date | undefined, 
       }
     }
     return (
-      row.hookCandidate && remoteHookDemand(tx, runtimeId, now ?? (await taskStateDbNow(tx)), quiet)
+      row.hookCandidate === true &&
+      remoteHookDemand(tx, runtimeId, now ?? (await taskStateDbNow(tx)), quiet)
     );
   });
 }

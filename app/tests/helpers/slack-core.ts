@@ -287,7 +287,9 @@ export async function createSlackCoreHarness(
   setSlackRoutingClientFactory(() => client);
   try {
     registerSlackRoutingProvider();
-    const scaffold = options.existing?.scaffold ?? (await scaffoldTask(db, { withWorker: false }));
+    const scaffold =
+      options.existing?.scaffold ??
+      (await scaffoldTask(db, { withWorker: false, withoutCheckout: true }));
     const { runtimeId } =
       options.existing ??
       (await createTestRuntime(db, {

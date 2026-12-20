@@ -56,6 +56,17 @@ export async function readTaskBinding(
     )
     .where(and(eq(remotes.projectId, task.projectId), eq(remotes.id, task.remoteId)));
   const [remote] = lock ? await query.for("share", { of: remotes, noWait: true }) : await query;
+  return taskBindingFromRow(task, remote);
+}
+
+export function taskBindingFromRow(
+  task: TaskExecutionRepositoryInput,
+  remote:
+    | (Parameters<typeof taskRepositoryFromRemote>[1] &
+        Pick<typeof remotes.$inferSelect, "repositoryConflictRevision">)
+    | null
+    | undefined,
+) {
   if (remote?.repositoryConflictRevision === null) {
     try {
       return taskRepositoryFromRemote(task, remote);
