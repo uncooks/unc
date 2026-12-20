@@ -2190,7 +2190,7 @@ test.describe("historical branch links — desktop lifecycle", () => {
   test("[real router] with A retired and no repository left, a retained PR does not hide the branch, and its opens are denied before and after reload", async ({
     page,
   }) => {
-    const s = await scenario(page, seed);
+    const s = await coveredScenario(page, seed);
     const pushed = await s.push("none", "a");
     const pr = await s.client.e2e.injectPrArtifact.mutate({
       projectId: s.projectId,
