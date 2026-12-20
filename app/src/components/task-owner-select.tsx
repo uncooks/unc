@@ -1,9 +1,7 @@
 "use client";
 
 import { ChevronDown } from "lucide-react";
-import { useAsyncControl } from "@/hooks/use-async-control";
-import { useTaskSettingSources } from "@/hooks/use-task-setting-source";
-import type { AsyncWriteQueue } from "@/lib/async-write-queue";
+import type { AsyncState } from "@/hooks/use-async-control";
 import { orderSidebarMembers } from "@/lib/sidebar-members";
 import { cn } from "@/lib/utils";
 import { trpc } from "@/components/providers";
@@ -24,43 +22,29 @@ import {
  * nothing in a single-member account, where there is no one to hand it to.
  */
 export function TaskOwnerSelect({
-  projectId,
-  taskId,
   accountId,
   ownerId,
+  onChange,
+  asyncState,
   disabled = false,
-  queue,
 }: {
-  projectId: string;
-  taskId: string;
   accountId: string;
   ownerId: string;
+  onChange: (userId: string) => void;
+  asyncState: AsyncState;
   disabled?: boolean;
-  queue?: AsyncWriteQueue;
 }) {
   const viewerId = useViewer()?.id ?? "";
   const { data: members } = trpc.member.list.useQuery({ accountId });
-  const setOwner = trpc.task.setOwner.useMutation();
-  const settings = useTaskSettingSources(projectId, taskId);
-  const control = useAsyncControl({
-    key: `owner:${taskId}`,
-    value: ownerId,
-    queue,
-    ...settings.snapshot(() => settings.readSnapshot()?.createdBy),
-    commit: async (next) => {
-      if (disabled) throw new Error("Task owner cannot be edited");
-      await setOwner.mutateAsync({ projectId, taskId, userId: next });
-    },
-  });
   if (!members || members.length <= 1) return null;
-  const current = members.find((member) => member.userId === control.value);
+  const current = members.find((member) => member.userId === ownerId);
   const name = current?.name ?? "Unknown member";
 
   return (
     <DropdownMenu>
       <DropdownMenuTrigger
         disabled={disabled}
-        {...control.asyncProps}
+        data-async={asyncState}
         data-testid="task-setup-owner"
         aria-label={`Owner: ${name}`}
         className={cn(
@@ -74,9 +58,9 @@ export function TaskOwnerSelect({
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" minWidth="11rem" data-testid="task-setup-owner-menu">
         <DropdownMenuRadioGroup
-          value={control.value}
+          value={ownerId}
           onValueChange={(value: string) => {
-            if (!disabled && value !== control.value) void control.set(value);
+            if (!disabled && value !== ownerId) onChange(value);
           }}
         >
           {orderSidebarMembers(members, viewerId).map((member) => (

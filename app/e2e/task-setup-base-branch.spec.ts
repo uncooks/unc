@@ -33,9 +33,9 @@ import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { loginViaApi } from "./helpers/login";
 import { createTrpcClient } from "./helpers/trpc-client";
 import { gotoResolved } from "./helpers/nav";
-import { holdCacheNetwork } from "./helpers/cache-first";
+import { holdCacheNetwork, holdCacheNetworkStaged } from "./helpers/cache-first";
 import { readTaskSliceRows, readCheckpointRows } from "./helpers/client-db";
-import { gateCommandProcedure } from "./helpers/command-outbox";
+import { gateCommandFrames, gateCommandProcedure } from "./helpers/command-outbox";
 import { connectFakeRuntime, type FakeRuntime } from "./helpers/fake-runtime";
 import { branchPolicyProvider } from "./helpers/branch-policy-runtime";
 import { readGithubMints, registerGithubInstallation } from "./helpers/fake-forge-oauth";
@@ -3404,19 +3404,43 @@ test.describe("task setup: a goal's new base branch through the real router", ()
     try {
       await client.runtimePref.set.mutate({ projectId, runtimeId: dedicated.runtimeId });
       const taskId = await createCodeTask(client, target);
+      const frames = await gateCommandFrames(page);
       await openTask(page, taskId);
       const view = ui(page);
       await expect(view.rest).toHaveText("origin/main", { timeout: 20_000 });
       await expect(page.getByText("Viewer only", { exact: true })).toBeVisible();
       await typePair(page, "b", "develop");
       await expect(view.rest).toHaveText("b/develop");
-      await page.getByTestId("task-setup-owner").click();
-      await page.getByTestId(`task-setup-owner-option-${peer.userId}`).click();
-      await page.keyboard.press("Escape");
-      await expect(page.getByTestId("task-setup-owner-menu")).toBeHidden();
-      await expect(page.getByTestId("runtime-select-value")).toContainText("Branch policy runtime");
-      await expect(view.primary).toBeEnabled();
-      await view.primary.click();
+      // Go must use the write acknowledgement even when neither the card
+      // frame nor the confirming snapshot can reach the picker.
+      frames.hold();
+      const reads = await holdCacheNetworkStaged(page, {
+        stages: { snapshot: (names) => names.includes("task.snapshot") },
+        ws: false,
+      });
+      const owner = await gateCommandProcedure(page, "task.setOwner");
+      const start = await gateCommandProcedure(page, "task.startTask");
+      try {
+        await page.getByTestId("task-setup-owner").click();
+        await page.getByTestId(`task-setup-owner-option-${peer.userId}`).click();
+        await page.keyboard.press("Escape");
+        await expect(page.getByTestId("task-setup-owner-menu")).toBeHidden();
+        await expect.poll(() => owner.calls.length).toBe(1);
+        await expect(view.primary).toBeEnabled();
+        await view.primary.click();
+        owner.release();
+        await reads.stages.snapshot.started;
+        await expect.poll(() => start.calls.length, { timeout: 20_000 }).toBe(1);
+        expect(start.calls[0]?.input).toMatchObject({ taskId, runtimeId: runtime.runtimeId });
+        await expect(page.getByTestId("runtime-select-value")).toContainText(
+          "Branch policy runtime",
+        );
+      } finally {
+        await owner.dispose();
+        await start.dispose();
+        frames.release();
+        await reads.dispose();
+      }
       const spawn = await runtime.waitForCommand(
         (command): command is Extract<typeof command, { type: "SpawnAgent" }> =>
           command.type === "SpawnAgent" && command.taskId === taskId,

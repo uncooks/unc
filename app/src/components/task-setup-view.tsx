@@ -1112,29 +1112,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     [utils, projectId, taskId],
   );
 
-  // -- Runtime list ----------------------------------------------------------
   const { data: project } = trpc.project.get.useQuery({ id: projectId });
-  const { data: runtimeList } = trpc.runtime.listForProject.useQuery({ projectId });
-  // Start admits a runtime only when it is shared or assigned to the task's
-  // owner, and the list already holds only those the viewer may use. A task
-  // handed to a teammate therefore offers shared runtimes alone.
-  const ownerId = task?.createdBy ?? null;
-  const selectableRuntimes: RuntimeRow[] = useMemo(
-    () =>
-      (runtimeList ?? []).filter(
-        (runtime) =>
-          ownerId === null || runtime.assigneeUserId === null || runtime.assigneeUserId === ownerId,
-      ),
-    [runtimeList, ownerId],
-  );
-  const hasRuntimes = selectableRuntimes.length > 0;
-  // A routed child waits in setup already pinned (a goal child to its goalie's
-  // runtime): Start runs there, whatever the viewer's saved preference.
-  const pinnedRuntimeId = task?.runtimeId ?? null;
-  const pinnedRuntimeUnavailable =
-    pinnedRuntimeId !== null &&
-    runtimeList !== undefined &&
-    !selectableRuntimes.some((runtime) => runtime.id === pinnedRuntimeId);
   // A goal child inherits its goalie's local branch, which first start resolves
   // through the goal; origin has no say in it.
   const goalChild = task?.goalTaskId != null;
@@ -1417,6 +1395,18 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       parentTaskId: task.parentTaskId,
       integrationOriginChannelKey: task.integrationOriginChannelKey,
     });
+  const setOwner = trpc.task.setOwner.useMutation();
+  const ownerCtl = useAsyncControl<string | null>({
+    key: `owner:${taskId}`,
+    value: task?.createdBy ?? null,
+    queue: configQueue,
+    ...settings.snapshot(() => settings.readSnapshot()?.createdBy),
+    commit: async (userId) => {
+      if (!ownerEditable || !readiness.canEditSettings || userId === null)
+        throw new Error("Task owner cannot be edited");
+      await setOwner.mutateAsync({ ...scope, userId });
+    },
+  });
   const identityEditable = ownerEditable && task.hasCodeTarget !== true;
   const codeUnavailable =
     converted && repository.confirmed ? codeUnavailableReason(converted) : null;
@@ -2256,6 +2246,27 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       return { ...current, prefs: typeof next === "function" ? next(current.prefs) : next };
     });
   };
+  // The list is viewer-scoped. Filter it for the acknowledged owner as
+  // well: the write can settle before the updated task card arrives.
+  const { data: runtimeList } = trpc.runtime.listForProject.useQuery({ projectId });
+  const ownerId = ownerCtl.getAcknowledged();
+  const selectableRuntimes: RuntimeRow[] = useMemo(
+    () =>
+      (runtimeList ?? []).filter(
+        (runtime) =>
+          ownerId === null || runtime.assigneeUserId === null || runtime.assigneeUserId === ownerId,
+      ),
+    [runtimeList, ownerId],
+  );
+  const hasRuntimes = selectableRuntimes.length > 0;
+  // A routed child waits in setup already pinned (a goal child to its goalie's
+  // runtime): Start runs there, whatever the viewer's saved preference.
+  const pinnedRuntimeId = task?.runtimeId ?? null;
+  const pinnedRuntimeUnavailable =
+    pinnedRuntimeId !== null &&
+    runtimeList !== undefined &&
+    !selectableRuntimes.some((runtime) => runtime.id === pinnedRuntimeId);
+
   // A saved preference the owner cannot run on falls back to the first offer.
   const prefRuntimeId =
     prefs.runtimeId != null &&
@@ -2968,6 +2979,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     workflowFailed:
       workflowQuery.isError || (workflowId !== null && workflowQuery.isSuccess && !taskWorkflow),
     identityCtl,
+    ownerReady: () => ownerId === ownerCtl.getAcknowledged(),
     renderedBranchVersion,
     flushEdits,
     repositoryGate,
@@ -3060,6 +3072,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
         }
         if (
           !current.prefsReady ||
+          !current.ownerReady() ||
           current.renderedBranchVersion !== branchVersion.current ||
           current.workflowId !== current.identityCtl.getAcknowledged().workflowId
         ) {
@@ -3089,7 +3102,7 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
         if (gate === "restart" || generation !== configGeneration.current()) continue;
         // The editors stay editable while the gate waits: text typed
         // meanwhile is written and checked again before the start.
-        if (barrier.current.flushEdits()) continue;
+        if (!barrier.current.ownerReady() || barrier.current.flushEdits()) continue;
         if (!barrier.current.enqueue(gate)) continue;
         return;
       }
@@ -3215,12 +3228,11 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
               <div className={cn("flex shrink-0 items-center gap-0.5", PICKER_EDGE_END)}>
                 {ownerEditable && project && (
                   <TaskOwnerSelect
-                    projectId={projectId}
-                    taskId={taskId}
                     accountId={project.accountId}
-                    ownerId={task.createdBy}
+                    ownerId={ownerCtl.value ?? task.createdBy}
+                    onChange={(userId) => void ownerCtl.set(userId)}
+                    asyncState={ownerCtl.state}
                     disabled={!readiness.canEditSettings}
-                    queue={configQueue}
                   />
                 )}
                 {hasBothBriefAndDetails && (

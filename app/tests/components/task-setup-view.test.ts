@@ -1520,6 +1520,32 @@ describe("Execution pickers", () => {
     );
   });
 
+  it("waits for the runtime render matching the acknowledged owner before Go", async () => {
+    runtimes = [
+      { ...runtime, assigneeUserId: "u-viewer" },
+      { ...runtime, id: "shared" },
+    ];
+    const write = Promise.withResolvers<undefined>();
+    fakes.setOwner.mockReturnValueOnce(write.promise);
+    const ui = mountedSetup();
+    ui.find(({ type }) => type === TaskOwnerSelect).props.onChange?.("u-peer");
+    ui.go();
+    await ui.advance();
+    expect(fakes.setOwner).toHaveBeenCalledExactlyOnceWith({ ...scope, userId: "u-peer" });
+    expect(fakes.enqueue).not.toHaveBeenCalled();
+
+    // Let the queue settle without publishing another render to the barrier.
+    write.resolve(undefined);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fakes.enqueue).not.toHaveBeenCalled();
+    await ui.advance();
+    expect(fakes.enqueue).toHaveBeenCalledExactlyOnceWith(
+      "startTask",
+      expect.objectContaining({ runtimeId: "shared" }),
+      "Starting…",
+    );
+  });
+
   it("explains a runtime pin the viewer cannot use and refuses Go", () => {
     task = { ...task, runtimeId: "elsewhere" };
     const ui = mountedSetup();
@@ -6242,8 +6268,6 @@ describe("task owner picker", () => {
   it("sits in the meta row of a top-level setup task, not on a goal child", () => {
     const owner = mountedSetup().find(({ type }) => type === TaskOwnerSelect).props;
     expect(owner).toMatchObject({
-      projectId: scope.projectId,
-      taskId: scope.taskId,
       accountId: "account",
       ownerId: "u-viewer",
       disabled: false,
@@ -6257,8 +6281,8 @@ describe("task owner picker", () => {
 
   it("lists the viewer first, then teammates, and renders nothing alone in an account", async () => {
     const frame = harness.mount();
-    const props = { ...scope, accountId: "account", ownerId: "u-viewer" };
-    const render = () => frame(() => TaskOwnerSelect(props));
+    const owner = mountedSetup().find(({ type }) => type === TaskOwnerSelect);
+    const render = () => frame(() => callChild(owner));
     const nodes = jsxNodes<{
       "data-testid"?: string;
       "aria-label"?: string;
@@ -6283,6 +6307,6 @@ describe("task owner picker", () => {
     });
 
     accountMembers = [viewerMember];
-    expect(harness.mount()(() => TaskOwnerSelect(props))).toBeNull();
+    expect(harness.mount()(() => callChild(owner))).toBeNull();
   });
 });
