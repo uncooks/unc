@@ -53,9 +53,11 @@ import {
   type RemoteHookTarget,
 } from "./remote-hook-contracts";
 import { retainPatHook } from "./remote-hook-jobs";
-import { UPGRADE_RETRY_MS } from "./webhook-registration";
-import { WEBHOOK_EVENTS_VERSION } from "./webhook-setup";
-import { classifyWebhookSetupFailure } from "./webhook-setup-failure";
+import {
+  UPGRADE_RETRY_MS,
+  WEBHOOK_EVENTS_VERSION,
+  classifyWebhookSetupFailure,
+} from "./hook-policy";
 
 type Remote = typeof remotes.$inferSelect;
 type Attempt = typeof attempts.$inferSelect;

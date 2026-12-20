@@ -78,9 +78,9 @@ export interface RemoteHookCleanupAdmission {
 }
 
 export interface RemoteHookHardDeletion {
-  deletionClaim?: string;
-  prefix?: (tx: Tx) => Promise<void>;
-  drain?: () => Promise<void>;
+  deletionClaim: string;
+  prefix: (tx: Tx) => Promise<void>;
+  drain: () => Promise<void>;
   teardownForDeletion(
     db: AppDb,
     input: DeletionScope,
@@ -1713,7 +1713,7 @@ export function createRemoteHookCleanup(deps: {
   };
 }
 
-/** Final cascade recheck under the deletion graph's project locks; guard holds without activation. */
+/** Final remote custody recheck under the deletion graph's project locks. */
 export async function remoteHooksSettledForDeletion(
   tx: Tx,
   projectIds: readonly string[],
@@ -1771,16 +1771,12 @@ export async function remoteHooksSettledForDeletion(
 }
 
 // A positive receipt may precede adoption. Retain it until teardown consumes
-// the installed generation or the migrated scalar pointer disappears.
-export const freeOfInstalledPointer = sql`not exists (select from projects p
-  where p.id=${cleanups.remoteProjectId} and p.account_id=${cleanups.accountId}
-    and p.webhook_id=${cleanups.hookId} and ${cleanups.installedGeneration} is not null
-    and ${cleanups.outcome}='deleted')
-  and not exists (select from project_git_remotes r
-    where r.id=${cleanups.remoteId} and r.project_id=${cleanups.remoteProjectId}
-      and r.account_id=${cleanups.accountId} and r.webhook_id=${cleanups.hookId}
-      and r.webhook_installed_generation=${cleanups.installedGeneration}
-      and ${cleanups.outcome}='deleted')`;
+// that exact installed generation.
+export const freeOfInstalledPointer = sql`not exists (select from project_git_remotes r
+  where r.id=${cleanups.remoteId} and r.project_id=${cleanups.remoteProjectId}
+    and r.account_id=${cleanups.accountId} and r.webhook_id=${cleanups.hookId}
+    and r.webhook_installed_generation=${cleanups.installedGeneration}
+    and ${cleanups.outcome}='deleted')`;
 
 /** Only settled history expires. Unresolved evidence remains an owner. */
 export async function expireRemoteHookCleanup(

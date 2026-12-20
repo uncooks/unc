@@ -204,7 +204,7 @@ test.describe("Goals B5 — goal UI", () => {
 
     // A repo-less goal still presents operational progress and child state,
     // but must not imply that a Git base branch exists or can be amended.
-    const repoLessProject = await client.project.createForAccount.mutate({
+    const repoLessProject = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `goalui-repoless-${uniqueSuffix()}`,
     });
@@ -674,11 +674,11 @@ test.describe("Goals B5 — goal UI", () => {
     const origin = projectBaseURL();
     await loginViaApi(page, { email: seed.email, password: seed.password });
 
-    const hub = await client.project.createForAccount.mutate({
+    const hub = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `collab-hub-${uniqueSuffix()}`,
     });
-    const linked = await client.project.createForAccount.mutate({
+    const linked = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       // A long, valid slug, for the narrow-row checks below.
       slug: `product-platform-release-automation-service-${uniqueSuffix()}`,
@@ -989,7 +989,7 @@ test.describe("Goals B5 — goal UI", () => {
 
   test("Quick Create waits for the current default without losing the brief", async ({ page }) => {
     await loginViaApi(page, { email: seed.email, password: seed.password });
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: "defaults-" + uniqueSuffix(),
     });
@@ -1085,7 +1085,7 @@ test.describe("Goals B5 — goal UI", () => {
     await loginViaApi(page, { email: seed.email, password: seed.password });
     const [hub, linked] = await Promise.all(
       ["setup-hub", "setup-linked"].map((prefix) =>
-        client.project.createForAccount.mutate({
+        client.projectRemotes.createForAccount.mutate({
           accountId: seed.organizationId,
           slug: `${prefix}-${uniqueSuffix()}`,
         }),

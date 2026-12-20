@@ -178,7 +178,6 @@ async function verifyRepository(
       provider: repo.gitProvider,
       repoUrl: repo.repoUrl,
       envelope: input.token.envelope,
-      actor: null,
       setupActor: input.setupActor,
     });
     const read = () => provider.verifyGitPatRepository(expectedRepositoryId);

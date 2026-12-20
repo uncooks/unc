@@ -1567,7 +1567,7 @@ test("shared Markdown renders without access to the private manager task", async
       taskId: null,
       isDraft: false,
     });
-    const other = await client.project.createForAccount.mutate({
+    const other = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: "other-" + uniqueSuffix(),
     });
@@ -1876,10 +1876,6 @@ test("converted coordinator badge follows a fresh pinned fetch on runtime reconn
   page,
   request,
 }) => {
-  test.skip(
-    process.env.UNC_TASK_REPOSITORY_EXECUTION !== "1",
-    "Requires the isolated pinned execution lane",
-  );
   const s = await coveredScenario(page, await seedUser(request, "badge"));
   const { client, projectId, taskId } = s;
   let runtime = s.runtime;

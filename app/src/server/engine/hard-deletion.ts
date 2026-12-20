@@ -6,7 +6,6 @@ import { wakeDetachedParentDocumentApplications } from "@/server/engine/results/
 import { asError } from "@/server/tracing";
 import { TRPCError } from "@trpc/server";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
-import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import {
@@ -67,7 +66,6 @@ import {
   CleanupAuthorityLostError,
   WorktreeCleanupPendingError,
 } from "@/server/engine/worktree-cleanup";
-import { invalidateAgentExecutionTargets } from "@/server/engine/agent-execution-repo";
 import {
   CanvasCleanupError,
   cleanupProjectCanvasMirrors,
@@ -103,18 +101,11 @@ import {
 import { publicErrorMessage } from "@/server/public-error";
 import { describeDbError } from "@/server/db/error";
 import { LockContentionBusyError } from "@/server/db/lock-contention-busy";
-import {
-  HookTeardownPending,
-  projectHooksSettledForDeletion,
-  teardownProjectHooksForDeletion,
-} from "@/server/git/hook-cleanup";
-import {
-  remoteHooksSettledForDeletion,
-  type RemoteHookHardDeletion,
-} from "@/server/git/remote-hook-cleanup";
+import { HookTeardownPending } from "@/server/git/errors";
+import type { RemoteHookHardDeletion } from "@/server/git/remote-hook-cleanup";
 import type { Tx } from "@/server/task-state/tx";
 import type { DueWorkJob, DueWorkOutcome } from "@/server/scheduler/due-work";
-import { claimDueRows, completeDueRow, defineDueClaim } from "@/server/scheduler/due-work";
+import { claimDueRows, defineDueClaim } from "@/server/scheduler/due-work";
 
 class AccountRuntimeInventoryChanged extends Error {
   readonly code = "40001";
@@ -423,10 +414,10 @@ async function memberIds(db: AppDb | Tx, accountId: string): Promise<string[]> {
 async function runPipeline(
   db: AppDb,
   input: HardDeletionInput,
-  claimed = false,
-  remoteHooks?: RemoteHookHardDeletion,
+  claimed: boolean,
+  remoteHooks: RemoteHookHardDeletion,
 ): Promise<void> {
-  await remoteHooks?.drain?.();
+  await remoteHooks.drain();
   if (input.target.kind === "project")
     await runProjectDeletion(db, { ...input, ...input.target, claimed, remoteHooks });
   else {
@@ -460,9 +451,9 @@ async function publishDeletionListChanged(db: AppDb, target: HardDeletionInput["
 export async function deleteOrAcceptHardDeletion(
   db: AppDb,
   input: HardDeletionInput,
-  remoteHooks?: RemoteHookHardDeletion,
+  remoteHooks: RemoteHookHardDeletion,
 ): Promise<HardDeletionResult> {
-  const accepted = await requestHardDeletion(db, input, remoteHooks?.deletionClaim);
+  const accepted = await requestHardDeletion(db, input, remoteHooks.deletionClaim);
   if (accepted.waitingUntil) {
     // The committed deletion clock already hides the target from `project.list`;
     // the attempt that would announce it waits out the backoff.
@@ -470,19 +461,15 @@ export async function deleteOrAcceptHardDeletion(
     return { status: "deleting" };
   }
   try {
-    if (remoteHooks?.deletionClaim && input.target.kind === "project")
+    if (input.target.kind === "project")
       await publishProjectListChanged(db, input.target.accountId, input.target.projectId);
     await runPipeline(db, accepted, false, remoteHooks);
   } catch (error) {
-    const disposition = classifyHardDeletionError(asError(error), !!remoteHooks?.deletionClaim);
-    const applied = await markRequest(
-      db,
-      requestId(input.target),
-      disposition,
-      remoteHooks?.deletionClaim
-        ? { token: remoteHooks.deletionClaim, target: input.target }
-        : undefined,
-    );
+    const disposition = classifyHardDeletionError(asError(error), true);
+    const applied = await markRequest(db, requestId(input.target), disposition, {
+      token: remoteHooks.deletionClaim,
+      target: input.target,
+    });
     await publishDeletionListChanged(db, input.target);
     if (!applied || disposition.kind === "deferred") return { status: "deleting" };
     if (disposition.reason !== "failed")
@@ -523,35 +510,19 @@ function inputOf(row: HardDeletionRequestRow): HardDeletionInput {
 export async function completeHardDeletionRequest(
   db: AppDb,
   row: HardDeletionRequestRow,
-  remoteHooks?: RemoteHookHardDeletion,
+  remoteHooks: RemoteHookHardDeletion,
 ): Promise<DueWorkOutcome> {
   const input = inputOf(row);
   try {
     await runPipeline(db, input, true, remoteHooks);
   } catch (caught) {
-    const error = asError(caught);
-    const disposition = classifyHardDeletionError(error, !!remoteHooks?.deletionClaim);
-    if (remoteHooks?.deletionClaim) {
-      await markRequest(db, row.id, disposition, {
-        token: remoteHooks.deletionClaim,
-        target: input.target,
-      });
-      await publishDeletionListChanged(db, input.target);
-      return { next: null };
-    }
-    if (disposition.kind === "blocked" && disposition.reason !== "failed") {
-      await markRequest(db, row.id, disposition);
-      await publishDeletionListChanged(db, input.target);
-      return { next: null };
-    }
-    if (disposition.kind === "deferred" && disposition.notBefore) {
-      await markRequest(db, row.id, disposition);
-      return { next: disposition.notBefore, preserveRetry: true };
-    }
-    return {
-      retryable: disposition.message,
-      error,
-    };
+    const disposition = classifyHardDeletionError(asError(caught), true);
+    await markRequest(db, row.id, disposition, {
+      token: remoteHooks.deletionClaim,
+      target: input.target,
+    });
+    await publishDeletionListChanged(db, input.target);
+    return { next: null };
   }
   if (input.target.kind === "project") await publishDeletionListChanged(db, input.target);
   return { next: null };
@@ -559,8 +530,7 @@ export async function completeHardDeletionRequest(
 
 export function createHardDeletionCompletionJob(
   db: AppDb,
-  remoteHooks?: RemoteHookHardDeletion,
-  bind?: (row: HardDeletionRequestRow) => RemoteHookHardDeletion,
+  bind: (row: HardDeletionRequestRow) => RemoteHookHardDeletion,
 ) {
   const defineClaim = (target?: HardDeletionTarget) =>
     defineDueClaim({
@@ -568,8 +538,7 @@ export function createHardDeletionCompletionJob(
       name: "hard-deletion-completion",
       extraPredicate: and(
         isNull(hardDeletionRequests.blockedReason),
-        bind &&
-          sql`(${hardDeletionRequests.kind}='account' OR NOT EXISTS (SELECT FROM accounts a WHERE a.id=${hardDeletionRequests.accountId} and a.deletion_started_at is not null))`,
+        sql`(${hardDeletionRequests.kind}='account' OR NOT EXISTS (SELECT FROM accounts a WHERE a.id=${hardDeletionRequests.accountId} and a.deletion_started_at is not null))`,
         target && eq(hardDeletionRequests.accountId, target.accountId),
         target && eq(hardDeletionRequests.kind, target.kind),
         target &&
@@ -596,16 +565,9 @@ export function createHardDeletionCompletionJob(
           leaseMs: COMPLETION_LEASE_MS,
         })
       ).map((row) => ({ row, now })),
-    run: ({ row }) => completeHardDeletionRequest(db, row, bind ? bind(row) : remoteHooks),
-    complete: async ({ row, now }, outcome) => {
-      if (bind) return;
-      await completeDueRow(db, {
-        ...hardDeletionRequestColumns,
-        id: row.id,
-        token: row.claimToken ?? randomUUID(),
-        now,
-        outcome,
-      });
+    run: ({ row }) => completeHardDeletionRequest(db, row, bind(row)),
+    async complete() {
+      // The authorized request owner settles the claim in its pipeline.
     },
   } satisfies DueWorkJob<{ row: HardDeletionRequestRow; now?: Date }>;
 }
@@ -845,32 +807,19 @@ export async function settleExactTaskDeletion(
  * and worktree cleanup before it.
  */
 
-export async function deleteProjectRows(
+async function deleteProjectRows(
   db: AppDb,
   input: Readonly<{ accountId: string; projectId: string }>,
-  remoteHooks?: RemoteHookHardDeletion,
+  remoteHooks: RemoteHookHardDeletion,
 ): Promise<void> {
   await startProjectHardDeletion(db, [input.projectId]);
   await runProjectDeletionTransaction(() => deleteProjectRowsOnce(db, input, remoteHooks));
 }
 
-/** The chosen hook consumer must own both the teardown and the final cascade check. */
-async function deletionHooksSettled(
-  tx: Tx,
-  projectIds: readonly string[],
-  remoteHooks?: RemoteHookHardDeletion,
-) {
-  if (remoteHooks) return remoteHooks.settledForDeletion(tx, projectIds);
-  return (
-    (await projectHooksSettledForDeletion(tx, projectIds)) &&
-    (await remoteHooksSettledForDeletion(tx, projectIds))
-  );
-}
-
 async function deleteProjectRowsOnce(
   db: AppDb,
   input: Readonly<{ accountId: string; projectId: string }>,
-  remoteHooks?: RemoteHookHardDeletion,
+  remoteHooks: RemoteHookHardDeletion,
 ): Promise<void> {
   const settled = await withNotificationPublicationTransaction(db, async (tx) => {
     const projectIds = [input.projectId];
@@ -878,7 +827,7 @@ async function deleteProjectRowsOnce(
     await prepareHardDelete(tx, {
       taskIds: [],
       projectIds,
-      afterCanvasLocks: remoteHooks?.prefix,
+      afterCanvasLocks: remoteHooks.prefix,
       authorityProjectIds: release.projectIds,
     });
     await prelockProjectHandoffDeletion(tx, input.projectId);
@@ -890,7 +839,7 @@ async function deleteProjectRowsOnce(
           throw new HardDeletePreparationChanged();
         const settled = await settleProjectHandoffDeletion(tx, input.accountId, input.projectId);
         if (settled.status === "deferred") return settled;
-        if (!(await deletionHooksSettled(tx, projectIds, remoteHooks)))
+        if (!(await remoteHooks.settledForDeletion(tx, projectIds)))
           return { status: "deferred", reason: "cleanup_unavailable" } as const;
         await detachDeletedResultReviewActors(tx, { projectIds });
         return settled;
@@ -931,7 +880,7 @@ async function deleteProjectRowsOnce(
 
 type PipelineInput = Omit<HardDeletionInput, "target"> & {
   claimed: boolean;
-  remoteHooks?: RemoteHookHardDeletion;
+  remoteHooks: RemoteHookHardDeletion;
 };
 
 /**
@@ -942,19 +891,17 @@ async function teardownProjectHooks(
   db: AppDb,
   input: { accountId: string; requestId: string },
   projectIds: readonly string[],
-  remoteHooks?: RemoteHookHardDeletion,
+  remoteHooks: RemoteHookHardDeletion,
 ): Promise<void> {
   let settled = true;
   let waitAll = false;
   let notBefore: Date | null = null;
   for (const projectId of projectIds) {
-    const state = remoteHooks
-      ? await remoteHooks.teardownForDeletion(db, {
-          ...input,
-          projectId,
-          deletionClaim: remoteHooks.deletionClaim,
-        })
-      : await teardownProjectHooksForDeletion(db, { ...input, projectId });
+    const state = await remoteHooks.teardownForDeletion(db, {
+      ...input,
+      projectId,
+      deletionClaim: remoteHooks.deletionClaim,
+    });
     if (state.settled) continue;
     settled = false;
     if (!state.notBefore) waitAll = true;
@@ -969,7 +916,7 @@ async function runProjectDeletion(
   input: PipelineInput & { accountId: string; projectId: string },
 ): Promise<void> {
   const [project] = await db
-    .select({ repoUrl: projects.repoUrl })
+    .select({ id: projects.id })
     .from(projects)
     .where(and(eq(projects.id, input.projectId), eq(projects.accountId, input.accountId)))
     .limit(1);
@@ -980,8 +927,7 @@ async function runProjectDeletion(
     await startProjectHardDeletion(db, [input.projectId]);
     // The committed access fence already drops the project from `project.list`;
     // clients must hear it before cleanup, or a mounted sidebar keeps reading it.
-    if (!input.remoteHooks?.deletionClaim || input.claimed)
-      await publishProjectListChanged(db, input.accountId, input.projectId);
+    if (input.claimed) await publishProjectListChanged(db, input.accountId, input.projectId);
     cardDeletionToken = await beginResultCardDeletion(db, [input.projectId], {
       takeOver: input.claimed,
     });
@@ -1016,21 +962,12 @@ async function runProjectDeletion(
     // cannot be drained is a defect, and deletion fails closed rather
     // than inventing a failure mode that cannot occur.
     await drainSlackProjectBindingsForDeletion(db, input.projectId, new Date());
-    if (!input.remoteHooks?.deletionClaim)
-      await invalidateAgentExecutionTargets(db, {
-        executionProjectId: input.projectId,
-        scalarDeletion: true,
-      });
     // Keep the owning rows until runtime cleanup has settled; an unavailable
     // runtime does not authorize the tenant cascade.
-    await cleanupProjectWorktrees(
-      db,
-      input.projectId,
-      project.repoUrl,
-      input.remoteHooks?.deletionClaim
-        ? { requestId: input.projectId, token: input.remoteHooks.deletionClaim }
-        : undefined,
-    );
+    await cleanupProjectWorktrees(db, input.projectId, {
+      requestId: input.projectId,
+      token: input.remoteHooks.deletionClaim,
+    });
     await deleteProjectRows(
       db,
       { accountId: input.accountId, projectId: input.projectId },
@@ -1071,7 +1008,7 @@ async function runAccountDeletion(
 
   // Keep runtime connections and ownership rows intact through reclamation.
   const projectsToReclaim = await db
-    .select({ id: projects.id, repoUrl: projects.repoUrl })
+    .select({ id: projects.id })
     .from(projects)
     .where(eq(projects.accountId, input.accountId));
   const abandoned: (CanvasAbandonment & { projectId: string })[] = [];
@@ -1114,14 +1051,10 @@ async function runAccountDeletion(
     for (const project of projectsToReclaim) {
       await drainSlackProjectBindingsForDeletion(db, project.id, new Date());
       try {
-        await cleanupProjectWorktrees(
-          db,
-          project.id,
-          project.repoUrl,
-          input.remoteHooks?.deletionClaim
-            ? { requestId: input.accountId, token: input.remoteHooks.deletionClaim }
-            : undefined,
-        );
+        await cleanupProjectWorktrees(db, project.id, {
+          requestId: input.accountId,
+          token: input.remoteHooks.deletionClaim,
+        });
       } catch (error) {
         if (
           !(error instanceof WorktreeCleanupPendingError) ||
@@ -1168,7 +1101,7 @@ async function runAccountDeletion(
           taskIds: [],
           projectIds,
           accountIds: [input.accountId],
-          afterCanvasLocks: input.remoteHooks?.prefix,
+          afterCanvasLocks: input.remoteHooks.prefix,
           authorityProjectIds: release.projectIds,
         });
         for (const projectId of projectIds) await prelockProjectHandoffDeletion(tx, projectId);
@@ -1218,7 +1151,7 @@ async function runAccountDeletion(
                   : publication.mutate(ownerTx, taskId, run),
             });
             await armStrandedRepairForRuntimes(tx, runtimeIds);
-            if (!(await deletionHooksSettled(tx, projectIds, input.remoteHooks)))
+            if (!(await input.remoteHooks.settledForDeletion(tx, projectIds)))
               return { status: "deferred", reason: "cleanup_unavailable" } as const;
             await detachDeletedResultReviewActors(tx, { projectIds });
             return settled;

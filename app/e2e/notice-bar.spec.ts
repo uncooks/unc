@@ -28,11 +28,11 @@ test("lists project git email overrides by organization and persists an edit", a
   const second = await client.account.create.mutate({ slug: secondarySlug });
   const hostSlug = `host-${suffix}`;
   const foreignSlug = `shared-${suffix}`;
-  const host = await client.project.createForAccount.mutate({
+  const host = await client.projectRemotes.createForAccount.mutate({
     accountId: seed.organizationId,
     slug: hostSlug,
   });
-  const foreign = await client.project.createForAccount.mutate({
+  const foreign = await client.projectRemotes.createForAccount.mutate({
     accountId: second.id,
     slug: foreignSlug,
   });
@@ -265,7 +265,7 @@ test("Provider delivery warnings are account-scoped, user-dismissed and episode-
     await loginViaApi(otherPage, other);
     const otherClient = await clientFor(otherPage);
     const tasksFor = async (api: typeof client, accountId: string, suffix: string) => {
-      const project = await api.project.createForAccount.mutate({
+      const project = await api.projectRemotes.createForAccount.mutate({
         accountId,
         slug: `provider-${suffix}-${unique}`,
       });
@@ -376,7 +376,7 @@ test("external failure notices cap at three and admin Retry clears a group", asy
     .map((cookie) => `${cookie.name}=${cookie.value}`)
     .join("; ");
   const client = createTrpcClient(baseURL ?? "http://localhost:3000", cookies);
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: seed.organizationId,
     slug: `provider-${unique}`,
   });
@@ -422,7 +422,7 @@ test("external failure task notices are participant-only for non-admin members",
     .map((cookie) => `${cookie.name}=${cookie.value}`)
     .join("; ");
   const client = createTrpcClient(baseURL ?? "http://localhost:3000", cookies);
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: seed.organizationId,
     slug: `audience-${unique}`,
   });

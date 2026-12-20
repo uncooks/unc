@@ -201,15 +201,6 @@ async function signedInClient(page: Page): Promise<TrpcClient> {
   return createTrpcClient(appBaseURL(), cookies.map((c) => `${c.name}=${c.value}`).join("; "));
 }
 
-/** Nothing here means anything unless the real router serves remotes and removal. */
-async function requireServedRemotes(client: TrpcClient): Promise<void> {
-  const surfaces = await client.remoteCutover.surfaces.query(undefined, deadline());
-  if (Object.values(surfaces).some((served) => !served))
-    throw new Error(
-      `This spec needs the projectRemotes router served with removal, but remoteCutover.surfaces reported ${JSON.stringify(surfaces)}.`,
-    );
-}
-
 interface SentRequest {
   url: string;
   body: string;
@@ -581,7 +572,6 @@ test(`first-run ${variant} completes once`, async ({ page, request }) => {
   await expect(page.getByRole("heading", { name: "Create a runtime" })).toBeVisible();
 
   const client = await signedInClient(page);
-  await requireServedRemotes(client);
   const accountId = (await client.bootstrap.status.query(undefined, deadline())).progress
     ?.accountId;
   if (!accountId) throw new Error("Onboarding created no organization");
@@ -1102,11 +1092,6 @@ test("edit branch, remove the last remote and create with All coverage", async (
   await signInThroughForm(page, { email: E2E_INSTANCE_ADMIN_EMAIL, password: PASSWORD });
   await page.waitForURL(/\/home$/);
   const client = await signedInClient(page);
-  const surfaces = await client.remoteCutover.surfaces.query(undefined, deadline());
-  if (!surfaces.branchEditing)
-    throw new Error(
-      `updateBranch is not served: remoteCutover.surfaces reported ${JSON.stringify(surfaces)}.`,
-    );
   const owner = { accountId, projectId: grantedProject };
   const before = await client.projectRemotes.get.query(owner, deadline());
 

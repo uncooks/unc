@@ -107,7 +107,7 @@ test.describe("plan verdict freshness", () => {
     const cookies = await page.context().cookies();
     client = createTrpcClient(baseURL(), cookies.map((c) => `${c.name}=${c.value}`).join("; "));
     const unique = suffix();
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `plan-fresh-${unique}`,
     });
