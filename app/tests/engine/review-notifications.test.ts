@@ -981,23 +981,54 @@ describe("review-notify", () => {
   });
 });
 
-it("preserves repo-less green readiness and the empty-inventory grace", async () => {
+it("keeps the repo-less review grace but requires covered inventory for a pinned code task", async () => {
   const { db, pglite } = await createTestDatabase();
   try {
-    const task = await scaffoldTask(db, { withWorker: false });
-    await db.update(projects).set({ repoUrl: null }).where(eq(projects.id, task.projectId));
-    const { readAuthoritativeCiReadiness } =
+    const scratch = await scaffoldTask(db, { withWorker: false, repository: false });
+    const code = await scaffoldTask(db, {
+      withWorker: false,
+      repository: {
+        repoUrl: "https://github.com/o/r",
+        defaultBranch: "main",
+        forgeRepoId: "123",
+      },
+    });
+    const { readRemoteAuthoritativeCiReadiness: ready } =
       await import("@/server/integrations/forge/ci-readiness");
     const now = new Date();
-    expect(
-      await readAuthoritativeCiReadiness(db, task.taskId, { ci_test: "success" }, now, now),
-    ).toBe(true);
-    expect(await readAuthoritativeCiReadiness(db, task.taskId, {}, now, now)).toBe(false);
     const afterGrace = new Date(now.getTime() + REVIEW_RELEASE_GRACE_MS);
-    expect(await readAuthoritativeCiReadiness(db, task.taskId, {}, now, afterGrace)).toBe(true);
+
+    expect(await ready(db, scratch.taskId, { ci_test: "success" }, now, now)).toBe(true);
+    expect(await ready(db, scratch.taskId, {}, now, now)).toBe(false);
+    expect(await ready(db, scratch.taskId, {}, now, afterGrace)).toBe(true);
+    expect(await ready(db, scratch.taskId, { ci_test: "failure" }, now, afterGrace)).toBe(false);
+
+    const refData = {
+      headSha: "a".repeat(40),
+      ci_test: "success",
+      repository: { provider: "github", host: "github.com", forgeRepoId: "123" },
+    };
+    expect(await ready(db, code.taskId, refData, now, afterGrace)).toBe(false);
+    const sampled = await seedVerifiedCi(db, code.taskId, refData);
+    expect(await ready(db, code.taskId, sampled, now, now)).toBe(true);
     expect(
-      await readAuthoritativeCiReadiness(db, task.taskId, { ci_test: "failure" }, now, afterGrace),
+      await ready(
+        db,
+        code.taskId,
+        {
+          ...sampled,
+          repository: { ...refData.repository, forgeRepoId: "999" },
+        },
+        now,
+        afterGrace,
+      ),
     ).toBe(false);
+
+    await db
+      .update(tasks)
+      .set({ remoteId: null, baseBranch: null })
+      .where(eq(tasks.id, code.taskId));
+    expect(await ready(db, code.taskId, sampled, now, afterGrace)).toBe(false);
   } finally {
     await destroyTestDatabase(pglite);
   }
