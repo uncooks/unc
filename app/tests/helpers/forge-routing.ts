@@ -336,11 +336,14 @@ export async function seedForgeTaskContinuation(
     workflowId: string;
     userId: string;
     number: number;
-    frozen: ForgeFrozenAuthority;
+    frozen:
+      | ForgeFrozenAuthority
+      | import("@/server/integrations/forge/contracts").ForgeRemoteAuthority;
+    remoteId?: string;
     kind?: "issue" | "pr";
   },
 ) {
-  await configureForgeAutomationFixture(db, input);
+  const current = await configureForgeAutomationFixture(db, input);
   const { randomUUID } = await import("node:crypto");
   const { projectLoops, projectLoopRevisions, taskChannels, taskSubscriptions, workflows } =
     await import("@/server/db/schema");
@@ -348,8 +351,12 @@ export async function seedForgeTaskContinuation(
   ensureRoutingProviders();
   const { channelLogicalKey } = await import("@/server/integrations/routing/channel-identity");
   const { scopedKey } = await import("@/server/integrations/routing/registry");
-  const { forgeCoordinatesSchema, forgeConnectionKey, forgeConversationKey } =
-    await import("@/server/integrations/forge/contracts");
+  const {
+    forgeCoordinatesSchema,
+    forgeRemoteCoordinatesSchema,
+    forgeConnectionKey,
+    forgeConversationKey,
+  } = await import("@/server/integrations/forge/contracts");
   const { eq } = await import("drizzle-orm");
   const { resolveTaskKindForWorkflow } = await import("@/server/engine/workflow-kind");
   const [workflow] = await db.select().from(workflows).where(eq(workflows.id, input.workflowId));
@@ -357,16 +364,19 @@ export async function seedForgeTaskContinuation(
   const workflowKind = resolveTaskKindForWorkflow(workflow);
   if (workflowKind === "goal" || workflowKind === "manager")
     throw new Error("Forge continuation requires a regular or collab workflow");
-  const provider = input.frozen.provider;
-  const connectionKey = forgeConnectionKey(provider, input.frozen.config);
+  const authority = "anchor" in input.frozen ? current : input.frozen;
+  const provider = authority.provider;
+  const connectionKey = forgeConnectionKey(provider, authority.config);
   const kind = input.kind ?? "pr";
   const channelKind = kind === "pr" ? "pr_comment" : "issue_comment";
-  const coordinates = forgeCoordinatesSchema.parse({
+  const coordinates = (
+    "anchor" in authority ? forgeRemoteCoordinatesSchema : forgeCoordinatesSchema
+  ).parse({
     connectionKey,
-    authority: input.frozen,
-    host: input.frozen.repository.host,
-    repoId: input.frozen.repository.id,
-    repoPath: input.frozen.repository.fullPath,
+    authority,
+    host: authority.repository.host,
+    repoId: authority.repository.id,
+    repoPath: authority.repository.fullPath,
     targetKind: kind,
     number: input.number,
     confidential: false,
@@ -462,7 +472,7 @@ export async function seedForgeTaskContinuation(
       "conversation",
       channelKind,
     ),
-    key: forgeConversationKey(input.frozen.repository, { kind, number: input.number }),
+    key: forgeConversationKey(authority.repository, { kind, number: input.number }),
     channelId,
     acceptance: { eventTypes: [type] },
   });
