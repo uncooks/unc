@@ -24,7 +24,6 @@ import { z } from "zod";
 import {
   defineDispatchPolicy,
   executeDispatchPolicy,
-  type DispatchPolicy,
   type RuntimeOwnerCheck,
 } from "@/server/runtime/dispatch-policy";
 import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
@@ -464,7 +463,6 @@ const repoDispatchPolicy = defineDispatchPolicy(
       owners
         ? (tx) => executeDispatchPolicy({ db, authority, writer: tx }, owners).then(() => undefined)
         : undefined,
-      owners,
       repositoryAccess,
       pinnedAccess,
       dispatch,
