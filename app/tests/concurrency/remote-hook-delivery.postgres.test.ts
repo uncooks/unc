@@ -71,7 +71,7 @@ import { lockRemoteSettings, removalBlockers } from "@/server/git/remote-setting
 import { setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { lockRemoteCoverage, requireRemoteSelection } from "@/server/git/remote-connection";
 import { receiveRemoteWebhook } from "@/server/git/remote-webhook-receiver";
-import { WEBHOOK_EVENTS_VERSION } from "@/server/git/webhook-setup";
+import { WEBHOOK_EVENTS_VERSION } from "@/server/git/hook-policy";
 import {
   connectRemoteForgeAutomation,
   disconnectRemoteForgeAutomation,
@@ -179,7 +179,7 @@ import {
   remoteHookDelivery,
 } from "@/server/git/remote-hook-delivery";
 import { canonicalJson } from "@/server/task-state/effective-launch";
-import { handoffStagedForgeRepositoryFact } from "@/server/integrations/forge/state-facts";
+import { handoffStagedForgeRepositoryFact } from "@/server/integrations/forge/staged-repository-facts";
 import { digest, legacyOriginId } from "@/server/git/legacy-authority";
 import type {
   RemoteHookConsumer,
@@ -3819,23 +3819,14 @@ describePostgres("remote webhook transport", () => {
             : undefined,
         );
       const b = await activate(row, event);
-      const a = await remote("project", "a", "scalar", "github", "101");
+      const a = await remote("project", "a", "default", "github", "101");
       const [aRemote] = await first.db
         .select()
         .from(projectGitRemotes)
         .where(eq(projectGitRemotes.id, a.target.remoteId));
       await first.db.transaction((tx) =>
-        setDefaultProjectRemote(tx, must(aRemote, "scalar default")),
+        setDefaultProjectRemote(tx, must(aRemote, "sibling default")),
       );
-      await first.db
-        .update(projects)
-        .set({
-          repoUrl: a.target.repoUrl,
-          forgeRepoId: a.target.forgeRepoId,
-          gitProvider: "github",
-          defaultBranch: "main",
-        })
-        .where(eq(projects.id, b.target.projectId));
       const revision = await publishPinnedPrFollowup(b, event, resolverOnly);
       const taskId = ulid();
       const artifactId = randomUUID();
@@ -6125,11 +6116,8 @@ describePostgres("remote webhook transport", () => {
         (await first.db.execute(sql`select ${m.demand(id, undefined, mode)} is true as wake`))
           .rows[0]?.wake;
       const busy = async (id: string) =>
-        (
-          await first.db.execute(
-            sql`select ${runtimeRepositoryInFlightSql(id, undefined, "external")} as busy`,
-          )
-        ).rows[0]?.busy;
+        (await first.db.execute(sql`select ${runtimeRepositoryInFlightSql(id)} as busy`)).rows[0]
+          ?.busy;
       expect(await wake(runtimeId)).toBe(true);
       expect(await wake(other.runtimeId)).toBe(false);
       const [row] = await first.query<{ id: string }>(
@@ -6457,7 +6445,7 @@ describePostgres("remote webhook transport", () => {
           const worker = root.automation.jobs.deletion;
           const item = must((await worker.claim(first.db, { limit: 1 }))[0], "retry");
           expect(item.row.id).toBe("departing");
-          await worker.complete(item, await worker.run(item));
+          await worker.run(item);
           expect(spy).toHaveBeenCalledTimes(2);
           expect(await first.query("select id from projects where id='departing'")).toEqual([]);
           expect(
@@ -10424,7 +10412,7 @@ describePostgres("remote webhook transport", () => {
           const worker = restart.jobs.deletion;
           const item = must((await worker.claim(second.db, { limit: 1 }))[0], "account recovery");
           expect(item.row.id).toBe(accountId);
-          await worker.complete(item, await worker.run(item));
+          await worker.run(item);
           expect(await journal()).toMatchObject({
             status: "unconfirmed",
             reconcileDueAt: null,
@@ -10505,7 +10493,7 @@ describePostgres("remote webhook transport", () => {
           expect(await api.idle.hasRuntimeDueWork(second.db, runtimeId)).toBe(!local);
           const worker = createRemoteAutomation(first.db).jobs.deletion;
           const item = must((await worker.claim(first.db, { limit: 1 }))[0], "remaining work");
-          await worker.complete(item, await worker.run(item));
+          await worker.run(item);
           expect(await count()).toBe(local ? 33 : 5);
           expect(operations.filter((x) => x.op.type === "postComment")).toHaveLength(1);
           expect(
@@ -10550,7 +10538,7 @@ describePostgres("remote webhook transport", () => {
           const runDeletion = async () => {
             const worker = recoveryOwner.jobs.deletion;
             const item = must((await worker.claim(second.db, { limit: 1 }))[0], "due deletion");
-            await worker.complete(item, await worker.run(item));
+            await worker.run(item);
             expect(
               await second.query("select blocked_reason from hard_deletion_requests where id='a'"),
             ).toEqual([{ blocked_reason: null }]);
