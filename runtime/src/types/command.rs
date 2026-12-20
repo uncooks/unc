@@ -220,6 +220,7 @@ pub enum Command {
         provider: super::GitProviderKind,
         repo_url: String,
         token: SecretString,
+        existence_token: Option<SecretString>,
         auth_scheme: super::GitAuthScheme,
         deadline_ms: u64,
         op: super::ProviderOperation,
