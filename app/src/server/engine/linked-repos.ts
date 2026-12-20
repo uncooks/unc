@@ -74,7 +74,6 @@ import {
   spawnCredentialWitnesses,
   taskAgentResumeOwners,
   taskEffects,
-  tasks,
 } from "@/server/db/schema";
 import type { LinkedRepoInput } from "@/server/runtime/commands";
 /**
@@ -181,57 +180,6 @@ export function spawnRepoOwner(repo: LinkedRepoOwner): LinkedRepoOwner {
     ...(repo.dirName === undefined ? {} : { dirName: repo.dirName }),
     ...(repo.defaultBranch === undefined ? {} : { defaultBranch: repo.defaultBranch }),
   };
-}
-
-/** Hold direct link and repository ownership through the synchronous socket send. */
-export async function assertLinkedRepoWorkspaceOwners(
-  tx: AppDbOrTx,
-  opts: {
-    taskId: string;
-    runtimeId: string;
-    repos: readonly LinkedRepoOwner[];
-    requireCurrentSlug?: boolean;
-  },
-): Promise<void> {
-  if (opts.repos.length === 0) return;
-  const [host] = await tx
-    .select(linkedProjectColumns)
-    .from(tasks)
-    .innerJoin(projects, eq(projects.id, tasks.projectId))
-    .where(eq(tasks.id, opts.taskId));
-  if (!host || (await hostHasRepository(tx, host)))
-    throw new SessionSupersededError("Linked repository host no longer has a scratch workspace");
-  for (const repo of [...opts.repos].sort((a, b) =>
-    (a.credentialProjectId ?? "").localeCompare(b.credentialProjectId ?? ""),
-  )) {
-    if (!repo.credentialProjectId)
-      throw new SessionSupersededError("Linked repository credential owner is missing");
-    if (!repo.dirName || !SLUG_REGEX.test(repo.dirName))
-      throw new SessionSupersededError("Linked repository directory is invalid");
-    const [target] = await tx
-      .select(linkedProjectColumns)
-      .from(projects)
-      .where(eq(projects.id, repo.credentialProjectId))
-      .for("share");
-    if (
-      target?.accountId !== host.accountId ||
-      (opts.requireCurrentSlug !== false && target.slug !== repo.dirName) ||
-      !(await readFrozenLinkedTarget(tx, target, repo))
-    )
-      throw new SessionSupersededError("Linked repository identity changed");
-    const [link] = await tx
-      .select({ id: projectLinks.id })
-      .from(projectLinks)
-      .where(
-        and(
-          eq(projectLinks.accountId, host.accountId),
-          eq(projectLinks.sourceProjectId, host.id),
-          eq(projectLinks.targetProjectId, repo.credentialProjectId),
-        ),
-      )
-      .for("share");
-    if (!link) throw new SessionSupersededError("Linked repository access changed");
-  }
 }
 
 function missingLinkedManifest() {

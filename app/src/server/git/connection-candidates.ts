@@ -1,17 +1,7 @@
 import { sql, type SQL } from "drizzle-orm";
 import { accountIntegrations } from "@/server/db/schema";
-import type { CoverageSourceKind } from "@/lib/connection-label";
 import { coverageIntegrationEligibleSql, type ConnectionTargetSql } from "./connection-target";
 
-interface CandidateSource {
-  kind: CoverageSourceKind;
-  candidatesSql(target: ConnectionTargetSql): SQL;
-}
-let candidateSourcesForTests: readonly CandidateSource[] | null = null;
-export function setCandidateSourcesForTests(sources: readonly CandidateSource[] | null): void {
-  if (process.env.NODE_ENV !== "test") throw new Error("Coverage source override is test-only");
-  candidateSourcesForTests = sources;
-}
 /** Installed, not suspended and last sync succeeded. Anything else covers nothing. */
 export function githubAppCoverageEligibleSql(): SQL {
   return sql`${accountIntegrations.provider} = 'github_app'
@@ -127,29 +117,4 @@ export function githubAppCandidatesSql(target: ConnectionTargetSql): SQL {
         AND ${githubAppCoverageEligibleSql()}
         AND ${coverageIntegrationEligibleSql(accountIntegrations, target)}
         AND ${match}`;
-}
-
-const defaultCandidateSources: readonly CandidateSource[] = [
-  { kind: "github_app", candidatesSql: githubAppCandidatesSql },
-  { kind: "gitlab_bot", candidatesSql: gitlabBotCandidatesSql },
-];
-
-const EMPTY_CANDIDATES = sql`SELECT NULL::text AS kind, NULL::text AS integration_id,
-  NULL::int AS specificity, NULL::text AS forge_repo_id, NULL::jsonb AS label_parts,
-  NULL::int AS lifecycle_revision, NULL::int AS access_revision WHERE false`;
-
-/** UNION ALL of every source's candidates, tagged with the source kind. */
-export function candidatesRelation(target: ConnectionTargetSql): SQL {
-  const sources = candidateSourcesForTests ?? defaultCandidateSources;
-  if (sources.length === 0) return EMPTY_CANDIDATES;
-  return sql.join(
-    sources.map(
-      (source) => sql`SELECT ${source.kind}::text AS kind, c.integration_id::text AS integration_id,
-        c.specificity::int AS specificity, c.forge_repo_id::text AS forge_repo_id,
-        c.label_parts::jsonb AS label_parts, c.lifecycle_revision::int AS lifecycle_revision,
-        c.access_revision::int AS access_revision
-        FROM (${source.candidatesSql(target)}) c`,
-    ),
-    sql` UNION ALL `,
-  );
 }

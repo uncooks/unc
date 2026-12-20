@@ -25,19 +25,13 @@ import {
 import { getTableName, sql, SQL } from "drizzle-orm";
 import type { TaskEffectKind } from "@/lib/task-state/effects";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
-import {
-  type forgeCiHeadStates,
-  integrationInboxDeliveries,
-  openIntegrationDeliveryStatusSql,
-} from "@/server/db/schema";
+import { integrationInboxDeliveries, openIntegrationDeliveryStatusSql } from "@/server/db/schema";
 import { effectiveDueAtSql } from "@/server/db/effective-due";
 import { dbNow } from "@/server/db/sql-clock";
 import { timestamptzArg } from "@/server/db/clock-arg";
 import { runtimeSessionLiveSql } from "@/server/runtime/connection-lease";
 import { effectiveDueReadySql } from "@/server/scheduler/due-work";
 import { ASLEEP_RUNTIME_STATUSES } from "@/server/runtime/presence";
-import { isRuntimeAbsentError } from "@/server/git/runtime-required";
-import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import {
   closedTaskSql,
   dueOwnersClosedSql,
@@ -55,8 +49,7 @@ import {
  * work is held unclaimed, and it is wake demand on the runtime that would
  * serve it, so a sleeping hosted runtime starts for it. An account with no
  * placeable serving runtime is not held: nothing could wake for it. A CI head
- * run that fails for an absent runtime in such an account parks the head, and
- * `wakePlaceableParkedCiHeads` re-arms it once the account is placeable.
+ * run that fails for an absent runtime in such an account parks the head.
  */
 
 /** Socket-free effects whose handler reaches the forge through a runtime. */
@@ -145,11 +138,6 @@ export function repositoryRuntimeNotHeldSql(
       ${capabilityFilterSql("reach_rt", requiredCapability)}))`;
 }
 
-/** No serving runtime is connected, and one is asleep: the work waits for its wake. */
-export function repositoryRuntimeAsleepOnlySql(account: SQL, now?: Date | SQL): SQL<boolean> {
-  return sql<boolean>`NOT ${repositoryRuntimeNotHeldSql(account, now)}`;
-}
-
 const servingOrder = (alias: string, live: SQL, pin: SQL | null) => {
   const id = sql`${sql.identifier(alias)}.id`;
   return sql`${live} DESC, ${pin ? sql`(${id} = ${pin}) IS TRUE DESC,` : sql``}
@@ -185,84 +173,19 @@ export async function isRepositoryRuntimeWaitable(
   return result.rows[0]?.waitable === true;
 }
 
-export async function isRepositoryRuntimeAsleepOnly(
-  db: AppDbOrTx,
-  accountId: string,
-): Promise<boolean> {
-  const result = await db.execute<{ held: boolean }>(
-    sql`SELECT ${repositoryRuntimeAsleepOnlySql(sql`${accountId}`)} AS held`,
-  );
-  return result.rows[0]?.held === true;
-}
-
 /** Re-arm delay after a send found no serving runtime socket. */
 export const REPOSITORY_RUNTIME_WAIT_MS = 5_000;
 
-/**
- * A due job's no-attempt wait for an absent runtime the account can still
- * get back (connected elsewhere or asleep). `null` keeps the failure path:
- * another error or no placeable serving runtime.
- */
-export async function repositoryRuntimeWait(
-  db: AppDbOrTx,
-  accountId: string | null | undefined,
-  error: Error | null | undefined,
-  now?: Date,
-): Promise<{ next: Date; preserveRetry: true } | null> {
-  if (!accountId || !isRuntimeAbsentError(error)) return null;
-  if (!(await isRepositoryRuntimeWaitable(db, accountId))) return null;
-  return {
-    next: new Date((await dueWorkTime(db, now)).getTime() + REPOSITORY_RUNTIME_WAIT_MS),
-    preserveRetry: true,
-  };
-}
-
 /** How often the CI job looks for parked heads whose account became placeable. */
 export const CI_PARKED_WAKE_INTERVAL_MS = 5_000;
-/** Bound on one wake sweep, its handoff publications included. */
-export const CI_PARKED_WAKE_WATCHDOG_MS = 60_000;
+
 /** Parked heads re-armed per sweep; the rest follow on later sweeps. */
 const CI_PARKED_WAKE_BATCH = 100;
 
 /**
- * Re-arm parked CI heads (`runtime_unplaceable_since` set, no deadline) of every
- * account that is placeable again under the predicate the park was taken on.
- * Driven from placeable runtimes, so an unplaceable account's backlog is never
- * read. Locked heads are skipped and found by a later sweep while the account
- * stays placeable; heads whose owners are all closed are left parked.
- */
-export async function wakePlaceableParkedCiHeads(
-  tx: AppDbOrTx,
-  now?: Date,
-): Promise<WokenCiHead[]> {
-  // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Re-arms parked CI head deadlines only; the caller declares the woken heads' task sources.
-  const result = await tx.execute<{
-    id: string;
-    terminal_demand: boolean;
-    demand_revision: number;
-    covered_demand_revision: number | null;
-    inventory_status: WokenCiHead["inventoryStatus"];
-  }>(wakePlaceableParkedCiHeadsSql(now));
-  return result.rows.map((row) => ({
-    id: row.id,
-    terminalDemand: row.terminal_demand,
-    demandRevision: row.demand_revision,
-    coveredDemandRevision: row.covered_demand_revision,
-    inventoryStatus: row.inventory_status,
-  }));
-}
-
-/** A woken head's id and the demand fields that decide whether its PR card returns to `preparing`. */
-export type WokenCiHead = Pick<
-  typeof forgeCiHeadStates.$inferSelect,
-  "id" | "terminalDemand" | "demandRevision" | "coveredDemandRevision" | "inventoryStatus"
->;
-
-/**
- * The {@link wakePlaceableParkedCiHeads} statement, returning each woken head's {@link WokenCiHead} columns. The
- * update addresses the locked rows by `ctid`, so its cost is one heap page per
- * woken head whatever the table size. A row updated after the statement's
- * snapshot stays locked but unwoken and is found by the next sweep.
+ * Re-arm parked heads whose account became placeable. The update uses `ctid`
+ * to address the locked rows, so each wake costs one heap page regardless of
+ * table size. A row updated after the snapshot remains for the next sweep.
  */
 export function wakePlaceableParkedCiHeadsSql(now?: Date, probe = false): SQL {
   const clock = clockSql(now);
