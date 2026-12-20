@@ -74,9 +74,6 @@ const QUERY_CHANNELS = {
   "linkedAccounts.list": resource(
     "Linked account settings invalidate after unlink and password changes; cloud Re-register and billing reauth also invalidate the list, and OAuth returns remount the settings.",
   ),
-  "project.repositoryCoverage": resource(
-    "Repository forms change the query key after the typed URL settles for 400ms.",
-  ),
   "projectRemotes.coverage": live(
     "Repository forms re-key by URL and refetch on mount, focus, Retry and verification denial.",
     "Without a user socket, onboarding refreshes on GitLab bot setup, GitHub App return, successful Connect in the existing-installation chooser and browser connectivity recovery.",
@@ -104,9 +101,6 @@ const QUERY_CHANNELS = {
     "/ws/user reconnect rechecks open retiring rows through the dialog session.",
   ),
   // Remove with the last procedure-selection caller at activation.
-  "remoteCutover.surfaces": resource(
-    "Forms read the served groups on mount, focus, Retry and reconnect, recheck before dispatch and invalidate on missing procedures.",
-  ),
   "account.listDeletionOutcomes": resource("Account settings fetch deletion outcomes on mount."),
   "project.listDeletionOutcomes": resource(
     "Organization project settings fetch deletion outcomes on mount.",
@@ -125,9 +119,6 @@ const QUERY_CHANNELS = {
   ),
   "loop.listConnections": resource("Loop editor fetches connections for the selected provider."),
   "loop.previewSchedule": resource("Schedule inputs change the preview query key."),
-  "project.forgeAutomation": resource(
-    "Forge Connect and Change invalidate saved choices, activation status and loop readiness.",
-  ),
   "loop.listProjectForgeEvents": live(
     "Project Forge Events polls every 10 seconds; Retry refetches.",
   ),
@@ -231,7 +222,6 @@ const QUERY_CHANNELS = {
   "project.checkBranchExists": resource("The branch picker owns this availability check."),
   "project.get": live("projectChanged"),
   "project.getResultView": live("TaskEntityChanged:results", "projectChanged slug refs"),
-  "project.getWebhookStatus": resource("Repository settings own webhook status changes."),
   "project.list": live("projectChanged"),
   "project.managerHome": live(
     "taskListChanged",

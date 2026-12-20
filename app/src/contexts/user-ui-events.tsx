@@ -54,7 +54,6 @@ import {
   markProjectMembershipChanged,
   refreshProjectMembershipThenDoneReads,
 } from "@/lib/client-cache/done-reads-gate";
-export { getAppliedCardCursors, seedAppliedCardCursors } from "@/lib/client-cache/card-cursors";
 import {
   isArchivedCard,
   taskMatchesListInput,
@@ -78,6 +77,7 @@ import type { TaskEntityCache, TaskCacheValue } from "@/lib/task-entity-cache";
 import type { AppRouter } from "@/server/trpc/router";
 import { invalidateTaskUploads, invalidateUploadLinks } from "@/lib/upload-link-authority";
 import { bumpRepositorySignal } from "@/lib/repository-signal-generation";
+export { getAppliedCardCursors, seedAppliedCardCursors } from "@/lib/client-cache/card-cursors";
 
 export interface ProjectChange {
   projectId: string;
@@ -987,7 +987,6 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       add(utils.project.listDeletionOutcomes.invalidate());
       add(utils.account.listDeletionOutcomes.invalidate());
       // Membership and credential coverage affect every derived validity projection.
-      add(utils.project.forgeAutomation.invalidate());
       add(utils.projectRemotes.hookStatus.invalidate(undefined, replaceColdRead));
       add(utils.projectRemotes.forgeAutomation.invalidate(undefined, replaceColdRead));
       add(utils.loop.list.invalidate());
@@ -1012,7 +1011,6 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       // Slack routing projections join the runtime name.
       add(utils.directory.listProjectIntegrations.invalidate());
       add(utils.directory.getAccountIntegration.invalidate());
-      add(utils.project.forgeAutomation.invalidate());
       add(utils.projectRemotes.hookStatus.invalidate(undefined, replaceColdRead));
       add(utils.projectRemotes.forgeAutomation.invalidate(undefined, replaceColdRead));
       add(utils.loop.list.invalidate());
@@ -1059,7 +1057,6 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
       add(utils.loop.get.invalidate());
       for (const projectId of workflowProjects) {
         add(utils.loop.list.invalidate({ projectId }));
-        add(utils.project.forgeAutomation.invalidate({ projectId }));
         add(utils.projectRemotes.hookStatus.invalidate({ projectId }, replaceColdRead));
         add(utils.projectRemotes.forgeAutomation.invalidate({ projectId }, replaceColdRead));
         add(utils.workflow.matrix.invalidate({ projectId }));
@@ -1089,9 +1086,7 @@ export function UserUiEventsProvider({ children }: { children: ReactNode }) {
         if (!resetAllRepositories)
           add(resetRepositoryReads(queryClient, projectId, { keepDefaultChecks: true }));
         add(utils.projectRemotes.get.invalidate({ projectId }, replaceColdRead));
-        add(utils.project.getWebhookStatus.invalidate({ id: projectId }));
         add(refreshEligibility(utils, projectId));
-        add(utils.project.forgeAutomation.invalidate({ projectId }));
         add(utils.projectRemotes.hookStatus.invalidate({ projectId }, replaceColdRead));
         add(utils.projectRemotes.forgeAutomation.invalidate({ projectId }, replaceColdRead));
         add(utils.loop.list.invalidate({ projectId }));

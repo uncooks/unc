@@ -163,7 +163,7 @@ function browserProjectColumns() {
   };
 }
 
-async function loadBrowserProject(tx: SetupTx, id: string) {
+export async function loadBrowserProject(tx: SetupTx, id: string) {
   const [row] = await tx
     .select({
       project: browserProjectColumns(),

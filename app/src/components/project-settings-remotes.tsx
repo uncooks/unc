@@ -49,23 +49,13 @@ import {
   strictRepositoryUrl,
   useRepositoryCoverage,
 } from "@/components/repository-fields";
-import {
-  ReconcileRetry,
-  RemoteFormFailureNotice,
-  RemoteSurfacesRetry,
-  StaleRepositoryForm,
-} from "@/components/repository-cutover";
+import { ReconcileRetry, RemoteFormFailureNotice } from "@/components/repository-form-feedback";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import {
-  StaleRepositoryFormError,
-  RemoteSurfacesCheckError,
   SupersededActionError,
-  isMissingProcedure,
-  useCutoverFence,
   useFormActions,
-  useMissingProcedureRecheck,
-  useRemoteSurfaces,
-} from "@/hooks/use-remote-surfaces";
+  requireCurrentAction,
+} from "@/hooks/use-form-actions";
 import {
   UNVERIFIED_REPOSITORY_MESSAGE,
   useRemoteVerification,
@@ -154,7 +144,6 @@ export function useProjectRemotes(owner: RemoteOwner) {
     retry: false,
   });
   const { error, refetch } = query;
-  useMissingProcedureRecheck(error);
   const view = query.data;
   return {
     view,
@@ -208,7 +197,6 @@ const STACK_NARROW = "max-sm:flex-col max-sm:items-stretch max-sm:gap-1.5";
 export function ProjectRemotesSection({ project }: { project: RemotesProject }) {
   const owner = { accountId: project.accountId, projectId: project.id };
   const remotes = useProjectRemotes(owner);
-  const { surfaces } = useRemoteSurfaces();
   const subview = useSettingsSubview();
   const openIntegrations = useOpenIntegrations(project.accountSlug);
   const { view } = remotes;
@@ -290,7 +278,7 @@ export function ProjectRemotesSection({ project }: { project: RemotesProject }) 
       className={STACK_NARROW}
       data-testid={`project-remote-recovery-${remote.name}`}
     >
-      {view && remote.state === "retiring" && surfaces?.removal ? (
+      {view && remote.state === "retiring" ? (
         <RemoveRemoteDialog
           key={view.version}
           owner={owner}
@@ -372,12 +360,7 @@ export function ProjectRemotesSection({ project }: { project: RemotesProject }) 
             </button>
           </span>
         </SettingsRow>
-        <RemoteBranchRow
-          owner={owner}
-          remote={remote}
-          version={view.version}
-          editable={surfaces?.branchEditing === true}
-        />
+        <RemoteBranchRow owner={owner} remote={remote} version={view.version} editable />
         <BranchNameTemplateField project={project} />
         <RemoteIdentity key={remote.id} remote={remote} owner={owner} />
         <RemoteConnectionRow remote={remote} onOpenIntegration={openIntegrations} />
@@ -394,7 +377,7 @@ export function ProjectRemotesSection({ project }: { project: RemotesProject }) 
             owner={owner}
             remote={remote}
             view={view}
-            removable={surfaces?.removal === true}
+            removable
             last={false}
             onManage={() => {
               manage(remote);
@@ -432,7 +415,7 @@ export function ProjectRemotesSection({ project }: { project: RemotesProject }) 
           }}
         />
       ) : null}
-      {surfaces?.removal && view?.orphanedHooks?.length ? (
+      {view?.orphanedHooks?.length ? (
         <SettingsRow
           label="Removed repositories"
           description={`Webhook deletion could not be confirmed for ${view.orphanedHooks.join(", ")}. A hook may still exist at the provider.`}
@@ -444,7 +427,6 @@ export function ProjectRemotesSection({ project }: { project: RemotesProject }) 
 }
 
 function RemoteIdentity({ owner, remote }: { owner: RemoteOwner; remote: ProjectRemote }) {
-  const { surfaces } = useRemoteSurfaces();
   const [denied, setDenied] = useState(false);
   if (!remote.conflicted) return null;
   return (
@@ -453,7 +435,7 @@ function RemoteIdentity({ owner, remote }: { owner: RemoteOwner; remote: Project
       className={STACK_NARROW}
       description="Git is blocked. An organization admin must restore the original repository at this URL and reverify it."
     >
-      {remote.state === "attached" && surfaces?.recovery && remote.recoveryVersion && !denied ? (
+      {remote.state === "attached" && remote.recoveryVersion && !denied ? (
         <IdentityReview
           key={remote.recoveryVersion}
           owner={owner}
@@ -480,7 +462,6 @@ function IdentityReview({
   const [pending, setPending] = useState(false);
   const utils = trpc.useUtils();
   const actions = useFormActions();
-  const fence = useCutoverFence("recovery", true);
   function close() {
     actions.abandon();
     setReview(null);
@@ -491,7 +472,7 @@ function IdentityReview({
     const target = { ...owner, remoteId: review.id, recoveryVersion: review.recoveryVersion };
     setPending(true);
     try {
-      await fence.ensure(current);
+      requireCurrentAction(current);
       const row = utils.projectRemotes.get.getData(owner)?.remotes.find((r) => r.id === review.id);
       if (
         !row?.conflicted ||
@@ -527,7 +508,7 @@ function IdentityReview({
       <button
         type="button"
         className="btn btn-ghost"
-        disabled={pending || fence.stale}
+        disabled={pending}
         onClick={() => {
           setReview(remote);
         }}
@@ -558,7 +539,7 @@ function IdentityReview({
             <button
               type="button"
               className="btn btn-success"
-              disabled={pending || fence.stale}
+              disabled={pending}
               onClick={() => {
                 void confirm();
               }}
@@ -610,18 +591,14 @@ function RemoteListRow({
   onManage?: () => void;
 }) {
   const utils = trpc.useUtils();
-  const fence = useCutoverFence("remotes", true);
   const actions = useFormActions();
   const [settingDefault, setSettingDefault] = useState(false);
   const [removing, setRemoving] = useState(false);
-  /** The served contract could not be read, so Set default sent nothing. */
-  const [checkFailed, setCheckFailed] = useState(false);
 
   async function makeDefault(): Promise<void> {
     setSettingDefault(true);
-    setCheckFailed(false);
     try {
-      await fence.ensure(actions.alive);
+      requireCurrentAction(actions.alive);
       const target = { ...owner, version: view.version, remoteId: remote.id };
       const result = await setDefaultRemote(utils, target);
       if (result.kind === "refused") toast.error(result.message);
@@ -631,11 +608,7 @@ function RemoteListRow({
       )
         toast.error(UNCONFIRMED_REMOTE_CHANGE);
     } catch (error) {
-      if (error instanceof RemoteSurfacesCheckError) setCheckFailed(true);
-      else if (
-        !(error instanceof StaleRepositoryFormError || error instanceof SupersededActionError)
-      )
-        throw error;
+      if (!(error instanceof SupersededActionError)) throw error;
     } finally {
       setSettingDefault(false);
     }
@@ -705,15 +678,6 @@ function RemoteListRow({
           />
         ) : null}
       </SettingsRow>
-      {checkFailed ? (
-        <div className="pb-3">
-          <RemoteSurfacesRetry
-            onRetry={() => {
-              void makeDefault();
-            }}
-          />
-        </div>
-      ) : null}
     </>
   );
 }
@@ -746,11 +710,8 @@ function RepositorySubview({
   onClose: () => void;
 }) {
   const remotes = useProjectRemotes(owner);
-  const { surfaces } = useRemoteSurfaces();
-  const fence = useCutoverFence("remotes", true);
   const remote = remotes.attached.find((row) => row.id === remoteId);
   useCloseWhenDetached(remotes.view, remote, onClose);
-  if (fence.stale) return <StaleRepositoryForm onClose={onClose} />;
   if (!remotes.view || !remote) return <SettingsLoading />;
   return (
     <div className="settings-col flex flex-col" data-testid="project-remote-repository">
@@ -758,7 +719,7 @@ function RepositorySubview({
         owner={owner}
         remote={remote}
         view={remotes.view}
-        removable={surfaces?.removal === true}
+        removable
         last={remotes.attached.length === 1}
       />
       <SettingsSection variant="sub" title="Add another remote" className="mt-6">
@@ -784,33 +745,14 @@ function focusSection(id: string, focus?: "webhook" | "forge") {
 }
 
 function LifecycleRows({ owner, remote }: { owner: RemoteOwner; remote: ProjectRemote }) {
-  const { surfaces } = useRemoteSurfaces();
   const target = { ...owner, remoteId: remote.id };
   return (
     <>
       <div id={"webhook-" + remote.id} tabIndex={-1}>
-        {surfaces?.remotes && surfaces.hooks ? (
-          <RemoteWebhook target={target} />
-        ) : (
-          <SettingsRow
-            label="Webhook"
-            description="Webhook settings unavailable. Check again after setup completes."
-          >
-            <span />
-          </SettingsRow>
-        )}
+        <RemoteWebhook target={target} />
       </div>
       <div id={"forge-" + remote.id} tabIndex={-1}>
-        {surfaces?.remotes && surfaces.forge ? (
-          <RemoteForge target={target} />
-        ) : (
-          <SettingsRow
-            label="Forge automation"
-            description="Forge settings unavailable. Check again after setup completes."
-          >
-            <span />
-          </SettingsRow>
-        )}
+        <RemoteForge target={target} />
       </div>
     </>
   );
@@ -830,14 +772,11 @@ function ManageRemoteSubview({
   onClose: () => void;
 }) {
   const remotes = useProjectRemotes(owner);
-  const { surfaces } = useRemoteSurfaces();
-  const fence = useCutoverFence("remotes", true);
   const remote = remotes.attached.find((row) => row.id === remoteId);
   useEffect(() => {
     focusSection(remoteId, focus);
   }, [remoteId, focus]);
   useCloseWhenDetached(remotes.view, remote, onClose);
-  if (fence.stale) return <StaleRepositoryForm onClose={onClose} />;
   if (!remotes.view || !remote) return <SettingsLoading />;
   return (
     <div className="settings-col flex flex-col" data-testid="project-remote-manage">
@@ -848,7 +787,7 @@ function ManageRemoteSubview({
         owner={owner}
         remote={remote}
         version={remotes.view.version}
-        editable={surfaces?.branchEditing === true}
+        editable
         description="New tasks on this remote start from it."
       />
       <RemoteIdentity key={remote.id} remote={remote} owner={owner} />
@@ -892,7 +831,6 @@ function RemoteBranchEditor({
   description?: string;
 }) {
   const utils = trpc.useUtils();
-  const fence = useCutoverFence("branchEditing", true);
   const actions = useFormActions();
   /** The settings version the current draft was typed against, for its whole life. */
   const drafted = useRef<string | null>(null);
@@ -914,7 +852,7 @@ function RemoteBranchEditor({
       remoteId: remote.id,
       defaultBranch: value,
     };
-    await fence.ensure(actions.alive);
+    requireCurrentAction(actions.alive);
     const result = await updateRemoteBranch(utils, target);
     if (result.kind === "done") return;
     const now = utils.projectRemotes.get.getData(owner);
@@ -1029,14 +967,11 @@ function RemoveRemoteDialog({
   const queryClient = useQueryClient();
   const utils = trpc.useUtils();
   const readView = useRemotesRead(owner);
-  const fence = useCutoverFence("removal", true);
   const session = useRef(0);
   const [check, setCheck] = useState<RemovalCheck>({ status: "checking" });
   /** A refused removal's reason, shown until the next answer. */
   const [refusal, setRefusal] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  /** The served contract could not be read, so Remove sent nothing. */
-  const [checkFailed, setCheckFailed] = useState(false);
   const [pending, setPending] = useState(false);
   /** A removal is being prepared or sent: a second press sends nothing. */
   const removing = useRef(false);
@@ -1076,7 +1011,6 @@ function RemoveRemoteDialog({
       });
     } catch (error) {
       if (!live(id)) return;
-      if (isMissingProcedure(error)) void utils.remoteCutover.surfaces.invalidate();
       if (recoverIfStale && trpcErrorCode(error) === "CONFLICT") {
         await recover(id);
         return;
@@ -1092,7 +1026,6 @@ function RemoveRemoteDialog({
   /** A fresh read of the remotes, then one preflight for the version it shows. */
   async function recover(id: number): Promise<void> {
     setCheck(refreshingRemoval);
-    setCheckFailed(false);
     let fresh: ProjectRemotesView;
     try {
       fresh = await readView();
@@ -1118,7 +1051,6 @@ function RemoveRemoteDialog({
 
   const begin = useEffectEvent(() => {
     session.current += 1;
-    if (fence.stale) return;
     void preflight(session.current, view.version, true);
   });
   useEffect(() => {
@@ -1130,12 +1062,10 @@ function RemoveRemoteDialog({
       setCheck({ status: "checking" });
       setRefusal(null);
       setNotice(null);
-      setCheckFailed(false);
     };
   }, [open]);
 
   const refreshDrain = useEffectEvent(async () => {
-    if (fence.stale) return;
     if (removing.current) {
       refreshAfterRemoval.current = true;
       return;
@@ -1164,9 +1094,8 @@ function RemoveRemoteDialog({
           (result.code === "CONFLICT" || result.code === "PRECONDITION_FAILED")));
     setPending(true);
     setNotice(null);
-    setCheckFailed(false);
     try {
-      await fence.ensure(() => live(id));
+      requireCurrentAction(() => live(id));
       const result = await removeRemote(utils, target, recovers);
       if (!live(id)) return;
       if (result.kind === "done") {
@@ -1191,11 +1120,7 @@ function RemoveRemoteDialog({
       setNotice("Couldn't confirm removal. Check the current settings before trying again.");
       await recover(id);
     } catch (error) {
-      if (error instanceof RemoteSurfacesCheckError) setCheckFailed(true);
-      else if (
-        !(error instanceof StaleRepositoryFormError || error instanceof SupersededActionError)
-      )
-        throw error;
+      if (!(error instanceof SupersededActionError)) throw error;
     } finally {
       removing.current = false;
       setPending(false);
@@ -1227,7 +1152,6 @@ function RemoveRemoteDialog({
         ))}
         {check.status === "failed" ? <p role="alert">{check.message}</p> : null}
         {notice ? <p role="alert">{notice}</p> : null}
-        {checkFailed ? <p role="alert">Couldn’t check repository setup.</p> : null}
         <div className="flex flex-wrap gap-2">
           <button
             type="button"
@@ -1243,7 +1167,7 @@ function RemoveRemoteDialog({
             <button
               type="button"
               className="btn btn-danger"
-              disabled={pending || fence.stale}
+              disabled={pending}
               onClick={() => {
                 void confirmRemove();
               }}
@@ -1268,84 +1192,74 @@ function RemoveRemoteDialog({
         <DialogHeader>
           <DialogTitle>Remove {remote.name}?</DialogTitle>
         </DialogHeader>
-        {fence.stale ? (
-          <StaleRepositoryForm onClose={close} />
-        ) : (
-          <form className="flex flex-col gap-4" onSubmit={onSubmit}>
-            {last ? (
-              <p className="text-13 text-t2">
-                It is this project&apos;s only repository. The project returns to no Git: new tasks
-                work in a scratch workspace. {TASK_HISTORY_KEPT}
-              </p>
-            ) : (
-              <p className="text-13 text-t2">
-                New work stops using {shortRepositoryUrl(remote.repoUrl)}. {TASK_HISTORY_KEPT}
-              </p>
-            )}
-            {blockers.length > 0 ? (
-              <SettingsAttentionCallout data-testid="project-remote-remove-blockers">
-                {blockers.map((blocker) => (
-                  <span key={blocker} className="block">
-                    {blocker}
-                  </span>
-                ))}
-              </SettingsAttentionCallout>
-            ) : null}
-            {check.status === "failed" ? (
-              <p role="alert" className="text-13 text-[var(--tone-error)]">
-                {check.message}
-              </p>
-            ) : null}
-            {notice ? (
-              <p
-                role="alert"
-                className="text-13 text-[var(--tone-error)]"
-                data-testid="project-remote-remove-notice"
-              >
-                {notice}
-              </p>
-            ) : null}
-            {checkFailed ? (
-              <RemoteSurfacesRetry
-                onRetry={() => {
-                  void confirmRemove();
+        <form className="flex flex-col gap-4" onSubmit={onSubmit}>
+          {last ? (
+            <p className="text-13 text-t2">
+              It is this project&apos;s only repository. The project returns to no Git: new tasks
+              work in a scratch workspace. {TASK_HISTORY_KEPT}
+            </p>
+          ) : (
+            <p className="text-13 text-t2">
+              New work stops using {shortRepositoryUrl(remote.repoUrl)}. {TASK_HISTORY_KEPT}
+            </p>
+          )}
+          {blockers.length > 0 ? (
+            <SettingsAttentionCallout data-testid="project-remote-remove-blockers">
+              {blockers.map((blocker) => (
+                <span key={blocker} className="block">
+                  {blocker}
+                </span>
+              ))}
+            </SettingsAttentionCallout>
+          ) : null}
+          {check.status === "failed" ? (
+            <p role="alert" className="text-13 text-[var(--tone-error)]">
+              {check.message}
+            </p>
+          ) : null}
+          {notice ? (
+            <p
+              role="alert"
+              className="text-13 text-[var(--tone-error)]"
+              data-testid="project-remote-remove-notice"
+            >
+              {notice}
+            </p>
+          ) : null}
+
+          <DialogFooter className="sm:justify-between">
+            {blockers.length > 0 || check.status === "failed" ? (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                data-testid="project-remote-remove-recheck"
+                disabled={check.status === "checking" || pending}
+                onClick={() => {
+                  void recover(session.current);
                 }}
-              />
-            ) : null}
-            <DialogFooter className="sm:justify-between">
-              {blockers.length > 0 || check.status === "failed" ? (
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  data-testid="project-remote-remove-recheck"
-                  disabled={check.status === "checking" || pending}
-                  onClick={() => {
-                    void recover(session.current);
-                  }}
-                >
-                  <PendingIcon pending={check.status === "checking"} icon={RefreshCw} />
-                  Check again
-                </button>
-              ) : (
-                <span />
-              )}
-              <span className="flex flex-wrap justify-end gap-2">
-                <button type="button" className="btn btn-ghost" onClick={close}>
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  className="btn btn-danger"
-                  data-testid="project-remote-remove-submit"
-                  disabled={!clean || pending}
-                >
-                  <PendingIcon pending={pending} icon={Trash2} />
-                  Remove
-                </button>
-              </span>
-            </DialogFooter>
-          </form>
-        )}
+              >
+                <PendingIcon pending={check.status === "checking"} icon={RefreshCw} />
+                Check again
+              </button>
+            ) : (
+              <span />
+            )}
+            <span className="flex flex-wrap justify-end gap-2">
+              <button type="button" className="btn btn-ghost" onClick={close}>
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="btn btn-danger"
+                data-testid="project-remote-remove-submit"
+                disabled={!clean || pending}
+              >
+                <PendingIcon pending={pending} icon={Trash2} />
+                Remove
+              </button>
+            </span>
+          </DialogFooter>
+        </form>
       </SettingsDialogContent>
     </Dialog>
   );
@@ -1369,7 +1283,6 @@ function RemoteAddForm({
   const utils = trpc.useUtils();
   const readView = useRemotesRead(owner);
   const remotes = useProjectRemotes(owner);
-  const fence = useCutoverFence("remotes", true);
   const actions = useFormActions();
   const verification = useRemoteVerification(owner.accountId);
   const [name, setName] = useState("");
@@ -1377,8 +1290,6 @@ function RemoteAddForm({
   const [fieldErrors, setFieldErrors] = useState<{ name?: string; repoUrl?: string }>({});
   const [pending, setPending] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
-  /** The served contract could not be read, so nothing was sent. */
-  const [checkFailed, setCheckFailed] = useState(false);
   /**
    * An add whose outcome is unknown: the remote it would have created and the
    * draft that sent it, so only that unchanged draft is closed by a match.
@@ -1408,7 +1319,6 @@ function RemoteAddForm({
     accountId: owner.accountId,
     projectId: owner.projectId,
     repoUrl: strict?.url ?? "",
-    path: "remotes",
     deniedAt: verification.deniedAt,
   });
   const coverageReady = !!strict?.url && coverage.ready && coverage.settledFor === strict.url;
@@ -1463,7 +1373,6 @@ function RemoteAddForm({
   async function submit(): Promise<void> {
     if (pending || reconciling || settled || !remotes.view || noRemoteBeside) return;
     setNotice(null);
-    setCheckFailed(false);
     verification.clear();
     const url = strict?.url;
     const key = strict?.key;
@@ -1485,7 +1394,7 @@ function RemoteAddForm({
     const current = actions.begin();
     const draft = { name, repoUrl };
     try {
-      await fence.ensure(current);
+      requireCurrentAction(current);
       let preview;
       try {
         preview = await utils.client.projectRemotes.probe.mutate({ ...owner, repoUrl: url });
@@ -1495,7 +1404,7 @@ function RemoteAddForm({
           verification.setFailure({ kind: "message", message: UNVERIFIED_REPOSITORY_MESSAGE });
         return;
       }
-      await fence.ensure(current);
+      requireCurrentAction(current);
       // The settings may have moved while the repository was verified.
       const live = cachedView(utils, owner, remotes.view);
       if (mode === "add" && !live.remotes.some((row) => row.state === "attached")) {
@@ -1537,11 +1446,7 @@ function RemoteAddForm({
       setNotice(UNCONFIRMED_REMOTE_CHANGE);
       await reconcile();
     } catch (error) {
-      if (error instanceof RemoteSurfacesCheckError) setCheckFailed(true);
-      else if (
-        !(error instanceof StaleRepositoryFormError || error instanceof SupersededActionError)
-      )
-        throw error;
+      if (!(error instanceof SupersededActionError)) throw error;
     } finally {
       setPending(false);
     }
@@ -1552,7 +1457,6 @@ function RemoteAddForm({
     onDone();
   }
 
-  if (fence.stale) return <StaleRepositoryForm onClose={cancel} />;
   if (!remotes.view) return <SettingsLoading />;
   return (
     <form
@@ -1645,15 +1549,7 @@ function RemoteAddForm({
           />
         </div>
       ) : null}
-      {checkFailed ? (
-        <div className="mt-4">
-          <RemoteSurfacesRetry
-            onRetry={() => {
-              void submit();
-            }}
-          />
-        </div>
-      ) : null}
+
       <SettingsFormActions
         submitLabel={mode === "attach" ? "Attach" : "Add"}
         onCancel={cancel}
