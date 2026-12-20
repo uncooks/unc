@@ -114,6 +114,8 @@ import {
 } from "@/server/db/schema";
 import * as dueWorkColumns from "@/server/scheduler/due-work-columns";
 import { registerSchedulerDueWorkJobs } from "@/server/scheduler/due-work-jobs";
+import { idleClaimProbe, sharesIdleProbeTurn } from "@/server/scheduler/idle-claim-probe";
+import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import * as deferredDispatch from "@/server/task-state/effects/deferred-dispatch";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import * as effectSettlement from "@/server/task-state/effects/settlement";
@@ -171,6 +173,214 @@ export const SQL_BUDGET_ADAPTERS = [
 const PASSWORD = "sql-budget-password";
 
 export type Trace = ReturnType<typeof instrumentPostgresPool>;
+
+/** Drive the real registry and timer through one wake, counting physical PostgreSQL I/O. */
+async function assertPostWakeIdleSweep(
+  env: PostgresTestEnv,
+  backgroundRefresh: boolean,
+  matched: SqlSlice,
+) {
+  const pool = env.pool(20);
+  const connection = withDispatchCollection(drizzle({ client: pool, relations: appRelations }));
+  const verdicts = new Map<SqlQuery, unknown[]>();
+  const isBundle = (query: SqlQuery) => query.sql.includes(" AS idle_probe_job, EXISTS(");
+  const driver = instrumentPostgresPool(pool, {
+    label: sqlPhaseLabel,
+    captureParameters: (query) => {
+      const positions = [
+        ...query.matchAll(/SELECT \$(\d+)::text AS idle_probe_job, EXISTS\(/g),
+      ].map(([, parameter]) => Number(parameter) - 1);
+      return positions.length ? positions : false;
+    },
+    captureFixtureOwnership: (query, rows) => {
+      if (isBundle(query)) verdicts.set(query, [...rows]);
+      return undefined;
+    },
+  });
+  const claims: { name: string; at: number; label: string; idle: boolean; worked: boolean }[] = [];
+  const pending = new Set<Promise<void>>();
+  const failures: { name: string; error: Error }[] = [];
+  // The runner uses wall time; per-lane sweep throttles use monotonic time.
+  vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
+  const origin = Date.now();
+  function record<T extends dueWork.DueWorkClaimPass | readonly unknown[]>(
+    name: string,
+    handle: AppDb,
+    claim: () => Promise<T>,
+  ): Promise<T> {
+    const at = Date.now() - origin;
+    const label = `runner:${at}:${name}`;
+    const idle = idleClaimProbe(handle);
+    // Some jobs return a lazy Drizzle query. Await it inside the attribution scope.
+    const result = inSqlPhase(label, async () => await claim(), { absolute: true });
+    const settled = result.then(
+      (value) => {
+        const worked = "worked" in value ? value.worked : value.length > 0;
+        claims.push({ name, at, label, idle, worked });
+      },
+      () => undefined,
+    );
+    pending.add(settled);
+    void settled.then(() => {
+      pending.delete(settled);
+    });
+    return result;
+  }
+  const registerJob = dueWork.registerDueWorkJob;
+  const registerPass = dueWork.registerDueWorkPassJob;
+  const jobSpy = vi.spyOn(dueWork, "registerDueWorkJob").mockImplementation((job) =>
+    registerJob({
+      ...job,
+      claim: (db, args, signal) => record(job.name, db, () => job.claim(db, args, signal)),
+    }),
+  );
+  const passSpy = vi.spyOn(dueWork, "registerDueWorkPassJob").mockImplementation((job) =>
+    registerPass({
+      ...job,
+      claim: (db, args) => record(job.name, db, () => job.claim(db, args)),
+    }),
+  );
+  let stopJobs: (() => void) | undefined;
+  let runner: ReturnType<typeof dueWork.startDueWorkRunner> | undefined;
+  const settle = async () => {
+    // At a fixed timer instant let the actual driver and the watchdog promises finish.
+    await new Promise<void>((done) => setImmediate(done));
+    while (pending.size) await Promise.all(pending);
+    await new Promise<void>((done) => setImmediate(done));
+  };
+  try {
+    stopJobs = registerSchedulerDueWorkJobs(connection, {
+      includeBackgroundRefresh: backgroundRefresh,
+    });
+    jobSpy.mockRestore();
+    passSpy.mockRestore();
+    const names = dueWork.registeredDueWorkJobs();
+    const cohort = names.filter(sharesIdleProbeTurn).sort();
+    expect(cohort).toHaveLength(16);
+    const independent = new Set(names.filter((name) => !sharesIdleProbeTurn(name)));
+    const expected = new Map(
+      [...independent].map((name) => {
+        const label = `backoff:${name}`;
+        return [
+          name,
+          {
+            statements: matched.queries.filter((q) => q.label === label).length,
+            checkouts: matched.checkouts.filter((c) => c.label === label).length,
+          },
+        ] as const;
+      }),
+    );
+    const measured = new Map<string, SqlSlice>();
+    const sweep: SqlSlice = { queries: [], checkouts: [] };
+    const target = "git-push-deadline";
+    const completeTurns: number[] = [];
+    driver.start();
+    runner = dueWork.startDueWorkRunner(connection, {
+      now: () => new Date(0),
+      onError: (name, error) => {
+        failures.push({ name, error });
+      },
+    });
+    await settle();
+    for (let at = 500; at <= 180_000; at += 500) {
+      const priorClaims = claims.length;
+      const mark = sqlMark(driver);
+      await vi.advanceTimersByTimeAsync(500);
+      await settle();
+      const tickClaims = claims.slice(priorClaims);
+      expect(failures).toEqual([]);
+      expect(tickClaims.filter((claim) => claim.worked)).toEqual([]);
+      if (at === 23_500) wakeDueWorkJobs([target]);
+      if (at < 39_000) continue;
+      const tick = sqlSlice(driver, mark);
+      const reads = tick.queries.filter(isBundle);
+      if (at === 39_000 || at === 47_000) {
+        const bundle = must(reads[0], `post-wake bundle at ${at}`);
+        expect(reads).toHaveLength(1);
+        expect(bundle.parameters?.filter((value) => typeof value === "string").sort()).toEqual(
+          cohort,
+        );
+        expect(bundle.rowCount).toBe(cohort.length);
+        expect(verdicts.get(bundle)).toEqual(
+          expect.arrayContaining(cohort.map((name) => ({ idle_probe_job: name, present: false }))),
+        );
+        expect(
+          tickClaims
+            .filter(({ name }) => sharesIdleProbeTurn(name))
+            .map(({ name }) => name)
+            .sort(),
+        ).toEqual(cohort);
+        const sharedCheckouts = tick.checkouts.filter(({ label }) => label === bundle.label);
+        expect(sharedCheckouts).toHaveLength(1);
+        expect(tick.queries.filter(({ label }) => label === bundle.label)).toEqual([bundle]);
+        expect(
+          tick.queries.filter(({ label }) =>
+            tickClaims.some((claim) => label === claim.label && sharesIdleProbeTurn(claim.name)),
+          ),
+        ).toEqual([]);
+        if (at === 39_000) {
+          sweep.queries.push(bundle);
+          sweep.checkouts.push(...sharedCheckouts);
+        }
+        completeTurns.push(at);
+      }
+      expect(
+        tick.queries.filter(
+          (query) => !isBundle(query) && !tickClaims.some(({ label }) => label === query.label),
+        ),
+      ).toEqual([]);
+      for (const { name, label, idle } of tickClaims) {
+        if (!idle || !independent.has(name)) continue;
+        const poll = {
+          queries: tick.queries.filter((q) => q.label === label && !isBundle(q)),
+          checkouts: tick.checkouts.filter((c) => c.label === label),
+        };
+        // Include each job's periodic subpasses when their natural cadence makes them due.
+        if (poll.queries.length >= (measured.get(name)?.queries.length ?? 0))
+          measured.set(name, poll);
+      }
+      if (
+        at >= 47_000 &&
+        [...expected].every(
+          ([name, count]) => (measured.get(name)?.queries.length ?? -1) >= count.statements,
+        )
+      )
+        break;
+    }
+    expect(completeTurns).toEqual([39_000, 47_000]);
+    expect(
+      claims
+        .filter(({ name, at }) => name === target && at > 23_500 && at <= 47_000)
+        .map(({ at }) => at),
+    ).toEqual([24_000, 26_000, 30_000, 31_000, 39_000, 47_000]);
+    expect(new Set(measured.keys())).toEqual(independent);
+    for (const [name, poll] of measured) {
+      sweep.queries.push(...poll.queries);
+      sweep.checkouts.push(...poll.checkouts);
+      expect({ statements: poll.queries.length, checkouts: poll.checkouts.length }, name).toEqual(
+        expected.get(name),
+      );
+    }
+    console.info(
+      "POST_WAKE_IDLE_SWEEP",
+      backgroundRefresh,
+      sqlCounts(sweep.queries, sweep.checkouts),
+    );
+    assertSqlBudget(
+      "post-wake steady scheduled idle sweep",
+      sweep.queries,
+      backgroundRefresh ? SQL_BUDGETS.backedOffSweepBackgroundRefresh : SQL_BUDGETS.backedOffSweep,
+      sweep.checkouts,
+    );
+  } finally {
+    await runner?.stop();
+    stopJobs?.();
+    jobSpy.mockRestore();
+    passSpy.mockRestore();
+    driver.restore();
+    vi.useRealTimers();
+  }
+}
 
 export function rawText(raw: RawData): string {
   if (Buffer.isBuffer(raw)) return raw.toString("utf8");
@@ -1295,6 +1505,13 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
     for (const job of Object.keys(PRIVATE_DESCRIPTORS))
       for (const [index, captured] of (claimsByJob.get(job) ?? []).entries())
         catalog.set(`${job}#${String(index)}`, captured.descriptor);
+    await assertPostWakeIdleSweep(env, options.backgroundRefresh === true, {
+      queries: probed,
+      checkouts,
+    });
+    disposeJobs = registerSchedulerDueWorkJobs(db, {
+      includeBackgroundRefresh: options.backgroundRefresh === true,
+    });
   }, 180_000);
 
   afterAll(async () => {
@@ -3281,6 +3498,14 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
       /^select .* from "integration_change_events" where .*"provider" in .*"consumed_at" is null.* limit /,
     );
     const sweep = idleSweepPhases().map(([, poll]) => poll);
+    console.info(
+      "EXPLICIT_IDLE_SWEEP",
+      options.label,
+      sqlCounts(
+        sweep.flatMap((poll) => poll.queries),
+        sweep.flatMap((poll) => poll.checkouts),
+      ),
+    );
     assertSqlBudget(
       "idleSweep",
       sweep.flatMap((poll) => poll.queries),

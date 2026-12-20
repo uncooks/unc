@@ -20,6 +20,7 @@ import {
   registerDueWorkJob,
   registerDueWorkPassJob,
   registeredDueWorkJobs,
+  runDueWorkJobBatch,
   startDueWorkRunner,
   type DueRowKey,
   type DueWorkClaimPass,
@@ -122,6 +123,47 @@ describe("due-work", () => {
   const register = (job: DueWorkJob<number>) => unregister.push(registerDueWorkJob(job));
 
   describe("generic due rows", () => {
+    it("rechecks a positive standalone batch probe and does not lease retry-delayed work", async () => {
+      const observed = observeTestDatabase(pglite);
+      const columns = defineDueClaim({ ...safetyColumns, name: "test-explicit-readiness" });
+      const handled: string[] = [];
+      unregister.push(
+        registerDueWorkJob({
+          name: "test-explicit-readiness",
+          pollMs: 1000,
+          concurrency: 1,
+          probeExplicitBatch: true,
+          planCases: () => columns.planCases(),
+          claim: (connection, options) => claimDueRows(connection, columns, options),
+          run: (row) => {
+            handled.push(row.id);
+            return Promise.resolve({ next: null });
+          },
+          complete: () => Promise.resolve(),
+        }),
+      );
+      await db
+        .update(runtimes)
+        .set({ safetyCheckAt: at(-1), safetyRetryNotBefore: at(1) })
+        .where(eq(runtimes.id, "a"));
+      observed.queries.length = 0;
+      const poll = (now: Date) =>
+        runDueWorkJobBatch(observed.db, "test-explicit-readiness", { now });
+      expect(await poll(NOW)).toEqual({ claimed: 0, failed: 0, errors: [] });
+      expect(observed.queries.map(({ sql: query }) => query)).toEqual([
+        expect.stringContaining("AS due_candidate LIMIT 1"),
+      ]);
+      observed.queries.length = 0;
+      expect(await poll(at(1))).toEqual({ claimed: 1, failed: 0, errors: [] });
+      const statements = observed.queries.map(({ sql: query }) => query);
+      expect(statements[0]).toContain("AS due_candidate LIMIT 1");
+      expect(
+        statements.findIndex((query) => query.includes("SET LOCAL jit = off")),
+      ).toBeGreaterThan(0);
+      expect(statements.some((query) => query.includes("SKIP LOCKED"))).toBe(true);
+      expect(handled).toEqual(["a"]);
+    });
+
     it("orders by due/id, applies extra predicates and limits, and decodes claim dates", async () => {
       await db.update(runtimes).set({ safetyCheckAt: at(-1000) });
       await db
@@ -644,6 +686,7 @@ describe("due-work", () => {
       const readAlone = vi.fn<(name: string) => Promise<boolean>>().mockResolvedValue(false);
       const beforeResult = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
       const hits = new Set<string>();
+      const hints = new Map<string, number>();
       const onError = vi.fn<(name: string, error: Error) => void>();
       const schedulerDb = new Proxy(db, {
         get(target, key, receiver) {
@@ -684,7 +727,7 @@ describe("due-work", () => {
                   () => readAlone(name),
                 ))
               )
-                return { worked: false };
+                return { worked: false, nextDueInMs: hints.get(name) };
               locked.push(name);
               return { worked: hits.has(name) };
             },
@@ -692,7 +735,18 @@ describe("due-work", () => {
         );
       }
       const runner = startDueWorkRunner(schedulerDb, { onError });
-      return { names, started, locked, bundled, readAlone, beforeResult, hits, onError, runner };
+      return {
+        names,
+        started,
+        locked,
+        bundled,
+        readAlone,
+        beforeResult,
+        hits,
+        hints,
+        onError,
+        runner,
+      };
     }
 
     it("runs every quiet co-due callback and never reads for a later deadline", async () => {
@@ -741,10 +795,52 @@ describe("due-work", () => {
         ]);
         expect(t.readAlone.mock.calls).toEqual([[late]]);
         expect(t.bundled).toHaveLength(4);
+        await vi.advanceTimersByTimeAsync(21_000);
+        expect(
+          t.started
+            .filter((p) => p.name === late)
+            .slice(-5)
+            .map((p) => p.at),
+        ).toEqual([26_000, 30_000, 31_000, 39_000, 47_000]);
+        expect(t.bundled.slice(-3)).toEqual(
+          [31_000, 39_000, 47_000].map((at) => ({ at, names: t.names })),
+        );
+        expect(t.readAlone.mock.calls).toEqual([[late], [late]]);
+
+        await vi.advanceTimersByTimeAsync(500);
+        t.hits.add(late);
+        pokeDueWorkJob(late);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(t.started.at(-1)).toEqual({ at: 47_500, name: late, probe: false });
+        expect(t.locked.at(-1)).toBe(late);
       } finally {
         await t.runner.stop();
       }
     });
+
+    it.each(["hint", "failure"] as const)(
+      "does not realign a capped poll after a %s",
+      async (mode) => {
+        const t = sharedTurnJobs();
+        const late = must(t.names.at(-1), "job to stagger");
+        try {
+          await vi.advanceTimersByTimeAsync(23_500);
+          wakeDueWorkJobs([late]);
+          await vi.advanceTimersByTimeAsync(6000);
+          if (mode === "hint") t.hints.set(late, 3500);
+          else t.readAlone.mockRejectedValueOnce(new Error("probe failed"));
+          await vi.advanceTimersByTimeAsync(4500);
+          expect(
+            t.started
+              .filter((poll) => poll.name === late && poll.at > 23_500)
+              .map((poll) => poll.at),
+          ).toEqual([24_000, 26_000, 30_000, mode === "hint" ? 33_500 : 34_000]);
+          expect(t.onError).toHaveBeenCalledTimes(mode === "hint" ? 0 : 1);
+        } finally {
+          await t.runner.stop();
+        }
+      },
+    );
 
     it("sends only the positive arm to its claim", async () => {
       const t = sharedTurnJobs();

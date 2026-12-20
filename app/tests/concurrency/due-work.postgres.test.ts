@@ -4,7 +4,9 @@ import { runtimes } from "@/server/db/schema";
 import {
   claimDueRows,
   completeDueRow,
+  defineDueClaim,
   registerDueWorkJob,
+  runDueWorkJobBatch,
   startDueWorkRunner,
 } from "@/server/scheduler/due-work";
 import { runTasklessExpiry, type TasklessExpiryEntry } from "@/server/scheduler/taskless-expiry";
@@ -71,6 +73,65 @@ describePostgres("generic due work under PostgreSQL overlap", () => {
         (row) => row.id,
       ),
     ).toEqual([held]);
+  });
+
+  it("rechecks a positive explicit batch after a due row is disarmed and skips a held sibling", async () => {
+    const disarmed = await fresh();
+    const held = await fresh();
+    const free = await fresh();
+    const writer = await env.session("explicit-batch writer");
+    const worker = await env.session("explicit-batch worker");
+    const name = "explicit-batch-recheck";
+    const claim = defineDueClaim({ ...safetyColumns, name });
+    const entered = barrier();
+    const release = barrier();
+    const readProbe = claim.idleMiss.bind(claim);
+    const spy = vi.spyOn(claim, "idleMiss").mockImplementation(async (...args) => {
+      const missed = await readProbe(...args);
+      entered.release();
+      await release.wait;
+      return missed;
+    });
+    const run = vi.fn<(id: string) => Promise<{ next: null }>>(() =>
+      Promise.resolve({ next: null }),
+    );
+    const stop = registerDueWorkJob({
+      name,
+      pollMs: 1000,
+      concurrency: 1,
+      probeExplicitBatch: true,
+      planCases: () => claim.planCases(),
+      claim: (connection, options) => claimDueRows(connection, claim, options),
+      run: (row) => run(row.id),
+      complete: () => Promise.resolve(),
+    });
+    await worker.query("SET statement_timeout = '3s'");
+    const recorder = instrumentPostgresPool(worker.db.$client);
+    recorder.start();
+    const pending = runDueWorkJobBatch(worker.db, name, { now: NOW });
+    try {
+      await entered.wait;
+      expect(recorder.queries.map(({ kind }) => kind)).toEqual(["statement"]);
+      expect(recorder.queries[0]).toMatchObject({ transaction: null, rowCount: 1 });
+      await seed.db.update(runtimes).set({ safetyCheckAt: null }).where(eq(runtimes.id, disarmed));
+      await writer.query("BEGIN");
+      await writer.query("SELECT id FROM runtimes WHERE id = $1 FOR UPDATE", [held]);
+      release.release();
+      expect(await pending).toEqual({ claimed: 1, failed: 0, errors: [] });
+      expect(run).toHaveBeenCalledExactlyOnceWith(free);
+      expect((await read(disarmed))[0]?.claim_token).toBeNull();
+      expect((await read(held))[0]?.claim_token).toBeNull();
+      expect(recorder.queries.some(({ sql: query }) => query.includes("SET LOCAL jit = off"))).toBe(
+        true,
+      );
+    } finally {
+      release.release();
+      await writer.query("ROLLBACK");
+      await pending;
+      recorder.restore();
+      spy.mockRestore();
+      stop();
+    }
   });
 
   it.each([false, true])(
