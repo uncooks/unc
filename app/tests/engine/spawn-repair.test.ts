@@ -57,6 +57,7 @@ import {
   gitPushRequests,
   pendingAgentInputs,
   plans,
+  projectGitRemotes,
   projects,
   runtimes,
   taskEffects,
@@ -439,7 +440,7 @@ async function scaffoldNeverSpawnedWorker(db: AppDb, repository?: false): Promis
     candidate === runtimeId ? sessionAuthority(runtimeId, "spawn-repair-connection", 1) : null,
   );
   const s = await scaffoldTask(db, { withWorker: true, workerState: "unknown", repository });
-  await seedVerifiedGitTaskAgents(db, s);
+  if (repository !== false) await seedVerifiedGitTaskAgents(db, s);
   const probe = vi.spyOn(RuntimeGitProvider.prototype, "probe").mockImplementation(function (
     this: RuntimeGitProvider,
   ) {
@@ -1071,6 +1072,7 @@ describe("legacy parked resume", () => {
                 userId: f.userId,
                 withWorker: true,
                 workerState: "unknown",
+                repository: false,
               });
               if (!other.worker) throw new Error("Missing sibling");
               const otherRemote = await db.transaction((tx) =>
@@ -1088,6 +1090,7 @@ describe("legacy parked resume", () => {
               );
               const [pinned] = await db.select().from(tasks).where(eq(tasks.id, f.taskId));
               await updateTaskPolicy(db, other.taskId, {
+                deliveryCode: "required",
                 remoteId: otherRemote.id,
                 baseBranch: "main",
                 runtimeId: rt.id,
@@ -1231,9 +1234,9 @@ describe("legacy parked resume", () => {
               "f".repeat(40),
             );
           await db
-            .update(projects)
+            .update(projectGitRemotes)
             .set({ defaultBranch: "unrelated" })
-            .where(eq(projects.id, f.projectId));
+            .where(eq(projectGitRemotes.id, remote.id));
           const clean = async () => {
             await db
               .update(agents)
