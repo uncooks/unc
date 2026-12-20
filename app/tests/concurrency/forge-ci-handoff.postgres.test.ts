@@ -26,6 +26,7 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { createForgeMachine } from "@/server/integrations/forge/machine";
 import { createForgeMachineJobs } from "@/server/integrations/forge/machine-jobs";
 import { discover } from "@/server/integrations/forge/machine-discovery";
+import { placeableAccount } from "@/server/integrations/forge/machine-access";
 import { mergeCiHeadDemand } from "@/server/integrations/forge/ci-demand";
 import { runTasklessExpiry, TASKLESS_EXPIRY_TABLES } from "@/server/scheduler/taskless-expiry";
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
@@ -615,13 +616,36 @@ describePostgres("parked CI head wake and claim cost", () => {
   it("exact parked discovery bounds a foreign backlog and keeps its cursor", async () => {
     const unavailable = await seedHeadAccount(false);
     const available = await seedHeadAccount(true);
-    await cloneHead(unavailable.headId, 769);
-    await park(eq(forgeCiHeadStates.accountId, unavailable.accountId));
     await park(eq(forgeCiHeadStates.id, available.headId));
-    await session.query("ANALYZE forge_ci_head_states");
-    const plan = await work(discover("parked"));
-    // The catalog reads capped windows, not the whole account backlog.
-    expect(plan.headRows).toBeLessThan(150);
+    // Explain the scoped wake statement emitted by the real placement path,
+    // excluding the advisory lock statement from the scan budget.
+    const statements: SQL[] = [];
+    await placeableAccount(
+      new Proxy(session.db, {
+        get(target, key) {
+          if (key !== "execute") return target[key as keyof typeof target];
+          return (statement: SQL) => {
+            statements.push(statement);
+            return Promise.resolve();
+          };
+        },
+      }),
+      available.accountId,
+    );
+    const [, wake] = statements;
+    if (!wake || statements.length !== 2) throw new Error("Missing scoped placement statement");
+    // Keep table cardinality fixed; only eligibility in the parked index differs.
+    await cloneHead(unavailable.headId, 769);
+    await session.query("VACUUM (ANALYZE, INDEX_CLEANUP ON) forge_ci_head_states");
+    const baseline = await work(wake);
+    expect(baseline.headRows).toBeGreaterThan(0);
+
+    await park(eq(forgeCiHeadStates.accountId, unavailable.accountId));
+    await session.query("VACUUM (ANALYZE, INDEX_CLEANUP ON) forge_ci_head_states");
+    const backlog = await work(wake);
+    expect(backlog.scanBuffers).toBeLessThanOrEqual(baseline.scanBuffers + 8);
+    expect(backlog.headRows).toBeLessThanOrEqual(baseline.headRows + 8);
+
     const { rows } = await session.db.execute<{
       id: string;
       source: string;
