@@ -3,7 +3,6 @@ import { getDb, type AppDb } from "@/server/db/client";
 import { artifacts, integrationSubjects, projects, tasks } from "@/server/db/schema";
 import { authorizesPrArtifactRepository } from "@/server/engine/pr-artifact-repository";
 import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
-import { ingestProviderTerminalEvent } from "@/server/engine/results/provider-terminal";
 import { publishProjectWebhookResult } from "@/server/git/webhook-ingest";
 import {
   readTaskRepositoryIdentity,
@@ -130,45 +129,6 @@ export const handleMergeConflictEvent = (
 ) => mergeabilityCore(project, payload, "conflict");
 export const handleMergeConflictResolved = (project: Project, payload: { prNumber: number }) =>
   mergeabilityCore(project, { ...payload, targetBranch: "" }, "mergeable");
-
-/** Terminal-core fixture: provider admission and replay assertions use the production terminal root. */
-export async function applyProviderPrTerminal(
-  project: Project,
-  payload: {
-    prNumber: number;
-    action: string;
-    prUrl?: string;
-    deliveryId: string;
-    payloadHash: string;
-    providerPullRequestId: string;
-    headBranch: string;
-    terminalHeadSha: string;
-    mergeCommitSha?: string | null;
-    occurredAt: string;
-  },
-) {
-  if (payload.action !== "merged" && payload.action !== "closed") return;
-  const db = getDb();
-  const target = await db.transaction((tx) => exactTarget(tx, project, payload));
-  if (!target) return;
-  const { host, forgeRepoId, provider } = target.source;
-  await ingestProviderTerminalEvent(db, {
-    repository: { host, forgeRepoId },
-    projectId: project.id,
-    provider,
-    deliveryId: payload.deliveryId,
-    payloadHash: payload.payloadHash,
-    eventKind: payload.action === "merged" ? "pull_request_merged" : "pull_request_closed",
-    eventPayload: {
-      providerPullRequestId: payload.providerPullRequestId,
-      number: payload.prNumber,
-      headBranch: payload.headBranch,
-      terminalHeadSha: payload.terminalHeadSha,
-      mergeCommitSha: payload.mergeCommitSha ?? null,
-      occurredAt: payload.occurredAt,
-    },
-  });
-}
 
 export function readStateFactSubjects(db: AppDb, projectId?: string) {
   return db
