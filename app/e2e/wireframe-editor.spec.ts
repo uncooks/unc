@@ -29,7 +29,7 @@ async function seedComposer(
   if (!origin) throw new Error("Missing base URL");
   const cookies = await page.context().cookies();
   const client = createTrpcClient(origin, cookies.map((c) => `${c.name}=${c.value}`).join("; "));
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: seed.organizationId,
     slug: `wireframe-${suffix}`,
   });

@@ -126,7 +126,7 @@ test.describe("capstone browser surfaces", () => {
       });
     };
     projectSlug = `collab-${namespace}`;
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: projectSlug,
       description: "Collaboration-only acceptance fixture",
