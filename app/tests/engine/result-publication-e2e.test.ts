@@ -3564,7 +3564,7 @@ describe("exact Result publication outbox", () => {
         externalFailureReport(admission, new GitProviderError("private", 403, "forbidden")),
       );
       await runPublication(db, seeded.taskId);
-      expect(push.executions()).toBeLessThanOrEqual(1);
+      expect(push.executions()).toBe(1);
       expect(provider.findPullRequests).not.toHaveBeenCalled();
       expect(provider.createPullRequest).not.toHaveBeenCalled();
       expect(await effect(db, seeded.taskId)).toMatchObject({
@@ -7231,6 +7231,8 @@ describe("exact Result publication outbox", () => {
           projectId: seeded.projectId,
           plaintext: "reconnected-test-pat",
         });
+        const repaired = await requireRemoteSelection(db, seeded.remote, "automation");
+        const repairedSlot = must(repaired.anchor.slot, "reconnected PAT generation");
         refusing = false;
         await runPublication(db, seeded.taskId);
         expect(await db.select().from(gitPushRequests)).toEqual(refused);
@@ -7249,6 +7251,20 @@ describe("exact Result publication outbox", () => {
           status: "queued",
           replayed: true,
         });
+        const reservations = (await db.select().from(gitPushRequests)).filter(
+          ({ id }) => !refused.some((prior) => prior.id === id),
+        );
+        if (repair === "machine retry") expect(reservations).toEqual([]);
+        else
+          expect(reservations).toMatchObject([
+            {
+              origin: "publication",
+              actorUserId: seeded.userId,
+              command: null,
+              sendAttempts: 0,
+              credentialFence: { generation: { slot: repairedSlot } },
+            },
+          ]);
         if (repair === "rotate after authorization")
           await seedProjectGitToken(db, {
             accountId: seeded.accountId,
@@ -7271,8 +7287,13 @@ describe("exact Result publication outbox", () => {
           });
           return;
         }
+        expect(rows).toHaveLength(2);
         const succeeded = rows.find((row) => row.state === "succeeded");
-        expect(succeeded).toMatchObject({ headSha, command: { gitToken: reconnected.envelope } });
+        expect(succeeded).toMatchObject({
+          id: reservations[0]?.id,
+          headSha,
+          command: { gitToken: reconnected.envelope },
+        });
         expect(refused.map((row) => row.id)).not.toContain(succeeded?.id);
         expect(provider.createPullRequest).toHaveBeenCalledOnce();
         expect(
