@@ -608,8 +608,9 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
         if (!p) throw new CoverageChangedError();
         const original = owner.prs.find((a) => a.id === artifact.id);
         if (
-          mergeabilityEpisode(original?.refData ?? {})?.observation !==
-          mergeabilityEpisode(artifact.refData)?.observation
+          !original ||
+          mergeabilityEpisode(original.refData)?.observation !==
+            mergeabilityEpisode(artifact.refData)?.observation
         )
           throw new CoverageChangedError();
         if (state !== "mergeable" || artifact.refData.merge_conflict !== "false")
@@ -621,7 +622,7 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
               gitProvider: source.provider,
               forgeRepoId: r.repoId,
             },
-            artifact,
+            original,
             state,
             {
               prNumber: r.number,
