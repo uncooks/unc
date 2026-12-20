@@ -635,6 +635,7 @@ test("ordinary Start publishes and settles CI on the saved non-default repositor
           timeout: 160_000,
         });
         await expect.poll(reviewNotices, { timeout: 120_000 }).toHaveLength(1);
+        const notice = required((await reviewNotices())[0], "Persisted task review notice");
         await openResultReview(page);
         const result = page.getByRole("dialog", { name: "Result", exact: true });
         await expect(result).toContainText(summary);
@@ -642,7 +643,23 @@ test("ordinary Start publishes and settles CI on the saved non-default repositor
         expect((await state.results()).currentResult?.attempts).toHaveLength(1);
         expect(creates(original)).toHaveLength(1);
         expect(creates(sibling)).toEqual([]);
-        expect(await reviewNotices()).toHaveLength(1);
+        // Opening the Result acknowledges the notice. Across the scheduler
+        // delivery and browser acknowledgment, no second notice is published.
+        await expect.poll(reviewNotices).toEqual([]);
+        const delivered = observer.signals.flatMap((signal) =>
+          signal?.type === "notificationsChanged"
+            ? signal.cards.filter(
+                ({ taskId, category }) => taskId === fixture.task.id && category === "taskReview",
+              )
+            : [],
+        );
+        expect(new Set([notice.id, ...delivered.map(({ id }) => id)])).toEqual(
+          new Set([notice.id]),
+        );
+        expect(await publication()).toMatchObject({
+          state: "designated",
+          designation: { submittedHeadSha: observed.sha, pullRequestNumber: 1 },
+        });
       } finally {
         observer.dispose();
       }
