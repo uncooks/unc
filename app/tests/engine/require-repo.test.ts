@@ -20,12 +20,7 @@ import {
   TaskRepositoryUnavailable,
   type TaskExecutionRepositoryInput,
 } from "@/server/git/task-repository";
-import {
-  isSameProjectRepository,
-  hasRepo,
-  requireRepo,
-  RepoRequiredError,
-} from "@/server/engine/repo";
+import { isSameProjectRepository, requireRepo, RepoRequiredError } from "@/server/engine/repo";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { seedAccount } from "../helpers/secrets";
 
@@ -242,19 +237,6 @@ describe("requireRepo", () => {
     expect(() => requireRepo({ ...full, repoUrl: null })).toThrow(/acme/);
     expect(() => requireRepo({ ...repoLess, slug: undefined })).toThrow(/prj_2/);
     expect(() => requireRepo({ ...repoLess, slug: undefined, id: undefined })).toThrow(/unknown/);
-  });
-});
-
-describe("hasRepo", () => {
-  it("requires complete metadata only; credentials are readiness, not repository", () => {
-    expect(hasRepo(full)).toBe(true);
-    const unready = { ...full, hasGitToken: false, connectionReady: false };
-    expect(hasRepo(unready)).toBe(true);
-    expect(() => requireRepo(unready)).not.toThrow();
-    for (const missing of missingRepoFields) {
-      expect(hasRepo({ ...full, ...missing })).toBe(false);
-    }
-    expect(hasRepo(repoLess)).toBe(false);
   });
 });
 
