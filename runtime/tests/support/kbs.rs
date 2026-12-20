@@ -169,7 +169,10 @@ pub fn seal_command(value: &mut serde_json::Value) {
             git(command, "gitToken", false);
         }
         "PrepareRepo" | "FetchRepo" | "RefreshWorktree" => git(command, "gitToken", false),
-        "ProviderOp" => git(command, "token", false),
+        "ProviderOp" => {
+            git(command, "token", false);
+            git(command, "existenceToken", false);
+        }
         "GitPushSsh" => git(command, "sshPrivateKey", true),
         "SpawnAgent" => {
             if let Some(config) = command.get_mut("mcpConfig").and_then(|v| v.as_object_mut()) {

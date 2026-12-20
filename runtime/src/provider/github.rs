@@ -162,6 +162,32 @@ fn gate_settlement(run: &Value) -> Value {
         _ => json!({"kind":"cleared","cleared":[name]}),
     }
 }
+pub(super) async fn check_branch(t: &Transport, branch: &str, bound: bool) -> Result<Value> {
+    let response = t
+        .request(
+            Method::GET,
+            &format!("/branches/{}", segment(branch)?),
+            &[],
+            None,
+            false,
+            None,
+            false,
+        )
+        .await?;
+    if super::branch_is_missing(&response, bound, "Branch not found") {
+        // Private repository access loss can also produce a 404.
+        if bound {
+            array(&t.get("/branches", &[("per_page", "1")]).await?)?;
+        }
+        return Ok(json!({"exists":false}));
+    }
+    response.check()?;
+    if bound {
+        super::verify_branch(response, branch, "sha")?;
+    }
+    Ok(json!({"exists":true}))
+}
+
 pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Value> {
     use ProviderOperation::*;
     let bound = if matches!(op, VerifyGitPatRepository { .. }) {
@@ -314,6 +340,9 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                 &branch,
                 expected_repository_id.as_deref(),
                 branch_policy_evidence,
+                expected_repository_id.is_some()
+                    && t.result_features
+                        .contains(&crate::types::ProviderResultFeature::BranchRuleCredentials),
             )
             .await
         }
@@ -389,31 +418,8 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                 json!({"repoId":repo_id,"login":owner.as_ref().and_then(|v|v["login"].as_str()),"email":owner.as_ref().and_then(|v|v["email"].as_str())}),
             )
         }
-        CheckBranch { branch, .. } => {
-            let response = t
-                .request(
-                    Method::GET,
-                    &format!("/branches/{}", segment(&branch)?),
-                    &[],
-                    None,
-                    false,
-                    None,
-                    false,
-                )
-                .await?;
-            if super::branch_is_missing(&response, bound.is_some(), "Branch not found") {
-                // Private repository access loss can also produce a 404.
-                if bound.is_some() {
-                    array(&t.get("/branches", &[("per_page", "1")]).await?)?;
-                }
-                return Ok(json!({"exists":false}));
-            }
-            response.check()?;
-            if bound.is_some() {
-                super::verify_branch(response, &branch, "sha")?;
-            }
-            Ok(json!({"exists":true}))
-        }
+        CheckBranch { branch, .. } => check_branch(t, &branch, bound.is_some()).await,
+        CheckStartBranch { .. } => Err(ProviderError::invalid("use the Start branch dispatcher")),
         PushBranch {
             branch_name,
             base_sha_or_ref,
@@ -1069,11 +1075,12 @@ fn signing_verdict(rules: Option<bool>, classic: Option<bool>) -> Option<bool> {
     }
 }
 
-async fn branch_rules(
+pub(super) async fn branch_rules(
     t: &Transport,
     branch: &str,
     expected: Option<&str>,
     evidence: Option<crate::types::BranchPolicyAuthority>,
+    report_credential_rejection: bool,
 ) -> Result<Value> {
     let name = branch;
     let branch = segment(branch)?;
@@ -1115,11 +1122,7 @@ async fn branch_rules(
             || classic.as_ref().is_err_and(|e| e.class == "unauthorized");
         let classic = classic.ok().and_then(|v| v["enabled"].as_bool());
         let mut reply = json!({"requiresSignedCommits":signing_verdict(rules.ok(), classic)});
-        if rejected
-            && expected.is_some()
-            && t.result_features
-                .contains(&crate::types::ProviderResultFeature::BranchRuleCredentials)
-        {
+        if rejected && report_credential_rejection {
             reply["credentialRejected"] = json!(true);
         }
         return Ok(reply);

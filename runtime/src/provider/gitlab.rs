@@ -781,6 +781,44 @@ async fn bot_projects(
     Ok(json!({"projects":out,"nextCursor":{"gitlabPage":page,"skip":0}}))
 }
 
+pub(super) async fn branch_rules(t: &Transport, branch: &str) -> Result<Value> {
+    segment(branch)?;
+    let requirement = t.get("/push_rule", &[]).await.ok().and_then(|v| {
+        if v.is_null() {
+            Some(false)
+        } else {
+            match v.get("reject_unsigned_commits") {
+                Some(Value::Null) => Some(false),
+                Some(value) => value.as_bool(),
+                None => None,
+            }
+        }
+    });
+    Ok(json!({"requiresSignedCommits":requirement}))
+}
+
+pub(super) async fn check_branch(t: &Transport, branch: &str, bound: bool) -> Result<Value> {
+    let res = t
+        .request(
+            Method::GET,
+            &format!("/repository/branches/{}", segment(branch)?),
+            &[],
+            None,
+            false,
+            None,
+            false,
+        )
+        .await?;
+    if super::branch_is_missing(&res, bound, "404 Branch Not Found") {
+        return Ok(json!({"exists":false}));
+    }
+    res.check()?;
+    if bound {
+        super::verify_branch(res, branch, "id")?;
+    }
+    Ok(json!({"exists":true}))
+}
+
 pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Value> {
     use ProviderOperation::*;
     let bound = if matches!(op, VerifyGitPatRepository { .. }) {
@@ -933,21 +971,7 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
             .await?;
             Ok(Value::Null)
         }
-        BranchRules { branch, .. } => {
-            segment(&branch)?;
-            let requirement = t.get("/push_rule", &[]).await.ok().and_then(|v| {
-                if v.is_null() {
-                    Some(false)
-                } else {
-                    match v.get("reject_unsigned_commits") {
-                        Some(Value::Null) => Some(false),
-                        Some(value) => value.as_bool(),
-                        None => None,
-                    }
-                }
-            });
-            Ok(json!({"requiresSignedCommits":requirement}))
-        }
+        BranchRules { branch, .. } => branch_rules(t, &branch).await,
         VerifyGitPatRepository {
             expected_repository_id,
             bot,
@@ -990,27 +1014,8 @@ pub(super) async fn execute(t: &Transport, op: ProviderOperation) -> Result<Valu
                 json!({"repoId":id(&repo,"id")?,"login":user.as_ref().and_then(|v|v["username"].as_str()),"email":user.as_ref().and_then(|v|v["email"].as_str())}),
             )
         }
-        CheckBranch { branch, .. } => {
-            let res = t
-                .request(
-                    Method::GET,
-                    &format!("/repository/branches/{}", segment(&branch)?),
-                    &[],
-                    None,
-                    false,
-                    None,
-                    false,
-                )
-                .await?;
-            if super::branch_is_missing(&res, bound.is_some(), "404 Branch Not Found") {
-                return Ok(json!({"exists":false}));
-            }
-            res.check()?;
-            if bound.is_some() {
-                super::verify_branch(res, &branch, "id")?;
-            }
-            Ok(json!({"exists":true}))
-        }
+        CheckBranch { branch, .. } => check_branch(t, &branch, bound.is_some()).await,
+        CheckStartBranch { .. } => Err(ProviderError::invalid("use the Start branch dispatcher")),
         PushBranch {
             branch_name,
             base_sha_or_ref,

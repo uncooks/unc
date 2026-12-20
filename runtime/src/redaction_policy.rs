@@ -295,6 +295,17 @@ pub(crate) fn redact_provider_result(redactor: &Redactor, result: &mut Value) {
         && result.pointer("/error/message").and_then(Value::as_str)
             == Some(crate::provider::HOOK_CALLBACK_MISMATCH);
     let public_code = result.pointer_mut("/error/publicCode").map(Value::take);
+    let branch_codes = [
+        "/value/signing/error/publicCode",
+        "/value/existence/error/publicCode",
+    ]
+    .map(|path| {
+        let code = result
+            .pointer_mut(path)
+            .filter(|code| crate::provider::is_public_error_code(code))
+            .map(Value::take);
+        (path, code)
+    });
     let components = result
         .pointer_mut("/value/componentErrors")
         .map(Value::take);
@@ -341,6 +352,11 @@ pub(crate) fn redact_provider_result(redactor: &Redactor, result: &mut Value) {
     }
     if let Some(code) = public_code {
         result["error"]["publicCode"] = code;
+    }
+    for (path, code) in branch_codes {
+        if let (Some(slot), Some(code)) = (result.pointer_mut(path), code) {
+            *slot = code;
+        }
     }
     if let Some(mut components) = components {
         if let Some(items) = components.as_array_mut() {
@@ -637,6 +653,32 @@ mod tests {
             assert_eq!(value["commandId"], "policy-secret");
             assert_eq!(value["result"]["files"][0]["path"], "policy-secret");
             assert_eq!(value["result"]["content"], "policy-secret");
+        }
+    }
+
+    #[test]
+    fn check_start_branch_redacts_lane_diagnostics_but_keeps_public_codes() {
+        let redactor = Redactor::default();
+        for secret in [b"permission_denied".as_slice(), b"start-signing-sentinel"] {
+            redactor.register(secret).unwrap();
+        }
+        let mut result = json!({"ok":true,"value":{
+            "signing":{"ok":false,"error":{"class":"forbidden","message":"start-signing-sentinel",
+                "publicCode":"permission_denied"}},
+            "existence":{"ok":false,"error":{"class":"forbidden","message":"Provider request failed",
+                "diagnostic":"permission_denied start-signing-sentinel","publicCode":"permission_denied"}}
+        }});
+        redact_provider_result(&redactor, &mut result);
+        assert_eq!(result["value"]["signing"]["error"]["message"], "[redacted]");
+        assert_eq!(
+            result["value"]["existence"]["error"]["diagnostic"],
+            "[redacted] [redacted]"
+        );
+        for lane in ["signing", "existence"] {
+            assert_eq!(
+                result["value"][lane]["error"]["publicCode"],
+                "permission_denied"
+            );
         }
     }
 
