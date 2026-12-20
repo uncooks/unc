@@ -1,7 +1,6 @@
 import type { AppDb } from "@/server/db/client";
 import {
   agents,
-  projects,
   roles,
   runtimes,
   taskStates,
@@ -16,7 +15,7 @@ import type { ResolvedMcpSession } from "@/server/mcp/session";
 import { markRuntimeReady, registerStubRuntimeSocket } from "@/server/runtime/connection";
 import type { SessionAuthority } from "@/server/runtime/session-authority";
 import { deferredPostCommitWork } from "@/server/task-state/effects/deferred-dispatch";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { ScaffoldResult } from "./fixtures";
 import { buildMcpSession, scaffoldTask, scaffoldTaskView, updateTaskPolicy } from "./fixtures";
@@ -138,11 +137,6 @@ export async function connectReplacementRuntime(
   sourceTaskId: string,
   capabilities: readonly string[] = [],
 ): Promise<ConnectedReplacementRuntime> {
-  // These scenarios start real Git-backed children against a fixed fixture repository.
-  await db
-    .update(projects)
-    .set({ forgeRepoId: "7" })
-    .where(and(eq(projects.id, goal.projectId), isNull(projects.forgeRepoId)));
   const { runtimeId } = await createTestRuntime(db, {
     accountId: goal.accountId,
   });
