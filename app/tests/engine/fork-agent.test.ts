@@ -17,7 +17,8 @@ import {
   createForkSlotAdmissionJob,
 } from "@/server/engine/fork-spawn-reissue";
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
-import { resolveGitCredential, setGitCredentialResolverForTests } from "@/server/git/credentials";
+import { getForgeTokenMinter } from "@/server/git/forge-token-minter";
+import { GITHUB_APP_OPERATION_PERMISSIONS } from "@/server/git/github-app/operation-permissions";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import type { RawData } from "ws";
 import { projectGitEnvelope as envelopeForProject } from "../helpers/secrets";
@@ -51,6 +52,8 @@ import { ulid } from "ulid";
 import { z } from "zod";
 import WebSocket from "../helpers/runtime-test-websocket";
 import {
+  accountIntegrations,
+  accountIntegrationProjects,
   forkSpawnAttempts,
   pendingAgentInputs,
   projectLinks,
@@ -80,7 +83,12 @@ import { NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
 import { REPO_NOT_READY } from "@/server/engine/agent-execution-repo";
 import { SessionSupersededError } from "@/server/runtime/session-authority";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { buildMcpSession, scaffoldTask, type ScaffoldOpts } from "../helpers/fixtures";
+import {
+  attachFixtureRepository,
+  buildMcpSession,
+  scaffoldTask,
+  type ScaffoldOpts,
+} from "../helpers/fixtures";
 import {
   FIXTURE_GIT_ROUTE,
   seedVerifiedGitTaskAgents,
@@ -105,7 +113,6 @@ const publishMock = vi.mocked(publishCommittedTaskMutationWithoutPreImage);
 
 afterEach(() => {
   vi.restoreAllMocks();
-  setGitCredentialResolverForTests(null);
 });
 
 type RuntimeCommand = z.infer<typeof controlPlaneToRuntimeMessageSchema>["command"];
@@ -572,11 +579,16 @@ describe("fork_agent coordinator tool", () => {
         id: targetProjectId,
         accountId: scaffold.accountId,
         slug: "fork-advisory-target",
-        repoUrl: "https://github.com/target/fork-advisory",
-        defaultBranch: "target-main",
-        gitProvider: "github",
-        forgeRepoId: "124",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: scaffold.accountId, projectId: targetProjectId },
+        {
+          repoUrl: "https://github.com/target/fork-advisory",
+          defaultBranch: "target-main",
+          forgeRepoId: "124",
+        },
+      );
       await seedProjectGitToken(db, {
         accountId: scaffold.accountId,
         projectId: targetProjectId,
@@ -2445,19 +2457,42 @@ describe("fork_agent spawn settlement", () => {
           },
           { message: "initial stream not admitted", timeout: 5000 },
         );
-        const base = await resolveGitCredential(db, {
-          projectId: scaffold.projectId,
-          op: "fetch",
-          actor: null,
+        await db
+          .delete(accountIntegrationProjects)
+          .where(eq(accountIntegrationProjects.projectId, scaffold.projectId));
+        await db.insert(accountIntegrations).values({
+          id: ulid(),
+          accountId: scaffold.accountId,
+          provider: "github_app",
+          externalId: "1777",
+          displayName: "Fork installation",
+          config: {
+            targetLogin: "o",
+            targetType: "Organization",
+            repositorySelection: "selected",
+            suspendedAt: null,
+            boundByUserId: null,
+            coverageSyncedAt: null,
+            capabilities: {
+              events: null,
+              appPermissions: null,
+              permissions: GITHUB_APP_OPERATION_PERMISSIONS.push,
+              checkedAt: new Date().toISOString(),
+            },
+          },
+          coverage: [{ repoId: "123", key: "o/r", fullName: "o/r" }],
         });
-        const requests: boolean[] = [];
-        setGitCredentialResolverForTests((_db, request) => {
-          requests.push(request.fresh === true);
-          return Promise.resolve({
-            ...base,
-            expiresAt: new Date(request.fresh ? Date.now() + 3600_000 : Date.now() - 1),
-          });
-        });
+        const mint = vi
+          .spyOn(getForgeTokenMinter(), "mintInstallationToken")
+          .mockImplementation((_id, options) =>
+            Promise.resolve({
+              token: options?.fresh ? "replacement" : "initial",
+              expiresAt: new Date(Date.now() + (options?.fresh ? 3600_000 : 30_000)),
+              permissions: { contents: "read", metadata: "read" },
+              repositoryIds: [123],
+              repositorySelection: "selected",
+            }),
+          );
         await mcpForkAgent(db, session, {
           source_agent_id: src.wireName,
           n: 1,
@@ -2651,7 +2686,10 @@ describe("fork_agent spawn settlement", () => {
           reuseCapture: true,
         });
         expect(sends[1]?.spawnIncarnationId).toBe(replacement.incarnation);
-        expect(requests).toEqual([false, true]);
+        expect(mint.mock.calls.map(([, options]) => options?.fresh === true)).toEqual([
+          false,
+          true,
+        ]);
         expect(await job.claim(db, { limit: 1 })).toEqual([]);
         const fork = await forkRow(
           db,
@@ -2660,7 +2698,6 @@ describe("fork_agent spawn settlement", () => {
         expect(fork.forkCleanupAttemptId).toBeNull();
         expect(fork.intentionalStopAt).toBeNull();
       } finally {
-        setGitCredentialResolverForTests(null);
         if (ws) ws.close();
         await close();
         await destroyTestDatabase(pglite);
