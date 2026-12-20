@@ -552,20 +552,33 @@ describe("e2e behavioral scenario fixtures", () => {
     const seeded = await caller.e2e.seedBehavioralScenario({
       accountId,
       ...baseScenario("relation-goal-children"),
+      repo: {
+        repoUrl: "https://gitlab.example.test/fixture/goal-children",
+        gitProvider: "gitlab",
+        forgeRepoId: "7",
+        defaultBranch: "main",
+      },
     });
 
     const goal = await caller.e2e.seedGoalWithChildren({
       projectId: seeded.projectId,
       childStatuses: ["created", "running"],
-      baseBranch: null,
+      baseBranch: "goal/main",
     });
 
     const children = await db.select().from(tasks).where(eq(tasks.goalTaskId, goal.goalTaskId));
     expect(children.map(({ id }) => id).sort()).toEqual([...goal.childTaskIds].sort());
     expect(children).toHaveLength(2);
+    const { defaultRemoteId } = await caller.projectRemotes.get({
+      accountId,
+      projectId: seeded.projectId,
+    });
+    expect(defaultRemoteId).not.toBeNull();
     for (const child of children) {
       expect(child).toMatchObject({
         relatedTaskId: goal.goalTaskId,
+        remoteId: defaultRemoteId,
+        baseBranch: "goal/main",
         goalTaskId: goal.goalTaskId,
       });
     }
