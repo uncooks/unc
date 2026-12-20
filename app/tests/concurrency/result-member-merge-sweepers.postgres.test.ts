@@ -1,3 +1,4 @@
+import { seedCompletedResultPublication } from "../helpers/completed-result-publication";
 import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { assertReservedMemberMerge } from "../helpers/member-merge";
 import { updateTaskPolicy, scaffoldTask } from "../helpers/fixtures";
@@ -14,7 +15,6 @@ import {
   events,
   resultMemberMergeCommands,
   artifacts,
-  resultAttemptPublications,
   resultItems,
   taskEffects,
   tasks,
@@ -166,7 +166,7 @@ describePostgres("member merge effect sweeper races", () => {
     const prId = `provider-pr-${String(taskNumber)}`;
     const prNumber = 5100 + taskNumber;
     const url = `https://github.com/o/r/pull/${String(prNumber)}`;
-    await seed.db.insert(resultAttemptPublications).values({
+    await seedCompletedResultPublication(seed.db, {
       id: publicationId,
       projectId: seeded.projectId,
       taskId: seeded.taskId,
@@ -180,7 +180,6 @@ describePostgres("member merge effect sweeper races", () => {
       baseBranch: "main",
       headBranch: branch,
       submittedHeadSha: headSha,
-      publicationCommandId: `publish-${String(taskNumber)}`,
       createdAt: new Date("2026-09-06T05:00:00.000Z"),
     });
     const admitted = await seed.db.transaction((tx) =>
@@ -206,6 +205,8 @@ describePostgres("member merge effect sweeper races", () => {
       headSha,
       mergeCommitSha: state === "merged" ? "d".repeat(40) : null,
       targetBranch: "main",
+      sourceRepositoryId: "123",
+      targetRepositoryId: "123",
       mergedAt: state === "merged" ? "2026-09-06T06:00:00.000Z" : null,
     });
     return {

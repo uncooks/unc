@@ -1,9 +1,9 @@
+import { seedTerminalPollEvidence } from "../helpers/terminal-poll-evidence";
 import { and, eq, inArray } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { ulid } from "ulid";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import {
-  artifacts,
   codeOwnershipRecords,
   events,
   pendingAgentInputs,
@@ -18,7 +18,6 @@ import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import { TaskTerminalLeaseBusyError } from "@/server/task-state/terminal-lease";
 import {
   ingestInTransaction,
-  ingestProviderTerminalEvent,
   publishProviderTerminalResult,
   type ProviderTerminalIngressInput,
 } from "@/server/engine/results/provider-terminal";
@@ -65,35 +64,29 @@ describePostgres("provider terminal receipt ordering", () => {
     });
     const prNumber = number + 1000;
     const headBranch = `provider-terminal-pg-${String(number)}`;
-    await seed.db.insert(artifacts).values({
-      id: ulid(),
-      projectId: task.projectId,
-      taskId: task.taskId,
-      agentId: task.coordinator.id,
-      type: "pr",
-      title: `PR #${String(prNumber)}`,
-      prNumber,
-      prUrl: `https://github.com/o/r/pull/${String(prNumber)}`,
-      refData: {
-        headBranch,
-        providerId: `github:${String(prNumber)}`,
-        repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
-      },
+    const poll = await seedTerminalPollEvidence(seed.db, task, {
+      providerPullRequestId: `github:${String(prNumber)}`,
+      number: prNumber,
+      headBranch,
+      terminalHeadSha: "c".repeat(40),
     });
-    return { task, prNumber, headBranch };
+    return { task, prNumber, headBranch, poll };
   }
 
+  type TerminalFixture = Awaited<ReturnType<typeof seedTerminalTask>>;
+
   function terminal(
-    fixture: Awaited<ReturnType<typeof seedTerminalTask>>,
+    fixture: TerminalFixture,
     action: "merged" | "closed",
     deliveryId: string,
     occurredAt: string,
   ): ProviderTerminalIngressInput {
     return {
       projectId: fixture.task.projectId,
+      exactTaskId: fixture.task.taskId,
       provider: "github",
       repository: { host: "github.com", forgeRepoId: "7" },
-      deliveryId,
+      deliveryId: `provider-status:poll:${deliveryId}`,
       payloadHash: action === "merged" ? "a".repeat(64) : "b".repeat(64),
       eventKind: action === "merged" ? "pull_request_merged" : "pull_request_closed",
       eventPayload: {
@@ -162,7 +155,7 @@ describePostgres("provider terminal receipt ordering", () => {
         .from(taskStates)
         .where(eq(taskStates.taskId, fixture.task.taskId)),
     ).toEqual([{ phase: "execute" }]);
-    const result = await ingestProviderTerminalEvent(
+    const result = await fixture.poll.ingest(
       first.db,
       terminal(fixture, "closed", "postgres-terminal-lease-retry", "2026-09-06T06:00:00.000Z"),
     );
@@ -215,7 +208,7 @@ describePostgres("provider terminal receipt ordering", () => {
         return publish(...args);
       });
     try {
-      const result = await ingestProviderTerminalEvent(first.db, input);
+      const result = await fixture.poll.ingest(first.db, input);
       expect(result.claimedEffect).toMatchObject({ id: result.effectId, state: "leased" });
     } finally {
       spy.mockRestore();
@@ -231,12 +224,15 @@ describePostgres("provider terminal receipt ordering", () => {
     const input = terminal(fixture, "merged", "postgres-direct-ingest", "2026-09-06T07:00:00.000Z");
     // The pr-reconcile and webhook shape: ingest inside the caller's own
     // transaction, publish after it commits.
-    const result = await first.db.transaction((tx) => ingestInTransaction(tx, input));
+    const exact = fixture.poll.forInput(input);
+    const result = await first.db.transaction((tx) =>
+      ingestInTransaction(tx, exact.input, exact.options),
+    );
     expect(result.claimedEffect).toMatchObject({ id: result.effectId, state: "leased" });
     await expect(
       claimEffects(second.db, { lane: "db", kinds: ["provider_merge_reconcile"], limit: 10 }),
     ).resolves.toEqual([]);
-    await publishProviderTerminalResult(first.db, input, result);
+    await publishProviderTerminalResult(first.db, exact.input, result);
     expect(await reconcileEffects(fixture.task.taskId)).toEqual([
       { state: "succeeded", attempts: 1 },
     ]);
@@ -252,8 +248,8 @@ describePostgres("provider terminal receipt ordering", () => {
     );
 
     const results = await Promise.all([
-      ingestProviderTerminalEvent(first.db, input),
-      ingestProviderTerminalEvent(second.db, input),
+      fixture.poll.ingest(first.db, input),
+      fixture.poll.ingest(second.db, input),
     ]);
 
     expect(
@@ -309,11 +305,11 @@ describePostgres("provider terminal receipt ordering", () => {
       "2026-09-06T05:00:00.000Z",
     );
     if (closeFirst) {
-      await ingestProviderTerminalEvent(first.db, close);
-      await ingestProviderTerminalEvent(second.db, merge);
+      await fixture.poll.ingest(first.db, close);
+      await fixture.poll.ingest(second.db, merge);
     } else {
-      await ingestProviderTerminalEvent(first.db, merge);
-      await ingestProviderTerminalEvent(second.db, close);
+      await fixture.poll.ingest(first.db, merge);
+      await fixture.poll.ingest(second.db, close);
     }
 
     const [state] = await seed.db
@@ -331,10 +327,10 @@ describePostgres("provider terminal receipt ordering", () => {
     ).toBe(closeFirst ? "ignored" : "unmatched");
   });
 
-  it("rejects merge-to-close drift under one raw delivery identity", async () => {
+  it("rejects merge-to-close drift under one exact poll delivery identity", async () => {
     const fixture = await seedTerminalTask(6104);
     const deliveryId = "postgres-contradictory-delivery";
-    await ingestProviderTerminalEvent(
+    await fixture.poll.ingest(
       first.db,
       terminal(fixture, "merged", deliveryId, "2026-09-06T05:00:00.000Z"),
     );
@@ -344,7 +340,7 @@ describePostgres("provider terminal receipt ordering", () => {
       .where(eq(taskCardChanges.taskId, fixture.task.taskId));
 
     await expect(
-      ingestProviderTerminalEvent(
+      fixture.poll.ingest(
         second.db,
         terminal(fixture, "closed", deliveryId, "2026-09-06T06:00:00.000Z"),
       ),
@@ -368,14 +364,17 @@ describePostgres("provider terminal receipt ordering", () => {
     const firstInput = terminal(one, "merged", "independent-one", "2026-09-06T05:00:00.000Z");
     const secondInput = terminal(two, "merged", "independent-two", "2026-09-06T05:00:00.000Z");
     await Promise.all([
-      ingestProviderTerminalEvent(first.db, firstInput),
-      ingestProviderTerminalEvent(second.db, secondInput),
+      one.poll.ingest(first.db, firstInput),
+      two.poll.ingest(second.db, secondInput),
     ]);
     await Promise.all([
-      ingestProviderTerminalEvent(first.db, { ...firstInput, deliveryId: "independent-one-copy" }),
-      ingestProviderTerminalEvent(second.db, {
+      one.poll.ingest(first.db, {
+        ...firstInput,
+        deliveryId: "provider-status:poll:independent-one-copy",
+      }),
+      two.poll.ingest(second.db, {
         ...secondInput,
-        deliveryId: "independent-two-copy",
+        deliveryId: "provider-status:poll:independent-two-copy",
       }),
     ]);
     const records = await seed.db
@@ -407,14 +406,22 @@ describePostgres("provider terminal receipt ordering", () => {
         "2026-09-06T05:00:00.000Z",
       );
       if (mode === "stale")
-        await ingestProviderTerminalEvent(
+        await fixture.poll.ingest(
           first.db,
           terminal(fixture, "closed", "newer-close", "2026-09-06T06:00:00.000Z"),
         );
       if (mode === "unmatched")
         input.eventPayload = { ...input.eventPayload, number: 99999, headBranch: "foreign" };
       if (mode === "unknown repository") input.repository = null;
-      await ingestProviderTerminalEvent(second.db, input);
+      if (mode === "unmatched")
+        await expect(fixture.poll.ingest(second.db, input)).rejects.toThrow(
+          "Exact poll request changed",
+        );
+      else if (mode === "unknown repository")
+        await expect(fixture.poll.ingest(second.db, input)).rejects.toThrow(
+          "archive repository changed",
+        );
+      else await fixture.poll.ingest(second.db, input);
       expect(
         await seed.db
           .select()
@@ -427,13 +434,13 @@ describePostgres("provider terminal receipt ordering", () => {
   it("conflicting merge evidence cannot replace the committed ownership witness", async () => {
     const fixture = await seedTerminalTask(6120);
     const input = terminal(fixture, "merged", "conflicting-merge-sha", "2026-09-06T05:00:00.000Z");
-    await ingestProviderTerminalEvent(first.db, input);
+    await fixture.poll.ingest(first.db, input);
     const before = await seed.db
       .select()
       .from(codeOwnershipRecords)
       .where(eq(codeOwnershipRecords.taskId, fixture.task.taskId));
     await expect(
-      ingestProviderTerminalEvent(second.db, {
+      fixture.poll.ingest(second.db, {
         ...input,
         payloadHash: "f".repeat(64),
         eventPayload: { ...input.eventPayload, mergeCommitSha: "e".repeat(40) },

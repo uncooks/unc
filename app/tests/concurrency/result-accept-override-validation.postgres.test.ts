@@ -1,3 +1,5 @@
+import { seedTerminalPollEvidence } from "../helpers/terminal-poll-evidence";
+import { seedCompletedResultPublication } from "../helpers/completed-result-publication";
 import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { formatTaskRef } from "@/lib/unc-ref";
 import { updateTaskPolicy } from "../helpers/fixtures";
@@ -19,10 +21,7 @@ import {
 } from "@/server/db/schema";
 import { reportFinding } from "@/server/engine/findings";
 import { settleReservedMemberMerge as acceptAndMergeResult } from "../helpers/member-merge";
-import {
-  ingestProviderTerminalEvent,
-  type ProviderTerminalIngressInput,
-} from "@/server/engine/results/provider-terminal";
+import { type ProviderTerminalIngressInput } from "@/server/engine/results/provider-terminal";
 import {
   acceptResultAttempt,
   requestResultChanges,
@@ -593,27 +592,22 @@ describePostgres("Result decisions override running validation", () => {
     const publicationId = ulid();
     const providerPullRequestId = `provider-pr-${String(n)}`;
     const prNumber = 5100 + n;
-    await seed.query(
-      `INSERT INTO result_attempt_publications
-         (id, project_id, task_id, result_id, attempt_id, primary_item_id, provider,
-          provider_pull_request_id, provider_pull_request_number, provider_pull_request_url,
-          base_branch, head_branch, submitted_head_sha, publication_command_id, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, 'github', $7, $8, $9, 'main', $10, $11, $12, '2026-09-06T05:00:00.000Z')`,
-      [
-        publicationId,
-        task.projectId,
-        task.taskId,
-        attempt.resultId,
-        attempt.attemptId,
-        item.id,
-        providerPullRequestId,
-        prNumber,
-        `https://github.com/o/r/pull/${String(prNumber)}`,
-        branch,
-        submittedHeadSha,
-        `publish-${String(n)}`,
-      ],
-    );
+    await seedCompletedResultPublication(seed.db, {
+      id: publicationId,
+      projectId: task.projectId,
+      taskId: task.taskId,
+      resultId: attempt.resultId,
+      attemptId: attempt.attemptId,
+      primaryItemId: item.id,
+      provider: "github",
+      providerPullRequestId,
+      providerPullRequestNumber: prNumber,
+      providerPullRequestUrl: `https://github.com/o/r/pull/${String(prNumber)}`,
+      baseBranch: "main",
+      headBranch: branch,
+      submittedHeadSha: submittedHeadSha,
+      createdAt: new Date("2026-09-06T05:00:00.000Z"),
+    });
     const round = await openResultRound(task, attempt);
     // The merge request goes out and its response is lost: the command stays
     // open until the provider's terminal receipt settles it.
@@ -623,6 +617,8 @@ describePostgres("Result decisions override running validation", () => {
         number: prNumber,
         state: "open",
         webUrl: `https://github.com/o/r/pull/${String(prNumber)}`,
+        sourceRepositoryId: "123",
+        targetRepositoryId: "123",
         mergeable: true,
         targetBranch: "main",
         headBranch: branch,
@@ -645,7 +641,7 @@ describePostgres("Result decisions override running validation", () => {
     const merged: ProviderTerminalIngressInput = {
       projectId: task.projectId,
       provider: "github",
-      deliveryId: `delivery-merged-${publicationId}`,
+      deliveryId: `provider-status:poll:${publicationId}`,
       payloadHash: "a".repeat(64),
       eventKind: "pull_request_merged",
       eventPayload: {
@@ -657,7 +653,13 @@ describePostgres("Result decisions override running validation", () => {
         occurredAt: "2026-09-06T06:00:00.000Z",
       },
     };
-    return { task, result: attempt, merged, ...round };
+    const ingress = await seedTerminalPollEvidence(
+      seed.db,
+      task,
+      merged.eventPayload,
+      publicationId,
+    );
+    return { task, result: attempt, merged, ingress, ...round };
   }
 
   it.each(ORDERS)(
@@ -665,7 +667,7 @@ describePostgres("Result decisions override running validation", () => {
     async (order) => {
       const f = await reconcilingMemberMerge();
       const [settled, completed] = await race(
-        () => ingestProviderTerminalEvent(decider.db, f.merged),
+        () => f.ingress.ingest(decider.db, f.merged),
         () => completePass(f),
         f.task.taskId,
         order,

@@ -1,3 +1,5 @@
+import { seedTerminalPollEvidence } from "../helpers/terminal-poll-evidence";
+import { seedCompletedResultPublication } from "../helpers/completed-result-publication";
 import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { fixtureGitProbe, seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
@@ -52,17 +54,13 @@ import {
   pendingAgentInputs,
   runtimes,
   secrets,
-  resultAttemptPublications,
   resultItems,
   taskEffects,
   taskResults,
   taskStates,
   tasks,
 } from "@/server/db/schema";
-import {
-  ingestProviderTerminalEvent,
-  type ProviderTerminalIngressInput,
-} from "@/server/engine/results/provider-terminal";
+import { type ProviderTerminalIngressInput } from "@/server/engine/results/provider-terminal";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { loadTaskResultViews } from "@/server/engine/results/task-view";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
@@ -177,13 +175,6 @@ describePostgres("duplicate provider merge receipts keep the winning Result", ()
         providerReceipt: { state: "open" },
       },
     });
-    // Publication is not under test: settle its effect and record the PR.
-    await seed.db
-      .update(taskEffects)
-      .set({ state: "succeeded", leaseToken: null, leaseExpiresAt: null })
-      .where(
-        and(eq(taskEffects.taskId, seeded.taskId), eq(taskEffects.effectKind, "result_publish")),
-      );
     const [item] = await seed.db
       .select()
       .from(resultItems)
@@ -195,8 +186,9 @@ describePostgres("duplicate provider merge receipts keep the winning Result", ()
       );
     if (!item) throw new Error("primary item missing");
     const providerPullRequestId = `duplicate-merge-pr-${String(n)}`;
-    await seed.db.insert(resultAttemptPublications).values({
-      id: ulid(),
+    const publicationId = ulid();
+    await seedCompletedResultPublication(seed.db, {
+      id: publicationId,
       projectId: seeded.projectId,
       taskId: seeded.taskId,
       resultId: attempt.resultId,
@@ -209,7 +201,6 @@ describePostgres("duplicate provider merge receipts keep the winning Result", ()
       baseBranch: "main",
       headBranch: branch,
       submittedHeadSha: headSha,
-      publicationCommandId: `publish-${String(n)}`,
       createdAt: new Date("2026-09-06T05:00:00.000Z"),
     });
     const merge = (
@@ -231,27 +222,39 @@ describePostgres("duplicate provider merge receipts keep the winning Result", ()
         occurredAt,
       },
     });
+    const olderMerge = merge(
+      `provider-status:poll:older-${String(n)}`,
+      "b".repeat(64),
+      "2026-09-06T06:00:00.000Z",
+    );
+    const ingress = await seedTerminalPollEvidence(
+      seed.db,
+      seeded,
+      olderMerge.eventPayload,
+      publicationId,
+    );
     return {
       seeded,
       attempt,
+      ingress,
       pollMerge: merge(
         `provider-status:poll:${seeded.taskId}`,
         "a".repeat(64),
         "2026-09-06T06:00:00.400Z",
       ),
-      webhookMerge: merge(`webhook-${String(n)}`, "b".repeat(64), "2026-09-06T06:00:00.000Z"),
+      olderMerge,
     };
   }
 
   it("ignores the older concurrent receipt without appending another closing fact", async () => {
     const fixture = await publishedResult(61_300);
     const gate = gateBeforeCommit(poll);
-    const polled = ingestProviderTerminalEvent(gate.db, fixture.pollMerge);
+    const polled = fixture.ingress.ingest(gate.db, fixture.pollMerge);
     void polled.catch(() => undefined);
-    let delivered: ReturnType<typeof ingestProviderTerminalEvent> | undefined;
+    let delivered: ReturnType<typeof fixture.ingress.ingest> | undefined;
     try {
       await gate.entered;
-      delivered = ingestProviderTerminalEvent(webhook.db, fixture.webhookMerge);
+      delivered = fixture.ingress.ingest(webhook.db, fixture.olderMerge);
       void delivered.catch(() => undefined);
       expect(await env.waitUntilBlocked(webhook, { operation: delivered })).toContain(poll.pid);
     } finally {
@@ -268,7 +271,7 @@ describePostgres("duplicate provider merge receipts keep the winning Result", ()
       .orderBy(asc(providerEventReceipts.receivedAt));
     expect(receipts.map((receipt) => [receipt.deliveryId, receipt.resolution])).toEqual([
       [fixture.pollMerge.deliveryId, "matched"],
-      [fixture.webhookMerge.deliveryId, "ignored"],
+      [fixture.olderMerge.deliveryId, "ignored"],
     ]);
     const [pollReceipt, webhookReceipt] = receipts;
     if (!pollReceipt?.ingressLifecycleEventId) throw new Error("poll merge fact missing");
@@ -341,12 +344,12 @@ describePostgres("duplicate provider merge receipts keep the winning Result", ()
       }),
     );
     const gate = gateBeforeCommit(poll);
-    const first = ingestProviderTerminalEvent(gate.db, f.pollMerge);
+    const first = f.ingress.ingest(gate.db, f.pollMerge);
     void first.catch(() => undefined);
-    let second: ReturnType<typeof ingestProviderTerminalEvent> | undefined;
+    let second: ReturnType<typeof f.ingress.ingest> | undefined;
     try {
       await gate.entered;
-      second = ingestProviderTerminalEvent(webhook.db, f.webhookMerge);
+      second = f.ingress.ingest(webhook.db, f.olderMerge);
       void second.catch(() => undefined);
       expect(await env.waitUntilBlocked(webhook, { operation: second })).toContain(poll.pid);
     } finally {
