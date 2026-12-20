@@ -1,3 +1,6 @@
+import { ulid } from "ulid";
+import { forgeChannelRevisions } from "@/server/integrations/forge/authority";
+import { forgeConnectionKey } from "@/server/integrations/forge/contracts";
 import { retireProjectRemote } from "@/server/git/project-remotes";
 import { seedTestGitPat } from "../helpers/secrets";
 import { updateTaskPolicy } from "../helpers/fixtures";
@@ -582,7 +585,25 @@ describe("manual forge channels", () => {
   it("lists private forge rows only with fresh permission evidence and does no I/O for public rows", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const { s, caller, read, attach } = await fixture(db);
+      const { s, remote, caller, read, attach } = await fixture(db);
+      const frozen = (
+        await prepareForgeItemAttachment(db, { projectId: s.projectId, ref: issueUrl })
+      ).frozen;
+      await db
+        .update(projectGitRemotes)
+        .set({
+          forgeAutomation: {
+            provider: "gitlab",
+            host: "gitlab.com",
+            repositoryId: "7",
+            connectionKey: forgeConnectionKey("gitlab", frozen.config),
+            runtimeId: ulid(),
+            implementWorkflowId: s.workflowId,
+            converseWorkflowId: ulid(),
+            runAsUserId: s.userId,
+          },
+        })
+        .where(eq(projectGitRemotes.id, remote.id));
       const { channelId } = await attach();
       const prepared = await prepareForgeItemAttachment(db, {
         projectId: s.projectId,
@@ -597,6 +618,7 @@ describe("manual forge channels", () => {
         kind: "issue_comment",
         logicalKey: hidden.logicalKey,
         coordinates: { ...hidden.coordinates, confidential: true },
+        ...forgeChannelRevisions(prepared.frozen),
         ownerUserId: s.userId,
         privacy: "private",
       });

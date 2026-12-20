@@ -1,3 +1,4 @@
+import { defaultProjectRemote } from "@/server/git/project-remotes";
 import { insertProjectRemote } from "@/server/git/project-remotes";
 import { sealTestSecret } from "../helpers/secrets";
 import { sshKeyBinding } from "@/lib/sealed-secret";
@@ -323,11 +324,14 @@ describe("gitPushWithSshKey", () => {
           "-----BEGIN KEY-----abc",
           sshKeyBinding("https://github.com/o/r"),
         );
+        const remote = await defaultProjectRemote(db, s);
+        if (!remote) throw new Error("Missing exact fixture repository");
         const requestId = provided ? crypto.randomUUID() : undefined;
         const res = await caller.gitPushWithSshKey({
           projectId: s.projectId,
           taskId: s.taskId,
           sshPrivateKey: envelope,
+          expectedRoute: { remoteId: remote.id, webUrl: remote.repoUrl },
           ...(requestId ? { requestId } : {}),
         });
         expect(res).toEqual({ started: true });
@@ -337,7 +341,7 @@ describe("gitPushWithSshKey", () => {
           envelope,
           s.userId,
           requestId,
-          { remoteId: null, repoUrl: "https://github.com/o/r" },
+          { remoteId: remote.id, repoUrl: remote.repoUrl },
         );
         expect(await db.select().from(secrets)).toEqual(storedBefore);
       } finally {
@@ -346,7 +350,7 @@ describe("gitPushWithSshKey", () => {
     },
   );
 
-  it("binds the key to the authorized task pin, not the scalar project host", async () => {
+  it("binds the key to the authorized task pin, not the project default", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, { withWorker: false });
@@ -354,6 +358,7 @@ describe("gitPushWithSshKey", () => {
       const remote = await db.transaction((tx) =>
         insertProjectRemote(tx, {
           state: "attached",
+          name: "second",
           accountId: s.accountId,
           projectId: s.projectId,
           gitProvider: "gitlab",
