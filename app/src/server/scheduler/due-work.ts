@@ -1259,7 +1259,7 @@ function claimDueWork<T>(
       trigger === "scheduled" && previousEmpty
         ? (turn?.scope(db, { name: job.name, current, signal }) ?? { database: db })
         : trigger === "batch" && job.probeExplicitBatch
-          ? { database: db }
+          ? { database: db, explicitBatch: true }
           : undefined;
     const result = await idleProbeScope.run(scope, async () => {
       try {

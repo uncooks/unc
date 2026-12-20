@@ -28,15 +28,21 @@ export function sharesIdleProbeTurn(name: string): boolean {
 
 export interface IdleProbeScope {
   database?: AppDb;
+  explicitBatch?: true;
   submit?: (candidate: SQLWrapper, read: () => Promise<boolean>) => Promise<boolean>;
   candidateMiss?: boolean;
 }
 
 export const idleProbeScope = new AsyncLocalStorage<IdleProbeScope | undefined>();
 
-/** Only the idle scheduler's top-level connection may skip the locking claim. */
+/** Only an opted-in poll's top-level connection may skip the locking claim. */
 export function idleClaimProbe(db: AppDbOrTx): boolean {
   return idleProbeScope.getStore()?.database === db;
+}
+
+export function explicitBatchClaimProbe(db: AppDbOrTx): boolean {
+  const scope = idleProbeScope.getStore();
+  return scope?.database === db && scope.explicitBatch === true;
 }
 
 export async function readIdleCandidate(
