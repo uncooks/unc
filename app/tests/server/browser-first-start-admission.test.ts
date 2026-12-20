@@ -13,7 +13,7 @@ import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import { forgeChatFailureOwner } from "@/server/engine/chat-failure-stages/forge";
 import { startRoutedTask } from "@/server/engine/routed-task-start";
 import { refreshRemoteBranchRules } from "@/server/git/remote-branch-rules";
-import { fullGitShaSchema } from "@/server/git/schemas";
+import { fullGitShaSchema } from "@/server/db/json-types";
 import { prepareEffectExternalOperation } from "@/server/task-state/effects/external";
 import { requireRemoteSelection } from "@/server/git/remote-connection";
 import { taskRouter } from "@/server/trpc/routers/task";
