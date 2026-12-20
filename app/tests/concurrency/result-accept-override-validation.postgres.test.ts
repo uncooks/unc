@@ -1,3 +1,4 @@
+import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { formatTaskRef } from "@/lib/unc-ref";
 import { updateTaskPolicy } from "../helpers/fixtures";
 /* eslint-disable @typescript-eslint/no-restricted-types -- settled race results stay untyped at the test boundary */
@@ -52,7 +53,7 @@ import { deadlockCount } from "../helpers/postgres-lock-probes";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { completeValidationPass } from "@/server/engine/validation";
 import { openRound } from "@/server/engine/validation-rounds";
-import { createGitProviderForProject } from "@/server/git/provider";
+import { pinnedProvider } from "@/server/git/remote-credentials";
 import type { Tx } from "@/server/task-state/tx";
 import { createValidatorTopology, scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 import {
@@ -76,9 +77,9 @@ vi.mock("@/server/runtime/connection", async (importOriginal) => ({
   isRuntimeConnected: vi.fn(() => true),
   runtimeHasCapability: vi.fn(() => true),
 }));
-vi.mock("@/server/git/provider", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/git/provider")>()),
-  createGitProviderForProject: vi.fn(),
+vi.mock("@/server/git/remote-credentials", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/server/git/remote-credentials")>()),
+  pinnedProvider: vi.fn(),
 }));
 vi.mock("@/server/runtime/commands", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/server/runtime/commands")>();
@@ -137,7 +138,7 @@ describePostgres("Result decisions override running validation", () => {
   });
 
   beforeEach(() => {
-    vi.mocked(createGitProviderForProject).mockReset();
+    vi.mocked(pinnedProvider).mockReset();
   });
 
   it.each(["submitted", "goal-child", "goal-fallback"] as const)(
@@ -537,6 +538,7 @@ describePostgres("Result decisions override running validation", () => {
       taskSlug: `override-merge-race-${String(n)}`,
       coordinatorState: "working",
     });
+    await seedVerifiedGitCoordinator(seed.db, task);
     await updateTaskPolicy(seed.db, task.taskId, {
       deliveryCode: "required",
       resultRequirement: "required",
@@ -615,7 +617,7 @@ describePostgres("Result decisions override running validation", () => {
     const round = await openResultRound(task, attempt);
     // The merge request goes out and its response is lost: the command stays
     // open until the provider's terminal receipt settles it.
-    vi.mocked(createGitProviderForProject).mockReturnValue({
+    vi.mocked(pinnedProvider).mockReturnValue({
       getPullRequestStatus: vi.fn().mockResolvedValue({
         id: providerPullRequestId,
         number: prNumber,
@@ -639,7 +641,7 @@ describePostgres("Result decisions override running validation", () => {
         commandId: `merge-race-${String(n)}`,
       }),
     ).rejects.toThrow();
-    vi.mocked(createGitProviderForProject).mockReset();
+    vi.mocked(pinnedProvider).mockReset();
     const merged: ProviderTerminalIngressInput = {
       projectId: task.projectId,
       provider: "github",

@@ -5,7 +5,6 @@ import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import {
   artifacts,
   codeOwnershipRecords,
-  projects,
   events,
   pendingAgentInputs,
   providerEventReceipts,
@@ -61,9 +60,9 @@ describePostgres("provider terminal receipt ordering", () => {
       withWorker: false,
       taskStatus: "running",
       taskNumber: number,
+      repository: { repoUrl: "https://github.com/o/r", forgeRepoId: "7" },
       taskSlug: `provider-terminal-pg-${String(number)}`,
     });
-    await seed.db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, task.projectId));
     const prNumber = number + 1000;
     const headBranch = `provider-terminal-pg-${String(number)}`;
     await seed.db.insert(artifacts).values({
@@ -75,7 +74,11 @@ describePostgres("provider terminal receipt ordering", () => {
       title: `PR #${String(prNumber)}`,
       prNumber,
       prUrl: `https://github.com/o/r/pull/${String(prNumber)}`,
-      refData: { headBranch, providerId: `github:${String(prNumber)}` },
+      refData: {
+        headBranch,
+        providerId: `github:${String(prNumber)}`,
+        repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
+      },
     });
     return { task, prNumber, headBranch };
   }

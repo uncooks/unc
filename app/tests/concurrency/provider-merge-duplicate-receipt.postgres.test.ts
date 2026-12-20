@@ -1,3 +1,4 @@
+import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import { fixtureGitProbe, seedVerifiedGitTaskAgents } from "../helpers/verified-git-execution";
 import { CommandAckLostError, CommandNotDispatchedError } from "@/server/runtime/command-errors";
@@ -57,7 +58,6 @@ import {
   taskResults,
   taskStates,
   tasks,
-  projects,
 } from "@/server/db/schema";
 import {
   ingestProviderTerminalEvent,
@@ -67,7 +67,7 @@ import { commitResultSubmission } from "@/server/engine/results/submission";
 import { loadTaskResultViews } from "@/server/engine/results/task-view";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { sendRuntimeCommand, CommandAckRejectedError } from "@/server/runtime/commands";
-import { scaffoldTask } from "../helpers/fixtures";
+import { hostExecutionTarget, scaffoldTask } from "../helpers/fixtures";
 import {
   createPostgresTestEnv,
   describePostgres,
@@ -135,6 +135,7 @@ describePostgres("duplicate provider merge receipts keep the winning Result", ()
       taskSlug: `duplicate-merge-${String(n)}`,
       coordinatorState: "working",
     });
+    await seedVerifiedGitCoordinator(seed.db, seeded);
     await updateTaskPolicy(seed.db, seeded.taskId, {
       deliveryCode: "required",
       resultRequirement: "required",
@@ -308,10 +309,7 @@ describePostgres("duplicate provider merge receipts keep the winning Result", ()
       (await seed.db.select().from(agents).where(eq(agents.id, f.seeded.coordinator.id)))[0],
       "coordinator missing",
     );
-    const project = must(
-      (await seed.db.select().from(projects).where(eq(projects.id, f.seeded.projectId)))[0],
-      "project missing",
-    );
+    const checkout = await hostExecutionTarget(seed.db, f.seeded.projectId);
     await updateTaskPolicy(seed.db, f.seeded.taskId, {
       kind: "collab",
       deliveryCode: "required",
@@ -323,14 +321,7 @@ describePostgres("duplicate provider merge receipts keep the winning Result", ()
       .set({
         sessionId: "concurrent-provider-session",
         executionProjectId: f.seeded.projectId,
-        executionRepo: {
-          kind: "git",
-          projectId: f.seeded.projectId,
-          repoUrl: must(project.repoUrl, "repo missing"),
-          gitProvider: "github",
-          defaultBranch: "main",
-          readOnly: false,
-        },
+        executionRepo: checkout.snapshot,
       })
       .where(eq(agents.id, agent.id));
     await seed.db.transaction((tx) =>
