@@ -100,6 +100,17 @@ describePostgres("provider dispatch leases and hard deletion", () => {
       repository: { repoUrl: GITHUB_REPO, forgeRepoId: "7" },
     });
     await seed.db.update(members).set({ role: "owner" }).where(eq(members.id, s.membershipId));
+    // This suite exercises provider leases, not deletion of a runtime workspace.
+    await seed.db
+      .update(agents)
+      .set({
+        runtimeId: null,
+        worktreePath: "",
+        pid: null,
+        sessionId: null,
+        turnIncarnationId: null,
+      })
+      .where(eq(agents.id, s.coordinator.id));
     const repository = await defaultProjectRemote(seed.db, s);
     if (!repository) throw new Error("Missing test attachment");
     const ref = { accountId: s.accountId, projectId: s.projectId, remoteId: repository.id };
@@ -211,6 +222,8 @@ describePostgres("provider dispatch leases and hard deletion", () => {
       await expect(caller.project.listRepoFiles({ projectId: s.projectId })).resolves.toEqual({
         files: [],
         truncated: false,
+        remoteId: s.ref.remoteId,
+        baseBranch: "main",
       });
       expect(sends).toBe(1);
     } finally {
@@ -287,10 +300,14 @@ describePostgres("provider dispatch leases and hard deletion", () => {
         }
         await runSendBoundary(args);
         if (command.type === "GitPush") {
-          await settleGitPush(seed.db, {
-            pushId: String(args[4]),
-            outcome: { state: "succeeded", headSha },
-          });
+          await expect(
+            settleGitPush(seed.db, {
+              pushId: command.pushId,
+              runtimeId: args[0],
+              authenticatedReport: { branch: command.branch },
+              outcome: { state: "succeeded", headSha },
+            }),
+          ).resolves.toMatchObject({ settled: true });
         }
         if (command.type === "ProviderOp") sent.push(command.op.type);
         const value =
@@ -368,7 +385,15 @@ describePostgres("provider dispatch leases and hard deletion", () => {
       try {
         sweep = runEffectSweep(worker.db, { effectIds: [initial.id] });
         const drained = Promise.allSettled([sweep]);
-        expect(await sweep).toMatchObject({ claimed: 1, failed: 0 });
+        const result = await sweep;
+        const [diagnostic] = await seed.db
+          .select({ lastError: taskEffects.lastError, stage: taskEffects.resultPublishStage })
+          .from(taskEffects)
+          .where(eq(taskEffects.id, initial.id));
+        expect(result, JSON.stringify({ diagnostic, sent })).toMatchObject({
+          claimed: 1,
+          failed: 0,
+        });
         await drained;
         expectRolledBackSkip(observed.queries, "runtimes");
         const [pending] = await seed.db
@@ -557,7 +582,7 @@ describePostgres("provider dispatch leases and hard deletion", () => {
         kind: "commandAck",
         commandId: args[4] ?? "test",
         accepted: true,
-        result: { ok: true, value: { exists: true } },
+        result: { ok: true, value: { allowed: true } },
       };
     });
     return {
@@ -613,7 +638,10 @@ describePostgres("provider dispatch leases and hard deletion", () => {
   /** One provider read under a Forge effect's identity, as an effect handler makes it. */
   const effectRead = (db: AppDb, remote: RemoteRef, ref: { id: string; leaseToken: string }) =>
     withProviderEffectDispatch(db, ref, async () =>
-      (await createRemoteProvider(db, remote)).checkBranch("main"),
+      (await createRemoteProvider(db, remote)).checkUserPushAccess({
+        userId: "123",
+        login: "reviewer",
+      }),
     );
 
   /** Begin one lease the way a provider dispatch prelude does, then read its high-water. */
@@ -650,6 +678,7 @@ describePostgres("provider dispatch leases and hard deletion", () => {
   it("defers behind a live Forge effect lease, keeps credentials, and the job completes after expiry", async () => {
     const s = await fixture();
     const ref = await leasedEffect(s.taskId);
+    await beginLease(s, { kind: "effect", ...ref }, 200_000, "task_effects");
     const runtime = holdProviderRead(true, ref.id);
     const read = effectRead(first.db, s.ref, ref);
     await Promise.race([runtime.entered, read]);
@@ -661,9 +690,13 @@ describePostgres("provider dispatch leases and hard deletion", () => {
     expect(await storedPat(s.integrationId)).toHaveLength(1);
 
     runtime.release();
-    await expect(read).resolves.toEqual({ exists: true });
+    await expect(read).resolves.toEqual({ allowed: true });
     // The call returned, but its high-water still covers it.
-    await drainDueJob(seed.db, "hard-deletion-completion", new Date(Date.now() + LATER));
+    expect(
+      await drainDueJob(seed.db, "hard-deletion-completion", new Date(Date.now() + LATER), {
+        maxBatches: 1,
+      }),
+    ).toMatchObject({ claimed: 1, failed: 0 });
     expect(await projectExists(s.projectId)).toBe(true);
     expect(await storedPat(s.integrationId)).toHaveLength(1);
 
@@ -682,7 +715,7 @@ describePostgres("provider dispatch leases and hard deletion", () => {
     ).toEqual([]);
   });
 
-  it("a member's replay keeps the owner's accepted request and its consent", async () => {
+  it("rejects member replay and keeps the owner's accepted request and consent on admin replay", async () => {
     const s = await fixture();
     const ref = await leasedEffect(s.taskId);
     const runtime = holdProviderRead();
@@ -700,14 +733,24 @@ describePostgres("provider dispatch leases and hard deletion", () => {
       `member-${s.projectId}`,
       `member-${s.projectId}@example.test`,
     ]);
-    await expect(
+    const memberId = ulid();
+    const replay = () =>
       createRepositoryDeletion(second.db).remove({
         target: { kind: "project", accountId: s.accountId, projectId: s.projectId },
         actorUserId: `member-${s.projectId}`,
         forceAbandonSlackCanvases: false,
         forceAbandonSlackTokens: false,
-      }),
-    ).resolves.toEqual({ status: "deleting" });
+      });
+    await seed.db.insert(members).values({
+      id: memberId,
+      organizationId: s.accountId,
+      userId: `member-${s.projectId}`,
+      role: "member",
+      createdAt: new Date(),
+    });
+    await expect(replay()).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await seed.db.update(members).set({ role: "admin" }).where(eq(members.id, memberId));
+    await expect(replay()).resolves.toEqual({ status: "deleting" });
     expect(
       await env.readCommitted(
         "SELECT requested_by_user_id, force_abandon_slack_canvases, blocked_reason FROM hard_deletion_requests WHERE id = $1",
@@ -743,7 +786,7 @@ describePostgres("provider dispatch leases and hard deletion", () => {
     await expect(effectRead(seed.db, s.ref, late)).rejects.toThrow(
       /Connection changed|Project is being deleted/i,
     );
-    expect(runtime.sent).toEqual(["checkBranch"]);
+    expect(runtime.sent).toEqual(["checkUserPushAccess"]);
     expect(
       await env.readCommitted(
         "SELECT provider_dispatch_lease_until FROM task_effects WHERE id = $1 AND provider_dispatch_lease_until IS NOT NULL",
