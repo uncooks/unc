@@ -9669,7 +9669,11 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
       userId: f.userId,
       withWorker: false,
       repository: false,
+      taskStatus: "created",
+      coordinatorState: "idle",
     });
+    // The test recipient has never placed a runtime workspace.
+    await seed.db.update(agents).set({ worktreePath: "" }).where(eq(agents.id, s.coordinator.id));
     const schema = await import("@/server/db/schema");
     // The durable proof points across projects without making the ordinary delivery
     // part of the recipient project's routing data.
@@ -9719,13 +9723,13 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
       expect(["deleted", "deleting"]).toContain(deletion.status);
       release.release();
       await process;
-      if (deletion.status === "deleting") {
+      for (let attempt = 0; deletion.status === "deleting" && attempt < 4; attempt++) {
         const [request] = await second.db
           .select()
           .from(schema.hardDeletionRequests)
           .where(eq(schema.hardDeletionRequests.id, s.projectId));
-        if (!request) throw new Error("Missing accepted project deletion");
-        expect(request.blockedReason).toBeNull();
+        if (!request) break;
+        expect(request.blockedReason, request.retryLastError ?? "deletion blocked").toBeNull();
         const now = new Date(
           Math.max(
             Date.now(),
@@ -9738,6 +9742,14 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
         if (!claim) throw new Error("Accepted deletion not claimable");
         await owner.job.run(claim);
       }
+      const [incomplete] = await second.db
+        .select()
+        .from(schema.hardDeletionRequests)
+        .where(eq(schema.hardDeletionRequests.id, s.projectId));
+      expect(
+        incomplete,
+        incomplete?.retryLastError ?? "project deletion must finish",
+      ).toBeUndefined();
       expect(await deadlockCount(env, [first, second])).toBe(before);
       expect(await seed.db.select().from(tasks).where(eq(tasks.id, s.taskId))).toEqual([]);
       expect(
