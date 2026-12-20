@@ -2026,17 +2026,39 @@ describe("browser Result review ingress", () => {
       );
       if (!state || !action) throw new Error("Result acceptance action missing");
       const caller = taskOrchestrationRouter.createCaller(buildCtx(db, seeded));
-      await expect(
-        caller.reviewResult({
-          projectId: seeded.projectId,
-          taskId: seeded.taskId,
-          resultId: attempt.resultId,
-          attemptId: attempt.attemptId,
-          commandId: "browser-accept",
-          decision: "accept",
-          action: toTaskAvailableAction(action),
-        }),
-      ).resolves.toMatchObject({ decision: "accept", commandOutcome: { settleBy: "event" } });
+      const request = {
+        projectId: seeded.projectId,
+        taskId: seeded.taskId,
+        resultId: attempt.resultId,
+        attemptId: attempt.attemptId,
+        commandId: "browser-accept",
+        decision: "accept" as const,
+        action: toTaskAvailableAction(action),
+      };
+      const malformed = {
+        ...request,
+        action: { ...request.action, ownerId: "another-attempt" },
+      };
+      const outsiderContext = buildCtx(db, seeded);
+      outsiderContext.session.user.id = "not-a-project-member";
+      outsiderContext.session.session.userId = outsiderContext.session.user.id;
+      const outsider = taskOrchestrationRouter.createCaller(outsiderContext);
+      await expect(outsider.reviewResult(malformed)).rejects.toMatchObject({ code: "NOT_FOUND" });
+      await expect(outsider.reviewResult(request)).rejects.toMatchObject({ code: "NOT_FOUND" });
+      await expect(caller.reviewResult(malformed)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+      expect(
+        await db.select().from(resultReviews).where(eq(resultReviews.attemptId, attempt.attemptId)),
+      ).toHaveLength(0);
+      expect(
+        await db
+          .select()
+          .from(events)
+          .where(and(eq(events.taskId, seeded.taskId), eq(events.eventType, "UserResultDecision"))),
+      ).toHaveLength(0);
+      await expect(caller.reviewResult(request)).resolves.toMatchObject({
+        decision: "accept",
+        commandOutcome: { settleBy: "event" },
+      });
       const [drawn] = await db
         .select()
         .from(events)

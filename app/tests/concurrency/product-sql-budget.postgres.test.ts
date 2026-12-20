@@ -2829,11 +2829,12 @@ describePostgres("product SQL budgets", () => {
         // Status-refresh discovery shares the task-lock checkout.
         // Exact prior-exit, retirement-witness and pass-capture reads: +3 in teardown.
         // The close retires the task's ambiguous runtime inputs: +1 statement.
-        statements: 1168,
+        // Direct Accept binds under the exact task lock and projects the round per discovery.
+        statements: 1163,
         transactions: 97,
         savepoints: 19,
         releases: 19,
-        checkouts: 319,
+        checkouts: 318,
       });
       finals.push(unscopedPublicationFinals(m).length);
     }
@@ -2878,11 +2879,12 @@ describePostgres("product SQL budgets", () => {
         // Status-refresh discovery shares the task-lock checkout in either order.
         // Exact prior-exit, retirement-witness and pass-capture reads: +3 in teardown.
         // The close retires the task's ambiguous runtime inputs: +1 statement.
-        statements: order === "ack-first" ? 1168 : 1172,
+        // Direct Accept binds under its exact task lock in either stop order.
+        statements: order === "ack-first" ? 1163 : 1167,
         transactions: 97,
         savepoints: 19,
         releases: 19,
-        checkouts: 319,
+        checkouts: 318,
       });
       expect(sqlCounts(due.queries, due.checkouts)).toMatchObject({
         // One required postcommit slot wake adds 4 statements / 1 transaction,
@@ -3107,9 +3109,9 @@ describePostgres("product SQL budgets", () => {
           // The close retires the task's ambiguous runtime inputs: +1 statement.
           // The merge's memory graph refresh scans the project for short chunks
           // in its own statement: +1 statement and checkout.
-          statements: merging ? (cold ? 1341 : 1334) : cold ? 881 : 874,
+          statements: merging ? (cold ? 1341 : 1334) : cold ? 876 : 869,
           transactions: merging ? (cold ? 110 : 109) : cold ? 74 : 73,
-          checkouts: merging ? (cold ? 336 : 334) : cold ? 245 : 243,
+          checkouts: merging ? (cold ? 336 : 334) : cold ? 244 : 242,
           savepoints: merging ? 12 : 11,
           releases: merging ? 12 : 11,
           rollbacks: 0,

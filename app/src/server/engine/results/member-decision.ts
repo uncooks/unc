@@ -18,7 +18,7 @@ import type { ResultDocumentPublicationRef } from "@/server/db/json-types";
 import { and, eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { resultAttempts, resultItems, tasks } from "@/server/db/schema";
-import { McpToolError } from "@/server/engine/delivery";
+import { McpToolError } from "@/server/engine/mcp-tool-error";
 import type { AvailableAction, TaskStateDto } from "@/lib/task-state/dto";
 import type { TaskAvailableAction } from "@/lib/task-state/presentation-dto";
 import { resolveTaskState } from "@/server/task-state/resolve";
@@ -50,6 +50,8 @@ import { browserCommandContext } from "@/server/task-state/browser-command-conte
 import { findCommittedCommand } from "@/server/task-state/command-outcome";
 import type { CommandOutcome } from "@/lib/browser-command";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
+import { OwnerContext, lockTaskOwnerRow } from "@/server/task-state/owner-context";
+import { hasDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import { withNotificationPublicationTransaction } from "@/server/notifications/notifications";
 import { withResultInputInvalidationDrain } from "./input-invalidation-intents";
 import { rethrowResultAcceptanceRefusalAsWarning } from "./acceptance-refusal";
@@ -60,10 +62,17 @@ import {
   resultReviewTransactionPrelocks,
 } from "./review-locks";
 
+export class MemberReviewTaskNotFoundError extends McpToolError {
+  constructor() {
+    super("task not found");
+  }
+}
+
 async function lockMemberReview(
   tx: Tx,
   input: AcceptResultAsMemberInput | RequestResultChangesAsMemberInput,
   decision: "accept" | "changes_requested",
+  owners?: OwnerContext,
 ): Promise<void> {
   const publicationAdmission =
     "documentPublication" in input && input.documentPublication
@@ -95,13 +104,17 @@ async function lockMemberReview(
   if (!resultReviewTransactionPrelocks(tx, identity)) {
     await prelockResultReviewTransaction(tx, await prepareResultReviewTransaction(tx, identity));
   }
-  const [task] = await tx
-    .select({ id: tasks.id })
-    .from(tasks)
-    .where(eq(tasks.id, input.taskId))
-    .for(TASK_ROW_LOCK)
-    .limit(1);
-  if (!task) throw new McpToolError("task not found");
+  const task = owners
+    ? await lockTaskOwnerRow(tx, owners, input.taskId, "no_key_update")
+    : (
+        await tx
+          .select({ id: tasks.id })
+          .from(tasks)
+          .where(eq(tasks.id, input.taskId))
+          .for(TASK_ROW_LOCK)
+          .limit(1)
+      )[0];
+  if (!task) throw new MemberReviewTaskNotFoundError();
 }
 
 /** The action the client rendered, bound to the current revision when it is still offered. */
@@ -247,8 +260,12 @@ export async function acceptResultAsMemberInTransaction(
   )
     throw new McpToolError("invalid Result document publication reference");
   assertResultAction(input.action, "accept_deliverable", input.attemptId);
-  // The command row is read once, under the task lock, and handed to the accept.
-  await lockMemberReview(tx, input, "accept");
+  // The fresh plain review, its action projection and acceptance share the exact task lock.
+  const owners =
+    input.documentPublication === undefined && !input.closeTask && hasDispatchCollection(tx)
+      ? OwnerContext.open(tx)
+      : undefined;
+  await lockMemberReview(tx, input, "accept", owners);
   const recorded = await findMemberReviewCommand(db, {
     taskId: input.taskId,
     resultId: input.resultId,
@@ -259,6 +276,7 @@ export async function acceptResultAsMemberInTransaction(
     documentPublication: input.documentPublication,
     ...(input.closeTask ? { closeTask: input.closeTask } : {}),
   });
+  if (recorded) owners?.invalidate(tx, "task", input.taskId, "all");
   if (recorded?.replay) return { outcome: recorded.replay, postcommit: [] };
   const accept = (expectedRevision: number, expectedCycle?: number) =>
     acceptResultAttemptWithPostcommitInTransaction(
@@ -275,7 +293,11 @@ export async function acceptResultAsMemberInTransaction(
         documentPublication: input.documentPublication,
         ...(input.closeTask ? { closeTask: input.closeTask } : {}),
       },
-      { heldReviewCommand: { review: recorded?.review ?? null } },
+      {
+        heldReviewCommand: { review: recorded?.review ?? null },
+        // Pending commands resume with their existing recheck path.
+        ...(recorded ? {} : { memberReviewTaskOwners: owners }),
+      },
     );
   if (recorded) {
     // The pending document application stores the whole acceptance input, so
@@ -289,7 +311,7 @@ export async function acceptResultAsMemberInTransaction(
     return accept(recorded.actionRevision, attempt?.cycle);
   }
 
-  const state = await resolveTaskState(db, input.taskId);
+  const state = await resolveTaskState(tx, input.taskId, { owners });
   if (!state) throw new McpToolError("task not found");
   const action = bindExactTaskAction(state, input.action);
   // The accept classifies the Result under ordinary member authority on its locked task.
