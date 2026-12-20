@@ -1746,22 +1746,21 @@ export async function cancelValidationRoundInTransaction(
   return applyLockedValidationCancellation(tx, locked);
 }
 
-/** Read the exact live Result round witness without taking owner locks. */
-export async function readCurrentResultValidationCancellationRequest(
-  db: AppDb | Tx,
-  input: {
-    taskId: string;
-    reason: string;
-    policy?: "obsolete_target_wide" | "result_changes_exact_round";
-    findingClosedReason?: "cancelled" | "accepted";
-    replanning?: boolean;
-  },
-): Promise<ValidationCancellationRequest | null> {
-  const [row] = await db
+interface CurrentResultValidationInput {
+  taskId: string;
+  reason: string;
+  policy?: "obsolete_target_wide" | "result_changes_exact_round";
+  findingClosedReason?: "cancelled" | "accepted";
+  replanning?: boolean;
+}
+
+/** The exact live Result round witness; also used within an advisory projection. */
+export function currentResultValidationRoundQuery(db: AppDb | Tx, taskId: string) {
+  return db
     .select({
-      roundId: validationRounds.id,
-      resultId: taskResults.id,
-      attemptId: resultAttempts.id,
+      roundId: sql<string>`${validationRounds.id}`.as("review_round_id"),
+      resultId: sql<string>`${taskResults.id}`.as("review_result_id"),
+      attemptId: sql<string>`${resultAttempts.id}`.as("review_attempt_id"),
     })
     .from(taskResults)
     .innerJoin(
@@ -1781,9 +1780,18 @@ export async function readCurrentResultValidationCancellationRequest(
         eq(validationRounds.status, "running"),
       ),
     )
-    .where(and(eq(taskResults.taskId, input.taskId), eq(taskResults.state, "open")))
+    .where(and(eq(taskResults.taskId, taskId), eq(taskResults.state, "open")))
     .limit(1);
-  if (!row) return null;
+}
+
+export function currentResultValidationCancellationRequest(
+  input: CurrentResultValidationInput,
+  row:
+    | { roundId: string | null; resultId: string | null; attemptId: string | null }
+    | null
+    | undefined,
+): ValidationCancellationRequest | null {
+  if (!row?.roundId || !row.resultId || !row.attemptId) return null;
   return {
     roundId: row.roundId,
     target: {
@@ -1797,6 +1805,15 @@ export async function readCurrentResultValidationCancellationRequest(
     ...(input.replanning ? { replanning: true } : {}),
     ...(input.findingClosedReason ? { findingClosedReason: input.findingClosedReason } : {}),
   };
+}
+
+/** Read the exact live Result round witness without taking owner locks. */
+export async function readCurrentResultValidationCancellationRequest(
+  db: AppDb | Tx,
+  input: CurrentResultValidationInput,
+): Promise<ValidationCancellationRequest | null> {
+  const [row] = await currentResultValidationRoundQuery(db, input.taskId);
+  return currentResultValidationCancellationRequest(input, row);
 }
 
 type ExactRoundCancellationInput = Omit<ValidationCancellationRequest, "policy" | "replay">;

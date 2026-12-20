@@ -18,9 +18,11 @@ import {
 } from "@/server/task-state/entity-recompute";
 import { InvalidTaskStateProjectionError } from "@/server/task-state/query";
 import type { Tx } from "@/server/task-state/tx";
+import type { OwnerContext } from "@/server/task-state/owner-context";
 
 interface ResolveTaskStateOptions {
   lockRows?: boolean;
+  owners?: OwnerContext;
   /** Compatibility input for callers that still build a private proposal. */
   repairForProposal?: boolean;
 }
@@ -55,9 +57,9 @@ async function resolveInsideTransaction(
   taskId: string,
   options: ResolveTaskStateOptions,
 ): Promise<TaskStateDto | null> {
-  const taskQuery = tx.select().from(tasks).where(eq(tasks.id, taskId)).limit(1);
-  const taskRows = options.lockRows === false ? await taskQuery : await taskQuery.for("share");
-  const task = taskRows[0];
+  const task =
+    (options.owners?.tx === tx ? options.owners.heldTaskRow(tx, taskId, "share") : null) ??
+    (await tx.select().from(tasks).where(eq(tasks.id, taskId)).limit(1).for("share"))[0];
   if (!task) return null;
 
   const projectionQuery = tx

@@ -1,3 +1,4 @@
+import type { OwnerContext } from "@/server/task-state/owner-context";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import {
   applyParentAgentTaskRefsInTransaction,
@@ -342,6 +343,7 @@ export interface AcceptResultAttemptTransactionOptions {
    * while holding the task lock, so no other claim can have changed it.
    */
   heldReviewCommand?: { review: typeof resultReviews.$inferSelect | null };
+  memberReviewTaskOwners?: OwnerContext;
 }
 
 function reviewRequestHash(input: {
@@ -2632,12 +2634,21 @@ async function acceptResultAttemptInTransactionBody(
     : cancellationRequest
       ? await prelockValidationCancellationOwners(rawTx, cancellationRequest)
       : null;
-  const [lockedTask] = await tx
-    .select()
-    .from(tasks)
-    .where(eq(tasks.id, input.taskId))
-    .for(TASK_ROW_LOCK)
-    .limit(1);
+  const memberReviewTaskOwners = options.memberReviewTaskOwners;
+  const heldMemberTask =
+    memberReviewTaskOwners?.tx === rawTx &&
+    input.actor.kind === "user" &&
+    input.documentPublication === undefined &&
+    input.memberMergeEvidence === undefined
+      ? memberReviewTaskOwners.heldTaskRow(rawTx, input.taskId, "no_key_update")
+      : null;
+  // The proof is for the admission reads, not downstream lifecycle writers.
+  if (heldMemberTask) memberReviewTaskOwners?.invalidate(rawTx, "task", input.taskId, "all");
+  const lockedTask =
+    heldMemberTask ??
+    (
+      await tx.select().from(tasks).where(eq(tasks.id, input.taskId)).for(TASK_ROW_LOCK).limit(1)
+    )[0];
   if (!lockedTask) throw new McpToolError("task not found");
   if (input.goalAcceptance !== undefined && input.actor.kind === "agent") {
     if (lockedTask.parentTaskId !== input.goalAcceptance.goalTaskId)
@@ -3330,7 +3341,10 @@ async function readAcceptedPublicationFacts(
 export async function acceptResultAttemptWithPostcommitInTransaction(
   tx: Tx,
   input: AcceptResultAttemptInput,
-  options: Pick<AcceptResultAttemptTransactionOptions, "heldReviewCommand"> = {},
+  options: Pick<
+    AcceptResultAttemptTransactionOptions,
+    "heldReviewCommand" | "memberReviewTaskOwners"
+  > = {},
 ): Promise<ResultReviewTransaction<ResultAcceptanceTransactionResult>> {
   const validationCancelledEvents: (typeof events.$inferSelect)[] = [];
   const outcome = await acceptResultAttemptInTransaction(tx, input, {
