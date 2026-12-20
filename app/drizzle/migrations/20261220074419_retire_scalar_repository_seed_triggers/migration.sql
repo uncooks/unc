@@ -117,3 +117,11 @@ $$ LANGUAGE plpgsql;--> statement-breakpoint
 DROP TRIGGER IF EXISTS unc_loop_seed_input_changed ON projects;--> statement-breakpoint
 DROP FUNCTION IF EXISTS unc_dirty_loop_seed_installation(jsonb, jsonb);--> statement-breakpoint
 DROP FUNCTION IF EXISTS unc_dirty_loop_seeds(jsonb);
+--> statement-breakpoint
+DROP TRIGGER task_retention_project_policy ON projects;
+--> statement-breakpoint
+CREATE TRIGGER task_retention_project_policy BEFORE UPDATE ON projects FOR EACH ROW
+WHEN ((OLD.id, OLD.account_id, OLD.task_data_retention_days, OLD.canvas_deletion_started_at)
+   IS DISTINCT FROM
+      (NEW.id, NEW.account_id, NEW.task_data_retention_days, NEW.canvas_deletion_started_at))
+EXECUTE FUNCTION task_retention_track_project();
