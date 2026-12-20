@@ -40,8 +40,8 @@ export async function readRoutingTaskSnapshot(tx: Tx, task: RoutingTask): Promis
     ...(binding.kind === "pinned" &&
     executionRepo &&
     pinnedRepositoryMatchesSnapshot(binding, executionRepo) &&
-    coordinator?.branchName &&
-    executionRepo?.kind === "git" &&
+    coordinator.branchName &&
+    executionRepo.kind === "git" &&
     !executionRepo.readOnly
       ? { branch: coordinator.branchName }
       : {}),

@@ -44,10 +44,7 @@ export const forgeSendEvidenceSchema = z.strictObject({
   rootGeneration: z.number().int().nullable(),
   preparedAt: z.number().int(),
 });
-export async function forgeSendCoordinates(
-  _db: Parameters<NonNullable<ChannelOutboundSpec["prepareSend"]>>[0],
-  input: OutboundDestinationInput,
-): Promise<ForgeSendCoordinates | null> {
+export function forgeSendCoordinates(input: OutboundDestinationInput): ForgeSendCoordinates | null {
   if (input.subject === "connection_user") {
     if (!("identity_hold" in input.authorization)) return null;
     if (stagedPrompt(input.outboxRow))
@@ -194,7 +191,7 @@ export function createForgeSendPreparer(
       if (remoteRefusal) return { refused: remoteRefusal, providerContacted: false };
       if (!(await automaticDestinationAllowed(db, input)))
         return { refused: "origin_channel_only", providerContacted: false };
-      const coordinates = await forgeSendCoordinates(db, input);
+      const coordinates = forgeSendCoordinates(input);
       if (!coordinates) return { refused: "destination_unauthorized" };
       if ("prompt" in coordinates && !(await preparePromptWriter(db, coordinates, signal)))
         return { refused: "destination_access_revoked", providerContacted: true };

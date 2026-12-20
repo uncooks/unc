@@ -12,7 +12,7 @@ export type ForgeClientFactory = (
   frozen: ForgeRoutingAuthority,
   options?: ForgeOperationOptions & { projectId?: string },
 ) => ForgeRuntimeProvider | Promise<ForgeRuntimeProvider>;
-export const defaultForgeClientFactory: ForgeClientFactory = async (db, frozen, options) => {
+export const defaultForgeClientFactory: ForgeClientFactory = (db, frozen, options) => {
   if (!("mode" in frozen)) throw new CoverageChangedError();
   if (!options?.dispatchLease || options.projectId !== frozen.anchor.projectId)
     throw new CoverageChangedError();

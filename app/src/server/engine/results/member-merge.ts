@@ -74,7 +74,7 @@ import {
   sameHead,
   sameMergeabilityEpisode,
 } from "../mergeability-state";
-import { armMergeabilityProbe } from "../mergeability-probe";
+import { armMergeabilityProbe, type MergeabilityRepository } from "../mergeability-probe";
 import {
   applyMergeabilityStatusInTransaction,
   updateWebhookArtifactInTransaction,
@@ -1471,10 +1471,8 @@ export async function abandonOrphanedMemberMerge(
  * command ownership; enabled conflict notices request changes on the exact head.
  */
 interface ConflictEvidence {
-  project: Pick<
-    typeof projects.$inferSelect,
-    "id" | "accountId" | "nudgeOnMergeConflict" | "repoUrl" | "gitProvider" | "forgeRepoId"
-  >;
+  project: MergeabilityRepository &
+    Pick<typeof projects.$inferSelect, "accountId" | "nudgeOnMergeConflict">;
   fence: PinnedFence;
   snapshot: typeof artifacts.$inferSelect;
   status: PullRequestStatus;
@@ -1496,7 +1494,6 @@ async function memberConflictEvidence(
     .for("update");
   if (
     !current ||
-    !source ||
     !authorizesPrArtifactRepository(current, source, status) ||
     !sameMergeabilityEpisode(current.refData, snapshot.refData) ||
     !sameHead(current.refData.headSha, status.headSha) ||
@@ -2367,16 +2364,15 @@ async function executeReservedMemberMerge(
     throw new McpToolError(RESULT_MERGE_RETRY_MESSAGE);
   }
   await hooks.afterCommandClaimed?.();
-  if (repository?.forgeRepoId)
-    await recordForgeSelfOperation(db, {
-      accountId: frozen.project.accountId,
-      provider: freshCommand.provider,
-      host: repository.host,
-      repoId: repository.forgeRepoId,
-      kind: "pr_merge",
-      target: String(freshCommand.prNumber),
-      sha: status.headSha,
-    });
+  await recordForgeSelfOperation(db, {
+    accountId: frozen.project.accountId,
+    provider: freshCommand.provider,
+    host: repository.host,
+    repoId: repository.forgeRepoId,
+    kind: "pr_merge",
+    target: String(freshCommand.prNumber),
+    sha: status.headSha,
+  });
   let mergeLease: Awaited<ReturnType<typeof leaseMemberMergeProviderAttempt>>;
   try {
     mergeLease = await leaseMemberMergeProviderAttempt(db, freshCommand.id, claim.token, ref);

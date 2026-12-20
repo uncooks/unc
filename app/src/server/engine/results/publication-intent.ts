@@ -345,7 +345,7 @@ export async function freezeResultRepositoryEvidence(
   const baseBranch = binding.baseBranch;
   const probe = await probeRuntimeFence(db, coordinator, {
     branch,
-    ...(input.policy.primaryKind === "repository" ? { baseBranch: baseBranch ?? undefined } : {}),
+    ...(input.policy.primaryKind === "repository" ? { baseBranch } : {}),
   });
   const fence =
     probe.fence ??

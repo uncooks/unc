@@ -94,8 +94,7 @@ async function hasEnabledCiFollowUp(tx: Tx, ref: RemoteRef): Promise<boolean> {
       ),
     )
     .limit(1);
-  if (!seed || seed.revision.config.action !== "follow_up" || !seed.revision.runAsUserId)
-    return false;
+  if (seed?.revision.config.action !== "follow_up" || !seed.revision.runAsUserId) return false;
   if (!(await isEligibleUncUser(tx, { accountId, projectId, userId: seed.revision.runAsUserId })))
     return false;
   const [head] = await tx
@@ -356,7 +355,7 @@ async function settledFailingCi(tx: Tx, taskId: string, attemptId: string, remot
       ),
     )
     .for("share");
-  if (!head || head.coveredDemandRevision !== head.demandRevision) return null;
+  if (!head) return null;
   const { designation, pr } = attempt;
   if (head.provider === "gitlab") {
     const proof = (await proofOwners(tx, head)).find(
@@ -390,7 +389,11 @@ async function settledFailingCi(tx: Tx, taskId: string, attemptId: string, remot
         firstError: undefined,
       };
     }
-  } else if (head.inventoryStatus !== "failed") return null;
+  } else if (
+    head.coveredDemandRevision !== head.demandRevision ||
+    head.inventoryStatus !== "failed"
+  )
+    return null;
   if (!pr || deriveCiState(pr.refData).hasRunning) return null;
   const failingKeys = failingCiCheckKeys(pr.refData);
   if (!failingKeys.length) return null;

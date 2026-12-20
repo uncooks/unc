@@ -41,18 +41,17 @@ export function forgeSendFence(provider: ForgeProvider, input: OutboundDestinati
       }
     : { authorityKind: forgeAuthorityKind(provider), lockOwner: key, projectId: input.projectId };
 }
-export async function recheckForgeSendDestination(
+export function recheckForgeSendDestination(
   tx: Parameters<ChannelOutboundSpec["recheckDestination"]>[0],
   input: OutboundDestinationInput,
   proof: Parameters<ChannelOutboundSpec["recheckDestination"]>[2],
 ) {
   assertSendAuthorityProof(tx, input, proof);
   if (input.subject === "connection_user") {
-    if (!("identity_hold" in input.authorization)) return { refused: "destination_unauthorized" };
-    if (stagedPrompt(input.outboxRow)) return { ok: true as const };
-    return { refused: "destination_unauthorized" };
+    if (!("identity_hold" in input.authorization) || !stagedPrompt(input.outboxRow))
+      return Promise.resolve({ refused: "destination_unauthorized" });
   }
-  return { ok: true as const };
+  return Promise.resolve({ ok: true as const });
 }
 export function createForgeChannelKinds(
   provider: ForgeProvider,
