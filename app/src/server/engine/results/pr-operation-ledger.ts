@@ -19,7 +19,6 @@ import type { PullRequestOperationEvidence } from "@/server/db/json-types";
 import { forgeSelfOperations, tasks, taskStates } from "@/server/db/schema";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import type { CreatePullRequestResult, PullRequestStatus } from "@/server/git/schemas";
-import type { GitProvider } from "@/server/git/provider-types";
 import type { Tx } from "@/server/task-state/tx";
 import { armLatePrCleanup } from "./pr-cleanup";
 
@@ -57,27 +56,6 @@ export function prRequestIdentity(
     sourceRepositoryId: repositoryId,
     targetRepositoryId: repositoryId,
   };
-}
-
-/** A create acknowledgement without fork evidence must be corroborated by an exact GET. */
-export async function verifyCreatedPullRequest(
-  provider: Pick<GitProvider, "getPullRequestStatus">,
-  created: CreatePullRequestResult,
-  repositoryId: string,
-  headBranch: string,
-  baseBranch: string,
-): Promise<CreatePullRequestResult> {
-  if (taskRepositoryPullRequest(created, repositoryId)) return created;
-  const live = await provider.getPullRequestStatus({ number: created.number });
-  if (
-    live.id !== created.id ||
-    live.number !== created.number ||
-    live.headBranch !== headBranch ||
-    live.targetBranch !== baseBranch ||
-    !taskRepositoryPullRequest(live, repositoryId)
-  )
-    throw new Error("Created pull request repository identity could not be verified");
-  return { ...live, headSha: created.headSha };
 }
 
 export async function lockPrTask(tx: Tx, taskId: string) {

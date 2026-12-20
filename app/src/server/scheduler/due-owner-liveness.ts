@@ -19,11 +19,10 @@ export function closedTaskSql(taskId: SQL): SQL<boolean> {
  * A CI head belongs to the tasks of its pending Result attempts, of PR artifacts
  * it witnessed by number (which survive the PR advancing to another head), and of
  * PR/branch-pushed artifacts at its sha. Yields one `task_id` per linked task.
- * Closed-owner retirement uses all links; polling filters pending links to live attempts.
  */
-function forgeCiHeadOwnerLinksSql(pendingFilter = sql``): SQL {
+function forgeCiHeadOwnerLinksSql(): SQL {
   return sql`SELECT owner_pa->>'taskId' AS task_id
-        FROM jsonb_array_elements(forge_ci_head_states.pending_attempts) owner_pa ${pendingFilter}
+        FROM jsonb_array_elements(forge_ci_head_states.pending_attempts) owner_pa
       UNION
       SELECT owner_a.task_id
       FROM jsonb_array_elements(forge_ci_head_states.pr_witnesses) owner_w
@@ -57,19 +56,6 @@ function forgeCiHeadOwnersClosedSql(): SQL<boolean> {
     ) owner_links
     CROSS JOIN LATERAL (SELECT ts.phase FROM task_states ts
       WHERE ts.task_id = owner_links.task_id LIMIT 1) owner_ts) IS TRUE)`;
-}
-
-/** The `forge_ci_head_states` row in scope links at least one task. */
-export function forgeCiHeadHasOwnerSql(): SQL<boolean> {
-  const livePending = liveCiAttemptSql(
-    {
-      taskId: sql`owner_pa->>'taskId'`,
-      attemptId: sql`owner_pa->>'attemptId'`,
-      projectId: sql`owner_pa->>'projectId'`,
-    },
-    sql`forge_ci_head_states.head_sha`,
-  );
-  return sql<boolean>`EXISTS (${forgeCiHeadOwnerLinksSql(sql`WHERE ${livePending}`)})`;
 }
 
 /** Frozen request owners, independent of the current credential or runtime. */

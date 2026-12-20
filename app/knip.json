@@ -22,7 +22,7 @@
     "config": ["vitest.config.mts", "vitest.postgres.config.mts"]
   },
   "playwright": {
-    "config": ["playwright.config.ts"]
+    "config": ["playwright.config.ts", "e2e/converted-park.config.ts"]
   },
   "drizzle": {
     "config": []

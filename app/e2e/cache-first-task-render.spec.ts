@@ -243,7 +243,6 @@ test.describe("Cache-first task rendering", () => {
       accountId: seed.organizationId,
       slug: `cache-linked-${crypto.randomUUID().slice(0, 8)}`,
     });
-    if (!linked) throw new Error("linked project missing");
     const seeded = await client.e2e.seedCollabWithLinkedChildren.mutate({
       projectId: hub.id,
       targetProjectId: linked.id,

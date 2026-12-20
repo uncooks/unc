@@ -115,7 +115,6 @@ test.describe("Sidebar global search + N-done collapse", () => {
         gitToken: "test-placeholder-token",
       },
     });
-    if (!project) throw new Error("Failed to create project");
 
     const coordinator = await client.role.create.mutate({
       projectId: project.id,

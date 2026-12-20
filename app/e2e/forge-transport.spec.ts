@@ -174,7 +174,7 @@ test.describe("Forge signed running-app journeys", () => {
         accountId: f.user.accountId,
         slug: `other-${f.unique}`,
       });
-      if (!other || !forge.seed.integrationId) throw new Error("Missing shared App project");
+      if (!forge.seed.integrationId) throw new Error("Missing shared App project");
       await client.directory.setIntegrationAccess.mutate({
         accountIntegrationId: forge.seed.integrationId,
         mode: "all_projects",

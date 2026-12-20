@@ -44,7 +44,6 @@ test("question cards arrive across routes, acknowledge on click, and wait in the
       accountId: seed.organizationId,
       slug: `notifications-${unique}`,
     });
-    if (!project) throw new Error("project creation failed");
     const role = await client.role.create.mutate({
       projectId: project.id,
       name: "Coordinator",
@@ -278,7 +277,6 @@ test("viewed-task cards ack only with recent input, visibility and focus, and st
       accountId: seed.organizationId,
       slug: `viewed-${unique}`,
     });
-    if (!project) throw new Error("project creation failed");
     const role = await client.role.create.mutate({
       projectId: project.id,
       name: "Coordinator",

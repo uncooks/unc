@@ -66,7 +66,6 @@ async function setup(
         },
       })
     : await client.projectRemotes.createForAccount.mutate(projectInput);
-  if (!project) throw new Error("Project missing");
   const role = await client.role.create.mutate({
     projectId: project.id,
     name: "Coordinator",

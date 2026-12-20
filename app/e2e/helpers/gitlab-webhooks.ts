@@ -5,7 +5,34 @@ import type { FakeGitLabProvider } from "./fake-gitlab";
 
 import type { createTrpcClient } from "./trpc-client";
 
-type WebhookClient = ReturnType<typeof createTrpcClient>;
+type Client = ReturnType<typeof createTrpcClient>;
+type Remotes = Client["projectRemotes"];
+interface WebhookClient {
+  project: {
+    get: {
+      query: (input: Parameters<Client["project"]["get"]["query"]>[0]) => Promise<{
+        accountId: string;
+      }>;
+    };
+  };
+  projectRemotes: {
+    get: {
+      query: (input: Parameters<Remotes["get"]["query"]>[0]) => Promise<{
+        remotes: { id: string; repoUrl: string }[];
+      }>;
+    };
+    hookStatus: {
+      query: (input: Parameters<Remotes["hookStatus"]["query"]>[0]) => Promise<{
+        isSet: boolean;
+        registrationPending: boolean;
+        version: string;
+      }>;
+    };
+    registerHook: {
+      mutate: Remotes["registerHook"]["mutate"];
+    };
+  };
+}
 
 export interface GitLabHook {
   event: "Pipeline Hook" | "Merge Request Hook" | "Push Hook" | "Note Hook" | "Deployment Hook";

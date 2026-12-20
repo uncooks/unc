@@ -423,7 +423,6 @@ test.describe("Project settings (roles, workflows, memories)", () => {
       accountId: seed.organizationId,
       slug: `library-${unique}`,
     });
-    if (!project) throw new Error("Failed to create project");
 
     await ensureProviderRuntime(page);
     await attachRepositoryWithToken(page, project.id, fakeGitLab.repoUrl, FAKE_GIT_TOKEN);
@@ -799,7 +798,6 @@ test.describe("Project settings (roles, workflows, memories)", () => {
       accountId: seed.organizationId,
       slug: `wfkind-${unique}`,
     });
-    if (!project) throw new Error("Failed to create project");
     const projectId = project.id;
     await gotoResolved(page, `${origin}/api/go/project/${projectId}`);
     await suppressToastPointerEvents(page);
@@ -1018,7 +1016,6 @@ test.describe("Project settings (roles, workflows, memories)", () => {
       accountId: seed.organizationId,
       slug: `mgrrole-${unique}`,
     });
-    if (!project) throw new Error("Failed to create project");
     const projectId = project.id;
     const managerRole = async () => {
       const rows = await client.role.list.query({ projectId, includeManager: true });

@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { reclaimStoredFiles, storeTestBlob, storedBlobExists } from "../helpers/upload-storage";
 import { resetServerEnvCache } from "@/env/server";
 import os from "node:os";
@@ -324,10 +325,16 @@ describe("cleanupTaskWorktrees: per-agent immutable execution repository", () =>
         id: targetId,
         accountId: s.accountId,
         slug: "cleanup-target",
-        repoUrl: "https://github.com/target/cleanup",
-        defaultBranch: "target-main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: s.accountId, projectId: targetId },
+        {
+          repoUrl: "https://github.com/target/cleanup",
+          defaultBranch: "target-main",
+          forgeRepoId: "123",
+        },
+      );
       await seedProjectGitToken(db, {
         accountId: s.accountId,
         projectId: targetId,

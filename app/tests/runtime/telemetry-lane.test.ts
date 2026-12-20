@@ -357,7 +357,6 @@ function localCheckout(root: string, name: string, base: string) {
 
 it("refreshes both live pinned histories across a default switch without waiting on sibling ACKs", async () => {
   const root = mkdtempSync(join(tmpdir(), "passive-fetch-"));
-  vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
   try {
     await withRuntime(
       async (rig) => {
@@ -466,7 +465,7 @@ it("refreshes both live pinned histories across a default switch without waiting
             local: localCheckout(root, name, base),
           };
         }
-        const a = await pin("r", "123", "stable/a", taskId, first);
+        const a = await pin("first", "124", "stable/a", taskId, first);
         const b = await pin("other", "456", "stable/b", secondId, sibling);
         await db.transaction((tx) => setDefaultProjectRemote(tx, b.remote));
         await db
@@ -516,7 +515,6 @@ it("refreshes both live pinned histories across a default switch without waiting
       true,
     );
   } finally {
-    vi.unstubAllEnvs();
     rmSync(root, { recursive: true, force: true });
   }
 });

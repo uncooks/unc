@@ -40,9 +40,7 @@ import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 
 import { withHandoffProjectLabelWrite } from "@/server/engine/handoff-reference-history";
 
-import { repointProjectRepository } from "@/server/git/webhook-setup";
-
-import { projectRepoSelection } from "@/server/engine/repo";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
 
 import { ulid } from "ulid";
 
@@ -543,10 +541,11 @@ describe("existing development handoff records and discovery", () => {
         projectId = f.target.projectId;
       const { insertProjectRemote, retireProjectRemote } =
         await import("@/server/git/project-remotes");
-      await db
-        .update(projects)
-        .set({ repoUrl: null, gitProvider: null, defaultBranch: null, forgeRepoId: null })
-        .where(eq(projects.id, projectId));
+      const original = await defaultProjectRemote(db, { accountId, projectId });
+      if (original) {
+        await db.transaction((tx) => retireProjectRemote(tx, original, "retiring"));
+        await db.transaction((tx) => retireProjectRemote(tx, original, "retired"));
+      }
       const remote = await db.transaction((tx) =>
         insertProjectRemote(tx, {
           projectId,
@@ -580,15 +579,12 @@ describe("existing development handoff records and discovery", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const f = await scaffoldDevTaskHandoff(db, { linked: false });
-      const [own] = await db
-        .select({ repoUrl: projects.repoUrl })
-        .from(projects)
-        .where(eq(projects.id, f.source.projectId));
+      const own = await defaultProjectRemote(db, f.source);
       expect(await listLinkedDevTargets(db, f.session)).toEqual([
         expect.objectContaining({
           projectId: f.source.projectId,
           current: true,
-          hasRepo: own?.repoUrl != null,
+          hasRepo: own != null,
         }),
       ]);
       await db.insert(projectLinks).values({
@@ -2152,125 +2148,114 @@ it("a later private handoff cannot retroactively revoke an older ordinary journa
   }
 });
 
-it.each(["normal", "repoint"] as const)(
-  "records target label history atomically through %s project writes",
-  async (path) => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const f = await scaffoldHandoffReturn(db);
-      const load = async () => {
-        const [row] = await db.select().from(taskHandoffs).where(eq(taskHandoffs.id, f.handoff.id));
-        if (!row) throw new Error("handoff missing");
-        return row;
-      };
-      const initial = await load();
-      expect(initial.targetLabelHistory).toEqual([
-        {
-          projectId: f.target.projectId,
-          projectSlug: f.handoff.targetProjectSlug,
-          validFrom: initial.createdAt.toISOString(),
-          validUntil: null,
-        },
-      ]);
-      const slug = `history-${ulid().toLowerCase()}`;
-      const rename = async () => {
-        if (path === "normal")
-          return projectRouter
-            .createCaller(browserContext(db, f.source.userId))
-            .update({ id: f.target.projectId, slug });
-        const [snapshot] = await db
-          .select(projectRepoSelection())
-          .from(projects)
-          .where(eq(projects.id, f.target.projectId));
-        if (!snapshot) throw new Error("project missing");
-        return repointProjectRepository(db, snapshot, { slug }, () => Promise.resolve());
-      };
-      await rename();
-      const renamed = await load();
-      expect(renamed.targetLabelHistory).toHaveLength(2);
-      expect(renamed.targetLabelHistory?.[0]).toMatchObject({
+it("records target label history atomically through project writes", async () => {
+  const { db, pglite } = await createTestDatabase();
+  try {
+    const f = await scaffoldHandoffReturn(db);
+    const load = async () => {
+      const [row] = await db.select().from(taskHandoffs).where(eq(taskHandoffs.id, f.handoff.id));
+      if (!row) throw new Error("handoff missing");
+      return row;
+    };
+    const initial = await load();
+    expect(initial.targetLabelHistory).toEqual([
+      {
         projectId: f.target.projectId,
         projectSlug: f.handoff.targetProjectSlug,
-        validFrom: initial.targetLabelHistory?.[0]?.validFrom,
-      });
-      expect(renamed.targetLabelHistory?.[0]?.validUntil).toBeTypeOf("string");
-      expect(renamed.targetLabelHistory?.[1]).toEqual({
-        projectId: f.target.projectId,
-        projectSlug: slug,
-        validFrom: renamed.targetLabelHistory?.[0]?.validUntil,
+        validFrom: initial.createdAt.toISOString(),
         validUntil: null,
-      });
-      await rename();
-      expect((await load()).targetLabelHistory).toEqual(renamed.targetLabelHistory);
-      await db.transaction((tx) =>
-        withHandoffProjectLabelWrite(
+      },
+    ]);
+    const slug = `history-${ulid().toLowerCase()}`;
+    const rename = () =>
+      projectRouter
+        .createCaller(browserContext(db, f.source.userId))
+        .update({ id: f.target.projectId, slug });
+    await rename();
+    const renamed = await load();
+    expect(renamed.targetLabelHistory).toHaveLength(2);
+    expect(renamed.targetLabelHistory?.[0]).toMatchObject({
+      projectId: f.target.projectId,
+      projectSlug: f.handoff.targetProjectSlug,
+      validFrom: initial.targetLabelHistory?.[0]?.validFrom,
+    });
+    expect(renamed.targetLabelHistory?.[0]?.validUntil).toBeTypeOf("string");
+    expect(renamed.targetLabelHistory?.[1]).toEqual({
+      projectId: f.target.projectId,
+      projectSlug: slug,
+      validFrom: renamed.targetLabelHistory?.[0]?.validUntil,
+      validUntil: null,
+    });
+    await rename();
+    expect((await load()).targetLabelHistory).toEqual(renamed.targetLabelHistory);
+    await db.transaction((tx) =>
+      withHandoffProjectLabelWrite(
+        tx,
+        f.target.projectId,
+        "cas-lost",
+        () => Promise.resolve([]),
+        (rows) => rows.length > 0,
+      ),
+    );
+    expect((await load()).targetLabelHistory).toEqual(renamed.targetLabelHistory);
+    await expect(
+      db.transaction(async (tx) => {
+        await withHandoffProjectLabelWrite(
           tx,
           f.target.projectId,
-          "cas-lost",
-          () => Promise.resolve([]),
+          "rollback-label",
+          () =>
+            tx
+              .update(projects)
+              .set({ slug: "rollback-label" })
+              .where(eq(projects.id, f.target.projectId))
+              .returning({ id: projects.id }),
           (rows) => rows.length > 0,
-        ),
-      );
-      expect((await load()).targetLabelHistory).toEqual(renamed.targetLabelHistory);
-      await expect(
-        db.transaction(async (tx) => {
-          await withHandoffProjectLabelWrite(
-            tx,
-            f.target.projectId,
-            "rollback-label",
-            () =>
-              tx
-                .update(projects)
-                .set({ slug: "rollback-label" })
-                .where(eq(projects.id, f.target.projectId))
-                .returning({ id: projects.id }),
-            (rows) => rows.length > 0,
-          );
-          throw new Error("history rollback");
-        }),
-      ).rejects.toThrow("history rollback");
-      expect((await load()).targetLabelHistory).toEqual(renamed.targetLabelHistory);
-      const [project] = await db.select().from(projects).where(eq(projects.id, f.target.projectId));
-      expect(project?.slug).toBe(slug);
-      const second = await seedDevTaskHandoff(db, f.session, {
-        ...input(f, "history-second"),
-        title: "Second history",
-      });
-      await db
-        .update(taskHandoffs)
-        .set({ returnState: "consumed", consumedAt: new Date() })
-        .where(eq(taskHandoffs.id, initial.id));
-      await db
-        .update(taskHandoffs)
-        .set({ returnState: "exempted", coordinatorExemption: "source_failed" })
-        .where(eq(taskHandoffs.targetTaskIdentity, second.taskId));
-      await createRepositoryDeletion(db).remove({
-        target: { kind: "project", accountId: f.source.accountId, projectId: f.target.projectId },
-        actorUserId: f.source.userId,
-        forceAbandonSlackCanvases: false,
-        forceAbandonSlackTokens: false,
-      });
-      const deleted = await load();
-      expect(deleted.returnState).toBe("consumed");
-      expect(deleted.consumedAt).not.toBeNull();
-      expect(deleted.targetLabelHistory?.[0]).toEqual(renamed.targetLabelHistory?.[0]);
-      expect(deleted.targetLabelHistory?.[1]).toMatchObject({
-        projectId: f.target.projectId,
-        projectSlug: slug,
-      });
-      expect(deleted.targetLabelHistory?.[1]?.validUntil).toBeTypeOf("string");
-      const [exempted] = await db
-        .select()
-        .from(taskHandoffs)
-        .where(eq(taskHandoffs.targetTaskIdentity, second.taskId));
-      expect(exempted?.returnState).toBe("exempted");
-      expect(exempted?.coordinatorExemption).toBe("source_failed");
-      expect(exempted?.targetLabelHistory?.[0]?.validUntil).not.toBeNull();
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  },
-);
+        );
+        throw new Error("history rollback");
+      }),
+    ).rejects.toThrow("history rollback");
+    expect((await load()).targetLabelHistory).toEqual(renamed.targetLabelHistory);
+    const [project] = await db.select().from(projects).where(eq(projects.id, f.target.projectId));
+    expect(project?.slug).toBe(slug);
+    const second = await seedDevTaskHandoff(db, f.session, {
+      ...input(f, "history-second"),
+      title: "Second history",
+    });
+    await db
+      .update(taskHandoffs)
+      .set({ returnState: "consumed", consumedAt: new Date() })
+      .where(eq(taskHandoffs.id, initial.id));
+    await db
+      .update(taskHandoffs)
+      .set({ returnState: "exempted", coordinatorExemption: "source_failed" })
+      .where(eq(taskHandoffs.targetTaskIdentity, second.taskId));
+    await createRepositoryDeletion(db).remove({
+      target: { kind: "project", accountId: f.source.accountId, projectId: f.target.projectId },
+      actorUserId: f.source.userId,
+      forceAbandonSlackCanvases: false,
+      forceAbandonSlackTokens: false,
+    });
+    const deleted = await load();
+    expect(deleted.returnState).toBe("consumed");
+    expect(deleted.consumedAt).not.toBeNull();
+    expect(deleted.targetLabelHistory?.[0]).toEqual(renamed.targetLabelHistory?.[0]);
+    expect(deleted.targetLabelHistory?.[1]).toMatchObject({
+      projectId: f.target.projectId,
+      projectSlug: slug,
+    });
+    expect(deleted.targetLabelHistory?.[1]?.validUntil).toBeTypeOf("string");
+    const [exempted] = await db
+      .select()
+      .from(taskHandoffs)
+      .where(eq(taskHandoffs.targetTaskIdentity, second.taskId));
+    expect(exempted?.returnState).toBe("exempted");
+    expect(exempted?.coordinatorExemption).toBe("source_failed");
+    expect(exempted?.targetLabelHistory?.[0]?.validUntil).not.toBeNull();
+  } finally {
+    await destroyTestDatabase(pglite);
+  }
+});
 
 it.each(["admitted", "enqueued", "claimed", "consumed", "exempted"] as const)(
   "retention settles only the deleting target and preserves settled evidence (%s)",

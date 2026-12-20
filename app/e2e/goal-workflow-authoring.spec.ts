@@ -82,7 +82,6 @@ test.describe("Goal workflow authoring — settings UI", () => {
       accountId: seed.organizationId,
       slug: `goalauth-${unique}`,
     });
-    if (!project) throw new Error("Failed to create project");
     const projectId = project.id;
 
     await gotoResolved(page, `${origin}/api/go/project/${projectId}`);

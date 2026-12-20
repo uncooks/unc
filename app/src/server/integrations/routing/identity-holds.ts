@@ -334,6 +334,8 @@ export async function resumeIdentityHolds(
       .returning({ id: integrationInboxDeliveries.id });
     if (armed) {
       try {
+        // Poll the link here; a separately leased worker revalidates it
+        // against the original route before accepting it.
         await processStagedForgeDelivery(db, armed.id);
       } finally {
         wakeDueWorkJobs(["staged-forge-inbox-delivery"]);

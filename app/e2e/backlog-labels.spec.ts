@@ -166,7 +166,6 @@ async function createProjectWithCoordinator(prefix: string, withRepo = true) {
         },
       })
     : await client.projectRemotes.createForAccount.mutate(projectInput);
-  if (!project) throw new Error("Failed to create project");
   const coordinator = await client.role.create.mutate({
     projectId: project.id,
     name: "Coordinator-E2E",

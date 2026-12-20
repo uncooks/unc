@@ -60,7 +60,6 @@ test.describe("Task chat mode preselect", () => {
       accountId: seed.organizationId,
       slug: `chat-mode-${uniqueSuffix()}`,
     });
-    if (!project) throw new Error("Failed to create project");
     const projectId = project.id;
 
     const role = await client.role.create.mutate({

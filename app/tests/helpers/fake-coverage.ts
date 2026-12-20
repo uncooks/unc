@@ -7,10 +7,8 @@ import {
   candidateFence,
   coverageIntegrationEligibleSql,
   setCoverageSourcesForTests,
-  setProjectProblemSourcesForTests,
   type CoverageCandidate,
   type CoverageSource,
-  type ProjectProblemSource,
 } from "@/server/git/connection";
 import type { GitCredentialOp } from "@/server/git/credentials";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
@@ -135,21 +133,6 @@ export async function installFakeCoverage(db: AppDbOrTx): Promise<FakeCoverage> 
 
 export function uninstallFakeCoverage(): void {
   setCoverageSourcesForTests(null);
-  setProjectProblemSourcesForTests(null);
-}
-
-/** A blocking project problem from a fake problem source, keyed by project id. */
-export function installFakeProjectProblem(
-  projectId: string,
-  problem: { code: string; message: string },
-): void {
-  const source: ProjectProblemSource = {
-    code: problem.code,
-    problemsSql: (target) =>
-      sql`SELECT ${problem.code}::text AS code, ${problem.message}::text AS message
-        WHERE ${target.projectId} = ${projectId}`,
-  };
-  setProjectProblemSourcesForTests([source]);
 }
 
 /** An integration row the fake can name. Slack-shaped: the fake ignores the provider. */

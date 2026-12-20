@@ -1,3 +1,6 @@
+import { pinnedKey } from "@/server/engine/results/pinned-pr-key";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
+import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import { createParticipationPeer, expectTaskParticipation } from "../helpers/task-participation";
 import { seedSubmittedGoalChildResult } from "../helpers/result-fixtures";
 import { submitResult } from "@/server/engine/results/service";
@@ -32,6 +35,7 @@ import {
   integrationActionReceipts,
   integrationActionReceiptSteps,
   gitPushRequests,
+  forgeSelfOperations,
   memories,
   memoryKinds,
   memoryStages,
@@ -64,7 +68,7 @@ import {
   validationRounds,
   validations,
 } from "@/server/db/schema";
-import { createGitProviderForProject } from "@/server/git/provider";
+import { pinnedProvider } from "@/server/git/remote-credentials";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { allocateTaskOwnedProjectSerial } from "@/server/engine/serials";
 import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
@@ -126,7 +130,7 @@ import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { attachedDocumentIds, citableDocument } from "../helpers/document-grant-fixtures";
 
 vi.mock("@/server/runtime/commands", { spy: true });
-vi.mock("@/server/git/provider", { spy: true });
+vi.mock("@/server/git/remote-credentials", { spy: true });
 vi.mock("@/server/engine/memory/conflict-materialization", { spy: true });
 import * as commandsModule from "@/server/runtime/commands";
 import { acceptRuntimeCommand, checkedSpyOn } from "../helpers/runtime-command-mocks";
@@ -234,13 +238,13 @@ async function seedCodeResult(
     taskNumber,
     taskSlug: `result-browser-${String(taskNumber)}`,
     coordinatorState: "working",
+    repository: options?.taskType === "other" ? false : undefined,
   });
   await updateTaskPolicy(db, seeded.taskId, {
     deliveryCode: options?.taskType === "other" ? "not_required" : "required",
     resultRequirement: "required",
     validationEffort: "off",
   });
-  await db.update(projects).set({ repoUrl: null }).where(eq(projects.id, seeded.projectId));
   if (options?.olderAcceptedResult) {
     const resultId = crypto.randomUUID();
     const attemptId = crypto.randomUUID();
@@ -289,6 +293,35 @@ async function seedCodeResult(
       refData: { storageKey: "private/original", revisionToken: "secret-original" },
     });
   }
+  const branch = `browser-result-${String(taskNumber)}`;
+  const headSha = "c".repeat(40);
+  const sourceArtifactId = options?.taskType === "other" ? null : ulid();
+  if (sourceArtifactId) {
+    await seedVerifiedGitCoordinator(db, seeded);
+    await db.update(agents).set({ branchName: branch }).where(eq(agents.id, seeded.coordinator.id));
+    await db.insert(artifacts).values({
+      id: sourceArtifactId,
+      projectId: seeded.projectId,
+      taskId: seeded.taskId,
+      agentId: seeded.coordinator.id,
+      type: "commit",
+      title: "Code Result head",
+      refData: { branch, sha: headSha, message: "Code Result head" },
+    });
+  }
+  const repository = sourceArtifactId
+    ? ({
+        kind: "repository_snapshot",
+        branch,
+        headSha,
+        provider: "github",
+        prNumber: null,
+        prUrl: null,
+        mergeCommitSha: null,
+        providerReceipt: { state: "open" },
+        sourceArtifactId,
+      } as const)
+    : null;
   const attempt = await commitResultSubmission(db, {
     taskId: seeded.taskId,
     projectId: seeded.projectId,
@@ -300,7 +333,7 @@ async function seedCodeResult(
       summary: "First Code Result",
       include: [],
     },
-    repository: null,
+    repository,
   });
   const validationRound = options?.validationRound;
   const validationId = validationRound
@@ -373,11 +406,107 @@ async function seedCodeResult(
   }
   return {
     seeded,
+    repository,
     attempt,
     artifactId,
     validationId,
     roundId: validationRound ? `round-${validationRound}-${String(taskNumber)}` : null,
   };
+}
+
+async function designateFixturePublication(
+  db: TestDb,
+  seeded: ScaffoldResult,
+  attemptId: string,
+  prNumber: number,
+) {
+  const [effect] = await db
+    .select()
+    .from(taskEffects)
+    .where(
+      and(
+        eq(taskEffects.taskId, seeded.taskId),
+        eq(taskEffects.target, attemptId),
+        eq(taskEffects.effectKind, "result_publish"),
+      ),
+    );
+  if (!effect) throw new Error("Missing pinned publication effect");
+  const payload = EFFECT_INTENT_SPECS.result_publish.payloadSchema.parse(effect.payload);
+  const remote = await defaultProjectRemote(db, seeded);
+  const repositoryId = remote?.forgeRepoId;
+  if (!remote || !repositoryId) throw new Error("Missing verified publication fixture repository");
+  const providerPullRequestId = String(prNumber);
+  const providerPullRequestUrl = `${remote.repoUrl}/pull/${providerPullRequestId}`;
+  const publicationId = ulid();
+  const operationId = crypto.randomUUID();
+  await db.transaction(async (tx) => {
+    const publishedAt = new Date();
+    await tx.insert(forgeSelfOperations).values({
+      id: operationId,
+      accountId: seeded.accountId,
+      taskId: seeded.taskId,
+      provider: remote.gitProvider,
+      host: new URL(remote.origin).host,
+      repoId: repositoryId,
+      kind: "pr_open",
+      ownerKey: pinnedKey("possible", operationId),
+      target: payload.headBranch,
+      sha: payload.submittedHeadSha,
+      prEvidence: {
+        projectId: seeded.projectId,
+        cycle: effect.originCycle,
+        repoUrl: remote.repoUrl,
+        headBranch: payload.headBranch,
+        baseBranch: payload.baseBranch,
+        deadlineAt: publishedAt.toISOString(),
+        completedAt: publishedAt.toISOString(),
+        request: {
+          id: providerPullRequestId,
+          number: prNumber,
+          url: providerPullRequestUrl,
+          sourceRepositoryId: repositoryId,
+          targetRepositoryId: repositoryId,
+        },
+      },
+    });
+    await tx.insert(resultAttemptPublications).values({
+      id: publicationId,
+      projectId: payload.projectId,
+      taskId: payload.taskId,
+      resultId: payload.resultId,
+      attemptId: payload.attemptId,
+      primaryItemId: payload.primaryItemId,
+      provider: payload.provider,
+      providerPullRequestId,
+      providerPullRequestNumber: prNumber,
+      providerPullRequestUrl,
+      baseBranch: payload.baseBranch,
+      headBranch: payload.headBranch,
+      submittedHeadSha: payload.submittedHeadSha,
+      publicationCommandId: payload.publicationCommandId,
+    });
+    await tx
+      .update(taskEffects)
+      .set({
+        state: "succeeded",
+        attemptState: "acked",
+        lastError: null,
+        resultPublishStage: "finalize",
+        resultPublishCallStartedAt: publishedAt,
+        resultPublishCallCompletedAt: publishedAt,
+        resultPublishProviderPullRequestId: providerPullRequestId,
+        resultPublishProviderPullRequestNumber: prNumber,
+        resultPublishProviderPullRequestUrl: providerPullRequestUrl,
+      })
+      .where(eq(taskEffects.id, effect.id));
+  });
+  return publicationId;
+}
+
+async function fixtureProjectPin(db: TestDb, project: ScaffoldResult) {
+  const remote = await defaultProjectRemote(db, project);
+  if (!remote) throw new Error("Missing fixture repository");
+  return { remoteId: remote.id, baseBranch: remote.defaultBranch };
 }
 
 async function seedRepositoryCodeResult(
@@ -432,6 +561,7 @@ async function seedRepositoryCodeResult(
     resultRequirement: "required",
     validationEffort: "off",
   });
+  await seedVerifiedGitCoordinator(db, seeded);
   await db.update(agents).set({ branchName: branch }).where(eq(agents.id, seeded.coordinator.id));
   const sourceArtifactId = ulid();
   await db.insert(artifacts).values({
@@ -517,35 +647,14 @@ async function seedRepositoryCodeResult(
       sourceArtifactId,
     },
   });
-  const [item] = await db
-    .select()
-    .from(resultItems)
-    .where(and(eq(resultItems.attemptId, attempt.attemptId), eq(resultItems.role, "primary")))
-    .limit(1);
-  if (!item) throw new Error("Repository Result primary item missing");
-  const publicationId = ulid();
-  if (options.designate !== false) {
-    await db.insert(resultAttemptPublications).values({
-      id: publicationId,
-      projectId: seeded.projectId,
-      taskId: seeded.taskId,
-      resultId: attempt.resultId,
-      attemptId: attempt.attemptId,
-      primaryItemId: item.id,
-      provider: "github",
-      providerPullRequestId: "91",
-      providerPullRequestNumber: 91,
-      providerPullRequestUrl: "https://github.com/o/r/pull/91",
-      baseBranch: "main",
-      headBranch: branch,
-      submittedHeadSha: headSha,
-      publicationCommandId: `repository-result-publication-${String(taskNumber)}`,
-    });
-  }
+  const publicationId =
+    options.designate === false
+      ? null
+      : await designateFixturePublication(db, seeded, attempt.attemptId, 91);
   return {
     seeded,
     attempt,
-    publicationId: options.designate === false ? null : publicationId,
+    publicationId,
     document: created ? { id: created.id, firstRevisionId: created.revision.id } : null,
     proposals,
     leftOutProposals,
@@ -564,13 +673,14 @@ async function seedProposalResult(
   taskNumber: number,
   options: { slack?: boolean; repository?: boolean } = {},
 ) {
+  const repository = options.repository === true;
   const seeded = await scaffoldTask(db, {
     withWorker: false,
     taskNumber,
     taskSlug: `proposal-result-${String(taskNumber)}`,
     coordinatorState: "working",
+    repository: repository ? undefined : false,
   });
-  const repository = options.repository === true;
   const branch = `proposal-result-${String(taskNumber)}`;
   const headSha = "c".repeat(40);
   await updateTaskPolicy(db, seeded.taskId, {
@@ -578,9 +688,6 @@ async function seedProposalResult(
     resultRequirement: "required",
     validationEffort: "off",
   });
-  if (!repository) {
-    await db.update(projects).set({ repoUrl: null }).where(eq(projects.id, seeded.projectId));
-  }
   if (options.slack !== false) {
     const slack = await seedSlackIntegration(db, seeded);
     await db.insert(taskChannels).values({
@@ -611,6 +718,7 @@ async function seedProposalResult(
   );
   let sourceArtifactId: string | null = null;
   if (repository) {
+    await seedVerifiedGitCoordinator(db, seeded);
     await db.update(agents).set({ branchName: branch }).where(eq(agents.id, seeded.coordinator.id));
     sourceArtifactId = ulid();
     await db.insert(artifacts).values({
@@ -655,28 +763,9 @@ async function seedProposalResult(
     .where(eq(resultItems.attemptId, attempt.attemptId));
   const proposalItem = items.find((item) => item.registeredType === "document_proposal");
   if (!proposalItem?.documentId) throw new Error("document proposal item missing");
-  let publicationId: string | null = null;
-  if (repository) {
-    const primary = items.find((item) => item.registeredType === "repository_snapshot");
-    if (!primary) throw new Error("repository snapshot item missing");
-    publicationId = ulid();
-    await db.insert(resultAttemptPublications).values({
-      id: publicationId,
-      projectId: seeded.projectId,
-      taskId: seeded.taskId,
-      resultId: attempt.resultId,
-      attemptId: attempt.attemptId,
-      primaryItemId: primary.id,
-      provider: "github",
-      providerPullRequestId: "92",
-      providerPullRequestNumber: 92,
-      providerPullRequestUrl: "https://github.com/o/r/pull/92",
-      baseBranch: "main",
-      headBranch: branch,
-      submittedHeadSha: headSha,
-      publicationCommandId: `proposal-result-publication-${String(taskNumber)}`,
-    });
-  }
+  const publicationId = repository
+    ? await designateFixturePublication(db, seeded, attempt.attemptId, 92)
+    : null;
   return {
     seeded,
     attempt,
@@ -725,6 +814,8 @@ function mockMergingProvider(input: { branch: string; headSha: string; mergeSha:
     number: 92,
     state: "open" as const,
     webUrl: "https://github.com/o/r/pull/92",
+    sourceRepositoryId: "123",
+    targetRepositoryId: "123",
     targetBranch: "main",
     mergeable: true,
     headBranch: input.branch,
@@ -734,7 +825,7 @@ function mockMergingProvider(input: { branch: string; headSha: string; mergeSha:
   const mergePullRequest = vi
     .fn()
     .mockResolvedValue({ ...open, state: "merged" as const, mergeCommitSha: input.mergeSha });
-  vi.mocked(createGitProviderForProject).mockReturnValue({
+  vi.mocked(pinnedProvider).mockReturnValue({
     getPullRequestStatus: vi.fn().mockResolvedValue(open),
     mergePullRequest,
   } as never);
@@ -747,8 +838,8 @@ async function seedGoalParentResult(db: TestDb, taskNumber: number) {
     taskNumber,
     taskSlug: `goal-parent-result-${String(taskNumber)}`,
     coordinatorState: "working",
+    repository: false,
   });
-  await db.update(projects).set({ repoUrl: null }).where(eq(projects.id, seeded.projectId));
   await updateTaskPolicy(db, seeded.taskId, {
     kind: "goal",
     deliveryCode: "not_required",
@@ -1524,7 +1615,7 @@ describe("browser Result review ingress", () => {
   it("turns review comments into changes_requested and permits resubmission", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const { seeded, attempt } = await seedCodeResult(db, 2190);
+      const { seeded, attempt, repository } = await seedCodeResult(db, 2190);
       const caller = taskOrchestrationRouter.createCaller(buildCtx(db, seeded));
       const renderedTarget = await renderedResultReviewTarget(
         db,
@@ -1537,7 +1628,10 @@ describe("browser Result review ingress", () => {
         attemptId: renderedTarget.attemptId,
         action: renderedTarget.action,
       };
-      expect(renderedTarget.acceptAction).toBeUndefined();
+      expect(renderedTarget.acceptAction).toMatchObject({
+        kind: "accept_deliverable",
+        ownerId: attempt.attemptId,
+      });
       await expect(
         caller.submitReviewComments({
           projectId: seeded.projectId,
@@ -1655,7 +1749,7 @@ describe("browser Result review ingress", () => {
           summary: "Revised Code Result",
           include: [],
         },
-        repository: null,
+        repository,
       } as const;
       const attemptB = await commitResultSubmission(db, attemptBInput);
       expect(attemptB).toMatchObject({ attemptNumber: 2, attemptState: "submitted" });
@@ -1743,11 +1837,10 @@ describe("browser Result review ingress", () => {
       const repository = {
         provider: "github" as const,
         host: "github.com",
-        forgeRepoId: "7",
+        forgeRepoId: "123",
         repoUrl: "https://github.com/o/r",
         pullRequestId: "91",
       };
-      await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, seeded.projectId));
       const [effect] = await db
         .select()
         .from(taskEffects)
@@ -1771,7 +1864,7 @@ describe("browser Result review ingress", () => {
         coordinatorAgentId: seeded.coordinator.id,
         repoUrl: repository.repoUrl,
         gitProvider: repository.provider,
-        forgeRepoId: "7",
+        forgeRepoId: "123",
         defaultBranch: "main",
         branch: intent.headBranch,
         origin: "publication",
@@ -2082,6 +2175,7 @@ describe("browser Result review ingress", () => {
         });
         await updateTaskPolicy(db, child.taskId, {
           projectId: seeded.projectId,
+          ...(await fixtureProjectPin(db, seeded)),
           relatedTaskId: seeded.taskId,
           goalTaskId: isChild ? seeded.taskId : null,
         });
@@ -2143,7 +2237,11 @@ describe("browser Result review ingress", () => {
         taskNumber: 2202,
         taskSlug: "member-refused-parent-goal",
       });
-      await updateTaskPolicy(db, parent.taskId, { kind: "goal", projectId: seeded.projectId });
+      await updateTaskPolicy(db, parent.taskId, {
+        kind: "goal",
+        projectId: seeded.projectId,
+        ...(await fixtureProjectPin(db, seeded)),
+      });
       await updateTaskPolicy(db, seeded.taskId, {
         goalTaskId: parent.taskId,
         relatedTaskId: parent.taskId,
@@ -2221,6 +2319,8 @@ describe("browser Result review ingress", () => {
         number: 91,
         state: "open" as const,
         webUrl: "https://github.com/o/r/pull/91",
+        sourceRepositoryId: "123",
+        targetRepositoryId: "123",
         targetBranch: "main",
         mergeable: true,
         headBranch: "repository-result-2197",
@@ -2236,7 +2336,7 @@ describe("browser Result review ingress", () => {
         await putGate;
         return merged;
       });
-      vi.mocked(createGitProviderForProject).mockReturnValue({
+      vi.mocked(pinnedProvider).mockReturnValue({
         getPullRequestStatus,
         mergePullRequest,
       } as never);
@@ -2296,7 +2396,7 @@ describe("browser Result review ingress", () => {
       releaseGet(true);
       releasePut(true);
       await flushBackgroundWork();
-      vi.mocked(createGitProviderForProject).mockReset();
+      vi.mocked(pinnedProvider).mockReset();
       await destroyTestDatabase(pglite);
     }
   });
@@ -2344,6 +2444,8 @@ describe("browser Result review ingress", () => {
         number: 91,
         state: "open" as const,
         webUrl: "https://github.com/o/r/pull/91",
+        sourceRepositoryId: "123",
+        targetRepositoryId: "123",
         targetBranch: "main",
         mergeable: true,
         headBranch: "repository-result-2201",
@@ -2353,7 +2455,7 @@ describe("browser Result review ingress", () => {
       };
       const merged = { ...open, state: "merged" as const, mergeCommitSha: mergeSha };
       const mergePullRequest = vi.fn().mockResolvedValue(merged);
-      vi.mocked(createGitProviderForProject).mockReturnValue({
+      vi.mocked(pinnedProvider).mockReturnValue({
         getPullRequestStatus: vi.fn().mockResolvedValue(open),
         mergePullRequest,
       } as never);
@@ -2375,7 +2477,7 @@ describe("browser Result review ingress", () => {
       expect(mergePullRequest).toHaveBeenCalledTimes(1);
       expect(await readTaskStatus(db, seeded.taskId)).toBe("completed");
     } finally {
-      vi.mocked(createGitProviderForProject).mockReset();
+      vi.mocked(pinnedProvider).mockReset();
       await destroyTestDatabase(pglite);
     }
   });
@@ -2490,13 +2592,13 @@ describe("browser Result review ingress", () => {
         taskNumber: 2242,
         taskSlug: "provider-accept-lost-response",
         coordinatorState: "working",
+        repository: false,
       });
       await updateTaskPolicy(db, seeded.taskId, {
         deliveryCode: "not_required",
         resultRequirement: "required",
         validationEffort: "off",
       });
-      await db.update(projects).set({ repoUrl: null }).where(eq(projects.id, seeded.projectId));
       const slack = await seedSlackIntegration(db, seeded);
       const provider = await seedProviderProposal(db, seeded, seeded, slack, 1, {
         body: "## Proposed 1\n\nChanged 1.",
@@ -2570,6 +2672,8 @@ describe("browser Result review ingress", () => {
           number: 92,
           state: "merged" as const,
           webUrl: "https://github.com/o/r/pull/92",
+          sourceRepositoryId: "123",
+          targetRepositoryId: "123",
           targetBranch: "main",
           mergeable: true,
           headBranch: branch,
@@ -2650,7 +2754,7 @@ describe("browser Result review ingress", () => {
     } finally {
       finishMerge.resolve(undefined);
       await flushBackgroundWork();
-      vi.mocked(createGitProviderForProject).mockReset();
+      vi.mocked(pinnedProvider).mockReset();
       await destroyTestDatabase(pglite);
     }
   });
@@ -2748,7 +2852,7 @@ describe("browser Result review ingress", () => {
           .where(eq(resultMemberMergeCommands.attemptId, merge.attempt.attemptId)),
       ).toEqual([]);
     } finally {
-      vi.mocked(createGitProviderForProject).mockReset();
+      vi.mocked(pinnedProvider).mockReset();
       await destroyTestDatabase(pglite);
     }
   });
@@ -2844,7 +2948,7 @@ describe("browser Result review ingress", () => {
 
   it("returns a fixed retry error and stores no provider-controlled text", async () => {
     const { db, pglite } = await createTestDatabase();
-    const errorLog = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const errorLog = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     try {
       const { seeded, attempt, publicationId } = await seedRepositoryCodeResult(db, 2198);
       if (!publicationId) throw new Error("exact publication fixture missing");
@@ -2856,7 +2960,7 @@ describe("browser Result review ingress", () => {
       if (!state || !action) throw new Error("Code merge action missing");
       const secret = "https://token:secret@example.test/private request-body";
       const mergePullRequest = vi.fn();
-      vi.mocked(createGitProviderForProject).mockReturnValue({
+      vi.mocked(pinnedProvider).mockReturnValue({
         getPullRequestStatus: vi.fn().mockRejectedValue(new Error(secret)),
         mergePullRequest,
       } as never);
@@ -2907,11 +3011,13 @@ describe("browser Result review ingress", () => {
       expect(command?.lastErrorAt).toBeInstanceOf(Date);
       expect(mergePullRequest).not.toHaveBeenCalled();
       expect(JSON.stringify(command)).not.toContain("secret");
-      expect(JSON.stringify(errorLog.mock.calls)).toContain("provider_status_unavailable");
+      expect(JSON.stringify(errorLog.mock.calls)).toContain(
+        "PR #91 status could not be read from github; the merge was not sent",
+      );
       expect(JSON.stringify(errorLog.mock.calls)).not.toContain("secret");
     } finally {
       errorLog.mockRestore();
-      vi.mocked(createGitProviderForProject).mockReset();
+      vi.mocked(pinnedProvider).mockReset();
       await destroyTestDatabase(pglite);
     }
   });
@@ -2978,13 +3084,29 @@ describe("browser Result review ingress", () => {
   );
 
   it.each(["running", "blocking_findings"] as const)(
-    "withholds the override token from a non-member Result with validation %s",
+    "withholds the override token from a goal child Result with validation %s",
     async (validationRound) => {
       const { db, pglite } = await createTestDatabase();
       try {
         const { seeded, attempt } = await seedCodeResult(db, 2201, {
           validationRound,
           taskType: "code",
+        });
+        const parent = await scaffoldTask(db, {
+          accountId: seeded.accountId,
+          userId: seeded.userId,
+          withWorker: false,
+          taskNumber: 2202,
+        });
+        await updateTaskPolicy(db, parent.taskId, {
+          kind: "goal",
+          projectId: seeded.projectId,
+          ...(await fixtureProjectPin(db, seeded)),
+        });
+        await updateTaskPolicy(db, seeded.taskId, {
+          goalTaskId: parent.taskId,
+          parentTaskId: parent.taskId,
+          relatedTaskId: parent.taskId,
         });
         const state = await resolveTaskState(db, seeded.taskId);
         expect(
@@ -3512,7 +3634,7 @@ it("refuses memory conflicts before claiming or dispatching an accept-and-merge 
     });
     const mergePullRequest = vi.fn(),
       getPullRequestStatus = vi.fn();
-    vi.mocked(createGitProviderForProject).mockReturnValue({
+    vi.mocked(pinnedProvider).mockReturnValue({
       mergePullRequest,
       getPullRequestStatus,
     } as never);
@@ -3564,7 +3686,7 @@ it("refuses memory conflicts before claiming or dispatching an accept-and-merge 
   } finally {
     await flushBackgroundWork();
     materialize.mockRestore();
-    vi.mocked(createGitProviderForProject).mockReset();
+    vi.mocked(pinnedProvider).mockReset();
     await destroyTestDatabase(pglite);
   }
 }, 60000);
@@ -3610,13 +3732,15 @@ it("applies memory-only matched repository Results through the receipt-owned fin
       number: 91,
       state: "open" as const,
       webUrl: "https://github.com/o/r/pull/91",
+      sourceRepositoryId: "123",
+      targetRepositoryId: "123",
       targetBranch: "main",
       mergeable: true,
       headBranch: "repository-result-2292",
       headSha: "c".repeat(40),
       mergeCommitSha: null,
     };
-    vi.mocked(createGitProviderForProject).mockReturnValue({
+    vi.mocked(pinnedProvider).mockReturnValue({
       getPullRequestStatus: vi.fn().mockResolvedValue(open),
       mergePullRequest: vi
         .fn()
@@ -3667,7 +3791,7 @@ it("applies memory-only matched repository Results through the receipt-owned fin
     expect(await readTaskStatus(db, f.taskId)).toBe("completed");
   } finally {
     await flushBackgroundWork();
-    vi.mocked(createGitProviderForProject).mockReset();
+    vi.mocked(pinnedProvider).mockReset();
     await destroyTestDatabase(pglite);
   }
 }, 60000);
@@ -3721,13 +3845,15 @@ it("reopens a memory-only postmerge conflict with one held materialized repair n
       number: 91,
       state: "open" as const,
       webUrl: "https://github.com/o/r/pull/91",
+      sourceRepositoryId: "123",
+      targetRepositoryId: "123",
       targetBranch: "main",
       mergeable: true,
       headBranch: "repository-result-2293",
       headSha: "c".repeat(40),
       mergeCommitSha: null,
     };
-    vi.mocked(createGitProviderForProject).mockReturnValue({
+    vi.mocked(pinnedProvider).mockReturnValue({
       getPullRequestStatus: vi.fn().mockResolvedValue(open),
       mergePullRequest: vi.fn(async () => {
         await db
@@ -3845,7 +3971,7 @@ it("reopens a memory-only postmerge conflict with one held materialized repair n
   } finally {
     await flushBackgroundWork();
     materialize.mockRestore();
-    vi.mocked(createGitProviderForProject).mockReset();
+    vi.mocked(pinnedProvider).mockReset();
     await destroyTestDatabase(pglite);
   }
 }, 60000);
@@ -4185,6 +4311,8 @@ async function reopenAfterAuthorizedMemoryRepair(
     number: 91,
     state: "open" as const,
     webUrl: "https://github.com/o/r/pull/91",
+    sourceRepositoryId: "123",
+    targetRepositoryId: "123",
     targetBranch: "main",
     mergeable: true,
     headBranch: `repository-result-${String(f.taskNumber)}`,
@@ -4192,7 +4320,7 @@ async function reopenAfterAuthorizedMemoryRepair(
     mergeCommitSha: null,
   };
   let mergeCalls = 0;
-  vi.mocked(createGitProviderForProject).mockReturnValue({
+  vi.mocked(pinnedProvider).mockReturnValue({
     getPullRequestStatus: vi.fn().mockResolvedValue(open),
     mergePullRequest: vi.fn(async () => {
       mergeCalls++;
@@ -4588,7 +4716,7 @@ it("withholds postmerge coordinator reopen until authorized memory repair comple
   } finally {
     await flushBackgroundWork();
     materialize.mockRestore();
-    vi.mocked(createGitProviderForProject).mockReset();
+    vi.mocked(pinnedProvider).mockReset();
     await destroyTestDatabase(pglite);
   }
 }, 60000);
@@ -4728,7 +4856,7 @@ it("reads back a carried Canvas write of a post-merge memory repair replacement"
     await flushBackgroundWork();
     materialize.mockRestore();
     registry.mockRestore();
-    vi.mocked(createGitProviderForProject).mockReset();
+    vi.mocked(pinnedProvider).mockReset();
     await destroyTestDatabase(pglite);
   }
 }, 60000);
@@ -5115,7 +5243,7 @@ it("returns a post-merge repair replacement to changes requested when a document
   } finally {
     await flushBackgroundWork();
     materialize.mockRestore();
-    vi.mocked(createGitProviderForProject).mockReset();
+    vi.mocked(pinnedProvider).mockReset();
     await destroyTestDatabase(pglite);
   }
 }, 60000);
@@ -5275,7 +5403,7 @@ it("repairs a memory conflict on a post-merge repair replacement in its own cycl
   } finally {
     await flushBackgroundWork();
     materialize.mockRestore();
-    vi.mocked(createGitProviderForProject).mockReset();
+    vi.mocked(pinnedProvider).mockReset();
     await destroyTestDatabase(pglite);
   }
 }, 60000);
@@ -5363,7 +5491,7 @@ it.each([
       delete resultMemoryRepairHooks.afterDisclosureDecision;
       await flushBackgroundWork();
       materialize.mockRestore();
-      vi.mocked(createGitProviderForProject).mockReset();
+      vi.mocked(pinnedProvider).mockReset();
       await destroyTestDatabase(pglite);
     }
   },
@@ -5688,8 +5816,15 @@ describe("user-managed goal child member approval ingress", () => {
         withWorker: false,
         taskNumber: 2,
       });
+      const remote = await defaultProjectRemote(db, {
+        accountId: goal.accountId,
+        projectId: goal.projectId,
+      });
+      if (!remote) throw new Error("Goal attachment missing");
       await updateTaskPolicy(db, child.taskId, {
         projectId: goal.projectId,
+        remoteId: remote.id,
+        baseBranch: remote.defaultBranch,
         goalTaskId: goal.taskId,
         parentTaskId: goal.taskId,
         relatedTaskId: goal.taskId,
@@ -5846,6 +5981,7 @@ describe("refused member Result acceptance", () => {
     });
     await updateTaskPolicy(db, child.taskId, {
       projectId: f.seeded.projectId,
+      ...(await fixtureProjectPin(db, f.seeded)),
       relatedTaskId: f.seeded.taskId,
     });
     await db

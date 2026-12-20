@@ -68,7 +68,6 @@ test.describe("quick-create draft persistence", () => {
         gitToken: "test-placeholder-token",
       },
     });
-    if (!projectResult) throw new Error("Failed to create project");
     projectId = projectResult.id;
 
     const coordinatorResult = await client.role.create.mutate({
@@ -108,7 +107,7 @@ test.describe("quick-create draft persistence", () => {
 
     // A second project in the org turns on project-row drag-to-reorder, which
     // is what a press inside the quick-create popover must not trigger.
-    const sibling = await client.e2e.seedRepositoryProject.mutate({
+    await client.e2e.seedRepositoryProject.mutate({
       accountId: seed.organizationId,
       slug: `qcdraft-sibling-${unique}`,
       repo: {
@@ -119,7 +118,6 @@ test.describe("quick-create draft persistence", () => {
         gitToken: "test-placeholder-token",
       },
     });
-    if (!sibling) throw new Error("Failed to create sibling project");
   });
 
   test("workflow and Type controls stay distinct and keyboard reachable", async ({

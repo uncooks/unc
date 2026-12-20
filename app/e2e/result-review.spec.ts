@@ -123,7 +123,6 @@ test.describe("Result review", () => {
       accountId: seed.organizationId,
       slug: `result-${unique}`,
     });
-    if (!project) throw new Error("Project creation failed");
     projectId = project.id;
     const role = await client.role.create.mutate({
       projectId,

@@ -16,8 +16,6 @@ import {
   prepareLoopRevision,
   prepareConnectionDefault,
 } from "@/server/integrations/routing/metadata-authority";
-import { prepareInboxAdmissionAccount } from "@/server/integrations/routing/admission";
-import { readStateFactSubjects } from "../helpers/forge-state";
 import { createLoop, seedProjectLoop } from "@/server/integrations/routing/loop-publication";
 import {
   createSlackCoreHarness,
@@ -8231,8 +8229,6 @@ describePostgres("Forge publication versus push discovery", () => {
   let keeper: PostgresSession;
   const publicationQueries: string[] = [];
   const discoveryQueries: string[] = [];
-  let providerModule: typeof import("@/server/git/provider");
-  let forgeClient: ReturnType<typeof import("../helpers/forge-routing").fakeForgeClient>;
 
   beforeAll(async () => {
     env = await createPostgresTestEnv({ label: "forge_publication", schema: { kind: "app" } });
@@ -8244,16 +8240,15 @@ describePostgres("Forge publication versus push discovery", () => {
     ]);
     const { setTestDb } = await import("@/server/db/client");
     setTestDb(seed.db);
-    providerModule = await import("@/server/git/provider");
-    const { fakeForgeClient, FORGE_SHA } = await import("../helpers/forge-routing");
-    forgeClient = fakeForgeClient();
-    forgeClient.listOpenPullRequestsByHead.mockResolvedValue({
+    const { RuntimeGitProvider } = await import("@/server/git/provider");
+    const { FORGE_SHA } = await import("../helpers/forge-routing");
+    vi.spyOn(RuntimeGitProvider.prototype, "listOpenPullRequestsByHead").mockResolvedValue({
       pullRequests: [
-        { number: 99, headSha: FORGE_SHA, headRepository: { id: "7", fullPath: "o/r" } },
+        { number: 99, headSha: FORGE_SHA, headRepository: { id: "123", fullPath: "o/r" } },
       ],
       truncated: false,
     });
-    forgeClient.getPullRequestTarget.mockResolvedValue({
+    vi.spyOn(RuntimeGitProvider.prototype, "getPullRequestTarget").mockResolvedValue({
       id: "501",
       number: 99,
       state: "open",
@@ -8262,23 +8257,10 @@ describePostgres("Forge publication versus push discovery", () => {
       targetBranch: "main",
       headBranch: "b1",
       headSha: FORGE_SHA,
-      headRepository: { id: "7", fullPath: "o/r" },
+      headRepository: { id: "123", fullPath: "o/r" },
       mergedAt: null,
       mergeCommitSha: null,
     });
-    vi.spyOn(providerModule, "prepareForgeRuntimeProvider").mockResolvedValue(forgeClient as never);
-    vi.spyOn(providerModule, "createGitProviderForProject").mockResolvedValue({
-      findPullRequests: () => Promise.resolve([]),
-      createPullRequest: () =>
-        Promise.resolve({
-          id: "501",
-          number: 99,
-          webUrl: "https://github.com/o/r/pull/99",
-          sourceRepositoryId: "7",
-          targetRepositoryId: "7",
-          headSha: FORGE_SHA,
-        }),
-    } as never);
   }, 180_000);
 
   afterAll(async () => {
@@ -8291,42 +8273,53 @@ describePostgres("Forge publication versus push discovery", () => {
   it.each(["publication", "discovery", "publication rollback"] as const)(
     "%s leads: artifact ownership serializes without attaching a conversation",
     async (leader) => {
-      const { projects } = await import("@/server/db/schema");
-      const { publishForgeAttachmentLoop, seedForgePublicationPush } =
-        await import("../helpers/forge-publication");
-      const { freezeForgeConnection } = await import("@/server/integrations/forge/authority");
-      const { normalizeGithub } = await import("@/server/integrations/forge/github/normalize");
-      const { FORGE_SHA } = await import("../helpers/forge-routing");
+      const { gitPushRequests, integrationInbox } = await import("@/server/db/schema");
+      const { FORGE_SHA, ingestForgeFixture } = await import("../helpers/forge-routing");
+      const { FORGE_OWNER_RESOLVER } = await import("@/server/integrations/forge/routing-types");
+      const { processStagedForgeDelivery } =
+        await import("@/server/integrations/routing/processor");
       const { recordSuccessfulPush } = await import("@/server/engine/push");
-      const { projectRepoSelection } = await import("@/server/engine/repo");
       const { rollbackBeforeCommit } = await import("../helpers/rollback-before-commit");
-      const s = await scaffoldTask(seed.db, { withWorker: false, coordinatorState: "idle" });
-      await seed.db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
-      await publishForgeAttachmentLoop(seed.db, s, {
-        replies: "Publication: {event.text}",
-      });
-      await publishForgeAttachmentLoop(seed.db, s, {
-        event: "push",
-        replies: "Discovery: {event.text}",
-      });
-      const { publicationRepository } = await seedForgePublicationPush(seed.db, s, FORGE_SHA);
-      const [task] = await seed.db.select().from(tasks).where(eq(tasks.id, s.taskId));
-      const [project] = await seed.db
-        .select(projectRepoSelection())
-        .from(projects)
-        .where(eq(projects.id, s.projectId));
-      if (!task || !project) throw new Error("Forge publication owner missing");
-      const authority = await freezeForgeConnection(seed.db, {
+      const { s, authority, pushId } = await ownedForgeHead(seed.db, FORGE_SHA);
+      const project = {
+        id: s.projectId,
         accountId: s.accountId,
+        gitProvider: authority.provider,
+        repoUrl: authority.repository.url,
+        forgeRepoId: authority.repository.id,
+      };
+      const loop: Parameters<typeof createLoop>[1] = {
         projectId: s.projectId,
-        provider: "github",
-        repository: { host: "github.com", id: "7", fullPath: "o/r", url: "https://github.com/o/r" },
+        name: "Push discovery",
+        action: "follow_up",
+        runAsUserId: s.userId,
+        trigger: {
+          provider: authority.provider,
+          eventTypes: ["github.push"],
+          authorityConfig: {
+            ...authority.config,
+            repository: { host: authority.repository.host, id: authority.repository.id },
+          },
+        },
+        config: {
+          ownerResolver: FORGE_OWNER_RESOLVER,
+          messages: { "github.push": "{event.text}" },
+          channelReplies: "{event.text}",
+          attachAsChannel: true,
+          afterClose: { mode: "stop", ttlDays: 0 },
+        },
+      };
+      await seed.db.transaction(async (tx) => {
+        await prepareLoopCreation(tx, loop);
+        await createLoop(tx, loop, s.userId);
       });
-      if (!authority) throw new Error("Forge authority missing");
-      const occurrence = normalizeGithub(
-        "push",
-        {
-          repository: { id: 7, full_name: "o/r", html_url: "https://github.com/o/r" },
+      await ingestForgeFixture(seed.db, {
+        project,
+        route: "project",
+        event: "push",
+        deliveryId: randomUUID(),
+        payloadHash: "push-fixture",
+        payload: {
           ref: "refs/heads/b1",
           before: "b".repeat(40),
           after: FORGE_SHA,
@@ -8334,20 +8327,26 @@ describePostgres("Forge publication versus push discovery", () => {
           sender: { id: 42, login: "ci[bot]", type: "Bot" },
           commits: [{ id: FORGE_SHA }],
         },
-        { authority, receivedAt: new Date() },
-      ).find((row) => row.eventClass === "fresh");
-      if (!occurrence) throw new Error("Push occurrence missing");
-      const admitted = await seed.db.transaction((tx) =>
-        admitPreparedInboxOccurrence(tx, occurrence),
-      );
-      if (!admitted.deliveryId) throw new Error("Push delivery missing");
+      });
+      const [delivery] = await seed.db
+        .select({ id: integrationInboxDeliveries.id })
+        .from(integrationInboxDeliveries)
+        .innerJoin(integrationInbox, eq(integrationInbox.id, integrationInboxDeliveries.inboxId))
+        .where(
+          and(
+            eq(integrationInbox.eventType, "github.push"),
+            eq(integrationInbox.accountId, s.accountId),
+          ),
+        );
+      if (!delivery) throw new Error("Missing signed push discovery delivery");
+      const deliveryId = delivery.id;
       const gate = await installTriggerGate(
         keeper,
         leader === "discovery" ? "integration_inbox_deliveries" : "artifacts",
         leader === "discovery" ? "UPDATE" : "INSERT",
         leader === "discovery"
-          ? `NEW.id = '${admitted.deliveryId}' AND NEW.status = 'settled'`
-          : `NEW.task_id = '${s.taskId}' AND NEW.type = 'pr'`,
+          ? `NEW.id = '${deliveryId}' AND NEW.status = 'settled'`
+          : `NEW.task_id = '${s.taskId}' AND NEW.type = 'branch-pushed'`,
         "AFTER",
       );
       const winner = leader === "discovery" ? discovery : publication;
@@ -8360,19 +8359,37 @@ describePostgres("Forge publication versus push discovery", () => {
                 const rows = await tx
                   .select()
                   .from(artifacts)
-                  .where(and(eq(artifacts.taskId, s.taskId), eq(artifacts.type, "pr")));
+                  .where(and(eq(artifacts.taskId, s.taskId), eq(artifacts.type, "branch-pushed")));
                 return rows.length > 0;
               })
             : publication.db,
           s.taskId,
-          task,
           project,
           { id: s.coordinator.id, branchName: "b1" },
           FORGE_SHA,
-          { publicationRepository },
+          {
+            publicationRepository: {
+              repoUrl: authority.repository.url,
+              provider: authority.provider,
+              forgeRepoId: authority.repository.id,
+            },
+            stillOwned: async (tx) =>
+              !!(
+                await tx
+                  .select({ id: gitPushRequests.id })
+                  .from(gitPushRequests)
+                  .where(
+                    and(
+                      eq(gitPushRequests.id, pushId),
+                      eq(gitPushRequests.taskId, s.taskId),
+                      eq(gitPushRequests.state, "succeeded"),
+                      eq(gitPushRequests.headSha, FORGE_SHA),
+                    ),
+                  )
+              )[0],
+          },
         );
-      const deliveryId = admitted.deliveryId;
-      const discover = () => processIntegrationDelivery(discovery.db, deliveryId);
+      const discover = () => processStagedForgeDelivery(discovery.db, deliveryId);
       type Operation = ReturnType<typeof publish> | ReturnType<typeof discover>;
       let leading: Operation | undefined;
       let trailing: Operation | undefined;
@@ -8400,9 +8417,10 @@ describePostgres("Forge publication versus push discovery", () => {
           await env.readCommitted("SELECT id FROM task_subscriptions WHERE task_id=$1", [s.taskId]),
         ).toEqual([]);
         expect(
-          await env.readCommitted("SELECT id FROM artifacts WHERE task_id=$1 AND type='pr'", [
-            s.taskId,
-          ]),
+          await env.readCommitted(
+            "SELECT id FROM artifacts WHERE task_id=$1 AND type='branch-pushed'",
+            [s.taskId],
+          ),
         ).toEqual([]);
         await gate.open();
         const results = await observedBoth;
@@ -8417,9 +8435,10 @@ describePostgres("Forge publication versus push discovery", () => {
             message: "producer rollback",
           });
           expect(
-            await env.readCommitted("SELECT id FROM artifacts WHERE task_id=$1 AND type='pr'", [
-              s.taskId,
-            ]),
+            await env.readCommitted(
+              "SELECT id FROM artifacts WHERE task_id=$1 AND type='branch-pushed'",
+              [s.taskId],
+            ),
           ).toEqual([]);
         }
         expect(
@@ -8428,8 +8447,8 @@ describePostgres("Forge publication versus push discovery", () => {
         expect(
           await env.readCommitted("SELECT id FROM task_subscriptions WHERE task_id=$1", [s.taskId]),
         ).toEqual([]);
-        const artifacts = await env.readCommitted<{ pr_number: number; ref_data: JsonObject }>(
-          "SELECT pr_number,ref_data FROM artifacts WHERE task_id=$1 AND type='pr'",
+        const artifacts = await env.readCommitted<{ ref_data: JsonObject }>(
+          "SELECT ref_data FROM artifacts WHERE task_id=$1 AND type='branch-pushed'",
           [s.taskId],
         );
         expect(artifacts).toMatchObject(
@@ -8437,8 +8456,7 @@ describePostgres("Forge publication versus push discovery", () => {
             ? []
             : [
                 {
-                  pr_number: 99,
-                  ref_data: { providerId: "501", headBranch: "b1", headSha: FORGE_SHA },
+                  ref_data: { branch: "b1", sha: FORGE_SHA },
                 },
               ],
         );
@@ -8446,7 +8464,7 @@ describePostgres("Forge publication versus push discovery", () => {
         const [settled] = await seed.db
           .select()
           .from(integrationInboxDeliveries)
-          .where(eq(integrationInboxDeliveries.id, admitted.deliveryId));
+          .where(eq(integrationInboxDeliveries.id, deliveryId));
         expect(settled).toMatchObject({
           status: "settled",
           taskId: s.taskId,
@@ -8463,19 +8481,59 @@ describePostgres("Forge publication versus push discovery", () => {
   );
 });
 
+async function ownedForgeHead(
+  db: AppDb,
+  headSha: string,
+  provider: "github" | "gitlab" = "github",
+) {
+  const { gitPushRequests } = await import("@/server/db/schema");
+  const { configureForgeAutomationFixture } = await import("../helpers/forge-routing");
+  const s = await scaffoldTask(db, {
+    withWorker: false,
+    ...(provider === "gitlab" && {
+      repository: { repoUrl: "https://gitlab.com/o/r", forgeRepoId: "123" },
+    }),
+  });
+  if (provider === "gitlab") {
+    const { seedProjectGitToken } = await import("../helpers/secrets");
+    await seedProjectGitToken(db, s);
+  }
+  const authority = await configureForgeAutomationFixture(db, s);
+  const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+  await connectTestRuntime(db, runtimeId);
+  const pushId = randomUUID();
+  await db.insert(gitPushRequests).values({
+    id: pushId,
+    taskId: s.taskId,
+    projectId: s.projectId,
+    runtimeId,
+    coordinatorAgentId: s.coordinator.id,
+    repoUrl: authority.repository.url,
+    gitProvider: authority.provider,
+    forgeRepoId: authority.repository.id,
+    defaultBranch: "main",
+    branch: "b1",
+    origin: "manual",
+    state: "succeeded",
+    headSha,
+    timeoutSeconds: 60,
+    deadlineAt: new Date(),
+    completedAt: new Date(),
+  });
+  return { s, authority, pushId };
+}
+
 describePostgres("Forge state application once-only after admission", () => {
   let env: PostgresTestEnv;
   let seed: PostgresSession;
   let first: PostgresSession;
   let second: PostgresSession;
-  let keeper: PostgresSession;
   beforeAll(async () => {
     env = await createPostgresTestEnv({ label: "forge_state_once", schema: { kind: "app" } });
-    [seed, first, second, keeper] = await Promise.all([
+    [seed, first, second] = await Promise.all([
       env.session("state seed"),
       env.session("state first"),
       env.session("state copy"),
-      env.session("state gate"),
     ]);
     const { setTestDb } = await import("@/server/db/client");
     setTestDb(seed.db);
@@ -8489,209 +8547,80 @@ describePostgres("Forge state application once-only after admission", () => {
     await env.destroy();
   });
   it.each([false, true])(
-    "distinct admitted copies apply one semantic core; rollback=%s",
+    "distinct signed GitLab copies hand off one owned pipeline; rollback=%s",
     async (rollback) => {
-      const { projects, artifacts, integrationInbox } = await import("@/server/db/schema");
-      const { freezeForgeConnection } = await import("@/server/integrations/forge/authority");
-      const { normalizeGithub } = await import("@/server/integrations/forge/github/normalize");
+      const { integrationInbox, webhookDeliveries } = await import("@/server/db/schema");
+      const { ingestForgeFixture } = await import("../helpers/forge-routing");
       const { rollbackBeforeCommit } = await import("../helpers/rollback-before-commit");
-      const { claimDueRows } = await import("@/server/scheduler/due-work");
-      const { integrationDeliveryColumns } = await import("@/server/scheduler/due-work-columns");
-      const { processClaimedIntegrationDelivery } =
-        await import("@/server/integrations/routing/processor");
-      const { RoutingDeferred } = await import("@/server/integrations/routing/settlement");
-      const s = await scaffoldTask(seed.db, { withWorker: false });
-      await seed.db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
-      const authority = await freezeForgeConnection(seed.db, {
+      const { recoverMachineFacts } =
+        await import("@/server/integrations/forge/staged-repository-facts");
+      const head = "c".repeat(40);
+      const { s, authority } = await ownedForgeHead(seed.db, head, "gitlab");
+      const scope = eq(forgeCiHeadStates.accountId, s.accountId);
+      const semantic = eq(integrationInbox.accountId, s.accountId);
+      const project = {
+        id: s.projectId,
         accountId: s.accountId,
-        projectId: s.projectId,
-        provider: "github",
-        repository: { host: "github.com", id: "7", fullPath: "o/r", url: "https://github.com/o/r" },
-      });
-      if (!authority) throw new Error("State authority missing");
-      await seed.db.insert(artifacts).values({
-        id: randomUUID(),
-        taskId: s.taskId,
-        projectId: s.projectId,
-        agentId: s.coordinator.id,
-        type: "pr",
-        prNumber: 99,
-        prUrl: "https://github.com/o/r/pull/99",
-        refData: {
-          repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
-          headSha: "a".repeat(40),
-          headBranch: "b1",
-          ci_tests: "running",
-        },
-      });
-      const fact = normalizeGithub(
-        "check_run",
-        {
-          repository: { id: 7 },
-          action: "completed",
-          check_run: {
-            id: 201,
-            name: "tests",
-            status: "completed",
-            conclusion: "success",
-            head_sha: "a".repeat(40),
-            check_suite: { head_sha: "a".repeat(40), pull_requests: [{ number: 99 }] },
-          },
-        },
-        { authority, receivedAt: new Date() },
-      ).find((row) => row.eventClass === "provider_state_fact");
-      if (!fact) throw new Error("State occurrence missing");
-      const a = await seed.db.transaction(async (tx) => {
-        await prepareInboxAdmissionAccount(tx, fact.accountId);
-        return admitPreparedInboxOccurrence(tx, fact);
-      });
-      const b = await seed.db.transaction(async (tx) => {
-        await prepareInboxAdmissionAccount(tx, fact.accountId);
-        return admitPreparedInboxOccurrence(tx, {
-          ...fact,
-          occurrenceId: `${fact.occurrenceId}:distinct-copy`,
+        gitProvider: authority.provider,
+        repoUrl: authority.repository.url,
+        forgeRepoId: authority.repository.id,
+      };
+      for (const deliveryId of ["pipeline-a", "pipeline-b"]) {
+        await ingestForgeFixture(seed.db, {
+          project,
+          route: "project",
+          event: "Pipeline Hook",
+          deliveryId,
+          payloadHash: deliveryId,
+          payload: { object_attributes: { id: 21, status: "success", ref: "b1", sha: head } },
         });
+      }
+      const staged = await seed.db.select().from(integrationInbox).where(semantic);
+      expect(staged).toHaveLength(1);
+      const [fact] = staged;
+      if (!fact) throw new Error("Missing signed pipeline fact");
+      expect(fact.accessTarget.frozen).toMatchObject({
+        machine: { state: "admitted", recipients: [{ taskId: s.taskId, sha: head }] },
+        completion: null,
       });
-      if (!a.deliveryId || !b.deliveryId || !a.inboxId || !b.inboxId)
-        throw new Error("State delivery missing");
-      const firstId = a.deliveryId,
-        secondId = b.deliveryId,
-        firstInboxId = a.inboxId,
-        secondInboxId = b.inboxId;
-      expect(firstInboxId).not.toBe(secondInboxId);
-      const provider = getIntegrationProvider("github");
-      const postCommit = vi.spyOn(provider, "runStateFactPostCommit");
-      const initialPosts = postCommit.mock.calls.length;
-      const gate = await installTriggerGate(
-        keeper,
-        "integration_subjects",
-        "INSERT",
-        `NEW.connection_key = 'project:${s.projectId}'`,
-        "AFTER",
-      );
-      const database = rollback
+      const copies = await seed.db
+        .select()
+        .from(webhookDeliveries)
+        .where(eq(webhookDeliveries.projectId, s.projectId));
+      expect(copies).toHaveLength(2);
+      expect(copies.every((row) => row.status === "done")).toBe(true);
+      const db = rollback
         ? rollbackBeforeCommit(first.db, async (tx) => {
-            const [receipt] = await tx
-              .select()
-              .from(integrationReceipts)
-              .where(eq(integrationReceipts.id, a.receiptId));
-            const [inbox] = await tx
-              .select({ id: integrationInbox.id })
+            const [row] = await tx
+              .select({ frozen: integrationInbox.accessTarget })
               .from(integrationInbox)
-              .where(eq(integrationInbox.id, firstInboxId));
-            // Abort the exact apply transaction via a retryable deferral so
-            // the worker does not commit a terminal decision for the fixture.
-            if (
-              receipt?.decision === "action" &&
-              receipt.reason === "state_fact_recorded" &&
-              !inbox
-            )
-              throw new RoutingDeferred("ci_inventory_pending");
-            return false;
+              .where(eq(integrationInbox.id, fact.id));
+            const value = row?.frozen.frozen;
+            return !!(
+              value &&
+              typeof value === "object" &&
+              !Array.isArray(value) &&
+              value.completion
+            );
           })
         : first.db;
-      const [claimed] = await claimDueRows(first.db, {
-        ...integrationDeliveryColumns,
-        extraPredicate: eq(integrationInboxDeliveries.id, firstId),
-        limit: 1,
-      });
-      if (!claimed) throw new Error("State delivery not claimed");
-      await gate.close();
-      const leading = processClaimedIntegrationDelivery(database, claimed);
-      const observedLeading = Promise.allSettled([leading]);
-      let trailing: Promise<void> | undefined;
-      try {
-        expect(await env.waitUntilBlocked(first, { operation: leading })).toContain(keeper.pid);
-        trailing = processIntegrationDelivery(second.db, secondId);
-        const observedTrailing = Promise.allSettled([trailing]);
-        expect(await env.waitUntilBlocked(second, { operation: trailing })).toContain(first.pid);
-        const [uncommitted] = await env.readCommitted<{ ref_data: { ci_tests: string } }>(
-          "SELECT ref_data FROM artifacts WHERE task_id=$1 AND type='pr'",
-          [s.taskId],
-        );
-        expect(uncommitted?.ref_data.ci_tests).toBe("running");
+      if (rollback) {
+        await expect(recoverMachineFacts(db, fact.id)).rejects.toThrow("producer rollback");
+        expect(await seed.db.select().from(forgeCiHeadStates).where(scope)).toEqual([]);
         expect(
-          await env.readCommitted(
-            "SELECT subject_key FROM integration_subjects WHERE connection_key=$1",
-            [`project:${s.projectId}`],
-          ),
-        ).toEqual([]);
-        expect(postCommit.mock.calls.length).toBe(initialPosts);
-        await gate.open();
-        const [leadingResult] = await observedLeading;
-        expect(leadingResult.status).toBe(rollback ? "rejected" : "fulfilled");
-        if (leadingResult.status === "rejected")
-          expect(leadingResult.reason).toMatchObject({ reason: "ci_inventory_pending" });
-        expect((await observedTrailing)[0].status).toBe("fulfilled");
-        expect(postCommit.mock.calls.length - initialPosts).toBe(rollback ? 1 : 2);
-        if (rollback) {
-          const [receipt] = await seed.db
-            .select()
-            .from(integrationReceipts)
-            .where(eq(integrationReceipts.id, a.receiptId));
-          expect(receipt).toMatchObject({ decision: null, reason: null });
-          expect(
-            await seed.db
-              .select({ id: integrationInbox.id })
-              .from(integrationInbox)
-              .where(eq(integrationInbox.id, firstInboxId)),
-          ).toEqual([{ id: firstInboxId }]);
-          const [delivery] = await seed.db
-            .select()
-            .from(integrationInboxDeliveries)
-            .where(eq(integrationInboxDeliveries.id, firstId));
-          expect(delivery).toMatchObject({ decision: null, settledAt: null });
-          await seed.db
-            .update(integrationInboxDeliveries)
-            .set({ status: "pending", claimToken: null, claimUntil: null, dueAt: new Date(0) })
-            .where(eq(integrationInboxDeliveries.id, firstId));
-          await processIntegrationDelivery(first.db, firstId);
-          expect(postCommit.mock.calls.length - initialPosts).toBe(2);
-        }
-        const [artifact] = await seed.db
-          .select()
-          .from(artifacts)
-          .where(eq(artifacts.taskId, s.taskId));
-        expect(artifact?.refData.ci_tests).toBe("success");
-        expect(
-          await seed.db
-            .select()
-            .from(taskEffects)
-            .where(
-              and(
-                eq(taskEffects.taskId, s.taskId),
-                eq(taskEffects.effectKind, "webhook_ci_completion"),
-              ),
-            ),
-        ).toHaveLength(0);
-        expect(await readStateFactSubjects(seed.db, s.projectId)).toHaveLength(1);
-        const settled = await seed.db
-          .select()
-          .from(integrationReceipts)
-          .where(sql`${integrationReceipts.id} in (${a.receiptId}, ${b.receiptId})`);
-        expect(settled).toHaveLength(2);
-        for (const receipt of settled)
-          expect(receipt).toMatchObject({
-            decision: "action",
-            reason: "state_fact_recorded",
-          });
-        expect(
-          await seed.db
-            .select()
-            .from(integrationInbox)
-            .where(sql`${integrationInbox.id} in (${firstInboxId}, ${secondInboxId})`),
-        ).toEqual([]);
-        expect(
-          await seed.db
-            .select()
-            .from(integrationInboxDeliveries)
-            .where(sql`${integrationInboxDeliveries.id} in (${firstId}, ${secondId})`),
-        ).toEqual([]);
-      } finally {
-        await gate.open();
-        await Promise.allSettled([leading, trailing]);
-        postCommit.mockRestore();
+          (await seed.db.select().from(integrationInbox).where(semantic))[0]?.accessTarget.frozen,
+        ).toMatchObject({ completion: null });
       }
+      await Promise.all([
+        recoverMachineFacts(first.db, fact.id),
+        recoverMachineFacts(second.db, fact.id),
+      ]);
+      await recoverMachineFacts(seed.db, fact.id);
+      const [done] = await seed.db.select().from(integrationInbox).where(semantic);
+      expect(done?.accessTarget.frozen).toMatchObject({ completion: { kind: "handed_off" } });
+      expect(await seed.db.select().from(forgeCiHeadStates).where(scope)).toMatchObject([
+        { headSha: head, demandRevision: 2, generation: 0 },
+      ]);
     },
   );
 });
@@ -8731,19 +8660,18 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
     const { bindProviderDocument, upsertProviderEntity } =
       await import("@/server/integrations/provider-entities");
     const { lockProviderBindingContext } = await import("@/server/integrations/access");
-    const { fullGitShaSchema, taskCodeTargetSchema } = await import("@/server/db/json-types");
+    const { fullGitShaSchema } = await import("@/server/db/json-types");
     const { lockAccountNotDeleting } = await import("@/server/db/account-deletion-authority");
     const { commitResultSubmission } = await import("@/server/engine/results/submission");
     const { ulid } = await import("ulid");
-    const { occurrence } = await import("@/server/integrations/forge/normalize");
-    const { freezeForgeConnection } = await import("@/server/integrations/forge/authority");
+    const { configureForgeAutomationFixture } = await import("../helpers/forge-routing");
+    const { ciOutcomeOccurrenceId } =
+      await import("@/server/integrations/forge/ci-outcome-occurrence");
+    const { lockedCiTask } = await import("@/server/integrations/forge/ci-pinned-owners");
+    const { writeMachineCi } = await import("@/server/integrations/forge/machine-receipts");
     const { FORGE_OWNER_RESOLVER } = await import("@/server/integrations/forge/routing-types");
     const family = kind === "collab" ? await scaffoldCollabChildAdmission(seed.db, true) : null;
     const s = family?.child ?? (await scaffoldTask(seed.db, { withWorker: false }));
-    await seed.db
-      .update(schema.projects)
-      .set({ repoUrl: "https://github.com/o/r", forgeRepoId: "7" })
-      .where(eq(schema.projects.id, s.projectId));
     await updateTaskPolicy(seed.db, s.taskId, {
       deliveryCode: "required",
       resultRequirement: "required",
@@ -8769,34 +8697,35 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
           suspendedAt: null,
           boundByUserId: null,
           coverageSyncedAt: new Date().toISOString(),
+          capabilities: {
+            checkedAt: new Date().toISOString(),
+            events: [
+              "issues",
+              "issue_comment",
+              "pull_request",
+              "deployment",
+              "check_run",
+              "check_suite",
+            ],
+            permissions: {
+              contents: "write",
+              workflows: "write",
+              metadata: "read",
+              issues: "read",
+              pull_requests: "read",
+              deployments: "read",
+              checks: "read",
+              statuses: "read",
+              actions: "read",
+            },
+            appPermissions: null,
+          },
         },
-        coverage: [{ repoId: "7", fullName: "o/r", key: "o/r" }],
+        coverage: [{ repoId: "123", fullName: "o/r", key: "o/r" }],
       });
     }
-    const authority = await freezeForgeConnection(seed.db, {
-      accountId: s.accountId,
-      projectId: s.projectId,
-      provider: "github",
-      repository: { host: "github.com", id: "7", fullPath: "o/r", url: "https://github.com/o/r" },
-    });
-    if (!authority) throw new Error("fixture CI authority missing");
-    expect(authority.config.via).toBe(kind === "installation" ? "installation" : "pat");
-    const { forgeAutomationChoices } = await import("../helpers/forge-routing");
-    const { connectForgeAutomation, currentForgeConnection } =
-      await import("@/server/integrations/forge/automation");
-    const connection = await currentForgeConnection(seed.db, s.projectId);
-    if (!connection) throw new Error("Fixture forge connection missing");
-    await connectForgeAutomation(
-      seed.db,
-      {
-        projectId: s.projectId,
-        ...(await forgeAutomationChoices(seed.db, s)),
-        connectionKey: connection.connectionKey,
-        host: connection.host,
-        repositoryId: "7",
-      },
-      s.userId,
-    );
+    const authority = await configureForgeAutomationFixture(seed.db, s);
+    expect(authority.config.via).toBe(kind === "installation" ? "installation" : "account_pat");
     await seed.db
       .update(schema.projectLoops)
       .set({ enabled: false })
@@ -8867,6 +8796,7 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
         },
       },
     });
+    await seedVerifiedGitCoordinator(seed.db, s);
     const attempt = await commitResultSubmission(seed.db, {
       taskId: s.taskId,
       projectId: s.projectId,
@@ -8886,23 +8816,6 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
         sourceArtifactId: commitId,
       },
     });
-    // The published Result must carry independently frozen repository evidence.
-    await seed.db
-      .update(tasks)
-      .set({
-        codeTarget: taskCodeTargetSchema.parse({
-          kind: "trigger_pr_head",
-          repository: {
-            provider: "github",
-            repoUrl: authority.repository.url,
-            forgeRepoId: authority.repository.id,
-          },
-          branch: "ci-review",
-          baseBranch: "main",
-          initialHeadSha: reviewHead,
-        }),
-      })
-      .where(eq(tasks.id, s.taskId));
     const [primary] = await seed.db
       .select()
       .from(schema.resultItems)
@@ -8930,6 +8843,81 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
       publicationCommandId: ulid(),
     };
     await seed.db.insert(schema.resultAttemptPublications).values(publication);
+    const artifactId = ulid();
+    await seed.db.insert(schema.artifacts).values({
+      id: artifactId,
+      projectId: s.projectId,
+      taskId: s.taskId,
+      agentId: s.coordinator.id,
+      type: "pr",
+      title: "CI review pull request",
+      prNumber: publication.providerPullRequestNumber,
+      prUrl: publication.providerPullRequestUrl,
+      refData: {
+        providerId: publication.providerPullRequestId,
+        headSha: reviewHead,
+        headBranch: publication.headBranch,
+        providerTargetBranch: publication.baseBranch,
+        repository: {
+          provider: authority.provider,
+          host: authority.repository.host,
+          forgeRepoId: authority.repository.id,
+        },
+      },
+    });
+    const { EFFECT_INTENT_SPECS } = await import("@/server/task-state/effects/intents");
+    const effectId = ulid();
+    await seed.db.insert(schema.taskEffects).values({
+      id: effectId,
+      taskId: s.taskId,
+      effectKind: "result_publish",
+      originCycle: 1,
+      target: attempt.attemptId,
+      state: "succeeded",
+      resultPublishStage: "finalize",
+      resultPublishCallAttempts: 1,
+      payload: EFFECT_INTENT_SPECS.result_publish.payloadSchema.parse({
+        taskId: s.taskId,
+        projectId: s.projectId,
+        resultId: attempt.resultId,
+        attemptId: attempt.attemptId,
+        primaryItemId: primary.id,
+        provider: authority.provider,
+        repoUrl: authority.repository.url,
+        coordinatorAgentId: s.coordinator.id,
+        executionGeneration: 0,
+        spawnIncarnationId: null,
+        runtimeCommandId: ulid(),
+        headBranch: publication.headBranch,
+        baseBranch: publication.baseBranch,
+        submittedHeadSha: reviewHead,
+        publicationCommandId: publication.publicationCommandId,
+      }),
+      resultPublishProviderPullRequestId: publication.providerPullRequestId,
+      resultPublishProviderPullRequestNumber: publication.providerPullRequestNumber,
+      resultPublishProviderPullRequestUrl: publication.providerPullRequestUrl,
+    });
+    const { runtimeId } = await createTestRuntime(seed.db, { accountId: s.accountId });
+    await seed.db.insert(schema.gitPushRequests).values({
+      id: ulid(),
+      taskId: s.taskId,
+      projectId: s.projectId,
+      runtimeId,
+      coordinatorAgentId: s.coordinator.id,
+      repoUrl: authority.repository.url,
+      forgeRepoId: authority.repository.id,
+      gitProvider: authority.provider,
+      defaultBranch: publication.baseBranch,
+      branch: publication.headBranch,
+      origin: "publication",
+      ownerEffectId: effectId,
+      state: "succeeded",
+      headSha: reviewHead,
+      timeoutSeconds: 60,
+      deadlineAt: new Date(),
+      completedAt: new Date(),
+    });
+
     const [state] = await seed.db
       .select()
       .from(schema.taskStates)
@@ -8938,7 +8926,7 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
     await seed.db.insert(schema.codeOwnershipRecords).values({
       accountId: s.accountId,
       host: "github.com",
-      forgeRepoId: "7",
+      forgeRepoId: authority.repository.id,
       commitSha: reviewHead,
       kind: "merge",
       taskId: s.taskId,
@@ -8953,7 +8941,10 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
         trigger: {
           provider: "github",
           eventTypes: ["github.ci"],
-          authorityConfig: { ...authority.config, repository: { host: "github.com", id: "7" } },
+          authorityConfig: {
+            ...authority.config,
+            repository: { host: "github.com", id: authority.repository.id },
+          },
           conditions: [{ path: "payload.outcome", op: "eq", value: "failed" }],
         },
         config: {
@@ -8979,50 +8970,54 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
     if (!head) throw new Error("Submitted Result did not arm CI");
     const headId = head.id;
 
-    const event = occurrence(
-      { authority, receivedAt: new Date() },
-      {
-        type: "ci",
-        objectId: "failed-ci",
-        revision: "1",
-        actorId: "",
-        machine: true,
-        payload: {
-          kind: "ci",
-          repository: authority.repository,
-          action: "failed",
-          headSha: fullGitShaSchema.parse(reviewHead),
-          branch: "ci-review",
-          runId: null,
-          jobId: null,
-          name: "CI",
-          state: "failed",
-          url: null,
-          outcome: "failed",
-          settlement: {
-            headStateId: headId,
-            generation: 1,
-            attempts: [{ taskId: s.taskId, attemptId: attempt.attemptId }],
+    const deliveryId = await seed.db.transaction(async (tx) => {
+      const owner = await lockedCiTask(tx, s.taskId, reviewHead);
+      if (!owner) throw new Error("Missing exact CI review owner");
+      await tx
+        .update(schema.forgeCiHeadStates)
+        .set({
+          generation: 1,
+          lastOutcome: "failed",
+          inventoryStatus: "failed",
+          coveredDemandRevision: head.demandRevision,
+          dueAt: null,
+          pendingAttempts: [],
+        })
+        .where(eq(schema.forgeCiHeadStates.id, headId));
+      expect(
+        await writeMachineCi(tx, {
+          accountId: s.accountId,
+          provider: "github",
+          occurrenceId: ciOutcomeOccurrenceId(head, 1),
+          logOwnerTaskId: null,
+          owners: [owner],
+          payload: {
+            kind: "ci",
+            repository: authority.repository,
+            action: "failed",
+            headSha: fullGitShaSchema.parse(reviewHead),
+            branch: "ci-review",
+            runId: null,
+            jobId: null,
+            name: "CI",
+            state: "failed",
+            url: null,
+            outcome: "failed",
+            settlement: {
+              headStateId: headId,
+              generation: 1,
+              attempts: [{ taskId: s.taskId, attemptId: attempt.attemptId }],
+            },
           },
-        },
-      },
-    );
-    event.occurrenceId = `ci-outcome:github.com:7:${reviewHead}:1`;
-    event.explicitProject = { status: "valid", projectId: s.projectId };
-    const admitted = await seed.db.transaction((tx) => admitPreparedInboxOccurrence(tx, event));
-    if (!admitted.deliveryId) throw new Error("CI outcome delivery missing");
-    await seed.db
-      .update(schema.forgeCiHeadStates)
-      .set({
-        generation: 1,
-        lastOutcome: "failed",
-        inventoryStatus: "failed",
-        coveredDemandRevision: head.demandRevision,
-        outcomeDeliveryId: admitted.deliveryId,
-        dueAt: null,
-        pendingAttempts: [],
-      })
-      .where(eq(schema.forgeCiHeadStates.id, headId));
+        }),
+      ).toBe(true);
+      const [row] = await tx
+        .select({ id: schema.forgeCiHeadStates.outcomeDeliveryId })
+        .from(schema.forgeCiHeadStates)
+        .where(eq(schema.forgeCiHeadStates.id, headId));
+      if (!row?.id) throw new Error("Missing pinned review delivery");
+      return row.id;
+    });
     const { resolveProviderSignalAttempt } =
       await import("@/server/engine/results/provider-signal-review");
     const signal = {
@@ -9032,7 +9027,7 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
       repository: {
         provider: "github" as const,
         host: "github.com",
-        forgeRepoId: "7",
+        forgeRepoId: authority.repository.id,
         repoUrl: authority.repository.url,
       },
       feedback: "Resolve the merge conflict.",
@@ -9046,9 +9041,10 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
       ...s,
       attempt,
       publication,
+      artifactId,
       authority,
       headId,
-      deliveryId: admitted.deliveryId,
+      deliveryId,
       parent: family?.parent,
       bindingInstallationId,
       forgeInstallationId,
@@ -9058,12 +9054,23 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
 
   async function expectCiReview(f: Awaited<ReturnType<typeof reviewFixture>>) {
     const { resultAttempts } = await import("@/server/db/schema");
+    const { integrationInbox } = await import("@/server/db/schema");
     expect(
       await seed.db
-        .select()
-        .from(integrationInboxDeliveries)
+        .select({ access: integrationInbox.accessTarget })
+        .from(integrationInbox)
+        .innerJoin(
+          integrationInboxDeliveries,
+          eq(integrationInbox.id, integrationInboxDeliveries.inboxId),
+        )
         .where(eq(integrationInboxDeliveries.id, f.deliveryId)),
-    ).toMatchObject([{ status: "settled", decision: "followup", reason: null }]);
+    ).toMatchObject([
+      {
+        access: {
+          frozen: { recipients: [{ taskId: f.taskId, inputId: expect.any(String) as string }] },
+        },
+      },
+    ]);
     expect(
       await seed.db.select().from(resultAttempts).where(eq(resultAttempts.id, f.attempt.attemptId)),
     ).toMatchObject([{ state: "changes_requested" }]);
@@ -9075,80 +9082,87 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
     ).toMatchObject([{ targetAgentId: f.coordinator.id, taskId: f.taskId }]);
   }
 
-  it("CI waits on the collab parent without holding the child task", async () => {
+  async function deliverRecordedCi(db: AppDb, id: string) {
+    const { deliverMachineCi } = await import("@/server/integrations/forge/machine-receipts");
+    return deliverMachineCi(db, id);
+  }
+
+  it("pinned CI retries a busy collab parent without holding the child task", async () => {
     const f = await reviewFixture("collab");
     if (!f.parent) throw new Error("collab parent missing");
     await keeper.query("BEGIN");
     await keeper.query("SELECT id FROM tasks WHERE id = $1 FOR NO KEY UPDATE", [f.parent.taskId]);
-    const operation = processIntegrationDelivery(first.db, f.deliveryId);
-    void operation.catch(() => undefined);
     try {
-      expect(await env.waitUntilBlocked(first, { operation })).toContain(keeper.pid);
+      expect(await deliverRecordedCi(first.db, f.deliveryId)).toBe(0);
       expect(
         await second.query("SELECT id FROM tasks WHERE id = $1 FOR NO KEY UPDATE NOWAIT", [
           f.taskId,
         ]),
       ).toEqual([{ id: f.taskId }]);
+      expect(await failureEvents(f.deliveryId)).toEqual([]);
     } finally {
       await keeper.query("ROLLBACK");
-      await operation;
     }
+    expect(await deliverRecordedCi(first.db, f.deliveryId)).toBe(1);
     await expectCiReview(f);
   });
 
+  async function runRegisteredCiReceipt(db: AppDb, id: string) {
+    const { getScheduledForgeJobs } = await import("@/server/scheduler/repository-jobs");
+    const job = getScheduledForgeJobs(db).jobs.find((j) => j.name === "forge-pinned-delivery");
+    if (!job) throw new Error("Missing registered pinned CI receipt worker");
+    const item = (await job.claim(db, { limit: 4 })).find((row) => row.id === id);
+    if (!item) throw new Error("Missing due pinned CI receipt");
+    await job.complete(item, await job.run(item));
+  }
+
   it.each(["binding", "project", "installation"] as const)(
-    "CI acquires binding authorities before the project and PAT (%s gate)",
+    "registered pinned CI defers without a partial review while the %s fence is busy",
     async (gate) => {
       const f = await reviewFixture(gate === "installation" ? "installation" : "bound");
       if (!f.bindingInstallationId) throw new Error("binding fixture missing");
       await keeper.query("BEGIN");
       await keeper.query(
         gate === "project"
-          ? "SELECT id FROM projects WHERE id = $1 FOR NO KEY UPDATE"
-          : gate === "installation"
-            ? "SELECT id FROM account_integrations WHERE id = $1 FOR SHARE"
-            : "SELECT id FROM account_integrations WHERE id = $1 FOR UPDATE",
-        [gate === "project" ? f.projectId : f.bindingInstallationId],
+          ? "SELECT id FROM projects WHERE id = $1 FOR UPDATE"
+          : "SELECT id FROM account_integrations WHERE id = $1 FOR UPDATE",
+        [
+          gate === "project"
+            ? f.projectId
+            : gate === "installation"
+              ? f.forgeInstallationId
+              : f.bindingInstallationId,
+        ],
       );
-      const operation = processIntegrationDelivery(first.db, f.deliveryId);
-      void operation.catch(() => undefined);
       try {
-        expect(await env.waitUntilBlocked(first, { operation })).toContain(keeper.pid);
-        if (gate !== "project")
-          expect(
-            await second.query("SELECT id FROM projects WHERE id = $1 FOR UPDATE NOWAIT", [
-              f.projectId,
-            ]),
-          ).toEqual([{ id: f.projectId }]);
-        if (gate === "project") {
-          await expect(
-            second.query("SELECT id FROM account_integrations WHERE id = $1 FOR UPDATE NOWAIT", [
-              f.bindingInstallationId,
-            ]),
-          ).rejects.toMatchObject({ code: "55P03" });
-          expect(
-            await second.query("SELECT id FROM secrets WHERE scope_id = $1 FOR UPDATE NOWAIT", [
-              f.projectId,
-            ]),
-          ).not.toEqual([]);
-        }
-        if (gate === "installation") {
-          expect(f.forgeInstallationId < f.bindingInstallationId).toBe(true);
-          await expect(
-            second.query("SELECT id FROM account_integrations WHERE id = $1 FOR UPDATE NOWAIT", [
-              f.forgeInstallationId,
-            ]),
-          ).rejects.toMatchObject({ code: "55P03" });
-        }
+        await runRegisteredCiReceipt(first.db, f.deliveryId);
+        const [receipted] = await seed.db
+          .select()
+          .from(integrationInboxDeliveries)
+          .where(eq(integrationInboxDeliveries.id, f.deliveryId));
+        expect(receipted).toMatchObject({ status: "pending", claimToken: null });
+        expect(receipted?.dueAt?.getTime()).toBeGreaterThan(Date.now());
+        const { resultAttempts } = await import("@/server/db/schema");
+        expect(
+          await seed.db
+            .select()
+            .from(resultAttempts)
+            .where(eq(resultAttempts.id, f.attempt.attemptId)),
+        ).toMatchObject([{ state: "submitted" }]);
+        expect(await failureEvents(f.deliveryId)).toEqual([]);
       } finally {
         await keeper.query("ROLLBACK");
-        await operation;
       }
+      await seed.db
+        .update(integrationInboxDeliveries)
+        .set({ dueAt: new Date(0) })
+        .where(eq(integrationInboxDeliveries.id, f.deliveryId));
+      await runRegisteredCiReceipt(first.db, f.deliveryId);
       await expectCiReview(f);
     },
   );
 
-  it("CI and the merge-conflict review wait on the same binding without taking the project", async () => {
+  it("direct pinned CI and merge-conflict review serialize through the same binding", async () => {
     const f = await reviewFixture("bound");
     const { requestChangesForProviderSignal } =
       await import("@/server/engine/results/provider-signal-review");
@@ -9158,21 +9172,21 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
     await keeper.query("SELECT id FROM account_integrations WHERE id = $1 FOR UPDATE", [
       f.bindingInstallationId,
     ]);
-    const ci = processIntegrationDelivery(first.db, f.deliveryId);
+    const ci = deliverRecordedCi(first.db, f.deliveryId);
     const conflict = requestChangesForProviderSignal(second.db, f.signal);
-    const both = Promise.allSettled([ci, conflict]);
+    const observed = Promise.allSettled([ci, conflict]);
     try {
-      // PostgreSQL may queue the second waiter behind the first tuple-lock waiter.
       await env.waitUntilBlocked(first, { operation: ci });
       await env.waitUntilBlocked(second, { operation: conflict });
       await env.waitUntilBlockedBy([first, second], keeper);
-      expect(
-        await seed.query("SELECT id FROM projects WHERE id = $1 FOR UPDATE NOWAIT", [f.projectId]),
-      ).toEqual([{ id: f.projectId }]);
+      await expect(
+        seed.query("SELECT id FROM projects WHERE id = $1 FOR UPDATE NOWAIT", [f.projectId]),
+      ).rejects.toMatchObject({ code: "55P03" });
     } finally {
       await keeper.query("ROLLBACK");
-      expect((await both).map(({ status }) => status)).toEqual(["fulfilled", "fulfilled"]);
+      expect((await observed).map((row) => row.status)).toEqual(["fulfilled", "fulfilled"]);
     }
+    await deliverRecordedCi(first.db, f.deliveryId);
     expect(await deadlockCount(env, [first, second])).toBe(before);
     expect(
       await seed.db.select().from(resultAttempts).where(eq(resultAttempts.id, f.attempt.attemptId)),
@@ -9185,61 +9199,55 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
     ).toHaveLength(1);
   });
 
-  it("CI refuses account deletion before a held binding installation", async () => {
+  it("pinned CI refuses account deletion before a held binding installation", async () => {
     const f = await reviewFixture("bound");
-    const { accounts, events } = await import("@/server/db/schema");
+    const { accounts, resultAttempts } = await import("@/server/db/schema");
     await seed.db
       .update(accounts)
       .set({ deletionStartedAt: new Date() })
       .where(eq(accounts.id, f.accountId));
-
     await keeper.query("BEGIN");
     await keeper.query("SELECT id FROM account_integrations WHERE id = $1 FOR UPDATE", [
       f.bindingInstallationId,
     ]);
-    const operation = processIntegrationDelivery(first.db, f.deliveryId);
     try {
-      await expect(env.waitUntilBlocked(first, { operation })).rejects.toThrow(
-        "operation completed before blocking",
-      );
+      expect(await deliverRecordedCi(first.db, f.deliveryId)).toBe(0);
       expect(
         await seed.db
           .select()
           .from(integrationInboxDeliveries)
           .where(eq(integrationInboxDeliveries.id, f.deliveryId)),
-      ).toMatchObject([
-        { status: "settled", decision: "refused", reason: "account_is_being_deleted" },
-      ]);
+      ).toMatchObject([{ status: "pending" }]);
       expect(
         await seed.db
           .select()
-          .from(events)
-          .where(
-            and(eq(events.taskId, f.taskId), eq(events.eventType, "IntegrationDeliveryFailed")),
-          ),
-      ).toEqual([]);
+          .from(resultAttempts)
+          .where(eq(resultAttempts.id, f.attempt.attemptId)),
+      ).toMatchObject([{ state: "submitted" }]);
+      expect(await failureEvents(f.deliveryId)).toEqual([]);
     } finally {
       await keeper.query("ROLLBACK");
-      await operation;
     }
   });
 
-  it("merge-conflict review rechecks repository authority after the project lock", async () => {
+  it("merge-conflict review rechecks repository authority after releasing a busy repository attachment", async () => {
     const f = await reviewFixture("collab");
     const { requestChangesForProviderSignal } =
       await import("@/server/engine/results/provider-signal-review");
     const { resultAttempts, resultReviews } = await import("@/server/db/schema");
     await keeper.query("BEGIN");
-    await keeper.query("UPDATE projects SET forge_repo_id = $1 WHERE id = $2", ["8", f.projectId]);
-    const review = requestChangesForProviderSignal(first.db, f.signal);
-    void review.catch(() => undefined);
+    await keeper.query("UPDATE project_git_remotes SET forge_repo_id = $1 WHERE id = $2", [
+      "8",
+      f.authority.anchor.remoteId,
+    ]);
     try {
-      expect(await env.waitUntilBlocked(first, { operation: review })).toContain(keeper.pid);
+      await expect(requestChangesForProviderSignal(first.db, f.signal)).rejects.toMatchObject({
+        cause: { code: "55P03" },
+      });
       await keeper.query("COMMIT");
-      await expect(review).resolves.toBe(false);
+      await expect(requestChangesForProviderSignal(first.db, f.signal)).resolves.toBe(false);
     } finally {
       await keeper.query("ROLLBACK");
-      await Promise.allSettled([review]);
     }
     expect(
       await seed.db.select().from(resultAttempts).where(eq(resultAttempts.id, f.attempt.attemptId)),
@@ -9259,7 +9267,7 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
   });
 
   it.each(["review", "fallback"] as const)(
-    "reviews a late publication committed before the project lock in the %s transaction",
+    "reviews a late publication committed before the task lock in the %s transaction",
     async (window) => {
       const f = await reviewFixture("collab");
       const schema = await import("@/server/db/schema");
@@ -9267,27 +9275,13 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
       const { publishMergeConflictNotice } =
         await import("@/server/integrations/forge/artifact-state");
       const { mintTaskEventId } = await import("@/server/engine/events");
-      const { ulid } = await import("ulid");
       await seed.db
         .delete(schema.resultAttemptPublications)
         .where(eq(schema.resultAttemptPublications.id, f.publication.id));
       const [artifact] = await seed.db
-        .insert(schema.artifacts)
-        .values({
-          id: ulid(),
-          taskId: f.taskId,
-          projectId: f.projectId,
-          agentId: f.coordinator.id,
-          type: "pr",
-          title: "Late PR",
-          prNumber: 42,
-          prUrl: "https://github.com/o/r/pull/42",
-          refData: {
-            headSha: reviewHead,
-            repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
-          },
-        })
-        .returning();
+        .select()
+        .from(schema.artifacts)
+        .where(eq(schema.artifacts.id, f.artifactId));
       const [event] = await seed.db
         .insert(schema.events)
         .values({
@@ -9308,9 +9302,12 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
         .select()
         .from(agents)
         .where(eq(agents.id, f.coordinator.id));
-      const { projectRepoSelection } = await import("@/server/engine/repo");
       const [project] = await seed.db
-        .select(projectRepoSelection())
+        .select({
+          id: schema.projects.id,
+          accountId: schema.projects.accountId,
+          nudgeOnMergeConflict: schema.projects.nudgeOnMergeConflict,
+        })
         .from(schema.projects)
         .where(eq(schema.projects.id, f.projectId));
       if (!task || !coordinator || !project || !artifact || !event)
@@ -9321,10 +9318,10 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
       const startPublication = () => {
         publication = keeper.db.transaction(async (tx) => {
           await tx
-            .select({ id: schema.projects.id })
-            .from(schema.projects)
-            .where(eq(schema.projects.id, f.projectId))
-            .for("share");
+            .select({ id: tasks.id })
+            .from(tasks)
+            .where(eq(tasks.id, f.taskId))
+            .for("no key update");
           await tx.insert(schema.resultAttemptPublications).values(f.publication);
           publicationHeld.release();
           await release.wait;
@@ -9401,6 +9398,22 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
       }
     },
   );
+  async function exhaustionFixture() {
+    registerFixtureProvider();
+    const s = await scaffoldTask(seed.db, { withWorker: false });
+    const key = randomUUID();
+    await insertFixtureCredential(seed.db, {
+      id: key,
+      projectId: s.projectId,
+      label: "Exhaustion fixture",
+    });
+    const admitted = await seed.db.transaction((tx) =>
+      admitPreparedInboxOccurrence(tx, fixtureOccurrence(s.accountId, key)),
+    );
+    if (!admitted.deliveryId) throw new Error("Missing generic delivery");
+    return { ...s, deliveryId: admitted.deliveryId };
+  }
+
   async function exhaust(f: { deliveryId: string; taskId: string }, error = "lease_expired") {
     await seed.db
       .update(integrationInboxDeliveries)
@@ -9427,8 +9440,8 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
   }
 
   it("an exhausted delivery with a busy recipient does not strand another sweep candidate", async () => {
-    const held = await reviewFixture("collab");
-    const available = await reviewFixture("collab");
+    const held = await exhaustionFixture();
+    const available = await exhaustionFixture();
     await exhaust(held);
     await exhaust(available);
     const { settleExhaustedRoutingDeliveries } =
@@ -9490,7 +9503,7 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
   });
 
   it("advances past missing and sequenced suppression witnesses before settling a later delivery", async () => {
-    const f = await reviewFixture("collab");
+    const f = await exhaustionFixture();
     await exhaust(f);
     const { settleExhaustedRoutingDeliveries } =
       await import("@/server/integrations/routing/processor");
@@ -9537,7 +9550,7 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
   });
 
   it("a busy exhausted delivery does not hide a later one from the next bounded pass", async () => {
-    const fixtures = [await reviewFixture("collab"), await reviewFixture("collab")].sort((a, b) =>
+    const fixtures = [await exhaustionFixture(), await exhaustionFixture()].sort((a, b) =>
       a.deliveryId < b.deliveryId ? -1 : 1,
     );
     const [held, available] = fixtures as [(typeof fixtures)[0], (typeof fixtures)[0]];
@@ -9592,36 +9605,11 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
     }
   });
 
-  it("the exhausted sweep rechecks a delivery rearmed by the CI inventory job", async () => {
-    const f = await reviewFixture("collab");
-    const schema = await import("@/server/db/schema");
+  it("the exhausted sweep rechecks a delivery rearmed after candidate discovery", async () => {
+    const f = await exhaustionFixture();
     const { settleExhaustedRoutingDeliveries } =
       await import("@/server/integrations/routing/processor");
     const recipient = await import("@/server/integrations/routing/dead-letter-events");
-    const { ciInventoryFingerprint } = await import("@/server/integrations/forge/ci-aggregate");
-    const { createForgeCiHeadJob } = await import("@/server/integrations/forge/ci-settle");
-    const { RuntimeGitProvider } = await import("@/server/git/provider");
-    const items = [
-      {
-        kind: "run" as const,
-        id: "1",
-        attempt: 1,
-        name: "tests",
-        status: "completed" as const,
-        conclusion: "failure" as const,
-      },
-    ];
-    await seed.db
-      .update(schema.forgeCiHeadStates)
-      .set({
-        dueAt: new Date(0),
-        lastFingerprint: ciInventoryFingerprint(items, "ci-review"),
-        observedBranches: ["ci-review"],
-        coveredDemandRevision: 1,
-        demandRevision: 2,
-        inventoryStatus: "pending",
-      })
-      .where(eq(schema.forgeCiHeadStates.id, f.headId));
     await exhaust(f, "deferred:ci_inventory_pending");
     const discovered = barrier();
     const release = barrier();
@@ -9635,14 +9623,6 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
         }
         return lock(...args);
       });
-    const read = vi.spyOn(RuntimeGitProvider.prototype, "readCommitChecks").mockResolvedValue({
-      status: "ok",
-      items,
-      failedJobs: [],
-      settlements: [],
-    });
-    const routing = await import("@/server/integrations/routing/processor");
-    const process = vi.spyOn(routing, "processIntegrationDelivery").mockResolvedValue(undefined);
     const sweep = settleExhaustedRoutingDeliveries(first.db);
     void sweep.catch(() => undefined);
     try {
@@ -9652,13 +9632,10 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
           throw new Error("Sweep skipped discovery");
         }),
       ]);
-      const job = createForgeCiHeadJob(second.db);
-      const [row] = await job.claim(second.db, { limit: 1 });
-      if (!row || row.id !== f.headId) throw new Error("CI rearm claim missing");
-      const outcome = await job.run(row);
-      await job.complete(row, outcome);
-      expect(process).toHaveBeenCalledWith(second.db, f.deliveryId);
-      expect(read).toHaveBeenCalledOnce();
+      await second.db
+        .update(integrationInboxDeliveries)
+        .set({ decision: null, retryAttempts: 0, retryGaveUpAt: null, retryLastError: null })
+        .where(eq(integrationInboxDeliveries.id, f.deliveryId));
       expect(
         await seed.db
           .select()
@@ -9681,32 +9658,37 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
     } finally {
       release.release();
       await Promise.allSettled([sweep]);
-      read.mockRestore();
-      process.mockRestore();
       lockSpy.mockRestore();
     }
   });
 
   it("project deletion removes a stale deferral recipient without an FK failure or a chat event", async () => {
-    const f = await reviewFixture("collab");
+    const f = await exhaustionFixture();
     const s = await scaffoldTask(seed.db, {
       accountId: f.accountId,
       userId: f.userId,
       withWorker: false,
+      repository: false,
+      taskStatus: "created",
+      coordinatorState: "idle",
     });
+    // The test recipient has never placed a runtime workspace.
+    await seed.db.update(agents).set({ worktreePath: "" }).where(eq(agents.id, s.coordinator.id));
     const schema = await import("@/server/db/schema");
-    // The durable proof points across projects without making the CI delivery
+    // The durable proof points across projects without making the ordinary delivery
     // part of the recipient project's routing data.
     await seed.db
       .update(integrationInboxDeliveries)
       .set({ failureOwnerTaskId: s.taskId })
       .where(eq(integrationInboxDeliveries.id, f.deliveryId));
     const router = await import("@/server/integrations/routing/registry");
-    const forge = router.getIntegrationProvider("github");
+    const provider = router.getIntegrationProvider("fixture");
+    const originalAvailability = Object.getOwnPropertyDescriptor(provider, "routingAvailability");
     const { RoutingDeferred } = await import("@/server/integrations/routing/settlement");
-    const availability = vi
-      .spyOn(forge, "routingAvailability")
-      .mockRejectedValue(new RoutingDeferred("ci_inventory_pending"));
+    Object.defineProperty(provider, "routingAvailability", {
+      configurable: true,
+      value: () => Promise.reject(new RoutingDeferred("ci_inventory_pending")),
+    });
     const recipient = await import("@/server/integrations/routing/dead-letter-events");
     const discovered = barrier();
     const release = barrier();
@@ -9730,14 +9712,44 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
           throw new Error("Deferral did not discover its durable recipient");
         }),
       ]);
-      await createRepositoryDeletion(second.db).remove({
-        target: { kind: "project", accountId: s.accountId, projectId: s.projectId },
+      const owner = createRepositoryDeletion(second.db);
+      const target = { kind: "project" as const, accountId: s.accountId, projectId: s.projectId };
+      const deletion = await owner.remove({
+        target,
         actorUserId: s.userId,
         forceAbandonSlackCanvases: false,
         forceAbandonSlackTokens: false,
       });
+      expect(["deleted", "deleting"]).toContain(deletion.status);
       release.release();
       await process;
+      for (let attempt = 0; deletion.status === "deleting" && attempt < 4; attempt++) {
+        const [request] = await second.db
+          .select()
+          .from(schema.hardDeletionRequests)
+          .where(eq(schema.hardDeletionRequests.id, s.projectId));
+        if (!request) break;
+        expect(request.blockedReason, request.retryLastError ?? "deletion blocked").toBeNull();
+        const now = new Date(
+          Math.max(
+            Date.now(),
+            request.dueAt?.getTime() ?? 0,
+            request.retryNotBefore?.getTime() ?? 0,
+            request.claimUntil?.getTime() ?? 0,
+          ) + 1,
+        );
+        const [claim] = await owner.job.claim(second.db, { target, limit: 1, now });
+        if (!claim) throw new Error("Accepted deletion not claimable");
+        await owner.job.run(claim);
+      }
+      const [incomplete] = await second.db
+        .select()
+        .from(schema.hardDeletionRequests)
+        .where(eq(schema.hardDeletionRequests.id, s.projectId));
+      expect(
+        incomplete,
+        incomplete?.retryLastError ?? "project deletion must finish",
+      ).toBeUndefined();
       expect(await deadlockCount(env, [first, second])).toBe(before);
       expect(await seed.db.select().from(tasks).where(eq(tasks.id, s.taskId))).toEqual([]);
       expect(
@@ -9766,7 +9778,11 @@ describePostgres("Forge review routing lock order and dead-letter recipients", (
     } finally {
       release.release();
       await Promise.allSettled([process]);
-      availability.mockRestore();
+      if (originalAvailability) {
+        Object.defineProperty(provider, "routingAvailability", originalAvailability);
+      } else {
+        Reflect.deleteProperty(provider, "routingAvailability");
+      }
       lockSpy.mockRestore();
     }
   });
@@ -9798,55 +9814,20 @@ describePostgres("Forge concurrent CI facts settle one head generation", () => {
     vi.restoreAllMocks();
     await env.destroy();
   });
-  it("two authored completed facts serialize their demand and only one worker publishes and routes a generation", async () => {
-    const { projects, codeOwnershipRecords, forgeCiHeadStates, integrationInbox } =
-      await import("@/server/db/schema");
-    const { freezeForgeConnection } = await import("@/server/integrations/forge/authority");
-    const { normalizeGithub } = await import("@/server/integrations/forge/github/normalize");
+  it("two committed demands serialize and only one pinned worker publishes and routes a generation", async () => {
+    const { integrationInbox } = await import("@/server/db/schema");
     const { RuntimeGitProvider } = await import("@/server/git/provider");
-    const { createForgeCiHeadJob } = await import("@/server/integrations/forge/ci-settle");
+    const { demandPinnedCi } = await import("@/server/integrations/forge/ci-demand");
+    const { CI_KEY } = await import("@/server/integrations/forge/machine-inbox");
+    const { deliverMachineCi } = await import("@/server/integrations/forge/machine-receipts");
+    const { getRepositoryRoot } = await import("@/server/trpc/repository-root");
     const { FORGE_OWNER_RESOLVER } = await import("@/server/integrations/forge/routing-types");
-    const s = await scaffoldTask(seed.db, { withWorker: false });
     const head = "a".repeat(40);
-    await seed.db
-      .update(projects)
-      .set({ repoUrl: "https://github.com/o/r", forgeRepoId: "7" })
-      .where(eq(projects.id, s.projectId));
-    const { forgeAutomationChoices } = await import("../helpers/forge-routing");
-    const { connectForgeAutomation } = await import("@/server/integrations/forge/automation");
-    const choices = await forgeAutomationChoices(seed.db, s);
-    await connectForgeAutomation(
-      seed.db,
-      {
-        projectId: s.projectId,
-        ...choices,
-        connectionKey: `pat:${s.projectId}`,
-        host: "github.com",
-        repositoryId: "7",
-      },
-      s.userId,
-    );
-    const { projectLoops } = await import("@/server/db/schema");
+    const { s, authority } = await ownedForgeHead(seed.db, head);
     await seed.db
       .update(projectLoops)
       .set({ enabled: false })
       .where(eq(projectLoops.projectId, s.projectId));
-    const authority = await freezeForgeConnection(seed.db, {
-      accountId: s.accountId,
-      projectId: s.projectId,
-      provider: "github",
-      repository: { host: "github.com", id: "7", fullPath: "o/r", url: "https://github.com/o/r" },
-    });
-    if (!authority) throw new Error("CI race authority missing");
-    await seed.db.insert(codeOwnershipRecords).values({
-      accountId: s.accountId,
-      host: "github.com",
-      forgeRepoId: "7",
-      commitSha: head,
-      kind: "merge",
-      taskId: s.taskId,
-      evidenceRef: "confirmed-merge",
-    });
     await seed.db.transaction(async (tx) => {
       const loopInput: Parameters<typeof createLoop>[1] = {
         projectId: s.projectId,
@@ -9857,9 +9838,8 @@ describePostgres("Forge concurrent CI facts settle one head generation", () => {
           provider: "github",
           eventTypes: ["github.ci"],
           authorityConfig: {
-            via: "pat",
-            projectId: s.projectId,
-            repository: { host: "github.com", id: "7" },
+            ...authority.config,
+            repository: { host: authority.repository.host, id: authority.repository.id },
           },
           conditions: [{ path: "payload.outcome", op: "eq", value: "failed" }],
         },
@@ -9874,31 +9854,8 @@ describePostgres("Forge concurrent CI facts settle one head generation", () => {
       await prepareLoopCreation(tx, loopInput);
       return createLoop(tx, loopInput, s.userId);
     });
-    const ids: string[] = [];
-    for (const checkId of [201, 202]) {
-      const fact = normalizeGithub(
-        "check_run",
-        {
-          repository: { id: 7 },
-          action: "completed",
-          check_run: {
-            id: checkId,
-            name: "tests",
-            head_sha: head,
-            status: "completed",
-            conclusion: "failure",
-            check_suite: { head_sha: head, pull_requests: [] },
-          },
-        },
-        { authority, receivedAt: new Date() },
-      ).find((row) => row.eventClass === "provider_state_fact");
-      if (!fact) throw new Error("CI fact missing");
-      const admitted = await seed.db.transaction((tx) => admitPreparedInboxOccurrence(tx, fact));
-      if (!admitted.deliveryId) throw new Error("CI fact delivery missing");
-      ids.push(admitted.deliveryId);
-    }
-    const [firstId, secondId] = ids;
-    if (!firstId || !secondId) throw new Error("CI race deliveries missing");
+    const admit = (db: AppDb) =>
+      db.transaction((tx) => demandPinnedCi(tx, { taskId: s.taskId, sha: head }));
     const gate = await installTriggerGate(
       keeper,
       "forge_ci_head_states",
@@ -9907,25 +9864,30 @@ describePostgres("Forge concurrent CI facts settle one head generation", () => {
       "AFTER",
     );
     await gate.close();
-    const leading = processIntegrationDelivery(first.db, firstId),
+    const leading = admit(first.db),
       observedLeading = Promise.allSettled([leading]);
-    let trailing: Promise<void> | undefined;
+    let trailing: Promise<boolean> | undefined;
     try {
       expect(await env.waitUntilBlocked(first, { operation: leading })).toContain(keeper.pid);
-      trailing = processIntegrationDelivery(second.db, secondId);
-      const observedTrailing = Promise.allSettled([trailing]);
-      expect(await env.waitUntilBlocked(second, { operation: trailing })).toContain(first.pid);
+      trailing = admit(second.db);
+      const competing = await Promise.allSettled([trailing]);
+      expect(competing[0]).toMatchObject({
+        status: "rejected",
+        reason: { cause: { code: "55P03" } },
+      });
       expect(
         await env.readCommitted("SELECT id FROM forge_ci_head_states WHERE account_id=$1", [
           s.accountId,
         ]),
       ).toEqual([]);
       await gate.open();
-      expect((await observedLeading)[0].status).toBe("fulfilled");
-      expect((await observedTrailing)[0].status).toBe("fulfilled");
-      expect(await seed.db.select().from(forgeCiHeadStates)).toMatchObject([
-        { headSha: head, demandRevision: 3, generation: 0 },
-      ]);
+      expect((await observedLeading)[0]).toEqual({ status: "fulfilled", value: true });
+      expect(await admit(second.db)).toBe(true);
+      const heads = forgeCiHeadStates;
+      const scope = eq(heads.accountId, s.accountId);
+      const [pending] = await seed.db.select().from(heads).where(scope);
+      expect(pending).toMatchObject({ headSha: head, demandRevision: 3, generation: 0 });
+      if (!pending) throw new Error("Missing pinned CI projection");
       const read = vi.spyOn(RuntimeGitProvider.prototype, "readCommitChecks").mockResolvedValue({
         status: "ok",
         items: [
@@ -9941,16 +9903,22 @@ describePostgres("Forge concurrent CI facts settle one head generation", () => {
         settlements: [],
         failedJobs: [],
       });
-      await seed.db.update(forgeCiHeadStates).set({ dueAt: new Date(0) });
-      const a = createForgeCiHeadJob(first.db),
-        b = createForgeCiHeadJob(second.db);
-      const [claimedA, claimedB] = await Promise.all([
-        a.claim(first.db, { limit: 1 }),
-        b.claim(second.db, { limit: 1 }),
-      ]);
-      expect(claimedA.length + claimedB.length).toBe(1);
-      const row = claimedA[0] ?? claimedB[0],
-        job = claimedA.length ? a : b;
+      await seed.db
+        .update(heads)
+        .set({ dueAt: new Date(0) })
+        .where(scope);
+      const a = getRepositoryRoot(first.db).machine.ci;
+      const b = getRepositoryRoot(second.db).machine.ci;
+      const claims = await Promise.allSettled([a.claim(pending.id), b.claim(pending.id)]);
+      for (const claim of claims) {
+        if (claim.status === "rejected")
+          expect(claim.reason).toMatchObject({ cause: { code: "55P03" } });
+      }
+      const claimA = claims[0].status === "fulfilled" ? claims[0].value : null;
+      const claimB = claims[1].status === "fulfilled" ? claims[1].value : null;
+      expect([claimA, claimB].filter(Boolean)).toHaveLength(1);
+      const row = claimA ?? claimB;
+      const job = claimA ? a : b;
       if (!row) throw new Error("CI worker claim missing");
       const result = await job.run(row);
       expect(result).toMatchObject({ next: null });
@@ -9959,14 +9927,18 @@ describePostgres("Forge concurrent CI facts settle one head generation", () => {
       ]);
       await job.complete(row, result);
       expect(read).toHaveBeenCalledTimes(1);
-      expect(await seed.db.select().from(forgeCiHeadStates)).toMatchObject([
+      expect(await seed.db.select().from(heads).where(scope)).toMatchObject([
         { generation: 1, lastOutcome: "failed", claimToken: null },
       ]);
       const fresh = await seed.db
         .select()
         .from(integrationInbox)
-        .where(eq(integrationInbox.eventType, "github.ci"));
-      expect(fresh).toHaveLength(1);
+        .where(
+          and(eq(integrationInbox.eventType, CI_KEY), eq(integrationInbox.connectionKey, CI_KEY)),
+        );
+      expect(fresh).toMatchObject([
+        { payload: { kind: "ci", outcome: "failed", settlement: { generation: 1 } } },
+      ]);
       const event = fresh[0];
       if (!event) throw new Error("Settled CI occurrence missing");
       const deliveries = await seed.db
@@ -9976,10 +9948,15 @@ describePostgres("Forge concurrent CI facts settle one head generation", () => {
       expect(deliveries).toHaveLength(1);
       const delivery = deliveries[0];
       if (!delivery) throw new Error("Settled CI delivery missing");
-      await Promise.all([
-        processIntegrationDelivery(first.db, delivery.id),
-        processIntegrationDelivery(second.db, delivery.id),
+      const copies = await Promise.allSettled([
+        deliverMachineCi(first.db, delivery.id),
+        deliverMachineCi(second.db, delivery.id),
       ]);
+      for (const copy of copies) {
+        if (copy.status === "rejected")
+          expect(copy.reason).toMatchObject({ cause: { code: "55P03" } });
+      }
+      await deliverMachineCi(seed.db, delivery.id);
       expect(
         await seed.db
           .select()
@@ -9992,57 +9969,24 @@ describePostgres("Forge concurrent CI facts settle one head generation", () => {
     }
   });
   it("terminal demand arriving during a pending read survives completion and provider lag", async () => {
-    const { projects, artifacts, forgeCiHeadStates } = await import("@/server/db/schema");
-    const { freezeForgeConnection } = await import("@/server/integrations/forge/authority");
-    const { mergeCiHeadDemand } = await import("@/server/integrations/forge/ci-demand");
-    const { createForgeCiHeadJob } = await import("@/server/integrations/forge/ci-settle");
+    const { demandPinnedCi, mergeCiHeadDemand } =
+      await import("@/server/integrations/forge/ci-demand");
+    const { ciReaderAuthority, lockedCiTask } =
+      await import("@/server/integrations/forge/ci-pinned-owners");
     const { RuntimeGitProvider } = await import("@/server/git/provider");
-    const s = await scaffoldTask(seed.db, { withWorker: false });
-    // A connected runtime keeps the head from parking before its provider read.
-    await connectTestRuntime(
-      seed.db,
-      (await createTestRuntime(seed.db, { accountId: s.accountId })).runtimeId,
-    );
-    await seed.db
-      .update(projects)
-      .set({ repoUrl: "https://github.com/o/lag", forgeRepoId: "8" })
-      .where(eq(projects.id, s.projectId));
-    const authority = await freezeForgeConnection(seed.db, {
-      accountId: s.accountId,
-      projectId: s.projectId,
-      provider: "github",
-      repository: {
-        host: "github.com",
-        id: "8",
-        fullPath: "o/lag",
-        url: "https://github.com/o/lag",
-      },
-    });
-    if (!authority) throw new Error("CI authority missing");
-    const demand = { authority, sha: "b".repeat(40), projectIds: [s.projectId] };
-    await seed.db.transaction((tx) => mergeCiHeadDemand(tx, demand));
-    // Exact-head remote evidence keeps the head owned while the provider catches up.
-    await seed.db.insert(artifacts).values({
-      id: randomUUID(),
-      projectId: s.projectId,
-      taskId: s.taskId,
-      agentId: s.coordinator.id,
-      type: "branch-pushed",
-      title: "Lagging branch",
-      refData: {
-        branch: "b1",
-        sha: demand.sha,
-        repository: {
-          provider: authority.provider,
-          host: authority.repository.host,
-          forgeRepoId: authority.repository.id,
-        },
-      },
-    });
-    await seed.db
+    const { getRepositoryRoot } = await import("@/server/trpc/repository-root");
+    const head = "b".repeat(40);
+    const { s } = await ownedForgeHead(seed.db, head);
+    expect(
+      await seed.db.transaction((tx) => demandPinnedCi(tx, { taskId: s.taskId, sha: head })),
+    ).toBe(true);
+    const scope = eq(forgeCiHeadStates.accountId, s.accountId);
+    const [projection] = await seed.db
       .update(forgeCiHeadStates)
       .set({ dueAt: new Date(0) })
-      .where(eq(forgeCiHeadStates.accountId, s.accountId));
+      .where(scope)
+      .returning({ id: forgeCiHeadStates.id });
+    if (!projection) throw new Error("Missing pinned CI projection");
     const entered = barrier(),
       release = barrier();
     const pending = {
@@ -10068,30 +10012,37 @@ describePostgres("Forge concurrent CI facts settle one head generation", () => {
         return pending;
       })
       .mockResolvedValue(pending);
-    const job = createForgeCiHeadJob(first.db);
-    const row = (await job.claim(first.db, { limit: 10 })).find((r) => r.accountId === s.accountId);
+    const job = getRepositoryRoot(first.db).machine.ci;
+    const row = await job.claim(projection.id);
     if (!row) throw new Error("CI claim missing");
-    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const running = job.run(row);
     const observed = Promise.allSettled([running]);
     try {
       await entered.wait;
-      await second.db.transaction((tx) => mergeCiHeadDemand(tx, { ...demand, terminal: true }));
+      await second.db.transaction(async (tx) => {
+        const owner = await lockedCiTask(tx, s.taskId, head);
+        if (!owner) throw new Error("Missing exact terminal owner");
+        await mergeCiHeadDemand(tx, {
+          authority: ciReaderAuthority(owner.pin),
+          projectIds: [s.projectId],
+          sha: head,
+          terminal: true,
+        });
+      });
       const [before] = await seed.db
         .select()
         .from(forgeCiHeadStates)
-        .where(eq(forgeCiHeadStates.id, row.id));
+        .where(eq(forgeCiHeadStates.id, projection.id));
       release.release();
       const [staleRead] = await observed;
       // A stale read is void: it re-arms, and completion prefers the fresh demand.
       if (staleRead.status !== "fulfilled") throw staleRead.reason as Error;
       expect(staleRead.value).toMatchObject({ preserveRetry: true });
-      expect(warn).toHaveBeenCalledWith(`[forge-ci] head ${row.id}: stale read, re-armed`);
       await job.complete(row, staleRead.value);
       const [after] = await seed.db
         .select()
         .from(forgeCiHeadStates)
-        .where(eq(forgeCiHeadStates.id, row.id));
+        .where(eq(forgeCiHeadStates.id, projection.id));
       expect(after).toMatchObject({
         terminalDemand: true,
         retryAttempts: 0,
@@ -10099,10 +10050,7 @@ describePostgres("Forge concurrent CI facts settle one head generation", () => {
         demandRevision: before?.demandRevision,
         claimToken: null,
       });
-      const [lagging] = await job.claim(first.db, {
-        limit: 1,
-        now: new Date((after?.dueAt?.getTime() ?? 0) + 1),
-      });
+      const lagging = await job.claim(projection.id, new Date((after?.dueAt?.getTime() ?? 0) + 1));
       if (!lagging) throw new Error("Lag retry missing");
       const { dueWorkTime } = await import("@/server/scheduler/due-work-time");
       const start = (await dueWorkTime(seed.db)).getTime();
@@ -10111,7 +10059,7 @@ describePostgres("Forge concurrent CI facts settle one head generation", () => {
       const [lag] = await seed.db
         .select()
         .from(forgeCiHeadStates)
-        .where(eq(forgeCiHeadStates.id, row.id));
+        .where(eq(forgeCiHeadStates.id, projection.id));
       expect(lag).toMatchObject({ terminalDemand: true, retryAttempts: 0 });
       expect(lag?.dueAt?.getTime()).toBeGreaterThanOrEqual(start + 30_000);
       expect(lag?.dueAt?.getTime()).toBeLessThanOrEqual(
@@ -10131,10 +10079,7 @@ describePostgres("Forge concurrent CI facts settle one head generation", () => {
           },
         ],
       });
-      const [terminal] = await job.claim(first.db, {
-        limit: 1,
-        now: new Date((lag?.dueAt?.getTime() ?? 0) + 1),
-      });
+      const terminal = await job.claim(projection.id, new Date((lag?.dueAt?.getTime() ?? 0) + 1));
       if (!terminal) throw new Error("Terminal retry missing");
       const settled = await job.run(terminal);
       await job.complete(terminal, settled);
@@ -10143,13 +10088,17 @@ describePostgres("Forge concurrent CI facts settle one head generation", () => {
         "forge_ci_read:readCommitChecks",
       ]);
       expect(
-        (await seed.db.select().from(forgeCiHeadStates).where(eq(forgeCiHeadStates.id, row.id)))[0],
+        (
+          await seed.db
+            .select()
+            .from(forgeCiHeadStates)
+            .where(eq(forgeCiHeadStates.id, projection.id))
+        )[0],
       ).toMatchObject({ lastOutcome: "passed", terminalDemand: false, retryAttempts: 0 });
     } finally {
       release.release();
       await observed;
       spy.mockRestore();
-      warn.mockRestore();
     }
   });
 });
@@ -10191,12 +10140,17 @@ describePostgres("loop seed settlement and demand fences", () => {
     const f = await fixture();
     await f.reconcileIntegrationLoopSeeds(seed.db, { maxMs: 60_000 });
     // Synthetic settlement markers isolate discovery cost from publication-authority tests.
-    await seed.db
-      .execute(sql`INSERT INTO projects (id, slug, account_id, git_provider, repo_url, forge_repo_id, forge_automation)
-      SELECT 'capacity-' || n, 'capacity-' || n, ${f.s.accountId}, 'github',
-        'https://github.com/capacity/repo-' || n, n::text,
+    await seed.db.execute(sql`INSERT INTO projects (id, slug, account_id)
+      SELECT 'capacity-' || n, 'capacity-' || n, ${f.s.accountId}
+      FROM generate_series(1, 100) n`);
+    await seed.db.execute(sql`INSERT INTO project_git_remotes
+      (id, project_id, account_id, name, default_branch, git_provider, origin, repo_url, repo_url_key,
+        forge_repo_id, state, forge_automation)
+      SELECT 'capacity-remote-' || n, 'capacity-' || n, ${f.s.accountId}, 'origin', 'main',
+        'github', 'https://github.com', 'https://github.com/capacity/repo-' || n,
+        'https://github.com/capacity/repo-' || n, n::text, 'attached',
         jsonb_build_object('provider', 'github', 'host', 'github.com', 'repositoryId', n::text,
-          'connectionKey', 'pat:capacity-' || n, 'runtimeId', ${f.slack.binding.runtimeId}::text,
+          'connectionKey', 'git_pat:capacity-' || n, 'runtimeId', ${f.slack.binding.runtimeId}::text,
           'implementWorkflowId', ${f.s.workflowId}::text, 'converseWorkflowId', ${f.s.workflowId}::text,
           'runAsUserId', ${f.s.userId}::text)
       FROM generate_series(1, 100) n`);
@@ -10206,7 +10160,8 @@ describePostgres("loop seed settlement and demand fences", () => {
       FROM generate_series(1, 100) n CROSS JOIN generate_series(1, 20) t`);
     await seed.db
       .execute(sql`INSERT INTO integration_loop_seed_states (project_id, provider, connection_key, schema_version, catalog_version)
-      SELECT 'capacity-' || n, 'github', 'pat:capacity-' || n, ${LOOP_SEED_SCHEMA_VERSION}, ${FORGE_SEED_CATALOG_VERSION} FROM generate_series(1, 100) n`);
+      SELECT 'capacity-' || n, 'github', unc_forge_seed_storage_key('git_pat:capacity-' || n, 'capacity-remote-' || n),
+        ${LOOP_SEED_SCHEMA_VERSION}, ${FORGE_SEED_CATALOG_VERSION} FROM generate_series(1, 100) n`);
     await seed.db.execute(
       sql`DELETE FROM integration_loop_seed_demands WHERE project_id LIKE 'capacity-%'`,
     );

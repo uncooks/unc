@@ -99,7 +99,6 @@ async function ensureFixture(request: APIRequestContext, page: Page): Promise<vo
     accountId: seeded.organizationId,
     slug: projectSlug,
   });
-  if (!project) throw new Error("project missing");
   projectId = project.id;
   const role = await client.role.create.mutate({
     projectId,

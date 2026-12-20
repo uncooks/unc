@@ -31,6 +31,7 @@ import {
   memoryStages,
   pendingAgentInputs,
   projects,
+  projectGitRemotes,
   runtimes,
   resultAttempts,
   resultItems,
@@ -1739,19 +1740,19 @@ describe("durable conversation branch rollover", () => {
           resultRequirement: "optional",
           runtimeId,
         });
-        const [project] = await db.select().from(projects).where(eq(projects.id, s.projectId));
+        const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+        const repo = await (
+          await import("@/server/git/task-repository")
+        ).readTaskExecutionRepository(db, must(task, "fixture missing"));
+        if (repo.kind !== "pinned") throw new Error("Missing task attachment");
         const snapshot = {
           kind: "git" as const,
           projectId: s.projectId,
-          repoUrl: must(must(project, "fixture missing").repoUrl, "repository fixture missing"),
-          defaultBranch: must(
-            must(project, "fixture missing").defaultBranch,
-            "repository fixture missing",
-          ),
-          gitProvider: must(
-            must(project, "fixture missing").gitProvider,
-            "repository fixture missing",
-          ),
+          repoUrl: repo.savedUrl,
+          effectiveRepoUrl: repo.repoUrl,
+          defaultBranch: repo.baseBranch,
+          gitProvider: repo.verifiedOwner.provider,
+          verifiedOwner: repo.verifiedOwner,
           readOnly: false,
         };
         await db
@@ -1762,7 +1763,7 @@ describe("durable conversation branch rollover", () => {
             sessionId: "retained-session",
           })
           .where(eq(agents.taskId, s.taskId));
-        if (!live)
+        if (!live && budget !== "finished")
           await db
             .update(agents)
             .set({ executionRepo: null, executionProjectId: null })
@@ -1891,14 +1892,20 @@ describe("durable conversation branch rollover", () => {
         if (revoke) {
           if (revoke === "repository")
             await db
-              .update(projects)
-              .set({ repoUrl: "https://github.com/changed/repository.git" })
-              .where(eq(projects.id, s.projectId));
+              .update(projectGitRemotes)
+              .set({ state: "retiring", isDefault: false })
+              .where(eq(projectGitRemotes.id, repo.ref.remoteId));
           else await db.update(tasks).set({ runtimeId: null }).where(eq(tasks.id, s.taskId));
           expect((await handleConversationBranchRollover(db, leased)).outcome).toBe("settled");
-          const { activeConversationBranchRollover } =
+          const { activeConversationBranchRollover, ROLLOVER_REPOSITORY_ERROR } =
             await import("@/server/engine/results/conversation-branch-rollover-query");
-          expect(await activeConversationBranchRollover(db, s.taskId)).toBeNull();
+          const rollover = await activeConversationBranchRollover(db, s.taskId);
+          if (revoke === "repository")
+            expect(rollover).toMatchObject({
+              state: "dead",
+              lastError: ROLLOVER_REPOSITORY_ERROR,
+            });
+          else expect(rollover).toBeNull();
           expect(
             (await db.select().from(agents).where(eq(agents.taskId, s.taskId))).every(
               (row) => row.executionGeneration === 0,
@@ -1999,7 +2006,7 @@ describe("durable conversation branch rollover", () => {
             .where(eq(taskEffects.id, participant.wakeEffectId));
           expect(must(wake, "fixture missing").payload).toMatchObject({
             freshBranch: true,
-            firstStartParentBranch: must(project, "fixture missing").defaultBranch,
+            firstStartParentBranch: repo.baseBranch,
           });
         }
         if (budget) {

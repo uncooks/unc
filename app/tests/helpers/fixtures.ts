@@ -242,6 +242,50 @@ export function attachFixtureRepository(
   );
 }
 
+/** Persist an installed receiver for an already pinned attachment. */
+export async function seedFixtureRemoteHook(
+  db: AppDb,
+  ref: { accountId: string; projectId: string; remoteId: string },
+  secret: string,
+) {
+  const { encryptAppSecret } = await import("@/server/app-secrets");
+  const { projectGitRemotes } = await import("@/server/db/schema");
+  const { WEBHOOK_EVENTS_VERSION } = await import("@/server/git/hook-policy");
+  const { randomUUID } = await import("node:crypto");
+  const url = `https://unc.test/api/webhooks/${ref.projectId}/${ref.remoteId}`;
+  const [installed] = await db
+    .update(projectGitRemotes)
+    .set({
+      webhookId: "17",
+      webhookCallbackUrl: url,
+      webhookSecret: encryptAppSecret(
+        { table: "project_git_remotes", column: "webhook_secret_ciphertext", rowId: ref.remoteId },
+        secret,
+      ),
+      webhookInstalledGeneration: randomUUID(),
+      webhookRegistrarKind: "git_pat",
+      webhookIntegrationId: "fixture-pat",
+      webhookCredentialWitness: {
+        kind: "git_pat",
+        integrationId: "fixture-pat",
+        lifecycleRevision: 0,
+        accessRevision: 0,
+        slot: { secretId: "fixture-slot", updatedAt: new Date().toISOString(), kid: "fixture-kid" },
+      },
+      webhookEventsVersion: WEBHOOK_EVENTS_VERSION,
+    })
+    .where(
+      and(
+        eq(projectGitRemotes.id, ref.remoteId),
+        eq(projectGitRemotes.projectId, ref.projectId),
+        eq(projectGitRemotes.accountId, ref.accountId),
+      ),
+    )
+    .returning({ id: projectGitRemotes.id });
+  if (!installed) throw new Error("Missing test hook attachment");
+  return { ...ref, url };
+}
+
 /**
  * Rebind shared project and workflow fixture data to another task. Validation
  * fixtures use this when the owner is a goal child created after scaffoldTask.
@@ -354,6 +398,7 @@ let scaffoldSeq = 0;
 export const scaffoldTask = sqlProfileFixture("scaffoldTask", scaffoldTaskImpl);
 
 async function scaffoldTaskImpl(db: AppDb, opts?: ScaffoldOpts): Promise<ScaffoldResult> {
+  const legacyResultAuthoritySchema = opts?.legacyResultAuthoritySchema ?? false;
   const withWorker = opts?.withWorker ?? true;
   const taskStatus = opts?.taskStatus ?? "running";
   const taskNumber = opts?.taskNumber ?? 1;
@@ -375,7 +420,7 @@ async function scaffoldTaskImpl(db: AppDb, opts?: ScaffoldOpts): Promise<Scaffol
       slug: `acct-${accountId.slice(0, 6)}-${seq}`,
       createdAt: new Date(),
     };
-    if (opts?.legacyResultAuthoritySchema) {
+    if (legacyResultAuthoritySchema) {
       // Historical-prefix fixtures have no account_keys table.
       await db.insert(accounts).values(account);
     } else {
@@ -405,7 +450,7 @@ async function scaffoldTaskImpl(db: AppDb, opts?: ScaffoldOpts): Promise<Scaffol
   const projectSlug = `proj-${accountId.slice(0, 6).toLowerCase()}-${seq}`;
   const projectId = ulid();
   const repository = opts?.repository;
-  if (opts?.legacyResultAuthoritySchema) {
+  if (legacyResultAuthoritySchema) {
     await db.execute(sql`
       INSERT INTO projects (
         id, slug, account_id, repo_url, default_branch, git_provider, git_token
@@ -457,7 +502,7 @@ async function scaffoldTaskImpl(db: AppDb, opts?: ScaffoldOpts): Promise<Scaffol
 
   const taskId = ulid();
   const remote =
-    repository === false || opts?.legacyResultAuthoritySchema
+    repository === false || legacyResultAuthoritySchema
       ? null
       : await attachFixtureRepository(
           db,
@@ -516,7 +561,7 @@ async function scaffoldTaskImpl(db: AppDb, opts?: ScaffoldOpts): Promise<Scaffol
     branchName: string;
     wireName: string;
   }): Promise<{ id: number; wireName: string } | undefined> => {
-    if (!opts?.legacyResultAuthoritySchema) {
+    if (!legacyResultAuthoritySchema) {
       const [row] = await db
         .insert(agents)
         .values({

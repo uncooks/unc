@@ -150,7 +150,6 @@ if (!accountSubdomainsRollback()) {
       accountId: otherAccount.id,
       slug: "other-workspace",
     });
-    if (!project || !otherProject) throw new Error("Missing project fixture");
 
     // Signed out, the tenant's short project path keeps its sign-in redirect,
     // while a path that names no page under it is a 404.

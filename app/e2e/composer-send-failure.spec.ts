@@ -194,7 +194,6 @@ test.describe("Composer command recovery", () => {
           accountId: fixture.user.organizationId,
           slug: `outbox-docs-${Date.now()}`,
         });
-        if (!docs) throw new Error("Document project missing");
         await fixture.client.document.createKind.mutate({
           projectId: docs.id,
           name: "retry-guide",

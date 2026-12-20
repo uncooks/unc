@@ -76,7 +76,6 @@ test.describe("SubagentMessage drawer", () => {
       accountId: seed.organizationId,
       slug: `subagent-test-${unique}`,
     });
-    if (!projectResult) throw new Error("Failed to create project");
     projectId = projectResult.id;
 
     const coordinatorResult = await client.role.create.mutate({

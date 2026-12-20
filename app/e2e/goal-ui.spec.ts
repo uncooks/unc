@@ -160,7 +160,6 @@ test.describe("Goals B5 — goal UI", () => {
         gitToken: "loopback-fixture-token",
       },
     });
-    if (!project) throw new Error("Failed to create project");
     projectId = project.id;
 
     const coordinator = await client.role.create.mutate({
@@ -205,10 +204,9 @@ test.describe("Goals B5 — goal UI", () => {
       accountId: seed.organizationId,
       slug: `goalui-repoless-${uniqueSuffix()}`,
     });
-    if (!repoLessProject) throw new Error("Failed to create repo-less project");
     const repoLessGoal = await client.e2e.seedGoalWithChildren.mutate({
       projectId: repoLessProject.id,
-      childStatuses: ["running", "completed"],
+      childStatuses: [],
       progressPct: 67,
       progressNote: "Coordinating work without a source repository",
       baseBranch: null,
@@ -680,7 +678,6 @@ test.describe("Goals B5 — goal UI", () => {
       // A long, valid slug, for the narrow-row checks below.
       slug: `product-platform-release-automation-service-${uniqueSuffix()}`,
     });
-    if (!hub || !linked) throw new Error("Failed to create collab projects");
     const seeded = await client.e2e.seedCollabWithLinkedChildren.mutate({
       projectId: hub.id,
       targetProjectId: linked.id,
@@ -990,7 +987,6 @@ test.describe("Goals B5 — goal UI", () => {
       accountId: seed.organizationId,
       slug: "defaults-" + uniqueSuffix(),
     });
-    if (!project) throw new Error("Missing project");
     const id = project.id;
     const role = await client.role.create.mutate({
       projectId: id,

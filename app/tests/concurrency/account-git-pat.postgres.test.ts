@@ -21410,6 +21410,39 @@ describePostgres("account Git PAT authority races", () => {
     };
   }
 
+  it.each(["retained", "revoked"] as const)(
+    "rechecks the %s historical commit grant after unsent account lock contention",
+    async (grant) => {
+      const { open, href, integrationId } = await commitHistory();
+      const sends = vi.mocked(sendRuntimeCommand);
+      sends.mockClear();
+      probesSent = 0;
+      const verified = vi.fn((proof: Verification) => Promise.resolve(proof));
+      nextProof = { repoUrl: REPO, resolve: verified };
+      await holder.query("BEGIN");
+      try {
+        await holder.query("SELECT id FROM accounts WHERE id=$1 FOR UPDATE", [accountId]);
+        using retry = vi.spyOn(contentionRetryClock, "sleep").mockImplementationOnce(async () => {
+          expect(probesSent).toBe(0);
+          expect(verified).not.toHaveBeenCalled();
+          if (grant === "revoked") {
+            await holder.query(
+              "DELETE FROM account_integration_projects WHERE account_integration_id=$1 AND project_id=$2",
+              [integrationId, PROJECT],
+            );
+          }
+          await holder.query("COMMIT");
+        });
+        expect(await open()).toBe(grant === "revoked" ? null : href);
+        expect(retry).toHaveBeenCalledOnce();
+        expect(probesSent).toBe(grant === "revoked" ? 0 : 1);
+        expect(verified).toHaveBeenCalledTimes(grant === "revoked" ? 0 : 1);
+      } finally {
+        await holder.query("ROLLBACK");
+      }
+    },
+  );
+
   it("binds historical commit opens to the displayed SHA and exact retained launch", async () => {
     const { api, input, agentId, open, href, snapshot, spawnIncarnationId, runtimeId, branch } =
       await commitHistory();

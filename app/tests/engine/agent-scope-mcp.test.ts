@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
 import { MCP_STDIO_CAPABILITY, SPAWN_CONTINUE_INPUT_CAPABILITY } from "@/server/runtime/protocol";
 import { seedProjectGitToken, seedMcpSecrets, sealTestSecret } from "../helpers/secrets";
@@ -91,10 +92,12 @@ async function linkedProject(
     id,
     accountId,
     slug,
-    repoUrl: `https://x/${slug}`,
-    defaultBranch: "main",
-    gitProvider: "github",
   });
+  await attachFixtureRepository(
+    db,
+    { accountId: accountId, projectId: id },
+    { repoUrl: `https://github.com/x/${slug}`, defaultBranch: "main", forgeRepoId: "123" },
+  );
   await seedProjectGitToken(db, { accountId, projectId: id, plaintext: "t" });
   if (opts?.link !== false) {
     await db.insert(projectLinks).values({
@@ -146,7 +149,7 @@ async function setExecutionRepo(
       executionRepo: {
         kind: "git",
         projectId,
-        repoUrl: "https://x/repo",
+        repoUrl: "https://github.com/x/repo",
         defaultBranch: "main",
         gitProvider: "github",
         readOnly,

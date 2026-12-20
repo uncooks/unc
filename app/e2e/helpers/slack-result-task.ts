@@ -99,7 +99,6 @@ export class SlackResultTaskHarness {
       accountId: this.seed.organizationId,
       slug: `${slug}-${suffix}`,
     });
-    if (!project) throw new Error("Slack Result project creation failed");
     this.projectId = project.id;
     // Result cards link to an https origin and `submit_result` refuses
     // without one. The loopback test server has none, so the capstone seam

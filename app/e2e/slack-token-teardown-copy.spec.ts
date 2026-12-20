@@ -44,7 +44,6 @@ test.describe("Slack delete-confirmation copy — token revoke truthfulness", ()
         accountId: seed.organizationId,
         slug: projectSlug,
       });
-      if (!project) throw new Error(`failed to create project ${projectSlug}`);
 
       const role = await client.role.create.mutate({
         projectId: project.id,

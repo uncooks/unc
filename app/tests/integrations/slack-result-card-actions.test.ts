@@ -201,6 +201,7 @@ describe("core Result card capability buttons", () => {
     const goal = await scaffoldTask(f.db, {
       accountId: f.fixture.task.accountId,
       userId: f.fixture.task.userId,
+      repository: false,
       taskNumber: 2,
       withWorker: false,
     });
@@ -836,6 +837,7 @@ describe("refused Result card acceptance", () => {
       userId: f.fixture.task.userId,
       withWorker: false,
       taskNumber: 4501,
+      repository: false,
       taskSlug: "late-card-child",
     });
     await updateTaskPolicy(f.db, child.taskId, {
@@ -1206,7 +1208,6 @@ describe("DM-origin Result disclosure", () => {
       projectId: f.fixture.task.projectId,
       taskId: f.fixture.task.taskId,
       title: "PRIVATE TITLE AFTER SHARE",
-      projectSupportsDeliverable: () => true,
     });
     await bumpResultCards(f.db, f.fixture.submitted.attemptId);
     const [card] = await f.shared();
@@ -1238,7 +1239,6 @@ describe("DM-origin Result disclosure", () => {
       projectId: f.fixture.task.projectId,
       taskId: f.fixture.task.taskId,
       title: "LATER PRIVATE ACQUISITION TARGET",
-      projectSupportsDeliverable: () => true,
     });
     await f.reloadSource();
     await f.deliver(press(f.fixture, "result.accept"));

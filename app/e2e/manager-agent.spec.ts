@@ -324,7 +324,6 @@ test.describe("Manager conversational tasks", () => {
         gitToken: "test-placeholder-token",
       },
     });
-    if (!project) throw new Error("project missing");
     const onboardingTasks = await fixture.client.task.list.query({
       projectId: project.id,
       kinds: ["manager"],
@@ -540,7 +539,6 @@ test.describe("Manager conversational tasks", () => {
       accountId: fixture.user.organizationId,
       slug: `onboarding-${Date.now()}`,
     });
-    if (!project) throw new Error("project missing");
     const onboarding = await fixture.client.task.list.query({
       projectId: project.id,
       kinds: ["manager"],
@@ -594,7 +592,6 @@ test.describe("Manager conversational tasks", () => {
       slug: `memory-off-${Date.now()}`,
       memoryEnabled: false,
     });
-    if (!project) throw new Error("project missing");
     const onboarding = await fixture.client.task.list.query({
       projectId: project.id,
       kinds: ["manager"],

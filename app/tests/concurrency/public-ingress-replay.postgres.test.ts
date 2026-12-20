@@ -1,12 +1,9 @@
 import { seedForgeTaskContinuation } from "../helpers/forge-routing";
-import { freezeForgeConnection } from "@/server/integrations/forge/authority";
-import { processIntegrationDelivery } from "@/server/integrations/routing/processor";
-import { drainTaskInputMailbox } from "@/server/integrations/routing/mailbox";
+import { drainDueJob } from "../helpers/drain-due-job";
 import { integrationInboxDeliveries, taskInputMailbox } from "@/server/db/schema";
-import { encryptAppSecret } from "@/server/app-secrets";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
-import { createHash, createHmac } from "node:crypto";
+import { createHmac } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import type { Pool } from "pg";
@@ -25,13 +22,10 @@ import {
   taskStates,
   tasks,
 } from "@/server/db/schema";
-import { projectRepoSelection, requireRepo } from "@/server/engine/repo";
 import { setTestDb, type AppDb } from "@/server/db/client";
-import { POST as signedWebhookPost } from "@/app/api/webhooks/[projectId]/route";
+import { POST as signedWebhookPost } from "@/app/api/webhooks/[projectId]/[remoteId]/route";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
-import { ingestProjectWebhook } from "@/server/git/webhook-ingest";
-import { WebhookDeliveryConflictError } from "@/server/git/webhook-deliveries";
 import { claimTaskCloseTransition } from "@/server/engine/close-transition";
 import {
   appendAndProjectAgentLifecycle,
@@ -39,7 +33,10 @@ import {
 } from "@/server/lifecycle/projector";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { armLifecycleEffects, preallocateEffectIntents } from "@/server/task-state/effects/arm";
-import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
+import { scaffoldTask, seedFixtureRemoteHook, type ScaffoldResult } from "../helpers/fixtures";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
+import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
+import { getRepositoryRoot } from "@/server/trpc/repository-root";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 import {
   barrier,
@@ -71,7 +68,7 @@ async function configureRuntimeMocks() {
   const connection = await import("@/server/runtime/connection");
   const { sessionAuthority } = await import("@/server/runtime/session-authority");
   vi.mocked(connection.isRuntimeConnected).mockReturnValue(true);
-  vi.mocked(connection.runtimeHasCapability).mockReturnValue(false);
+  vi.mocked(connection.runtimeHasCapability).mockReturnValue(true);
   vi.mocked(connection.authorityForRuntime).mockImplementation((runtimeId) => {
     const ready = connection
       .localReadySessions()
@@ -268,10 +265,6 @@ describePostgres("public ingress row replay", () => {
   }
 
   async function authorizeCommenter(fixture: Awaited<ReturnType<typeof scaffoldTask>>) {
-    await seed.db
-      .update(projects)
-      .set({ forgeRepoId: "123" })
-      .where(eq(projects.id, fixture.projectId));
     dispatch.permissionUserId = String(fixture.taskNumber);
     await seed.db.insert(credentialAccounts).values({
       id: ulid(),
@@ -303,13 +296,7 @@ describePostgres("public ingress row replay", () => {
     await connectTestRuntime(seed.db, runtimeId);
     await attachCoordinatorRuntime(fixture, runtimeId, "idle");
     await seed.db.update(tasks).set({ runtimeId }).where(eq(tasks.id, fixture.taskId));
-    const [project] = await seed.db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, fixture.projectId))
-      .limit(1);
-    if (!project) throw new Error("project missing");
-    return { ...fixture, project };
+    return fixture;
   }
 
   async function closedFollowupFixture() {
@@ -412,16 +399,6 @@ describePostgres("public ingress row replay", () => {
         }),
       );
     }
-    const secret = `closed-secret-${ulid()}`;
-    await seed.db
-      .update(projects)
-      .set({
-        webhookSecret: encryptAppSecret(
-          { table: "projects", column: "webhook_secret_ciphertext", rowId: fixture.projectId },
-          secret,
-        ),
-      })
-      .where(eq(projects.id, fixture.projectId));
     await seed.db.insert(artifacts).values({
       id: ulid(),
       taskId: fixture.taskId,
@@ -447,7 +424,7 @@ describePostgres("public ingress row replay", () => {
       .where(eq(agents.id, fixture.worker?.id ?? -1))
       .limit(1);
     if (!project || !coordinator || !worker) throw new Error("closed follow-up owners missing");
-    return { ...fixture, project, coordinator, worker, runtimeId, secret };
+    return { ...fixture, coordinator, worker, runtimeId };
   }
 
   it("serializes concurrent composer retries and repairs response loss", async () => {
@@ -655,24 +632,21 @@ describePostgres("public ingress row replay", () => {
     expect(dispatch.sendInputs).toBe(2);
   });
 
-  async function continuation(
-    fixture: ScaffoldResult & { project: { repoUrl: string | null } },
-    number: number,
-  ) {
-    if (!fixture.project.repoUrl) throw new Error("missing repository");
-    const frozen = await freezeForgeConnection(seed.db, {
-      accountId: fixture.accountId,
-      projectId: fixture.projectId,
-      provider: "github",
-      repository: { host: "github.com", id: "123", fullPath: "o/r", url: fixture.project.repoUrl },
-    });
-    if (!frozen) throw new Error("missing frozen continuation authority");
-    await seedForgeTaskContinuation(seed.db, { ...fixture, number, frozen });
+  const webhookSecret = "postgres-public-webhook-secret";
+
+  async function continuation(fixture: ScaffoldResult, number: number) {
+    const remote = await defaultProjectRemote(seed.db, fixture);
+    if (!remote) throw new Error("Missing continuation attachment");
+    const ref = { ...fixture, remoteId: remote.id };
+    const exact = await prepareForgeRemoteAuthority(seed.db, ref);
+    if (!exact) throw new Error("Missing exact continuation authority");
+    await seedForgeTaskContinuation(seed.db, { ...ref, number, frozen: exact });
+    return seedFixtureRemoteHook(seed.db, ref, webhookSecret);
   }
-  async function routeMailbox(fixture: ScaffoldResult) {
-    for (const item of await first.db.select().from(integrationInboxDeliveries))
-      if (item.status === "pending") await processIntegrationDelivery(first.db, item.id);
-    await drainTaskInputMailbox(fixture.taskId, first.db);
+  async function routeMailbox(db: AppDb) {
+    for (const job of ["staged-forge-inbox-delivery", "staged-forge-mailbox"]) {
+      expect((await drainDueJob(db, job)).errors).toEqual([]);
+    }
   }
   function rawComment(
     fixture: ScaffoldResult,
@@ -695,20 +669,17 @@ describePostgres("public ingress row replay", () => {
   }
   it("converges webhook receipt retries and concurrent input drains on one delivery", async () => {
     const fixture = await liveFixture();
-    await continuation(fixture, 123);
+    const installed = await continuation(fixture, 123);
     const raw = rawComment(fixture, 123, 8801);
     const deliveryId = ulid();
     const ingest = (db: AppDb, payload = raw) =>
-      ingestProjectWebhook(db, {
-        project: { ...fixture.project, ...requireRepo(fixture.project) },
-        route: "project",
-        event: "issue_comment",
-        payload,
-        deliveryId,
-        payloadHash: createHash("sha256").update(JSON.stringify(payload)).digest("hex"),
+      getRepositoryRoot(db).machine.receive(signedRequest(installed.url, payload, deliveryId), {
+        kind: "remote",
+        projectId: installed.projectId,
+        remoteId: installed.remoteId,
       });
-    expect(await ingest(first.db)).toMatchObject({ outcome: "done" });
-    await routeMailbox(fixture);
+    expect(await (await ingest(first.db)).json()).toMatchObject({ status: "admitted" });
+    await routeMailbox(first.db);
     const gate = barrier();
     dispatch.gate = gate;
     const started = new Promise<void>((resolve) => {
@@ -718,8 +689,8 @@ describePostgres("public ingress row replay", () => {
     const observed = Promise.allSettled([sending]);
     await Promise.race([started, sending]);
     try {
-      expect(await ingest(second.db)).toMatchObject({ outcome: "duplicate" });
-      await drainTaskInputMailbox(fixture.taskId, second.db);
+      expect(await (await ingest(second.db)).json()).toMatchObject({ status: "duplicate" });
+      await routeMailbox(second.db);
       await dispatchPendingInputsForAgent(second.db, fixture.coordinator.id);
       expect(
         await observer.db
@@ -738,9 +709,14 @@ describePostgres("public ingress row replay", () => {
       gate.release();
     }
     expect((await observed)[0].status).toBe("fulfilled");
-    await expect(
-      ingest(second.db, { ...raw, comment: { ...raw.comment, body: "conflicting retry" } }),
-    ).rejects.toBeInstanceOf(WebhookDeliveryConflictError);
+    expect(
+      (
+        await ingest(second.db, {
+          ...raw,
+          comment: { ...raw.comment, body: "conflicting retry" },
+        })
+      ).status,
+    ).toBe(409);
     expect(dispatch.sendInputs).toBe(1);
   });
 
@@ -784,45 +760,41 @@ describePostgres("public ingress row replay", () => {
     expect(userChats[0]?.payload).not.toHaveProperty("followupIntent");
   });
 
-  async function signedComment(
-    fixture: ScaffoldResult & { project: { repoUrl: string | null } },
+  function signedRequest(url: string, raw: ReturnType<typeof rawComment>, deliveryId: string) {
+    const payload = JSON.stringify(raw);
+    return new Request(url, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": "issue_comment",
+        "x-github-delivery": deliveryId,
+        "x-hub-signature-256": `sha256=${createHmac("sha256", webhookSecret).update(payload).digest("hex")}`,
+      },
+      body: payload,
+    });
+  }
+  function signedComment(
+    owner: { projectId: string; remoteId: string; url: string },
+    fixture: ScaffoldResult,
     number: number,
     id: number,
     body: string,
     deliveryId: string,
   ) {
-    const secret = "postgres-public-webhook-secret";
-    await seed.db
-      .update(projects)
-      .set({
-        webhookSecret: encryptAppSecret(
-          { table: "projects", column: "webhook_secret_ciphertext", rowId: fixture.projectId },
-          secret,
-        ),
-      })
-      .where(eq(projects.id, fixture.projectId));
-    const payload = JSON.stringify(rawComment(fixture, number, id, body));
     return signedWebhookPost(
-      new Request(`http://localhost/api/webhooks/${fixture.projectId}`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-github-event": "issue_comment",
-          "x-github-delivery": deliveryId,
-          "x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(payload).digest("hex")}`,
-        },
-        body: payload,
-      }),
-      { params: Promise.resolve({ projectId: fixture.projectId }) },
+      signedRequest(owner.url, rawComment(fixture, number, id, body), deliveryId),
+      {
+        params: Promise.resolve({ projectId: owner.projectId, remoteId: owner.remoteId }),
+      },
     );
   }
   it("deduplicates a signed HTTP webhook delivery after response loss", async () => {
     const fixture = await liveFixture();
-    await continuation(fixture, 456);
+    const installed = await continuation(fixture, 456);
     const deliveryId = ulid();
-    const send = () => signedComment(fixture, 456, 9901, "@unc signed once", deliveryId);
+    const send = () => signedComment(installed, fixture, 456, 9901, "@unc signed once", deliveryId);
     expect((await send()).status).toBe(200);
-    await routeMailbox(fixture);
+    await routeMailbox(first.db);
     const gate = barrier();
     dispatch.gate = gate;
     const started = new Promise<void>((resolve) => {
@@ -838,7 +810,7 @@ describePostgres("public ingress row replay", () => {
     }
     expect((await observed)[0].status).toBe("fulfilled");
     expect((await send()).status).toBe(200);
-    await routeMailbox(fixture);
+    await routeMailbox(first.db);
     await dispatchPendingInputsForAgent(first.db, fixture.coordinator.id);
     expect(dispatch.sendInputs).toBe(1);
     expect(
@@ -850,10 +822,12 @@ describePostgres("public ingress row replay", () => {
   });
   it("keeps an unaddressed signed closed-task webhook from reopening its conversation", async () => {
     const fixture = await closedFollowupFixture();
-    await continuation(fixture, 789);
+    const installed = await continuation(fixture, 789);
     const initial = await resolveTaskState(seed.db, fixture.taskId);
-    expect((await signedComment(fixture, 789, 9902, "ambient feedback", ulid())).status).toBe(200);
-    await routeMailbox(fixture);
+    expect(
+      (await signedComment(installed, fixture, 789, 9902, "ambient feedback", ulid())).status,
+    ).toBe(200);
+    await routeMailbox(first.db);
     const current = await resolveTaskState(observer.db, fixture.taskId);
     expect(current?.cycle).toBe(initial?.cycle);
     expect(dispatch.spawnTargets).toHaveLength(0);

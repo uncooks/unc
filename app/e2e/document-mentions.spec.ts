@@ -69,7 +69,6 @@ test.describe("document mention picker", () => {
       accountId: seed.organizationId,
       slug: `picker-source-${unique}`,
     });
-    if (!project || !documentProject) throw new Error("Failed to create picker projects");
     projectId = project.id;
     documentProjectId = documentProject.id;
 

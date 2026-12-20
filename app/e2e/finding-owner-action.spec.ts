@@ -126,7 +126,6 @@ test.describe("Finding owner action", () => {
       accountId: seed.organizationId,
       slug: `finding-owner-${uniqueSuffix()}`,
     });
-    if (!project) throw new Error("Failed to create project");
     projectId = project.id;
     const coordinator = await client.role.create.mutate({
       projectId,

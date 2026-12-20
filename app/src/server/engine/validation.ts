@@ -848,7 +848,7 @@ async function resultSubjectRequiresRepository(
   task: typeof tasks.$inferSelect,
 ): Promise<boolean> {
   const binding = await readTaskBinding(db, task);
-  const { primaryKind } = resolveResultPolicySubject(task, binding);
+  const { primaryKind } = resolveResultPolicySubject(task);
   if (binding.kind === "unbound" && primaryKind !== "itemless")
     throw new McpToolError("Result repository unavailable");
   return primaryKind === "repository" || primaryKind === "goal_child";

@@ -18,8 +18,11 @@ import { assertScriptedTurns, observeAgentCommit } from "./helpers/behavioral-re
 import { behavioralScenario, withBehavioralRuntime } from "./helpers/behavioral-runtime";
 import { behavioralState } from "./helpers/behavioral-state";
 import { createGitLabWebhooks } from "./helpers/gitlab-webhooks";
+import { loginViaApi, skipEmptyWelcome } from "./helpers/login";
+import { E2E_INSTANCE_ADMIN_EMAIL, seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { sealForAccount } from "./helpers/sealed-secrets";
 import { suppressToastPointerEvents } from "./helpers/toasts";
+import { createTrpcClient } from "./helpers/trpc-client";
 
 const PATH = "src/tray/publication-window.ts";
 const CHECK = "tray-tests";
@@ -468,9 +471,29 @@ test("PUB-01 Publication recovers and CI sends the Result back", async ({ page }
 });
 
 test("ordinary Start publishes and settles CI on the saved non-default repository", async ({
+  browser,
   page,
+  request,
 }, info) => {
   test.setTimeout(360_000);
+  const baseURL = required(info.project.use.baseURL, "baseURL");
+  if ((await createTrpcClient(baseURL, "").bootstrap.status.query()).isFirstRun) {
+    // This proof can run against a fresh server without running other browser journeys.
+    const admin = await seedAuthUserAndOrg(request, {
+      email: E2E_INSTANCE_ADMIN_EMAIL,
+      password: "pinned-start-instance-setup",
+      handle: "start-instance-admin",
+      organizationHandle: "start-instance-org",
+    });
+    const welcome = await browser.newPage({ baseURL });
+    try {
+      await loginViaApi(welcome, admin);
+      await welcome.goto("/onboarding");
+      await skipEmptyWelcome(welcome);
+    } finally {
+      await welcome.close();
+    }
+  }
   await withBehavioralRuntime(
     page,
     info,
@@ -541,7 +564,8 @@ test("ordinary Start publishes and settles CI on the saved non-default repositor
       );
 
       try {
-        await fixture.boot();
+        await fixture.boot({ deferNavigation: true });
+        sibling.setMemberAccessLevel("1", 40);
         await client.accountGitPat.create.mutate({
           accountId: owner.accountId,
           gitProvider: "gitlab",
@@ -568,7 +592,7 @@ test("ordinary Start publishes and settles CI on the saved non-default repositor
           version: (await client.projectRemotes.get.query(owner)).version,
         });
         await fixture.restartRuntime();
-        await page.reload();
+        await fixture.navigate();
         expect((await client.projectRemotes.get.query(owner)).defaultRemoteId).toBe(alternative.id);
         expect(await setup()).toMatchObject({ remoteId: repository.id, baseBranch: "main" });
 
@@ -611,9 +635,12 @@ test("ordinary Start publishes and settles CI on the saved non-default repositor
           jobs: [{ id: 5011, name: CHECK, status: "success" }],
         });
         await expect(ci.getByRole("img", { name: "All checks passing", exact: true })).toBeVisible({
-          timeout: 120_000,
+          // A pending head's next safety read is due in two minutes; the
+          // scheduler and browser refresh need time to consume that read.
+          timeout: 160_000,
         });
         await expect.poll(reviewNotices, { timeout: 120_000 }).toHaveLength(1);
+        const notice = required((await reviewNotices())[0], "Persisted task review notice");
         await openResultReview(page);
         const result = page.getByRole("dialog", { name: "Result", exact: true });
         await expect(result).toContainText(summary);
@@ -621,7 +648,23 @@ test("ordinary Start publishes and settles CI on the saved non-default repositor
         expect((await state.results()).currentResult?.attempts).toHaveLength(1);
         expect(creates(original)).toHaveLength(1);
         expect(creates(sibling)).toEqual([]);
-        expect(await reviewNotices()).toHaveLength(1);
+        // Opening the Result acknowledges the notice. Across the scheduler
+        // delivery and browser acknowledgment, no second notice is published.
+        await expect.poll(reviewNotices).toEqual([]);
+        const delivered = observer.signals.flatMap((signal) =>
+          signal?.type === "notificationsChanged"
+            ? signal.cards.filter(
+                ({ taskId, category }) => taskId === fixture.task.id && category === "taskReview",
+              )
+            : [],
+        );
+        expect(new Set([notice.id, ...delivered.map(({ id }) => id)])).toEqual(
+          new Set([notice.id]),
+        );
+        expect(await publication()).toMatchObject({
+          state: "designated",
+          designation: { submittedHeadSha: observed.sha, pullRequestNumber: 1 },
+        });
       } finally {
         observer.dispose();
       }

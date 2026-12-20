@@ -453,7 +453,6 @@ test("saved viewer and private capture render exact revisions pixel-for-pixel", 
     accountId: seed.organizationId,
     slug: `wireframe-parity-${suffix}`,
   });
-  if (!project) throw new Error("Missing project");
   const role = await client.role.create.mutate({
     projectId: project.id,
     name: "parity-renderer",

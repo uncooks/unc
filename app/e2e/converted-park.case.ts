@@ -5,7 +5,7 @@ import { promisify } from "node:util";
 import { expect, test } from "@playwright/test";
 import { z } from "zod";
 import { readAgentAudit } from "./helpers/agent-script";
-import { loginViaApi } from "./helpers/login";
+import { loginViaApi, skipEmptyWelcome } from "./helpers/login";
 import { gotoResolved } from "./helpers/nav";
 import { createTrpcClient } from "./helpers/trpc-client";
 
@@ -41,11 +41,8 @@ const wireEntry = z.object({
   sequence: z.number(),
   direction: z.string(),
   message: z.object({
-    command: z
-      .object({ type: z.string(), agentId: z.string().optional() })
-      .passthrough()
-      .optional(),
-    signal: z.object({ type: z.string(), agentId: z.string().optional() }).passthrough().optional(),
+    command: z.looseObject({ type: z.string(), agentId: z.string().optional() }).optional(),
+    signal: z.looseObject({ type: z.string(), agentId: z.string().optional() }).optional(),
   }),
 });
 
@@ -73,8 +70,14 @@ test("ordinary Resume adopts an acknowledged v35 checkout and Claude session", a
   const park = parkManifest.parse(JSON.parse(await readFile(path, "utf8")));
   const owner = { projectId: park.projectId, taskId: park.taskId };
   const fixture = dirname(path);
-  const ready = join(fixture, "final-ready.json");
-  expect((await stat(ready)).isFile()).toBe(true);
+  const ready = z
+    .object({
+      ready: z.literal(true),
+      runtimeId: z.string(),
+      commit: z.string().regex(/^[0-9a-f]{40}$/),
+    })
+    .parse(JSON.parse(await readFile(join(fixture, "final-ready.json"), "utf8")));
+  expect(ready.runtimeId).toBe(park.runtimeId);
   const wire = async () =>
     (await readFile(join(fixture, "final-wire.jsonl"), "utf8"))
       .trim()
@@ -93,16 +96,7 @@ test("ordinary Resume adopts an acknowledged v35 checkout and Claude session", a
   if (new URL(page.url()).pathname === "/onboarding") {
     // The setup fixture can leave the first user's welcome flow unfinished.
     // Skip it in the browser without creating or changing any runtime or repository.
-    await expect(
-      page.getByRole("heading", { name: "Create a runtime", exact: true }),
-    ).toBeVisible();
-    await page.getByRole("button", { name: "Skip", exact: true }).click();
-    await page.getByTestId("onboarding-git-skip").click();
-    await expect(
-      page.getByRole("heading", { name: "Create your first project", exact: true }),
-    ).toBeVisible();
-    await page.getByRole("button", { name: "Skip", exact: true }).click();
-    await page.waitForURL((url) => url.pathname !== "/onboarding");
+    await skipEmptyWelcome(page);
     await gotoResolved(page, taskUrl);
   }
   const cookie = (await page.context().cookies()).map((c) => `${c.name}=${c.value}`).join("; ");
@@ -192,15 +186,22 @@ test("ordinary Resume adopts an acknowledged v35 checkout and Claude session", a
           spawnIncarnationId: successorIncarnation,
           adapterType: "claude",
           sessionId: park.sessionId,
+          sessionResumePolicy: "required",
           gitConfig: expect.objectContaining({
             repoUrl: park.repoUrl,
-            verifiedOwner: expect.objectContaining({ provider: "gitlab" }),
+            verifiedOwner: {
+              provider: "gitlab",
+              forgeOrigin: new URL(park.repoUrl).origin,
+              repositoryId: pinned?.forgeRepoId,
+            },
+            worktree: expect.objectContaining({ parentBranch: park.baseBranch }),
             legacyPark: expect.objectContaining({
+              frozenRepoUrl: park.repoUrl,
               runtimeId: park.runtimeId,
               worktreePath: park.worktreePath,
               spawnIncarnationId: park.incarnation,
               executionGeneration: park.generation,
-              localBranch: expect.objectContaining({ branch: park.branch }),
+              localBranch: { branch: park.branch, headSha: park.head },
             }),
           }),
         }),
@@ -224,6 +225,25 @@ test("ordinary Resume adopts an acknowledged v35 checkout and Claude session", a
       }),
     }),
   ]);
+  await expect
+    .poll(async () =>
+      (await wire()).filter(
+        ({ message }) =>
+          message.signal?.agentId === String(park.agentId) &&
+          message.signal.type === "SessionStarted",
+      ),
+    )
+    .toMatchObject([
+      {
+        message: {
+          signal: {
+            executionGeneration: park.generation + 1,
+            spawnIncarnationId: successorIncarnation,
+            sessionId: park.sessionId,
+          },
+        },
+      },
+    ]);
   expect((await agents()).filter((row) => row.pid !== null).map((row) => row.id)).toEqual([
     park.agentId,
   ]);
@@ -231,6 +251,7 @@ test("ordinary Resume adopts an acknowledged v35 checkout and Claude session", a
     contentType: "application/json",
     body: JSON.stringify({
       taskId: park.taskId,
+      sourceCommit: ready.commit,
       remoteId: setup.remoteId,
       branch: park.branch,
       head: before.head,

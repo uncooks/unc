@@ -531,7 +531,6 @@ test.describe("Slack Result card public lifecycle", () => {
       accountId: harness.seed.organizationId,
       slug: `unrelated-${crypto.randomUUID().slice(0, 8)}`,
     });
-    if (!unrelatedProject) throw new Error("Unrelated project creation failed");
     for (const target of [
       { projectId, taskId: a.task.id, documentId: b.documentId, requestId: choiceB.requestId },
       { projectId, taskId: b.task.id, documentId: a.documentId },

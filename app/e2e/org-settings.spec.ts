@@ -778,7 +778,7 @@ test.describe("Org settings GitLab bot", () => {
         gitToken: null,
       },
     });
-    expect(project?.connection).toMatchObject({
+    expect(project.connection).toMatchObject({
       kind: "gitlab_bot",
       label: `GitLab bot · @${FAKE_GITLAB_BOT_LOGIN} (group fixture)`,
       ready: true,

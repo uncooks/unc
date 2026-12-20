@@ -157,7 +157,6 @@ test.describe("Plan region comments — select to comment", () => {
       accountId: seed.organizationId,
       slug: `plan-regions-${unique}`,
     });
-    if (!projectResult) throw new Error("Failed to create project");
     const projectId = projectResult.id;
     mentionToken = `Zephyr${unique.slice(-6)}`;
 

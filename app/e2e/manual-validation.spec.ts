@@ -161,7 +161,6 @@ test.describe("Manual validation", () => {
       accountId: seed.organizationId,
       slug: `manual-validation-${uniqueSuffix()}`,
     });
-    if (!project) throw new Error("Failed to create project");
     projectId = project.id;
 
     const coordinator = await client.role.create.mutate({

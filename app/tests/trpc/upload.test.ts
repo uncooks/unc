@@ -131,7 +131,9 @@ describe("uploadRouter", () => {
   it("links Markdown only to a proved task pair, reserving current defaults for drafts", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const { projectId, accountId, taskId, userId } = await scaffoldTask(db);
+      const { projectId, accountId, taskId, userId } = await scaffoldTask(db, {
+        repository: false,
+      });
       const caller = uploadRouter.createCaller(taskActionsContext(db, userId, accountId));
       const outsider = uploadRouter.createCaller(taskActionsContext(db, "outsider", accountId));
       const file = {
@@ -151,15 +153,6 @@ describe("uploadRouter", () => {
       const viewer = () => caller.viewer({ id });
       const draft = () => caller.viewer({ id: draftId });
       const empty = { repoUrl: null, defaultBranch: null };
-      expect(await draft()).toMatchObject({
-        repoUrl: "https://github.com/o/r",
-        defaultBranch: "main",
-      });
-      expect(await viewer()).toMatchObject(empty);
-      await db
-        .update(projects)
-        .set({ repoUrl: null, defaultBranch: null, gitProvider: null, forgeRepoId: null })
-        .where(eq(projects.id, projectId));
       expect(await draft()).toMatchObject(empty);
       expect(await viewer()).toMatchObject(empty);
       const add = (name: string, forgeRepoId: string) =>
@@ -181,7 +174,11 @@ describe("uploadRouter", () => {
         remoteId: string | null,
         baseBranch: string | null,
         goalTaskId: string | null = null,
-      ) => db.update(tasks).set({ remoteId, baseBranch, goalTaskId }).where(eq(tasks.id, taskId));
+      ) =>
+        db
+          .update(tasks)
+          .set({ remoteId, baseBranch, goalTaskId, deliveryCode: "required" })
+          .where(eq(tasks.id, taskId));
       await pin(a.id, "stable");
       const original = { repoUrl: a.repoUrl, defaultBranch: "stable" };
       expect(await viewer()).toMatchObject(original);

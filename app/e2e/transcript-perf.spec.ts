@@ -184,7 +184,6 @@ test.describe("Large transcript initial-load profile", () => {
       accountId: seed.organizationId,
       slug: `transcript-perf-${unique}`,
     });
-    if (!project) throw new Error("Failed to create project");
     const role = await client.role.create.mutate({
       projectId: project.id,
       name: "Coordinator",

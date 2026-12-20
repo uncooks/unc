@@ -94,7 +94,6 @@ export type OnboardingSources = z.infer<typeof onboardingSourcesSchema>;
 export type OnboardingDraft = z.infer<typeof onboardingDraftSchema>;
 export type OnboardingDraftPatch = z.infer<typeof onboardingDraftPatchSchema>;
 export type GithubOutcome = z.infer<typeof githubOutcomeSchema>;
-export type OnboardingIntent = z.infer<typeof onboardingIntentSchema>;
 export const EMPTY_ONBOARDING_DRAFT = onboardingDraftSchema.parse({});
 
 /** Only expiry notices can be supplied by an onboarding URL. */

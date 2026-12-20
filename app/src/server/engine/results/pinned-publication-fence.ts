@@ -360,7 +360,12 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
     push.id !== o.pushRequestId ||
     !push.completedAt ||
     push.coordinatorAgentId !== agent.id ||
-    push.runtimeId !== agent.runtimeId ||
+    (push.runtimeId !== agent.runtimeId &&
+      !(
+        push.origin === "publication" &&
+        push.credentialFence &&
+        "checkout" in push.credentialFence
+      )) ||
     push.projectId !== task.projectId ||
     push.headSha?.toLowerCase() !== o.headSha ||
     push.repoUrl !== remote.repoUrl ||

@@ -109,7 +109,6 @@ test.describe("Todo drawer attribution", () => {
       accountId: seed.organizationId,
       slug: `todo-attr-${unique}`,
     });
-    if (!projectResult) throw new Error("Failed to create project");
     projectId = projectResult.id;
     projectSlug = projectResult.slug;
 

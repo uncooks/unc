@@ -219,7 +219,6 @@ test.describe("unc:// task refs resolve to the real task", () => {
       accountId: seed.organizationId,
       slug: `task-link-b-${unique}`,
     });
-    if (!projectA || !projectB) throw new Error("Failed to create projects");
     projectASlug = projectA.slug;
     projectAId = projectA.id;
 
@@ -2050,7 +2049,6 @@ test.describe("artifact dialog: header actions, navigation and comments", () => 
       accountId: seed.organizationId,
       slug: `art-dlg-${unique}`,
     });
-    if (!project) throw new Error("Failed to create project");
     slug = project.slug;
     projectId = project.id;
     const role = await client.role.create.mutate({

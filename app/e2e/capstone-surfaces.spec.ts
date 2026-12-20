@@ -131,7 +131,6 @@ test.describe("capstone browser surfaces", () => {
       slug: projectSlug,
       description: "Collaboration-only acceptance fixture",
     });
-    if (!project) throw new Error("failed to create repo-less project");
     projectId = project.id;
     const coordinator = await client.role.create.mutate({
       projectId,

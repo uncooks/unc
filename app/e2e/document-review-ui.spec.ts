@@ -174,7 +174,6 @@ test.describe("document attachments and review drawers", () => {
       accountId: seed.organizationId,
       slug: `document-review-${unique}`,
     });
-    if (!project) throw new Error("Failed to create document review project");
     projectId = project.id;
     projectSlug = project.slug;
     const role = await client.role.create.mutate({

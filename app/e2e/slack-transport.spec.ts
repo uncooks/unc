@@ -125,7 +125,6 @@ test.describe("Slack transport (ingress route + in-module fake)", () => {
       accountId: seed.organizationId,
       slug: `slack-${unique}`,
     });
-    if (!project) throw new Error("failed to create project");
     projectId = project.id;
     projectSlug = project.slug;
 
@@ -299,7 +298,6 @@ test.describe("Slack transport (ingress route + in-module fake)", () => {
       accountId: isolated.organizationId,
       slug: `add-runtime-${unique}`,
     });
-    if (!project || !target) throw new Error("missing runtime-free project");
     const role = await client.role.create.mutate({
       projectId: project.id,
       name: "Coordinator",
@@ -702,7 +700,6 @@ test.describe("Slack transport (ingress route + in-module fake)", () => {
       accountId: seed.organizationId,
       slug: `slack-delete-${suffix}`,
     });
-    if (!disposableProject) throw new Error("failed to create disposable deletion project");
     const role = await client.role.create.mutate({
       projectId: disposableProject.id,
       name: "Coordinator",
@@ -1463,12 +1460,10 @@ test.describe("Slack transport (ingress route + in-module fake)", () => {
       accountId: seed.organizationId,
       slug: `runtime-binding-${suffix}`,
     });
-    if (!addedProject) throw new Error("missing added project");
     const resetProject = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `runtime-reset-${suffix}`,
     });
-    if (!resetProject) throw new Error("missing reset project");
     const addedRole = await client.role.create.mutate({
       projectId: addedProject.id,
       name: "Coordinator",
