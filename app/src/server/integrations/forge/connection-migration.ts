@@ -406,6 +406,21 @@ export async function rebindForgeTaskChannels(
       }
     }
     const coordinates = moved(channel);
+    const priorReply = remote && forgeRemoteCoordinatesSchema.safeParse(channel.coordinates).data;
+    if (
+      remote &&
+      channel.manual &&
+      channel.attachedByUserId &&
+      !channel.result &&
+      channel.privacy === "public" &&
+      priorReply &&
+      !priorReply.confidential &&
+      isDeepStrictEqual(priorReply.sourceAuthority, priorReply.authority)
+    ) {
+      // Manual attachment uses the same repository grant for source and destination.
+      // An authenticated inbound source is a separate witness and must never be renewed here.
+      coordinates.sourceAuthority = remote;
+    }
     // Manual channels share the conversation for read/post without owning its continuation.
     const previousKey = channel.manual ? null : keyOf(channel, channel.coordinates);
     const nextKey = channel.manual ? null : keyOf(channel, coordinates);
