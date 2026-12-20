@@ -20,6 +20,8 @@ import {
   projectGitRemotes,
   credentialAccounts,
   gitReviewRequests,
+  providerEventReceipts,
+  resultReviews,
 } from "@/server/db/schema";
 import { effectiveGitRepoUrl } from "@/server/git/repo-url";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
@@ -38,6 +40,10 @@ import { lockActiveEffectLeaseForCommit } from "@/server/task-state/effects/leas
 import type { Tx } from "@/server/task-state/tx";
 import type { ProviderOperation } from "@/server/runtime/protocol";
 import { pinnedKey, prMarker } from "./pinned-pr-key";
+import {
+  providerMergeReceiptSelection,
+  providerReviewHasExactBinding,
+} from "./provider-merge-checkpoint";
 
 const lease = z.strictObject({ id: z.string(), leaseToken: z.string() });
 const source = z.strictObject({
@@ -288,8 +294,41 @@ async function fencePinnedOwner(tx: Tx, anchor: RemoteAnchor, o: PinnedOwner) {
           : c.state !== "reconciling" && c.providerMutationState === "not_started")
       )
         return refuse();
-      const { exactDesignationCurrent } = await import("./publication");
-      if (!(await exactDesignationCurrent(tx, c))) return refuse();
+      const { exactDesignationCurrent, exactDesignationForClosedMemberMerge } =
+        await import("./publication");
+      if (state.phase !== "closed") {
+        if (!(await exactDesignationCurrent(tx, c))) return refuse();
+      } else {
+        // Only a read-only reconciliation of this committed merge can outlive
+        // the live Result. This path can never establish a fresh PUT owner.
+        if (producer.claim !== null || c.state !== "reconciling") return refuse();
+        const [proof] = await tx
+          .select({ receipt: providerMergeReceiptSelection(), review: resultReviews })
+          .from(resultReviews)
+          .innerJoin(
+            providerEventReceipts,
+            eq(providerEventReceipts.id, resultReviews.providerEventReceiptId),
+          )
+          .where(
+            and(
+              eq(resultReviews.taskId, c.taskId),
+              eq(resultReviews.projectId, c.projectId),
+              eq(resultReviews.resultId, c.resultId),
+              eq(resultReviews.attemptId, c.attemptId),
+              eq(resultReviews.resultPublicationId, pub.id),
+              eq(resultReviews.decision, "provider_merge"),
+              eq(resultReviews.state, "committed"),
+              eq(providerEventReceipts.resolution, "matched"),
+            ),
+          )
+          .limit(1);
+        if (
+          !proof ||
+          !(await providerReviewHasExactBinding(tx, proof.receipt, proof.review)) ||
+          !(await exactDesignationForClosedMemberMerge(tx, c))
+        )
+          return refuse();
+      }
     }
     return { task, automation: false, mode: producer.kind, actor: null };
   }

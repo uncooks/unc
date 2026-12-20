@@ -8,8 +8,9 @@ import {
   contentionRetryTime,
 } from "../helpers/postgres-task-state";
 import { waitFor } from "../helpers/assert";
-import { GitProviderError } from "@/server/git/errors";
+import { CommandAckLostError } from "@/server/runtime/command-errors";
 import { retryResultPublication } from "@/server/engine/results/publication";
+import { pinnedKey } from "@/server/engine/results/pinned-pr-key";
 import { collectResultItems } from "@/server/engine/results/items";
 import { resolveResultPolicy } from "@/server/engine/results/policy";
 import { mcpSetTaskProgress } from "@/server/engine/goal-tools";
@@ -72,6 +73,8 @@ import {
   agents,
   documents,
   events,
+  forgeSelfOperations,
+  resultMemberMergeCommands,
   documentProposals,
   documentRevisions,
   goalDocumentHeads,
@@ -549,7 +552,10 @@ describePostgres("exact Result publication under real concurrency", () => {
         Parameters<typeof sendRuntimeCommand>[1],
         { type: "ProviderOp" }
       >["op"];
-      async function providerReply(op: ProviderOperation): Promise<object> {
+      async function providerReply(
+        op: ProviderOperation,
+        sent: { runtimeId: string; commandId: string },
+      ): Promise<object> {
         providerCalls.push(op.type);
         const pr = fixturePublicationStatus(headSha, branch);
         const at = "2026-09-06T06:00:00.000Z";
@@ -570,7 +576,12 @@ describePostgres("exact Result publication under real concurrency", () => {
             createEntered.release();
             await releaseCreate.wait;
             remoteBody = op.body ?? null;
-            throw new GitProviderError("provider response lost", null, "ambiguous");
+            throw new CommandAckLostError({
+              ...sent,
+              commandType: "ProviderOp",
+              dispatchedAt: new Date(),
+              message: "provider response lost after CREATE",
+            });
           case "listForgeItems":
             postCreateLookups += 1;
             return {
@@ -593,7 +604,10 @@ describePostgres("exact Result publication under real concurrency", () => {
       vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
         await runSendBoundary(args);
         if (args[1].type === "ProviderOp") {
-          const value = await providerReply(args[1].op);
+          const value = await providerReply(args[1].op, {
+            runtimeId: args[0],
+            commandId: args[4] ?? "provider",
+          });
           return {
             v: RUNTIME_PROTOCOL_VERSION,
             kind: "commandAck",
@@ -749,10 +763,24 @@ describePostgres("exact Result publication under real concurrency", () => {
         rearmed: 1,
       });
       const [recovered] = await seeder.db
-        .select({ state: taskEffects.state, stage: taskEffects.resultPublishStage })
+        .select({ state: taskEffects.state })
         .from(taskEffects)
         .where(eq(taskEffects.id, effect.id));
-      expect(recovered).toEqual({ state: "pending", stage: "ambiguous_reconciliation" });
+      expect(recovered).toEqual({ state: "pending" });
+      const [journal] = await seeder.db
+        .select()
+        .from(forgeSelfOperations)
+        .where(
+          and(
+            eq(forgeSelfOperations.taskId, seeded.taskId),
+            eq(forgeSelfOperations.kind, "pr_open"),
+          ),
+        );
+      if (!journal) throw new Error("Missing possible CREATE journal");
+      expect(journal.ownerKey).toBe(pinnedKey("possible", journal.id));
+      expect(journal.prEvidence?.knownUnsent).toBeUndefined();
+      expect(journal.prEvidence?.request).toBeUndefined();
+      expect(journal.prEvidence?.firstPushId).toBe(runtimeCommandIds[0]);
       const reviewBeforeRetry = await seeder.db.transaction((tx) =>
         recomputeTaskEntityFields(tx, seeded.taskId, {
           entityFields: [],
@@ -1364,7 +1392,23 @@ describePostgres("frozen goal document publication races", () => {
       | ReturnType<typeof observe<Awaited<ReturnType<typeof acceptResultAttempt>>>>
       | undefined;
     try {
-      expect(await env.waitUntilBlocked(publisher)).toContain(holder.pid);
+      const blockers = await Promise.race([
+        env.waitUntilBlocked(publisher),
+        publishing.then(async (outcome) => {
+          const [command] = await seed.db
+            .select({
+              state: resultMemberMergeCommands.state,
+              mutation: resultMemberMergeCommands.providerMutationState,
+              error: resultMemberMergeCommands.lastErrorCode,
+            })
+            .from(resultMemberMergeCommands)
+            .where(eq(resultMemberMergeCommands.id, merge.effect.target));
+          throw new Error(
+            `Member merge finished before the manifest insert: ${JSON.stringify({ outcome, command })}`,
+          );
+        }),
+      ]);
+      expect(blockers).toContain(holder.pid);
       accepting = observe(acceptResultAttempt(accepter.db, f.acceptance(late.taskId, submitted)));
       expect(await env.waitUntilBlocked(accepter)).not.toHaveLength(0);
     } finally {

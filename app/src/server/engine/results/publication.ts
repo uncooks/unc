@@ -151,8 +151,8 @@ function lifecycleOriginId(effect: TaskEffectRow): string | null {
     : null;
 }
 
-/** Current submission ownership lets dispatch eligibility failures reach the Result card. */
-async function loadCurrentPublishOwners(
+/** Immutable Result, item, effect, and lifecycle origin bound to this publication. */
+async function loadPublishEvidenceOwners(
   tx: AppDbOrTx,
   effect: TaskEffectRow,
   payload: ResultPublishPayload,
@@ -194,16 +194,19 @@ async function loadCurrentPublishOwners(
     !owner ||
     effect.taskId !== payload.taskId ||
     effect.target !== payload.attemptId ||
-    owner.result.state !== "open" ||
-    owner.result.currentAttemptId !== owner.attempt.id ||
-    owner.attempt.state !== "submitted" ||
     owner.item.role !== "primary" ||
     owner.item.registeredType !== "repository_snapshot" ||
     owner.item.snapshotProvider !== payload.provider ||
     owner.item.snapshotBranch !== payload.headBranch ||
     owner.item.snapshotHeadSha?.toLowerCase() !== payload.submittedHeadSha ||
     owner.attempt.coordinatorAgentId !== payload.coordinatorAgentId ||
-    owner.state.cycle !== owner.attempt.cycle ||
+    owner.attempt.resultId !== owner.result.id ||
+    owner.attempt.projectId !== payload.projectId ||
+    owner.result.taskId !== payload.taskId ||
+    owner.result.projectId !== payload.projectId ||
+    owner.result.cycle !== owner.attempt.cycle ||
+    owner.item.projectId !== payload.projectId ||
+    owner.item.snapshotSourceTaskId !== payload.taskId ||
     effect.originCycle !== owner.attempt.cycle
   ) {
     return null;
@@ -235,10 +238,28 @@ async function loadCurrentPublishOwners(
   return owner;
 }
 
-async function loadExactPublishOwners(
+/** Current submission ownership lets dispatch eligibility failures reach the Result card. */
+async function loadCurrentPublishOwners(
   tx: AppDbOrTx,
   effect: TaskEffectRow,
   payload: ResultPublishPayload,
+) {
+  const owner = await loadPublishEvidenceOwners(tx, effect, payload);
+  if (
+    owner?.result.state !== "open" ||
+    owner.result.currentAttemptId !== owner.attempt.id ||
+    owner.attempt.state !== "submitted" ||
+    owner.state.cycle !== owner.attempt.cycle
+  )
+    return null;
+  return owner;
+}
+
+async function loadCurrentPublishCheckout(
+  tx: AppDbOrTx,
+  effect: TaskEffectRow,
+  payload: ResultPublishPayload,
+  purpose: "dispatch" | "designation",
 ) {
   const owner = await loadCurrentPublishOwners(tx, effect, payload);
   if (
@@ -257,8 +278,9 @@ async function loadExactPublishOwners(
     if (
       repo?.kind !== "pinned" ||
       owner.item.snapshotSourceTaskId !== payload.taskId ||
-      owner.attempt.validationStanding === "running" ||
-      owner.attempt.validationStanding === "failed" ||
+      (purpose === "dispatch" &&
+        (owner.attempt.validationStanding === "running" ||
+          owner.attempt.validationStanding === "failed")) ||
       owner.result.taskId !== payload.taskId ||
       owner.result.cycle !== owner.state.cycle ||
       owner.item.projectId !== payload.projectId ||
@@ -287,6 +309,14 @@ async function loadExactPublishOwners(
     return null;
   }
   return { ...owner, coordinator: owner.coordinator };
+}
+
+function loadExactPublishOwners(
+  tx: AppDbOrTx,
+  effect: TaskEffectRow,
+  payload: ResultPublishPayload,
+) {
+  return loadCurrentPublishCheckout(tx, effect, payload, "dispatch");
 }
 
 /** Exact publication ownership, read while the caller holds the task and effect locks. */
@@ -1507,6 +1537,22 @@ async function isPublicationRecoverable(db: AppDbOrTx, effect: TaskEffectRow): P
 
 /** Re-read the immutable designation and released source, not a cached view. */
 export async function exactDesignationCurrent(db: AppDbOrTx, input: PublicationViewInput) {
+  return exactDesignation(db, input, "active");
+}
+
+/** Caller already proved a committed member review of this closed task. No dispatch authority. */
+export async function exactDesignationForClosedMemberMerge(
+  db: AppDbOrTx,
+  input: PublicationViewInput,
+) {
+  return exactDesignation(db, input, "settled");
+}
+
+async function exactDesignation(
+  db: AppDbOrTx,
+  input: PublicationViewInput,
+  use: "active" | "settled",
+) {
   const [task] = await db.select().from(tasks).where(eq(tasks.id, input.taskId));
   if (!task?.remoteId) return false;
   const [pub] = await db
@@ -1545,14 +1591,23 @@ export async function exactDesignationCurrent(db: AppDbOrTx, input: PublicationV
     pub.providerPullRequestUrl !== effect.resultPublishProviderPullRequestUrl
   )
     return false;
-  const owner = await loadExactPublishOwners(db, effect, payload);
-  if (!owner) return false;
+  const owner =
+    use === "active"
+      ? await loadCurrentPublishCheckout(db, effect, payload, "designation")
+      : await loadPublishEvidenceOwners(db, effect, payload);
+  if (!owner || (use === "settled" && owner.state.phase !== "closed")) return false;
   const repo = await readTaskPinnedRepository(db, {
     taskId: task.id,
     accountId: owner.project.accountId,
     projectId: task.projectId,
   });
-  if (!repo) return false;
+  if (
+    repo?.repositoryConflictRevision !== null ||
+    repo.gitProvider !== payload.provider ||
+    repo.repoUrl !== payload.repoUrl ||
+    task.baseBranch !== payload.baseBranch
+  )
+    return false;
   if (task.codeTarget)
     return (
       pub.providerPullRequestNumber ===
