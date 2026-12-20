@@ -40,7 +40,8 @@ export async function startForgeProducer(
     name: "Forge producer",
     sample: { request: "repository evidence" },
     config: {
-      title: "Verify producer repository evidence",
+      // The physical branch fence spans accounts sharing the same provider repository ID.
+      title: `Verify ${unique} producer repository evidence`,
       brief: "Real producer repository evidence",
       content: "Implement repository evidence using the authenticated runtime.",
       product: "code",

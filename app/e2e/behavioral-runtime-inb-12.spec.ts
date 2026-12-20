@@ -54,7 +54,7 @@ for (const kind of ["github", "gitlab"] as const) {
         bindAgentPrograms: true,
         scenario: (id, provider) => {
           unique = id;
-          return inboxScenario(id, provider);
+          return inboxScenario(id, provider, kind === "github");
         },
       },
       async (fixture) => {
@@ -429,6 +429,10 @@ for (const kind of ["github", "gitlab"] as const) {
             ).build(),
             tasks.conversation,
           );
+          // Continuations have landed under disabled loops. Physical first
+          // spawn revalidates the live origin subscription before dispatch.
+          for (const loop of [codeLoop, converseLoop])
+            await client.loop.setEnabled.mutate({ loopId: loop.id, enabled: true });
           await inbox.unpause();
           await fixture.waitForGate(commit);
           const observed = await observeAgentCommit(fixture, "coordinator", tasks.code);
@@ -481,7 +485,6 @@ for (const kind of ["github", "gitlab"] as const) {
             ).artifacts.filter((row) => row.type === "commit"),
           ).toEqual([]);
           await test.step("INB-F12-Authority — bot and repository-denied writer cannot activate", async () => {
-            await client.loop.setEnabled.mutate({ loopId: codeLoop.id, enabled: true });
             const before = (await inspect()).tasks.length;
             const bot = await deliver(
               comment("@unc implement forbidden bot activation", 3, writerId, true),

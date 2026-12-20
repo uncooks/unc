@@ -68,7 +68,7 @@ test("SLK-05 A post-merge Canvas conflict is repaired without a second merge", a
       // closure memory review after the close, so teardown waits for it and the
       // post-merge repair retries while the task is still cleaning up.
       const busyGate = fixture.gate("slk-05-busy");
-      await fixture.boot();
+      await fixture.boot({ deferNavigation: true });
       await hooks.ensureRegistered(client, projectId);
       const slack = await connectSlack(fixture, { unique });
       try {

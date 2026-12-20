@@ -180,7 +180,7 @@ export function createForgeOutbound(
       );
       const identity = await postingIdentity(ctx.db, coordinates.authority, client);
       const marker = markerFor(op);
-      if (payload.op !== "post" && payload.op !== "identity_prompt")
+      if (payload.op !== "post" && payload.op !== "result_card" && payload.op !== "identity_prompt")
         return { rejected: true, code: "channel_op_unsupported" };
       const checkpoint: ForgeCheckpoint = {
         coordinates,
@@ -255,7 +255,8 @@ export function createForgeOutbound(
       try {
         // An unsupported remote attempt must never fall back to a scalar sender.
         if (await remoteForgeSendRefusal(ctx.db, destination)) return { unknown: true };
-        if (op.op !== "post" && op.op !== "identity_prompt") return { unknown: true };
+        if (op.op !== "post" && op.op !== "result_card" && op.op !== "identity_prompt")
+          return { unknown: true };
         const parsed = forgeCheckpointSchema.safeParse(ctx.providerCheckpoint);
         if (!parsed.success || parsed.data.commentId) return { unknown: true };
         const coordinates = forgeSendCoordinates(destination);
@@ -324,9 +325,12 @@ export function createForgeOutbound(
   const outbound: ChannelOutboundSpec = {
     externalAdmission: admitExternalOutbox,
     errorCodes: FORGE_OUTBOX_ERROR_CODES,
-    supportedOps: ["post"],
+    supportedOps: ["post", "result_card"],
     postable: true,
-    handlers: { post: confirmExternalOutboxDispatch({ dispatch }) },
+    handlers: {
+      post: confirmExternalOutboxDispatch({ dispatch }),
+      result_card: confirmExternalOutboxDispatch({ dispatch }),
+    },
     reconcile: confirmExternalOutboxReconcile(reconcile),
     prepareSend: createForgeSendPreparer(factory),
     rootRequired: () => false,

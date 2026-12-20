@@ -1,3 +1,4 @@
+import type { BehavioralRuntime } from "./behavioral-runtime";
 import { expect } from "@playwright/test";
 import { createHmac, randomUUID } from "node:crypto";
 import type { JsonObject } from "@/lib/json-value";
@@ -130,7 +131,7 @@ export function pipelineHook(provider: FakeGitLabProvider, iid = 1): GitLabHook 
         status,
         web_url: `${provider.repoUrl}/-/pipelines/${String(pipeline.id)}`,
       },
-      merge_request: { iid, target_branch: mr.target_branch },
+      merge_request: { iid, id: mr.id, target_project_id: 1, target_branch: mr.target_branch },
       builds: pipeline.jobs.map((job) => ({
         id: job.id,
         name: job.name,
@@ -336,4 +337,48 @@ export function createGitLabWebhooks(options: { provider: FakeGitLabProvider; ba
     },
     replay: (delivery: GitLabDelivery) => send(delivery),
   };
+}
+
+export async function connectNativeForgeAutomation(
+  {
+    client,
+    projectId,
+    workflowId,
+  }: Pick<BehavioralRuntime["seeded"], "client" | "projectId" | "workflowId">,
+  runtimeId: string,
+  runAsUserId: string,
+) {
+  const code = await client.workflow.get.query({ projectId, id: workflowId });
+  if (!code) throw new Error("Missing native code workflow");
+  const conversation = await client.workflow.create.mutate({
+    projectId,
+    name: "Native-forge-conversation",
+    coordinatorRoleId: code.coordinatorRoleId,
+    roleIds: [],
+    isCollabWorkflow: true,
+  });
+  const { accountId } = await client.project.get.query({ id: projectId });
+  const project = { accountId, projectId };
+  const remoteId = (await client.projectRemotes.get.query(project)).defaultRemoteId;
+  if (!remoteId) throw new Error("Missing native forge attachment");
+  const ref = { ...project, remoteId };
+  const { status } = await client.projectRemotes.forgeAutomation.query(ref);
+  if (!conversation || !status.authorityVersion)
+    throw new Error("Missing native forge prerequisites");
+  await client.projectRemotes.connectForgeAutomation.mutate({
+    ...ref,
+    expectedEpoch: status.epoch,
+    expectedAuthorityVersion: status.authorityVersion,
+    runtimeId,
+    implementWorkflowId: workflowId,
+    converseWorkflowId: conversation.id,
+    runAsUserId,
+  });
+  const connections = await client.loop.listConnections.query({
+    projectId,
+    authorityKind: "gitlab_repository",
+  });
+  const connection = connections.find((item) => item.key === status.connectionKey);
+  if (!connection) throw new Error("Missing pinned native forge connection");
+  return connection.authorityConfig;
 }

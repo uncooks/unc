@@ -6726,7 +6726,21 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
           (session) =>
             session.runtimeId === input.runtimeId && session.connectionId === connectionId,
         );
-      return { connectionId, ready };
+      // Startup safety and worktree jobs both claim the runtime row needed by hook dispatch.
+      const [runtime] = await ctx.db
+        .select({
+          swept: sql<boolean>`${runtimes.worktreeSweepDueAt} > now()`,
+          safetyReady: sql<boolean>`${runtimes.claimToken} is null and (${runtimes.safetyCheckAt} is null or ${runtimes.safetyCheckAt} > now())`,
+        })
+        .from(runtimes)
+        .where(eq(runtimes.id, input.runtimeId));
+      return {
+        connectionId,
+        ready,
+        hookDispatchReady:
+          runtime?.safetyReady === true &&
+          (process.env.WORKTREE_SWEEP_DISABLED === "true" || runtime.swept),
+      };
     }),
 
   /** The hosting layer's quiet-runtime sleep, for a runtime the caller may use in the project. */

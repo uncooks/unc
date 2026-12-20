@@ -387,7 +387,10 @@ export async function prepareMailAuthority(
     const candidate = original.candidates.find(
       (c) => c.revisionId === basis.revisionId && c.subscriptionId === basis.subscriptionId,
     );
+    // A continuation can share a revision with a disabled discovery
+    // candidate. checkMailOwner locks and verifies its exact claim instead.
     if (
+      !basis.claim &&
       candidate &&
       "refused" in (await checkFrozenForgeCandidateRoute(tx, source, candidate, true))
     )

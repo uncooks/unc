@@ -1,4 +1,7 @@
-import { stagedPrompt } from "../outbound/forge-lane";
+import { readResultAudienceContext, resultAudienceAllowed } from "../outbound/result-audience";
+import { lockDisclosureGrant } from "../outbound/disclosure-grants";
+import { resultAttempts } from "@/server/db/schema";
+import { forgeReplyOperation, stagedPrompt } from "../outbound/forge-lane";
 import { authorizePrompt, promptMessage } from "./prompt";
 import { forgePromptCoordinatesSchema } from "./contracts";
 import { forgeIdentityPrompts } from "@/server/db/schema";
@@ -26,14 +29,13 @@ export async function lockReplyOwner(tx: Tx, row: OutboxRow) {
     !row.projectId ||
     !row.taskId ||
     !row.channelId ||
-    row.actor?.kind !== "agent" ||
-    row.op !== "post" ||
+    !forgeReplyOperation(row) ||
     row.destination.provider !== c.authority.provider ||
     !(await lockReplyAttachments(tx, c))
   )
     return false;
   const [task] = await tx
-    .select({ id: tasks.id })
+    .select({ id: tasks.id, integrationOriginChannelKey: tasks.integrationOriginChannelKey })
     .from(tasks)
     .where(and(eq(tasks.id, row.taskId), eq(tasks.projectId, row.projectId)))
     .for(TASK_ROW_LOCK);
@@ -51,6 +53,36 @@ export async function lockReplyOwner(tx: Tx, row: OutboxRow) {
     channel.bindingRevision !== row.bindingRevision
   )
     return false;
+  if (row.op === "result_card") {
+    if (row.disclosureGrantId && row.disclosureGeneration !== null) {
+      const grant = await lockDisclosureGrant(
+        tx,
+        { grantId: row.disclosureGrantId, generation: row.disclosureGeneration },
+        task.id,
+      );
+      if (
+        !channel.result ||
+        channel.privacy !== "public" ||
+        channel.side ||
+        channel.kind !== "pr_comment" ||
+        grant.purpose !== "result" ||
+        grant.target.kind !== "result_attempt" ||
+        !("op" in row.payload) ||
+        row.payload.op !== "result_card" ||
+        row.payload.attemptId !== grant.target.id ||
+        row.payload.text !== grant.consentSnapshot?.resultSummary
+      )
+        return false;
+      const [attempt] = await tx
+        .select({ number: resultAttempts.attemptNumber })
+        .from(resultAttempts)
+        .where(and(eq(resultAttempts.taskId, task.id), eq(resultAttempts.id, grant.target.id)));
+      if (!attempt || String(attempt.number) !== grant.target.revision) return false;
+    } else if (
+      !resultAudienceAllowed(await readResultAudienceContext(tx, task, [channel]), channel)
+    )
+      return false;
+  }
   await assertDisclosureSend(tx, row);
   return true;
 }
@@ -138,7 +170,7 @@ export async function checkReplyFrame(
       op.type === "postComment" &&
       sending &&
       "op" in row.payload &&
-      row.payload.op === "post" &&
+      (row.payload.op === "post" || row.payload.op === "result_card") &&
       op.body === `${row.payload.text}\n\n${cp.marker}`
     )
       return;

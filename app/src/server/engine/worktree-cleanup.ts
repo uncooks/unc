@@ -1353,12 +1353,23 @@ export async function cleanupTaskWorktreeEffect(
   }
   if (removeWorktree) {
     await input.beforeCleanup?.();
+    // Recycle confirmation advances the DB fence without spawning a new
+    // checkout. The runtime still owns the stopped validator generation.
+    const stoppedGeneration = input.executionGeneration - 1;
+    const recycled =
+      repository !== null &&
+      stoppedGeneration >= 0 &&
+      agent.state === "unknown" &&
+      agent.validatorRecycleToken ===
+        `validator:${String(input.agentId)}:recycle:${String(stoppedGeneration)}` &&
+      agent.validatorRecycleStopConfirmedAt !== null &&
+      (!agent.lastSpawnAt || agent.lastSpawnAt <= agent.validatorRecycleStopConfirmedAt);
     try {
       await sendRuntimeCommand(
         input.runtimeId ?? "",
         removeWorktreeCommand(repository ?? undefined, input.worktreePath, {
           agentId: String(input.agentId),
-          executionGeneration: input.executionGeneration,
+          executionGeneration: recycled ? stoppedGeneration : input.executionGeneration,
           spawnIncarnationId: input.spawnIncarnationId,
         }),
         undefined,

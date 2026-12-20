@@ -613,12 +613,17 @@ async function freezeRecipients(
   // for verification, even if a different request matches the SHA.
   const mr = Boolean(ci?.mergeRequestIid) || Boolean(ci && gitlabMr);
   const fallback = ci && !mr && target.provider === "gitlab" && !ci.sourceSha && !known.length;
-  const byRequest = (sha: SQL, number: SQL, branch: SQL, id: SQL) => {
+  const byRequest = (sha: SQL, number: SQL, branch: SQL, id: SQL, taskId: SQL) => {
     if (!ci)
       return (
         or(
           numbers.size ? sql`${number} in ${[...numbers]}` : undefined,
-          branches.size ? sql`${branch} in ${[...branches]}` : undefined,
+          branches.size
+            ? sql`(${branch} in ${[...branches]} or exists (
+            select 1 from tasks base_owner where base_owner.id=${taskId}
+            and base_owner.remote_id=${target.remoteId} and base_owner.base_branch in ${[...branches]}
+          ))`
+            : undefined,
         ) ?? sql`false`
       );
     if (mr)
@@ -649,13 +654,13 @@ async function freezeRecipients(
       select a.task_id,lower(a.ref_data->>'headSha') sha from artifacts a
       join task_states ts on ts.task_id=a.task_id and ${livePhaseSql}
       where a.project_id=${target.projectId} and a.type='pr' and a.pr_number>0
-        and ${byRequest(sql`lower(a.ref_data->>'headSha')`, sql`a.pr_number`, sql`a.ref_data->>'headBranch'`, sql`a.ref_data->>'providerId'`)}
+        and ${byRequest(sql`lower(a.ref_data->>'headSha')`, sql`a.pr_number`, sql`a.ref_data->>'headBranch'`, sql`a.ref_data->>'providerId'`, sql`a.task_id`)}
       union all
       select p.task_id,p.submitted_head_sha from task_results r
       join task_states ts on ts.task_id=r.task_id and ${livePhaseSql}
       join result_attempt_publications p on p.attempt_id=r.current_attempt_id and p.task_id=r.task_id
       where r.state='open' and p.project_id=${target.projectId}
-        and ${byRequest(sql`p.submitted_head_sha`, sql`p.provider_pull_request_number`, sql`p.head_branch`, sql`p.provider_pull_request_id`)}
+        and ${byRequest(sql`p.submitted_head_sha`, sql`p.provider_pull_request_number`, sql`p.head_branch`, sql`p.provider_pull_request_id`, sql`p.task_id`)}
       union all
       select g.task_id,lower(g.head_sha) from git_push_requests g join agents ag on ag.task_id=g.task_id
       and ag.wire_name='coordinator' and ag.branch_name=g.branch and ag.id=g.coordinator_agent_id
@@ -708,7 +713,7 @@ async function freezeRecipients(
       return target.provider === "gitlab" && !ci.sourceSha;
     };
     const requests = requestsFor(owner, sha, task.base).filter((r) =>
-      ci ? matchesCi(r) : numbers.has(r.number) || branches.has(r.branch),
+      ci ? matchesCi(r) : numbers.has(r.number) || branches.has(r.branch) || branches.has(r.base),
     );
     // Preserve CI-only owners even when a missing URL or branch precludes a poll.
     const ciArtifacts = owner.prs.flatMap((a) => {

@@ -1,3 +1,4 @@
+import { verifiedReply } from "../forge/reply-authority";
 import { remoteCoordinates } from "./forge-lane";
 import { clearChannelContext } from "../routing/channel-context";
 import { notifyTaskChannelLifecycle } from "../routing/registry";
@@ -236,7 +237,6 @@ export async function automaticDeliveryChannels(
   channels: (typeof taskChannels.$inferSelect)[],
   resultAudience = false,
 ): Promise<(typeof taskChannels.$inferSelect)[]> {
-  channels = channels.filter((channel) => !remoteCoordinates(channel.coordinates));
   if (channels.length === 0) return channels;
   const [record] = await tx
     .select({ task: tasks, accountId: projects.accountId })
@@ -248,6 +248,11 @@ export async function automaticDeliveryChannels(
     ? task?.integrationOriginChannelKey
     : task?.automaticResultChannelKey;
   if (!record || !task) return [];
+  channels = channels.filter(
+    (channel) =>
+      !remoteCoordinates(channel.coordinates) ||
+      (resultAudience && !!verifiedReply(channel, record.accountId, task.projectId)),
+  );
   if (!resultAudience && !originKey) return channels;
   const audience = resultAudience ? await readResultAudienceContext(tx, task, channels) : null;
   const allowed: (typeof taskChannels.$inferSelect)[] = [];

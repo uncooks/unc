@@ -382,6 +382,25 @@ export async function hasCurrentResultPublicationOwner(
 class PublicationLeaseLostError extends Error {}
 class PublicationOwnerStaleError extends Error {}
 
+// A retry or memory re-verification can start after this attempt has
+// already armed its unique publication. Keep the same effect until release.
+async function requireDispatchOwner(
+  tx: AppDbOrTx,
+  effect: TaskEffectRow,
+  payload: ResultPublishPayload,
+) {
+  const owner = await loadExactPublishOwners(tx, effect, payload);
+  if (owner) return owner;
+  if (
+    (await loadCurrentPublishCheckout(tx, effect, payload, "designation"))?.attempt
+      .validationStanding === "running"
+  )
+    throw new PublicationValidationPending();
+  throw new PublicationOwnerStaleError("Result publication owner is stale");
+}
+
+class PublicationValidationPending extends Error {}
+
 /** Provider create evidence survives stage checkpoints and effect re-arming. */
 function hasCreateEvidence(effect: TaskEffectRow): boolean {
   return (
@@ -403,8 +422,7 @@ async function checkPublishFence(db: AppDb, effect: TaskEffectRow, payload: Resu
       leaseToken: effect.leaseToken ?? "",
     });
     if (lease.outcome === "lost_lease") throw new PublicationLeaseLostError();
-    const owner = await loadExactPublishOwners(tx, lease.effect, payload);
-    if (!owner) throw new PublicationOwnerStaleError("Result publication owner is stale");
+    const owner = await requireDispatchOwner(tx, lease.effect, payload);
     return { ...owner, effect: lease.effect };
   });
 }
@@ -1151,9 +1169,7 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
             leaseToken: effect.leaseToken ?? "",
           });
           if (lease.outcome === "lost_lease") throw new PublicationLeaseLostError();
-          if (!(await loadExactPublishOwners(tx, lease.effect, payload))) {
-            throw new PublicationOwnerStaleError("Result publication owner is stale");
-          }
+          await requireDispatchOwner(tx, lease.effect, payload);
           if (
             fence.task.remoteId &&
             fence.task.kind === "goal" &&
@@ -1409,6 +1425,10 @@ async function handleResultPublishEffectInner(db: AppDb, claimed: TaskEffectRow)
         ? ({ outcome: "contention_deferred", site } as const)
         : ({ outcome: "lost_lease" } as const);
     }
+    if (error instanceof PublicationValidationPending)
+      return {
+        outcome: await deferPublication(db, effect, "waiting for Result validation"),
+      } as const;
     if (error instanceof PublicationOwnerStaleError) {
       console.warn("[publication] stale owner", {
         effectId: effect.id,
@@ -2125,6 +2145,7 @@ export async function retryResultPublication(
 
 registerRuntimePolicyError("PublicationLeaseLostError", PublicationLeaseLostError.prototype);
 registerRuntimePolicyError("PublicationOwnerStaleError", PublicationOwnerStaleError.prototype);
+registerRuntimePolicyError("PublicationValidationPending", PublicationValidationPending.prototype);
 const publicationOwnerPolicy = defineDispatchOwnerPolicy(
   "publication-owner",
   z.object({
@@ -2135,8 +2156,7 @@ const publicationOwnerPolicy = defineDispatchOwnerPolicy(
   async (tx, { id, leaseToken, payload }) => {
     const lease = await lockActiveEffectLeaseForCommit(tx as Tx, { id, leaseToken });
     if (lease.outcome === "lost_lease") throw new PublicationLeaseLostError();
-    if (!(await loadExactPublishOwners(tx, lease.effect, payload)))
-      throw new PublicationOwnerStaleError("Result publication owner is stale");
+    await requireDispatchOwner(tx, lease.effect, payload);
   },
 );
 

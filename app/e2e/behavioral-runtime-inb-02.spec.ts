@@ -27,7 +27,7 @@ import {
 import { sendBehavioralChat } from "./helpers/behavioral-dormancy";
 import { behavioralScenario, withBehavioralRuntime } from "./helpers/behavioral-runtime";
 import { behavioralState, worktreeHead } from "./helpers/behavioral-state";
-import { createGitLabWebhooks } from "./helpers/gitlab-webhooks";
+import { connectNativeForgeAutomation, createGitLabWebhooks } from "./helpers/gitlab-webhooks";
 
 const BRANCH = "release/inb-f02";
 const TITLE = "Release audited invoice totals";
@@ -292,12 +292,24 @@ for (const externalMove of [false, true]) {
               await fixture.release(commit);
               await expect
                 .poll(
-                  async () =>
-                    (await turns()).some(
+                  async () => {
+                    const posted = (await turns()).some(
                       (turn) =>
                         turn.toolCalls.filter((call) => call.name === "post_to_channel").length ===
                         2,
-                    ),
+                    );
+                    if (!posted || externalMove) return posted;
+                    // Both reports must land before the CI delivery takes the account fence.
+                    const { outbox } = await client.e2e.inspectForge.query({ projectId });
+                    return (
+                      outbox.filter(
+                        (row) =>
+                          row.taskId === task.id &&
+                          row.status === "sent" &&
+                          (row.op === "post" || row.op === "create_root"),
+                      ).length === 2
+                    );
+                  },
                   { timeout: 40000 },
                 )
                 .toBe(true);
@@ -322,7 +334,13 @@ for (const externalMove of [false, true]) {
                 id: 201,
                 jobs: [{ id: 2001, name: "release-scan", status: "failed", trace: LOG }],
               });
-              const pipeline = hooks.pipelineHook();
+              // Before the Result designates the MR, CI belongs to the branch push.
+              const branchPipeline = () => {
+                const hook = hooks.pipelineHook();
+                delete hook.body.merge_request;
+                return hook;
+              };
+              const pipeline = branchPipeline();
               // This untrusted payload URL is evidence only; the provider's job read owns the log.
               obj(pipeline.body.object_attributes).web_url =
                 "https://example.invalid/never-fetch-this-log";
@@ -367,7 +385,7 @@ for (const externalMove of [false, true]) {
                 id: 202,
                 jobs: [{ id: 2002, name: "release-scan", status: "success" }],
               });
-              await hooks.deliver(hooks.pipelineHook());
+              await hooks.deliver(branchPipeline());
               await expect
                 .poll(
                   async () => {
@@ -611,6 +629,13 @@ test.describe("INB-F14 forge browsing and manual channels", () => {
           ).build(),
         );
         await fixture.boot();
+        await createGitLabWebhooks({
+          provider,
+          baseURL: info.project.use.baseURL ?? "",
+        }).ensureRegistered(client, fixture.seeded.projectId);
+        const actor = await client.user.getSelf.query();
+        if (!actor) throw new Error("Missing Forge user");
+        await connectNativeForgeAutomation(fixture.seeded, fixture.runtimeId, actor.id);
         await fixture.go();
         const turns = () => readAgentTurns(fixture.fakeAgentDir, fixture.branch("coordinator"));
         const calls = async (name: string) =>

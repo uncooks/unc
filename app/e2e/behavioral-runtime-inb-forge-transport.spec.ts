@@ -22,16 +22,25 @@ test.describe("Forge real-runtime producer fences", () => {
   ] as const) {
     test(`github: real producer ${mode}`, async ({ page, request }, info) => {
       let unique = "";
+      const report = Promise.withResolvers<string>();
+      const resume = Promise.withResolvers<undefined>();
       await withBehavioralRuntime(
         page,
         info,
         {
           fakeGitLab: true,
           providerBridge: true,
+          beforePushReport:
+            mode === "frozen push identity"
+              ? (id) => {
+                  report.resolve(id);
+                  return resume.promise;
+                }
+              : undefined,
           bindAgentPrograms: true,
           scenario: (id, provider) => {
             unique = id;
-            return inboxScenario(id, provider);
+            return inboxScenario(id, provider, true);
           },
         },
         async (runtime) => {
@@ -82,7 +91,16 @@ test.describe("Forge real-runtime producer fences", () => {
                   branch,
                   credentialPrincipal: before.credentialPrincipal,
                 });
-                held.release();
+                // A default edit does not displace a pinned checkout. The real
+                // runtime serializes StopAgent behind Git, so hold only this
+                // push's report across retirement of its sending generation.
+                try {
+                  held.release();
+                  expect(await report.promise).toBe(before.id);
+                  await inbox.client.task.resetConversation.mutate(state.owner);
+                } finally {
+                  resume.resolve(undefined);
+                }
                 await expect
                   .poll(() => provider.branchHead(branch), { timeout: 90000 })
                   .toBe(observed.sha);
@@ -161,6 +179,7 @@ test.describe("Forge real-runtime producer fences", () => {
                       await inbox.client.e2e.runForgeRouting.mutate({
                         projectId: inbox.projectId,
                         ciRecoveryOnly: true,
+                        pendingHead: observed.sha,
                       });
                       return (await prArtifact())?.refData.ci_tests;
                     },
@@ -376,13 +395,23 @@ test.describe("Forge real-runtime producer fences", () => {
                   const before = forge.rest.comments.filter((row) =>
                     row.body.includes(PRODUCER_SUMMARY),
                   ).length;
-                  const share = () =>
+                  const share = (probe?: "unbound" | "system" | "revoked") =>
                     inbox.client.e2e.shareForgeResult.mutate({
                       projectId: inbox.projectId,
                       taskId: task.id,
                       sourceId: source.id,
                       destinationId: destination.id,
+                      probe,
                     });
+                  for (const probe of ["unbound", "system", "revoked"] as const) {
+                    await expect(share(probe)).rejects.toMatchObject({
+                      message: probe === "revoked" ? "disclosure_revoked" : "unsupported_op",
+                      data: { code: "PRECONDITION_FAILED" },
+                    });
+                  }
+                  expect(
+                    forge.rest.comments.filter((row) => row.body.includes(PRODUCER_SUMMARY)),
+                  ).toHaveLength(before);
                   const sent = await share();
                   await expect
                     .poll(

@@ -435,6 +435,10 @@ export async function startForgeRest(provider: "github" | "gitlab", repoPath: st
     requests,
     comments,
     boundOperations,
+    hasBranch(branch: string) {
+      if (!branchHeadReader) throw new Error("Missing Git backing");
+      return branchHeadReader(branch) !== null;
+    },
     setBranchHeadReader(read: (branch: string) => string | null) {
       branchHeadReader = read;
     },
@@ -573,6 +577,16 @@ export function forgeRuntimeResults(rest: ForgeRest): FakeProviderOpResults {
         repoId: scalar((await request(base)).id),
       },
     }),
+    checkStartBranch: async ({ op }) => {
+      if (!(await identity(op.expectedRepositoryId))) return mismatch;
+      return {
+        ok: true,
+        value: {
+          signing: { ok: true, value: { requiresSignedCommits: null } },
+          existence: { ok: true, value: { exists: rest.hasBranch(op.branch) } },
+        },
+      };
+    },
     checkUserPushAccess: () => ({ ok: true, value: { allowed: true } }),
     branch_rules: () => ({ ok: true, value: { requiresSignedCommits: null } }),
     checkBranch: () => ({ ok: true, value: { exists: true } }),
@@ -913,7 +927,7 @@ export async function connectForge<T extends ForgeExecutionRuntime | undefined =
     (!input.separateProviderRuntime ? input.executionRuntime : undefined) ??
     (ownedRuntime = await connectFakeRuntime(client, origin, {
       ackCommands: true,
-      capabilities: [],
+      capabilities: input.separateProviderRuntime ? ["repository-bound-reads-v1"] : [],
       results: {
         ProviderOp: forgeRuntimeResults(rest),
         InspectGitMergeability: (command) => ({
@@ -935,6 +949,7 @@ export async function connectForge<T extends ForgeExecutionRuntime | undefined =
     input.executionRuntime.providerBridge.bindRepository(
       rest.repoUrl,
       input.executionRuntime.backingRepoUrl,
+      rest.origin,
     );
   }
   const installationId = Math.floor(Math.random() * 1_000_000_000) + 1;
@@ -947,6 +962,7 @@ export async function connectForge<T extends ForgeExecutionRuntime | undefined =
       runtimeId: input.executionRuntime?.runtimeId ?? runtime.runtimeId,
       provider: input.provider,
       auth: input.auth,
+      linkedGithubPush: input.provider === "github" && input.executionRuntime ? true : undefined,
       installationId,
       fixtureOrigin: rest.origin,
       repoPath,

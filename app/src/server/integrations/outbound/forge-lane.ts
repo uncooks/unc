@@ -17,6 +17,42 @@ export function stagedOperation(op: OutboxRow) {
     remoteCoordinates(op.destination.coordinates)
   );
 }
+/** Only lifecycle snapshots and exact disclosure shares are system replies. */
+export function forgeReplyOperation(row: OutboxRow) {
+  if (row.op === "post") return row.actor?.kind === "agent";
+  const p = row.payload;
+  if (
+    row.subjectKind !== "task_channel" ||
+    !row.taskId ||
+    !row.channelId ||
+    row.op !== "result_card" ||
+    row.actor?.kind !== "system" ||
+    !("op" in p) ||
+    p.op !== "result_card" ||
+    p.notice ||
+    p.automaticResult
+  )
+    return false;
+  if (p.phase === "review") {
+    return (
+      row.laneRole === null &&
+      row.lifecycleSeq === null &&
+      !!row.disclosureGrantId &&
+      row.disclosureGeneration !== null &&
+      row.idempotencyKey === `result-disclosure:${row.disclosureGrantId}:${row.channelId}`
+    );
+  }
+  return (
+    !row.disclosureGrantId &&
+    row.disclosureGeneration === null &&
+    row.laneRole === "terminal" &&
+    row.lifecycleSeq !== null &&
+    p.result.status === "completed" &&
+    p.result.summary === p.text &&
+    row.idempotencyKey.startsWith(`result:${row.taskId}:`) &&
+    row.idempotencyKey.endsWith(`:${row.channelId}`)
+  );
+}
 export function stagedPrompt(op: OutboxRow) {
   return (
     stagedOperation(op) &&
@@ -39,7 +75,11 @@ export const unresolvedRemoteSendSql = sql`(${remote} and ${journal.status} in (
 export function outboundLaneSql(staged: boolean) {
   return staged
     ? sql`(${remote} and ((${journal.op}='post' and ${journal.actor}->>'kind'='agent' and ${journal.channelId} is not null and ${journal.taskId} is not null) or
- (${journal.op}='identity_prompt' and ${journal.subjectKind}='connection_user' and ${journal.actor}->>'kind'='system' and ${journal.identityHoldId} is not null and ${journal.taskId} is null and ${journal.channelId} is null and ${journal.projectId} is null and ${journal.deliveryId} is null)))`
+ (${journal.op}='result_card' and ${journal.actor}->>'kind'='system' and ${journal.subjectKind}='task_channel'
+    and ${journal.taskId} is not null and ${journal.channelId} is not null and (
+      (${journal.laneRole}='terminal' and ${journal.lifecycleSeq} is not null and ${journal.disclosureGrantId} is null)
+      or (${journal.payload}->>'phase'='review' and ${journal.disclosureGrantId} is not null and ${journal.disclosureGeneration} is not null))) or
+ (${journal.op}='identity_prompt'  and ${journal.subjectKind}='connection_user' and ${journal.actor}->>'kind'='system' and ${journal.identityHoldId} is not null and ${journal.taskId} is null and ${journal.channelId} is null and ${journal.projectId} is null and ${journal.deliveryId} is null)))`
     : sql`not ${forge}`;
 }
 

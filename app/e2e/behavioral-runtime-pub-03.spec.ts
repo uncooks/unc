@@ -110,6 +110,41 @@ for (const trigger of ["refusal", "base-push"] as const) {
               designation: { submittedHeadSha: initial.sha, pullRequestNumber: 1 },
             });
           const mainBefore = required(provider.branchHead("main"), "Initial main SHA");
+          const pushes = async () =>
+            (await fixture.seeded.client.e2e.inspectPinnedPublication.query(state.owner)).pushes;
+          const settledPushIds = async () => {
+            const facts = await pushes();
+            return facts.length && facts.every((f) => f.completion === "handed_off")
+              ? facts.map((f) => f.id)
+              : null;
+          };
+          const expectRecheck = async (before: number, count: number) => {
+            await expect
+              .poll(() => provider.requests.slice(before), { timeout: 120_000 })
+              .toContainEqual(
+                expect.objectContaining({
+                  method: "GET",
+                  path: expect.stringMatching(MERGEABILITY_PATH),
+                  status: 200,
+                }),
+              );
+            expect(await pushes()).toMatchObject(
+              Array.from({ length: count }, () => ({
+                completion: "handed_off",
+                requests: [
+                  {
+                    taskId: fixture.task.id,
+                    number: 1,
+                    requestId: String(provider.mergeRequest(1).id),
+                    sha: initial.sha,
+                    branch: fixture.branch("coordinator"),
+                    base: "main",
+                    repoId: "1",
+                  },
+                ],
+              })),
+            );
+          };
           if (trigger === "refusal") {
             // Keep automatic observations clean until the browser command owns the refusal.
             provider.setMergeability(1, {
@@ -216,7 +251,9 @@ for (const trigger of ["refusal", "base-push"] as const) {
               detailedMergeStatus: "conflict",
             });
             await test.step(`${caseId}-Automatic-Conflict`, async () => {
+              const start = provider.requests.length;
               await hooks.deliver(hooks.pushHook({ before: mainBefore, after: drifted }));
+              await expectRecheck(start, 1);
               await observer.waitForPrompt("coordinator", CONFLICT_NOTICE);
               await fixture.waitForGate(repair);
               await state.waitForPhase("execute");
@@ -234,20 +271,6 @@ for (const trigger of ["refusal", "base-push"] as const) {
           await test.step(`${caseId}-Main-Drift-Replay`, async () => {
             let before = mainBefore;
             if (trigger === "base-push") {
-              const settledPushIds = async () => {
-                const receipts = await fixture.seeded.client.e2e.inspectForgeStateReceipts.query({
-                  projectId: fixture.seeded.projectId,
-                  event: "Push Hook",
-                });
-                // Include pending receipts so a new occurrence cannot look like a deduplicated replay.
-                return receipts.length > 0 &&
-                  receipts.every(
-                    (receipt) =>
-                      receipt.decision === "action" && receipt.reason === "state_fact_recorded",
-                  )
-                  ? receipts.map((receipt) => receipt.id)
-                  : null;
-              };
               await expect.poll(settledPushIds, { timeout: 120_000 }).not.toBeNull();
               const pushIds = required(await settledPushIds(), "Settled main push occurrences");
               const episode = (await state.artifacts()).artifacts.find(
@@ -271,16 +294,7 @@ for (const trigger of ["refusal", "base-push"] as const) {
             }
             const requestsBeforePush = provider.requests.length;
             const delivery = await hooks.deliver(hooks.pushHook({ before, after: drifted }));
-            // Prior conflict state is not evidence that this delivery's sibling scan ran.
-            await expect
-              .poll(() => provider.requests.slice(requestsBeforePush), { timeout: 120_000 })
-              .toContainEqual(
-                expect.objectContaining({
-                  method: "GET",
-                  path: expect.stringMatching(MERGEABILITY_PATH),
-                  status: 200,
-                }),
-              );
+            await expectRecheck(requestsBeforePush, trigger === "base-push" ? 2 : 1);
             const notice = await observer.waitForPrompt("coordinator", CONFLICT_NOTICE);
             expect(notice.promptText).toContain(
               "The latest `origin/main` has already been fetched into your worktree.",

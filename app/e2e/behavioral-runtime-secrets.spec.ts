@@ -104,8 +104,10 @@ test("SEC-01: Git and environment credentials stay out of downloaded sessions", 
         ).build(),
       );
       await test.step("SEC-01-Connect-Repository", async () => {
+        provider.setMemberAccessLevel("1", 40);
         await fixture.boot({
           afterConnect: async (runtimeId) => {
+            await fixture.navigate();
             await attachRepositoryWithToken(
               page,
               fixture.seeded.projectId,

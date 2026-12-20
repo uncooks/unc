@@ -48,7 +48,7 @@ test("INB-F07 Ordinary publication leaves its PR unattached until addressed, ret
       bindAgentPrograms: true,
       scenario: (id, provider) => {
         unique = id;
-        return inboxScenario(id, provider);
+        return inboxScenario(id, provider, true);
       },
     },
     async (fixture) => {
@@ -162,7 +162,6 @@ test("INB-F07 Ordinary publication leaves its PR unattached until addressed, ret
           await forge.route();
           const own = await forge.inspect();
           expect(own.tasks).toHaveLength(1);
-          expect(own.deliveries.some((row) => row.reason === "self_activity")).toBe(true);
           expect(
             (await forge.inspect()).channels.filter((row) => row.provider === "github"),
           ).toEqual([]);
@@ -195,7 +194,23 @@ test("INB-F07 Ordinary publication leaves its PR unattached until addressed, ret
             .toBe(1);
           const view = await forge.inspect();
           expect(view.tasks).toHaveLength(1);
-          expect(view.channels.filter((row) => row.provider === "github")).toHaveLength(1);
+          // route() wakes workers; the addressed delivery follows the push and PR echo.
+          const echo = view.inbox.find(
+            (row) => row.eventType === "github.push" && obj(row.payload).headSha === observed.sha,
+          );
+          expect(echo).toBeDefined();
+          expect(view.deliveries.find((row) => row.inboxId === echo?.id)).toMatchObject({
+            reason: "self_activity",
+            decision: "ignored",
+          });
+          expect(view.channels.filter((row) => row.provider === "github")).toEqual([
+            expect.objectContaining({
+              kind: "pr_comment",
+              targetNumber: 1,
+              status: "active",
+              result: true,
+            }),
+          ]);
           const followed = view.deliveries.find(
             (row) => row.taskId === task.id && row.decision === "followup",
           );
@@ -207,10 +222,18 @@ test("INB-F07 Ordinary publication leaves its PR unattached until addressed, ret
           ).toBe(true);
           await expect
             .poll(
-              () =>
-                forge.rest.comments.some((row) =>
-                  row.body.includes("Audit PR belongs to this task."),
-                ),
+              async () => {
+                // Finish the initial head observation before disconnecting
+                // the only reader for the offline-reply exercise.
+                const ci = (await forge.inspect()).ci.find((row) => row.headSha === observed.sha);
+                return (
+                  ci?.lastOutcome === "passed" &&
+                  ci.coveredDemandRevision === ci.demandRevision &&
+                  forge.rest.comments.some((row) =>
+                    row.body.includes("Audit PR belongs to this task."),
+                  )
+                );
+              },
               { timeout: 40000 },
             )
             .toBe(true);

@@ -89,30 +89,86 @@ test("PUB-02 A lost create response, then a merge on GitLab", async ({ page }, i
         ).build(),
       );
       try {
-        await fixture.boot();
-        await hooks.ensureRegistered(fixture.seeded.client, fixture.seeded.projectId);
+        await fixture.boot({
+          afterConnect: async () => {
+            await hooks.ensureRegistered(fixture.seeded.client, fixture.seeded.projectId);
+          },
+        });
         provider.dropNextCreateResponse();
         await fixture.go();
         const commit = await releaseObservedCommit(fixture, commitGate);
         const result = required(await state.waitForAttempts(1), "Submitted Result");
         const attempt = required(result.attempts[0], "Submitted attempt");
         let publicationEffectId = "";
+        const journal = async () =>
+          (await fixture.seeded.client.e2e.inspectPinnedPublication.query(state.owner)).operations;
+        let operationId = "";
 
         await test.step("PUB-02-Create-Outcome-Unknown", async () => {
           await expect.poll(() => mrPosts().length, { timeout: 120_000 }).toBe(1);
           expect(mrPosts()[0]).toMatchObject({ status: 0, fault: "drop-create-response" });
           expect(provider.mergeRequestState(1)).toBe("opened");
-          await expect
-            .poll(async () => (await publicationEffects())[0], { timeout: 120_000 })
-            .toMatchObject({ resultPublishStage: "ambiguous_reconciliation" });
-          publicationEffectId = required((await publicationEffects())[0], "Publish effect").id;
+          const effect = required((await publicationEffects())[0], "Publish effect");
+          expect(effect.target).toBe(attempt.id);
+          publicationEffectId = effect.id;
           // A hidden reconciliation lookup bounds the no-second-create assertion.
           await expect
             .poll(
-              () => provider.faultRequests.some((request) => request.fault === "hidden-mr-status"),
+              () =>
+                provider.faultRequests.some((request) => {
+                  if (
+                    request.fault !== "hidden-mr-status" ||
+                    request.method !== "GET" ||
+                    request.status !== 200
+                  )
+                    return false;
+                  const params = new URL(request.path, provider.repoUrl).searchParams;
+                  return (
+                    params.get("source_branch") === fixture.branch("coordinator") &&
+                    params.get("per_page") === "25" &&
+                    params.get("page") === "1" &&
+                    params.get("order_by") === "created_at" &&
+                    params.get("sort") === "desc"
+                  );
+                }),
               { timeout: 120_000 },
             )
             .toBe(true);
+          const operations = await journal();
+          expect(operations).toHaveLength(1);
+          const op = required(operations[0], "Pinned create");
+          operationId = op.id;
+          const { pushes } = await fixture.seeded.client.e2e.inspectForge.query({
+            projectId: state.owner.projectId,
+          });
+          const landing = required(
+            pushes.find(
+              (row) =>
+                row.taskId === fixture.task.id &&
+                row.headSha === commit.sha &&
+                row.state === "succeeded",
+            ),
+            "Result landing",
+          );
+          expect(op).toMatchObject({
+            key: `pinned-pr-v1:possible:${operationId}`,
+            sha: commit.sha,
+            repoId: "1",
+            evidence: {
+              firstPushId: landing.id,
+              projectId: state.owner.projectId,
+              cycle: 1,
+              repoUrl: provider.repoUrl,
+              headBranch: fixture.branch("coordinator"),
+              baseBranch: "main",
+            },
+          });
+          expect(op.evidence?.knownUnsent).not.toBe(true);
+          expect(op.evidence?.request).toBeUndefined();
+          expect(op.evidence?.completedAt).toBeUndefined();
+          expect(mrPosts()[0]?.body).toMatchObject({
+            description: expect.stringMatching(`^<!-- unc:pr:${operationId} -->`),
+          });
           expect(
             (await state.results()).currentResult?.attempts[0]?.publication.designation,
           ).toBeNull();
@@ -148,6 +204,15 @@ test("PUB-02 A lost create response, then a merge on GitLab", async ({ page }, i
               pullRequestNumber: 1,
             },
           });
+          expect(await journal()).toMatchObject([
+            {
+              id: operationId,
+              evidence: {
+                completedAt: expect.any(String),
+                request: { number: 1, id: String(provider.mergeRequest(1).id), url: mrUrl },
+              },
+            },
+          ]);
           expect(provider.branchHead(fixture.branch("coordinator"))).toBe(commit.sha);
           await publicationEffects(false);
           expect(mrPosts()).toHaveLength(1);
