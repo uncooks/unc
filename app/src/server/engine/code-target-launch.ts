@@ -87,13 +87,12 @@ export function assertCodeTargetRepository(
       `Code target ${targetRepo} needs a writable checkout; the agent's checkout is read-only`,
     );
   const checkout = executionGitRepository(target.snapshot);
-  const selected = target.pinnedRepository;
-  const route = selected;
+  const route = target.pinnedRepository;
   if (
     !checkout ||
     !route ||
     target.snapshot.projectId !== target.project.id ||
-    (selected && !pinnedRepositoryMatchesSnapshot(selected, target.snapshot))
+    !pinnedRepositoryMatchesSnapshot(route, target.snapshot)
   ) {
     throw new CodeTargetRepositoryMismatchError(
       `Code target ${targetRepo} requires a verified writable checkout of the selected repository`,
