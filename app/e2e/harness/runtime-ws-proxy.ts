@@ -1,4 +1,5 @@
 import { createServer, createConnection, type Socket } from "node:net";
+import type { CommandAckMessage } from "@/server/runtime/protocol";
 
 export interface RuntimeWsProxy {
   url: string;
@@ -45,7 +46,7 @@ export interface ProxyMessage {
     spawnIncarnationId?: string;
   };
   accepted?: boolean;
-  result?: unknown;
+  result?: CommandAckMessage["result"];
 }
 
 function inspectFrames(
