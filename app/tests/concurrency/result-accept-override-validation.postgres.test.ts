@@ -18,6 +18,8 @@ import {
   resultAttempts,
   tasks,
   todos,
+  validations,
+  resultMemberMergeCommands,
 } from "@/server/db/schema";
 import { reportFinding } from "@/server/engine/findings";
 import { settleReservedMemberMerge as acceptAndMergeResult } from "../helpers/member-merge";
@@ -266,8 +268,17 @@ describePostgres("Result decisions override running validation", () => {
     });
     const pass = opened.validations[0];
     if (!pass?.todoId) throw new Error("validation pass missing");
+    const [assigned] = await seed.db
+      .select({ agent: agents })
+      .from(validations)
+      .innerJoin(agents, eq(agents.id, validations.validatorAgentId))
+      .where(eq(validations.id, pass.validationId));
+    if (!assigned) throw new Error("Missing assigned validator");
     return {
-      reviewer,
+      reviewer: {
+        ...reviewer,
+        agent: { ...reviewer.agent, id: assigned.agent.id, wireName: assigned.agent.wireName },
+      },
       roundId: opened.roundId,
       validationId: pass.validationId,
       todoId: pass.todoId,
@@ -614,6 +625,7 @@ describePostgres("Result decisions override running validation", () => {
     const round = await openResultRound(task, attempt);
     // The merge request goes out and its response is lost: the command stays
     // open until the provider's terminal receipt settles it.
+    const mergePullRequest = vi.fn().mockRejectedValue(new Error("socket hang up"));
     vi.mocked(pinnedProvider).mockReturnValue({
       getPullRequestStatus: vi.fn().mockResolvedValue({
         id: providerPullRequestId,
@@ -627,7 +639,7 @@ describePostgres("Result decisions override running validation", () => {
         headBranch: branch,
         headSha: submittedHeadSha,
       }),
-      mergePullRequest: vi.fn().mockRejectedValue(new Error("socket hang up")),
+      mergePullRequest,
     } as never);
     await expect(
       acceptAndMergeResult(seed.db, {
@@ -639,7 +651,13 @@ describePostgres("Result decisions override running validation", () => {
         actorUserId: task.userId,
         commandId: `merge-race-${String(n)}`,
       }),
-    ).rejects.toThrow();
+    ).rejects.toThrow("provider_merge_unresolved");
+    expect(mergePullRequest).toHaveBeenCalledOnce();
+    const [command] = await seed.db
+      .select()
+      .from(resultMemberMergeCommands)
+      .where(eq(resultMemberMergeCommands.attemptId, attempt.attemptId));
+    expect(command).toMatchObject({ state: "reconciling" });
     vi.mocked(pinnedProvider).mockReset();
     const merged: ProviderTerminalIngressInput = {
       projectId: task.projectId,

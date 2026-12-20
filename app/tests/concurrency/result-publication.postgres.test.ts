@@ -155,7 +155,7 @@ describePostgres("exact Result publication under real concurrency", () => {
   });
 
   const busyPublicationCases = ["retry", "supersede", "retire remote"] as const;
-  function fixturePublicationStatus(headSha: string) {
+  function fixturePublicationStatus(headSha: string, branch: string) {
     return {
       id: "provider-91",
       number: 91,
@@ -164,7 +164,7 @@ describePostgres("exact Result publication under real concurrency", () => {
       sourceRepositoryId: "123",
       targetRepositoryId: "123",
       mergeable: null,
-      headBranch: "b1",
+      headBranch: branch,
       targetBranch: "main",
       headSha,
       mergeCommitSha: null,
@@ -175,6 +175,7 @@ describePostgres("exact Result publication under real concurrency", () => {
   it.each(busyPublicationCases)("handles busy publication %s", async (next) => {
     const s = await scaffoldTask(seeder.db, { withWorker: false, coordinatorState: "working" });
     await seedVerifiedGitCoordinator(seeder.db, s);
+    const branch = `publication-${s.taskId.toLowerCase()}`;
     const [pinnedTask] = await seeder.db
       .select({ remoteId: tasks.remoteId })
       .from(tasks)
@@ -195,7 +196,7 @@ describePostgres("exact Result publication under real concurrency", () => {
         agentId: s.coordinator.id,
         type: "commit",
         title: "Frozen push head",
-        refData: { sha: headSha, branch: "b1", message: "Frozen push head" },
+        refData: { sha: headSha, branch, message: "Frozen push head" },
       });
     await recordHead();
     const { runtimeId } = await createTestRuntime(seeder.db, {
@@ -209,7 +210,7 @@ describePostgres("exact Result publication under real concurrency", () => {
     await connectTestRuntime(seeder.db, runtimeId, { session: authority });
     await seeder.db
       .update(agents)
-      .set({ runtimeId, turnIncarnationId: crypto.randomUUID() })
+      .set({ runtimeId, branchName: branch, turnIncarnationId: crypto.randomUUID() })
       .where(eq(agents.id, s.coordinator.id));
     const holder = await env.session("publication push holder");
     const worker = await env.session("publication push worker");
@@ -271,7 +272,7 @@ describePostgres("exact Result publication under real concurrency", () => {
         ).resolves.toMatchObject({ settled: true });
       }
       if (args[1].type === "ProviderOp") {
-        const pr = fixturePublicationStatus(headSha);
+        const pr = fixturePublicationStatus(headSha, branch);
         let value: object;
         switch (args[1].op.type) {
           case "findPullRequests":
@@ -311,14 +312,14 @@ describePostgres("exact Result publication under real concurrency", () => {
             ? {
                 gitBacked: true,
                 head: headSha,
-                branch: "b1",
+                branch,
                 dirty: false,
-                assignedBranch: "b1",
+                assignedBranch: branch,
                 assignedBranchHead: headSha,
               }
             : args[1].type === "GitPush"
               ? { pushId: args[4], started: true }
-              : { branch: "b1", headSha },
+              : { branch, headSha },
       };
     });
     let sweep: ReturnType<typeof runEffectSweep> | undefined;
@@ -501,6 +502,7 @@ describePostgres("exact Result publication under real concurrency", () => {
         coordinatorState: "working",
       });
       await seedVerifiedGitCoordinator(seeder.db, seeded);
+      const branch = `publication-${seeded.taskId.toLowerCase()}`;
       const headSha = "a".repeat(40);
       await updateTaskPolicy(seeder.db, seeded.taskId, {
         deliveryCode: "required",
@@ -514,7 +516,7 @@ describePostgres("exact Result publication under real concurrency", () => {
         agentId: seeded.coordinator.id,
         type: "commit",
         title: "Exact head",
-        refData: { sha: headSha, branch: "b1", message: "Exact head" },
+        refData: { sha: headSha, branch, message: "Exact head" },
       });
       const { runtimeId } = await createTestRuntime(seeder.db, {
         accountId: seeded.accountId,
@@ -535,7 +537,7 @@ describePostgres("exact Result publication under real concurrency", () => {
       });
       await seeder.db
         .update(agents)
-        .set({ runtimeId, turnIncarnationId: crypto.randomUUID() })
+        .set({ runtimeId, branchName: branch, turnIncarnationId: crypto.randomUUID() })
         .where(eq(agents.id, seeded.coordinator.id));
 
       const createEntered = barrier();
@@ -549,7 +551,7 @@ describePostgres("exact Result publication under real concurrency", () => {
       >["op"];
       async function providerReply(op: ProviderOperation): Promise<object> {
         providerCalls.push(op.type);
-        const pr = fixturePublicationStatus(headSha);
+        const pr = fixturePublicationStatus(headSha, branch);
         const at = "2026-09-06T06:00:00.000Z";
         const summary = {
           targetKind: "pr",
@@ -632,12 +634,12 @@ describePostgres("exact Result publication under real concurrency", () => {
               ? {
                   gitBacked: true,
                   head: headSha,
-                  branch: "b1",
+                  branch,
                   dirty: false,
-                  assignedBranch: "b1",
+                  assignedBranch: branch,
                   assignedBranchHead: headSha,
                 }
-              : { branch: "b1", headSha },
+              : { branch, headSha },
         };
       });
 
@@ -960,11 +962,13 @@ describePostgres("frozen goal document publication races", () => {
     async function goalAcceptance() {
       await seedVerifiedGitCoordinator(seed.db, goal);
       await updateTaskPolicy(seed.db, goal.taskId, { deliveryCode: "required" });
-      const branch = "goal-publication";
+      const branch = `goal-publication-${goal.taskId.toLowerCase()}`;
       const headSha = "a".repeat(40);
       const runtime = await createTestRuntime(seed.db, {
         accountId: goal.accountId,
       });
+      const session = registerStubRuntimeSocket(runtime.runtimeId, ["pinned-merge-v1"]);
+      await connectTestRuntime(seed.db, runtime.runtimeId, { session });
       await seed.db
         .update(agents)
         .set({ runtimeId: runtime.runtimeId, branchName: branch })
@@ -1040,6 +1044,7 @@ describePostgres("frozen goal document publication races", () => {
         headBranch: branch,
         headSha,
         mergeCommitSha: state === "merged" ? "b".repeat(40) : null,
+        mergedAt: state === "merged" ? new Date().toISOString() : null,
       });
       vi.mocked(pinnedProvider).mockReturnValue({
         getPullRequestStatus: vi.fn().mockResolvedValue(status("open")),
