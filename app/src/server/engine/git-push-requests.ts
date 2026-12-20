@@ -217,75 +217,115 @@ function terminalPublicationAccessRefusal(row: GitPushRequestRow) {
   );
 }
 
-/** Called under the exact Result and failed effect locks by the browser Retry command. */
-export async function authorizeRepairedPublicationWriter(
-  tx: Tx,
-  input: {
-    failedPushId: string;
-    nextPushId: string;
-    effectId: string;
-    task: Pick<TaskRow, "id" | "projectId" | "remoteId" | "createdBy">;
-    accountId: string;
-    sourceSha: string;
-  },
-) {
-  const { task } = input;
-  if (!task.remoteId) return;
-  const [failed] = await tx
-    .select()
-    .from(gitPushRequests)
-    .where(eq(gitPushRequests.id, input.failedPushId))
-    .limit(1);
-  const pin = failed && pinnedFence(failed);
-  if (
-    !pin ||
-    !terminalPublicationAccessRefusal(failed) ||
-    failed.ownerEffectId !== input.effectId ||
-    failed.taskId !== task.id ||
-    failed.projectId !== task.projectId ||
-    pin.sourceSha !== input.sourceSha ||
-    pin.actorId !== task.createdBy
-  )
-    return;
-  const anchor = await observeRemoteAutomationAnchor(tx, {
-    accountId: input.accountId,
-    projectId: task.projectId,
-    remoteId: task.remoteId,
-  });
-  if (!anchor) return;
-  await tx
-    .update(gitPushRequests)
-    .set({
-      credentialFence: {
-        ...pin,
-        explicitPublicationRetry: { pushId: input.nextPushId, anchor },
-      },
-    })
-    .where(and(eq(gitPushRequests.id, failed.id), eq(gitPushRequests.state, "failed")));
+function publicationPushId(runtimeCommandId: string, sequence: number) {
+  return sequence === 0
+    ? runtimeCommandId
+    : derivedWireCommandId(`result-publish-push:${runtimeCommandId}:${String(sequence)}`);
 }
 
-async function repairedPublicationWriterAuthorized(
+async function refusedPublicationPush(
   db: AppDbOrTx,
-  row: GitPushRequestRow,
-  anchor: RemoteAnchor,
-  pin: NonNullable<ReturnType<typeof pinnedFence>>,
+  effectId: string,
+  runtimeCommandId: string,
+  nextSequence: number,
 ) {
-  if (row.origin !== "publication" || !row.ownerEffectId) return false;
+  if (nextSequence < 1) return null;
   const [failed] = await db
     .select()
     .from(gitPushRequests)
     .where(
       and(
-        eq(gitPushRequests.ownerEffectId, row.ownerEffectId),
-        sql`${gitPushRequests.credentialFence}->'explicitPublicationRetry'->>'pushId' = ${row.id}`,
+        eq(gitPushRequests.id, publicationPushId(runtimeCommandId, nextSequence - 1)),
+        eq(gitPushRequests.ownerEffectId, effectId),
       ),
     )
     .limit(1);
-  const retained = failed && pinnedFence(failed);
-  const authorization = retained?.explicitPublicationRetry;
-  if (!failed || !retained || !authorization) return false;
+  return failed && terminalPublicationAccessRefusal(failed) ? failed : null;
+}
+
+/** Reserve the new operation during browser Retry, under the exact Result owner locks. */
+export async function reserveRepairedPublicationPush(
+  tx: Tx,
+  input: {
+    effect: TaskEffectRow;
+    runtimeCommandId: string;
+    task: TaskRow;
+    project: GitPushRequestInsert["project"];
+    coordinator: typeof agents.$inferSelect;
+    actorUserId: string;
+    sourceSha: string;
+    headBranch: string;
+    baseBranch: string;
+  },
+) {
+  const { task, project, coordinator, effect } = input;
+  const sequence = effect.resultPublishPushSequence;
+  const failed = await refusedPublicationPush(tx, effect.id, input.runtimeCommandId, sequence);
+  const pin = failed && pinnedFence(failed);
+  if (
+    !pin ||
+    failed.taskId !== task.id ||
+    failed.projectId !== project.id ||
+    pin.actorId !== task.createdBy ||
+    pin.sourceSha !== input.sourceSha ||
+    (task.kind === "goal" && (await loadGoalPublicationOwner(tx, task.id, effect.originCycle)))
+  )
+    return;
+  const checkout = await publicationCheckout(tx, task, coordinator);
+  if (!checkout || !sameCheckoutGeneration(pin.checkout, checkout.execution)) return;
+  if (
+    !task.remoteId ||
+    !(await observeRemoteAutomationAnchor(tx, {
+      accountId: project.accountId,
+      projectId: project.id,
+      remoteId: task.remoteId,
+    }))
+  )
+    return;
+  await insertGitPushRequest(tx, {
+    pushId: publicationPushId(input.runtimeCommandId, sequence),
+    origin: "publication",
+    actorUserId: input.actorUserId,
+    sourceSha: input.sourceSha,
+    taskId: task.id,
+    project,
+    coordinator: { id: coordinator.id, branchName: input.headBranch },
+    runtimeId: checkout.runtimeId,
+    ownerEffectId: effect.id,
+    mergeCheckBase: project.nudgeOnMergeConflict ? input.baseBranch : null,
+  });
+}
+
+async function repairedPublicationWriterAuthorized(
+  db: AppDbOrTx,
+  row: GitPushRequestRow,
+  pin: NonNullable<ReturnType<typeof pinnedFence>>,
+) {
+  // For publication, actorUserId identifies the browser command that reserved
+  // this successor; the credential actor remains the task creator.
+  if (row.origin !== "publication" || !row.actorUserId || !row.ownerEffectId) return false;
+  const [effect] = await db
+    .select({
+      runtimeCommandId: sql<string | null>`${taskEffects.payload}->>'runtimeCommandId'`,
+      sequence: taskEffects.resultPublishPushSequence,
+    })
+    .from(taskEffects)
+    .where(and(eq(taskEffects.id, row.ownerEffectId), eq(taskEffects.effectKind, "result_publish")))
+    .limit(1);
+  if (
+    !effect?.runtimeCommandId ||
+    row.id !== publicationPushId(effect.runtimeCommandId, effect.sequence)
+  )
+    return false;
+  const failed = await refusedPublicationPush(
+    db,
+    row.ownerEffectId,
+    effect.runtimeCommandId,
+    effect.sequence,
+  );
+  const prior = failed && pinnedFence(failed);
   return (
-    terminalPublicationAccessRefusal(failed) &&
+    !!prior &&
     failed.taskId === row.taskId &&
     failed.projectId === row.projectId &&
     failed.repoUrl === row.repoUrl &&
@@ -293,10 +333,9 @@ async function repairedPublicationWriterAuthorized(
     failed.defaultBranch === row.defaultBranch &&
     failed.codeTargetEpoch === row.codeTargetEpoch &&
     failed.expectedRemoteHeadSha === row.expectedRemoteHeadSha &&
-    retained.actorId === pin.actorId &&
-    retained.sourceSha === pin.sourceSha &&
-    sameCheckoutGeneration(retained.checkout, pin.checkout) &&
-    isDeepStrictEqual({ ...authorization.anchor, defaultBranch: row.defaultBranch }, anchor)
+    prior.actorId === pin.actorId &&
+    prior.sourceSha === pin.sourceSha &&
+    sameCheckoutGeneration(prior.checkout, pin.checkout)
   );
 }
 
@@ -917,7 +956,10 @@ export interface GitPushRequestInsert {
   pushId: string;
   origin: GitPushRequestOrigin;
   taskId: string;
-  project: ProjectRow;
+  project: Pick<
+    ProjectRow,
+    "id" | "accountId" | "prePushHookTimeoutSeconds" | "nudgeOnMergeConflict"
+  >;
   coordinator: { id: number; branchName: string };
   runtimeId: string;
   ownerEffectId: string | null;
@@ -1705,8 +1747,7 @@ async function driveGitPushInner(
         !isDeepStrictEqual(witness.generation, pin.generation) ||
         !isDeepStrictEqual(prior.credentialIdentity, pinnedIdentity)
       ) {
-        repairedWriter =
-          !!anchor && (await repairedPublicationWriterAuthorized(db, row, anchor, pin));
+        repairedWriter = !!anchor && (await repairedPublicationWriterAuthorized(db, row, pin));
         if (!repairedWriter) throw new CoverageChangedError();
       }
     }
@@ -1867,7 +1908,7 @@ async function driveGitPushInner(
         (!pin ||
           !anchor ||
           !(await replacementOwnerMatches(tx, current)) ||
-          !(await repairedPublicationWriterAuthorized(tx, current, anchor, pin)))
+          !(await repairedPublicationWriterAuthorized(tx, current, pin)))
       )
         throw new CoverageChangedError();
       if (
