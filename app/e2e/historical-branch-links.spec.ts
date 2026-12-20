@@ -176,7 +176,6 @@ async function projectScenario(page: Page, seed: Seed, forge?: FakeProviderOpRes
             "repository-bound-reads-v1",
             "repository-editor-reads-v1",
             "repository-bound-branches-v1",
-            "repository-bound-hooks-v1",
           ],
           results: { ProviderOp: forge },
         }
