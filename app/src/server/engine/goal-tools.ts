@@ -67,7 +67,6 @@ import type { AppDb } from "@/server/db/client";
 import {
   agents,
   plans,
-  projects,
   events,
   resultItems,
   resultAttempts,

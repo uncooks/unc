@@ -108,7 +108,6 @@ export function repositorySetup(
             };
       const pinned = attached.find(({ id }) => id === task.remoteId);
       return {
-        legacy: false as boolean,
         cardChangeSeq,
         // Other and Collab can share a null pair. Go needs the identity of
         // this exact card, not a separately refreshed task metadata slice.
