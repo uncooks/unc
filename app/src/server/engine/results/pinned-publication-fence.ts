@@ -112,23 +112,41 @@ function refuse(): never {
   throw new CoverageChangedError();
 }
 
-export async function preparePinnedFence(db: AppDb, input: PinnedOwner) {
+export const pinnedFenceRemoteSelection = {
+  remoteId: projectGitRemotes.id,
+  accountId: projectGitRemotes.accountId,
+  repoUrl: projectGitRemotes.repoUrl,
+};
+export interface MemberPinnedFenceRemote {
+  taskId: string;
+  projectId: string;
+  remote: { remoteId: string; accountId: string; repoUrl: string } | null;
+}
+
+export async function preparePinnedFence(
+  db: AppDb,
+  input: PinnedOwner,
+  memberScope?: MemberPinnedFenceRemote,
+) {
   const owner = pinnedOwnerSchema.parse(input);
-  const [remote] = await db
-    .select({
-      remoteId: projectGitRemotes.id,
-      accountId: projectGitRemotes.accountId,
-      repoUrl: projectGitRemotes.repoUrl,
-    })
-    .from(tasks)
-    .innerJoin(projectGitRemotes, eq(tasks.remoteId, projectGitRemotes.id))
-    .where(
-      and(
-        eq(tasks.id, owner.taskId),
-        eq(tasks.projectId, owner.projectId),
-        eq(projectGitRemotes.projectId, owner.projectId),
-      ),
-    );
+  const [remote] =
+    memberScope &&
+    "terminal" in owner &&
+    owner.producer.kind === "member" &&
+    memberScope.taskId === owner.taskId &&
+    memberScope.projectId === owner.projectId
+      ? [memberScope.remote]
+      : await db
+          .select(pinnedFenceRemoteSelection)
+          .from(tasks)
+          .innerJoin(projectGitRemotes, eq(tasks.remoteId, projectGitRemotes.id))
+          .where(
+            and(
+              eq(tasks.id, owner.taskId),
+              eq(tasks.projectId, owner.projectId),
+              eq(projectGitRemotes.projectId, owner.projectId),
+            ),
+          );
   if (!remote) return refuse();
   const { anchor } = await requireRemoteSelection(
     db,
