@@ -115,6 +115,10 @@ import {
   runtimeDispatchRefusal,
   runtimeSessionSupersededError,
 } from "@/server/git/runtime-required";
+import {
+  confidentialForgeChannelSchema,
+  type ConfidentialForgeChannel,
+} from "@/server/integrations/forge/channel-read-authority";
 import type * as Types from "@/server/git/provider-types";
 import {
   validateGitCredentialEnvelope,
@@ -157,6 +161,7 @@ interface ProviderSnapshot {
   onRequestResponse?: () => void;
   onCredentialUsed?: (op: ProviderOperation, credential: ResolvedGitCredential) => void;
   remote?: RemoteAnchor;
+  confidentialChannel?: ConfidentialForgeChannel;
   publication?: PinnedCall;
   baseProvision?: { taskId: string; recipe: BaseBranchProvisionPayload };
   setupActor?: SetupActor;
@@ -367,6 +372,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
           this.snapshot.setupActor,
           this.snapshot.ciRead,
           this.snapshot.reply,
+          this.snapshot.confidentialChannel,
         );
     }
     const witness = createSendWitness();
@@ -559,6 +565,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
                     ...common,
                     anchor: remote,
                     ciRead: this.snapshot.ciRead,
+                    confidentialChannel: this.snapshot.confidentialChannel,
                     restartRead: restarting() ? true : undefined,
                     ...(forgeCapability
                       ? { forgeCommandDigest: remoteCommandDigest(command) }
@@ -1539,7 +1546,28 @@ function checkRemoteOperation(
   actor?: SetupActor,
   ci?: CiReadFence | RequestFence,
   reply = false,
+  confidentialChannel?: ConfidentialForgeChannel,
 ) {
+  if (confidentialChannel) {
+    if (
+      !actor &&
+      !ci &&
+      !reply &&
+      anchor.purpose === "automation" &&
+      anchor.provider === "gitlab" &&
+      anchor.remoteId &&
+      anchor.forgeRepoId &&
+      /^[1-9][0-9]{0,19}$/.test(anchor.forgeRepoId) &&
+      op.type === "readForgeItem" &&
+      op.allowConfidential &&
+      op.includeConversation &&
+      op.expectedRepositoryId === anchor.forgeRepoId &&
+      op.targetKind === confidentialChannel.targetKind &&
+      op.number === confidentialChannel.number
+    )
+      return;
+    throw new CoverageChangedError();
+  }
   if (reply) {
     if (
       !actor &&
@@ -1655,6 +1683,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     runtime: z.strictObject({ id: z.string() }),
     anchor: z.lazy(() => remoteAnchorSchema),
     ciRead: z.lazy(() => z.union([ciReadFenceSchema, requestFenceSchema])).optional(),
+    confidentialChannel: confidentialForgeChannelSchema.optional(),
     setupActor: setupActorSchema.optional(),
     historicalRead: historicalReadSchema.optional(),
     replyAttempt: z
@@ -1687,6 +1716,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
       runtime,
       anchor,
       ciRead,
+      confidentialChannel,
       setupActor,
       historicalRead,
       permissionAttempt,
@@ -1705,7 +1735,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     const deletion = replyAttempt?.deletion;
     if (deletion && op.type !== "findCommentByMarker" && op.type !== "getCommentTarget")
       throw new CoverageChangedError();
-    checkRemoteOperation(anchor, op, setupActor, ciRead, !!replyAttempt);
+    checkRemoteOperation(anchor, op, setupActor, ciRead, !!replyAttempt, confidentialChannel);
     if (runtime.id !== authority.runtimeId || (anchor.slot && anchor.slot.kid !== kid))
       throw new CoverageChangedError();
     const forgeCommand =
@@ -1870,6 +1900,11 @@ const remoteDispatchPolicy = defineDispatchPolicy(
                 throw new CoverageChangedError();
             }
             if (scoped) await checkRetainedAccess(tx, [anchor]);
+            if (confidentialChannel) {
+              const { assertConfidentialForgeChannel } =
+                await import("@/server/integrations/forge/channel-read-authority");
+              await assertConfidentialForgeChannel(tx, anchor, confidentialChannel);
+            }
             if (setupActor?.branchEdit && now >= setupActor.branchEdit.deadline)
               throw new CoverageChangedError();
             if (expiresAt !== null && now >= expiresAt) throw new CoverageChangedError();

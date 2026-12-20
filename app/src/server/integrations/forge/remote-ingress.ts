@@ -335,8 +335,18 @@ async function freezeRouting(
     createProjectId = null;
     ownerRefusal = original.refused;
   } else if (owner || ownerRefusal) {
-    createProjectId =
-      occurrence.eventClass === "input_mutation" ? (owner?.projectId ?? null) : null;
+    // A code-head owner is a follow-up candidate, not an existing conversation.
+    // Keep creation in the same already-authorized project for mixed PR loops.
+    const mixedPr =
+      !ownerRefusal &&
+      !conversationOwner &&
+      occurrence.eventClass === "fresh" &&
+      payload.kind === "pr" &&
+      owner?.headPending &&
+      createProjectId === owner.projectId;
+    if (!mixedPr)
+      createProjectId =
+        occurrence.eventClass === "input_mutation" ? (owner?.projectId ?? null) : null;
     if (original && original !== owner?.projectId) {
       createProjectId = null;
       ownerRefusal = "owner_changed";
