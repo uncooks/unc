@@ -66,7 +66,15 @@ async fn wait_for<F: Fn(&Signal) -> bool>(
 fn assert_store_checkout(repos: &std::path::Path, path: &std::path::Path, id: &AgentId) {
     let bucket = path.parent().unwrap().file_name().unwrap();
     assert!(bucket.to_str().unwrap().starts_with("unc-store-v2-"));
-    assert_eq!(path, repos.join("worktrees").join(bucket).join(&id.0));
+    assert_eq!(
+        path,
+        repos
+            .canonicalize()
+            .unwrap()
+            .join("worktrees")
+            .join(bucket)
+            .join(&id.0)
+    );
 }
 
 /// Test: WorktreeChanged carries per-file diffs when files are dirty.

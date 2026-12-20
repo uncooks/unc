@@ -688,7 +688,11 @@ async fn a_linked_checkout_is_refused_when_the_bare_store_has_no_origin() {
                     assert_eq!(spawn_incarnation_id, Some(token));
                     assert_eq!(
                         worktree_path.unwrap(),
-                        repos_dir.path().join("agents/5113/scratch")
+                        repos_dir
+                            .path()
+                            .canonicalize()
+                            .unwrap()
+                            .join("agents/5113/scratch")
                     );
                     spawned = true;
                 }
