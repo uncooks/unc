@@ -55,6 +55,8 @@ import { integrationOutbox, forgeChannelComments } from "@/server/db/schema";
 import { deferredPendingInputTargets } from "@/server/task-state/effects/deferred-dispatch";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { settleTransportReceipt } from "@/server/engine/input-transport";
+import { wakeScalarSuccessors } from "@/server/integrations/routing/owed-input";
+import { withStagedDeliveryRunner } from "../helpers/staged-delivery-runner";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import { and, eq, inArray, like, ne, sql } from "drizzle-orm";
 import { gitTokenBinding } from "@/lib/sealed-secret";
@@ -3446,6 +3448,103 @@ describePostgres("remote webhook transport", () => {
           expect(await first.db.$count(taskInputMailbox)).toBe(replace ? 0 : 1);
         },
       );
+    it.each(["active", "already consumed"] as const)(
+      "registered staged inbox observes a committed wake with %s work",
+      async (kind) => {
+        const h = await identityFixture("github", { beforeArm: true });
+        await h.link();
+        const { insertTaskWithBaselineState } = await import("../helpers/postgres-task-state");
+        const taskId = await insertTaskWithBaselineState(
+          first,
+          { accountId, projectId: "b", userId, roleId: "b-coordinator", workflowId: "b-code" },
+          { number: 99 },
+        );
+        // Put a real admitted occurrence in the durable scalar-predecessor deferral state.
+        const [parked] = await first.db
+          .update(integrationInboxDeliveries)
+          .set({
+            dueAt: null,
+            failureOwnerTaskId: taskId,
+            routingTrace: [{ step: "deferred", reason: "scalar_predecessor" }],
+          })
+          .where(eq(integrationInboxDeliveries.id, h.held.id))
+          .returning();
+        expect(parked?.status).toBe("pending");
+        const read = async () => {
+          const [row] = await second.db
+            .select()
+            .from(integrationInboxDeliveries)
+            .where(eq(integrationInboxDeliveries.id, h.held.id));
+          return must(row, "staged delivery");
+        };
+        await withStagedDeliveryRunner(env, async (worker) => {
+          await worker.advance(1000);
+          await worker.advance(2000);
+          const rolledBack = new Error("producer rolled back");
+          await expect(
+            first.db.transaction(async (tx) => {
+              expect(await wakeScalarSuccessors(tx, taskId)).toBe(true);
+              throw rolledBack;
+            }),
+          ).rejects.toBe(rolledBack);
+          await worker.advance(1000);
+          expect((await read()).dueAt).toBeNull();
+          expect(worker.scheduled).toEqual([1000, 3000]);
+
+          const staged = barrier();
+          const allowCommit = barrier();
+          const producer = first.db.transaction(async (tx) => {
+            expect(await wakeScalarSuccessors(tx, taskId)).toBe(true);
+            staged.release();
+            await allowCommit.wait;
+          });
+          const producerDone = Promise.allSettled([producer]);
+          try {
+            await Promise.race([staged.wait, producer]);
+            await worker.advance(250);
+            expect(worker.scheduled).toEqual([1000, 3000]);
+            expect((await read()).dueAt).toBeNull();
+          } finally {
+            allowCommit.release();
+            await producerDone;
+          }
+          await producer;
+          expect((await read()).dueAt).not.toBeNull();
+          expect(worker.scheduled).toEqual([1000, 3000]);
+          const active = kind === "active";
+          if (!active) {
+            // A second owner may consume the armed row before the scheduled poll.
+            await processStagedForgeDelivery(second.db, h.held.id);
+            expect(await read()).toMatchObject({ status: "settled", claimToken: null });
+          }
+          await worker.advance(1);
+          expect(worker.scheduled).toEqual([1000, 3000, 4250]);
+          expect(worker.turns.at(-1)).toMatchObject({
+            source: "scheduled",
+            at: 4250,
+            claimed: active ? [h.held.id] : [],
+          });
+          if (active) {
+            await worker.firstCompletion;
+            expect(await read()).toMatchObject({ status: "settled", claimToken: null });
+            expect(worker.turns.at(-1)?.lockedClaim).toBe(true);
+          }
+          expect(worker.ran).toEqual(active ? [h.held.id] : []);
+          expect(worker.completed).toEqual(worker.ran);
+          if (active) await worker.advance(999);
+          await worker.advance(2000);
+          expect(worker.scheduled).toEqual(
+            active ? [1000, 3000, 4250, 5250, 7250] : [1000, 3000, 4250, 6250],
+          );
+          expect(worker.turns.slice(1).map(({ source, at }) => [source, at])).toEqual(
+            worker.scheduled.map((at) => ["scheduled", at]),
+          );
+          expect(worker.turns.at(-1)).toMatchObject({ source: "scheduled", claimed: [] });
+          console.info("LIVE_STAGED_INBOX", kind, JSON.stringify(worker.turns));
+        });
+      },
+    );
+
     it.each(["runner", "batch"])(
       "does not claim after watchdog abort during staged expiry (%s)",
       async (mode) => {

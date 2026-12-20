@@ -137,6 +137,7 @@ import { createTRPCContext } from "@/server/trpc/context";
 import { appRouter } from "@/server/trpc/router";
 import { actionCredentials } from "../helpers/action-envelope";
 import { must } from "../helpers/assert";
+import { expectIndependentStagedDelivery } from "../helpers/staged-delivery-runner";
 import { verifiedGitExecution, FIXTURE_GIT_ROUTE } from "../helpers/verified-git-execution";
 import {
   attachFixtureRepository,
@@ -3903,6 +3904,50 @@ describePostgres("product SQL budgets", () => {
       },
     };
   }
+
+  it.each(["ask-agent", "assign", "approve-plan"] as const)(
+    "%s settles without waking the registered staged inbox timer",
+    async (flow) => {
+      const approval = flow === "approve-plan" ? await approvePlanFixture() : undefined;
+      const fixture =
+        approval?.fixture ?? (await h.createLiveTask(await freshAccount(), { liveWorker: true }));
+      const s = fixture.scaffold;
+      const kind = flow === "approve-plan" ? "plan_verdict" : TODO_KINDS[flow];
+      const invoke = async () => {
+        if (approval) {
+          await (
+            await approval.request(ulid())
+          )();
+        } else if (flow !== "approve-plan") {
+          const token = await h.mcpToken(s, s.coordinator, "coordinator");
+          const result = await h.callMcpTool(
+            token,
+            MCP_TOOLS[flow],
+            { agent_id: must(s.worker, "worker").wireName, content: "Check the migration." },
+            `${flow}-${ulid()}`,
+          );
+          expect(result.result).toMatchObject(mcpCreated(1));
+        }
+      };
+      const run = await h.openRun(approval?.scope ?? h.scopeOf(fixture));
+      const before = await inputIds(run.scope.taskIds);
+      await h.withReplicaPort(() =>
+        h.observeStagedDelivery(async (worker) => {
+          await expectIndependentStagedDelivery(worker, async () => {
+            await invoke();
+            await h.settle(run.scope.sockets);
+            await h.waitForRuntimeSignals();
+            await ownSendInput(run, before, flow);
+            const [input] = await newInputs(run.scope.taskIds, before);
+            expect(input).toMatchObject({ kind, integrationDeliveryId: null });
+            if (approval) expect(await mutationState(approval)).toMatchObject(approval.expected);
+          });
+          console.info("LIVE_STAGED_INBOX", flow, JSON.stringify(worker.turns));
+        }),
+      );
+      await h.openRun(run.scope);
+    },
+  );
 
   async function answerQuestionFixture(): Promise<MutationFixture> {
     const fixture = await h.createLiveTask(await freshAccount());

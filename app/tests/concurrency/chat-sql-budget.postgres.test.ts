@@ -119,6 +119,7 @@ import {
   type OpenRun,
 } from "../helpers/sql-budget-harness";
 import { replicaTestNetwork } from "../helpers/replica";
+import { expectIndependentStagedDelivery } from "../helpers/staged-delivery-runner";
 import { SQL_BUDGETS, type ChatFlow, type ChatRun, type PublicationBudget } from "./sql-budgets";
 
 type Fixture = LiveTaskFixture;
@@ -538,6 +539,35 @@ describePostgres("chat delivery SQL budgets", () => {
       agentId: String(input.targetAgentId),
     };
   }
+
+  it("plain chat settles without waking the registered staged inbox timer", async () => {
+    const fixture = await createFixture();
+    const input = chatInput(fixture, "Ordinary chat");
+    const run = await h.openRun(h.scopeOf(fixture));
+    await h.withReplicaPort(() =>
+      h.observeStagedDelivery(async (worker) => {
+        await expectIndependentStagedDelivery(worker, async () => {
+          expect(await request(fixture, input, "http")).toMatchObject({
+            commandOutcome: { replayed: false },
+          });
+          await h.settle(run.scope.sockets);
+          await h.waitForRuntimeSignals();
+          const expected = await expectedAttempt(fixture, input.commandId);
+          h.sendInputMark(run, expected, "ordinary chat");
+          const [row] = await h.observer
+            .select({
+              kind: pendingAgentInputs.kind,
+              integrationDeliveryId: pendingAgentInputs.integrationDeliveryId,
+            })
+            .from(pendingAgentInputs)
+            .where(eq(pendingAgentInputs.deliveryAttemptId, expected.attemptId));
+          expect(row).toEqual({ kind: "user_chat", integrationDeliveryId: null });
+        });
+        console.info("LIVE_STAGED_INBOX", "plain chat", JSON.stringify(worker.turns));
+      }),
+    );
+    await h.openRun(run.scope);
+  });
 
   /** The routed copy for the mentioned role's newly joined agent. */
   function expectedMention(roleId: string) {
