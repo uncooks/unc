@@ -55,7 +55,7 @@ async function resultValidationIsDispatchable(
 /** Result subject axes do not depend on validation dispatch or credentials. */
 export function resolveResultPolicySubject(
   task: ResultPolicyTask,
-  binding: Awaited<ReturnType<typeof readTaskBinding>>,
+  _binding: Awaited<ReturnType<typeof readTaskBinding>>,
 ) {
   const { deliveryCode, requirement, autonomous } = resolveResultPolicyAxes(task);
   const conversation = hasConversationRetention(task);
@@ -63,9 +63,7 @@ export function resolveResultPolicySubject(
     deliveryCode === "required"
       ? task.goalTaskId !== null
         ? "goal_child"
-        : binding.kind !== "legacy" || binding.hasRepository
-          ? "repository"
-          : "itemless"
+        : "repository"
       : "itemless";
   return {
     deliveryCode,
