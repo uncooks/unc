@@ -1,6 +1,5 @@
 import type { pinnedPrCauseCoordinates } from "@/server/engine/results/pinned-pr-key";
 import { sql, type SQL } from "drizzle-orm";
-import { selectedCredentialRelation } from "@/server/git/connection-candidates";
 import { repositoryScopeKeySql } from "@/server/git/repository-scope-sql";
 import { pinnedArchiveEffectSql } from "@/server/git/pinned-archive-provenance";
 import {
@@ -8,11 +7,6 @@ import {
   externalCauseBlockedSql,
   externalBlockedWorkSql,
 } from "@/server/external-failure/predicates";
-import {
-  legacyTaskRepositoryLaunchAllowedSql,
-  taskRepositoryExecutionEnabled,
-  taskRepositoryLaunchAllowedSql,
-} from "@/server/git/task-repository";
 import type { TaskEffectKind } from "@/lib/task-state/effects";
 
 export const externalEffectKinds: Partial<Record<TaskEffectKind, string>> = {
@@ -41,133 +35,18 @@ const operations = [
   ["provider_merge_reconcile", "provider_merge_reconcile", "getPullRequest", false],
   ["commit_artifact_reconcile", "commit_artifact_reconcile", "ListBranchCommits", true],
 ] as const;
-const iso = (column: SQL) =>
-  sql`to_char(${column} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`;
-const json = (column: SQL) => sql`coalesce(to_json(${column})::text, 'null')`;
-const userVersion = sql`encode(sha256(convert_to('[' || ${sql.join(
-  [
-    sql`linked.user_id`,
-    sql`linked.provider_id`,
-    sql`linked.account_id`,
-    sql`linked.forge_login`,
-    sql`linked.access_token_ciphertext`,
-    sql`linked.refresh_token_ciphertext`,
-    sql`linked.scope`,
-    iso(sql`linked.access_token_expires_at`),
-    iso(sql`linked.refresh_token_expires_at`),
-  ].map(json),
-  sql` || ',' || `,
-)} || ']', 'UTF8')), 'hex')`;
-
-/**
- * One DB-only selection, also usable as a correlated owner predicate. No credential issuance.
- * A `pat:` key forces PAT selection unless `forcePat` is false (verify against live selection).
- */
+/** Read the recorded credential and exact attachment without issuing credentials. */
 export function externalEffectKeysSql(
   effectId: SQL,
   operation?: string,
   credentialKey?: string,
   keysOnly = false,
-  forcePat = credentialKey?.startsWith("pat:") ?? false,
 ): SQL {
-  return externalEffectKeysFromOwnerSql(effectOwnerSql(effectId), {
-    operation,
-    credentialKey,
-    keysOnly,
-    forcePat,
-  });
+  return pinnedReconcileKeysSql(effectOwnerSql(effectId), credentialKey, keysOnly, operation);
 }
 
 function effectOwnerSql(effectId: SQL) {
   return sql`SELECT ee.task_id, ee.effect_kind, ee.payload FROM task_effects ee WHERE ee.id = ${effectId} LIMIT 1`;
-}
-
-function externalEffectKeysFromOwnerSql(
-  owner: SQL,
-  {
-    operation,
-    credentialKey,
-    keysOnly,
-    forcePat = false,
-  }: {
-    operation?: string;
-    credentialKey?: string;
-    keysOnly: boolean;
-    forcePat?: boolean;
-  },
-): SQL {
-  const userRequested = credentialKey?.startsWith("user:");
-  // The actual remote credential (including its slot generation) is chosen
-  // by remote authority. Never project a scalar credential for bound provision.
-
-  const target = {
-    projectId: sql`ep.id`,
-    accountId: sql`ep.account_id`,
-    provider: sql`ep.git_provider`,
-    repoUrl: sql`ep.repo_url`,
-    forgeRepoId: sql`ep.forge_repo_id`,
-  };
-  const host = sql`lower(split_part(split_part(ep.repo_url, '://', 2), '/', 1))`;
-  const scopeKey = repositoryScopeKeySql({
-    provider: target.provider,
-    repoUrl: target.repoUrl,
-    repoId: target.forgeRepoId,
-  });
-  const legacy = sql`SELECT ep.account_id, CASE WHEN ops.raw_git THEN 'git' ELSE ep.git_provider END AS system,
-    ${scopeKey} AS scope_key, ops.audit || ':' || ops.operation AS work_kind,
-    CASE WHEN identities.use_user THEN 'user:' || linked.id ELSE selected.credential_key END AS credential_key,
-    ${
-      keysOnly
-        ? sql`NULL::text AS project_id`
-        : sql`ep.id AS project_id,
-      CASE WHEN identities.use_user THEN NULL::text ELSE selected.integration_id END AS integration_id,
-      CASE WHEN identities.use_user THEN jsonb_build_array('user', linked.id, ${userVersion},
-        encode(sha256(convert_to(to_json(linked.access_token_ciphertext)::text, 'UTF8')), 'hex'))
-        ELSE selected.credential_fingerprint END AS credential_fingerprint`
-    }
-    FROM (SELECT owner_project.*, ee.effect_kind FROM (${owner}) ee
-      CROSS JOIN LATERAL (
-        SELECT et.created_by, et.remote_id, project.* FROM tasks et
-        CROSS JOIN LATERAL (
-          SELECT id, account_id, git_provider, repo_url, forge_repo_id
-          FROM projects WHERE id = et.project_id LIMIT 1
-        ) project
-        WHERE et.id = ee.task_id
-          AND NOT ${pinnedArchiveEffectSql(sql`ee.effect_kind`, sql`ee.payload`)}
-          AND NOT (ee.effect_kind IN ('base_branch_provision','result_publish','result_member_merge','pr_close','repository_lineage_probe','provider_merge_reconcile') AND et.remote_id IS NOT NULL)
-          AND (ee.effect_kind <> 'commit_artifact_reconcile'
-            OR ${legacyTaskRepositoryLaunchAllowedSql(sql`et.id`)})
-        LIMIT 1
-      ) owner_project LIMIT 1) ep
-    JOIN (VALUES ${sql.join(
-      operations.map(
-        ([kind, audit, op, raw]) => sql`(${kind}::text,${audit}::text,${op}::text,${raw}::boolean)`,
-      ),
-      sql`, `,
-    )}) ops(effect_kind,audit,operation,raw_git) ON ops.effect_kind = ep.effect_kind
-    CROSS JOIN LATERAL (${selectedCredentialRelation(target, { forcePat, identityOnly: keysOnly })}) selected
-    LEFT JOIN LATERAL (SELECT ${keysOnly ? sql`ca.id` : sql`ca.*`} FROM credential_accounts ca WHERE ca.user_id = ep.created_by
-      AND ca.provider_id = CASE WHEN ep.git_provider = 'github' AND ${host} IN ('github.com','www.github.com') THEN 'github'
-        WHEN ep.git_provider = 'gitlab' AND ${host} = 'gitlab.com' THEN 'gitlab'
-        WHEN ep.git_provider = 'gitlab' THEN (SELECT 'gitlab:' || ai.id FROM account_integrations ai
-          WHERE ai.account_id = ep.account_id AND ai.provider = 'gitlab_instance' AND ai.external_id = ${host} LIMIT 1) END
-      AND (${userRequested ?? false} OR ca.forge_login <> '') AND ca.account_id ~ '^[1-9][0-9]*$' LIMIT 1) linked ON ops.operation IN ('push','pushBranch')
-    CROSS JOIN LATERAL (SELECT false AS use_user UNION ALL SELECT true WHERE linked.id IS NOT NULL) identities
-    WHERE ep.repo_url IS NOT NULL AND ep.git_provider IS NOT NULL AND NOT (ep.effect_kind='result_publish' AND ep.remote_id IS NOT NULL)
-    ${
-      operation
-        ? sql`AND ops.operation = ${operation}`
-        : // Owner-wide admission omits Result push keys; scoped push admission owns them.
-          sql`AND NOT (ops.effect_kind = 'result_publish' AND ops.operation = 'push')`
-    }
-    ${credentialKey ? sql`AND (CASE WHEN identities.use_user THEN 'user:' || linked.id ELSE selected.credential_key END) = ${credentialKey}` : sql``}
-    ${operation && !credentialKey ? sql`AND identities.use_user = (linked.id IS NOT NULL)` : sql``}
-    ${userRequested ? sql`AND identities.use_user` : sql``} OFFSET 0`;
-  if (!taskRepositoryExecutionEnabled() || (operation && operation !== "ListBranchCommits"))
-    return legacy;
-  // Neither pre-claim admission nor failure fanout knows which pinned PR
-  // operation will run. pinnedAction gates it after request discovery.
-  return sql`(${legacy}) UNION ALL (${pinnedReconcileKeysSql(owner, credentialKey, keysOnly)})`;
 }
 
 /**
@@ -175,7 +54,12 @@ function externalEffectKeysFromOwnerSql(
  * remote automation winner observed at arm; never infer it from project PATs.
  * Owner admission and recovery use the same pinned repository scope.
  */
-function pinnedReconcileKeysSql(owner: SQL, credentialKey?: string, keysOnly = false) {
+function pinnedReconcileKeysSql(
+  owner: SQL,
+  credentialKey?: string,
+  keysOnly = false,
+  operation?: string,
+) {
   const scopeKey = repositoryScopeKeySql({
     provider: sql`r.git_provider`,
     repoUrl: sql`r.repo_url`,
@@ -201,12 +85,8 @@ function pinnedReconcileKeysSql(owner: SQL, credentialKey?: string, keysOnly = f
       AND r.git_provider::text = ee.payload #>> '{repository,verifiedOwner,provider}'
       AND r.origin = ee.payload #>> '{repository,verifiedOwner,forgeOrigin}'
       AND ${key} IS NOT NULL
+      AND ${operation === undefined || operation === "ListBranchCommits"}
       ${credentialKey ? sql`AND ${key} = ${credentialKey}` : sql``}`;
-}
-
-function commitReconcileRepositoryNotHeldSql(): SQL<boolean> {
-  return sql<boolean>`(task_effects.effect_kind <> 'commit_artifact_reconcile'
-    OR ${taskRepositoryLaunchAllowedSql(sql`task_effects.task_id`)})`;
 }
 
 const selectedKey = {
@@ -225,7 +105,7 @@ const pinnedTransport = sql`task_effects.effect_kind IN ('result_publish','pr_cl
 
 export function externalEffectSuppressedSql(): SQL<boolean> {
   return sql<boolean>`CASE WHEN ${pinnedTransport} THEN false WHEN ${externalKind} THEN (
-    NOT ${commitReconcileRepositoryNotHeldSql()} OR ${externalBlockedWorkSql("task_effects", sql`task_effects.id`)}
+    ${externalBlockedWorkSql("task_effects", sql`task_effects.id`)}
   ) ELSE false END`;
 }
 /** Only a declared exact-operation marker attributes the row clock to external work. */
@@ -243,9 +123,10 @@ const activeFailureCause = (alias: SQL) =>
 
 /** Select the unique cause by its index key before testing whether its episode is active. */
 function observedExactCauseSql(): SQL {
-  const effectKeys = externalEffectKeysFromOwnerSql(
+  const effectKeys = pinnedReconcileKeysSql(
     sql`SELECT task_effects.task_id, task_effects.effect_kind, task_effects.payload`,
-    { keysOnly: true },
+    undefined,
+    true,
   );
   return sql`EXISTS (
     SELECT 1 FROM (${effectKeys}) ek
@@ -387,7 +268,7 @@ export function externalEffectRecordedKeySql(
   push?: { id: string; fingerprint?: string },
 ): SQL {
   if (operation === "ListBranchCommits")
-    return externalEffectKeysSql(effectId, operation, credentialKey, false, false);
+    return externalEffectKeysSql(effectId, operation, credentialKey);
   const scopeKey = repositoryScopeKeySql({
     provider: sql`ep.git_provider`,
     repoUrl: sql`ep.repo_url`,
@@ -404,23 +285,18 @@ export function externalEffectRecordedKeySql(
       FROM task_effects ee JOIN tasks et ON et.id = ee.task_id JOIN projects p ON p.id = et.project_id
       JOIN git_push_requests r ON r.owner_effect_id=ee.id AND r.task_id=et.id AND r.project_id=p.id AND r.id=${push.id} AND r.credential_fence ? 'checkout'
       WHERE ee.id = ${effectId}`
-        : sql`SELECT p.id, p.account_id,
-      CASE WHEN pinned.bound THEN r.git_provider ELSE p.git_provider END AS git_provider,
-      CASE WHEN pinned.bound THEN r.repo_url ELSE p.repo_url END AS repo_url,
-      CASE WHEN pinned.bound THEN r.forge_repo_id ELSE p.forge_repo_id END AS forge_repo_id,
-      ee.effect_kind, pinned.bound
+        : sql`SELECT p.id, p.account_id, r.git_provider, r.repo_url, r.forge_repo_id,
+      ee.effect_kind, true AS bound
       FROM task_effects ee JOIN tasks et ON et.id = ee.task_id JOIN projects p ON p.id = et.project_id
-      CROSS JOIN LATERAL (SELECT ee.effect_kind = 'base_branch_provision' AND et.remote_id IS NOT NULL AS bound) pinned
-      LEFT JOIN project_git_remotes r ON pinned.bound
-        AND r.id = et.remote_id AND r.account_id = p.account_id AND r.project_id = p.id AND r.state = 'attached'
+      JOIN project_git_remotes r
+        ON r.id = et.remote_id AND r.account_id = p.account_id AND r.project_id = p.id AND r.state = 'attached'
         AND r.id = ee.payload->'bound'->>'remoteId'
         AND r.repo_url = ee.payload->>'repoUrl' AND et.base_branch = ee.payload->>'branch'
         AND r.git_provider::text = ee.payload->'bound'->'repositoryOwner'->>'provider'
         AND r.origin = ee.payload->'bound'->'repositoryOwner'->>'forgeOrigin'
         AND r.forge_repo_id = ee.payload->'bound'->'repositoryOwner'->>'repositoryId'
       WHERE ee.id = ${effectId}
-        AND NOT ${pinnedArchiveEffectSql(sql`ee.effect_kind`, sql`ee.payload`)}
-        AND (et.remote_id IS NULL OR pinned.bound)
+        AND ee.effect_kind = 'base_branch_provision'
       `
     } LIMIT 1) ep
     JOIN (VALUES ${sql.join(

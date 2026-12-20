@@ -1,7 +1,7 @@
 import { currentProof, proofOwners, episodes } from "./ci-gitlab";
 import { lockedCiTask, pinnedSource, type PinnedOwner } from "./ci-pinned-owners";
 import { deriveCiState, isCiAllGreen } from "@/lib/ci-status";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import type { Tx } from "@/server/task-state/tx";
 import { fullGitShaSchema, type ArtifactRefData } from "@/server/db/json-types";
@@ -9,34 +9,6 @@ import { forgeCiHeadStates, projectGitRemotes, projects, tasks } from "@/server/
 import { forgeSourceSchema, type ForgeSource } from "@/server/git/source-authority-schema";
 import { repositoryCoordinates, sameRepositoryUrl } from "@/server/git/repo-url";
 import { REVIEW_RELEASE_GRACE_MS } from "@/server/task-state/review-release-grace";
-
-/** Webhook badges are presentation; readiness requires a fresh repository/head API inventory. */
-export async function readAuthoritativeCiReadiness(
-  db: AppDb | Tx,
-  taskId: string,
-  refData: ArtifactRefData,
-  anchor: Date,
-  now: Date,
-): Promise<boolean> {
-  if (refData.merge_conflict === "true" || refData.merge_conflict === "checking") return false;
-  const [project] = await db
-    .select({ accountId: projects.accountId, repoUrl: projects.repoUrl })
-    .from(tasks)
-    .innerJoin(projects, eq(projects.id, tasks.projectId))
-    .where(eq(tasks.id, taskId));
-  if (!project) return false;
-  if (!project.repoUrl || Object.keys(refData).length === 0) {
-    const ci = deriveCiState(refData);
-    return (
-      !ci.hasRunning &&
-      !ci.hasFailure &&
-      (isCiAllGreen(ci) || now.getTime() - anchor.getTime() >= REVIEW_RELEASE_GRACE_MS)
-    );
-  }
-  const source = forgeSourceSchema.safeParse(refData.repository);
-  if (!source.success || typeof refData.headSha !== "string") return false;
-  return coveredCi(db, project.accountId, source.data, refData.headSha, anchor, now);
-}
 
 async function coveredCi(
   db: AppDb | Tx,
@@ -93,6 +65,7 @@ export async function readRemoteAuthoritativeCiReadiness(
     .select({
       accountId: projects.accountId,
       deliveryCode: tasks.deliveryCode,
+      hasRepositoryHistory: sql<boolean>`exists (select 1 from project_git_remotes where project_id=tasks.project_id)`,
       codeTarget: tasks.codeTarget,
       remote: {
         id: projectGitRemotes.id,
@@ -115,7 +88,9 @@ export async function readRemoteAuthoritativeCiReadiness(
     )
     .where(eq(tasks.id, taskId));
   if (!owner) return false;
-  if (owner.deliveryCode !== "required" && !owner.codeTarget) {
+  if (!owner.codeTarget && (!owner.remote || owner.deliveryCode !== "required")) {
+    if (!owner.remote && owner.hasRepositoryHistory && owner.deliveryCode === "required")
+      return false;
     const ci = deriveCiState(refData);
     return (
       !ci.hasRunning &&

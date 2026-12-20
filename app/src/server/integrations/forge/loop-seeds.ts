@@ -192,16 +192,14 @@ export function createForgeSeedTargetLister(
   };
 }
 
-/** A distinct, opt-in cursor over attached remotes. The scalar lister never scans this lane. */
-export async function listRemoteForgeSeedTargets(
+export function remoteForgeSeedTargetsQuery(
   db: AppDb,
   provider: ForgeProvider,
   input: Parameters<NonNullable<IntegrationProvider["listSeedTargets"]>>[1],
-  held?: (id: string) => void,
-): ReturnType<NonNullable<IntegrationProvider["listSeedTargets"]>> {
-  const limit = Math.max(1, Math.min(500, input.limit));
+  limit: number,
+) {
   const r = projectGitRemotes;
-  const rows = await db
+  return db
     .select({
       accountId: r.accountId,
       projectId: r.projectId,
@@ -237,6 +235,16 @@ export async function listRemoteForgeSeedTargets(
     )
     .orderBy(asc(r.id))
     .limit(limit + 1);
+}
+
+export async function listRemoteForgeSeedTargets(
+  db: AppDb,
+  provider: ForgeProvider,
+  input: Parameters<NonNullable<IntegrationProvider["listSeedTargets"]>>[1],
+  held?: (id: string) => void,
+): ReturnType<NonNullable<IntegrationProvider["listSeedTargets"]>> {
+  const limit = Math.max(1, Math.min(500, input.limit));
+  const rows = await remoteForgeSeedTargetsQuery(db, provider, input, limit);
   const targets = [];
   const page = rows.slice(0, limit);
   for (const row of page) {

@@ -10,7 +10,6 @@ import {
 import { CI_KEY } from "./machine-inbox";
 import { lockForgeIdentity, machineTransaction } from "@/server/git/forge-recovery";
 import { lockPinnedCiProjection } from "./ci-handoff";
-import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import type { AppDb } from "@/server/db/client";
 import {
   ciReaderAuthority,
@@ -526,7 +525,6 @@ export async function demandArtifactCi(tx: Tx, artifactId: string): Promise<bool
 /** Reopen refreshes existing heads as well as heads absent from the aggregate. */
 export async function demandTaskArtifactCi(tx: Tx, taskId: string): Promise<void> {
   if (
-    taskRepositoryExecutionEnabled() &&
     (await tx.select({ remote: tasks.remoteId }).from(tasks).where(eq(tasks.id, taskId)))[0]?.remote
   )
     return;
@@ -646,7 +644,6 @@ async function writeDemand(
 
 /** False denotes inapplicable evidence, never a failed durable write. */
 export async function admitEvidence(tx: Tx, e: Evidence, hint?: Hint) {
-  if (!taskRepositoryExecutionEnabled()) return false;
   const sha = e.sha.toLowerCase();
   const locked = await lockedCiEvidence(tx, e.taskId, sha);
   const owner = locked?.witness;
@@ -672,13 +669,11 @@ export async function admitEvidence(tx: Tx, e: Evidence, hint?: Hint) {
 }
 
 export async function reopenPinnedCi(tx: Tx, taskId: string) {
-  if (!taskRepositoryExecutionEnabled()) return;
   for (const { sha } of await reopenEvidence(tx, taskId)) await admitEvidence(tx, { taskId, sha });
   await retirePinnedRequests(tx, taskId);
 }
 
 export async function retirePinnedRequests(tx: Tx, taskId: string) {
-  if (!taskRepositoryExecutionEnabled()) return;
   const { retireSupersededRequests } = await import("./request-work");
   await retireSupersededRequests(tx, taskId);
 }
@@ -705,7 +700,6 @@ export async function ownerEvidence(db: AppDb | Tx, taskId: string) {
   return [...witnessed, ...attempts, ...pushes];
 }
 export async function reconcilePinnedCiDemand(db: AppDb, taskId: string) {
-  if (!taskRepositoryExecutionEnabled()) return;
   for (const witness of await ownerEvidence(db, taskId)) {
     const sha = witness.sha;
     if (typeof sha !== "string") continue;

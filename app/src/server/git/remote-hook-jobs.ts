@@ -30,6 +30,7 @@ import { REPOSITORY_BOUND_HOOKS_CAPABILITY } from "@/server/runtime/protocol";
 import {
   runTasklessExpiry,
   TASKLESS_EXPIRY_CUTOFF,
+  tasklessExpiryPlanCases,
   type TasklessExpiryEntry,
 } from "@/server/scheduler/taskless-expiry";
 import { repositoryRuntimeWaitableSql } from "@/server/runtime/repository-reach";
@@ -72,7 +73,7 @@ interface RemoteHookCleanupReach {
   resolveCleanupWitness: ResolveRemoteHookCleanupWitness;
   deletionRequestId?: string;
 }
-const LEASE_MS = 180_000;
+export const REMOTE_HOOK_LEASE_MS = 180_000;
 const WAIT_MS = 5_000;
 const changeProviders = ["github_app", "gitlab_bot", "git_pat"] as const;
 const jobs = [
@@ -362,24 +363,37 @@ async function consumeAccountChanges(db: AppDb, eventIds: number[]) {
   });
 }
 
+function pendingHookChangeQuery(db: AppDb) {
+  return db
+    .select({ id: integrationChangeEvents.id })
+    .from(integrationChangeEvents)
+    .where(
+      and(
+        inArray(integrationChangeEvents.provider, [...changeProviders]),
+        isNull(integrationChangeEvents.consumedAt),
+      ),
+    )
+    .limit(1);
+}
+
 /** @public Installed only by the post-cutover scheduler. */
 export function createRemoteHookChangeConsumerJob(): DueWorkPassJob {
   return {
     name: jobs[0],
     pollMs: 1_000,
     concurrency: 1,
-    planCases: () => [],
+    planCases: () => [
+      {
+        key: "remote-hook-change-consumer:claim",
+        selectiveOn: [
+          "integration_change_events.consumed_at",
+          "integration_change_events.provider",
+        ],
+        build: (db) => pendingHookChangeQuery(db).getSQL(),
+      },
+    ],
     async claim(db, { limit }) {
-      const [pending] = await db
-        .select({ id: integrationChangeEvents.id })
-        .from(integrationChangeEvents)
-        .where(
-          and(
-            inArray(integrationChangeEvents.provider, [...changeProviders]),
-            isNull(integrationChangeEvents.consumedAt),
-          ),
-        )
-        .limit(1);
+      const [pending] = await pendingHookChangeQuery(db);
       return { worked: !!pending && (await consumeRemoteHookChanges(db, limit)) > 0 };
     },
   };
@@ -404,44 +418,48 @@ function dueAt(
   return sql`${due} IS NOT NULL AND greatest(${due}, coalesce(${retry}, ${due})) <= ${at}::timestamptz`;
 }
 
+function remoteHookReconcileCandidates(db: AppDbOrTx, limit: number, at: Date) {
+  return db
+    .select({
+      id: remotes.id,
+      // Producer demand on a leased row belongs to its newer generation.
+      expired: sql<boolean>`(${reconciles.claimUntil} <= ${at}::timestamptz AND ${reconciles.dueAt} IS NULL) IS TRUE`,
+    })
+    .from(reconciles)
+    .innerJoin(remotes, eq(remotes.id, reconciles.remoteId))
+    .innerJoin(projects, eq(projects.id, remotes.projectId))
+    .innerJoin(accounts, eq(accounts.id, remotes.accountId))
+    .where(
+      and(
+        eq(remotes.state, "attached"),
+        isNull(projects.canvasDeletionStartedAt),
+        isNull(accounts.deletionStartedAt),
+        isNull(reconciles.retryGaveUpAt),
+        or(
+          and(
+            isNull(reconciles.claimToken),
+            dueAt(reconciles.dueAt, reconciles.retryNotBefore, at),
+          ),
+          sql`${reconciles.claimUntil} <= ${at}::timestamptz and (${reconciles.dueAt} is null or ${reconciles.dueAt}<=${at}::timestamptz) and (${reconciles.retryNotBefore} is null or ${reconciles.retryNotBefore}<=${at}::timestamptz)`,
+        ),
+      ),
+    )
+    .orderBy(asc(reconciles.dueAt), asc(reconciles.remoteId))
+    .limit(limit)
+    .for("update", { of: reconciles, skipLocked: true });
+}
+
 async function claimReconciles(db: AppDb, limit: number, now?: Date) {
   return db.transaction(async (tx) => {
     const at = await dueWorkTime(tx, now);
-    const rows = await tx
-      .select({
-        id: remotes.id,
-        // Producer demand on a leased row belongs to its newer generation.
-        expired: sql<boolean>`(${reconciles.claimUntil} <= ${at}::timestamptz AND ${reconciles.dueAt} IS NULL) IS TRUE`,
-      })
-      .from(reconciles)
-      .innerJoin(remotes, eq(remotes.id, reconciles.remoteId))
-      .innerJoin(projects, eq(projects.id, remotes.projectId))
-      .innerJoin(accounts, eq(accounts.id, remotes.accountId))
-      .where(
-        and(
-          eq(remotes.state, "attached"),
-          isNull(projects.canvasDeletionStartedAt),
-          isNull(accounts.deletionStartedAt),
-          isNull(reconciles.retryGaveUpAt),
-          or(
-            and(
-              isNull(reconciles.claimToken),
-              dueAt(reconciles.dueAt, reconciles.retryNotBefore, at),
-            ),
-            sql`${reconciles.claimUntil} <= ${at}::timestamptz and (${reconciles.dueAt} is null or ${reconciles.dueAt}<=${at}::timestamptz) and (${reconciles.retryNotBefore} is null or ${reconciles.retryNotBefore}<=${at}::timestamptz)`,
-          ),
-        ),
-      )
-      .orderBy(asc(reconciles.dueAt), asc(reconciles.remoteId))
-      .limit(limit)
-      .for("update", { of: reconciles, skipLocked: true });
+    const rows = await remoteHookReconcileCandidates(tx, limit, at);
     if (!rows.length) return [];
     const claimed = await tx
       .update(reconciles)
       .set({
         dueAt: null,
         claimToken: sql`gen_random_uuid()::text`,
-        claimUntil: new Date(at.getTime() + LEASE_MS),
+        claimUntil: new Date(at.getTime() + REMOTE_HOOK_LEASE_MS),
         updatedAt: at,
       })
       .where(
@@ -459,44 +477,48 @@ async function claimReconciles(db: AppDb, limit: number, now?: Date) {
   });
 }
 
+function remoteHookCleanupCandidates(db: AppDbOrTx, limit: number, at: Date, target?: RemoteRef) {
+  return db
+    .select({
+      id: cleanups.id,
+      interrupted: sql<boolean>`${cleanups.registrationId} is null and ${cleanups.claimToken} is not null and ${cleanups.providerDispatchStartedAt} is not null`,
+      expired: sql<boolean>`(${cleanups.claimUntil} <= ${at}::timestamptz) IS TRUE`,
+    })
+    .from(cleanups)
+    .innerJoin(remotes, eq(remotes.id, cleanups.remoteId))
+    .innerJoin(projects, eq(projects.id, cleanups.projectId))
+    .innerJoin(accounts, eq(accounts.id, cleanups.accountId))
+    .where(
+      and(
+        target && eq(cleanups.accountId, target.accountId),
+        target && eq(cleanups.projectId, target.projectId),
+        target && eq(cleanups.remoteId, target.remoteId),
+        inArray(remotes.state, ["attached", "retiring"]),
+        isNull(projects.canvasDeletionStartedAt),
+        isNull(accounts.deletionStartedAt),
+        isNull(cleanups.deletionRequestId),
+        isNull(cleanups.completedAt),
+        isNull(cleanups.retryGaveUpAt),
+        sql`${cleanups.retryLastError} is distinct from 'deletion_dispatch_unknown'`,
+        sql`(${cleanups.providerDispatchLeaseUntil} IS NULL OR ${cleanups.providerDispatchLeaseUntil} <= clock_timestamp())`,
+        or(
+          and(isNull(cleanups.claimToken), dueAt(cleanups.dueAt, cleanups.retryNotBefore, at)),
+          sql`${cleanups.claimUntil} <= ${at}::timestamptz`,
+        ),
+      ),
+    )
+    .orderBy(asc(cleanups.dueAt), asc(cleanups.id))
+    .limit(limit)
+    .for("update", { of: cleanups, skipLocked: true });
+}
+
 export async function claimRemoteHookCleanups(
   db: AppDb,
   { limit, now, target }: { limit: number; now?: Date; target?: RemoteRef },
 ) {
   return db.transaction(async (tx) => {
     const at = await dueWorkTime(tx, now);
-    const rows = await tx
-      .select({
-        id: cleanups.id,
-        interrupted: sql<boolean>`${cleanups.registrationId} is null and ${cleanups.claimToken} is not null and ${cleanups.providerDispatchStartedAt} is not null`,
-        expired: sql<boolean>`(${cleanups.claimUntil} <= ${at}::timestamptz) IS TRUE`,
-      })
-      .from(cleanups)
-      .innerJoin(remotes, eq(remotes.id, cleanups.remoteId))
-      .innerJoin(projects, eq(projects.id, cleanups.projectId))
-      .innerJoin(accounts, eq(accounts.id, cleanups.accountId))
-      .where(
-        and(
-          target && eq(cleanups.accountId, target.accountId),
-          target && eq(cleanups.projectId, target.projectId),
-          target && eq(cleanups.remoteId, target.remoteId),
-          inArray(remotes.state, ["attached", "retiring"]),
-          isNull(projects.canvasDeletionStartedAt),
-          isNull(accounts.deletionStartedAt),
-          isNull(cleanups.deletionRequestId),
-          isNull(cleanups.completedAt),
-          isNull(cleanups.retryGaveUpAt),
-          sql`${cleanups.retryLastError} is distinct from 'deletion_dispatch_unknown'`,
-          sql`(${cleanups.providerDispatchLeaseUntil} IS NULL OR ${cleanups.providerDispatchLeaseUntil} <= clock_timestamp())`,
-          or(
-            and(isNull(cleanups.claimToken), dueAt(cleanups.dueAt, cleanups.retryNotBefore, at)),
-            sql`${cleanups.claimUntil} <= ${at}::timestamptz`,
-          ),
-        ),
-      )
-      .orderBy(asc(cleanups.dueAt), asc(cleanups.id))
-      .limit(limit)
-      .for("update", { of: cleanups, skipLocked: true });
+    const rows = await remoteHookCleanupCandidates(tx, limit, at, target);
     if (!rows.length) return [];
     // Keep the reservation token so a delayed reply can still prove its outcome.
     for (const row of rows) {
@@ -518,7 +540,7 @@ export async function claimRemoteHookCleanups(
         dueAt: null,
         providerDispatchStartedAt: null,
         claimToken: sql`gen_random_uuid()::text`,
-        claimUntil: new Date(at.getTime() + LEASE_MS),
+        claimUntil: new Date(at.getTime() + REMOTE_HOOK_LEASE_MS),
         updatedAt: at,
       })
       .where(
@@ -992,7 +1014,13 @@ export function createRemoteHookReconcileJob(
     name: jobs[1],
     pollMs: 1_000,
     concurrency: 2,
-    planCases: () => [],
+    planCases: () => [
+      {
+        key: "remote-hook-reconcile:claim",
+        selectiveOn: ["project_hook_reconciles.due_at", "project_hook_reconciles.claim_until"],
+        build: (db) => remoteHookReconcileCandidates(db, 2, new Date()).getSQL(),
+      },
+    ],
     claim: (connection, { limit, now }) => claimReconciles(connection, limit, now),
     run: (item) => runReconcile(db, item, dependencies.registration, dependencies.cleanup),
     complete: (item, outcome) => completeReconcile(db, item, outcome),
@@ -1054,7 +1082,13 @@ export function createRemoteHookCleanupJob(
     name: jobs[2],
     pollMs: 1_000,
     concurrency: 2,
-    planCases: () => [],
+    planCases: () => [
+      {
+        key: "remote-hook-cleanup:claim",
+        selectiveOn: ["project_hook_cleanups.due_at", "project_hook_cleanups.claim_until"],
+        build: (db) => remoteHookCleanupCandidates(db, 2, new Date()).getSQL(),
+      },
+    ],
     claim: claimRemoteHookCleanups,
     async run({ row, now, expired }) {
       try {
@@ -1219,7 +1253,7 @@ export function createRemoteHookCleanupExpiryJob(): DueWorkPassJob {
     name: "remote-hook-cleanup-expiry",
     pollMs: 60_000,
     concurrency: 1,
-    planCases: () => [],
+    planCases: () => tasklessExpiryPlanCases(remoteHookCleanupExpiry, "remote-hook-cleanup-expiry"),
     async claim(db, { now }) {
       const result = await runTasklessExpiry(db, { tables: [remoteHookCleanupExpiry], now });
       return { worked: result.deleted > 0 };

@@ -1,9 +1,6 @@
 import { legacyParkedResume } from "./legacy-park";
 import { bestEffortInSavepoint } from "@/server/db/best-effort-savepoint";
-import {
-  TaskRepositoryUnavailable,
-  TaskRepositoryExecutionHeld,
-} from "@/server/git/task-repository";
+import { TaskRepositoryUnavailable } from "@/server/git/task-repository";
 import { agentBranchName } from "@/server/engine/branch-names";
 import { rearmCatalogRefusedFirstStart } from "@/server/task-state/effects/first-start-finalization";
 import { AUTO_START_MAX, clearAutoStartCharges } from "@/server/engine/auto-start-budget";
@@ -1783,7 +1780,7 @@ async function checkInvalidatedStart(
       isExpected: (error) =>
         error instanceof ExecutionRepoUnavailableError ||
         error instanceof TaskRepositoryUnavailable ||
-        error instanceof TaskRepositoryExecutionHeld,
+        error instanceof TaskRepositoryUnavailable,
     },
   );
   if (!resolved.ok || resolved.value.binding !== binding)

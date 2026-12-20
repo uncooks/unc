@@ -61,16 +61,15 @@ export async function cascadeGoalTerminal(
   // unordered scan here is a latent flake for anything that observes the loop.
   const descendantRows = await db.execute(sql`
     ${goalOwnedDescendantsSql(goalOwner.projectId, goal.id)}
-    SELECT DISTINCT t.id, t.number, p.repo_url AS "repoUrl"
+    SELECT DISTINCT t.id, t.number
 
     FROM descendants d
     JOIN tasks t ON t.id = d.id
     JOIN task_states s ON s.task_id = t.id
-    JOIN projects p ON p.id = t.project_id
     WHERE s.outcome IS NULL
     ORDER BY t.number ASC
   `);
-  const children = descendantRows.rows as { id: string; number: number; repoUrl: string | null }[];
+  const children = descendantRows.rows as { id: string; number: number }[];
 
   let cancelled = 0;
   const failures: Error[] = [];
@@ -117,7 +116,7 @@ export async function cascadeGoalTerminal(
       cancelled += 1;
       // Browser cancellation awaits this cascade. Each child close already
       // committed its own cleanup effects, independent of the cascade lease.
-      if (reason !== "cancelled") await cleanupTaskWorktrees(db, child.id, child.repoUrl);
+      if (reason !== "cancelled") await cleanupTaskWorktrees(db, child.id, null);
     } catch (err) {
       if (err instanceof GoalCascadeOwnershipChangedError || err instanceof HandoffRefusal)
         continue;
@@ -163,12 +162,6 @@ export async function cascadeGoalTerminal(
   }
 }
 
-/**
- * {@link cascadeGoalTerminal} for callers that don't already hold the project's
- * `repoUrl` — the crash paths (`signals.ts`, `goal-bridge.ts`), which reach a goal's
- * terminal transition from an agent signal rather than a project-scoped mutation.
- * No-ops when the project is gone (nothing to tear worktrees down against).
- */
 export async function cascadeGoalTerminalForTask(
   db: AppDb,
   goal: { id: string; projectId: string },
@@ -176,21 +169,7 @@ export async function cascadeGoalTerminalForTask(
   cascadeIdentity?: string,
   terminalEvidence?: Extract<TerminalCommandEvidence, { kind: "effect_callback" }>,
 ): Promise<void> {
-  const projRows = await db
-    .select({ repoUrl: projects.repoUrl })
-    .from(projects)
-    .where(eq(projects.id, goal.projectId))
-    .limit(1);
-  const projectRow = projRows[0];
-  if (!projectRow) return;
-  await cascadeGoalTerminal(
-    db,
-    goal,
-    projectRow.repoUrl,
-    reason,
-    cascadeIdentity,
-    terminalEvidence,
-  );
+  await cascadeGoalTerminal(db, goal, null, reason, cascadeIdentity, terminalEvidence);
 }
 
 /**

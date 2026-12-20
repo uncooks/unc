@@ -4,7 +4,6 @@ import {
 } from "@/server/task-state/goal-base-provision-intent";
 import {
   pinnedRepositoryMatchesSnapshot,
-  TaskRepositoryExecutionHeld,
   TaskRepositoryUnavailable,
 } from "@/server/git/task-repository";
 import { isJsonObject, jsonValueSchema, type JsonObject } from "@/lib/json-value";
@@ -219,7 +218,6 @@ async function validateFrozenProvision(
     } catch (error) {
       if (
         error instanceof SelectedBaseProvisionRecipeChanged ||
-        error instanceof TaskRepositoryExecutionHeld ||
         error instanceof TaskRepositoryUnavailable
       )
         return "unverified" as const;

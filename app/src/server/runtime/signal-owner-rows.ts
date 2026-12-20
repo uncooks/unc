@@ -24,7 +24,6 @@ export const runtimeSignalTaskSelect = {
 export const runtimeSignalProjectSelect = {
   id: projects.id,
   accountId: projects.accountId,
-  defaultBranch: projects.defaultBranch,
 };
 
 /** Fresh owner rows held by this receipt attempt, never a socket cache. */
