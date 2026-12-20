@@ -25,6 +25,7 @@ import {
 } from "@/lib/result-command-attempt";
 import { parseDocumentTaskRefSource } from "@/lib/unc-ref";
 import { setTestDb } from "@/server/db/client";
+import { ExternalAdmissionSupersededError } from "@/server/external-failure/types";
 import {
   agents,
   artifacts,
@@ -1046,7 +1047,8 @@ describePostgres("member merge publish races", () => {
 
   it("refuses a reconciliation status read cleanly when project deletion wins after effect admission", async () => {
     const f = await publishedResult();
-    await reserveOnly(f);
+    const command = await reserveOnly(f);
+    if (!command) throw new Error("Missing member merge command");
     await f.ingress.ingest(seed.db, f.merged);
     // No document application holds the attempt, so the merge reconciles itself.
     await releaseDocumentApplication(f);
@@ -1056,16 +1058,20 @@ describePostgres("member merge publish races", () => {
       getPullRequestStatus,
       mergePullRequest,
     } as never);
-    await expect(
-      acceptAndMergeResult(second.db, f.input, {
-        afterEffectLeased: async () => {
-          await seed.query(
-            "UPDATE projects SET canvas_deletion_started_at = clock_timestamp() WHERE id = $1",
-            [f.seeded.projectId],
-          );
-        },
-      }),
-    ).rejects.toThrow(/retry|changed|no longer|delet/i);
+    const [row] = await env.readCommitted<{ id: string }>(
+      "SELECT id FROM task_effects WHERE effect_kind = 'result_member_merge' AND target = $1",
+      [command.id],
+    );
+    if (!row) throw new Error("Missing member merge effect");
+    const [leased] = await claimEffects(second.db, { effectIds: [row.id], limit: 1 });
+    if (!leased) throw new Error("Missing admitted member merge effect");
+    await seed.query(
+      "UPDATE projects SET canvas_deletion_started_at = clock_timestamp() WHERE id = $1",
+      [f.seeded.projectId],
+    );
+    const refusing = handleResultMemberMergeEffect(second.db, leased);
+    await expect(refusing).rejects.toBeInstanceOf(ExternalAdmissionSupersededError);
+    await expect(refusing).rejects.toMatchObject({ reason: "key" });
     expect(getPullRequestStatus).not.toHaveBeenCalled();
     expect(mergePullRequest).not.toHaveBeenCalled();
     expect(await commandRow(f)).toEqual([
