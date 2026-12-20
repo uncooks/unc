@@ -32,6 +32,7 @@ export interface FakeGitlabHost {
   fail: Partial<Record<keyof GitlabHostOps, Error>>;
   calls: { op: keyof GitlabHostOps; input: GitlabHostOpsInput }[];
   /** Runs inside each call before it answers. */
+  canPush?: boolean;
   beforeAnswer: ((op: keyof GitlabHostOps) => Promise<void>) | null;
 }
 
@@ -83,7 +84,18 @@ export function installFakeGitlabHost(
     };
     return {
       identity: () => answer("identity", (bot) => bot.identity),
-      coverage: () => answer("coverage", (bot) => ({ memberships: bot.memberships })),
+      coverage: () =>
+        answer("coverage", (bot) => ({
+          memberships: bot.memberships,
+          ...(host.canPush === undefined
+            ? {}
+            : {
+                writeEvidence: {
+                  canPush: host.canPush,
+                  tokenExpiresAt: bot.identity.tokenExpiresAt,
+                },
+              }),
+        })),
       projects: (request) =>
         answer("projects", (bot) => {
           const kept = bot.projects
