@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { memories } from "@/server/db/schema";
 import { eq } from "drizzle-orm";
 import { armMemoryGraphWork, recordMemoryGraphDirty } from "@/server/scheduler/due-work-producers";
@@ -179,10 +180,12 @@ describe("buildChunkNeighborGraph — SQL/ANN rebuild", () => {
       id,
       slug: `gsr-proj-${String(projectCounter)}`,
       accountId,
-      repoUrl: "https://github.com/o/r",
-      defaultBranch: "main",
-      gitProvider: "github",
     });
+    await attachFixtureRepository(
+      db,
+      { accountId: accountId, projectId: id },
+      { repoUrl: "https://github.com/o/r", defaultBranch: "main", forgeRepoId: "123" },
+    );
     return id;
   }
 

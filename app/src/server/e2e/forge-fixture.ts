@@ -918,7 +918,8 @@ export const forgeE2eProcedures = {
     .input(projectInput.extend({ ciRecoveryOnly: z.boolean().optional() }))
     .mutation(async ({ ctx, input }) => {
       assertForgeE2eGate();
-      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      await assertAdminOfAccount(ctx.db, ctx.session.user.id, project.accountId);
       wakeDueWorkJobs(
         input.ciRecoveryOnly
           ? ["forge-pinned-ci", "forge-pinned-ciLease", "forge-pinned-parked"]

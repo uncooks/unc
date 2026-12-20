@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { readTaskText, readCoordinationText } from "../helpers/mcp-text";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { provisionTestAccountKeys, seedProjectGitToken } from "../helpers/secrets";
@@ -149,10 +150,12 @@ async function scaffoldManagerWithPat(db: TestDb): Promise<ManagerScaffold> {
     id: projectId,
     slug: projectSlug,
     accountId,
-    repoUrl: "https://github.com/o/r",
-    defaultBranch: "main",
-    gitProvider: "github",
   });
+  await attachFixtureRepository(
+    db,
+    { accountId: accountId, projectId: projectId },
+    { repoUrl: "https://github.com/o/r", defaultBranch: "main", forgeRepoId: "123" },
+  );
   await provisionTestAccountKeys(db, accountId);
   await seedProjectGitToken(db, { accountId: accountId, projectId: projectId, plaintext: "t" });
   await db.insert(roles).values({

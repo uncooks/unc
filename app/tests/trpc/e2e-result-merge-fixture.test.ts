@@ -20,12 +20,15 @@ import { parseUiEventWireJson } from "@/lib/ui-event-wire";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 
-vi.mock("@/server/runtime/commands", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@/server/runtime/commands")>()),
-  sendRuntimeCommand: vi.fn(() => {
-    throw new Error("Result merge fixture must not call the provider");
-  }),
-}));
+vi.mock("@/server/runtime/commands", async (importOriginal) => {
+  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
+  return {
+    ...(await importOriginal<typeof import("@/server/runtime/commands")>()),
+    sendRuntimeCommand: checkedRuntimeCommandMock(() => {
+      throw new Error("Result merge fixture must not call the provider");
+    }),
+  };
+});
 const previousE2eDb = process.env.E2E_DB;
 afterEach(() => {
   vi.clearAllMocks();

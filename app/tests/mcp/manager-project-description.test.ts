@@ -1,3 +1,4 @@
+import { attachFixtureRepository, DEFAULT_FIXTURE_REPOSITORY } from "../helpers/fixtures";
 import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
 import { tasks } from "@/server/db/schema";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -116,9 +117,6 @@ async function scaffold(db: TestDb): Promise<Scaffold> {
     id: projectId,
     slug: `product-${accountId.slice(0, 6).toLowerCase()}`,
     accountId,
-    repoUrl: null,
-    defaultBranch: null,
-    gitProvider: null,
   });
   await db.insert(memoryKinds).values({
     id: ulid(),
@@ -379,14 +377,7 @@ describe("project description injection", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffold(db);
-      await db
-        .update(projects)
-        .set({
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-        })
-        .where(eq(projects.id, s.projectId));
+      await attachFixtureRepository(db, s, DEFAULT_FIXTURE_REPOSITORY);
       const manager = await buildManagerContext(db, {
         projectId: s.projectId,
         creatorId: s.userId,

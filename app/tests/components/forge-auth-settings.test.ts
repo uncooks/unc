@@ -3653,7 +3653,6 @@ describe("onboarding repository choice", () => {
       });
     const continueButton = (git: ReturnType<typeof captureGit>) =>
       git.nodes().find((n) => n.props["data-testid"] === "onboarding-git-continue");
-    beforeEach(() => {});
 
     it("probes the canonical URL at the flushed revision and moves only from it (PAT)", async () => {
       const save = vi.fn().mockResolvedValueOnce(4).mockResolvedValueOnce(5);

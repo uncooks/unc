@@ -18,7 +18,7 @@ import {
   forgeAuthorityKind,
   forgeConnectionKey,
   forgePayloadSchema,
-  parseForgeConnectionKey,
+  forgeRemoteSubscriptionConfigSchema,
   type ForgePayload,
   type ForgeProvider,
   type ForgeRemoteAuthority,
@@ -579,22 +579,22 @@ export function createForgeEventTypes(
         ],
         resolveFollowUpOwner: resolveForgeFollowUpOwner,
         async availability(db, { accountId, connection }) {
-          const config = parseForgeConnectionKey(provider, connection.key);
-          if (!config)
+          const config = forgeRemoteSubscriptionConfigSchema.safeParse(connection.authorityConfig);
+          if (!config.success || forgeConnectionKey(provider, config.data) !== connection.key)
             return {
               state: "unavailable",
               reasonCode: "invalid_connection",
               message: "Connection unavailable",
               checkedAt: null,
             };
-          if (provider !== "github" || config.via === "pat")
+          if (provider !== "github" || config.data.via !== "installation")
             return { state: "available", reasonCode: null, message: null, checkedAt: null };
           const [integration] = await db
             .select({ config: accountIntegrations.config })
             .from(accountIntegrations)
             .where(
               and(
-                eq(accountIntegrations.id, config.integrationId),
+                eq(accountIntegrations.id, config.data.integrationId),
                 eq(accountIntegrations.accountId, accountId),
               ),
             )
