@@ -1,7 +1,8 @@
-import { sameForgeSource, projectForgeSource } from "@/server/git/source-authority";
+import { lockProjectCoverage, lockRemoteFenceTarget } from "@/server/git/remote-connection";
+import { readTaskExecutionRepository } from "@/server/git/task-repository";
+import { sameForgeSource } from "@/server/git/source-authority";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { withNotificationPublicationTransaction } from "@/server/notifications/notifications";
-import { projectRepoSelection } from "@/server/engine/repo";
 import { canonicalRepoUrl, pullRequestBelongsToRepository } from "@/server/git/repo-url";
 import {
   prepareResultReviewTransaction,
@@ -187,15 +188,33 @@ export async function matchesFrozenCiRepository(
 /** The project writer fence precedes the task/review prefix. Delayed CI cannot acquire a new source. */
 async function lockCiReviewProject(
   tx: Tx,
-  projectId: string,
+  owner: { taskId: string; projectId: string; accountId: string; remoteId: string },
   repository: CiReviewRepository,
 ): Promise<boolean> {
-  const [project] = await tx
-    .select(projectRepoSelection())
-    .from(projects)
-    .where(eq(projects.id, projectId))
-    .for("no key update");
-  return Boolean(project && sameForgeSource(repository, await projectForgeSource(tx, project)));
+  const { taskId, ...ref } = owner;
+  await lockProjectCoverage(tx, ref.accountId, [ref.projectId]);
+  await lockRemoteFenceTarget(tx, ref);
+  const [task] = await tx
+    .select()
+    .from(tasks)
+    .where(
+      and(
+        eq(tasks.id, taskId),
+        eq(tasks.projectId, ref.projectId),
+        eq(tasks.remoteId, ref.remoteId),
+      ),
+    )
+    .for(TASK_ROW_LOCK);
+  if (!task) return false;
+  const pin = await readTaskExecutionRepository(tx, task);
+  return (
+    pin.kind === "pinned" &&
+    sameForgeSource(repository, {
+      provider: pin.verifiedOwner.provider,
+      host: new URL(pin.verifiedOwner.forgeOrigin).host,
+      forgeRepoId: pin.verifiedOwner.repositoryId,
+    })
+  );
 }
 
 /**
@@ -217,11 +236,15 @@ export async function requestChangesForProviderSignal(
   const committed = await retryResultReviewPreparation(() =>
     withNotificationPublicationTransaction(db, async (tx) => {
       const [task] = await tx
-        .select({ projectId: tasks.projectId, accountId: projects.accountId })
+        .select({
+          projectId: tasks.projectId,
+          accountId: projects.accountId,
+          remoteId: tasks.remoteId,
+        })
         .from(tasks)
         .innerJoin(projects, eq(projects.id, tasks.projectId))
         .where(eq(tasks.id, input.taskId));
-      if (!task) return null;
+      if (!task?.remoteId) return null;
       const open = await resolveProviderSignalAttempt(tx, input);
       const prepared = open
         ? await prepareResultReviewTransaction(tx, {
@@ -232,7 +255,14 @@ export async function requestChangesForProviderSignal(
         : null;
       assertAccountNotDeleting(await lockAccountDeletionAuthority(tx, task.accountId));
       if (prepared) await lockDocumentBindingAuthorities(tx, prepared.bindingAuthorityIds);
-      if (!(await lockCiReviewProject(tx, task.projectId, repository))) return null;
+      if (
+        !(await lockCiReviewProject(
+          tx,
+          { ...task, taskId: input.taskId, remoteId: task.remoteId },
+          repository,
+        ))
+      )
+        return null;
       const fresh = await resolveProviderSignalAttempt(tx, input);
       if (!fresh) return null;
       if (

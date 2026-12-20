@@ -1,7 +1,6 @@
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { lockLiveProjects, restarting } from "@/server/git/forge-recovery";
 import { readCiRun } from "@/lib/ci-status";
-import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import { and, asc, desc, eq, inArray, ne, sql, type SQL } from "drizzle-orm";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import {
@@ -194,7 +193,6 @@ async function attemptEvidence(
   if (task.codeTarget) {
     const { exactDesignationCurrent } = await import("@/server/engine/results/publication");
     if (
-      !taskRepositoryExecutionEnabled() ||
       task.codeTargetRemoteHeadSha?.toLowerCase() !== sha ||
       task.codeTarget.branch !== publication.headBranch ||
       task.codeTarget.baseBranch !== publication.baseBranch ||
