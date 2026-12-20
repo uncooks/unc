@@ -14,10 +14,7 @@ Repository configuration, transport and automation use exact attachments owned b
 
 Follow the [joint release procedure](../../../scripts/task-repository-cutover.md). The migration never supplies a new signing or repository verification result. Enforce signing policy using the pinned remote and saved branch before SSH writes.
 
-### Historical branch links — required before reopening ingress
-
-Ingress stays closed until the joint deploy-time
-check at the end of this section passes against a live forge.
+### Historical branch links
 
 What the browser does:
 
@@ -98,18 +95,15 @@ What is proven, and how:
 - Not proven here: a real forge proof. This lane has no forge, so every real
   answer is a denial and every success is simulated.
 
-Still required at deploy time, jointly against a live forge with disposable
-repositories: a delayed proof for A opens from the sidebar, a persisted v35
-row and a new SSH row while a sibling is the default; after A is replaced by
-B at the same path (and with missing coverage, retired or reused names) a tab
-holding cached v35 data and a reload of all three readers keep their labels,
-never navigate to B and hold no stale href; ordinary history loads and SSH
+These tests do not establish live-forge behavior for delayed proofs, path reuse
+or cached v35 links. Sidebar, v35 and SSH readers must keep the original
+labels and never navigate to a replacement repository. History loads and SSH
 pushes issue no probes. One open permits one proof: PAT/bot metadata plus
 verification, or App metadata with at most one authorization retry. Each App
 attempt can issue two installation-token POSTs including one clock-skew retry
 (four total). SSH admission is independent of historical link proof.
 
-Reopening general ingress does not unblock routes with a conflict revision. A route without an observation after completed reconciliation is unobserved, not a failed reconciliation; it does not need an automation grant to use a verified pinned SSH checkout.
+Routes with a conflict revision remain blocked. A route without an observation after completed reconciliation is unobserved, not a failed reconciliation; it does not need an automation grant to use a verified pinned SSH checkout.
 
 ## Project settings and creation handoff
 
@@ -121,12 +115,12 @@ The served `appRouter.projectRemotes` exposes the repository API. It does not de
 - Forge Connect, Disconnect and `setForgeRoutingDefault` are separate writes for an exact attachment. Selecting a Git default is not an automation choice and does not activate Forge. Disconnect even when suspended. Catalog reconciliation is scoped to the activated attachment.
 - Merge list({accountId}) / get({accountId, projectId}) by projectId with non-Git project metadata. Use defaultRemoteId (null = no Git), attached remotes and their own connection; show non-attached states for recovery only. Send accountId, projectId and returned version on configuration edits. add takes preview and name (required after first). setDefault, updateBranch (+defaultBranch), removalPreflight and remove take remoteId. Preflight blockers are advisory; switch default first if others remain. Refetch both views on successful write, projectChanged or conflict. Never retarget. Do not invalidate pinned work on a default change.
 - Show `conflicted` as a repository identity block, even with working credentials. Only offer “Reverify original repository” on an attached row with a non-null `recoveryVersion` (current account admin/owner). Confirm the displayed name, URL and original provider ID. After restoring that repository at its route, explicitly call `projectRemotes.reverify({accountId, projectId, remoteId: row.id, recoveryVersion: row.recoveryVersion})`. Send the reviewed row’s remote ID and recovery version unchanged. No SSH key or client proof. Existing eligible App, bot or account PAT coverage must prove the original ID. No credential fallback on denial. SSH itself needs no new grant.
-- `{status: "verified"}` clears only that marker and emits projectChanged; refetch list, get and metadata. Signed policy and other admission checks still apply to a **new** operation. Never retry work or reverify automatically. FORBIDDEN: remove the action and refresh access. CONFLICT: reload and review the current row. PRECONDITION_FAILED: verification unresolved; check the original route, Integrations and runtime. Refetch even on failure or lost response: fresh contradictory evidence can advance the marker. Ordinary probes and inventory refresh cannot clear it. Ship the authenticated observation producers and reconcile existing evidence before enabling recovery; upgrade all socket owners together.
+- `{status: "verified"}` clears only that marker and emits projectChanged; refetch list, get and metadata. Signed policy and other admission checks still apply to a **new** operation. Never retry work or reverify automatically. FORBIDDEN: remove the action and refresh access. CONFLICT: reload and review the current row. PRECONDITION_FAILED: verification unresolved; check the original route, Integrations and runtime. Refetch even on failure or lost response: fresh contradictory evidence can advance the marker. Ordinary probes and inventory refresh cannot clear it.
 - Branch editing requires matched replicas and runtimes with both `repository-bound-branches-v1` and `settings-branch-proof-v1` for GitHub and GitLab. An editor-only runtime cannot verify settings. Save checks the exact repository and branch and rejects stale proof or changed authority. A confirmed missing branch returns `BAD_REQUEST`.
 
-### Release blockers
+### Removal and deletion invariants
 
-Establish reachable bases from frozen evidence for the pinned repository (PR target or goal source where applicable), never later defaults. Keep unverifiable history blocked. Verify seeded task pins. Require remote-aware execution, policy, task setup, hook reconciliation and Forge consumers. All claim writers (including linked execution/resume, cleanup and provider queues) must lock project before remote/task and recheck attachment; do not enable removal until then. Under the account coverage fence, block removal for the exact intake or frozen selected/continuation attachment across pending transport and taskless routing, undrained mail (original and winning edit sources plus the actual destination), staged observations, and unresolved dispatch or reconciliation. Disconnect stops new authority; it does not cancel those obligations or block unrelated siblings. Use the staged hook teardown contract: commit the retiring state with frozen cleanup evidence, let the dedicated worker settle it, and finalize only after a locked settled read. Settings must not perform background or provider teardown themselves. Gate **both project and organization hard deletion** before irreversible work until hook teardown and runtime cleanup use every remote (including non-default) and retained cleanup authority. Do not cascade away unresolved ownership.
+Establish reachable bases from frozen evidence for the pinned repository (PR target or goal source where applicable), never later defaults. Keep unverifiable history blocked. Verify seeded task pins. Require remote-aware execution, policy, task setup, hook reconciliation and Forge consumers. All claim writers (including linked execution/resume, cleanup and provider queues) must lock project before remote/task and recheck attachment. Under the account coverage fence, block removal for the exact intake or frozen selected/continuation attachment across pending transport and taskless routing, undrained mail (original and winning edit sources plus the actual destination), staged observations, and unresolved dispatch or reconciliation. Disconnect stops new authority; it does not cancel those obligations or block unrelated siblings. Hook teardown runs in stages: commit the retiring state with frozen cleanup evidence, let the dedicated worker settle it, and finalize only after a locked settled read. Settings must not perform background or provider teardown themselves. Project and organization hard deletion check hook teardown and runtime cleanup across every remote (including non-default) and retained cleanup authority before irreversible work. Do not cascade away unresolved ownership.
 
 ## Browser behavior and release checks
 

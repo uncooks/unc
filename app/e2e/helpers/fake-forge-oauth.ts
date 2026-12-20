@@ -302,7 +302,7 @@ export async function startFakeForgeOAuth(caDirectory: string, port = 0, callbac
           name: "unc e2e",
           html_url: "https://github.com/apps/unc-e2e",
           owner: { login: "e2e-owner", type: "Organization" },
-          permissions: { contents: "write", metadata: "read" },
+          permissions: { contents: "write", workflows: "write", metadata: "read" },
           events: ["push"],
         });
         return;
@@ -315,7 +315,7 @@ export async function startFakeForgeOAuth(caDirectory: string, port = 0, callbac
           target_type: "Organization",
           repository_selection: "selected",
           suspended_at: null,
-          permissions: { contents: "write", metadata: "read" },
+          permissions: { contents: "write", workflows: "write", metadata: "read" },
           events: ["push"],
         });
         return;
@@ -324,7 +324,7 @@ export async function startFakeForgeOAuth(caDirectory: string, port = 0, callbac
         json(201, {
           token: "e2e-installation",
           expires_at: new Date(Date.now() + 3600_000).toISOString(),
-          permissions: { contents: "write", metadata: "read" },
+          permissions: { contents: "write", workflows: "write", metadata: "read" },
           repository_selection: "selected",
         });
         return;

@@ -51,7 +51,7 @@ import {
 } from "./remote-automation-winner";
 import { CoverageChangedError } from "./coverage-changed-error";
 import { freshInstallationPermissions } from "./github-app/capabilities";
-import { hasPushPermissions } from "./github-app/operation-permissions";
+import { missingPushPermissions } from "./github-app/operation-permissions";
 import { readPatSnapshot, type PatSnapshotRow } from "./pat-eligibility";
 import { effectiveGitRepoUrl, repositoryCoordinates, sameRepositoryUrl } from "./repo-url";
 import { forgeWireIdSchema } from "./schemas";
@@ -158,6 +158,7 @@ export interface RemoteSelection {
   startPatVersions?: StartPatVersions;
 }
 interface Result {
+  missingAppPermissions?: string[];
   view: ProjectConnectionView;
   selection: RemoteSelection | null;
   patOwnerEmail: string | null;
@@ -252,6 +253,7 @@ function eligible(
   row: Row,
   target: Target,
   purpose: RemoteAnchor["purpose"],
+  reportMissing?: (permissions: string[]) => void,
 ): RemoteSelection | null {
   const {
     integrationId,
@@ -287,7 +289,6 @@ function eligible(
     const permissions = freshInstallationPermissions(config.data.capabilities, row.nowMs);
     if (
       permissions === null ||
-      !hasPushPermissions(permissions) ||
       !forgeWireIdSchema.safeParse(row.externalId).success ||
       !Number.isSafeInteger(Number(row.externalId)) ||
       !row.matchedId ||
@@ -302,6 +303,11 @@ function eligible(
       )
     )
       return null;
+    const missing = missingPushPermissions(permissions);
+    if (missing.length) {
+      reportMissing?.(missing);
+      return null;
+    }
     anchor.installationId = row.externalId;
     anchor.forgeRepoId = row.matchedId;
   } else {
@@ -466,8 +472,14 @@ function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
   const repoOrigin = legacy ? repositoryCoordinates(repoUrl).origin : first.origin;
   const native = new Map<string, RemoteSelection>();
   const pats: RemoteSelection[] = [];
+  const deniedApps: string[][] = [];
   for (const row of rows) {
-    const match = eligible(legacy ? { ...row, repoUrl, origin: repoOrigin } : row, target, purpose);
+    const match = eligible(
+      legacy ? { ...row, repoUrl, origin: repoOrigin } : row,
+      target,
+      purpose,
+      (missing) => deniedApps.push(missing),
+    );
     if (!match) continue;
     if (!match.candidate) {
       pats.push(match);
@@ -515,6 +527,10 @@ function decide(rows: Row[], purpose: RemoteAnchor["purpose"]): Result | null {
       : undefined;
   return {
     target,
+    missingAppPermissions:
+      !remoteId && !projectId && native.size === 0 && deniedApps.length === 1
+        ? deniedApps[0]
+        : undefined,
     selection,
     patOwnerEmail: patRow ? (readPatSnapshot(patRow).config?.owner.email ?? null) : null,
     nowMs,
@@ -648,6 +664,7 @@ export async function remoteConnections(
         : r.view.warnings;
     return {
       ...r.view,
+      ...(r.missingAppPermissions ? { missingAppPermissions: r.missingAppPermissions } : {}),
       problems,
       warnings,
       ready: r.view.ready && !blocked,

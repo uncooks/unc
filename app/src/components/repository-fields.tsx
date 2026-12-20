@@ -317,6 +317,7 @@ export interface RepositoryCoverageState {
   ready: boolean;
   /** Project remotes path: what blocks the settled answer. */
   problems: readonly ConnectionProblem[];
+  missingAppPermissions?: readonly string[];
   /** The URL the settled answer is for, or null while none is. */
   settledFor: string | null;
   retry: () => void;
@@ -386,6 +387,7 @@ export function useRepositoryCoverage(input: {
     uncovered: !!data && !data.ready,
     ready: !!data?.ready,
     problems: data?.problems ?? [],
+    missingAppPermissions: data?.missingAppPermissions,
     settledFor: data ? remoteUrl : null,
     retry,
   };

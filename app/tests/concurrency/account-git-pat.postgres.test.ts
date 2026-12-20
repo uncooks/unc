@@ -20385,6 +20385,28 @@ describePostgres("account Git PAT authority races", () => {
     ]);
   });
 
+  it("diagnoses missing App push permissions only for a fresh covered setup URL", async () => {
+    await app("90", false);
+    const request = { ...setup, projectId: null };
+    const [covered, other] = await remoteConnections(reader.db, [
+      request,
+      { ...request, repoUrl: "https://github.com/team/other" },
+    ]);
+    expect(covered).toMatchObject({
+      ready: false,
+      kind: null,
+      missingAppPermissions: ["Workflows write"],
+    });
+    expect(other).toMatchObject({ ready: false });
+    expect(other).not.toHaveProperty("missingAppPermissions");
+    await writer.query(
+      `UPDATE account_integrations SET config=jsonb_set(config,'{capabilities,checkedAt}','"2001-01-01T00:00:00Z"') WHERE id='90'`,
+    );
+    const [stale] = await remoteConnections(reader.db, [request]);
+    expect(stale).toMatchObject({ ready: false });
+    expect(stale).not.toHaveProperty("missingAppPermissions");
+  });
+
   it("excludes stale App push permissions before ranking and at the final fence", async () => {
     const pat = await create();
     const ref = await attachRemote();

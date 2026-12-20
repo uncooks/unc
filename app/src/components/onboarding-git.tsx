@@ -1202,6 +1202,13 @@ export function OnboardingGit({
                     ) : row.key === "github" ? (
                       coverage.pending && params.get("githubApp") !== "connect" ? (
                         <SettingsLoading />
+                      ) : activeSource === "github" && coverage.missingAppPermissions ? (
+                        <p role="alert" className="text-13 text-t3">
+                          This GitHub App covers the repository but needs{" "}
+                          {coverage.missingAppPermissions.join(", ")}. Ask the App owner to request
+                          these permissions and approve the update on GitHub, then refresh the
+                          installation in Integrations.
+                        </p>
                       ) : (
                         <GithubPanel
                           accountId={accountId}
