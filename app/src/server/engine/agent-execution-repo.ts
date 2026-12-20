@@ -21,6 +21,7 @@ import {
   readProjectDefaultExecutionRepository,
   readTaskExecutionRepository,
   repositoryFactsSelection,
+  taskRepositoryFromRemote,
   TaskRepositoryUnavailable,
   type PinnedExecutionRepository,
   type TaskExecutionRepository,
@@ -429,8 +430,27 @@ export async function resolveStoredAgentExecutionTarget(
     "id" | "taskId" | "roleId" | "executionRepo" | "errorType" | "executionGeneration"
   >,
   projectSnapshot?: ExecutionProject,
+  pinnedProjection?: {
+    task: TaskExecutionRepositoryInput;
+    project: ExecutionProject;
+    remote: Parameters<typeof taskRepositoryFromRemote>[1];
+  },
 ): Promise<AgentExecutionTarget> {
   if (agent.errorType === EXECUTION_REPO_INVALIDATED) throw new ExecutionRepoUnavailableError();
+  const snapshot = agent.executionRepo;
+  // The advisory launch query projects one exact writable attachment. All
+  // mutable bindings are checked again by the dispatch owner transaction.
+  if (
+    pinnedProjection &&
+    snapshot?.kind === "git" &&
+    !snapshot.readOnly &&
+    pinnedProjection.task.id === agent.taskId &&
+    pinnedProjection.task.projectId === snapshot.projectId &&
+    pinnedProjection.project.id === snapshot.projectId
+  ) {
+    const { task, project, remote } = pinnedProjection;
+    return assertStoredSelection(snapshot, project, taskRepositoryFromRemote(task, remote));
+  }
   const [hostTask] = await db
     .select({ task: tasks, facts: repositoryFactsSelection() })
     .from(tasks)
@@ -439,7 +459,6 @@ export async function resolveStoredAgentExecutionTarget(
     .limit(1);
   if (!hostTask) throw new ExecutionRepoUnavailableError("Agent task not found");
   const task = hostTask.task;
-  const snapshot = agent.executionRepo;
   if (!snapshot) {
     // Defensive compatibility for a row created before the snapshot migration:
     // it is always pinned to the task's writable HOST. Consulting the role here

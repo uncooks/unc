@@ -146,6 +146,7 @@ import {
   memoryKinds,
   pendingAgentInputs,
   pendingInputCancellations,
+  projectGitRemotes,
   projects,
   roles,
   runtimes,
@@ -5020,12 +5021,18 @@ export async function respawnAgent(
   const commitProjectId = sql<
     string | null
   >`coalesce(${agents.executionRepo}->>'projectId', ${tasks.projectId})`;
+  const projectPinnedDispatch = opts?.spawnAttempt !== undefined;
   const [snapshot] = await db
     .select({
       agent: agents,
       managerAuthority: agentManagerAuthoritySql(agents.id),
       task: tasks,
       project: projects,
+      savedRemote: projectGitRemotes,
+      unpaused: taskExecutionUnpausedSql({
+        taskId: sql`${agents.taskId}`,
+        agentId: sql`${agentId}`,
+      }),
       workflow: workflows,
       user: users,
       commitProjectId,
@@ -5042,6 +5049,16 @@ export async function respawnAgent(
     .from(agents)
     .leftJoin(tasks, eq(tasks.id, agents.taskId))
     .leftJoin(projects, eq(projects.id, tasks.projectId))
+    .leftJoin(
+      projectGitRemotes,
+      projectPinnedDispatch
+        ? and(
+            eq(projectGitRemotes.id, tasks.remoteId),
+            eq(projectGitRemotes.projectId, tasks.projectId),
+            eq(projectGitRemotes.accountId, projects.accountId),
+          )
+        : sql`false`,
+    )
     .leftJoin(workflows, eq(workflows.id, tasks.workflowId))
     .leftJoin(users, eq(users.id, tasks.createdBy))
     .leftJoin(runtimes, eq(runtimes.id, tasks.runtimeId))
@@ -5056,10 +5073,9 @@ export async function respawnAgent(
     )
     .where(eq(agents.id, agentId))
     .limit(1);
-  let agent = snapshot?.agent;
-  if (!agent) throw new McpToolError("agent not found");
-  if (await readTaskExecutionPaused(db, { taskId: agent.taskId, agentId }))
-    throw new TaskExecutionPausedBeforeDispatchError();
+  if (!snapshot) throw new McpToolError("agent not found");
+  let agent = snapshot.agent;
+  if (!snapshot.unpaused) throw new TaskExecutionPausedBeforeDispatchError();
   if (
     opts?.expectedExecutionGeneration !== undefined &&
     agent.executionGeneration !== opts.expectedExecutionGeneration
@@ -5127,7 +5143,12 @@ export async function respawnAgent(
     let executionTarget: AgentExecutionTarget;
     let freshExecutionReset = false;
     try {
-      executionTarget = await resolveStoredAgentExecutionTarget(db, agent, project);
+      executionTarget = await resolveStoredAgentExecutionTarget(
+        db,
+        agent,
+        project,
+        snapshot.savedRemote ? { task, project, remote: snapshot.savedRemote } : undefined,
+      );
     } catch (err) {
       if (
         task.codeTarget &&

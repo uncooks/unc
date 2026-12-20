@@ -871,14 +871,28 @@ describePostgres("product SQL budgets", () => {
     const firstDelivery = all.queries.filter((q) => q.label === FIRST_START_DELIVERY);
     const policyCuts = (queries: readonly SqlQuery[]) => {
       const policy = queries.filter(
-        (q) => q.sql.startsWith("SELECT (") && q.sql.includes("WITH RECURSIVE applicable"),
+        (q) =>
+          q.sql.includes("WITH RECURSIVE applicable") &&
+          (q.sql.startsWith("SELECT (") ||
+            q.sql.includes('AS "hasReservation"') ||
+            (q.transaction === null &&
+              (q.sql.includes('from "tasks" left join "task_states"') ||
+                (q.label === "effect:runtime_spawn" &&
+                  (q.sql.includes('from "tasks" left join "task_effects"') ||
+                    q.sql.includes('from "runtimes" left join "tasks"') ||
+                    q.sql.includes('from "agents" left join "tasks"')))))),
       );
       return {
         policy: policy.length,
         advisory: policy.filter((q) => q.transaction === null).length,
         readiness: policy.filter((q) => q.sql.startsWith("SELECT ((")).length,
-        resumeOwners: queries.filter((q) => q.sql.includes('from "task_agent_resume_owners"'))
-          .length,
+        resumeOwners: queries.filter(
+          (q) =>
+            q.sql.includes('from "task_agent_resume_owners"') ||
+            q.sql.includes('AS locked_first_start left join "task_agent_resume_owners"') ||
+            (q.sql.includes('AS "hasReservation"') &&
+              q.sql.includes("FROM task_agent_resume_owners WHERE agent_id=")),
+        ).length,
       };
     };
     // The accepted ACK sends no input: the spawn owner runs no send fence.
