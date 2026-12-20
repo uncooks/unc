@@ -1,12 +1,10 @@
-import { mountedMetadataMode } from "@/server/git/project-repository-metadata";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { runtimeActorEligibleSql } from "@/server/runtime/ownership";
 import { isTaskVisibleToUser } from "@/lib/manager-task";
 import { taskVisibleToUserSql } from "@/server/db/task-visibility";
 import type { Tx } from "@/server/task-state/tx";
 import { lockNormalTaskCreation, projectAccessSql } from "@/server/db/normal-work-authority";
-import { connectionReadySql } from "@/server/git/connection";
-import { and, eq, getColumns, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, sql } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { accounts, members, projects, runtimes, tasks } from "@/server/db/schema";
 import type { AppDb } from "@/server/db/client";
@@ -106,18 +104,6 @@ export async function getProjectForUser(db: AppDbOrTx, userId: string, projectId
   return (await getProjectMembershipForUser(db, userId, projectId)).project;
 }
 
-/** Task deliverable decisions also need the current repository readiness. */
-export async function getProjectForDeliverable(db: AppDbOrTx, userId: string, projectId: string) {
-  const { accountId } = await getProjectForUser(db, userId, projectId);
-  const [project] = await db
-    .select({ ...getColumns(projects), connectionReady: connectionReadySql() })
-    .from(projects)
-    .where(and(eq(projects.id, projectId), eq(projects.accountId, accountId)))
-    .limit(1);
-  if (!project) throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
-  return project;
-}
-
 /** Capture the exact membership witness in the project access read. */
 export async function getProjectMembershipForUser(
   db: AppDbOrTx,
@@ -161,7 +147,6 @@ export const queryBatch = new AsyncLocalStorage<ReturnType<typeof createProjectA
 
 /** Metadata reads authorize current project membership and liveness. */
 export async function getMetadataProject(db: AppDbOrTx, userId: string, projectId: string) {
-  if (mountedMetadataMode === "pre-cutover") return getProjectForUser(db, userId, projectId);
   const batch = queryBatch.getStore();
   return cachedProjectAccess(batch?.db === db ? batch.metadata : undefined, userId, projectId, () =>
     readMetadataProject(db, userId, projectId),

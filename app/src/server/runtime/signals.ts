@@ -151,7 +151,6 @@ import { ulid } from "ulid";
 import { insertArtifact, reserveArtifactInsert } from "@/server/engine/artifacts";
 import {
   armCommitArtifactReconcile,
-  reconcileBaseBranch,
   previousAssignedBranchHead,
 } from "@/server/task-state/effects/commit-artifact-reconcile";
 import { lockProjectArtifactSerial } from "@/server/artifacts/project-serial";
@@ -8191,18 +8190,15 @@ async function handleRuntimeSignalCore(
                   {
                     taskId: signalOwnerLocks.rows.task.id,
                     baseBranch: signalOwnerLocks.rows.task.baseBranch,
-                    defaultBranch: signalOwnerLocks.rows.project.defaultBranch,
                   },
                 ]
               : await db
                   .select({
                     taskId: agents.taskId,
                     baseBranch: tasks.baseBranch,
-                    defaultBranch: projects.defaultBranch,
                   })
                   .from(agents)
                   .innerJoin(tasks, eq(tasks.id, agents.taskId))
-                  .innerJoin(projects, eq(projects.id, tasks.projectId))
                   .where(
                     and(
                       eq(agents.id, wcAgentId),
@@ -8395,7 +8391,7 @@ async function handleRuntimeSignalCore(
                           taskId: wcTid,
                           agentId: wcAgentId,
                           branch: assignedBranch,
-                          baseBranch: reconcileBaseBranch(wcAgent),
+                          baseBranch: wcAgent.baseBranch,
                           observedHead: assignedHead,
                           previousHead: priorAssignedHead,
                           lifecycleEventId: lifecycle.event.id,
