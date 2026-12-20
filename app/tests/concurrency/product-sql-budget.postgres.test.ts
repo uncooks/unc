@@ -67,7 +67,6 @@ import { sessionAuthority } from "@/server/runtime/session-authority";
 import { ulid } from "ulid";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
 import { pinnedProvider } from "@/server/git/remote-credentials";
-import { defaultProjectRemote } from "@/server/git/project-remotes";
 import { projectGitRemotes } from "@/server/db/schema";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { resetAuthForTests } from "@/server/auth/auth";
@@ -115,7 +114,12 @@ import {
 } from "@/server/runtime/connection";
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import type { CommandAckMessage } from "@/server/runtime/protocol";
-import { HOST_RUNTIME_CAPABILITIES, TOOLCHAINS_CAPABILITY } from "@/server/runtime/protocol";
+import {
+  HOST_RUNTIME_CAPABILITIES,
+  REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+  runtimeCommandBodySchema,
+  TOOLCHAINS_CAPABILITY,
+} from "@/server/runtime/protocol";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
 import { createTRPCContext } from "@/server/trpc/context";
@@ -1471,6 +1475,7 @@ describePostgres("product SQL budgets", () => {
     let roleNames: string[] = [];
     const fixture = await h.createLiveTask(await freshAccount(), {
       verifiedGit,
+      scaffold: verifiedGit ? undefined : { repository: false },
       beforeConnect: async (scaffold, runtimeId) => {
         const topology = await createValidatorTopology(h.db, scaffold, {
           count,
@@ -1506,7 +1511,9 @@ describePostgres("product SQL budgets", () => {
     const { fixture, validatorIds, roleIds, roleNames } = opts.round
       ? await liveTaskWithValidator(Math.max(sets, 1))
       : {
-          fixture: await h.createLiveTask(await freshAccount()),
+          fixture: await h.createLiveTask(await freshAccount(), {
+            scaffold: { repository: false },
+          }),
           validatorIds: [],
           roleIds: [],
           roleNames: [],
@@ -3755,31 +3762,62 @@ describePostgres("product SQL budgets", () => {
     unrelatedOwners = 0,
     withRepositoryId = true,
   ): Promise<MutationFixture> {
-    const fixture = await h.createLiveTask(await freshAccount());
+    const fixture = await h.createLiveTask(await freshAccount(), {
+      extraCapabilities: REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+    });
+    const s = fixture.scaffold;
+    const [existingOwner] = await h.db
+      .select({ remoteId: tasks.remoteId, baseBranch: tasks.baseBranch })
+      .from(tasks)
+      .where(eq(tasks.id, s.taskId));
+    const owner = must(existingOwner, "live fixture owner");
+    const pin = {
+      remoteId: must(owner.remoteId, "saved start remote"),
+      baseBranch: must(owner.baseBranch, "saved start base"),
+    };
     fixture.peer.responders.set("ProviderOp", {
-      ackResult: (command) => {
+      ackResult: (wire) => {
+        const command = runtimeCommandBodySchema.parse(wire);
+        if (command.type !== "ProviderOp") throw new Error("expected a provider command");
         expect(command).toMatchObject({
           repoUrl: FIXTURE_GIT_ROUTE.repoUrl,
           provider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
-          op: { type: "probe" },
         });
-        return {
-          ok: true,
-          value: {
-            gitProvider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
-            repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
-            defaultBranch: "main",
-          },
-        };
+        switch (command.op.type) {
+          case "branch_rules":
+          case "checkBranch":
+            expect(command.op).toMatchObject({
+              branch: pin.baseBranch,
+              expectedRepositoryId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+            });
+            return {
+              ok: true,
+              value:
+                command.op.type === "branch_rules"
+                  ? { requiresSignedCommits: false }
+                  : { exists: true },
+            };
+          case "probe":
+            return {
+              ok: true,
+              value: {
+                gitProvider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
+                repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
+                defaultBranch: pin.baseBranch,
+              },
+            };
+          default:
+            throw new Error(`Unexpected Start provider operation: ${command.op.type}`);
+        }
       },
     });
-    const s = fixture.scaffold;
     const unrelatedTaskIds: string[] = [];
     for (let index = 0; index < unrelatedOwners; index++) {
       const id = ulid();
       unrelatedTaskIds.push(id);
       await createTaskWithLifecycle(h.db, {
         task: withTaskExecutionPolicy({
+          ...pin,
           id,
           projectId: s.projectId,
           number: s.taskNumber + 2 + index,
@@ -3813,6 +3851,7 @@ describePostgres("product SQL budgets", () => {
     const taskId = ulid();
     await createTaskWithLifecycle(h.db, {
       task: withTaskExecutionPolicy({
+        ...pin,
         id: taskId,
         projectId: s.projectId,
         number: s.taskNumber + 1,
@@ -3831,11 +3870,10 @@ describePostgres("product SQL budgets", () => {
     });
     if (!withRepositoryId) {
       // Converted unavailable evidence keeps the saved task pin but cannot authorize Start.
-      const remote = must(await defaultProjectRemote(h.db, s), "start remote");
       await h.db
         .update(projectGitRemotes)
         .set({ state: "quarantined", isDefault: false, forgeRepoId: null })
-        .where(eq(projectGitRemotes.id, remote.id));
+        .where(eq(projectGitRemotes.id, pin.remoteId));
     }
     const ui = await h.openBrowserSocket(`/ws/ui?taskId=${taskId}`, fixture.cookie);
     return {
@@ -3858,6 +3896,11 @@ describePostgres("product SQL budgets", () => {
       },
       request: async (commandId) => {
         const { action } = await actionCredentials(h.db, taskId, "start_task", commandId);
+        const [editor] = await h.observer
+          .select({ cardChangeSeq: tasks.cardChangeSeq })
+          .from(tasks)
+          .where(eq(tasks.id, taskId));
+        const expectedCardChangeSeq = must(editor?.cardChangeSeq, "Task Setup editor version");
         return () =>
           trpc(fixture, (caller) =>
             caller.task.startTask({
@@ -3865,6 +3908,7 @@ describePostgres("product SQL budgets", () => {
               taskId,
               adapterType: "claude",
               model: "opus",
+              expectedCardChangeSeq,
               action,
               commandId,
             }),

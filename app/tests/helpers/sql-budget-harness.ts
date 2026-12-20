@@ -103,6 +103,7 @@ import {
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import * as dueWork from "@/server/scheduler/due-work";
 import { discover, type Lane } from "@/server/integrations/forge/machine-discovery";
+import { listRemoteForgeSeedTargets } from "@/server/integrations/forge/loop-seeds";
 import {
   projectGitRemotes,
   projectHookCleanups,
@@ -287,6 +288,7 @@ const SPECIAL_DUE_JOBS: Record<string, string> = {
   "staged-forge-outbox-reconcile": "integration_outbox",
   "integration-delivery-failures": "integration_delivery_failures",
   "task-handoff-return": "task_handoffs",
+  "integration-remote-forge-loop-seeds": "integration_loop_seed_demands.remote",
   "remote-hook-cleanup": "project_hook_cleanups.remote",
   "remote-hook-reconcile": "project_hook_reconciles.remote",
   "remote-hook-journal": "project_webhook_registrations.remote",
@@ -638,6 +640,8 @@ export interface LiveTaskFixture {
 
 export interface LiveTaskOptions {
   verifiedGit?: boolean;
+  /** Capabilities of this fixture's runtime beyond the suite's defaults. */
+  extraCapabilities?: readonly string[];
   scaffold?: Omit<ScaffoldOpts, "accountId" | "userId" | "withRuntime">;
   /** Agents (beyond the coordinator) to report running on the runtime. */
   liveWorker?: boolean;
@@ -1725,6 +1729,34 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
           .map(({ id }) => ({ id, deadline: NOW, detail: `actionable Forge lane ${lane}` })),
     })),
     {
+      name: "integration_loop_seed_demands.remote",
+      read: async () => {
+        const due: Awaited<ReturnType<SpecialQueue["read"]>> = [];
+        for (const provider of ["github", "gitlab"] as const) {
+          let cursor: string | undefined;
+          do {
+            // The registered lane discovers attached, activated owners whose
+            // catalog versions or durable demands need publication and whose
+            // retry pause has elapsed. Its claim fence is transaction-local.
+            const page = await listRemoteForgeSeedTargets(observer, provider, {
+              cursor,
+              limit: 500,
+            });
+            for (const target of page.targets) {
+              const { remoteId } = must(target.remoteAuthority, "Forge seed authority").anchor;
+              due.push({
+                id: remoteId,
+                deadline: NOW,
+                detail: `${provider} ${target.connection.connectionKey}`,
+              });
+            }
+            cursor = page.nextCursor ?? undefined;
+          } while (cursor !== undefined);
+        }
+        return due;
+      },
+    },
+    {
       name: "project_hook_cleanups.remote",
       read: async () =>
         (
@@ -2207,7 +2239,10 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
 
   let fixtureSeq = 0;
 
-  async function connectPeer(runtime: { runtimeId: string; apiKey: string }): Promise<Peer> {
+  async function connectPeer(
+    runtime: { runtimeId: string; apiKey: string },
+    extraCapabilities: readonly string[] = [],
+  ): Promise<Peer> {
     const ws = new WebSocket(
       `ws://127.0.0.1:${String(must(server, "runtime server").port)}/ws/runtime`,
     );
@@ -2484,7 +2519,7 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
         connectionId: peer.connectionId,
         instanceId: TEST_RUNTIME_INSTANCE_ID,
         version: "test",
-        capabilities: options.capabilities ?? [],
+        capabilities: [...new Set([...(options.capabilities ?? []), ...extraCapabilities])],
         availableAdapters: SQL_BUDGET_ADAPTERS,
       }),
     );
@@ -2626,7 +2661,7 @@ export function createSqlBudgetHarness(options: SqlBudgetHarnessOptions) {
       .update(runtimes)
       .set({ lastUsageProbeAt: new Date() })
       .where(eq(runtimes.id, runtime.runtimeId));
-    const peer = await connectPeer(runtime);
+    const peer = await connectPeer(runtime, opts.extraCapabilities);
     await reportLiveAgents(peer, live, incarnation);
     const ui = await openBrowserSocket(`/ws/ui?taskId=${scaffold.taskId}`, account.cookie);
     await settle([ui.ws, account.user]);
