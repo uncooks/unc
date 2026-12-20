@@ -463,6 +463,7 @@ export async function createRemoteProvider(
 
 export interface SelectedBranchProvider {
   anchor: RemoteAnchor;
+  tryStaticStartPat?: true;
   provider: Pick<
     RuntimeGitProvider,
     "branchRules" | "branchPolicyEvidence" | "checkBranch" | "checkStartBranch" | "pushBranch"
@@ -482,11 +483,17 @@ export async function createSelectedBranchProvider(
 /** Pinned Start uses one matching advisory readiness and credential snapshot. Its
  * provider still obtains independent reservation and socket authority. */
 export async function readSelectedStartBranch(db: AppDb, selected: PinnedExecutionRepository) {
-  const resolved = await readRemoteCredentialConnectionAndAnchor(db, selected.ref);
+  const resolved = await readRemoteCredentialConnectionAndAnchor(db, selected.ref, true);
   return {
     connection: resolved?.connection ?? null,
     provider: (owner: AppDb) =>
-      bindSelectedBranchProvider(owner, selected, resolved?.anchor ?? null),
+      bindSelectedBranchProvider(
+        owner,
+        selected,
+        resolved?.anchor ?? null,
+        undefined,
+        resolved?.tryStaticStartPat,
+      ),
   };
 }
 
@@ -495,6 +502,7 @@ function bindSelectedBranchProvider(
   selected: PinnedExecutionRepository,
   anchor: RemoteAnchor | null,
   recipe?: BaseBranchProvisionPayload,
+  tryStaticStartPat?: boolean,
 ): SelectedBranchProvider {
   if (
     !anchor ||
@@ -505,6 +513,7 @@ function bindSelectedBranchProvider(
     throw new CoverageChangedError();
   return {
     anchor,
+    ...(tryStaticStartPat ? { tryStaticStartPat: true as const } : {}),
     provider: provider(db, anchor, undefined, {
       kind: "execution",
       taskId: selected.taskWitness?.id,

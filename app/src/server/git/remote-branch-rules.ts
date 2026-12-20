@@ -22,6 +22,7 @@ import {
   lockStartPatCoverage,
   lockRemoteFenceTarget,
   remoteBranchRuleSelection,
+  startPatDefinitionLockStages,
   withStartPatFence,
   type RemoteAnchor,
   type RemoteRef,
@@ -200,6 +201,7 @@ async function readObservedSigningRule(
 interface SettlementOptions {
   branchIndependent?: true;
   singleRead?: true;
+  tryStaticStartPat?: true;
 }
 
 function settlementTarget(anchor: RemoteAnchor) {
@@ -219,7 +221,7 @@ async function reserveSigningObservation(
   const reservation = await withStartPatFence(
     db,
     anchor,
-    options?.singleRead === true,
+    options?.tryStaticStartPat === true,
     async (tx, staticPat) => {
       let startPatVersions: StartPatVersions | undefined;
       if (staticPat) {
@@ -278,25 +280,21 @@ async function settleStaticStartPat(
   // The account session key excludes inserts (including disabled definitions).
   // Every owner lock depends on the preceding materialized result and is
   // NOWAIT. EPQ must recheck the tuple version when a row changed after the
-  // snapshot. Identical versions and the sole-definition predicate preserve
-  // the complete positive resolver result; this lane has no time-based inputs.
+  // snapshot. Identical definition versions preserve structural disjointness;
+  // no competitor is excluded by a time-dependent input or absent grant.
   const result = await executeWithGitCompetitorBarrier<{ required: boolean }>(
     db,
     accountId,
     sql`WITH start_pat_account AS MATERIALIZED (
       SELECT a.id FROM accounts a
       WHERE a.id=${accountId} AND ${exactTuple("a", versions.account)} FOR SHARE NOWAIT
-    ), start_pat_integration AS MATERIALIZED (
-      SELECT i.id FROM account_integrations i
-      WHERE i.account_id=(SELECT id FROM start_pat_account) AND i.id=${integrationId}
+    ), ${startPatDefinitionLockStages(sql`(SELECT id FROM start_pat_account)`)},
+    start_pat_integration AS MATERIALIZED (
+      SELECT i.id FROM start_pat_definitions i
+      WHERE i.id=${integrationId}
         AND i.provider='git_pat' AND i.access_mode=${versions.mode}
-        AND i.access_revision=${accessRevision} AND ${exactTuple("i", versions.integration)}
-        AND NOT EXISTS (
-          SELECT FROM account_integrations competitor
-          WHERE competitor.account_id=${accountId} AND competitor.id<>${integrationId}
-            AND competitor.provider IN ('github_app','gitlab_bot','git_pat')
-        )
-      FOR SHARE NOWAIT
+        AND i.access_revision=${accessRevision} AND i.version=${JSON.stringify(versions.integration)}::jsonb
+        AND (SELECT definitions FROM start_pat_inventory)=${JSON.stringify(versions.definitions)}::jsonb
     ), start_pat_slot AS MATERIALIZED (
       SELECT s.kid FROM secrets s
       WHERE s.scope_id=(SELECT id FROM start_pat_integration)
@@ -564,7 +562,7 @@ export async function assertSelectedRemoteBranchRules(
 /** Use one matched-runtime response without allowing existence to bypass signing settlement. */
 export async function settleFirstStartBranch(
   db: AppDb,
-  { anchor, provider }: SelectedBranchProvider,
+  { anchor, provider, tryStaticStartPat }: SelectedBranchProvider,
   input: { branch: string; runtimeId: string; taskId: string },
 ): Promise<{ exists: boolean }> {
   let existence: () => { exists: boolean } = () => {
@@ -580,7 +578,10 @@ export async function settleFirstStartBranch(
           async branchRules() {
             let result;
             try {
-              result = await provider.checkStartBranch(input, classifyRuleReadFailure);
+              result = await provider.checkStartBranch(
+                tryStaticStartPat ? { ...input, tryStaticStartPat } : input,
+                classifyRuleReadFailure,
+              );
             } catch (error) {
               existence = () => {
                 throw error;
@@ -597,7 +598,7 @@ export async function settleFirstStartBranch(
         },
         input.branch,
       ),
-    { branchIndependent: true, singleRead: true },
+    { branchIndependent: true, singleRead: true, tryStaticStartPat },
   );
   if (contended)
     throw new GitProviderError(

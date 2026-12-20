@@ -206,6 +206,7 @@ interface StartBranchProbe {
 }
 interface StartBranchDispatch {
   taskId: string;
+  tryStaticStartPat?: true;
   runtime: Awaited<ReturnType<typeof selectRuntimeForProviderOp>>;
   existenceCredential?: ResolvedGitCredential;
 }
@@ -606,6 +607,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
                     ...(startBranch
                       ? {
                           startBranchTaskId: startBranch.taskId,
+                          tryStaticStartPat: startBranch.tryStaticStartPat,
                           existenceKid: existenceCredential?.envelope.kid,
                         }
                       : {}),
@@ -916,7 +918,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
     );
   }
   async checkStartBranch(
-    input: { branch: string; runtimeId: string; taskId: string },
+    input: { branch: string; runtimeId: string; taskId: string; tryStaticStartPat?: true },
     classifySigningFailure: (error: Error) => void,
   ): Promise<StartBranchProbe> {
     const { remote, accountId } = this.snapshot;
@@ -1009,6 +1011,7 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
       {
         runtime,
         taskId: input.taskId,
+        tryStaticStartPat: input.tryStaticStartPat,
         existenceCredential: credentialMode === "split" ? existenceCredential : undefined,
       },
     );
@@ -1883,6 +1886,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
     kid: z.string(),
     existenceKid: z.string().optional(),
     startBranchTaskId: z.string().optional(),
+    tryStaticStartPat: z.literal(true).optional(),
     expiresAt: z.number().nullable(),
     op: providerOperationSchema,
     deadlineAt: z.number(),
@@ -1907,6 +1911,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
       kid,
       existenceKid,
       startBranchTaskId,
+      tryStaticStartPat,
       expiresAt,
       op,
       deadlineAt,
@@ -1950,6 +1955,7 @@ const remoteDispatchPolicy = defineDispatchPolicy(
         : null;
     const staticStart =
       startBranch &&
+      tryStaticStartPat === true &&
       !setupActor &&
       !historicalRead &&
       !ciRead &&

@@ -105,6 +105,7 @@ import { projectRemotesRouter } from "@/server/trpc/routers/project-remotes";
 import { onboardingDraftSchema } from "@/lib/onboarding";
 import {
   remoteConnections,
+  readRemoteCredentialConnectionAndAnchor,
   requireRemoteSelection,
   lockRemoteCoverage,
   finishRemoteFence,
@@ -22951,6 +22952,9 @@ describePostgres("pinned Start signing settlement", () => {
     "all",
     "competitor before CAS",
     "competitor after gate",
+    "retained competitor reactivated",
+    "retained competitor contended",
+    "temporarily ineligible competitor",
     "replaced grant",
     "changed access mode",
     "retired key",
@@ -22972,6 +22976,8 @@ describePostgres("pinned Start signing settlement", () => {
     const settlementGate = makeGate();
     let settlementPid = 0;
     let roots = 0;
+    let rollbacks = 0;
+    let staticCoverageLocks = 0;
     let dmlCompleted = false;
 
     pool.on("connect", (client: PoolClient) => {
@@ -22982,11 +22988,17 @@ describePostgres("pinned Start signing settlement", () => {
         const forward = () =>
           Reflect.apply(query, client, [statement, ...args]) as Promise<QueryResult>;
         if (name === "begin") roots++;
+        if (name === "rollback") rollbacks++;
+        if (name.startsWith("WITH start_pat_competitors AS")) staticCoverageLocks++;
         if (name.startsWith("WITH start_pat_account AS")) {
           settlementPid =
             "processID" in client && typeof client.processID === "number" ? client.processID : 0;
           settlementGate.arrive();
-          if (mode === "competitor after gate" || mode === "contended key")
+          if (
+            mode === "competitor after gate" ||
+            mode === "contended key" ||
+            mode === "retained competitor contended"
+          )
             return settlementGate.released.then(forward);
           if (mode === "unknown write")
             return forward().then(() => {
@@ -23011,7 +23023,39 @@ describePostgres("pinned Start signing settlement", () => {
           "update account_integrations set access_mode='all_projects' where account_id=$1",
           [accountId],
         );
+      vi.stubEnv("E2E_DB", "postgres");
+      const exactRepository = {
+        fullName: new URL(remote.repoUrl).pathname.slice(1),
+        repoId: must(remote.forgeRepoId, "fixture repository identity"),
+      };
+      const insert = (state: "active" | "uninstalled" = "active", sameTarget = false) =>
+        seedGithubAppInstallationFixture(writer.db, userId, {
+          accountId,
+          installationId: 870,
+          targetLogin: "fixture",
+          targetType: "User",
+          repositorySelection: "selected",
+          repositories: [
+            sameTarget ? exactRepository : { fullName: "unrelated/remote", repoId: "870" },
+          ],
+          state,
+          pushReady: true,
+        });
+      const knownUnproved = mode === "temporarily ineligible competitor";
+      const competitorId =
+        mode === "retained competitor reactivated" || mode === "retained competitor contended"
+          ? (await insert("uninstalled", true)).integrationId
+          : knownUnproved
+            ? (await insert("active", true)).integrationId
+            : null;
+      if (knownUnproved)
+        await writer.query(
+          "update account_integrations set config=jsonb_set(config,'{capabilities,checkedAt}',to_jsonb('2099-01-01T00:00:00.000Z'::text)) where id=$1",
+          [competitorId],
+        );
       const { anchor } = await requireRemoteSelection(seed.db, ref);
+      const advisory = await readRemoteCredentialConnectionAndAnchor(seed.db, ref, true);
+      expect(advisory?.tryStaticStartPat).toBe(!knownUnproved);
       const slot = must(anchor.slot, "fixture credential slot");
       const unused = () => {
         throw new Error("Start must use the single checkStartBranch operation");
@@ -23030,6 +23074,7 @@ describePostgres("pinned Start signing settlement", () => {
         db,
         {
           anchor,
+          ...(advisory?.tryStaticStartPat ? { tryStaticStartPat: true as const } : {}),
           provider: {
             checkStartBranch,
             branchPolicyEvidence: unused,
@@ -23052,23 +23097,27 @@ describePostgres("pinned Start signing settlement", () => {
           ]),
         ).toEqual([{ free: true }]);
       };
-      vi.stubEnv("E2E_DB", "postgres");
-      const insert = () =>
-        seedGithubAppInstallationFixture(writer.db, userId, {
-          accountId,
-          installationId: 870,
-          targetLogin: "fixture",
-          targetType: "User",
-          repositorySelection: "selected",
-          repositories: ["unrelated/remote"],
-          state: "active",
-        });
-
       try {
         await awaitGateBeforeSettle(providerReply, operation, "provider response");
         expect(pool.idleCount).toBe(1);
+        expect(roots).toBe(1);
+        expect(rollbacks).toBe(0);
+        expect(staticCoverageLocks).toBe(knownUnproved ? 0 : 1);
         await expectKeyFree();
         if (mode === "competitor before CAS") await insert();
+        if (mode === "retained competitor reactivated")
+          await writer.db.transaction(async (tx) => {
+            await lockAccountDeletionAuthority(tx, accountId);
+            await lockGitCoverageChange(tx, accountId);
+            await tx
+              .update(accountIntegrations)
+              .set({
+                disabledAt: null,
+                disabledReason: null,
+                coverage: [{ ...exactRepository, key: exactRepository.fullName.toLowerCase() }],
+              })
+              .where(eq(accountIntegrations.id, must(competitorId, "retained rival")));
+          });
         if (mode === "replaced grant")
           await writer.db.transaction(async (tx) => {
             await lockAccountDeletionAuthority(tx, accountId);
@@ -23125,11 +23174,16 @@ describePostgres("pinned Start signing settlement", () => {
             await mutation;
           }
         }
-        if (mode === "contended key") {
-          await awaitGateBeforeSettle(settlementGate, operation, "CAS before key lock");
+        if (mode === "contended key" || mode === "retained competitor contended") {
+          await awaitGateBeforeSettle(settlementGate, operation, "CAS before ordered locks");
           await writer.query("begin");
           try {
-            await writer.query("select id from account_keys where id=$1 for update", [slot.kid]);
+            if (mode === "contended key")
+              await writer.query("select id from account_keys where id=$1 for update", [slot.kid]);
+            else
+              await writer.query("select id from account_integrations where id=$1 for update", [
+                competitorId,
+              ]);
             settlementGate.release();
             expect(await outcome).toBe("refused");
           } finally {
@@ -23138,6 +23192,8 @@ describePostgres("pinned Start signing settlement", () => {
         }
         const committedNoReply = mode === "unknown unlock" || mode === "unknown write";
         const refused = [
+          "retained competitor reactivated",
+          "retained competitor contended",
           "changed access mode",
           "retired key",
           "expired PAT",
@@ -23147,7 +23203,7 @@ describePostgres("pinned Start signing settlement", () => {
           "unknown write",
         ].includes(mode);
         expect(await outcome).toBe(refused ? "refused" : "started");
-        expect(settlementGate.wasReached()).toBe(true);
+        expect(settlementGate.wasReached()).toBe(!knownUnproved);
         expect(checkStartBranch).toHaveBeenCalledTimes(1);
         const fast = mode === "selected" || mode === "all" || mode === "competitor after gate";
         expect(roots - beforeSettlement).toBe(fast || committedNoReply ? 0 : 1);
@@ -23172,9 +23228,9 @@ describePostgres("pinned Start signing settlement", () => {
         providerReply.release();
         settlementGate.release();
         await outcome;
-        vi.unstubAllEnvs();
       }
     } finally {
+      vi.unstubAllEnvs();
       try {
         await pool.end();
       } finally {
