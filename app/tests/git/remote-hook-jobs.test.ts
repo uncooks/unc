@@ -612,7 +612,7 @@ describe("remote hook jobs", () => {
           .from(projectHookReconciles)
           .orderBy(projectHookReconciles.remoteId);
       expect(await readDemand()).toEqual([
-        { remoteId: a.remoteId, generation: 9, due: expect.any(Date) },
+        { remoteId: a.remoteId, generation: 9, due: expect.any(Date) as Date },
         { remoteId: b.remoteId, generation: 0, due: later },
       ]);
 
