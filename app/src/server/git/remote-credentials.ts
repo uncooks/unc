@@ -4,7 +4,6 @@ import {
   executionFetchCredentialWitnessSchema,
   type ExecutionFetchCredentialWitness,
 } from "./remote-credential-contract";
-export type { ExecutionFetchCredentialWitness } from "./remote-credential-contract";
 import { createHash } from "node:crypto";
 import type { BaseBranchProvisionPayload } from "@/lib/task-state/first-start-provision";
 import { and, eq, isNull, ne, sql } from "drizzle-orm";
@@ -76,6 +75,7 @@ import {
   type SetupActor,
 } from "./setup-actor";
 import { assertUserCredentialFence } from "./user-credential-fence";
+export type { ExecutionFetchCredentialWitness } from "./remote-credential-contract";
 
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import {
@@ -413,6 +413,8 @@ export async function createRemoteProvider(
 ): Promise<
   Pick<
     RuntimeGitProvider,
+    | "listForgeItems"
+    | "readForgeItem"
     | "getPullRequestStatus"
     | "findPullRequests"
     | "checkUserPushAccess"

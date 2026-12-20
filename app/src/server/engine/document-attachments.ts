@@ -32,7 +32,6 @@ import { taskVisibleToUserSql } from "@/server/db/task-visibility";
 import { assertNormalWorkProjectAuthorityHeld } from "@/server/db/normal-work-authority";
 import { hasTaskCreationPublication } from "@/server/task-state/creation-publication";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
-import { projectRepoSelection } from "@/server/engine/repo";
 import { armTaskDataRetention } from "@/server/scheduler/due-work-producers";
 import { isDeepStrictEqual } from "node:util";
 import { and, desc, eq, ilike, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
@@ -203,7 +202,7 @@ async function lockHumanAttachmentOwners(
     await lockGoalChildParentRows(tx, { goalTaskId: observedGoal.goalTaskId, goalieAgentId: null });
   }
   const [taskOwner] = await tx
-    .select({ task: tasks, project: projectRepoSelection(), memberId: members.id })
+    .select({ task: tasks, project: projects, memberId: members.id })
     .from(tasks)
     .innerJoin(projects, eq(projects.id, tasks.projectId))
     .innerJoin(
@@ -221,7 +220,7 @@ async function lockHumanAttachmentOwners(
     throw new McpToolError("goal ownership changed; retry");
 
   const [documentOwner] = await tx
-    .select({ document: documents, project: projectRepoSelection(), memberId: members.id })
+    .select({ document: documents, project: projects, memberId: members.id })
     .from(documents)
     .innerJoin(projects, eq(projects.id, documents.projectId))
     .innerJoin(
@@ -1828,7 +1827,7 @@ export async function resolveAuthorizedDocumentReadTarget(
     if (!host) throw new McpToolError(`document ${ref} not found`);
   }
   const query = db
-    .select({ document: documents, project: projectRepoSelection() })
+    .select({ document: documents, project: projects })
     .from(documents)
     .innerJoin(projects, eq(projects.id, documents.projectId))
     .where(

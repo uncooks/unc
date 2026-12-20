@@ -2,18 +2,15 @@ import { readTaskBinding, taskPinColumns } from "@/server/git/task-repository-me
 import {
   type TaskExecutionRepositoryInput,
   pinnedPushCheckoutMatches,
-  taskRepositoryExecutionEnabled,
 } from "@/server/git/task-repository";
 import { recordWorktreeStatusFailure } from "@/server/engine/chat-failure-events";
 import { publicFailureReason } from "@/server/engine/chat-failure-copy";
-import { projectRepoSelection } from "@/server/engine/repo";
 import { and, desc, eq } from "drizzle-orm";
 import { parseCommitRefData } from "@/lib/commit-artifact";
 import type { AppDb } from "@/server/db/client";
 import {
   agents,
   artifacts,
-  projects,
   resultAttempts,
   resultItems,
   runtimeStateStreamCursors,
@@ -25,8 +22,6 @@ import {
 import { executionRepoIsReadOnly } from "@/server/engine/agent-execution-repo";
 import { getCoordinatorAgentForTask } from "@/server/engine/coordinator";
 import { McpToolError } from "@/server/engine/delivery";
-import { requireRepo } from "@/server/engine/repo";
-import { taskBaseBranch } from "@/server/engine/runtime-pinning";
 import {
   CommandAckRejectedError,
   exactAgentCommandIdentity,
@@ -346,17 +341,8 @@ export async function freezeResultRepositoryEvidence(
   // Only an ordinary repository Result publishes, so only it asks whether
   // there is anything to publish.
   const binding = await resultCheckoutBinding(db, task, coordinator.executionRepo);
-  if (!binding || (binding.kind === "pinned" && !taskRepositoryExecutionEnabled()))
-    throw new McpToolError("Result checkout no longer matches the task repository");
-  const baseBranch =
-    binding.kind === "pinned"
-      ? binding.baseBranch
-      : (task.baseBranch ?? binding.summary.defaultBranch);
-  if (
-    input.policy.primaryKind === "repository" &&
-    (!baseBranch || (binding.kind === "legacy" && !binding.hasRepository))
-  )
-    throw new McpToolError("Result repository unavailable");
+  if (!binding) throw new McpToolError("Result checkout no longer matches the task repository");
+  const baseBranch = binding.baseBranch;
   const probe = await probeRuntimeFence(db, coordinator, {
     branch,
     ...(input.policy.primaryKind === "repository" ? { baseBranch: baseBranch ?? undefined } : {}),
@@ -396,8 +382,7 @@ export async function freezeResultRepositoryEvidence(
     ...(commit ? { sourceArtifactId: commit.artifactId } : {}),
     branch,
     headSha,
-    provider:
-      binding.kind === "pinned" ? binding.verifiedOwner.provider : binding.summary.gitProvider,
+    provider: binding.verifiedOwner.provider,
     prNumber: null,
     prUrl: null,
     mergeCommitSha: null,
@@ -458,7 +443,6 @@ export async function resultCheckoutBinding(
   lock?: "nowait",
 ) {
   const binding = await readTaskBinding(db, task, lock);
-  if (binding.kind === "legacy") return binding;
   return binding.kind === "pinned" && pinnedPushCheckoutMatches(binding, checkout) ? binding : null;
 }
 
@@ -469,7 +453,6 @@ export async function loadResultPublishIntent(
   const [row] = await db
     .select({
       task: tasks,
-      project: projectRepoSelection(),
       result: taskResults,
       attempt: resultAttempts,
       item: resultItems,
@@ -478,7 +461,6 @@ export async function loadResultPublishIntent(
     .from(resultAttempts)
     .innerJoin(taskResults, eq(taskResults.id, resultAttempts.resultId))
     .innerJoin(tasks, eq(tasks.id, resultAttempts.taskId))
-    .innerJoin(projects, eq(projects.id, resultAttempts.projectId))
     .innerJoin(resultItems, eq(resultItems.attemptId, resultAttempts.id))
     .innerJoin(agents, eq(agents.id, resultAttempts.coordinatorAgentId))
     .where(
@@ -521,22 +503,12 @@ export async function loadResultPublishIntent(
   const binding = await resultCheckoutBinding(db, row.task, row.coordinator.executionRepo);
   if (
     !binding ||
-    (binding.kind === "pinned" &&
-      (!taskRepositoryExecutionEnabled() ||
-        row.item.snapshotSourceTaskId !== row.task.id ||
-        row.attempt.validationStanding === "running" ||
-        row.attempt.validationStanding === "failed"))
+    row.item.snapshotSourceTaskId !== row.task.id ||
+    row.attempt.validationStanding === "running" ||
+    row.attempt.validationStanding === "failed" ||
+    binding.verifiedOwner.provider !== row.item.snapshotProvider
   )
     return null;
-  const repo =
-    binding.kind === "pinned"
-      ? {
-          repoUrl: binding.savedUrl,
-          gitProvider: binding.verifiedOwner.provider,
-          defaultBranch: binding.baseBranch,
-        }
-      : requireRepo(row.project);
-  if (repo.gitProvider !== row.item.snapshotProvider) return null;
   // Commit evidence ON the frozen branch, and nothing about its sha: the same
   // predicate the freeze admitted the submission on. The frozen head is where
   // the assigned ref points, which a rebase moves without recording anything,
@@ -555,14 +527,14 @@ export async function loadResultPublishIntent(
     kind: "result_publish",
     target: row.attempt.id,
     payload: {
-      projectId: row.project.id,
+      projectId: row.task.projectId,
       taskId: row.task.id,
       resultId: row.result.id,
       attemptId: row.attempt.id,
       primaryItemId: row.item.id,
-      provider: repo.gitProvider,
-      repoUrl: repo.repoUrl,
-      baseBranch: taskBaseBranch(row.task, { defaultBranch: repo.defaultBranch }),
+      provider: binding.verifiedOwner.provider,
+      repoUrl: binding.savedUrl,
+      baseBranch: binding.baseBranch,
       headBranch: row.item.snapshotBranch,
       submittedHeadSha: row.item.snapshotHeadSha.toLowerCase(),
       coordinatorAgentId: row.coordinator.id,

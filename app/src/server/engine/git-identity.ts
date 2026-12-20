@@ -101,7 +101,6 @@ export async function listAccountProjectGitIdentities(
     .select({
       projectId: projects.id,
       projectSlug: projects.slug,
-      tokenEmail: projects.gitTokenEmail,
       email: users.email,
       gitEmail: users.gitEmail,
       override: projectMembers.gitEmail,

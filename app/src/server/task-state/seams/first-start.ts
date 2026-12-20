@@ -80,7 +80,7 @@ import { COORDINATOR_WIRE_NAME } from "@/lib/task-status-agent";
 import type { EventRow } from "@/server/engine/pending-input-insert";
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 import { preCreateWorkflowAgents } from "@/server/engine/plan";
-import { hasRepo, isForgeBrowsable, projectRepoSelection, requireRepo } from "@/server/engine/repo";
+
 import { resolveResultPolicy } from "@/server/engine/results/policy";
 import {
   checkSelectedBaseBranch,
@@ -94,7 +94,6 @@ import {
   readPinnedRepositoryReadiness,
   readTaskExecutionRepository,
   repositoryFactsSelection,
-  taskRepositoryExecutionEnabled,
   TaskRepositoryUnavailable,
 } from "@/server/git/task-repository";
 import { readSelectedBaseProvisionIntent } from "@/server/task-state/goal-base-provision-intent";
@@ -1072,7 +1071,7 @@ async function prepareFirstStart(
         cycle: taskStates.cycle,
       },
       memoryRepairOnly: terminalMemoryRepairOnlySql(db, input.task.id),
-      project: projectRepoSelection(),
+      project: projects,
       repositoryFacts: repositoryFactsSelection(),
       runtime: runtimes,
       runtimeEligible: runtimeTaskEligibilitySql(),
@@ -1226,14 +1225,11 @@ async function prepareFirstStart(
   if (!recordedLaunchOwner) assertCodeTargetRepository(input.task, executionTarget);
   const firstStartForgeAvailable =
     canBrowseForge &&
-    (recordedLaunchOwner || !taskRepositoryExecutionEnabled()
-      ? (input.task.remoteId !== null && executionTarget.snapshot.kind === "git") ||
-        isForgeBrowsable(project)
-      : executionTarget.snapshot.kind === "git" &&
-        (executionTarget.pinnedRepository
-          ? (await readPinnedRepositoryReadiness(db, executionTarget.pinnedRepository))?.ready ===
-            true
-          : isForgeBrowsable(executionTarget.project)));
+    (recordedLaunchOwner
+      ? input.task.remoteId !== null && executionTarget.snapshot.kind === "git"
+      : executionTarget.pinnedRepository !== undefined &&
+        (await readPinnedRepositoryReadiness(db, executionTarget.pinnedRepository))?.ready ===
+          true);
   let assignmentPayload = buildTaskAssignment({
     ...input.task,
     ref: taskRef,
@@ -2080,25 +2076,7 @@ async function executeCanonicalFirstStartInOutboxBoundary(
               payload: boundProvision,
             },
           ])[0]
-        : lockedRepository.kind === "legacy" &&
-            task.codeTarget === null &&
-            task.baseBranch &&
-            task.goalTaskId === null &&
-            firstStartParentBranch === undefined &&
-            hasRepo(project)
-          ? preallocateEffectIntents([
-              {
-                kind: "base_branch_provision",
-                target: task.baseBranch,
-                payload: {
-                  projectId: project.id,
-                  branch: task.baseBranch,
-                  defaultBranch: requireRepo(project).defaultBranch,
-                  repoUrl: requireRepo(project).repoUrl,
-                },
-              },
-            ])[0]
-          : undefined;
+        : undefined;
       const effectIntents = [
         ...(provisionIntent ? [provisionIntent] : []),
         ...preallocateEffectIntents([

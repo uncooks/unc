@@ -3,7 +3,7 @@ import type { inferRouterInputs, inferRouterOutputs } from "@trpc/server";
 import { getQueryKey } from "@trpc/react-query";
 import { trpc, type TrpcUtils } from "@/components/providers";
 import { type ObservedReads, readAuthoritative } from "@/lib/authoritative-read";
-import { trpcErrorCode, writeOutcome } from "@/lib/write-outcome";
+import { writeOutcome } from "@/lib/write-outcome";
 import type { AppRouter } from "@/server/trpc/router";
 
 type Outputs = inferRouterOutputs<AppRouter>["projectRemotes"];
@@ -257,7 +257,6 @@ async function settle<T extends object>(
     result = retirement ? { kind: "done", retirement: retirement(answer) } : { kind: "done" };
   } catch (error) {
     // A missing procedure means the served contract changed: re-resolve it.
-    if (trpcErrorCode(error) === "NOT_FOUND") void utils.remoteCutover.surfaces.invalidate();
     const outcome = writeOutcome(error);
     result =
       outcome.kind === "refused"

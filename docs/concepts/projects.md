@@ -1,20 +1,20 @@
 ---
-description: "A unc project holds the roles, workflows, tasks, memory, documents, loops and rules for one body of work, with at most one repository."
+description: "A unc project holds the roles, workflows, tasks, memory, documents, loops and rules for one body of work, with optional repositories."
 ---
 
 # Projects
 
-A project holds everything unc keeps for one body of work: roles, workflows, tasks, memory, documents, loops, and rules. It has at most one repository. Each project belongs to one [account](/concepts/accounts). Every member of that account can create, open, and remove its projects.
+A project holds everything unc keeps for one body of work: roles, workflows, tasks, memory, documents, loops, and rules. Each project belongs to one [account](/concepts/accounts) and can attach multiple repositories. Members can create and open projects. Owners and admins can remove them.
 
 ## With or without a repository
 
-With a repository, agents clone it, work in their own worktrees, and push branches.
+A Code task saves its repository and base branch together. Agents clone that repository, work in their own worktrees, and push branches back to it. Changing the project’s default repository affects new work, not a task’s saved pin. Manage attachments and the default in **General → Repository & Git**.
 
 Without one, agents work in an empty directory. They read the code and memory of the projects this one links to, which suits a [collab](/concepts/collab) conversation that spans several repositories. You can attach a repository later in **General → Repository & Git**.
 
 ## What a new project starts with
 
-Create a project from **Organization settings → Projects → New project**. A repository is optional. It needs a connection that can push to it: the organization's [GitHub App](/integrations/github-app) or [GitLab bot](/integrations/gitlab-bot) when either covers the repository, otherwise a personal access token in **Git token**.
+Create a project from **Organization settings → Projects → New project**. A repository is optional. To attach one, the organization needs verified coverage that can push to it: a [GitHub App](/integrations/github-app), a [GitLab bot](/integrations/gitlab-bot), or a personal access token (PAT). Add and verify a PAT in **Organization settings → Integrations** before creating the project. Only a connection with **All projects** access can cover a new project; **Selected projects** grants apply to projects that already exist. First-run onboarding can verify a PAT and grant it access to just the first project and repository.
 
 **Memory** is on by default. Agents save and look up what they learn about the project. Turn it off here or later in **Memory** settings.
 

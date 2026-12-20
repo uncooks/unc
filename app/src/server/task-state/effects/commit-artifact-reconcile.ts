@@ -31,9 +31,7 @@ import { observeRemoteAutomationAnchor, type RemoteAnchor } from "@/server/git/r
 import {
   pinnedRepositoryMatchesSnapshot,
   readTaskExecutionRepository,
-  TaskRepositoryExecutionHeld,
   TaskRepositoryUnavailable,
-  taskRepositoryExecutionEnabled,
   type PinnedExecutionRepository,
 } from "@/server/git/task-repository";
 import { ProjectRepositoryMismatchError } from "@/server/git/errors";
@@ -71,7 +69,7 @@ import { reportPublicFailure } from "@/server/public-error";
  * holds. When a branch's rows give up a sha nobody else holds live, every
  * other branch walks again and the one still carrying it records it.
  */
-import { and, asc, desc, eq, inArray, isNull, ne, notInArray, sql } from "drizzle-orm";
+import { and, isNotNull, asc, desc, eq, inArray, isNull, ne, notInArray, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { parseCommitRefData } from "@/lib/commit-artifact";
 import type { AppDb } from "@/server/db/client";
@@ -135,36 +133,14 @@ export function commitArtifactReconcileTarget(branch: string, observedHead: stri
   return `${branch}@${observedHead.toLowerCase()}`;
 }
 
-/**
- * The branch a reconcile walks the agent's branch against: the task's own
- * base, else the project default. A null `tasks.base_branch` means "project
- * default", and passing it through raw makes every such task's walk baseless.
- * Null only for a repo-less project.
- */
-export function reconcileBaseBranch(input: {
-  baseBranch: string | null;
-  defaultBranch: string | null;
-}): string | null {
-  return input.baseBranch ?? input.defaultBranch;
-}
-
-/**
- * The task's base as it stands now. Read at run time rather than taken from
- * the payload: `amendGoalBase` can move a goal's base after the reconcile was
- * armed.
- */
+/** The saved branch can change through amendGoalBase after the reconcile was armed. */
 async function currentReconcileBaseBranch(db: AppDbOrTx, taskId: string): Promise<string | null> {
   const [row] = await db
-    .select({
-      remoteId: tasks.remoteId,
-      baseBranch: tasks.baseBranch,
-      defaultBranch: projects.defaultBranch,
-    })
+    .select({ baseBranch: tasks.baseBranch })
     .from(tasks)
-    .innerJoin(projects, eq(projects.id, tasks.projectId))
-    .where(eq(tasks.id, taskId))
+    .where(and(eq(tasks.id, taskId), isNotNull(tasks.remoteId)))
     .limit(1);
-  return row ? (row.remoteId === null ? reconcileBaseBranch(row) : row.baseBranch) : null;
+  return row?.baseBranch ?? null;
 }
 
 const reconcileAgentFields = {
@@ -205,11 +181,10 @@ async function readReconcileAgent(
 async function readReconcileSelection(db: AppDbOrTx, task: ReconcileTask) {
   try {
     const selected = await readTaskExecutionRepository(db, task);
-    return selected.kind === "scratch" && taskRepositoryExecutionEnabled() ? null : selected;
+    return selected.kind === "pinned" ? selected : null;
     // oxlint-disable-next-line unc/no-swallowed-tx-catch -- Only application-level selection refusals are converted to unavailable; SQL errors escape.
   } catch (error) {
-    if (error instanceof TaskRepositoryUnavailable || error instanceof TaskRepositoryExecutionHeld)
-      return null;
+    if (error instanceof TaskRepositoryUnavailable) return null;
     throw error;
   }
 }
@@ -409,7 +384,7 @@ async function insertCommitArtifactReconcile(
   const repository = executionGitRepository(agent?.executionRepo ?? null);
   const selected = await readReconcileSelection(tx, task);
   if (!selected) return false;
-  const pinned = selected.kind === "pinned" ? selected : null;
+  const pinned = selected;
   if (
     pinned &&
     (!agent || !repository || !matchesPinnedReconcileAgent(pinned, agent, input.branch))
@@ -962,8 +937,6 @@ async function handleCommitArtifactReconcileEffectInner(
   const [owner] = await db
     .select({
       task: tasks,
-      repoUrl: projects.repoUrl,
-      defaultBranch: projects.defaultBranch,
       externalAdmission: externalEffectAdmissionSql(effect, "ListBranchCommits"),
     })
     .from(tasks)
@@ -976,14 +949,12 @@ async function handleCommitArtifactReconcileEffectInner(
   )
     return { outcome: "failed", error: "commit artifact reconcile owner is unavailable" };
   const selected = await readReconcileSelection(db, owner.task);
-  if (!selected || (selected.kind !== "pinned" && (!owner.repoUrl || payload.pinned))) {
+  if (!selected) {
     return { outcome: "failed", error: "commit artifact reconcile repository is unavailable" };
   }
-  const pinned = selected.kind === "pinned" ? selected : null;
+  const pinned = selected;
   const currentRepository = executionGitRepository(agent?.executionRepo ?? null);
-  // Only legacy generation zero can prove an observation without a frozen binding.
-  const repository =
-    payload.repository ?? (!pinned && agent?.executionGeneration === 0 ? currentRepository : null);
+  const repository = payload.repository;
   if (
     !agent ||
     !repository ||
@@ -994,12 +965,7 @@ async function handleCommitArtifactReconcileEffectInner(
     return { outcome: "failed", error: "commit artifact repository identity unavailable" };
 
   const anchor = pinned ? await observeRemoteAutomationAnchor(db, pinned.ref) : null;
-  const baseBranch =
-    pinned?.baseBranch ??
-    reconcileBaseBranch({
-      baseBranch: owner.task.baseBranch,
-      defaultBranch: owner.defaultBranch,
-    });
+  const baseBranch = pinned.baseBranch;
   const observation = pinned
     ? await latestJournaledBranchObservation(db, {
         taskId: effect.taskId,
@@ -1105,8 +1071,7 @@ async function handleCommitArtifactReconcileEffectInner(
       pinned &&
       (error instanceof CommitReconcileChangedError ||
         error instanceof ProjectRepositoryMismatchError ||
-        error instanceof TaskRepositoryUnavailable ||
-        error instanceof TaskRepositoryExecutionHeld)
+        error instanceof TaskRepositoryUnavailable)
     )
       return refreshPinnedCommitReconcile(db, effect, payload, repository);
     if (error instanceof RepoRuntimeTargetError) return defer();

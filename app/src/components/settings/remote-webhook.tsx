@@ -3,7 +3,6 @@ import { RefreshCw, Webhook } from "lucide-react";
 import { trpc } from "@/components/providers";
 import { SettingsRow, SettingsLoading } from "@/components/ui/settings";
 import { PendingIcon } from "@/components/ui/pending-icon";
-import { useMissingProcedureRecheck } from "@/hooks/use-remote-surfaces";
 import {
   sameSnapshot,
   useLifecycleAction,
@@ -41,9 +40,8 @@ export function RemoteWebhook({ target }: { target: Attachment }) {
     staleTime: 0,
     refetchOnMount: "always",
   });
-  useMissingProcedureRecheck(query.error);
   const { hook } = useLifecycleReads(target);
-  const action = useLifecycleAction("hooks", async () => {
+  const action = useLifecycleAction(async () => {
     try {
       await hook();
     } finally {
@@ -63,7 +61,6 @@ export function RemoteWebhook({ target }: { target: Attachment }) {
       Check again
     </button>
   );
-  if (action.stale) return <p role="alert">Repository setup changed. Reopen settings.</p>;
   const unverified = !!(action.failed || query.error);
   if (unverified) return <div role="alert">Couldn’t verify webhook settings. {check}</div>;
   if (!status || !query.isFetchedAfterMount) return <SettingsLoading />;

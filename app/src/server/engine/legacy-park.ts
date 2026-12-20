@@ -31,7 +31,6 @@ import { legacyParkSchema, type LegacyPark } from "@/server/git/verified-reposit
 import { forgeSourceSchema } from "@/server/git/source-authority-schema";
 import { observeRemoteAutomationAnchor } from "@/server/git/remote-connection";
 import {
-  taskRepositoryExecutionEnabled,
   readTaskExecutionRepository,
   pinnedRepositoryMatchesSnapshot,
   type PinnedExecutionRepository,
@@ -149,8 +148,7 @@ export async function legacyParkedResume(
     old?.kind !== "git" ||
     old.readOnly ||
     (old.verifiedOwner && old.effectiveRepoUrl) ||
-    !agent.worktreePath ||
-    (!task.remoteId && !taskRepositoryExecutionEnabled())
+    !agent.worktreePath
   )
     return;
   if (!task.remoteId) return null;
