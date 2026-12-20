@@ -3138,6 +3138,11 @@ describePostgres("product SQL budgets", () => {
       verifiedGit: true,
       beforeConnect: async (scaffold, runtimeId) => {
         childId = ulid();
+        const [owner] = await h.db
+          .select({ remoteId: tasks.remoteId, baseBranch: tasks.baseBranch })
+          .from(tasks)
+          .where(eq(tasks.id, scaffold.taskId));
+        if (!owner?.remoteId || !owner.baseBranch) throw new Error("Missing goalie repository pin");
         await createTaskWithLifecycle(h.db, {
           task: withTaskExecutionPolicy({
             id: childId,
@@ -3151,6 +3156,8 @@ describePostgres("product SQL budgets", () => {
             parentTaskId: scaffold.taskId,
             relatedTaskId: scaffold.taskId,
             runtimeId,
+            remoteId: owner.remoteId,
+            baseBranch: owner.baseBranch,
             slug: `c-${childId.slice(-8).toLowerCase()}`,
             title: "Goal child",
             content: "Finish the child",
@@ -3787,14 +3794,6 @@ describePostgres("product SQL budgets", () => {
     withRepositoryId = true,
   ): Promise<MutationFixture> {
     const fixture = await h.createLiveTask(await freshAccount());
-    if (withRepositoryId) {
-      // The same code Start requires the repository's immutable identity.
-      const remote = must(await defaultProjectRemote(h.db, fixture.scaffold), "start remote");
-      await h.db
-        .update(projectGitRemotes)
-        .set({ forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId })
-        .where(eq(projectGitRemotes.id, remote.id));
-    }
     fixture.peer.responders.set("ProviderOp", {
       ackResult: (command) => {
         expect(command).toMatchObject({
@@ -3868,6 +3867,14 @@ describePostgres("product SQL budgets", () => {
       ingress: "browser",
       receipt: { scope: "project", scopeId: s.projectId },
     });
+    if (!withRepositoryId) {
+      // Converted unavailable evidence keeps the saved task pin but cannot authorize Start.
+      const remote = must(await defaultProjectRemote(h.db, s), "start remote");
+      await h.db
+        .update(projectGitRemotes)
+        .set({ state: "quarantined", isDefault: false, forgeRepoId: null })
+        .where(eq(projectGitRemotes.id, remote.id));
+    }
     const ui = await h.openBrowserSocket(`/ws/ui?taskId=${taskId}`, fixture.cookie);
     return {
       fixture,
@@ -4246,15 +4253,8 @@ describePostgres("product SQL budgets", () => {
     const run = await h.openRun(f.scope);
     const invoke = await f.request(ulid());
     await expect(invoke()).rejects.toMatchObject({
-      message: "Spawn failed",
-      cause: {
-        cause: {
-          cause: {
-            name: "ExecutionRepoUnavailableError",
-            message: "Verified repository identity is unavailable",
-          },
-        },
-      },
+      code: "PRECONDITION_FAILED",
+      message: "Task repository or base branch is unavailable",
     });
     await h.settle(f.scope.sockets);
     expect(runCommandTypes(run)).toEqual([]);
