@@ -171,11 +171,7 @@ describePostgres("exact Result publication under real concurrency", () => {
       mergedAt: null,
     };
   }
-  const runtimeCapabilities = [
-    "repository-bound-push-v1",
-    "pinned-publication-v1",
-    "repository-bound-reads-v1",
-  ] as const;
+  const runtimeCapabilities = ["pinned-publication-v1", "repository-bound-reads-v1"] as const;
   it.each(busyPublicationCases)("handles busy publication %s", async (next) => {
     const s = await scaffoldTask(seeder.db, { withWorker: false, coordinatorState: "working" });
     await seedVerifiedGitCoordinator(seeder.db, s);
@@ -276,7 +272,27 @@ describePostgres("exact Result publication under real concurrency", () => {
       }
       if (args[1].type === "ProviderOp") {
         const pr = fixturePublicationStatus(headSha);
-        const value = args[1].op.type === "findPullRequests" ? [] : pr;
+        let value: object;
+        switch (args[1].op.type) {
+          case "findPullRequests":
+            value = [];
+            break;
+          case "createPullRequest":
+            value = {
+              id: pr.id,
+              number: pr.number,
+              webUrl: pr.webUrl,
+              headSha: pr.headSha,
+              sourceRepositoryId: pr.sourceRepositoryId,
+              targetRepositoryId: pr.targetRepositoryId,
+            };
+            break;
+          case "getPullRequest":
+            value = pr;
+            break;
+          default:
+            throw new Error(`Unexpected provider command: ${args[1].op.type}`);
+        }
         return {
           v: RUNTIME_PROTOCOL_VERSION,
           kind: "commandAck",
@@ -448,7 +464,10 @@ describePostgres("exact Result publication under real concurrency", () => {
         expect(sentIds).toEqual([]);
         await runEffectSweep(worker.db, { effectIds: [replacementEffect.id] });
         const replacement = await publicationFor(replacementEffect.target);
-        expect(replacement.state).toBe("succeeded");
+        expect({ state: replacement.state, error: replacement.lastError }).toEqual({
+          state: "succeeded",
+          error: null,
+        });
         const [replacementPush] = await seeder.db
           .select()
           .from(gitPushRequests)
@@ -519,6 +538,55 @@ describePostgres("exact Result publication under real concurrency", () => {
         .set({ runtimeId, turnIncarnationId: crypto.randomUUID() })
         .where(eq(agents.id, seeded.coordinator.id));
 
+      const createEntered = barrier();
+      const releaseCreate = barrier();
+      let remoteBody: string | null = null;
+      let postCreateLookups = 0;
+      const providerCalls: string[] = [];
+      type ProviderOperation = Extract<
+        Parameters<typeof sendRuntimeCommand>[1],
+        { type: "ProviderOp" }
+      >["op"];
+      async function providerReply(op: ProviderOperation): Promise<object> {
+        providerCalls.push(op.type);
+        const pr = fixturePublicationStatus(headSha);
+        const at = "2026-09-06T06:00:00.000Z";
+        const summary = {
+          targetKind: "pr",
+          number: pr.number,
+          title: "Concurrent publication",
+          state: "open",
+          author: { login: "reviewer", bot: false },
+          labels: [],
+          updatedAt: at,
+          url: pr.webUrl,
+        };
+        switch (op.type) {
+          case "findPullRequests":
+            return [];
+          case "createPullRequest":
+            createEntered.release();
+            await releaseCreate.wait;
+            remoteBody = op.body ?? null;
+            throw new GitProviderError("provider response lost", null, "ambiguous");
+          case "listForgeItems":
+            postCreateLookups += 1;
+            return {
+              recoveryComplete: true,
+              items: remoteBody && postCreateLookups > 2 ? [summary] : [],
+            };
+          case "readForgeItem":
+            return {
+              item: { ...summary, body: remoteBody, confidential: false, createdAt: at },
+              truncated: false,
+            };
+          case "getPullRequest":
+            return pr;
+          default:
+            throw new Error(`Unexpected provider command: ${op.type}`);
+        }
+      }
+
       const runtimeCommandIds: string[] = [];
       vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
         await runSendBoundary(args);
@@ -573,15 +641,17 @@ describePostgres("exact Result publication under real concurrency", () => {
         };
       });
 
-      const result = await submitResult(
-        seeder.db,
-        {
-          taskId: seeded.taskId,
-          projectId: seeded.projectId,
-          coordinatorAgentId: seeded.coordinator.id,
-          executionGeneration: 0,
-        },
-        { commandId: "concurrent-result", summary: "Concurrent publication", include: [] },
+      const result = await deferredPostCommitWork.run([], () =>
+        submitResult(
+          seeder.db,
+          {
+            taskId: seeded.taskId,
+            projectId: seeded.projectId,
+            coordinatorAgentId: seeded.coordinator.id,
+            executionGeneration: 0,
+          },
+          { commandId: "concurrent-result", summary: "Concurrent publication", include: [] },
+        ),
       );
       const [effect] = await seeder.db
         .select()
@@ -629,63 +699,21 @@ describePostgres("exact Result publication under real concurrency", () => {
         await firstObserved;
       }
 
-      const createEntered = barrier();
-      const releaseCreate = barrier();
-      let remoteBody: string | null = null;
-      let postCreateLookups = 0;
-      const providerCalls: string[] = [];
-      type ProviderOperation = Extract<
-        Parameters<typeof sendRuntimeCommand>[1],
-        { type: "ProviderOp" }
-      >["op"];
-      async function providerReply(op: ProviderOperation): Promise<object> {
-        providerCalls.push(op.type);
-        const pr = fixturePublicationStatus(headSha);
-        const at = "2026-09-06T06:00:00.000Z";
-        const summary = {
-          targetKind: "pr",
-          number: pr.number,
-          title: "Concurrent publication",
-          state: "open",
-          author: { login: "reviewer", bot: false },
-          labels: [],
-          updatedAt: at,
-          url: pr.webUrl,
-        };
-        switch (op.type) {
-          case "findPullRequests":
-            return [];
-          case "createPullRequest":
-            createEntered.release();
-            await releaseCreate.wait;
-            remoteBody = op.body ?? null;
-            throw new GitProviderError("provider response lost", null, "ambiguous");
-          case "listForgeItems":
-            postCreateLookups += 1;
-            return {
-              recoveryComplete: true,
-              items: remoteBody && postCreateLookups > 2 ? [summary] : [],
-            };
-          case "readForgeItem":
-            return {
-              item: { ...summary, body: remoteBody, confidential: false, createdAt: at },
-              truncated: false,
-            };
-          case "getPullRequest":
-            return pr;
-          default:
-            throw new Error(`Unexpected provider command: ${op.type}`);
-        }
-      }
-
       const firstSweep = runEffectSweep(worker1.db, {
+        now: await effectRetryClock(worker1.db, { effectIds: [effect.id] }),
         kinds: ["result_publish"],
         effectIds: [effect.id],
       });
       await Promise.race([
         createEntered.wait,
-        firstSweep.then(() => {
-          throw new Error("publication sweep settled before entering the provider create gate");
+        firstSweep.then(async (sweep) => {
+          const [current] = await seeder.db
+            .select()
+            .from(taskEffects)
+            .where(eq(taskEffects.id, effect.id));
+          throw new Error(
+            `publication sweep settled before provider create: ${JSON.stringify({ sweep, providerCalls, state: current?.state, stage: current?.resultPublishStage, error: current?.lastError })}`,
+          );
         }),
       ]);
       await expect(
@@ -931,6 +959,7 @@ describePostgres("frozen goal document publication races", () => {
     }
     async function goalAcceptance() {
       await seedVerifiedGitCoordinator(seed.db, goal);
+      await updateTaskPolicy(seed.db, goal.taskId, { deliveryCode: "required" });
       const branch = "goal-publication";
       const headSha = "a".repeat(40);
       const runtime = await createTestRuntime(seed.db, {

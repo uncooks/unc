@@ -69,7 +69,8 @@ import { resultAssessmentSafetyBlocker } from "@/server/engine/results/assessmen
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
-import { createTestRuntime } from "../helpers/runtime-fixtures";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 
 vi.mock("@/server/runtime/connection", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/server/runtime/connection")>()),
@@ -546,6 +547,8 @@ describePostgres("Result decisions override running validation", () => {
     const runtime = await createTestRuntime(seed.db, {
       accountId: task.accountId,
     });
+    const session = registerStubRuntimeSocket(runtime.runtimeId, ["pinned-merge-v1"]);
+    await connectTestRuntime(seed.db, runtime.runtimeId, { session });
     const branch = `override-merge-race-${String(n)}`;
     const submittedHeadSha = n.toString(16).padStart(40, "1").slice(-40);
     await seed.db
