@@ -259,7 +259,7 @@ async function loopOptions(
   providerId: string | undefined,
 ): Promise<LoopOptionsData> {
   const project = await authorize(db, session, false);
-  const catalog = loopTriggerCatalog(project);
+  const catalog = loopTriggerCatalog({ ...project, repoUrl: null, forgeRepoId: null });
   const selected = providerId
     ? catalog.providers.find((provider) => provider.id === providerId)
     : undefined;

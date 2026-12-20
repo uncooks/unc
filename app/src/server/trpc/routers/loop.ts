@@ -41,6 +41,7 @@ import { jsonValueSchema } from "@/lib/json-value";
 import {
   integrationInbox,
   integrationInboxDeliveries,
+  projectGitRemotes,
   projectSubscriptions,
   projectLoopRevisions,
   projectLoops,
@@ -308,10 +309,61 @@ export const loopRouter = router({
       );
     }),
   triggerCatalog: protectedProcedure
-    .input(z.strictObject({ projectId: z.string().min(1) }))
+    .input(z.strictObject({ projectId: z.string().min(1), loopId: z.uuid().optional() }))
     .query(async ({ ctx, input }) => {
       const project = await authorize(ctx.db, ctx.session.user.id, input.projectId, false);
-      return loopTriggerCatalog(project);
+      const catalogProject = {
+        id: project.id,
+        slug: project.slug,
+        repoUrl: null,
+        forgeRepoId: null,
+      };
+      if (!input.loopId) return loopTriggerCatalog(catalogProject);
+      const [subscription] = await ctx.db
+        .select({
+          provider: projectSubscriptions.provider,
+          config: projectSubscriptions.authorityConfig,
+        })
+        .from(projectSubscriptions)
+        .innerJoin(projectLoops, eq(projectLoops.id, projectSubscriptions.loopId))
+        .where(
+          and(
+            eq(projectLoops.id, input.loopId),
+            eq(projectLoops.projectId, project.id),
+            eq(projectLoops.accountId, project.accountId),
+            eq(projectSubscriptions.projectId, project.id),
+            eq(projectSubscriptions.accountId, project.accountId),
+            isNull(projectLoops.deletedAt),
+          ),
+        )
+        .limit(1);
+      const provider = subscription?.provider;
+      if (provider !== "github" && provider !== "gitlab") return loopTriggerCatalog(catalogProject);
+      const config = forgeRemoteSubscriptionConfigSchema.safeParse(subscription?.config).data;
+      if (!config) return loopTriggerCatalog(catalogProject);
+      const r = projectGitRemotes;
+      const candidates = await ctx.db
+        .select({ repoUrl: r.repoUrl, origin: r.origin, forgeRepoId: r.forgeRepoId })
+        .from(r)
+        .where(
+          and(
+            eq(r.accountId, project.accountId),
+            eq(r.projectId, project.id),
+            eq(r.state, "attached"),
+            eq(r.gitProvider, provider),
+            eq(r.forgeRepoId, config.repository.id),
+            isNull(r.repositoryConflictRevision),
+          ),
+        );
+      const matching = candidates.filter(
+        (row) => new URL(row.origin).host === config.repository.host,
+      );
+      const [remote] = matching;
+      return loopTriggerCatalog(
+        matching.length === 1 && remote
+          ? { ...catalogProject, repoUrl: remote.repoUrl, forgeRepoId: remote.forgeRepoId }
+          : catalogProject,
+      );
     }),
   listConnections: protectedProcedure
     .input(
