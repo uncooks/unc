@@ -55,9 +55,10 @@ import { processStagedForgeDelivery } from "@/server/integrations/routing/proces
 import { ensureRoutingProviders } from "@/server/integrations/routing/providers";
 import { getIntegrationProvider } from "@/server/integrations/routing/registry";
 import { setSlackRoutingClientFactory } from "@/server/integrations/slack/routing-provider";
-import { registerStubRuntimeSocket } from "@/server/runtime/connection";
+import { registerStubRuntimeSocket, runtimeHasCapability } from "@/server/runtime/connection";
 import {
   HOST_RUNTIME_CAPABILITIES,
+  PINNED_START_BRANCH_CHECK_CAPABILITY,
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
 } from "@/server/runtime/protocol";
 import { runtimeSpawnAttemptFromEffect } from "@/server/task-state/effects/runtime-spawn";
@@ -127,6 +128,7 @@ async function reconnectFirstStartRuntime(db: AppDb, runtimeId: string) {
   const session = registerStubRuntimeSocket(runtimeId, [
     ...HOST_RUNTIME_CAPABILITIES,
     ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+    PINNED_START_BRANCH_CHECK_CAPABILITY,
   ]);
   return connectTestRuntime(db, runtimeId, { session });
 }
@@ -157,10 +159,13 @@ afterEach(() => {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  vi.spyOn(RuntimeGitProvider.prototype, "branchRules").mockResolvedValue({
-    requiresSignedCommits: false,
+  vi.spyOn(RuntimeGitProvider.prototype, "checkStartBranch").mockImplementation(({ runtimeId }) => {
+    expect(runtimeHasCapability(runtimeId, PINNED_START_BRANCH_CHECK_CAPABILITY)).toBe(true);
+    return Promise.resolve({
+      signing: { ok: true, value: { requiresSignedCommits: false } },
+      existence: { ok: true, value: { exists: true } },
+    });
   });
-  vi.spyOn(RuntimeGitProvider.prototype, "checkBranch").mockResolvedValue({ exists: true });
   vi.mocked(publishInsertedTaskEvent).mockImplementation(hooks.publishEvent);
   vi.mocked(preCreateWorkflowAgents).mockImplementation(hooks.preCreate);
   vi.mocked(runEffectSweep).mockImplementation(hooks.sweep);
@@ -171,7 +176,7 @@ beforeEach(() => {
   });
   vi.mocked(ensurePendingInputsDrainableForTask).mockResolvedValue(undefined);
   hooks.sentPayloads.length = 0;
-  hooks.preCreate.mockResolvedValue(undefined);
+  hooks.preCreate.mockReset().mockResolvedValue(undefined);
   hooks.sweep.mockResolvedValue({ claimed: 1, succeeded: 1, failed: 0 });
   hooks.publishMutation.mockResolvedValue(undefined);
   hooks.deliver.mockImplementation(async (db, opts) => {
@@ -1242,13 +1247,6 @@ it.each(["supported", "repointed", "read-only"] as const)(
         existingAgent: currentAgent,
       };
       const beforeEvents = await db.select().from(events);
-      if (scenario === "supported") {
-        const { RuntimeGitProvider } = await import("@/server/git/provider");
-        vi.spyOn(RuntimeGitProvider.prototype, "branchRules").mockResolvedValue({
-          requiresSignedCommits: false,
-        });
-        vi.spyOn(RuntimeGitProvider.prototype, "checkBranch").mockResolvedValue({ exists: true });
-      }
       if (scenario !== "supported") {
         await expect(executeCanonicalFirstStart(db, input)).rejects.toMatchObject({
           code:
