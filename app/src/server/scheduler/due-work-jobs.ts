@@ -101,6 +101,7 @@ import { createExternalFailureUnblockSweepJob } from "@/server/external-failure/
 import { forgeDueAdmission } from "@/server/git/forge-retry";
 import * as installationLifecycleModule from "@/server/git/github-app/installation-lifecycle";
 import type { SyncInstallationInput } from "@/server/git/github-app/installation-sync";
+import { createWebhookDeliveryRecoveryJob } from "@/server/git/webhook-delivery-recovery";
 import { createIntegrationDeliveryFailuresJob } from "@/server/integrations/outbound/delivery-failures";
 import {
   createStagedForgeOutboxDispatchJob,
@@ -1440,6 +1441,7 @@ export function registerSchedulerDueWorkJobs(
     registerDueWorkPassJob(automation.jobs.journal),
     registerDueWorkPassJob(automation.jobs.permissions),
     registerDueWorkJob(automation.jobs.installation),
+    registerDueWorkJob(createWebhookDeliveryRecoveryJob(db)),
     registerDueWorkPassJob(automation.jobs.changes),
     registerDueWorkJob(automation.jobs.reconcile),
     registerDueWorkJob(automation.jobs.cleanup),
