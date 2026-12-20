@@ -10922,9 +10922,11 @@ describePostgres("account Git PAT authority races", () => {
     await machineTick("delivery");
     const dueRequests = () =>
       writer.query(
-        `select d.id from integration_inbox_deliveries d join integration_inbox i on i.id=d.inbox_id
-      where i.task_id=$1 and i.connection_key='forge_machine:request:v1' and i.payload->>'sha'=$2 and d.status='pending' and d.due_at is not null`,
-        [f.taskId, sha],
+        `select i.payload->>'sha' sha, i.payload->>'repoId' repo from integration_inbox_deliveries d
+          join integration_inbox i on i.id=d.inbox_id
+          where i.task_id=$1 and i.connection_key='forge_machine:request:v1'
+            and d.status='pending' and d.due_at is not null`,
+        [f.taskId],
       );
     expect(await dueRequests()).toEqual([]);
     expect(
@@ -10940,7 +10942,7 @@ describePostgres("account Git PAT authority races", () => {
     expect(replacement?.branchName).not.toBe(closed.branchName);
     expect(await f.db.select({ sha: heads.headSha }).from(heads)).toEqual([{ sha }]);
     expect((await f.read()).dueAt).not.toBeNull();
-    expect(await dueRequests()).toHaveLength(1);
+    expect(await dueRequests()).toEqual([{ sha, repo: "41" }]);
     f.hooks.mergeable = true;
     expect(await machineTick("delivery")).not.toHaveLength(0);
     expect(

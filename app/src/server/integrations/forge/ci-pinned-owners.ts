@@ -740,6 +740,11 @@ export async function reopenEvidence(tx: Tx, taskId: string) {
         and a.type='branch-pushed' and a.ref_data->>'branch'=ag.branch_name
       order by a.seq desc nulls last,a.created_at desc,a.id desc limit 1) fallback on true
     where t.id=${taskId}
+      -- The projected cycle already owns the follow-up branch before the
+      -- spawn updates the agent. Only a continuing branch retains push evidence.
+      and not exists (select from task_states s
+        join task_followup_cycle_owners f on f.task_id=s.task_id and f.cycle=s.cycle
+        where s.task_id=t.id and f.agent_id=ag.id and f.branch_name is distinct from ag.branch_name)
   order by sha`)
   ).rows.filter((r) => r.sha);
 }
