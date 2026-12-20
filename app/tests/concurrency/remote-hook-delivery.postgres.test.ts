@@ -573,6 +573,7 @@ describePostgres("remote webhook transport", () => {
     let launches:
       | {
           commandId: string;
+          runtimeId: string;
           command: Extract<ControlPlaneToRuntimeMessage["command"], { type: "SpawnAgent" }>;
         }[]
       | undefined;
@@ -590,7 +591,7 @@ describePostgres("remote webhook transport", () => {
     let markerResult: "found" | "wrong" | "incomplete" | "ambiguous";
     let socketClosed: Promise<void>;
     let disconnectRuntime: () => Promise<void>;
-    let reconnect: () => Promise<void>;
+    let reconnect: (host?: Awaited<ReturnType<typeof createTestRuntime>>) => Promise<void>;
     let operations: { repoUrl: string; op: ProviderOperation }[];
 
     beforeEach(async () => {
@@ -656,7 +657,7 @@ describePostgres("remote webhook transport", () => {
         },
       });
       closeRuntime = server.close;
-      reconnect = async () => {
+      reconnect = async (host = runtime) => {
         closed = Promise.withResolvers<undefined>();
         socketClosed = closed.promise;
         const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/runtime`);
@@ -683,7 +684,8 @@ describePostgres("remote webhook transport", () => {
             command.type === "RemoveWorktree" ||
             command.type === "PurgeAgentSession"
           ) {
-            if (command.type === "SpawnAgent") launches?.push({ command, commandId });
+            if (command.type === "SpawnAgent")
+              launches?.push({ command, commandId, runtimeId: host.runtimeId });
             if (command.type === "SendInput") inputFrames.push(command.text);
             ws.send(
               JSON.stringify({
@@ -854,7 +856,7 @@ describePostgres("remote webhook transport", () => {
               type: "Handshake",
               store: { encrypted: false, tokenKid: null },
               connectionId: randomUUID(),
-              ...runtime,
+              ...host,
               version: "test",
               availableAdapters: [
                 { id: "claude", name: "Claude", models: [{ id: "sonnet", efforts: [] }] },
@@ -873,8 +875,8 @@ describePostgres("remote webhook transport", () => {
           ws.close();
           await socketClosed;
         };
-        const session = must(authorityForRuntime(runtimeId), "ready owning runtime");
-        markRuntimeReady(runtimeId, session.connectionId, session.activeConnectionSeq);
+        const session = must(authorityForRuntime(host.runtimeId), "ready test runtime");
+        markRuntimeReady(host.runtimeId, session.connectionId, session.activeConnectionSeq);
       };
       await reconnect();
     });
@@ -1827,7 +1829,10 @@ describePostgres("remote webhook transport", () => {
         forgeLogin: actor.login,
       });
       await installPat(row);
-      const binding = await activate(row);
+      // The provider socket stays available for signed recovery while the
+      // loop's pinned execution host is genuinely disconnected.
+      const execution = await createTestRuntime(first.db, { accountId });
+      const binding = await activate(row, "comment.created", { runtimeId: execution.runtimeId });
       const note = (id: number) =>
         signedDirect(
           row,
@@ -1857,7 +1862,25 @@ describePostgres("remote webhook transport", () => {
       expect(await first.db.$count(tasks), await reportDeliveries()).toBe(1);
       const task = await assertCreated(binding);
       expect(task.autoStartRequestedAt).not.toBeNull();
-      expect(await startRoutedTask(second.db, task.id)).toBe("started");
+      expect(await first.db.$count(agents)).toBe(0);
+      expect(await first.db.$count(pendingAgentInputs)).toBe(0);
+      await disconnectRuntime();
+      launches = [];
+      await reconnect(execution);
+      const startWork: DeferredPostCommitWork[] = [];
+      expect(
+        await deferredPostCommitWork.run(startWork, () => startRoutedTask(second.db, task.id)),
+      ).toBe("started");
+      for (const work of startWork) await work.run(first.db);
+      expect(launches).toMatchObject([
+        {
+          runtimeId: execution.runtimeId,
+          command: {
+            taskId: task.id,
+            gitConfig: { repoUrl: row.target.repoUrl, verifiedOwner: { repositoryId: repoId } },
+          },
+        },
+      ]);
       expect(await first.db.select().from(pendingAgentInputs)).toMatchObject([
         { taskId: task.id, dispatchGuard: { kind: "forge_assignment" } },
       ]);
@@ -7738,7 +7761,8 @@ describePostgres("remote webhook transport", () => {
       const rb = await remote("b", "rb", "shared");
       await installApp(["a", "b"]);
       const a = await activate(ra);
-      const b = await activate(rb);
+      const execution = await createTestRuntime(first.db, { accountId });
+      const b = await activate(rb, "comment.created", { runtimeId: execution.runtimeId });
       await first.db.transaction(async (tx) => {
         await lockRemoteCoverage(tx, accountId);
         await setForgeRepositoryDefaultProject(tx, a.connection, { origin, id: repoId }, "a");
@@ -13258,13 +13282,15 @@ describePostgres("remote webhook transport", () => {
         await remote("c", "rc", "unrelated", "github", "101");
         await installApp(["a", "b", "c"]);
         await activate(source);
-        const binding = await activate(dest);
+        const execution = await createTestRuntime(first.db, { accountId });
+        const binding = await activate(dest, "comment.created", { runtimeId: execution.runtimeId });
         expect(
           (await signedDirect(source, "blocked", comment(65, 356, "@unc b implement owner")))
             .status,
         ).toBe(200);
         await processPending();
         const task = await assertCreated(binding);
+        expect(task.autoStartRequestedAt).not.toBeNull();
         const [runtime] = await first.query<{ adapters: string }>(
           "select available_adapters::text adapters from runtimes where id=$1",
           [task.runtimeId],
@@ -13343,13 +13369,17 @@ describePostgres("remote webhook transport", () => {
         await remote("c", "rc", "unrelated", "github", "101");
         await installApp(["a", "b", "c"]);
         await activate(source);
-        const binding = await activate(dest);
+        const execution = await createTestRuntime(first.db, { accountId });
+        const binding = await activate(dest, "comment.created", { runtimeId: execution.runtimeId });
         expect(
           (await signedDirect(source, "routed", comment(65, 356, "@unc b implement owner"))).status,
         ).toBe(200);
         await processPending();
         const task = await assertCreated(binding);
+        expect(task.autoStartRequestedAt).not.toBeNull();
+        await disconnectRuntime();
         launches = [];
+        await reconnect(execution);
         const keeper = await env.session("sibling");
         await keeper.query("begin");
         try {
@@ -13397,7 +13427,9 @@ describePostgres("remote webhook transport", () => {
           );
           expect(launches).toHaveLength(mode === "launch" ? 1 : 0);
           if (mode === "launch")
-            expect(launches).toMatchObject([{ command: { taskId: task.id, projectSlug: "b" } }]);
+            expect(launches).toMatchObject([
+              { runtimeId: execution.runtimeId, command: { taskId: task.id, projectSlug: "b" } },
+            ]);
         } finally {
           await keeper.query("rollback");
         }
