@@ -1,6 +1,8 @@
 import { normalWorkProjectAccount } from "@/server/db/normal-work-authority";
+import type { AppDb } from "@/server/db/client";
+import { describeDbError } from "@/server/db/error";
 import { selectedGrantSql } from "./connection-target";
-import { lockGitCoverageRead } from "./coverage-gates";
+import { lockGitCoverageRead, tryGitCoverageReadSql } from "./coverage-gates";
 import { originalPat, matchesOriginalPatAttachment } from "./legacy-authority";
 import { accounts, projectGitRemotes } from "@/server/db/schema";
 import { restarting } from "@/server/git/forge-recovery";
@@ -9,6 +11,7 @@ export type { RemoteAnchor } from "./remote-credential-contract";
 import { recoveryVersion } from "./repository-conflict";
 import { readProjectRemote } from "./project-remotes";
 import { isDeepStrictEqual } from "node:util";
+import { Pool } from "pg";
 import { sql, eq, and, isNull } from "drizzle-orm";
 import {
   AMBIGUOUS_COVERAGE_MESSAGE,
@@ -114,6 +117,7 @@ type Row = PatSnapshotRow &
     credentialVersions?: CredentialVersions;
     accessMode?: string;
     grantVersion?: TupleVersion | null;
+    soleGitDefinition?: boolean;
   };
 export interface RemoteSelection {
   anchor: RemoteAnchor;
@@ -186,6 +190,8 @@ async function readRows(
    captureStartPat
      ? sql`t.target_versions "targetVersions",i.access_mode "accessMode",
        jsonb_build_object('integration',${tupleVersion("i")},'secret',${tupleVersion("s")},'key',${tupleVersion("k")}) "credentialVersions",
+       NOT EXISTS (SELECT FROM account_integrations c2 WHERE c2.account_id=t.account_id
+         AND c2.id<>i.id AND c2.provider IN ('github_app','gitlab_bot','git_pat')) "soleGitDefinition",
        (SELECT ${tupleVersion("g")} FROM account_integration_projects g
          WHERE g.account_integration_id=i.id AND g.project_id=t.project_id
            AND g.account_id=t.account_id AND i.access_mode='selected_projects') "grantVersion",`
@@ -314,6 +320,7 @@ function eligible(
         anchor.remoteId &&
         entry.verifiedAt !== null &&
         anchor.expiresAt === null &&
+        row.soleGitDefinition &&
         row.targetVersions &&
         row.credentialVersions
       ) {
@@ -811,6 +818,151 @@ interface ProjectCoverage {
   revisions: Map<string, number>;
 }
 const projectCoverage = new WeakMap<Tx, Map<string, ProjectCoverage>>();
+
+class StartPatBatchUnproved extends Error {}
+
+export function staticStartPatCandidate(anchor: RemoteAnchor) {
+  return (
+    anchor.kind === "pat" &&
+    anchor.purpose === "automation" &&
+    anchor.expiresAt === null &&
+    anchor.patMembershipExpiresAt === null &&
+    !!anchor.slot &&
+    !!anchor.projectId &&
+    !!anchor.remoteId
+  );
+}
+
+/** Re-enter the original transaction only when lock discovery could not prove
+ * the shortcut, before the callback can make a write or send. */
+export async function withStartPatFence<T>(
+  db: AppDb,
+  anchor: RemoteAnchor,
+  enable: boolean,
+  run: (tx: Tx, staticPat: boolean) => Promise<T>,
+): Promise<T> {
+  if (enable && db.$client instanceof Pool && staticStartPatCandidate(anchor)) {
+    try {
+      return await db.transaction((tx) => run(tx, true));
+    } catch (error) {
+      if (!(error instanceof StartPatBatchUnproved)) throw error;
+    }
+  }
+  return db.transaction((tx) => run(tx, false));
+}
+
+async function proveStartPatLock<T>(read: () => Promise<T>): Promise<T> {
+  try {
+    return await read();
+  } catch (error) {
+    if (describeDbError(error)?.code === "55P03") throw new StartPatBatchUnproved();
+    throw error;
+  }
+}
+
+/**
+ * Ordered lock-only acquisition for the positively proved static Start lane.
+ * The statement snapshot predates the account key, so its outputs are only
+ * locked identities; neither inventory nor eligibility is accepted from it.
+ * The returned closure confirms both in a fresh read on this exact transaction.
+ */
+export async function lockStartPatCoverage(
+  tx: Tx,
+  anchor: RemoteAnchor,
+  options: Pick<CoverageOptions, "sessionGate" | "nonWaiting"> = {},
+) {
+  const { accountId, projectId, remoteId, integrationId, slot } = anchor;
+  if (!projectId || !remoteId || !slot) throw new StartPatBatchUnproved();
+  const account = await lockAccountDeletionAuthority(tx, accountId, "share", {
+    noWait: options.nonWaiting ?? (restarting() ? true : undefined),
+  });
+  assertAccountNotDeleting(account);
+  await options.sessionGate?.();
+  const { rows } = await proveStartPatLock(async () =>
+    tx.execute<{
+      integration: TupleVersion | null;
+      secret: TupleVersion | null;
+      key: TupleVersion | null;
+      grant: TupleVersion | null;
+      mode: string | null;
+    }>(sql`WITH start_pat_competitors AS MATERIALIZED (
+      SELECT ${tryGitCoverageReadSql(accountId)} AS locked
+    ), start_pat_definition AS MATERIALIZED (
+      SELECT i.id, i.access_mode, ${tupleVersion("i")} AS version FROM account_integrations i
+      WHERE i.account_id=(SELECT ${accountId}::text FROM start_pat_competitors WHERE locked)
+        AND i.id=${integrationId} AND i.provider='git_pat'
+      FOR SHARE NOWAIT
+    ), start_pat_secret AS MATERIALIZED (
+      SELECT s.kid,${tupleVersion("s")} AS version FROM secrets s
+      WHERE s.scope_id=(SELECT id FROM start_pat_definition)
+        AND s.account_id=${accountId} AND s.scope='account' AND s.name=${SECRET_NAMES.gitPatToken}
+        AND s.id=${slot.secretId}
+      FOR SHARE NOWAIT
+    ), start_pat_key AS MATERIALIZED (
+      SELECT ${tupleVersion("k")} AS version FROM account_keys k
+      WHERE k.id=(SELECT kid FROM start_pat_secret) AND k.id=${slot.kid} AND k.account_id=${accountId}
+      FOR SHARE NOWAIT
+    ), start_pat_project_gate AS MATERIALIZED (
+      SELECT ${tryGitCoverageReadSql(accountId, projectId)} AS locked FROM start_pat_key
+    ), start_pat_access AS MATERIALIZED (
+      SELECT ${tupleVersion("g")} AS version FROM account_integration_projects g
+      WHERE g.project_id=(SELECT ${projectId}::text FROM start_pat_project_gate WHERE locked)
+        AND g.account_integration_id=(SELECT id FROM start_pat_definition WHERE access_mode='selected_projects')
+        AND g.account_id=${accountId}
+      FOR SHARE NOWAIT
+    )
+    SELECT (SELECT version FROM start_pat_definition) integration,
+      (SELECT version FROM start_pat_secret) secret,(SELECT version FROM start_pat_key) key,
+      (SELECT version FROM start_pat_access) AS "grant",
+      (SELECT access_mode FROM start_pat_definition WHERE (SELECT locked FROM start_pat_project_gate)) mode`),
+  );
+  const held = rows[0];
+  if (
+    !held?.integration ||
+    !held.secret ||
+    !held.key ||
+    (held.mode !== "all_projects" && (held.mode !== "selected_projects" || !held.grant))
+  )
+    throw new StartPatBatchUnproved();
+
+  return async () => {
+    const { rows: owners } = await proveStartPatLock(async () =>
+      tx.execute<{ project: TupleVersion; remote: TupleVersion }>(sql`
+        WITH start_pat_project_owner AS MATERIALIZED (
+          SELECT p.id,${tupleVersion("p")} AS version FROM projects p
+          WHERE p.account_id=${accountId} AND p.id=${projectId} FOR SHARE NOWAIT
+        ), start_pat_remote_owner AS MATERIALIZED (
+          SELECT ${tupleVersion("r")} AS version FROM project_git_remotes r
+          WHERE r.project_id=(SELECT id FROM start_pat_project_owner) AND r.account_id=${accountId}
+            AND r.id=${remoteId} FOR SHARE NOWAIT
+        )
+        SELECT (SELECT version FROM start_pat_project_owner) project, version remote
+        FROM start_pat_remote_owner`),
+    );
+    const owner = owners[0];
+    if (!owner) throw new StartPatBatchUnproved();
+    const current = await currentRemoteSelection(tx, anchor, {
+      branchIndependent: true,
+      captureStartPat: true,
+    }).catch((error) => {
+      if (error instanceof CoverageChangedError) throw new StartPatBatchUnproved();
+      throw error;
+    });
+    const versions = current.startPatVersions;
+    if (
+      !versions ||
+      versions.mode !== held.mode ||
+      !isDeepStrictEqual(versions.integration, held.integration) ||
+      !isDeepStrictEqual(versions.secret, held.secret) ||
+      !isDeepStrictEqual(versions.key, held.key) ||
+      !isDeepStrictEqual(versions.project, owner.project) ||
+      !isDeepStrictEqual(versions.remote, owner.remote) ||
+      (versions.mode === "selected_projects" && !isDeepStrictEqual(versions.grant, held.grant))
+    )
+      throw new StartPatBatchUnproved();
+    return current;
+  };
+}
 
 export function assertCoveragePrefix(tx: Tx, accountId: string) {
   if (!hasRemoteCoverageHeld(tx, accountId) && !projectCoverage.get(tx)?.has(accountId))

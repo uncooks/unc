@@ -4268,24 +4268,19 @@ describePostgres("product SQL budgets", () => {
       one(queries, /access_revision IS DISTINCT FROM/, "unchanged access revision", 0);
     const write = one(
       pre,
-      /^insert into "project_branch_rules".*on conflict \("remote_id","branch"\) do update/,
+      /^insert into "project_branch_rules"[\s\S]*on conflict \("remote_id","branch"\) do update/,
       "reserve exact branch rules",
     );
     const reserve = inTx(write);
     expect(write.sql).toMatch(/greatest\(.*"project_branch_rules"\."checked_at" \+/);
+    expect(write.sql).toMatch(/returning to_char\("checked_at"[\s\S]*"requires_signed_commits"/);
     expect(coverage(reserve.queries)).toHaveLength(1);
     expect(revision(reserve.queries).issuedAt).toBeGreaterThan(completed(write));
-    const stamp = one(
-      reserve.queries,
-      /^select to_char\("checked_at".*from "project_branch_rules"/,
-      "read reservation stamp",
-    );
-    expect(stamp.issuedAt).toBeGreaterThan(completed(write));
 
     const send = socketTx(pre, probe);
     expect(completed(reserve.commit)).toBeLessThan(send.begin.issuedAt);
-    expect(send.gates).toHaveLength(2);
-    expect(guardrailQueries(send.queries).size).toBe(2);
+    expect(send.gates).toHaveLength(1);
+    expect(guardrailQueries(send.queries).size).toBe(1);
     one(
       send.queries,
       /from "tasks" where .*"tasks"\."id".*"project_id".*"remote_id".*"base_branch".*"runtime_id".*for share nowait/,
@@ -4293,10 +4288,22 @@ describePostgres("product SQL budgets", () => {
     );
     one(
       send.queries,
-      /from "runtimes" where .*'connected'.*"connection_lease_at"/,
-      "connected runtime",
+      /'connected'.*"connection_lease_at".*from "runtimes" where .*for share skip locked/,
+      "live predicate on the locked runtime",
     );
-    one(send.queries, /FROM project_git_remotes WHERE .* FOR SHARE NOWAIT/, "pinned remote");
+    for (const { queries } of [reserve, send]) {
+      const locks = one(queries, /^WITH start_pat_competitors AS MATERIALIZED/, "credential locks");
+      const target = one(
+        queries,
+        /^\s*WITH start_pat_project_owner AS MATERIALIZED/,
+        "target locks",
+      );
+      expect(target.sql).toMatch(/FROM project_git_remotes r[\s\S]*FOR SHARE NOWAIT/);
+      const fresh = must(coverage(queries)[0], "fresh locked authority");
+      expect(fresh.sql).toContain('"soleGitDefinition"');
+      expect(completed(locks)).toBeLessThan(target.issuedAt);
+      expect(completed(target)).toBeLessThan(fresh.issuedAt);
+    }
     one(
       send.queries,
       /from "account_keys" where .*"account_keys"\."account_id"/,

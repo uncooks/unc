@@ -17,11 +17,12 @@ import {
 } from "./errors";
 import {
   assertAccessRevisions,
-  currentRemoteSelection,
   finishRemoteFence,
   lockProjectCoverage,
+  lockStartPatCoverage,
   lockRemoteFenceTarget,
   remoteBranchRuleSelection,
+  withStartPatFence,
   type RemoteAnchor,
   type RemoteRef,
   type StartPatVersions,
@@ -215,41 +216,36 @@ async function reserveSigningObservation(
   options?: SettlementOptions,
 ) {
   const { accountId, projectId, remoteId } = settlementTarget(anchor);
-  const reservation = await db.transaction(async (tx) => {
-    await lockProjectCoverage(tx, accountId, [projectId]);
-    await lockRemoteFenceTarget(tx, anchor);
-    const { startPatVersions } = await currentRemoteSelection(tx, anchor, {
-      ...options,
-      captureStartPat: options?.singleRead && anchor.kind === "pat" ? true : undefined,
-    });
-    await tx
-      .insert(projectBranchRules)
-      .values({
-        repoUrl: anchor.repoUrl,
-        gitProvider: anchor.provider,
-        remoteId,
-        projectId,
-        branch,
-        checkedAt: sql`date_trunc('milliseconds', clock_timestamp())`,
-      })
-      .onConflictDoUpdate({
-        target: [projectBranchRules.remoteId, projectBranchRules.branch],
-        set: {
-          repoUrl: anchor.repoUrl,
-          gitProvider: anchor.provider,
-          checkedAt: sql`greatest(date_trunc('milliseconds', clock_timestamp()), ${projectBranchRules.checkedAt} + interval '1 millisecond')`,
-        },
-      });
-    await assertAccessRevisions(tx, [anchor]);
-    const [row] = await tx
-      .select({
-        checkedAt: sql<string>`to_char(${projectBranchRules.checkedAt} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
-        requiresSignedCommits: projectBranchRules.requiresSignedCommits,
-      })
-      .from(projectBranchRules)
-      .where(and(eq(projectBranchRules.remoteId, remoteId), eq(projectBranchRules.branch, branch)));
-    return row && { ...row, startPatVersions };
-  });
+  const reservation = await withStartPatFence(
+    db,
+    anchor,
+    options?.singleRead === true,
+    async (tx, staticPat) => {
+      let startPatVersions: StartPatVersions | undefined;
+      if (staticPat) {
+        const finish = await lockStartPatCoverage(tx, anchor);
+        ({ startPatVersions } = await finish());
+      } else {
+        await lockProjectCoverage(tx, accountId, [projectId]);
+        await finishRemoteFence(tx, anchor, undefined, "read", options);
+      }
+      const {
+        rows: [row],
+      } = await tx.execute<{
+        checkedAt: string;
+        requiresSignedCommits: boolean | null;
+      }>(sql`insert into ${projectBranchRules}
+        ("remote_id","project_id","repo_url","git_provider","branch","checked_at")
+        values (${remoteId},${projectId},${anchor.repoUrl},${anchor.provider},${branch},date_trunc('milliseconds', clock_timestamp()))
+        on conflict ("remote_id","branch") do update set
+          "repo_url"=excluded."repo_url","git_provider"=excluded."git_provider",
+          "checked_at"=greatest(date_trunc('milliseconds', clock_timestamp()), ${projectBranchRules.checkedAt} + interval '1 millisecond')
+        returning to_char("checked_at" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') "checkedAt",
+          "requires_signed_commits" "requiresSignedCommits"`);
+      await assertAccessRevisions(tx, [anchor]);
+      return row && { ...row, startPatVersions };
+    },
+  );
   if (!reservation) throw new CoverageChangedError();
   return reservation;
 }
