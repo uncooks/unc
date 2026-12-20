@@ -1278,7 +1278,7 @@ const remoteHookCleanupExpiry: TasklessExpiryEntry = {
   createdColumn: cleanups.createdAt,
   // Unresolved operation evidence remains retained. Terminal known deletes/cancellations
   // have no retry authority once both claim and dispatch leases are gone.
-  ownerFree: sql`${cleanups.remoteId} IS NOT NULL AND ${cleanups.outcome} IN ('deleted', 'cancelled')
+  ownerFree: sql`(${cleanups.remoteId} IS NOT NULL) IS TRUE AND ${cleanups.outcome} IN ('deleted', 'cancelled')
     AND ${cleanups.deletionRequestId} IS NULL AND ${freeOfInstalledPointer}`,
   discoveryPredicate: (now) => sql`${cleanups.completedAt} <= ${now} - ${TASKLESS_EXPIRY_CUTOFF}`,
   leaseColumns: [cleanups.claimUntil, cleanups.providerDispatchLeaseUntil],

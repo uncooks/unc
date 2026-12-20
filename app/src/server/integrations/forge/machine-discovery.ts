@@ -195,7 +195,7 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
         ? sql`,inbox_id,machine_kind`
         : lane === "tags"
           ? sql`,account_id,provider,access_target,payload`
-          : lane === "facts"
+          : lane === "facts" || lane === "reservations"
             ? sql`,access_target`
             : lane === "retention"
               ? sql`,scope,status,completed_at,claim_token,recovery_claim_token`
@@ -206,7 +206,7 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
     // where PG18 can otherwise filter the entire shared range before sorting.
     const cap = table === delivery ? sql`(select ${limit}::int)` : limit;
     return sql`(select ${source}::text as source,id,${key} as sort_key${fields} from ${table}
- where ${predicate} and ${condition} order by ${key} ${order},id ${order} limit ${cap})`;
+ where ${predicate} and ${condition} ${lane === "parked" && (!round || source !== "page") ? sql`and account_id >= ''` : sql.empty()} order by ${key} ${order},id ${order} limit ${cap})`;
   };
   const recent = page("recent", sql`true`, true, lane === "retention" ? 1 : 32);
   const sampling = lane === "parked" ? sql`with recent_heads as materialized (${recent})` : sql``;
@@ -258,6 +258,7 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
   const binding = sql`d.retry_repo_snapshot#>>'{forgeRouting,machine,binding}'`;
   if (lane === "reservations")
     eligible = sql`(select 1 from webhook_deliveries d where ${open}
+      and d.remote_id=integration_inbox.access_target#>>'{frozen,target,remoteId}'
       and ${binding}=integration_inbox.id::text limit 1) is null`;
   if (lane === "facts")
     eligible = sql`access_target#>>'{frozen,machine,state}'='admitted' or
@@ -306,10 +307,14 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
     ), witnesses as materialized (
       select h.id,json_agg(distinct jsonb_build_object('accountId',h.account_id,'projectId',tasks.project_id,'remoteId',tasks.remote_id))::text refs
       from members h
-      join projects p on p.id=h.project_id and p.account_id=h.account_id and p.canvas_deletion_started_at is null
-      join tasks on tasks.project_id=p.id
-      join task_states ts on ts.task_id=tasks.id and ts.phase<>'closed'
-      join project_git_remotes r on r.id=tasks.remote_id and r.project_id=p.id and r.account_id=h.account_id
+      join lateral (select id,account_id,canvas_deletion_started_at from projects
+        where id>=h.project_id order by id limit 1) p
+        on p.id=h.project_id and p.account_id=h.account_id and p.canvas_deletion_started_at is null
+      join lateral (select * from tasks where project_id=p.id offset 0) tasks on true
+      join lateral (select task_id,phase from task_states where task_id>=tasks.id order by task_id limit 1) ts
+        on ts.task_id=tasks.id and ts.phase<>'closed'
+      join lateral (select * from project_git_remotes where id>=tasks.remote_id order by id limit 1) r
+        on r.id=tasks.remote_id and r.project_id=p.id and r.account_id=h.account_id
         and r.state='attached' and r.git_provider=h.provider and r.forge_repo_id=h.forge_repo_id and split_part(r.origin,'://',2)=h.host
       where ${participantWitnessSql(sql`h.head_sha`)}
       group by h.id

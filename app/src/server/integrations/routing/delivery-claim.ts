@@ -58,7 +58,7 @@ function deliveryReady(now: SQL) {
 }
 
 /** Unlocked negative witnesses. Any ready row, including suppressed work, reaches the locked claim. */
-export function stagedDeliveryCandidates(exhaustion: SQL, at?: Date) {
+export function stagedDeliveryCandidates(at?: Date) {
   const now = at === undefined ? dbNow() : sql`${at}::timestamptz`;
   const { due, expired } = deliveryReady(now);
   // A bounded inbox point seek per delivery; never sweep the inbox to discover a lane.
@@ -67,14 +67,13 @@ export function stagedDeliveryCandidates(exhaustion: SQL, at?: Date) {
   ) AS integration_inbox ON ${inbox.id} = ${d.inboxId}
     AND ${inbox.accessTarget}#>>'{frozen,mode}' = 'remote_ingress'`;
   const eligible = sql`${runnable("staged-forge", at)} AND ${unlinked()}`;
-  return sql`SELECT ready, CASE WHEN ready THEN false ELSE NOT EXISTS (${exhaustion}) END AS "exhaustionEmpty"
-    FROM (SELECT EXISTS (
+  return sql`SELECT EXISTS (
       (SELECT 1 FROM ${source} WHERE ${due} AND ${eligible}
         ORDER BY ${effectiveDueAtSql(d.dueAt, d.retryNotBefore)}, ${d.id} LIMIT 1)
       UNION ALL
       (SELECT 1 FROM ${source} WHERE ${expired} AND ${eligible}
         ORDER BY ${d.claimUntil}, ${d.id} LIMIT 1)
-    ) AS ready OFFSET 0) AS staged_candidate`;
+    ) AS ready`;
 }
 
 const deliveryClaim = compiledSql<

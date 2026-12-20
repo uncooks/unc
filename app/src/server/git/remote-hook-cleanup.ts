@@ -1861,7 +1861,13 @@ export function remoteHookJournalEndQuery(db: AppDb) {
   return db
     .select({ stamp: sql<string>`${registrations.createdAt}::text`, id: registrations.id })
     .from(registrations)
-    .where(and(isNotNull(registrations.remoteId), expiredAttempt))
+    .where(
+      and(
+        isNotNull(registrations.remoteId),
+        sql`${registrations.createdAt} <= statement_timestamp()`,
+        expiredAttempt,
+      ),
+    )
     .orderBy(sql`${registrations.createdAt} desc,${registrations.id} desc`)
     .limit(1);
 }

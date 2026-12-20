@@ -1175,7 +1175,8 @@ const pendingInput = (row: SQL) => sql`(SELECT integration_delivery_id=${row}.de
   ORDER BY integration_delivery_id LIMIT 1) IS TRUE`;
 function mailOrigins(settled: boolean) {
   const guard = settled ? sql` AND status='settled'` : sql.empty();
-  return sql`,  deliveries AS MATERIALIZED (SELECT id,inbox_id,status FROM integration_inbox_deliveries LIMIT 100),
+  return sql`,  deliveries AS MATERIALIZED (SELECT id,inbox_id,status FROM integration_inbox_deliveries
+    WHERE id >= (SELECT delivery_id FROM page ORDER BY delivery_id LIMIT 1) ORDER BY id LIMIT (SELECT 100)),
   originals AS MATERIALIZED (
     SELECT id AS delivery_id,inbox_id FROM deliveries
     WHERE ${completeChild(sql`deliveries`)}${guard} AND id IN (SELECT delivery_id FROM page)
@@ -1185,8 +1186,10 @@ function mailOrigins(settled: boolean) {
     FROM page WHERE NOT (${completeChild(sql`deliveries`)}))`;
 }
 const deliveryPage = sql`,
-  states AS MATERIALIZED (SELECT task_id,phase FROM task_states LIMIT 100),
-  inputs AS MATERIALIZED (SELECT task_id,integration_delivery_id FROM pending_agent_inputs LIMIT 100)${mailOrigins(true)}`;
+  states AS MATERIALIZED (SELECT task_id,phase FROM task_states
+    WHERE task_id >= (SELECT min(task_id) FROM page) ORDER BY task_id LIMIT (SELECT 100)),
+  inputs AS MATERIALIZED (SELECT task_id,integration_delivery_id FROM pending_agent_inputs
+    WHERE integration_delivery_id >= (SELECT delivery_id FROM page ORDER BY delivery_id LIMIT 1) ORDER BY integration_delivery_id LIMIT (SELECT 100))${mailOrigins(true)}`;
 const eligibleMail = sql`page.claim_token IS NULL
   AND CASE WHEN ${completeChild(sql`states`)}
     THEN page.task_id IN (SELECT task_id FROM states WHERE phase NOT IN ('setup','closed'))

@@ -10453,7 +10453,12 @@ describePostgres("account Git PAT authority races", () => {
     await writer.query("update forge_ci_head_states set due_at=now()+interval '1 hour'");
     const projects: string[] = [];
     for (let n = 1; n <= 96; n++) {
-      const task = await scaffoldTask(f.db, { accountId, userId: actorUserId, withWorker: false });
+      const task = await scaffoldTask(f.db, {
+        accountId,
+        userId: actorUserId,
+        withWorker: false,
+        repository: false,
+      });
       projects.push(task.projectId);
       const remote = randomUUID();
       await writer.query(
@@ -13300,6 +13305,7 @@ describePostgres("account Git PAT authority races", () => {
       accountId,
       userId: actorUserId,
       withWorker: false,
+      repository: false,
     });
     const { admin, original } = await migratedPat(projectId);
     if (coverage === "refreshed") {

@@ -139,6 +139,7 @@ import { runTasklessExpiry } from "@/server/scheduler/taskless-expiry";
 import { authorityForRuntime, markRuntimeReady } from "@/server/runtime/connection";
 import {
   PINNED_GITLAB_CI,
+  PINNED_START_BRANCH_CHECK_CAPABILITY,
   type ControlPlaneToRuntimeMessage,
   controlPlaneToRuntimeMessageSchema,
   RUNTIME_PROTOCOL_VERSION,
@@ -815,7 +816,21 @@ describePostgres("remote webhook transport", () => {
                                         mergeCommitSha: null,
                                         mergedAt: null,
                                       }
-                                    : null;
+                                    : op.type === "checkStartBranch"
+                                      ? {
+                                          signing:
+                                            op.credentialMode === "existenceOnly"
+                                              ? null
+                                              : {
+                                                  ok: true,
+                                                  value: { requiresSignedCommits: false },
+                                                },
+                                          existence:
+                                            op.credentialMode === "signingOnly"
+                                              ? null
+                                              : { ok: true, value: { exists: true } },
+                                        }
+                                      : null;
           const ack = () => {
             if (op.type === "postComment" && refusePost) {
               ws.send(
@@ -868,6 +883,7 @@ describePostgres("remote webhook transport", () => {
                 "repository-bound-branches-v1",
                 "settings-branch-proof-v1",
                 ...PINNED_GITLAB_CI,
+                PINNED_START_BRANCH_CHECK_CAPABILITY,
               ],
             }),
           ),
@@ -13491,7 +13507,7 @@ describePostgres("remote webhook transport", () => {
           expect(
             await deferredPostCommitWork.run([], () => startRoutedTask(second.db, task.id)),
           ).toBe("started");
-          expect(operations.map((o) => o.op.type)).toContain("branch_rules");
+          expect(operations.map((o) => o.op.type)).toContain("checkStartBranch");
           const effect = must(
             (
               await first.db

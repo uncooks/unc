@@ -117,7 +117,8 @@ export const REMAINING_TASKLESS_EXPIRY_ENTRIES: readonly TasklessExpiryEntry[] =
     table: projectHookReconciles,
     keyColumns: [projectHookReconciles.projectId],
     createdColumn: projectHookReconciles.createdAt,
-    ownerFree: sql`${projectHookReconciles.remoteId} IS NULL`,
+    // Drive the age range rather than the partial unbound project key.
+    ownerFree: sql`(${projectHookReconciles.remoteId} IS NULL) IS TRUE`,
     leaseColumns: [projectHookReconciles.claimUntil],
   },
   {

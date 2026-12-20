@@ -1,11 +1,9 @@
 import { retainAccessRevision } from "@/server/git/remote-connection";
 import { hasRetraction, readHeldOriginal } from "../routing/mutation-origin";
 import { isDeepStrictEqual } from "node:util";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import type { Tx } from "@/server/task-state/tx";
 import type { AppDb } from "@/server/db/client";
-import type { AppDbOrTx } from "@/server/runtime/session-authority";
-import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import {
   integrationInboxDeliveries as deliveries,
   integrationOutbox as journal,
@@ -228,6 +226,9 @@ export async function disposeFailedPrompt(tx: Tx, row: OutboxRow) {
     .for("update");
   if (live && !live.providerCheckpoint) await supersedePrompt(tx, live);
 }
+// Scan one ordered page of hold references, including already settled
+// prompts. Advance past inactive history even if the whole page is a miss.
+const promptPositions = new WeakMap<AppDb, { hold: string; id: string }>();
 /** Pending is reachable only before mutation or after a certified non-send. */
 export async function sweepInactivePrompts(db: AppDb, limit: number) {
   const inactive = sql`${journal.op}='identity_prompt' and ${journal.destination}#>>'{coordinates,authority,mode}'='remote'
@@ -235,16 +236,43 @@ export async function sweepInactivePrompts(db: AppDb, limit: number) {
  and ${journal.status} in ('pending','failed') and ${journal.claimToken} is null and ${journal.reconcileClaimToken} is null
  and coalesce(${journal.providerDispatchLeaseUntil}<clock_timestamp(),true)
  and (${journal.status}='failed' or ${deliveries.status}<>'awaiting_identity' or ${deliveries.identityExpiresAt}<=clock_timestamp())`;
-  const candidates = (connection: AppDbOrTx, limit: number) =>
-    connection
-      .select({ row: journal })
-      .from(journal)
-      .innerJoin(deliveries, eq(deliveries.id, journal.identityHoldId))
-      .where(inactive)
-      .limit(limit);
-  if (idleClaimProbe(db) && !(await candidates(db, 1)).length) return;
-  await db.transaction(async (tx) => {
-    const rows = await candidates(tx, limit).for("update", { skipLocked: true });
-    for (const { row } of rows) await supersedePrompt(tx, row);
-  });
+  const after = promptPositions.get(db);
+  const pageSize = 100;
+  const { rows } = await db.execute<{ id: string; hold: string; inactive: boolean }>(sql`
+    WITH page AS MATERIALIZED (
+      SELECT * FROM ${journal}
+      WHERE ${
+        after
+          ? sql`(${journal.identityHoldId},${journal.id}) > (${after.hold}::uuid,${after.id}::uuid)`
+          : sql`${journal.identityHoldId} >= '00000000-0000-0000-0000-000000000000'::uuid`
+      }
+      ORDER BY ${journal.identityHoldId},${journal.id} LIMIT ${pageSize}
+    )
+    SELECT ${journal.id}, ${journal.identityHoldId} AS hold,
+      (SELECT ${inactive} FROM ${deliveries} WHERE ${deliveries.id}=${journal.identityHoldId}) AS inactive
+    FROM page AS integration_outbox ORDER BY hold,${journal.id}`);
+  const ids = rows.filter((row) => row.inactive).slice(0, limit);
+  if (ids.length)
+    await db.transaction(async (tx) => {
+      const locked = await tx
+        .select({ row: journal })
+        .from(journal)
+        .innerJoin(deliveries, eq(deliveries.id, journal.identityHoldId))
+        .where(
+          and(
+            inArray(
+              journal.id,
+              ids.map((row) => row.id),
+            ),
+            inactive,
+          ),
+        )
+        .for("update", { skipLocked: true });
+      for (const { row } of locked) await supersedePrompt(tx, row);
+    });
+  if (promptPositions.get(db) !== after) return;
+  const last =
+    ids.length === limit ? ids.at(-1) : rows.length === pageSize ? rows.at(-1) : undefined;
+  if (last) promptPositions.set(db, last);
+  else promptPositions.delete(db);
 }

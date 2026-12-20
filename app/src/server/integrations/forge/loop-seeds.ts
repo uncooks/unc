@@ -83,7 +83,7 @@ export function remoteForgeSeedTargetsQuery(
         eq(r.state, "attached"),
         isNotNull(r.forgeAutomation),
         input.projectId ? eq(r.projectId, input.projectId) : undefined,
-        input.cursor ? gt(r.id, input.cursor) : undefined,
+        input.cursor ? gt(r.id, input.cursor) : input.projectId ? sql`${r.id} >= ''` : undefined,
         input.includeSettled
           ? undefined
           : seedTargetPendingSql(

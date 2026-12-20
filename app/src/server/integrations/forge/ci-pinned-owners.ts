@@ -326,7 +326,7 @@ function requestWitnessSql(sha: string | SQL, mrOnly: boolean) {
        AND a.ref_data->>'providerId' ~ '^[1-9][0-9]{0,19}$'`
         : sql.empty()
     }
-    AND a.type='pr' AND ${artifactHeadShaSql(sql`a`)}=${sha})`;
+    AND a.type='pr' AND ${artifactHeadShaSql(sql`a`)}=${sha} ORDER BY a.created_at DESC NULLS LAST, a.id DESC NULLS LAST LIMIT 1 OFFSET 0)`;
   // PRs qualify independently. A local snapshot alone never owns remote work:
   // linked tasks need their designation; unlinked ones can retain a landed
   // snapshot even after the coordinator branch advances.

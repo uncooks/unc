@@ -1303,7 +1303,7 @@ function createRoutingDeliveryJob(
         ? [
             {
               key: `${name}:explicit-candidate`,
-              build: () => stagedDeliveryCandidates(exhaustedRoutingProbe()),
+              build: () => stagedDeliveryCandidates(),
               selectiveOn: [
                 ...exhaustedRoutingPlanRules.selectiveOn,
                 "integration_inbox_deliveries.due_at",
@@ -1350,11 +1350,14 @@ function createRoutingDeliveryJob(
           ? new DeliveryClaim(name, lane, externalSettlement, async (root, horizon) => {
               const scan = exhaustedSweepCursors[lane].get(owner);
               const [probe] = (
-                await root.execute<{ ready: boolean; exhaustionEmpty: boolean }>(
-                  stagedDeliveryCandidates(exhaustedRoutingProbe(scan?.after), horizon),
-                )
+                await root.execute<{ ready: boolean }>(stagedDeliveryCandidates(horizon))
               ).rows;
-              if (probe?.exhaustionEmpty && !probe.ready) emptyPage = { scan };
+              // Keep the free-key worklist independent of the delivery clocks.
+              if (
+                probe?.ready === false &&
+                !(await root.execute(exhaustedRoutingProbe(scan?.after))).rows.length
+              )
+                emptyPage = { scan };
               return probe?.ready === false;
             })
           : claim;
@@ -1433,13 +1436,15 @@ interface ExhaustionPage {
 }
 
 function exhaustedRoutingProbe(after?: ExhaustionCursor) {
-  return exhaustedRoutingDeliveryPage({ after, limit: 1 });
+  // A single last free key proves whether any later key exists. Compare
+  // outside the LIMIT so both initial and resumed probes cost one entry.
+  return exhaustedRoutingDeliveryPage({ after, limit: 1 }, true);
 }
 
 /** One worklist: free rows and raw suppression witnesses in ID order, then
  * expired leases in (claim_until, id) order. Each arm seeks its own index;
  * only the bounded union needs to be sorted. Even stale links consume space. */
-function exhaustedRoutingDeliveryPage({ after, id: target, limit }: ExhaustionPage) {
+function exhaustedRoutingDeliveryPage({ after, id: target, limit }: ExhaustionPage, probe = false) {
   const { id, status, retryGaveUpAt, decisionSequence, claimToken, claimUntil } =
     integrationInboxDeliveries;
   const links = externalFailureBlockedWork;
@@ -1454,9 +1459,9 @@ function exhaustedRoutingDeliveryPage({ after, id: target, limit }: ExhaustionPa
     ORDER BY ${claimUntil}, ${id} LIMIT ${limit}`;
   if (after?.claimUntil) return leases;
   return sql`SELECT id, claim_until FROM (
-    (SELECT ${id}, NULL::timestamptz AS claim_until FROM ${integrationInboxDeliveries}
-      WHERE ${exhausted} AND ${claimToken} IS NULL ${after ? sql`AND ${gt(id, after.id)}` : sql``}
-      ORDER BY ${id} LIMIT ${limit})
+    (SELECT * FROM (SELECT ${id}, NULL::timestamptz AS claim_until FROM ${integrationInboxDeliveries}
+      WHERE ${exhausted} AND ${claimToken} IS NULL ${after && !probe ? sql`AND ${gt(id, after.id)}` : sql``}
+      ORDER BY ${id} ${probe ? sql`DESC` : sql.empty()} LIMIT ${limit}) free ${probe && after ? sql`WHERE free.id > ${after.id}::uuid` : sql.empty()})
     UNION ALL
     (${leases})
     UNION ALL

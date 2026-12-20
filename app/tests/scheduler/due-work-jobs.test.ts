@@ -1,3 +1,10 @@
+import { createHash } from "node:crypto";
+import {
+  configureForgeAutomationFixture,
+  forgeGithubComment,
+  ingestForgeFixture,
+} from "../helpers/forge-routing";
+import { seedProjectGitToken } from "../helpers/secrets";
 import { resetServerEnvCache } from "@/env/server";
 import * as authExtensions from "@/server/auth/extensions";
 import { ensureRegistration } from "@/server/unc-cloud/registration";
@@ -38,6 +45,7 @@ import {
   events,
   externalFailureCauses,
   githubAppInstallationReconciles,
+  integrationInboxDeliveries,
   ownerNotificationIntents,
   pendingInputCancellations,
   canvasSyncRequests,
@@ -768,10 +776,39 @@ describe("taskless expiry framework", () => {
 });
 
 describe("compiled due claims", () => {
+  it("skips the modifying staged Forge claim on an empty explicit batch", async () => {
+    unregister = registerSchedulerDueWorkJobs(db);
+    const query = vi.spyOn(deliveryClaimClass().prototype, "query");
+    try {
+      expect(await runDueWorkJobBatch(db, "staged-forge-inbox-delivery")).toMatchObject({
+        claimed: 0,
+      });
+      expect(query).not.toHaveBeenCalled();
+    } finally {
+      query.mockRestore();
+    }
+  });
   it("every registered job's generic claim runs through its compiled DueClaim", async () => {
     // These explicit batches use an unlocked miss probe. Seed due work so the
     // compiled claim guard still exercises their modifying statements.
-    const { projectId } = await scaffoldTask(db, { withWorker: false });
+    const repository = { repoUrl: "https://github.com/acme/api", forgeRepoId: "7" };
+    const fixture = await scaffoldTask(db, { withWorker: false, repository });
+    const { projectId, accountId } = fixture;
+    await seedProjectGitToken(db, fixture);
+    await configureForgeAutomationFixture(db, fixture);
+    const payload = forgeGithubComment("fixture reply <!-- unc:scheduler -->");
+    expect(
+      await ingestForgeFixture(db, {
+        project: { id: projectId, accountId, ...repository, gitProvider: "github" },
+        route: "project",
+        event: "issue_comment",
+        payload,
+        deliveryId: ulid(),
+        payloadHash: createHash("sha256").update(JSON.stringify(payload)).digest("hex"),
+      }),
+    ).toMatchObject({ outcome: "done" });
+    const [delivery] = await db.select().from(integrationInboxDeliveries);
+    expect(delivery?.status).toBe("pending");
     await db.insert(projectQuotaPolicyWork).values({ projectId, availableAt: new Date(0) });
     await db.insert(emailOutbox).values({
       id: ulid(),
@@ -796,7 +833,16 @@ describe("compiled due claims", () => {
         query.mockClear();
         deliveryQuery.mockClear();
         render.mockClear();
-        await runDueWorkJobBatch(db, name).catch(() => undefined);
+        if (name === "staged-forge-inbox-delivery") {
+          expect(await runDueWorkJobBatch(db, name)).toMatchObject({
+            claimed: 1,
+            failed: 0,
+            errors: [],
+          });
+          expect(await db.select().from(integrationInboxDeliveries)).toMatchObject([
+            { id: delivery?.id, status: "settled" },
+          ]);
+        } else await runDueWorkJobBatch(db, name).catch(() => undefined);
         const claimed = render.mock.results.some(
           (result) =>
             typeof (result.value as { sql?: string } | undefined)?.sql === "string" &&
