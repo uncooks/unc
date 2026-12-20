@@ -1140,17 +1140,35 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
       0,
     );
     await expect(gitContinue).toBeDisabled();
-    await registerGithubInstallation({
+    const corrected = {
       ...installation,
-      permissions: { contents: "write", metadata: "read", workflows: "write" },
-    });
-    const refreshRequest = page.waitForRequest((sent) =>
-      procedures(sent).includes("accountGithubApp.refreshCoverage"),
+      permissions: { contents: "write", metadata: "read", workflows: "write" } as const,
+    };
+    const refreshOriginal = async (name: string) => {
+      const response = page.waitForResponse((reply) =>
+        procedures(reply.request()).includes("accountGithubApp.refreshCoverage"),
+      );
+      await page.getByRole("button", { name, exact: true }).click();
+      const reply = await response;
+      expect(reply.request().postDataJSON()).toMatchObject({
+        "0": { json: { integrationId: original.id } },
+      });
+      return reply;
+    };
+    await registerGithubInstallation({ ...corrected, unavailable: true });
+    expect((await refreshOriginal("Refresh installation")).status()).toBe(412);
+    const failedRefresh = page
+      .getByRole("alert")
+      .filter({ hasText: "GitHub could not be reached" });
+    await expect(failedRefresh).toBeVisible();
+    await expect(gitContinue).toBeDisabled();
+    await expect(page.getByRole("button", { name: "Install on GitHub", exact: true })).toHaveCount(
+      0,
     );
-    await page.getByRole("button", { name: "Refresh installation" }).click();
-    expect((await refreshRequest).postDataJSON()).toMatchObject({
-      "0": { json: { integrationId: original.id } },
-    });
+    await registerGithubInstallation(corrected);
+    expect((await refreshOriginal("Retry installation refresh")).ok()).toBe(true);
+    await expect(failedRefresh).toHaveCount(0);
+    expect(count("accountGithubApp.connectInstallation")).toBe(connections + 1);
     await expect(page.getByTestId("onboarding-github-installed")).toBeVisible();
     await expect(gitContinue).toBeEnabled();
     await repoInput.fill(resumeRepo);

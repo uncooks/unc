@@ -600,6 +600,9 @@ vi.mock("@/components/providers", () => ({
       },
     },
     accountGithubApp: {
+      refreshCoverage: {
+        useMutation: () => ({ isPending: false, isError: false, mutate: vi.fn(), reset: vi.fn() }),
+      },
       listAvailableInstallations: {
         useQuery: () => ({ data: mocks.availableInstallations, error: mocks.installationError }),
       },

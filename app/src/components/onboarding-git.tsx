@@ -22,7 +22,10 @@ import {
   useGithubAppVisibility,
 } from "@/components/github-app-visibility";
 import { GitlabBotAddSubview } from "@/components/settings/gitlab-bot-settings";
-import { GithubAppConnectSubview } from "@/components/settings/github-app-settings";
+import {
+  GithubAppConnectSubview,
+  githubAppRefreshErrorMessage,
+} from "@/components/settings/github-app-settings";
 import { reconnectForgeLink } from "@/components/settings/linked-accounts-settings";
 import { SettingsLoading, SettingsRow } from "@/components/ui/settings";
 import { useServerHealth } from "@/components/settings/use-server-health";
@@ -137,45 +140,6 @@ function clearGithubConnectParams(params: URLSearchParams) {
   nextParams.delete("linkError");
   return nextParams.size ? `/onboarding?${nextParams.toString()}` : "/onboarding";
 }
-function GithubPermissionNotice({
-  integrationId,
-  permissions,
-  refresh,
-}: {
-  integrationId: string;
-  permissions: readonly string[];
-  refresh: () => Promise<void>;
-}) {
-  const requestErrorMessage = useRequestErrorMessage();
-  const sync = trpc.accountGithubApp.refreshCoverage.useMutation({ onSettled: refresh });
-  const failure = requestErrorMessage(sync.error);
-  return (
-    <div className="flex flex-col items-start gap-2">
-      <p role="alert" className="text-13 text-t3">
-        This GitHub App covers the repository but needs {permissions.join(", ")}. Ask the App owner
-        to request these permissions and the installation owner to approve them on GitHub. Then
-        refresh the installation here.
-      </p>
-      <button
-        type="button"
-        className="btn btn-ghost"
-        disabled={sync.isPending}
-        onClick={() => {
-          sync.mutate({ integrationId });
-        }}
-      >
-        <RefreshCw width={14} height={14} />
-        Refresh installation
-      </button>
-      {failure ? (
-        <p role="alert" className="text-13 text-destructive">
-          {failure}
-        </p>
-      ) : null}
-    </div>
-  );
-}
-
 function GithubPanel({
   accountId,
   outcome,
@@ -728,11 +692,30 @@ export function OnboardingGit({
     saved.sources.pat &&
     saved.draft.source === "pat" &&
     safeOnboardingRepositoryUrl(saved.draft.repoUrl) === safeUrl;
+  const coverageRefresh = async () => {
+    await Promise.all([
+      integrations.refetch(),
+      utils.projectRemotes.coverage.invalidate({ accountId }),
+      refresh(),
+    ]);
+  };
+  // A failed sync removes the installation from coverage. Keep the retry on
+  // this form, not in the permission notice or the eligible credential.
+  const appSync = trpc.accountGithubApp.refreshCoverage.useMutation({ onSettled: coverageRefresh });
+  const retryIntegrationId =
+    appSync.isPending || appSync.isError ? appSync.variables.integrationId : undefined;
+  const refreshIntegrationId =
+    !connectReturn && activeSource === "github" && coveredKind !== "github_app"
+      ? (retryIntegrationId ?? coverage.appRefreshIntegrationId)
+      : undefined;
+  const refreshFailure = requestErrorMessage(appSync.error, () =>
+    githubAppRefreshErrorMessage(appSync.error?.message ?? ""),
+  );
   const ready =
     activeSource === "pat"
       ? !!(token.trim() || usableToken) && (denial?.source !== "pat" || patIntentSaved)
       : activeSource === "github"
-        ? coveredKind === "github_app"
+        ? !appSync.isPending && coveredKind === "github_app"
         : activeSource === "gitlab" && coveredKind === "gitlab_bot";
   const generation = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -751,13 +734,6 @@ export function OnboardingGit({
       onStageToken(null);
   }, [stagedToken, origin, activeSource, onStageToken]);
 
-  const coverageRefresh = async () => {
-    await Promise.all([
-      integrations.refetch(),
-      utils.projectRemotes.coverage.invalidate({ accountId }),
-      refresh(),
-    ]);
-  };
   const githubReturn = outcome?.code ?? params.get("githubApp");
   useEffect(() => {
     if (githubReturn) {
@@ -884,6 +860,7 @@ export function OnboardingGit({
   }
 
   function edited(cancelDraft = true) {
+    appSync.reset();
     generation.current += 1;
     if (cancelDraft) {
       cancelTimer();
@@ -1240,18 +1217,37 @@ export function OnboardingGit({
                         />
                       )
                     ) : row.key === "github" ? (
-                      coverage.pending && !connectReturn ? (
+                      refreshIntegrationId ? (
+                        <div className="flex flex-col items-start gap-2">
+                          {refreshFailure ? (
+                            <p role="alert" className="text-13 text-destructive">
+                              {refreshFailure}
+                            </p>
+                          ) : coverage.appRefreshIntegrationId === refreshIntegrationId &&
+                            coverage.missingAppPermissions ? (
+                            <p role="alert" className="text-13 text-t3">
+                              This GitHub App covers the repository but needs{" "}
+                              {coverage.missingAppPermissions.join(", ")}. Ask the App owner to
+                              request these permissions and the installation owner to approve them
+                              on GitHub. Then refresh the installation here.
+                            </p>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="btn btn-ghost"
+                            disabled={appSync.isPending}
+                            onClick={() => {
+                              appSync.mutate({ integrationId: refreshIntegrationId });
+                            }}
+                          >
+                            <RefreshCw width={14} height={14} />
+                            {appSync.isError
+                              ? "Retry installation refresh"
+                              : "Refresh installation"}
+                          </button>
+                        </div>
+                      ) : coverage.pending && !connectReturn ? (
                         <SettingsLoading />
-                      ) : !connectReturn &&
-                        activeSource === "github" &&
-                        coverage.missingAppPermissions &&
-                        coverage.appRefreshIntegrationId ? (
-                        <GithubPermissionNotice
-                          key={coverage.appRefreshIntegrationId}
-                          integrationId={coverage.appRefreshIntegrationId}
-                          permissions={coverage.missingAppPermissions}
-                          refresh={coverageRefresh}
-                        />
                       ) : (
                         <GithubPanel
                           accountId={accountId}
