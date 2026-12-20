@@ -3,310 +3,261 @@ import {
   events,
   integrationInbox,
   integrationInboxDeliveries,
-  integrationReceipts,
   pendingAgentInputs,
-  projects,
-  prReconciles,
   tasks,
 } from "@/server/db/schema";
-import { projectRepoSelection, requireRepo, type RepoProject } from "@/server/engine/repo";
-import type { ResolvedGitCredential } from "@/server/git/credentials";
-import { resolveGitCredential } from "@/server/git/credentials";
+import { RuntimeGitProvider } from "@/server/git/provider";
 import type { PullRequestStatus } from "@/server/git/provider-types";
-import type { AppDbOrTx } from "@/server/runtime/session-authority";
-import { and, eq } from "drizzle-orm";
+import { createForgeMachine } from "@/server/integrations/forge/machine";
+import { createForgeMachineJobs } from "@/server/integrations/forge/machine-jobs";
+import { executeDueWorkItem } from "@/server/scheduler/due-work";
+import { and, eq, sql } from "drizzle-orm";
 import { createHash } from "node:crypto";
 import { ulid } from "ulid";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
-import { drainDueJob } from "../helpers/drain-due-job";
-import { scaffoldTask } from "../helpers/fixtures";
+import { describe, expect, it, vi } from "vitest";
 import { must } from "../helpers/assert";
+import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
+import { scaffoldTask } from "../helpers/fixtures";
 import { forgeGithubComment, ingestAndDrainForgeFacts } from "../helpers/forge-routing";
+import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
+import { seedProjectGitToken } from "../helpers/secrets";
 
-import { createGitProviderForProject } from "@/server/git/provider";
+const repoUrl = "https://github.com/o/r";
+const forgeRepoId = "7";
+const headSha = "a".repeat(40);
+const branch = "feature";
+const prUrl = `${repoUrl}/pull/173`;
 
-const stubProvider = {
-  getCollaboratorPermission:
-    vi.fn<() => Promise<{ permission: "admin" | "write" | "read" | "none"; userId: string }>>(),
-  getMemberAccessLevel: vi.fn<() => Promise<{ accessLevel: number }>>(),
-
-  getPullRequestStatus: vi.fn<(ref: { number: number }) => Promise<PullRequestStatus>>(),
-};
-vi.mock("@/server/git/provider", async (original) => ({
-  ...(await original<typeof import("@/server/git/provider")>()),
-  createForgeRuntimeProvider: () => stubProvider,
-  prepareForgeRuntimeProvider: () => Promise.resolve(stubProvider),
-  createGitProviderForProject: vi.fn(
-    async (
-      db: AppDbOrTx,
-      opts: {
-        projectId: string;
-        onCredentialUsed?: (
-          op: { type: "getCollaboratorPermission" },
-          credential: ResolvedGitCredential,
-        ) => void;
-      },
-    ) => {
-      if (opts.onCredentialUsed)
-        opts.onCredentialUsed(
-          { type: "getCollaboratorPermission" },
-          await resolveGitCredential(db, {
-            projectId: opts.projectId,
-            actor: null,
-            op: "provider_read",
-            operation: "getCollaboratorPermission",
-          }),
-        );
-      return stubProvider;
-    },
-  ),
-}));
-
-function status(mergeable: boolean | null): PullRequestStatus {
+function status(mergeable: boolean | null, base = "main"): PullRequestStatus {
   return {
     id: "173",
     number: 173,
     state: "open",
-    webUrl: "https://github.com/o/r/pull/173",
+    webUrl: prUrl,
     mergeable,
     mergeabilityState: mergeable === null ? "checking" : "settled",
-    headBranch: "feature",
-    headSha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    headBranch: branch,
+    headSha,
     mergeCommitSha: null,
-    targetBranch: "main",
+    targetBranch: base,
     mergedAt: null,
+    sourceRepositoryId: forgeRepoId,
+    targetRepositoryId: forgeRepoId,
   };
 }
 
-beforeEach(() => {
-  process.env.VITEST = "true";
-  stubProvider.getCollaboratorPermission
-    .mockReset()
-    .mockResolvedValue({ permission: "write", userId: "77" });
-  stubProvider.getMemberAccessLevel.mockReset().mockResolvedValue({ accessLevel: 30 });
-  vi.mocked(createGitProviderForProject).mockClear();
-  stubProvider.getPullRequestStatus.mockReset();
-  stubProvider.getPullRequestStatus.mockResolvedValue(status(null));
-});
-
-async function seedPr(db: TestDb, opts: { terminal?: boolean; conflicted?: boolean } = {}) {
+async function seedPr(
+  db: TestDb,
+  opts: { terminal?: boolean; conflicted?: boolean; base?: string } = {},
+) {
+  const base = opts.base ?? "main";
   const s = await scaffoldTask(db, {
     withWorker: false,
     taskStatus: opts.terminal ? "completed" : "running",
+    repository: { repoUrl, forgeRepoId },
   });
-  await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
+  await db.update(tasks).set({ baseBranch: base }).where(eq(tasks.id, s.taskId));
+  await seedProjectGitToken(db, s);
+  const { runtimeId } = await createTestRuntime(db, s);
+  await connectTestRuntime(db, runtimeId);
   const artifactId = ulid();
   await db.insert(artifacts).values({
     id: artifactId,
     taskId: s.taskId,
+    projectId: s.projectId,
     agentId: s.coordinator.id,
     type: "pr",
-    title: "MR 173",
+    title: "PR 173",
     refData: {
       providerId: "173",
-      repository: { provider: "github", host: "github.com", forgeRepoId: "7" },
-      headSha: "a".repeat(40),
-      headBranch: "feature",
+      repository: { provider: "github", host: "github.com", forgeRepoId },
+      headSha,
+      headBranch: branch,
+      providerTargetBranch: base,
       ...(opts.conflicted
-        ? { merge_conflict: "true", merge_conflict_err: "Conflict with 'main'" }
+        ? { merge_conflict: "true", merge_conflict_err: `Conflict with '${base}'` }
         : {}),
     },
     prNumber: 173,
-    prUrl: "https://github.com/o/r/pull/173",
+    prUrl,
   });
-  const [project] = await db
-    .select(projectRepoSelection())
-    .from(projects)
-    .where(eq(projects.id, s.projectId));
-  if (!project) throw new Error("project not found");
-  return { ...s, project, artifactId };
-}
-
-async function ingestPush(db: TestDb, project: RepoProject, branch: string) {
-  const deliveryId = ulid();
-  const payload = {
-    ref: `refs/heads/${branch}`,
-    after: createHash("sha256").update(deliveryId).digest("hex").slice(0, 40),
+  const machine = createForgeMachine(db, {
+    upgrade: () => Promise.reject(new Error("No CI hooks")),
+  });
+  const { jobs } = createForgeMachineJobs(db, machine);
+  const job = must(
+    jobs.find((x) => x.name === "forge-pinned-delivery"),
+    "registered request poll",
+  );
+  const read = vi
+    .spyOn(RuntimeGitProvider.prototype, "getPullRequestStatus")
+    .mockResolvedValue(status(null, base));
+  const requests = () =>
+    db
+      .select()
+      .from(integrationInboxDeliveries)
+      .where(eq(integrationInboxDeliveries.machineKind, "request"));
+  const project = {
+    id: s.projectId,
+    accountId: s.accountId,
+    gitProvider: "github" as const,
+    repoUrl,
+    forgeRepoId,
+    defaultBranch: "main",
   };
-  expect(
-    await ingestAndDrainForgeFacts(db, {
-      project: { ...project, ...requireRepo(project) },
-      route: "project",
-      event: "push",
-      payload,
-      deliveryId,
-      payloadHash: createHash("sha256").update(JSON.stringify(payload)).digest("hex"),
-    }),
-  ).toMatchObject({ outcome: "done" });
-  // Provider reads belong to the durable job after the receipt commits.
-  expect(stubProvider.getPullRequestStatus).not.toHaveBeenCalled();
-  const scheduled = await db.select().from(artifacts);
-  const deadlines = scheduled.flatMap((row) => row.mergeabilityNextCheckAt ?? []);
-  if (!deadlines.length) return { claimed: 0, failed: 0 };
-  return drainDueJob(db, "pr-mergeability-recheck", new Date(Math.max(...deadlines.map(Number))));
+  return {
+    read,
+    requests,
+    async send(event: string, payload: import("@/lib/json-value").JsonObject) {
+      expect(
+        await ingestAndDrainForgeFacts(db, {
+          project,
+          route: "project",
+          event,
+          payload,
+          deliveryId: ulid(),
+          payloadHash: createHash("sha256").update(JSON.stringify(payload)).digest("hex"),
+        }),
+      ).toMatchObject({ outcome: "done" });
+      expect(read).not.toHaveBeenCalled();
+    },
+    async push(ref: string) {
+      await this.send("push", { ref: `refs/heads/${ref}`, before: "b".repeat(40), after: headSha });
+    },
+    async run() {
+      const row = must((await requests())[0], "exact request");
+      expect(row).toMatchObject({ taskId: s.taskId, status: "pending" });
+      await db
+        .update(integrationInboxDeliveries)
+        .set({ dueAt: sql`clock_timestamp() - interval '1 second'` })
+        .where(eq(integrationInboxDeliveries.id, row.id));
+      const [claim] = await job.claim(db, { limit: 1 });
+      await executeDueWorkItem(job, must(claim, "request claim"));
+    },
+    projection: async () =>
+      (await db.select().from(artifacts).where(eq(artifacts.id, artifactId)))[0]?.refData,
+    conflicts: () =>
+      db
+        .select()
+        .from(events)
+        .where(and(eq(events.taskId, s.taskId), eq(events.eventType, "WebhookMergeConflict"))),
+  };
 }
 
-async function conflictEvents(db: TestDb, taskId: string) {
-  return db
-    .select()
-    .from(events)
-    .where(and(eq(events.taskId, taskId), eq(events.eventType, "WebhookMergeConflict")));
+async function inDb(run: (db: TestDb) => Promise<void>) {
+  const { db, pglite } = await createTestDatabase();
+  try {
+    await run(db);
+  } finally {
+    vi.restoreAllMocks();
+    await destroyTestDatabase(pglite);
+  }
 }
 
-describe("push ingress sibling MR mergeability recheck", () => {
-  it("emits WebhookMergeConflict when the durable recheck reports a conflict", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const s = await seedPr(db);
-      stubProvider.getPullRequestStatus
+describe("signed push ingress and pinned PR rechecks", () => {
+  it("reports a conflict only after the durable request poll confirms it", () =>
+    inDb(async (db) => {
+      const f = await seedPr(db);
+      f.read
+        .mockResolvedValueOnce(status(null))
         .mockResolvedValueOnce(status(null))
         .mockResolvedValue(status(false));
-      expect(await ingestPush(db, s.project, "main")).toMatchObject({ claimed: 1, failed: 0 });
-      const [pending] = await db.select().from(artifacts).where(eq(artifacts.id, s.artifactId));
-      if (!pending?.mergeabilityNextCheckAt) throw new Error("checking round missing");
-      await drainDueJob(db, "pr-mergeability-recheck", pending.mergeabilityNextCheckAt);
-      expect(await conflictEvents(db, s.taskId)).toHaveLength(1);
-      expect(stubProvider.getPullRequestStatus).toHaveBeenCalledWith(
-        expect.objectContaining({ number: 173 }),
-      );
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
+      await f.push(branch);
+      await f.run();
+      expect(await f.conflicts()).toHaveLength(0);
+      expect(await f.projection()).toMatchObject({ merge_conflict: "checking" });
+      await f.run();
+      expect(await f.conflicts()).toHaveLength(0);
+      await f.run();
+      expect(await f.conflicts()).toHaveLength(1);
+      expect(f.read).toHaveBeenLastCalledWith({ number: 173 });
+    }));
 
-  it("clears the conflict marker when the MR is mergeable", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const s = await seedPr(db, { conflicted: true });
-      stubProvider.getPullRequestStatus.mockResolvedValue(status(true));
-      await ingestPush(db, s.project, "main");
-      const [updated] = await db.select().from(artifacts).where(eq(artifacts.id, s.artifactId));
-      expect(updated?.refData.merge_conflict).toBe("false");
-      expect(updated?.refData).not.toHaveProperty("merge_conflict_err");
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
+  it("clears the conflict marker once the exact provider request is mergeable", () =>
+    inDb(async (db) => {
+      const f = await seedPr(db, { conflicted: true });
+      f.read.mockResolvedValue(status(true));
+      await f.push(branch);
+      await f.run();
+      expect(await f.projection()).toMatchObject({ merge_conflict: "false" });
+      expect(await f.projection()).not.toHaveProperty("merge_conflict_err");
+    }));
 
-  it("keeps checking without a conflict event while the provider is undecided", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const s = await seedPr(db);
-      await ingestPush(db, s.project, "main");
-      expect(await conflictEvents(db, s.taskId)).toHaveLength(0);
-      const [updated] = await db.select().from(artifacts).where(eq(artifacts.id, s.artifactId));
-      expect(updated?.refData.merge_conflict).toBe("checking");
-      expect(updated?.mergeabilityNextCheckAt).toBeInstanceOf(Date);
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
+  it("keeps a durable request due while the provider is undecided", () =>
+    inDb(async (db) => {
+      const f = await seedPr(db);
+      await f.push(branch);
+      await f.run();
+      expect(await f.conflicts()).toHaveLength(0);
+      expect(await f.projection()).toMatchObject({ merge_conflict: "checking" });
+      expect(await f.requests()).toMatchObject([
+        { status: "pending", dueAt: expect.any(Date) as Date },
+      ]);
+    }));
 
-  it("commits ingress despite provider failure and keeps retry demand", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const s = await seedPr(db);
-      stubProvider.getPullRequestStatus.mockRejectedValue(new Error("gitlab down"));
-      expect(await ingestPush(db, s.project, "main")).toMatchObject({ claimed: 1 });
-      expect(await conflictEvents(db, s.taskId)).toHaveLength(0);
-      const [updated] = await db.select().from(artifacts).where(eq(artifacts.id, s.artifactId));
-      expect(updated?.mergeabilityNextCheckAt).toBeInstanceOf(Date);
-      expect(updated?.mergeabilityRetryAttempts).toBe(1);
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
+  it("commits ingress independently of a provider failure and keeps retry demand", () =>
+    inDb(async (db) => {
+      const f = await seedPr(db);
+      f.read.mockRejectedValue(new Error("provider unavailable"));
+      await f.push(branch);
+      const beforeAttempt = Date.now();
+      await f.run();
+      expect(f.read).toHaveBeenCalledOnce();
+      expect(await f.conflicts()).toHaveLength(0);
+      const [retry] = await f.requests();
+      expect(retry).toMatchObject({ status: "pending", claimToken: null });
+      expect(retry?.dueAt?.getTime()).toBeGreaterThan(beforeAttempt);
+    }));
 
-  it("does not recheck unrelated branches", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const s = await seedPr(db);
-      expect(await ingestPush(db, s.project, "feature-branch")).toMatchObject({ claimed: 0 });
-      expect(stubProvider.getPullRequestStatus).not.toHaveBeenCalled();
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
+  it("does not arm a request for a push to an unrelated branch", () =>
+    inDb(async (db) => {
+      const f = await seedPr(db);
+      await f.push("unrelated");
+      expect(await f.requests()).toEqual([]);
+    }));
 
-  it("rechecks an active task's custom base branch", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const s = await seedPr(db);
-      await db.update(tasks).set({ baseBranch: "feature-base" }).where(eq(tasks.id, s.taskId));
-      expect(await ingestPush(db, s.project, "feature-base")).toMatchObject({ claimed: 1 });
-      expect(stubProvider.getPullRequestStatus).toHaveBeenCalledWith(
-        expect.objectContaining({ number: 173 }),
-      );
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
+  it("reads a live request whose base differs from the remote default", () =>
+    inDb(async (db) => {
+      const f = await seedPr(db, { base: "custom-base" });
+      f.read.mockResolvedValue(status(true, "custom-base"));
+      await f.push(branch);
+      await f.run();
+      expect(f.read).toHaveBeenCalledWith({ number: 173 });
+      expect(await f.projection()).toMatchObject({ merge_conflict: "false" });
+    }));
 
-  it("does not recheck a terminal task's custom base branch", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const s = await seedPr(db, { terminal: true });
-      await db.update(tasks).set({ baseBranch: "feature-base" }).where(eq(tasks.id, s.taskId));
-      expect(await ingestPush(db, s.project, "feature-base")).toMatchObject({ claimed: 0 });
-      expect(stubProvider.getPullRequestStatus).not.toHaveBeenCalled();
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
+  it("does not arm a request for a terminal task", () =>
+    inDb(async (db) => {
+      const f = await seedPr(db, { terminal: true, base: "custom-base" });
+      await f.push(branch);
+      expect(await f.requests()).toEqual([]);
+    }));
+
+  it("does not treat a base-branch push as evidence of a matching source branch", () =>
+    inDb(async (db) => {
+      const f = await seedPr(db, { base: "custom-base" });
+      await f.push("custom-base");
+      expect(await f.requests()).toEqual([]);
+    }));
 });
 
-describe("routing ingress review comment boundary", () => {
-  it("arms PR reconcile while admitting the comment through the inbox", async () => {
-    const { db, pglite } = await createTestDatabase();
-    try {
-      const s = await seedPr(db);
-      const payload = forgeGithubComment();
-      payload.repository = { id: 123, full_name: "o/r", html_url: "https://github.com/o/r" };
-      payload.pull_request = { number: 173 };
-      await db.update(projects).set({ forgeRepoId: "123" }).where(eq(projects.id, s.projectId));
-      const result = await ingestAndDrainForgeFacts(db, {
-        project: { ...s.project, ...requireRepo(s.project), forgeRepoId: "123" },
-        route: "project",
-        event: "pull_request_review_comment",
-        payload,
-        deliveryId: "review-routing",
-        payloadHash: createHash("sha256").update(JSON.stringify(payload)).digest("hex"),
-      });
-      expect(result.outcome).toBe("done");
-      expect(await db.select().from(prReconciles)).toMatchObject([
-        { projectId: s.projectId, generation: 1 },
-      ]);
-      const inbox = await db.select().from(integrationInbox);
-      expect(inbox.filter((row) => row.eventClass === "fresh")).toMatchObject([
-        { provider: "github", eventType: "github.comment.created" },
-      ]);
-      expect(inbox.filter((row) => row.eventClass === "provider_state_fact")).toEqual([]);
-      const facts = await db
-        .select()
-        .from(integrationReceipts)
-        .where(eq(integrationReceipts.eventClass, "provider_state_fact"));
-      expect(facts).toMatchObject([
-        {
-          accountId: s.accountId,
-          provider: "github",
-          connectionKey: `pat:${s.projectId}`,
-          occurrenceId: expect.stringContaining('"core:pull_request_review_comment"') as string,
-          decision: "action",
-          reason: "state_fact_recorded",
-        },
-      ]);
-      expect(await db.select().from(integrationInboxDeliveries)).toMatchObject([
-        {
-          inboxId: must(
-            inbox.find((row) => row.eventClass === "fresh"),
-            "comment inbox",
-          ).id,
-        },
-      ]);
-      expect(await db.select().from(pendingAgentInputs)).toEqual([]);
-    } finally {
-      await destroyTestDatabase(pglite);
-    }
-  });
-});
+it("arms an exact request while recording a review comment separately for loop routing", () =>
+  inDb(async (db) => {
+    const f = await seedPr(db);
+    const payload = forgeGithubComment();
+    payload.repository = { id: 7, full_name: "o/r", html_url: repoUrl };
+    payload.pull_request = {
+      id: 173,
+      number: 173,
+      html_url: prUrl,
+      head: { ref: branch, sha: headSha },
+      base: { ref: "main" },
+    };
+    await f.send("pull_request_review_comment", payload);
+    expect(await f.requests()).toMatchObject([{ status: "pending" }]);
+    const inbox = await db.select().from(integrationInbox);
+    expect(inbox.filter((row) => row.eventClass === "fresh")).toMatchObject([
+      { provider: "github", eventType: "github.comment.created" },
+    ]);
+    expect(await db.select().from(pendingAgentInputs)).toEqual([]);
+  }));
