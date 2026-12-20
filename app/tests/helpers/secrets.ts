@@ -18,8 +18,16 @@ import {
   type SealedSecretInput,
 } from "@/lib/sealed-secret";
 import { generateAccountKeyPair } from "@/server/kbs/hpke-node";
-import { eq } from "drizzle-orm";
-import { accounts, projects, accountIntegrations } from "@/server/db/schema";
+import { and, eq } from "drizzle-orm";
+import {
+  accounts,
+  projects,
+  accountIntegrations,
+  accountIntegrationProjects,
+  secrets,
+  type GitProvider,
+} from "@/server/db/schema";
+import { patSecretTimestamp } from "@/server/git/pat-storage";
 import { LocalKbsBroker, type PublicAccountKey } from "@/server/kbs/key-broker";
 import {
   getEnvelope,
@@ -135,6 +143,78 @@ export const seedProjectGitToken = sqlProfileFixture(
   "seedProjectGitToken",
   seedProjectGitTokenImpl,
 );
+
+/** Provision an account PAT with an exact stored slot witness, without a provider call. */
+export async function seedTestGitPat(
+  db: AppDbOrTx,
+  input: {
+    accountId: string;
+    gitProvider: GitProvider;
+    origin: string;
+    plaintext?: string;
+    projectIds?: readonly string[];
+    repositories: readonly { repoUrl: string; repoUrlKey: string; forgeRepoId: string | null }[];
+  },
+): Promise<string> {
+  const { accountId, gitProvider, origin, projectIds, repositories } = input;
+  const id = randomUUID();
+  const sealed = await sealTestSecret(
+    db,
+    accountId,
+    input.plaintext ?? "fixture-repo-token",
+    gitTokenBinding(origin),
+  );
+  const initialConfig = {
+    provider: gitProvider,
+    origin,
+    owner: { login: "fixture", email: null },
+    expiresAt: null,
+    refreshSeq: 0,
+    verifiedSecret: null,
+  } as const;
+  await db.transaction(async (tx) => {
+    await tx.insert(accountIntegrations).values({
+      id,
+      accountId,
+      provider: "git_pat",
+      displayName: "Fixture Git PAT",
+      accessMode: projectIds === undefined ? "all_projects" : "selected_projects",
+      config: initialConfig,
+      coverage: [],
+    });
+    await putSealedSecret(tx, {
+      ...sealed,
+      accountId,
+      scope: "account",
+      scopeId: id,
+      name: SECRET_NAMES.gitPatToken,
+    });
+    const [verifiedSecret] = await tx
+      .select({ id: secrets.id, updatedAt: patSecretTimestamp() })
+      .from(secrets)
+      .where(and(eq(secrets.scopeId, id), eq(secrets.name, SECRET_NAMES.gitPatToken)));
+    if (!verifiedSecret) throw new Error("Missing fixture PAT slot");
+    const verifiedAt = new Date().toISOString();
+    await tx
+      .update(accountIntegrations)
+      .set({
+        config: { ...initialConfig, verifiedSecret },
+        coverage: repositories.map(({ repoUrl, repoUrlKey, forgeRepoId }) => {
+          if (!forgeRepoId) throw new Error("Missing fixture repository ID");
+          return { repoUrl, repoUrlKey, forgeRepoId, verifiedAt };
+        }),
+      })
+      .where(eq(accountIntegrations.id, id));
+    if (projectIds?.length) {
+      await tx
+        .insert(accountIntegrationProjects)
+        .values(
+          projectIds.map((projectId) => ({ accountId, projectId, accountIntegrationId: id })),
+        );
+    }
+  });
+  return id;
+}
 
 function seedProjectGitTokenImpl(
   db: AppDbOrTx,

@@ -239,7 +239,7 @@ test.describe("Cache-first task rendering", () => {
   }) => {
     if (!baseURL) throw new Error("baseURL missing");
     const { seed, client, project: hub } = await seedCacheFixture(page, request, baseURL);
-    const linked = await client.project.createForAccount.mutate({
+    const linked = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `cache-linked-${crypto.randomUUID().slice(0, 8)}`,
     });

@@ -810,7 +810,7 @@ export async function slackHub(fixture: BehavioralRuntime, unique: string) {
   if (!provider || !frontendProvider) throw new Error("slackHub needs two fake GitLab providers");
   const baseURL = e2eBaseURL();
   const slugSuffix = unique.slice(-12);
-  const hub = await client.project.createForAccount.mutate({
+  const hub = await client.projectRemotes.createForAccount.mutate({
     accountId: user.accountId,
     slug: `hub-${slugSuffix}`,
   });

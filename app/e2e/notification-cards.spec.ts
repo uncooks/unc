@@ -40,7 +40,7 @@ test("question cards arrive across routes, acknowledge on click, and wait in the
       origin,
       cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; "),
     );
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `notifications-${unique}`,
     });
@@ -274,7 +274,7 @@ test("viewed-task cards ack only with recent input, visibility and focus, and st
       origin,
       cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; "),
     );
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `viewed-${unique}`,
     });

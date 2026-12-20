@@ -538,7 +538,7 @@ test.describe("Manager conversational tasks", () => {
     page,
     baseURL,
   }) => {
-    const project = await fixture.client.project.createForAccount.mutate({
+    const project = await fixture.client.projectRemotes.createForAccount.mutate({
       accountId: fixture.user.organizationId,
       slug: `onboarding-${Date.now()}`,
     });
@@ -591,7 +591,7 @@ test.describe("Manager conversational tasks", () => {
   });
 
   test("a memory-off project starts without memory onboarding", async () => {
-    const project = await fixture.client.project.createForAccount.mutate({
+    const project = await fixture.client.projectRemotes.createForAccount.mutate({
       accountId: fixture.user.organizationId,
       slug: `memory-off-${Date.now()}`,
       memoryEnabled: false,

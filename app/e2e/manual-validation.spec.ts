@@ -157,7 +157,7 @@ test.describe("Manual validation", () => {
     // `task.create` copies the preferred effort onto validatable tasks; pin it off.
     await client.user.updateUiPrefs.mutate({ validationEffort: "off" });
 
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `manual-validation-${uniqueSuffix()}`,
     });

@@ -1,5 +1,5 @@
 import { taskLinkMetadata } from "@/server/git/task-repository-metadata";
-import * as metadata from "@/server/git/project-repository-metadata";
+import { appRouter } from "@/server/trpc/router";
 import { pinConvertedTask } from "../helpers/converted-task";
 import { observeTestDatabase } from "../helpers/db";
 import { readRoutingTaskSnapshot } from "@/server/integrations/routing/task-snapshot";
@@ -272,65 +272,91 @@ describe("versioned task heavy slices", () => {
     }
   });
 
-  it("projects one visible task pair through edits without reading project Git columns", async () => {
+  it("reads the mounted task page and exact task pair without hydrating project Git columns", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const f = await scaffoldTask(db, { withWorker: false });
+      const f = await scaffoldTask(db, { withWorker: false, repository: false });
       const { a, b } = await pinConvertedTask(db, f);
       const { db: observed, queries } = observeTestDatabase(pglite);
-      const mode = vi.spyOn(metadata, "mountedMetadataMode", "get").mockReturnValue("remote-only");
-      try {
-        const caller = taskHeavySlicesRouter.createCaller(ctxFor(observed, f.userId, f.accountId));
-        const read = async () =>
-          (await caller.taskMetaSlice({ projectId: f.projectId, taskId: f.taskId })).repository;
-        expect(await read()).toMatchObject({
-          bound: true,
-          repoUrl: a.repoUrl,
-          defaultBranch: "main",
-          forgeRepoId: "7",
-        });
-        const [pinned] = await db.select().from(tasks).where(eq(tasks.id, f.taskId));
-        if (!pinned) throw new Error("missing pinned task");
-        expect(
-          await taskLinkMetadata(observed, { ...pinned, goalTaskId: "local-goal" }),
-        ).toMatchObject({
-          bound: true,
-          repoUrl: null,
-        });
-        await db
-          .update(projectGitRemotes)
-          .set({ repositoryConflictRevision: crypto.randomUUID() })
-          .where(eq(projectGitRemotes.id, a.id));
-        expect(await read()).toBeNull();
-        await db
-          .update(tasks)
-          .set({ remoteId: b.id, baseBranch: "release" })
-          .where(eq(tasks.id, f.taskId));
-        expect(await read()).toMatchObject({
-          repoUrl: b.repoUrl,
-          defaultBranch: "release",
-          forgeRepoId: "8",
-        });
-        await db
-          .update(agents)
-          .set({ executionRepo: null, executionProjectId: null, branchName: "kept" })
-          .where(eq(agents.taskId, f.taskId));
-        const [task] = await db
-          .update(tasks)
-          .set({ remoteId: null, baseBranch: null })
-          .where(eq(tasks.id, f.taskId))
-          .returning();
-        if (!task) throw new Error("missing task");
-        expect(await read()).toBeNull();
-        const snapshot = await db.transaction((tx) => readRoutingTaskSnapshot(tx, task));
-        expect(snapshot).not.toHaveProperty("branch");
-        expect(snapshot).not.toHaveProperty("baseBranch");
-        for (const q of queries)
-          expect(q.sql).not.toMatch(
-            /"projects"\."(?:repo_url|default_branch|git_provider|forge_repo_id|git_token_\w+|webhook_\w+)"/,
-          );
-      } finally {
-        mode.mockRestore();
+      const { task: caller } = appRouter.createCaller(ctxFor(observed, f.userId, f.accountId));
+      const input = { projectId: f.projectId, taskId: f.taskId };
+      expect(await caller.snapshot(input)).toMatchObject({ task: { id: f.taskId } });
+      expect(await caller.actions(input)).toMatchObject({ availableActions: expect.any(Array) });
+      const read = async () =>
+        (await caller.taskMetaSlice({ projectId: f.projectId, taskId: f.taskId })).repository;
+      expect(await read()).toMatchObject({
+        bound: true,
+        repoUrl: a.repoUrl,
+        defaultBranch: "main",
+        forgeRepoId: "7",
+      });
+      const [pinned] = await db.select().from(tasks).where(eq(tasks.id, f.taskId));
+      if (!pinned) throw new Error("missing pinned task");
+      expect(
+        await taskLinkMetadata(observed, { ...pinned, goalTaskId: "local-goal" }),
+      ).toMatchObject({
+        bound: true,
+        repoUrl: null,
+      });
+      await db
+        .update(projectGitRemotes)
+        .set({ repositoryConflictRevision: crypto.randomUUID() })
+        .where(eq(projectGitRemotes.id, a.id));
+      expect(await read()).toBeNull();
+      await db
+        .update(tasks)
+        .set({ remoteId: b.id, baseBranch: "release" })
+        .where(eq(tasks.id, f.taskId));
+      expect(await read()).toMatchObject({
+        repoUrl: b.repoUrl,
+        defaultBranch: "release",
+        forgeRepoId: "8",
+      });
+      await db
+        .update(agents)
+        .set({ executionRepo: null, executionProjectId: null, branchName: "kept" })
+        .where(eq(agents.taskId, f.taskId));
+      const [task] = await db
+        .update(tasks)
+        .set({ remoteId: null, baseBranch: null })
+        .where(eq(tasks.id, f.taskId))
+        .returning();
+      if (!task) throw new Error("missing task");
+      expect(await read()).toBeNull();
+      const snapshot = await db.transaction((tx) => readRoutingTaskSnapshot(tx, task));
+      expect(snapshot).not.toHaveProperty("branch");
+      expect(snapshot).not.toHaveProperty("baseBranch");
+      const foreign = await scaffoldTask(db, { withWorker: false, repository: false });
+      const { task: outsider } = appRouter.createCaller(
+        ctxFor(observed, foreign.userId, foreign.accountId),
+      );
+      for (const query of [outsider.snapshot, outsider.actions, outsider.taskMetaSlice])
+        await expect(query(input)).rejects.toMatchObject({ code: "NOT_FOUND" });
+
+      await db.insert(members).values({
+        id: ulid(),
+        organizationId: f.accountId,
+        userId: foreign.userId,
+        role: "member",
+        createdAt: new Date(),
+      });
+      await db.update(tasks).set({ kind: "manager" }).where(eq(tasks.id, f.taskId));
+      for (const query of [outsider.snapshot, outsider.actions, outsider.taskMetaSlice])
+        await expect(query(input)).rejects.toMatchObject({ code: "NOT_FOUND" });
+
+      // Both qualified joins and unqualified single-table selects must avoid
+      // hydrating the retired fields. The same names are legitimate on remotes.
+      const retired =
+        /"(?:repo_url|default_branch|git_provider|forge_repo_id|git_token_\w+|forge_automation\w*|webhook_\w+)"/i;
+      for (const { sql, params } of queries) {
+        expect(sql).not.toMatch(
+          /"projects"\.(?:"(?:repo_url|default_branch|git_provider|forge_repo_id|git_token_\w+|forge_automation\w*|webhook_\w+)"|\*)/i,
+        );
+        if (/from "projects"/i.test(sql) && !sql.includes('"project_git_remotes"')) {
+          expect(sql).not.toMatch(retired);
+          expect(sql).not.toMatch(/select\s+\*|to_jsonb\("projects"\)/i);
+        }
+        expect(params).not.toContain("git_token");
       }
     } finally {
       await destroyTestDatabase(pglite);

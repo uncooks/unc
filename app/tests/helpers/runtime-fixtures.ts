@@ -32,7 +32,8 @@ import { taskCreationPolicy } from "@/lib/task-policy";
 import { installLegacyTaskStatusPreset, type NonCreatedTaskStatus } from "./task-state-preset";
 import { TEST_EXECUTION_IDENTITY } from "./runtime-signal";
 import { seedAgentLifecycleProjection } from "./lifecycle";
-import { seedAccount, seedProjectGitToken } from "./secrets";
+import { seedAccount, seedTestGitPat } from "./secrets";
+import { attachFixtureRepository, DEFAULT_FIXTURE_REPOSITORY } from "./fixtures";
 
 /** Seed authority gates for fixtures that insert runtime rows directly. */
 export const seedRuntimeAuthorityGates = sqlProfileFixture(
@@ -272,11 +273,20 @@ async function seedWorkflowWithTwoAgentsImpl(
     id: projectId,
     slug: `p-${projectId.slice(0, 8)}-${seq}`,
     accountId,
-    repoUrl: "https://github.com/o/r",
-    defaultBranch: "main",
-    gitProvider: "github",
   });
-  await seedProjectGitToken(db, { accountId, projectId, plaintext: "tok" });
+  const remote = await attachFixtureRepository(
+    db,
+    { accountId, projectId },
+    DEFAULT_FIXTURE_REPOSITORY,
+  );
+  await seedTestGitPat(db, {
+    accountId,
+    gitProvider: remote.gitProvider,
+    origin: remote.origin,
+    plaintext: "tok",
+    projectIds: [projectId],
+    repositories: [remote],
+  });
 
   const coordRoleId = ulid();
   const workerRoleId = ulid();
@@ -322,6 +332,8 @@ async function seedWorkflowWithTwoAgentsImpl(
     content: "Task",
     createdBy: userId,
     ...taskCreationPolicy({ product: "code" }),
+    remoteId: remote.id,
+    baseBranch: remote.defaultBranch,
   }) satisfies typeof tasks.$inferInsert;
   await createTaskWithLifecycle(db, {
     task: withTaskExecutionPolicy(task),

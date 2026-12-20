@@ -14,10 +14,11 @@ import { observeBehavioralNotifications } from "./helpers/behavioral-observer";
 import { idleReplies, PLAN_APPROVED } from "./helpers/behavioral-programs";
 import { openResultReview } from "./helpers/behavioral-review";
 import { releaseObservedCommit, required } from "./helpers/behavioral-result-cases";
-import { assertScriptedTurns } from "./helpers/behavioral-result-evidence";
+import { assertScriptedTurns, observeAgentCommit } from "./helpers/behavioral-result-evidence";
 import { behavioralScenario, withBehavioralRuntime } from "./helpers/behavioral-runtime";
 import { behavioralState } from "./helpers/behavioral-state";
 import { createGitLabWebhooks } from "./helpers/gitlab-webhooks";
+import { sealForAccount } from "./helpers/sealed-secrets";
 import { suppressToastPointerEvents } from "./helpers/toasts";
 
 const PATH = "src/tray/publication-window.ts";
@@ -456,6 +457,168 @@ test("PUB-01 Publication recovers and CI sends the Result back", async ({ page }
           ...state.owner,
           hold: false,
         });
+      }
+    },
+  );
+});
+
+test("ordinary Start publishes and settles CI on the saved non-default repository", async ({
+  page,
+}, info) => {
+  test.setTimeout(360_000);
+  await withBehavioralRuntime(
+    page,
+    info,
+    {
+      fakeGitLab: true,
+      extraFakeGitLab: 1,
+      scenario: (unique, provider) => {
+        const scenario = behavioralScenario(unique, provider);
+        required(scenario.tasks[0], "Task").requirePlanApproval = false;
+        return scenario;
+      },
+    },
+    async (fixture) => {
+      const original = required(fixture.provider, "Original GitLab repository");
+      const sibling = required(fixture.extraProviders[0], "Sibling GitLab repository");
+      const { client, projectId, user } = fixture.seeded;
+      const owner = { accountId: user.accountId, projectId };
+      const state = behavioralState(fixture);
+      const observer = observeBehavioralNotifications(page, fixture);
+      const commitGate = fixture.gate("pinned-result-commit");
+      const summary = "Publish the serving window change on the original repository.";
+      const branch = fixture.branch("coordinator");
+      const reviewNotices = async () =>
+        (await observer.cards()).filter(
+          ({ taskId, category }) => taskId === fixture.task.id && category === "taskReview",
+        );
+      const creates = (provider: typeof original) =>
+        provider.requests.filter(
+          ({ method, path }) => method === "POST" && path.endsWith("/merge_requests"),
+        );
+
+      // Distinct main heads and live credentials make either attachment usable.
+      const originalBase = required(original.branchHead("main"), "Original main");
+      const siblingBase = await sibling.advanceMain({
+        path: "sibling-only.txt",
+        content: "This revision is not the task's base.\n",
+        message: "Give the sibling main its own head",
+      });
+      expect(siblingBase).not.toBe(originalBase);
+      const repository = required(
+        (await client.projectRemotes.get.query(owner)).remotes.find(
+          (row) => row.repoUrl === original.repoUrl,
+        ),
+        "Original attachment",
+      );
+      const alternative = await client.e2e.attachProjectRemote.mutate({
+        projectId,
+        name: "sibling",
+        repoUrl: sibling.repoUrl,
+        forgeRepoId: "1",
+        defaultBranch: "main",
+      });
+      await fixture.program(
+        "coordinator",
+        idleReplies(
+          script()
+            .turn(
+              submitsPlan("# Serving window\n\nImplement and publish the serving window change."),
+            )
+            .on(
+              PLAN_APPROVED,
+              editsFiles({ [PATH]: "export const servingWindow = 17;\n" }),
+              commits("Set a serving window", [PATH]),
+              awaitsRelease(commitGate, { timeoutMs: 120_000 }),
+              submitsResult({ command_id: "pinned-result", summary }),
+            ),
+        ).build(),
+      );
+
+      try {
+        await fixture.boot();
+        await client.accountGitPat.create.mutate({
+          accountId: owner.accountId,
+          gitProvider: "gitlab",
+          repoUrls: [sibling.repoUrl],
+          access: { mode: "selected_projects", projectIds: [projectId] },
+          token: await sealForAccount(
+            client,
+            owner.accountId,
+            "loopback-fixture-token",
+            sibling.repoUrl,
+          ),
+        });
+        const setup = () => client.task.repositorySetup.query(state.owner);
+        const initial = await setup();
+        await client.task.update.mutate({
+          ...state.owner,
+          remoteId: repository.id,
+          baseBranch: "main",
+          expectedCardChangeSeq: initial.cardChangeSeq,
+        });
+        await client.projectRemotes.setDefault.mutate({
+          ...owner,
+          remoteId: alternative.id,
+          version: (await client.projectRemotes.get.query(owner)).version,
+        });
+        await fixture.restartRuntime();
+        await page.reload();
+        expect((await client.projectRemotes.get.query(owner)).defaultRemoteId).toBe(alternative.id);
+        expect(await setup()).toMatchObject({ remoteId: repository.id, baseBranch: "main" });
+
+        await fixture.go();
+        await fixture.waitForGate(commitGate);
+        const observed = await observeAgentCommit(fixture);
+        original.setPipeline({
+          sha: observed.sha,
+          id: 501,
+          status: "running",
+          jobs: [{ id: 5011, name: CHECK, status: "running" }],
+        });
+        await fixture.release(commitGate);
+        const publication = async () =>
+          (await state.results()).currentResult?.attempts[0]?.publication;
+        await expect.poll(publication, { timeout: 120_000 }).toMatchObject({
+          state: "designated",
+          designation: { submittedHeadSha: observed.sha, pullRequestNumber: 1 },
+        });
+        expect(original.branchHead(branch)).toBe(observed.sha);
+        expect(original.branchContainsCommit(branch, originalBase)).toBe(true);
+        expect(sibling.branchHead(branch)).toBeNull();
+        expect(creates(original)).toHaveLength(1);
+        expect(creates(sibling)).toEqual([]);
+
+        const ci = page
+          .getByTestId("pr-row")
+          .filter({ has: page.locator(`a[href="${original.repoUrl}/-/merge_requests/1"]`) })
+          .getByTestId("pr-ci-dot");
+        await expect(ci.getByRole("img", { name: "CI in progress", exact: true })).toBeVisible({
+          timeout: 90_000,
+        });
+        expect(await reviewNotices()).toEqual([]);
+        // Withhold the provider webhook. The registered workers must poll the
+        // exact publication and deliver the ready notification themselves.
+        original.setPipeline({
+          sha: observed.sha,
+          id: 501,
+          status: "success",
+          jobs: [{ id: 5011, name: CHECK, status: "success" }],
+        });
+        await expect(ci.getByRole("img", { name: "All checks passing", exact: true })).toBeVisible({
+          timeout: 120_000,
+        });
+        await expect.poll(reviewNotices, { timeout: 120_000 }).toHaveLength(1);
+        await openResultReview(page);
+        const result = page.getByRole("dialog", { name: "Result", exact: true });
+        await expect(result).toContainText(summary);
+        await expect(result).toContainText("Ready for review");
+        expect((await state.results()).currentResult?.attempts).toHaveLength(1);
+        expect(creates(original)).toHaveLength(1);
+        expect(creates(sibling)).toEqual([]);
+        expect(await reviewNotices()).toHaveLength(1);
+      } finally {
+        observer.dispose();
       }
     },
   );

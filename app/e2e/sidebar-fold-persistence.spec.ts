@@ -439,7 +439,7 @@ test.describe("Left sidebar: remembered folds", () => {
     page,
     browser,
   }) => {
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `sources-${uniqueSuffix()}`,
     });

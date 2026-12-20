@@ -25,7 +25,7 @@ async function seedProject(page: Page, request: APIRequestContext, baseURL: stri
     baseURL,
     cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; "),
   );
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: seed.organizationId,
     slug: `page-load-${unique}`,
   });

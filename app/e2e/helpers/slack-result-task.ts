@@ -95,7 +95,7 @@ export class SlackResultTaskHarness {
       e2eOrigin(),
       cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; "),
     );
-    const project = await this.client.project.createForAccount.mutate({
+    const project = await this.client.projectRemotes.createForAccount.mutate({
       accountId: this.seed.organizationId,
       slug: `${slug}-${suffix}`,
     });
