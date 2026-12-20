@@ -4439,32 +4439,44 @@ describe("provider receipt Result reconciliation", () => {
     }
   });
 
-  it("binds close to the exact publication and rejects the selected attempt", async () => {
+  it("closes the exact task from a provider poll without recording a Result review", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const f = await seedPublishedResult(db, 2);
-      await handleInboxPrEvent(db, f, terminal(f, "closed"));
-      expect(
-        (
-          await db
-            .select()
-            .from(events)
-            .where(and(eq(events.taskId, f.seeded.taskId), eq(events.eventType, "TaskCancelled")))
-        ).map((row) => row.payload),
-      ).toEqual([expect.objectContaining({ cause: "pr_closed" })]);
-      const [review] = await db
+      const event = terminal(f, "closed");
+      await handleInboxPrEvent(db, f, event);
+      const closed = await db
         .select()
-        .from(resultReviews)
-        .where(eq(resultReviews.attemptId, f.attempt.attemptId));
-      expect(review).toMatchObject({
-        decision: "provider_close",
-        resultPublicationId: f.publicationId,
-      });
+        .from(events)
+        .where(and(eq(events.taskId, f.seeded.taskId), eq(events.eventType, "TaskCancelled")));
+      expect(closed.map((row) => row.payload)).toEqual([
+        expect.objectContaining({ cause: "pr_closed" }),
+      ]);
+      const receipts = await db
+        .select()
+        .from(providerEventReceipts)
+        .where(eq(providerEventReceipts.taskId, f.seeded.taskId));
+      expect(receipts).toEqual([
+        expect.objectContaining({
+          eventKind: "pull_request_closed",
+          providerSubjectId: event.providerPullRequestId,
+          providerSubjectNumber: event.prNumber,
+          ingressLifecycleEventId: closed[0]?.id,
+          resultPublicationId: null,
+        }),
+      ]);
       expect(
-        (
-          await db.select().from(resultAttempts).where(eq(resultAttempts.id, f.attempt.attemptId))
-        )[0]?.state,
-      ).toBe("cancelled");
+        await db
+          .select()
+          .from(resultReviews)
+          .where(eq(resultReviews.attemptId, f.attempt.attemptId)),
+      ).toEqual([]);
+      expect(
+        await db
+          .select({ id: resultAttemptPublications.id })
+          .from(resultAttemptPublications)
+          .where(eq(resultAttemptPublications.attemptId, f.attempt.attemptId)),
+      ).toEqual([{ id: f.publicationId }]);
     } finally {
       await destroyTestDatabase(pglite);
     }
