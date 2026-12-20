@@ -64,6 +64,7 @@ import {
   scopedExecutionTarget,
   type ScaffoldResult,
 } from "../helpers/fixtures";
+import { GITHUB_APP_OPERATION_PERMISSIONS } from "@/server/git/github-app/operation-permissions";
 import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
 import { seedProjectGitToken } from "../helpers/secrets";
 import { ulid } from "ulid";
@@ -1222,6 +1223,12 @@ describe("coordinator task channel inventory", () => {
           suspendedAt: null,
           boundByUserId: null,
           coverageSyncedAt: new Date().toISOString(),
+          capabilities: {
+            events: null,
+            appPermissions: null,
+            permissions: GITHUB_APP_OPERATION_PERMISSIONS.push,
+            checkedAt: new Date().toISOString(),
+          },
         },
         coverage: [{ repoId: "7", fullName: "Acme/Platform", key: "acme/platform" }],
       });

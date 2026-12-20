@@ -177,11 +177,16 @@ async function withRuntime(
       executionIdentity: IDENTITY,
     });
     const fetches: PendingFetch[] = [];
-    if (holdFetches)
+    if (holdFetches) {
       await db
         .update(runtimes)
         .set({ accountId: seeded.accountId })
         .where(eq(runtimes.id, runtimeId));
+      await db
+        .update(agents)
+        .set(verifiedGitExecution(seeded.projectId))
+        .where(eq(agents.taskId, seeded.taskId));
+    }
     const connectionId = crypto.randomUUID();
     ws = new WebSocket(`ws://127.0.0.1:${String(port)}/ws/runtime`);
     const socket = ws;

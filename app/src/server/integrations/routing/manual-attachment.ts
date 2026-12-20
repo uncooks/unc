@@ -172,7 +172,11 @@ export async function writeForgeItemAttachment(
       taskId: task.id,
       provider: channel.provider,
       kind: channel.kind,
-      coordinates: prepared.coordinates,
+      coordinates: {
+        ...prepared.coordinates,
+        // The authorized manual item read authenticated both ends of this reply.
+        sourceAuthority: prepared.frozen,
+      },
       logicalKey: prepared.logicalKey,
       status: "active",
       privacy: "public",

@@ -1,15 +1,7 @@
-import {
-  agents,
-  artifacts,
-  events,
-  pendingAgentInputs,
-  projects,
-  runtimes,
-} from "@/server/db/schema";
+import { agents, artifacts, events, pendingAgentInputs, runtimes } from "@/server/db/schema";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { insertTaskEventRow } from "@/server/engine/events";
 import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
-import { projectRepoSelection } from "@/server/engine/repo";
 import { handleMergeConflictEvent } from "../helpers/forge-state";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { sessionAuthority } from "@/server/runtime/session-authority";
@@ -57,10 +49,14 @@ beforeEach(() => {
 
 /** A task whose coordinator has no process, so provider notices queue. */
 async function dormantCoordinatorTask(db: TestDb) {
-  const seeded = await scaffoldTask(db, { withWorker: false, coordinatorState: "idle" });
-  await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, seeded.projectId));
+  const seeded = await scaffoldTask(db, {
+    withWorker: false,
+    coordinatorState: "idle",
+    repository: { repoUrl: "https://github.com/o/r", forgeRepoId: "7" },
+  });
   await db.insert(artifacts).values({
     id: ulid(),
+    projectId: seeded.projectId,
     taskId: seeded.taskId,
     agentId: seeded.coordinator.id,
     type: "pr",
@@ -74,12 +70,7 @@ async function dormantCoordinatorTask(db: TestDb) {
     prUrl: `https://github.com/o/r/pull/${String(PR_NUMBER)}`,
     createdAt: new Date(Date.now() - 60_000),
   });
-  const [project] = await db
-    .select(projectRepoSelection())
-    .from(projects)
-    .where(eq(projects.id, seeded.projectId));
-  if (!project) throw new Error("project missing");
-  return { seeded, project };
+  return { seeded, project: { id: seeded.projectId } };
 }
 
 /** Seed a pending notice to exercise the drain independently of loop-only CI settlement. */
