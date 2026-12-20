@@ -1,9 +1,9 @@
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
 import {
   HOST_RUNTIME_CAPABILITIES,
+  PINNED_START_BRANCH_CHECK_CAPABILITY,
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
 } from "@/server/runtime/protocol";
-import { RuntimeGitProvider } from "@/server/git/provider";
 import { type SealedEnvelope } from "@/lib/sealed-secret";
 import {
   agents,
@@ -34,7 +34,12 @@ import { eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
-import { attachFixtureRepository, scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
+import {
+  attachFixtureRepository,
+  DEFAULT_FIXTURE_REPOSITORY,
+  scaffoldTask,
+  updateTaskPolicy,
+} from "../helpers/fixtures";
 import {
   connectTestRuntime as connectRuntimeFixture,
   createTestRuntime,
@@ -62,7 +67,7 @@ vi.mock("@/server/runtime/commands", async () => {
     sendRuntimeCommand: checkedRuntimeCommandMock(
       async (
         _runtimeId,
-        _command,
+        command,
         _timeoutMs,
         _authority,
         commandId,
@@ -73,11 +78,33 @@ vi.mock("@/server/runtime/commands", async () => {
         await dispatchFence?.(() => {
           /* stands in for the synchronous socket send */
         });
+        const startBranch = command.type === "ProviderOp" && command.op.type === "checkStartBranch";
+        if (startBranch) {
+          expect(command).toMatchObject({
+            provider: "github",
+            repoUrl: DEFAULT_FIXTURE_REPOSITORY.repoUrl,
+            op: {
+              branch: DEFAULT_FIXTURE_REPOSITORY.defaultBranch ?? "main",
+              expectedRepositoryId: DEFAULT_FIXTURE_REPOSITORY.forgeRepoId,
+            },
+          });
+        }
         return {
           v: RUNTIME_PROTOCOL_VERSION,
           kind: "commandAck",
           commandId: commandId ?? "test",
           accepted: true,
+          ...(startBranch
+            ? {
+                result: {
+                  ok: true,
+                  value: {
+                    signing: { ok: true, value: { requiresSignedCommits: false } },
+                    existence: { ok: true, value: { exists: true } },
+                  },
+                },
+              }
+            : {}),
         };
       },
     ),
@@ -110,6 +137,7 @@ function connectTestRuntime(db: TestDb, runtimeId: string) {
   const session = registerStubRuntimeSocket(runtimeId, [
     ...HOST_RUNTIME_CAPABILITIES,
     ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+    PINNED_START_BRANCH_CHECK_CAPABILITY,
   ]);
   return connectRuntimeFixture(db, runtimeId, { session });
 }
@@ -117,10 +145,6 @@ function connectTestRuntime(db: TestDb, runtimeId: string) {
 beforeEach(() => {
   vi.mocked(buildInitialPrompt).mockResolvedValue("scoped-worker-prompt");
   process.env.VITEST = "true";
-  vi.spyOn(RuntimeGitProvider.prototype, "branchRules").mockResolvedValue({
-    requiresSignedCommits: false,
-  });
-  vi.spyOn(RuntimeGitProvider.prototype, "checkBranch").mockResolvedValue({ exists: true });
   vi.mocked(buildCoordinatorInitialPrompt).mockReset().mockResolvedValue("scoped-prompt");
   vi.mocked(sendRuntimeCommand).mockClear();
 });
