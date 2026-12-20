@@ -361,20 +361,6 @@ export async function joinColleague(
   return { agent: inserted.agent, role, joined: inserted.joined };
 }
 
-export async function firstAgentOfRole(
-  db: AppDb,
-  taskId: string,
-  roleId: string,
-): Promise<AgentRow | null> {
-  const [row] = await db
-    .select()
-    .from(agents)
-    .where(and(eq(agents.taskId, taskId), eq(agents.roleId, roleId)))
-    .orderBy(agents.instanceIndex, agents.id)
-    .limit(1);
-  return row ?? null;
-}
-
 /**
  * Tell the coordinator a colleague joined. Skipped outside `plan`/`execute`
  * and for a validator on a non-goal task: the control plane drives those.
