@@ -41,7 +41,7 @@ import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { canonicalJson } from "@/server/task-state/effective-launch";
 import type { Tx } from "@/server/task-state/tx";
 import { lockForgeRemoteTargets, readForgeRemote } from "./remote-authority";
-import { forgePayloadSchema } from "./contracts";
+import { forgePayloadSchema, type ForgeCoreStatePayload } from "./contracts";
 import type { NormalizedOccurrence } from "../routing/registry";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "./staged-fact-namespace";
 
@@ -520,7 +520,7 @@ function matchesGitlabRequest(
 async function freezeRecipients(
   tx: Tx,
   target: RemoteHookTarget,
-  payload: import("./contracts").ForgeCoreStatePayload,
+  payload: ForgeCoreStatePayload,
   pipelineId?: string,
   gitlabMr?: GitlabMr,
 ) {

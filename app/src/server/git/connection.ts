@@ -1,5 +1,3 @@
-import { setCandidateSourcesForTests } from "./connection-candidates";
-export { candidatesRelation } from "./connection-candidates";
 import { CoverageChangedError } from "./coverage-changed-error";
 export { CONNECTION_CHANGED_MESSAGE, CoverageChangedError } from "./coverage-changed-error";
 import { githubAppCoverageSource } from "./github-app/coverage-source";
@@ -59,7 +57,6 @@ let coverageSourcesForTests: CoverageSource[] | null = null;
 export function setCoverageSourcesForTests(sources: CoverageSource[] | null): void {
   if (process.env.NODE_ENV !== "test") throw new Error("Coverage source override is test-only");
   coverageSourcesForTests = sources;
-  setCandidateSourcesForTests(sources);
 }
 
 export function coverageSource(kind: CoverageSourceKind): CoverageSource {
