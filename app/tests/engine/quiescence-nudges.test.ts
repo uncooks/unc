@@ -1,7 +1,6 @@
 import { ensureTaskPlanCycleClaimTx } from "@/server/engine/plan-serial";
 import { CommandNotDispatchedError } from "@/server/runtime/command-errors";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
-import { deleteSecrets, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { seedSubmittedResult } from "../helpers/result-fixtures";
 import { TEST_EXECUTION_IDENTITY } from "../helpers/runtime-signal";
 /**
@@ -24,7 +23,6 @@ import {
   events,
   pendingAgentInputs,
   plans,
-  projects,
   resultAttempts,
   runtimes,
   taskEffects,
@@ -1777,18 +1775,19 @@ describe("handleTaskQuiescence integration", () => {
 
   it("still nudges on a repo-less project, and mentions no branch", async () => {
     const { handleTaskQuiescence } = await import("@/server/engine/review");
-    const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "idle" });
+    const s = await scaffoldTask(db, {
+      withWorker: false,
+      coordinatorState: "idle",
+      repository: false,
+    });
+    await updateTaskPolicy(db, s.taskId, { resultRequirement: "required" });
     const coord = await setRuntimeOnCoordinator(db, s.coordinator.id, s.accountId);
     await seedRuntimeIdle(db, s.taskId, coord.id);
     // An itemless primary has no repository evidence to gate on: there is no
     // branch to commit to, so the reminder is owed the moment it goes idle.
-    await db
-      .update(projects)
-      .set({ repoUrl: null, gitProvider: null, defaultBranch: null })
-      .where(eq(projects.id, s.projectId));
-    await deleteSecrets(db, "project", s.projectId, [SECRET_NAMES.gitToken]);
-
-    await handleTaskQuiescence(db, s.taskId);
+    const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, s.taskId));
+    expect(state?.phase).toBe("execute");
+    await handleTaskQuiescence(db, s.taskId, { propagateErrors: true });
 
     const sysInputs = await findSystemInputs(db, s.taskId, "unsubmitted_result_nudge");
     expect(sysInputs).toHaveLength(1);
