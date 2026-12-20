@@ -18,7 +18,6 @@ import {
   forgeAuthorityKind,
   forgeConnectionKey,
   forgePayloadSchema,
-  forgeCoreStatePayloadSchema,
   parseForgeConnectionKey,
   type ForgePayload,
   type ForgeProvider,
@@ -482,19 +481,11 @@ export function createForgeEventTypes(
     deployment: "Deployment",
     release: "Release",
     tag: "Tag",
-    "pr.state": provider === "github" ? "Pull request state" : "Merge request state",
-    "push.state": "Push state",
-    "ci.state": "CI run status",
-    "deployment.state": "Deployment status",
-    "release.state": "Release status",
-    "tag.state": "Tag status",
   };
   return Object.fromEntries(
     Object.entries(labels).map(([name, label]) => {
       const type = `${provider}.${name}`;
-      const machine =
-        name.endsWith(".state") ||
-        machineTypes.some((prefix) => name === prefix || name === `${prefix}.state`);
+      const machine = machineTypes.includes(name);
       const eventName = name.startsWith("issue")
         ? "issues"
         : name.startsWith("pr") || (provider === "gitlab" && name === "review.submitted")
@@ -514,14 +505,10 @@ export function createForgeEventTypes(
             ? "Settled CI for a verified repository SHA. The branch comes from authenticated provider runs; differing branches on one SHA yield null, so branch filters do not match."
             : undefined,
         machineAuthenticated: machine,
-        eventClass: name.endsWith(".state")
-          ? "provider_state_fact"
-          : name === "comment.edited" || name === "comment.deleted"
-            ? "input_mutation"
-            : "fresh",
+        eventClass:
+          name === "comment.edited" || name === "comment.deleted" ? "input_mutation" : "fresh",
         authorityKind: forgeAuthorityKind(provider),
-        loopTrigger:
-          !name.endsWith(".state") && !["comment.edited", "comment.deleted"].includes(name),
+        loopTrigger: !["comment.edited", "comment.deleted"].includes(name),
         filterSchema,
         catalogPayloadSchema: payloadSchema,
         payloadSchema: () => payloadSchema,
@@ -532,10 +519,6 @@ export function createForgeEventTypes(
           ? { subjectFields: { actorLogin: { type: "string", description: "Sender's login" } } }
           : {}),
         normalizeSample(sample) {
-          if (["pr.state", "push.state", "ci.state"].includes(name)) {
-            const payload = forgeCoreStatePayloadSchema.parse(sample);
-            return forgeEventFields(payload, { machine, eventType: type });
-          }
           const payload = forgePayloadSchema.parse(sample);
           const expectedKind = name.startsWith("issue")
             ? "issue"
