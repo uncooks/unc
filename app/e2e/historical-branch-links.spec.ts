@@ -155,6 +155,7 @@ async function projectScenario(page: Page, seed: Seed, forge?: FakeProviderOpRes
     slug: `task-histbranch-${unique}`,
     title: "Historical branch links",
     content: "Pushed branches from this task's history.",
+    deliverable: "answer",
     requirePlanApproval: false,
   });
   await client.e2e.setTaskStatePreset.mutate({
