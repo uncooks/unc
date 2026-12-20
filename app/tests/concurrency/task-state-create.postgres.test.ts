@@ -161,7 +161,6 @@ describePostgres("scoped task creation identity under real concurrency", () => {
         title: `Scoped create ${semantic}`,
         content: `Scoped create ${semantic}`,
 
-        deliveryCode: "required",
         resultRequirement: "required",
       }),
       commandId: opts.commandId,
