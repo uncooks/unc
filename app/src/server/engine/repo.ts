@@ -91,7 +91,6 @@ export function isSameProjectRepository(
 }
 
 export const taskDeliverableEnum = ["code", "answer"] as const;
-export type TaskDeliverable = (typeof taskDeliverableEnum)[number];
 
 /** A project that is known to have a repository. */
 export interface RepoConfig {
@@ -135,30 +134,10 @@ export class RepoRequiredError extends Error {
 }
 
 /**
- * True when the repository metadata is populated. Never throws. Credentials
- * do not affect it: a repository project stays a git project while its
- * connection is not ready, and repository operations fail closed instead.
- */
-export function hasRepo(
-  project: Pick<MaybeRepoProject, "repoUrl" | "defaultBranch" | "gitProvider">,
-): boolean {
-  return Boolean(project.repoUrl && project.defaultBranch && project.gitProvider);
-}
-
-/** Whether a project can host the requested task deliverable now. */
-export function supportsTaskDeliverable(
-  project: Omit<MaybeRepoProject, "hasGitToken">,
-  deliverable: TaskDeliverable,
-): boolean {
-  return deliverable === "answer" || (hasRepo(project) && project.connectionReady);
-}
-
-/**
  * Narrow a project's repo metadata to non-null, or throw `RepoRequiredError`.
  * All three are required together: a clone with no default branch has nothing
  * to cut a worktree from, and no provider means no REST API to open a PR/MR
- * against. They are written together, so narrowing them together makes
- * `hasRepo` a single truth. Credentials are checked by `requireReadyRepo`.
+ * against. Credentials are checked separately from the repository coordinates.
  */
 export function requireRepo(
   project: Pick<MaybeRepoProject, "repoUrl" | "defaultBranch" | "gitProvider" | "slug" | "id">,
