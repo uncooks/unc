@@ -5,12 +5,21 @@ import {
 import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { getRepositoryRoot } from "@/server/trpc/repository-root";
 import type { PullRequestStatus } from "@/server/git/schemas";
+import { pinnedKey, prMarker } from "@/server/engine/results/pinned-pr-key";
 import { submitResult } from "@/server/engine/results/service";
 import { settleGitPush } from "@/server/engine/git-push-requests";
 import "@/server/engine/repo-runtime";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { deferredPostCommitWork } from "@/server/task-state/effects/deferred-dispatch";
-import { artifacts, agents, tasks, runtimes, taskEffects, members } from "@/server/db/schema";
+import {
+  artifacts,
+  agents,
+  tasks,
+  runtimes,
+  taskEffects,
+  members,
+  forgeSelfOperations,
+} from "@/server/db/schema";
 import { updateTaskPolicy, scaffoldTask, hostExecutionTarget } from "../helpers/fixtures";
 import { useFakeContentionClock } from "../helpers/contention-clock";
 import * as rowLocks from "@/server/db/row-lock-busy";
@@ -271,7 +280,14 @@ describePostgres("provider dispatch leases and hard deletion", () => {
         refData: { sha: headSha, branch: "b1", message: "Exact contention head" },
       });
       let locked = false;
-      let released = false;
+      const operationId = crypto.randomUUID();
+      const older = new Date("2026-01-01T00:00:00Z");
+      const contendedOperation =
+        phase === "create"
+          ? "createPullRequest"
+          : phase === "older create evidence"
+            ? "listForgeItems"
+            : "findPullRequests";
       const sent: string[] = [];
       const pr: PullRequestStatus = {
         id: "91",
@@ -289,11 +305,7 @@ describePostgres("provider dispatch leases and hard deletion", () => {
       };
       vi.mocked(sendRuntimeCommand).mockImplementation(async (...args) => {
         const command = args[1];
-        if (
-          command.type === "ProviderOp" &&
-          command.op.type === (phase === "create" ? "createPullRequest" : "findPullRequests") &&
-          !locked
-        ) {
+        if (command.type === "ProviderOp" && command.op.type === contendedOperation && !locked) {
           await second.query("BEGIN");
           await second.query("SELECT id FROM runtimes WHERE id=$1 FOR UPDATE", [runtime.id]);
           locked = true;
@@ -308,23 +320,77 @@ describePostgres("provider dispatch leases and hard deletion", () => {
               outcome: { state: "succeeded", headSha },
             }),
           ).resolves.toMatchObject({ settled: true });
+          if (phase === "older create evidence") {
+            await seed.db.insert(forgeSelfOperations).values({
+              id: operationId,
+              accountId: s.accountId,
+              taskId: s.taskId,
+              provider: "github",
+              host: "github.com",
+              repoId: "7",
+              target: "b1",
+              sha: headSha,
+              kind: "pr_open",
+              ownerKey: pinnedKey("possible", operationId),
+              dispatchedAt: older,
+              prEvidence: {
+                projectId: s.projectId,
+                repoUrl: GITHUB_REPO,
+                firstPushId: command.pushId,
+                cycle: 1,
+                headBranch: "b1",
+                baseBranch: "main",
+                deadlineAt: older.toISOString(),
+              },
+            });
+          }
         }
         if (command.type === "ProviderOp") sent.push(command.op.type);
-        const value =
-          command.type === "ProviderOp"
-            ? command.op.type === "findPullRequests"
-              ? phase === "older create evidence" && released
-                ? [pr]
-                : []
-              : {
-                  id: pr.id,
-                  number: pr.number,
-                  webUrl: pr.webUrl,
-                  headSha: pr.headSha,
-                  sourceRepositoryId: pr.sourceRepositoryId,
-                  targetRepositoryId: pr.targetRepositoryId,
-                }
-            : null;
+        const summary = {
+          targetKind: "pr",
+          number: pr.number,
+          title: "Exact contention head",
+          state: "open",
+          author: { login: "reviewer", bot: false },
+          labels: [],
+          updatedAt: older.toISOString(),
+          url: pr.webUrl,
+        };
+        let value: object | null = null;
+        if (command.type === "ProviderOp") {
+          switch (command.op.type) {
+            case "findPullRequests":
+              value = [];
+              break;
+            case "createPullRequest":
+              value = {
+                id: pr.id,
+                number: pr.number,
+                webUrl: pr.webUrl,
+                headSha: pr.headSha,
+                sourceRepositoryId: pr.sourceRepositoryId,
+                targetRepositoryId: pr.targetRepositoryId,
+              };
+              break;
+            case "getPullRequest":
+              value = pr;
+              break;
+            case "listForgeItems":
+              value = { recoveryComplete: true, items: [summary] };
+              break;
+            case "readForgeItem":
+              value = {
+                item: {
+                  ...summary,
+                  body: prMarker(operationId),
+                  confidential: false,
+                  createdAt: older.toISOString(),
+                },
+                truncated: false,
+              };
+              break;
+          }
+        }
         return {
           v: RUNTIME_PROTOCOL_VERSION,
           kind: "commandAck",
@@ -366,7 +432,6 @@ describePostgres("provider dispatch leases and hard deletion", () => {
           sql`${taskEffects.taskId}=${s.taskId} AND ${taskEffects.effectKind}='result_publish'`,
         );
       if (!initial) throw new Error("missing publication effect");
-      const older = new Date("2026-01-01T00:00:00Z");
       if (phase === "older create evidence")
         await seed.db
           .update(taskEffects)
@@ -403,11 +468,7 @@ describePostgres("provider dispatch leases and hard deletion", () => {
         expect(pending).toMatchObject({ state: "pending", dispatchedAt: null });
         expect(pending?.availableAt.getTime()).toBeGreaterThan(initial.availableAt.getTime());
         expect(await contentionAccounting(seed, initial.id, s.coordinator.id)).toEqual(baseline);
-        expect(
-          sent.filter(
-            (op) => op === (phase === "create" ? "createPullRequest" : "findPullRequests"),
-          ),
-        ).toEqual([]);
+        expect(sent.filter((op) => op === contendedOperation)).toEqual([]);
         if (phase === "older create evidence")
           expect(pending).toMatchObject({
             resultPublishCallAttempts: 2,
@@ -416,7 +477,6 @@ describePostgres("provider dispatch leases and hard deletion", () => {
         else expect(pending?.resultPublishStage).not.toBe("ambiguous_reconciliation");
         await audit.assertClean(env);
         await second.query("ROLLBACK");
-        released = true;
         await runEffectSweep(worker.db, {
           effectIds: [initial.id],
           now: await contentionRetryTime(seed, initial.id),
@@ -425,7 +485,9 @@ describePostgres("provider dispatch leases and hard deletion", () => {
           .select()
           .from(taskEffects)
           .where(eq(taskEffects.id, initial.id));
-        expect(done?.state).toBe("succeeded");
+        expect(done, JSON.stringify({ lastError: done?.lastError, sent })).toMatchObject({
+          state: "succeeded",
+        });
         expect(sent.filter((op) => op === "createPullRequest")).toHaveLength(
           phase === "older create evidence" ? 0 : 1,
         );

@@ -182,6 +182,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
         defaultBranch: "main",
       }),
     );
+    return bound.id;
   }
 
   async function freeze(projectId: string): Promise<ForgeFrozenAuthority> {
@@ -571,7 +572,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       },
     );
     it("keeps an in-flight refused mint separate from the new credential epoch", async () => {
-      await seedTargetFence();
+      const integrationId = await seedTargetFence();
       const { getForgeTokenMinter } = await import("@/server/git/forge-token-minter");
       const { probeGithubInstallationOperation: probe } =
         await import("@/server/git/github-app/coverage-source");
@@ -597,6 +598,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       try {
         await Promise.race([entered.wait, old]);
         await bindSeed();
+        await seedOperationPermissions(integrationId);
         const state = await snapshot();
         const join = barrier();
         const { InstallationTokenCache } =
@@ -2634,14 +2636,14 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     for (const id of [42, 43]) {
       const guid = "takeover-" + id;
       await claimWebhookDelivery(keeper.db, {
-        ...incoming(guid, signed({ installation: { id } }).sha, "push"),
+        ...incoming(guid, signed({ installation: { id } }).sha, "ping"),
         installationId: String(id),
       });
       github.hookDeliveries.push({
         id,
         guid,
         deliveredAt: new Date().toISOString(),
-        event: "push",
+        event: "ping",
         action: "",
         installationId: id,
       });
@@ -2652,7 +2654,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     const [batch] = await claimWebhookRecoveries(first.db);
     if (!batch) throw Error("missing batch");
     expect(batch.rows.map((row) => row.installationId)).toEqual(["42", "43"]);
-    const takeover = () => deliver(third, original, { id: "takeover-42", event: "push" });
+    const takeover = () => deliver(third, original, { id: "takeover-42", event: "ping" });
     let lists = 0;
     github.setIntercept(async ({ path }) => {
       if (path === "/app/hook/deliveries" && ++lists === 1 && phase === "post")
