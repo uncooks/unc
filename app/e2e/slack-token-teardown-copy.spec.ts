@@ -40,7 +40,7 @@ test.describe("Slack delete-confirmation copy — token revoke truthfulness", ()
     const sharedToken = `xoxb-e2e-shared-token-${unique}`;
 
     async function bindSlack(projectSlug: string, workspaceId: string): Promise<string> {
-      const project = await client.project.createForAccount.mutate({
+      const project = await client.projectRemotes.createForAccount.mutate({
         accountId: seed.organizationId,
         slug: projectSlug,
       });

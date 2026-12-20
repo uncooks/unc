@@ -6,18 +6,20 @@ import {
   seedAccount,
   seedMcpSecrets,
   seedProjectGitToken,
+  seedTestGitPat,
   seedRuntimeEnv,
   sealTestSecret,
 } from "./secrets";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import type { PGlite } from "@electric-sql/pglite";
-import { accounts, accountKeys, secrets } from "@/server/db/schema";
+import { accounts, accountKeys, projectGitRemotes, secrets, tasks } from "@/server/db/schema";
+import { requireRemoteSelection } from "@/server/git/remote-connection";
 import { LocalKbsBroker } from "@/server/kbs/key-broker";
 import { projectGitEnvelope as envelopeForProject } from "./secrets";
 import { getEnvelope, listProjection, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "./db";
-import { scaffoldTask } from "./fixtures";
+import { attachFixtureRepository, scaffoldTask } from "./fixtures";
 import { createTestRuntime, seedWorkflowWithTwoAgents } from "./runtime-fixtures";
 
 let db: TestDb;
@@ -49,6 +51,51 @@ async function opened(
 }
 
 describe("secret fixtures", () => {
+  it("pins a task and grants the stored PAT only to the fixture's remote and project", async () => {
+    const repository = { repoUrl: "https://github.com/acme/primary", forgeRepoId: "42" };
+    const fixture = await scaffoldTask(db, { repository });
+    const [remote] = await db.select().from(projectGitRemotes);
+    if (!remote) throw new Error("Missing fixture remote");
+    const { accountId, projectId, userId, taskId } = fixture;
+    expect(
+      await db
+        .select({ remoteId: tasks.remoteId, baseBranch: tasks.baseBranch })
+        .from(tasks)
+        .where(eq(tasks.id, taskId)),
+    ).toEqual([{ remoteId: remote.id, baseBranch: "main" }]);
+    const integrationId = await seedTestGitPat(db, {
+      accountId,
+      gitProvider: remote.gitProvider,
+      origin: remote.origin,
+      projectIds: [projectId],
+      repositories: [remote],
+    });
+    expect(
+      (await requireRemoteSelection(db, { accountId, projectId, remoteId: remote.id })).anchor
+        .integrationId,
+    ).toBe(integrationId);
+    const other = await scaffoldTask(db, { accountId, userId, repository });
+    const [shared] = await db
+      .select()
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.projectId, other.projectId));
+    if (!shared) throw new Error("Missing second attachment of the same repository");
+    const sibling = await attachFixtureRepository(db, fixture, {
+      repoUrl: "https://github.com/acme/sibling",
+      forgeRepoId: "43",
+      name: "sibling",
+    });
+    for (const denied of [shared, sibling]) {
+      await expect(
+        requireRemoteSelection(db, {
+          accountId,
+          projectId: denied.projectId,
+          remoteId: denied.id,
+        }),
+      ).rejects.toThrow();
+    }
+  });
+
   it("creates the account and key together and reuses explicitly provisioned keys", async () => {
     const account = await seedAccount(db, { slug: "fixture" });
     const [key] = await db.select().from(accountKeys);

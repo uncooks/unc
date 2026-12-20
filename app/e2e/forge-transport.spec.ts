@@ -175,7 +175,7 @@ test.describe("Forge signed running-app journeys", () => {
     const f = await setup(origin, "github");
     const { forge, client, projectId } = f;
     try {
-      const other = await client.project.createForAccount.mutate({
+      const other = await client.projectRemotes.createForAccount.mutate({
         accountId: f.user.accountId,
         slug: `other-${f.unique}`,
       });

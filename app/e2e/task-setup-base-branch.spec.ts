@@ -1130,7 +1130,7 @@ test.describe("task setup: base branch with several remotes", () => {
     projectId = await createProject(`pair-${unique}`);
     singleProjectId = await createProject(`single-${unique}`);
     legacyProjectId = await createProject(`legacy-${unique}`);
-    const bare = await client.project.createForAccount.mutate({
+    const bare = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `bare-${unique}`,
     });

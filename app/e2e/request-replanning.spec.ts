@@ -21,7 +21,7 @@ test("Return to planning from the task panel preserves the draft and final keyst
   await page.request.post("/api/account/ensure-active", { headers: { Origin: baseURL } });
   const cookies = await page.context().cookies();
   const client = createTrpcClient(baseURL, cookies.map((c) => `${c.name}=${c.value}`).join("; "));
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: seed.organizationId,
     slug: `replan-${unique}`,
   });

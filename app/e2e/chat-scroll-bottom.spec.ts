@@ -193,7 +193,7 @@ test.describe("chat entry lands at the bottom", () => {
     const client = createTrpcClient(origin, cookieHeader);
 
     const unique = `${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `chat-scroll-${unique}`,
     });

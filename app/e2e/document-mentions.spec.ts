@@ -61,11 +61,11 @@ test.describe("document mention picker", () => {
     );
 
     const unique = suffix();
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `picker-host-${unique}`,
     });
-    const documentProject = await client.project.createForAccount.mutate({
+    const documentProject = await client.projectRemotes.createForAccount.mutate({
       accountId: seed.organizationId,
       slug: `picker-source-${unique}`,
     });

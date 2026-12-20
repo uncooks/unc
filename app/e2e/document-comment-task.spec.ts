@@ -87,7 +87,7 @@ async function seedProject(page: Page, request: APIRequestContext) {
     .join("; ");
   const client = createTrpcClient(baseURL, cookieHeader);
   const projectSlug = `doc-comments-${suffix}`;
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.projectRemotes.createForAccount.mutate({
     accountId: seed.organizationId,
     slug: projectSlug,
   });
