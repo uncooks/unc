@@ -208,7 +208,7 @@ test.describe("Goals B5 — goal UI", () => {
     if (!repoLessProject) throw new Error("Failed to create repo-less project");
     const repoLessGoal = await client.e2e.seedGoalWithChildren.mutate({
       projectId: repoLessProject.id,
-      childStatuses: ["running", "completed"],
+      childStatuses: [],
       progressPct: 67,
       progressNote: "Coordinating work without a source repository",
       baseBranch: null,

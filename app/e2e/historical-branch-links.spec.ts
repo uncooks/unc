@@ -18,9 +18,9 @@ import {
 } from "./helpers/fake-runtime";
 import { readTaskEventRows, writeClientCacheRows } from "./helpers/client-db";
 import { waitForCheckpointedTask } from "./helpers/cache-first";
-import { loginViaApi, signInThroughForm } from "./helpers/login";
+import { loginViaApi, signInThroughForm, skipEmptyWelcome } from "./helpers/login";
 import { sealForAccount } from "./helpers/sealed-secrets";
-import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
+import { E2E_INSTANCE_ADMIN_EMAIL, seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { openQuickCreate } from "./helpers/sidebar";
 import { suppressToastPointerEvents } from "./helpers/toasts";
 import { gateCommandProcedure } from "./helpers/command-outbox";
@@ -74,6 +74,24 @@ function baseURL(): string {
   if (!base) throw new Error("Playwright baseURL is not set");
   return base;
 }
+
+test.beforeAll(async ({ browser, request }) => {
+  if (!(await createTrpcClient(baseURL()).bootstrap.status.query()).isFirstRun) return;
+  const admin = await seedAuthUserAndOrg(request, {
+    email: E2E_INSTANCE_ADMIN_EMAIL,
+    password: "history-instance-setup",
+    handle: "history-instance-admin",
+    organizationHandle: "history-instance-org",
+  });
+  const page = await browser.newPage({ baseURL: baseURL() });
+  try {
+    await loginViaApi(page, admin);
+    await page.goto("/onboarding");
+    await skipEmptyWelcome(page);
+  } finally {
+    await page.close();
+  }
+});
 
 function uniqueSuffix(): string {
   return `${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;

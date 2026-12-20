@@ -630,7 +630,9 @@ test("ordinary Start publishes and settles CI on the saved non-default repositor
           jobs: [{ id: 5011, name: CHECK, status: "success" }],
         });
         await expect(ci.getByRole("img", { name: "All checks passing", exact: true })).toBeVisible({
-          timeout: 120_000,
+          // A pending head's next safety read is due in two minutes; the
+          // scheduler and browser refresh need time to consume that read.
+          timeout: 160_000,
         });
         await expect.poll(reviewNotices, { timeout: 120_000 }).toHaveLength(1);
         await openResultReview(page);

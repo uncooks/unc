@@ -250,10 +250,6 @@ describePostgres("agent spawn claim uniqueness", () => {
 
   it("reads a sibling park consistently when the sibling commits its wake before history replay", async () => {
     const f = await fixture();
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
-    onTestFinished(() => {
-      vi.unstubAllEnvs();
-    });
     const runtimeId = "spawn-repair-runtime-" + String(taskNumber);
     const other = await scaffoldTask(first.db, {
       accountId: f.accountId,
