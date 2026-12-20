@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { unverifiedPat } from "../helpers/secrets";
 import { seedTaskOwners } from "../helpers/fixtures";
 import {
@@ -108,10 +109,12 @@ async function seedProject(
     id: projectId,
     slug: `proj-${projectId.slice(0, 6)}-${seq}`,
     accountId,
-    repoUrl: "https://github.com/o/r",
-    defaultBranch: "main",
-    gitProvider: "github",
   });
+  await attachFixtureRepository(
+    db,
+    { accountId, projectId },
+    { repoUrl: "https://github.com/o/r", forgeRepoId: "123" },
+  );
   await seedProjectGitToken(db, { accountId, projectId, plaintext: "t" });
   const roleId = ulid();
   await db.insert(roles).values({
