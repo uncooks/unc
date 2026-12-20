@@ -1,3 +1,5 @@
+import { seedTerminalPollEvidence } from "../helpers/terminal-poll-evidence";
+import { seedCompletedResultPublication } from "../helpers/completed-result-publication";
 import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import * as connection from "@/server/runtime/connection";
 import * as commands from "@/server/runtime/commands";
@@ -43,10 +45,7 @@ import { handleResultMemberMergeEffect } from "@/server/engine/results/member-me
 import { GitProviderRateLimitedError } from "@/server/git/errors";
 import { handleResultDocumentApplyEffect } from "@/server/engine/results/provider-document-application";
 import { recoverResultDocumentApplication } from "@/server/engine/results/document-application-owner";
-import {
-  ingestProviderTerminalEvent,
-  type ProviderTerminalIngressInput,
-} from "@/server/engine/results/provider-terminal";
+import { type ProviderTerminalIngressInput } from "@/server/engine/results/provider-terminal";
 import { PROVIDER_STATUS_UNAVAILABLE } from "@/server/engine/results/repository-evidence";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { pinnedProvider } from "@/server/git/remote-credentials";
@@ -280,27 +279,22 @@ describePostgres("member merge publish races", () => {
     const publicationId = ulid();
     const providerPullRequestId = `provider-pr-${String(n)}`;
     const prNumber = 5100 + n;
-    await seed.query(
-      `INSERT INTO result_attempt_publications
-         (id, project_id, task_id, result_id, attempt_id, primary_item_id, provider,
-          provider_pull_request_id, provider_pull_request_number, provider_pull_request_url,
-          base_branch, head_branch, submitted_head_sha, publication_command_id, created_at)
-       VALUES ($1, $2, $3, $4, $5, $6, 'github', $7, $8, $9, 'main', $10, $11, $12, '2026-09-06T05:00:00.000Z')`,
-      [
-        publicationId,
-        seeded.projectId,
-        seeded.taskId,
-        attempt.resultId,
-        attempt.attemptId,
-        item.id,
-        providerPullRequestId,
-        prNumber,
-        `https://github.com/o/r/pull/${String(prNumber)}`,
-        branch,
-        submittedHeadSha,
-        `publish-${String(n)}`,
-      ],
-    );
+    await seedCompletedResultPublication(seed.db, {
+      id: publicationId,
+      projectId: seeded.projectId,
+      taskId: seeded.taskId,
+      resultId: attempt.resultId,
+      attemptId: attempt.attemptId,
+      primaryItemId: item.id,
+      provider: "github",
+      providerPullRequestId,
+      providerPullRequestNumber: prNumber,
+      providerPullRequestUrl: `https://github.com/o/r/pull/${String(prNumber)}`,
+      baseBranch: "main",
+      headBranch: branch,
+      submittedHeadSha: submittedHeadSha,
+      createdAt: new Date("2026-09-06T05:00:00.000Z"),
+    });
     const [project] = await seed.db
       .select()
       .from(projects)
@@ -328,7 +322,7 @@ describePostgres("member merge publish races", () => {
     const merged: ProviderTerminalIngressInput = {
       projectId: seeded.projectId,
       provider: "github",
-      deliveryId: `delivery-merged-${publicationId}`,
+      deliveryId: `provider-status:poll:${publicationId}`,
       payloadHash: "a".repeat(64),
       eventKind: "pull_request_merged",
       eventPayload: {
@@ -340,7 +334,14 @@ describePostgres("member merge publish races", () => {
         occurredAt: "2026-09-06T06:00:00.000Z",
       },
     };
+    const ingress = await seedTerminalPollEvidence(
+      seed.db,
+      seeded,
+      merged.eventPayload,
+      publicationId,
+    );
     return {
+      ingress,
       seeded,
       slack,
       project,
@@ -535,6 +536,9 @@ describePostgres("member merge publish races", () => {
           number: f.merged.eventPayload.number,
           state: "open",
           targetBranch: "main",
+          webUrl: `https://github.com/o/r/pull/${String(f.merged.eventPayload.number)}`,
+          sourceRepositoryId: "123",
+          targetRepositoryId: "123",
           headBranch: f.merged.eventPayload.headBranch,
           headSha: f.merged.eventPayload.terminalHeadSha,
           mergeCommitSha: null,
@@ -745,10 +749,10 @@ describePostgres("member merge publish races", () => {
             { relation: "result_member_merge_commands" },
             { relation: "tasks" },
           ]);
-          handing = ingestProviderTerminalEvent(first.db, f.merged);
+          handing = f.ingress.ingest(first.db, f.merged);
           expect(await env.waitUntilBlocked(first)).toEqual([second.pid]);
         } else {
-          handing = ingestProviderTerminalEvent(first.db, f.merged);
+          handing = f.ingress.ingest(first.db, f.merged);
           expect(await env.waitUntilBlocked(first)).toEqual([holder.pid]);
           expect(await lockedRelations(first.pid)).toEqual([
             { relation: "result_member_merge_commands" },
@@ -935,10 +939,10 @@ describePostgres("member merge publish races", () => {
     }
   }, 30_000);
 
-  it("reconciles a verified merged webhook before any PUT through a read-only effect lease", async () => {
+  it("reconciles a verified merged poll before any PUT through a read-only effect lease", async () => {
     const f = await publishedResult();
     await reserveOnly(f);
-    await ingestProviderTerminalEvent(seed.db, f.merged);
+    await f.ingress.ingest(seed.db, f.merged);
     const waitingProvider = vi.fn();
     vi.mocked(pinnedProvider).mockReturnValue({
       getPullRequestStatus: waitingProvider,
@@ -953,7 +957,9 @@ describePostgres("member merge publish races", () => {
       id: f.merged.eventPayload.providerPullRequestId,
       number: f.merged.eventPayload.number,
       state: "merged",
-      webUrl: "https://github.com/a/b/pull/1",
+      webUrl: `https://github.com/o/r/pull/${String(f.merged.eventPayload.number)}`,
+      sourceRepositoryId: "123",
+      targetRepositoryId: "123",
       targetBranch: "main",
       headBranch: f.merged.eventPayload.headBranch,
       headSha: f.merged.eventPayload.terminalHeadSha,
@@ -1032,7 +1038,7 @@ describePostgres("member merge publish races", () => {
   it("refuses a reconciliation status read cleanly when project deletion wins after effect admission", async () => {
     const f = await publishedResult();
     await reserveOnly(f);
-    await ingestProviderTerminalEvent(seed.db, f.merged);
+    await f.ingress.ingest(seed.db, f.merged);
     // No document application holds the attempt, so the merge reconciles itself.
     await releaseDocumentApplication(f);
     const getPullRequestStatus = vi.fn();
@@ -1087,7 +1093,7 @@ describePostgres("member merge publish races", () => {
       const f = await publishedResult();
       const command = await reserveOnly(f);
       if (!command) throw new Error("command missing");
-      await ingestProviderTerminalEvent(seed.db, f.merged);
+      await f.ingress.ingest(seed.db, f.merged);
       expect(await commandRow(f)).toEqual([expect.objectContaining({ state: "reconciling" })]);
       expect(await documentApplications(f)).toEqual([{ state: "pending" }]);
       const getPullRequestStatus = vi.fn().mockRejectedValue(new Error("status unavailable"));

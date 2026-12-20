@@ -290,7 +290,7 @@ describePostgres("quiescence nudge receipts under contention", () => {
     });
   });
 
-  it("refuses the preview nudge when preview is disabled while the review notification waits on the task lock", async () => {
+  it("defers a locked review notification and reevaluates preview after the owner commits", async () => {
     const f = await seedDreamReview(seed.db, {
       beforeResult: async ({ taskId }) => {
         await seed.db
@@ -313,20 +313,16 @@ describePostgres("quiescence nudge receipts under contention", () => {
       await tx.update(tasks).set({ runDevServer: false }).where(eq(tasks.id, f.taskId));
     });
     const disableDrained = Promise.allSettled([disabling]);
-    let notifying: Promise<boolean> | undefined;
-    let notifyDrained: Promise<PromiseSettledResult<boolean>[]> | undefined;
     try {
       await gate.entered;
-      notifying = maybeNotifyTaskReview(first.db, f.taskId, now);
-      notifyDrained = Promise.allSettled([notifying]);
-      expect(await env.waitUntilBlocked(first, { operation: notifying })).toContain(second.pid);
+      await expect(maybeNotifyTaskReview(first.db, f.taskId, now)).resolves.toBe(false);
+      await env.assertNotBlocked(first);
     } finally {
       gate.release();
       await disableDrained;
-      await notifyDrained;
     }
     await disabling;
-    expect(await notifying).toBe(true);
+    await expect(maybeNotifyTaskReview(first.db, f.taskId, now)).resolves.toBe(true);
     expect(
       await seed.db
         .select({ id: events.id })
