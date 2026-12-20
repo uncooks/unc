@@ -23,7 +23,6 @@ import {
   type SettingsModalTab,
 } from "@/components/settings/settings-modal-shell";
 import { ProjectCreateForm } from "@/components/project-create-form";
-import { useMissingProcedureRecheck, useRemoteSurfaces } from "@/hooks/use-remote-surfaces";
 import { UncCloudAction, UncSignInButton } from "@/components/unc-cloud/unc-sign-in-button";
 import { CloudRuntimeStub } from "@/components/unc-cloud/cloud-runtime-stub";
 import { RuntimesSettingsTable } from "@/components/runtimes-settings-table";
@@ -240,25 +239,18 @@ type ProjectRepository =
   | { state: "resolved"; repoUrl: string; defaultBranch: string; more: number };
 
 /**
- * Where each project's code lives, for the Projects table. Scalar columns on
- * the legacy contract; the default remote on the project remotes contract.
- * Until the contract and its list resolve, a project's repository is unknown,
- * which is not the same as having none.
+ * Read each project’s attached default; an unavailable list isn’t a project without Git.
  */
 function useProjectRepositories(accountId: string) {
-  const { surfaces } = useRemoteSurfaces();
   const remotes = trpc.projectRemotes.list.useQuery(
     { accountId },
     {
-      enabled: surfaces?.remotes === true,
       staleTime: 0,
       refetchOnMount: true,
       refetchOnWindowFocus: true,
-      // A missing procedure stays missing: the served contract is re-read at once instead.
       retry: false,
     },
   );
-  useMissingProcedureRecheck(remotes.error);
   const byProject = useMemo(
     () => new Map((remotes.data ?? []).map((view) => [view.projectId, view])),
     [remotes.data],
@@ -268,16 +260,6 @@ function useProjectRepositories(accountId: string) {
     repoUrl: string | null;
     defaultBranch: string | null;
   }): ProjectRepository => {
-    if (surfaces === undefined) return { state: "unresolved" };
-    if (!surfaces.remotes)
-      return row.repoUrl
-        ? {
-            state: "resolved",
-            repoUrl: row.repoUrl,
-            defaultBranch: row.defaultBranch ?? "",
-            more: 0,
-          }
-        : { state: "none" };
     const view = remotes.isSuccess ? byProject.get(row.id) : undefined;
     if (!view) return { state: "unresolved" };
     const attached = view.remotes.filter((remote) => remote.state === "attached");

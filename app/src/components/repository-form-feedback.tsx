@@ -1,24 +1,7 @@
 "use client";
 
 import { RepositoryRuntimeRequired } from "@/components/repository-runtime-required";
-import { REMOTE_SURFACES_FAILED, StaleRepositoryFormError } from "@/hooks/use-remote-surfaces";
 import type { RemoteFormFailure } from "@/hooks/use-remote-verification";
-
-/** The capability read failed: nothing routes until it resolves. */
-export function RemoteSurfacesRetry({ onRetry }: { onRetry: () => void }) {
-  return (
-    <div
-      role="alert"
-      className="flex flex-wrap items-center gap-3 text-13 text-t2"
-      data-testid="remote-surfaces-retry"
-    >
-      <span>{REMOTE_SURFACES_FAILED}</span>
-      <button type="button" className="btn btn-ghost" onClick={onRetry}>
-        Retry
-      </button>
-    </div>
-  );
-}
 
 export const RECONCILE_FAILED = "Couldn't check the current state.";
 
@@ -51,24 +34,6 @@ export function ReconcileRetry({
       >
         Retry
       </button>
-    </div>
-  );
-}
-
-/** Replaces a form opened under the other side of the repository cutover. */
-export function StaleRepositoryForm({ onClose }: { onClose?: () => void }) {
-  return (
-    <div
-      role="alert"
-      className="flex flex-col items-start gap-3 text-13 text-t2"
-      data-testid="stale-repository-form"
-    >
-      <p>{new StaleRepositoryFormError().message}</p>
-      {onClose ? (
-        <button type="button" className="btn btn-ghost" onClick={onClose}>
-          Close
-        </button>
-      ) : null}
     </div>
   );
 }
