@@ -38,6 +38,7 @@ describe("wireframe system prompt guidance", () => {
         adapterType: "codex",
       });
       const worker = await buildInitialPrompt(db, {
+        wireName: "worker",
         taskId: regular.taskId,
         projectId: regular.projectId,
         roleId: regular.workerRoleId,
@@ -80,6 +81,7 @@ describe("wireframe system prompt guidance", () => {
 
       await db.update(roles).set({ isValidator: true }).where(eq(roles.id, regular.workerRoleId));
       const validator = await buildInitialPrompt(db, {
+        wireName: "worker",
         taskId: regular.taskId,
         projectId: regular.projectId,
         roleId: regular.workerRoleId,

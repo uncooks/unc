@@ -564,6 +564,7 @@ describePostgres("quiescence nudge receipts under contention", () => {
     });
     // Committed in the follow-up cycle: only that cycle's worker work is unintegrated.
     await seed.db.insert(artifacts).values({
+      seq: 1,
       id: ulid(),
       taskId: s.taskId,
       agentId: s.worker.id,
@@ -699,6 +700,7 @@ describePostgres("quiescence nudge receipts under contention", () => {
     });
 
     await seed.db.insert(artifacts).values({
+      seq: 2,
       id: ulid(),
       taskId: s.taskId,
       agentId: s.worker.id,
@@ -768,6 +770,7 @@ describePostgres("quiescence nudge receipts under contention", () => {
       },
     });
     await seed.db.insert(artifacts).values({
+      seq: 3,
       id: ulid(),
       taskId: s.taskId,
       agentId: s.worker.id,

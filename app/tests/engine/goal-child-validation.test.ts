@@ -476,6 +476,7 @@ describe("goal-validation-path", () => {
         const s = await scaffoldTask(db);
         await makeWorkerValidator(db, s.workerRoleId);
         await db.insert(artifacts).values({
+          seq: 1,
           id: ulid(),
           taskId: s.taskId,
           agentId: s.coordinator.id,

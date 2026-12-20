@@ -552,7 +552,7 @@ describe("sendCoordinatorInput mention routing", () => {
       expect(inputs.map((row) => row.notificationId)).toEqual([
         `colleague-joined:${String(docs.id)}`,
       ]);
-      expect(inputs[0]?.payload).toContain("added @docs (Docs: d) to this task");
+      expect(inputs[0]?.payload).toContain("added @docs (d) to this task");
       if (!chat || !routed) throw new Error("events missing");
       expect(transcriptStatus(chat, routed)).toBe("pending");
     }));

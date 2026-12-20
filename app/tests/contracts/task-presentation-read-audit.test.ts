@@ -626,6 +626,7 @@ describe("public task presentation read boundary", () => {
         snapshotProvider: "github",
       });
       await db.insert(artifacts).values({
+        seq: 1,
         id: artifactId,
         taskId: fixture.taskId,
         projectId: fixture.projectId,

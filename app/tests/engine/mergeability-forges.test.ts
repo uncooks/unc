@@ -341,6 +341,7 @@ describe.each(["github", "gitlab"] as const)(
           await db
             .insert(artifacts)
             .values({
+              seq: 1,
               id: ulid(),
               projectId: seeded.projectId,
               taskId: seeded.taskId,
@@ -585,6 +586,7 @@ describe.each(["github", "gitlab"] as const)(
         (await f.db.select().from(events).where(eq(events.eventType, "WebhookMergeConflict")))[0],
       );
       await f.db.insert(artifacts).values({
+        seq: 2,
         id: ulid(),
         taskId: f.seeded.taskId,
         agentId: f.seeded.coordinator.id,

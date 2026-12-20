@@ -339,7 +339,7 @@ describe("joinColleague", () => {
       expect(inputs.map((row) => row.notificationId)).toEqual([
         `colleague-joined:${String(first.agent.id)}`,
       ]);
-      expect(inputs[0]?.payload).toContain("@user_a added @docs (Docs: Writes docs)");
+      expect(inputs[0]?.payload).toContain("@user_a added @docs (Writes docs)");
       expect(inputs[0]?.payload).toContain("Start delegating work that fits its role");
     }));
 

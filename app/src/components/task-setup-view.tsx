@@ -159,6 +159,7 @@ import {
 
 import { TaskExternalConversationLink } from "@/components/task-external-conversation-link";
 import { TaskLabelSelect } from "@/components/task-label-select";
+import { TaskOwnerSelect } from "@/components/task-owner-select";
 import {
   RelatedChainLinks,
   TreeGlyph,
@@ -1112,8 +1113,20 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
   );
 
   // -- Runtime list ----------------------------------------------------------
+  const { data: project } = trpc.project.get.useQuery({ id: projectId });
   const { data: runtimeList } = trpc.runtime.listForProject.useQuery({ projectId });
-  const selectableRuntimes: RuntimeRow[] = useMemo(() => runtimeList ?? [], [runtimeList]);
+  // Start admits a runtime only when it is shared or assigned to the task's
+  // owner, and the list already holds only those the viewer may use. A task
+  // handed to a teammate therefore offers shared runtimes alone.
+  const ownerId = task?.createdBy ?? null;
+  const selectableRuntimes: RuntimeRow[] = useMemo(
+    () =>
+      (runtimeList ?? []).filter(
+        (runtime) =>
+          ownerId === null || runtime.assigneeUserId === null || runtime.assigneeUserId === ownerId,
+      ),
+    [runtimeList, ownerId],
+  );
   const hasRuntimes = selectableRuntimes.length > 0;
   // A routed child waits in setup already pinned (a goal child to its goalie's
   // runtime): Start runs there, whatever the viewer's saved preference.
@@ -1394,7 +1407,8 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
     preview?: RepositoryPair;
     afterPendingAnswer?: boolean;
   }
-  const identityEditable =
+  // Ownership moves on the same tasks as identity; a code target pins identity alone.
+  const ownerEditable =
     task != null &&
     canEditTaskIdentity({
       kind: task.kind,
@@ -1402,8 +1416,8 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       goalTaskId: task.goalTaskId,
       parentTaskId: task.parentTaskId,
       integrationOriginChannelKey: task.integrationOriginChannelKey,
-    }) &&
-    task.hasCodeTarget !== true;
+    });
+  const identityEditable = ownerEditable && task.hasCodeTarget !== true;
   const codeUnavailable =
     converted && repository.confirmed ? codeUnavailableReason(converted) : null;
   // Keep the choice mounted during a recheck of attached remotes. A held
@@ -2242,8 +2256,13 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
       return { ...current, prefs: typeof next === "function" ? next(current.prefs) : next };
     });
   };
-  const effectiveRuntimeId =
-    pinnedRuntimeId ?? prefs.runtimeId ?? selectableRuntimes[0]?.id ?? null;
+  // A saved preference the owner cannot run on falls back to the first offer.
+  const prefRuntimeId =
+    prefs.runtimeId != null &&
+    (runtimeList === undefined || selectableRuntimes.some((r) => r.id === prefs.runtimeId))
+      ? prefs.runtimeId
+      : null;
+  const effectiveRuntimeId = pinnedRuntimeId ?? prefRuntimeId ?? selectableRuntimes[0]?.id ?? null;
   const workerCtl = useTaskWorkerOverrides({
     ...scope,
     value: task?.workerAgentOverrides,
@@ -3194,6 +3213,16 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                 {labelSelect}
               </div>
               <div className={cn("flex shrink-0 items-center gap-0.5", PICKER_EDGE_END)}>
+                {ownerEditable && project && (
+                  <TaskOwnerSelect
+                    projectId={projectId}
+                    taskId={taskId}
+                    accountId={project.accountId}
+                    ownerId={task.createdBy}
+                    disabled={!readiness.canEditSettings}
+                    queue={configQueue}
+                  />
+                )}
                 {hasBothBriefAndDetails && (
                   <Tooltip>
                     <TooltipTrigger
@@ -3444,7 +3473,9 @@ function TaskSetupFields({ projectId, taskId }: { projectId: string; taskId: str
                   className={PICKER_EDGE_END}
                   connectedRuntimes={selectableRuntimes}
                   prefs={
-                    pinnedRuntimeId === null ? prefs : { ...prefs, runtimeId: pinnedRuntimeId }
+                    effectiveRuntimeId === prefs.runtimeId
+                      ? prefs
+                      : { ...prefs, runtimeId: effectiveRuntimeId }
                   }
                   setPrefs={setPrefs}
                   disabled={!readiness.canEditSettings || pinnedRuntimeId !== null}

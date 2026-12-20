@@ -42,7 +42,7 @@ test("ERR-01 Errors that need the user", async ({ page }, info) => {
       .on("err-01-recover-auth", responds("Recovered."))
       .on(
         "err-01-add-worker",
-        addsWorker({ role: "Dev", assignments: ["Finish err-01-worker-work."] }),
+        addsWorker({ agentId: "dev", assignments: ["Finish err-01-worker-work."] }),
         responds("Assigned."),
       )
       .on(NOTICE, responds("Worker error recorded."));

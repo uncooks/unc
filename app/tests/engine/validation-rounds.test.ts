@@ -1502,6 +1502,7 @@ describe("validation rounds", () => {
         .set({ runtimeId: runtime.runtimeId, branchName: branch })
         .where(eq(agents.id, s.coordinator.id));
       await database.db.insert(artifacts).values({
+        seq: 1,
         id: ulid(),
         projectId: s.projectId,
         taskId: s.taskId,
@@ -1627,6 +1628,7 @@ describe("validation rounds", () => {
         .set({ runtimeId: runtime.runtimeId, branchName: branch })
         .where(eq(agents.id, s.coordinator.id));
       await database.db.insert(artifacts).values({
+        seq: 2,
         id: ulid(),
         projectId: s.projectId,
         taskId: s.taskId,

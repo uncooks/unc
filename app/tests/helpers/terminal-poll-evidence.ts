@@ -1,3 +1,4 @@
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import type { AppDb } from "@/server/db/client";
@@ -29,8 +30,8 @@ export async function seedTerminalPollEvidence(
   const forgePath = repo.provider === "github" ? "pull" : "-/merge_requests";
   const requestUrl = `${repository.repoUrl.replace(/\/$/, "")}/${forgePath}/${String(request.number)}`;
   await db.insert(artifacts).values({
+    ...(await allocateProjectArtifactSerial(db, owner.taskId)),
     id: artifactId,
-    projectId: owner.projectId,
     taskId: owner.taskId,
     agentId: owner.coordinator.id,
     type: "pr",

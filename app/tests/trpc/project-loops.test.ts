@@ -4121,6 +4121,7 @@ it("never lists ephemeral forge conversations as loop destinations", async () =>
     pin: true,
   });
   await db.insert(artifacts).values({
+    seq: 1,
     id: randomUUID(),
     projectId: s.projectId,
     taskId: s.taskId,

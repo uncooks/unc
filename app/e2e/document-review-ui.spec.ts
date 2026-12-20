@@ -522,9 +522,6 @@ test.describe("document attachments and review drawers", () => {
       timeout: UI_TIMEOUT,
     });
     await expect(diffDrawer).not.toContainText(proposalAttemptRef);
-    await expect(diffDrawer).toContainText(
-      "Review feedback only. The Result remains pending and is not rejected.",
-    );
 
     // Line comments live on the expanded body diff; the title change reads
     // inline above it and takes no comment.
@@ -876,9 +873,6 @@ test.describe("document attachments and review drawers", () => {
     await expect(diffDrawer).toContainText("Step one: page the on-call.");
     await expect(diffDrawer).toContainText("Step one: page the incident commander.");
     await expect(diffDrawer).toContainText("Step two: open an incident.");
-    await expect(diffDrawer).toContainText(
-      "Review feedback only. The Result remains pending and is not rejected.",
-    );
 
     await expect(diffDrawer.getByRole("button", { name: /^Comment on title/ })).toHaveCount(0);
     await page.screenshot({

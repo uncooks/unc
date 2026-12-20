@@ -596,6 +596,7 @@ describe("task.list-attention", () => {
 
         async function seedPr(taskId: string, agentId: number, refData: Record<string, string>) {
           await db.insert(artifacts).values({
+            seq: 2,
             id: ulid(),
             taskId,
             agentId,

@@ -1,7 +1,9 @@
 import { Check, ShieldCheck } from "lucide-react";
 import { REF_KIND_ICON, type RefKind } from "@/lib/ref-kind";
 import { formatRelativeAgo } from "@/lib/relative-time";
+import { COORDINATOR_WIRE_NAME } from "@/lib/task-status-agent";
 import { cn } from "@/lib/utils";
+import { nextFreeRoleWire, roleSlug } from "@/lib/wire-names";
 import {
   forgeChannelRefKey,
   forgeItemKindLabel,
@@ -200,8 +202,15 @@ export interface MentionWireframe {
  */
 export function buildMentionSections(input: {
   agents?: readonly { wireName: string }[];
-  roles?: readonly { id: string; name: string; isValidator?: boolean }[];
+  roles?: readonly {
+    id: string;
+    name: string;
+    isValidator?: boolean;
+    coordinatesWorkflow?: boolean;
+  }[];
   joinRoles?: readonly { id: string; name: string; isValidator?: boolean }[];
+  /** Every wire name on the task: a joining role is labelled with the name it will get. */
+  taskWires?: readonly string[];
   documents?: readonly MentionDocument[];
   tasks?: readonly MentionTask[];
   wireframes?: readonly MentionWireframe[];
@@ -283,7 +292,7 @@ export function buildMentionSections(input: {
         label: role.name,
         mono: true,
         validator: role.isValidator,
-        text: `@${role.name}`,
+        text: `@${role.coordinatesWorkflow ? COORDINATOR_WIRE_NAME : roleSlug(role.name)}`,
         url: `agent://${role.id}`,
       })),
     },
@@ -297,7 +306,7 @@ export function buildMentionSections(input: {
         label: role.name,
         mono: true,
         validator: role.isValidator,
-        text: `@${role.name}`,
+        text: `@${nextFreeRoleWire(roleSlug(role.name), input.taskWires ?? [])}`,
         url: `agent://${role.id}`,
       })),
     },

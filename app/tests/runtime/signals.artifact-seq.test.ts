@@ -418,7 +418,7 @@ describe("AgentArtifact signal — per-task seq assignment", () => {
 
       const rows = await db.select().from(artifacts).where(eq(artifacts.taskId, taskId));
       expect(rows).toHaveLength(2);
-      const seqs = rows.map((r) => r.seq).sort((a, b) => (a ?? 0) - (b ?? 0));
+      const seqs = rows.map((r) => r.seq).sort((a, b) => a - b);
       expect(seqs).toEqual([1, 2]);
     } finally {
       delete process.env.UPLOADS_DIR;

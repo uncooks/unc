@@ -17,7 +17,11 @@ export interface HumanTaskAction {
   taskId: string;
   /** The admitted human principal, never a bot's sponsor or a runAs fallback. */
   userId: string;
-  /** Already-read task identity; its immutable creator has a seeded owner membership. */
+  /**
+   * Already-read task identity. `createdBy` is the owner: seeded with an owner
+   * membership at creation, reassigned only during setup (`task.setOwner`, which
+   * moves the owner membership with it), and fixed once the task leaves setup.
+   */
   task?: Pick<typeof tasks.$inferSelect, "id" | "createdBy">;
   /** Only supplied by the first acceptance of a human-authored message/comment. */
   mentionSource?: { markdown: readonly string[] };
@@ -40,7 +44,8 @@ export async function recordHumanTaskAction(tx: Tx, input: HumanTaskAction): Pro
     fields: ["createdBy"],
   });
   const creatorId = input.task?.id === input.taskId ? input.task.createdBy : heldTask?.createdBy;
-  // Task creation seeds the immutable creator's owner row.
+  // The owner (`createdBy`) already holds the owner row: creation seeds it and
+  // `task.setOwner` moves it.
   // Other humans still claim participation with the exact unique-key write.
   if (creatorId !== input.userId) {
     const inserted = await tx.execute<{ projectId: string; accountId: string }>(sql`

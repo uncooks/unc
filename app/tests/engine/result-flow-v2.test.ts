@@ -106,6 +106,7 @@ import {
 import * as memoryMaterialization from "@/server/engine/memory/conflict-materialization";
 import { decideOpenFindingsAsCoordinator } from "../helpers/validation-v2-schema";
 import { connectResultProbeRuntime } from "../helpers/result-probe-runtime";
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 
 vi.mock("@/server/runtime/connection", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/server/runtime/connection")>();
@@ -131,8 +132,8 @@ async function commitArtifact(db: TestDb, fixture: ScaffoldResult, sha: string) 
     .from(agents)
     .where(eq(agents.id, fixture.coordinator.id));
   await db.insert(artifacts).values({
+    ...(await allocateProjectArtifactSerial(db, fixture.taskId)),
     id: ulid(),
-    projectId: fixture.projectId,
     taskId: fixture.taskId,
     agentId: fixture.coordinator.id,
     type: "commit",
@@ -2403,8 +2404,8 @@ describe("once-per-task entity ref refusal", () => {
       expect(await warnedAt()).toBeNull();
 
       await db.insert(artifacts).values({
+        ...(await allocateProjectArtifactSerial(db, fixture.taskId)),
         id: ulid(),
-        projectId: fixture.projectId,
         taskId: fixture.taskId,
         agentId: fixture.worker.id,
         type: "commit",

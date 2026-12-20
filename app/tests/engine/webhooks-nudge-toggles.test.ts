@@ -133,6 +133,7 @@ async function insertPrArtifact(
   const owner = must((await db.select().from(tasks).where(eq(tasks.id, input.taskId)))[0], "owner");
   const project = await projectRow(db, owner.projectId);
   await db.insert(artifacts).values({
+    seq: 1,
     id,
     taskId: input.taskId,
     projectId: project.id,
@@ -533,6 +534,7 @@ async function seedReviewedPublication(
     .where(eq(agents.id, s.coordinator.id));
   const sourceArtifactId = ulid();
   await db.insert(artifacts).values({
+    seq: 2,
     id: sourceArtifactId,
     projectId: s.projectId,
     taskId: s.taskId,

@@ -1,3 +1,4 @@
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -75,8 +76,8 @@ async function fixture(db: TestDb, provider: Provider = "gitlab") {
   const repo = { provider, host: new URL(repoUrl).host, forgeRepoId };
   const prUrl = prUrlFor(provider);
   await db.insert(artifacts).values({
+    ...(await allocateProjectArtifactSerial(db, s.taskId)),
     id: a,
-    projectId: s.projectId,
     taskId: s.taskId,
     agentId: s.coordinator.id,
     type: "pr",

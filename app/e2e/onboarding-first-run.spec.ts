@@ -507,15 +507,19 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
   });
   // The real signup commits the account, but its session never arrives: the
   // page must route through /login instead of bootstrapping signed out.
-  await page.route(
-    "**/api/account/sign-up",
-    async (route) => {
-      const response = await route.fetch();
-      const { userId } = z.object({ userId: z.string() }).parse(await response.json());
-      await route.fulfill({ status: 200, json: { userId, signInRequired: true } });
-    },
-    { times: 1 },
-  );
+  // Keep the route registered until explicit cleanup: Chromium can drop the
+  // login request if the last interception expires while navigation starts.
+  let signupIntercepted = false;
+  await page.route("**/api/account/sign-up", async (route) => {
+    if (signupIntercepted || route.request().method() !== "POST") {
+      await route.fallback();
+      return;
+    }
+    signupIntercepted = true;
+    const response = await route.fetch();
+    const { userId } = z.object({ userId: z.string() }).parse(await response.json());
+    await route.fulfill({ status: 200, json: { userId, signInRequired: true } });
+  });
   await page.getByTestId("onboarding-register-submit").click();
   await expect(page).toHaveURL(/\/login$/);
   await expect(page.getByTestId("login-email")).toBeEditable();

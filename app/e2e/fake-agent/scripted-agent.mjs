@@ -565,15 +565,17 @@ export async function createScriptedAgent(options) {
           text === "none"
             ? []
             : text.split("\n").map((line) => {
-                const [wire, state, ...flags] = line.split("\t");
+                const [wire, state, ...cells] = line.split("\t");
                 return {
-                  agent_id: wire.replace(/ \([^)]+\)$/, ""),
+                  agent_id: wire,
                   state,
                   ...Object.fromEntries(
-                    flags.map((flag) =>
-                      flag.startsWith("context ")
-                        ? ["context_pct", Number(flag.slice(8, -1))]
-                        : ["compactions", Number(flag.split(" ")[0])],
+                    cells.map((cell) =>
+                      /^context \S+%$/.test(cell)
+                        ? ["context_pct", Number(cell.slice(8, -1))]
+                        : /^\d+ compactions?$/.test(cell)
+                          ? ["compactions", Number(cell.split(" ")[0])]
+                          : ["description", cell],
                     ),
                   ),
                 };
@@ -1039,7 +1041,7 @@ export async function createScriptedAgent(options) {
       case "addsWorker": {
         const result = await callTool(
           "add_worker",
-          { role: step.role, n: step.assignments.length, assignments: step.assignments },
+          { agent_id: step.agentId, n: step.assignments.length, assignments: step.assignments },
           calls,
         );
         const entries = result?.workers ?? result?.agents ?? result?.results ?? result;
@@ -1050,7 +1052,7 @@ export async function createScriptedAgent(options) {
         )
           throw new Error("add_worker returned a failed entry");
         store.bag.workers ??= {};
-        store.bag.workers[step.role] = entries.map((entry) => entry.agent_id ?? entry.id);
+        store.bag.workers[step.agentId] = entries.map((entry) => entry.agent_id ?? entry.id);
         break;
       }
       case "assigns":

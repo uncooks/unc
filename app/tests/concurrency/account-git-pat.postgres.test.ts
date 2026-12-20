@@ -1,3 +1,4 @@
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Pool, type PoolClient, type QueryConfig, type QueryResult } from "pg";
 import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
@@ -12582,9 +12583,9 @@ describePostgres("account Git PAT authority races", () => {
         })
         .where(eq(agents.id, coord));
       await db.insert(artifacts).values({
+        ...(await allocateProjectArtifactSerial(db, taskId)),
         id: ulid(),
         taskId,
-        projectId,
         agentId: coord,
         title: "commit",
         type: "commit",
@@ -15778,9 +15779,9 @@ describePostgres("account Git PAT authority races", () => {
             { pid: 456, turnIncarnationId: fresh.spawnIncarnationId },
           ]);
           await db.insert(artifacts).values({
+            ...(await allocateProjectArtifactSerial(db, taskId)),
             id: ulid(),
             taskId,
-            projectId,
             agentId: coord,
             type: "commit",
             title: "work",
@@ -16824,10 +16825,10 @@ describePostgres("account Git PAT authority races", () => {
             return;
           }
           await db.insert(artifacts).values({
+            ...(await allocateProjectArtifactSerial(db, taskId)),
             id: ulid(),
             taskId,
             agentId: coord,
-            projectId,
             title: "work",
             type: "commit",
             refData: { branch: "work", sha: source.headSha },
@@ -17274,10 +17275,10 @@ describePostgres("account Git PAT authority races", () => {
           if (poll) {
             const artifactId = randomUUID();
             await db.insert(artifacts).values({
+              ...(await allocateProjectArtifactSerial(db, taskId)),
               id: artifactId,
               taskId,
               agentId: coord,
-              projectId,
               type: "pr",
               prNumber: status.number,
               prUrl: status.webUrl,
@@ -17966,10 +17967,10 @@ describePostgres("account Git PAT authority races", () => {
                 snapshotProvider: provider,
               });
               await db.insert(artifacts).values({
+                ...(await allocateProjectArtifactSerial(db, taskId)),
                 id: ulid(),
                 taskId,
                 agentId: coord,
-                projectId,
                 title: "next",
                 type: "commit",
                 refData: { branch, sha: head },
@@ -18927,13 +18928,13 @@ describePostgres("account Git PAT authority races", () => {
           await expectOneArtifact();
           return;
         }
-        function seedArtifact(host: string) {
+        async function seedArtifact(host: string) {
           return db
             .insert(artifacts)
             .values({
+              ...(await allocateProjectArtifactSerial(db, taskId)),
               id: ulid(),
               taskId,
-              projectId,
               agentId: coord,
               type: "pr",
               prNumber: status.number,
@@ -21318,12 +21319,15 @@ describePostgres("account Git PAT authority races", () => {
       title: branch,
       refData: { branch, sha, repository },
     };
-    await writer.db
-      .insert(artifacts)
-      .values([
-        { ...artifact, id: v35ArtifactId, refData: { branch, sha: v35Sha, repository } },
-        artifact,
-      ]);
+    await writer.db.insert(artifacts).values([
+      {
+        ...artifact,
+        ...(await allocateProjectArtifactSerial(writer.db, taskId)),
+        id: v35ArtifactId,
+        refData: { branch, sha: v35Sha, repository },
+      },
+      { ...artifact, ...(await allocateProjectArtifactSerial(writer.db, taskId)) },
+    ]);
     const event = { taskId, agentId, eventType: "ArtifactCreated", source: "system" as const };
     const payload = {
       type: "ArtifactCreated" as const,
@@ -21396,10 +21400,10 @@ describePostgres("account Git PAT authority races", () => {
       .where(eq(agents.id, agentId));
     await writer.db.transaction(async (tx) => {
       await tx.insert(artifacts).values({
+        ...(await allocateProjectArtifactSerial(tx, taskId)),
         id: artifactId,
         taskId,
         agentId,
-        projectId: PROJECT,
         type: "commit",
         title: "history",
         refData: { sha, branch, message: "history" },

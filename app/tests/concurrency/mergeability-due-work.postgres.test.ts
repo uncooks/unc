@@ -1,3 +1,4 @@
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { setTestDb, type AppDb } from "@/server/db/client";
 import {
   artifacts,
@@ -169,8 +170,8 @@ async function seedMergeability(db: PostgresSession["db"]) {
     await db
       .insert(artifacts)
       .values({
+        ...(await allocateProjectArtifactSerial(db, s.taskId)),
         id: ulid(),
-        projectId: s.projectId,
         taskId: s.taskId,
         agentId: s.coordinator.id,
         type: "pr",

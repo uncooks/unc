@@ -1322,21 +1322,21 @@ describe("coordination text formats", () => {
             agents: [
               {
                 agent_id: "rust_2",
-                role: "rust",
                 state: "stopped",
                 context_pct: 12,
                 compactions: 1,
+                description: "Writes Rust",
               },
-              { agent_id: "custom", role: "rust", state: "idle", compactions: 0 },
+              { agent_id: "custom", state: "idle", compactions: 0, description: "" },
             ],
           },
-          expected: "rust_2\tstopped\tcontext 12%\t1 compaction\ncustom (rust)\tidle",
+          expected: "rust_2\tstopped\tcontext 12%\t1 compaction\tWrites Rust\ncustom\tidle",
         },
         {
           name: "get_agent",
           data: {
             agent_id: "rust",
-            role: "rust",
+            description: "Writes Rust",
             state: "stopped",
             worktree_path: "/tmp/x",
             branch_name: "work",
@@ -1344,7 +1344,7 @@ describe("coordination text formats", () => {
             compactions: 0,
           },
           expected:
-            "agent: rust\nrole: rust\nstate: stopped\nworktree: /tmp/x\nbranch: work\ncontext: 0%\ncompactions: 0",
+            "agent: rust\ndescription: Writes Rust\nstate: stopped\nworktree: /tmp/x\nbranch: work\ncontext: 0%\ncompactions: 0",
         },
         {
           name: "add_worker",

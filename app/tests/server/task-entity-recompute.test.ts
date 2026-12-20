@@ -722,6 +722,7 @@ describe("task recompute derivation contracts", () => {
     try {
       const fixture = await scaffoldTask(db, { taskStatus: "running", withWorker: false });
       await db.insert(artifacts).values({
+        seq: 5,
         id: ulid(),
         projectId: fixture.projectId,
         taskId: fixture.taskId,
@@ -1531,6 +1532,7 @@ describe("task recompute derivation contracts", () => {
       expect(await review()).toEqual({ reviewChecksPending: true, ciReportDueBy: null });
 
       await db.insert(artifacts).values({
+        seq: 6,
         id: "review-pr",
         projectId: fixture.projectId,
         taskId: fixture.taskId,
@@ -1680,6 +1682,7 @@ describe("task recompute derivation contracts", () => {
           .where(eq(artifacts.id, "handoff-pr"));
 
       await db.insert(artifacts).values({
+        seq: 7,
         id: "handoff-pr",
         projectId: fixture.projectId,
         taskId: fixture.taskId,
@@ -1928,6 +1931,7 @@ describe("task recompute derivation contracts", () => {
         kind: "assignment",
       });
       await db.insert(artifacts).values({
+        seq: 8,
         id: "closed-ci",
         projectId: fixture.projectId,
         taskId: fixture.taskId,

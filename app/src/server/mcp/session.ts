@@ -563,15 +563,12 @@ export class McpSessionError extends Error {
   }
 }
 
-export async function loadAgentRoleName(db: AppDb, roleId: string): Promise<string> {
-  const rows = await db
-    .select({ name: roles.name, deletedAt: roles.deletedAt })
+/** The role description an agent tool shows as context next to a wire name. */
+export async function loadAgentRoleDescription(db: AppDb, roleId: string): Promise<string> {
+  const [row] = await db
+    .select({ description: roles.description })
     .from(roles)
     .where(eq(roles.id, roleId))
     .limit(1);
-  const r = rows[0];
-  if (!r) {
-    return "role";
-  }
-  return r.deletedAt != null ? `${r.name} (archived)` : r.name;
+  return row?.description ?? "";
 }

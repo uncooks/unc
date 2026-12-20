@@ -121,7 +121,6 @@ describe("shared comment surface", () => {
       return createElement(CommentBar, {
         verb: "request-changes",
         surfaceNote: createElement(SurfaceNoteField, note.fieldProps),
-        hint: "Select text to comment.",
         decisions: createElement("button", null, "Accept"),
         action: { onClick: note.runPrimary },
         disabledReason: note.disabledReason,
@@ -131,7 +130,6 @@ describe("shared comment surface", () => {
     expect(html).toContain("comment-bar--tray");
     expect(html.indexOf("textarea")).toBeLessThan(html.indexOf("Request changes"));
     expect(html.indexOf("Request changes")).toBeLessThan(html.indexOf(">Accept<"));
-    expect(html).toContain("Select text to comment.");
     const reasonId = /class="comment-bar-reason" id="([^"]+)"/.exec(html)?.[1];
     expect(reasonId).toBeTruthy();
     expect(html).toContain(`aria-describedby="${reasonId}"`);

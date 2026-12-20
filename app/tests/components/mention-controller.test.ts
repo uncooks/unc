@@ -323,6 +323,34 @@ describe("mention-popover", () => {
         url: "file://src/a.ts",
       });
     });
+
+    it("inserts the wire name a role row addresses, keeping the role name as its label", () => {
+      const texts = (input: Parameters<typeof buildMentionSections>[0]) =>
+        Object.fromEntries(
+          buildMentionSections(input).flatMap((section) =>
+            section.rows.map((row) => [row.key, { label: row.label, text: row.text }]),
+          ),
+        );
+      expect(
+        texts({
+          roles: [
+            { id: "lead", name: "Lead", coordinatesWorkflow: true },
+            { id: "docs", name: "Tech Docs" },
+          ],
+          now: new Date(0),
+        }),
+      ).toEqual({
+        "role:lead": { label: "Lead", text: "@coordinator" },
+        "role:docs": { label: "Tech Docs", text: "@tech_docs" },
+      });
+      const join = { joinRoles: [{ id: "docs", name: "Docs" }], now: new Date(0) };
+      expect(texts({ ...join, taskWires: ["coordinator", "dev"] })["join:docs"]?.text).toBe(
+        "@docs",
+      );
+      expect(texts({ ...join, taskWires: ["coordinator", "docs"] })["join:docs"]?.text).toBe(
+        "@docs_2",
+      );
+    });
   });
 });
 

@@ -189,7 +189,7 @@ export function ArtifactDialog({
       : null
     : (metadata.data ?? null);
   const artifactRef =
-    !isUpload && artifactMetadata.data && artifactMetadata.data.seq !== null
+    !isUpload && artifactMetadata.data
       ? formatArtifactRef(artifactMetadata.data.projectSlug, artifactMetadata.data.seq)
       : null;
   // Every inline viewer benefits from extra room except an audio player, which
@@ -263,8 +263,7 @@ export function ArtifactDialog({
   };
 
   // Unresolved until the viewer metadata names the artifact: the requested
-  // href stands in. An upload, or an artifact without a sequence number, has
-  // no ref at all.
+  // href stands in. An upload has no ref at all.
   const identity: string | null | undefined =
     artifactRef ?? (isUpload || artifactMetadata.data ? null : undefined);
   const seqFact =

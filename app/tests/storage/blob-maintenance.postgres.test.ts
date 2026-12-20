@@ -1461,6 +1461,7 @@ describePostgres("storage maintenance on independent PostgreSQL sessions", () =>
         mimeType: "text/plain",
       });
       await tx.insert(artifacts).values({
+        seq: 1,
         id: artifactId,
         taskId,
         projectId: fixture.projectId,

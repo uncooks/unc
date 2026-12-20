@@ -70,6 +70,18 @@ async function scaffoldGoal(
 ): Promise<{ s: ScaffoldResult; session: ReturnType<typeof buildMcpSession> }> {
   const s = await scaffoldTask(db, { withWorker: false, coordinatorState: "working" });
   await updateTaskPolicy(db, s.taskId, { kind: "goal" });
+  // The worker `add_worker` names: shut down, so it holds no live slot.
+  await db.insert(agents).values({
+    taskId: s.taskId,
+    roleId: s.workerRoleId,
+    state: "idle",
+    agentConfig: { type: "claude", model: "sonnet", effort: "medium" },
+    worktreePath: "/worker",
+    branchName: "b_worker",
+    wireName: "worker",
+    instanceIndex: 1,
+    shutdownRequestedAt: new Date(),
+  });
   if (opts?.extraLive) await insertLiveWorkers(db, s, opts.extraLive);
   const session = buildMcpSession(s, "coordinator", {
     isGoalie: true,
@@ -85,7 +97,11 @@ describe("mcpAddWorker — goalie live-agent budget", () => {
     try {
       // Goalie + 2 live validators = 3 live; +1 = 4, exactly the budget.
       const { session } = await scaffoldGoal(db, { extraLive: 2 });
-      const result = await mcpAddWorker(db, session, { role: "dev", n: 1, assignments: ["a"] });
+      const result = await mcpAddWorker(db, session, {
+        agent_id: "worker",
+        n: 1,
+        assignments: ["a"],
+      });
       expect(result.workers).toHaveLength(1);
       expect(result.workers[0]?.status).toBe("spawned");
 
@@ -110,7 +126,7 @@ describe("mcpAddWorker — goalie live-agent budget", () => {
 
       // Now 4 reserved; a 4th validator would make 5 > 4 → reject.
       await expect(
-        mcpAddWorker(db, session, { role: "dev", n: 1, assignments: ["b"] }),
+        mcpAddWorker(db, session, { agent_id: "worker", n: 1, assignments: ["b"] }),
       ).rejects.toThrow(/goal concurrency cap/);
     } finally {
       await destroyTestDatabase(pglite);
@@ -122,7 +138,7 @@ describe("mcpAddWorker — goalie live-agent budget", () => {
     try {
       const { session } = await scaffoldGoal(db, { extraLive: 3 });
       await expect(
-        mcpAddWorker(db, session, { role: "dev", n: 1, assignments: ["a"] }),
+        mcpAddWorker(db, session, { agent_id: "worker", n: 1, assignments: ["a"] }),
       ).rejects.toThrow(formatGoalAgentCapRefusal({ live: 4, requested: 1, cap: 4 }));
     } finally {
       await destroyTestDatabase(pglite);
@@ -133,7 +149,11 @@ describe("mcpAddWorker — goalie live-agent budget", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { session } = await scaffoldGoal(db, { extraLive: 2 });
-      const first = await mcpAddWorker(db, session, { role: "dev", n: 1, assignments: ["a"] });
+      const first = await mcpAddWorker(db, session, {
+        agent_id: "worker",
+        n: 1,
+        assignments: ["a"],
+      });
       expect(first.workers[0]?.status).toBe("spawned");
 
       // A spawn owner that failed for good (or converged) no longer reserves
@@ -143,7 +163,11 @@ describe("mcpAddWorker — goalie live-agent budget", () => {
         .set({ state: "dead" })
         .where(eq(taskEffects.effectKind, "agent_spawn_request"));
 
-      const second = await mcpAddWorker(db, session, { role: "dev", n: 1, assignments: ["b"] });
+      const second = await mcpAddWorker(db, session, {
+        agent_id: "worker",
+        n: 1,
+        assignments: ["b"],
+      });
       expect(second.workers).toEqual([
         { agent_id: expect.stringMatching(/^dev_\d+$/u) as string, status: "spawned" },
       ]);
@@ -151,7 +175,7 @@ describe("mcpAddWorker — goalie live-agent budget", () => {
       const workers = await db.select().from(agents).where(eq(agents.taskId, session.taskId));
       expect(workers.filter((agent) => agent.wireName.startsWith("dev"))).toHaveLength(2);
       await expect(
-        mcpAddWorker(db, session, { role: "dev", n: 1, assignments: ["c"] }),
+        mcpAddWorker(db, session, { agent_id: "worker", n: 1, assignments: ["c"] }),
       ).rejects.toThrow(/goal concurrency cap/);
     } finally {
       await destroyTestDatabase(pglite);
@@ -164,7 +188,7 @@ describe("mcpAddWorker — goalie live-agent budget", () => {
       // Solo goalie (1 live) + 4 requested = 5 > 4 → reject, no partial spawn.
       const { session } = await scaffoldGoal(db);
       await expect(
-        mcpAddWorker(db, session, { role: "dev", n: 4, assignments: ["a", "b", "c", "d"] }),
+        mcpAddWorker(db, session, { agent_id: "worker", n: 4, assignments: ["a", "b", "c", "d"] }),
       ).rejects.toThrow(/goal concurrency cap/);
       const rows = await db.select().from(agents);
       expect(rows.filter((a) => a.wireName.startsWith("dev"))).toHaveLength(0);
@@ -178,7 +202,11 @@ describe("mcpAddWorker — goalie live-agent budget", () => {
     try {
       // goal rejected this outright.
       const { session } = await scaffoldGoal(db, { extraLive: 1 });
-      const result = await mcpAddWorker(db, session, { role: "dev", n: 1, assignments: ["a"] });
+      const result = await mcpAddWorker(db, session, {
+        agent_id: "worker",
+        n: 1,
+        assignments: ["a"],
+      });
       expect(result.workers[0]?.status).toBe("spawned");
     } finally {
       await destroyTestDatabase(pglite);
@@ -190,7 +218,7 @@ describe("mcpAddWorker — goalie live-agent budget", () => {
     try {
       const { session } = await scaffoldGoal(db, { extraLive: 3 });
       await expect(
-        mcpAddWorker(db, session, { role: "dev", n: 1, assignments: ["a"] }),
+        mcpAddWorker(db, session, { agent_id: "worker", n: 1, assignments: ["a"] }),
       ).rejects.toThrow(/goal concurrency cap/);
     } finally {
       await destroyTestDatabase(pglite);
@@ -202,7 +230,7 @@ describe("mcpAddWorker — goalie live-agent budget", () => {
     try {
       const { session } = await scaffoldGoal(db, { extraLive: 3 });
       await expect(
-        mcpAddWorker(db, session, { role: "dev", n: 1, assignments: ["a"] }),
+        mcpAddWorker(db, session, { agent_id: "worker", n: 1, assignments: ["a"] }),
       ).rejects.toThrow(/goal concurrency cap/);
     } finally {
       await destroyTestDatabase(pglite);
@@ -219,7 +247,11 @@ describe("mcpAddWorker — goalie live-agent budget", () => {
       const { s, session } = await scaffoldGoal(db, { extraLive: 2 });
       await insertLiveWorkers(db, s, 1, { shutdownRequested: true, prefix: "stopping" });
 
-      const result = await mcpAddWorker(db, session, { role: "dev", n: 1, assignments: ["a"] });
+      const result = await mcpAddWorker(db, session, {
+        agent_id: "worker",
+        n: 1,
+        assignments: ["a"],
+      });
       expect(result.workers[0]?.status).toBe("spawned");
     } finally {
       await destroyTestDatabase(pglite);
@@ -236,7 +268,11 @@ describe("mcpAddWorker — goalie live-agent budget", () => {
         .set({ workerAgentOverrides: { [s.workerRoleId]: goalOverride } })
         .where(eq(tasks.id, s.taskId));
 
-      const result = await mcpAddWorker(db, session, { role: "dev", n: 1, assignments: ["a"] });
+      const result = await mcpAddWorker(db, session, {
+        agent_id: "worker",
+        n: 1,
+        assignments: ["a"],
+      });
       expect(result.workers).toHaveLength(1);
       const rows = await db.select().from(agents);
       const added = rows.filter((a) => a.wireName.startsWith("dev"));
@@ -262,7 +298,7 @@ describe("mcpAddWorker — goalie live-agent budget", () => {
       const session = buildMcpSession(s, "coordinator", { isGoalie: false });
 
       const result = await mcpAddWorker(db, session, {
-        role: "dev",
+        agent_id: "worker",
         n: 2,
         assignments: ["a", "b"],
       });

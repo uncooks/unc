@@ -463,16 +463,17 @@ export function formatQuestionDispositionFollowup(
 export interface ColleagueJoinedNoticeInput {
   userWire: string;
   agentWire: string;
-  roleName: string;
+  /** The role's selector in `request_validation`, named only for a goal validator. */
+  roleSlug: string;
   roleDescription: string;
   /** A validator joined a goal: the goalie names its role in `request_validation`. */
   goalValidator: boolean;
 }
 
 export function formatColleagueJoinedNotice(input: ColleagueJoinedNoticeInput): string {
-  const who = `@${input.agentWire} (${input.roleName}: ${input.roleDescription})`;
+  const who = `@${input.agentWire} (${input.roleDescription})`;
   if (input.goalValidator) {
-    return `${input.userWire} added validator ${who} to this goal. Its role is now eligible in \`request_validation\` for child reviews.`;
+    return `${input.userWire} added validator ${who} to this goal. Its role \`${input.roleSlug}\` is now eligible in \`request_validation\` for child reviews.`;
   }
   return `${input.userWire} added ${who} to this task. Start delegating work that fits its role. It is idle until it gets work. Use \`assign\` or \`ask_agent\` with agent_id \`${input.agentWire}\` when the work fits its role.`;
 }
@@ -490,7 +491,7 @@ export interface UserMentionNoticeInput {
   userWire: string;
   /** The user's message, mentions included. */
   text: string;
-  joined: readonly { wire: string; roleName: string }[];
+  joined: readonly { wire: string }[];
   assignments: readonly { wire: string; seq: number }[];
   validations: readonly { wire: string; kind: "plan" | "result" }[];
   warnings: readonly string[];
@@ -512,7 +513,7 @@ export function formatUserMentionNotice(input: UserMentionNoticeInput): string {
   ];
   lines.push("Message:", input.text, "");
   for (const joined of input.joined) {
-    lines.push(`- joined: @${joined.wire} (${joined.roleName})`);
+    lines.push(`- joined: @${joined.wire}`);
   }
   for (const assignment of input.assignments) {
     lines.push(

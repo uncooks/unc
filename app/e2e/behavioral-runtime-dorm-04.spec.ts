@@ -131,7 +131,7 @@ test("DORM-04 Retained web conversation", async ({ page }, testInfo) => {
         "coordinator",
         script()
           .turn(responds("The first conversation message is answered."))
-          .on(DELEGATE, addsWorker({ role: "worker", assignments: [ASSIGNMENT] }))
+          .on(DELEGATE, addsWorker({ agentId: "worker", assignments: [ASSIGNMENT] }))
           .on(/\[assignment #\d+ finished\]/, responds("The worker's answer is noted."))
           .on(LONG_IDLE, responds("The idle worker reminder is noted."))
           .on(new RegExp(wakeMarker), responds("The waking conversation message is answered."))

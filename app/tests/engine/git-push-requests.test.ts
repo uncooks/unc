@@ -2502,6 +2502,7 @@ describe("terminal push preparation", () => {
         validationEffort: "off",
       });
       await db.insert(artifacts).values({
+        seq: 1,
         id: newWireCommandId(),
         taskId: s.taskId,
         projectId: s.projectId,

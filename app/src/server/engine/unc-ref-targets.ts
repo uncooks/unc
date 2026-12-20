@@ -318,23 +318,12 @@ async function resolveArtifact(
       id: artifacts.id,
       type: artifacts.type,
       title: artifacts.title,
-      refData: artifacts.refData,
+      seq: artifacts.seq,
     })
     .from(artifacts)
     .where(and(eq(artifacts.projectId, projectId), eq(artifacts.seq, ref.artifactSequence)))
     .limit(1);
-  if (!row) return null;
-  // `artifacts.seq` is nullable in the schema; the ref carries the one that
-  // found this row, so the target echoes that rather than re-widening the type.
-  return {
-    kind: "artifact",
-    artifact: {
-      id: row.id,
-      type: row.type,
-      title: row.title,
-      seq: ref.artifactSequence,
-    },
-  };
+  return row ? { kind: "artifact", artifact: row } : null;
 }
 
 /**

@@ -106,6 +106,7 @@ describe("archived-rule-memory-prompt", () => {
           adapterType: "claude",
         }),
         buildInitialPrompt(db, {
+          wireName: "worker",
           taskId: scaffold.taskId,
           projectId: scaffold.projectId,
           executionTarget: await hostExecutionTarget(db, scaffold.projectId),
@@ -187,6 +188,7 @@ describe("memory-disabled-prompt", () => {
       try {
         const s = await scaffoldTask(db, { withWorker: false });
         const buildArgs = {
+          wireName: "worker",
           taskId: s.taskId,
           projectId: s.projectId,
           roleId: s.coordinatorRoleId,
@@ -235,6 +237,7 @@ describe("memory-disabled-prompt", () => {
         const s = await scaffoldTask(db, { withWorker: false });
         await updateTaskPolicy(db, s.taskId, { kind: "goal" });
         const buildArgs = {
+          wireName: "worker",
           taskId: s.taskId,
           projectId: s.projectId,
           roleId: s.coordinatorRoleId,
@@ -268,6 +271,7 @@ describe("memory-disabled-prompt", () => {
         const s = await scaffoldTask(db, { withWorker: false });
         await updateTaskPolicy(db, s.taskId, { kind: "collab" });
         const buildArgs = {
+          wireName: "worker",
           taskId: s.taskId,
           projectId: s.projectId,
           roleId: s.coordinatorRoleId,
@@ -291,6 +295,7 @@ describe("memory-disabled-prompt", () => {
       try {
         const s = await scaffoldTask(db);
         const buildArgs = {
+          wireName: "worker",
           taskId: s.taskId,
           projectId: s.projectId,
           roleId: s.workerRoleId,
@@ -319,6 +324,7 @@ describe("memory-disabled-prompt", () => {
         const s = await scaffoldTask(db);
         await db.update(roles).set({ isValidator: true }).where(eq(roles.id, s.workerRoleId));
         const buildArgs = {
+          wireName: "worker",
           taskId: s.taskId,
           projectId: s.projectId,
           roleId: s.workerRoleId,
@@ -391,6 +397,7 @@ describe("memory-disabled-prompt", () => {
         await linkMemoryEnabledProject(db, s, "linked-on");
         await setMemoryEnabled(db, s.projectId, false);
         const off = await buildInitialPrompt(db, {
+          wireName: "worker",
           taskId: s.taskId,
           projectId: s.projectId,
           roleId: s.workerRoleId,
@@ -459,6 +466,7 @@ describe("memory-disabled-prompt", () => {
         const s = await scaffoldTask(db);
         await linkMemoryEnabledProject(db, s, "linked-on");
         const on = await buildInitialPrompt(db, {
+          wireName: "worker",
           taskId: s.taskId,
           projectId: s.projectId,
           roleId: s.workerRoleId,
@@ -524,6 +532,7 @@ describe("memory-disabled-prompt", () => {
           executionTarget: await hostExecutionTarget(db, s.projectId),
         });
         const worker = await buildInitialPrompt(db, {
+          wireName: "worker",
           taskId: s.taskId,
           projectId: s.projectId,
           roleId: s.workerRoleId,
@@ -552,6 +561,7 @@ describe("memory-disabled-prompt", () => {
           executionTarget: await hostExecutionTarget(db, s.projectId),
         };
         const workerArgs = {
+          wireName: "worker",
           taskId: s.taskId,
           projectId: s.projectId,
           roleId: s.workerRoleId,
@@ -994,6 +1004,7 @@ describe("validator-memory-audience", () => {
         await preCreateWorkflowAgents(db, taskId);
 
         const validatorPrompt = await buildInitialPrompt(db, {
+          wireName: "validator",
           taskId,
           projectId,
           roleId: validatorRoleId,
@@ -1005,6 +1016,7 @@ describe("validator-memory-audience", () => {
         expect(validatorPrompt).not.toContain("MANAGER_ONLY_CONTENT");
 
         const workerPrompt = await buildInitialPrompt(db, {
+          wireName: "worker",
           taskId,
           projectId,
           roleId: workerRoleId,
@@ -1111,6 +1123,7 @@ describe("memory guide id", () => {
       expect(coordinator).toContain("Read the **Memory** entry with `mem get 101` before saving");
 
       const worker = await buildInitialPrompt(db, {
+        wireName: "worker",
         ...args(s.workerRoleId),
         executionTarget: await hostExecutionTarget(db, s.projectId),
       });
@@ -1118,6 +1131,7 @@ describe("memory guide id", () => {
 
       await db.update(roles).set({ isValidator: true }).where(eq(roles.id, s.workerRoleId));
       const validator = await buildInitialPrompt(db, {
+        wireName: "worker",
         ...args(s.workerRoleId),
         executionTarget: await hostExecutionTarget(db, s.projectId),
       });

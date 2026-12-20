@@ -1,3 +1,4 @@
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { pinConvertedTask } from "../helpers/converted-task";
 import { resolveResultPolicy } from "@/server/engine/results/policy";
 import { seedTaskOwners } from "../helpers/fixtures";
@@ -271,6 +272,7 @@ async function seedCommit(
   sha = COMMIT_SHA,
 ): Promise<void> {
   await db.insert(artifacts).values({
+    seq: 2,
     id: ulid(),
     taskId,
     agentId,
@@ -542,6 +544,7 @@ describe("maybeFireUnsubmittedResultNudge — ordinary task", () => {
           });
         }
         await db.insert(artifacts).values({
+          ...(await allocateProjectArtifactSerial(db, s.taskId)),
           id: ulid(),
           taskId: s.taskId,
           agentId: coord.id,
@@ -604,6 +607,7 @@ describe("maybeFireUnsubmittedResultNudge — ordinary task", () => {
         COMMIT_SHA,
       );
       await db.insert(artifacts).values({
+        seq: 3,
         id: ulid(),
         taskId: s.taskId,
         agentId: coord.id,
@@ -647,6 +651,7 @@ describe("maybeFireUnsubmittedResultNudge — ordinary task", () => {
         "b".repeat(40),
       );
       await db.insert(artifacts).values({
+        seq: 4,
         id: ulid(),
         taskId: s.taskId,
         agentId: coord.id,
@@ -775,6 +780,7 @@ describe("maybeFireUnsubmittedResultNudge — ordinary task", () => {
     try {
       const { s, coord } = await scaffoldIdleCoordinator(db);
       await db.insert(artifacts).values({
+        seq: 5,
         id: ulid(),
         taskId: s.taskId,
         agentId: coord.id,

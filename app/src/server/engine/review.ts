@@ -3220,6 +3220,7 @@ async function reopenConversationalTaskForAgentInOutboxBoundary(
           adapterType: agent.agentConfig.type,
           model: agent.agentConfig.model,
           executionTarget,
+          wireName: agent.wireName,
         });
     } else {
       jwtRole = "coordinator";

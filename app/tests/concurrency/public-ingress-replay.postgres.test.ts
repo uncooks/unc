@@ -400,6 +400,7 @@ describePostgres("public ingress row replay", () => {
       );
     }
     await seed.db.insert(artifacts).values({
+      seq: 1,
       id: ulid(),
       taskId: fixture.taskId,
       agentId: fixture.coordinator.id,

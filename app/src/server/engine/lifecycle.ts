@@ -213,7 +213,7 @@ import {
 } from "@/server/engine/model-compaction-policy";
 import { EmittedSystemInputs } from "@/server/engine/pending-input-insert";
 import { cleanWorkspaceForStoppedAgent } from "@/server/engine/workspace-clean";
-import { formatUserWire } from "@/server/ids/wire";
+import { formatUserWire, roleSlug } from "@/server/ids/wire";
 import { formatTaskSessionClaim } from "@/server/mcp/session-claim";
 import {
   sendRuntimeCommand,
@@ -674,21 +674,21 @@ function applyManagerSpans(template: string, managerTask: boolean): string {
     : template.replace(/\[MANAGER\][\s\S]*?\[\/MANAGER\]/g, "").replace(/\[\/?NOT_MANAGER\]/g, "");
 }
 
-function formatRole(r: { name: string; description: string }): string {
-  return `@${r.name} (${r.description})`;
+/** How prompts address an agent: its wire name, never a role name. */
+function formatAgentRef(wireName: string): string {
+  return `@${wireName}`;
 }
 
-function formatRoleRef(r: { name: string }): string {
-  return `@${r.name}`;
+/** An agent reference with its role description as context. */
+function formatAgent(wireName: string, description: string): string {
+  return `${formatAgentRef(wireName)} (${description})`;
 }
 
-/** The task's agents, one `- [wire] @Role (description)` line each; empty without agents. */
+/** The task's agents, one `- @wire (description)` line each; empty without agents. */
 export function formatAgentRoster(
-  rows: readonly { wireName: string; role: string; description: string }[],
+  rows: readonly { wireName: string; description: string }[],
 ): string {
-  return rows
-    .map((a) => `- [${a.wireName}] ${formatRole({ name: a.role, description: a.description })}`)
-    .join("\n");
+  return rows.map((a) => `- ${formatAgent(a.wireName, a.description)}`).join("\n");
 }
 
 /** A coordinator's colleagues: the task's agents other than the coordinator itself. */
@@ -858,7 +858,7 @@ export interface CoordinatorWorkflowPreparation {
 
 interface CoordinatorPromptRoster {
   workerRoles: { name: string; description: string }[];
-  agents: { wireName: string; branchName: string | null; role: string; description: string }[];
+  agents: { wireName: string; branchName: string | null; description: string }[];
 }
 
 /** Scalar DB-only prompt configuration; every relation is task/workflow scoped. */
@@ -876,7 +876,7 @@ export function coordinatorPromptRosterSql(
           WHERE membership.workflow_id = ${workflowId} AND membership.role_id = prompt_role.id)),
     'agents', (SELECT coalesce(jsonb_agg(jsonb_build_object(
       'wireName', prompt_agent.wire_name, 'branchName', prompt_agent.branch_name,
-      'role', agent_role.name, 'description', agent_role.description)), '[]'::jsonb)
+      'description', agent_role.description)), '[]'::jsonb)
       FROM agents prompt_agent JOIN roles agent_role ON agent_role.id = prompt_agent.role_id
       WHERE prompt_agent.task_id = ${taskId}))`;
 }
@@ -1022,7 +1022,7 @@ async function buildSharedContext(
   coordinatorBranchName: string | null;
   task: typeof tasks.$inferSelect | undefined;
   agentList: string;
-  agentRows: { wireName: string; role: string; description: string }[];
+  agentRows: { wireName: string; description: string }[];
   executionReadOnly: boolean;
   workspaceMode: WorkspaceMode;
   memoryEnabled: boolean;
@@ -1036,7 +1036,6 @@ async function buildSharedContext(
       .select({
         wireName: agents.wireName,
         branchName: agents.branchName,
-        role: roles.name,
         description: roles.description,
       })
       .from(agents)
@@ -1246,7 +1245,7 @@ export interface CoordinatorPromptInput extends PromptContextInput {
   delegationStyle: WorkflowDelegationStyle;
   deliveryCode: "required" | "not_required";
   stagesMemory: boolean;
-  coordinatorRole: { name: string; description: string };
+  coordinatorRole: { description: string };
   coordinatorBranch: string;
   baseBranch: string | null;
   workerRoles: readonly { name: string; description: string }[];
@@ -1309,8 +1308,8 @@ function cliMemoryParts(
 /** Raw placeholder values of a coordinator template, before nested substitution. */
 export function coordinatorTemplateVars(input: CoordinatorPromptInput): TemplateVars {
   return {
-    ...sharedTemplateVars(input, input.coordinatorRole),
-    ROLE: formatRole(input.coordinatorRole),
+    ...sharedTemplateVars(input),
+    ROLE: formatAgent(COORDINATOR_WIRE_NAME, input.coordinatorRole.description),
     DELIVERABLE_GUIDANCE: input.startsDirect
       ? DELIVERABLE_GUIDANCE.direct
       : input.deliveryCode === "not_required"
@@ -1322,15 +1321,14 @@ export function coordinatorTemplateVars(input: CoordinatorPromptInput): Template
 /** Raw placeholder values of a worker or validator template, before nested substitution. */
 export function agentTemplateVars(input: AgentPromptInput): TemplateVars {
   return {
-    ...sharedTemplateVars(input, input.coordinatorRole),
-    ROLE: formatRole(input.role),
+    ...sharedTemplateVars(input),
+    ROLE: formatAgent(input.wireName, input.role.description),
     DELIVERABLE_GUIDANCE: "",
   };
 }
 
 function sharedTemplateVars(
   input: PromptContextInput,
-  coordinatorRole: { name: string },
 ): Omit<TemplateVars, "ROLE" | "DELIVERABLE_GUIDANCE"> {
   const workspace = workspacePromptVars(input.workspaceMode);
   return {
@@ -1338,7 +1336,7 @@ function sharedTemplateVars(
     WORKSPACE_COMPLETION: workspace.workspaceCompletion,
     COLLAB_CONTRACT: workspace.collabContract,
     COLLAB_HANDOFF: workspace.collabHandoff,
-    COORDINATOR: formatRoleRef(coordinatorRole),
+    COORDINATOR: formatAgentRef(COORDINATOR_WIRE_NAME),
     COLLEAGUES: input.roster,
     SUBAGENT_GUIDANCE: subagentToolGuidance(input.adapterType),
     MEM_EDIT_LOOP: MEMORY_EDIT_LOOP,
@@ -1408,8 +1406,10 @@ export function coordinatorPromptParts(
           ? [
               "## Colleagues",
               "",
-              "Worker roles on this task (`list_agents` for their live agent ids, then `ask_agent` to reach one or `assign` to give it work):",
-              ...input.workerRoles.map((role) => `- ${formatRole(role)}`),
+              "Worker agents on this task (`list_agents` for their live state, then `ask_agent` to reach one or `assign` to give it work):",
+              ...input.workerRoles.map(
+                (role) => `- ${formatAgent(roleSlug(role.name), role.description)}`,
+              ),
             ].join("\n")
           : "",
     },
@@ -1478,8 +1478,9 @@ export function coordinatorPromptParts(
 
 export interface AgentPromptInput extends PromptContextInput {
   isValidator: boolean;
-  role: { name: string; description: string };
-  coordinatorRole: { name: string; description: string };
+  /** The agent's own wire name, which `[ROLE]` renders. */
+  wireName: string;
+  role: { description: string };
 }
 
 export type AgentPromptPartId =
@@ -1725,6 +1726,8 @@ export async function buildInitialPrompt(
      */
     executionTarget: AgentExecutionTarget;
     model?: string;
+    /** The agent's own wire name, which its prompt addresses it by. */
+    wireName: string;
   },
 ): Promise<string> {
   const roleRows = await db.select().from(roles).where(eq(roles.id, opts.roleId)).limit(1);
@@ -1755,15 +1758,14 @@ export async function buildInitialPrompt(
     audience,
     model: opts.model ?? "",
   });
-  const wfCtx = await loadWorkflowContext(db, opts.taskId);
-  if (!wfCtx) throw new McpToolError("task has no workflow");
+  if (!(await loadWorkflowContext(db, opts.taskId))) throw new McpToolError("task has no workflow");
 
   return joinPromptParts(
     agentPromptParts({
       isValidator: thisRole.isValidator,
       memoryEnabled,
+      wireName: opts.wireName,
       role: thisRole,
-      coordinatorRole: wfCtx.coordinatorRole,
       roster: agentList,
       adapterType: opts.adapterType,
       workspaceMode,
@@ -2805,6 +2807,7 @@ export async function dispatchForkAgentSpawn(
       adapterType: fork.agentConfig.type,
       model: fork.agentConfig.model,
       executionTarget,
+      wireName: fork.wireName,
     });
 
     let renew;
@@ -5425,6 +5428,7 @@ export async function respawnAgent(
           adapterType: agent.agentConfig.type,
           model: agent.agentConfig.model,
           executionTarget,
+          wireName: agent.wireName,
         });
       // First activation of a pre-created worker: generate the branch name.
       if (!branchName && !executionTarget.snapshot.readOnly) {

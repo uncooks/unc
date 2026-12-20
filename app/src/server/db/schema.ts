@@ -5928,11 +5928,8 @@ export const artifacts = pgTable(
     agentId: integer("agent_id").references(() => agents.id, { onDelete: "set null" }),
     type: text("type").$type<ArtifactType>().notNull(),
     title: text("title").notNull().default(""),
-    /**
-     * Project-local monotonic sequence used by the canonical artifact ref.
-     * Every insert allocates it, although the column is still nullable.
-     */
-    seq: integer("seq"),
+    /** Project-local monotonic sequence used by the canonical artifact ref. */
+    seq: integer("seq").notNull(),
     refData: jsonb("ref_data").$type<ArtifactRefData>().notNull(),
     blobId: uuid("blob_id").references(() => fileBlobs.id, { onDelete: "restrict" }),
     prNumber: integer("pr_number"),
@@ -5982,7 +5979,7 @@ export const artifacts = pgTable(
     unique("artifacts_project_task_id_uidx").on(t.projectId, t.taskId, t.id),
     uniqueIndex("artifacts_project_seq_uidx")
       .on(t.projectId, t.seq)
-      .where(sql`${t.projectId} IS NOT NULL AND ${t.seq} IS NOT NULL`),
+      .where(sql`${t.projectId} IS NOT NULL`),
     index("artifacts_task_running_ci_idx").on(t.taskId, t.id)
       .where(sql`${t.type} = 'pr' AND jsonb_path_exists(
         ${t.refData},

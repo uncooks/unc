@@ -1,3 +1,4 @@
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { directoryRouter } from "@/server/trpc/routers/directory";
 import { instanceSettings } from "@/server/db/schema";
 import { fakeStoredGithubApp } from "../helpers/fake-github-app";
@@ -1268,10 +1269,10 @@ describePostgres("remote webhook transport", () => {
               receipt: { scope: "project", scopeId: owner.target.projectId },
               beforeLifecycleEvent: async (ownerTx) => {
                 await ownerTx.insert(artifacts).values({
+                  ...(await allocateProjectArtifactSerial(ownerTx, id)),
                   id: randomUUID(),
                   taskId: id,
                   type: "pr",
-                  projectId: owner.target.projectId,
                   prNumber: mr,
                   prUrl: row.target.repoUrl + "/-/merge_requests/" + mr,
                   refData: {
@@ -1387,8 +1388,13 @@ describePostgres("remote webhook transport", () => {
             [size, original],
           );
           await first.query(
-            `insert into artifacts(id,task_id,project_id,type,pr_number,pr_url,ref_data)
-           select 'hist-'||n,'hist-'||n,project_id,type,pr_number,pr_url,ref_data from artifacts cross join generate_series(1,$1::int)n where task_id=$2`,
+            `with reserved as (
+             update project_artifact_serials set value=value+$1::int
+             where project_id=(select project_id from artifacts where task_id=$2)
+             returning project_id,value
+           )
+           insert into artifacts(id,task_id,project_id,seq,type,pr_number,pr_url,ref_data)
+           select 'hist-'||n,'hist-'||n,project_id,value-n+1,type,pr_number,pr_url,ref_data from artifacts join reserved using(project_id) cross join generate_series(1,$1::int)n where task_id=$2`,
             [size, original],
           );
           await first.query(
@@ -3900,6 +3906,7 @@ describePostgres("remote webhook transport", () => {
             .returning();
       const agentId = must(agent, "B coordinator").id;
       await ownerTx.insert(artifacts).values({
+        ...(await allocateProjectArtifactSerial(ownerTx, taskId)),
         id: artifactId,
         taskId,
         agentId,

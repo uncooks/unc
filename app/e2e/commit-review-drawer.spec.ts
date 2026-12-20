@@ -1062,19 +1062,23 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
           }),
         lines,
       );
-    const check = (rows: Awaited<ReturnType<typeof placement>>) => {
-      for (const row of rows) {
-        expect(Math.abs(row.offset)).toBeLessThanOrEqual(1);
-        expect(row.covers).toBe(true);
-        expect(row.inCell).toBe(true);
-        expect(row.size).toBe(18);
-        // No pin lane: old and new numbers get the same column.
-        expect(row.gutterSpread).toBeLessThanOrEqual(0.5);
-      }
-      const rights = rows.map((row) => row.right);
-      expect(Math.max(...rights) - Math.min(...rights)).toBeLessThanOrEqual(0.5);
-    };
-    check(await placement([10, 11]));
+    // The rail re-measures its pins on the next animation frame after the
+    // rows move, so placement is asserted once that frame has landed.
+    const check = (lines: number[]) =>
+      expect(async () => {
+        const rows = await placement(lines);
+        for (const row of rows) {
+          expect(Math.abs(row.offset)).toBeLessThanOrEqual(1);
+          expect(row.covers).toBe(true);
+          expect(row.inCell).toBe(true);
+          expect(row.size).toBe(18);
+          // No pin lane: old and new numbers get the same column.
+          expect(row.gutterSpread).toBeLessThanOrEqual(0.5);
+        }
+        const rights = rows.map((row) => row.right);
+        expect(Math.max(...rights) - Math.min(...rights)).toBeLessThanOrEqual(0.5);
+      }).toPass({ timeout: 10_000 });
+    await check([10, 11]);
 
     // A one-digit number's badge shares the two-digit numbers' right edge.
     // Load the old file and expand the context above the hunk (lines 1-9).
@@ -1085,13 +1089,13 @@ test.describe("Commit drawer — manifest, review surface, comments", () => {
     await save.click();
     await expect(editor).toHaveCount(0);
     await expect(pins).toHaveCount(3);
-    check(await placement([9, 10, 11]));
+    await check([9, 10, 11]);
 
     // Unified covers the new number the same way.
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(page.locator(".diff-line").first().locator(".diff-code")).toHaveCount(1);
     await expect(pins).toHaveCount(3);
-    check(await placement([9, 10, 11]));
+    await check([9, 10, 11]);
 
     // Neither an old number nor a deleted row's gutter opens a comment.
     await root.locator('[data-diff-side="old"][data-diff-line="10"]').click();

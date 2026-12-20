@@ -1340,6 +1340,7 @@ describe("reviewed rested worker and the goalie notice (task #1293)", () => {
       })
       .where(eq(agents.id, s.worker.id));
     await db.insert(artifacts).values({
+      seq: 1,
       id: ulid(),
       taskId: s.taskId,
       agentId: s.worker.id,

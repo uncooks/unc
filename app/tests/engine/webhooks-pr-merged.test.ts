@@ -56,6 +56,7 @@ async function seedPrArtifact(
   forgeRepoId = "123",
 ) {
   await db.insert(artifacts).values({
+    seq: 1,
     id: ulid(),
     taskId,
     agentId,
@@ -412,6 +413,7 @@ describe("provider terminal settlement against a pinned request", () => {
         repository: { repoUrl: "https://gitlab.example/o/r", forgeRepoId: "123" },
       });
       await db.insert(artifacts).values({
+        seq: 2,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.coordinator.id,

@@ -25,6 +25,7 @@ describe("SystemInput event emission from webhooks", () => {
         // Create an artifact for a PR associated with this task
         const prNumber = 42;
         await db.insert(artifacts).values({
+          seq: 1,
           id: ulid(),
           projectId: s.projectId,
           taskId: s.taskId,
@@ -86,6 +87,7 @@ describe("SystemInput event emission from webhooks", () => {
 
         const prNumber = 43;
         await db.insert(artifacts).values({
+          seq: 2,
           id: ulid(),
           projectId: s.projectId,
           taskId: s.taskId,
@@ -146,6 +148,7 @@ describe("SystemInput event emission from webhooks", () => {
         // Create an artifact for a PR associated with this task
         const prNumber = 42;
         await db.insert(artifacts).values({
+          seq: 3,
           id: ulid(),
           projectId: s.projectId,
           taskId: s.taskId,

@@ -1,3 +1,4 @@
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { maybeNotifyGoalieOfResultAttempt } from "@/server/engine/results/review";
 import { seedVerifiedCi } from "../helpers/task-review-state";
 import { updateTaskPolicy } from "../helpers/fixtures";
@@ -466,8 +467,8 @@ describe("review-notify", () => {
       providerTargetBranch: "main",
     });
     await db.insert(artifacts).values({
+      ...(await allocateProjectArtifactSerial(db, taskId)),
       id,
-      projectId: task.projectId,
       taskId,
       agentId,
       type: "pr",

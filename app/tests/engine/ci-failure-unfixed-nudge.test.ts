@@ -276,6 +276,7 @@ async function seedAttempt(
 async function seedPr(db: TestDb, s: Scaffold, provider: Provider): Promise<string> {
   const id = ulid();
   await db.insert(artifacts).values({
+    seq: 1,
     id,
     projectId: s.projectId,
     taskId: s.taskId,

@@ -1,3 +1,6 @@
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
+import { resolveOwnedArtifactRef } from "@/server/engine/artifacts";
+import { formatArtifactRef } from "@/lib/unc-ref";
 import { withProviderEffectDispatch } from "@/server/task-state/effects/provider-dispatch";
 import * as runtimeCommands from "@/server/runtime/commands";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
@@ -253,8 +256,8 @@ describePostgres("migration runner", () => {
   async function expectFinalRepositoryModel() {
     const ledger = await journal();
     const tail = [
-      "20261220074419_retire_scalar_repository_seed_triggers",
-      "20261220074532_drop_scalar_project_git_columns",
+      "20261220201649_retire_scalar_repository_seed_triggers",
+      "20261220201653_drop_scalar_project_git_columns",
     ];
     expect(ledger.slice(-tail.length).map(({ name, hash }) => ({ name, hash }))).toEqual(
       await Promise.all(
@@ -318,13 +321,16 @@ describePostgres("migration runner", () => {
     ]);
   }
 
-  async function publishedPrefix() {
+  async function publishedPrefix(tip: "common" | "dev" = "dev") {
     const prefix = join(directory, database);
     await mkdir(prefix);
     const draftIndex = migrations.findIndex((name) => name.endsWith("_git_pat"));
     expect(draftIndex).toBeGreaterThan(0);
-    const prefixNames = migrations.slice(0, draftIndex);
-    expect(prefixNames.at(-1)).toMatch(/_task_retention_point_guard_locks$/);
+    expect(migrations.slice(draftIndex - 2, draftIndex)).toEqual([
+      "20261215134903_task_retention_point_guard_locks",
+      "20261219132528_artifact_seq_not_null",
+    ]);
+    const prefixNames = migrations.slice(0, tip === "dev" ? draftIndex : draftIndex - 1);
     for (const name of prefixNames) {
       await cp(join(MIGRATIONS, name), join(prefix, name), { recursive: true });
     }
@@ -335,8 +341,14 @@ describePostgres("migration runner", () => {
     return { prefixLedger, draftIndex };
   }
 
-  it("copies a clean published prefix once with frozen pins, routing and hook demand", async () => {
-    const { prefixLedger } = await publishedPrefix();
+  it.each(["common", "dev"] as const)(
+    "copies the %s published prefix once with artifact refs, frozen pins, routing and hook demand",
+    rehearsePublishedUpgrade,
+    180_000,
+  );
+
+  async function rehearsePublishedUpgrade(tip: "common" | "dev") {
+    const { prefixLedger } = await publishedPrefix(tip);
     const repoUrl = "https://github.com/team/legacy";
     const column = "webhook_secret_ciphertext";
     const secret = encryptAppSecret({ table: "projects", rowId: "legacy", column }, "hook-secret");
@@ -359,6 +371,9 @@ describePostgres("migration runner", () => {
       insert into tasks(id,project_id,slug,number,title,content,created_by,execution_policy,delivery_code,base_branch)
         values ('current','legacy','current',1,'current','','author','{}','required','stable'),
                ('historical','legacy','historical',2,'historical','','author','{}','required','release');
+      insert into project_artifact_serials(project_id,value) values ('legacy',7);
+      insert into artifacts(id,task_id,project_id,seq,type,ref_data)
+        values ('prior','current','legacy',7,'commit','{}');
       insert into git_push_requests(id,task_id,project_id,runtime_id,coordinator_agent_id,repo_url,git_provider,forge_repo_id,default_branch,branch,origin,timeout_seconds,deadline_at,completed_at,state,head_sha)
         select id,id,'legacy','runtime',99,'https://github.com/team/'||repo,'github',repo_id,'main','work','manual',60,now(),now(),'succeeded',repeat('a',40)
         from (values ('current','legacy','42'),('historical','old','41')) p(id,repo,repo_id);
@@ -434,6 +449,31 @@ describePostgres("migration runner", () => {
       expect(applied.slice(0, ledger.length)).toEqual(ledger);
       expect(applied.map((row) => row.name)).toEqual(migrations);
       if (pass === 1) ledger = applied;
+      const published = migrations.slice(
+        0,
+        migrations.indexOf("20261219132528_artifact_seq_not_null") + 1,
+      );
+      expect(applied.slice(0, published.length).map(({ name, hash }) => ({ name, hash }))).toEqual(
+        await Promise.all(
+          published.map(async (name) => ({
+            name,
+            hash: createHash("sha256")
+              .update(await readFile(join(MIGRATIONS, name, "migration.sql")))
+              .digest("hex"),
+          })),
+        ),
+      );
+      expect(
+        await resolveOwnedArtifactRef(db, "current", formatArtifactRef("legacy", 7)),
+      ).toMatchObject({
+        id: "prior",
+        projectId: "legacy",
+        seq: 7,
+      });
+      expect(
+        (await client.query("select value from project_artifact_serials where project_id='legacy'"))
+          .rows,
+      ).toEqual([{ value: 7 }]);
       expect(await receipts()).toEqual(history);
       expect(
         (await client.query("select project_id from project_webhook_reconciles")).rows,
@@ -613,7 +653,11 @@ describePostgres("migration runner", () => {
       "delete from account_integration_projects where project_id='legacy' and account_integration_id=(select scope_id from secrets where id='original')",
     );
     await demand([remoteSeed]);
-  }, 180_000);
+    expect(await allocateProjectArtifactSerial(db, "current")).toEqual({
+      projectId: "legacy",
+      seq: 8,
+    });
+  }
 
   it.each([
     "empty",

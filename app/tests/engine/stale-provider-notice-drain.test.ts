@@ -55,6 +55,7 @@ async function dormantCoordinatorTask(db: TestDb) {
     repository: { repoUrl: "https://github.com/o/r", forgeRepoId: "7" },
   });
   await db.insert(artifacts).values({
+    seq: 1,
     id: ulid(),
     projectId: seeded.projectId,
     taskId: seeded.taskId,
@@ -133,6 +134,7 @@ async function recordCoordinatorPush(
   input: { taskId: string; agentId: number; sha: string; after: Date },
 ) {
   await db.insert(artifacts).values({
+    seq: 2,
     id: ulid(),
     taskId: input.taskId,
     agentId: input.agentId,

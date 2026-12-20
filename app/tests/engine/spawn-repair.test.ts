@@ -1,3 +1,4 @@
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { restoreRuntimeRelayError } from "@/server/replica/runtime";
 import { CommandAckLostError } from "@/server/runtime/command-errors";
 import { parkOrdinary, queuedWake } from "../helpers/parked-execution";
@@ -1210,10 +1211,10 @@ describe("legacy parked resume", () => {
           }
           if (mode.startsWith("pr-") || mode === "no-id")
             await db.insert(artifacts).values({
+              ...(await allocateProjectArtifactSerial(db, f.taskId)),
               id: ulid(),
               type: "pr",
               taskId: f.taskId,
-              projectId: f.projectId,
               prNumber: 5,
               prUrl: `https://github.com/o/${mode === "pr-wrong" ? "other" : "pinned"}/pull/5`,
               refData:

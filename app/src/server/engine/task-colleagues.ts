@@ -76,6 +76,7 @@ import { appendAgentCreatedBaseline } from "@/server/lifecycle/projector";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import type { TaskPhase } from "@/lib/task-state/axes";
 import { isManagerKind } from "@/lib/manager-task";
+import { nextFreeRoleWire, roleSlug } from "@/server/ids/wire";
 
 type AgentRow = typeof agents.$inferSelect;
 type TaskRow = typeof tasks.$inferSelect;
@@ -96,13 +97,6 @@ export function colleaguePhaseOpen(phase: TaskPhase): boolean {
 /** Coordinator notices are sent only here: any input in `assess` ends the review. */
 export function coordinatorNoticePhase(phase: TaskPhase): boolean {
   return phase === "plan" || phase === "execute";
-}
-
-export function roleSlug(name: string): string {
-  return name
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "_")
-    .replace(/^_|_$/g, "");
 }
 
 /**
@@ -261,14 +255,12 @@ export async function joinColleague(
   }
   const agentConfig = await resolveColleagueAgentConfig(db, task, role);
 
-  const takenWires = new Set(
+  const wireName = nextFreeRoleWire(
+    roleSlug(role.name),
     (
       await db.select({ wireName: agents.wireName }).from(agents).where(eq(agents.taskId, task.id))
     ).map((row) => row.wireName),
   );
-  const slug = roleSlug(role.name);
-  let wireName = slug;
-  for (let n = 2; takenWires.has(wireName); n++) wireName = `${slug}_${String(n)}`;
 
   const boundary = productionTaskEntityMutationBoundary(db);
   const publishJoined = async (root: AppDb, settlement: TaskEntityMutationSettlementProof) => {
@@ -381,7 +373,7 @@ export async function notifyColleagueJoined(
     payload: formatColleagueJoinedNotice({
       userWire: input.userWire,
       agentWire: input.agent.wireName,
-      roleName: input.role.name,
+      roleSlug: roleSlug(input.role.name),
       roleDescription: input.role.description,
       goalValidator,
     }),

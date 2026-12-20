@@ -68,6 +68,7 @@ import {
 import { deadlockCount, nowaitProbe } from "../helpers/postgres-lock-probes";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 
 const CONNECTION_ID = "review-exit-connection";
 
@@ -386,8 +387,8 @@ describePostgres("Result review exit under concurrent owners", () => {
       if (!attempt?.submittedAt) throw new Error("missing submitted attempt");
       // A changed frozen input makes the next artifact mutation invalidate review.
       await seed.db.insert(artifacts).values({
+        ...(await allocateProjectArtifactSerial(seed.db, f.s.taskId)),
         id: ulid(),
-        projectId: f.s.projectId,
         taskId: f.s.taskId,
         type: "file",
         title: "Changed output",

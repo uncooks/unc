@@ -122,6 +122,7 @@ describePostgres("member merge effect sweeper races", () => {
       .set({ runtimeId: runtime.runtimeId, branchName: branch })
       .where(eq(agents.id, seeded.coordinator.id));
     await seed.db.insert(artifacts).values({
+      seq: 1,
       id: ulid(),
       projectId: seeded.projectId,
       taskId: seeded.taskId,
@@ -721,6 +722,7 @@ describePostgres("member merge effect sweeper races", () => {
     const [artifact] = await seed.db
       .insert(artifacts)
       .values({
+        seq: 2,
         id: ulid(),
         taskId: f.taskId,
         agentId: must(coordinator, "coordinator").id,

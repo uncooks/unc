@@ -1,3 +1,4 @@
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { randomUUID } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
 import { ulid } from "ulid";
@@ -69,9 +70,9 @@ async function fixture() {
   if (!remoteId) throw new Error("Missing exact remote");
   const artifactId = ulid();
   await db.insert(artifacts).values({
+    ...(await allocateProjectArtifactSerial(db, task.taskId)),
     id: artifactId,
     taskId: task.taskId,
-    projectId: task.projectId,
     agentId: task.coordinator.id,
     type: "pr",
     title: "PR 42",

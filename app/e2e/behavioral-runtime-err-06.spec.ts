@@ -103,7 +103,7 @@ test("ERR-06 Spawn failure and coordinator loss", async ({ page }, info) => {
           .turn(submitsPlan("# Plan\n\nExercise startup and process loss."))
           .on(
             PLAN_APPROVED,
-            addsWorker({ role: "Dev", assignments: [ASSIGNMENT] }),
+            addsWorker({ agentId: "dev", assignments: [ASSIGNMENT] }),
             responds("Assigned."),
           )
           .on(/Worker dev_2 failed to start:/, responds("Worker startup failure recorded."))

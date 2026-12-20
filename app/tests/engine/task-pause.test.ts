@@ -1,3 +1,4 @@
+import { allocateProjectArtifactSerial } from "@/server/artifacts/project-serial";
 import { approvePlanAndRelease } from "@/server/engine/plan";
 import { installExactCurrentPlanSnapshot } from "@/server/task-state/plan-cycle";
 import { seedValidationRound } from "../helpers/validation-v2-schema";
@@ -176,9 +177,9 @@ describe("execution pause command ownership", () => {
       );
       if (evidence !== "no evidence")
         await f.db.insert(artifacts).values({
+          ...(await allocateProjectArtifactSerial(f.db, f.taskId)),
           id: ulid(),
           taskId: f.taskId,
-          projectId: f.projectId,
           agentId: id,
           type: "pr",
           title: "Original review",

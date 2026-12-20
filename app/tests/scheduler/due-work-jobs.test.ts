@@ -1592,6 +1592,7 @@ describe("durable task quiescence job", () => {
       if (branch === "integration-nudge") {
         if (!fixture.worker) throw new Error("integration candidate missing");
         await db.insert(artifacts).values({
+          seq: 1,
           id: ulid(),
           taskId: fixture.taskId,
           agentId: fixture.worker.id,

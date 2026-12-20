@@ -580,6 +580,7 @@ describe("idle-agent-dream-wake", () => {
     });
     expect(await maybeFireLongIdleWorkersNudge(db, s.taskId, future)).toBe(false);
     await db.insert(artifacts).values({
+      seq: 2,
       id: ulid(),
       taskId: s.taskId,
       agentId: s.worker.id,
@@ -701,6 +702,7 @@ describe("idle-agent-dream-wake", () => {
     it("rested coordinator review wakes to dream before Result assessment", async () => {
       const s = await seedIdleDreamTask(db, { withWorker: false });
       await db.insert(artifacts).values({
+        seq: 3,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.coordinator.id,
@@ -739,6 +741,7 @@ describe("idle-agent-dream-wake", () => {
     it("a failed coordinator dream start propagates only to a durable quiescence caller", async () => {
       const s = await seedIdleDreamTask(db, { withWorker: false });
       await db.insert(artifacts).values({
+        seq: 4,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.coordinator.id,
@@ -767,6 +770,7 @@ describe("idle-agent-dream-wake", () => {
     async function restedReviewCoordinator() {
       const s = await seedIdleDreamTask(db, { withWorker: false });
       await db.insert(artifacts).values({
+        seq: 5,
         id: ulid(),
         taskId: s.taskId,
         agentId: s.coordinator.id,

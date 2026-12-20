@@ -42,6 +42,8 @@ import { readGithubMints, registerGithubInstallation } from "./helpers/fake-forg
 import type { JsonValue } from "@/lib/json-value";
 import {
   GITHUB_BRANCH_POLICY_EVIDENCE_CAPABILITY,
+  PINNED_START_BRANCH_CHECK_CAPABILITY,
+  PINNED_PUBLICATION_CAPABILITY,
   REPOSITORY_BOUND_BRANCHES_CAPABILITY,
   REPOSITORY_EDITOR_READS_CAPABILITY,
 } from "@/server/runtime/protocol";
@@ -3003,10 +3005,17 @@ test.describe("task setup: a goal's new base branch through the real router", ()
   async function connectRuntime(
     client: ReturnType<typeof createTrpcClient>,
     capabilities: string[],
+    created?: { id: string; apiKey: string },
   ) {
     const connected = await connectFakeRuntime(client, projectBaseURL(), {
       name: "Branch policy runtime",
-      capabilities,
+      created,
+      ackCommands: true,
+      capabilities: [
+        ...capabilities,
+        PINNED_START_BRANCH_CHECK_CAPABILITY,
+        PINNED_PUBLICATION_CAPABILITY,
+      ],
       availableAdapters: [
         {
           id: "claude",
@@ -3014,8 +3023,20 @@ test.describe("task setup: a goal's new base branch through the real router", ()
           models: [{ id: "claude", label: "Claude", efforts: ["low", "medium", "high"] }],
         },
       ],
-      results: { ProviderOp: provider.results },
+      results: {
+        ProviderOp: {
+          ...provider.results,
+          checkStartBranch: () => ({
+            ok: true,
+            value: {
+              signing: { ok: true, value: { requiresSignedCommits: false } },
+              existence: { ok: true, value: { exists: true } },
+            },
+          }),
+        },
+      },
     });
+    if (created) return connected;
     for (const { projectId } of fixtures.values())
       await client.runtimePref.set.mutate({ projectId, runtimeId: connected.runtimeId });
     return connected;
@@ -3252,6 +3273,7 @@ test.describe("task setup: a goal's new base branch through the real router", ()
     const unique = `${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
     // Separate projects keep each case's stored branch observations apart.
     for (const name of [
+      "handoff",
       "journey-desktop",
       "journey-mobile",
       "veto",
@@ -3355,6 +3377,64 @@ test.describe("task setup: a goal's new base branch through the real router", ()
       { name: "b", ready: true, isDefault: false, defaultBranch: "develop" },
       { name: "origin", ready: true, isDefault: true, defaultBranch: "main" },
     ]);
+  });
+
+  test("owner handoff starts the saved non-default pair on the shared runtime", async ({
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    if (!runtime) throw new Error("Missing shared runtime");
+    const client = await apiClient(page);
+    const target = fixture("handoff");
+    const { projectId } = target;
+    const unique = crypto.randomUUID().slice(0, 8);
+    const peer = await client.e2e.seedCollidingGitEmailMember.mutate({
+      handle: `peer${unique}`,
+      email: `peer-${unique}@example.com`,
+      gitEmail: `git-${unique}@example.com`,
+    });
+    const viewer = await client.user.getSelf.query();
+    if (!viewer) throw new Error("Missing task creator");
+    const created = await client.runtime.create.mutate({
+      accountId: seed.organizationId,
+      name: "Viewer only",
+      assigneeUserId: viewer.id,
+    });
+    const dedicated = await connectRuntime(client, POLICY_RUNTIME_CAPABILITIES, created);
+    try {
+      await client.runtimePref.set.mutate({ projectId, runtimeId: dedicated.runtimeId });
+      const taskId = await createCodeTask(client, target);
+      await openTask(page, taskId);
+      const view = ui(page);
+      await expect(view.rest).toHaveText("origin/main", { timeout: 20_000 });
+      await expect(page.getByText("Viewer only", { exact: true })).toBeVisible();
+      await typePair(page, "b", "develop");
+      await expect(view.rest).toHaveText("b/develop");
+      await page.getByTestId("task-setup-owner").click();
+      await page.getByTestId(`task-setup-owner-option-${peer.userId}`).click();
+      await page.keyboard.press("Escape");
+      await expect(page.getByTestId("task-setup-owner-menu")).toBeHidden();
+      await expect(page.getByTestId("runtime-select-value")).toContainText("Branch policy runtime");
+      await expect(view.primary).toBeEnabled();
+      await view.primary.click();
+      const spawn = await runtime.waitForCommand(
+        (command): command is Extract<typeof command, { type: "SpawnAgent" }> =>
+          command.type === "SpawnAgent" && command.taskId === taskId,
+        { timeoutMs: 30_000 },
+      );
+      expect(spawn.gitConfig).toMatchObject({
+        repoUrl: bUrl(),
+        verifiedOwner: { repositoryId: B_ID },
+        worktree: { parentBranch: "develop" },
+      });
+      expect(await client.task.get.query({ projectId, id: taskId })).toMatchObject({
+        createdBy: peer.userId,
+        runtimeId: runtime.runtimeId,
+      });
+    } finally {
+      await dedicated.close();
+      await client.runtime.delete.mutate({ id: dedicated.runtimeId });
+    }
   });
 
   for (const viewport of [

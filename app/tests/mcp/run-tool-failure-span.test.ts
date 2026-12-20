@@ -123,7 +123,7 @@ describe("runTool span status for a tool result that carries a failure", () => {
       });
 
       const result = await addWorker(
-        { role: "dev", n: 2, assignments: ["a", "b"] },
+        { agent_id: "worker", n: 2, assignments: ["a", "b"] },
         { requestId: "req-1" },
       );
 
@@ -163,7 +163,7 @@ describe("runTool span status for a tool result that carries a failure", () => {
       });
 
       const result = await addWorker(
-        { role: "dev", n: 1, assignments: ["a"] },
+        { agent_id: "worker", n: 1, assignments: ["a"] },
         { requestId: "req-2" },
       );
 
@@ -197,7 +197,7 @@ describe("runTool logging for a thrown tool error", () => {
       if (!addWorker) throw new Error("add_worker was not registered");
       vi.mocked(mcpAddWorker).mockRejectedValue(error);
       const result = await addWorker(
-        { role: "dev", n: 1, assignments: ["a"] },
+        { agent_id: "worker", n: 1, assignments: ["a"] },
         { requestId: "req-throw" },
       );
       return { result, emitted, stderrCalls: stderr.mock.calls.length };

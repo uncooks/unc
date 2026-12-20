@@ -56,7 +56,6 @@ import {
   notifyColleagueJoined,
   requestUserValidation,
   resolveColleagueAgentConfig,
-  roleSlug,
 } from "@/server/engine/task-colleagues";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import {
@@ -71,7 +70,7 @@ import { createHash } from "node:crypto";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { runAfterCommit } from "@/server/task-state/effects/deferred-dispatch";
-import { formatUserWire } from "@/lib/wire-names";
+import { formatUserWire, roleSlug } from "@/lib/wire-names";
 
 type AgentRow = typeof agents.$inferSelect;
 type RoleRow = typeof roles.$inferSelect;
@@ -560,7 +559,7 @@ export async function routeChatMentions(
   if (!coordinator) throw new McpToolError("The task has no coordinator");
   const recipients: ChatRouteRecipient[] = input.initialFailures?.map((f) => f.recipient) ?? [];
   const failures: RouteFailure[] = [...(input.initialFailures ?? [])];
-  const joined: { wire: string; roleName: string }[] = [];
+  const joined: { wire: string }[] = [];
   const assignments: { wire: string; seq: number }[] = [];
   const validations: { wire: string; kind: "plan" | "result" }[] = [];
   const warnings: string[] = failures.flatMap((f) => (f.message ? [f.message] : []));
@@ -671,7 +670,7 @@ export async function routeChatMentions(
               });
             }
             if (!outcome.role.isValidator || task.kind === "goal")
-              joined.push({ wire: agent.wireName, roleName: outcome.role.name });
+              joined.push({ wire: agent.wireName });
           } catch (error) {
             if (error instanceof McpToolError)
               throw new ChatRoutingRefused("not_joinable", error.message);

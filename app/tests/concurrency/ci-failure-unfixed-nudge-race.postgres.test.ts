@@ -208,6 +208,7 @@ async function seedReviewWithRedCi(db: AppDb, separateRunAs = false) {
     publicationCommandId: ulid(),
   });
   await db.insert(artifacts).values({
+    seq: 1,
     id: ulid(),
     taskId: fixture.taskId,
     projectId: fixture.projectId,

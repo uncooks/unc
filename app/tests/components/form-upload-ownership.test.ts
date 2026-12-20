@@ -493,7 +493,6 @@ describe("document diff comment uploads", () => {
     const submitter: DocumentDiffReviewSubmitter = {
       owner,
       pending: false,
-      note: "Review feedback only.",
       discardLateUploads: vi.fn(),
       submit: vi.fn().mockResolvedValue(true),
     };

@@ -1702,6 +1702,15 @@
     --band-bleed: 0px;
     --row-ground: var(--result-card-wash);
   }
+  /* The Request changes tray is a docked footer everywhere else: paper, a
+     top rule and its own air. Inside the card the card is the surface, so the
+     tray takes none of the three — its field and buttons sit on the wash,
+     on the summary's edge. */
+  .result-card .comment-bar {
+    padding: 0;
+    border-top: 0;
+    background: transparent;
+  }
   /* Both gutter items point at the row's first LINE, not at its box: the
      sender's face names whoever wrote that line, and the stamp says when it
      arrived. A bordered card insets that line by its own edge and padding, so
@@ -2671,15 +2680,9 @@
       align-items: flex-start;
     }
   }
-  .comment-bar-hint,
   .comment-bar-reason {
     margin: 0;
     font-size: var(--text-12);
-  }
-  .comment-bar-hint {
-    color: var(--t3);
-  }
-  .comment-bar-reason {
     color: var(--tone-error);
   }
   .comment-bar--tray .comment-surface-note-field {
