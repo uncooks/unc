@@ -88,7 +88,23 @@ test("ordinary Resume adopts an acknowledged v35 checkout and Claude session", a
     );
 
   await loginViaApi(page, park.user, park.baseURL);
-  await gotoResolved(page, new URL(`/api/go/task/${park.taskId}`, park.baseURL).href);
+  const taskUrl = new URL(`/api/go/task/${park.taskId}`, park.baseURL).href;
+  await gotoResolved(page, taskUrl);
+  if (new URL(page.url()).pathname === "/onboarding") {
+    // The setup fixture can leave the first user's welcome flow unfinished.
+    // Skip it in the browser without creating or changing any runtime or repository.
+    await expect(
+      page.getByRole("heading", { name: "Create a runtime", exact: true }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Skip", exact: true }).click();
+    await page.getByTestId("onboarding-git-skip").click();
+    await expect(
+      page.getByRole("heading", { name: "Create your first project", exact: true }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: "Skip", exact: true }).click();
+    await page.waitForURL((url) => url.pathname !== "/onboarding");
+    await gotoResolved(page, taskUrl);
+  }
   const cookie = (await page.context().cookies()).map((c) => `${c.name}=${c.value}`).join("; ");
   const client = createTrpcClient(park.baseURL, cookie);
   const agents = async () => (await client.e2e.agentRows.query(owner)).agents;

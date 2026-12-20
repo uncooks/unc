@@ -56,8 +56,15 @@ export async function seedVerifiedCi(
   if (!remote) return refData;
   const { prepareForgeRemoteAuthority } =
     await import("@/server/integrations/forge/remote-authority");
-  const authority = await prepareForgeRemoteAuthority(db, { ...task, remoteId: remote.id });
-  if (!authority) throw new Error("Pinned CI reader authority missing");
+  const { ciReaderAuthority } = await import("@/server/integrations/forge/ci-pinned-owners");
+  const selected = await prepareForgeRemoteAuthority(db, { ...task, remoteId: remote.id });
+  if (!selected || !remote.forgeRepoId) throw new Error("Pinned CI reader authority missing");
+  const authority = ciReaderAuthority({
+    ...selected.anchor,
+    projectId: task.projectId,
+    remoteId: remote.id,
+    forgeRepoId: remote.forgeRepoId,
+  });
   const headSha =
     typeof refData.headSha === "string" ? refData.headSha.toLowerCase() : "a".repeat(40);
   const { deriveCiState, isCiAllGreen } = await import("@/lib/ci-status");
