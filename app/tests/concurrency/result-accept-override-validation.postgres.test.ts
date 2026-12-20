@@ -52,6 +52,7 @@ import {
 } from "@/server/engine/document-proposals";
 import { createDocumentAsHuman, saveDocumentAsHuman } from "@/server/engine/documents";
 import { buildMcpSession } from "../helpers/fixtures";
+import { must } from "../helpers/assert";
 import { deadlockCount } from "../helpers/postgres-lock-probes";
 import { commitResultSubmission } from "@/server/engine/results/submission";
 import { completeValidationPass } from "@/server/engine/validation";
@@ -458,7 +459,10 @@ describePostgres("Result decisions override running validation", () => {
     });
     const [clock] = await env.readCommitted<{ now: Date }>("SELECT now()");
     await expect(
-      claimDueRows(validator.db, exactRepairClaim(f.roundId), { now: clock!.now, limit: 1 }),
+      claimDueRows(validator.db, exactRepairClaim(f.roundId), {
+        now: must(clock, "database clock").now,
+        limit: 1,
+      }),
     ).resolves.toEqual([]);
   });
 
@@ -469,7 +473,7 @@ describePostgres("Result decisions override running validation", () => {
     const releaseClaim = barrier();
     const claiming = validator.db.transaction(async (tx) => {
       const [row] = await claimDueRows(tx, exactRepairClaim(f.roundId), {
-        now: clock!.now,
+        now: must(clock, "database clock").now,
         limit: 1,
       });
       if (!row?.repairClaimToken) throw new Error("expected an exact repair claim");
@@ -487,7 +491,7 @@ describePostgres("Result decisions override running validation", () => {
     }
     const row = await claiming;
     await accepting;
-    const token = row.repairClaimToken!;
+    const token = must(row.repairClaimToken, "expected an exact repair token");
     expect(await repairOwnership(f.roundId)).toEqual({
       status: "cancelled",
       dueAt: row.repairDueAt,
@@ -516,7 +520,7 @@ describePostgres("Result decisions override running validation", () => {
       .where(eq(taskStates.taskId, f.task.taskId));
     const [clock] = await env.readCommitted<{ now: Date }>("SELECT now()");
     const [row] = await claimDueRows(validator.db, exactRepairClaim(f.roundId), {
-      now: clock!.now,
+      now: must(clock, "database clock").now,
       limit: 1,
     });
     if (!row?.repairClaimToken) throw new Error("expected an exact repair claim");
