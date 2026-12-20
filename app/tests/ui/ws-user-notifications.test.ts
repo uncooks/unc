@@ -1,5 +1,5 @@
+import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { eq } from "drizzle-orm";
-import { deleteProjectRows } from "@/server/engine/hard-deletion";
 import { drainDueJob, drainRetentionJobs } from "../helpers/drain-due-job";
 import { once } from "node:events";
 import { ulid } from "ulid";
@@ -326,7 +326,12 @@ describe("notification snapshots over /ws/user", () => {
         const caller = appRouter.createCaller(ctx);
         if (removal === "ack") await caller.notifications.ackById({ notificationId: n.id });
         else if (removal === "project deletion")
-          await deleteProjectRows(db, { accountId: f.accountId, projectId: f.projectId });
+          await createRepositoryDeletion(db).remove({
+            target: { kind: "project", accountId: f.accountId, projectId: f.projectId },
+            actorUserId: f.userId,
+            forceAbandonSlackCanvases: false,
+            forceAbandonSlackTokens: false,
+          });
         else {
           for (const client of received.slice(0, 2)) {
             expect(notificationFrames(client.frames)).toMatchObject([

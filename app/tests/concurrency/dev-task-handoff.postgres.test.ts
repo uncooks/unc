@@ -1,3 +1,4 @@
+import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { insertFixtureCredential } from "../helpers/fixture-authority";
 import { taskHeavySlicesRouter } from "@/server/trpc/routers/task-heavy-slices";
 
@@ -7,8 +8,6 @@ import { connectTestRuntime } from "../helpers/runtime-fixtures";
 import { memberRouter } from "@/server/trpc/routers/member";
 
 import { ulid } from "ulid";
-
-import { deleteProjectRows } from "@/server/engine/hard-deletion";
 
 import { projectRouter } from "@/server/trpc/routers/project";
 
@@ -279,9 +278,11 @@ describePostgres("development handoff: authority fences on existing records", ()
     });
     await other.query("BEGIN");
     await other.query("SELECT id FROM task_handoffs WHERE id = $1 FOR UPDATE", [f.handoff.id]);
-    const deletion = deleteProjectRows(deleter.db, {
-      accountId: f.source.accountId,
-      projectId: f.target.projectId,
+    const deletion = createRepositoryDeletion(deleter.db).remove({
+      target: { kind: "project", accountId: f.source.accountId, projectId: f.target.projectId },
+      actorUserId: f.source.userId,
+      forceAbandonSlackCanvases: false,
+      forceAbandonSlackTokens: false,
     });
     const settled = Promise.allSettled([deletion]);
     try {
@@ -391,9 +392,15 @@ describePostgres("development handoff: authority fences on existing records", ()
                 .createCaller(browserContext(remover.db, adminId))
                 .remove({ accountId: f.source.accountId, memberId: membership.id })
             : winner === "target deletion"
-              ? deleteProjectRows(remover.db, {
-                  accountId: f.source.accountId,
-                  projectId: f.target.projectId,
+              ? createRepositoryDeletion(remover.db).remove({
+                  target: {
+                    kind: "project",
+                    accountId: f.source.accountId,
+                    projectId: f.target.projectId,
+                  },
+                  actorUserId: f.source.userId,
+                  forceAbandonSlackCanvases: false,
+                  forceAbandonSlackTokens: false,
                 })
               : projectRouter.createCaller(browserContext(remover.db, f.source.userId)).removeLink({
                   projectId: f.source.projectId,

@@ -1,3 +1,4 @@
+import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { mcpAskChild } from "@/server/engine/ask-child";
 import {
   expectCollabCitedGrantSurvives,
@@ -118,8 +119,6 @@ import {
 import { scaffoldHandoffReturn, closeHandoffFixtureTask } from "../helpers/handoff-return";
 
 import { resolveTaskState } from "@/server/task-state/resolve";
-
-import { deleteProjectRows } from "@/server/engine/hard-deletion";
 
 import { buildCoordinatorInitialPrompt } from "@/server/engine/lifecycle";
 
@@ -705,7 +704,12 @@ it("binds reused project references to live identities without reviving historic
       return rows;
     };
     const historical = await record(f.devTask.taskId, f.target.projectId, "historical");
-    await deleteProjectRows(db, { accountId: f.source.accountId, projectId: f.target.projectId });
+    await createRepositoryDeletion(db).remove({
+      target: { kind: "project", accountId: f.source.accountId, projectId: f.target.projectId },
+      actorUserId: f.source.userId,
+      forceAbandonSlackCanvases: false,
+      forceAbandonSlackTokens: false,
+    });
     const replacement = await scaffoldTask(db, {
       accountId: f.source.accountId,
       userId: f.source.userId,
@@ -899,7 +903,12 @@ it("authorizes generic journal argument/result references, multiple targets and 
     );
     if (!unrelated.row) throw new Error("journal missing");
     expect(await projectHandoffEvents(db, [unrelated.row], viewerId)).toEqual([unrelated.row]);
-    await deleteProjectRows(db, { accountId: f.source.accountId, projectId: f.target.projectId });
+    await createRepositoryDeletion(db).remove({
+      target: { kind: "project", accountId: f.source.accountId, projectId: f.target.projectId },
+      actorUserId: f.source.userId,
+      forceAbandonSlackCanvases: false,
+      forceAbandonSlackTokens: false,
+    });
     const retained = rows.filter((row) => row.taskId === f.source.taskId);
     const deleted = await projectHandoffEvents(db, retained, f.source.userId);
     // Raw ids in arguments are never references: those journals stay ordinary.
@@ -975,9 +984,15 @@ describe("provider-neutral coordinator handoff return", () => {
               .createCaller(browserContext(db, adminId))
               .remove({ accountId: f.source.accountId, memberId: membership.id });
           } else
-            await deleteProjectRows(db, {
-              accountId: f.source.accountId,
-              projectId: f.target.projectId,
+            await createRepositoryDeletion(db).remove({
+              target: {
+                kind: "project",
+                accountId: f.source.accountId,
+                projectId: f.target.projectId,
+              },
+              actorUserId: f.source.userId,
+              forceAbandonSlackCanvases: false,
+              forceAbandonSlackTokens: false,
             });
           const [settled] = await db
             .select()
@@ -1370,9 +1385,15 @@ describe("provider-neutral coordinator handoff return", () => {
         await materializeHandoffNotices(db, f.handoff.id);
         if (enqueued) await dispatchHandoffReturn(db, f.handoff.id);
         if (deletion === "project") {
-          await deleteProjectRows(db, {
-            accountId: f.source.accountId,
-            projectId: f.target.projectId,
+          await createRepositoryDeletion(db).remove({
+            target: {
+              kind: "project",
+              accountId: f.source.accountId,
+              projectId: f.target.projectId,
+            },
+            actorUserId: f.source.userId,
+            forceAbandonSlackCanvases: false,
+            forceAbandonSlackTokens: false,
           });
         } else {
           await db.delete(tasks).where(eq(tasks.id, f.devTask.taskId));
@@ -1892,7 +1913,12 @@ it.each(
       }
       const before = await projectHandoffEvents(db, rows, viewerId);
       expect(before).toEqual(rows);
-      await deleteProjectRows(db, { accountId: f.source.accountId, projectId: f.target.projectId });
+      await createRepositoryDeletion(db).remove({
+        target: { kind: "project", accountId: f.source.accountId, projectId: f.target.projectId },
+        actorUserId: f.source.userId,
+        forceAbandonSlackCanvases: false,
+        forceAbandonSlackTokens: false,
+      });
       await projectRouter
         .createCaller(browserContext(db, f.source.userId))
         .update({ id: replacement.projectId, slug: targetSlug });
@@ -1941,7 +1967,12 @@ it("retained ordinary journals do not inherit unrelated same-number handoff deni
     );
     if (!entry.row) throw new Error("missing row");
     expect(await projectHandoffEvents(db, [entry.row], f.source.userId)).toEqual([entry.row]);
-    await deleteProjectRows(db, { accountId: f.source.accountId, projectId: f.target.projectId });
+    await createRepositoryDeletion(db).remove({
+      target: { kind: "project", accountId: f.source.accountId, projectId: f.target.projectId },
+      actorUserId: f.source.userId,
+      forceAbandonSlackCanvases: false,
+      forceAbandonSlackTokens: false,
+    });
     const after = await projectHandoffEvents(db, [entry.row], f.source.userId);
     expect(after).toEqual([entry.row]);
   } finally {
@@ -2213,7 +2244,12 @@ it.each(["normal", "repoint"] as const)(
         .update(taskHandoffs)
         .set({ returnState: "exempted", coordinatorExemption: "source_failed" })
         .where(eq(taskHandoffs.targetTaskIdentity, second.taskId));
-      await deleteProjectRows(db, { accountId: f.source.accountId, projectId: f.target.projectId });
+      await createRepositoryDeletion(db).remove({
+        target: { kind: "project", accountId: f.source.accountId, projectId: f.target.projectId },
+        actorUserId: f.source.userId,
+        forceAbandonSlackCanvases: false,
+        forceAbandonSlackTokens: false,
+      });
       const deleted = await load();
       expect(deleted.returnState).toBe("consumed");
       expect(deleted.consumedAt).not.toBeNull();
@@ -2659,9 +2695,15 @@ describe("linked child admission authority", () => {
           payload: "private deleted child content",
         });
         if (deletion === "project")
-          await deleteProjectRows(db, {
-            accountId: f.parent.accountId,
-            projectId: f.child.projectId,
+          await createRepositoryDeletion(db).remove({
+            target: {
+              kind: "project",
+              accountId: f.parent.accountId,
+              projectId: f.child.projectId,
+            },
+            actorUserId: f.parent.userId,
+            forceAbandonSlackCanvases: false,
+            forceAbandonSlackTokens: false,
           });
         else
           await db.transaction(async (tx) => {
@@ -2724,7 +2766,12 @@ describe("linked child admission authority", () => {
         },
       ]);
 
-      await deleteProjectRows(db, { accountId: parent.accountId, projectId: parent.projectId });
+      await createRepositoryDeletion(db).remove({
+        target: { kind: "project", accountId: parent.accountId, projectId: parent.projectId },
+        actorUserId: parent.userId,
+        forceAbandonSlackCanvases: false,
+        forceAbandonSlackTokens: false,
+      });
 
       expect(
         await db.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, parent.taskId)),
@@ -2747,9 +2794,15 @@ describe("linked child admission authority", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const seeded = await seedCollabCitedChildGrant(db);
-      await deleteProjectRows(db, {
-        accountId: seeded.parent.accountId,
-        projectId: seeded.parent.projectId,
+      await createRepositoryDeletion(db).remove({
+        target: {
+          kind: "project",
+          accountId: seeded.parent.accountId,
+          projectId: seeded.parent.projectId,
+        },
+        actorUserId: seeded.parent.userId,
+        forceAbandonSlackCanvases: false,
+        forceAbandonSlackTokens: false,
       });
       expect(
         await db.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, seeded.parent.taskId)),

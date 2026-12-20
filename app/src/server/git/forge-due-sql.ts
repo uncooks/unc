@@ -2,9 +2,7 @@ import type { PgColumn } from "drizzle-orm/pg-core";
 import { getColumns, getTableName, sql, type SQL } from "drizzle-orm";
 import type { PgTable } from "drizzle-orm/pg-core";
 import * as schema from "@/server/db/schema";
-import { selectedCredentialRelation } from "./connection-candidates";
 import { repositoryScopeKeySql } from "./repository-scope-sql";
-import { pinnedArchiveReceiptSql } from "./pinned-archive-provenance";
 import {
   externalBlockedWorkSql,
   externalCauseBlockedSql,
@@ -25,7 +23,6 @@ export interface Descriptor {
   due?: string;
   authority?: boolean;
   project?: string;
-  task?: string;
   installation?: boolean;
 }
 export const descriptors: Descriptor[] = [
@@ -35,61 +32,6 @@ export const descriptors: Descriptor[] = [
     operation: "readCommitChecks",
     operations: ["readCommitChecks", "getPullRequestTarget"],
     authority: true,
-  },
-  {
-    table: schema.prReconciles,
-    kind: "forge_pr_read",
-    operation: "getPullRequest",
-    project: "project_id",
-    task: "task_id",
-  },
-  {
-    table: schema.artifacts,
-    kind: "forge_mergeability_read",
-    operation: "getPullRequest",
-    project: "project_id",
-    task: "task_id",
-    prefix: "mergeability_",
-    due: "mergeability_next_check_at",
-  },
-  {
-    table: schema.providerEventReceipts,
-    kind: "forge_binding_repair",
-    operation: "getPullRequest",
-    project: "project_id",
-    task: "task_id",
-    prefix: "repair_",
-    due: "repair_due_at",
-  },
-  {
-    table: schema.projectWebhookReconciles,
-    kind: "forge_webhook_admin",
-    operation: "registerWebhook",
-    operations: ["registerWebhook", "findWebhookRegistration", "updateWebhookEvents"],
-    id: "project_id",
-    project: "project_id",
-  },
-  {
-    table: schema.projectHookReconciles,
-    kind: "forge_webhook_admin",
-    operation: "registerWebhook",
-    operations: ["registerWebhook", "findWebhookRegistration", "updateWebhookEvents"],
-    id: "project_id",
-    project: "project_id",
-  },
-  {
-    table: schema.projectHookCleanups,
-    kind: "forge_hook_cleanup",
-    operation: "deleteWebhook",
-    operations: ["deleteWebhook", "findWebhookRegistration"],
-    project: "project_id",
-  },
-  {
-    table: schema.forgeTagConfirmations,
-    kind: "forge_tag_read",
-    operation: "resolveTagCommit",
-    authority: true,
-    task: "task_id",
   },
   {
     table: schema.githubAppInstallationReconciles,
@@ -117,26 +59,7 @@ export const descriptor = (table: string) => {
 };
 export const physical = (d: Descriptor, name: string) =>
   sql.raw(`${getTableName(d.table)}.${name}`);
-export function scalarHookOwner(project: SQL) {
-  return sql`not exists(select from project_git_remotes scalar_remote where scalar_remote.project_id=${project})`;
-}
-export const idColumn = (d: Descriptor) => {
-  const id = physical(d, d.id ?? "id");
-  const table = getTableName(d.table);
-  if (
-    table === "project_hook_reconciles" ||
-    table === "project_webhook_reconciles" ||
-    table === "project_hook_cleanups"
-  ) {
-    const project = physical(d, "project_id");
-    return sql`case when ${scalarHookOwner(project)} ${table === "project_webhook_reconciles" ? sql.empty() : sql`and ${physical(d, "remote_id")} is null`} then ${id} end`;
-  }
-  return id;
-};
-export const projectColumn = (d: Descriptor): SQL =>
-  d.task
-    ? sql`coalesce(${physical(d, d.project ?? "project_id")}, (SELECT project_id FROM tasks WHERE tasks.id = ${physical(d, d.task)}))`
-    : physical(d, d.project ?? "project_id");
+export const idColumn = (d: Descriptor) => physical(d, d.id ?? "id");
 /** Match the installation:v1 digest of [installationId, deliveryId, sorted binding].
  * Quote each string as JSON; jsonb::text inserts spaces that canonical JSON omits.
  * Filter before LIMIT so inert receipts cannot starve the next live recovery. */
@@ -161,73 +84,31 @@ export function ownerQuery(
   const table = getTableName(d.table);
   const p = d.prefix ?? "";
   const column = (name: string): SQL => sql.raw(`forge_owner_source.${name}`);
-  const project = d.task
-    ? sql`coalesce(${column(d.project ?? "project_id")}, (SELECT project_id FROM tasks WHERE tasks.id = ${column(d.task)}))`
-    : column(d.project ?? "project_id");
-  const scalarOwner =
-    table === "project_hook_cleanups" || table === "project_hook_reconciles"
-      ? sql` AND ${column("remote_id")} IS NULL and ${scalarHookOwner(project)}`
-      : table === "project_webhook_reconciles"
-        ? sql` and ${scalarHookOwner(project)}`
-        : table === "webhook_deliveries"
-          ? sql` AND ${column("scope")} <> 'remote' and ${liveRecoveryBinding(sql`forge_owner_source`)}`
-          : table === "provider_event_receipts"
-            ? sql` AND NOT ${pinnedArchiveReceiptSql(column("id"), column("task_id"))}`
-            : sql``;
+  const installReceipt =
+    table === "webhook_deliveries"
+      ? sql` AND ${column("scope")} = 'installation' AND ${liveRecoveryBinding(sql`forge_owner_source`)}`
+      : sql.empty();
   const from = sql`FROM ${ownerInScope ? sql`(SELECT ${d.table}.*)` : d.table} AS forge_owner_source
-    ${ownerInScope ? sql`WHERE TRUE` : sql`WHERE ${column(d.id ?? "id")} = ${id}`}${scalarOwner}`;
-  if (keysOnly) {
-    if (d.authority) return sql`SELECT ${column("authority")} ${from}`;
-    if (d.installation) return sql`SELECT ${column("installation_id")} ${from}`;
-    return sql`SELECT ${project} AS project_id
-      ${table === "project_hook_cleanups" ? sql`, account_id, repo_url, provider, deletion_request_id` : sql``}
-      ${from}`;
-  }
+    ${ownerInScope ? sql`WHERE TRUE` : sql`WHERE ${column(d.id ?? "id")} = ${id}`}${installReceipt}`;
+  if (keysOnly) return sql`SELECT ${column(d.authority ? "authority" : "installation_id")} ${from}`;
   const columns = Object.values(getColumns(d.table));
   const generation = columns.find((c) =>
     ["demand_generation", "mergeability_retry_head_sha", "generation"].includes(c.name),
   );
   return sql`SELECT ${column(d.id ?? "id")}::text AS id,
-    ${table === "project_hook_cleanups" || d.authority ? column("account_id") : sql`NULL::text`} AS account_id,
-    ${d.project ? project : d.authority ? sql`coalesce(${column("authority")}->'config'->>'projectId', ${table === "forge_ci_head_states" ? sql`(${column("project_ids")})[1]` : sql`(SELECT project_id FROM tasks WHERE tasks.id = ${column("task_id")})`})` : sql`NULL::text`} AS project_id,
-    ${d.task ? column(d.task) : sql`NULL::text`} AS task_id,
+    ${d.authority ? column("account_id") : sql`NULL::text`} AS account_id,
+    ${d.project ? column(d.project) : sql`NULL::text`} AS project_id,
+    NULL::text AS task_id,
     ${column(`${p}retry_first_failed_at`)}::text AS first,
     ${column(table === "webhook_deliveries" ? "recovery_claim_token" : `${p}claim_token`)} AS "leaseToken",
     ${generation ? column(generation.name) : sql`NULL::text`}::text AS generation,
     ${table === "webhook_deliveries" ? sql`${column("status")}='failed' AND` : sql.empty()}
     coalesce(${column(table === "webhook_deliveries" ? "recovery_claim_until" : `${p}claim_until`)} > ${now ? sql`${now}::timestamptz` : sql`clock_timestamp()`}, false) AS live,
     ${d.authority ? column("authority") : sql`NULL::jsonb`} AS authority,
-    ${table === "project_hook_cleanups" ? column("repo_url") : sql`NULL::text`} AS repo_url,
-    ${table === "project_hook_cleanups" ? column("provider") : sql`NULL::text`} AS provider,
-    ${d.installation ? column("installation_id") : sql`NULL::text`} AS installation_id,
-    ${table === "project_hook_cleanups" ? column("deletion_request_id") : sql`NULL::text`} AS deletion_request_id,
-    ${table === "project_hook_cleanups" ? column("hook_id") : sql`NULL::text`} AS hook_id,
-    ${table === "project_hook_cleanups" ? sql`${column("orphan_reported_at")}::text` : sql`NULL::text`} AS orphan_reported_at,
-    ${table === "project_hook_cleanups" ? column("registration_id") : sql`NULL::text`} AS registration_id
+    ${d.installation ? column("installation_id") : sql`NULL::text`} AS installation_id
     ${from}`;
 }
 export type ForgeKeySource = "standalone" | "demand";
-
-const projectTarget = {
-  projectId: sql`p.id`,
-  accountId: sql`p.account_id`,
-  provider: sql`p.git_provider`,
-  repoUrl: sql`p.repo_url`,
-  forgeRepoId: sql`p.forge_repo_id`,
-};
-
-/** Inline each owner’s project and mode restrictions before selecting its credential. */
-export function demandProjectCredentialsSql(): SQL {
-  return sql`demand_project_credentials AS NOT MATERIALIZED (
-    SELECT p.*, mode.force_pat, mode.prefer_pat, cred.kind, cred.credential_key,
-      ${repositoryScopeKeySql({ ...projectTarget, repoId: projectTarget.forgeRepoId })} AS scope_key
-    FROM projects p CROSS JOIN (VALUES (false,false),(true,false),(false,true)) mode(force_pat,prefer_pat)
-    CROSS JOIN LATERAL (${selectedCredentialRelation(projectTarget, {
-      forcePat: sql`mode.force_pat`,
-      preferPat: sql`mode.prefer_pat`,
-      identityOnly: true,
-    })}) cred)`;
-}
 
 /** Key metadata is selected in the admission/claim statement, without issuing credentials. */
 export function forgeDueKeyProjection(
@@ -296,60 +177,7 @@ export function forgeDueKeyProjection(
       }`,
     };
   }
-  // Only cleanup rows can carry a repository different from the project's.
-  const frozenRepository = table === "project_hook_cleanups";
-  const provider = frozenRepository
-    ? sql`coalesce(${row}.provider, p.git_provider)`
-    : sql`p.git_provider`;
-  const url = frozenRepository ? sql`coalesce(${row}.repo_url, p.repo_url)` : sql`p.repo_url`;
-  const repoId = sql`p.forge_repo_id`;
-  const shared = projection === "demand";
-  const scopeKey =
-    shared && !frozenRepository
-      ? sql`p.scope_key`
-      : repositoryScopeKeySql({
-          provider,
-          repoUrl: url,
-          repoId: frozenRepository ? sql`frozen_scope.repo_id` : repoId,
-        });
-  const frozenScopeJoin = frozenRepository
-    ? sql`CROSS JOIN LATERAL (
-    SELECT CASE WHEN ${repositoryScopeKeySql({ provider, repoUrl: sql`p.repo_url` })}
-      = ${repositoryScopeKeySql({ provider, repoUrl: url })} THEN ${repoId} END AS repo_id OFFSET 0
-    ) frozen_scope`
-    : sql``;
-  const forcePat = frozenRepository
-    ? sql`${row}.deletion_request_id IS NULL`
-    : table === "project_webhook_reconciles"
-      ? sql`p.git_provider = 'github'`
-      : sql`false`;
-  const preferPat = frozenRepository ? sql`${row}.deletion_request_id IS NOT NULL` : sql`false`;
-  // A frozen target can outlive its project; every ordinary target requires its project URL.
-  const demandJoin = frozenRepository ? sql`LEFT JOIN` : sql`JOIN`;
-  const projectJoin = shared
-    ? sql`${demandJoin} demand_project_credentials p ON p.id = ${row}.project_id
-      AND p.force_pat = (${forcePat}) AND p.prefer_pat = (${preferPat})`
-    : sql`LEFT JOIN projects p ON p.id = ${row}.project_id
-      CROSS JOIN LATERAL (${selectedCredentialRelation(projectTarget, { forcePat, preferPat, identityOnly: keysOnly })}) forge_credential`;
-  // A frozen cleanup can outlive its project and still match a blocked 'none' key.
-  const key = shared
-    ? sql`coalesce(p.credential_key, 'none')`
-    : sql`forge_credential.credential_key`;
-  return {
-    sql: sql`SELECT ${frozenRepository ? sql`coalesce(p.account_id, ${row}.account_id)` : sql`p.account_id`} AS account_id,
-    ${provider} AS system,
-    ${scopeKey} AS scope_key, ${`${d.kind}:${op}`}::text AS work_kind,
-    ${credentialKeyOverride ? sql`${credentialKeyOverride}::text` : key} AS credential_key${admissionContext}
-    FROM (${source}) forge_owner ${projectJoin}
-    ${frozenScopeJoin}
-    WHERE ${url} IS NOT NULL AND ${provider} IS NOT NULL
-      ${
-        table === "project_hook_reconciles"
-          ? sql`AND p.webhook_cutover_integration_id IS NOT NULL
-        AND p.default_branch IS NOT NULL AND p.git_provider = 'github' AND ${shared ? sql`p.kind` : sql`forge_credential.kind`} = 'pat'`
-          : sql``
-      }`,
-  };
+  throw new Error("Forge due work requires an exact owner");
 }
 
 function forgeOwnerCauseSource(
@@ -402,12 +230,7 @@ export function forgeDueClaimStateSql(
   required?: readonly string[],
 ): SQL<DueExternalClaimState> {
   const { source, key } = forgeOwnerCauseSource(table, id, true, "standalone", required);
-  // Local receipt revival does not inherit a retained scalar failure link.
-  const localArchive =
-    table === "provider_event_receipts"
-      ? sql`WHEN ${pinnedArchiveReceiptSql(id, sql`provider_event_receipts.task_id`)} THEN 0`
-      : sql``;
-  return sql<DueExternalClaimState>`CASE ${localArchive} WHEN ${externalBlockedWorkSql(table, id)} THEN 2
+  return sql<DueExternalClaimState>`CASE WHEN ${externalBlockedWorkSql(table, id)} THEN 2
     ELSE coalesce((SELECT max(${externalCauseClaimStateSql(key, now)}) ${source}), 0) END`;
 }
 

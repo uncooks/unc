@@ -110,13 +110,10 @@ async function projectScenario(page: Page, seed: Seed, forge?: FakeProviderOpRes
     .join("; ");
   const client = createTrpcClient(origin, cookieHeader);
   const unique = uniqueSuffix();
-  const project = await client.project.createForAccount.mutate({
+  const project = await client.e2e.seedRepositoryProject.mutate({
     accountId: seed.organizationId,
     slug: `histbranch-${unique}`,
-    repoUrl: "https://github.com/torvalds/linux",
-    defaultBranch: "master",
-    gitProvider: "github",
-    gitToken: await sealForAccount(client, seed.organizationId, "test-placeholder-token"),
+    repo: { ...A, defaultBranch: "master", gitProvider: "github", gitToken: null },
   });
   if (!project) throw new Error("Failed to create project");
   const role = await client.role.create.mutate({
@@ -1629,7 +1626,7 @@ async function watchFileLinks(page: Page) {
   return { file, opened };
 }
 
-for (const mode of ["legacy", "converted", "delayed first reply"]) {
+for (const mode of ["one attached remote", "sibling default", "delayed first reply"]) {
   test(
     "private Manager adoption revokes a shared draft: " + mode,
     async ({ page, request, browser }) => {
@@ -1640,27 +1637,28 @@ for (const mode of ["legacy", "converted", "delayed first reply"]) {
       const releaseFirst = Promise.withResolvers<undefined>();
       try {
         const { client, projectId, fixture } = s;
-        const converted = mode === "converted";
+        const siblingDefault = mode === "sibling default";
         const delayFirst = mode === "delayed first reply";
-        if (converted)
+        if (siblingDefault)
           await fixture({ kind: "sibling-default", projectId, ...SIBLING, convert: true });
-        const legacy = { repoUrl: "https://github.com/torvalds/linux", defaultBranch: "master" };
-        const attached = { repoUrl: SIBLING.repoUrl, defaultBranch: "new-base" };
-        expect(await fixture({ kind: "shape", projectId })).toEqual(
-          converted
-            ? {
-                repoUrl: null,
-                defaultBranch: null,
-                remotes: [{ ...attached, isDefault: true, state: "attached" }],
-              }
-            : { ...legacy, remotes: [] },
-        );
+        const firstRemote = {
+          repoUrl: A.repoUrl,
+          defaultBranch: siblingDefault ? "new-base" : "master",
+        };
+        const sibling = { repoUrl: SIBLING.repoUrl, defaultBranch: "new-base" };
+        const initial = siblingDefault ? sibling : firstRemote;
+        expect(await fixture({ kind: "shape", projectId })).toMatchObject({
+          ...initial,
+          remotes: expect.arrayContaining([
+            { ...firstRemote, isDefault: !siblingDefault, state: "attached" },
+            ...(siblingDefault ? [{ ...sibling, isDefault: true, state: "attached" }] : []),
+          ]),
+        });
         const draftId = crypto.randomUUID();
         const id = await shareMarkdown(page, s, { draftId }, "draft.md");
         const { reader, teammate } = await loginTeammate(client, peer);
         const frames = userFrames(reader);
         const { file, opened } = await watchFileLinks(reader);
-        const initial = converted ? attached : legacy;
         const destination = initial.repoUrl + "/blob/" + initial.defaultBranch + "/README.md";
         const expected = delayFirst ? [] : [destination];
         const first = Promise.withResolvers<string>();

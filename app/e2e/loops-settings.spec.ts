@@ -22,7 +22,6 @@ import {
 import { loginViaApi } from "./helpers/login";
 import { gotoResolved } from "./helpers/nav";
 import { readInvitationToken, seedAuthUserAndOrg } from "./helpers/seed-auth-user";
-import { sealForAccount } from "./helpers/sealed-secrets";
 import { openProjectSettings } from "./helpers/sidebar";
 import { suppressToastPointerEvents } from "./helpers/toasts";
 import { createTrpcClient } from "./helpers/trpc-client";
@@ -55,18 +54,18 @@ async function setup(
   });
   await loginViaApi(page, user);
   const client = await authenticatedClient(page);
-  const project = await client.project.createForAccount.mutate({
-    accountId: user.organizationId,
-    slug: "loops-" + id,
-    ...(options.repo
-      ? {
+  const projectInput = { accountId: user.organizationId, slug: "loops-" + id };
+  const project = options.repo
+    ? await client.e2e.seedRepositoryProject.mutate({
+        ...projectInput,
+        repo: {
           repoUrl: "https://github.com/torvalds/linux",
           defaultBranch: "master",
-          gitProvider: "github" as const,
-          gitToken: await sealForAccount(client, user.organizationId, "test-placeholder-token"),
-        }
-      : {}),
-  });
+          gitProvider: "github",
+          forgeRepoId: "1",
+        },
+      })
+    : await client.projectRemotes.createForAccount.mutate(projectInput);
   if (!project) throw new Error("Project missing");
   const role = await client.role.create.mutate({
     projectId: project.id,

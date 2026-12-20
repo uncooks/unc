@@ -1,6 +1,6 @@
+import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { acceptAndMergeResult } from "@/server/engine/results/member-merge";
 import { acceptResultAsMember } from "@/server/engine/results/member-decision";
-import { deleteProjectRows } from "@/server/engine/hard-deletion";
 import { startProjectHardDeletion } from "@/server/engine/hard-delete";
 import { stageApplyHooks } from "@/server/engine/memory/stage-apply";
 import { recoverExpiredEffectLeases } from "@/server/task-state/effects/recovery";
@@ -543,7 +543,12 @@ describe("provider Result document application service", () => {
       expect(await loadReview()).toMatchObject({ state: "pending" });
       expect(await repairEvents()).toEqual([]);
 
-      await deleteProjectRows(db, { accountId: parent.accountId, projectId: parent.projectId });
+      await createRepositoryDeletion(db).remove({
+        target: { kind: "project", accountId: parent.accountId, projectId: parent.projectId },
+        actorUserId: parent.userId,
+        forceAbandonSlackCanvases: false,
+        forceAbandonSlackTokens: false,
+      });
       const woken = await loadEffect();
       expect(woken.retryNotBefore).toBeNull();
       expect(+woken.availableAt).toBeLessThan(+draining.availableAt);

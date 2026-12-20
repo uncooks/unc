@@ -1,4 +1,3 @@
-import { sealForAccount } from "./helpers/sealed-secrets";
 import { test, expect } from "@playwright/test";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { createTrpcClient } from "./helpers/trpc-client";
@@ -60,13 +59,16 @@ test.describe("Chat transcript — agent status line from runtime signals", () =
     const cookies = await context.cookies();
     const client = createTrpcClient(origin, cookies.map((c) => `${c.name}=${c.value}`).join("; "));
 
-    const project = await client.project.createForAccount.mutate({
+    const project = await client.e2e.seedRepositoryProject.mutate({
       accountId: seed.organizationId,
       slug: `statusline-${unique}`,
-      repoUrl: "https://github.com/torvalds/linux",
-      defaultBranch: "master",
-      gitProvider: "github",
-      gitToken: await sealForAccount(client, seed.organizationId, "test-placeholder-token"),
+      repo: {
+        repoUrl: "https://github.com/torvalds/linux",
+        defaultBranch: "master",
+        gitProvider: "github",
+        forgeRepoId: "1",
+        gitToken: "test-placeholder-token",
+      },
     });
     if (!project) throw new Error("Failed to create project");
 

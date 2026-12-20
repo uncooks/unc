@@ -48,7 +48,6 @@ import {
 import { createGithubAppInstallationReconcileJob } from "@/server/scheduler/due-work-jobs";
 import {
   createWebhookDeliveryRecoveryJob,
-  createProjectWebhookReplayer,
   claimWebhookRecoveries,
   registerWebhookRedeliverer,
   runWebhookRecoveryBatch,
@@ -1244,7 +1243,6 @@ describe("webhook delivery recovery", () => {
     expect(await recover(later(60_000))).toEqual([]);
     expect((await receipts())[0]).toMatchObject({ status: "claimed" });
 
-    unregister.push(registerWebhookRedeliverer("project", createProjectWebhookReplayer(db)));
     const job = createWebhookDeliveryRecoveryJob(db);
     const stop = registerDueWorkJob(job);
     try {

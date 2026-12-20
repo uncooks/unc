@@ -156,22 +156,17 @@ test.describe("Forge real-runtime producer fences", () => {
                   "FAIL tests\nproducer recovery evidence\n",
                 );
                 const reads = bridge.operations.filter((op) => op === "readCommitChecks").length;
-                let recovered = 0;
                 await expect
                   .poll(
                     async () => {
-                      const pass = await inbox.client.e2e.runForgeRouting.mutate({
+                      await inbox.client.e2e.runForgeRouting.mutate({
                         projectId: inbox.projectId,
-                        ciRecoveryOnly: true,
                       });
-                      expect(pass).toMatchObject({ processed: 0, ci: 0, tags: 0, prs: 0 });
-                      recovered += pass.recovered;
                       return (await prArtifact())?.refData.ci_tests;
                     },
                     { timeout: 60000 },
                   )
                   .toBe("failure");
-                expect(recovered).toBeGreaterThan(0);
                 expect(
                   bridge.operations.filter((op) => op === "readCommitChecks").length,
                 ).toBeGreaterThan(reads);

@@ -1,7 +1,6 @@
 import { gitLabWebhookRegistrationRequests } from "./helpers/gitlab-webhooks";
 import { isSlackOriginChannelKey } from "@/lib/task-client-projection";
 import { fakeGitLabRuntimeResults } from "./helpers/fake-gitlab-runtime";
-import { sealForAccount } from "./helpers/sealed-secrets";
 import { createHmac } from "node:crypto";
 import { expect, test, type APIRequestContext, type Page, type Request } from "@playwright/test";
 import superjson, { type SuperJSONResult } from "superjson";
@@ -2339,18 +2338,16 @@ test.describe("linked development task terminal join-back", () => {
       results: { ProviderOp: fakeGitLabRuntimeResults(fakeGitLab) },
       ackCommands: true,
     });
-    const target = await client.project.createForAccount.mutate({
+    const target = await client.e2e.seedRepositoryProject.mutate({
       accountId: seed.organizationId,
       slug: `capstone-target-${suffix}`,
-      repoUrl: fakeGitLab.repoUrl,
-      defaultBranch: "master",
-      gitProvider: "gitlab",
-      gitToken: await sealForAccount(
-        client,
-        seed.organizationId,
-        "loopback-fixture-token",
-        fakeGitLab.repoUrl,
-      ),
+      repo: {
+        repoUrl: fakeGitLab.repoUrl,
+        defaultBranch: "master",
+        gitProvider: "gitlab",
+        forgeRepoId: "1",
+        gitToken: "loopback-fixture-token",
+      },
     });
     if (!target) throw new Error("target project was not created");
     targetProjectId = target.id;

@@ -1,3 +1,4 @@
+import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { projectRouter } from "@/server/trpc/routers/project";
 import { getMcpJwtSecret, signMcpJwt } from "@/server/mcp/auth";
 import { handleMcpRequest } from "@/server/mcp/handler";
@@ -12,7 +13,6 @@ import { startUiWsTestServer } from "../helpers/ui-ws-server";
 import { waitFor } from "../helpers/assert";
 import { resolvePublicOrigin } from "@/server/lib/public-origin";
 import { dispatchHandoffReturn } from "@/server/engine/handoff-return";
-import { deleteProjectRows } from "@/server/engine/hard-deletion";
 import { publishUiTaskEvent, uiSubscriberCountForTests } from "@/server/ui/hub";
 import { taskRouter } from "@/server/trpc/routers/task";
 import { taskHeavySlicesRouter } from "@/server/trpc/routers/task-heavy-slices";
@@ -451,9 +451,11 @@ describe("GET /api/task-events/[taskId]", () => {
           expect(messages.join("\n").includes("PRIVATE-HANDOFF-SENTINEL")).toBe(true);
           expect(messages.join("\n").includes(privateRef)).toBe(true);
         }
-        await deleteProjectRows(db, {
-          accountId: f.source.accountId,
-          projectId: f.target.projectId,
+        await createRepositoryDeletion(db).remove({
+          target: { kind: "project", accountId: f.source.accountId, projectId: f.target.projectId },
+          actorUserId: f.source.userId,
+          forceAbandonSlackCanvases: false,
+          forceAbandonSlackTokens: false,
         });
         const replacement = await scaffoldTask(db, {
           accountId: f.source.accountId,

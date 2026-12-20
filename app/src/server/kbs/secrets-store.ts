@@ -215,21 +215,6 @@ export async function getEnvelope(
   return (await getEnvelopeWithIdentity(db, identity))?.envelope ?? null;
 }
 
-export async function projectHasGitToken(db: AppDbOrTx, projectId: string): Promise<boolean> {
-  const [token] = await db
-    .select({ name: secrets.name })
-    .from(secrets)
-    .where(
-      and(
-        eq(secrets.scope, "project"),
-        eq(secrets.scopeId, projectId),
-        eq(secrets.name, SECRET_NAMES.gitToken),
-      ),
-    )
-    .limit(1);
-  return Boolean(token);
-}
-
 export function listProjection(
   db: AppDbOrTx,
   scope: SecretScope,

@@ -446,7 +446,7 @@ describe("due-work", () => {
       );
     });
 
-    it("keeps the claim instant distinct from the external policy's poll clock", () => {
+    it("keeps the claim instant distinct from repository eligibility's poll clock", () => {
       const pollNow = at(-60_000);
       const claim = defineDueClaim({
         ...providerMergeRepairColumns,
@@ -467,11 +467,8 @@ describe("due-work", () => {
       expect(actual.sql).toContain('"provider_event_receipts"."repair_retry_not_before"');
       expect(actual.sql).toContain('"provider_event_receipts"."repair_retry_gave_up_at" IS NULL');
       expect(actual.sql).toContain('"provider_event_receipts"."repair_claim_until" <');
-      expect(actual.sql).toContain('"external_failure_causes"."blocked_at" IS NOT NULL');
-      expect(actual.sql).toContain(
-        '"external_failure_causes"."first_failed_at" + interval \'24 hours\'',
-      );
-      expect(actual.sql).toContain('"external_failure_causes"."failure_count" > 0');
+      expect(actual.params).toContainEqual(pollNow);
+      expect(actual.params).toContainEqual(NOW);
     });
 
     it("validates limit and lease at every entry, warm or cold", async () => {
