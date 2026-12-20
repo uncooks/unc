@@ -131,9 +131,8 @@ export async function armLatePrCleanup(
     !closure ||
     !repository ||
     locked.task.codeTarget ||
-    !row.prEvidence ||
-    row.prEvidence.knownUnsent ||
-    row.prEvidence.projectId !== locked.task.projectId
+    row.prEvidence?.projectId !== locked.task.projectId ||
+    row.prEvidence.knownUnsent
   )
     return;
   if (

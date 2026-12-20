@@ -95,7 +95,6 @@ export function ProjectSettingsModal({
   projectId,
   tab,
   focusMemoryId,
-  focus,
   onTabChange,
   open,
   onOpenChange,
@@ -104,7 +103,6 @@ export function ProjectSettingsModal({
   tab: string;
   /** Deep-link: a memory whose edit subview the Memory tab should auto-open. */
   focusMemoryId?: string;
-  focus?: "webhook" | "forge";
   onTabChange: (tab: string) => void;
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -125,7 +123,7 @@ export function ProjectSettingsModal({
         <ProjectSettingsProject key={projectId} projectId={projectId} />
         <ProjectSettingsLinks projectId={projectId} />
         <ProjectSettingsRoster projectId={projectId} />
-        <ProjectSettingsRepository projectId={projectId} focusWebhook={focus === "webhook"} />
+        <ProjectSettingsRepository projectId={projectId} />
         <ProjectSettingsLimits projectId={projectId} />
         <ProjectSettingsTransfer projectId={projectId} />
       </SettingsModalPanel>

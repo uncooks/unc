@@ -474,7 +474,7 @@ export async function ingestInTransaction(
     .where(and(eq(tasks.id, taskId), eq(tasks.projectId, input.projectId)));
   if (!resolved) throw new McpToolError("provider terminal archive task changed; retry");
   const closeEvidence =
-    input.eventKind === "pull_request_closed" && identity.repository
+    input.eventKind === "pull_request_closed"
       ? {
           projectId: input.projectId,
           provider: input.provider,
@@ -612,7 +612,7 @@ export async function ingestInTransaction(
   if (
     (archive.memberCommandId || poll) &&
     input.eventKind === "pull_request_merged" &&
-    task?.executionPolicy.retention === "conversation" &&
+    task.executionPolicy.retention === "conversation" &&
     task.resultRequirement === "optional" &&
     task.deliveryCode === "required" &&
     !task.codeTarget
@@ -668,7 +668,7 @@ export async function ingestInTransaction(
       {
         kind: "provider_merge_reconcile",
         target: id,
-        payload: { mode: "receipt", receiptId: id, ...(pinnedArchive ? { pinnedArchive } : {}) },
+        payload: { mode: "receipt", receiptId: id, pinnedArchive },
       },
     ]);
     const [reconcileIntent] = intents;
@@ -740,7 +740,7 @@ export async function ingestInTransaction(
         payload: {
           mode: "receipt" as const,
           receiptId: id,
-          ...(pinnedArchive ? { pinnedArchive } : {}),
+          pinnedArchive,
         },
       },
     ],
@@ -760,7 +760,7 @@ export async function ingestInTransaction(
           providerOccurredAt: new Date(payload.occurredAt),
         });
   if (!closed) throw new McpToolError("provider terminal lifecycle owner could not be claimed");
-  await archive?.afterClose?.(tx);
+  await archive.afterClose?.(tx);
   const [terminalEvent] = await tx
     .select({ id: events.id })
     .from(events)
@@ -803,7 +803,7 @@ export async function ingestInTransaction(
     };
   }
   const mergeSha = fullGitShaSchema.safeParse(payload.mergeCommitSha?.toLowerCase());
-  if (input.eventKind === "pull_request_merged" && mergeSha.success && identity.repository) {
+  if (input.eventKind === "pull_request_merged" && mergeSha.success) {
     await tx
       .insert(codeOwnershipRecords)
       .values({

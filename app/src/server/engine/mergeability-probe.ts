@@ -6,6 +6,7 @@ import { withExternalEffect, effectExternalFailure } from "@/server/task-state/e
 import { authorizesPrArtifactRepository } from "./pr-artifact-repository";
 import { and, eq, inArray, lte, or } from "drizzle-orm";
 import { z } from "zod";
+import type { ForgeSource } from "@/server/git/source-authority";
 import type { AppDb } from "@/server/db/client";
 import {
   artifacts,
@@ -52,9 +53,16 @@ import { sendPinnedTaskFetchRepo } from "./repo-fetch";
 import { mergeabilityEpisode, sameHead, type MergeabilityEpisode } from "./mergeability-state";
 import { applyMergeabilityStatusInTransaction } from "@/server/integrations/forge/artifact-state";
 
+export interface MergeabilityRepository {
+  id: string;
+  repoUrl: string;
+  gitProvider: ForgeSource["provider"];
+  forgeRepoId: string;
+}
+
 export async function armMergeabilityProbe(
   tx: Tx,
-  project: Pick<typeof projects.$inferSelect, "id" | "repoUrl" | "gitProvider" | "forgeRepoId">,
+  project: MergeabilityRepository,
   artifact: typeof artifacts.$inferSelect,
   episode: MergeabilityEpisode,
   targetBranch: string,
@@ -80,7 +88,6 @@ export async function armMergeabilityProbe(
   if (
     !coordinator ||
     !state ||
-    !project.repoUrl ||
     typeof artifact.refData.headSha !== "string" ||
     typeof artifact.refData.headBranch !== "string" ||
     typeof artifact.refData.providerId !== "string"
@@ -195,10 +202,9 @@ async function handleMergeabilityProbeInner(
       gitProvider: repo.verifiedOwner.provider,
       forgeRepoId: repo.verifiedOwner.repositoryId,
     };
-    const episode = owner && mergeabilityEpisode(owner.artifact.refData);
+    const episode = mergeabilityEpisode(owner.artifact.refData);
     const state = await readTaskLifecycleState(tx, effect.taskId);
     if (
-      !owner ||
       !episode ||
       state?.phase === "closed" ||
       project.repoUrl !== payload.repoUrl ||

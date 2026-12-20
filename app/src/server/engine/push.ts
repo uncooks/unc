@@ -542,7 +542,7 @@ export async function upsertRequestArtifact(
       // and verified adoption under the final task and branch locks.
       const evidence = await pinnedEvidence(tx, input.prepared);
       if (
-        evidence?.kind !== "known" ||
+        evidence.kind !== "known" ||
         !evidence.operationId ||
         evidence.id !== pr.id ||
         evidence.number !== pr.number ||
