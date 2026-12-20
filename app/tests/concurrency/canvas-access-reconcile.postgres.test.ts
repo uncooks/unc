@@ -64,6 +64,7 @@ import { setTestDb } from "@/server/db/client";
 import {
   agents,
   accountIntegrations,
+  projects,
   documents,
   members,
   users,
