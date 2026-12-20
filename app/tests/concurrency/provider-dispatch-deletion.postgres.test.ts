@@ -1,4 +1,7 @@
-import type { LocalReadySession } from "@/server/runtime/connection";
+import {
+  registerStubRuntimeSocket,
+  resetRuntimeConnectionsForTests,
+} from "@/server/runtime/connection";
 import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { getRepositoryRoot } from "@/server/trpc/repository-root";
 import type { PullRequestStatus } from "@/server/git/schemas";
@@ -51,25 +54,6 @@ import {
   type PostgresTestEnv,
 } from "../helpers/postgres";
 
-const runtimeSessions = new Map<string, LocalReadySession>();
-vi.mock("@/server/runtime/connection", async (original) => {
-  const actual = await original<typeof import("@/server/runtime/connection")>();
-  const { currentRuntimeConnectionMock } = await import("../helpers/runtime-connection-mocks");
-  const ready = () => [...runtimeSessions.values()];
-  return {
-    ...currentRuntimeConnectionMock(actual, {
-      runtimeHasCapability: vi.fn(() => true),
-      authorityForRuntime: (runtimeId) => {
-        const session = runtimeSessions.get(runtimeId);
-        return session
-          ? sessionAuthority(runtimeId, session.connectionId, session.activeConnectionSeq)
-          : null;
-      },
-    }),
-    localReadySessions: ready,
-    readyRuntimeSessions: ready,
-  };
-});
 vi.mock("@/server/runtime/commands", async (original) => {
   const actual = await original<typeof import("@/server/runtime/commands")>();
   const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
@@ -99,7 +83,7 @@ describePostgres("provider dispatch leases and hard deletion", () => {
     first = await env.session("provider caller");
     second = await env.session("deleter");
     setTestDb(seed.db);
-    runtimeSessions.clear();
+    resetRuntimeConnectionsForTests();
     vi.mocked(sendRuntimeCommand).mockReset();
   }, 120_000);
 
@@ -127,8 +111,14 @@ describePostgres("provider dispatch leases and hard deletion", () => {
       repositories: [repository],
     });
     const { runtimeId } = await createTestRuntime(seed.db, { accountId: s.accountId });
-    const session = { runtimeId, connectionId: `test:${runtimeId}`, activeConnectionSeq: 1 };
-    runtimeSessions.set(runtimeId, session);
+    const session = registerStubRuntimeSocket(runtimeId, [
+      "repository-bound-reads-v1",
+      "repository-editor-reads-v1",
+      "repository-bound-branches-v1",
+      "repository-bound-hooks-v1",
+      "pinned-publication-v1",
+      "pinned-merge-v1",
+    ]);
     await connectTestRuntime(seed.db, runtimeId, { session });
     return { ...s, ref, integrationId, runtimeId };
   }
@@ -648,7 +638,12 @@ describePostgres("provider dispatch leases and hard deletion", () => {
 
   it("deletes at once when no provider call holds a lease", async () => {
     const s = await fixture();
-    await expect(deleteProject(second.db, s)).resolves.toEqual({ status: "deleted" });
+    const outcome = await deleteProject(second.db, s);
+    const pending = await env.readCommitted(
+      "SELECT retry_last_error FROM hard_deletion_requests WHERE id = $1",
+      [s.projectId],
+    );
+    expect(outcome, JSON.stringify(pending)).toEqual({ status: "deleted" });
     expect(await projectExists(s.projectId)).toBe(false);
   });
 
