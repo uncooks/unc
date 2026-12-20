@@ -1387,7 +1387,29 @@ describePostgres("frozen goal document publication races", () => {
       "CREATE TRIGGER hold_exact_goal_freeze BEFORE INSERT ON task_effects FOR EACH ROW EXECUTE FUNCTION hold_exact_goal_freeze()",
     );
     await holder.query("SELECT pg_advisory_lock(1581, 5080)");
-    const publishing = observe(handleResultMemberMergeEffect(publisher.db, merge.effect));
+    const progress: { beforeClaim?: unknown; providerRead?: true } = {};
+    const publishing = observe(
+      handleResultMemberMergeEffect(publisher.db, merge.effect, {
+        beforeCommandClaim: async () => {
+          const [attempt] = await seed.db
+            .select()
+            .from(resultAttempts)
+            .where(eq(resultAttempts.id, merge.attemptId));
+          const [result] = await seed.db
+            .select()
+            .from(taskResults)
+            .where(eq(taskResults.id, merge.resultId));
+          progress.beforeClaim = {
+            state: await resolveTaskState(seed.db, f.goal.taskId),
+            attempt: attempt?.state,
+            result: { state: result?.state, current: result?.currentAttemptId === merge.attemptId },
+          };
+        },
+        afterCommandClaimed: async () => {
+          progress.providerRead = true;
+        },
+      }),
+    );
     let accepting:
       | ReturnType<typeof observe<Awaited<ReturnType<typeof acceptResultAttempt>>>>
       | undefined;
@@ -1404,7 +1426,7 @@ describePostgres("frozen goal document publication races", () => {
             .from(resultMemberMergeCommands)
             .where(eq(resultMemberMergeCommands.id, merge.effect.target));
           throw new Error(
-            `Member merge finished before the manifest insert: ${JSON.stringify({ outcome, command })}`,
+            `Member merge finished before the manifest insert: ${JSON.stringify({ outcome, command, progress })}`,
           );
         }),
       ]);
