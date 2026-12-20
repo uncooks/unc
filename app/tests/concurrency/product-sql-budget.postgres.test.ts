@@ -10,7 +10,12 @@ import {
 } from "../helpers/postgres-task-state";
 import { nodes, planRoot, expectBoundedScans, type ExplainRow } from "../helpers/postgres-plan";
 import type { SQL } from "drizzle-orm";
-import { registerDueWorkJob, runDueWorkJobBatch } from "@/server/scheduler/due-work";
+import {
+  idleDueWorkPollForTests,
+  registerDueWorkJob,
+  runDueWorkJobBatch,
+} from "@/server/scheduler/due-work";
+import { registerSchedulerDueWorkJobs } from "@/server/scheduler/due-work-jobs";
 import {
   admissibleDueFrontier,
   createCatalogDriver,
@@ -2974,49 +2979,6 @@ describePostgres("product SQL budgets", () => {
     await h.assertInventoryCoverage(SQL_BUDGETS.idleSweepBackgroundRefresh);
   });
 
-  it("claims only pending Forge integration changes through the registered worker", async () => {
-    const { accountId } = await h.createAccount();
-    const consumedAt = new Date(0);
-    const seeded = await h.observer
-      .insert(integrationChangeEvents)
-      .values(
-        (
-          [
-            { provider: "github_app" },
-            { provider: "gitlab_bot" },
-            { provider: "git_pat" },
-            { provider: "slack" },
-            { provider: "github_app", consumedAt },
-          ] as const
-        ).map((event) => ({
-          accountId,
-          integrationId: ulid(),
-          kind: "lifecycle" as const,
-          lifecycleRevision: 1,
-          ...event,
-        })),
-      )
-      .returning();
-    const ids = seeded.map(({ id }) => id);
-    try {
-      await runDueWorkJobBatch(h.db, "remote-hook-change-consumer", { limit: seeded.length });
-      const observed = await h.observer
-        .select({ id: integrationChangeEvents.id, consumedAt: integrationChangeEvents.consumedAt })
-        .from(integrationChangeEvents)
-        .where(inArray(integrationChangeEvents.id, ids))
-        .orderBy(integrationChangeEvents.id);
-      expect(observed.map(({ id }) => id)).toEqual(ids);
-      for (const row of observed.slice(0, 3)) {
-        expect(row.consumedAt).toBeInstanceOf(Date);
-      }
-      expect(observed.slice(3).map((row) => row.consumedAt)).toEqual([null, consumedAt]);
-    } finally {
-      await h.observer
-        .delete(integrationChangeEvents)
-        .where(inArray(integrationChangeEvents.id, ids));
-    }
-  });
-
   it("keeps a safety heartbeat due mid-measurement outside owned assign costs", async () => {
     const samples = [];
     for (const forceDue of [false, true]) {
@@ -4259,6 +4221,61 @@ describePostgres("product SQL budgets", () => {
     await h.settle(f.scope.sockets);
     expect(runCommandTypes(run)).toEqual([]);
     expect(await mutationState(f)).toMatchObject({ phase: "setup", agents: null, inputs: null });
+  });
+});
+
+describePostgres("registered Forge integration change claim", () => {
+  it("consumes all and only pending Forge integration changes", async () => {
+    const env = await createPostgresTestEnv({
+      label: "remote-hook-change-inventory",
+      schema: { kind: "app" },
+    });
+    let disposeJobs: (() => void) | undefined;
+    try {
+      const session = await env.session("worker");
+      const observer = await env.session("observer");
+      const { accountId } = await seedProjectFixture(session);
+      disposeJobs = registerSchedulerDueWorkJobs(session.db);
+      const consumedAt = new Date(0);
+      const seeded = await session.db
+        .insert(integrationChangeEvents)
+        .values(
+          (
+            [
+              { provider: "github_app" },
+              { provider: "gitlab_bot" },
+              { provider: "git_pat" },
+              { provider: "slack" },
+              { provider: "github_app", consumedAt },
+            ] as const
+          ).map((event) => ({
+            accountId,
+            integrationId: ulid(),
+            kind: "lifecycle" as const,
+            lifecycleRevision: 1,
+            ...event,
+          })),
+        )
+        .returning();
+      const ids = seeded.map(({ id }) => id);
+      await runDueWorkJobBatch(session.db, "remote-hook-change-consumer", { limit: seeded.length });
+      const observed = await observer.db
+        .select({ id: integrationChangeEvents.id, consumedAt: integrationChangeEvents.consumedAt })
+        .from(integrationChangeEvents)
+        .where(inArray(integrationChangeEvents.id, ids))
+        .orderBy(integrationChangeEvents.id);
+      expect(observed.map(({ id }) => id)).toEqual(ids);
+      for (const row of observed.slice(0, 3)) {
+        expect(row.consumedAt).toBeInstanceOf(Date);
+      }
+      expect(observed.slice(3).map((row) => row.consumedAt)).toEqual([null, consumedAt]);
+      await expect(
+        idleDueWorkPollForTests(session.db, "remote-hook-change-consumer", new Date()),
+      ).resolves.toBe(false);
+    } finally {
+      disposeJobs?.();
+      await env.destroy();
+    }
   });
 });
 
