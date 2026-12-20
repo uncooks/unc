@@ -1429,14 +1429,46 @@ async function executeCanonicalFirstStartInOutboxBoundary(
 ): Promise<{ agentId: number; spawned: true; replayed: boolean }> {
   // The legacy backfill is a writer, not an advisory read.
   const prepare = async (reader: AppDb, allowLegacyBackfill = false) => {
-    return prepareFirstStart(reader, input, allowLegacyBackfill);
+    const prepared = await prepareFirstStart(reader, input, allowLegacyBackfill);
+    const { taskRepository, currentGoalStartWitness } = prepared;
+    const boundProvision =
+      taskRepository?.kind === "pinned" &&
+      input.task.codeTarget === null &&
+      input.task.goalTaskId === null &&
+      input.task.startPointRequestSha === null &&
+      input.task.replacementSourceAttemptId === null
+        ? await readSelectedBaseProvisionIntent(reader, input.task, taskRepository)
+        : null;
+    if (taskRepository?.kind === "pinned") {
+      // A grant admits an exact prerequisite, not a write. The prerequisite
+      // checks signing and confirms absence before it can create anything.
+      // Inherited local branches and exact SHAs are checked by checkout, not
+      // a forge lookup of a possibly unrelated branch with the same name.
+      if (
+        !boundProvision &&
+        currentGoalStartWitness.goalTaskId === null &&
+        input.task.startPointRequestSha === null &&
+        input.task.replacementSourceAttemptId === null
+      ) {
+        const { readSelectedStartBranch } = await import("@/server/git/remote-credentials");
+        const selected = await readSelectedStartBranch(reader, taskRepository);
+        assertPinnedRepositoryConnection(taskRepository, selected.connection);
+        return {
+          prepared,
+          boundProvision,
+          branchCheck: { ...taskRepository, prepareProvider: () => selected.provider(db) },
+        };
+      }
+      await assertPinnedRepositoryReady(reader, taskRepository);
+    }
+    return { prepared, boundProvision, branchCheck: null };
   };
-  const prepared = await withReadConnection(db, (reader) => prepare(reader)).catch(
-    (error: Error) => {
-      if (!(error instanceof FirstStartLegacySnapshotRequired)) throw error;
-      return prepare(db, true);
-    },
-  );
+  const { prepared, boundProvision, branchCheck } = await withReadConnection(db, (reader) =>
+    prepare(reader),
+  ).catch((error: Error) => {
+    if (!(error instanceof FirstStartLegacySnapshotRequired)) throw error;
+    return prepare(db, true);
+  });
   const {
     action,
     firstStartLinkedRepos,
@@ -1456,45 +1488,17 @@ async function executeCanonicalFirstStartInOutboxBoundary(
     resultContract,
     launchRuntime,
   } = prepared;
-  const boundProvision =
-    taskRepository?.kind === "pinned" &&
-    input.task.codeTarget === null &&
-    input.task.goalTaskId === null &&
-    input.task.startPointRequestSha === null &&
-    input.task.replacementSourceAttemptId === null
-      ? await readSelectedBaseProvisionIntent(db, input.task, taskRepository)
-      : null;
-  if (taskRepository?.kind === "pinned") {
-    // A grant admits an exact prerequisite, not a write. The prerequisite
-    // checks signing and confirms absence before it can create anything.
-    // Inherited local branches and exact SHAs are checked by checkout, not
-    // a forge lookup of a possibly unrelated branch with the same name.
-    if (
-      !boundProvision &&
-      currentGoalStartWitness.goalTaskId === null &&
-      input.task.startPointRequestSha === null &&
-      input.task.replacementSourceAttemptId === null
-    ) {
-      const { readSelectedStartBranch } = await import("@/server/git/remote-credentials");
-      const selected = await readSelectedStartBranch(db, taskRepository);
-      assertPinnedRepositoryConnection(taskRepository, selected.connection);
-      try {
-        const checked = await checkPinnedFirstStartBranch(
-          db,
-          { ...taskRepository, prepareProvider: selected.provider },
-          input.runtimeId,
-        );
-        if (!checked.exists)
-          throw new Error(`Branch "${taskRepository.baseBranch}" does not exist`);
-      } catch (error) {
-        throw new TRPCError({
-          code: "PRECONDITION_FAILED",
-          message:
-            error instanceof Error ? error.message : "Repository branch could not be checked",
-          cause: error,
-        });
-      }
-    } else await assertPinnedRepositoryReady(db, taskRepository);
+  if (branchCheck) {
+    try {
+      const checked = await checkPinnedFirstStartBranch(db, branchCheck, input.runtimeId);
+      if (!checked.exists) throw new Error(`Branch "${branchCheck.baseBranch}" does not exist`);
+    } catch (error) {
+      throw new TRPCError({
+        code: "PRECONDITION_FAILED",
+        message: error instanceof Error ? error.message : "Repository branch could not be checked",
+        cause: error,
+      });
+    }
   }
   await input.hooks?.afterPromptPreparation?.();
   let { assignmentPayload, firstStartParentBranch, firstStartExpectedParentSha, effectiveLaunch } =
