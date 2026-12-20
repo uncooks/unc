@@ -4547,7 +4547,7 @@ describe("forge frozen ownership and enrichment seams", () => {
         expect(active).toHaveLength(1);
         if (status === 503) {
           expect(await delivery(first.deliveryId)).toMatchObject({
-            status: "deferred",
+            status: "pending",
             retryLastError: "deferred:delivery_deferred",
           });
           await db
@@ -4971,7 +4971,7 @@ describe("forge frozen ownership and enrichment seams", () => {
           return result;
         };
         await runStagedDelivery(saved.id);
-        expect(resolutions).toBe(2);
+        expect(resolutions).toBe(1);
         await noOwnerMutations(saved.id);
         expect(readCount()).toBe(1);
       },
@@ -8457,6 +8457,18 @@ describe("forge activated webhook to task", () => {
         suffix,
       ),
     );
+    // A newer catalog's untouched seed may be adopted, but not refreshed by this catalog.
+    const currentVersion = seedEntry(
+      "gitlab",
+      saved,
+      await patConfig(),
+      exactConnection(await currentForgeAuthority()),
+      suffix,
+    ).options.version;
+    await db
+      .update(projectLoops)
+      .set({ seedVersion: currentVersion + 1 })
+      .where(eq(projectLoops.id, seed.loop.id));
     await archiveWorkflow(retired, true);
     const before = (await liveForgeLoops()).find((row) => row.loop.id === seed.loop.id)!;
     const count = (await liveForgeLoops()).length;
@@ -8464,6 +8476,7 @@ describe("forge activated webhook to task", () => {
     await connectCurrent(forge.connectionKey);
     const refused = (await liveForgeLoops()).find((row) => row.loop.id === seed.loop.id)!;
     expect(refused.loop.currentRevisionId).toBe(before.loop.currentRevisionId);
+    expect(refused.loop.seedVersion).toBe(currentVersion + 1);
     expect(refused.loop.seedDefinitionHash).toBe(before.loop.seedDefinitionHash);
     expect(refused.subscription).toEqual(before.subscription);
     expect(refused.loop.systemKey).toContain(`:${forge.connectionKey}:repo:`);
@@ -9136,7 +9149,15 @@ describe("forge activated webhook to task", () => {
           updated_at: FORGE_TIME,
         };
       }
-      await ingest(raw, event);
+      const admitted = await signedFreshDelivery(raw, event);
+      const batch = await drainDueJob(db, "staged-forge-inbox-delivery", undefined, {
+        maxBatches: 1,
+      });
+      expect(batch.claimed).toBe(1);
+      expect(batch.errors.map((error) => error.message)).toEqual(
+        lookup === "unavailable" ? ["deferred:enrichment_pending"] : [],
+      );
+      expect(await delivery(admitted.deliveryId)).toBeDefined();
       expect(await created()).toHaveLength(0);
       const deliveries = await db.select().from(integrationInboxDeliveries);
       const channels = await db
@@ -9410,7 +9431,10 @@ describe("forge activated webhook to task", () => {
         expect(await db.select().from(integrationOutbox)).toHaveLength(0);
         return;
       }
-      expect(deliveries[0]).toMatchObject({ decision: "followup", taskId: s.taskId });
+      expect(deliveries[0], JSON.stringify(deliveries[0]?.routingTrace)).toMatchObject({
+        decision: "followup",
+        taskId: s.taskId,
+      });
       expect(channel).toMatchObject({
         privacy: "private",
         ownerUserId: s.userId,
@@ -9697,12 +9721,15 @@ describe("forge activated webhook to task", () => {
     await db.update(runtimes).set({ status: "disconnected" });
     await db.update(runtimes).set({ status: "idle" }).where(eq(runtimes.id, runtimeId));
     client.getCollaboratorPermission.mockRejectedValueOnce(new RuntimeRequiredError());
-    await ingest(raw, "issues");
-    const [intake] = await db
-      .select()
-      .from(integrationInboxDeliveries)
-      .where(eq(integrationInboxDeliveries.status, "pending"));
-    if (!intake) throw new Error("Missing pending issue label");
+    const admitted = await signedFreshDelivery(raw, "issues");
+    const batch = await drainDueJob(db, "staged-forge-inbox-delivery", undefined, {
+      maxBatches: 1,
+    });
+    expect(batch.claimed).toBe(1);
+    const intake = await delivery(admitted.deliveryId);
+    expect(intake?.status).toBe("pending");
+    if (!intake?.retryLastError) throw new Error("Missing pending issue label runtime wait");
+    expect(batch.errors.map((error) => error.message)).toEqual([intake.retryLastError]);
     const at = intake.retryNotBefore!;
     expect(intake.retryLastError).toContain("getCollaboratorPermission");
     expect(await hasRuntimeDueWork(db, runtimeId, at)).toBe(true);
@@ -10661,7 +10688,8 @@ describe("forge activated webhook to task", () => {
     const [owner] = await created();
     if (!owner) throw new Error("Missing issue task");
     const { executeCanonicalFirstStart } = await import("@/server/task-state/seams/first-start");
-    await connectTestRuntime(db, runtimeId);
+    const session = registerStubRuntimeSocket(runtimeId, HOST_RUNTIME_CAPABILITIES);
+    await connectTestRuntime(db, runtimeId, { session });
     const rules = vi
       .spyOn(RuntimeGitProvider.prototype, "branchRules")
       .mockResolvedValue({ requiresSignedCommits: false });
