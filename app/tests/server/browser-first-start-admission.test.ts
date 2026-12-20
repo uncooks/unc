@@ -301,11 +301,11 @@ describe("first-start durable admission", () => {
     const { db, pglite } = await createTestDatabase();
     const mint = vi
       .spyOn(getForgeTokenMinter(), "mintInstallationToken")
-      .mockImplementation(async (_installation, options) => {
+      .mockImplementation((_installation, options) => {
         const signing = options?.permissions?.administration === "read";
         if (!signing && (mode === "signingOnly" || mode === "neither"))
-          throw new GithubAppApiError("mint", 422);
-        return {
+          return Promise.reject(new GithubAppApiError("mint", 422));
+        return Promise.resolve({
           token: signing ? "test-signing-token" : "test-existence-token",
           expiresAt: new Date(Date.now() + 60_000),
           repositorySelection: "selected",
@@ -314,13 +314,13 @@ describe("first-start durable admission", () => {
             signing && (mode === "existenceOnly" || mode === "neither")
               ? { metadata: "read" }
               : { ...options?.permissions },
-        };
+        });
       });
     const send = checkedSpyOn(commands, "sendRuntimeCommand");
     try {
       const { s, input } = await fixture(db);
       const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
-      const selected = await readTaskExecutionRepository(db, present(task));
+      const selected = await readTaskExecutionRepository(db, must(task, "Start task"));
       if (selected.kind !== "pinned") throw new Error("Missing test pin");
       await seedPinnedInstallation(db, s.accountId, "7", "o/r", { administration: true });
       expect((await requireRemoteSelection(db, selected.ref)).anchor.kind).toBe("github_app");
@@ -379,13 +379,14 @@ describe("first-start durable admission", () => {
                 },
         };
       });
-      const check = () => present(baseBranch.actualCheck)(db, selected, input.runtimeId);
+      const check = () =>
+        must(baseBranch.actualCheck, "Start branch check")(db, selected, input.runtimeId);
       if (refusal) await expect(check()).rejects.toThrow(refusal);
       else await expect(check()).resolves.toEqual({ exists: mode !== "missing" });
       if (mode === "neither") expect(send).not.toHaveBeenCalled();
       else {
         expect(send).toHaveBeenCalledOnce();
-        const [runtimeId, command] = present(send.mock.calls[0]);
+        const [runtimeId, command] = must(send.mock.calls[0], "Start provider dispatch");
         expect(runtimeId).toBe(input.runtimeId);
         expect(command).toMatchObject({
           type: "ProviderOp",

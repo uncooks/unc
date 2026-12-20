@@ -594,36 +594,38 @@ test("ordinary Start publishes and settles CI on the saved non-default repositor
           version: (await client.projectRemotes.get.query(owner)).version,
         });
         await fixture.restartRuntime();
-        await fixture.navigate();
         expect((await client.projectRemotes.get.query(owner)).defaultRemoteId).toBe(alternative.id);
         expect(await setup()).toMatchObject({ remoteId: repository.id, baseBranch: "main" });
 
         const wire = required(fixture.runtimeWsProxy, "Runtime wire audit");
         wire.beginAudit();
-        const start = async () =>
-          client.task.startTask.mutate({
+        const startWithSigning = async (requiredSigning: boolean | null) => {
+          original.setRequiredCommitSigning(requiredSigning);
+          const action = await renderedTaskActionCredentials(
+            client,
+            projectId,
+            fixture.task.id,
+            "start_task",
+          );
+          const { cardChangeSeq } = await setup();
+          const before = wire.audit.length;
+          const reads = original.requests.length;
+          const siblingReads = sibling.requests.length;
+          // Use the ordinary Start mutation before opening Task Setup. Its
+          // advisory branch query is independent of the Start dispatch.
+          const start = client.task.startTask.mutate({
             ...state.owner,
-            ...(await renderedTaskActionCredentials(
-              client,
-              projectId,
-              fixture.task.id,
-              "start_task",
-            )),
-            expectedCardChangeSeq: (await setup()).cardChangeSeq,
+            ...action,
+            expectedCardChangeSeq: cardChangeSeq,
             runtimeId: fixture.runtimeId,
             adapterType: "opencode",
             model: "fake/scripted",
           });
-        const startWithSigning = async (requiredSigning: boolean | null) => {
-          original.setRequiredCommitSigning(requiredSigning);
-          const before = wire.audit.length;
-          const reads = original.requests.length;
-          const siblingReads = sibling.requests.length;
           if (requiredSigning !== false) {
-            await expect(start()).rejects.toThrow('Branch "main" requires signed commits');
+            await expect(start).rejects.toThrow('Branch "main" requires signed commits');
             expect(await state.phase()).toBe("setup");
           } else {
-            await fixture.go();
+            await expect(start).resolves.toMatchObject({ commandOutcome: { state: "accepted" } });
             await expect
               .poll(() =>
                 wire.audit
@@ -639,16 +641,24 @@ test("ordinary Start publishes and settles CI on the saved non-default repositor
             .slice(before)
             .filter(({ direction }) => direction === "command");
           expect(
-            commands.filter(({ message }) => message.command?.type === "ProviderOp"),
-          ).toMatchObject([
+            commands
+              .filter(({ message }) => message.command?.type === "ProviderOp")
+              .map(({ message }) => {
+                const { command } = message;
+                if (
+                  !command ||
+                  !("op" in command) ||
+                  !("repoUrl" in command) ||
+                  !("provider" in command)
+                )
+                  throw new Error("Missing provider command");
+                return { provider: command.provider, repoUrl: command.repoUrl, op: command.op };
+              }),
+          ).toEqual([
             {
-              message: {
-                command: {
-                  provider: "gitlab",
-                  repoUrl: original.repoUrl,
-                  op: { type: "checkStartBranch", branch: "main", expectedRepositoryId: "1" },
-                },
-              },
+              provider: "gitlab",
+              repoUrl: original.repoUrl,
+              op: { type: "checkStartBranch", branch: "main", expectedRepositoryId: "1" },
             },
           ]);
           expect(
@@ -677,6 +687,7 @@ test("ordinary Start publishes and settles CI on the saved non-default repositor
         // An inconclusive reply still refuses: the first check's veto settled.
         await startWithSigning(null);
         await startWithSigning(false);
+        await fixture.navigate();
         await fixture.waitForGate(commitGate);
         const observed = await observeAgentCommit(fixture);
         original.setPipeline({
