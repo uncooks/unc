@@ -2,7 +2,7 @@ import { and, eq } from "drizzle-orm";
 import { projects, projectGitRemotes as remotes, tasks } from "@/server/db/schema";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { GitProviderError } from "./errors";
-import { mountedMetadataMode, projectRepositoryMetadata } from "./project-repository-metadata";
+import { projectRepositoryMetadata } from "./project-repository-metadata";
 import { forgeSourceSchema } from "./source-authority-schema";
 import type { ArtifactRefData } from "@/server/db/json-types";
 import type { PinnedExecutionRepository } from "./task-repository";
@@ -44,10 +44,7 @@ export async function readTaskBinding(
   lock?: "nowait",
 ) {
   if (task.remoteId === null) {
-    const metadata = (
-      await projectRepositoryMetadata(db, [task.projectId], mountedMetadataMode)
-    ).get(task.projectId);
-    if (metadata?.legacy) return { kind: "legacy" as const, ...metadata };
+    const metadata = (await projectRepositoryMetadata(db, [task.projectId])).get(task.projectId);
     return { kind: "unbound" as const, hasRepository: metadata?.hasRepository ?? false };
   }
   const query = db
@@ -75,13 +72,6 @@ export async function taskLinkMetadata(
   task: TaskExecutionRepositoryInput & { goalTaskId: string | null },
 ) {
   const binding = await readTaskBinding(db, task);
-  if (binding.kind === "legacy")
-    return {
-      ...binding.summary,
-      bound: binding.hasRepository,
-      defaultBranch: task.baseBranch ?? binding.summary.defaultBranch,
-      forgeRepoId: null,
-    };
   if (binding.kind !== "pinned") return null;
   return {
     bound: true,

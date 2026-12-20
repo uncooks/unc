@@ -10,7 +10,6 @@ import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { agents, events, projects, tasks } from "@/server/db/schema";
 import { taskVisibleToUserSql } from "@/server/db/task-visibility";
 import { EXECUTION_REPO_INVALIDATED, executionRepoIsReadOnly } from "./agent-execution-repo";
-import { RepoRequiredError, requireRepo } from "./repo";
 import { ADVISORY_WRITE_REFUSAL } from "./push";
 import { lockProjectRow } from "./project-row-lock";
 import { getCoordinatorAgentForTask } from "./coordinator";
@@ -25,10 +24,8 @@ import {
   readTaskExecutionRepository,
   taskRepositoryIdentity,
   pinnedRepositoryMatchesSnapshot,
-  TaskRepositoryExecutionHeld,
   TaskRepositoryUnavailable,
 } from "@/server/git/task-repository";
-import { assertBranchRules } from "@/server/git/branch-rules";
 import {
   assertExecutionCredentialFences,
   lockExecutionCredentialCoverage,
@@ -40,7 +37,7 @@ import {
   GithubAppTokenRefusedError,
   ProjectRepositoryMismatchError,
 } from "@/server/git/errors";
-import { resolveGitCredential, type GitActor } from "@/server/git/credentials";
+import type { GitActor } from "@/server/git/credentials";
 import { isRepoNotReadyError } from "@/server/git/repo-not-ready";
 import {
   executionGitRepository,
@@ -51,7 +48,7 @@ import { CommandAckRejectedError } from "@/server/runtime/commands";
 import { fetchRepoResultSchema } from "@/server/runtime/protocol";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import { RepoRuntimeTargetError, resolveRepoRuntimeTarget } from "./repo-runtime";
-import { sendPinnedTaskFetchRepo, sendTaskFetchRepo } from "./repo-fetch";
+import { sendPinnedTaskFetchRepo } from "./repo-fetch";
 import { insertTaskEventRowIfAbsent, publishInsertedTaskEvent } from "./events";
 import { insertChatFailureEvent } from "./chat-failure-events";
 import {
@@ -68,7 +65,7 @@ import { recordHumanTaskAction } from "./task-participants";
 import { resetCounterForUserActionInTransaction } from "./system-input-counter";
 
 type Task = typeof tasks.$inferSelect;
-type Project = typeof projects.$inferSelect;
+type Project = Pick<typeof projects.$inferSelect, "id" | "accountId">;
 type Coordinator = typeof agents.$inferSelect;
 
 function taskIdentity(task: Task) {
@@ -101,15 +98,6 @@ function coordinatorIdentity(agent: Coordinator) {
   });
 }
 
-function legacyProjectIdentity(project: Project) {
-  return hashTaskStatePayload({
-    repoUrl: project.repoUrl,
-    defaultBranch: project.defaultBranch,
-    gitProvider: project.gitProvider,
-    forgeRepoId: project.forgeRepoId,
-  });
-}
-
 const ownerWitnessSchema = z.strictObject({
   taskId: z.string(),
   projectId: z.string(),
@@ -118,13 +106,15 @@ const ownerWitnessSchema = z.strictObject({
   coordinatorIdentity: z.string(),
   repositoryIdentity: z.string(),
   consumedDefault: z.string().optional(),
-  legacyProjectIdentity: z.string().nullable(),
   userId: z.string().nullable(),
 });
 type OwnerWitness = z.infer<typeof ownerWitnessSchema>;
 
 async function readLockedOwner(tx: AppDbOrTx, witness: OwnerWitness, updateAgent: boolean) {
-  const [project] = await tx.select().from(projects).where(eq(projects.id, witness.projectId));
+  const [project] = await tx
+    .select({ id: projects.id, accountId: projects.accountId })
+    .from(projects)
+    .where(eq(projects.id, witness.projectId));
   const [task] = await tx
     .select()
     .from(tasks)
@@ -134,17 +124,10 @@ async function readLockedOwner(tx: AppDbOrTx, witness: OwnerWitness, updateAgent
         witness.userId === null ? undefined : taskVisibleToUserSql(witness.userId),
       ),
     );
-  if (
-    !project ||
-    !task ||
-    taskIdentity(task) !== witness.taskIdentity ||
-    (witness.legacyProjectIdentity !== null &&
-      legacyProjectIdentity(project) !== witness.legacyProjectIdentity)
-  )
+  if (!project || !task || taskIdentity(task) !== witness.taskIdentity)
     throw new ProjectRepositoryMismatchError();
   const selected = await readTaskExecutionRepository(tx, task, project).catch((error) => {
-    if (error instanceof TaskRepositoryUnavailable || error instanceof TaskRepositoryExecutionHeld)
-      throw new ProjectRepositoryMismatchError();
+    if (error instanceof TaskRepositoryUnavailable) throw new ProjectRepositoryMismatchError();
     throw error;
   });
   if (
@@ -201,21 +184,12 @@ async function prepare(
   if (executionRepoIsReadOnly(coord)) throw precondition(ADVISORY_WRITE_REFUSAL);
   const selected = await readTaskExecutionRepository(db, task, project);
   if (selected.kind === "scratch") throw precondition("This task has no Git repository.");
-  let legacyDefault: string | null = null;
-  if (selected.kind === "legacy") {
-    try {
-      legacyDefault = requireRepo(project).defaultBranch;
-    } catch (error) {
-      if (error instanceof RepoRequiredError) throw precondition(error.message, error);
-      throw error;
-    }
-  }
   const repository = executionGitRepository(coord.executionRepo);
   if (
     !repository ||
     coord.executionRepo?.projectId !== project.id ||
     coord.errorType === EXECUTION_REPO_INVALIDATED ||
-    (selected.kind === "pinned" && !pinnedRepositoryMatchesSnapshot(selected, coord.executionRepo))
+    !pinnedRepositoryMatchesSnapshot(selected, coord.executionRepo)
   )
     throw precondition("The coordinator no longer owns the selected repository checkout.");
 
@@ -227,7 +201,6 @@ async function prepare(
     coordinatorIdentity: coordinatorIdentity(coord),
     repositoryIdentity: hashTaskStatePayload(taskRepositoryIdentity(selected)),
     userId,
-    legacyProjectIdentity: selected.kind === "legacy" ? legacyProjectIdentity(project) : null,
   };
   const resolution = await resolveRepoRuntimeTarget(db, task, coord);
   if (resolution.outcome !== "available") {
@@ -238,7 +211,7 @@ async function prepare(
   }
   if (coord.runtimeId !== resolution.target.runtimeId)
     throw precondition("The coordinator checkout is not on the repository runtime.");
-  return { selected, legacyDefault, repository, runtime: resolution.target, witness };
+  return { selected, repository, runtime: resolution.target, witness };
 }
 
 async function recordFetchNotice(
@@ -287,45 +260,26 @@ async function fetchTarget(
       repository,
       deferReconcile: opts.deferReconcile,
     };
-    if (selected.kind === "pinned") {
-      const credential = await prepareExecutionFetchCredential(
-        db,
-        selected,
-        opts.actor,
-        repository.repoUrl,
-      );
-      const ack = await sendPinnedTaskFetchRepo(
-        db,
-        runtime,
-        {
-          ...request,
-          selected,
-          credential,
-          branch: opts.branch,
-        },
-        { lockOwners },
-      );
-      return {
-        warning: fetchRepoResultSchema.safeParse(ack.result).data?.warnings?.[0],
-        credential,
-      };
-    }
-    const ack = await sendTaskFetchRepo(
+    const credential = await prepareExecutionFetchCredential(
+      db,
+      selected,
+      opts.actor,
+      repository.repoUrl,
+    );
+    const ack = await sendPinnedTaskFetchRepo(
       db,
       runtime,
       {
         ...request,
-        credential: await resolveGitCredential(db, {
-          projectId: witness.projectId,
-          op: "fetch",
-          actor: opts.actor,
-        }),
+        selected,
+        credential,
+        branch: opts.branch,
       },
       { lockOwners },
     );
     return {
       warning: fetchRepoResultSchema.safeParse(ack.result).data?.warnings?.[0],
-      credential: null,
+      credential,
     };
   } catch (error) {
     if (error instanceof ProjectRepositoryMismatchError) throw conflict(error);
@@ -426,21 +380,19 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
 
   const target = await prepare(db, project, task, userId, requestId);
   // Only a blank amendment selects a new base from the live remote default.
-  if (opts.proposedBaseBranch === null && target.selected.kind === "pinned")
+  if (opts.proposedBaseBranch === null)
     target.witness.consumedDefault = target.selected.remoteDefaultBranch;
   const localGoal = task.codeTarget === null && task.goalTaskId !== null ? task.goalTaskId : null;
-  const defaultBranch =
-    target.selected.kind === "pinned" ? target.selected.remoteDefaultBranch : target.legacyDefault;
   const baseBranch = amend
-    ? (opts.proposedBaseBranch ?? defaultBranch)
-    : (task.baseBranch ?? defaultBranch);
+    ? (opts.proposedBaseBranch ?? target.selected.remoteDefaultBranch)
+    : target.selected.baseBranch;
   const normalized = normalizeBranchName(baseBranch);
   if (!normalized.ok || normalized.value === null || normalized.value !== baseBranch)
     throw precondition("Invalid base branch.");
   const normalizedBranch = normalized.value;
 
   try {
-    if (!localGoal && target.selected.kind === "pinned") {
+    if (!localGoal) {
       const result = await checkSelectedBaseBranch(db, target.selected, {
         branch: normalizedBranch,
       });
@@ -448,8 +400,6 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
         throw precondition(
           `Base branch "${normalizedBranch}" does not exist in the selected repository.`,
         );
-    } else if (amend) {
-      await assertBranchRules(db, project.id, normalizedBranch, { userId });
     }
   } catch (error) {
     if (error instanceof GitProviderError)
@@ -475,8 +425,7 @@ export async function commitGitSync(db: AppDb, opts: GitSyncOptions) {
       });
   const warning = fetched?.warning;
   const credentials = fetched?.credential ? [fetched.credential] : [];
-  const persistedBase =
-    amend && target.selected.kind === "pinned" ? normalizedBranch : opts.proposedBaseBranch;
+  const persistedBase = amend ? normalizedBranch : undefined;
   const text = formatBrowserGitSyncInstruction(mode, normalizedBranch, localGoal !== null);
   const settle = () =>
     commitOptionalTaskCardMutation<{

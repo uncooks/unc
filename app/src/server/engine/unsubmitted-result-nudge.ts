@@ -1,4 +1,4 @@
-import { projectPresenceSql, mountedMetadataMode } from "@/server/git/project-repository-metadata";
+import { projectPresenceSql } from "@/server/git/project-repository-metadata";
 import { readTaskExecutionPaused } from "@/server/task-state/pause-policy";
 import { loadGoalCompletionBlockers } from "@/server/engine/goal-blockers";
 
@@ -164,7 +164,7 @@ export async function maybeFireUnsubmittedResultNudge(
     const [lockedRows] = await tx
       .select({
         state: taskStates,
-        projectHasRepository: projectPresenceSql(mountedMetadataMode),
+        projectHasRepository: projectPresenceSql(),
         ignoredReminder: preRestReminderIgnoredSql(taskId, preRestReminderMode(locked)),
         memoryRepairOnly: terminalMemoryRepairOnlySql(tx, taskId),
       })

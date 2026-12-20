@@ -2,7 +2,6 @@ import { lockForgeStart, ForgeStartDenied } from "@/server/integrations/forge/st
 import { checkRetainedAccess } from "@/server/git/remote-connection";
 import { assertParkDispatch, preparePendingPark } from "@/server/engine/legacy-park";
 import { RetiredParkSiblingError } from "@/server/runtime/command-errors";
-import { taskRepositoryExecutionEnabled } from "@/server/git/task-repository";
 import { lockExecutionCredentialCoverage } from "@/server/git/remote-credentials";
 import {
   spawnCoverageSchema,
@@ -10,7 +9,6 @@ import {
   spawnRepoOwnerSchema,
 } from "@/server/task-state/spawn-dispatch-contract";
 import {
-  assertLegacyLinkedSpawnAllowed,
   assertParkedSpawn,
   durableExpiries,
   assertSpawnRepositoryCredentials,
@@ -98,10 +96,7 @@ import { assertCodeTargetExecutionBinding } from "@/server/engine/code-target-la
 import { attributedCredentialExpired } from "@/server/engine/credential-expiry";
 import { recordDreamWakeNoSend } from "@/server/engine/dream-wake";
 import { dispatchDurableSpawnLaunch } from "@/server/engine/durable-spawn";
-import {
-  assertLinkedRepoWorkspaceOwners,
-  assertSpawnGitProject,
-} from "@/server/engine/linked-repos";
+import {} from "@/server/engine/linked-repos";
 import { replacementStartFailureReason } from "@/server/engine/goal-child-replacement-start-failure";
 import { respawnAgent } from "@/server/engine/lifecycle";
 import { settleLostRuntimeCommands } from "@/server/engine/lost-runtime-commands";
@@ -932,20 +927,14 @@ async function lockRuntimeStartDispatchOwners(
       ...expiries.flatMap(({ remote }) => (remote ? [remote.witness.anchor.projectId] : [])),
     ]);
     if (input.launch.gitRepoOwner && !hasBoundMainCredential(expiries))
-      await assertSpawnGitProject(tx, scope.projectId, input.launch.gitRepoOwner);
+      throw new SessionSupersededError("Spawn repository requires bound credential evidence");
     const legacyLinked = (input.launch.linkedRepoOwners ?? []).filter(
       (repo) => !isBoundLinkedCredential(expiries, repo),
     );
-    if (legacyLinked.length) {
-      for (const repo of legacyLinked)
-        await assertLegacyLinkedSpawnAllowed(tx, repo.credentialProjectId);
-      await assertLinkedRepoWorkspaceOwners(tx, {
-        taskId: input.attempt.taskId,
-        runtimeId: input.attempt.runtimeId,
-        repos: legacyLinked,
-        requireCurrentSlug: requireCurrentLinkedSlug,
-      });
-    }
+    if (legacyLinked.length)
+      throw new SessionSupersededError(
+        "Linked spawn repository requires bound credential evidence",
+      );
     if (input.attempt.goalStartWitness !== undefined) {
       await assertLockedGoalStartWitness(tx, scope, input.attempt.goalStartWitness);
     }
@@ -1734,7 +1723,6 @@ async function handleRuntimeStartAttempt(
     );
     if (preparationRefusal) return preparationRefusal;
     if (
-      (preflight?.task?.remoteId || taskRepositoryExecutionEnabled()) &&
       processEvidence?.path &&
       processEvidence.repo?.kind === "git" &&
       !processEvidence.repo.readOnly &&

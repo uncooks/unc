@@ -6,10 +6,7 @@ import {
   retainedGitlabMrSql,
   adoptedGitlabMrHostSql,
 } from "./results/pinned-pr-key";
-import {
-  mountedMetadataMode,
-  projectRepositoryMetadata,
-} from "@/server/git/project-repository-metadata";
+import { projectRepositoryMetadata } from "@/server/git/project-repository-metadata";
 import {
   FIRST_START_PROVISION_FAILURE,
   FIRST_START_PROVISION_UNVERIFIED,
@@ -1298,8 +1295,7 @@ export async function resolveChildWorkflowConfigs(
   // so they are offered only where the project has a repository.
   const includeGoal =
     options.includeGoal &&
-    (await projectRepositoryMetadata(db, [projectId], mountedMetadataMode)).get(projectId)
-      ?.hasRepository;
+    (await projectRepositoryMetadata(db, [projectId])).get(projectId)?.hasRepository;
   const wfs = await db
     .select({
       id: workflows.id,
@@ -1897,7 +1893,7 @@ async function resolveSlackChannelName(db: AppDb, trow: ClientTaskRow): Promise<
 
 export async function resolveSidebarContext(
   db: AppDb | Tx,
-  project: ProjectRow,
+  project: Pick<ProjectRow, "id">,
   trow: ClientTaskRow,
   viewerUserId?: string,
 ) {
@@ -2010,7 +2006,7 @@ async function resolveLatestEventId(
  */
 export async function resolveTaskSnapshot(
   db: AppDb,
-  project: ProjectRow,
+  project: Pick<ProjectRow, "id">,
   trow: Pick<ClientTaskRow, "id" | "projectId">,
   viewerUserId: string,
 ) {
@@ -2025,7 +2021,7 @@ export async function resolveTaskSnapshot(
 
 async function resolveTaskSnapshotInTransaction(
   db: Tx,
-  project: ProjectRow,
+  project: Pick<ProjectRow, "id">,
   trow: Pick<ClientTaskRow, "id" | "projectId">,
   verbosity: ChatVerbosity | null,
 ) {

@@ -4,7 +4,6 @@ import {
   type BaseBranchProvisionPayload,
 } from "@/lib/task-state/first-start-provision";
 import type { PinnedExecutionRepository } from "@/server/git/task-repository";
-import { assertBranchRules } from "@/server/git/branch-rules";
 import { readyRuntimeSessions, runtimeHasCapability } from "@/server/runtime/connection";
 import {
   runtimeActorEligibleSql,
@@ -15,14 +14,12 @@ import { RuntimeRequiredError } from "@/server/git/runtime-required";
 import { getDb } from "@/server/db/client";
 import { acquireRowLocks } from "@/server/db/row-lock-busy";
 import type { GitActor } from "@/server/git/credentials";
-import { type RepoProject } from "@/server/engine/repo";
 import { taskRuntimeCandidateIdsSql } from "@/server/engine/runtime-candidates";
 import { requestDispatch } from "@/server/scheduler/wakeups";
 import { and, eq, getColumns, sql, type Column, type SQL } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { agents, projects, runtimes, tasks } from "@/server/db/schema";
 import { McpToolError } from "@/server/engine/mcp-tool-error";
-import { requireRepo } from "@/server/engine/repo";
 import {
   asleepRuntimeMessage,
   isRuntimeAsleep,
@@ -32,9 +29,7 @@ import {
   runtimePlaceableSql,
 } from "@/server/runtime/presence";
 import { GitProviderError } from "@/server/git/errors";
-import { createGitProviderForProject } from "@/server/git/provider";
 import type { SelectedBranchProvider } from "@/server/git/remote-credentials";
-import { skipE2EBranchOperations } from "@/server/git/e2e-branch-operations";
 import type { AppDbOrTx, SessionAuthority } from "@/server/runtime/session-authority";
 import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
 import type { TaskEntityMutationCommit } from "@/server/task-state/entity-mutation";
@@ -71,87 +66,12 @@ export function assertRuntimeLive(rt: Pick<typeof runtimes.$inferSelect, "status
   if (isRuntimeAsleep(rt.status)) throw new RuntimeOfflineError(asleepRuntimeMessage(rt.status));
 }
 
-/**
- * Resolve the branch a task's worktrees are cut from, and the branch its
- * rebase/PR/CI messaging targets. `task.baseBranch` is a user-specified
- * override captured at task creation (immutable thereafter); null falls back
- * to the project's `defaultBranch` — the historical, still-default behavior.
- */
+/** Resolve a task branch against an already proved execution snapshot. */
 export function taskBaseBranch(
   task: Pick<typeof tasks.$inferSelect, "baseBranch">,
-  // NOT `Pick<projects, "defaultBranch">`: that column is nullable now, and a
-  // repo-less project has no base branch at all. Callers must narrow first
-  // (`requireRepo`, or a `hasRepo` degrade branch) so "which branch?" is never
-  // asked of a project that has none.
-  project: { defaultBranch: string },
+  execution: { defaultBranch: string },
 ): string {
-  return task.baseBranch ?? project.defaultBranch;
-}
-
-/**
- * Check-or-provision counterpart to `checkBranchExists`, for a task's custom
- * `baseBranch` before it's used as a spawn's `parentBranch`.
- *
- * - `bypassOriginCheck: true` skips validation entirely — no REST round-trip
- *   at all. Reserved for a goal-context spawn whose parent is the goal's own
- *   local, never-pushed branch (B2 children branch off `refs/heads/<goal
- *   branch>`, which by design never exists on origin). No B1 caller sets
- *   this yet; `startTask` always passes `false`/omits it.
- * - Otherwise: `checkBranchExists` the branch. Already exists → no-op.
- *   Missing + `provisionIfMissing: true` (goal task setup only)
- *   → create it on origin at `project.defaultBranch`'s
- *   tip via `GitProvider.pushBranch`, the SAME git-provider REST flow
- *   `checkBranchExists` itself uses (no bespoke runtime command). Missing +
- *   `provisionIfMissing: false` (regular tasks, unchanged behavior) →
- *   throws `GitProviderError` so the caller maps it to its usual 400.
- *
- * Skipped under `E2E_DB` (Vitest/Playwright) before the provisioning call as
- * defense in depth — `checkBranchExists` already short-circuits to
- * `{exists:true}` in that mode so this branch is normally unreachable in
- * tests, but a direct/mocked call to this function shouldn't be able to hit
- * a live provider either.
- */
-export async function ensureBaseBranchAvailable(
-  project: Pick<
-    RepoProject,
-    | "id"
-    | "accountId"
-    | "gitProvider"
-    | "repoUrl"
-    | "defaultBranch"
-    | "hasGitToken"
-    | "connectionReady"
-  >,
-  branch: string,
-  opts: {
-    provisionIfMissing: boolean;
-    bypassOriginCheck?: boolean;
-    taskId?: string;
-    actor?: GitActor;
-  },
-  db: AppDb = getDb(),
-): Promise<void> {
-  if (opts.bypassOriginCheck) return;
-
-  // Genuinely repo-requiring: there is no origin to check a branch against.
-  const repo = requireRepo(project);
-
-  if (skipE2EBranchOperations()) return;
-  const branchName = branch.trim();
-  if (!branchName) throw new GitProviderError("Branch is required.");
-  await assertBranchRules(db, project.id, branchName, opts.actor ?? null);
-  const gitProvider = await createGitProviderForProject(db, {
-    projectId: project.id,
-    taskId: opts.taskId,
-    actor: opts.actor ?? null,
-  });
-  const branchCheck = await gitProvider.checkBranch(branchName);
-  if (branchCheck.exists) return;
-
-  if (!opts.provisionIfMissing) {
-    throw new GitProviderError(`Branch "${branch}" does not exist on origin`, 404);
-  }
-  await gitProvider.pushBranch({ branchName: branch, baseShaOrRef: repo.defaultBranch });
+  return task.baseBranch ?? execution.defaultBranch;
 }
 
 /** Check the exact writable branch before branch existence or creation. */

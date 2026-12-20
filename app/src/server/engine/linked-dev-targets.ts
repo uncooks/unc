@@ -1,7 +1,4 @@
-import {
-  mountedMetadataMode,
-  projectRepositoryMetadata,
-} from "@/server/git/project-repository-metadata";
+import { projectRepositoryMetadata } from "@/server/git/project-repository-metadata";
 import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import { projectLinks, projects, tasks, workflows } from "@/server/db/schema";
@@ -90,7 +87,6 @@ export async function listLinkedDevTargets(
     const repositories = await projectRepositoryMetadata(
       tx,
       authorized.map((t) => t.projectId),
-      mountedMetadataMode,
       { accountId: session.accountId },
     );
     const targets = authorized.flatMap((target) => {
