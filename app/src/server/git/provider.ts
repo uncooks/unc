@@ -31,7 +31,6 @@ import {
   type SendWitness,
 } from "@/server/task-state/effects/lock-contention";
 import { withLockSite } from "@/server/db/error";
-import { LOCK_TIMEOUT_CONTENTION_RETRY } from "@/server/db/retry";
 import { acquireRowLocks } from "@/server/db/row-lock-busy";
 import { currentProviderSendBinder, runProviderSend } from "./provider-send-binder";
 import { ProviderCredentialBindingError } from "./errors";
@@ -46,19 +45,14 @@ import {
   providerEffectOwnsDispatch,
 } from "@/server/task-state/effects/provider-dispatch";
 import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
-import {
-  ProjectDeletionStartedError,
-  lockNormalWorkProjects,
-} from "@/server/db/normal-work-authority";
+import { ProjectDeletionStartedError } from "@/server/db/normal-work-authority";
 import {
   ProviderDispatchLeaseExpired,
   providerDispatchLeaseSchema,
   PROVIDER_DISPATCH_MARGIN_MS,
   type ProviderDispatchLease,
-  type ProviderDispatchOwner,
 } from "@/server/db/provider-dispatch-contract";
 import {
-  beginProviderDispatchLease,
   prepareProviderDispatchAccount,
   assertNormalProviderDispatch,
   assertProviderDispatchLease,
@@ -109,14 +103,7 @@ import {
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { bindingMatches, gitTransportTokenBinding, type SealedEnvelope } from "@/lib/sealed-secret";
-import {
-  accounts,
-  runtimes,
-  resultMemberMergeCommands,
-  tasks,
-  taskStates,
-  taskEffects,
-} from "@/server/db/schema";
+import { runtimes, tasks, taskStates, taskEffects } from "@/server/db/schema";
 import { assertCoverageFence } from "@/server/git/connection";
 import { selectRuntimeForProviderOp } from "@/server/engine/runtime-pinning";
 import {
@@ -433,11 +420,6 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         ? true
         : undefined;
     options.dispatchLease ??= await leaseCurrentEffectProviderAttempt(this.db, budgetMs);
-    // The runtime receives a relative call budget before the socket fence starts.
-    // Reserve admission time on leases we own without relaxing a caller's lease.
-    options.dispatchLease ??= await this.leaseWebhookAdministration(
-      budgetMs + (nonWaiting ? 0 : LOCK_TIMEOUT_CONTENTION_RETRY.budgetMs),
-    );
     if (options.dispatchLease) {
       const leaseSignal = await providerDispatchSignal(this.db, options.dispatchLease);
       options.signal = options.signal
@@ -760,38 +742,6 @@ export class RuntimeGitProvider implements Types.GitProvider, Types.ForgeRuntime
         throw error;
       }
     }
-  }
-
-  /**
-   * Webhook administration leases its own journal row (the claimed cleanup,
-   * else the registration attempt) and commits that lease before dispatch, so
-   * hard deletion waits for the call instead of racing it.
-   */
-  private async leaseWebhookAdministration(
-    maxCallMs: number,
-  ): Promise<ProviderDispatchLease | undefined> {
-    const { hookCleanup, webhookFence, accountId } = this.snapshot;
-    if (hookCleanup?.deletion) return undefined;
-    const target: { owner: ProviderDispatchOwner; projectId: string | null } | null = hookCleanup
-      ? {
-          owner: { kind: "hook_cleanup", id: hookCleanup.id, claimToken: hookCleanup.claimToken },
-          projectId: hookCleanup.projectId,
-        }
-      : webhookFence
-        ? {
-            owner: { kind: "webhook_registration", id: webhookFence.attemptId },
-            projectId: webhookFence.projectId,
-          }
-        : null;
-    if (!target) return undefined;
-    const db = this.db;
-    if ("rollback" in db)
-      throw new Error("Provider dispatch requires its standalone database root");
-    return db.transaction(async (tx) => {
-      await prepareProviderDispatchAccount(tx, accountId);
-      if (target.projectId) await lockNormalWorkProjects(tx, [target.projectId]);
-      return beginProviderDispatchLease(tx, target.owner, maxCallMs);
-    });
   }
 
   async admitRuntime(): Promise<void> {
