@@ -1,3 +1,4 @@
+import { seedGithubAppInstallationFixture } from "@/server/integrations/github-app-e2e-fixtures";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { runtimeReservationCountSql } from "@/server/task-state/runtime-capacity";
 import { MAX_RUNTIME_AGENTS } from "@/lib/runtime-limits";
@@ -4025,10 +4026,13 @@ describePostgres("product SQL budgets", () => {
     };
   }
 
+  let nextStartInstallation = 870;
+
   /** A second, never-started task in a live fixture's project: its first start spawns the coordinator. */
   async function startTaskFixture(
     unrelatedOwners = 0,
     withRepositoryId = true,
+    competitors: ("uninstalled" | "active")[] = [],
   ): Promise<MutationFixture> {
     const fixture = await h.createLiveTask(await freshAccount(), {
       extraCapabilities: [
@@ -4037,6 +4041,26 @@ describePostgres("product SQL budgets", () => {
       ],
     });
     const s = fixture.scaffold;
+    const previousE2E = process.env.E2E_DB;
+    if (competitors.length) {
+      vi.stubEnv("E2E_DB", "postgres");
+      try {
+        for (const state of competitors) {
+          await seedGithubAppInstallationFixture(h.db, s.userId, {
+            accountId: s.accountId,
+            installationId: nextStartInstallation++,
+            targetLogin: "unrelated",
+            targetType: "User",
+            repositorySelection: "selected",
+            repositories: [{ fullName: "unrelated/remote", repoId: "870" }],
+            state,
+            pushReady: true,
+          });
+        }
+      } finally {
+        vi.stubEnv("E2E_DB", previousE2E);
+      }
+    }
     const [existingOwner] = await h.db
       .select({ remoteId: tasks.remoteId, baseBranch: tasks.baseBranch })
       .from(tasks)
@@ -4315,7 +4339,10 @@ describePostgres("product SQL budgets", () => {
       );
       expect(target.sql).toMatch(/FROM project_git_remotes r[\s\S]*FOR SHARE NOWAIT/);
       const fresh = must(coverage(queries)[0], "fresh locked authority");
-      expect(fresh.sql).toContain('"soleGitDefinition"');
+      expect(fresh.sql).toContain('"disjointGitDefinitions"');
+      expect(fresh.sql).toContain('"gitDefinitions"');
+      expect(locks.sql).toMatch(/ORDER BY i\.id FOR SHARE NOWAIT/);
+      expect(locks.sql).toContain("jsonb_array_length(definitions) FROM start_pat_inventory");
       expect(completed(locks)).toBeLessThan(target.issuedAt);
       expect(completed(target)).toBeLessThan(fresh.issuedAt);
     }
@@ -4342,8 +4369,10 @@ describePostgres("product SQL budgets", () => {
       /^SELECT pg_advisory_unlock_shared\(hashtextextended/,
       "release the competitor barrier",
     );
-    expect(update.sql).toMatch(/i\.access_revision=\$\d+ AND "i"\.ctid=.*"i"\.xmin=/);
-    expect(update.sql).toMatch(/competitor\.provider IN \('github_app','gitlab_bot','git_pat'\)/);
+    expect(update.sql).toMatch(/i\.access_revision=\$\d+ AND i\.version=\$\d+::jsonb/);
+    expect(update.sql).toMatch(/i\.provider IN \('github_app','gitlab_bot','git_pat'\)/);
+    expect(update.sql).toMatch(/ORDER BY i\.id FOR SHARE NOWAIT/);
+    expect(update.sql).toMatch(/definitions FROM start_pat_inventory\)=\$\d+::jsonb/);
     expect(update.sql).toMatch(/FROM account_integration_projects g\s+[\s\S]*FOR SHARE NOWAIT/);
     expect(update.sql).toMatch(
       /FROM project_branch_rules b\s+[\s\S]*b\.checked_at=[\s\S]*FOR NO KEY UPDATE NOWAIT/,
@@ -4764,6 +4793,24 @@ describePostgres("product SQL budgets", () => {
         expect(await rowCounts(taskIds), "replay created nothing").toEqual(counts);
         assertBudgets(replay.m);
       }
+      assertBudgets(m);
+    },
+    300_000,
+  );
+
+  it.each([
+    ["cold", "retained", ["uninstalled"]],
+    ["warm", "retained", ["uninstalled"]],
+    ["cold", "unrelated", ["active"]],
+    ["warm", "unrelated", ["active"]],
+    ["cold", "mixed", ["uninstalled", "active"]],
+    ["warm", "mixed", ["uninstalled", "active"]],
+  ] as const)(
+    "start-task: %s checks the pinned branch once with %s App definitions",
+    async (run, competition, competitors) => {
+      const fixture = await startTaskFixture(0, true, [...competitors]);
+      const { m } = await mutationRun("start-task", run, fixture, await fixture.request(ulid()));
+      expect(await mutationState(fixture), competition).toMatchObject(fixture.expected);
       assertBudgets(m);
     },
     300_000,

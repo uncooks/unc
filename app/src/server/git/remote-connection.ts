@@ -12,7 +12,7 @@ import { recoveryVersion } from "./repository-conflict";
 import { readProjectRemote } from "./project-remotes";
 import { isDeepStrictEqual } from "node:util";
 import { Pool } from "pg";
-import { sql, eq, and, isNull } from "drizzle-orm";
+import { sql, eq, and, isNull, type SQL } from "drizzle-orm";
 import {
   AMBIGUOUS_COVERAGE_MESSAGE,
   AMBIGUOUS_COVERAGE_PROBLEM,
@@ -44,7 +44,11 @@ import {
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { Tx } from "@/server/task-state/tx";
 import { decideConnection, type CoverageCandidate } from "./connection";
-import { remoteCandidateJoins, matchesAutomationWinnerSql } from "./remote-automation-winner";
+import {
+  remoteCandidateJoins,
+  matchesAutomationWinnerSql,
+  startPatDisjointSql,
+} from "./remote-automation-winner";
 import { CoverageChangedError } from "./coverage-changed-error";
 import { freshInstallationPermissions } from "./github-app/capabilities";
 import { hasPushPermissions } from "./github-app/operation-permissions";
@@ -72,6 +76,11 @@ type Target = Pick<
   "accountId" | "projectId" | "remoteId" | "repoUrl" | "provider" | "forgeRepoId" | "defaultBranch"
 >;
 type TupleVersion = readonly [ctid: string, xmin: string];
+type GitDefinitionInventory = readonly (readonly [
+  id: string,
+  provider: string,
+  version: TupleVersion,
+])[];
 interface TargetVersions {
   account: TupleVersion;
   project: TupleVersion;
@@ -85,12 +94,34 @@ interface CredentialVersions {
 
 /** Snapshot of one positively resolved nonexpiring PAT, not send authority. */
 export type StartPatVersions = TargetVersions &
-  CredentialVersions &
-  ({ mode: "all_projects" } | { mode: "selected_projects"; grant: TupleVersion });
+  CredentialVersions & { definitions: GitDefinitionInventory } & (
+    | { mode: "all_projects" }
+    | { mode: "selected_projects"; grant: TupleVersion }
+  );
 
 function tupleVersion(alias: string) {
   const row = sql.identifier(alias);
   return sql`jsonb_build_array(${row}.ctid::text,${row}.xmin::text)`;
+}
+
+const gitDefinitionKinds = sql`('github_app','gitlab_bot','git_pat')`;
+
+function gitDefinitionInventorySql(rows: SQL) {
+  return sql`(SELECT coalesce(jsonb_agg(jsonb_build_array(d.id,d.provider,d.version) ORDER BY d.id), '[]'::jsonb)
+    FROM ${rows} d)`;
+}
+
+/** Match the root and post-reply CAS lock stages. Consume the entire materialized
+ * inventory via the aggregate before any dependent credential locks. */
+export function startPatDefinitionLockStages(account: SQL) {
+  return sql`start_pat_definitions AS MATERIALIZED (
+      SELECT i.id,i.provider,i.access_mode,i.access_revision,${tupleVersion("i")} AS version
+      FROM account_integrations i WHERE i.account_id=${account}
+        AND i.provider IN ${gitDefinitionKinds}
+      ORDER BY i.id FOR SHARE NOWAIT
+    ), start_pat_inventory AS MATERIALIZED (
+      SELECT ${gitDefinitionInventorySql(sql`start_pat_definitions`)} AS definitions
+    )`;
 }
 
 type Row = PatSnapshotRow &
@@ -117,7 +148,8 @@ type Row = PatSnapshotRow &
     credentialVersions?: CredentialVersions;
     accessMode?: string;
     grantVersion?: TupleVersion | null;
-    soleGitDefinition?: boolean;
+    gitDefinitions?: GitDefinitionInventory;
+    disjointGitDefinitions?: boolean;
   };
 export interface RemoteSelection {
   anchor: RemoteAnchor;
@@ -190,8 +222,10 @@ async function readRows(
    captureStartPat
      ? sql`t.target_versions "targetVersions",i.access_mode "accessMode",
        jsonb_build_object('integration',${tupleVersion("i")},'secret',${tupleVersion("s")},'key',${tupleVersion("k")}) "credentialVersions",
-       NOT EXISTS (SELECT FROM account_integrations c2 WHERE c2.account_id=t.account_id
-         AND c2.id<>i.id AND c2.provider IN ('github_app','gitlab_bot','git_pat')) "soleGitDefinition",
+       ${gitDefinitionInventorySql(sql`(SELECT d.id,d.provider,${tupleVersion("d")} AS version
+          FROM account_integrations d WHERE d.account_id=t.account_id
+            AND d.provider IN ${gitDefinitionKinds})`)} "gitDefinitions",
+       ${startPatDisjointSql(sql`i.id`)} "disjointGitDefinitions",
        (SELECT ${tupleVersion("g")} FROM account_integration_projects g
          WHERE g.account_integration_id=i.id AND g.project_id=t.project_id
            AND g.account_id=t.account_id AND i.access_mode='selected_projects') "grantVersion",`
@@ -320,11 +354,16 @@ function eligible(
         anchor.remoteId &&
         entry.verifiedAt !== null &&
         anchor.expiresAt === null &&
-        row.soleGitDefinition &&
+        row.disjointGitDefinitions &&
+        row.gitDefinitions?.length &&
         row.targetVersions &&
         row.credentialVersions
       ) {
-        const versions = { ...row.targetVersions, ...row.credentialVersions };
+        const versions = {
+          ...row.targetVersions,
+          ...row.credentialVersions,
+          definitions: row.gitDefinitions,
+        };
         if (row.accessMode === "all_projects")
           startPatVersions = { ...versions, mode: row.accessMode };
         else if (row.accessMode === "selected_projects" && row.grantVersion)
@@ -529,9 +568,19 @@ export async function readRemoteCredentialConnection(
 }
 
 /** Advisory view and matching anchor, from one complete resolver snapshot. */
-export async function readRemoteCredentialConnectionAndAnchor(db: AppDbOrTx, ref: RemoteRef) {
-  const [result] = await resolve(db, [ref], "automation");
-  return result ? { connection: result.view, anchor: result.selection?.anchor ?? null } : null;
+export async function readRemoteCredentialConnectionAndAnchor(
+  db: AppDbOrTx,
+  ref: RemoteRef,
+  captureStartPat = false,
+) {
+  const [result] = await resolve(db, [ref], "automation", false, undefined, false, captureStartPat);
+  return result
+    ? {
+        connection: result.view,
+        anchor: result.selection?.anchor ?? null,
+        tryStaticStartPat: result.selection?.startPatVersions !== undefined,
+      }
+    : null;
 }
 
 /** Known owner emails of selected PATs, in request order. No token is issued. */
@@ -891,13 +940,14 @@ export async function lockStartPatCoverage(
       key: TupleVersion | null;
       grant: TupleVersion | null;
       mode: string | null;
+      definitions: GitDefinitionInventory;
     }>(sql`WITH start_pat_competitors AS MATERIALIZED (
       SELECT ${tryGitCoverageReadSql(accountId)} AS locked
-    ), start_pat_definition AS MATERIALIZED (
-      SELECT i.id, i.access_mode, ${tupleVersion("i")} AS version FROM account_integrations i
-      WHERE i.account_id=(SELECT ${accountId}::text FROM start_pat_competitors WHERE locked)
-        AND i.id=${integrationId} AND i.provider='git_pat'
-      FOR SHARE NOWAIT
+    ), ${startPatDefinitionLockStages(sql`(SELECT ${accountId}::text FROM start_pat_competitors WHERE locked)`)},
+    start_pat_definition AS MATERIALIZED (
+      SELECT d.id,d.access_mode,d.version FROM start_pat_definitions d
+      WHERE d.id=${integrationId} AND d.provider='git_pat'
+        AND (SELECT jsonb_array_length(definitions) FROM start_pat_inventory)>0
     ), start_pat_secret AS MATERIALIZED (
       SELECT s.kid,${tupleVersion("s")} AS version FROM secrets s
       WHERE s.scope_id=(SELECT id FROM start_pat_definition)
@@ -920,7 +970,8 @@ export async function lockStartPatCoverage(
     SELECT (SELECT version FROM start_pat_definition) integration,
       (SELECT version FROM start_pat_secret) secret,(SELECT version FROM start_pat_key) key,
       (SELECT version FROM start_pat_access) AS "grant",
-      (SELECT access_mode FROM start_pat_definition WHERE (SELECT locked FROM start_pat_project_gate)) mode`),
+      (SELECT access_mode FROM start_pat_definition WHERE (SELECT locked FROM start_pat_project_gate)) mode,
+      (SELECT definitions FROM start_pat_inventory) definitions`),
   );
   const held = rows[0];
   if (
@@ -958,6 +1009,7 @@ export async function lockStartPatCoverage(
     if (
       !versions ||
       versions.mode !== held.mode ||
+      !isDeepStrictEqual(versions.definitions, held.definitions) ||
       !isDeepStrictEqual(versions.integration, held.integration) ||
       !isDeepStrictEqual(versions.secret, held.secret) ||
       !isDeepStrictEqual(versions.key, held.key) ||

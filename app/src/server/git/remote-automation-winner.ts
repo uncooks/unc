@@ -1,7 +1,7 @@
 import { sql, type SQL } from "drizzle-orm";
 import { SECRET_NAMES } from "@/server/kbs/secret-names";
 import { githubAppCandidatesSql, gitlabBotCandidatesSql } from "./connection-candidates";
-import { coverageIntegrationEligibleSql } from "./connection-target";
+import { coverageIntegrationEligibleSql, type ConnectionTargetSql } from "./connection-target";
 import { GITHUB_APP_CAPABILITY_TTL_MS } from "./github-app/capabilities";
 import { GITHUB_APP_OPERATION_PERMISSIONS } from "./github-app/operation-permissions";
 
@@ -11,29 +11,49 @@ export function endpointSql(url: SQL, origin: SQL) {
 }
 
 // t is the exact attachment or setup target in remote-connection.
+const target = {
+  projectId: sql`t.project_id`,
+  accountId: sql`t.account_id`,
+  repoUrl: sql`t.repo_url`,
+  provider: sql`t.provider`,
+  forgeRepoId: sql`t.forge_repo_id`,
+};
+
+function patCandidateWhere(t: ConnectionTargetSql, potential = false) {
+  const patGranted = potential
+    ? sql`p.account_id=${t.accountId} AND p.disabled_at IS NULL`
+    : coverageIntegrationEligibleSql(
+        {
+          id: sql`p.id`,
+          accountId: sql`p.account_id`,
+          disabledAt: sql`p.disabled_at`,
+          accessMode: sql`p.access_mode`,
+        },
+        t,
+      );
+  return sql`p.provider='git_pat' AND ${patGranted} AND p.config->>'provider'=t.provider
+      AND p.config->>'origin'=t.origin
+      AND p.coverage @> jsonb_build_array(jsonb_build_object('repoUrlKey',t.url_key))`;
+}
+
+/** A negative structural proof; deliberately ignore any competitor's grant,
+ * secret, key and clock so those cannot turn a nonmatch into a winner. */
+export function startPatDisjointSql(winner: SQL) {
+  return sql`NOT EXISTS (
+    SELECT 1 FROM (${githubAppCandidatesSql(target, true)}) app WHERE app.integration_id<>${winner}
+    UNION ALL SELECT 1 FROM (${gitlabBotCandidatesSql(target, true, true)}) bot
+      WHERE bot.integration_id<>${winner}
+    UNION ALL SELECT 1 FROM account_integrations p
+      WHERE ${patCandidateWhere(target, true)} AND p.id<>${winner}
+  )`;
+}
+
 export function remoteCandidateJoins(integrationId?: string) {
-  const t = {
-    projectId: sql`t.project_id`,
-    accountId: sql`t.account_id`,
-    repoUrl: sql`t.repo_url`,
-    provider: sql`t.provider`,
-    forgeRepoId: sql`t.forge_repo_id`,
-  };
-  const patGranted = coverageIntegrationEligibleSql(
-    {
-      id: sql`p.id`,
-      accountId: sql`p.account_id`,
-      disabledAt: sql`p.disabled_at`,
-      accessMode: sql`p.access_mode`,
-    },
-    t,
-  );
   return sql`LEFT JOIN LATERAL (
- SELECT 'github_app' kind,h.* FROM (${githubAppCandidatesSql(t)}) h
- UNION ALL SELECT 'gitlab_bot',b.* FROM (${gitlabBotCandidatesSql(t, true)}) b
+ SELECT 'github_app' kind,h.* FROM (${githubAppCandidatesSql(target)}) h
+ UNION ALL SELECT 'gitlab_bot',b.* FROM (${gitlabBotCandidatesSql(target, true)}) b
  UNION ALL SELECT 'pat',p.id,0,NULL,NULL,p.lifecycle_revision,p.access_revision FROM account_integrations p
- WHERE p.provider='git_pat' AND ${patGranted} AND p.config->>'provider'=t.provider AND p.config->>'origin'=t.origin
- AND p.coverage @> jsonb_build_array(jsonb_build_object('repoUrlKey',t.url_key))
+ WHERE ${patCandidateWhere(target)}
  ) c ON (${integrationId ?? null}::text IS NULL OR c.integration_id=${integrationId ?? null})
  LEFT JOIN account_integrations i ON i.id=c.integration_id AND i.account_id=t.account_id
  LEFT JOIN secrets s ON s.account_id=t.account_id AND s.scope='account' AND s.scope_id=i.id
