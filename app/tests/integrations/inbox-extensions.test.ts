@@ -1699,8 +1699,8 @@ function preparedHead() {
   return {
     repository: {
       provider: "github" as const,
-      repoUrl: "https://example.com/team/repo.git",
-      forgeRepoId: null,
+      repoUrl: "https://github.com/o/r",
+      forgeRepoId: "123",
     },
     branch: "feature/head",
     headSha: fullGitShaSchema.parse("a".repeat(40)),
@@ -1774,13 +1774,6 @@ describe("trigger-head code targets", () => {
           defaultBranch: "trunk",
           state: "attached" as const,
         };
-        await db.transaction((tx) =>
-          insertProjectRemote(tx, {
-            ...data,
-            repoUrl: "https://github.com/o/r",
-            forgeRepoId: "41",
-          }),
-        );
         const remote = await db.transaction((tx) =>
           insertProjectRemote(tx, {
             ...data,
@@ -6169,6 +6162,16 @@ describe("forge activated webhook to task", () => {
     restore?.();
     restore = undefined;
   });
+  async function runActivatedDeliveryBatch() {
+    const { registerDueWorkJob, runDueWorkJobBatch } = await import("@/server/scheduler/due-work");
+    const job = createStagedForgeDeliveryJob(db);
+    const unregister = registerDueWorkJob(job);
+    try {
+      await runDueWorkJobBatch(db, job.name);
+    } finally {
+      unregister();
+    }
+  }
   async function ingest(
     payload: import("@/lib/json-value").JsonObject,
     event = "issue_comment",
@@ -6176,9 +6179,7 @@ describe("forge activated webhook to task", () => {
   ) {
     const result = await ingestFixtureHook(payload, event, deliveryId);
     await drainForgeStateFacts(db);
-    const pending = await db.select().from(integrationInboxDeliveries);
-    for (const item of pending)
-      if (item.status === "pending") await processStagedForgeDelivery(db, item.id);
+    await runActivatedDeliveryBatch();
     return result;
   }
   function disableForgeSignIn(provider: "github" | "gitlab" = "github") {
@@ -6265,9 +6266,22 @@ describe("forge activated webhook to task", () => {
     await db
       .insert(credentialAccounts)
       .values({ id: randomUUID(), providerId: "github", accountId: "1", userId: s.userId });
-    await ingest(issueComment("@unc please continue as the linked owner", 103));
-    const continued = (await db.select().from(integrationInboxDeliveries)).at(-1);
-    expect(continued).toMatchObject({ decision: "followup", taskId: owner!.id });
+    const active = await signedFreshDelivery(
+      issueComment("@unc please continue as the linked owner", 103),
+      "issue_comment",
+    );
+    await runActivatedDeliveryBatch();
+    const continued = await delivery(active.deliveryId);
+    expect(continued, continued?.reason ?? undefined).toMatchObject({
+      decision: "followup",
+      taskId: owner!.id,
+    });
+    const input = await db
+      .select()
+      .from(taskInputMailbox)
+      .where(eq(taskInputMailbox.deliveryId, active.deliveryId));
+    expect(input).toMatchObject([{ taskId: owner!.id }]);
+    expect(input[0]?.payload).toContain("please continue as the linked owner");
   });
 
   it.each([true, false])(
@@ -10629,6 +10643,7 @@ describe("forge activated webhook to task", () => {
             accountId: s.accountId,
             userId: s.userId,
             withWorker: false,
+            repository: { repoUrl: "https://github.com/acme/api", forgeRepoId: "7" },
           });
           await db
             .insert(codeOwnershipRecords)
@@ -10654,7 +10669,10 @@ describe("forge activated webhook to task", () => {
         .where(eq(integrationInbox.eventClass, "fresh"));
       expect(fresh?.delivery.status).toBe("settled");
       if (mode === "owner")
-        expect(fresh?.delivery).toMatchObject({ decision: "followup", taskId: s.taskId });
+        expect(fresh?.delivery, fresh?.delivery.reason ?? undefined).toMatchObject({
+          decision: "followup",
+          taskId: s.taskId,
+        });
       else {
         expect(fresh?.delivery.taskId).toBeNull();
         expect(fresh?.delivery.reason).toBe(
