@@ -1,4 +1,4 @@
-import { gitTokenBinding, type SealedEnvelope } from "@/lib/sealed-secret";
+import { type SealedEnvelope } from "@/lib/sealed-secret";
 import {
   agents,
   events,
@@ -6,6 +6,7 @@ import {
   pendingAgentInputs,
   projectLinks,
   projectMembers,
+  projectGitRemotes,
   projects,
   roles,
   runtimes,
@@ -20,20 +21,16 @@ import {
 } from "@/server/engine/agent-execution-repo";
 import { flushBackgroundWork } from "@/server/engine/background";
 import { buildInitialPrompt } from "@/server/engine/lifecycle";
-import { deleteSecrets, SECRET_NAMES } from "@/server/kbs/secrets-store";
+import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { settleExactRuntimeSpawnEffectFromEvidence } from "@/server/task-state/effects/runtime-spawn-settlement";
-import { eq, sql } from "drizzle-orm";
+import { eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
-import { scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
+import { attachFixtureRepository, scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
-import {
-  projectGitEnvelope as envelopeForProject,
-  sealTestSecret,
-  seedProjectGitToken,
-} from "../helpers/secrets";
+import { projectGitEnvelope as envelopeForProject, seedProjectGitToken } from "../helpers/secrets";
 
 async function removeFixtureAgents(db: TestDb, taskId: string, agentId?: number): Promise<void> {
   if (agentId === undefined) {
@@ -168,6 +165,8 @@ function runtimeFor(db: TestDb, accountId: string) {
   });
 }
 
+let nextFixtureRepoId = 700;
+
 async function targetFor(
   db: TestDb,
   s: Awaited<ReturnType<typeof scaffoldTask>>,
@@ -180,20 +179,23 @@ async function targetFor(
     id,
     accountId: s.accountId,
     slug,
-    ...(repo
-      ? {
-          repoUrl: `https://github.com/target/${slug}`,
-          defaultBranch: `${slug}-main`,
-          gitProvider: "github" as const,
-        }
-      : {}),
   });
-  if (repo)
+  if (repo) {
+    await attachFixtureRepository(
+      db,
+      { accountId: s.accountId, projectId: id },
+      {
+        repoUrl: `https://github.com/target/${slug}`,
+        defaultBranch: `${slug}-main`,
+        forgeRepoId: String(nextFixtureRepoId++),
+      },
+    );
     await seedProjectGitToken(db, {
       accountId: s.accountId,
       projectId: id,
       plaintext: `${slug}-token`,
     });
+  }
   await db.insert(projectLinks).values({
     id: ulid(),
     accountId: s.accountId,
@@ -290,20 +292,12 @@ describe("scoped advisory execution selection", () => {
 
       const scratch = await scaffoldTask(db, {
         withWorker: false,
+        repository: false,
         taskStatus: "created",
         coordinatorState: "unknown",
         taskNumber: 2,
         taskSlug: "unscoped-scratch",
       });
-      await db
-        .update(projects)
-        .set({
-          repoUrl: null,
-          defaultBranch: null,
-          gitProvider: null,
-        })
-        .where(eq(projects.id, scratch.projectId));
-      await deleteSecrets(db, "project", scratch.projectId, [SECRET_NAMES.gitToken]);
       const scratchRuntime = await runtimeFor(db, scratch.accountId);
       await db
         .update(runtimes)
@@ -428,15 +422,11 @@ describe("scoped advisory execution selection", () => {
     try {
       const s = await scaffoldTask(db, {
         withWorker: false,
+        repository: false,
         taskStatus: "created",
         coordinatorState: "unknown",
       });
       await removeFixtureAgents(db, s.taskId, s.coordinator.id);
-      await db
-        .update(projects)
-        .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-        .where(eq(projects.id, s.projectId));
-      await deleteSecrets(db, "project", s.projectId, [SECRET_NAMES.gitToken]);
       await targetFor(db, s, s.coordinatorRoleId, "scheduled-target");
       const { runtimeId } = await runtimeFor(db, s.accountId);
       await db
@@ -765,9 +755,9 @@ describe("scoped advisory execution selection", () => {
       await connectTestRuntime(db, runtimeId);
       vi.mocked(buildCoordinatorInitialPrompt).mockImplementationOnce(async () => {
         await db
-          .update(projects)
-          .set({ repoUrl: "https://gitlab.com/target/moved" })
-          .where(eq(projects.id, targetId));
+          .update(projectGitRemotes)
+          .set({ forgeRepoId: "9999" })
+          .where(eq(projectGitRemotes.projectId, targetId));
         return "scoped-prompt";
       });
 
@@ -815,18 +805,19 @@ describe("scoped advisory execution selection", () => {
         })
         .where(eq(runtimes.id, runtimeId));
       await connectTestRuntime(db, runtimeId);
-      await db.execute(sql`alter table agents add column if not exists execution_repo jsonb`);
-      await db.execute(sql`alter table agents add column if not exists execution_project_id text`);
-      await db.execute(sql`
-        update agents set execution_repo = ${JSON.stringify({
-          kind: "git",
-          projectId: targetId,
-          repoUrl: "https://github.com/target/recover-target",
-          defaultBranch: "recover-target-main",
-          gitProvider: "github",
-          readOnly: true,
-        })}::jsonb, execution_project_id = ${targetId} where id = ${s.coordinator.id}
-      `);
+      const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
+      if (!task) throw new Error("Missing execution task");
+      const { snapshot } = await resolveNewAgentExecutionTarget(
+        db,
+        s.projectId,
+        s.coordinatorRoleId,
+        task.deliveryCode,
+        task,
+      );
+      await db
+        .update(agents)
+        .set({ executionRepo: snapshot, executionProjectId: targetId })
+        .where(eq(agents.id, s.coordinator.id));
       const projectCaller = projectRouter.createCaller(ctxFor(db, s));
       await projectCaller.removeLink({ projectId: s.projectId, targetProjectId: targetId });
       const invalidationCommands = vi
@@ -840,16 +831,17 @@ describe("scoped advisory execution selection", () => {
       );
 
       await projectCaller.addLink({ projectId: s.projectId, targetProjectId: targetId });
-      await projectCaller.update({
-        id: targetId,
+      const scope = { accountId: s.accountId, projectId: targetId };
+      const prior = await defaultProjectRemote(db, scope);
+      if (!prior) throw new Error("Missing original scoped attachment");
+      await db.transaction((tx) => retireProjectRemote(tx, prior, "retiring"));
+      await db.transaction((tx) => retireProjectRemote(tx, prior, "retired"));
+      await attachFixtureRepository(db, scope, {
         repoUrl: "https://gitlab.com/target/recovered",
-        gitToken: await sealTestSecret(
-          db,
-          s.accountId,
-          "synthetic-recovered-token",
-          gitTokenBinding("https://gitlab.com/target/recovered"),
-        ),
+        forgeRepoId: "1700",
+        defaultBranch: "recover-target-main",
       });
+      await seedProjectGitToken(db, { ...scope, plaintext: "synthetic-recovered-token" });
       await expect(respawnAgent(db, s.coordinator.id)).rejects.toThrow(/manual|invalid|start/i);
       vi.mocked(sendRuntimeCommand).mockClear();
 
