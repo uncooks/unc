@@ -748,7 +748,7 @@ test.describe("Loops settings", () => {
       const configure = notice.getByTestId("forge-automation-configure");
       const change = notice.getByTestId("forge-automation-change");
       await expect(notice).toHaveCount(0);
-      await f.client.e2e.seedForgeConnection.mutate({
+      const forge = await f.client.e2e.seedForgeConnection.mutate({
         projectId: f.project.id,
         workflowId: f.workflow.id,
         runtimeId: f.runtime.runtimeId,
@@ -964,7 +964,13 @@ test.describe("Loops settings", () => {
       await expect(form).toHaveCount(0);
       await expect(page.getByTestId("forge-automation-notice")).toHaveCount(0);
       expect(
-        (await f.client.project.forgeAutomation.query({ projectId: f.project.id })).status,
+        (
+          await f.client.projectRemotes.forgeAutomation.query({
+            accountId: f.user.organizationId,
+            projectId: f.project.id,
+            remoteId: forge.remoteId,
+          })
+        ).status,
       ).toMatchObject({ state: "configured", choices: { implementWorkflowId: replacement.id } });
       const repaired = await f.client.loop.list.query({ projectId: f.project.id });
       for (const loop of repaired) {
@@ -1016,22 +1022,36 @@ test.describe("Loops settings", () => {
           (loop) => loop.revision?.runAsUserId === f.self.id && !loop.invalidReason,
         ),
       ).toBe(true);
-      await f.client.project.update.mutate({
-        id: f.project.id,
+      const owner = { accountId: f.user.organizationId, projectId: f.project.id };
+      const sibling = await f.client.e2e.attachProjectRemote.mutate({
+        projectId: f.project.id,
+        name: "sibling",
         repoUrl: "https://github.com/acme/changed",
+        defaultBranch: "main",
+        forgeRepoId: "8",
       });
-      await expect(page.getByTestId("forge-automation-notice")).toContainText(
-        "Repository changed — configure automation for the new repository",
-      );
-      // The replacement stays unconfigurable until its repository ID can be resolved.
-      await expect(configure).toBeDisabled();
-      await expect(page.getByTestId("loop-invalid").first()).toContainText("Repository changed");
-      await settingsTab(page, "General", "general");
-      await expect(page.getByTestId("forge-automation-row")).toContainText(
-        "Repository changed — configure automation for the new repository",
-      );
+      await f.client.projectRemotes.setDefault.mutate({
+        ...owner,
+        remoteId: sibling.id,
+        version: (await f.client.projectRemotes.get.query(owner)).version,
+      });
+      expect(
+        (
+          await f.client.projectRemotes.forgeAutomation.query({
+            ...owner,
+            remoteId: forge.remoteId,
+          })
+        ).status,
+      ).toMatchObject({ state: "configured", choices: { implementWorkflowId: replacement.id } });
+      expect(
+        (
+          await f.client.projectRemotes.forgeAutomation.query({
+            ...owner,
+            remoteId: sibling.id,
+          })
+        ).status,
+      ).toMatchObject({ state: "unconfigured", ready: false });
       await expect(page.getByRole("button", { name: "Reconnect", exact: true })).toHaveCount(0);
-      await screenshot(page, `forge-repository-changed-${String(width)}`);
 
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(
         true,
