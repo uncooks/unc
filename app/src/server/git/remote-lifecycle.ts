@@ -12,13 +12,12 @@ import { createRemoteHookRegistration } from "./remote-hook-registration";
 import { remoteWorkBlockers } from "./remote-settings";
 import type { RemoteRef } from "./remote-connection";
 
-// Scalar pointers are not remote administration proof. Unbound journals
-// remain the original project's custody until explicit teardown settles them.
+// An unbound journal retains its own custody. It cannot authorize cleanup of
+// an attached remote's hook, and an outstanding lease still fences deletion.
 export async function residualHookCustody(tx: Tx, ids: readonly string[], beforeTeardown = false) {
   if (!ids.length) return false;
   const pending = await tx.execute(sql`
-    select id from projects where id in ${ids} and (webhook_id is not null or webhook_secret_ciphertext is not null)
-    union all select id from project_webhook_registrations where project_id in ${ids} and remote_id is null
+    select id from project_webhook_registrations where project_id in ${ids} and remote_id is null
       and ((not ${beforeTeardown} and state <> 'retired') or provider_dispatch_lease_until > clock_timestamp())
     union all select id from project_hook_cleanups where project_id in ${ids} and remote_id is null
       and ((not ${beforeTeardown} and completed_at is null) or claim_until > clock_timestamp() or provider_dispatch_lease_until > clock_timestamp())

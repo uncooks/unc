@@ -28,7 +28,7 @@ import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import { legacyWebhookDeliverySql, lockRecoveryReceipt, retryColumns } from "./webhook-deliveries";
 import { createAppHookRedeliverer } from "./github-app/hook-redelivery";
-import { GITHUB_APP_ROUTED_EVENTS } from "./github-app/project-fanout";
+import { GITHUB_APP_ROUTED_EVENTS } from "./github-app/routed-events";
 
 export const WEBHOOK_RECOVERY_BATCH = 20;
 export const WEBHOOK_RECOVERY_CLAIM_MS = 2 * 60_000;
