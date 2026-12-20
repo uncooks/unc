@@ -176,9 +176,6 @@ export async function isRepositoryRuntimeWaitable(
 /** Re-arm delay after a send found no serving runtime socket. */
 export const REPOSITORY_RUNTIME_WAIT_MS = 5_000;
 
-/** How often the CI job looks for parked heads whose account became placeable. */
-export const CI_PARKED_WAKE_INTERVAL_MS = 5_000;
-
 /** Parked heads re-armed per sweep; the rest follow on later sweeps. */
 const CI_PARKED_WAKE_BATCH = 100;
 
