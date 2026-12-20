@@ -10,7 +10,6 @@ import { configureForgeChecks } from "./helpers/behavioral-forge-inbox";
 import { inboxScenario } from "./helpers/behavioral-inbox";
 import { assertScriptedTurns, linkedAttachmentText } from "./helpers/behavioral-result-evidence";
 import { readAgentTurns } from "./helpers/agent-script";
-import { sealForAccount } from "./helpers/sealed-secrets";
 
 // Producer tier: lifecycle/session/Git commands reach the real Rust runtime.
 test.describe("Forge real-runtime producer fences", () => {
@@ -63,15 +62,15 @@ test.describe("Forge real-runtime producer fences", () => {
                 });
                 expect(before.commandHash).toMatch(/^[0-9a-f]{64}$/);
                 await provider.seedBranch("release");
-                await inbox.client.project.update.mutate({
-                  id: inbox.projectId,
+                const owner = {
+                  accountId: runtime.seeded.user.accountId,
+                  projectId: inbox.projectId,
+                };
+                await inbox.client.projectRemotes.updateBranch.mutate({
+                  ...owner,
+                  remoteId: forge.seed.remoteId,
+                  version: (await inbox.client.projectRemotes.get.query(owner)).version,
                   defaultBranch: "release",
-                  gitToken: await sealForAccount(
-                    inbox.client,
-                    runtime.seeded.user.accountId,
-                    "rotated-fixture-token-not-a-credential",
-                    forge.rest.repoUrl,
-                  ),
                 });
                 expect(
                   (await forge.inspect()).pushes.find((row) => row.id === before.id),
@@ -161,6 +160,7 @@ test.describe("Forge real-runtime producer fences", () => {
                     async () => {
                       await inbox.client.e2e.runForgeRouting.mutate({
                         projectId: inbox.projectId,
+                        ciRecoveryOnly: true,
                       });
                       return (await prArtifact())?.refData.ci_tests;
                     },

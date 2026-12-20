@@ -80,13 +80,18 @@ export async function configureNativeForgeAutomation(
     roleIds: [],
     isCollabWorkflow: true,
   });
-  const { status } = await client.project.forgeAutomation.query({ projectId });
-  if (!conversation || !status?.repositoryId) throw new Error("Missing native forge prerequisites");
-  await client.project.connectForgeAutomation.mutate({
-    projectId,
-    connectionKey: status.connectionKey,
-    host: status.host,
-    repositoryId: status.repositoryId,
+  const { accountId } = await client.project.get.query({ id: projectId });
+  const project = { accountId, projectId };
+  const remoteId = (await client.projectRemotes.get.query(project)).defaultRemoteId;
+  if (!remoteId) throw new Error("Missing native forge attachment");
+  const ref = { ...project, remoteId };
+  const { status } = await client.projectRemotes.forgeAutomation.query(ref);
+  if (!conversation || !status.authorityVersion)
+    throw new Error("Missing native forge prerequisites");
+  await client.projectRemotes.connectForgeAutomation.mutate({
+    ...ref,
+    expectedEpoch: status.epoch,
+    expectedAuthorityVersion: status.authorityVersion,
     runtimeId: slack.runtimeId,
     implementWorkflowId: workflowId,
     converseWorkflowId: conversation.id,
