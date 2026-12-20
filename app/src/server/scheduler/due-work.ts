@@ -5,6 +5,7 @@ import {
   idleProbeScope,
   readIdleCandidate,
   sharesIdleProbeTurn,
+  type IdleProbeScope,
   type IdleProbeTurn,
 } from "./idle-claim-probe";
 import { AsyncResource } from "node:async_hooks";
@@ -1177,6 +1178,8 @@ export interface DueWorkJob<T> {
   /** Reset a poll's local budget on the interval, not on backlog refills. */
   onScheduledPoll?: () => void;
   claimUsesWatchdog?: boolean;
+  /** Explicit batches may use a fresh standalone negative witness before taking locks. */
+  probeExplicitBatch?: true;
   claim: (db: AppDb, options: { limit: number; now?: Date }, signal?: AbortSignal) => Promise<T[]>;
   runWatchdogMs?: number;
   run: (item: T, signal?: AbortSignal) => Promise<DueWorkOutcome>;
@@ -1234,6 +1237,7 @@ interface ClaimedDueWork<T> {
   items: T[];
   worked: boolean;
   nextDueInMs?: number;
+  candidateMiss: boolean;
 }
 
 function claimDueWork<T>(
@@ -1251,10 +1255,12 @@ function claimDueWork<T>(
     const probe =
       trigger === "scheduled" && idleStreak > 0 && job.pollMs < DUE_WORK_IDLE_POLL_CAP_MS;
     span.setAttribute("backed_off", probe);
-    const scope =
+    const scope: IdleProbeScope | undefined =
       trigger === "scheduled" && previousEmpty
         ? (turn?.scope(db, { name: job.name, current, signal }) ?? { database: db })
-        : undefined;
+        : trigger === "batch" && job.probeExplicitBatch
+          ? { database: db }
+          : undefined;
     const result = await idleProbeScope.run(scope, async () => {
       try {
         return await ("claimUsesWatchdog" in job && job.claimUsesWatchdog
@@ -1269,11 +1275,20 @@ function claimDueWork<T>(
     });
     if (Array.isArray(result)) {
       span.setAttribute("claimed", result.length);
-      return { items: result, worked: result.length > 0 };
+      return {
+        items: result,
+        worked: result.length > 0,
+        candidateMiss: scope?.candidateMiss === true,
+      };
     }
     span.setAttribute("claimed", 0);
     span.setAttribute("worked", result.worked);
-    return { items: [], worked: result.worked, nextDueInMs: result.nextDueInMs };
+    return {
+      items: [],
+      worked: result.worked,
+      nextDueInMs: result.nextDueInMs,
+      candidateMiss: scope?.candidateMiss === true,
+    };
   });
 }
 
@@ -1420,6 +1435,16 @@ class DueTimerBroker {
 
   constructor(private readonly db: AppDb) {}
 
+  quietDeadline(earliest: number, deadline: number): number {
+    // At 1s base cadence the capped sequence starts after 1s, 2s and 4s gaps.
+    const origin = this.startedAt + 7_000;
+    const point =
+      origin +
+      Math.max(0, Math.ceil((earliest - origin) / DUE_WORK_IDLE_POLL_CAP_MS)) *
+        DUE_WORK_IDLE_POLL_CAP_MS;
+    return Math.min(point, deadline);
+  }
+
   schedule(at: number, fire: (at: number, turn: IdleProbeTurn) => void): () => void {
     const entry = { at, fire };
     this.entries.add(entry);
@@ -1485,6 +1510,7 @@ function startJob<T>(
   let wakeGeneration = 0;
   let lastScheduledStart = broker?.startedAt ?? Date.now();
   let scheduledClaim = false;
+  let alignQuiet = false;
   // Local time of the next known due time a claim reported. A failed claim keeps it,
   // so a missed due time retries at base cadence instead of the idle gap.
   let nextDueAt: number | undefined;
@@ -1494,7 +1520,13 @@ function startJob<T>(
 
   const armTimer = () => {
     if (stopped || scheduledClaim) return;
-    const idleAt = lastScheduledStart + Math.min(job.pollMs * 2 ** idleStreak, pollCap);
+    const idleGap = Math.min(job.pollMs * 2 ** idleStreak, pollCap);
+    const normalIdleAt = lastScheduledStart + idleGap;
+    const idleAt =
+      alignQuiet && broker && job.pollMs === 1_000 && idleGap === DUE_WORK_IDLE_POLL_CAP_MS
+        ? broker.quietDeadline(Math.max(Date.now(), lastScheduledStart + job.pollMs), normalIdleAt)
+        : normalIdleAt;
+    alignQuiet = false;
     const at =
       nextDueAt === undefined
         ? idleAt
@@ -1528,6 +1560,7 @@ function startJob<T>(
   const resume = () => {
     if (stopped) return;
     wakeGeneration++;
+    alignQuiet = false;
     previousEmpty = false;
     idleStreak = 0;
     armTimer();
@@ -1548,7 +1581,8 @@ function startJob<T>(
         const limit = job.concurrency - inFlight.size;
         // The claim reads its clock after this sample, so a hint anchored here never arms late.
         const claimStartedAt = Date.now();
-        const { items, worked, nextDueInMs } = await claimDueWork(
+        const hadDueHint = nextDueAt !== undefined;
+        const { items, worked, nextDueInMs, candidateMiss } = await claimDueWork(
           db,
           job,
           { limit, now: options.now?.() },
@@ -1565,6 +1599,8 @@ function startJob<T>(
         else if (trigger === "scheduled" && generation === wakeGeneration) {
           previousEmpty = true;
           if (job.pollMs * 2 ** idleStreak < pollCap) idleStreak++;
+          alignQuiet =
+            candidateMiss && !hadDueHint && nextDueInMs === undefined && inFlight.size === 0;
         }
         armTimer();
         backlogMayRemain = items.length === limit;
@@ -1588,6 +1624,7 @@ function startJob<T>(
     )
       .catch((error: Error) => {
         backlogMayRemain = false;
+        alignQuiet = false;
         report(error);
       })
       .finally(() => {
@@ -1601,6 +1638,7 @@ function startJob<T>(
     timer = undefined;
     if (stopped) return;
     lastScheduledStart = startedAt;
+    alignQuiet = false;
     scheduledClaim = true;
     const finish = () => {
       scheduledClaim = false;

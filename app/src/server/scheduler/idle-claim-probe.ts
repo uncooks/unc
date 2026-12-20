@@ -26,9 +26,10 @@ export function sharesIdleProbeTurn(name: string): boolean {
   return sharedIdleProbeJobs.has(name);
 }
 
-interface IdleProbeScope {
+export interface IdleProbeScope {
   database?: AppDb;
   submit?: (candidate: SQLWrapper, read: () => Promise<boolean>) => Promise<boolean>;
+  candidateMiss?: boolean;
 }
 
 export const idleProbeScope = new AsyncLocalStorage<IdleProbeScope | undefined>();
@@ -38,13 +39,16 @@ export function idleClaimProbe(db: AppDbOrTx): boolean {
   return idleProbeScope.getStore()?.database === db;
 }
 
-export function readIdleCandidate(
+export async function readIdleCandidate(
   db: AppDbOrTx,
   candidate: SQLWrapper,
   read: () => Promise<boolean>,
 ): Promise<boolean> {
   const scope = idleProbeScope.getStore();
-  return scope?.database === db && scope.submit ? scope.submit(candidate, read) : read();
+  if (scope?.database !== db) return read();
+  const present = await (scope.submit ? scope.submit(candidate, read) : read());
+  scope.candidateMiss = !present;
+  return present;
 }
 
 interface ProbeOwner {

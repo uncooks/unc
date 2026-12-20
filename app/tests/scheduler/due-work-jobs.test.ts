@@ -34,6 +34,7 @@ import {
   accountIntegrations,
   agents,
   artifacts,
+  emailOutbox,
   events,
   externalFailureCauses,
   githubAppInstallationReconciles,
@@ -115,6 +116,7 @@ import {
   projectGitRemotes,
   projectHookCleanups,
   projectHookReconciles,
+  projectQuotaPolicyWork,
   projects,
   resultInputInvalidationIntents,
   runtimes,
@@ -767,6 +769,19 @@ describe("taskless expiry framework", () => {
 
 describe("compiled due claims", () => {
   it("every registered job's generic claim runs through its compiled DueClaim", async () => {
+    // These explicit batches use an unlocked miss probe. Seed due work so the
+    // compiled claim guard still exercises their modifying statements.
+    const { projectId } = await scaffoldTask(db, { withWorker: false });
+    await db.insert(projectQuotaPolicyWork).values({ projectId, availableAt: new Date(0) });
+    await db.insert(emailOutbox).values({
+      id: ulid(),
+      tag: "compiled-claim",
+      toAddress: "scheduler@example.test",
+      subject: "Expired test email",
+      idempotencyKey: ulid(),
+      dueAt: new Date(0),
+      expiresAt: new Date(0),
+    });
     unregister = registerSchedulerDueWorkJobs(db, {
       includeRetention: true,
       includeBackgroundRefresh: true,

@@ -280,6 +280,7 @@ interface RowJobOptions<T extends PgTable, K extends DueRowKey<T>> {
   pollMs?: number;
   concurrency?: number;
   drainBacklog?: boolean;
+  probeExplicitBatch?: true;
   leaseMs?: number;
   clock?: () => Date;
   completionOwnerLock?: "skip";
@@ -316,6 +317,7 @@ function rowJob<T extends PgTable, K extends DueRowKey<T> = DueRowKey<T>>(
     pollMs: options.pollMs ?? 1000,
     concurrency: options.concurrency ?? 4,
     drainBacklog: options.drainBacklog,
+    probeExplicitBatch: options.probeExplicitBatch,
     claim: async (connection, { limit, now }) =>
       (await claimDueRows(connection, claim, { limit, now, leaseMs: options.leaseMs })).map(
         (row) => ({ row, now }),
@@ -389,6 +391,7 @@ export function createTaskNotificationConditionsJob(db: AppDb) {
 export function createEmailOutboxJob(db: AppDb) {
   return rowJob(db, {
     name: "email-outbox",
+    probeExplicitBatch: true,
     concurrency: 4,
     leaseMs: EMAIL_OUTBOX_LEASE_MS,
     columns: emailOutboxColumns,
@@ -1009,6 +1012,7 @@ export function registerSchedulerDueWorkJobs(
     registerDueWorkJob(
       rowJob(db, {
         name: "project-quota-policy-publication",
+        probeExplicitBatch: true,
         columns: quotaPolicyWorkColumns,
         id: (row) => row.projectId,
         token: (row) => row.claimToken,
@@ -1080,6 +1084,7 @@ export function registerSchedulerDueWorkJobs(
     registerDueWorkJob(
       rowJob(db, {
         name: "obsolete-validation-round-repair",
+        probeExplicitBatch: true,
         columns: validationRepairColumns,
         id: (r) => r.id,
         token: (r) => r.repairClaimToken,
@@ -1138,6 +1143,7 @@ export function registerSchedulerDueWorkJobs(
     registerDueWorkJob(
       rowJob(db, {
         name: "null-runtime-stranded-repair",
+        probeExplicitBatch: true,
         columns: nullRuntimeRepairColumns,
         id: (r) => r.id,
         token: (r) => r.strandedRepairClaimToken,
@@ -1507,6 +1513,7 @@ export function registerSchedulerDueWorkJobs(
         },
       ],
       name: "git-push-deadline",
+      probeExplicitBatch: true,
       pollMs: 1000,
       concurrency: 4,
       claim: async (connection, options) =>
