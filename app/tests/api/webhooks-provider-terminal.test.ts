@@ -32,7 +32,7 @@ describe("verified terminal webhook demand", () => {
 
   async function hook(provider: "github" | "gitlab") {
     const { accountId, projectId } = await scaffoldTask(db, { withWorker: false });
-    const repoUrl = `https://${provider === "github" ? "github.com" : "gitlab.example"}/o/r`;
+    const repoUrl = `https://${provider === "github" ? "github.com" : "gitlab.example"}/o/terminal`;
     const remote = await attachFixtureRepository(
       db,
       { accountId, projectId },

@@ -104,7 +104,9 @@ async function receipts() {
 
 beforeEach(async () => {
   ({ db, pglite } = await createTestDatabase());
-  await db.insert(accounts).values({ id: OWNER.accountId, slug: OWNER.accountId });
+  await db
+    .insert(accounts)
+    .values({ id: OWNER.accountId, slug: OWNER.accountId, createdAt: new Date() });
   await db
     .insert(projects)
     .values({ id: OWNER.projectId, accountId: OWNER.accountId, slug: OWNER.projectId });
