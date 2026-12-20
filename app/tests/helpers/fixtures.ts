@@ -484,7 +484,7 @@ async function scaffoldTaskImpl(db: AppDb, opts?: ScaffoldOpts): Promise<Scaffol
     slug: taskSlug,
     title: taskTitle,
     content: "d",
-    deliveryCode: "required" as const,
+    deliveryCode: repository === false ? ("not_required" as const) : ("required" as const),
     resultRequirement: "required" as const,
     requirePlanApproval: opts?.requirePlanApproval ?? false,
     createdBy: userId,
