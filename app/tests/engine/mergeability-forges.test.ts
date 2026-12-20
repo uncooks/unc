@@ -11,6 +11,7 @@ import {
   artifacts,
   events,
   integrationInboxDeliveries,
+  pendingAgentInputs,
   projectGitRemotes,
   projects,
   runtimes,
@@ -29,7 +30,7 @@ import {
 } from "../helpers/forge-state";
 import { mergeabilityEpisode, withMergeabilityHead } from "@/server/engine/mergeability-state";
 import { executeDueWorkItem } from "@/server/scheduler/due-work";
-import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
+import { ExternalAdmissionSupersededError } from "@/server/external-failure/types";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
@@ -541,6 +542,13 @@ describe.each(["github", "gitlab"] as const)(
       for (let i = 0; i < 6; i++) await f.poll();
       expect(f.readStatus).toHaveBeenCalledTimes(6);
       expect((await f.work()).dueAt).not.toBeNull();
+      expect(
+        await f.db.select().from(events).where(eq(events.eventType, "WebhookMergeConflict")),
+      ).toHaveLength(0);
+      // The unconfirmed forge reads leave the episode eligible for Git verification.
+      await f.observe();
+      await f.observe();
+      await f.observe();
       const probe = await f.probe();
       runtime.send.mockClear();
       runtime.repoAvailable = false;
@@ -603,20 +611,12 @@ describe.each(["github", "gitlab"] as const)(
       expect(
         await f.db.select().from(events).where(eq(events.eventType, "WebhookMergeConflict")),
       ).toHaveLength(1);
-      await f.db
-        .update(agents)
-        .set({
-          state: "idle",
-          pid: 42,
-          turnIncarnationId: "00000000-0000-4000-8000-000000000993",
-        })
-        .where(eq(agents.id, f.seeded.coordinator.id));
-      expect(await dispatchPendingInputsForAgent(f.db, f.seeded.coordinator.id)).toBe("sent");
       expect(
-        vi
-          .mocked(sendRuntimeCommand)
-          .mock.calls.filter(([, command]) => command.type === "SendInput"),
-      ).toHaveLength(1);
+        await f.db
+          .select()
+          .from(pendingAgentInputs)
+          .where(eq(pendingAgentInputs.notificationId, `merge-conflict:${event.id}`)),
+      ).toEqual([expect.objectContaining({ kind: "merge_conflict_notice" })]);
     });
 
     it("quarantines repeated false reads after publication pre-records a repaired head; newer clean evidence fences the probe", async () => {
@@ -692,9 +692,10 @@ describe.each(["github", "gitlab"] as const)(
           }
           return ack;
         });
-        expect(await handleMergeabilityProbe(f.db, probe)).toMatchObject({
-          outcome: invalidation === "repository" ? "retryable" : "settled",
-        });
+        const completion = handleMergeabilityProbe(f.db, probe);
+        if (invalidation === "repository")
+          await expect(completion).rejects.toBeInstanceOf(ExternalAdmissionSupersededError);
+        else await expect(completion).resolves.toMatchObject({ outcome: "settled" });
         expect(
           await f.db.select().from(events).where(eq(events.eventType, "WebhookMergeConflict")),
         ).toHaveLength(0);
@@ -715,7 +716,10 @@ describe.each(["github", "gitlab"] as const)(
         runtime.fetch.mockClear();
         runtime.send.mockClear();
         expect(await handleMergeabilityProbe(f.db, probe)).toEqual({ outcome: "settled" });
-        expect(runtime.fetch).toHaveBeenCalledTimes(1);
+        // The probe fetch preceded inspection. Confirming a conflict also fetches
+        // before queueing its coordinator notice.
+        expect(runtime.fetch).toHaveBeenCalledTimes(conflicting ? 2 : 1);
+        expect(runtime.send).toHaveBeenCalledOnce();
         expect(runtime.send.mock.calls[0]?.[0]).toMatchObject({
           type: "InspectGitMergeability",
           expectedHeadSha: f.head,
