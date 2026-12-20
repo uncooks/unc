@@ -86,7 +86,6 @@ import {
 } from "@/lib/sealed-secret";
 import {
   PushCredentialMismatchError,
-  currentCredentialAuthority,
   verifyGitTransportOwner,
   type ResolvedGitCredential,
   validateGitCredentialEnvelope,
@@ -1126,22 +1125,6 @@ function isLinkedGitLabPush(row: GitPushRequestRow): boolean {
   );
 }
 
-function probeAuthorityMatches(
-  a: ProbeAuthority,
-  b: Awaited<ReturnType<typeof currentCredentialAuthority>>,
-): boolean {
-  return (
-    b?.kind === a.kind &&
-    b.secretId === a.secretId &&
-    b.secretUpdatedAt === a.secretUpdatedAt &&
-    (a.kind !== "bot" ||
-      (b.kind === "bot" &&
-        a.integrationId === b.integrationId &&
-        a.coverageFence.lifecycleRevision === b.coverageFence.lifecycleRevision &&
-        a.coverageFence.accessRevision === b.coverageFence.accessRevision))
-  );
-}
-
 async function assertPushEnvelopes(
   tx: AppDbOrTx,
   row: Pick<GitPushRequestRow, "projectId" | "credentialFence">,
@@ -1163,12 +1146,7 @@ async function assertPushEnvelopes(
   await lockAccountKeyGenerations(tx, project.accountId);
   if (
     probeAuthority &&
-    (command.probeCredential?.authScheme !== "gitlab_private_token" ||
-      (!pinnedFence(row) &&
-        !probeAuthorityMatches(
-          probeAuthority,
-          await currentCredentialAuthority(tx, row.projectId),
-        )))
+    (command.probeCredential?.authScheme !== "gitlab_private_token" || !pinnedFence(row))
   )
     throw new CoverageChangedError();
   for (const envelope of [command.gitToken, command.probeCredential?.gitToken]) {

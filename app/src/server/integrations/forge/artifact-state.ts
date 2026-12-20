@@ -8,7 +8,6 @@ import {
   ValidationCancellationConflictError,
 } from "@/server/engine/validation-cancellation-errors";
 import { requestPendingInputDrain, deliverOrQueueToAgent } from "@/server/engine/delivery";
-import { armPrReconcile } from "@/server/engine/pr-reconcile";
 import { armMergeabilityProbe } from "@/server/engine/mergeability-probe";
 import {
   hasPriorMergeabilityChecking,
@@ -31,7 +30,7 @@ import { isJsonObject } from "@/lib/json-value";
 import { getDb, type AppDb } from "@/server/db/client";
 import type { ArtifactRefData } from "@/server/db/json-types";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
-import { agents, artifacts, events, projects, tasks } from "@/server/db/schema";
+import { agents, artifacts, events, tasks } from "@/server/db/schema";
 import { getCoordinatorAgentForTask } from "@/server/engine/coordinator";
 import {
   insertTaskEventRow,
@@ -45,9 +44,12 @@ import {
   withPrArtifactRepository,
   type VerifiedPrIdentity,
 } from "@/server/engine/pr-artifact-repository";
-import { projectRepoSelection, type RepoProject } from "@/server/engine/repo";
+import { type RepoProject } from "@/server/engine/repo";
 import { executionGitRepository } from "@/server/git/verified-repository-owner";
-import { sendTaskFetchRepo } from "@/server/engine/repo-fetch";
+import { sendPinnedTaskFetchRepo } from "@/server/engine/repo-fetch";
+import { readTaskExecutionRepository } from "@/server/git/task-repository";
+import { prepareExecutionFetchCredential } from "@/server/git/remote-credentials";
+import { lockProjectCoverage, lockRemoteFenceTarget } from "@/server/git/remote-connection";
 import { RepoRuntimeTargetError, resolveRepoRuntimeTarget } from "@/server/engine/repo-runtime";
 import {
   requestChangesForProviderSignal,
@@ -55,8 +57,8 @@ import {
 } from "@/server/engine/results/provider-signal-review";
 import { readTaskLifecycleState } from "@/server/engine/task-lifecycle-state";
 import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
-import { resolveGitCredential } from "@/server/git/credentials";
 import {
+  frozenForgeSource,
   projectForgeSource,
   sameForgeSource,
   type ForgeSource,
@@ -408,16 +410,24 @@ async function applyMergeConflictInTransaction(
 /** Task locks precede the artifact claim fence and every presentation write. */
 export async function publishMergeConflictNotice(
   db: AppDb,
-  project: ProjectRow,
+  project: Pick<ProjectRow, "id" | "accountId" | "nudgeOnMergeConflict">,
   payload: MergeConflictEventPayload,
   notice: MergeConflictNotice,
   options: { retryErrors?: boolean; checkpoint?: (tx: Tx) => Promise<void> } = {},
 ): Promise<void> {
   const { prNumber, targetBranch } = payload;
   const { task, coordinator, artifact, event: insertedEvent } = notice;
+  const selected = await readTaskExecutionRepository(db, task);
+  if (selected.kind !== "pinned") return;
+  const source = {
+    provider: selected.verifiedOwner.provider,
+    forgeRepoId: selected.verifiedOwner.repositoryId,
+    host: new URL(selected.repoUrl).host,
+    repoUrl: selected.repoUrl,
+  };
   if (
     !payload.repository ||
-    !sameForgeSource(payload.repository, await projectForgeSource(db, project)) ||
+    !sameForgeSource(payload.repository, source) ||
     !authorizesPrArtifactRepository(artifact, payload.repository)
   )
     return;
@@ -435,15 +445,11 @@ export async function publishMergeConflictNotice(
           "unavailable",
           "Repository execution identity unavailable",
         );
-      const credential = await resolveGitCredential(db, {
-        projectId: project.id,
-        op: "fetch",
-        actor: null,
-      });
-      await sendTaskFetchRepo(
+      const credential = await prepareExecutionFetchCredential(db, selected);
+      await sendPinnedTaskFetchRepo(
         db,
         resolution.target,
-        { agentId: String(coordinator.id), repository, credential },
+        { agentId: String(coordinator.id), selected, repository, credential },
         // The durable notice handler propagates a certified refusal to the dispatcher.
         options.retryErrors ? { nonWaiting: true } : {},
       );
@@ -470,8 +476,7 @@ export async function publishMergeConflictNotice(
     }
   }
 
-  const ref =
-    project.gitProvider === "gitlab" ? `MR !${String(prNumber)}` : `PR #${String(prNumber)}`;
+  const ref = source.provider === "gitlab" ? `MR !${String(prNumber)}` : `PR #${String(prNumber)}`;
   const msg = formatMergeConflictMessage(ref, targetBranch, { goal: task.kind === "goal" });
 
   // A conflict on the reviewed head is the system's change request; any
@@ -500,22 +505,23 @@ export async function publishMergeConflictNotice(
     try {
       const queued = await db.transaction(async (tx) => {
         assertAccountNotDeleting(await lockAccountDeletionAuthority(tx, project.accountId));
-        const [currentProject] = await tx
-          .select(projectRepoSelection())
-          .from(projects)
-          .where(eq(projects.id, project.id))
-          .for("no key update");
-        if (
-          !currentProject ||
-          !sameForgeSource(review.repository, await projectForgeSource(tx, currentProject))
-        )
-          return null;
+        await lockProjectCoverage(tx, project.accountId, [project.id]);
+        await lockRemoteFenceTarget(tx, selected.ref);
         const [owner] = await tx
-          .select({ id: tasks.id })
+          .select()
           .from(tasks)
           .where(and(eq(tasks.id, task.id), eq(tasks.projectId, project.id)))
           .for(TASK_ROW_LOCK);
         if (!owner) return null;
+        const current = await readTaskExecutionRepository(tx, owner);
+        if (
+          current.kind !== "pinned" ||
+          current.ref.remoteId !== selected.ref.remoteId ||
+          current.repoUrl !== selected.repoUrl ||
+          current.verifiedOwner.repositoryId !== selected.verifiedOwner.repositoryId ||
+          current.verifiedOwner.provider !== selected.verifiedOwner.provider
+        )
+          return null;
         if (await resolveProviderSignalAttempt(tx, review))
           throw new ResultReviewPreparationStaleError("Merge conflict now owns a review; retry");
         const notice = await insertPendingAgentInput(
@@ -905,14 +911,24 @@ export async function handleGitlabProgressInTransaction(
 
 export async function applyMergeabilityStatusInTransaction(
   tx: Tx,
-  project: ProjectRow,
+  project: Pick<
+    ProjectRow,
+    "id" | "accountId" | "nudgeOnMergeConflict" | "repoUrl" | "gitProvider" | "forgeRepoId"
+  >,
   initial: ArtifactRow & { adoptedFromHost?: string },
   status: "checking" | "mergeable" | "conflict",
   payload: MergeConflictEventPayload,
   claim?: MergeabilityClaim,
   boundary = productionTaskEntityMutationBoundary(getDb()),
 ): Promise<MergeabilityCoreResult> {
-  const source = await projectForgeSource(tx, project);
+  if (!project.repoUrl || !project.gitProvider)
+    return { ...emptyWebhookCoreResult(), outcome: "skipped" };
+  const identity = frozenForgeSource({
+    repoUrl: project.repoUrl,
+    provider: project.gitProvider,
+    forgeRepoId: project.forgeRepoId,
+  });
+  const source = identity && { ...identity, repoUrl: project.repoUrl };
   if (!source || (payload.repository && !sameForgeSource(payload.repository, source)))
     return { ...emptyWebhookCoreResult(), outcome: "skipped" };
   // Only the pinned request fence supplies a corroborated retained stamp.
@@ -962,7 +978,6 @@ export async function applyMergeabilityStatusInTransaction(
     }
     if (payload.headSha && !sameHead(payload.headSha, artifact.refData.headSha)) {
       // A live reconcile owns adoption of a different remote head.
-      await armPrReconcile(ownerTx, project, { prNumber: payload.prNumber });
       return { value: result, sources: [] };
     }
     let nextEpisode = episode;
@@ -1012,8 +1027,6 @@ export async function applyMergeabilityStatusInTransaction(
         );
         nextEpisode = { ...nextEpisode, probeId: probe };
         result.effectIds.push(probe);
-      } else if (!payload.evidence) {
-        await armPrReconcile(ownerTx, project, { prNumber: payload.prNumber });
       }
     }
     if (status !== "checking" && nextEpisode) {
@@ -1096,14 +1109,6 @@ export async function applyMergeabilityStatusInTransaction(
             }));
       if (event) result.publications.events.push(event);
     } else if (notice) result.publications.events.push(notice.event);
-    if (!adopted && status === "checking" && (roundStarted || !payload.evidence))
-      await armMergeabilityRecheck(
-        ownerTx,
-        artifact.id,
-        claim?.now,
-        typeof artifact.refData.headSha === "string" ? artifact.refData.headSha : null,
-      );
-    else if (adopted || status !== "checking") await clearMergeabilityRecheck(ownerTx, artifact.id);
     if (notice) {
       const state = await readTaskLifecycleState(ownerTx, artifact.taskId);
       if (!state) throw new Error("Merge conflict task state missing");
