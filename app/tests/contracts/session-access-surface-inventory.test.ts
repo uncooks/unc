@@ -71,6 +71,7 @@ const nextEntries = {
   "api/upload/[id]/route.ts": "browser session gate",
   "api/upload/route.ts": "browser session gate",
   "api/uploads/[id]/route.ts": "browser session gate (upload alias)",
+  "api/webhooks/[projectId]/[remoteId]/route.ts": "non-session route",
   "api/webhooks/[projectId]/route.ts": "non-session route",
   "api/webhooks/github-app/route.ts": "non-session route",
   "api/wireframe-source/json/route.ts": "non-session route",

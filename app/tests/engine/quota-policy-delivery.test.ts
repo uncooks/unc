@@ -76,6 +76,7 @@ async function seed(
 ) {
   const { runtimeId } = await createTestRuntime(db, { accountId: "quota" });
   const s = await scaffoldTask(db, {
+    freezeGitExecution: true,
     withRuntime: { coordinatorRuntimeId: runtimeId, workerRuntimeId: runtimeId },
     withWorker,
     coordinatorState: "errored",

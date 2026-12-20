@@ -1,3 +1,7 @@
+import {
+  dispatchPendingInputsForAgent,
+  drainPendingInputsForRuntime,
+} from "@/server/engine/delivery";
 import { RuntimeGitProvider } from "@/server/git/provider";
 import {
   fixtureGitProbe,
@@ -50,10 +54,6 @@ import { acceptRuntimeCommand, runSendBoundary } from "../helpers/runtime-comman
 import { identifiedRuntimeSignal, testSignalContext } from "../helpers/runtime-signal";
 import { seedSubmittedResultV2 } from "../helpers/result-fixtures";
 import { ulid } from "ulid";
-import {
-  dispatchPendingInputsForAgent,
-  drainPendingInputsForRuntime,
-} from "@/server/engine/delivery";
 import { restedIdleSince } from "@/server/engine/idle-agent-park";
 import { maybeFireUnsubmittedResultNudge } from "@/server/engine/unsubmitted-result-nudge";
 import { runDormancySweepForTask, type DormancySweepDeps } from "@/server/engine/dormancy";

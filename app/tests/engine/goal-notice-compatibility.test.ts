@@ -1,3 +1,4 @@
+import { fixtureExecution } from "../helpers/fixtures";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import { eq } from "drizzle-orm";
@@ -87,6 +88,10 @@ async function setupGoalWithChild(
     validationEffort: "off",
   });
   child.projectId = goal.projectId;
+  await db
+    .update(agents)
+    .set(await fixtureExecution(db, child.taskId))
+    .where(eq(agents.id, child.coordinator.id));
   return { goal, child };
 }
 
@@ -266,7 +271,7 @@ describe("unified goal Result delivery", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { goal, child } = await setupGoalWithChild(db);
-      const topology = await createValidatorTopology(db, goal, { count: 1 });
+      const topology = await createValidatorTopology(db, goal, { freezeExecution: true, count: 1 });
       const validator = topology.validators[0];
       if (!validator) throw new Error("validator fixture missing");
       const { runtimeId } = await createTestRuntime(db, {

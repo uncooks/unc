@@ -255,7 +255,7 @@ async function withDonePaneRead<T>(
   read: (db: AppDb | Tx, excluded: string[]) => Promise<T>,
 ): Promise<T> {
   if (!input.tasksPaneOnly) {
-    await getProjectForUser(db, viewerUserId, input.projectId);
+    await getMetadataProject(db, viewerUserId, input.projectId);
     return read(db, []);
   }
   return withDbRetry(

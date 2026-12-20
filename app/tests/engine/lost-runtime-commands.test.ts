@@ -1,3 +1,4 @@
+import { RuntimeGitProvider } from "@/server/git/provider";
 import {
   agents,
   events,
@@ -77,6 +78,10 @@ const INSTANCE_B = "instance-b";
 let db: TestDb;
 let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
 beforeEach(async () => {
+  vi.spyOn(RuntimeGitProvider.prototype, "checkStartBranch").mockResolvedValue({
+    signing: { ok: true, value: { requiresSignedCommits: false } },
+    existence: { ok: true, value: { exists: true } },
+  });
   checkedSpyOn(commands, "sendRuntimeCommand");
   vi.mocked(connection.isRuntimeConnected).mockReturnValue(true);
   vi.mocked(connection.runtimeHasCapability).mockReturnValue(true);
@@ -129,6 +134,7 @@ async function stamp(
 
 async function commandFixture() {
   const s = await scaffoldTask(db, {
+    freezeGitExecution: true,
     taskStatus: "running",
     withWorker: false,
     coordinatorState: "unknown",
@@ -201,6 +207,7 @@ async function commandFixture() {
 
 async function firstStartFixture() {
   const s = await scaffoldTask(db, {
+    freezeGitExecution: true,
     taskStatus: "created",
     withWorker: false,
     coordinatorState: "unknown",

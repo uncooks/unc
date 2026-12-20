@@ -1,3 +1,4 @@
+import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { storeTestBlob } from "../helpers/upload-storage";
 import { seedTaskOwners } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -5,7 +6,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import { ulid } from "ulid";
 import { agents, events, pendingAgentInputs, runtimes, tasks, uploads } from "@/server/db/schema";
-import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { CommandNotDispatchedError } from "@/server/runtime/connection";
 import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
 import { scaffoldTask } from "../helpers/fixtures";

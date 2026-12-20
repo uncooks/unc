@@ -24,7 +24,7 @@ vi.mock("@/components/providers", async (importOriginal) => {
         slackMentionNames: { useQuery: slackNamesQuery },
       },
       search: actual.trpc.search,
-      project: { get: { useQuery: projectQuery } },
+      project: { managerHome: actual.trpc.project.managerHome, get: { useQuery: projectQuery } },
       member: { list: { useQuery: memberQuery } },
     },
   };

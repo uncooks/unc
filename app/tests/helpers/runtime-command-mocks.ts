@@ -203,10 +203,12 @@ export async function runSpawnDispatchBoundary(
   send: () => void = () => {
     /* stands in for ws.send */
   },
+  repoExpiries?: PreparedAgentLaunch["repoExpiries"],
 ): Promise<void> {
   await opts.beforeSpawnDispatch?.();
   if (opts.spawnDispatchFenceForLaunch) {
     await opts.spawnDispatchFenceForLaunch(send, {
+      repoExpiries,
       initialPrompt: "test",
       sessionId: undefined,
       sessionProvisional: false,

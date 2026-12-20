@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { createRepositoryDeletion } from "@/server/engine/repository-deletion";
 import { mcpAskChild } from "@/server/engine/ask-child";
 import {
@@ -2388,6 +2389,7 @@ describe("linked child admission authority", () => {
       accountId: parent.accountId,
       userId: parent.userId,
       withWorker: false,
+      withoutCheckout: true,
     });
     await db.update(tasks).set({ parentTaskId: parent.taskId }).where(eq(tasks.id, child.taskId));
     const linkId = ulid();
@@ -2823,7 +2825,12 @@ describe("linked child admission authority", () => {
       });
       await db
         .update(tasks)
-        .set({ projectId: f.child.projectId, number: 2, parentTaskId: f.child.taskId })
+        .set({
+          ...(await fixtureCodePin(db, f.child.projectId)),
+          projectId: f.child.projectId,
+          number: 2,
+          parentTaskId: f.child.taskId,
+        })
         .where(eq(tasks.id, descendant.taskId));
       await updateTaskPolicy(db, f.child.taskId, { kind: "goal" });
       await db

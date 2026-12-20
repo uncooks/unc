@@ -565,6 +565,7 @@ it.each(["coordinator", "worker", "code target"])(
           .set({
             codeTarget: {
               ...target,
+              baseBranch: "replacement",
               repository: {
                 ...target.repository,
                 forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,

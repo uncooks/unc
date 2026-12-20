@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 /* eslint-disable @typescript-eslint/no-restricted-types -- mutation fences pass transaction handles through the AppDb callback contract. */
@@ -98,6 +99,7 @@ async function fixture(options: { path?: string; live?: boolean; owners?: number
       projectId: s.projectId,
       number: 2,
       kind: "regular",
+      ...(await fixtureCodePin(db, s.projectId)),
       deliveryCode: "required",
       resultRequirement: "required",
       workflowId: s.workflowId,

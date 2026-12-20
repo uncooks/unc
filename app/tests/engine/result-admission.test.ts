@@ -1,3 +1,4 @@
+import { FIXTURE_GIT_ROUTE } from "../helpers/verified-git-execution";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { eq, sql } from "drizzle-orm";
 import { describe, expect, it } from "vitest";
@@ -142,7 +143,8 @@ describe("result-policy-admission", () => {
             executionRepo: {
               kind: "git",
               projectId: seeded.projectId,
-              repoUrl: "https://github.com/o/r",
+              ...FIXTURE_GIT_ROUTE,
+              effectiveRepoUrl: FIXTURE_GIT_ROUTE.repoUrl,
               defaultBranch: "main",
               gitProvider: "github",
               readOnly: true,
@@ -160,7 +162,8 @@ describe("result-policy-admission", () => {
             executionRepo: {
               kind: "git",
               projectId: seeded.projectId,
-              repoUrl: "https://github.com/o/r",
+              ...FIXTURE_GIT_ROUTE,
+              effectiveRepoUrl: FIXTURE_GIT_ROUTE.repoUrl,
               defaultBranch: "main",
               gitProvider: "github",
               readOnly: false,

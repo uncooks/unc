@@ -52,7 +52,7 @@ function caller(f: ScaffoldResult) {
 
 describe("notification removal writers", () => {
   it("project deletion cascades cards and publishes the committed empty snapshot once per recipient", async () => {
-    const deleted = await scaffoldTask(db, { withWorker: false });
+    const deleted = await scaffoldTask(db, { withoutCheckout: true, withWorker: false });
     const retained = await scaffoldTask(db, {
       withWorker: false,
       accountId: deleted.accountId,

@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
 import { maybeRecycleValidator } from "@/server/engine/validator-session-lifecycle";
 import { updateTaskPolicy } from "../helpers/fixtures";
@@ -272,7 +273,7 @@ async function carryResultFinding(
   });
   await db
     .update(tasks)
-    .set({ projectId: destination.projectId })
+    .set({ ...(await fixtureCodePin(db, destination.projectId)), projectId: destination.projectId })
     .where(eq(tasks.id, source.taskId));
   source.projectId = destination.projectId;
   const result = await seedSubmittedResultV2(db, source.taskId);
@@ -865,7 +866,11 @@ describe("validation rounds", () => {
           });
           await db
             .update(tasks)
-            .set({ kind: "goal", projectId: s.projectId })
+            .set({
+              kind: "goal",
+              ...(await fixtureCodePin(db, s.projectId)),
+              projectId: s.projectId,
+            })
             .where(eq(tasks.id, goal.taskId));
           await db
             .update(tasks)

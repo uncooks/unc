@@ -1,3 +1,4 @@
+import { fixtureExecution } from "../helpers/fixtures";
 import { seedValidationFinding, seedValidationRound } from "../helpers/validation-v2-schema";
 import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
 import { updateTaskPolicy } from "../helpers/fixtures";
@@ -67,12 +68,14 @@ describe("goal-validation-path", () => {
         const { db, pglite } = await createTestDatabase();
         try {
           const goal = await scaffoldTask(db, {
+            freezeGitExecution: true,
             withWorker: false,
             taskNumber: 1,
             taskSlug: "pause-goal",
           });
           await updateTaskPolicy(db, goal.taskId, { kind: "goal" });
           const child = await scaffoldTask(db, {
+            freezeGitExecution: true,
             accountId: goal.accountId,
             userId: goal.userId,
             withWorker: false,
@@ -85,7 +88,14 @@ describe("goal-validation-path", () => {
             relatedTaskId: goal.taskId,
           });
           child.projectId = goal.projectId;
-          const topology = await createValidatorTopology(db, goal, { count: 1 });
+          await db
+            .update(agents)
+            .set(await fixtureExecution(db, child.taskId))
+            .where(eq(agents.taskId, child.taskId));
+          const topology = await createValidatorTopology(db, goal, {
+            freezeExecution: true,
+            count: 1,
+          });
           const result = await seedSubmittedResultV2(db, child.taskId);
           const targetId = pausedOwner === "goal" ? goal.taskId : child.taskId;
           const [state] = await db.select().from(taskStates).where(eq(taskStates.taskId, targetId));
@@ -131,12 +141,14 @@ describe("goal-validation-path", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const goal = await scaffoldTask(db, {
+          freezeGitExecution: true,
           withWorker: false,
           taskNumber: 1,
           taskSlug: "buried-goal",
         });
         await updateTaskPolicy(db, goal.taskId, { kind: "goal" });
         const child = await scaffoldTask(db, {
+          freezeGitExecution: true,
           accountId: goal.accountId,
           userId: goal.userId,
           withWorker: false,
@@ -149,9 +161,13 @@ describe("goal-validation-path", () => {
           relatedTaskId: goal.taskId,
         });
         child.projectId = goal.projectId;
+        await db
+          .update(agents)
+          .set(await fixtureExecution(db, child.taskId))
+          .where(eq(agents.taskId, child.taskId));
         const {
           validators: [reviewer],
-        } = await createValidatorTopology(db, goal, { count: 1 });
+        } = await createValidatorTopology(db, goal, { freezeExecution: true, count: 1 });
         if (!reviewer) throw new Error("goal reviewer fixture missing");
         const result = await seedSubmittedResultV2(db, child.taskId);
         const original = await seedValidationRound(db, child, {
@@ -232,9 +248,15 @@ describe("goal-validation-path", () => {
     it("admits a goal-child pass through the same round and validation rows", async () => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const goal = await scaffoldTask(db, { withWorker: false, taskNumber: 1, taskSlug: "goal" });
+        const goal = await scaffoldTask(db, {
+          freezeGitExecution: true,
+          withWorker: false,
+          taskNumber: 1,
+          taskSlug: "goal",
+        });
         await updateTaskPolicy(db, goal.taskId, { kind: "goal" });
         const child = await scaffoldTask(db, {
+          freezeGitExecution: true,
           accountId: goal.accountId,
           userId: goal.userId,
           withWorker: false,
@@ -247,7 +269,14 @@ describe("goal-validation-path", () => {
           relatedTaskId: goal.taskId,
         });
         child.projectId = goal.projectId;
-        const topology = await createValidatorTopology(db, goal, { count: 1 });
+        await db
+          .update(agents)
+          .set(await fixtureExecution(db, child.taskId))
+          .where(eq(agents.taskId, child.taskId));
+        const topology = await createValidatorTopology(db, goal, {
+          freezeExecution: true,
+          count: 1,
+        });
         const result = await seedSubmittedResultV2(db, child.taskId);
 
         const round = await openRound(db, {
@@ -473,7 +502,7 @@ describe("goal-validation-path", () => {
     it("leaves the regular-task validator path intact", async () => {
       const { db, pglite } = await createTestDatabase();
       try {
-        const s = await scaffoldTask(db);
+        const s = await scaffoldTask(db, { freezeGitExecution: true });
         await makeWorkerValidator(db, s.workerRoleId);
         await db.insert(artifacts).values({
           seq: 1,
@@ -591,6 +620,7 @@ describe("goal-child-plan-review", () => {
     opts: { goalieState?: AgentState; dormantGoal?: boolean } = {},
   ) {
     const goal = await scaffoldTask(db, {
+      freezeGitExecution: true,
       withWorker: false,
       taskNumber: 1,
       taskSlug: "goal-1",
@@ -599,10 +629,11 @@ describe("goal-child-plan-review", () => {
     });
     await db.update(taskStates).set({ phase: "execute" }).where(eq(taskStates.taskId, goal.taskId));
     await updateTaskPolicy(db, goal.taskId, { kind: "goal" });
-    await createValidatorTopology(db, goal, { count: 1 });
+    await createValidatorTopology(db, goal, { freezeExecution: true, count: 1 });
     if (opts.dormantGoal) await parkGoalDormant(db, goal);
 
     const child = await scaffoldTask(db, {
+      freezeGitExecution: true,
       accountId: goal.accountId,
       userId: goal.userId,
       taskNumber: 2,
@@ -619,6 +650,10 @@ describe("goal-child-plan-review", () => {
       validationEffort: "light",
     });
     child.projectId = goal.projectId;
+    await db
+      .update(agents)
+      .set(await fixtureExecution(db, child.taskId))
+      .where(eq(agents.taskId, child.taskId));
     await makeWorkerValidator(db, child.workerRoleId);
     const childSession = buildMcpSession(child, "coordinator", {
       taskKind: "regular",
@@ -659,6 +694,7 @@ describe("goal-child-plan-review", () => {
   /** A direct goal child with no validator: its submission opens no round. */
   async function setupChildWithoutRound(db: TestDb) {
     const goal = await scaffoldTask(db, {
+      freezeGitExecution: true,
       withWorker: false,
       taskNumber: 1,
       taskSlug: "goal-1",
@@ -668,6 +704,7 @@ describe("goal-child-plan-review", () => {
     await db.update(taskStates).set({ phase: "execute" }).where(eq(taskStates.taskId, goal.taskId));
     await updateTaskPolicy(db, goal.taskId, { kind: "goal" });
     const child = await scaffoldTask(db, {
+      freezeGitExecution: true,
       accountId: goal.accountId,
       userId: goal.userId,
       withWorker: false,
@@ -684,6 +721,10 @@ describe("goal-child-plan-review", () => {
       validationEffort: "off",
     });
     child.projectId = goal.projectId;
+    await db
+      .update(agents)
+      .set(await fixtureExecution(db, child.taskId))
+      .where(eq(agents.taskId, child.taskId));
     const session = buildMcpSession(child, "coordinator", {
       taskKind: "regular",
       requirePlanApproval: true,
@@ -803,6 +844,7 @@ describe("goal-child-plan-review", () => {
         ]);
 
         const topology = await createValidatorTopology(db, f.goal, {
+          freezeExecution: true,
           count: 1,
           roleNamePrefix: "Additional reviewer",
           wireNamePrefix: "additional_reviewer",

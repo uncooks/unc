@@ -642,6 +642,7 @@ async function setup(db: TestDb, channel = "C111"): Promise<ScaffoldResult> {
     withWorker: false,
     taskNumber: 913,
     taskSlug: "canvas-mirror",
+    withoutCheckout: true,
   });
   await seedSlackIntegration(db, scaffold);
   await updateTaskPolicy(db, scaffold.taskId, {
@@ -4694,6 +4695,7 @@ describe("Slack canvas document mirror", () => {
       const scaffold = await scaffoldTask(db, {
         taskNumber: 913,
         taskSlug: "canvas-retention-teardown",
+        withoutCheckout: true,
         withWorker: false,
       });
       await seedSlackIntegration(db, scaffold);
@@ -8596,6 +8598,7 @@ describe("Accept and publish to Canvas", () => {
     const scaffold = await scaffoldTask(db, {
       taskNumber: 914,
       taskSlug: "canvas-publish",
+      withoutCheckout: true,
       withWorker: false,
     });
     const integration = await seedSlackIntegration(db, scaffold);

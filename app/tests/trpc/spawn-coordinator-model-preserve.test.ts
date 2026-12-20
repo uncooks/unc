@@ -1,3 +1,4 @@
+import { mockFixtureGitStart } from "../helpers/verified-git-execution";
 import * as connectionModule from "@/server/runtime/connection";
 import * as commandsModule from "@/server/runtime/commands";
 import * as lifecycleModule from "@/server/engine/lifecycle";
@@ -43,7 +44,8 @@ vi.mock("@/server/mcp/auth", () => ({
 import { executeSpawnWorker } from "@/server/engine/lifecycle";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 
-beforeEach(() => {
+beforeEach(async () => {
+  await mockFixtureGitStart();
   vi.mocked(connectionModule.isRuntimeConnected).mockReturnValue(true);
   checkedSpyOn(connectionModule, "sendCommandWithAck").mockImplementation(acceptCommandWithAck);
   checkedSpyOn(commandsModule, "sendRuntimeCommand").mockImplementation(acceptRuntimeCommand);
@@ -131,6 +133,7 @@ describe("spawnCoordinator — model immutable on session resume", () => {
     try {
       // Scaffold seeds the coordinator with agentConfig { type: claude, model: opus }.
       const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
         taskStatus: "created",
         coordinatorState: "unknown",
         withWorker: false,
@@ -170,6 +173,7 @@ describe("spawnCoordinator — model immutable on session resume", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
         taskStatus: "created",
         coordinatorState: "unknown",
         withWorker: false,

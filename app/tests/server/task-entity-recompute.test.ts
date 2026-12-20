@@ -275,7 +275,7 @@ const originalDesignatedHeadReported = sql`(
 )`;
 
 const originalReviewChecksPending = sql<boolean>`COALESCE(${originalReviewedResultSql<boolean>(sql<boolean>`CASE
-  WHEN pr.ref_data IS NOT NULL AND EXISTS (SELECT 1 FROM projects p WHERE p.id = tasks.project_id AND p.repo_url IS NOT NULL)
+  WHEN pr.ref_data IS NOT NULL AND EXISTS (SELECT 1 FROM project_git_remotes p WHERE p.project_id = tasks.project_id AND p.id=tasks.remote_id AND p.state='attached')
     AND NOT COALESCE(ci_head.covered_demand_revision = ci_head.demand_revision
       AND ci_head.inventory_status IN ('passed', 'empty', 'failed', 'cancelled'), false) THEN true
   WHEN open_result.attempt_id IS NULL THEN false

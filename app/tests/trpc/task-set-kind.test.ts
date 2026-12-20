@@ -1167,6 +1167,7 @@ describe("task repository editor", () => {
       });
       await update({
         goalTaskId: null,
+        remoteId: a.id,
         baseBranch: "release/pr",
         codeTarget: taskCodeTargetSchema.parse({
           kind: "trigger_pr_head",

@@ -732,25 +732,25 @@ describe("forge lifecycle catalog and prose provenance", () => {
         );
     },
   );
-  it("marks all code-owner machine events and fact companions, never human comments", () => {
+  it("marks all code-owner machine events and fact companions, never human comments", async () => {
     for (const provider of ["github", "gitlab"] as const) {
       const events = createForgeEventTypes(provider, () => Promise.resolve(fakeForgeClient()));
-      for (const name of [
-        "push",
-        "ci",
-        "deployment",
-        "release",
-        "tag",
-        "pr.state",
-        "push.state",
-        "ci.state",
-        "deployment.state",
-        "release.state",
-        "tag.state",
-      ])
+      for (const name of ["push", "ci", "deployment", "release", "tag"])
         expect(events[`${provider}.${name}`]?.machineAuthenticated, `${provider}.${name}`).toBe(
           true,
         );
+      const rows = await forgeSeedNormalizationWitnesses(provider);
+      for (const kind of ["pr", "push", "ci", "deployment", "release", "tag"]) {
+        const type = `${provider}.${kind}.state`;
+        expect(events[type], type).toBeUndefined();
+        expect(
+          rows.find((row) => row.envelope.type === type),
+          type,
+        ).toMatchObject({
+          eventClass: "provider_state_fact",
+          envelope: { actor: { machine: true } },
+        });
+      }
       expect(events[`${provider}.comment.created`]?.machineAuthenticated).not.toBe(true);
       expect(
         events[`${provider}.review.submitted`]?.filterSchema.safeParse({

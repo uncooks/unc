@@ -470,6 +470,7 @@ it("parks an idle process at its persisted TTL through the runtime pass and leav
 it("resumes the exact retry_not_before generation at its boundary and preserves the later retry deadline", async () => {
   const session = await seedSchedulerRuntime(db, "a");
   const fixture = await scaffoldTask(db, {
+    freezeGitExecution: true,
     taskStatus: "running",
     withWorker: true,
     coordinatorState: "unknown",

@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
@@ -194,6 +195,7 @@ async function insertUnderGoal(
       relatedTaskId: opts.s.taskId,
       ...(opts.asChild ? { goalTaskId: opts.s.taskId, parentTaskId: opts.s.taskId } : {}),
 
+      ...(await fixtureCodePin(db, opts.s.projectId)),
       deliveryCode: "required",
       resultRequirement: "required",
     }),
@@ -650,6 +652,7 @@ async function scaffoldGoalWithEscalation(db: TestDb) {
   await db
     .update(tasks)
     .set({
+      ...(await fixtureCodePin(db, s.projectId)),
       projectId: s.projectId,
       goalTaskId: s.taskId,
       parentTaskId: s.taskId,

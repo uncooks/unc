@@ -9,6 +9,7 @@ import {
 
 import { buildTaskCloneSpec, taskCloneInsertFields } from "@/lib/task-state/clone-policy";
 import { scaffoldCollabChildAdmission, updateTaskPolicy } from "../helpers/fixtures";
+import { fixtureCodePin } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 import fs from "node:fs/promises";
@@ -1048,6 +1049,7 @@ describe("read(ref)", () => {
       const runtimeId = await connectRuntime(db, s);
       const ref = formatTaskRef(s.projectSlug, s.taskNumber);
       const runtime = buildMcpSession(s, "coordinator", { runtimeId });
+      await db.update(tasks).set({ baseBranch: null }).where(eq(tasks.id, s.taskId));
       expect(text(await directRead(db, runtime, ref))).not.toContain("external_setup_notice");
       await db
         .update(tasks)
@@ -2294,6 +2296,8 @@ describe("read(ref)", () => {
           number: 2,
           workflowId: goal.workflowId,
           goalTaskId: goal.taskId,
+          ...(await fixtureCodePin(db, goal.projectId)),
+          baseBranch: "b1",
           parentTaskId: goal.taskId,
           relatedTaskId: goal.taskId,
           slug: "goal-child",

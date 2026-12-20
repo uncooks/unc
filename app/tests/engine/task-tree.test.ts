@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { describe, expect, it, beforeEach } from "vitest";
@@ -30,6 +31,7 @@ async function insertTask(
 ): Promise<string> {
   const id = ulid();
   const task = withTaskExecutionPolicy({
+    ...(opts.goalTaskId ? await fixtureCodePin(db, s.projectId) : {}),
     id,
     projectId: s.projectId,
     number: opts.number,

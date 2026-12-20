@@ -1,3 +1,6 @@
+import * as runtimeCommands from "@/server/runtime/commands";
+import { checkedSpyOn, acceptRuntimeCommand } from "../helpers/runtime-command-mocks";
+import { createTestRuntime, connectTestRuntime } from "../helpers/runtime-fixtures";
 import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
 import { attachFixtureRepository } from "../helpers/fixtures";
 import { loadAgentManagerAuthority } from "@/server/engine/manager-authority";
@@ -29,7 +32,7 @@ import {
   loadAgentAudience,
 } from "@/server/engine/agent-rule-prompts";
 import { buildCoordinatorInitialPrompt } from "@/server/engine/lifecycle";
-import { cleanupTaskWorktrees } from "@/server/engine/worktree-cleanup";
+import { cleanupTaskWorktreeEffect } from "@/server/engine/worktree-cleanup";
 import { createTestDatabase, destroyTestDatabase, observeTestDatabase } from "../helpers/db";
 import { hostExecutionTarget, scaffoldTask, scopedExecutionTarget } from "../helpers/fixtures";
 import type { TestDb } from "../helpers/db";
@@ -492,10 +495,18 @@ describe("agent prompt snapshots", () => {
   });
 
   it("clears the full snapshot triad when provider sessions are purged", async () => {
-    const s = await scaffoldTask(db, { withWorker: false });
+    const s = await scaffoldTask(db, { freezeGitExecution: true, withWorker: false });
+    const { runtimeId } = await createTestRuntime(db, { accountId: s.accountId });
+    await connectTestRuntime(db, runtimeId);
+    const incarnation = crypto.randomUUID();
+    const send = checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(
+      acceptRuntimeCommand,
+    );
     await db
       .update(agents)
       .set({
+        runtimeId,
+        turnIncarnationId: incarnation,
         sessionId: "purged-session",
         sessionProvisional: true,
         promptSnapshot: "purged-prompt",
@@ -507,7 +518,20 @@ describe("agent prompt snapshots", () => {
       })
       .where(eq(agents.id, s.coordinator.id));
 
-    await cleanupTaskWorktrees(db, s.taskId, "https://github.com/o/r", { purgeSessions: true });
+    try {
+      await cleanupTaskWorktreeEffect(db, {
+        taskId: s.taskId,
+        agentId: s.coordinator.id,
+        effectId: ulid(),
+        worktreePath: "/w1",
+        runtimeId,
+        spawnIncarnationId: incarnation,
+        executionGeneration: 0,
+        purgeSessions: true,
+      });
+    } finally {
+      send.mockRestore();
+    }
     const row = (await db.select().from(agents).where(eq(agents.id, s.coordinator.id)).limit(1))[0];
     expect(row?.sessionId).toBeNull();
     expect(row?.sessionProvisional).toBe(false);

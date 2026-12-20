@@ -305,6 +305,7 @@ describe("notification snapshots over /ws/user", () => {
         const f = await scaffoldTask(db, {
           userId: a.userId,
           accountId: a.organizationId,
+          withoutCheckout: true,
           withWorker: false,
           ...(removal === "task retention"
             ? { taskStatus: "completed" as const, coordinatorState: "unknown" as const }

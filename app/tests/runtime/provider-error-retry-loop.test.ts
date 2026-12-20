@@ -1,3 +1,4 @@
+import { fixtureCodePin } from "../helpers/fixtures";
 import { armRuntimeProcessingFailure } from "@/server/runtime/runtime-processing-failure";
 import { lockLifecycleTaskPrefixState } from "@/server/lifecycle/owner-locks";
 import { handleRuntimeProcessingFailure } from "@/server/engine/runtime-processing-failure";
@@ -1232,6 +1233,7 @@ describe("a review dream interrupted by a provider overload on a goal-owned chil
     await db
       .update(tasks)
       .set({
+        ...(await fixtureCodePin(db, goal.projectId)),
         projectId: goal.projectId,
         goalTaskId: goal.taskId,
         parentTaskId: goal.taskId,

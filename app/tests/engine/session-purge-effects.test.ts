@@ -1,3 +1,5 @@
+import * as runtimeCommands from "@/server/runtime/commands";
+import { checkedSpyOn } from "../helpers/runtime-command-mocks";
 import { and, eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { agents, events, runtimes, taskEffects, taskStates } from "@/server/db/schema";
@@ -23,16 +25,12 @@ vi.mock("@/server/runtime/connection", () => ({
     runFenced: (db, mutate) => db.transaction(mutate),
   })),
   isRuntimeConnected: vi.fn(() => true),
+  runtimeHasCapability: vi.fn(() => true),
   localReadySessions: vi.fn(() => []),
 }));
-vi.mock("@/server/runtime/commands", async (importOriginal) => {
-  const { checkedRuntimeCommandMock } = await import("../helpers/runtime-command-mocks");
-  return {
-    ...(await importOriginal<typeof import("@/server/runtime/commands")>()),
-    sendRuntimeCommand: checkedRuntimeCommandMock(),
-  };
-});
+
 beforeEach(() => {
+  checkedSpyOn(runtimeCommands, "sendRuntimeCommand").mockImplementation(acceptRuntimeCommand);
   vi.clearAllMocks();
   vi.mocked(sendRuntimeCommand).mockImplementation(acceptRuntimeCommand);
 });

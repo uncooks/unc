@@ -565,7 +565,11 @@ it.each(["still stopped", "manually restarted"] as const)(
   async (condition) => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const seeded = await scaffoldTask(db, { coordinatorState: "idle", withWorker: false });
+      const seeded = await scaffoldTask(db, {
+        freezeGitExecution: true,
+        coordinatorState: "idle",
+        withWorker: false,
+      });
       await pinConnectedRuntime(db, seeded);
       const scope = { projectId: seeded.projectId, taskId: seeded.taskId };
       const caller = taskOrchestrationRouter.createCaller(buildCtx(db, seeded));
@@ -1568,6 +1572,7 @@ describe("sendCoordinatorInput", () => {
       const { db, pglite } = await createTestDatabase();
       try {
         const s = await scaffoldTask(db, {
+          freezeGitExecution: true,
           taskStatus: "completed",
           coordinatorState: "unknown",
           withWorker: false,
@@ -1711,6 +1716,7 @@ describe("sendCoordinatorInput", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const s = await scaffoldTask(db, {
+        freezeGitExecution: true,
         taskStatus: "completed",
         coordinatorState: "unknown",
         withWorker: false,
