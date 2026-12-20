@@ -17,7 +17,8 @@ const now = sql`statement_timestamp()`;
 const due = effectiveDueAtSql(sql`due_at`, sql`retry_not_before`);
 const unclaimed = sql`due_at is not null and claim_token is null and retry_gave_up_at is null and ${due}<=${now}`;
 const expired = sql`claim_until is not null and claim_until<=${now}`;
-const directClock = sql`greatest(next_attempt_at,lease_until,recovery_claim_until,'-infinity'::timestamptz)`;
+const noDirectDeadline = sql`'-infinity'::timestamptz`;
+const directReady = sql`greatest(next_attempt_at,lease_until,recovery_claim_until,${noDirectDeadline})<=${now}`;
 const stage = sql`connection_key='forge_staged_fact:v1' and access_target#>>'{frozen,completion}' is null`;
 const tag = sql`${stage} and access_target#>>'{frozen,version}'='2'`;
 const tagClock = sql`greatest((access_target#>>'{frozen,due}')::numeric,(access_target#>>'{frozen,claim,until}')::numeric)`;
@@ -133,19 +134,15 @@ function discoverDirect(round?: Round, hint?: string, retry?: string) {
   const cutoff = sql`(select ${now})`;
   const attempt = sql`next_attempt_at`;
   const lease = sql`lease_until`;
+  // Remote claimReceipt clears retry and recovery clocks; fail clears the
+  // primary lease and sets the retry clock. Legacy recovery cannot own remote
+  // rows. The native clock is therefore the served order; all clocks still
+  // fence eligibility, including on an inconsistent retained row.
   const clocks = [
-    { key: attempt, status: sql`status='failed'`, others: [lease, sql`recovery_claim_until`] },
-    { key: lease, status: sql`status='claimed'`, others: [attempt, sql`recovery_claim_until`] },
+    { key: attempt, status: sql`status='failed'` },
+    { key: lease, status: sql`status='claimed'` },
   ];
   const scope = (status: SQL) => sql`${directScope} and ${status}`;
-  const shifted = clocks.map(
-    ({ key, status }) => sql`(select id,${directClock} as sort_key from ${receipts}
-      where ${scope(status)} and ${key}<=${cutoff}
-        and ${directClock}>${key} and ${directClock}<=${now} order by ${key} offset 0)`,
-  );
-  shifted.push(sql`(select id,${directClock} as sort_key from ${receipts}
-    where ${scope(sql`status='failed'`)} and ${attempt} is null
-      and ${directClock}<=${now} order by ${attempt} offset 0)`);
 
   const page = (source: Candidate["source"], reverse = false, window?: Round) => {
     const order = reverse ? sql`desc` : sql`asc`;
@@ -155,24 +152,26 @@ function discoverDirect(round?: Round, hint?: string, retry?: string) {
         and (${key},id)>(${window.after.stamp},${window.after.id})
         and (${key},id)<=(${window.end.stamp},${window.end.id})`
         : sql.empty();
-    const native = clocks.map(({ key, status, others }) => {
-      const authoritative = others.map((other) => sql`(${other} is null or ${other}<=${key})`);
+    const native = clocks.map(({ key, status }) => {
       // The clock index does not contain id. Include the boundary cohort
       // before applying the existing id tiebreaker to the bounded windows.
       return sql`(select id,${key} as sort_key from ${receipts}
-        where ${scope(status)} and ${key}<=${cutoff}
-          and ${sql.join(authoritative, sql` and `)} ${bounds(key)}
+        where ${scope(status)} and ${key}<=${cutoff} and ${directReady} ${bounds(key)}
         order by ${key} ${order} fetch first 32 rows with ties)`;
     });
-    const combined = sql`(select id,sort_key from shifted_receipts where true ${bounds(sql`sort_key`)}
-      order by sort_key ${order},id ${order} limit 32)`;
+    const unscheduled = sql`(select id,${noDirectDeadline} as sort_key from (
+      select id from ${receipts} where ${scope(sql`status='failed'`)}
+        and ${attempt} is null and ${directReady} ${bounds(noDirectDeadline)}
+      order by ${attempt} offset 0
+    ) missing_deadline order by id ${order} limit 32)`;
     return sql`(select ${source}::text as source,id,sort_key from (
-      ${sql.join([...native, combined], sql` union all `)}
+      ${sql.join([...native, unscheduled], sql` union all `)}
     ) ready order by sort_key ${order},id ${order} limit 32)`;
   };
-  const point = (source: "hint" | "retry", id: string) => sql`(select ${source}::text as source,
-    id,${directClock} as sort_key from ${receipts}
-    where id=${id} and ${directScope} and status in ('claimed','failed') and ${directClock}<=${now} limit 1)`;
+  const point = (source: "hint" | "retry", id: string) => sql`(select ${source}::text as source,id,
+    case when status='claimed' then ${lease} else coalesce(${attempt},${noDirectDeadline}) end as sort_key
+    from ${receipts}
+    where id=${id} and ${directScope} and status in ('claimed','failed') and ${directReady} limit 1)`;
   const windows = [
     page("page", false, round),
     page("recent", true),
@@ -180,11 +179,7 @@ function discoverDirect(round?: Round, hint?: string, retry?: string) {
     ...(hint ? [point("hint", hint)] : []),
     ...(retry ? [point("retry", retry)] : []),
   ];
-  // A later secondary clock can put any qualifying row in the recent window.
-  // No index orders those exceptions; inspect them once for all windows,
-  // without running the native cohort through the combined-clock sorts.
-  return sql`with shifted_receipts as materialized (${sql.join(shifted, sql` union all `)})
-    select source,id,sort_key::text stamp,'direct'::text as action,null::text as readers
+  return sql`select source,id,sort_key::text stamp,'direct'::text as action,null::text as readers
     from (${sql.join(windows, sql` union all `)}) samples order by source,sort_key,id`;
 }
 
