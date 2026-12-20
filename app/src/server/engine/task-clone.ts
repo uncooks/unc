@@ -1,4 +1,3 @@
-import { taskRepositoryMode } from "@/server/git/task-repository";
 import { flushFrozenResultInvalidationPostcommit } from "@/server/engine/results/invalidation";
 
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -27,7 +26,6 @@ import { allocateProjectOwnedSerial, lockProjectInsertFence } from "@/server/eng
 import { isUniqueViolation } from "@/server/db/errors";
 import { projects, tasks, uploads } from "@/server/db/schema";
 import { extractUploadIds, rewriteUploadMentions } from "@/server/engine/uploads";
-import { codeDeliverableNotReady, projectRepoSelection } from "@/server/engine/repo";
 import {
   createTaskWithLifecycle,
   DuplicateCreateClaim,
@@ -225,18 +223,6 @@ async function executeClone(
             requestingUserId: spec.identity.createdBy,
           });
           await lockProjectInsertFence(tx, source.projectId);
-          if (
-            source.deliveryCode === "required" &&
-            (await taskRepositoryMode(tx, source.projectId)) === "legacy"
-          ) {
-            const [project] = await tx
-              .select(projectRepoSelection())
-              .from(projects)
-              .where(eq(projects.id, source.projectId))
-              .limit(1);
-            const notReady = project ? await codeDeliverableNotReady(tx, project, "code") : null;
-            if (notReady) throw notReady;
-          }
           const number = await allocateProjectOwnedSerial(tx, source.projectId, "task");
           createRequest = {
             requireRepositoryPin: true,

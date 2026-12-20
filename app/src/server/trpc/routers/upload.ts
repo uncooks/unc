@@ -12,10 +12,7 @@ import {
 } from "@/server/db/schema";
 import { readProjectRemote } from "@/server/git/project-remotes";
 import { GitProviderError } from "@/server/git/errors";
-import {
-  mountedMetadataMode,
-  projectRepositoryMetadata,
-} from "@/server/git/project-repository-metadata";
+import { projectRepositoryMetadata } from "@/server/git/project-repository-metadata";
 import { taskRepositoryFromRemote, TaskRepositoryUnavailable } from "@/server/git/task-repository";
 import { remoteWebUrl } from "@/server/trpc/task-repository-read";
 import { getProjectForUser } from "@/server/trpc/access";
@@ -88,9 +85,9 @@ export const uploadRouter = router({
           // A file can be shared within the project even when its task is private.
           // Never replace a missing task pin with a project default.
           if (file.isDraft) {
-            const metadata = (
-              await projectRepositoryMetadata(tx, [file.projectId], mountedMetadataMode)
-            ).get(file.projectId);
+            const metadata = (await projectRepositoryMetadata(tx, [file.projectId])).get(
+              file.projectId,
+            );
             if (
               !metadata ||
               metadata.conflicted ||

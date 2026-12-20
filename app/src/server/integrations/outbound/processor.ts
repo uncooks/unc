@@ -1823,25 +1823,26 @@ export function createStagedForgeOutboxDispatchJob(db: AppDb) {
   return dispatchJob(db, true);
 }
 function dispatchJob(db: AppDb, staged: boolean): DueWorkJob<OutboxRow> {
+  const name = staged ? "staged-forge-outbox-dispatch" : "integration-outbox-dispatch";
   return {
     planCases: () => [
       {
-        key: "integration-outbox-dispatch:claim",
+        key: `${name}:claim`,
         selectiveOn: ["due_at", "retry_after"],
-        build: (db) => outboxDispatchCandidatesQuery(db, new Date(), 4).getSQL(),
+        build: (db) => outboxDispatchCandidatesQuery(db, new Date(), 4, true, staged).getSQL(),
       },
       {
-        key: "integration-outbox-dispatch:candidate",
+        key: `${name}:candidate`,
         selectiveOn: ["due_at", "retry_after"],
-        build: (db) => outboxDispatchCandidatesQuery(db, new Date(), 1, false).getSQL(),
+        build: (db) => outboxDispatchCandidatesQuery(db, new Date(), 1, false, staged).getSQL(),
       },
       {
-        key: "integration-outbox-dispatch:expired",
+        key: `${name}:expired`,
         selectiveOn: ["claim_expires_at"],
-        build: (db) => expiredOutboxDispatchQuery(db, new Date(), 4).getSQL(),
+        build: (db) => expiredOutboxDispatchQuery(db, new Date(), 4, staged).getSQL(),
       },
     ],
-    name: staged ? "staged-forge-outbox-dispatch" : "integration-outbox-dispatch",
+    name,
     pollMs: 1000,
     concurrency: 32,
     claim: (connection, options) => claimDispatch(connection, staged, options),
@@ -2435,28 +2436,31 @@ export function createStagedForgeOutboxReconcileJob(db: AppDb, opId?: string) {
   return reconcileJob(db, true, opId);
 }
 function reconcileJob(db: AppDb, staged: boolean, opId?: string): DueWorkJob<OutboxRow> {
+  const name = staged ? "staged-forge-outbox-reconcile" : "integration-outbox-reconcile";
   return {
     planCases: () => [
       {
-        key: "integration-outbox-reconcile:claim",
+        key: `${name}:claim`,
         selectiveOn: [
           "integration_outbox.reconcile_due_at",
           "integration_outbox.reconcile_retry_after",
           "integration_outbox.reconcile_claim_expires_at",
         ],
-        build: (db) => outboxReconcileCandidatesQuery(db, new Date(), 4).getSQL(),
+        build: (db) =>
+          outboxReconcileCandidatesQuery(db, new Date(), 4, undefined, true, staged).getSQL(),
       },
       {
-        key: "integration-outbox-reconcile:candidate",
+        key: `${name}:candidate`,
         selectiveOn: [
           "integration_outbox.reconcile_due_at",
           "integration_outbox.reconcile_retry_after",
           "integration_outbox.reconcile_claim_expires_at",
         ],
-        build: (db) => outboxReconcileCandidatesQuery(db, new Date(), 1, undefined, false).getSQL(),
+        build: (db) =>
+          outboxReconcileCandidatesQuery(db, new Date(), 1, undefined, false, staged).getSQL(),
       },
       {
-        key: "integration-outbox-reconcile:operation",
+        key: `${name}:operation`,
         selectiveOn: ["integration_outbox.id", "external_failure_causes.work_kind"],
         build: (db) =>
           outboxReconcileCandidatesQuery(
@@ -2464,10 +2468,12 @@ function reconcileJob(db: AppDb, staged: boolean, opId?: string): DueWorkJob<Out
             new Date(),
             4,
             "00000000-0000-4000-8000-000000000001",
+            true,
+            staged,
           ).getSQL(),
       },
     ],
-    name: staged ? "staged-forge-outbox-reconcile" : "integration-outbox-reconcile",
+    name,
     pollMs: 1000,
     concurrency: 16,
     claim: (connection, options) => claimReconcile(connection, staged, { ...options, opId }),

@@ -1,9 +1,9 @@
+import { readTaskBinding } from "@/server/git/task-repository-metadata";
 import { and, eq, inArray, isNull, sql } from "drizzle-orm";
 import { providerEventPayloadSchemaByKind } from "@/lib/provider-event-receipts";
 import {
   agents,
   artifacts,
-  projects,
   providerEventReceipts,
   resultAttempts,
   taskEffects,
@@ -18,10 +18,7 @@ import {
 import type { ChatFailureNotice, ChatFailureStageOwner } from "@/server/engine/chat-failure-events";
 import { mergeabilityEpisode, sameHead } from "@/server/engine/mergeability-state";
 import { isRepoNotReadyError } from "@/server/git/repo-not-ready";
-import {
-  TaskRepositoryExecutionHeld,
-  TaskRepositoryUnavailable,
-} from "@/server/git/task-repository";
+import { TaskRepositoryUnavailable } from "@/server/git/task-repository";
 import {
   assertSelectedBaseProvisionRecipe,
   SelectedBaseProvisionRecipeChanged,
@@ -131,16 +128,13 @@ export const forgeChatFailureOwner: ChatFailureStageOwner = async (tx, effect, n
       const { data: payload } = EFFECT_INTENT_SPECS.base_branch_provision.payloadSchema.safeParse(
         effect.payload,
       );
-      if (!payload || effect.target !== payload.branch) return null;
+      if (!payload?.bound || effect.target !== payload.branch) return null;
       const [owner] = await tx
         .select({
           task: tasks,
-          repoUrl: projects.repoUrl,
-          defaultBranch: projects.defaultBranch,
           state: taskStates,
         })
         .from(tasks)
-        .innerJoin(projects, eq(projects.id, tasks.projectId))
         .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
         .where(eq(tasks.id, taskId))
         .limit(1);
@@ -152,23 +146,15 @@ export const forgeChatFailureOwner: ChatFailureStageOwner = async (tx, effect, n
         owner.state.cycle !== effect.originCycle
       )
         return null;
-      if (payload.bound) {
-        try {
-          await assertSelectedBaseProvisionRecipe(tx, owner.task, payload);
-        } catch (error) {
-          if (
-            error instanceof SelectedBaseProvisionRecipeChanged ||
-            error instanceof TaskRepositoryUnavailable ||
-            error instanceof TaskRepositoryExecutionHeld
-          )
-            return null;
-          throw error;
-        }
-      } else if (
-        owner.repoUrl !== payload.repoUrl ||
-        owner.defaultBranch !== payload.defaultBranch
-      ) {
-        return null;
+      try {
+        await assertSelectedBaseProvisionRecipe(tx, owner.task, payload);
+      } catch (error) {
+        if (
+          error instanceof SelectedBaseProvisionRecipeChanged ||
+          error instanceof TaskRepositoryUnavailable
+        )
+          return null;
+        throw error;
       }
       const [spawn] = await tx
         .select({ agentId: agents.id, payload: taskEffects.payload })
@@ -195,22 +181,23 @@ export const forgeChatFailureOwner: ChatFailureStageOwner = async (tx, effect, n
         EFFECT_INTENT_SPECS.repository_mergeability_probe.payloadSchema.safeParse(effect.payload);
       if (!payload) return null;
       const [owner] = await tx
-        .select({ data: artifacts.refData, project: projects, state: taskStates })
+        .select({ data: artifacts.refData, task: tasks, state: taskStates })
         .from(artifacts)
         .innerJoin(tasks, eq(tasks.id, artifacts.taskId))
-        .innerJoin(projects, eq(projects.id, tasks.projectId))
         .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
         .where(and(eq(artifacts.id, payload.artifactId), eq(tasks.id, taskId)))
         .limit(1);
+      const pin = owner && (await readTaskBinding(tx, owner.task));
       const episode = owner && mergeabilityEpisode(owner.data);
       if (
         !owner ||
         owner.state.phase === "closed" ||
         owner.state.cycle !== effect.originCycle ||
-        owner.project.id !== payload.projectId ||
-        owner.project.repoUrl !== payload.repoUrl ||
-        owner.project.gitProvider !== payload.provider ||
-        owner.project.forgeRepoId !== payload.repoId ||
+        pin?.kind !== "pinned" ||
+        pin.ref.projectId !== payload.projectId ||
+        pin.repoUrl !== payload.repoUrl ||
+        pin.verifiedOwner.provider !== payload.provider ||
+        pin.verifiedOwner.repositoryId !== payload.repoId ||
         owner.data.providerId !== payload.providerId ||
         owner.data.headBranch !== payload.branch ||
         !episode ||
@@ -297,12 +284,9 @@ export const forgeChatFailureOwner: ChatFailureStageOwner = async (tx, effect, n
         .select({
           agentId: agents.id,
           task: tasks,
-          defaultBranch: projects.defaultBranch,
-          repoUrl: projects.repoUrl,
         })
         .from(agents)
         .innerJoin(tasks, eq(tasks.id, agents.taskId))
-        .innerJoin(projects, eq(projects.id, tasks.projectId))
         .where(
           and(
             eq(tasks.id, taskId),
@@ -314,11 +298,8 @@ export const forgeChatFailureOwner: ChatFailureStageOwner = async (tx, effect, n
       if (!owner) return null;
       const { newerCompleteReconcile, pinnedReconcileFailureBase } =
         await import("@/server/task-state/effects/commit-artifact-reconcile");
-      const pinned = owner.task.remoteId !== null || payload.pinned !== undefined;
-      const currentBase = pinned
-        ? await pinnedReconcileFailureBase(tx, owner.task, payload)
-        : (owner.task.baseBranch ?? owner.defaultBranch);
-      if (pinned ? currentBase === null : !owner.repoUrl) return null;
+      const currentBase = await pinnedReconcileFailureBase(tx, owner.task, payload);
+      if (currentBase === null) return null;
       if (
         notice.baseBranch !== undefined
           ? notice.baseBranch !== currentBase

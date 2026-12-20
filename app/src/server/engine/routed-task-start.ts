@@ -33,10 +33,8 @@ import { markTaskOwnerAcquisition } from "@/server/task-state/entry-lock-order";
 import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import { resolveNewAgentExecutionTarget } from "./agent-execution-repo";
 import {
-  TaskRepositoryExecutionHeld,
   assertPinnedRepositoryReady,
   readTaskExecutionRepository,
-  taskRepositoryLaunchAllowedSql,
 } from "@/server/git/task-repository";
 
 export type RoutedTaskStartOutcome = "skipped" | "started" | "waiting" | "failed";
@@ -396,7 +394,6 @@ export async function startRoutedTask(db: AppDb, taskId: string): Promise<Routed
     });
     return "started";
   } catch (error) {
-    if (error instanceof TaskRepositoryExecutionHeld) return "waiting";
     logStateDecision({
       subject: "task",
       subjectId: taskId,
@@ -431,7 +428,6 @@ export function routedStartCandidatesQuery(
     .where(
       and(
         isNotNull(tasks.autoStartRequestedAt),
-        sql`(${taskRepositoryLaunchAllowedSql(tasks.id)} OR ${tasks.integrationProvenance}->'forgeStart' IS NOT NULL)`,
         lt(tasks.autoStartRequestedAt, new Date(now.getTime() - 10_000)),
         cursor.afterTaskId === null
           ? undefined

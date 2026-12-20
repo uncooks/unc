@@ -1,6 +1,4 @@
 import type { projects, tasks } from "@/server/db/schema";
-import { hasRepo, requireRepo } from "@/server/engine/repo";
-import { taskBaseBranch } from "@/server/engine/runtime-pinning";
 import { readTaskExecutionRepository } from "@/server/git/task-repository";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 
@@ -14,11 +12,8 @@ export interface FollowupBase {
 export async function resolveFollowupBase(
   db: AppDbOrTx,
   task: typeof tasks.$inferSelect,
-  project: Pick<
-    typeof projects.$inferSelect,
-    "id" | "accountId" | "slug" | "repoUrl" | "defaultBranch" | "gitProvider"
-  >,
-): Promise<FollowupBase & Pick<typeof projects.$inferSelect, "gitProvider">> {
+  project: Pick<typeof projects.$inferSelect, "id" | "accountId">,
+): Promise<FollowupBase & { gitProvider: "github" | "gitlab" | null }> {
   const selected = await readTaskExecutionRepository(db, task, project);
   if (selected.kind === "pinned") {
     return {
@@ -27,10 +22,6 @@ export async function resolveFollowupBase(
       projectRemoteName: selected.remoteName,
       localBase: task.goalTaskId !== null,
     };
-  }
-  if (selected.kind === "legacy" && hasRepo(project)) {
-    const repo = requireRepo(project);
-    return { gitProvider: repo.gitProvider, defaultBranch: taskBaseBranch(task, repo) };
   }
   return { gitProvider: null, defaultBranch: null };
 }

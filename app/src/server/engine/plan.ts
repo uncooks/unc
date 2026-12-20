@@ -179,7 +179,6 @@ import {
   resolvePreparedNewAgentExecutionTarget,
   resolveStoredAgentExecutionTarget,
 } from "@/server/engine/agent-execution-repo";
-import { projectRepoSelection } from "@/server/engine/repo";
 import {
   readProjectDefaultExecutionRepository,
   readTaskExecutionRepository,
@@ -761,7 +760,7 @@ export async function preCreateWorkflowAgents(
     .select({
       roleId: workflowRoles.roleId,
       role: roles,
-      project: projectRepoSelection(),
+      project: { id: projects.id, accountId: projects.accountId, slug: projects.slug },
       linkId: projectLinks.id,
       hasExisting: sql<boolean>`EXISTS (SELECT 1 FROM agents
         WHERE agents.task_id = ${taskId} AND agents.role_id = workflow_roles.role_id)`,
@@ -823,10 +822,7 @@ export async function preCreateWorkflowAgents(
       }
 
       // First start holds the project and task and supplies the rechecked selection.
-      const retained =
-        transaction && retainedConfiguration?.repository?.kind === "legacy"
-          ? retainedConfiguration
-          : undefined;
+      const retained = transaction && retainedConfiguration ? retainedConfiguration : undefined;
       const currentTask =
         retained?.task ?? (await tx.select().from(tasks).where(eq(tasks.id, taskId)).limit(1))[0];
       if (!currentTask || currentTask.workflowId !== wf.id)

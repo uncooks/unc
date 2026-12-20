@@ -1,4 +1,8 @@
-import { forgeSeedTargetsQuery, listRemoteForgeSeedTargets } from "../forge/loop-seeds";
+import {
+  forgeSeedTargetsQuery,
+  listRemoteForgeSeedTargets,
+  remoteForgeSeedTargetsQuery,
+} from "../forge/loop-seeds";
 import { forgeConnectionKey } from "../forge/contracts";
 import { lockForgeRemoteAuthority } from "../forge/remote-authority";
 import { lockRemoteCoverage } from "@/server/git/remote-connection";
@@ -360,7 +364,24 @@ export function createIntegrationLoopSeedJob(
   return {
     planCases: () =>
       mode === "remote-forge"
-        ? []
+        ? (["github", "gitlab"] as const).flatMap((provider) =>
+            (["first", "resume", "project", "settled"] as const).map((variant) => ({
+              key: `integration-remote-forge-loop-seeds:${provider}:${variant}`,
+              selectiveOn: ["project_git_remotes.git_provider", "project_git_remotes.id"],
+              build: (db: AppDb) =>
+                remoteForgeSeedTargetsQuery(
+                  db,
+                  provider,
+                  {
+                    limit: 4,
+                    cursor: variant === "resume" ? "plan-cursor" : undefined,
+                    projectId: variant === "project" ? "plan-project" : undefined,
+                    includeSettled: variant === "settled",
+                  },
+                  4,
+                ).getSQL(),
+            })),
+          )
         : (["github", "gitlab", "slack"] as const)
             .filter((p) => mode !== "slack" || p === "slack")
             .flatMap((provider) =>
