@@ -2,6 +2,7 @@ import { withDispatchCollection } from "@/server/scheduler/dispatch-collection";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { lockRuntimeAuthorityGates } from "@/server/runtime/authority-gate";
 import { seedRuntimeAuthorityGates } from "../helpers/runtime-fixtures";
+import { attachFixtureRepository, DEFAULT_FIXTURE_REPOSITORY } from "../helpers/fixtures";
 import type { AppDb } from "@/server/db/client";
 /**
  * Real-PostgreSQL concurrency proof for `SessionAuthority.runFenced`.
@@ -652,10 +653,12 @@ describe.skipIf(!postgresUrl)(
           id: projectId,
           slug: `p-${suffix}`,
           accountId,
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
         });
+        const remote = await attachFixtureRepository(
+          read,
+          { accountId, projectId },
+          DEFAULT_FIXTURE_REPOSITORY,
+        );
         await read.insert(roles).values({
           id: roleId,
           projectId,
@@ -678,6 +681,8 @@ describe.skipIf(!postgresUrl)(
             content: "Task",
             createdBy: userId,
 
+            remoteId: remote.id,
+            baseBranch: remote.defaultBranch,
             deliveryCode: "required",
             resultRequirement: "required",
           }),

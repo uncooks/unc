@@ -8,7 +8,7 @@ import {
   startAccountHardDeletion,
 } from "@/server/engine/hard-delete";
 import { handleRepoFetchDue } from "@/server/engine/repo-fetch-due";
-import * as credentials from "@/server/git/credentials";
+import * as credentials from "@/server/git/remote-credentials";
 import * as connection from "@/server/runtime/connection";
 import {
   controlPlaneToRuntimeMessageSchema,
@@ -27,9 +27,9 @@ import { createTestRuntime } from "../helpers/runtime-fixtures";
 import { signalEnvelope, TEST_RUNTIME_INSTANCE_ID } from "../helpers/runtime-signal";
 import WebSocket from "../helpers/runtime-test-websocket";
 import { socketCheckpoint, startRuntimeWsTestServer } from "../helpers/runtime-ws-server";
-import { FIXTURE_GIT_ROUTE, scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
+import { scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 
-describePostgres("legacy passive account admission", () => {
+describePostgres("pinned passive account admission", () => {
   let env: PostgresTestEnv;
   let server: Awaited<ReturnType<typeof startRuntimeWsTestServer>>;
   const clients: WebSocket[] = [];
@@ -100,7 +100,7 @@ describePostgres("legacy passive account admission", () => {
       );
       if (!parsed.success) return;
       const { commandId, command } = parsed.data;
-      if (command.type !== "ProviderOp" && command.type !== "FetchRepo") return;
+      if (command.type !== "FetchRepo") return;
       sent.push(command.type);
       const ack = () => {
         ws.send(
@@ -109,17 +109,7 @@ describePostgres("legacy passive account admission", () => {
             kind: "commandAck",
             commandId,
             accepted: true,
-            result:
-              command.type === "ProviderOp"
-                ? {
-                    ok: true,
-                    value: {
-                      gitProvider: "github",
-                      repoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
-                      defaultBranch: "main",
-                    },
-                  }
-                : {},
+            result: {},
           }),
         );
       };
@@ -134,79 +124,62 @@ describePostgres("legacy passive account admission", () => {
       refresh: () => handleRepoFetchDue(db, authority, hint),
     };
   }
-  for (const boundary of ["ProviderOp", "FetchRepo"] as const) {
-    it.each(["commit", "rollback"])("deletion first at " + boundary + ": %s", async (mode) => {
-      const sender = await env.session("sender");
-      const deletion = await env.session("deletion");
-      const a = await checkout(sender.db);
-      const b =
-        boundary === "FetchRepo" && mode === "commit"
-          ? await checkout((await env.session("independent")).db)
-          : null;
-      const send = connection.sendCommandWithAck;
-      let blocked = false;
-      checkedSpyOn(connection, "sendCommandWithAck").mockImplementation(async (...args) => {
-        if (args[0] !== a.runtimeId || args[1].command.type !== boundary) return send(...args);
-        const rollback = new Error("rollback account deletion");
-        // Keep the command outside the deletion transaction while it waits on the account.
-        const held = barrier();
-        const release = barrier();
-        const starter = deletion.db
-          .transaction(async (tx) => {
-            await markAccountHardDeletionStarted(tx, a.accountId);
-            held.release();
-            await release.wait;
-            if (mode === "rollback") throw rollback;
-          })
-          .catch((error: Error) => {
-            if (error !== rollback) throw error;
-          });
-        await Promise.race([held.wait, starter]);
-        const pending = send(...args);
-        try {
-          expect(await env.waitUntilBlocked(sender, { operation: pending })).toContain(
-            deletion.pid,
-          );
-          blocked = true;
-          await socketCheckpoint(a.ws);
-          expect(a.sent).toEqual(boundary === "ProviderOp" ? [] : ["ProviderOp"]);
-          if (b) {
-            expect(b.accountId).not.toBe(a.accountId);
-            await b.refresh();
-            expect(b.sent).toEqual(["ProviderOp", "FetchRepo"]);
-          }
-        } finally {
-          release.release();
-          await starter;
+  it.each(["commit", "rollback"])("deletion first at FetchRepo: %s", async (mode) => {
+    const sender = await env.session("sender");
+    const deletion = await env.session("deletion");
+    const a = await checkout(sender.db);
+    const b = mode === "commit" ? await checkout((await env.session("independent")).db) : null;
+    const send = connection.sendCommandWithAck;
+    let blocked = false;
+    checkedSpyOn(connection, "sendCommandWithAck").mockImplementation(async (...args) => {
+      if (args[0] !== a.runtimeId || args[1].command.type !== "FetchRepo") return send(...args);
+      const rollback = new Error("rollback account deletion");
+      // Keep the command outside the deletion transaction while it waits on the account.
+      const held = barrier();
+      const release = barrier();
+      const starter = deletion.db
+        .transaction(async (tx) => {
+          await markAccountHardDeletionStarted(tx, a.accountId);
+          held.release();
+          await release.wait;
+          if (mode === "rollback") throw rollback;
+        })
+        .catch((error: Error) => {
+          if (error !== rollback) throw error;
+        });
+      await Promise.race([held.wait, starter]);
+      const pending = send(...args);
+      try {
+        expect(await env.waitUntilBlocked(sender, { operation: pending })).toContain(deletion.pid);
+        blocked = true;
+        await socketCheckpoint(a.ws);
+        expect(a.sent).toEqual([]);
+        if (b) {
+          expect(b.accountId).not.toBe(a.accountId);
+          await b.refresh();
+          expect(b.sent).toEqual(["FetchRepo"]);
         }
-        return pending;
-      });
-      if (mode === "commit")
-        await expect(a.refresh()).rejects.toThrow(
-          boundary === "ProviderOp" ? "execution changed" : "Account is being deleted",
-        );
-      else await a.refresh();
-      expect(blocked).toBe(true);
-      await socketCheckpoint(a.ws);
-      expect(a.sent).toEqual(
-        mode === "rollback"
-          ? ["ProviderOp", "FetchRepo"]
-          : boundary === "ProviderOp"
-            ? []
-            : ["ProviderOp"],
-      );
+      } finally {
+        release.release();
+        await starter;
+      }
+      return pending;
     });
-  }
-  it.each(["ProviderOp", "FetchRepo", "relayed FetchRepo"])(
+    if (mode === "commit") await expect(a.refresh()).rejects.toThrow("Account is being deleted");
+    else await a.refresh();
+    expect(blocked).toBe(true);
+    await socketCheckpoint(a.ws);
+    expect(a.sent).toEqual(mode === "rollback" ? ["FetchRepo"] : []);
+  });
+  it.each(["FetchRepo", "relayed FetchRepo"])(
     "holds admission through %s but releases before ACK",
     async (mode) => {
       const sender = await env.session("sender");
       const deletion = await env.session("deletion");
-      const boundary = mode === "ProviderOp" ? mode : "FetchRepo";
       let deleting: Promise<void> | undefined;
       const deleted = vi.fn();
       const a = await checkout(sender.db, async (type) => {
-        if (type === boundary) await deleting;
+        if (type === "FetchRepo") await deleting;
       });
       const pair =
         mode === "relayed FetchRepo" ? await socketOwnerTestReplicas(sender.db, a.runtimeId) : null;
@@ -241,27 +214,25 @@ describePostgres("legacy passive account admission", () => {
         const socket = must(connection.stubRuntimeSocketForTests(a.runtimeId), "missing socket");
         const write = vi.spyOn(socket, "send");
         // Start deletion after the locked execution check, inside the last credential read.
-        const read = credentials.currentCredentialAuthority;
-        vi.spyOn(credentials, "currentCredentialAuthority").mockImplementation(async (...args) => {
-          if (!deleting && a.sent.length === (boundary === "ProviderOp" ? 0 : 1)) {
-            deleting = startAccountHardDeletion(deletion.db, a.accountId).then(() => {
-              deleted();
-            });
-            expect(await env.waitUntilBlocked(deletion, { operation: deleting })).toContain(
-              sender.pid,
-            );
-          }
-          return read(...args);
-        });
-        if (boundary === "ProviderOp")
-          await expect(a.refresh()).rejects.toThrow("Account is being deleted");
-        else await a.refresh();
-        expect(deleted).toHaveBeenCalledOnce();
-        expect(a.sent).toEqual(
-          boundary === "ProviderOp" ? ["ProviderOp"] : ["ProviderOp", "FetchRepo"],
+        const read = credentials.assertExecutionCredentialFences;
+        vi.spyOn(credentials, "assertExecutionCredentialFences").mockImplementation(
+          async (...args) => {
+            if (!deleting) {
+              deleting = startAccountHardDeletion(deletion.db, a.accountId).then(() => {
+                deleted();
+              });
+              expect(await env.waitUntilBlocked(deletion, { operation: deleting })).toContain(
+                sender.pid,
+              );
+            }
+            return read(...args);
+          },
         );
+        await a.refresh();
+        expect(deleted).toHaveBeenCalledOnce();
+        expect(a.sent).toEqual(["FetchRepo"]);
         const frame = write.mock.calls.findIndex(
-          ([data]) => typeof data === "string" && data.includes(boundary),
+          ([data]) => typeof data === "string" && data.includes("FetchRepo"),
         );
         expect(frame).toBeGreaterThanOrEqual(0);
         expect(write.mock.invocationCallOrder[frame]).toBeLessThan(

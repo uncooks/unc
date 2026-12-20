@@ -98,10 +98,11 @@ describe("toolchain worktree retention scope", () => {
         const task = await scaffoldTask(db, {
           withWorker: false,
           withRuntime: { coordinatorRuntimeId: assignedRuntime },
+          repository: { repoUrl, forgeRepoId: verifiedOwner.repositoryId },
         });
         await db
           .update(projects)
-          .set({ repoUrl, taskDataRetentionDays: days })
+          .set({ taskDataRetentionDays: days })
           .where(eq(projects.id, task.projectId));
         await db
           .update(agents)
