@@ -497,7 +497,7 @@ function dueRowEligibleSql(table: string, retryNotBefore: string, now?: Date | S
     ? "project_id"
     : "id";
   return sql`(${ownersClosed ? sql`NOT ${ownersClosed} AND ` : sql``}
-    NOT ${repositoryWorkSuppressedSql(table, retryNotBefore.replace("not_before", "first_failed_at"), id, now, "demand")})`;
+    NOT ${repositoryWorkSuppressedSql(table, retryNotBefore.replace("not_before", "first_failed_at"), id, now)})`;
 }
 
 /** Keep disjoint access paths on the time indexes, then plan the owner policy once. */
