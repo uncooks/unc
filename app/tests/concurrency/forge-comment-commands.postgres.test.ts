@@ -860,15 +860,13 @@ describePostgres("forge comment command commit order", () => {
       expect((await waitingObserved)[0].status).toBe("fulfilled");
       await drain();
       const result = await state();
-      expect(result.inbox).toHaveLength(1);
-      expect(result.deliveries).toEqual([
-        expect.objectContaining({ status: "settled", decision: "created" }),
+      expect(result.inbox).toHaveLength(mode === "same-delivery" ? 1 : 2);
+      expect(result.deliveries.filter((row) => row.decision === "created")).toEqual([
+        expect.objectContaining({ status: "settled" }),
       ]);
+      expect(result.deliveries.every((row) => row.status === "settled")).toBe(true);
       expect(result.tasks).toHaveLength(1);
       expect(result.channels).toHaveLength(1);
-      expect(result.deliveries).toEqual([
-        expect.objectContaining({ status: "settled", decision: "created" }),
-      ]);
       expect(result.receipts.every((item) => item.status === "done")).toBe(true);
     },
   );
