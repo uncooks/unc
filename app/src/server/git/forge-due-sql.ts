@@ -86,7 +86,7 @@ export function ownerQuery(
   const column = (name: string): SQL => sql.raw(`forge_owner_source.${name}`);
   const installReceipt =
     table === "webhook_deliveries"
-      ? sql`AND ${column("scope")} = 'installation' AND ${liveRecoveryBinding(sql`forge_owner_source`)}`
+      ? sql` AND ${column("scope")} = 'installation' AND ${liveRecoveryBinding(sql`forge_owner_source`)}`
       : sql.empty();
   const from = sql`FROM ${ownerInScope ? sql`(SELECT ${d.table}.*)` : d.table} AS forge_owner_source
     ${ownerInScope ? sql`WHERE TRUE` : sql`WHERE ${column(d.id ?? "id")} = ${id}`}${installReceipt}`;
