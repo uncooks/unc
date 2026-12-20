@@ -9476,38 +9476,41 @@ describe("forge activated webhook to task", () => {
           summary: "Project-visible Result",
         });
       });
-      const { createForgeSendPreparer } = await import("@/server/integrations/forge/send-evidence");
-      const prepare = createForgeSendPreparer(() => client);
-      const operations = (await db.select().from(integrationOutbox)).filter(
-        (op) => op.op === "status" || op.op === "result_card",
-      );
-      for (const channelId of [channel.id, other.id]) {
-        const automatic = operations.filter((op) => op.channelId === channelId);
-        expect(automatic.some((op) => op.op === "status")).toBe(false);
-        expect(automatic.some((op) => op.op === "result_card")).toBe(
-          [channel, other].find((c) => c.id === channelId)?.logicalKey ===
-            task.integrationOriginChannelKey,
-        );
-        for (const op of automatic) {
-          const [destination] = await db
-            .select()
-            .from(taskChannels)
-            .where(eq(taskChannels.id, channelId));
-          if (!destination) throw new Error("missing send destination");
-          expect(
-            await prepare(
-              db,
-              {
-                subject: "task_channel",
-                accountId: s.accountId,
-                projectId: s.projectId,
-                channelRow: destination,
-                outboxRow: op,
-              },
-              { signal: AbortSignal.timeout(10000) },
-            ),
-          ).toHaveProperty("evidence");
-        }
+      // Exact Forge channels do not receive automatic status or Result posts.
+      expect(await db.select().from(integrationOutbox)).toEqual(beforeReplay);
+      expect(client.postComment).not.toHaveBeenCalled();
+
+      const { prelockChannelReply } = await import("@/server/integrations/forge/reply-authority");
+      const messages = [
+        { destination: channel, number: 13, text: "Reply to the confidential source" },
+        { destination: other, number: 99, text: "Independent public reply" },
+      ];
+      for (const { destination, text } of messages) {
+        await db.transaction(async (tx) => {
+          await prelockChannelReply(tx, s, destination.id);
+          await enqueueOutboxOp(tx, {
+            subject: { taskId: s.taskId, channelId: destination.id },
+            op: "post",
+            actor: { kind: "agent", agentId: s.coordinator.id },
+            payload: { op: "post", text },
+            idempotencyKey: `exact-channel-reply:${destination.id}`,
+          });
+        });
+      }
+      await runActivatedJob(createStagedForgeOutboxDispatchJob(db));
+      const replies = await db.select().from(integrationOutbox);
+      expect(replies).toHaveLength(beforeReplay.length + messages.length);
+      expect(client.postComment).toHaveBeenCalledTimes(messages.length);
+      for (const { destination, number, text } of messages) {
+        expect(replies.find((op) => op.channelId === destination.id)).toMatchObject({
+          op: "post",
+          status: "sent",
+        });
+        const post = client.postComment.mock.calls.find(
+          ([post]) => post.target.number === number,
+        )?.[0];
+        expect(post?.target).toEqual({ kind: parent === "Issue" ? "issue" : "pr", number });
+        expect(post?.body).toContain(text);
       }
     },
   );
