@@ -1,4 +1,3 @@
-import type { RepoProject } from "@/server/engine/repo";
 import type { Tx } from "@/server/task-state/tx";
 import type { CiSettlement } from "@/server/git/ci-settlement";
 import {
@@ -18,7 +17,7 @@ import { emptyWebhookCoreResult } from "./state-result";
  */
 export async function applyRecoveredCiSettlements(
   tx: Tx,
-  project: RepoProject | import("./artifact-state").ExactCheckTarget,
+  project: import("./artifact-state").ExactCheckTarget,
   artifact: { id: string; taskId: string; prNumber: number; headSha: string },
   settlements: readonly CiSettlement[],
   settledFingerprint: string | null = null,

@@ -1,5 +1,4 @@
 import { beforeTagOwnerChange } from "@/server/integrations/forge/tag-owner";
-import { demandArtifactCi } from "@/server/integrations/forge/ci-demand";
 import { forgeSourceSchema } from "@/server/git/source-authority-schema";
 import { cancelStaleRepositoryValidation } from "@/server/engine/result-validation-lifecycle";
 import {
@@ -105,7 +104,6 @@ export async function insertArtifact(
       })
       .returning();
     if (!row) throw new McpToolError("artifact insert failed");
-    if (row.type === "pr" && !options?.stagedPr) await demandArtifactCi(tx, row.id);
     const invalidatedFrozenResult = await invalidateChangedFrozenResultInputs(tx, {
       taskId: values.taskId,
       cardReservation: reservation.card,

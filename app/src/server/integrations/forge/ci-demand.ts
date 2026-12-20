@@ -20,48 +20,23 @@ import {
   reopenEvidence,
   type StructuralCiOwner,
 } from "./ci-pinned-owners";
-import { forgeDueObservationSql } from "@/server/git/forge-due-sql";
-import { gateForgeDueDemand } from "@/server/git/forge-retry";
-import { isRepositoryRuntimeWaitable } from "@/server/runtime/repository-reach";
-import { and, asc, eq, inArray, ne, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, sql } from "drizzle-orm";
 import {
   artifacts,
   forgeCiHeadStates,
   gitPushRequests,
   integrationInbox,
-  projects,
   resultAttemptPublications,
   tasks,
-  taskStates,
 } from "@/server/db/schema";
 import { dbNow } from "@/server/db/sql-clock";
 import type { Tx } from "@/server/task-state/tx";
-import { freezeForgeProjectConnection } from "./authority";
-import { projectRepoSelection } from "@/server/engine/repo";
 import { forgeCiPayloadSchema, type ForgeFrozenAuthority } from "./contracts";
-import { filterLiveCiAttempts, submittedHeadAttempts } from "./ci-attempt-liveness";
-import {
-  ciOutcomeOccurrenceSql,
-  ciOutcomeOccurrenceId,
-  pinnedEpisodeStart,
-} from "./ci-outcome-occurrence";
+import { filterLiveCiAttempts } from "./ci-attempt-liveness";
+import { ciOutcomeOccurrenceId, pinnedEpisodeStart } from "./ci-outcome-occurrence";
 import { artifactHeadShaSql } from "@/server/scheduler/due-owner-liveness";
-import { wakeDueWorkColumns } from "@/server/scheduler/due-work-poke";
-import {
-  frozenForgeSource,
-  sameForgeSource,
-  type ForgeSource,
-} from "@/server/git/source-authority";
 
 export const CI_PENDING_ATTEMPTS_MAX = 128;
-export interface ForgeCiObservation {
-  accountId: string;
-  provider: "github" | "gitlab";
-  host: string;
-  forgeRepoId: string;
-  sha: string;
-  prNumber?: number;
-}
 export interface ForgeCiDemand {
   readerless?: boolean;
   authority: ForgeFrozenAuthority;
@@ -115,7 +90,6 @@ export async function lockCiHeadIdentity(
 export async function mergeCiHeadDemand(
   tx: Tx,
   input: ForgeCiDemand,
-  lane: "scalar" | "pinned" = "scalar",
   replay = false,
 ): Promise<void> {
   if (!/^[a-f0-9]{40}$/i.test(input.sha) || !input.projectIds.length) return;
@@ -158,7 +132,6 @@ export async function mergeCiHeadDemand(
   const pending = await filterLiveCiAttempts(tx, current.pendingAttempts, sha);
   // A parked or pending owner keeps its key until pinned re-admission.
   const linked =
-    lane === "pinned" &&
     (
       await tx.execute(
         sql`select 1 from external_failure_blocked_work where work_kind='forge_ci_head_states' and work_id=${current.id} limit 1`,
@@ -179,7 +152,6 @@ export async function mergeCiHeadDemand(
   if (
     replay &&
     !inserted.length &&
-    lane === "pinned" &&
     input.projectIds.every((id) => current.projectIds.includes(id)) &&
     (!input.prNumber || witness) &&
     (!incoming ||
@@ -192,13 +164,13 @@ export async function mergeCiHeadDemand(
           a.taskId === incoming.taskId &&
           a.projectId === incoming.projectId,
       ) ||
-      (await hasSettledAttempt(tx, current, incoming, lane)))
+      (await hasSettledAttempt(tx, current, incoming)))
   )
     return;
   if (
     incoming &&
     !pending.some((attempt) => attempt.attemptId === incoming.attemptId) &&
-    !(await hasSettledAttempt(tx, current, incoming, lane))
+    !(await hasSettledAttempt(tx, current, incoming))
   ) {
     // Never evict an undecided submitted attempt: refusal rolls back the submitting transaction.
     if (pending.length >= CI_PENDING_ATTEMPTS_MAX)
@@ -208,26 +180,16 @@ export async function mergeCiHeadDemand(
   const settledDemand = current.settledDemand || Boolean(input.settled);
   // No run can read a parked head while its account has nothing placeable: the demand is
   // merged and the placeability wake sweep re-arms the head.
-  const keepParked =
-    current.runtimeUnplaceableSince !== null &&
-    (lane === "pinned" || !(await isRepositoryRuntimeWaitable(tx, authority.accountId)));
+  const keepParked = current.runtimeUnplaceableSince !== null;
   const witnesses = current.prWitnesses.filter((witness) => witness.prNumber !== input.prNumber);
   if (input.prNumber)
     witnesses.push(
-      (lane === "pinned" || replay) && witness
-        ? witness
-        : { prNumber: input.prNumber, pipelineSha: input.pipelineSha ?? null },
+      witness ? witness : { prNumber: input.prNumber, pipelineSha: input.pipelineSha ?? null },
     );
-  if (
-    lane === "pinned" &&
-    authority.provider === "gitlab" &&
-    input.signedRequestId &&
-    input.prNumber
-  ) {
+  if (authority.provider === "gitlab" && input.signedRequestId && input.prNumber) {
     await preserveSiblings(tx, current, input.prNumber, input.signedRequestId);
   }
-  const staged =
-    lane === "pinned" && current.provider === "gitlab" && input.terminal && input.signedFact;
+  const staged = current.provider === "gitlab" && input.terminal && input.signedFact;
   if (staged) {
     const hint = {
       head: current.id,
@@ -240,7 +202,7 @@ export async function mergeCiHeadDemand(
     staged.ciHint = hint;
   }
   // oxlint-disable-next-line unc/no-owner-write-outside-task-boundary -- Repository/head demand spans task owners; the calling producer owns its task publication.
-  const [armed] = await tx
+  await tx
     .update(forgeCiHeadStates)
     .set({
       authority: linked || input.readerless ? current.authority : authority,
@@ -252,10 +214,7 @@ export async function mergeCiHeadDemand(
             ),
             authority,
           ].slice(-128),
-      projectIds:
-        lane === "scalar"
-          ? [...new Set([...current.projectIds, ...input.projectIds])].sort()
-          : [...new Set([...input.projectIds, ...current.projectIds])],
+      projectIds: [...new Set([...input.projectIds, ...current.projectIds])],
       prWitnesses: devWitnesses(witnesses).slice(-128),
       pendingAttempts: pending,
       // Two distinct authenticated branches suffice to retain a conflicting-head witness.
@@ -265,8 +224,7 @@ export async function mergeCiHeadDemand(
         .sort()
         .slice(0, 2),
       // Retire a covered scalar clock before advancing demand.
-      ...(lane === "pinned" &&
-      current.provider === "gitlab" &&
+      ...(current.provider === "gitlab" &&
       (current.pendingFingerprint === "missing_commit" || coveredScalarClock(current))
         ? { pendingFingerprint: null, pendingSince: null }
         : {}),
@@ -297,27 +255,18 @@ export async function mergeCiHeadDemand(
           }
         : {}),
     })
-    .where(eq(forgeCiHeadStates.id, current.id))
-    .returning({
-      observed: forgeDueObservationSql("forge_ci_head_states", forgeCiHeadStates.id, true),
-    });
-  // Pinned preflight gates only operations required by the live, locked union.
-  if (lane === "scalar" && armed?.observed)
-    await gateForgeDueDemand(tx, "forge_ci_head_states", current.id, undefined, true);
-  if (lane === "scalar" && armed && !keepParked) wakeDueWorkColumns([forgeCiHeadStates.dueAt]);
+    .where(eq(forgeCiHeadStates.id, current.id));
 }
 
 async function hasSettledAttempt(
   tx: Tx,
   current: typeof forgeCiHeadStates.$inferSelect,
   incoming: NonNullable<ForgeCiDemand["pendingAttempt"]>,
-  lane: "scalar" | "pinned",
 ): Promise<boolean> {
   if (current.generation === 0) return false;
-  const scoped = lane === "pinned" && current.provider === "gitlab";
+  const scoped = current.provider === "gitlab";
   const exact = scoped ? await episodes(tx, current) : [];
-  const start =
-    lane === "pinned" && !scoped ? await pinnedEpisodeStart(tx, current) : current.generation;
+  const start = !scoped ? await pinnedEpisodeStart(tx, current) : current.generation;
   const rows = await tx
     .select({ payload: integrationInbox.payload, occurrenceId: integrationInbox.occurrenceId })
     .from(integrationInbox)
@@ -327,15 +276,13 @@ async function hasSettledAttempt(
         eq(integrationInbox.provider, current.provider),
         scoped ? eq(integrationInbox.connectionKey, CI_KEY) : undefined,
         // A pinned catch-up generation lists only the newly served attempts.
-        lane === "pinned"
-          ? sql`${integrationInbox.payload} @> ${JSON.stringify({
-              kind: "ci",
-              settlement: {
-                headStateId: current.id,
-                attempts: [{ taskId: incoming.taskId, attemptId: incoming.attemptId }],
-              },
-            })}::jsonb`
-          : ciOutcomeOccurrenceSql(current, current.generation),
+        sql`${integrationInbox.payload} @> ${JSON.stringify({
+          kind: "ci",
+          settlement: {
+            headStateId: current.id,
+            attempts: [{ taskId: incoming.taskId, attemptId: incoming.attemptId }],
+          },
+        })}::jsonb`,
       ),
     );
   return rows.some(({ payload, occurrenceId }) => {
@@ -354,11 +301,10 @@ async function hasSettledAttempt(
         )
       );
     if (
-      lane === "pinned" &&
-      (!mark ||
-        mark.generation < start ||
-        mark.generation > current.generation ||
-        occurrenceId !== ciOutcomeOccurrenceId(current, mark.generation))
+      !mark ||
+      mark.generation < start ||
+      mark.generation > current.generation ||
+      occurrenceId !== ciOutcomeOccurrenceId(current, mark.generation)
     )
       return false;
     return (
@@ -370,171 +316,6 @@ async function hasSettledAttempt(
       )
     );
   });
-}
-
-function reviewSource(authority: ForgeFrozenAuthority) {
-  return {
-    provider: authority.provider,
-    host: authority.repository.host,
-    forgeRepoId: authority.repository.id,
-    repoUrl: authority.repository.url,
-  };
-}
-
-/** Recovery producers can share the aggregate without depending on ingress connection selection. */
-export async function onCiObserved(tx: Tx, observation: ForgeCiObservation): Promise<void> {
-  const rows = await tx
-    .select(projectRepoSelection())
-    .from(projects)
-    .where(
-      and(
-        eq(projects.accountId, observation.accountId),
-        eq(projects.gitProvider, observation.provider),
-      ),
-    );
-  const candidates = [];
-  for (const project of rows) {
-    if (!project.repoUrl || new URL(project.repoUrl).host !== observation.host) continue;
-    const authority = await freezeForgeProjectConnection(tx, project);
-    if (authority?.repository.id === observation.forgeRepoId)
-      candidates.push({ project, authority });
-  }
-  for (const { authority } of candidates) {
-    await mergeCiHeadDemand(tx, {
-      authority,
-      sha: observation.sha,
-      projectIds: candidates.map(({ project }) => project.id),
-      prNumber: observation.prNumber,
-      observation: true,
-    });
-  }
-}
-
-/** A result can be submitted again on the same head; this demand is attempt-scoped. */
-export async function demandResultCi(
-  tx: Tx,
-  input: { projectId: string; taskId: string; attemptId: string; sha: string; prNumber?: number },
-) {
-  const [project] = await tx
-    .select(projectRepoSelection())
-    .from(projects)
-    .where(eq(projects.id, input.projectId));
-  if (!project) return;
-  const authority = await freezeForgeProjectConnection(tx, project);
-  if (!authority) return;
-  const sha = input.sha.toLowerCase();
-  const source = reviewSource(authority);
-  const { authorizesPrArtifactRepository } = await import("@/server/engine/pr-artifact-repository");
-  const evidence = (
-    await tx
-      .select()
-      .from(artifacts)
-      .where(
-        and(
-          eq(artifacts.taskId, input.taskId),
-          inArray(artifacts.type, ["pr", "branch-pushed"]),
-          sql`${artifactHeadShaSql(sql`artifacts`)} = ${sha}`,
-        ),
-      )
-  ).filter((artifact) => authorizesPrArtifactRepository(artifact, source));
-  if (!evidence.length) {
-    const pushes = await tx
-      .select({
-        repoUrl: gitPushRequests.repoUrl,
-        provider: gitPushRequests.gitProvider,
-        forgeRepoId: gitPushRequests.forgeRepoId,
-      })
-      .from(gitPushRequests)
-      .where(
-        and(
-          eq(gitPushRequests.taskId, input.taskId),
-          eq(gitPushRequests.projectId, input.projectId),
-          eq(gitPushRequests.state, "succeeded"),
-          sql`lower(${gitPushRequests.headSha}) = ${sha}`,
-        ),
-      );
-    if (!pushes.some((push) => sameForgeSource(source, frozenForgeSource(push)))) return;
-  }
-  await mergeCiHeadDemand(tx, {
-    authority,
-    sha,
-    projectIds: [project.id],
-    prNumber:
-      evidence.find((artifact) => artifact.type === "pr" && artifact.prNumber === input.prNumber)
-        ?.prNumber ?? undefined,
-    pendingAttempt: {
-      attemptId: input.attemptId,
-      taskId: input.taskId,
-      projectId: input.projectId,
-    },
-  });
-}
-
-/** The common branch-push writer holds the project and task fences and proved this SHA. */
-export async function demandPushedResultCi(
-  tx: Tx,
-  project: Parameters<typeof freezeForgeProjectConnection>[1],
-  taskId: string,
-  sha: string,
-  source: ForgeSource,
-): Promise<void> {
-  const attempts = await submittedHeadAttempts(tx, sha, [project.id], taskId);
-  if (!attempts.length) return;
-  const authority = await freezeForgeProjectConnection(tx, project);
-  if (!authority || !sameForgeSource(source, reviewSource(authority))) return;
-  for (const pendingAttempt of attempts)
-    await mergeCiHeadDemand(tx, { authority, sha, projectIds: [project.id], pendingAttempt });
-}
-
-/** Artifact-only authority permits externally advanced heads without a task-owned push. */
-export async function demandArtifactCi(tx: Tx, artifactId: string): Promise<boolean> {
-  const [row] = await tx
-    .select({ artifact: artifacts, project: projectRepoSelection(), remoteId: tasks.remoteId })
-    .from(artifacts)
-    .innerJoin(tasks, eq(tasks.id, artifacts.taskId))
-    .innerJoin(taskStates, eq(taskStates.taskId, tasks.id))
-    .innerJoin(projects, eq(projects.id, tasks.projectId))
-    .where(
-      and(eq(artifacts.id, artifactId), eq(artifacts.type, "pr"), ne(taskStates.phase, "closed")),
-    );
-  if (row?.remoteId || !row?.artifact.prNumber || typeof row.artifact.refData.headSha !== "string")
-    return false;
-  if (!/^[a-f0-9]{40}$/i.test(row.artifact.refData.headSha)) return false;
-  const authority = await freezeForgeProjectConnection(tx, row.project);
-  if (!authority) return false;
-  const { authorizesPrArtifactRepository } = await import("@/server/engine/pr-artifact-repository");
-  if (
-    !authorizesPrArtifactRepository(row.artifact, {
-      provider: authority.provider,
-      host: authority.repository.host,
-      forgeRepoId: authority.repository.id,
-      repoUrl: authority.repository.url,
-    })
-  )
-    return false;
-  await mergeCiHeadDemand(tx, {
-    authority,
-    sha: row.artifact.refData.headSha,
-    projectIds: [row.project.id],
-    prNumber: row.artifact.prNumber,
-    observation: true,
-  });
-  return true;
-}
-
-/** Reopen refreshes existing heads as well as heads absent from the aggregate. */
-export async function demandTaskArtifactCi(tx: Tx, taskId: string): Promise<void> {
-  if (
-    (await tx.select({ remote: tasks.remoteId }).from(tasks).where(eq(tasks.id, taskId)))[0]?.remote
-  )
-    return;
-  const rows = await tx
-    .select({ id: artifacts.id })
-    .from(artifacts)
-    .where(and(eq(artifacts.taskId, taskId), eq(artifacts.type, "pr")))
-    .orderBy(asc(artifacts.id))
-    .for("update");
-  for (const row of rows) await demandArtifactCi(tx, row.id);
 }
 
 /** @public Isolated pinned lane only. Call before acquiring task locks. */
@@ -619,7 +400,6 @@ async function writeDemand(
       observation: !!artifact,
       pendingAttempt: attempt?.link,
     },
-    "pinned",
     replay,
   );
   await publish();
