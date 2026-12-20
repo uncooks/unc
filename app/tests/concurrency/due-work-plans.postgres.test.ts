@@ -30,6 +30,7 @@ import { REPOSITORY_BOUND_HOOKS_CAPABILITY } from "@/server/runtime/protocol";
 import { lockedCiTask } from "@/server/integrations/forge/ci-pinned-owners";
 import { requestsFor } from "@/server/integrations/forge/request-fence";
 import { armRequest } from "@/server/integrations/forge/request-work";
+import { discover } from "@/server/integrations/forge/machine-discovery";
 import {
   defineDueClaim,
   registeredDueWorkJobs,
@@ -2073,21 +2074,216 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
       await observer.query(`UPDATE webhook_deliveries SET
         next_attempt_at=CASE id WHEN 'plan-direct-1' THEN TIMESTAMPTZ '2020-01-01'
           WHEN 'plan-direct-2' THEN TIMESTAMPTZ '2020-01-02' END,
-        lease_until=CASE id WHEN 'plan-direct-10001' THEN TIMESTAMPTZ '2020-01-01' END,
+        lease_until=CASE id WHEN 'plan-direct-10001' THEN TIMESTAMPTZ '2019-12-31' END,
         recovery_claim_until=CASE id WHEN 'plan-direct-2' THEN TIMESTAMPTZ '2100-01-01'
           WHEN 'plan-direct-10001' THEN TIMESTAMPTZ '2020-01-03' END
         WHERE id IN ('plan-direct-1','plan-direct-2','plan-direct-3','plan-direct-10001')`);
       const statement = dialectOf(db).sqlToQuery(probe.build(db));
-      const { rows } = await observer.query<{ source: string; id: string }>(
+      const { rows } = await observer.query<{ source: string; id: string; stamp: string }>(
         statement.sql,
         statement.params,
       );
       const ordered = ["plan-direct-3", "plan-direct-1", "plan-direct-10001"];
-      expect(rows.filter((row) => row.source === "page").map((row) => row.id)).toEqual(ordered);
+      const page = rows.filter((row) => row.source === "page");
+      expect(page.map((row) => row.id)).toEqual(ordered);
       expect(rows.filter((row) => row.source === "recent").map((row) => row.id)).toEqual(ordered);
+      const [, after, end] = page;
+      if (!after || !end) throw new Error("Missing combined-clock cursor bounds");
+      const next = dialectOf(db).sqlToQuery(discover("direct", { after, end }));
+      const follow = await observer.query<{ source: string; id: string }>(next.sql, next.params);
+      expect(follow.rows.filter((row) => row.source === "page").map((row) => row.id)).toEqual([
+        end.id,
+      ]);
     } finally {
       await observer.query("ROLLBACK");
       await observer.query("VACUUM (ANALYZE) webhook_deliveries");
+    }
+  }, 120_000);
+
+  it("limits both native clock windows over 20,000 due direct signed receipts", async () => {
+    if (!observer) throw new Error("Missing plan observer");
+    const probe = cases.find((item) => item.key === "forge-pinned-direct:discover");
+    if (!probe) throw new Error("Missing registered direct signed-receipt discovery");
+    const f = await scaffoldVerifiedGitTask(db, { withWorker: false });
+    const [remote] = await db
+      .select()
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.projectId, f.projectId));
+    if (!remote) throw new Error("Missing signed receipt attachment");
+    const size = 20_000;
+    const id = (n: number) => `due-direct-${String(n).padStart(5, "0")}`;
+    const ids = (from: number, to: number) =>
+      Array.from({ length: to - from + 1 }, (_, i) => id(from + i));
+    await observer.query("BEGIN");
+    try {
+      await observer.query(
+        `INSERT INTO webhook_deliveries
+          (id,scope,project_id,remote_id,delivery_id,body_sha256,event,status,next_attempt_at)
+         SELECT id,'remote',$1,$2,id,repeat('a',64),'push','failed',
+           statement_timestamp()-interval '10 minutes' + ((n-1)/5)*interval '73 milliseconds'
+         FROM generate_series(1,$3)n
+         CROSS JOIN LATERAL (SELECT 'due-direct-'||lpad(n::text,5,'0') AS id) receipt`,
+        [f.projectId, remote.id, size],
+      );
+      await observer.query("ANALYZE webhook_deliveries");
+      const statement = dialectOf(db).sqlToQuery(probe.build(db));
+      const checkVisits = (root: PlanRoot) => {
+        const fallback = nodes(root).filter(
+          (node) => node["Subplan Name"] === "CTE shifted_receipts",
+        );
+        expect(fallback).toHaveLength(1);
+        const fallbackNodes = new Set(fallback.flatMap(nodes));
+        const scan = (node: PlanNode) => node["Relation Name"] === "webhook_deliveries";
+        const visits = (scans: PlanNode[]) =>
+          scans.reduce(
+            (total, node) =>
+              total +
+              (node["Actual Rows"] + (node["Rows Removed by Filter"] ?? 0)) * node["Actual Loops"],
+            0,
+          );
+        const native = nodes(root).filter((node) => scan(node) && !fallbackNodes.has(node));
+        expect(
+          native.some((node) => node["Index Name"] === "webhook_deliveries_failed_due_idx"),
+        ).toBe(true);
+        // The compound key has five-way clock ties. Only one boundary cohort
+        // per direction is needed to preserve the stable id tiebreak.
+        expect(visits(native)).toBeLessThanOrEqual(2 * (32 + 5));
+        // With no index on secondary clocks, exact ordering still requires
+        // one shared pass to rule out shifted receipts, not one per window.
+        expect(visits([...fallbackNodes].filter(scan))).toBeLessThanOrEqual(size);
+        expect(fallback[0]?.["Actual Rows"]).toBe(0);
+      };
+      checkVisits(await analyzeCase(probe, true));
+      const { rows } = await observer.query<{ source: string; id: string; stamp: string }>(
+        statement.sql,
+        statement.params,
+      );
+      const page = rows.filter((row) => row.source === "page");
+      const recent = rows.filter((row) => row.source === "recent");
+      expect(page.map((row) => row.id)).toEqual(ids(1, 32));
+      expect(recent.map((row) => row.id)).toEqual(ids(size - 31, size));
+      const after = page.at(-1),
+        end = recent.at(-1);
+      if (!after || !end) throw new Error("Missing production cursor samples");
+      const next = dialectOf(db).sqlToQuery(discover("direct", { after, end }, id(1), id(size)));
+      const follow = await observer.query<{ source: string; id: string }>(next.sql, next.params);
+      expect(follow.rows.filter((row) => row.source === "page").map((row) => row.id)).toEqual(
+        ids(33, 64),
+      );
+      expect(follow.rows.filter((row) => row.source === "front").map((row) => row.id)).toEqual(
+        ids(1, 32),
+      );
+      expect(follow.rows.filter((row) => row.source === "hint").map((row) => row.id)).toEqual([
+        id(1),
+      ]);
+      expect(follow.rows.filter((row) => row.source === "retry").map((row) => row.id)).toEqual([
+        id(size),
+      ]);
+    } finally {
+      await observer.query("ROLLBACK");
+      await observer.query("VACUUM (ANALYZE) webhook_deliveries");
+    }
+  }, 120_000);
+
+  it("never rechecks exact hook cleanup owners for retained unbound work", async () => {
+    if (!observer) throw new Error("Missing plan observer");
+    const f = await scaffoldTask(db, { withWorker: false });
+    await observer.query("BEGIN");
+    try {
+      await observer.query(
+        `INSERT INTO project_hook_cleanups
+          (id,account_id,project_id,provider,repo_url,hook_id,due_at,claim_until,claim_token)
+         SELECT 'unbound-cleanup-'||n,$1,$2,'github','https://github.com/history/repo',n::text,
+           CASE WHEN n<=5000 THEN TIMESTAMPTZ '2020-01-01' END,
+           CASE WHEN n>5000 THEN TIMESTAMPTZ '2020-01-01' END,
+           CASE WHEN n>5000 THEN 'retained' END
+          FROM generate_series(1,10000)n`,
+        [f.accountId, f.projectId],
+      );
+      await observer.query("ANALYZE project_hook_cleanups");
+      for (const key of ["remote-hook-cleanup:candidate", "remote-hook-cleanup:claim"]) {
+        const query = cases.find((item) => item.key === key);
+        if (!query) throw new Error(`Missing registered cleanup query: ${key}`);
+        const root = await analyzeCase(query, true);
+        expect(root["Actual Rows"], key).toBe(0);
+        const rechecks = nodes(root).filter(
+          (node) =>
+            node["Node Type"] === "Tid Scan" || node["Relation Name"] === "project_git_remotes",
+        );
+        expect(rechecks.length).toBeGreaterThan(0);
+        expect(rechecks.every((node) => node["Actual Loops"] === 0)).toBe(true);
+      }
+      const retained = await observer.query<{ count: number }>(
+        "SELECT count(*)::int AS count FROM project_hook_cleanups WHERE project_id=$1 AND remote_id IS NULL",
+        [f.projectId],
+      );
+      expect(retained.rows[0]?.count).toBe(10_000);
+    } finally {
+      await observer.query("ROLLBACK");
+      await observer.query("VACUUM (ANALYZE) project_hook_cleanups");
+    }
+  }, 120_000);
+
+  it("drives scheduled hook reconciliation from empty and delayed owner queues", async () => {
+    if (!observer) throw new Error("Missing plan observer");
+    const f = await scaffoldVerifiedGitTask(db, { withWorker: false });
+    const [remote] = await db
+      .select()
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.projectId, f.projectId));
+    if (!remote) throw new Error("Missing reconciliation attachment");
+    const { credentialWitness } = await prepareRemoteHookAdmin(db, {
+      accountId: f.accountId,
+      projectId: f.projectId,
+      remoteId: remote.id,
+    });
+    await observer.query("BEGIN");
+    try {
+      await seedProjectCatalog(observer, f.accountId, credentialWitness.slot.secretId);
+      const check = async (populated: boolean) => {
+        for (const key of ["remote-hook-reconcile:candidate", "remote-hook-reconcile:claim"]) {
+          const query = cases.find((item) => item.key === key);
+          if (!query) throw new Error(`Missing registered reconcile query: ${key}`);
+          const root = await analyzeCase(query, true);
+          expect(root["Actual Rows"], key).toBe(0);
+          expect(planBlocks(root), key).toBeLessThanOrEqual(WORK_BLOCK_LIMIT);
+          const owners = nodes(root).filter(
+            (node) => node["Relation Name"] === "project_git_remotes",
+          );
+          expect(owners.length).toBeGreaterThan(0);
+          expect(owners.every((node) => node["Actual Loops"] === 0)).toBe(true);
+          // On an empty heap PG can read zero pages without visiting an index.
+          if (populated) {
+            expectWorkBound(root, ["project_hook_reconciles"]);
+            for (const [index, column] of [
+              ["project_hook_reconciles_due_idx", /greatest/i],
+              ["project_hook_reconciles_claim_idx", /claim_until/],
+            ] as const) {
+              expect(
+                nodes(root).find((node) => node["Index Name"] === index)?.["Index Cond"],
+              ).toMatch(column);
+            }
+          }
+        }
+      };
+      await check(false);
+      await observer.query(
+        `INSERT INTO project_hook_reconciles
+        (project_id,remote_id,due_at,claim_until,claim_token,retry_not_before)
+        SELECT project_id,id,CASE WHEN forge_repo_id::int<=1000 THEN TIMESTAMPTZ '2020-01-01' END,
+          CASE WHEN forge_repo_id::int>1000 THEN TIMESTAMPTZ '2100-01-01' END,
+          CASE WHEN forge_repo_id::int>1000 THEN 'live' END,
+          CASE WHEN forge_repo_id::int<=1000 THEN TIMESTAMPTZ '2100-01-01' END
+        FROM project_git_remotes WHERE account_id=$1 AND project_id LIKE $1||'-catalog-%'`,
+        [f.accountId],
+      );
+      await observer.query("ANALYZE project_hook_reconciles");
+      await check(true);
+    } finally {
+      await observer.query("ROLLBACK");
+      await observer.query(
+        "VACUUM (ANALYZE) project_hook_reconciles, project_git_remotes, projects, secrets",
+      );
     }
   }, 120_000);
 

@@ -25,19 +25,15 @@ const ci = sql`forge_ci_head_states`;
 const delivery = sql`integration_inbox_deliveries`;
 const inbox = sql`integration_inbox`;
 const receipts = sql`webhook_deliveries`;
+const directScope = sql`scope='remote' and retry_gave_up_at is null`;
 
-export type Lane = keyof typeof ranges;
+export type Lane = "direct" | keyof typeof ranges;
 interface Range {
   table: SQL;
   key: SQL;
   predicate: SQL;
 }
 const ranges = {
-  direct: {
-    table: receipts,
-    key: directClock,
-    predicate: sql`scope='remote' and retry_gave_up_at is null`,
-  },
   facts: {
     table: inbox,
     key: sql`created_at`,
@@ -133,9 +129,69 @@ export function parkedForAccount(account: string) {
   return sql`account_id>=${account} and account_id<=${account} and ${parkedPredicate}`;
 }
 
+function discoverDirect(round?: Round, hint?: string, retry?: string) {
+  const cutoff = sql`(select ${now})`;
+  const attempt = sql`next_attempt_at`;
+  const lease = sql`lease_until`;
+  const clocks = [
+    { key: attempt, status: sql`status='failed'`, others: [lease, sql`recovery_claim_until`] },
+    { key: lease, status: sql`status='claimed'`, others: [attempt, sql`recovery_claim_until`] },
+  ];
+  const scope = (status: SQL) => sql`${directScope} and ${status}`;
+  const shifted = clocks.map(
+    ({ key, status }) => sql`(select id,${directClock} as sort_key from ${receipts}
+      where ${scope(status)} and ${key}<=${cutoff}
+        and ${directClock}>${key} and ${directClock}<=${now} order by ${key} offset 0)`,
+  );
+  shifted.push(sql`(select id,${directClock} as sort_key from ${receipts}
+    where ${scope(sql`status='failed'`)} and ${attempt} is null
+      and ${directClock}<=${now} order by ${attempt} offset 0)`);
+
+  const page = (source: Candidate["source"], reverse = false, window?: Round) => {
+    const order = reverse ? sql`desc` : sql`asc`;
+    const bounds = (key: SQL) =>
+      window
+        ? sql`and ${key}>=${window.after.stamp} and ${key}<=${window.end.stamp}
+        and (${key},id)>(${window.after.stamp},${window.after.id})
+        and (${key},id)<=(${window.end.stamp},${window.end.id})`
+        : sql.empty();
+    const native = clocks.map(({ key, status, others }) => {
+      const authoritative = others.map((other) => sql`(${other} is null or ${other}<=${key})`);
+      // The clock index does not contain id. Include the boundary cohort
+      // before applying the existing id tiebreaker to the bounded windows.
+      return sql`(select id,${key} as sort_key from ${receipts}
+        where ${scope(status)} and ${key}<=${cutoff}
+          and ${sql.join(authoritative, sql` and `)} ${bounds(key)}
+        order by ${key} ${order} fetch first 32 rows with ties)`;
+    });
+    const combined = sql`(select id,sort_key from shifted_receipts where true ${bounds(sql`sort_key`)}
+      order by sort_key ${order},id ${order} limit 32)`;
+    return sql`(select ${source}::text as source,id,sort_key from (
+      ${sql.join([...native, combined], sql` union all `)}
+    ) ready order by sort_key ${order},id ${order} limit 32)`;
+  };
+  const point = (source: "hint" | "retry", id: string) => sql`(select ${source}::text as source,
+    id,${directClock} as sort_key from ${receipts}
+    where id=${id} and ${directScope} and status in ('claimed','failed') and ${directClock}<=${now} limit 1)`;
+  const windows = [
+    page("page", false, round),
+    page("recent", true),
+    ...(round ? [page("front")] : []),
+    ...(hint ? [point("hint", hint)] : []),
+    ...(retry ? [point("retry", retry)] : []),
+  ];
+  // A later secondary clock can put any qualifying row in the recent window.
+  // No index orders those exceptions; inspect them once for all windows,
+  // without running the native cohort through the combined-clock sorts.
+  return sql`with shifted_receipts as materialized (${sql.join(shifted, sql` union all `)})
+    select source,id,sort_key::text stamp,'direct'::text as action,null::text as readers
+    from (${sql.join(windows, sql` union all `)}) samples order by source,sort_key,id`;
+}
+
 // Return the raw keys even for held or foreign rows. Eligibility must not
 // push a filter below the page cap or strand the cursor on a rejected page.
 export function discover(lane: Lane, round?: Round, hint?: string, retry?: string) {
+  if (lane === "direct") return discoverDirect(round, hint, retry);
   const { table, key, predicate } = ranges[lane];
   const fields =
     table === ci
@@ -154,25 +210,6 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
     // A scalar limit favors low startup cost on uneven machine clocks,
     // where PG18 can otherwise filter the entire shared range before sorting.
     const cap = table === delivery ? sql`(select ${limit}::int)` : limit;
-    if (lane === "direct") {
-      // These states have different indexed clocks. Keep the exact combined
-      // clock for recovery leases, window bounds and stable replay ordering.
-      const cutoff = sql`(select ${now})`;
-      const range = (eligible: SQL, indexClock: SQL) => sql`(select id,${key} as sort_key from (
-        select id,next_attempt_at,lease_until,recovery_claim_until from ${table}
-        where ${eligible} and ${predicate} and ${condition}
-        order by ${indexClock} offset 0
-      ) bounded_clock where ${key}<=${now}
-        order by ${key} ${order},id ${order} limit ${cap})`;
-      const failed = sql`status='failed'`;
-      const attempt = sql`next_attempt_at`;
-      const lease = sql`lease_until`;
-      return sql`(select ${source}::text as source,id,sort_key from (
-        ${range(sql`${failed} and ${attempt}<=${cutoff}`, attempt)}
-        union all ${range(sql`${failed} and ${attempt} is null`, attempt)}
-        union all ${range(sql`status='claimed' and ${lease}<=${cutoff}`, lease)}
-      ) ready order by sort_key ${order},id ${order} limit ${cap})`;
-    }
     return sql`(select ${source}::text as source,id,${key} as sort_key${fields} from ${table}
  where ${predicate} and ${condition} order by ${key} ${order},id ${order} limit ${cap})`;
   };
