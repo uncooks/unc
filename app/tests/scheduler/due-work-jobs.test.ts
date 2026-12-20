@@ -56,7 +56,7 @@ import {
 import { REMOTE_HOOK_LEASE_MS } from "@/server/git/remote-hook-jobs";
 import { remoteHookDispatch } from "@/server/git/remote-hook-dispatch";
 import { remoteHookFailureKey } from "@/server/git/remote-hook-failure";
-import { claimWebhookDelivery } from "@/server/git/webhook-deliveries";
+import { claimWebhookDelivery, finishWebhookDelivery } from "@/server/git/webhook-deliveries";
 import { forgeDueAdmission, forgeDueCall, runForgeDueUnit } from "@/server/git/forge-retry";
 import {
   claimDueRows,
@@ -573,9 +573,12 @@ describe("taskless expiry framework", () => {
       const done = await claim("settled-app-delivery");
       const live = await claim("live-app-delivery");
       if (done.kind !== "claimed" || live.kind !== "claimed") throw new Error("Missing App claim");
+      expect(
+        await db.transaction((tx) => finishWebhookDelivery(tx, done.receiptId, done.claimToken)),
+      ).toBe(true);
       await db
         .update(webhookDeliveries)
-        .set({ createdAt, status: "done", claimToken: null, leaseUntil: null })
+        .set({ createdAt })
         .where(eq(webhookDeliveries.id, done.receiptId));
       await db
         .update(webhookDeliveries)
@@ -1168,9 +1171,13 @@ describe("item 4 dispositions", () => {
       ).userId,
       withWorker: false,
       taskNumber: 2,
-      repository: false,
     });
-    await updateTaskPolicy(db, goal.taskId, { kind: "goal", projectId: task.projectId });
+    await updateTaskPolicy(db, goal.taskId, {
+      kind: "goal",
+      projectId: task.projectId,
+      remoteId: task.remoteId,
+      baseBranch: task.baseBranch,
+    });
     await updateTaskPolicy(db, task.id, { goalTaskId: goal.taskId, relatedTaskId: goal.taskId });
     await db
       .update(agents)
