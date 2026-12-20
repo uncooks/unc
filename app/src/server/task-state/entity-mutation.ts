@@ -542,7 +542,7 @@ export class TaskEntityMutationBoundary {
     taskId: string,
     mutate: (
       tx: Tx,
-      taskLocks: TaskEntityMutationTaskLocks,
+      taskLocks?: TaskEntityMutationTaskLocks,
     ) => Promise<TaskEntitySingleMutation<T>>,
     lockedOwner?: TaskEntityLockedOwner,
   ): Promise<TaskEntityMutationCommit<T>> {
@@ -845,7 +845,10 @@ export class TaskEntityMutationBoundary {
   async mutateBatchInTransaction<T>(
     tx: Tx,
     taskIds: Iterable<string>,
-    mutate: (tx: Tx, taskLocks: TaskEntityMutationTaskLocks) => Promise<TaskEntityBatchMutation<T>>,
+    mutate: (
+      tx: Tx,
+      taskLocks?: TaskEntityMutationTaskLocks,
+    ) => Promise<TaskEntityBatchMutation<T>>,
     lockedOwners?: readonly TaskEntityLockedOwner[],
   ): Promise<TaskEntityMutationCommit<T>> {
     const orderedTaskIds = sortedTaskIds(taskIds);
