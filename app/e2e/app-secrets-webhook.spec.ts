@@ -32,7 +32,7 @@ test("GitLab registration stores ciphertext and verifies deliveries with the sav
   try {
     runtime = await connectFakeRuntime(client, baseURL, {
       ackCommands: true,
-      capabilities: [],
+      capabilities: ["repository-bound-hooks-v1", "repository-bound-reads-v1"],
       results: { ProviderOp: fakeGitLabRuntimeResults(provider) },
     });
     const project = await client.e2e.seedRepositoryProject.mutate({
@@ -57,7 +57,7 @@ test("GitLab registration stores ciphertext and verifies deliveries with the sav
     expect(stored.projects).toHaveLength(1);
     const row = stored.projects[0];
     if (!row?.webhookSecret) throw new Error("Webhook ciphertext missing");
-    expect(row.id).toBe(project.id);
+    expect(row).toMatchObject({ id: project.id, remoteId: registration.remoteId });
     expectAppSecretEnvelope(row.webhookSecret, registration.token);
 
     const delivery = await hooks.deliver(hooks.pushHook());
@@ -73,7 +73,7 @@ test("GitLab registration stores ciphertext and verifies deliveries with the sav
       body: delivery.body,
     });
     expect(rejected.status).toBe(401);
-    expect(await rejected.json()).toEqual({ error: "invalid token" });
+    expect(await rejected.json()).toEqual({ status: "invalid_signature" });
     provider.assertNoErrors();
   } finally {
     await runtime?.close();

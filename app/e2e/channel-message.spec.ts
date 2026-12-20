@@ -161,6 +161,7 @@ for (const surface of ["native", "slack"] as const) {
       workflow: { name: "Implementation", coordinatorRole: "Coordinator", roleNames: [] },
       repo: {
         repoUrl: "https://github.com/fixture/handoff",
+        forgeRepoId: "1",
         defaultBranch: "main",
         gitProvider: "github",
         gitToken: "fixture-token",

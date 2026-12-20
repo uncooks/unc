@@ -1,6 +1,10 @@
-import { updateTaskPolicy } from "../helpers/fixtures";
+import {
+  attachFixtureRepository,
+  DEFAULT_FIXTURE_REPOSITORY,
+  updateTaskPolicy,
+} from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
-import { sealTestSecret, seedAccount } from "../helpers/secrets";
+import { seedAccount } from "../helpers/secrets";
 import { ensureTaskPlanCycleClaimTx } from "@/server/engine/plan-serial";
 import { describe, expect, it } from "vitest";
 import { monotonicFactory, ulid } from "ulid";
@@ -97,13 +101,9 @@ async function seedEveryGroup(
 ) {
   const { term, n } = input;
   const project = must(
-    await caller.project.createForAccount({
+    await caller.projectRemotes.createForAccount({
       accountId: input.organizationId,
       slug: input.projectSlug ?? `p-${term}`,
-      repoUrl: `https://github.com/o/${term}`,
-      defaultBranch: "main",
-      gitProvider: "github",
-      gitToken: await sealTestSecret(db, input.organizationId, "tok"),
       defaultKinds: false,
     }),
     "project",
@@ -200,13 +200,9 @@ describe("search.everything — cross-project tsquery over title/brief/content/p
       const { caller, organizationId, userId } = await adminCaller(db);
 
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "p-search",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -315,13 +311,9 @@ describe("search.everything — cross-project tsquery over title/brief/content/p
       // is still returned (unlike the old per-project `task.search`) — the
       // palette is scoped by membership, not by a single `projectId`.
       const other = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "p-other",
-          repoUrl: "https://github.com/o/r2",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "other project",
       );
@@ -346,13 +338,9 @@ describe("search.everything — cross-project tsquery over title/brief/content/p
       // Owner sets up a project with a matching task.
       const { caller: owner, organizationId } = await adminCaller(db);
       const project = must(
-        await owner.project.createForAccount({
+        await owner.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "p-private",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -396,13 +384,9 @@ describe("search.everything — cross-project tsquery over title/brief/content/p
     try {
       const { caller, organizationId } = await adminCaller(db);
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "p-goal-search",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -441,19 +425,15 @@ describe("search.everything — cross-project tsquery over title/brief/content/p
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, organizationId } = await adminCaller(db);
-      const makeProject = async (slug: string, repoUrl: string) =>
+      const makeProject = async (slug: string) =>
         must(
-          await caller.project.createForAccount({
+          await caller.projectRemotes.createForAccount({
             accountId: organizationId,
             slug,
-            repoUrl,
-            defaultBranch: "main",
-            gitProvider: "github",
-            gitToken: await sealTestSecret(db, organizationId, "tok"),
           }),
           slug,
         );
-      const project = await makeProject("p-doc-search", "https://github.com/o/docs");
+      const project = await makeProject("p-doc-search");
       const task = must(
         await caller.task.create({
           projectId: project.id,
@@ -615,7 +595,7 @@ describe("search.everything — cross-project tsquery over title/brief/content/p
         expect(tied.documents.map((document) => document.seq)).toEqual([9, 10]);
       }
 
-      const otherProject = await makeProject("p-doc-search-other", "https://github.com/o/docs2");
+      const otherProject = await makeProject("p-doc-search-other");
       const otherTask = must(
         await caller.task.create({
           projectId: otherProject.id,
@@ -681,13 +661,9 @@ describe("search.everything — cross-project tsquery over title/brief/content/p
     try {
       const { caller, organizationId, userId } = await adminCaller(db);
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "p-groups",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
           defaultKinds: false,
         }),
         "project",
@@ -830,20 +806,16 @@ describe("search.everything — cross-project tsquery over title/brief/content/p
     const { db, pglite } = await createTestDatabase();
     try {
       const { caller, organizationId } = await adminCaller(db);
-      const mkProject = async (slug: string, repo: string) =>
+      const mkProject = async (slug: string) =>
         must(
-          await caller.project.createForAccount({
+          await caller.projectRemotes.createForAccount({
             accountId: organizationId,
             slug,
-            repoUrl: repo,
-            defaultBranch: "main",
-            gitProvider: "github",
-            gitToken: await sealTestSecret(db, organizationId, "tok"),
           }),
           slug,
         );
-      const a = await mkProject("p-a", "https://github.com/o/a");
-      const b = await mkProject("p-b", "https://github.com/o/b");
+      const a = await mkProject("p-a");
+      const b = await mkProject("p-b");
 
       const inA = must(
         await caller.task.create({
@@ -924,15 +896,16 @@ describe("search.everything — cross-project tsquery over title/brief/content/p
     try {
       const { caller, organizationId, userId } = await adminCaller(db);
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "p-literal-rank",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
+      );
+      await attachFixtureRepository(
+        db,
+        { accountId: organizationId, projectId: project.id },
+        DEFAULT_FIXTURE_REPOSITORY,
       );
 
       const seed = async (
@@ -1027,15 +1000,16 @@ describe("search.everything — cross-project tsquery over title/brief/content/p
     try {
       const { caller, organizationId, userId } = await adminCaller(db);
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "p-identifiers",
-          repoUrl: "https://github.com/o/r",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
+      );
+      await attachFixtureRepository(
+        db,
+        { accountId: organizationId, projectId: project.id },
+        DEFAULT_FIXTURE_REPOSITORY,
       );
       const seedTask = async (number: number, title: string, brief: string) => {
         const id = ulid();
@@ -1180,13 +1154,9 @@ describe("search — chat the task page no longer shows", () => {
     try {
       const { caller, organizationId, userId } = await adminCaller(db);
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "p-floor",
-          repoUrl: "https://github.com/o/floor",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
           defaultKinds: false,
         }),
         "project",
@@ -1273,13 +1243,9 @@ describe("search — chat the task page no longer shows", () => {
     try {
       const { caller, organizationId, userId } = await adminCaller(db);
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "p-private",
-          repoUrl: "https://github.com/o/private",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
           defaultKinds: false,
         }),
         "project",
@@ -1529,13 +1495,9 @@ describe("search.everything — query shape, counts and input hardening", () => 
     try {
       const { caller, organizationId, userId } = await adminCaller(db);
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "p-long",
-          repoUrl: "https://github.com/o/long",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -1573,13 +1535,9 @@ describe("search.everything — query shape, counts and input hardening", () => 
     try {
       const { caller, organizationId } = await adminCaller(db);
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "p-long-docs",
-          repoUrl: "https://github.com/o/long-docs",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -1639,13 +1597,9 @@ describe("search.everything — query shape, counts and input hardening", () => 
     try {
       const { caller, organizationId } = await adminCaller(db);
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "p-numbers",
-          repoUrl: "https://github.com/o/numbers",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );
@@ -1700,13 +1654,9 @@ describe("search.everything — query shape, counts and input hardening", () => 
     try {
       const { caller, organizationId } = await adminCaller(db);
       const project = must(
-        await caller.project.createForAccount({
+        await caller.projectRemotes.createForAccount({
           accountId: organizationId,
           slug: "p-input",
-          repoUrl: "https://github.com/o/input",
-          defaultBranch: "main",
-          gitProvider: "github",
-          gitToken: await sealTestSecret(db, organizationId, "tok"),
         }),
         "project",
       );

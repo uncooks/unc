@@ -213,7 +213,8 @@ export function noteHook(
 /** Delivers to the real ingress route. Registration must precede delivery. */
 export function createGitLabWebhooks(options: { provider: FakeGitLabProvider; baseURL: string }) {
   const { provider } = options;
-  let registered: { projectId: string; pathname: string; token: string } | null = null;
+  let registered: { projectId: string; remoteId: string; pathname: string; token: string } | null =
+    null;
 
   async function ensureRegistered(client: WebhookClient, projectId: string) {
     const { accountId } = await client.project.get.query({ id: projectId });
@@ -239,7 +240,7 @@ export function createGitLabWebhooks(options: { provider: FakeGitLabProvider; ba
     if (!hook || !secret || !Object.values(hook.events).some(Boolean)) {
       throw new Error(`No enabled authenticated fake GitLab webhook for project ${projectId}`);
     }
-    registered = { projectId, pathname, token: secret };
+    registered = { projectId, remoteId: remote.id, pathname, token: secret };
     return { ...registered };
   }
 

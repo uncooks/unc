@@ -81,7 +81,6 @@ import {
 } from "@/server/integrations/forge/artifact-state";
 import { emptyWebhookCoreResult } from "@/server/integrations/forge/state-result";
 import { publishProjectWebhookResult } from "@/server/git/webhook-ingest";
-import type { RepoProject } from "../repo";
 import { analyzeTaskMemoryHeads, LeaseLostError } from "@/server/engine/memory/stage-apply";
 import {
   freezeResultMemoryApplication,
@@ -1473,7 +1472,7 @@ export async function abandonOrphanedMemberMerge(
  */
 interface ConflictEvidence {
   project: Pick<
-    RepoProject,
+    typeof projects.$inferSelect,
     "id" | "accountId" | "nudgeOnMergeConflict" | "repoUrl" | "gitProvider" | "forgeRepoId"
   >;
   fence: PinnedFence;

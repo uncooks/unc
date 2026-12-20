@@ -166,16 +166,19 @@ test("RES-10 CI fails on a parked review", async ({ page }, info) => {
               }),
               "Conversation workflow",
             );
-            const authority = required(
-              (await client.project.forgeAutomation.query({ projectId })).status,
-              "Forge authority",
+            const accountId = fixture.seeded.user.accountId;
+            const project = { accountId, projectId };
+            const remoteId = required(
+              (await client.projectRemotes.get.query(project)).defaultRemoteId,
+              "Default attachment",
             );
+            const ref = { ...project, remoteId };
+            const { status } = await client.projectRemotes.forgeAutomation.query(ref);
             // Machine follow-ups require explicit Connect for this repository destination.
-            await client.project.connectForgeAutomation.mutate({
-              projectId,
-              connectionKey: authority.connectionKey,
-              host: authority.host,
-              repositoryId: required(authority.repositoryId, "Repository ID"),
+            await client.projectRemotes.connectForgeAutomation.mutate({
+              ...ref,
+              expectedEpoch: status.epoch,
+              expectedAuthorityVersion: required(status.authorityVersion, "Forge authority"),
               runtimeId,
               implementWorkflowId: workflow.id,
               converseWorkflowId: conversation.id,

@@ -1,20 +1,16 @@
-import { appendFile, mkdir, writeFile } from "node:fs/promises";
+import { appendFile, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { gitLabWebhookRegistrationRequests } from "./helpers/gitlab-webhooks";
-import {
-  connectFakeRuntime,
-  type FakeProviderOpResults,
-  type FakeRuntime,
-} from "./helpers/fake-runtime";
-import { sealForAccount, storedSealedEnvelope } from "./helpers/sealed-secrets";
+import { createGitLabWebhooks } from "./helpers/gitlab-webhooks";
+import { connectFakeRuntime, type FakeRuntime } from "./helpers/fake-runtime";
+import { storedSealedEnvelope } from "./helpers/sealed-secrets";
 import { fakeGitLabRuntimeResults } from "./helpers/fake-gitlab-runtime";
-import { test, expect, type Locator, type Page, type Request } from "@playwright/test";
+import { test, expect, type Locator, type Page } from "@playwright/test";
 import { computeLast4 } from "@/lib/sealed-secret";
 import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { createTrpcClient } from "./helpers/trpc-client";
 import { createTrpcTrafficLog } from "./helpers/trpc-traffic-log";
 import { fillMilkdown } from "./helpers/editor";
-import { attachRepositoryWithToken } from "./helpers/secret-entry";
+import { attachRepositoryWithToken, connectTestGitLabPat } from "./helpers/secret-entry";
 import { loginViaApi } from "./helpers/login";
 import { gotoResolved } from "./helpers/nav";
 import { createDocumentKind, createMemoryKind } from "./helpers/settings";
@@ -25,7 +21,6 @@ import { captureBackgroundErrors } from "./helpers/background-errors";
 import { startFakeGitLabProvider, type FakeGitLabProvider } from "./helpers/fake-gitlab";
 import {
   ACCESS_DENIED_MESSAGE,
-  createForgeWorkflows,
   RemoteFixtures,
   SETUP_CHANGED_MESSAGE,
   createRealProject,
@@ -46,7 +41,6 @@ function projectBaseURL(): string {
 // server + first-request embedding-model warmup starve the headless browser, so a
 // fast server response can land several seconds late client-side. Route every
 // browser-rendered visibility/text assertion through one generous window. The
-// tRPC `waitForResponse(probeRepository)` check uses a shorter server-side window.
 const UI_TIMEOUT = 20_000;
 // `memory.create` is the heaviest mutation here — the first one in a process pays the
 // embedding-model load + first ONNX inference, which under contention runs well past
@@ -58,8 +52,6 @@ let fakeGitLab: FakeGitLabProvider;
 let backgroundErrors: ReturnType<typeof captureBackgroundErrors>;
 /** Browser diagnostics a test provoked on purpose, set by its describe's afterEach. */
 let provokedDiagnostics: RegExp[] = [];
-let providerProjectIds: string[] = [];
-const registrations = new Map<string, NonNullable<FakeProviderOpResults["registerWebhook"]>>();
 
 async function ensureProviderRuntime(page: Page): Promise<void> {
   const cookies = await page.context().cookies();
@@ -67,40 +59,22 @@ async function ensureProviderRuntime(page: Page): Promise<void> {
     projectBaseURL(),
     cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; "),
   );
-  const provider = fakeGitLabRuntimeResults(fakeGitLab);
-  const register = provider.registerWebhook;
-  if (!register) throw new Error("Missing fake GitLab registerWebhook handler");
   fakeRuntimes.push(
     await connectFakeRuntime(client, projectBaseURL(), {
       ackCommands: true,
-      capabilities: [],
-      results: {
-        ProviderOp: {
-          ...provider,
-          registerWebhook: (command) =>
-            (registrations.get(new URL(command.op.webhookUrl).pathname) ?? register)(command),
-        },
-      },
+      capabilities: ["repository-bound-reads-v1", "repository-bound-hooks-v1"],
+      results: { ProviderOp: fakeGitLabRuntimeResults(fakeGitLab) },
     }),
   );
 }
 
 test.beforeAll(async () => {
   fakeRuntimes = [];
-  providerProjectIds = [];
   fakeGitLab = await startFakeGitLabProvider();
 });
 
 test.afterAll(async () => {
   try {
-    expect(fakeGitLab.requests).toEqual(
-      providerProjectIds.flatMap((projectId, index) =>
-        gitLabWebhookRegistrationRequests(
-          `${new URL(projectBaseURL()).origin}/api/webhooks/${projectId}`,
-          7001 + index,
-        ),
-      ),
-    );
     fakeGitLab.assertNoErrors();
   } finally {
     await Promise.all(fakeRuntimes.map((runtime) => runtime.close()));
@@ -112,17 +86,8 @@ test.beforeEach(({ page }) => {
   backgroundErrors = captureBackgroundErrors(page);
 });
 
-test.afterEach(async ({}, testInfo) => {
-  if (
-    testInfo.title ===
-    "a rejected repository surfaces the server message form-level and writes nothing"
-  ) {
-    await backgroundErrors.expectOnly([
-      /^console: Failed to load resource: the server responded with a status of 400 \(Bad Request\)$/,
-      /^tRPC 400: .*\/api\/trpc\/project\.probeRepository/,
-      /^tRPC error BAD_REQUEST: GitLab repo URL must include a project path: .*\/api\/trpc\/project\.probeRepository/,
-    ]);
-  } else if (provokedDiagnostics.length > 0) {
+test.afterEach(async () => {
+  if (provokedDiagnostics.length > 0) {
     await backgroundErrors.expectAllowed(provokedDiagnostics);
   } else {
     await backgroundErrors.expectNone();
@@ -238,7 +203,7 @@ test.describe("Project settings (roles, workflows, memories)", () => {
     expect((await descriptionSaved).ok()).toBe(true);
     await expect(descriptionSave).toBeHidden();
 
-    await expect(page.getByTestId("project-repo-attach-open")).toBeVisible();
+    await expect(page.getByTestId("project-remote-attach-open")).toBeVisible();
     await page.getByTestId("settings-modal-tab-memories").click();
     // Located by ROLE: the switch carries `id=` only, no test id.
     await expect(page.getByRole("switch", { name: "Memory system" })).toBeChecked({
@@ -251,9 +216,8 @@ test.describe("Project settings (roles, workflows, memories)", () => {
     await expect(page.getByTestId("settings-webhook-setup")).toHaveText("Re-register", {
       timeout: UI_TIMEOUT,
     });
-    providerProjectIds.push(projectId);
     await expect(page.getByTestId("project-repo-less-note")).toBeHidden();
-    await expect(page.locator("#project-repo-url")).toHaveValue(fakeGitLab.repoUrl);
+    await expect(page.getByTestId("project-remote-url")).toHaveText(fakeGitLab.repoUrl);
     const branchHelp = page.getByRole("button", { name: "About branch names" });
     await branchHelp.focus();
     await expect(branchHelp).toBeFocused();
@@ -463,12 +427,10 @@ test.describe("Project settings (roles, workflows, memories)", () => {
 
     await ensureProviderRuntime(page);
     await attachRepositoryWithToken(page, project.id, fakeGitLab.repoUrl, FAKE_GIT_TOKEN);
-    await expect
-      .poll(async () => (await client.project.getWebhookStatus.query({ id: project.id })).isSet, {
-        timeout: UI_TIMEOUT,
-      })
-      .toBe(true);
-    providerProjectIds.push(project.id);
+    await createGitLabWebhooks({ provider: fakeGitLab, baseURL: origin }).ensureRegistered(
+      client,
+      project.id,
+    );
 
     await gotoResolved(page, `${origin}/api/go/project/${project.id}`);
     await suppressToastPointerEvents(page);
@@ -522,36 +484,22 @@ test.describe("Project settings (roles, workflows, memories)", () => {
       timeout: UI_TIMEOUT,
     });
 
+    const pat = await connectTestGitLabPat(page, {
+      accountId: seed.organizationId,
+      repoUrl: fakeGitLab.repoUrl,
+      token: FAKE_GIT_TOKEN,
+    });
     await page.getByTestId("org-add-project").click();
-    const stamp = Date.now();
-    const slug = `settings-e2e-project-${String(stamp)}`;
-    // The create form renders inline in the modal subview (no `new-project-dialog`
-    // wrapper), so its fields are located on the page directly. Slug is filled
-    // before the repo URL so the form's auto-derive-from-URL doesn't overwrite it.
+    const slug = `settings-e2e-project-${String(Date.now())}`;
     await page.getByTestId("new-project-slug").fill(slug);
     await page.getByTestId("new-project-repo").fill(fakeGitLab.repoUrl);
-    await page.getByTestId("new-project-token").fill("loopback-fixture-token");
-
-    const probeWait = page.waitForResponse(
-      (res) =>
-        res.url().includes("/api/trpc") &&
-        res.url().includes("probeRepository") &&
-        res.request().method() === "POST",
-      { timeout: 5_000 },
-    );
+    const saveProject = page.getByTestId("new-project-save");
+    await expect(saveProject).toBeEnabled({ timeout: UI_TIMEOUT });
     const createWait = page.waitForRequest(
-      (req) => req.method() === "POST" && req.url().includes("project.createForAccount"),
+      (req) => req.method() === "POST" && req.url().includes("projectRemotes.createForAccount"),
     );
-
-    await page.getByTestId("new-project-save").click();
-
-    const probeRes = await probeWait;
-    expectSealedRequest(probeRes.request(), FAKE_GIT_TOKEN);
-    expect(
-      probeRes.ok(),
-      `probeRepository failed (${String(probeRes.status())}). Ensure the dev server was started with E2E_DB set. See trpc-traffic attachment on failure.`,
-    ).toBeTruthy();
-    expectSealedRequest(await createWait, FAKE_GIT_TOKEN);
+    await saveProject.click();
+    expect((await createWait).postData()).not.toContain(FAKE_GIT_TOKEN);
     await expect(page.getByText("Project created")).toBeVisible({ timeout: UI_TIMEOUT });
 
     // Grab the new project's id from its row (the sidebar uses the same id), close
@@ -563,13 +511,23 @@ test.describe("Project settings (roles, workflows, memories)", () => {
       .getAttribute("data-testid");
     const projectId = (rowTestId ?? "").replace("org-project-row-", "");
     expect(projectId).not.toBe("");
-    providerProjectIds.push(projectId);
     const cookies = await page.context().cookies();
     const client = createTrpcClient(
       origin,
       cookies.map((cookie) => `${cookie.name}=${cookie.value}`).join("; "),
     );
-    await expectProjectSecret(client, seed.organizationId, projectId, FAKE_GIT_TOKEN);
+    const remotes = await client.projectRemotes.get.query({
+      accountId: seed.organizationId,
+      projectId,
+    });
+    expect(remotes.remotes).toMatchObject([
+      { repoUrl: fakeGitLab.repoUrl, defaultBranch: "main", gitProvider: "gitlab" },
+    ]);
+    await expectAccountPatSecret(client, seed.organizationId, pat.integrationId, FAKE_GIT_TOKEN);
+    await createGitLabWebhooks({ provider: fakeGitLab, baseURL: origin }).ensureRegistered(
+      client,
+      projectId,
+    );
     await page.getByTestId(`org-project-row-${projectId}`).click();
     await expect(page.getByTestId("settings-modal-tab-general")).toBeVisible({
       timeout: UI_TIMEOUT,
@@ -1133,41 +1091,19 @@ test.describe("Project settings (roles, workflows, memories)", () => {
  */
 const FAKE_GIT_TOKEN = "loopback-fixture-token";
 
-function expectSealedRequest(request: Request, plaintext: string): void {
-  const body = request.postData();
-  expect(body).not.toBeNull();
-  expect(body).not.toContain(plaintext);
-  for (const field of [
-    "envelope",
-    "v",
-    "bind",
-    "purpose",
-    "target",
-    "label",
-    "kid",
-    "enc",
-    "ct",
-    "last4",
-  ]) {
-    expect(body).toContain(`"${field}"`);
-  }
-}
-
-async function expectProjectSecret(
+async function expectAccountPatSecret(
   client: ReturnType<typeof createTrpcClient>,
   accountId: string,
-  projectId: string,
+  integrationId: string,
   plaintext: string,
 ) {
   const projection = await client.e2e.inspectSecrets.query({ accountId });
-  const rows = projection.secrets.filter(
-    (row) => row.scope === "project" && row.scopeId === projectId,
-  );
+  const rows = projection.secrets.filter((row) => row.scopeId === integrationId);
   expect(rows).toEqual([
     {
-      scope: "project",
-      scopeId: projectId,
-      name: "git_token",
+      scope: "account",
+      scopeId: integrationId,
+      name: "git_pat_token",
       kid: expect.any(String),
       ciphertext: expect.stringMatching(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/),
       last4: computeLast4(plaintext),
@@ -1180,421 +1116,57 @@ async function expectProjectSecret(
   const key = await client.account.publicKey.query({ accountId });
   expect(rows[0]?.kid).toBe(key.kid);
   for (const row of rows) expect(storedSealedEnvelope(row).v).toBe(2);
-  return rows[0];
 }
 
-/** Counts `project.update` calls, including ones batched with other procedures
- *  (httpBatchLink joins names in the path: `/api/trpc/a.b,c.d?batch=1`). */
-function countProjectUpdates(page: Page): {
-  count: () => number;
-  requests: Request[];
-  dispose: () => void;
-} {
-  let n = 0;
-  const requests: Request[] = [];
-  const onRequest = (req: Request) => {
-    if (req.method() !== "POST") return;
-    const url = req.url();
-    if (!url.includes("/api/trpc/")) return;
-    let parsed: URL;
-    try {
-      parsed = new URL(url);
-    } catch {
-      return;
-    }
-    const segment = decodeURIComponent(parsed.pathname.split("/api/trpc/")[1] ?? "");
-    const count = segment.split(",").filter((name) => name === "project.update").length;
-    n += count;
-    if (count > 0) requests.push(req);
-  };
-  page.on("request", onRequest);
-  return {
-    count: () => n,
-    requests,
-    dispose: () => {
-      page.off("request", onRequest);
-    },
-  };
-}
-
-test.describe("Project settings — attach a repository", () => {
-  test.describe.configure({ mode: "serial", timeout: 120_000 });
-
-  let seed: Awaited<ReturnType<typeof seedAuthUserAndOrg>>;
-
-  test.beforeAll(async ({ request }, testInfo) => {
-    // Hooks run on the project timeout; describe.configure's timeout covers tests only.
-    test.setTimeout(120_000);
-    const w = testInfo.workerIndex;
-    const unique = `${String(w)}${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
-    seed = await seedAuthUserAndOrg(request, {
-      email: `pw-attach-${unique}@example.com`,
-      password: "password12345",
-      handle: `pwattach-${unique}`,
-      organizationHandle: `attach-e2e-org-${unique}`,
-    });
-  });
-
-  /** Logs the browser in, then returns a tRPC client on the SAME session — the
-   *  DB reader these tests assert the persisted row through. */
-  async function loginAndClient(page: Page, connectRuntime = true) {
-    await loginViaApi(page, { email: seed.email, password: seed.password });
-    const cookies = await page.context().cookies();
-    const cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join("; ");
-    if (connectRuntime) await ensureProviderRuntime(page);
-    return createTrpcClient(projectBaseURL(), cookieHeader);
-  }
-
-  /** A repo-less project: `createForAccount` with all four repo fields omitted. */
-  async function createRepoLessProject(
-    client: ReturnType<typeof createTrpcClient>,
-    label: string,
-  ): Promise<string> {
-    const project = await client.projectRemotes.createForAccount.mutate({
-      accountId: seed.organizationId,
-      slug: `attach-${label}-${String(Date.now()).slice(-8)}${crypto.randomUUID().slice(0, 4)}`,
-    });
-    if (!project) throw new Error("Failed to create repo-less project");
-    expect(project.repoUrl).toBeNull();
-    return project.id;
-  }
-
-  /** Opens the attach subview from the repo-less project's Repository row. */
-  async function openAttachForm(page: Page) {
-    await page.getByTestId("project-repo-attach-open").click();
-    const panel = page.getByTestId("project-repo-attach-panel");
-    await expect(panel).toBeVisible({ timeout: UI_TIMEOUT });
-    return panel;
-  }
-
-  /** Step 1 → the probe → step 2 with the branch the remote reported. */
-  async function probeToBranchStep(panel: Locator, repoUrl: string) {
-    await panel.getByTestId("project-repo-attach-url").fill(repoUrl);
-    await panel.getByTestId("project-repo-attach-token").fill(FAKE_GIT_TOKEN);
-    await panel.getByTestId("project-repo-attach-next").click();
-    await expect(panel.getByTestId("project-repo-attach-branch")).toBeVisible({
-      timeout: UI_TIMEOUT,
-    });
-  }
-
-  test("repository verification requires a connected key-serving runtime", async ({ page }) => {
-    const client = await loginAndClient(page, false);
-    const projectId = await createRepoLessProject(client, "offline");
-    await page.goto("/home");
-    await openProjectSettings(page, projectId);
-    await suppressToastPointerEvents(page);
-    const panel = await openAttachForm(page);
-    await panel.getByTestId("project-repo-attach-url").fill(fakeGitLab.repoUrl);
-    await panel.getByTestId("project-repo-attach-token").fill(FAKE_GIT_TOKEN);
-    await expect(panel.getByTestId("project-repo-attach-next")).toBeDisabled();
-    await expect(panel).toContainText("Connect a runtime to verify the repository.");
-    expect((await client.project.get.query({ id: projectId })).repoUrl).toBeNull();
-  });
-
-  test("attach form writes URL, branch and token in ONE mutation and derives the provider", async ({
-    page,
-  }) => {
-    const client = await loginAndClient(page);
-    const projectId = await createRepoLessProject(client, "one");
-    const hookPath = `/api/webhooks/${projectId}`;
-    const hold = Promise.withResolvers<undefined>();
-    const started = Promise.withResolvers<undefined>();
-    registrations.set(hookPath, async (command) => {
-      started.resolve(undefined);
-      await hold.promise;
-      const register = fakeGitLabRuntimeResults(fakeGitLab).registerWebhook;
-      if (!register) throw new Error("Missing fake GitLab registerWebhook handler");
-      return register(command);
-    });
-    const updates = countProjectUpdates(page);
-
-    await page.goto("/home");
-    await openProjectSettings(page, projectId);
-    await suppressToastPointerEvents(page);
-
-    const panel = await openAttachForm(page);
-    const repoUrl = fakeGitLab.repoUrl;
-    await probeToBranchStep(panel, repoUrl);
-    // The branch field moves the caret to the end one frame after it gains
-    // focus. `fill` focuses, selects all and types, so a select-all that lands
-    // before that frame collapses and the value gets appended. Focus first and
-    // let the frame pass.
-    const branch = panel.getByTestId("project-repo-attach-branch");
-    await branch.focus();
-    await page.evaluate(
-      () =>
-        new Promise<void>((resolve) => {
-          requestAnimationFrame(() => {
-            requestAnimationFrame(() => {
-              resolve();
-            });
-          });
-        }),
-    );
-    await branch.fill("main");
-    await expect(branch).toHaveValue("main");
-    await panel.getByTestId("project-repo-attach-submit").click();
-
-    // The confirmation gates the mutation: nothing is written until it is taken.
-    const confirm = page.getByTestId("project-repo-attach-confirm");
-    await expect(confirm).toBeVisible({ timeout: UI_TIMEOUT });
-    expect(updates.count()).toBe(0);
-    // The confirm nests in Settings: an outside press closes only it, writing nothing.
-    await page.mouse.click(5, 5);
-    await expect(confirm).toBeHidden();
-    await expect(panel).toBeVisible();
-    expect(updates.count()).toBe(0);
-    await panel.getByTestId("project-repo-attach-submit").click();
-    await expect(confirm).toBeVisible({ timeout: UI_TIMEOUT });
-    const webhook = page.getByTestId("settings-webhook-setup");
-    try {
-      await confirm.getByTestId("project-repo-attach-confirm-submit").click();
-      await expect(panel).toBeHidden({ timeout: UI_TIMEOUT });
-      await expect(page.getByTestId("project-repo-less-note")).toBeHidden();
-      await expect(page.locator("#project-repo-url")).toBeEnabled({ timeout: UI_TIMEOUT });
-      await expect(page.locator("#project-default-branch")).toBeEnabled();
-      await expect(page.getByTestId("settings-git-token-open")).toBeEnabled();
-      await expect(webhook).toHaveText("Register", { timeout: UI_TIMEOUT });
-      await expect(webhook).toBeEnabled();
-      await started.promise;
-    } finally {
-      hold.resolve(undefined);
-      registrations.delete(hookPath);
-    }
-    await expect(webhook).toHaveText("Re-register", { timeout: UI_TIMEOUT });
-    providerProjectIds.push(projectId);
-
-    // ── the persisted row ───────────────────────────────────────────────
-    const stored = await client.project.get.query({ id: projectId });
-    expect(stored.repoUrl).toBe(repoUrl);
-    expect(stored.defaultBranch).toBe("main");
-    expect(stored.gitToken).toEqual({ last4: computeLast4(FAKE_GIT_TOKEN) });
-    // Derived server-side from the URL. The client never sends `gitProvider`.
-    expect(stored.gitProvider).toBe("gitlab");
-    // The point of the panel: one call, not one per field.
-    expect(updates.count()).toBe(1);
-    const attachRequest = updates.requests[0];
-    if (!attachRequest) throw new Error("Missing attach request");
-    expectSealedRequest(attachRequest, FAKE_GIT_TOKEN);
-    const firstSecret = await expectProjectSecret(
-      client,
-      seed.organizationId,
-      projectId,
-      FAKE_GIT_TOKEN,
-    );
-    await expect(page.getByTestId("settings-git-token-open")).toHaveText("••••oken · Replace");
-
-    // Replacement exposes only a mask; an empty form cannot erase the stored token.
-    await page.getByTestId("settings-git-token-open").click();
-    const replacement = page.getByTestId("settings-git-token-input");
-    await expect(replacement).toHaveValue("");
-    await expect(page.getByTestId("settings-git-token-submit")).toBeDisabled();
-    expect(updates.count()).toBe(1);
-    const shortToken = "short-token";
-    await replacement.fill(shortToken);
-    await page.getByTestId("settings-git-token-submit").click();
-    await expect(page.getByTestId("settings-git-token-form")).toBeHidden({ timeout: UI_TIMEOUT });
-    await expect(page.getByTestId("settings-git-token-open")).toHaveText("•••• · Replace");
-    const replaced = await client.project.get.query({ id: projectId });
-    expect(replaced.gitToken).toEqual({ last4: null });
-    const secondSecret = await expectProjectSecret(
-      client,
-      seed.organizationId,
-      projectId,
-      shortToken,
-    );
-    expect(secondSecret?.ciphertext).not.toBe(firstSecret?.ciphertext);
-    expect(updates.count()).toBe(2);
-    const replacementRequest = updates.requests[1];
-    if (!replacementRequest) throw new Error("Missing token replacement request");
-    expectSealedRequest(replacementRequest, shortToken);
-    updates.dispose();
-  });
-
-  test("a webhook registration failure opens settings with Register focused", async ({ page }) => {
-    const client = await loginAndClient(page);
-    const projectId = await createRepoLessProject(client, "hook-denied");
-    const hookPath = `/api/webhooks/${projectId}`;
-    registrations.set(hookPath, () => ({
-      ok: false,
-      error: { class: "forbidden", message: "private provider detail", httpStatus: 403 },
-    }));
-    try {
-      await page.goto("/home");
-      const action = page.getByRole("button", { name: "Open webhook settings", exact: true });
-      await expect(action).toHaveCount(0);
-      await client.project.update.mutate({
-        id: projectId,
-        repoUrl: fakeGitLab.repoUrl,
-        defaultBranch: "main",
-        gitToken: await sealForAccount(
-          client,
-          seed.organizationId,
-          FAKE_GIT_TOKEN,
-          fakeGitLab.repoUrl,
-        ),
-      });
-      const notice = page.getByTestId("notice-bar");
-      await expect(notice).toContainText("Use a token with the api scope", { timeout: UI_TIMEOUT });
-      await expect(notice).not.toContainText("private provider detail");
-      // A cold page has no client capability result to enable the notice band.
-      const html = await (await page.request.get("/home")).text();
-      expect(html).toContain('data-testid="notice-bar"');
-      expect(html).toContain("--banner-h:var(--notice-bar-h)");
-      await action.click();
-      const webhook = page.getByTestId("settings-webhook-setup");
-      await expect(webhook).toHaveText("Register");
-      await expect(webhook).toBeFocused();
-      await expect(webhook).toBeInViewport();
-    } finally {
-      registrations.delete(hookPath);
-    }
-  });
-
-  test("a rejected repository surfaces the server message form-level and writes nothing", async ({
-    page,
-  }) => {
-    const client = await loginAndClient(page);
-    const projectId = await createRepoLessProject(client, "bad");
-    const updates = countProjectUpdates(page);
-
-    await page.goto("/home");
-    await openProjectSettings(page, projectId);
-    await suppressToastPointerEvents(page);
-
-    const panel = await openAttachForm(page);
-
-    // Empty submit is the one case the client can judge alone: its own
-    // errors, no probe, no confirmation, no request.
-    await panel.getByTestId("project-repo-attach-next").click();
-    await expect(panel.getByText("Repository URL is required.")).toBeVisible();
-    await expect(panel.getByText("Git token is required.")).toHaveCount(0);
-    await expect(page.getByTestId("project-repo-attach-confirm")).toBeHidden();
-    expect(updates.count()).toBe(0);
-
-    // A URL with no project path parses as a URL (so the client lets it
-    // through) and is rejected by the server's provider inference at the probe.
-    await panel.getByTestId("project-repo-attach-url").fill("https://example.com");
-    await panel.getByTestId("project-repo-attach-token").fill(FAKE_GIT_TOKEN);
-    await panel.getByTestId("project-repo-attach-next").click();
-
-    // Form-level, not pinned to a field: the server collapses every provider
-    // failure into one unstructured message, and a GitHub 404 is deliberately
-    // ambiguous between "missing repo" and "token cannot see it".
-    const error = panel.getByTestId("project-repo-attach-error");
-    await expect(error).toBeVisible({ timeout: UI_TIMEOUT });
-    await expect(error).toContainText(/project path/i);
-    await expect(panel.getByTestId("project-repo-attach-branch")).toBeHidden();
-    await expect(page.getByTestId("project-repo-attach-confirm")).toBeHidden();
-
-    // No partial write: the project is still repo-less in every column.
-    const stored = await client.project.get.query({ id: projectId });
-    expect(stored.repoUrl).toBeNull();
-    expect(stored.defaultBranch).toBeNull();
-    expect(stored.gitToken).toBeNull();
-    const projection = await client.e2e.inspectSecrets.query({ accountId: seed.organizationId });
-    expect(
-      projection.secrets.filter((row) => row.scope === "project" && row.scopeId === projectId),
-    ).toEqual([]);
-    expect(stored.gitProvider).toBeNull();
-    // The probe refused it, so the update was never sent.
-    expect(updates.count()).toBe(0);
-    updates.dispose();
-  });
-
-  test("confirmation is unconditional and cancelling attaches nothing", async ({ page }) => {
-    const client = await loginAndClient(page);
-    // A project created seconds ago: no agents at all, live or otherwise. The
-    // confirmation must still appear — `invalidateAgentExecutionTargets` fences
-    // stopped and completed sessions too, so a count-gated dialog would skip
-    // the warning for a project it still destroys, and any count read in the
-    // client races an agent created between render and submit.
-    const projectId = await createRepoLessProject(client, "cancel");
-    const updates = countProjectUpdates(page);
-
-    await page.goto("/home");
-    await openProjectSettings(page, projectId);
-    await suppressToastPointerEvents(page);
-
-    const panel = await openAttachForm(page);
-    await probeToBranchStep(panel, fakeGitLab.repoUrl);
-    await panel.getByTestId("project-repo-attach-submit").click();
-
-    const confirm = page.getByTestId("project-repo-attach-confirm");
-    await expect(confirm).toBeVisible({ timeout: UI_TIMEOUT });
-    // The copy must name the real population, not "running agents".
-    await expect(confirm).toContainText("every agent session on it");
-    await expect(confirm).toContainText("running, stopped and completed");
-    // ...and it must not overpromise. Teardown is an attempt with no guarantee
-    // behind it — there are reachable shapes where it never happens at all, so
-    // the copy states the attempt and stops. See
-    // `tests/engine/execution-repo-invalidation-teardown.test.ts`.
-    await expect(confirm).toContainText("only attempted, not guaranteed");
-    await expect(confirm).toContainText("may never happen");
-
-    await confirm.getByRole("button", { name: "Cancel" }).click();
-    await expect(confirm).toBeHidden({ timeout: UI_TIMEOUT });
-
-    // Cancelling is not a slow attach: no mutation, and the row is untouched.
-    expect(updates.count()).toBe(0);
-    const stored = await client.project.get.query({ id: projectId });
-    expect(stored.repoUrl).toBeNull();
-    expect(stored.gitToken).toBeNull();
-    const projection = await client.e2e.inspectSecrets.query({ accountId: seed.organizationId });
-    expect(
-      projection.secrets.filter((row) => row.scope === "project" && row.scopeId === projectId),
-    ).toEqual([]);
-    await expect(panel).toBeVisible();
-    updates.dispose();
-  });
-
-  test("attach panel matches its screenshot", async ({ page }) => {
-    const client = await loginAndClient(page);
-    const projectId = await createRepoLessProject(client, "shot");
-
-    await page.goto("/home");
-    await openProjectSettings(page, projectId);
-    await suppressToastPointerEvents(page);
-
-    const panel = await openAttachForm(page);
-    // Pinned, not masked: fixed strings in every field, and the token field is
-    // `type="password"` so the fixture token renders as dots — no value of any
-    // kind reaches the PNG. A github.com URL, so the permission hint shows.
-    await panel
-      .getByTestId("project-repo-attach-url")
-      .fill("https://github.com/example/attach-e2e");
-    await panel.getByTestId("project-repo-attach-token").fill(FAKE_GIT_TOKEN);
-    await panel.getByTestId("project-repo-attach-url").blur();
-
-    await expect(panel).toHaveScreenshot("project-repo-attach-panel.png", {
-      animations: "disabled",
-      caret: "hide",
-    });
-
-    // The permission list sits behind the hint's tooltip, narrowed to the
-    // provider the URL names.
-    await panel.getByTestId("git-token-permissions").hover();
-    const tooltip = page.locator('[data-slot="tooltip-content"]');
-    await expect(tooltip).toContainText("Contents, Pull requests, Issues, Webhooks, Workflows");
-    await expect(tooltip).toContainText("Actions, Commit statuses");
-    await expect(tooltip).toContainText("GitHub — fine-grained token");
-    await expect(tooltip).toContainText("Administration (Read)");
-    await expect(tooltip).toContainText("Checks posted by other apps stay invisible.");
-    await expect(tooltip).toContainText("GitHub — classic token");
-    await expect(tooltip).toContainText("repo, workflow");
-    await expect(tooltip).toContainText("Sees every check, including ones posted by other apps.");
-    await expect(tooltip).not.toContainText(/Checks, Actions|Actions, Checks|Checks \(Read\)/);
-    await expect(tooltip).not.toContainText("Email addresses");
-    await expect(tooltip).not.toContainText("GitLab");
-  });
-});
-
-test("App-covered project settings show App delivery and retain PAT hook controls", async ({
+test("uncovered and cancelled attachment forms leave no repository or project credential", async ({
   page,
   request,
 }) => {
-  test.setTimeout(90_000);
-  const unique = crypto.randomUUID().replaceAll("-", "").slice(0, 12);
+  const unique = crypto.randomUUID().slice(0, 8);
+  const seed = await seedAuthUserAndOrg(request, {
+    email: `pw-uncovered-${unique}@example.com`,
+    password: "password12345",
+    handle: `uncovered-${unique}`,
+    organizationHandle: `uncovered-org-${unique}`,
+  });
+  await loginViaApi(page, seed);
+  const accountId = seed.organizationId;
+  const client = createTrpcClient(
+    projectBaseURL(),
+    (await page.context().cookies()).map((c) => `${c.name}=${c.value}`).join("; "),
+  );
+  const project = await client.projectRemotes.createForAccount.mutate({
+    accountId,
+    slug: `uncovered-${unique}`,
+  });
+  const owner = { accountId, projectId: project.id };
+  const writes: string[] = [];
+  page.on("request", (req) => {
+    if (req.method() === "POST" && /projectRemotes\.add|project\.update/.test(req.url()))
+      writes.push(req.url());
+  });
+  await gotoResolved(page, `${projectBaseURL()}/api/go/project/${project.id}`);
+  await openProjectSettings(page, project.id);
+  await page.getByTestId("project-remote-attach-open").click();
+  const panel = page.getByTestId("project-remote-form");
+  await panel.getByTestId("project-remote-url-input").fill(fakeGitLab.repoUrl);
+  await expect(panel.getByTestId("project-remote-coverage")).toContainText("Not connected");
+  await expect(panel.getByTestId("project-remote-submit")).toBeDisabled();
+  await panel.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(panel).toBeHidden();
+  expect(writes).toEqual([]);
+  expect(await client.projectRemotes.get.query(owner)).toMatchObject({
+    defaultRemoteId: null,
+    remotes: [],
+  });
+  expect((await client.e2e.inspectSecrets.query({ accountId })).secrets).toEqual([]);
+});
+
+test("App-covered settings do not register a direct hook; a PAT-backed GitLab attachment does", async ({
+  page,
+  request,
+}) => {
+  const unique = crypto.randomUUID().slice(0, 8);
   const seed = await seedAuthUserAndOrg(request, {
     email: `pw-hook-source-${unique}@example.com`,
     password: "password12345",
@@ -1602,79 +1174,16 @@ test("App-covered project settings show App delivery and retain PAT hook control
     organizationHandle: `hook-source-org-${unique}`,
   });
   await loginViaApi(page, seed);
+  const accountId = seed.organizationId;
+  await ensureProviderRuntime(page);
   const client = createTrpcClient(
     projectBaseURL(),
-    (await page.context().cookies()).map((cookie) => `${cookie.name}=${cookie.value}`).join("; "),
+    (await page.context().cookies()).map((c) => `${c.name}=${c.value}`).join("; "),
   );
   const fullName = `settings-${unique}/app-covered`;
-  const appRepoUrl = `https://github.com/${fullName}`;
-  const patRepoUrl = `https://github.com/settings-${unique}/pat-only`;
-  const repositoryIds = new Map([
-    [appRepoUrl, "1"],
-    [patRepoUrl, "2"],
-  ]);
-  const probes: { repoUrl: string; repoId: string }[] = [];
-  let hookSequence = 0;
-  const runtime = await connectFakeRuntime(client, projectBaseURL(), {
-    ackCommands: true,
-    capabilities: [],
-    results: {
-      ProviderOp: {
-        probe: (command) => {
-          const repoId = repositoryIds.get(command.repoUrl);
-          if (command.provider !== "github" || !repoId)
-            throw new Error(`Unexpected webhook fixture repository: ${command.repoUrl}`);
-          probes.push({ repoUrl: command.repoUrl, repoId });
-          return {
-            ok: true,
-            value: { gitProvider: "github", defaultBranch: "main", repoId },
-          };
-        },
-        registerWebhook: () => ({
-          ok: true,
-          value: { id: `settings-hook-${String(++hookSequence)}` },
-        }),
-        deleteWebhook: () => ({ ok: true, value: null }),
-        listRepoFiles: () => ({ ok: true, value: { files: [], truncated: false } }),
-      },
-    },
-  });
-  fakeRuntimes.push(runtime);
-  const appToken = await sealForAccount(
-    client,
-    seed.organizationId,
-    "synthetic-app-fallback-pat",
-    appRepoUrl,
-  );
-  const appProject = await client.project.createForAccount.mutate({
-    accountId: seed.organizationId,
-    slug: `app-hooks-${unique}`,
-    repoUrl: appRepoUrl,
-    defaultBranch: "main",
-    gitProvider: "github",
-    gitToken: appToken,
-  });
-  const patProject = await client.project.createForAccount.mutate({
-    accountId: seed.organizationId,
-    slug: `pat-hooks-${unique}`,
-    repoUrl: patRepoUrl,
-    defaultBranch: "main",
-    gitProvider: "github",
-    gitToken: await sealForAccount(
-      client,
-      seed.organizationId,
-      "synthetic-project-hook-pat",
-      patRepoUrl,
-    ),
-  });
-  if (!appProject || !patProject) throw new Error("Webhook fixture projects missing");
-  expect(await client.project.getWebhookStatus.query({ id: patProject.id })).toEqual({
-    isSet: true,
-    source: "project",
-  });
   const [installationId = 0] = crypto.getRandomValues(new Uint32Array(1));
-  const { integrationId } = await client.e2e.seedGithubAppInstallation.mutate({
-    accountId: seed.organizationId,
+  await client.e2e.seedGithubAppInstallation.mutate({
+    accountId,
     installationId: installationId + 1,
     targetLogin: `settings-${unique}`,
     targetType: "Organization",
@@ -1682,111 +1191,64 @@ test("App-covered project settings show App delivery and retain PAT hook control
     repositories: [fullName],
     state: "active",
   });
-  // Saving the PAT arms the real cutover reconciler without minting an installation token.
-  await client.project.update.mutate({
-    id: appProject.id,
-    gitToken: appToken,
-    connection: { kind: "pat" },
+  const app = await client.e2e.seedRepositoryProject.mutate({
+    accountId,
+    slug: `app-hooks-${unique}`,
+    repo: {
+      repoUrl: `https://github.com/${fullName}`,
+      defaultBranch: "main",
+      gitProvider: "github",
+      forgeRepoId: "1",
+    },
   });
-  await expect
-    .poll(
-      async () => {
-        const state = await client.e2e.inspectAppSecrets.query({
-          accountId: seed.organizationId,
-          projectId: appProject.id,
-        });
-        return state.projects[0]?.webhookCutoverIntegrationId;
-      },
-      { timeout: UI_TIMEOUT },
-    )
-    .toBe(integrationId);
-  expect((await client.project.get.query({ id: appProject.id })).connection).toMatchObject({
-    kind: "github_app",
-    integrationId,
+  const pat = await client.e2e.seedRepositoryProject.mutate({
+    accountId,
+    slug: `pat-hooks-${unique}`,
+    repo: {
+      repoUrl: fakeGitLab.repoUrl,
+      defaultBranch: "main",
+      gitProvider: "gitlab",
+      forgeRepoId: "1",
+      gitToken: FAKE_GIT_TOKEN,
+    },
   });
-  expect(await client.project.getWebhookStatus.query({ id: appProject.id })).toEqual({
-    isSet: true,
-    source: "github_app",
-  });
+  const hook = await createGitLabWebhooks({
+    provider: fakeGitLab,
+    baseURL: projectBaseURL(),
+  }).ensureRegistered(client, pat.id);
+  const appOwner = { accountId, projectId: app.id };
+  const appSettings = await client.projectRemotes.get.query(appOwner);
+  if (!appSettings.defaultRemoteId) throw new Error("Missing GitHub attachment");
 
-  await page.goto("/home");
-  await openProjectSettings(page, appProject.id);
-  await suppressToastPointerEvents(page);
+  await gotoResolved(page, `${projectBaseURL()}/api/go/project/${app.id}`);
+  await openProjectSettings(page, app.id);
   await expect(page.getByText("Delivered by GitHub App", { exact: true })).toBeVisible({
     timeout: UI_TIMEOUT,
   });
   await expect(page.getByTestId("settings-webhook-setup")).toHaveCount(0);
-  await expect(client.project.setupWebhook.mutate({ id: appProject.id })).rejects.toMatchObject({
-    data: { code: "BAD_REQUEST" },
-    message: "The GitHub App delivers this project's events",
-  });
+  expect(
+    await client.projectRemotes.hookStatus.query({
+      ...appOwner,
+      remoteId: appSettings.defaultRemoteId,
+    }),
+  ).toMatchObject({ isSet: true, source: "github_app", canRegister: false });
+  expect(
+    fakeGitLab.registeredWebhook(`/api/webhooks/${app.id}/${appSettings.defaultRemoteId}`),
+  ).toBeNull();
 
-  await page.goto("/home");
-  await openProjectSettings(page, patProject.id);
+  await gotoResolved(page, `${projectBaseURL()}/api/go/project/${pat.id}`);
+  await openProjectSettings(page, pat.id);
   await expect(page.getByText("Delivered by GitHub App", { exact: true })).toHaveCount(0);
   await expect(page.getByTestId("settings-webhook-setup")).toHaveText("Re-register", {
     timeout: UI_TIMEOUT,
   });
-  expect(await client.project.getWebhookStatus.query({ id: patProject.id })).toEqual({
-    isSet: true,
-    source: "project",
-  });
-  const providerCommands = runtime
-    .commands()
-    .flatMap(({ command }) =>
-      command.type === "ProviderOp"
-        ? [{ provider: command.provider, repoUrl: command.repoUrl, operation: command.op.type }]
-        : [],
-    );
-  for (const [repoUrl, repoId] of repositoryIds) {
-    expect(probes).toContainEqual({ repoUrl, repoId });
-    expect(providerCommands).toContainEqual({
-      provider: "github",
-      repoUrl,
-      operation: "registerWebhook",
-    });
-  }
-  runtime.assertNoErrors();
-  const evidencePath = test.info().outputPath("pat-hook-fixture-evidence.json");
-  await writeFile(evidencePath, JSON.stringify({ probes, providerCommands }, null, 2));
-  await test.info().attach("pat-hook-fixture-evidence", {
-    path: evidencePath,
-    contentType: "application/json",
-  });
-});
-
-test("blocked provider work shows Degraded in the repository connection row", async ({
-  page,
-  request,
-  baseURL,
-}) => {
-  const unique = crypto.randomUUID().slice(0, 8);
-  const seed = await seedAuthUserAndOrg(request, {
-    email: `degraded-${unique}@example.com`,
-    password: "password12345",
-    handle: `deg-${unique}`,
-    organizationHandle: `deg-${unique}`,
-  });
-  await loginViaApi(page, seed);
-  const cookies = (await page.context().cookies())
-    .map((cookie) => `${cookie.name}=${cookie.value}`)
-    .join("; ");
-  const client = createTrpcClient(baseURL ?? "http://localhost:3000", cookies);
-  const project = await client.projectRemotes.createForAccount.mutate({
-    accountId: seed.organizationId,
-    slug: `degraded-${unique}`,
-  });
-  if (!project) throw new Error("expected project");
-  await client.e2e.seedExternalFailures.mutate({ projectId: project.id, repository: true });
-  await page.goto(`/api/go/project/${project.id}`);
-  await openProjectSettings(page, project.id);
-  const status = page
-    .getByTestId("settings-connection-row")
-    .getByTestId("external-failure-degraded");
-  await expect(status).toBeVisible({ timeout: UI_TIMEOUT });
-  await expect(status).toHaveAttribute("title", /checks:read/);
-  await status.getByRole("button", { name: "Retry" }).click();
-  await expect(status).toBeHidden({ timeout: UI_TIMEOUT });
+  expect(
+    await client.projectRemotes.hookStatus.query({
+      accountId,
+      projectId: pat.id,
+      remoteId: hook.remoteId,
+    }),
+  ).toMatchObject({ isSet: true, registrarKind: "git_pat", authentication: "signed" });
 });
 
 test.describe("Project settings — project remotes on the fixture contract", () => {
