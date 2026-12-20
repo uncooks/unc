@@ -810,6 +810,10 @@ fn provider_success(op: &unc_runtime::types::ProviderOperation) -> Value {
         ValidateCredentials { .. } => json!({"login":"octocat","email":null}),
         VerifyGitPatRepository { .. } => unreachable!("built by verification_provider_cases"),
         CheckBranch { .. } => json!({"exists":true}),
+        CheckStartBranch { .. } => json!({
+            "signing":{"ok":true,"value":{"requiresSignedCommits":false}},
+            "existence":{"ok":true,"value":{"exists":true}},
+        }),
         PushBranch { .. } => json!({"branchName":"feature","tipSha":"a".repeat(40)}),
         FindWebhookRegistration { .. } => json!({"id":"17"}),
         RegisterWebhook { .. } => json!({"id":"17","signed":true,"pendingActivation":true}),
@@ -927,6 +931,38 @@ fn verification_provider_cases() -> impl Iterator<Item = Value> {
         ));
         json!({"name":name,"message":message,"acks":acks})
     })
+}
+
+fn start_branch_provider_case() -> Value {
+    use unc_runtime::{
+        types::{ProviderOperation, StartBranchCredentialMode},
+        wire::CommandAckMessage,
+    };
+    let id = "01ARZ3NDEKTSV4RRFFQ69G5FAV:provider-checkStartBranch";
+    let op = ProviderOperation::CheckStartBranch {
+        expected_repository_id: "17".into(),
+        branch: "release/next".into(),
+        credential_mode: Some(StartBranchCredentialMode::Split),
+    };
+    let message = command_message(
+        id,
+        json!({
+            "type":"ProviderOp","authScheme":"github_token","provider":"github",
+            "repoUrl":"https://github.com/owner/repo","token":sealed("git-token"),
+            "existenceToken":sealed("git-token"),"deadlineMs":120000,"op":op,
+        }),
+    );
+    let results = [
+        json!({"ok":true,"value":provider_success(&op)}),
+        json!({"ok":true,"value":{
+            "signing":{"ok":true,"value":{"requiresSignedCommits":true,"credentialRejected":true}},
+            "existence":{"ok":false,"error":{"class":"forbidden","httpStatus":403,
+                "message":"Provider request failed","publicCode":"permission_denied"}},
+        }}),
+        json!({"ok":false,"error":{"class":"invalid","message":"invalid Start branch name"}}),
+    ];
+    let acks = results.map(|result| CommandAckMessage::accepted_with_result(id.into(), result));
+    json!({"name":"provider-checkStartBranch","message":message,"acks":acks})
 }
 
 fn secret_operations() -> Value {
@@ -1130,6 +1166,9 @@ fn secret_operations() -> Value {
             ));
         }
         cases.push(json!({"name":format!("provider-{name}"),"message":message,"acks":acks}));
+        if matches!(op, ProviderOperation::CheckBranch { .. }) {
+            cases.push(start_branch_provider_case());
+        }
     }
     cases.extend(verification_provider_cases());
     for ssh in [false, true] {
