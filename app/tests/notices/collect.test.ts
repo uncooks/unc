@@ -6,7 +6,7 @@ import {
   seedFakeIntegration,
   uninstallFakeCoverage,
 } from "../helpers/fake-coverage";
-import { provisionTestAccountKeys, seedProjectGitToken } from "../helpers/secrets";
+import { provisionTestAccountKeys, seedProjectGitToken, seedTestGitPat } from "../helpers/secrets";
 /**
  * `collectNotices` — the whole server-side surface of the global-notice system.
  * SSR, the socket publisher and the `/ws/user` connect frame all go through it,
@@ -15,10 +15,18 @@ import { provisionTestAccountKeys, seedProjectGitToken } from "../helpers/secret
  * Mute state is resolved HERE and never crosses the wire; the client shows what
  * it is handed. The two suppression cases below are what keep that true.
  */
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterEach, describe, expect, it } from "vitest";
 import { getAuth } from "@/server/auth/auth";
-import { members, noticeDismissals, projectMembers, projects, users } from "@/server/db/schema";
+import {
+  accountIntegrations,
+  members,
+  noticeDismissals,
+  projectMembers,
+  projects,
+  users,
+} from "@/server/db/schema";
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { collectNotices } from "@/server/notices/collect";
 import {
   clearInstanceNotice,
@@ -358,24 +366,33 @@ describe("collectNotices — duplicateGitEmail", () => {
  * who have done nothing wrong.
  */
 describe("collectNotices — missingGitIdentity", () => {
+  async function setTokenOwner(db: AppDb, integrationId: string, email: string | null) {
+    await db
+      .update(accountIntegrations)
+      .set({
+        config: sql`jsonb_set(config, '{owner}', ${JSON.stringify({ login: "bot", email })}::jsonb)`,
+      })
+      .where(eq(accountIntegrations.id, integrationId));
+  }
+
   async function seedProject(
     db: AppDb,
     accountId: string,
     opts: { slug: string; tokenEmail: string | null },
-  ): Promise<string> {
+  ) {
     const id = crypto.randomUUID();
-    await db.insert(projects).values({
-      id,
+    await db.insert(projects).values({ id, accountId, slug: opts.slug });
+    const repository = { repoUrl: "https://github.com/acme/app", forgeRepoId: "123" };
+    await attachFixtureRepository(db, { accountId, projectId: id }, repository);
+    const integrationId = await seedTestGitPat(db, {
       accountId,
-      slug: opts.slug,
-      repoUrl: "https://github.com/acme/app",
-      defaultBranch: "main",
       gitProvider: "github",
-      gitTokenEmail: opts.tokenEmail,
+      origin: "https://github.com",
+      projectIds: [id],
+      repositories: [{ ...repository, repoUrlKey: "github.com/acme/app" }],
     });
-    await provisionTestAccountKeys(db, accountId);
-    await seedProjectGitToken(db, { accountId: accountId, projectId: id, plaintext: "tok" });
-    return id;
+    await setTokenOwner(db, integrationId, opts.tokenEmail);
+    return { projectId: id, integrationId };
   }
 
   async function seedAccountWithTwo(db: AppDb) {
@@ -468,11 +485,11 @@ describe("collectNotices — missingGitIdentity", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { organizationId: accountId, userId } = await seedAccountWithTwo(db);
-      const first = await seedProject(db, accountId, {
+      const { projectId: first } = await seedProject(db, accountId, {
         slug: "first",
         tokenEmail: "bot@example.com",
       });
-      const second = await seedProject(db, accountId, {
+      const { projectId: second } = await seedProject(db, accountId, {
         slug: "second",
         tokenEmail: "bot@example.com",
       });
@@ -504,7 +521,7 @@ describe("collectNotices — missingGitIdentity", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const { organizationId, userId } = await seedAccountWithTwo(db);
-      const projectId = await seedProject(db, organizationId, {
+      const { integrationId } = await seedProject(db, organizationId, {
         slug: "app",
         tokenEmail: "ci-bot@example.com",
       });
@@ -519,10 +536,7 @@ describe("collectNotices — missingGitIdentity", () => {
       });
       expect(await collectNotices({ db, userId, accountId: organizationId, now })).toEqual([]);
 
-      await db
-        .update(projects)
-        .set({ gitTokenEmail: "other-bot@example.com" })
-        .where(eq(projects.id, projectId));
+      await setTokenOwner(db, integrationId, "other-bot@example.com");
 
       const again = await collectNotices({ db, userId, accountId: organizationId, now });
       expect(again).toHaveLength(1);

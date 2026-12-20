@@ -24,7 +24,6 @@ import { z } from "zod";
 import {
   defineDispatchPolicy,
   executeDispatchPolicy,
-  type DispatchPolicy,
   type RuntimeOwnerCheck,
 } from "@/server/runtime/dispatch-policy";
 import { registerRuntimePolicyError } from "@/server/replica/runtime-policy-errors";
@@ -53,7 +52,7 @@ import type {
 
 import { and, eq } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import { agents, projects, tasks } from "@/server/db/schema";
+import { agents, tasks } from "@/server/db/schema";
 import {
   executionGitRepository,
   sameVerifiedGitRepository,
@@ -337,7 +336,6 @@ export async function sendRepoRuntimeCommand(
             options.coverageFence,
             options.userCredential,
             options.lockOwners,
-            options.lockOwners?.policy,
             repositoryAccess,
             pinnedAccess,
             dispatch,
@@ -465,7 +463,6 @@ const repoDispatchPolicy = defineDispatchPolicy(
       owners
         ? (tx) => executeDispatchPolicy({ db, authority, writer: tx }, owners).then(() => undefined)
         : undefined,
-      owners,
       repositoryAccess,
       pinnedAccess,
       dispatch,
@@ -483,7 +480,6 @@ async function runRepoRuntimeDispatchFence(
   coverageFence: RepoRuntimeDispatchOptions["coverageFence"],
   userCredential: RepoRuntimeDispatchOptions["userCredential"],
   lockOwners: RepoRuntimeDispatchOptions["lockOwners"],
-  ownerPolicy: DispatchPolicy | undefined,
   repositoryAccess: RepoAccess | undefined,
   pinnedAccess: PinnedAccess | undefined,
   dispatch: () => void,

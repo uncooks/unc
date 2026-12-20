@@ -1,24 +1,14 @@
-import { resolveCommitEmail } from "@/server/engine/git-identity";
 import { effectiveGitRepoUrl, sameRepositoryUrl } from "@/server/git/repo-url";
-import type { GitConfigInput } from "@/server/runtime/commands";
-import { eq, getColumns, sql } from "drizzle-orm";
+import { getColumns, sql } from "drizzle-orm";
 import { projects, type GitProvider } from "@/server/db/schema";
-import type { AppDbOrTx } from "@/server/runtime/session-authority";
-import { resolveGitCredential, type GitActor } from "@/server/git/credentials";
 import {
   canonicalVerifiedForgeOrigin,
   verifiedRepositoryOwnerSchema,
   type VerifiedRepositoryOwner,
 } from "@/server/git/verified-repository-owner";
 import { SECRET_NAMES, secretExistsSql } from "@/server/kbs/secrets-store";
-import type { ConnectionProblem } from "@/lib/connection-label";
-import { RepoNotReadyError } from "@/server/git/repo-not-ready";
 export { isRepoNotReadyError, RepoNotReadyError } from "@/server/git/repo-not-ready";
-import {
-  connectionReadySql,
-  effectiveForgeRepoIdSql,
-  resolveProjectConnections,
-} from "@/server/git/connection";
+import { connectionReadySql, effectiveForgeRepoIdSql } from "@/server/git/connection";
 
 /**
  * Project metadata with PAT presence and connection readiness computed by the
@@ -81,13 +71,6 @@ export function gitOwnersMatch(
     left.forgeOrigin === right.forgeOrigin &&
     left.repositoryId === right.repositoryId
   );
-}
-
-/** Prompt hint only: a ready connection on a repository with a known forge id; tools recheck authority. */
-export function isForgeBrowsable(
-  project: Pick<RepoProject, "connectionReady" | "effectiveForgeRepoId">,
-) {
-  return project.connectionReady && Boolean(project.effectiveForgeRepoId?.trim());
 }
 
 type ProjectRepositoryIdentity = Pick<RepoProject, "repoUrl" | "gitProvider" | "forgeRepoId">;
@@ -162,67 +145,12 @@ export function hasRepo(
   return Boolean(project.repoUrl && project.defaultBranch && project.gitProvider);
 }
 
-/** The implicit deliverable for task-creation surfaces that do not expose one. */
-export function defaultTaskDeliverable(project: MaybeRepoProject): TaskDeliverable {
-  return hasRepo(project) ? "code" : "answer";
-}
-
 /** Whether a project can host the requested task deliverable now. */
 export function supportsTaskDeliverable(
   project: Omit<MaybeRepoProject, "hasGitToken">,
   deliverable: TaskDeliverable,
 ): boolean {
   return deliverable === "answer" || (hasRepo(project) && project.connectionReady);
-}
-
-/** The blocking connection problems of one project, read through the readiness policy. */
-export async function loadProjectConnectionProblems(
-  db: AppDbOrTx,
-  projectId: string,
-): Promise<ConnectionProblem[]> {
-  const [row] = await db
-    .select(projectRepoSelection())
-    .from(projects)
-    .where(eq(projects.id, projectId))
-    .limit(1);
-  if (!row) return [];
-  const [connection] = await resolveProjectConnections(db, [row]);
-  return connection?.problems ?? [];
-}
-
-/**
- * The refusal for a code deliverable on a repository project whose connection
- * is not ready, or null. Creation surfaces throw it so the caller sees the
- * problem copy instead of a "needs a repository" message.
- */
-export async function codeDeliverableNotReady(
-  db: AppDbOrTx,
-  project: Omit<MaybeRepoProject, "hasGitToken"> & { id: string },
-  deliverable: TaskDeliverable,
-): Promise<RepoNotReadyError | null> {
-  if (deliverable !== "code" || !hasRepo(project) || project.connectionReady) return null;
-  return new RepoNotReadyError(
-    project.slug ?? project.id,
-    await loadProjectConnectionProblems(db, project.id),
-  );
-}
-
-/**
- * Require repository metadata and a ready connection. Throws
- * `RepoRequiredError` for a repo-less project and `RepoNotReadyError` with the
- * blocking problems for a repository project without a usable connection.
- */
-export async function requireReadyRepo(
-  db: AppDbOrTx,
-  project: MaybeRepoProject & { id: string },
-): Promise<RepoConfig> {
-  const repo = requireRepo(project);
-  if (!project.connectionReady)
-    throw new RepoNotReadyError(
-      project.slug ?? project.id,
-      await loadProjectConnectionProblems(db, project.id),
-    );
-  return repo;
 }
 
 /**
@@ -240,49 +168,4 @@ export function requireRepo(
     throw new RepoRequiredError(project.slug ?? project.id ?? "(unknown)");
   }
   return { repoUrl, defaultBranch, gitProvider };
-}
-
-/**
- * Build the `gitConfig` payload for a `SpawnAgent`, or `null` for a repo-less
- * project.
- *
- * **`gitConfig: null` is the whole signal** the runtime has for "this agent gets
- * a scratch workspace, no clone, no git". Every spawn site builds its
- * config here so a repo-less agent always receives its own scratch workspace
- * rather than sharing a working directory.
- *
- * `worktree` is a callback rather than a value because it is derived from the
- * repo (`parentBranch` comes from `defaultBranch`/`baseBranch`): with no repo
- * there is no branch to name, so it must not be computed at all.
- */
-export async function buildSpawnGitConfig(
-  db: AppDbOrTx,
-  project: MaybeRepoProject & { id: string },
-  args: {
-    worktree: (repo: RepoConfig) => GitConfigInput["worktree"];
-    /** Task creator (or session user for a manager) — git commit attribution. */
-    user: { id: string; name: string; email: string; gitEmail: string | null } | undefined;
-    /** The agent's wire name, appended to the committer name as `[@name]`. */
-    wireName: string;
-    actor?: GitActor;
-  },
-): Promise<GitConfigInput | null> {
-  if (!hasRepo(project)) return null;
-  const repo = await requireReadyRepo(db, project);
-  const credential = await resolveGitCredential(db, {
-    projectId: project.id,
-    op: "fetch",
-    actor: args.actor ?? null,
-  });
-  return {
-    repoUrl: repo.repoUrl,
-    gitToken: credential.envelope,
-    authScheme: credential.authScheme,
-    coverageFence: credential.coverageFence,
-    worktree: args.worktree(repo),
-    userName: args.user ? `${args.user.name} [@${args.wireName}]` : undefined,
-    userEmail: args.user
-      ? await resolveCommitEmail(db, { user: args.user, projectId: project.id })
-      : undefined,
-  };
 }

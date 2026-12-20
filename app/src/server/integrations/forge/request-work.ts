@@ -597,7 +597,14 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
         artifact &&
         (state === "checking" || state === "conflict" || state === "mergeable")
       ) {
-        const [p] = await tx.select().from(projects).where(eq(projects.id, r.projectId));
+        const [p] = await tx
+          .select({
+            id: projects.id,
+            accountId: projects.accountId,
+            nudgeOnMergeConflict: projects.nudgeOnMergeConflict,
+          })
+          .from(projects)
+          .where(eq(projects.id, r.projectId));
         if (!p) throw new CoverageChangedError();
         const original = owner.prs.find((a) => a.id === artifact.id);
         if (
@@ -613,9 +620,6 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
               repoUrl: source.repoUrl,
               gitProvider: source.provider,
               forgeRepoId: r.repoId,
-              hasGitToken: false,
-              connectionReady: true,
-              effectiveForgeRepoId: r.repoId,
             },
             artifact,
             state,
@@ -655,20 +659,16 @@ export async function pollRequest(db: AppDb, id: string, scheduled = false) {
         const publish = await lockPinnedCiProjection(tx, [
           { ...source, accountId: owner.pin.accountId, headSha: r.sha },
         ]);
-        await mergeCiHeadDemand(
-          tx,
-          {
-            authority: ciReaderAuthority(owner.pin),
-            sha: r.sha,
-            projectIds: [r.projectId],
-            prNumber: r.number,
-            requestId: r.requestId,
-            pendingAttempt: current.owner.attempt?.link,
-            settled: true,
-            observation: true,
-          },
-          "pinned",
-        );
+        await mergeCiHeadDemand(tx, {
+          authority: ciReaderAuthority(owner.pin),
+          sha: r.sha,
+          projectIds: [r.projectId],
+          prNumber: r.number,
+          requestId: r.requestId,
+          pendingAttempt: current.owner.attempt?.link,
+          settled: true,
+          observation: true,
+        });
         await publish();
       }
       await armTaskDueWork(tx, r.taskId);

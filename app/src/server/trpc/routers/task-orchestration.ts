@@ -2537,7 +2537,7 @@ export const taskOrchestrationRouter = router({
         .strict(),
     )
     .mutation(async ({ ctx, input }) => {
-      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      await getMetadataProject(ctx.db, ctx.session.user.id, input.projectId);
       const [task] = await ctx.db
         .select()
         .from(tasks)
@@ -2566,7 +2566,6 @@ export const taskOrchestrationRouter = router({
           actorUserId: ctx.session.user.id,
           taskId: input.id,
           projectId: input.projectId,
-          repoUrl: null,
           commandId: input.commandId,
           ingress: "browser",
           actionOwner: { ownerKind: "task", ownerId: null },

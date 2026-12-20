@@ -26,6 +26,8 @@ import {
 } from "@/server/git/remote-hook-contracts";
 import { recoverRemoteHookDeliveries, remoteHookDelivery } from "@/server/git/remote-hook-delivery";
 import { receiveRemoteWebhook } from "@/server/git/remote-webhook-receiver";
+import { createForgeRepositoryAuthority } from "@/server/integrations/forge/authority";
+import { prepareLoopCreation } from "@/server/integrations/routing/metadata-authority";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
 
 const site = "https://unc.example";
@@ -448,6 +450,76 @@ it("serves one native installation receipt without rebinding a retry after a gra
       .select({ scope: webhookDeliveries.scope, status: webhookDeliveries.status })
       .from(webhookDeliveries),
   ).toEqual([{ scope: "installation", status: "done" }]);
+});
+
+it("prepares Forge loop metadata for the chosen repository, not the connection's default", async () => {
+  stubFakeGithubAppEnv(vi.stubEnv);
+  resetServerEnvCache();
+  await seedNative();
+  await db
+    .update(projectGitRemotes)
+    .set({ isDefault: true })
+    .where(eq(projectGitRemotes.id, "selected"));
+  const authority = createForgeRepositoryAuthority("github");
+  const config = {
+    via: "installation",
+    integrationId: "github-installation",
+    repository: { host: "github.com", id: "71" },
+  };
+  const draft = {
+    projectId: owner.projectId,
+    name: "Sibling follow-up",
+    action: "follow_up" as const,
+    trigger: {
+      provider: "github",
+      eventTypes: ["github.comment.created"],
+      authorityConfig: config,
+    },
+    config: { ownerResolver: "pr_owner", messages: {} },
+  };
+  const check = {
+    ...owner,
+    provider: "github",
+    subscriptionId: randomUUID(),
+    config,
+    stage: "publish" as const,
+    placeholderContext: {
+      event: { type: "object" as const },
+      payload: { type: "object" as const },
+    },
+  };
+  await db.transaction(async (tx) => {
+    await expect(authority.validateSubscriptionConfig(tx, check)).resolves.toEqual({
+      refused: "connection_unbound",
+    });
+    const options = await authority.listConnections?.(tx, owner);
+    expect(options).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ authorityConfig: config }),
+        expect.objectContaining({
+          authorityConfig: { ...config, repository: { host: "github.com", id: "70" } },
+        }),
+      ]),
+    );
+    expect(
+      await authority.listConnections?.(tx, { ...owner, projectId: "ungranted-project" }),
+    ).toEqual([]);
+    await prepareLoopCreation(tx, draft);
+    await expect(authority.validateSubscriptionConfig(tx, check)).resolves.toMatchObject({
+      ok: true,
+      normalized: config,
+    });
+    await expect(
+      authority.validateSubscriptionConfig(tx, {
+        ...check,
+        config: { ...config, repository: { ...config.repository, id: "70" } },
+      }),
+    ).resolves.toEqual({ refused: "repository_identity_mismatch" });
+  });
+  await db.delete(accountIntegrationProjects);
+  await expect(db.transaction((tx) => prepareLoopCreation(tx, draft))).rejects.toThrow(
+    "Forge connection is no longer available for this repository",
+  );
 });
 
 describe("verified GitHub installation adapter", () => {

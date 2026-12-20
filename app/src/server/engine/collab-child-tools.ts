@@ -483,14 +483,9 @@ export async function mcpCancelCollabChild(
   const target = await resolveCollabChildTarget(db, session, input.task_id, true);
   const state = await readTaskLifecycleState(db, target.child.id);
   if (state?.phase === "closed" && state.outcome === "error") {
-    const [project] = await db
-      .select()
-      .from(projects)
-      .where(eq(projects.id, target.child.projectId));
     const result = await archiveFailedTaskClosure(db, {
       taskId: target.child.id,
       projectId: target.child.projectId,
-      repoUrl: null,
       commandId: identity.commandId,
       ingress: "mcp_agent",
       actionOwner: { ownerKind: "task", ownerId: null },
@@ -1673,7 +1668,10 @@ export async function mcpUpdateCollabChild(
   const child =
     prefix?.prepared.child ??
     (await resolveDirectChild(db, session, input.task_id, { discoveryOnly: true }));
-  const [project] = await db.select().from(projects).where(eq(projects.id, child.projectId));
+  const [project] = await db
+    .select({ id: projects.id })
+    .from(projects)
+    .where(eq(projects.id, child.projectId));
   if (!project) throw new McpToolError("project unavailable");
   if (
     input.branch !== undefined &&

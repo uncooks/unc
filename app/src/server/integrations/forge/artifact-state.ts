@@ -8,7 +8,6 @@ import {
   ValidationCancellationConflictError,
 } from "@/server/engine/validation-cancellation-errors";
 import { requestPendingInputDrain, deliverOrQueueToAgent } from "@/server/engine/delivery";
-import { armPrReconcile } from "@/server/engine/pr-reconcile";
 import { armMergeabilityProbe } from "@/server/engine/mergeability-probe";
 import {
   hasPriorMergeabilityChecking,
@@ -24,14 +23,13 @@ import {
   ciCheckKey,
   readCiRun,
   withCiRunUpdate,
-  type CiJobUpdate,
   type CiRunUpdate,
 } from "@/lib/ci-status";
 import { isJsonObject } from "@/lib/json-value";
 import { getDb, type AppDb } from "@/server/db/client";
 import type { ArtifactRefData } from "@/server/db/json-types";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
-import { agents, artifacts, events, projects, tasks } from "@/server/db/schema";
+import { agents, artifacts, events, tasks } from "@/server/db/schema";
 import { getCoordinatorAgentForTask } from "@/server/engine/coordinator";
 import {
   insertTaskEventRow,
@@ -45,9 +43,11 @@ import {
   withPrArtifactRepository,
   type VerifiedPrIdentity,
 } from "@/server/engine/pr-artifact-repository";
-import { projectRepoSelection, type RepoProject } from "@/server/engine/repo";
 import { executionGitRepository } from "@/server/git/verified-repository-owner";
-import { sendTaskFetchRepo } from "@/server/engine/repo-fetch";
+import { sendPinnedTaskFetchRepo } from "@/server/engine/repo-fetch";
+import { readTaskExecutionRepository } from "@/server/git/task-repository";
+import { prepareExecutionFetchCredential } from "@/server/git/remote-credentials";
+import { lockProjectCoverage, lockRemoteFenceTarget } from "@/server/git/remote-connection";
 import { RepoRuntimeTargetError, resolveRepoRuntimeTarget } from "@/server/engine/repo-runtime";
 import {
   requestChangesForProviderSignal,
@@ -55,9 +55,8 @@ import {
 } from "@/server/engine/results/provider-signal-review";
 import { readTaskLifecycleState } from "@/server/engine/task-lifecycle-state";
 import { productionTaskEntityMutationBoundary } from "@/server/engine/user-signals";
-import { resolveGitCredential } from "@/server/git/credentials";
 import {
-  projectForgeSource,
+  frozenForgeSource,
   sameForgeSource,
   type ForgeSource,
 } from "@/server/git/source-authority";
@@ -65,11 +64,6 @@ import {
   emptyWebhookCoreResult,
   type WebhookCoreResult,
 } from "@/server/integrations/forge/state-result";
-import {
-  armCiReconcile,
-  armMergeabilityRecheck,
-  clearMergeabilityRecheck,
-} from "@/server/scheduler/due-work-producers";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import {
   armOriginKeyEffects,
@@ -80,44 +74,13 @@ import { hashTaskStatePayload } from "@/server/task-state/payload-hash";
 import { mutateTaskPresentationInTransaction } from "@/server/task-state/presentation-mutation";
 import { serializeProjectionMutationInput } from "@/server/task-state/transition-input";
 import type { Tx } from "@/server/task-state/tx";
-import { and, desc, eq, gt, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, gt, sql } from "drizzle-orm";
 import { ulid } from "ulid";
 
-type ProjectRow = RepoProject;
+type ProjectRow = typeof projects.$inferSelect;
 
 type ArtifactRow = typeof artifacts.$inferSelect;
 
-/** The project's PR artifact for `prNumber`, if the PR is known. */
-async function findProjectPrArtifact(
-  db: AppDb | Tx,
-  project: ProjectRow,
-  prNumber: number | undefined,
-): Promise<ArtifactRow | undefined> {
-  if (prNumber == null) return undefined;
-  const projectTaskIds = db
-    .select({ id: tasks.id })
-    .from(tasks)
-    .where(eq(tasks.projectId, project.id));
-  const candidates = await db
-    .select()
-    .from(artifacts)
-    .where(
-      and(
-        eq(artifacts.type, "pr"),
-        eq(artifacts.prNumber, prNumber),
-        inArray(artifacts.taskId, projectTaskIds),
-      ),
-    );
-  const source = await projectForgeSource(db, project);
-  return source
-    ? candidates.find((artifact) => authorizesPrArtifactRepository(artifact, source))
-    : undefined;
-}
-
-/**
- * The sha supersede guard: a PR artifact takes a check event when either side
- * has no head sha or both name the same head.
- */
 function prArtifactRecordsHead(refData: ArtifactRefData, headSha: string | undefined): boolean {
   const currentHead = refData.headSha;
   return headSha === undefined || currentHead === undefined || currentHead === headSha;
@@ -130,90 +93,6 @@ function prArtifactRecordsHead(refData: ArtifactRefData, headSha: string | undef
  * `ci_*` keys onto the PR artifact when it designates that head, so a push
  * pipeline that starts before the PR exists still gates review readiness.
  */
-async function findBranchHeadArtifact(
-  db: AppDb | Tx,
-  project: ProjectRow,
-  payload: { branchRef?: string; headSha?: string },
-): Promise<ArtifactRow | undefined> {
-  if (!payload.branchRef || !payload.headSha) return undefined;
-  const rows = await db
-    .select({ artifact: artifacts })
-    .from(artifacts)
-    .innerJoin(tasks, eq(tasks.id, artifacts.taskId))
-    .where(
-      and(
-        eq(tasks.projectId, project.id),
-        eq(artifacts.type, "branch-pushed"),
-        eq(artifacts.title, payload.branchRef),
-        sql`lower(${artifacts.refData}->>'sha') = ${payload.headSha.toLowerCase()}`,
-      ),
-    )
-    .orderBy(desc(artifacts.createdAt), desc(artifacts.id));
-  const source = await projectForgeSource(db, project);
-  return source
-    ? rows.find(({ artifact }) => authorizesPrArtifactRepository(artifact, source))?.artifact
-    : undefined;
-}
-
-/**
- * The PR number of a pushed branch, for push-triggered pipelines that carry no
- * merge request: branch-pushed artifact → its task → the task's PR, preferring
- * the PR whose `headBranch` matches (stored in refData by push.ts) and falling
- * back to the most recently created PR for artifacts without that field.
- */
-async function prNumberForBranch(
-  db: AppDb | Tx,
-  project: ProjectRow,
-  branchRef: string,
-): Promise<number | undefined> {
-  const branchArt = await db
-    .select({ artifact: artifacts })
-    .from(artifacts)
-    .innerJoin(tasks, eq(tasks.id, artifacts.taskId))
-    .where(
-      and(
-        eq(tasks.projectId, project.id),
-        eq(artifacts.type, "branch-pushed"),
-        eq(artifacts.title, branchRef),
-      ),
-    );
-  const source = await projectForgeSource(db, project);
-  const branch = source
-    ? branchArt.find(({ artifact }) => authorizesPrArtifactRepository(artifact, source))?.artifact
-    : undefined;
-  if (!branch) return undefined;
-  const prArt = await db
-    .select()
-    .from(artifacts)
-    .where(and(eq(artifacts.taskId, branch.taskId), eq(artifacts.type, "pr")))
-    .orderBy(
-      sql`CASE WHEN ${artifacts.refData}->>'headBranch' = ${branchRef} THEN 0 ELSE 1 END`,
-      desc(artifacts.createdAt),
-    );
-  return source
-    ? (prArt.find((artifact) => authorizesPrArtifactRepository(artifact, source))?.prNumber ??
-        undefined)
-    : undefined;
-}
-
-/**
- * The artifact a check event writes: the PR artifact when it records the
- * event's head, else the head's `branch-pushed` artifact.
- */
-async function resolveCheckTarget(
-  db: AppDb | Tx,
-  project: ProjectRow,
-  prNumber: number | undefined,
-  payload: { branchRef?: string; headSha?: string },
-): Promise<{ artifact: ArtifactRow; isPr: boolean } | undefined> {
-  const pr = await findProjectPrArtifact(db, project, prNumber);
-  if (pr && prArtifactRecordsHead(pr.refData, payload.headSha)) {
-    return { artifact: pr, isPr: true };
-  }
-  const branch = await findBranchHeadArtifact(db, project, payload);
-  return branch ? { artifact: branch, isPr: false } : undefined;
-}
-
 export interface CheckStartedPayload {
   statusRevision?: number;
   prNumber?: number;
@@ -288,29 +167,6 @@ export interface CheckClearedPayload {
  * Hook needs no head of its own: a merged-results job's `sha` is the merge
  * commit, never the source head.
  */
-async function findCiRunArtifactByPipelineId(
-  db: AppDb | Tx,
-  project: ProjectRow,
-  pipelineId: number,
-): Promise<ArtifactRow | undefined> {
-  const rows = await db
-    .select({ artifact: artifacts })
-    .from(artifacts)
-    .innerJoin(tasks, eq(tasks.id, artifacts.taskId))
-    .where(
-      and(
-        eq(tasks.projectId, project.id),
-        inArray(artifacts.type, ["pr", "branch-pushed"]),
-        sql`${artifacts.refData}->'ciRun'->>'pipelineId' = ${String(pipelineId)}`,
-      ),
-    )
-    .orderBy(desc(artifacts.createdAt), desc(artifacts.id));
-  const source = await projectForgeSource(db, project);
-  return source
-    ? rows.find(({ artifact }) => authorizesPrArtifactRepository(artifact, source))?.artifact
-    : undefined;
-}
-
 export interface MergeConflictEventPayload {
   headSha?: string | null;
   evidence?: "provider" | "refusal" | "git";
@@ -408,16 +264,24 @@ async function applyMergeConflictInTransaction(
 /** Task locks precede the artifact claim fence and every presentation write. */
 export async function publishMergeConflictNotice(
   db: AppDb,
-  project: ProjectRow,
+  project: Pick<ProjectRow, "id" | "accountId" | "nudgeOnMergeConflict">,
   payload: MergeConflictEventPayload,
   notice: MergeConflictNotice,
   options: { retryErrors?: boolean; checkpoint?: (tx: Tx) => Promise<void> } = {},
 ): Promise<void> {
   const { prNumber, targetBranch } = payload;
   const { task, coordinator, artifact, event: insertedEvent } = notice;
+  const selected = await readTaskExecutionRepository(db, task);
+  if (selected.kind !== "pinned") return;
+  const source = {
+    provider: selected.verifiedOwner.provider,
+    forgeRepoId: selected.verifiedOwner.repositoryId,
+    host: new URL(selected.repoUrl).host,
+    repoUrl: selected.repoUrl,
+  };
   if (
     !payload.repository ||
-    !sameForgeSource(payload.repository, await projectForgeSource(db, project)) ||
+    !sameForgeSource(payload.repository, source) ||
     !authorizesPrArtifactRepository(artifact, payload.repository)
   )
     return;
@@ -435,15 +299,11 @@ export async function publishMergeConflictNotice(
           "unavailable",
           "Repository execution identity unavailable",
         );
-      const credential = await resolveGitCredential(db, {
-        projectId: project.id,
-        op: "fetch",
-        actor: null,
-      });
-      await sendTaskFetchRepo(
+      const credential = await prepareExecutionFetchCredential(db, selected);
+      await sendPinnedTaskFetchRepo(
         db,
         resolution.target,
-        { agentId: String(coordinator.id), repository, credential },
+        { agentId: String(coordinator.id), selected, repository, credential },
         // The durable notice handler propagates a certified refusal to the dispatcher.
         options.retryErrors ? { nonWaiting: true } : {},
       );
@@ -470,8 +330,7 @@ export async function publishMergeConflictNotice(
     }
   }
 
-  const ref =
-    project.gitProvider === "gitlab" ? `MR !${String(prNumber)}` : `PR #${String(prNumber)}`;
+  const ref = source.provider === "gitlab" ? `MR !${String(prNumber)}` : `PR #${String(prNumber)}`;
   const msg = formatMergeConflictMessage(ref, targetBranch, { goal: task.kind === "goal" });
 
   // A conflict on the reviewed head is the system's change request; any
@@ -500,22 +359,23 @@ export async function publishMergeConflictNotice(
     try {
       const queued = await db.transaction(async (tx) => {
         assertAccountNotDeleting(await lockAccountDeletionAuthority(tx, project.accountId));
-        const [currentProject] = await tx
-          .select(projectRepoSelection())
-          .from(projects)
-          .where(eq(projects.id, project.id))
-          .for("no key update");
-        if (
-          !currentProject ||
-          !sameForgeSource(review.repository, await projectForgeSource(tx, currentProject))
-        )
-          return null;
+        await lockProjectCoverage(tx, project.accountId, [project.id]);
+        await lockRemoteFenceTarget(tx, selected.ref);
         const [owner] = await tx
-          .select({ id: tasks.id })
+          .select()
           .from(tasks)
           .where(and(eq(tasks.id, task.id), eq(tasks.projectId, project.id)))
           .for(TASK_ROW_LOCK);
         if (!owner) return null;
+        const current = await readTaskExecutionRepository(tx, owner);
+        if (
+          current.kind !== "pinned" ||
+          current.ref.remoteId !== selected.ref.remoteId ||
+          current.repoUrl !== selected.repoUrl ||
+          current.verifiedOwner.repositoryId !== selected.verifiedOwner.repositoryId ||
+          current.verifiedOwner.provider !== selected.verifiedOwner.provider
+        )
+          return null;
         if (await resolveProviderSignalAttempt(tx, review))
           throw new ResultReviewPreparationStaleError("Merge conflict now owns a review; retry");
         const notice = await insertPendingAgentInput(
@@ -605,14 +465,7 @@ export async function updateWebhookArtifactInTransaction(
         kind: "recompute_projections",
         ingress: "git_webhook",
         payloadHash: hash,
-        onApplied: async (tx) => {
-          if (!sameMergeabilityEpisode(current.refData, next)) {
-            // The exact successor request owns the adopted head's new episode.
-            if (artifact.adoptedFromHost) await clearMergeabilityRecheck(tx, current.id);
-            else await armMergeabilityRecheck(tx, current.id);
-          }
-          await onApplied?.(tx);
-        },
+        onApplied,
       },
       serializeProjectionMutationInput({
         ownerMutations: [
@@ -709,42 +562,30 @@ export interface ExactCheckTarget {
   source: ForgeSource & { repoUrl: string };
 }
 
-async function checkTarget(
-  tx: Tx,
-  project: ProjectRow | ExactCheckTarget,
+function checkTarget(
+  target: ExactCheckTarget,
   payload: CheckStartedPayload | CheckClearedPayload | CheckCompletedPayload,
 ) {
-  if ("exactArtifact" in project) {
-    const { exactArtifact: artifact, source } = project;
-    if (
-      !authorizesPrArtifactRepository(artifact, source) ||
-      artifact.prNumber !== payload.prNumber ||
-      !prArtifactRecordsHead(artifact.refData, payload.headSha)
-    )
-      return null;
-    return { artifact, source, isPr: true, prNumber: payload.prNumber };
-  }
-  const source = await projectForgeSource(tx, project);
-  if (!source) return null;
-  const prNumber =
-    payload.prNumber ??
-    (payload.branchRef ? await prNumberForBranch(tx, project, payload.branchRef) : undefined);
-  const target = await resolveCheckTarget(tx, project, prNumber, payload);
-  return target ? { ...target, prNumber, source } : null;
+  const { exactArtifact: artifact, source } = target;
+  if (
+    !payload.prNumber ||
+    !payload.headSha ||
+    !authorizesPrArtifactRepository(artifact, source) ||
+    artifact.prNumber !== payload.prNumber ||
+    !prArtifactRecordsHead(artifact.refData, payload.headSha)
+  )
+    return null;
+  return { artifact, source, prNumber: payload.prNumber };
 }
 
 /** Retire only gates attributable to the outgoing MR run, before writing the new keys. */
 function nextCheckGates(
   current: ArtifactRefData,
-  project: ProjectRow | ExactCheckTarget,
+  project: ExactCheckTarget,
   progress: CiRunUpdate | undefined,
 ) {
   const next = { ...current };
-  if (
-    "exactArtifact" in project &&
-    project.source.provider === "gitlab" &&
-    progress?.pipelineId !== undefined
-  ) {
+  if (project.source.provider === "gitlab" && progress?.pipelineId !== undefined) {
     const run = readCiRun(current);
     if (run?.pipelineId !== undefined && progress.pipelineId > run.pipelineId) {
       for (const job of Object.values(run.jobs)) {
@@ -759,11 +600,11 @@ function nextCheckGates(
 
 export async function handleCheckStartedInTransaction(
   tx: Tx,
-  project: ProjectRow | ExactCheckTarget,
+  project: ExactCheckTarget,
   payload: CheckStartedPayload,
 ): Promise<WebhookCoreResult> {
   const result = emptyWebhookCoreResult();
-  const target = await checkTarget(tx, project, payload);
+  const target = checkTarget(project, payload);
   if (!target || !payload.running.length) return result;
   const applied = await updateWebhookArtifactInTransaction(
     tx,
@@ -772,11 +613,7 @@ export async function handleCheckStartedInTransaction(
     (current) => {
       if (
         !prArtifactRecordsHead(current, payload.headSha) ||
-        !acceptsCiProgress(
-          current,
-          payload.progress,
-          "exactArtifact" in project && target.source.provider === "gitlab",
-        )
+        !acceptsCiProgress(current, payload.progress, target.source.provider === "gitlab")
       )
         return null;
       const next = nextCheckGates(current, project, payload.progress);
@@ -795,11 +632,11 @@ export async function handleCheckStartedInTransaction(
 
 export async function handleCheckClearedInTransaction(
   tx: Tx,
-  project: ProjectRow | ExactCheckTarget,
+  project: ExactCheckTarget,
   payload: CheckClearedPayload,
 ): Promise<WebhookCoreResult> {
   const result = emptyWebhookCoreResult();
-  const target = await checkTarget(tx, project, payload);
+  const target = checkTarget(project, payload);
   if (!target) return result;
   const applied = await updateWebhookArtifactInTransaction(
     tx,
@@ -808,11 +645,7 @@ export async function handleCheckClearedInTransaction(
     (current) => {
       if (
         !prArtifactRecordsHead(current, payload.headSha) ||
-        !acceptsCiProgress(
-          current,
-          payload.progress,
-          "exactArtifact" in project && target.source.provider === "gitlab",
-        )
+        !acceptsCiProgress(current, payload.progress, target.source.provider === "gitlab")
       )
         return null;
       const next = nextCheckGates(current, project, payload.progress);
@@ -829,90 +662,26 @@ export async function handleCheckClearedInTransaction(
   return result;
 }
 
-/** Progress discrepancies request a provider read; check handlers own gate writes. */
-async function updateJobProgressInTransaction(
-  tx: Tx,
-  artifact: ArtifactRow,
-  update: CiRunUpdate,
-  accepts: (current: ArtifactRefData) => boolean,
-  source: ForgeSource,
-): Promise<void> {
-  let reconcileHead: string | null = null;
-  await updateWebhookArtifactInTransaction(
-    tx,
-    artifact,
-    `ci-progress:${hashTaskStatePayload(canonicalCiRunUpdate(update))}`,
-    (current) => {
-      if (!accepts(current) || !acceptsCiProgress(current, update)) return null;
-      const disagrees = update.jobs.some((job) => {
-        const gate = current[ciCheckKey(job.name)];
-        const status = job.status === "queued" ? "running" : job.status;
-        return (gate === "running" || gate === "success" || gate === "failure") && gate !== status;
-      });
-      if (disagrees && artifact.type === "pr" && typeof current.headSha === "string")
-        reconcileHead = current.headSha;
-      return withWebhookCiRunUpdate(current, update);
-    },
-    async (ownerTx) => {
-      if (reconcileHead) await armCiReconcile(ownerTx, artifact.id, reconcileHead);
-    },
-    source,
-  );
-}
-
-export async function handleGithubProgressInTransaction(
-  tx: Tx,
-  project: ProjectRow,
-  payload: { branchRef?: string; headSha?: string; progress: CiRunUpdate },
-): Promise<WebhookCoreResult> {
-  const source = await projectForgeSource(tx, project);
-  if (!source) return emptyWebhookCoreResult();
-  const prNumber = payload.branchRef
-    ? await prNumberForBranch(tx, project, payload.branchRef)
-    : undefined;
-  const target = payload.headSha
-    ? await resolveCheckTarget(tx, project, prNumber, payload)
-    : undefined;
-  if (target)
-    await updateJobProgressInTransaction(
-      tx,
-      target.artifact,
-      payload.progress,
-      (current) => prArtifactRecordsHead(current, payload.headSha),
-      source,
-    );
-  return emptyWebhookCoreResult();
-}
-
-export async function handleGitlabProgressInTransaction(
-  tx: Tx,
-  project: ProjectRow,
-  payload: { pipelineId: number; job: CiJobUpdate },
-): Promise<WebhookCoreResult> {
-  const source = await projectForgeSource(tx, project);
-  if (!source) return emptyWebhookCoreResult();
-  const artifact = await findCiRunArtifactByPipelineId(tx, project, payload.pipelineId);
-  if (artifact)
-    await updateJobProgressInTransaction(
-      tx,
-      artifact,
-      { pipelineId: payload.pipelineId, jobs: [payload.job] },
-      (current) => readCiRun(current)?.pipelineId === payload.pipelineId,
-      source,
-    );
-  return emptyWebhookCoreResult();
-}
-
 export async function applyMergeabilityStatusInTransaction(
   tx: Tx,
-  project: ProjectRow,
+  project: Pick<
+    ProjectRow,
+    "id" | "accountId" | "nudgeOnMergeConflict" | "repoUrl" | "gitProvider" | "forgeRepoId"
+  >,
   initial: ArtifactRow & { adoptedFromHost?: string },
   status: "checking" | "mergeable" | "conflict",
   payload: MergeConflictEventPayload,
   claim?: MergeabilityClaim,
   boundary = productionTaskEntityMutationBoundary(getDb()),
 ): Promise<MergeabilityCoreResult> {
-  const source = await projectForgeSource(tx, project);
+  if (!project.repoUrl || !project.gitProvider)
+    return { ...emptyWebhookCoreResult(), outcome: "skipped" };
+  const identity = frozenForgeSource({
+    repoUrl: project.repoUrl,
+    provider: project.gitProvider,
+    forgeRepoId: project.forgeRepoId,
+  });
+  const source = identity && { ...identity, repoUrl: project.repoUrl };
   if (!source || (payload.repository && !sameForgeSource(payload.repository, source)))
     return { ...emptyWebhookCoreResult(), outcome: "skipped" };
   // Only the pinned request fence supplies a corroborated retained stamp.
@@ -962,7 +731,6 @@ export async function applyMergeabilityStatusInTransaction(
     }
     if (payload.headSha && !sameHead(payload.headSha, artifact.refData.headSha)) {
       // A live reconcile owns adoption of a different remote head.
-      await armPrReconcile(ownerTx, project, { prNumber: payload.prNumber });
       return { value: result, sources: [] };
     }
     let nextEpisode = episode;
@@ -1012,8 +780,6 @@ export async function applyMergeabilityStatusInTransaction(
         );
         nextEpisode = { ...nextEpisode, probeId: probe };
         result.effectIds.push(probe);
-      } else if (!payload.evidence) {
-        await armPrReconcile(ownerTx, project, { prNumber: payload.prNumber });
       }
     }
     if (status !== "checking" && nextEpisode) {
@@ -1096,14 +862,6 @@ export async function applyMergeabilityStatusInTransaction(
             }));
       if (event) result.publications.events.push(event);
     } else if (notice) result.publications.events.push(notice.event);
-    if (!adopted && status === "checking" && (roundStarted || !payload.evidence))
-      await armMergeabilityRecheck(
-        ownerTx,
-        artifact.id,
-        claim?.now,
-        typeof artifact.refData.headSha === "string" ? artifact.refData.headSha : null,
-      );
-    else if (adopted || status !== "checking") await clearMergeabilityRecheck(ownerTx, artifact.id);
     if (notice) {
       const state = await readTaskLifecycleState(ownerTx, artifact.taskId);
       if (!state) throw new Error("Merge conflict task state missing");
@@ -1145,7 +903,7 @@ export async function applyMergeabilityStatusInTransaction(
 
 export async function handleCheckCompletedInTransaction(
   tx: Tx,
-  project: ProjectRow | ExactCheckTarget,
+  project: ExactCheckTarget,
   payload: CheckCompletedPayload,
 ): Promise<WebhookCoreResult> {
   const result = emptyWebhookCoreResult();
@@ -1184,7 +942,7 @@ export async function handleCheckCompletedInTransaction(
     if (current.headSha === undefined && payload.headSha) next.headSha = payload.headSha;
     return withWebhookCiRunUpdate({ ...next, ...mergeObj }, payload.progress);
   };
-  const target = await checkTarget(tx, project, payload);
+  const target = checkTarget(project, payload);
   if (!target) return result;
   const { prNumber, source } = target;
   const { artifact } = target;
@@ -1204,11 +962,7 @@ export async function handleCheckCompletedInTransaction(
     `ci-complete:${commandIdentity}`,
     (current) =>
       prArtifactRecordsHead(current, payload.headSha) &&
-      acceptsCiProgress(
-        current,
-        payload.progress,
-        "exactArtifact" in project && target.source.provider === "gitlab",
-      )
+      acceptsCiProgress(current, payload.progress, target.source.provider === "gitlab")
         ? nextCi(current)
         : null,
     undefined,
@@ -1219,17 +973,9 @@ export async function handleCheckCompletedInTransaction(
     !fresh ||
     !authorizesPrArtifactRepository(fresh, source) ||
     !prArtifactRecordsHead(fresh.refData, payload.headSha) ||
-    !acceptsCiProgress(
-      artifact.refData,
-      payload.progress,
-      "exactArtifact" in project && source.provider === "gitlab",
-    )
+    !acceptsCiProgress(artifact.refData, payload.progress, source.provider === "gitlab")
   )
     return result;
-  // A completion recorded on the head's branch-pushed artifact waits for
-  // Result publication; the settle event, nudges and review notifier run for
-  // a PR artifact only.
-  if (!target.isPr || prNumber == null) return result;
   // GitHub reports one check run per delivery. The head's single settle event
   // comes from the settled commit-check inventory instead (`ci-apply.ts`).
   if (source.provider === "github") {

@@ -13,7 +13,7 @@ import {
 } from "@/server/db/schema";
 import type { Tx } from "@/server/task-state/tx";
 import { resolveAccessibleIntegration } from "../access";
-import { inboxForgeAuthority } from "../forge/sender";
+import { inboxForgeRoutingAuthority } from "../forge/sender";
 import type { InboxOccurrence } from "./registry";
 import { evaluateCandidateTrigger } from "./filter";
 import { senderLinkingBlocksTrigger } from "./sender-linking";
@@ -22,7 +22,7 @@ import { senderLinkingBlocksTrigger } from "./sender-linking";
 function botIntegration(inbox: InboxOccurrence) {
   if (inbox.provider === "slack") return { id: inbox.connectionKey, provider: "slack" as const };
   if (inbox.provider !== "github" && inbox.provider !== "gitlab") return null;
-  const authority = inboxForgeAuthority(inbox);
+  const authority = inboxForgeRoutingAuthority(inbox);
   return authority?.config.via === "installation"
     ? {
         id: authority.config.integrationId,

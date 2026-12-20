@@ -11,9 +11,7 @@ import {
   sharedFirstOrderSql,
 } from "@/server/runtime/ownership";
 import { RuntimeRequiredError } from "@/server/git/runtime-required";
-import { getDb } from "@/server/db/client";
 import { acquireRowLocks } from "@/server/db/row-lock-busy";
-import type { GitActor } from "@/server/git/credentials";
 import { taskRuntimeCandidateIdsSql } from "@/server/engine/runtime-candidates";
 import { requestDispatch } from "@/server/scheduler/wakeups";
 import { and, eq, getColumns, sql, type Column, type SQL } from "drizzle-orm";

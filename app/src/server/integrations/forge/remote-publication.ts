@@ -8,9 +8,23 @@ import {
   type ForgeProvider,
   type ForgeRemoteAuthority,
 } from "./contracts";
-import { matchesForgeRemoteSubscription, revalidateForgeRemoteAuthority } from "./remote-authority";
+import {
+  forgeRemoteRef,
+  lockForgeRemoteTargets,
+  matchesForgeRemoteSubscription,
+  revalidateForgeRemoteAuthority,
+} from "./remote-authority";
 
 const publications = new WeakMap<Tx, ForgeRemoteAuthority>();
+const preparedLoopRepositories = new WeakMap<Tx, ForgeRemoteAuthority>();
+
+/** Manual loop metadata can be saved before activation, but only on the exact live grant. */
+export async function prepareForgeLoopPublication(tx: Tx, frozen: ForgeRemoteAuthority) {
+  await lockForgeRemoteTargets(tx, [forgeRemoteRef(frozen)]);
+  if (!(await revalidateForgeRemoteAuthority(tx, frozen, { activation: "epoch" })))
+    throw new TRPCError({ code: "CONFLICT", message: "Repository authorization changed" });
+  preparedLoopRepositories.set(tx, frozen);
+}
 
 /** Trusted setup/seed root, after metadata and exact remote owners are held. */
 export async function withForgeRemotePublication<T>(
@@ -45,7 +59,7 @@ export function checkForgeRemotePublication(
   provider: ForgeProvider,
   input: { accountId: string; projectId: string; config: JsonObject },
 ) {
-  const frozen = publications.get(tx);
+  const frozen = publications.get(tx) ?? preparedLoopRepositories.get(tx);
   if (!frozen) return null;
   const parsed = forgeRemoteSubscriptionConfigSchema.safeParse(input.config);
   if (

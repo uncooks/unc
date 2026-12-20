@@ -28,13 +28,11 @@ import {
 } from "@/server/scheduler/due-work";
 import {
   agents,
-  artifacts,
   runtimes,
   events,
   tasks,
   documentSyncDrains,
   schedulerWakeups,
-  forgeCiHeadStates,
   forkSpawnAttempts,
   memoryGraphWork,
   ownerNotificationIntents,
@@ -86,20 +84,14 @@ import type { Query, SQL } from "drizzle-orm";
 import { compiledSqlStats, dialectOf } from "@/server/db/compiled-sql";
 import { registerDueExternalPolicy } from "@/server/scheduler/due-external-policy";
 import {
-  ciReconcileColumns,
   createEmailOutboxJob,
-  prReconcileColumns,
+  providerMergeRepairColumns,
   registerSchedulerDueWorkJobs,
 } from "@/server/scheduler/due-work-jobs";
 import { emailOutboxColumns } from "@/server/email/outbox";
 import { emailExternalObservation, emailExternalSuppressed } from "@/server/email/failure-policy";
 import { resetServerEnvCache, serverEnv } from "@/env/server";
 import {
-  createProjectHookCleanupJob,
-  projectHookCleanupColumns,
-} from "@/server/git/github-app/project-cutover";
-import {
-  ordinaryHookCleanupPredicateSql,
   repositoryReachAccounts,
   repositoryRuntimeNotHeldSql,
 } from "@/server/runtime/repository-reach";
@@ -396,11 +388,16 @@ describe("due-work", () => {
       externalSuppressed: (_now: Date | SQL | undefined, backend: string) =>
         emailExternalSuppressed(backend),
     };
-    const prPredicate = (now?: Date | SQL) =>
-      repositoryRuntimeNotHeldSql(repositoryReachAccounts.prReconcile, now);
+    const repairPredicate = (now?: Date | SQL) =>
+      repositoryRuntimeNotHeldSql(repositoryReachAccounts.providerEventReceipt, now);
     const cases = [
       { name: "plain", columns: safetyColumns, claim: {}, predicate: undefined },
-      { name: "owners-closed", columns: ciReconcileColumns, claim: {}, predicate: undefined },
+      {
+        name: "owners-closed",
+        columns: providerMergeRepairColumns,
+        claim: {},
+        predicate: undefined,
+      },
       {
         name: "static predicate",
         columns: safetyColumns,
@@ -409,9 +406,9 @@ describe("due-work", () => {
       },
       {
         name: "slow branch with predicate function",
-        columns: prReconcileColumns,
-        claim: { extraPredicate: (now: Date | SQL | undefined) => prPredicate(now) },
-        predicate: prPredicate,
+        columns: providerMergeRepairColumns,
+        claim: { extraPredicate: (now: Date | SQL | undefined) => repairPredicate(now) },
+        predicate: repairPredicate,
       },
       {
         name: "email variant",
@@ -449,52 +446,29 @@ describe("due-work", () => {
       );
     });
 
-    it("keeps the claim instant distinct from the external policy's poll clock", () => {
+    it("keeps the claim instant distinct from repository eligibility's poll clock", () => {
       const pollNow = at(-60_000);
       const claim = defineDueClaim({
-        ...prReconcileColumns,
+        ...providerMergeRepairColumns,
         name: "distinct policy clock",
-        extraPredicate: prPredicate,
+        extraPredicate: repairPredicate,
       });
       const actual = normalize(
         dialectOf(db).sqlToQuery(claim.query(db, { limit: 2, now: pollNow, at: NOW })),
       );
       const reference = (now: Date) =>
         genericReference(
-          { ...prReconcileColumns, limit: 2, extraPredicate: prPredicate(now) },
+          { ...providerMergeRepairColumns, limit: 2, extraPredicate: repairPredicate(now) },
           now,
           NOW,
         );
       expect(actual).toEqual(reference(pollNow));
       expect(actual).not.toEqual(reference(NOW));
-      expect(actual.sql).toContain('"pr_reconciles"."retry_not_before"');
-      expect(actual.sql).toContain('"pr_reconciles"."retry_gave_up_at" IS NULL');
-      expect(actual.sql).toContain('"pr_reconciles"."claim_until" <');
-      expect(actual.sql).toContain('"external_failure_causes"."blocked_at" IS NOT NULL');
-      expect(actual.sql).toContain(
-        '"external_failure_causes"."first_failed_at" + interval \'24 hours\'',
-      );
-      expect(actual.sql).toContain('"external_failure_causes"."failure_count" > 0');
-    });
-
-    it.each([undefined, NOW])("hook cleanup binds the claim instant (now %s)", async (now) => {
-      const job = createProjectHookCleanupJob(db);
-      const [executed] = await executedClaims(() => job.claim(db, { limit: 2, now }));
-      const at = claimInstant(executed);
-      expect(normalize(must(executed, "executed claim"))).toEqual(
-        normalize(
-          dialectOf(db).sqlToQuery(
-            claimDueRowsQuery({
-              ...projectHookCleanupColumns,
-              limit: 2,
-              now: at,
-              leaseMs: 180_000,
-              extraPredicate: sql`${ordinaryHookCleanupPredicateSql()}
-              AND ${repositoryRuntimeNotHeldSql(repositoryReachAccounts.projectHookCleanup, at)}`,
-            }),
-          ),
-        ),
-      );
+      expect(actual.sql).toContain('"provider_event_receipts"."repair_retry_not_before"');
+      expect(actual.sql).toContain('"provider_event_receipts"."repair_retry_gave_up_at" IS NULL');
+      expect(actual.sql).toContain('"provider_event_receipts"."repair_claim_until" <');
+      expect(actual.params).toContainEqual(pollNow);
+      expect(actual.params).toContainEqual(NOW);
     });
 
     it("validates limit and lease at every entry, warm or cold", async () => {
@@ -604,10 +578,7 @@ describe("due-work", () => {
       events.followupRepairAt,
       userNotifications.conditionCheckAt,
       ownerNotificationIntents.materializeAt,
-      artifacts.mergeabilityNextCheckAt,
-      artifacts.ciNextCheckAt,
       providerEventReceipts.repairDueAt,
-      forgeCiHeadStates.dueAt,
       memoryGraphWork.availableAt,
     ]) {
       const registered = new Set(registeredDueWorkJobs());

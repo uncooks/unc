@@ -36,81 +36,6 @@ export interface DueProducerOptions {
 }
 const clock = (now?: Date): SQL => (now ? sql`${now}::timestamptz` : dbNow());
 
-/** A changed PR head starts a new retry episode and fences its predecessor. */
-function mergeabilityEpisodeWrites(head: SQL, demand: SQL): DeadlineWrite[] {
-  const changed = sql`${artifacts.mergeabilityRetryHeadSha} IS DISTINCT FROM ${head}`;
-  return [
-    { column: artifacts.mergeabilityNextCheckAt, next: demand },
-    { column: artifacts.mergeabilityRetryHeadSha, next: head },
-    { column: artifacts.mergeabilityRetryAttempts, next: sql`0` },
-    { column: artifacts.mergeabilityRetryFirstFailedAt, next: sql`NULL::timestamptz` },
-    { column: artifacts.mergeabilityRetryNotBefore, next: sql`NULL::timestamptz` },
-    { column: artifacts.mergeabilityRetryGaveUpAt, next: sql`NULL::timestamptz` },
-    { column: artifacts.mergeabilityRetryLastError, next: sql`NULL::text` },
-    {
-      column: artifacts.mergeabilityClaimToken,
-      next: sql`CASE WHEN ${changed} THEN NULL::text ELSE ${artifacts.mergeabilityClaimToken} END`,
-    },
-    {
-      column: artifacts.mergeabilityClaimUntil,
-      next: sql`CASE WHEN ${changed} THEN NULL::timestamptz ELSE ${artifacts.mergeabilityClaimUntil} END`,
-    },
-    { column: artifacts.mergeabilityCheckAttempts, next: sql`0` },
-  ];
-}
-
-/** Request a live CI snapshot for the PR head without disturbing its active lease. */
-export async function armCiReconcile(
-  tx: AppDbOrTx,
-  artifactId: string,
-  headSha: string,
-  _now?: Date,
-): Promise<void> {
-  const { demandArtifactCi } = await import("@/server/integrations/forge/ci-demand");
-  const run = async (ownerTx: Tx) => {
-    const [artifact] = await ownerTx
-      .select({ headSha: sql<string>`${artifacts.refData}->>'headSha'` })
-      .from(artifacts)
-      .where(eq(artifacts.id, artifactId));
-    if (artifact?.headSha === headSha) await demandArtifactCi(ownerTx, artifactId);
-  };
-  if ("$client" in tx) await tx.transaction(run);
-  else await run(tx);
-}
-
-export async function armMergeabilityRecheck(
-  tx: AppDbOrTx,
-  artifactId: string,
-  now?: Date,
-  headSha?: string | null,
-): Promise<void> {
-  if ("$client" in tx)
-    return tx.transaction((ownerTx) => armMergeabilityRecheck(ownerTx, artifactId, now, headSha));
-  const { forgeDueObservationSql, gateForgeDueDemand } = await import("@/server/git/forge-retry");
-  const updated = await armLocked(
-    tx,
-    artifacts,
-    eq(artifacts.id, artifactId),
-    mergeabilityEpisodeWrites(
-      headSha === undefined ? sql`${artifacts.refData}->>'headSha'` : sql`${headSha}::text`,
-      sql`${clock(now)} + interval '3 seconds'`,
-    ),
-    false,
-    {
-      idColumn: artifacts.id,
-      observation: forgeDueObservationSql("artifacts", sql`${artifacts.id}`, true),
-    },
-  );
-  for (const row of updated)
-    await gateForgeDueDemand(tx, "artifacts", row.id, undefined, row.external_observation);
-}
-
-export async function clearMergeabilityRecheck(tx: AppDbOrTx, artifactId: string) {
-  await armLocked(tx, artifacts, eq(artifacts.id, artifactId), [
-    { column: artifacts.mergeabilityNextCheckAt, next: sql`NULL::timestamptz` },
-  ]);
-}
-
 /** Merge task deadlines into an owner UPDATE that already changes the task row. */
 export function taskDueWorkValues(now?: Date) {
   const at = clock(now);
@@ -254,8 +179,7 @@ export async function armProviderMergeRepair(
 ): Promise<void> {
   if ("$client" in tx)
     return tx.transaction((ownerTx) => armProviderMergeRepair(ownerTx, target, options));
-  const { forgeDueObservationSql, gateForgeDueDemand } = await import("@/server/git/forge-retry");
-  const updated = await armLocked(
+  await armLocked(
     tx,
     providerEventReceipts,
     // An exact receipt arms whatever its kind; task-wide binding repair covers matched merges.
@@ -267,24 +191,7 @@ export async function armProviderMergeRepair(
           eq(providerEventReceipts.resolution, "matched"),
         ),
     [merge(providerEventReceipts.repairDueAt, clock(options.now))],
-    false,
-    {
-      idColumn: providerEventReceipts.id,
-      observation: forgeDueObservationSql(
-        "provider_event_receipts",
-        sql`${providerEventReceipts.id}`,
-        true,
-      ),
-    },
   );
-  for (const row of updated)
-    await gateForgeDueDemand(
-      tx,
-      "provider_event_receipts",
-      row.id,
-      undefined,
-      row.external_observation,
-    );
 }
 
 /** Owner writers collect demand in their transaction; uncollected handles arm immediately. */

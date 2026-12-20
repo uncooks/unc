@@ -18,7 +18,7 @@ import {
 } from "./code-target-launch";
 import { TASK_ROW_LOCK } from "@/server/db/row-locks";
 import { and, eq, inArray, isNull } from "drizzle-orm";
-import { agents, projects, runtimes, taskEffects, taskStates, tasks } from "@/server/db/schema";
+import { agents, runtimes, taskEffects, taskStates, tasks } from "@/server/db/schema";
 import type { AppDb } from "@/server/db/client";
 import { durableSpawnLaunchSchema } from "@/server/task-state/durable-spawn-launch";
 import {
@@ -36,7 +36,6 @@ import { isRuntimeAsleep } from "@/server/runtime/presence";
 import { executeSpawnWorker, type ExecuteSpawnWorkerOptions, type respawnAgent } from "./lifecycle";
 import { signMcpJwt, getMcpJwtSecret } from "@/server/mcp/auth";
 import { formatTaskSessionClaim } from "@/server/mcp/session-claim";
-import { credentialRepoIdentity } from "./credential-expiry";
 import {
   assertSpawnGitExecution,
   resolveStoredAgentExecutionTarget,
