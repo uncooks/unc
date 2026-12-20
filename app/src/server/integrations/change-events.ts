@@ -5,7 +5,7 @@ import {
   remoteCandidateJoins,
 } from "@/server/git/remote-automation-winner";
 import { deferPublication } from "@/server/task-state/effects/deferred-dispatch";
-import { and, eq, isNull, sql } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
 import type { IntegrationChangeKind } from "@/server/db/json-types";
 import { integrationChangeEvents, type IntegrationProvider } from "@/server/db/schema";
@@ -52,20 +52,6 @@ export async function emitIntegrationChange(tx: Tx, change: IntegrationChange): 
       change.provider === "git_pat" ? change.integrationId : undefined,
     );
   }
-}
-
-/** One pending change of a provider, so its consumer's idle poll opens no transaction. */
-export function pendingIntegrationChangeQuery(db: AppDb, provider: IntegrationProvider) {
-  return db
-    .select({ id: integrationChangeEvents.id })
-    .from(integrationChangeEvents)
-    .where(
-      and(
-        eq(integrationChangeEvents.provider, provider),
-        isNull(integrationChangeEvents.consumedAt),
-      ),
-    )
-    .limit(1);
 }
 
 // Persist only changed attachment IDs. Neither revoked access nor the prior

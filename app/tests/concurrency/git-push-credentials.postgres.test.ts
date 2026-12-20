@@ -165,7 +165,6 @@ describePostgres("Git push credential row locking", () => {
         operation === "amend"
           ? caller.amendGoalBase({ ...input, baseBranch: "" })
           : caller.gitRebase(input);
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const check = vi
         .spyOn(runtimePinning, "checkSelectedBaseBranch")
         .mockResolvedValue({ exists: true });
@@ -251,7 +250,6 @@ describePostgres("Git push credential row locking", () => {
         clock.restore();
         check.mockRestore();
         drain.mockRestore();
-        vi.unstubAllEnvs();
       }
     },
   );

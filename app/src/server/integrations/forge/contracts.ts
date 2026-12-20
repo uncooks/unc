@@ -94,13 +94,7 @@ export const forgeRemoteSubscriptionConfigSchema = z.discriminatedUnion("via", [
   forgeAccountPatConfigSchema.extend({ repository: forgeRepositoryPinSchema }),
 ]);
 export type ForgeRemoteSubscriptionConfig = z.infer<typeof forgeRemoteSubscriptionConfigSchema>;
-export function forgeSubscriptionConnection(
-  config: z.infer<typeof forgeSubscriptionConfigSchema>,
-): ForgeAuthorityConfig {
-  return config.via === "pat"
-    ? { via: "pat", projectId: config.projectId }
-    : { via: "installation", integrationId: config.integrationId };
-}
+
 function forgeSeedRepositoryIdentity(repository: Pick<ForgeRepository, "host" | "id">): string {
   const pin = forgeRepositoryPinSchema.parse({ host: repository.host, id: repository.id });
   return createHash("sha256")
@@ -532,14 +526,6 @@ export function forgeStateFactSubjectKey(
 export function forgeRepoRoutingKey(repo: Pick<ForgeRepository, "host" | "id">): string {
   return JSON.stringify([repo.host, repo.id]);
 }
-
-/** Public target must be recovered from the authenticated hold, never outbox caller coordinates. */
-export const forgeIdentityPromptOriginSchema = z.strictObject({
-  holdId: z.string().min(1),
-  providerUserId: forgeIdSchema,
-  coordinates: forgeCoordinatesSchema,
-});
-export type ForgeIdentityPromptOrigin = z.infer<typeof forgeIdentityPromptOriginSchema>;
 
 export const forgeCommentReceiptSchema = z.strictObject({
   commentId: forgeIdSchema,

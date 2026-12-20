@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { EmittedSystemInputs, insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 import { withSchedulerAdmission } from "@/server/scheduler/admission";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -145,10 +146,12 @@ async function seed(db: TestDb) {
     id: projectId,
     slug: `project-${projectId}`,
     accountId,
-    repoUrl: "https://example.test/repo",
-    defaultBranch: "main",
-    gitProvider: "github",
   });
+  await attachFixtureRepository(
+    db,
+    { accountId: accountId, projectId: projectId },
+    { repoUrl: "https://github.com/o/r", defaultBranch: "main", forgeRepoId: "123" },
+  );
   await seedProjectGitToken(db, { accountId, projectId: projectId, plaintext: "token" });
   await db.insert(roles).values({
     id: roleId,

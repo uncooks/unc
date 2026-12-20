@@ -231,6 +231,16 @@ export async function commitSetupTaskEditReport(
             "Can only edit the product of ordinary regular tasks",
           );
         }
+        if (
+          task.codeTarget &&
+          input.baseBranch !== undefined &&
+          input.baseBranch.trim() !== task.codeTarget.baseBranch
+        ) {
+          throw new SetupTaskMutationRejectedError(
+            "immutable_code_target",
+            `Task ${String(task.number)} follows PR branch ${task.codeTarget.branch}, so its base branch stays ${task.codeTarget.baseBranch}`,
+          );
+        }
         const pair = editsRepository
           ? await setupRepositoryPatch(
               ownerTx,
@@ -284,15 +294,6 @@ export async function commitSetupTaskEditReport(
         if (pair) Object.assign(patch, pair);
         Object.assign(patch, childStartDemandPatch(task, patch.userManaged));
         if (task.codeTarget) {
-          if (
-            input.baseBranch !== undefined &&
-            input.baseBranch.trim() !== task.codeTarget.baseBranch
-          ) {
-            throw new SetupTaskMutationRejectedError(
-              "immutable_code_target",
-              `Task ${String(task.number)} follows PR branch ${task.codeTarget.branch}, so its base branch stays ${task.codeTarget.baseBranch}`,
-            );
-          }
           if (
             (patch.baseBranch === undefined ? task.baseBranch : patch.baseBranch) !==
             task.codeTarget.baseBranch

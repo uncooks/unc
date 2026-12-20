@@ -1,24 +1,54 @@
+import { eq } from "drizzle-orm";
+import { ulid } from "ulid";
+import { gitPushRequests, tasks } from "@/server/db/schema";
+import { readTaskExecutionRepository } from "@/server/git/task-repository";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
+import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
+import type { RemoteRef } from "@/server/git/remote-connection";
+import { configureForgeAutomationFixture } from "./forge-routing";
+import { createTestRuntime } from "./runtime-fixtures";
 import type { AppDb } from "@/server/db/client";
 import { prepareLoopCreation } from "@/server/integrations/routing/metadata-authority";
 import { createLoop } from "@/server/integrations/routing/loop-publication";
 import { FORGE_OWNER_RESOLVER } from "@/server/integrations/forge/routing-types";
 
+interface LoopOwner {
+  projectId: string;
+  userId: string;
+  accountId: string;
+  remote?: RemoteRef;
+}
+
+async function loopAuthority(db: AppDb, owner: LoopOwner) {
+  const attachment =
+    owner.remote ??
+    (await defaultProjectRemote(db, owner).then((remote) =>
+      remote
+        ? { accountId: remote.accountId, projectId: remote.projectId, remoteId: remote.id }
+        : null,
+    ));
+  const current = attachment && (await prepareForgeRemoteAuthority(db, attachment));
+  if (!current) throw new Error("Missing exact publication repository");
+  return current;
+}
+
 /** Publish the real follow-up profile without pre-installing a channel or claim. */
 export async function publishForgeAttachmentLoop(
   db: AppDb,
-  owner: { projectId: string; userId: string; workflowId: string; accountId: string },
+  owner: LoopOwner & { workflowId: string },
   options: {
     provider?: "github" | "gitlab";
     event?: "pr.updated" | "push";
     replies?: string;
   } = {},
 ) {
-  const { configureForgeAutomationFixture } = await import("./forge-routing");
-  const { currentForgeConnection } = await import("@/server/integrations/forge/automation");
-  await configureForgeAutomationFixture(db, owner);
-  const current = await currentForgeConnection(db, owner.projectId);
-  if (!current?.repositoryId) throw new Error("Missing publication repository");
-  const provider = options.provider ?? "github";
+  const current = await configureForgeAutomationFixture(db, {
+    ...owner,
+    remoteId: owner.remote?.remoteId ?? undefined,
+  });
+  const provider = options.provider ?? current.provider;
+  if (provider !== current.provider)
+    throw new Error("Publication loop provider disagrees with pin");
   const eventType = `${provider}.${options.event ?? "pr.updated"}`;
   const definition: Parameters<typeof createLoop>[1] = {
     projectId: owner.projectId,
@@ -30,7 +60,7 @@ export async function publishForgeAttachmentLoop(
       eventTypes: [eventType],
       authorityConfig: {
         ...current.config,
-        repository: { host: current.host, id: current.repositoryId },
+        repository: { host: current.repository.host, id: current.repository.id },
       },
     },
     config: {
@@ -50,13 +80,13 @@ export async function publishForgeAttachmentLoop(
 /** Owner-authored repository follow-ups, independent of the seeded catalogue. */
 export async function publishForgePushFollowUpLoop(
   db: AppDb,
-  owner: { projectId: string; userId: string },
+  owner: LoopOwner,
   provider: "github" | "gitlab" = "github",
   event: "push" | "pr.updated" = "push",
 ) {
-  const { currentForgeConnection } = await import("@/server/integrations/forge/automation");
-  const current = await currentForgeConnection(db, owner.projectId);
-  if (!current?.repositoryId) throw new Error("Missing push follow-up repository");
+  const current = await loopAuthority(db, owner);
+  if (provider !== current.provider)
+    throw new Error("Publication loop provider disagrees with pin");
   const eventType = `${provider}.${event}`;
   const definition: Parameters<typeof createLoop>[1] = {
     projectId: owner.projectId,
@@ -68,7 +98,7 @@ export async function publishForgePushFollowUpLoop(
       eventTypes: [eventType],
       authorityConfig: {
         ...current.config,
-        repository: { host: current.host, id: current.repositoryId },
+        repository: { host: current.repository.host, id: current.repository.id },
       },
     },
     config: {
@@ -91,15 +121,11 @@ export async function seedForgePublicationPush(
   owner: { projectId: string; taskId: string; accountId: string; coordinator: { id: number } },
   headSha: string,
 ) {
-  const { ulid } = await import("ulid");
-  const { projects, gitPushRequests, tasks } = await import("@/server/db/schema");
-  const { eq } = await import("drizzle-orm");
-  const { createTestRuntime } = await import("./runtime-fixtures");
   const runtime = await createTestRuntime(db, { accountId: owner.accountId });
-  const [project] = await db.select().from(projects).where(eq(projects.id, owner.projectId));
   const [task] = await db.select().from(tasks).where(eq(tasks.id, owner.taskId));
-  if (!project?.repoUrl || !project.gitProvider || !task)
-    throw new Error("Repository fixture missing");
+  if (!task) throw new Error("Missing publication fixture task");
+  const repository = await readTaskExecutionRepository(db, task);
+  if (repository.kind !== "pinned") throw new Error("Exact publication repository missing");
   const [push] = await db
     .insert(gitPushRequests)
     .values({
@@ -108,10 +134,10 @@ export async function seedForgePublicationPush(
       projectId: owner.projectId,
       runtimeId: runtime.runtimeId,
       coordinatorAgentId: owner.coordinator.id,
-      repoUrl: project.repoUrl,
-      forgeRepoId: project.forgeRepoId,
-      gitProvider: project.gitProvider,
-      defaultBranch: "main",
+      repoUrl: repository.savedUrl,
+      forgeRepoId: repository.verifiedOwner.repositoryId,
+      gitProvider: repository.verifiedOwner.provider,
+      defaultBranch: repository.baseBranch,
       branch: "b1",
       codeTargetEpoch: task.codeTargetEpoch,
       origin: "manual",

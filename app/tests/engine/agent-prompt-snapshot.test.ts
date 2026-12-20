@@ -1,3 +1,5 @@
+import { defaultProjectRemote, retireProjectRemote } from "@/server/git/project-remotes";
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { loadAgentManagerAuthority } from "@/server/engine/manager-authority";
 import { seedProjectGitToken } from "../helpers/secrets";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -164,8 +166,12 @@ describe("agent prompt snapshots", () => {
       id: targetId,
       accountId: s.accountId,
       slug: "scope-target",
-      repoUrl: "https://github.com/o/scope-target",
     });
+    await attachFixtureRepository(
+      db,
+      { accountId: s.accountId, projectId: targetId },
+      { repoUrl: "https://github.com/o/scope-target", defaultBranch: "main", forgeRepoId: "123" },
+    );
     const opts = {
       hostProjectId: s.projectId,
       accountId: s.accountId,
@@ -255,7 +261,8 @@ describe("agent prompt snapshots", () => {
 
   it("keeps forge browsing guidance in an established session snapshot, but rechecks the connection for a new launch", async () => {
     const s = await scaffoldTask(db, { withWorker: false });
-    await db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
+    const remote = await defaultProjectRemote(db, s);
+    if (!remote) throw new Error("Missing fixture attachment");
     const agentConfig = { type: "claude" as const, model: "opus" };
     const renderPrompt = async () =>
       buildCoordinatorInitialPrompt(db, {
@@ -280,7 +287,7 @@ describe("agent prompt snapshots", () => {
       .update(agents)
       .set({ sessionId: "established-forge-session" })
       .where(eq(agents.id, s.coordinator.id));
-    await db.update(projects).set({ forgeRepoId: null }).where(eq(projects.id, s.projectId));
+    await db.transaction((tx) => retireProjectRemote(tx, remote, "retiring"));
     expect((await launch()).initialPrompt).toBe(first.initialPrompt);
     await db.update(agents).set({ sessionId: null }).where(eq(agents.id, s.coordinator.id));
     expect((await launch()).initialPrompt).not.toContain(browse);
@@ -539,10 +546,16 @@ describe("agent prompt snapshots", () => {
       id: projectedId,
       accountId: s.accountId,
       slug: "policy-projected",
-      repoUrl: "https://github.com/o/policy-projected",
-      defaultBranch: "main",
-      gitProvider: "github",
     });
+    await attachFixtureRepository(
+      db,
+      { accountId: s.accountId, projectId: projectedId },
+      {
+        repoUrl: "https://github.com/o/policy-projected",
+        defaultBranch: "main",
+        forgeRepoId: "123",
+      },
+    );
     await seedProjectGitToken(db, {
       accountId: s.accountId,
       projectId: projectedId,
@@ -719,10 +732,12 @@ describe("project rule prompt integration", () => {
       id: projectedId,
       accountId: s.accountId,
       slug: "projected",
-      repoUrl: "https://github.com/o/projected",
-      defaultBranch: "main",
-      gitProvider: "github",
     });
+    await attachFixtureRepository(
+      db,
+      { accountId: s.accountId, projectId: projectedId },
+      { repoUrl: "https://github.com/o/projected", defaultBranch: "main", forgeRepoId: "123" },
+    );
     await seedProjectGitToken(db, {
       accountId: s.accountId,
       projectId: projectedId,

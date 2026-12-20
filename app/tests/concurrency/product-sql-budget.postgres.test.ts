@@ -60,7 +60,9 @@ import { sendRuntimeCommand } from "@/server/runtime/commands";
 import { sessionAuthority } from "@/server/runtime/session-authority";
 import { ulid } from "ulid";
 import { afterAll, beforeAll, expect, it, vi } from "vitest";
-import { createGitProviderForProject } from "@/server/git/provider";
+import { pinnedProvider } from "@/server/git/remote-credentials";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
+import { projectGitRemotes } from "@/server/db/schema";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { resetAuthForTests } from "@/server/auth/auth";
 import {
@@ -71,7 +73,6 @@ import {
   memories,
   memoryKinds,
   pendingAgentInputs,
-  projects,
   runtimes,
   runtimeSignalReceipts,
   resultAttemptPublications,
@@ -226,10 +227,10 @@ vi.mock("@/server/engine/memory/embedding/embed", async (original) => ({
 vi.mock("@/server/engine/results/memory-application", { spy: true });
 
 /** The fake provider installed for one acceptance fixture; the real factory otherwise. */
-type TestProvider = Awaited<ReturnType<typeof createGitProviderForProject>>;
+type TestProvider = ReturnType<typeof pinnedProvider>;
 const fakeProvider = vi.hoisted(() => ({ current: null as null | TestProvider }));
 // Keep cyclic engine consumers on the same spy without mutating the actual factory.
-vi.mock("@/server/git/provider", { spy: true });
+vi.mock("@/server/git/remote-credentials", { spy: true });
 beforeAll(async () => {
   const memoryActual = await vi.importActual<
     typeof import("@/server/engine/results/memory-application")
@@ -237,10 +238,11 @@ beforeAll(async () => {
   vi.mocked(runResultMemoryApplication).mockImplementation((...args) =>
     inSqlPhase("memory-apply", () => memoryActual.runResultMemoryApplication(...args)),
   );
-  const actual =
-    await vi.importActual<typeof import("@/server/git/provider")>("@/server/git/provider");
-  vi.mocked(createGitProviderForProject).mockImplementation(
-    async (...args) => fakeProvider.current ?? actual.createGitProviderForProject(...args),
+  const actual = await vi.importActual<typeof import("@/server/git/remote-credentials")>(
+    "@/server/git/remote-credentials",
+  );
+  vi.mocked(pinnedProvider).mockImplementation(
+    (...args) => fakeProvider.current ?? actual.pinnedProvider(...args),
   );
 });
 
@@ -1447,7 +1449,7 @@ describePostgres("product SQL budgets", () => {
           throw new Error(`unexpected git provider call: ${key}`);
         return Reflect.get(target, key) as unknown;
       },
-    }) as unknown as TestProvider;
+    }) as TestProvider;
   }
 
   /** A live fixture whose `count` validators (default one) are live on the fixture runtime. */
@@ -3745,10 +3747,11 @@ describePostgres("product SQL budgets", () => {
     const fixture = await h.createLiveTask(await freshAccount());
     if (withRepositoryId) {
       // The same code Start requires the repository's immutable identity.
+      const remote = must(await defaultProjectRemote(h.db, fixture.scaffold), "start remote");
       await h.db
-        .update(projects)
+        .update(projectGitRemotes)
         .set({ forgeRepoId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId })
-        .where(eq(projects.id, fixture.scaffold.projectId));
+        .where(eq(projectGitRemotes.id, remote.id));
     }
     fixture.peer.responders.set("ProviderOp", {
       ackResult: (command) => {

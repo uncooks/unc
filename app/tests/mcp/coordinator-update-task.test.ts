@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { seedTaskOwners } from "../helpers/fixtures";
 import { readCoordinationText, readTaskText } from "../helpers/mcp-text";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
@@ -597,10 +598,12 @@ describe("coordinator update_task", () => {
         id: otherProjectId,
         slug: `other-${otherProjectId.slice(0, 6).toLowerCase()}`,
         accountId: s.accountId,
-        repoUrl: "https://github.com/o/other",
-        defaultBranch: "main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: s.accountId, projectId: otherProjectId },
+        { repoUrl: "https://github.com/o/other", defaultBranch: "main", forgeRepoId: "123" },
+      );
       await seedProjectGitToken(db, {
         accountId: s.accountId,
         projectId: otherProjectId,

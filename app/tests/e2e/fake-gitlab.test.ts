@@ -487,6 +487,10 @@ describe("fake GitLab provider", () => {
       id: 1,
       path_with_namespace: "fixture/repository",
       default_branch: "main",
+      web_url: provider.repoUrl,
+      archived: false,
+      repository_access_level: "private",
+      namespace: { id: 7, full_path: "fixture", kind: "group", parent_id: null },
     });
     const owner = await api("/api/v4/user", { authenticated: true });
     expect(owner.status).toBe(200);
@@ -494,6 +498,7 @@ describe("fake GitLab provider", () => {
       id: 1,
       username: "fixture-owner",
       email: "fixture-owner@unc.invalid",
+      bot: false,
     });
     expect(provider.requests).toEqual([
       { method: "GET", path: PROJECT_PATH, body: null, status: 200 },
@@ -1210,8 +1215,13 @@ describe("fake GitLab provider", () => {
   it.each([true, false])(
     "negotiates signing support %s with disabled candidates and authenticated deliveries",
     async (signingTokens) => {
-      provider = await startFakeGitLabProvider({ signingTokens });
-      const url = "https://unc.e2e.invalid/api/webhooks/signing-fixture";
+      const fixtureProvider = await startFakeGitLabProvider({ signingTokens });
+      provider = fixtureProvider;
+      const projectId = "signing-fixture";
+      const remoteId = "signing-remote";
+      const accountId = "signing-account";
+      const pathname = `/api/webhooks/${projectId}/${remoteId}`;
+      const url = `https://unc.e2e.invalid${pathname}`;
       const signing = `whsec_${Buffer.alloc(32, 53).toString("base64")}`;
       const legacy = "b".repeat(64);
       const disabled = {
@@ -1240,17 +1250,37 @@ describe("fake GitLab provider", () => {
         signing_token_present: signingTokens,
         token_present: false,
       });
-      expect(provider.registeredWebhook("/api/webhooks/signing-fixture")?.events.push_events).toBe(
-        false,
-      );
+      expect(provider.registeredWebhook(pathname)?.events.push_events).toBe(false);
+      const registerHook = vi.fn(() => Promise.resolve({ outcome: "registered" as const }));
       const client = {
         project: {
-          getWebhookStatus: { query: () => Promise.resolve({ isSet: true }) },
-          setupWebhook: { mutate: () => Promise.resolve({}) },
+          get: { query: vi.fn(() => Promise.resolve({ accountId })) },
+        },
+        projectRemotes: {
+          get: {
+            query: vi.fn(() =>
+              Promise.resolve({
+                remotes: [
+                  { id: "sibling", repoUrl: `${fixtureProvider.repoUrl}-next` },
+                  { id: remoteId, repoUrl: fixtureProvider.repoUrl },
+                ],
+              }),
+            ),
+          },
+          hookStatus: {
+            query: vi.fn(() =>
+              Promise.resolve({
+                isSet: true,
+                registrationPending: false,
+                version: "fixture-version",
+              }),
+            ),
+          },
+          registerHook: { mutate: registerHook },
         },
       };
       const hooks = createGitLabWebhooks({ provider, baseURL: "http://127.0.0.1" });
-      await expect(hooks.ensureRegistered(client, "signing-fixture")).rejects.toThrow(
+      await expect(hooks.ensureRegistered(client, projectId)).rejects.toThrow(
         "No enabled authenticated fake GitLab webhook",
       );
       if (!signingTokens) {
@@ -1302,10 +1332,20 @@ describe("fake GitLab provider", () => {
       expect(JSON.stringify(listed.json)).not.toContain(signing);
       expect(JSON.stringify(listed.json)).not.toContain(legacy);
       const selected = signingTokens ? signing : legacy;
-      expect(await hooks.ensureRegistered(client, "signing-fixture")).toEqual({
-        projectId: "signing-fixture",
+      expect(await hooks.ensureRegistered(client, projectId)).toEqual({
+        projectId,
+        remoteId,
+        pathname,
         token: selected,
       });
+      expect(client.project.get.query).toHaveBeenLastCalledWith({ id: projectId });
+      expect(client.projectRemotes.get.query).toHaveBeenLastCalledWith({ accountId, projectId });
+      expect(client.projectRemotes.hookStatus.query).toHaveBeenLastCalledWith({
+        accountId,
+        projectId,
+        remoteId,
+      });
+      expect(registerHook).not.toHaveBeenCalled();
       await provider.seedBranch("human-review-note");
       expect(
         (
@@ -1320,7 +1360,8 @@ describe("fake GitLab provider", () => {
           })
         ).status,
       ).toBe(201);
-      const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation((_url, init) => {
+      const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation((destination, init) => {
+        expect(destination).toBe(`http://127.0.0.1${pathname}`);
         const headers = new Headers(init?.headers);
         if (typeof init?.body !== "string") throw new Error("Expected the raw webhook body");
         expect(verifyGitlabWebhook(init.body, selected, headers)).toBe(true);
@@ -1373,7 +1414,7 @@ describe("fake GitLab provider", () => {
           })
         ).status,
       ).toBe(204);
-      expect(provider.registeredWebhook("/api/webhooks/signing-fixture")).toBeNull();
+      expect(provider.registeredWebhook(pathname)).toBeNull();
       expect((await api(`${PROJECT_PATH}/hooks`, { authenticated: true })).json).toEqual([]);
       provider.assertNoErrors();
     },

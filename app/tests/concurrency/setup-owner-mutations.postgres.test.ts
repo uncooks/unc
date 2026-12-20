@@ -2,7 +2,7 @@ import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { fullGitShaSchema } from "@/server/db/json-types";
 import { resolvePreparedNewAgentExecutionTarget } from "@/server/engine/agent-execution-repo";
-import { projectRepoSelection } from "@/server/engine/repo";
+import { readProjectDefaultExecutionRepository } from "@/server/git/task-repository";
 import {
   attachTestRemote,
   insertPendingEffect,
@@ -418,7 +418,6 @@ describePostgres("setup task owner mutation authority", () => {
       pending = commitSetupTaskEdit(editor.db, {
         ...stale,
         remoteId: second.id,
-        projectSupportsDeliverable: () => true,
       });
       expect(await env.waitUntilBlocked(editor, { operation: pending })).toContain(seeder.pid);
     } finally {
@@ -479,7 +478,7 @@ describePostgres("setup task owner mutation authority", () => {
               await commitSetupTaskEdit(seeder.db, {
                 projectId: f.projectId,
                 taskId: task.id,
-                projectSupportsDeliverable: () => true,
+
                 ...(change === "branch"
                   ? { baseBranch: "different/base" }
                   : { deliverable: change }),
@@ -527,7 +526,6 @@ describePostgres("setup task owner mutation authority", () => {
   }
 
   it("holds bound branch work for a capable host and records only the selected remote's failure", async () => {
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const { registerStubRuntimeSocket, resetRuntimeConnectionsForTests } =
       await import("@/server/runtime/connection");
     const commands = await import("@/server/runtime/commands");
@@ -562,20 +560,9 @@ describePostgres("setup task owner mutation authority", () => {
         forgeOrigin: b.origin,
         repositoryId: b.forgeRepoId,
       } as const;
-      // Keep the legacy project coordinates and active default on A.
-      await seeder.db
-        .update(projects)
-        .set({
-          repoUrl: a.repoUrl,
-          defaultBranch: "main",
-          gitProvider: "github",
-          forgeRepoId: a.forgeRepoId,
-        })
-        .where(eq(projects.id, f.projectId));
       const setup = {
         projectId: f.projectId,
         taskId: task.id,
-        projectSupportsDeliverable: () => true,
       };
       const branch = "goal/delivery";
       await commitSetupTaskEdit(seeder.db, {
@@ -754,7 +741,6 @@ describePostgres("setup task owner mutation authority", () => {
   it.each(["edit first", "start first"] as const)(
     "serializes a converted setup pair edit against first-start admission: %s",
     async (order) => {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const { resetRuntimeConnectionsForTests } = await import("@/server/runtime/connection");
       const commands = await import("@/server/runtime/commands");
       const send = checkedSpyOn(commands, "sendRuntimeCommand").mockImplementation(
@@ -783,7 +769,6 @@ describePostgres("setup task owner mutation authority", () => {
           expectedCardChangeSeq: task.cardChangeSeq ?? 0,
           remoteId: b.id,
           baseBranch: "other/main",
-          projectSupportsDeliverable: () => true,
         };
         // Stop at the durable first-start boundary, before postlude sends.
         const committed = new Error("test stopped after committed first start");
@@ -899,7 +884,6 @@ describePostgres("setup task owner mutation authority", () => {
   it.each(["new default", "credential revoked", "send before default switch"] as const)(
     "rechecks the original pin and credential at the physical spawn boundary: %s",
     async (change) => {
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       const { resetRuntimeConnectionsForTests } = await import("@/server/runtime/connection");
       const commands = await import("@/server/runtime/commands");
       const readyToSend = barrier();
@@ -1141,7 +1125,7 @@ describePostgres("setup task owner mutation authority", () => {
       taskStatus: "created",
     });
     const [project] = await seeder.db
-      .select(projectRepoSelection())
+      .select({ id: projects.id, accountId: projects.accountId, slug: projects.slug })
       .from(projects)
       .where(eq(projects.id, linked.projectId));
     if (!project) throw new Error("Missing advisory project");
@@ -1151,6 +1135,7 @@ describePostgres("setup task owner mutation authority", () => {
         scopeProjectId: linked.projectId,
         linkId: "link",
         deliveryCode: scratch.deliveryCode,
+        selection: await readProjectDefaultExecutionRepository(seeder.db, project),
       }).snapshot,
     ).toMatchObject({ kind: "git", projectId: linked.projectId, readOnly: true });
   });
@@ -1179,7 +1164,6 @@ describePostgres("setup task owner mutation authority", () => {
         content: `${mcpRole} content committed before start`,
         brief: `${mcpRole} brief committed before start`,
         requireSetup: true,
-        projectSupportsDeliverable: () => true,
       },
       hooks,
     );
@@ -1230,7 +1214,6 @@ describePostgres("setup task owner mutation authority", () => {
       content: `${mcpRole} must not write after start`,
       brief: `${mcpRole} must not write after start`,
       requireSetup: true,
-      projectSupportsDeliverable: () => true,
     });
     const rejectedMutation = expect(mutation).rejects.toMatchObject({
       name: "SetupTaskMutationRejectedError",
@@ -1330,7 +1313,6 @@ describePostgres("setup task owner mutation authority", () => {
       content: "must-not-write",
       brief: "must-not-write",
       requireSetup: true,
-      projectSupportsDeliverable: () => true,
     });
     await expect(attempt).rejects.toThrow(InvalidTaskStateProjectionError);
 
@@ -1411,7 +1393,6 @@ describePostgres("setup task owner mutation authority", () => {
         content: "must-not-write",
         brief: "must-not-write",
         requireSetup: true,
-        projectSupportsDeliverable: () => true,
       }),
     ).rejects.toMatchObject({ name: "SetupTaskMutationRejectedError", reason: "not_setup" });
 

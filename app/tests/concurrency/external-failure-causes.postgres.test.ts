@@ -27,7 +27,7 @@ import {
   insertPendingEffect,
 } from "../helpers/postgres-task-state";
 import { sealTestSecret, seedTestGitPat } from "../helpers/secrets";
-import { putSealedSecret } from "@/server/kbs/secrets-store";
+import { replaceVerifiedPatSlot } from "@/server/git/pat-lifecycle";
 import { gitTokenBinding } from "@/lib/sealed-secret";
 import { SECRET_NAMES } from "@/server/kbs/secret-names";
 import { repositoryCoordinates } from "@/server/git/repo-url";
@@ -1225,6 +1225,8 @@ describePostgres("repository repair provenance and serialization", () => {
   type Tx = Parameters<Parameters<typeof repairSession.db.transaction>[0]>[0];
   // Exercise the production folded authorization and fenced promotion inside the business project transaction.
   async function commitRepair(tx: Tx, f: RepairFixture) {
+    await tx.execute(sql`SELECT id FROM account_integrations
+      WHERE account_id = ${f.accountId} AND id = ${f.rotation.scopeId} FOR SHARE`);
     await tx
       .select({ id: projects.id })
       .from(projects)
@@ -1277,7 +1279,8 @@ describePostgres("repository repair provenance and serialization", () => {
       const entered = barrier(),
         release = barrier();
       const holder = failureSession.db.transaction(async (tx) => {
-        if (change === "rotation") await putSealedSecret(tx, f.rotation);
+        if (change === "rotation")
+          await replaceVerifiedPatSlot(tx, f.accountId, f.rotation.scopeId, f.rotation);
         else {
           await recordExternalFailure(tx, externalFailureReport(f.admission, unavailable), {
             now: clock,
@@ -1486,7 +1489,9 @@ describePostgres("repository repair provenance and serialization", () => {
     });
     const held = Promise.allSettled([repair]);
     await Promise.race([entered.wait, repair]);
-    const rotation = failureSession.db.transaction((tx) => putSealedSecret(tx, f.rotation));
+    const rotation = failureSession.db.transaction((tx) =>
+      replaceVerifiedPatSlot(tx, f.accountId, f.rotation.scopeId, f.rotation),
+    );
     const drained = Promise.allSettled([rotation]);
     try {
       expect(await env.waitUntilBlocked(failureSession, { operation: rotation })).toContain(
@@ -1808,13 +1813,13 @@ describePostgres("external cause real-owner hooks", () => {
     },
   );
 
-  it("putSealedSecret atomically fences a stale-epoch failure and leaves its cause cleared", async () => {
+  it("verified PAT replacement atomically fences a stale-epoch failure and leaves its cause cleared", async () => {
     const f = await fixture();
     await recordExternalFailure(seed.db, externalFailureReport(f.admission, denied));
     const rotated = barrier();
     const release = barrier();
     const rotation = ownerSession.db.transaction(async (tx) => {
-      await putSealedSecret(tx, f.rotation);
+      await replaceVerifiedPatSlot(tx, f.accountId, f.rotation.scopeId, f.rotation);
       rotated.release();
       await release.wait;
     });

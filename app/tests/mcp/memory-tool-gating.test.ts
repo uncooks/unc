@@ -1,4 +1,4 @@
-import { deleteSecrets, SECRET_NAMES } from "@/server/kbs/secrets-store";
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { seedProjectGitToken } from "../helpers/secrets";
 import { formatTaskSessionClaimForTest } from "../helpers/session-claims";
 import { describe, expect, it, beforeEach } from "vitest";
@@ -394,10 +394,12 @@ describe("memory tool visibility gating", () => {
         id: linkedId,
         accountId: s.accountId,
         slug: "linked-on",
-        repoUrl: "https://x/linked-on",
-        defaultBranch: "main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: s.accountId, projectId: linkedId },
+        { repoUrl: "https://github.com/x/linked-on", defaultBranch: "main", forgeRepoId: "123" },
+      );
       await seedProjectGitToken(db, {
         accountId: s.accountId,
         projectId: linkedId,
@@ -487,17 +489,17 @@ describe("memory tool visibility gating", () => {
   it("list_memory_projects survives where the CRUD family does not, and lists memory-off links", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const s = await scaffoldTask(db, { taskNumber: 603, taskSlug: "task-603" });
+      const s = await scaffoldTask(db, {
+        taskNumber: 603,
+        taskSlug: "task-603",
+        repository: false,
+      });
       await db
         .update(projects)
         .set({
           memoryEnabled: false,
-          repoUrl: null,
-          defaultBranch: null,
-          gitProvider: null,
         })
         .where(eq(projects.id, s.projectId));
-      await deleteSecrets(db, "project", s.projectId, [SECRET_NAMES.gitToken]);
       const token = await tokenFor(s, s.coordinator.wireName, "coordinator", 603);
 
       const viaMem = await listToolNames(token, true);
@@ -515,20 +517,25 @@ describe("memory tool visibility gating", () => {
           id: onId,
           accountId: s.accountId,
           slug: "be",
-          repoUrl: "https://x/be",
-          defaultBranch: "main",
-          gitProvider: "github",
         },
         {
           id: offId,
           accountId: s.accountId,
           slug: "fe",
-          repoUrl: "https://x/fe",
-          defaultBranch: "main",
-          gitProvider: "github",
+
           memoryEnabled: false,
         },
       ]);
+      await attachFixtureRepository(
+        db,
+        { accountId: s.accountId, projectId: onId },
+        { repoUrl: "https://github.com/x/be", defaultBranch: "main", forgeRepoId: "123" },
+      );
+      await attachFixtureRepository(
+        db,
+        { accountId: s.accountId, projectId: offId },
+        { repoUrl: "https://github.com/x/fe", defaultBranch: "main", forgeRepoId: "123" },
+      );
       await seedProjectGitToken(db, { accountId: s.accountId, projectId: onId, plaintext: "t" });
       await seedProjectGitToken(db, { accountId: s.accountId, projectId: offId, plaintext: "t" });
       await db.insert(projectLinks).values([

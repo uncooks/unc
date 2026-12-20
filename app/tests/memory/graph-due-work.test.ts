@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import {
   MemoryWorkBudget,
   resolveMemoryWorkConcurrency,
@@ -71,8 +72,12 @@ beforeEach(async () => {
     id: projectId,
     accountId,
     slug: "graph-due",
-    repoUrl: "https://github.com/o/r",
   });
+  await attachFixtureRepository(
+    db,
+    { accountId: accountId, projectId: projectId },
+    { repoUrl: "https://github.com/o/r", defaultBranch: "main", forgeRepoId: "123" },
+  );
 });
 afterEach(async () => destroyTestDatabase(pglite));
 
