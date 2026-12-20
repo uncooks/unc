@@ -1,3 +1,4 @@
+import { retireProjectRemote } from "@/server/git/project-remotes";
 import * as providerAccess from "@/server/integrations/access";
 import { seedDeliveryFailures } from "@/server/e2e/delivery-failure-fixture";
 import { integrationOutboxRouter } from "@/server/trpc/routers/integration-outbox";
@@ -62,7 +63,7 @@ import { setSlackRoutingClientFactory } from "@/server/integrations/slack/routin
 import { runCoreResultCardPass, seedSlackReviewFixture } from "../helpers/slack-review-capability";
 import { e2eRouter } from "@/server/trpc/routers/e2e";
 import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
-import { scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
+import { attachFixtureRepository, scaffoldTask, type ScaffoldResult } from "../helpers/fixtures";
 import {
   seedExternalIdentity,
   seedSlackTaskChannel,
@@ -1915,7 +1916,11 @@ describe("loopback GitLab human prerequisite fixture", () => {
     vi.stubEnv("UNC_FORGE_FAKE", "1");
     const { db, pglite } = await createTestDatabase();
     try {
-      const f = await scaffoldTask(db, { taskNumber: 948, taskSlug: "loopback-forge-human" });
+      const f = await scaffoldTask(db, {
+        taskNumber: 948,
+        taskSlug: "loopback-forge-human",
+        repository: false,
+      });
       const caller = e2eRouter.createCaller(callerContext(db, f));
       const input = {
         projectId: f.projectId,
@@ -1926,18 +1931,26 @@ describe("loopback GitLab human prerequisite fixture", () => {
         handle: "reviewer",
         loopbackGitlabInstance: true as const,
       };
-      for (const [repoUrl, gitProvider] of [
-        ["https://gitlab.com/fixture/repository", "gitlab"],
-        ["https://127.0.0.1:12345/foreign/repository", "gitlab"],
-        ["https://127.0.0.1:12345/fixture/repository", "github"],
-      ] as const) {
-        await db.update(projects).set({ repoUrl, gitProvider }).where(eq(projects.id, f.projectId));
+      await expect(caller.seedForgeWriter(input)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+      for (const [index, repoUrl] of [
+        "https://gitlab.com/fixture/repository",
+        "https://127.0.0.1:12345/foreign/repository",
+        "https://github.com/fixture/repository",
+      ].entries()) {
+        const remote = await attachFixtureRepository(db, f, {
+          repoUrl,
+          forgeRepoId: String(index + 1),
+        });
         await expect(caller.seedForgeWriter(input)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+        await db.transaction(async (tx) => {
+          await retireProjectRemote(tx, remote, "retiring");
+          await retireProjectRemote(tx, remote, "retired");
+        });
       }
-      await db
-        .update(projects)
-        .set({ repoUrl: "https://127.0.0.1:12345/fixture/repository", gitProvider: "gitlab" })
-        .where(eq(projects.id, f.projectId));
+      await attachFixtureRepository(db, f, {
+        repoUrl: "https://127.0.0.1:12345/fixture/repository",
+        forgeRepoId: "7",
+      });
       for (const [key, value] of [
         ["E2E_DB", "vitest"],
         ["UNC_FORGE_FAKE", "0"],
