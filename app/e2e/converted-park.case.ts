@@ -41,11 +41,8 @@ const wireEntry = z.object({
   sequence: z.number(),
   direction: z.string(),
   message: z.object({
-    command: z
-      .object({ type: z.string(), agentId: z.string().optional() })
-      .passthrough()
-      .optional(),
-    signal: z.object({ type: z.string(), agentId: z.string().optional() }).passthrough().optional(),
+    command: z.looseObject({ type: z.string(), agentId: z.string().optional() }).optional(),
+    signal: z.looseObject({ type: z.string(), agentId: z.string().optional() }).optional(),
   }),
 });
 
