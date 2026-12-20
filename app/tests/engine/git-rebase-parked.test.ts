@@ -6,7 +6,6 @@ import { createTaskWithLifecycle } from "@/server/task-state/create";
 import { installLegacyTaskStatusPreset } from "../helpers/task-state-preset";
 import { ulid } from "ulid";
 import { updateTaskPolicy } from "../helpers/fixtures";
-import { projectRepoSelection } from "@/server/engine/repo";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { and, eq } from "drizzle-orm";
 import {
@@ -19,7 +18,11 @@ import {
   tasks,
 } from "@/server/db/schema";
 import { checkSelectedBaseBranch } from "@/server/engine/runtime-pinning";
-import { insertProjectRemote, setDefaultProjectRemote } from "@/server/git/project-remotes";
+import {
+  defaultProjectRemote,
+  insertProjectRemote,
+  setDefaultProjectRemote,
+} from "@/server/git/project-remotes";
 import { repositoryCoordinates } from "@/server/git/repo-url";
 import { FIXTURE_GIT_ROUTE, scaffoldVerifiedGitTask } from "../helpers/verified-git-execution";
 import { sealTestSecret, unverifiedPat } from "../helpers/secrets";
@@ -93,7 +96,7 @@ async function parked(db: AppDb, kind: "regular" | "goal" = "regular") {
     .where(eq(agents.id, s.coordinator.id));
   const [task] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
   const [project] = await db
-    .select(projectRepoSelection())
+    .select({ id: projects.id, accountId: projects.accountId })
     .from(projects)
     .where(eq(projects.id, s.projectId));
   if (!task || !project) throw new Error("missing git action owner");
@@ -112,11 +115,11 @@ async function pinRepository(db: AppDb, s: ScaffoldResult) {
     origin: verifiedOwner.forgeOrigin,
   };
   const remote = await db.transaction(async (tx) => {
-    const pinned = await insertProjectRemote(tx, {
-      ...repo,
-      defaultBranch: "main",
-      state: "attached",
-    });
+    const pinned = await defaultProjectRemote(tx, { projectId, accountId });
+    if (!pinned) throw new Error("Missing Git fixture repository");
+    await tx
+      .delete(accountIntegrationProjects)
+      .where(eq(accountIntegrationProjects.projectId, projectId));
     const newlyDefault = await insertProjectRemote(tx, {
       ...repo,
       name: "replacement",
@@ -217,7 +220,6 @@ async function queuedChat(db: AppDb, s: ScaffoldResult) {
 describe("git actions for a parked coordinator", () => {
   it("prefetches the pinned repo and durably queues interrupting UserChat without addressing the missing process", async () => {
     const { db, pglite } = await createTestDatabase();
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     try {
       const { s, project } = await parked(db);
       const { task, remote, gitToken } = await pinRepository(db, s);
@@ -247,7 +249,6 @@ describe("git actions for a parked coordinator", () => {
         (await db.select().from(agents).where(eq(agents.id, s.coordinator.id)))[0]?.state,
       ).toBe("unknown");
     } finally {
-      vi.unstubAllEnvs();
       await destroyTestDatabase(pglite);
     }
   });
@@ -261,7 +262,6 @@ describe("git actions for a parked coordinator", () => {
     "checks default freshness %s only for blank amendments (blank: %s)",
     async (timing, blank) => {
       const { db, pglite } = await createTestDatabase();
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       try {
         const { s, project, runtimeId } = await parked(db, blank ? "goal" : "regular");
         await connectTestRuntime(db, runtimeId);
@@ -328,7 +328,6 @@ describe("git actions for a parked coordinator", () => {
         expect(queued).toHaveLength(1);
         expect(queued[0]?.payload).toContain("origin/" + baseBranch);
       } finally {
-        vi.unstubAllEnvs();
         await destroyTestDatabase(pglite);
       }
     },
@@ -338,7 +337,6 @@ describe("git actions for a parked coordinator", () => {
     "refuses %s sync if the only grant is revoked after fetch",
     async (kind) => {
       const { db, pglite } = await createTestDatabase();
-      vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
       try {
         const { s, project, runtimeId } = await parked(db, kind);
         await connectTestRuntime(db, runtimeId);
@@ -389,7 +387,6 @@ describe("git actions for a parked coordinator", () => {
           await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, task.id)),
         ).toHaveLength(0);
       } finally {
-        vi.unstubAllEnvs();
         await destroyTestDatabase(pglite);
       }
     },
@@ -449,6 +446,7 @@ describe("git actions for a parked coordinator", () => {
         kind: "regular",
         workflowId: s.workflowId,
         createdBy: s.userId,
+        remoteId: goal.remoteId,
         goalTaskId: goal.id,
         parentTaskId: goal.id,
         runtimeId: goalie.runtimeId,

@@ -412,7 +412,10 @@ export async function setupRepositoryPatch(
   );
   if (input.expectedCardChangeSeq !== task.cardChangeSeq)
     throw new TRPCError({ code: "CONFLICT", message: "Task setup changed; reload and retry" });
-  if (await repositoryFixed(tx, task))
+  if (
+    (pair.remoteId !== task.remoteId || pair.baseBranch !== task.baseBranch) &&
+    (await repositoryFixed(tx, task))
+  )
     throw new TRPCError({
       code: "PRECONDITION_FAILED",
       message: "This task's repository and base are fixed",

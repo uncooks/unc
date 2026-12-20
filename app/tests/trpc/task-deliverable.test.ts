@@ -2,11 +2,9 @@ import { installTestCodeTarget } from "../helpers/code-target";
 import { commitSetupTaskEdit } from "@/server/task-state/setup-owner-mutation";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { seedProjectGitToken } from "../helpers/secrets";
-import { deleteSecrets, SECRET_NAMES } from "@/server/kbs/secrets-store";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { NO_CREDENTIAL_MESSAGE } from "@/lib/connection-label";
 import { eq } from "drizzle-orm";
-import { agents, tasks, projects, workflows } from "@/server/db/schema";
+import { accountIntegrationProjects, agents, tasks, workflows } from "@/server/db/schema";
 import { appRouter } from "@/server/trpc/router";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
 import { runGuardedTerminalCommand } from "@/server/task-state/terminal-writers";
@@ -75,45 +73,29 @@ describe("task deliverable writes and gates", () => {
   });
 
   it("rejects code creation for a repo-less project without inserting", async () => {
-    await db
-      .update(projects)
-      .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-      .where(eq(projects.id, s.projectId));
-    await deleteSecrets(db, "project", s.projectId, [SECRET_NAMES.gitToken]);
-    const before = await db.select().from(tasks).where(eq(tasks.projectId, s.projectId));
+    const scratch = await scaffoldTask(db, { taskStatus: "created", repository: false });
+    const browser = appRouter.createCaller(buildCtx(db, scratch));
+    const before = await db.select().from(tasks).where(eq(tasks.projectId, scratch.projectId));
     await expect(
-      caller.task.create({
-        projectId: s.projectId,
+      browser.task.create({
+        projectId: scratch.projectId,
         slug: "repo-less-code",
         title: "Code",
         content: "Code",
         deliverable: "code",
       }),
-    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
     await expect(
-      caller.task.createQuick({
-        projectId: s.projectId,
+      browser.task.createQuick({
+        projectId: scratch.projectId,
         brief: "Quick code",
-        workflowId: s.workflowId,
+        workflowId: scratch.workflowId,
         deliverable: "code",
       }),
-    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
-    expect(await db.select().from(tasks).where(eq(tasks.projectId, s.projectId))).toHaveLength(
-      before.length,
-    );
-    await db
-      .update(projects)
-      .set({
-        repoUrl: "https://github.com/o/r",
-        defaultBranch: "main",
-        gitProvider: "github",
-      })
-      .where(eq(projects.id, s.projectId));
-    await seedProjectGitToken(db, {
-      accountId: s.accountId,
-      projectId: s.projectId,
-      plaintext: "t",
-    });
+    ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+    expect(
+      await db.select().from(tasks).where(eq(tasks.projectId, scratch.projectId)),
+    ).toHaveLength(before.length);
   });
 
   it("rejects an answer goal in createQuick without inserting", async () => {
@@ -157,10 +139,15 @@ describe("task deliverable writes and gates", () => {
 
     // Coverage lost while setup is open: the repository is still there, so
     // selecting Code is a connection problem with its repair copy.
-    await deleteSecrets(db, "project", s.projectId, [SECRET_NAMES.gitToken]);
+    await db
+      .delete(accountIntegrationProjects)
+      .where(eq(accountIntegrationProjects.projectId, s.projectId));
     await expect(
       caller.task.update({ projectId: s.projectId, taskId: s.taskId, deliverable: "code" }),
-    ).rejects.toMatchObject({ code: "PRECONDITION_FAILED", message: NO_CREDENTIAL_MESSAGE });
+    ).rejects.toMatchObject({
+      code: "PRECONDITION_FAILED",
+      message: "The selected repository connection is not ready",
+    });
     const [unchanged] = await db.select().from(tasks).where(eq(tasks.id, s.taskId));
     expect(unchanged?.deliveryCode).toBe("not_required");
     await seedProjectGitToken(db, {
@@ -222,11 +209,11 @@ describe("task deliverable writes and gates", () => {
         .where(eq(tasks.id, fixture.taskId));
       const targetCaller = appRouter.createCaller(buildCtx(isolated.db, fixture));
       const input = { projectId: fixture.projectId, taskId: fixture.taskId };
-      expect(await targetCaller.task.update({ ...input, deliverable: "answer" })).toMatchObject({
-        deliveryCode: "not_required",
-        baseBranch: "release",
-        validationEffort: "off",
-        runDevServer: false,
+      await expect(
+        targetCaller.task.update({ ...input, deliverable: "answer" }),
+      ).rejects.toMatchObject({
+        code: "BAD_REQUEST",
+        message: /stays a Code task/,
       });
       expect(await targetCaller.task.update({ ...input, deliverable: "code" })).toMatchObject({
         deliveryCode: "required",

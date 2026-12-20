@@ -2,7 +2,10 @@ import { RETRY_GIVE_UP_MS } from "@/server/retry-policy";
 import { UnsentDispatchContentionError } from "@/server/db/unsent-dispatch-contention";
 import { updateTaskPolicy } from "../helpers/fixtures";
 import { setRuntimeStateStream } from "../helpers/runtime-fixtures";
-import { TEST_SEALED_ENVELOPE } from "../fixtures/sealed-envelope";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
+import { readTaskExecutionRepository } from "@/server/git/task-repository";
+import { prepareExecutionFetchCredential } from "@/server/git/remote-credentials";
+import { seedTestGitPat } from "../helpers/secrets";
 import { effectRetryClock } from "../helpers/effect-retry-clock";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
 /**
@@ -34,6 +37,7 @@ import {
   events,
   externalFailureCauses,
   pendingAgentInputs,
+  projectGitRemotes,
   projects,
   runtimes,
   taskEffects,
@@ -90,14 +94,6 @@ const { checkAmendBranch, fetchAmend } = vi.hoisted(() => ({
   checkAmendBranch: vi.fn(),
   fetchAmend: vi.fn(),
 }));
-vi.mock("@/server/git/branch-rules", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/git/branch-rules")>();
-  return {
-    ...actual,
-    assertBranchRules: (...args: Parameters<typeof actual.assertBranchRules>) =>
-      mockAmendExternalIo ? Promise.resolve() : actual.assertBranchRules(...args),
-  };
-});
 vi.mock("@/server/engine/runtime-pinning", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/server/engine/runtime-pinning")>();
   return {
@@ -109,33 +105,11 @@ vi.mock("@/server/engine/runtime-pinning", async (importOriginal) => {
     },
   };
 });
-vi.mock("@/server/git/credentials", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/server/git/credentials")>();
-  return {
-    ...actual,
-    resolveGitCredential: (...args: Parameters<typeof actual.resolveGitCredential>) =>
-      mockAmendExternalIo && args[1].op === "fetch"
-        ? Promise.resolve({
-            envelope: TEST_SEALED_ENVELOPE,
-            authScheme: "github_token",
-            principal: "pat",
-            expiresAt: null,
-            coverageFence: null,
-            authority: null,
-          })
-        : actual.resolveGitCredential(...args),
-  };
-});
 vi.mock("@/server/engine/repo-fetch", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/server/engine/repo-fetch")>();
   const ack = () => Promise.resolve({ accepted: true });
   return {
     ...actual,
-    sendTaskFetchRepo: (...args: Parameters<typeof actual.sendTaskFetchRepo>) => {
-      if (!mockAmendExternalIo) return actual.sendTaskFetchRepo(...args);
-      fetchAmend(...args);
-      return ack();
-    },
     sendPinnedTaskFetchRepo: (...args: Parameters<typeof actual.sendPinnedTaskFetchRepo>) => {
       if (!mockAmendExternalIo) return actual.sendPinnedTaskFetchRepo(...args);
       fetchAmend(...args);
@@ -241,7 +215,20 @@ async function seed() {
     workerRuntimeId: runtimeId,
     coordinatorRuntimeId: runtimeId,
   });
-  await db.update(projects).set({ forgeRepoId: "1" }).where(eq(projects.id, seeded.projectId));
+  const remote = await defaultProjectRemote(db, seeded);
+  if (!remote) throw new Error("Missing Git fixture repository");
+  const forgeRepoId = repository.verifiedOwner.repositoryId;
+  await db
+    .update(projectGitRemotes)
+    .set({ forgeRepoId })
+    .where(eq(projectGitRemotes.id, remote.id));
+  await seedTestGitPat(db, {
+    accountId: seeded.accountId,
+    gitProvider: remote.gitProvider,
+    origin: remote.origin,
+    projectIds: [seeded.projectId],
+    repositories: [{ ...remote, forgeRepoId }],
+  });
   await db
     .update(agents)
     .set({
@@ -262,7 +249,7 @@ async function seed() {
     .update(agents)
     .set({ branchName: BRANCH })
     .where(eq(agents.id, seeded.coordinatorAgentId));
-  await db.update(tasks).set({ baseBranch: "main" }).where(eq(tasks.id, seeded.taskId));
+  await db.update(tasks).set({ baseBranch: "main", runtimeId }).where(eq(tasks.id, seeded.taskId));
   const [row] = await db
     .select({ incarnation: agents.turnIncarnationId })
     .from(agents)
@@ -2226,7 +2213,10 @@ describe("commit artifact reconcile for a deliberately stopped agent", () => {
   it("does not send an armed branch walk to a replacement repository at the same URL", async () => {
     const ctx = await armed();
     beforeRepoDispatch = async () => {
-      await ctx.db.update(projects).set({ forgeRepoId: "2" }).where(eq(projects.id, ctx.projectId));
+      await ctx.db
+        .update(projectGitRemotes)
+        .set({ forgeRepoId: "2" })
+        .where(eq(projectGitRemotes.projectId, ctx.projectId));
     };
     expect(await runReconciles(ctx.db)).toEqual(["retryable"]);
     expect(sentCommands).toEqual([]);
@@ -2338,7 +2328,6 @@ describe("commit artifact reconcile after a base change at a standing head", () 
     }
   }
   async function pinSecondRepository(ctx: Awaited<ReturnType<typeof seed>>) {
-    vi.stubEnv("UNC_TASK_REPOSITORY_EXECUTION", "1");
     const { insertProjectRemote } = await import("@/server/git/project-remotes");
     const second = await ctx.db.transaction(async (tx) => {
       const owner = {
@@ -2349,11 +2338,6 @@ describe("commit artifact reconcile after a base change at a standing head", () 
         state: "attached",
         defaultBranch: "main",
       } as const;
-      await insertProjectRemote(tx, {
-        ...owner,
-        repoUrl: repository.repoUrl,
-        forgeRepoId: "1",
-      });
       return insertProjectRemote(tx, {
         ...owner,
         name: "second",
@@ -2437,7 +2421,6 @@ describe("commit artifact reconcile after a base change at a standing head", () 
     const { checkout, credentialKey } = await pinSecondRepository(ctx);
     await updateTaskPolicy(ctx.db, ctx.taskId, { kind: "goal" });
     await blockReconcile(ctx, "1", credentialKey);
-    await ctx.db.update(projects).set({ repoUrl: null }).where(eq(projects.id, ctx.projectId));
 
     await observeHead(ctx);
     reply = fullReply;
@@ -2520,24 +2503,26 @@ describe("commit artifact reconcile after a base change at a standing head", () 
     if (!task || !agent) throw new Error("seed rows missing");
     const resolution = await resolveRepoRuntimeTarget(ctx.db, task, agent);
     if (resolution.outcome !== "available") throw new Error(resolution.reason);
-    return { task, agent, target: resolution.target };
+    const selected = await readTaskExecutionRepository(ctx.db, task);
+    if (selected.kind !== "pinned") throw new Error("Missing exact fixture repository");
+    const credential = await prepareExecutionFetchCredential(ctx.db, selected);
+    return { task, agent, target: resolution.target, selected, credential };
   }
 
   async function fetch(ctx: Awaited<ReturnType<typeof seed>>) {
-    const { sendTaskFetchRepo } = await import("@/server/engine/repo-fetch");
-    const { target } = await fetchTarget(ctx);
-    await sendTaskFetchRepo(ctx.db, target, {
-      agentId: String(ctx.coordinatorAgentId),
-      repository,
-      credential: {
-        envelope: TEST_SEALED_ENVELOPE,
-        authScheme: "github_token",
-        principal: "pat",
-        expiresAt: null,
-        coverageFence: null,
-        authority: null,
+    const { sendPinnedTaskFetchRepo } = await import("@/server/engine/repo-fetch");
+    const { target, selected, credential } = await fetchTarget(ctx);
+    await sendPinnedTaskFetchRepo(
+      ctx.db,
+      target,
+      {
+        agentId: String(ctx.coordinatorAgentId),
+        repository,
+        selected,
+        credential,
       },
-    });
+      {},
+    );
   }
 
   function gitCaller(ctx: Awaited<ReturnType<typeof seed>>) {
@@ -2867,7 +2852,7 @@ describe("commit artifact reconcile after a base change at a standing head", () 
     await settlePartial(ctx);
     const { inspectRepositoryMergeLineage } =
       await import("@/server/engine/results/repository-evidence");
-    const { task, agent } = await fetchTarget(ctx);
+    const { task, agent, selected, credential } = await fetchTarget(ctx);
     vi.spyOn(console, "error").mockImplementation(() => undefined);
     // The fake runtime has no lineage answer, so the probe fails after its
     // fetch. The re-arm belongs to the fetch.
@@ -2878,14 +2863,8 @@ describe("commit artifact reconcile after a base change at a standing head", () 
         agent,
         agentId: ctx.coordinatorAgentId,
         repository,
-        credential: {
-          envelope: TEST_SEALED_ENVELOPE,
-          authScheme: "github_token",
-          principal: "pat",
-          expiresAt: null,
-          coverageFence: null,
-          authority: null,
-        },
+        selected,
+        credential,
         submittedSha: sha("2"),
         acceptedHeadSha: sha("2"),
         mergeSha: sha("3"),
