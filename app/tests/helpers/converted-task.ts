@@ -1,11 +1,12 @@
 import { eq } from "drizzle-orm";
-import { tasks, agents, projectGitRemotes } from "@/server/db/schema";
+import { agents, projectGitRemotes } from "@/server/db/schema";
 import {
   defaultProjectRemote,
   insertProjectRemote,
   setDefaultProjectRemote,
 } from "@/server/git/project-remotes";
 import type { TestDb } from "./db";
+import { updateTaskPolicy } from "./fixtures";
 
 /** Both repositories have main. The task keeps A/main after B becomes default and A moves to trunk. */
 export async function pinConvertedTask(
@@ -39,7 +40,11 @@ export async function pinConvertedTask(
       repoUrl: "https://github.com/o/b",
       forgeRepoId: "8",
     });
-    await tx.update(tasks).set({ remoteId: a.id, baseBranch: "main" }).where(eq(tasks.id, taskId));
+    await updateTaskPolicy(tx, taskId, {
+      remoteId: a.id,
+      baseBranch: "main",
+      deliveryCode: "required",
+    });
     await tx
       .update(agents)
       .set({

@@ -1,5 +1,4 @@
 import { renderedAbandonActionCredentials } from "./helpers/task-action";
-import { sealForAccount } from "./helpers/sealed-secrets";
 import { expect, test, type Page } from "@playwright/test";
 import { loginViaApi } from "./helpers/login";
 import { gotoResolved } from "./helpers/nav";
@@ -108,13 +107,16 @@ test.describe("Up next: touch drag and the drawer", () => {
     client = createTrpcClient(origin, cookies.map((c) => `${c.name}=${c.value}`).join("; "));
 
     const makeProject = async (prefix: string) => {
-      const project = await client.project.createForAccount.mutate({
+      const project = await client.e2e.seedRepositoryProject.mutate({
         accountId: seed.organizationId,
         slug: `${prefix}-${uniqueSuffix()}`,
-        repoUrl: "https://github.com/torvalds/linux",
-        defaultBranch: "master",
-        gitProvider: "github",
-        gitToken: await sealForAccount(client, seed.organizationId, "test-placeholder-token"),
+        repo: {
+          repoUrl: "https://github.com/torvalds/linux",
+          defaultBranch: "master",
+          gitProvider: "github",
+          forgeRepoId: "1",
+          gitToken: "test-placeholder-token",
+        },
       });
       if (!project) throw new Error("Failed to create project");
       // Archive the onboarding Manager tasks so each project's rows are this fixture's alone.

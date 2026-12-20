@@ -24,7 +24,6 @@ import {
 import type { FakeGitLabProvider } from "./fake-gitlab";
 import { createGitLabWebhooks } from "./gitlab-webhooks";
 import type { BehavioralScenarioSpec } from "./scenario";
-import { sealForAccount } from "./sealed-secrets";
 import {
   cardActionPayload,
   postSignedSlack,
@@ -832,18 +831,16 @@ export async function slackHub(fixture: BehavioralRuntime, unique: string) {
   });
   if (!hubWorkflow) throw new Error("Hub workflow was not created");
 
-  const frontend = await client.project.createForAccount.mutate({
+  const frontend = await client.e2e.seedRepositoryProject.mutate({
     accountId: user.accountId,
     slug: `frontend-${slugSuffix}`,
-    repoUrl: frontendProvider.repoUrl,
-    defaultBranch: "main",
-    gitProvider: "gitlab",
-    gitToken: await sealForAccount(
-      client,
-      user.accountId,
-      "loopback-fixture-token",
-      frontendProvider.repoUrl,
-    ),
+    repo: {
+      repoUrl: frontendProvider.repoUrl,
+      defaultBranch: "main",
+      gitProvider: "gitlab",
+      forgeRepoId: "1",
+      gitToken: "loopback-fixture-token",
+    },
   });
   if (!frontend) throw new Error("Frontend project was not created");
   const frontendRole = await client.role.create.mutate({
