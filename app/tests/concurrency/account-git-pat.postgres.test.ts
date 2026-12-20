@@ -85,7 +85,12 @@ import type { PinnedCiReceiptWriter } from "@/server/integrations/forge/ci-pinne
 import { demandPinnedCi, reconcilePinnedCiDemand } from "@/server/integrations/forge/ci-demand";
 import { readPinnedArtifactCi } from "@/server/integrations/forge/ci-readiness";
 import { readPinnedReviewReadiness } from "@/server/engine/review-readiness";
-import { GITLAB_CI_PROOF, SCOPED_GITLAB_CI, PINNED_GITLAB_CI } from "@/server/runtime/protocol";
+import {
+  GITLAB_CI_PROOF,
+  SCOPED_GITLAB_CI,
+  PINNED_GITLAB_CI,
+  PINNED_START_BRANCH_CHECK_CAPABILITY,
+} from "@/server/runtime/protocol";
 import {
   forgeCiHeadStates as heads,
   integrationInbox,
@@ -117,9 +122,11 @@ import {
   createRemoteProvider,
   checkRemoteBranch,
   type SelectedBranchProvider,
+  readSelectedStartBranch,
   confirmRemoteProbe,
   probeRemote,
 } from "@/server/git/remote-credentials";
+import { readTaskRepositoryIdentity } from "@/server/git/task-repository";
 import { currentHistoricalRepositorySource } from "@/server/git/source-authority";
 import { getForgeTokenMinter, InAppForgeTokenMinter } from "@/server/git/forge-token-minter";
 import { executeDispatchPolicy, validateDispatchPolicy } from "@/server/runtime/dispatch-policy";
@@ -22947,6 +22954,134 @@ describePostgres("account Git PAT authority races", () => {
 });
 
 describePostgres("pinned Start signing settlement", () => {
+  it.each([
+    ["direct", "unrelated"],
+    ["relay", "unrelated"],
+    ["direct", "reactivated"],
+    ["relay", "reactivated"],
+  ] as const)("reproves Start at %s send with %s App competition", async (channel, mode) => {
+    const env = await createPostgresTestEnv({
+      label: "start_signing_send",
+      schema: { kind: "app" },
+    });
+    const writer = await env.session("start-signing-writer");
+    const sender = await env.session("start-signing-sender");
+    const sent = vi.fn();
+    const { instrumentPostgresPool } = await import("../helpers/postgres");
+    const { sqlCounts } = await import("../helpers/sql-budget");
+    const trace = instrumentPostgresPool(sender.db.$client);
+    vi.stubEnv("E2E_DB", "postgres");
+    try {
+      const fixture = await scaffoldTask(writer.db);
+      const { accountId, taskId, userId } = fixture;
+      const { runtimeId } = await createTestRuntime(writer.db, { accountId });
+      await connectTestRuntime(writer.db, runtimeId, {
+        session: registerStubRuntimeSocket(runtimeId, [PINNED_START_BRANCH_CHECK_CAPABILITY]),
+      });
+      const [row] = await writer.db.select().from(tasks).where(eq(tasks.id, taskId));
+      const selected = await readTaskRepositoryIdentity(writer.db, must(row, "saved task pin"));
+      const install = await seedGithubAppInstallationFixture(writer.db, userId, {
+        accountId,
+        installationId: 870,
+        targetLogin: "fixture",
+        targetType: "User",
+        repositorySelection: "selected",
+        repositories: [{ fullName: "unrelated/remote", repoId: "870" }],
+        state: mode === "reactivated" ? "uninstalled" : "active",
+        pushReady: true,
+      });
+      const selectedBranch = (await readSelectedStartBranch(sender.db, selected)).provider(
+        sender.db,
+      );
+      expect(selectedBranch.tryStaticStartPat).toBe(true);
+      const inputs = { branch: selected.baseBranch, taskId, runtimeId };
+      const send = async (...args: Parameters<typeof sendRuntimeCommand>) => {
+        const [, command, , authority, , , fence] = args;
+        if (command.type !== "ProviderOp" || command.op.type !== "checkStartBranch")
+          throw new Error("Expected one combined Start probe");
+        if (!authority || !fence?.policy) throw new Error("Missing dispatch policy");
+        expect(fence.policy.args).toMatchObject({ tryStaticStartPat: true });
+        expect(command.op).toEqual({
+          type: "checkStartBranch",
+          branch: selected.baseBranch,
+          expectedRepositoryId: selected.verifiedOwner.repositoryId,
+        });
+        expect(command).not.toHaveProperty("tryStaticStartPat");
+        if (mode === "reactivated")
+          await writer.db.transaction(async (tx) => {
+            await lockAccountDeletionAuthority(tx, accountId);
+            await lockGitCoverageChange(tx, accountId);
+            const fullName = new URL(selected.savedUrl).pathname.slice(1);
+            await tx
+              .update(accountIntegrations)
+              .set({
+                disabledAt: null,
+                disabledReason: null,
+                coverage: [
+                  {
+                    fullName,
+                    key: fullName.toLowerCase(),
+                    repoId: selected.verifiedOwner.repositoryId,
+                  },
+                ],
+              })
+              .where(eq(accountIntegrations.id, install.integrationId));
+          });
+        if (channel === "direct") await runSendBoundary(args, sent);
+        else {
+          const descriptor = structuredClone(fence.policy);
+          validateDispatchPolicy(descriptor);
+          try {
+            await executeDispatchPolicy({ db: sender.db, authority, command }, descriptor, sent);
+          } catch (error) {
+            if (!(error instanceof Error)) throw error;
+            throw restoreRuntimeRelayError(error);
+          }
+        }
+        // The authorized synchronous send is over before either result arrives.
+        return {
+          ...(await acceptRuntimeCommand(runtimeId, command, undefined, authority)),
+          result: {
+            ok: true,
+            value: {
+              signing: { ok: true, value: { requiresSignedCommits: false } },
+              existence: { ok: true, value: { exists: true } },
+            },
+          },
+        };
+      };
+      const sendCommand = vi.mocked(sendRuntimeCommand);
+      sendCommand.mockClear();
+      trace.start();
+      await sendCommand.withImplementation(send, async () => {
+        const operation = settleFirstStartBranch(sender.db, selectedBranch, inputs);
+        if (mode === "reactivated") await expect(operation).rejects.toThrow();
+        else await expect(operation).resolves.toEqual({ exists: true });
+      });
+      expect(sendCommand).toHaveBeenCalledOnce();
+      expect(sent).toHaveBeenCalledTimes(mode === "reactivated" ? 0 : 1);
+      const acquisitions = trace.queries.filter((q) =>
+        q.sql.startsWith("WITH start_pat_competitors AS"),
+      );
+      expect(acquisitions).toHaveLength(2);
+      expect(acquisitions.every((q) => q.sql.includes("ORDER BY i.id FOR SHARE NOWAIT"))).toBe(
+        true,
+      );
+      if (mode === "unrelated")
+        expect(sqlCounts(trace.queries, trace.checkouts)).toMatchObject({
+          statements: 29,
+          transactions: 2,
+          commits: 2,
+          rollbacks: 0,
+          checkouts: 5,
+        });
+    } finally {
+      trace.restore();
+      vi.unstubAllEnvs();
+      await env.destroy();
+    }
+  });
+
   it.each([
     "selected",
     "all",

@@ -1,3 +1,6 @@
+import { seedTestGitPat } from "../helpers/secrets";
+import { lockAccountDeletionAuthority } from "@/server/db/account-deletion-authority";
+import { lockGitCoverageChange } from "@/server/git/coverage-gates";
 import { seedGithubAppInstallationFixture } from "@/server/integrations/github-app-e2e-fixtures";
 import { dispatchPendingInputsForAgent } from "@/server/engine/delivery";
 import { runtimeReservationCountSql } from "@/server/task-state/runtime-capacity";
@@ -4032,7 +4035,7 @@ describePostgres("product SQL budgets", () => {
   async function startTaskFixture(
     unrelatedOwners = 0,
     withRepositoryId = true,
-    competitors: ("uninstalled" | "active")[] = [],
+    competitors: ("retained-app" | "unrelated-pat")[] = [],
   ): Promise<MutationFixture> {
     const fixture = await h.createLiveTask(await freshAccount(), {
       extraCapabilities: [
@@ -4041,26 +4044,41 @@ describePostgres("product SQL budgets", () => {
       ],
     });
     const s = fixture.scaffold;
-    const previousE2E = process.env.E2E_DB;
-    if (competitors.length) {
+    if (competitors.includes("retained-app")) {
+      const previousE2E = process.env.E2E_DB;
       vi.stubEnv("E2E_DB", "postgres");
       try {
-        for (const state of competitors) {
-          await seedGithubAppInstallationFixture(h.db, s.userId, {
-            accountId: s.accountId,
-            installationId: nextStartInstallation++,
-            targetLogin: "unrelated",
-            targetType: "User",
-            repositorySelection: "selected",
-            repositories: [{ fullName: "unrelated/remote", repoId: "870" }],
-            state,
-            pushReady: true,
-          });
-        }
+        await seedGithubAppInstallationFixture(h.db, s.userId, {
+          accountId: s.accountId,
+          installationId: nextStartInstallation++,
+          targetLogin: "unrelated",
+          targetType: "User",
+          repositorySelection: "selected",
+          repositories: [{ fullName: "unrelated/remote", repoId: "870" }],
+          state: "uninstalled",
+          pushReady: true,
+        });
       } finally {
         vi.stubEnv("E2E_DB", previousE2E);
       }
     }
+    if (competitors.includes("unrelated-pat"))
+      await h.db.transaction(async (tx) => {
+        await lockAccountDeletionAuthority(tx, s.accountId);
+        await lockGitCoverageChange(tx, s.accountId);
+        await seedTestGitPat(tx, {
+          accountId: s.accountId,
+          gitProvider: "github",
+          origin: "https://github.com",
+          repositories: [
+            {
+              repoUrl: "https://github.com/unrelated/remote",
+              repoUrlKey: "github.com/unrelated/remote",
+              forgeRepoId: "870",
+            },
+          ],
+        });
+      });
     const [existingOwner] = await h.db
       .select({ remoteId: tasks.remoteId, baseBranch: tasks.baseBranch })
       .from(tasks)
@@ -4799,14 +4817,14 @@ describePostgres("product SQL budgets", () => {
   );
 
   it.each([
-    ["cold", "retained", ["uninstalled"]],
-    ["warm", "retained", ["uninstalled"]],
-    ["cold", "unrelated", ["active"]],
-    ["warm", "unrelated", ["active"]],
-    ["cold", "mixed", ["uninstalled", "active"]],
-    ["warm", "mixed", ["uninstalled", "active"]],
+    ["cold", "retained App", ["retained-app"]],
+    ["warm", "retained App", ["retained-app"]],
+    ["cold", "enabled unrelated PAT", ["unrelated-pat"]],
+    ["warm", "enabled unrelated PAT", ["unrelated-pat"]],
+    ["cold", "retained App and enabled unrelated PAT", ["retained-app", "unrelated-pat"]],
+    ["warm", "retained App and enabled unrelated PAT", ["retained-app", "unrelated-pat"]],
   ] as const)(
-    "start-task: %s checks the pinned branch once with %s App definitions",
+    "start-task: %s checks the pinned branch once with %s",
     async (run, competition, competitors) => {
       const fixture = await startTaskFixture(0, true, [...competitors]);
       const { m } = await mutationRun("start-task", run, fixture, await fixture.request(ulid()));
