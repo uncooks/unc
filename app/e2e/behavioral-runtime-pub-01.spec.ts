@@ -21,6 +21,7 @@ import { createGitLabWebhooks } from "./helpers/gitlab-webhooks";
 import { loginViaApi, skipEmptyWelcome } from "./helpers/login";
 import { E2E_INSTANCE_ADMIN_EMAIL, seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { sealForAccount } from "./helpers/sealed-secrets";
+import { renderedTaskActionCredentials } from "./helpers/task-action";
 import { suppressToastPointerEvents } from "./helpers/toasts";
 import { createTrpcClient } from "./helpers/trpc-client";
 
@@ -500,6 +501,7 @@ test("ordinary Start publishes and settles CI on the saved non-default repositor
     {
       fakeGitLab: true,
       extraFakeGitLab: 1,
+      runtimeWsProxy: true,
       scenario: (unique, provider) => {
         const scenario = behavioralScenario(unique, provider);
         required(scenario.tasks[0], "Task").requirePlanApproval = false;
@@ -596,7 +598,85 @@ test("ordinary Start publishes and settles CI on the saved non-default repositor
         expect((await client.projectRemotes.get.query(owner)).defaultRemoteId).toBe(alternative.id);
         expect(await setup()).toMatchObject({ remoteId: repository.id, baseBranch: "main" });
 
-        await fixture.go();
+        const wire = required(fixture.runtimeWsProxy, "Runtime wire audit");
+        wire.beginAudit();
+        const start = async () =>
+          client.task.startTask.mutate({
+            ...state.owner,
+            ...(await renderedTaskActionCredentials(
+              client,
+              projectId,
+              fixture.task.id,
+              "start_task",
+            )),
+            expectedCardChangeSeq: (await setup()).cardChangeSeq,
+            runtimeId: fixture.runtimeId,
+            adapterType: "opencode",
+            model: "fake/scripted",
+          });
+        const startWithSigning = async (requiredSigning: boolean | null) => {
+          original.setRequiredCommitSigning(requiredSigning);
+          const before = wire.audit.length;
+          const reads = original.requests.length;
+          const siblingReads = sibling.requests.length;
+          if (requiredSigning !== false) {
+            await expect(start()).rejects.toThrow('Branch "main" requires signed commits');
+            expect(await state.phase()).toBe("setup");
+          } else {
+            await fixture.go();
+            await expect
+              .poll(() =>
+                wire.audit
+                  .slice(before)
+                  .some(
+                    ({ direction, message }) =>
+                      direction === "command" && message.command?.type === "SpawnAgent",
+                  ),
+              )
+              .toBe(true);
+          }
+          const commands = wire.audit
+            .slice(before)
+            .filter(({ direction }) => direction === "command");
+          expect(
+            commands.filter(({ message }) => message.command?.type === "ProviderOp"),
+          ).toMatchObject([
+            {
+              message: {
+                command: {
+                  provider: "gitlab",
+                  repoUrl: original.repoUrl,
+                  op: { type: "checkStartBranch", branch: "main", expectedRepositoryId: "1" },
+                },
+              },
+            },
+          ]);
+          expect(
+            commands.filter(({ message }) => message.command?.type === "SpawnAgent"),
+          ).toHaveLength(requiredSigning === false ? 1 : 0);
+          const branchReads = (requests: typeof original.requests) =>
+            requests.filter(
+              ({ method, path }) =>
+                method === "GET" && /\/(push_rule|repository\/branches\/main)$/.test(path),
+            );
+          expect(branchReads(original.requests.slice(reads))).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                path: expect.stringMatching(/\/push_rule$/),
+                status: requiredSigning === null ? 403 : 200,
+              }),
+              expect.objectContaining({
+                path: expect.stringMatching(/\/repository\/branches\/main$/),
+                status: 200,
+              }),
+            ]),
+          );
+          expect(branchReads(sibling.requests.slice(siblingReads))).toEqual([]);
+        };
+        await startWithSigning(true);
+        // An inconclusive reply still refuses: the first check's veto settled.
+        await startWithSigning(null);
+        await startWithSigning(false);
         await fixture.waitForGate(commitGate);
         const observed = await observeAgentCommit(fixture);
         original.setPipeline({

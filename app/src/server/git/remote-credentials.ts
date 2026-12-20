@@ -464,7 +464,7 @@ export interface SelectedBranchProvider {
   anchor: RemoteAnchor;
   provider: Pick<
     RuntimeGitProvider,
-    "branchRules" | "branchPolicyEvidence" | "checkBranch" | "pushBranch"
+    "branchRules" | "branchPolicyEvidence" | "checkBranch" | "checkStartBranch" | "pushBranch"
   >;
 }
 

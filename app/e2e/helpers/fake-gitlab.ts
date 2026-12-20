@@ -104,6 +104,7 @@ export interface FakeGitLabProvider {
   failStatusReads: () => void;
   restoreStatusReads: () => void;
   setMemberAccessLevel: (userId: string, accessLevel: number) => void;
+  setRequiredCommitSigning: (required: boolean | null) => void;
   setPipeline: (pipeline: FakeGitLabPipeline) => FakeGitLabPipeline;
   pipeline: () => FakeGitLabPipeline | null;
   mergeRequest: (iid: number) => FakeGitLabMergeRequest;
@@ -777,6 +778,7 @@ export async function startFakeGitLabProvider(
     const tls = createLoopbackTlsCertificate(caDirectory, tlsDirectory, startedAt);
     const bareRepository = await seedRepository(root, startedAt);
     const requests: FakeGitLabRequest[] = [];
+    let requiredCommitSigning: boolean | null = false;
     const errors: Error[] = [];
     const transportEvents: FakeGitLabProvider["transportEvents"] = [];
     const socketIds = new WeakMap<object, number>();
@@ -1306,7 +1308,16 @@ export async function startFakeGitLabProvider(
             });
             return;
           }
-          record(method, requestPath, body, 200, response, { reject_unsigned_commits: false });
+          record(
+            method,
+            requestPath,
+            body,
+            requiredCommitSigning === null ? 403 : 200,
+            response,
+            requiredCommitSigning === null
+              ? { message: "Signing policy is not visible" }
+              : { reject_unsigned_commits: requiredCommitSigning },
+          );
           return;
         }
 
@@ -2107,6 +2118,9 @@ export async function startFakeGitLabProvider(
     return {
       repoUrl,
       requests,
+      setRequiredCommitSigning: (required) => {
+        requiredCommitSigning = required;
+      },
       transportEvents,
       registeredWebhook: (pathname) => {
         const hook = [...hooks.values()].find((hook) => new URL(hook.url).pathname === pathname);

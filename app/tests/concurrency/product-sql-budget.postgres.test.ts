@@ -127,6 +127,7 @@ import type { CommandAckMessage } from "@/server/runtime/protocol";
 import {
   HOST_RUNTIME_CAPABILITIES,
   REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+  PINNED_START_BRANCH_CHECK_CAPABILITY,
   runtimeCommandBodySchema,
   TOOLCHAINS_CAPABILITY,
 } from "@/server/runtime/protocol";
@@ -3944,7 +3945,10 @@ describePostgres("product SQL budgets", () => {
     withRepositoryId = true,
   ): Promise<MutationFixture> {
     const fixture = await h.createLiveTask(await freshAccount(), {
-      extraCapabilities: REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+      extraCapabilities: [
+        ...REPOSITORY_BOUND_PROVISION_CAPABILITIES,
+        PINNED_START_BRANCH_CHECK_CAPABILITY,
+      ],
     });
     const s = fixture.scaffold;
     const [existingOwner] = await h.db
@@ -3965,18 +3969,17 @@ describePostgres("product SQL budgets", () => {
           provider: FIXTURE_GIT_ROUTE.verifiedOwner.provider,
         });
         switch (command.op.type) {
-          case "branch_rules":
-          case "checkBranch":
+          case "checkStartBranch":
             expect(command.op).toMatchObject({
               branch: pin.baseBranch,
               expectedRepositoryId: FIXTURE_GIT_ROUTE.verifiedOwner.repositoryId,
             });
             return {
               ok: true,
-              value:
-                command.op.type === "branch_rules"
-                  ? { requiresSignedCommits: false }
-                  : { exists: true },
+              value: {
+                signing: { ok: true, value: { requiresSignedCommits: false } },
+                existence: { ok: true, value: { exists: true } },
+              },
             };
           case "probe":
             return {

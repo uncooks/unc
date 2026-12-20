@@ -83,7 +83,7 @@ import {
 
 const baseBranch = vi.hoisted(() => ({
   actualCheck: undefined as
-    | typeof import("@/server/engine/runtime-pinning").checkSelectedBaseBranch
+    | typeof import("@/server/engine/runtime-pinning").checkPinnedFirstStartBranch
     | undefined,
   actual: undefined as
     | typeof import("@/server/engine/runtime-pinning").ensureSelectedBaseBranchAvailable
@@ -93,10 +93,10 @@ const baseBranch = vi.hoisted(() => ({
 vi.mock("@/server/engine/runtime-pinning", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/server/engine/runtime-pinning")>();
   baseBranch.actual = actual.ensureSelectedBaseBranchAvailable;
-  baseBranch.actualCheck = actual.checkSelectedBaseBranch;
+  baseBranch.actualCheck = actual.checkPinnedFirstStartBranch;
   return {
     ...actual,
-    checkSelectedBaseBranch: vi.fn<typeof actual.checkSelectedBaseBranch>(),
+    checkPinnedFirstStartBranch: vi.fn<typeof actual.checkPinnedFirstStartBranch>(),
     ensureSelectedBaseBranchAvailable: vi
       .spyOn(actual, "ensureSelectedBaseBranchAvailable")
       .mockResolvedValue(undefined),
@@ -104,16 +104,34 @@ vi.mock("@/server/engine/runtime-pinning", async (importOriginal) => {
 });
 vi.mock("@/server/engine/lifecycle", { spy: true });
 import {
-  checkSelectedBaseBranch,
+  checkPinnedFirstStartBranch,
   ensureSelectedBaseBranchAvailable,
 } from "@/server/engine/runtime-pinning";
 import { respawnAgent } from "@/server/engine/lifecycle";
 
 beforeEach(() => {
   vi.mocked(ensureSelectedBaseBranchAvailable).mockReset().mockResolvedValue(undefined);
-  vi.mocked(checkSelectedBaseBranch).mockReset().mockResolvedValue({ exists: true });
+  vi.mocked(checkPinnedFirstStartBranch).mockReset().mockResolvedValue({ exists: true });
   vi.mocked(respawnAgent).mockReset().mockResolvedValue(undefined);
 });
+
+function mockStartBranchLanes() {
+  async function lane<T>(read: () => Promise<T>) {
+    try {
+      return { ok: true, value: await read() } as const;
+    } catch (error) {
+      return { ok: false, error: error as Error } as const;
+    }
+  }
+  return vi
+    .spyOn(RuntimeGitProvider.prototype, "checkStartBranch")
+    .mockImplementation(async function (this: RuntimeGitProvider, { branch }) {
+      return {
+        signing: await lane(() => this.branchRules(branch)),
+        existence: await lane(() => this.checkBranch(branch)),
+      };
+    });
+}
 
 async function fixture(
   db: Parameters<typeof scaffoldTask>[0],
@@ -368,19 +386,20 @@ describe("first-start durable admission", () => {
         requireRoutedStartDemand: true,
       };
       const regularStart = { ...start, action: { commandId: ulid() }, task: await read(regularId) };
-      vi.mocked(checkSelectedBaseBranch).mockResolvedValue({ exists: false });
+      vi.mocked(checkPinnedFirstStartBranch).mockResolvedValue({ exists: false });
       await expect(executeCanonicalFirstStart(db, regularStart)).rejects.toThrow(/does not exist/);
-      expect(checkSelectedBaseBranch).toHaveBeenLastCalledWith(
+      expect(checkPinnedFirstStartBranch).toHaveBeenLastCalledWith(
         db,
         expect.objectContaining({
           baseBranch: "main",
           ref: { ...owned, remoteId: b.id },
         }),
+        input.runtimeId,
       );
       expect(await db.select().from(taskEffects).where(eq(taskEffects.taskId, regularId))).toEqual(
         [],
       );
-      vi.mocked(checkSelectedBaseBranch).mockResolvedValue({ exists: true });
+      vi.mocked(checkPinnedFirstStartBranch).mockResolvedValue({ exists: true });
       await expect(
         executeCanonicalFirstStart(db, {
           ...regularStart,
@@ -469,7 +488,7 @@ describe("first-start durable admission", () => {
       } finally {
         send.mockRestore();
       }
-      vi.mocked(checkSelectedBaseBranch).mockClear();
+      vi.mocked(checkPinnedFirstStartBranch).mockClear();
       const first = await deferredPostCommitWork.run([], () =>
         executeCanonicalFirstStart(db, goalStart),
       );
@@ -501,7 +520,7 @@ describe("first-start durable admission", () => {
       expect(
         await db.select().from(pendingAgentInputs).where(eq(pendingAgentInputs.taskId, goalId)),
       ).toHaveLength(1);
-      expect(checkSelectedBaseBranch).not.toHaveBeenCalled();
+      expect(checkPinnedFirstStartBranch).not.toHaveBeenCalled();
       expect(ensureSelectedBaseBranchAvailable).not.toHaveBeenCalled();
 
       if (!provision) throw new Error("Missing bound provision");
@@ -557,6 +576,7 @@ describe("first-start durable admission", () => {
   });
   it("persists writable custom-base policy across App replacements and keeps it separate from a signed default", async () => {
     const { db, pglite } = await createTestDatabase();
+    const combined = mockStartBranchLanes();
     const rules = vi
       .spyOn(RuntimeGitProvider.prototype, "branchRules")
       .mockImplementation(function (this: RuntimeGitProvider, branch) {
@@ -568,7 +588,7 @@ describe("first-start durable admission", () => {
     });
     try {
       if (!baseBranch.actualCheck) throw new Error("Missing actual branch check");
-      vi.mocked(checkSelectedBaseBranch).mockImplementation(baseBranch.actualCheck);
+      vi.mocked(checkPinnedFirstStartBranch).mockImplementation(baseBranch.actualCheck);
       const { s, input } = await fixture(db, "none");
       await db
         .update(runtimes)
@@ -701,7 +721,11 @@ describe("first-start durable admission", () => {
       await expect(start(main)).rejects.toThrow('Branch "main" requires signed commits');
       await expect(start(release)).rejects.toThrow('Branch "release/v2" requires signed commits');
       expect(await readReleaseRules()).toMatchObject([{ requiresSignedCommits: true }]);
-      expect(check).not.toHaveBeenCalled();
+      expect(combined.mock.calls.map(([input]) => input.branch)).toEqual([
+        "release/v2",
+        "main",
+        "release/v2",
+      ]);
       expect(await db.select().from(taskEffects).where(eq(taskEffects.taskId, release.id))).toEqual(
         [],
       );
@@ -722,13 +746,20 @@ describe("first-start durable admission", () => {
         deferredPostCommitWork.run([], () => startRoutedTask(db, release.id)),
       ).resolves.toBe("started");
       expect(await readReleaseRules()).toMatchObject([{ requiresSignedCommits: false }]);
-      expect(check.mock.calls).toEqual([["release/v2"], ["release/v2"]]);
+      expect(combined.mock.calls.map(([input]) => input.branch)).toEqual([
+        "release/v2",
+        "main",
+        "release/v2",
+        "release/v2",
+        "release/v2",
+      ]);
       const effects = await db.select().from(taskEffects).where(eq(taskEffects.taskId, release.id));
       expect(effects.map((effect) => effect.effectKind)).toEqual(["runtime_spawn"]);
     } finally {
       rules.mockRestore();
       check.mockRestore();
-      vi.mocked(checkSelectedBaseBranch).mockReset();
+      combined.mockRestore();
+      vi.mocked(checkPinnedFirstStartBranch).mockReset();
       vi.unstubAllEnvs();
       await destroyTestDatabase(pglite);
     }
@@ -1848,7 +1879,7 @@ describe("goal base consent and branch policy", () => {
     const { db, pglite } = await createTestDatabase();
     try {
       const p = await pinnedProject(db);
-      vi.mocked(checkSelectedBaseBranch).mockResolvedValue({ exists: true });
+      vi.mocked(checkPinnedFirstStartBranch).mockResolvedValue({ exists: true });
       const target = await p.create("regular", "main");
       const queue = async () => ({
         ...(await p.command(target)),
@@ -1899,6 +1930,7 @@ describe("goal base consent and branch policy", () => {
 
   it("provisions a consented missing base only after its own fresh clear, from the consented source", async () => {
     const { db, pglite } = await createTestDatabase();
+    const combined = mockStartBranchLanes();
     const existing = new Set<string>();
     const ordinary = new Map<string, boolean | null>();
     let evidence: (branch: string) => Promise<{ requiresSignedCommits: boolean } | null> = () =>
@@ -1919,7 +1951,9 @@ describe("goal base consent and branch policy", () => {
     } as never);
     try {
       if (!baseBranch.actualCheck) throw new Error("Missing actual branch check");
-      vi.mocked(checkSelectedBaseBranch).mockImplementation(baseBranch.actualCheck);
+      vi.mocked(checkPinnedFirstStartBranch).mockImplementation(baseBranch.actualCheck);
+      if (!baseBranch.actual) throw new Error("Missing actual branch provision");
+      vi.mocked(ensureSelectedBaseBranchAvailable).mockImplementation(baseBranch.actual);
       const p = await pinnedProject(db);
       const b = present(p.b);
       const ref = { ...p.owned, remoteId: b.id };
@@ -2196,9 +2230,10 @@ describe("goal base consent and branch policy", () => {
     } finally {
       rules.mockRestore();
       lookup.mockRestore();
+      combined.mockRestore();
       policy.mockRestore();
       push.mockRestore();
-      vi.mocked(checkSelectedBaseBranch).mockReset();
+      vi.mocked(checkPinnedFirstStartBranch).mockReset();
       vi.unstubAllEnvs();
       await destroyTestDatabase(pglite);
     }
@@ -2206,6 +2241,7 @@ describe("goal base consent and branch policy", () => {
 
   it("clears a retained signing veto only by a Recheck's own observation, which the real start then honours", async () => {
     const { db, pglite } = await createTestDatabase();
+    const combined = mockStartBranchLanes();
     let ordinary: boolean | null | Error = null;
     let evidence: () => Promise<{ requiresSignedCommits: boolean } | null> = () =>
       Promise.resolve(null);
@@ -2225,7 +2261,7 @@ describe("goal base consent and branch policy", () => {
       .mockImplementation(() => evidence());
     try {
       if (!baseBranch.actualCheck) throw new Error("Missing actual branch check");
-      vi.mocked(checkSelectedBaseBranch).mockImplementation(baseBranch.actualCheck);
+      vi.mocked(checkPinnedFirstStartBranch).mockImplementation(baseBranch.actualCheck);
       const p = await pinnedProject(db);
       const b = present(p.b);
       const ref = { ...p.owned, remoteId: b.id };
@@ -2320,8 +2356,9 @@ describe("goal base consent and branch policy", () => {
     } finally {
       rules.mockRestore();
       lookup.mockRestore();
+      combined.mockRestore();
       policy.mockRestore();
-      vi.mocked(checkSelectedBaseBranch).mockReset();
+      vi.mocked(checkPinnedFirstStartBranch).mockReset();
       vi.unstubAllEnvs();
       await destroyTestDatabase(pglite);
     }
