@@ -1428,6 +1428,7 @@ async fn merge_failures_before_the_put_are_certified_unsent() {
             GitProviderKind::Gitlab,
             &format!("{}/g/p", t.base.origin().ascii_serialization()),
             "runtime-secret".into(),
+            None,
             GitAuthScheme::GitlabPrivateToken,
             5000,
             Instant::now(),
@@ -1475,6 +1476,7 @@ async fn pr_mutation_failures_preserve_the_http_send_boundary() {
             GitProviderKind::Gitlab,
             &format!("{}/g/p", t.base.origin().ascii_serialization()),
             "runtime-secret".into(),
+            None,
             GitAuthScheme::GitlabPrivateToken,
             deadline,
             Instant::now(),
@@ -1501,6 +1503,7 @@ async fn pr_mutation_failures_preserve_the_http_send_boundary() {
         GitProviderKind::Gitlab,
         &format!("{}/g/p", t.base.origin().ascii_serialization()),
         "runtime-secret".into(),
+        None,
         GitAuthScheme::GitlabPrivateToken,
         5000,
         Instant::now(),
@@ -1759,6 +1762,7 @@ async fn gitlab_trace_component_detail_is_opt_in_and_keeps_successful_test_repor
                 provider: GitProviderKind::Gitlab,
                 repo_url: repo_url.clone(),
                 token: "runtime-secret".into(),
+                existence_token: None,
                 auth_scheme: GitAuthScheme::GitlabPrivateToken,
                 deadline_ms: 5000,
                 op: op.clone(),
@@ -2052,6 +2056,7 @@ async fn provider_engine_dispatch_uses_shared_options_and_structured_errors() {
         provider: GitProviderKind::Gitlab,
         repo_url: repo.clone(),
         token: "runtime-secret".into(),
+        existence_token: None,
         auth_scheme: GitAuthScheme::GitlabPrivateToken,
         deadline_ms: 5000,
         op: crate::types::ProviderOperation::Probe {
@@ -3203,6 +3208,7 @@ async fn gitlab_host_op_dispatch_redacts_the_bot_token() {
             provider: GitProviderKind::Gitlab,
             repo_url: origin.clone(),
             token: "runtime-bot-dispatch-secret".into(),
+            existence_token: None,
             auth_scheme: GitAuthScheme::GitlabPrivateToken,
             deadline_ms: 5000,
             op: crate::types::ProviderOperation::GitlabBotIdentity,
@@ -3219,6 +3225,7 @@ async fn gitlab_host_op_dispatch_redacts_the_bot_token() {
             provider: GitProviderKind::Gitlab,
             repo_url: format!("{origin}/g/p"),
             token: "runtime-bot-dispatch-secret".into(),
+            existence_token: None,
             auth_scheme: GitAuthScheme::GitlabPrivateToken,
             deadline_ms: 5000,
             op: crate::types::ProviderOperation::GitlabBotIdentity,
@@ -7981,6 +7988,7 @@ async fn forge_resolve_user_dispatch_redacts_credentials() {
         GitProviderKind::Gitlab,
         t.base.origin().ascii_serialization().as_str(),
         "resolve-dispatch-secret".into(),
+        None,
         GitAuthScheme::GitlabPrivateToken,
         5000,
         Instant::now(),
@@ -9355,6 +9363,7 @@ async fn git_pat_http_refusal_sends_no_authenticated_request() {
         GitProviderKind::Gitlab,
         t.repository_url.as_str(),
         "http-pat".into(),
+        None,
         GitAuthScheme::GitlabPrivateToken,
         30000,
         Instant::now(),
@@ -10160,6 +10169,7 @@ async fn execute_gitlab_hook(t: &Transport, op: Value, deadline_ms: u64) -> Valu
         GitProviderKind::Gitlab,
         t.repository_url.as_str(),
         "provider-test-pat".into(),
+        None,
         GitAuthScheme::GitlabPrivateToken,
         deadline_ms,
         Instant::now(),
@@ -10526,6 +10536,297 @@ async fn bound_editor_trees_resolve_sha_shaped_branch_names() {
         assert_eq!(data["files"], json!([]));
         server.abort();
     }
+}
+
+#[tokio::test]
+async fn check_start_branch_github_reports_signing_and_existence_independently() {
+    for (branch_status, branch_message, list_status, expected_exists, expected_error) in [
+        (404, "Branch not found", 200, Some(false), None),
+        (404, "Branch not found", 403, None, Some("forbidden")),
+        (404, "Not Found", 200, None, Some("not_found")),
+        (200, "release/other", 200, None, Some("invalid")),
+    ] {
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let observed = paths.clone();
+        let (t, server) = fake(GitProviderKind::Github, move |event| {
+            assert_eq!(event.method, "GET");
+            observed.lock().unwrap().push(event.uri.clone());
+            match event.uri.as_str() {
+                "/repos/o/r" => response(200, json!({"id":17})),
+                "/repositories/17/rules/branches/release%2Fnext?per_page=100&page=1" => {
+                    response(200, json!([{"type":"required_signatures"}]))
+                }
+                "/repositories/17/branches/release%2Fnext/protection/required_signatures" => {
+                    response(401, json!({"message":"Bad credentials"}))
+                }
+                "/repositories/17/branches/release%2Fnext" if branch_status == 200 => response(
+                    200,
+                    json!({"name":branch_message,"commit":{"sha":"a".repeat(40)}}),
+                ),
+                "/repositories/17/branches/release%2Fnext" => {
+                    response(branch_status, json!({"message":branch_message}))
+                }
+                "/repositories/17/branches?per_page=1" => response(list_status, json!([])),
+                path => panic!("unexpected endpoint: {path}"),
+            }
+        })
+        .await;
+        let value = check_start_branch(&t, "release/next", "17", None, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            value["signing"],
+            json!({"ok":true,"value":{"requiresSignedCommits":true,"credentialRejected":true}})
+        );
+        if let Some(exists) = expected_exists {
+            assert_eq!(
+                value["existence"],
+                json!({"ok":true,"value":{"exists":exists}})
+            );
+        } else {
+            assert_eq!(value["existence"]["ok"], false);
+            assert_eq!(
+                value["existence"]["error"]["class"],
+                expected_error.unwrap()
+            );
+        }
+        let paths = paths.lock().unwrap();
+        assert_eq!(paths.iter().filter(|path| *path == "/repos/o/r").count(), 1);
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|path| path.contains("per_page=1")
+                    && path.ends_with("=1")
+                    && path.starts_with("/repositories/17/branches?"))
+                .count(),
+            usize::from(branch_message == "Branch not found")
+        );
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn check_start_branch_gitlab_production_dispatch_and_shared_bind_refusal() {
+    for (expected, status, message, unsigned) in [
+        ("17", 200, "", json!(false)),
+        ("17", 404, "404 Branch Not Found", json!(true)),
+        ("17", 404, "404 Project Not Found", Value::Null),
+        ("99", 404, "", Value::Null),
+    ] {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observed = calls.clone();
+        let rule = unsigned.clone();
+        let (t, server) = fake(GitProviderKind::Gitlab, move |event| {
+            assert_eq!(event.method, "GET");
+            observed.lock().unwrap().push(event.uri.clone());
+            match event.uri.as_str() {
+                "/api/v4/projects/g%2Fp" => response(200, json!({"id":17})),
+                "/api/v4/projects/17/push_rule" if rule.is_null() => {
+                    response(403, json!({"message":"Forbidden"}))
+                }
+                "/api/v4/projects/17/push_rule" => {
+                    response(200, json!({"reject_unsigned_commits":rule}))
+                }
+                "/api/v4/projects/17/repository/branches/main" if status == 200 => {
+                    response(200, json!({"name":"main","commit":{"id":"a".repeat(40)}}))
+                }
+                "/api/v4/projects/17/repository/branches/main" => {
+                    response(status, json!({"message":message}))
+                }
+                path => panic!("unexpected endpoint: {path}"),
+            }
+        })
+        .await;
+        let result = super::execute(
+            GitProviderKind::Gitlab,
+            &format!("{}/g/p", t.base.origin().ascii_serialization()),
+            "runtime-secret".into(),
+            None,
+            GitAuthScheme::GitlabPrivateToken,
+            5000,
+            Instant::now(),
+            ProviderOperation::CheckStartBranch {
+                branch: "main".into(),
+                expected_repository_id: expected.into(),
+                credential_mode: None,
+            },
+            Vec::new(),
+            None,
+        )
+        .await;
+        if expected != "17" {
+            assert_eq!(result["ok"], false);
+            assert_eq!(result["error"]["class"], "repository_identity_mismatch");
+            assert_eq!(*calls.lock().unwrap(), ["/api/v4/projects/g%2Fp"]);
+        } else {
+            assert_eq!(result["ok"], true);
+            let value = &result["value"];
+            assert_eq!(
+                value["signing"],
+                json!({"ok":true,"value":{"requiresSignedCommits":unsigned}})
+            );
+            if status == 200 || message == "404 Branch Not Found" {
+                assert_eq!(
+                    value["existence"],
+                    json!({"ok":true,"value":{"exists":status == 200}})
+                );
+            } else {
+                assert_eq!(value["existence"]["ok"], false);
+                assert_eq!(value["existence"]["error"]["class"], "not_found");
+            }
+            assert_eq!(calls.lock().unwrap().len(), 3);
+        }
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn check_start_branch_keeps_split_and_single_credential_authority_separate() {
+    use StartBranchCredentialMode::*;
+    for (mode, denied_existence_bind) in [
+        (Split, false),
+        (Split, true),
+        (SigningOnly, false),
+        (ExistenceOnly, false),
+    ] {
+        let binds = Arc::new(Mutex::new(Vec::new()));
+        let observed = binds.clone();
+        let (t, server) = fake_with_token(
+            GitProviderKind::Github,
+            GitAuthScheme::GithubToken,
+            if mode == ExistenceOnly { "contents" } else { "administration" },
+            move |event| {
+                let auth = event.authorization.as_deref().unwrap();
+                match event.uri.as_str() {
+                    "/repos/o/r" => {
+                        observed.lock().unwrap().push(auth.to_owned());
+                        response(200, json!({"id": if denied_existence_bind && auth == "Bearer contents" { 99 } else { 17 }}))
+                    }
+                    "/repositories/17/rules/branches/main?per_page=100&page=1" => {
+                        assert_ne!(mode, ExistenceOnly);
+                        assert_eq!(auth, "Bearer administration");
+                        response(200, json!([]))
+                    }
+                    "/repositories/17/branches/main/protection/required_signatures" => {
+                        assert_ne!(mode, ExistenceOnly);
+                        assert_eq!(auth, "Bearer administration");
+                        response(200, json!({"enabled":false}))
+                    }
+                    "/repositories/17/branches/main" => {
+                        assert!(!denied_existence_bind);
+                        assert_ne!(mode, SigningOnly);
+                        assert_eq!(auth, "Bearer contents");
+                        response(200, json!({"name":"main","commit":{"sha":"a".repeat(40)}}))
+                    }
+                    path => panic!("unexpected endpoint: {path}"),
+                }
+            },
+        )
+        .await;
+        let result = check_start_branch(
+            &t,
+            "main",
+            "17",
+            Some(mode),
+            (mode == Split).then(|| "contents".into()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            result["signing"],
+            if mode == ExistenceOnly {
+                Value::Null
+            } else {
+                json!({"ok":true,"value":{"requiresSignedCommits":false}})
+            }
+        );
+        if denied_existence_bind {
+            assert_eq!(result["existence"]["ok"], false);
+            assert_eq!(
+                result["existence"]["error"]["class"],
+                "repository_identity_mismatch"
+            );
+        } else {
+            assert_eq!(
+                result["existence"],
+                if mode == SigningOnly {
+                    Value::Null
+                } else {
+                    json!({"ok":true,"value":{"exists":true}})
+                }
+            );
+        }
+        let mut binds = binds.lock().unwrap();
+        binds.sort();
+        let expected = match mode {
+            Split => &["Bearer administration", "Bearer contents"][..],
+            SigningOnly => &["Bearer administration"],
+            ExistenceOnly => &["Bearer contents"],
+        };
+        assert_eq!(*binds, expected);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn check_start_branch_preserves_timely_peer_on_deadline() {
+    async fn observe(signing_delays: bool) {
+        let (t, server) = fake(GitProviderKind::Gitlab, move |event| {
+            let delayed = match event.uri.as_str() {
+                "/api/v4/projects/g%2Fp" => return response(200, json!({"id":17})),
+                "/api/v4/projects/17/push_rule" => signing_delays,
+                "/api/v4/projects/17/repository/branches/main" => !signing_delays,
+                path => panic!("unexpected endpoint: {path}"),
+            };
+            if delayed {
+                raw(
+                    200,
+                    Body::from_stream(futures_util::stream::pending::<
+                        std::result::Result<&'static str, std::io::Error>,
+                    >()),
+                )
+            } else if signing_delays {
+                response(200, json!({"name":"main","commit":{"id":"a".repeat(40)}}))
+            } else {
+                response(200, json!({"reject_unsigned_commits":true}))
+            }
+        })
+        .await;
+        let result = super::execute(
+            GitProviderKind::Gitlab,
+            &format!("{}/g/p", t.base.origin().ascii_serialization()),
+            "runtime-secret".into(),
+            None,
+            GitAuthScheme::GitlabPrivateToken,
+            2_000,
+            Instant::now(),
+            ProviderOperation::CheckStartBranch {
+                branch: "main".into(),
+                expected_repository_id: "17".into(),
+                credential_mode: None,
+            },
+            Vec::new(),
+            None,
+        )
+        .await;
+        assert_eq!(result["ok"], true, "{result}");
+        let value = &result["value"];
+        if signing_delays {
+            assert_eq!(value["signing"]["error"]["class"], "deadline");
+            assert_eq!(
+                value["existence"],
+                json!({"ok":true,"value":{"exists":true}})
+            );
+        } else {
+            assert_eq!(
+                value["signing"],
+                json!({"ok":true,"value":{"requiresSignedCommits":true}})
+            );
+            assert_eq!(value["existence"]["error"]["class"], "deadline");
+        }
+        server.abort();
+    }
+    tokio::join!(observe(false), observe(true));
 }
 
 #[tokio::test]
