@@ -36,7 +36,7 @@ const ranges = {
   direct: {
     table: receipts,
     key: directClock,
-    predicate: sql`scope='remote' and status in ('claimed','failed') and retry_gave_up_at is null and ${directClock}<=${now}`,
+    predicate: sql`scope='remote' and retry_gave_up_at is null`,
   },
   facts: {
     table: inbox,
@@ -154,6 +154,25 @@ export function discover(lane: Lane, round?: Round, hint?: string, retry?: strin
     // A scalar limit favors low startup cost on uneven machine clocks,
     // where PG18 can otherwise filter the entire shared range before sorting.
     const cap = table === delivery ? sql`(select ${limit}::int)` : limit;
+    if (lane === "direct") {
+      // These states have different indexed clocks. Keep the exact combined
+      // clock for recovery leases, window bounds and stable replay ordering.
+      const cutoff = sql`(select ${now})`;
+      const range = (eligible: SQL, indexClock: SQL) => sql`(select id,${key} as sort_key from (
+        select id,next_attempt_at,lease_until,recovery_claim_until from ${table}
+        where ${eligible} and ${predicate} and ${condition}
+        order by ${indexClock} offset 0
+      ) bounded_clock where ${key}<=${now}
+        order by ${key} ${order},id ${order} limit ${cap})`;
+      const failed = sql`status='failed'`;
+      const attempt = sql`next_attempt_at`;
+      const lease = sql`lease_until`;
+      return sql`(select ${source}::text as source,id,sort_key from (
+        ${range(sql`${failed} and ${attempt}<=${cutoff}`, attempt)}
+        union all ${range(sql`${failed} and ${attempt} is null`, attempt)}
+        union all ${range(sql`status='claimed' and ${lease}<=${cutoff}`, lease)}
+      ) ready order by sort_key ${order},id ${order} limit ${cap})`;
+    }
     return sql`(select ${source}::text as source,id,${key} as sort_key${fields} from ${table}
  where ${predicate} and ${condition} order by ${key} ${order},id ${order} limit ${cap})`;
   };

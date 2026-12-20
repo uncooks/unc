@@ -5,6 +5,7 @@ import { and, asc, eq, gt, inArray, isNull, or, sql, type SQL } from "drizzle-or
 import type { AppDb } from "@/server/db/client";
 import { AccountDeletionStartedError } from "@/server/db/account-deletion-authority";
 import { describeDbError } from "@/server/db/error";
+import { effectiveDueAtSql } from "@/server/db/effective-due";
 import { withoutJit } from "@/server/db/jit";
 import {
   accounts,
@@ -487,44 +488,54 @@ async function claimReconciles(db: AppDb, limit: number, now?: Date) {
 }
 
 function remoteHookCleanupCandidates(
-  db: AppDbOrTx,
   limit: number,
   at: Date | SQL,
   target?: RemoteRef,
   lock = true,
 ) {
-  const query = db
-    .select({
-      id: cleanups.id,
-      interrupted: sql<boolean>`${cleanups.registrationId} is null and ${cleanups.claimToken} is not null and ${cleanups.providerDispatchStartedAt} is not null`,
-      expired: sql<boolean>`(${cleanups.claimUntil} <= ${at}::timestamptz) IS TRUE`,
-    })
-    .from(cleanups)
-    .innerJoin(remotes, eq(remotes.id, cleanups.remoteId))
-    .innerJoin(projects, eq(projects.id, cleanups.projectId))
-    .innerJoin(accounts, eq(accounts.id, cleanups.accountId))
-    .where(
-      and(
-        target && eq(cleanups.accountId, target.accountId),
-        target && eq(cleanups.projectId, target.projectId),
-        target && eq(cleanups.remoteId, target.remoteId),
-        inArray(remotes.state, ["attached", "retiring"]),
-        isNull(projects.canvasDeletionStartedAt),
-        isNull(accounts.deletionStartedAt),
-        isNull(cleanups.deletionRequestId),
-        isNull(cleanups.completedAt),
-        isNull(cleanups.retryGaveUpAt),
-        sql`${cleanups.retryLastError} is distinct from 'deletion_dispatch_unknown'`,
-        sql`(${cleanups.providerDispatchLeaseUntil} IS NULL OR ${cleanups.providerDispatchLeaseUntil} <= clock_timestamp())`,
-        or(
-          and(isNull(cleanups.claimToken), dueAt(cleanups.dueAt, cleanups.retryNotBefore, at)),
-          sql`${cleanups.claimUntil} <= ${at}::timestamptz`,
-        ),
-      ),
-    )
-    .orderBy(asc(cleanups.dueAt), asc(cleanups.id))
-    .limit(limit);
-  return lock ? query.for("update", { of: cleanups, skipLocked: true }) : query;
+  const clock = sql`${at}::timestamptz`;
+  const due = effectiveDueAtSql(cleanups.dueAt, cleanups.retryNotBefore);
+  const ready = sql`${cleanups.claimToken} IS NULL AND ${cleanups.dueAt} IS NOT NULL AND ${due} <= ${clock}`;
+  const expired = sql`${cleanups.claimUntil} <= ${clock}`;
+  const scope = and(
+    target && eq(cleanups.accountId, target.accountId),
+    target && eq(cleanups.projectId, target.projectId),
+    target && eq(cleanups.remoteId, target.remoteId),
+    isNull(cleanups.deletionRequestId),
+    isNull(cleanups.completedAt),
+    isNull(cleanups.retryGaveUpAt),
+    sql`${cleanups.retryLastError} IS DISTINCT FROM 'deletion_dispatch_unknown'`,
+  );
+  const range = (predicate: SQL, order: SQL) => sql`(SELECT ${cleanups}.ctid AS row_tid,
+    ${cleanups.dueAt} AS original_due, ${cleanups.id} AS id FROM ${cleanups}
+    WHERE ${predicate} AND ${scope} ORDER BY ${order})`;
+  // Keep the FIFO order above discovery and below SKIP LOCKED. A lock conflict
+  // or failed exact owner check must not consume the batch limit.
+  return sql`SELECT candidate.id, candidate.interrupted, candidate.expired FROM (
+    SELECT row_tid, original_due, id FROM (
+      ${range(ready, sql`${due}, ${cleanups.id}`)}
+      UNION ALL
+      ${range(expired, sql`${cleanups.claimUntil}`)}
+    ) AS ranges ORDER BY original_due, id OFFSET 0
+  ) AS work
+  CROSS JOIN LATERAL (
+    SELECT ${cleanups}.ctid AS row_tid, ${cleanups.id} AS id,
+      (${cleanups.registrationId} IS NULL AND ${cleanups.claimToken} IS NOT NULL
+        AND ${cleanups.providerDispatchStartedAt} IS NOT NULL) AS interrupted,
+      (${expired}) IS TRUE AS expired
+    FROM ${cleanups}
+    JOIN ${remotes} ON ${remotes.id} = ${cleanups.remoteId}
+    JOIN ${projects} ON ${projects.id} = ${cleanups.projectId}
+    JOIN ${accounts} ON ${accounts.id} = ${cleanups.accountId}
+    WHERE ${cleanups}.ctid = work.row_tid
+      AND ${remotes.state} IN ('attached','retiring')
+      AND ${projects.canvasDeletionStartedAt} IS NULL AND ${accounts.deletionStartedAt} IS NULL
+      AND (SELECT (${scope} AND (${ready} OR ${expired})
+        AND (${cleanups.providerDispatchLeaseUntil} IS NULL
+          OR ${cleanups.providerDispatchLeaseUntil} <= clock_timestamp()))) IS TRUE
+    LIMIT 1 ${lock ? sql`FOR UPDATE OF ${cleanups} SKIP LOCKED` : sql.empty()}
+  ) AS candidate WHERE candidate.row_tid = work.row_tid
+  ORDER BY work.original_due, work.id LIMIT ${limit}`;
 }
 
 export async function claimRemoteHookCleanups(
@@ -535,12 +546,14 @@ export async function claimRemoteHookCleanups(
   // eligibility under the row lock, including interrupted dispatch recovery.
   if (
     idleClaimProbe(db) &&
-    !(await remoteHookCleanupCandidates(db, 1, now ?? dbNow(), target, false)).length
+    !(await db.execute(remoteHookCleanupCandidates(1, now ?? dbNow(), target, false))).rows.length
   )
     return [];
   return withoutJit(db, async (tx) => {
     const at = await dueWorkTime(tx, now);
-    const rows = await remoteHookCleanupCandidates(tx, limit, at, target);
+    const { rows } = await tx.execute<{ id: string; interrupted: boolean; expired: boolean }>(
+      remoteHookCleanupCandidates(limit, at, target),
+    );
     if (!rows.length) return [];
     // Keep the reservation token so a delayed reply can still prove its outcome.
     for (const row of rows) {
@@ -1108,12 +1121,12 @@ export function createRemoteHookCleanupJob(
       {
         key: "remote-hook-cleanup:claim",
         selectiveOn: ["project_hook_cleanups.due_at", "project_hook_cleanups.claim_until"],
-        build: (db) => remoteHookCleanupCandidates(db, 2, new Date()).getSQL(),
+        build: () => remoteHookCleanupCandidates(2, new Date()),
       },
       {
         key: "remote-hook-cleanup:candidate",
         selectiveOn: ["project_hook_cleanups.due_at", "project_hook_cleanups.claim_until"],
-        build: (db) => remoteHookCleanupCandidates(db, 1, new Date(), undefined, false).getSQL(),
+        build: () => remoteHookCleanupCandidates(1, new Date(), undefined, false),
       },
     ],
     claim: claimRemoteHookCleanups,

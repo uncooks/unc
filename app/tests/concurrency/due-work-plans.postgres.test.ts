@@ -1937,6 +1937,23 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
         await assertDelayed(false);
         await assertDelayed(true);
 
+        if (owner === "ordinary") {
+          for (const key of ["remote-hook-cleanup:candidate", "remote-hook-cleanup:claim"]) {
+            const scheduled = cases.find((item) => item.key === key);
+            if (!scheduled) throw new Error(`Missing registered cleanup query: ${key}`);
+            const root = await analyzeCase(scheduled);
+            expect(root["Actual Rows"], key).toBe(0);
+            expectWorkBound(root, ["project_hook_cleanups"]);
+            for (const [index, column] of [
+              ["project_hook_cleanups_due_idx", /greatest/i],
+              ["project_hook_cleanups_claim_idx", /claim_until/],
+            ] as const) {
+              const scan = nodes(root).find((node) => node["Index Name"] === index);
+              expect(scan?.["Index Cond"], key).toMatch(column);
+            }
+          }
+        }
+
         // All five due hooks share the same exact owner. Their old registrar cannot authorize a wake.
         await client.query(
           `UPDATE project_hook_cleanups SET retry_not_before=NULL,
@@ -2015,6 +2032,64 @@ describePostgres("registered due-work query plans on the migrated schema", () =>
     },
     120_000,
   );
+
+  it("bounds direct signed-receipt discovery over 20,000 delayed retries and leases", async () => {
+    if (!observer) throw new Error("Missing plan observer");
+    const probe = cases.find((item) => item.key === "forge-pinned-direct:discover");
+    if (!probe) throw new Error("Missing registered direct signed-receipt discovery");
+    const f = await scaffoldVerifiedGitTask(db, { withWorker: false });
+    const [remote] = await db
+      .select()
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.projectId, f.projectId));
+    if (!remote) throw new Error("Missing signed receipt attachment");
+    await observer.query("BEGIN");
+    try {
+      await observer.query(
+        `INSERT INTO webhook_deliveries
+          (id,scope,project_id,remote_id,delivery_id,body_sha256,event,status,claim_token,lease_until,next_attempt_at)
+         SELECT 'plan-direct-'||n,'remote',$1,$2,'plan-direct-'||n,repeat('a',64),'push',
+           CASE WHEN n <= 10000 THEN 'failed' ELSE 'claimed' END,
+           CASE WHEN n > 10000 THEN 'original' END,
+           CASE WHEN n > 10000 THEN TIMESTAMPTZ '2100-01-01' END,
+           CASE WHEN n <= 10000 THEN TIMESTAMPTZ '2100-01-01' END
+         FROM generate_series(1,20000)n`,
+        [f.projectId, remote.id],
+      );
+      await observer.query("ANALYZE webhook_deliveries");
+      const root = await analyzeCase(probe, true);
+      expect(root["Actual Rows"]).toBe(0);
+      expectWorkBound(root, ["webhook_deliveries"]);
+      for (const [index, column] of [
+        ["webhook_deliveries_failed_due_idx", /next_attempt_at/],
+        ["webhook_deliveries_claimed_lease_idx", /lease_until/],
+      ] as const) {
+        expect(nodes(root).find((node) => node["Index Name"] === index)?.["Index Cond"]).toMatch(
+          column,
+        );
+      }
+
+      // The exact combined clock still respects recovery leases and drives both windows.
+      await observer.query(`UPDATE webhook_deliveries SET
+        next_attempt_at=CASE id WHEN 'plan-direct-1' THEN TIMESTAMPTZ '2020-01-01'
+          WHEN 'plan-direct-2' THEN TIMESTAMPTZ '2020-01-02' END,
+        lease_until=CASE id WHEN 'plan-direct-10001' THEN TIMESTAMPTZ '2020-01-01' END,
+        recovery_claim_until=CASE id WHEN 'plan-direct-2' THEN TIMESTAMPTZ '2100-01-01'
+          WHEN 'plan-direct-10001' THEN TIMESTAMPTZ '2020-01-03' END
+        WHERE id IN ('plan-direct-1','plan-direct-2','plan-direct-3','plan-direct-10001')`);
+      const statement = dialectOf(db).sqlToQuery(probe.build(db));
+      const { rows } = await observer.query<{ source: string; id: string }>(
+        statement.sql,
+        statement.params,
+      );
+      const ordered = ["plan-direct-3", "plan-direct-1", "plan-direct-10001"];
+      expect(rows.filter((row) => row.source === "page").map((row) => row.id)).toEqual(ordered);
+      expect(rows.filter((row) => row.source === "recent").map((row) => row.id)).toEqual(ordered);
+    } finally {
+      await observer.query("ROLLBACK");
+      await observer.query("VACUUM (ANALYZE) webhook_deliveries");
+    }
+  }, 120_000);
 
   it("bounds account repository demand over 20,000 retry-delayed work items", async () => {
     if (!observer) throw new Error("Missing plan observer");
