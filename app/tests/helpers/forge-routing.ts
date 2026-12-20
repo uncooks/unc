@@ -664,3 +664,150 @@ export async function ingestAndDrainForgeFacts(
   await drainForgeStateFacts(db);
   return result;
 }
+/** Enter the same authority prefix as the loop seed reconciliation root. */
+export function createPreparedForgeSeedLoops(provider: ForgeProvider) {
+  return async (
+    tx: import("@/server/task-state/tx").Tx,
+    target: import("@/server/integrations/routing/registry").SeedTarget,
+  ) => {
+    const { prepareLoopSeed } = await import("@/server/integrations/routing/metadata-authority");
+    const { createForgeSeedLoops } = await import("@/server/integrations/forge/loop-seeds");
+    const { lockRemoteCoverage } = await import("@/server/git/remote-connection");
+    const { defaultProjectRemote } = await import("@/server/git/project-remotes");
+    const { prepareForgeRemoteAuthority } =
+      await import("@/server/integrations/forge/remote-authority");
+    const { forgeConnectionKey } = await import("@/server/integrations/forge/contracts");
+    const owner = { accountId: target.connection.accountId, projectId: target.projectId };
+    await lockRemoteCoverage(tx, owner.accountId);
+    const remoteAuthority =
+      target.remoteAuthority ??
+      (await (async () => {
+        const row = await defaultProjectRemote(tx, owner);
+        return row && prepareForgeRemoteAuthority(tx, { ...owner, remoteId: row.id });
+      })());
+    if (!remoteAuthority || remoteAuthority.provider !== provider)
+      throw new Error("Missing exact fixture seed authority");
+    const exact = {
+      ...target,
+      remoteAuthority,
+      connection: {
+        ...target.connection,
+        connectionKey: forgeConnectionKey(provider, remoteAuthority.config),
+      },
+    };
+    await prepareLoopSeed(tx, exact);
+    return createForgeSeedLoops(provider)(tx, exact);
+  };
+}
+
+/** Explicit setup choices for tests that exercise the production Connect service. */
+export async function forgeAutomationChoices(
+  db: AppDb,
+  fixture: { projectId: string; workflowId: string; userId: string; accountId: string },
+) {
+  const { eq } = await import("drizzle-orm");
+  const { workflows } = await import("@/server/db/schema");
+  const { randomUUID } = await import("node:crypto");
+  const [standard] = await db.select().from(workflows).where(eq(workflows.id, fixture.workflowId));
+  if (!standard) throw new Error("Missing code workflow");
+  const converseWorkflowId = randomUUID();
+  await db.insert(workflows).values({
+    ...standard,
+    id: converseWorkflowId,
+    name: `Chosen conversation ${converseWorkflowId}`,
+    isCollabWorkflow: true,
+  });
+  const runtime = await createTestRuntime(db, {
+    accountId: fixture.accountId,
+    availableAdapters: [
+      {
+        id: "claude",
+        name: "Claude",
+        models: [
+          { efforts: [], id: "sonnet" },
+          { efforts: [], id: "opus" },
+        ],
+      },
+    ],
+  });
+  await connectTestRuntime(db, runtime.runtimeId);
+  return {
+    runtimeId: runtime.runtimeId,
+    implementWorkflowId: fixture.workflowId,
+    converseWorkflowId,
+    runAsUserId: fixture.userId,
+  };
+}
+
+/** Explicit activation snapshot for tests that author their own policies instead of seeds. */
+export async function configureForgeAutomationFixture(
+  db: AppDb,
+  fixture: {
+    projectId: string;
+    workflowId: string;
+    userId: string;
+    accountId: string;
+    remoteId?: string;
+  },
+) {
+  const { defaultProjectRemote } = await import("@/server/git/project-remotes");
+  const { connectRemoteForgeAutomation, remoteForgeAuthorityVersion } =
+    await import("@/server/integrations/forge/automation");
+  const { isForgeRemoteActivated, prepareForgeRemoteAuthority, readForgeRemote } =
+    await import("@/server/integrations/forge/remote-authority");
+  const remoteId = fixture.remoteId ?? (await defaultProjectRemote(db, fixture))?.id;
+  if (!remoteId) throw new Error("Missing fixture repository");
+  const ref = { accountId: fixture.accountId, projectId: fixture.projectId, remoteId };
+  const load = async () => {
+    const frozen = await prepareForgeRemoteAuthority(db, ref);
+    if (!frozen) throw new Error("Missing fixture Forge authority");
+    return frozen;
+  };
+  const current = await load();
+  const remote = await readForgeRemote(db, ref);
+  if (remote && isForgeRemoteActivated(remote, current)) return current;
+  await connectRemoteForgeAutomation(
+    db,
+    {
+      ...ref,
+      ...(await forgeAutomationChoices(db, fixture)),
+      expectedEpoch: current.activationEpoch,
+      expectedAuthorityVersion: remoteForgeAuthorityVersion(current),
+    },
+    fixture.userId,
+  );
+  return load();
+}
+
+/**
+ * A manual forge channel as an approved attachment request writes it: the item
+ * is read, the actor's authority is witnessed, and the row is written under the
+ * task lock. No attach notice — the approval path announces its own.
+ */
+export async function attachManualForgeChannel(
+  db: AppDb,
+  input: { taskId: string; actorUserId: string; url: string },
+): Promise<{ channelId: string; created: boolean }> {
+  return channelAttachmentBoundary(async () => {
+    const { task } = await getTaskForUser(db, input.actorUserId, input.taskId);
+    const prepared = await prepareForgeItemAttachment(db, {
+      projectId: task.projectId,
+      taskId: task.id,
+      ref: input.url,
+    });
+    return db.transaction(async (tx) => {
+      const [authority] = await acquireForgeAttachmentAuthorities(
+        tx,
+        [prepared],
+        input.actorUserId,
+      );
+      if (!authority) throw new Error("manual attachment authority missing");
+      await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, task.id)).for(TASK_ROW_LOCK);
+      const { channelId, created } = await writeForgeItemAttachment(tx, prepared, authority, {
+        taskId: task.id,
+        via: "request",
+      });
+      return { channelId, created };
+    });
+  });
+}
