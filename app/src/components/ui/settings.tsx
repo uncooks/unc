@@ -4,7 +4,7 @@ import * as React from "react";
 import { ChevronLeft, ChevronRight, ChevronUp, Plus } from "lucide-react";
 
 import { cn } from "@/lib/utils";
-import { DialogClose, DialogContent, DialogFooter } from "@/components/ui/dialog";
+import { DialogContent } from "@/components/ui/dialog";
 import { Skeleton, SkeletonStatus } from "@/components/ui/skeleton";
 import { Check } from "lucide-react";
 import { PendingIcon } from "@/components/ui/pending-icon";
@@ -927,50 +927,6 @@ export function DialogField({
       {children}
       {description ? <span className="shead-desc">{description}</span> : null}
     </div>
-  );
-}
-
-/**
- * Dialog footer: neutral Cancel + the dialog's single filled-primary confirm.
- * `onCancel` is optional — without it Cancel is a `DialogClose`, which is the
- * right thing whenever closing needs no extra cleanup.
- */
-export function SettingsDialogActions({
-  submitLabel,
-  pending,
-  disabled,
-  onCancel,
-  cancelLabel = "Cancel",
-  submitTestId,
-}: {
-  submitLabel: React.ReactNode;
-  pending?: boolean;
-  disabled?: boolean;
-  onCancel?: () => void;
-  cancelLabel?: string;
-  submitTestId?: string;
-}) {
-  return (
-    <DialogFooter>
-      {onCancel ? (
-        <button type="button" className="btn btn-ghost" onClick={onCancel}>
-          {cancelLabel}
-        </button>
-      ) : (
-        <DialogClose className="btn btn-ghost" type="button">
-          {cancelLabel}
-        </DialogClose>
-      )}
-      <button
-        type="submit"
-        className="btn btn-primary"
-        disabled={pending === true || disabled === true}
-        data-testid={submitTestId}
-      >
-        <PendingIcon pending={pending === true} icon={Check} />
-        {submitLabel}
-      </button>
-    </DialogFooter>
   );
 }
 
