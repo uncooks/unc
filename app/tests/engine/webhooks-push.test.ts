@@ -1,7 +1,7 @@
-import { seedTaskOwners } from "../helpers/fixtures";
+import { attachFixtureRepository, seedTaskOwners } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { createHash } from "node:crypto";
-import { projectRepoSelection, requireRepo, type RepoProject } from "@/server/engine/repo";
+import type { ProjectWebhookSnapshot } from "@/server/git/webhook-ingest";
 import type { RawData } from "ws";
 import { seedProjectGitToken, seedAccount } from "../helpers/secrets";
 import { signalEnvelope, TEST_CONNECTION_ID } from "../helpers/runtime-signal";
@@ -98,10 +98,16 @@ async function seedManagerSetup(opts: {
     id: projectId,
     slug: projectSlug,
     accountId,
-    repoUrl: "https://github.com/o/r",
-    defaultBranch: "main",
-    gitProvider: "github",
   });
+  const remote = await attachFixtureRepository(
+    db,
+    { accountId, projectId },
+    {
+      repoUrl: "https://github.com/o/r",
+      forgeRepoId: "7",
+      defaultBranch: "main",
+    },
+  );
   await seedProjectGitToken(db, { accountId, projectId: projectId, plaintext: "tok" });
 
   // Role references project
@@ -153,19 +159,11 @@ async function seedManagerSetup(opts: {
 
   if (!agentRow) throw new Error("agent insert failed");
 
-  const project = (
-    await db
-      .select(projectRepoSelection())
-      .from(projects)
-      .where(eq(projects.id, projectId))
-      .limit(1)
-  )[0];
-  if (!project) throw new Error("project not found");
-
+  const project = { ...remote, id: projectId, remoteId: remote.id };
   return { project, agentRow };
 }
 
-async function ingestPush(db: TestDb, project: RepoProject, branch: string) {
+async function ingestPush(db: TestDb, project: ProjectWebhookSnapshot, branch: string) {
   const deliveryId = ulid();
   const payload = {
     ref: `refs/heads/${branch}`,
@@ -173,7 +171,7 @@ async function ingestPush(db: TestDb, project: RepoProject, branch: string) {
   };
   expect(
     await ingestAndDrainForgeFacts(db, {
-      project: { ...project, ...requireRepo(project) },
+      project,
       route: "project",
       event: "push",
       payload,
@@ -186,7 +184,7 @@ async function ingestPush(db: TestDb, project: RepoProject, branch: string) {
 describe("push ingress", () => {
   it("repeated pushes never refresh managers", async () => {
     const { db, pglite } = await createTestDatabase();
-    const { port, close } = await startRuntimeWsTestServer();
+    const { port, close, settle } = await startRuntimeWsTestServer();
     let ws: WebSocket | undefined;
 
     try {
@@ -275,6 +273,7 @@ describe("push ingress", () => {
         .returning();
       await db.update(agents).set({ state: "idle", pid: 123 }).where(eq(agents.id, agentRow.id));
       await ingestPush(db, project, "main");
+      await settle();
       expect(commands.filter((c) => c.type === "RefreshWorktree")).toHaveLength(0);
     } finally {
       ws?.close();
@@ -285,7 +284,7 @@ describe("push ingress", () => {
 
   it("scoped read-only manager does not receive host RefreshWorktree credentials", async () => {
     const { db, pglite } = await createTestDatabase();
-    const { port, close } = await startRuntimeWsTestServer();
+    const { port, close, settle } = await startRuntimeWsTestServer();
     let ws: WebSocket | undefined;
 
     try {
@@ -330,10 +329,16 @@ describe("push ingress", () => {
         id: targetProjectId,
         slug: "push-scoped-target",
         accountId,
-        repoUrl: "https://github.com/o/target",
-        defaultBranch: "target-main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId, projectId: targetProjectId },
+        {
+          repoUrl: "https://github.com/o/target",
+          forgeRepoId: "8",
+          defaultBranch: "target-main",
+        },
+      );
       await seedProjectGitToken(db, {
         accountId,
         projectId: targetProjectId,
@@ -355,7 +360,7 @@ describe("push ingress", () => {
         .where(eq(agents.id, agentRow.id));
 
       await ingestPush(db, project, "main");
-      await new Promise((r) => setTimeout(r, 100));
+      await settle();
 
       expect(mockRt.commands.filter((c) => c.type === "RefreshWorktree")).toHaveLength(0);
     } finally {
@@ -367,7 +372,7 @@ describe("push ingress", () => {
 
   it("push to non-default branch does not send RefreshWorktree", async () => {
     const { db, pglite } = await createTestDatabase();
-    const { port, close } = await startRuntimeWsTestServer();
+    const { port, close, settle } = await startRuntimeWsTestServer();
     let ws: WebSocket | undefined;
 
     try {
@@ -413,8 +418,7 @@ describe("push ingress", () => {
 
       await ingestPush(db, project, "feature");
 
-      // Wait briefly to ensure no command was sent
-      await new Promise((r) => setTimeout(r, 100));
+      await settle();
 
       const refreshCmds = commands.filter((c) => c.type === "RefreshWorktree");
       expect(refreshCmds).toHaveLength(0);
@@ -427,7 +431,7 @@ describe("push ingress", () => {
 
   it("push to a custom task base branch does not refresh managers", async () => {
     const { db, pglite } = await createTestDatabase();
-    const { port, close } = await startRuntimeWsTestServer();
+    const { port, close, settle } = await startRuntimeWsTestServer();
     let ws: WebSocket | undefined;
 
     try {
@@ -503,6 +507,7 @@ describe("push ingress", () => {
           slug: "t-2",
           title: "t",
           content: "t",
+          remoteId: project.remoteId,
           baseBranch: "feature-base",
           createdBy: userId,
         }),
@@ -511,8 +516,7 @@ describe("push ingress", () => {
 
       await ingestPush(db, project, "feature-base");
 
-      // Wait briefly to ensure no command was sent
-      await new Promise((r) => setTimeout(r, 100));
+      await settle();
 
       const refreshCmds = commands.filter((c) => c.type === "RefreshWorktree");
       expect(refreshCmds).toHaveLength(0);
@@ -525,7 +529,7 @@ describe("push ingress", () => {
 
   it("agent state unknown skips RefreshWorktree", async () => {
     const { db, pglite } = await createTestDatabase();
-    const { port, close } = await startRuntimeWsTestServer();
+    const { port, close, settle } = await startRuntimeWsTestServer();
     let ws: WebSocket | undefined;
 
     try {
@@ -573,8 +577,7 @@ describe("push ingress", () => {
 
       await ingestPush(db, project, "main");
 
-      // Wait briefly to ensure no command was sent
-      await new Promise((r) => setTimeout(r, 100));
+      await settle();
 
       const refreshCmds = commands.filter((c) => c.type === "RefreshWorktree");
       expect(refreshCmds).toHaveLength(0);
