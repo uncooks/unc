@@ -30,7 +30,6 @@ import {
   events,
   pendingAgentInputs,
   plans,
-  projects,
   taskFollowupCycleOwners,
   taskStates,
   tasks,
@@ -292,13 +291,15 @@ describePostgres("quiescence nudge receipts under contention", () => {
   });
 
   it("refuses the preview nudge when preview is disabled while the review notification waits on the task lock", async () => {
-    const f = await seedDreamReview(seed.db);
+    const f = await seedDreamReview(seed.db, {
+      beforeResult: async ({ taskId }) => {
+        await seed.db
+          .update(tasks)
+          .set({ deliveryCode: "not_required", remoteId: null, baseBranch: null })
+          .where(eq(tasks.id, taskId));
+      },
+    });
     await seed.db.update(tasks).set({ runDevServer: true }).where(eq(tasks.id, f.taskId));
-    // Local CI status needs no provider inventory on a repository-less project.
-    await seed.db
-      .update(projects)
-      .set({ repoUrl: null, defaultBranch: null, gitProvider: null })
-      .where(eq(projects.id, f.projectId));
     const state = await resolveTaskState(seed.db, f.taskId);
     if (!state) throw new Error("missing review state");
     const now = new Date(state.phaseChangedAt.getTime() + REVIEW_RELEASE_GRACE_MS + 1);

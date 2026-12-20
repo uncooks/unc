@@ -78,7 +78,6 @@ import {
   resultAttempts,
   resultReviews,
   resultItems,
-  projects,
   artifacts,
   resultAttemptPublications,
   runtimes,
@@ -88,7 +87,7 @@ import {
 } from "@/server/db/schema";
 import { submitResult } from "@/server/engine/results/service";
 import { settleGitPush, startCoordinatorPush } from "@/server/engine/git-push-requests";
-import { createGitProviderForProject } from "@/server/git/provider";
+import { pinnedProvider } from "@/server/git/remote-credentials";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import {
   authorityForRuntime,
@@ -127,20 +126,10 @@ vi.mock("@/server/runtime/commands", async (importOriginal) => {
     sendRuntimeCommand: checkedRuntimeCommandMock(),
   };
 });
-vi.mock("@/server/git/provider", async () => {
-  const { RuntimeRequiredError } = await import("@/server/git/runtime-required");
-  const unexpected = () => {
-    throw new Error("Unexpected repository provider factory in Result publication fixture");
-  };
-  return {
-    RuntimeRequiredError,
-    RuntimeGitProvider: vi.fn(unexpected),
-    createGitProviderForProject: vi.fn(),
-    createGitProviderForSnapshot: vi.fn(unexpected),
-    createGitlabHostProvider: vi.fn(unexpected),
-    prepareForgeRuntimeProvider: vi.fn(unexpected),
-  };
-});
+vi.mock("@/server/git/remote-credentials", async (original) => ({
+  ...(await original<typeof import("@/server/git/remote-credentials")>()),
+  pinnedProvider: vi.fn(),
+}));
 
 describePostgres("exact Result publication under real concurrency", () => {
   let env: PostgresTestEnv;
@@ -167,7 +156,6 @@ describePostgres("exact Result publication under real concurrency", () => {
     const s = await scaffoldTask(seeder.db, { withWorker: false, coordinatorState: "working" });
     const newRepoUrl = "https://github.com/o/replacement";
     let headSha = "a".repeat(40);
-    await seeder.db.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, s.projectId));
     await updateTaskPolicy(seeder.db, s.taskId, {
       deliveryCode: "required",
       resultRequirement: "required",
@@ -260,7 +248,7 @@ describePostgres("exact Result publication under real concurrency", () => {
               : { branch: "b1", headSha },
       };
     });
-    vi.mocked(createGitProviderForProject).mockReturnValue({
+    vi.mocked(pinnedProvider).mockReturnValue({
       findPullRequests: vi.fn(() =>
         Promise.resolve([
           {
@@ -268,8 +256,8 @@ describePostgres("exact Result publication under real concurrency", () => {
             number: 91,
             state: "open",
             webUrl: "https://github.com/o/r/pull/91",
-            sourceRepositoryId: "7",
-            targetRepositoryId: "7",
+            sourceRepositoryId: "123",
+            targetRepositoryId: "123",
             mergeable: null,
             headBranch: "b1",
             targetBranch: "main",
@@ -450,10 +438,6 @@ describePostgres("exact Result publication under real concurrency", () => {
         taskSlug: "concurrent-result-publication",
         coordinatorState: "working",
       });
-      await seeder.db
-        .update(projects)
-        .set({ forgeRepoId: "7" })
-        .where(eq(projects.id, seeded.projectId));
       const headSha = "a".repeat(40);
       await updateTaskPolicy(seeder.db, seeded.taskId, {
         deliveryCode: "required",
@@ -601,8 +585,8 @@ describePostgres("exact Result publication under real concurrency", () => {
                     number: 91,
                     state: "open" as const,
                     webUrl: "https://github.com/o/r/pull/91",
-                    sourceRepositoryId: "7",
-                    targetRepositoryId: "7",
+                    sourceRepositoryId: "123",
+                    targetRepositoryId: "123",
                     mergeable: null,
                     headBranch: "b1",
                     targetBranch: "main",
@@ -619,7 +603,7 @@ describePostgres("exact Result publication under real concurrency", () => {
           throw new GitProviderError("provider response lost", null, "ambiguous");
         }),
       };
-      vi.mocked(createGitProviderForProject).mockReturnValue(provider as never);
+      vi.mocked(pinnedProvider).mockReturnValue(provider as never);
 
       const firstSweep = runEffectSweep(worker1.db, {
         kinds: ["result_publish"],
@@ -873,10 +857,6 @@ describePostgres("frozen goal document publication races", () => {
       });
     }
     async function goalAcceptance() {
-      await seed.db
-        .update(projects)
-        .set({ forgeRepoId: "7" })
-        .where(eq(projects.id, goal.projectId));
       await updateTaskPolicy(seed.db, goal.taskId, { deliveryCode: "required" });
       const branch = "goal-publication";
       const headSha = "a".repeat(40);
@@ -952,15 +932,15 @@ describePostgres("frozen goal document publication races", () => {
         number: 91,
         state,
         webUrl: "https://github.com/o/r/pull/91",
-        sourceRepositoryId: "7",
-        targetRepositoryId: "7",
+        sourceRepositoryId: "123",
+        targetRepositoryId: "123",
         mergeable: true,
         targetBranch: "main",
         headBranch: branch,
         headSha,
         mergeCommitSha: state === "merged" ? "b".repeat(40) : null,
       });
-      vi.mocked(createGitProviderForProject).mockReturnValue({
+      vi.mocked(pinnedProvider).mockReturnValue({
         getPullRequestStatus: vi.fn().mockResolvedValue(status("open")),
         mergePullRequest: vi.fn().mockResolvedValue(status("merged")),
       } as never);

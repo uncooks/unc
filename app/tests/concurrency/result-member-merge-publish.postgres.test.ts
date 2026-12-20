@@ -1,3 +1,4 @@
+import { seedVerifiedGitCoordinator } from "../helpers/verified-git-execution";
 import * as connection from "@/server/runtime/connection";
 import * as commands from "@/server/runtime/commands";
 import { checkedSpyOn } from "../helpers/runtime-command-mocks";
@@ -48,7 +49,7 @@ import {
 } from "@/server/engine/results/provider-terminal";
 import { PROVIDER_STATUS_UNAVAILABLE } from "@/server/engine/results/repository-evidence";
 import { commitResultSubmission } from "@/server/engine/results/submission";
-import { createGitProviderForProject } from "@/server/git/provider";
+import { pinnedProvider } from "@/server/git/remote-credentials";
 import { claimEffects } from "@/server/task-state/effects/claim";
 import { buildMcpSession, scaffoldTask } from "../helpers/fixtures";
 import {
@@ -76,7 +77,7 @@ vi.mock("@/server/engine/memory/embedding/embed", async (original) => ({
 }));
 
 vi.mock("@/server/runtime/connection", { spy: true });
-vi.mock("@/server/git/provider", { spy: true });
+vi.mock("@/server/git/remote-credentials", { spy: true });
 vi.mock("@/server/runtime/commands", { spy: true });
 
 function expectNoDeadlock(result: PromiseSettledResult<unknown>): void {
@@ -150,7 +151,7 @@ describePostgres("member merge publish races", () => {
   });
 
   beforeEach(() => {
-    vi.mocked(createGitProviderForProject).mockReset();
+    vi.mocked(pinnedProvider).mockReset();
   });
   afterEach(() => {
     delete stageApplyHooks.afterPhaseA;
@@ -174,6 +175,7 @@ describePostgres("member merge publish races", () => {
       channel: `CMMP${String(n)}`,
       ts: "1700000000.000001",
     });
+    await seedVerifiedGitCoordinator(seed.db, seeded);
     await updateTaskPolicy(seed.db, seeded.taskId, {
       deliveryCode: "required",
       resultRequirement: "required",
@@ -503,7 +505,7 @@ describePostgres("member merge publish races", () => {
     );
     expect(await commandRow(f)).toEqual([]);
     expect(await documentApplications(f)).toEqual([]);
-    expect(createGitProviderForProject).not.toHaveBeenCalled();
+    expect(pinnedProvider).not.toHaveBeenCalled();
     expect(
       await env.readCommitted(
         "SELECT consumed_at FROM slack_canvas_publish_requests WHERE id = $1",
@@ -527,7 +529,7 @@ describePostgres("member merge publish races", () => {
       if (!effect) throw new Error("merge effect not claimed");
       const put = barrier();
       const answer = barrier();
-      vi.mocked(createGitProviderForProject).mockReturnValue({
+      vi.mocked(pinnedProvider).mockReturnValue({
         getPullRequestStatus: vi.fn().mockResolvedValue({
           id: f.merged.eventPayload.providerPullRequestId,
           number: f.merged.eventPayload.number,
@@ -706,7 +708,7 @@ describePostgres("member merge publish races", () => {
       const command = await reserveOnly(f);
       if (!command) throw new Error("command missing");
       const getPullRequestStatus = vi.fn().mockRejectedValue(new Error("status unavailable"));
-      vi.mocked(createGitProviderForProject).mockReturnValue({
+      vi.mocked(pinnedProvider).mockReturnValue({
         getPullRequestStatus,
         mergePullRequest: vi.fn(),
       } as never);
@@ -823,7 +825,7 @@ describePostgres("member merge publish races", () => {
     "serializes reserve and claim of one member merge command on the task row, %s",
     async (order) => {
       const f = await publishedResult();
-      vi.mocked(createGitProviderForProject).mockReturnValue({
+      vi.mocked(pinnedProvider).mockReturnValue({
         getPullRequestStatus: vi.fn().mockRejectedValue(new Error("status unavailable")),
         mergePullRequest: vi.fn(),
       } as never);
@@ -927,7 +929,7 @@ describePostgres("member merge publish races", () => {
         },
       });
       expect(afterEffectLeased).not.toHaveBeenCalled();
-      expect(createGitProviderForProject).not.toHaveBeenCalled();
+      expect(pinnedProvider).not.toHaveBeenCalled();
     } finally {
       await observed;
     }
@@ -938,13 +940,13 @@ describePostgres("member merge publish races", () => {
     await reserveOnly(f);
     await ingestProviderTerminalEvent(seed.db, f.merged);
     const waitingProvider = vi.fn();
-    vi.mocked(createGitProviderForProject).mockReturnValue({
+    vi.mocked(pinnedProvider).mockReturnValue({
       getPullRequestStatus: waitingProvider,
       mergePullRequest: waitingProvider,
     } as never);
     // The handoff's document application commits the command; the merge waits for it.
     await expect(acceptAndMergeResult(second.db, f.input)).resolves.toBeNull();
-    expect(createGitProviderForProject).not.toHaveBeenCalled();
+    expect(pinnedProvider).not.toHaveBeenCalled();
     expect(waitingProvider).not.toHaveBeenCalled();
     await releaseDocumentApplication(f);
     const getPullRequestStatus = vi.fn().mockResolvedValue({
@@ -960,7 +962,7 @@ describePostgres("member merge publish races", () => {
       mergeable: true,
     });
     const mergePullRequest = vi.fn();
-    vi.mocked(createGitProviderForProject).mockReturnValue({
+    vi.mocked(pinnedProvider).mockReturnValue({
       getPullRequestStatus,
       mergePullRequest,
     } as never);
@@ -969,10 +971,10 @@ describePostgres("member merge publish races", () => {
     await expect(acceptAndMergeResult(second.db, f.input)).resolves.toBeNull();
     expect(getPullRequestStatus).toHaveBeenCalledTimes(1);
     expect(mergePullRequest).not.toHaveBeenCalled();
-    expect(vi.mocked(createGitProviderForProject).mock.lastCall?.[1]).toMatchObject({
-      readOnly: true,
-      dispatchLease: { owner: { kind: "effect" } },
-    });
+    const producer = vi.mocked(pinnedProvider).mock.lastCall?.[2].owner.producer;
+    expect(producer?.kind).toBe("member");
+    expect(typeof producer?.effect?.id).toBe("string");
+    expect(typeof producer?.effect?.leaseToken).toBe("string");
     await expect(settleDocumentApplication(f)).resolves.toEqual({ outcome: "settled" });
     expect(await commandRow(f)).toEqual([
       expect.objectContaining({ state: "committed", provider_mutation_state: "not_started" }),
@@ -998,7 +1000,7 @@ describePostgres("member merge publish races", () => {
       .fn()
       .mockResolvedValue({ ...mergedStatus, state: "open", mergeCommitSha: null });
     const mergePullRequest = vi.fn().mockResolvedValue(mergedStatus);
-    vi.mocked(createGitProviderForProject).mockReturnValue({
+    vi.mocked(pinnedProvider).mockReturnValue({
       getPullRequestStatus,
       mergePullRequest,
     } as never);
@@ -1035,7 +1037,7 @@ describePostgres("member merge publish races", () => {
     await releaseDocumentApplication(f);
     const getPullRequestStatus = vi.fn();
     const mergePullRequest = vi.fn();
-    vi.mocked(createGitProviderForProject).mockReturnValue({
+    vi.mocked(pinnedProvider).mockReturnValue({
       getPullRequestStatus,
       mergePullRequest,
     } as never);
@@ -1089,7 +1091,7 @@ describePostgres("member merge publish races", () => {
       expect(await commandRow(f)).toEqual([expect.objectContaining({ state: "reconciling" })]);
       expect(await documentApplications(f)).toEqual([{ state: "pending" }]);
       const getPullRequestStatus = vi.fn().mockRejectedValue(new Error("status unavailable"));
-      vi.mocked(createGitProviderForProject).mockReturnValue({
+      vi.mocked(pinnedProvider).mockReturnValue({
         getPullRequestStatus,
         mergePullRequest: vi.fn(),
       } as never);
@@ -1397,7 +1399,7 @@ describePostgres("member merge publish races", () => {
         release.release();
         await watched;
       }
-      expect(createGitProviderForProject).not.toHaveBeenCalled();
+      expect(pinnedProvider).not.toHaveBeenCalled();
       expect(await documentApplications(f)).toEqual([]);
       expect(
         await env.readCommitted("SELECT state,current_revision_id FROM documents WHERE id=$1", [
