@@ -77,7 +77,7 @@ export async function recoverSuccessfulFollowupInput(
   const reopened = await maybeReopenCoordinatorForFollowup(
     db,
     snapshot.task,
-    base ? { ...snapshot.project, gitProvider: base.gitProvider } : snapshot.project,
+    snapshot.project,
     coordinator,
     {
       userId: payload.userId,
