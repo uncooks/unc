@@ -28,6 +28,8 @@ import { AccountDeletionStartedError } from "@/server/db/account-deletion-author
 import {
   ProjectDeletionStartedError,
   lockNormalTaskCreation,
+  lockNormalWorkAccounts,
+  lockNormalWorkProjects,
 } from "@/server/db/normal-work-authority";
 import { armMemoryRetentionAfterPinRelease } from "@/server/engine/memory/stage-retention";
 import {
@@ -573,13 +575,29 @@ async function coordinatorMayDiscloseConflicts(
   );
 }
 
-export async function prelockResultMemoryOwner(tx: Tx, taskId: string): Promise<void> {
-  const [relation] = await tx
-    .select({ projectId: tasks.projectId })
-    .from(tasks)
-    .where(eq(tasks.id, taskId));
+export async function prelockResultMemoryOwner(
+  tx: Tx,
+  taskId: string,
+  options: { memberMergePreflight?: true } = {},
+): Promise<void> {
+  const [relation]: { projectId: string; accountId?: string | null }[] =
+    options.memberMergePreflight
+      ? await tx
+          .select({ projectId: tasks.projectId, accountId: projects.accountId })
+          .from(tasks)
+          .leftJoin(projects, eq(projects.id, tasks.projectId))
+          .where(eq(tasks.id, taskId))
+      : await tx.select({ projectId: tasks.projectId }).from(tasks).where(eq(tasks.id, taskId));
   if (!relation) throw new StageDriftError();
-  await lockNormalTaskCreation(tx, relation.projectId);
+  if (options.memberMergePreflight) {
+    // The locked project read still checks that we hold its current account.
+    await lockNormalWorkAccounts(tx, {
+      accountIds: relation.accountId ? [relation.accountId] : [],
+    });
+    await lockNormalWorkProjects(tx, [relation.projectId]);
+  } else {
+    await lockNormalTaskCreation(tx, relation.projectId);
+  }
   const owners = await memoryVisibleOwnerTaskIds(tx as never as AppDb, relation.projectId, taskId);
   if (owners[1]) await lockGoalOwnerPrefix(tx, { goalTaskId: owners[1], ownerTaskId: taskId });
   await tx.select({ id: tasks.id }).from(tasks).where(eq(tasks.id, taskId)).for(TASK_ROW_LOCK);

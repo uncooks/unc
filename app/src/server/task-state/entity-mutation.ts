@@ -67,7 +67,7 @@ export interface TaskEntityLockedOwner {
 const taskEntityMutationTaskLocks = Symbol("TaskEntityMutationTaskLocks");
 export interface TaskEntityMutationTaskLocks {
   readonly [taskEntityMutationTaskLocks]: true;
-  holds(tx: Tx, taskId: string): boolean;
+  holds(tx: Tx, taskId: string, projectId?: string): boolean;
 }
 
 export interface TaskEntityMutationFrame {
@@ -906,8 +906,12 @@ export class TaskEntityMutationBoundary {
       try {
         mutation = await mutate(tx, {
           [taskEntityMutationTaskLocks]: true,
-          holds: (candidateTx, taskId) =>
-            activeMutation && candidateTx === tx && existingIds.has(taskId),
+          holds: (candidateTx, taskId, projectId) =>
+            activeMutation &&
+            candidateTx === tx &&
+            (projectId === undefined
+              ? existingIds.has(taskId)
+              : owners.some((owner) => owner.id === taskId && owner.projectId === projectId)),
         });
       } finally {
         activeMutation = false;

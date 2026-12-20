@@ -5,7 +5,9 @@ import {
 import { exactLockedMemberDesignation } from "./publication";
 import {
   preparePinnedFence,
+  pinnedFenceRemoteSelection,
   lockPinnedPublication,
+  type MemberPinnedFenceRemote,
   type PinnedFence,
 } from "./pinned-publication-fence";
 import { pinnedAction } from "./pinned-request";
@@ -123,6 +125,7 @@ import {
   completeEffect,
   effectSuccessColumns,
   lockActiveEffectLeaseForCommit,
+  lockActiveEffectLeaseAtGrant,
   renewLease,
   type EffectLeaseRef,
 } from "@/server/task-state/effects/lease";
@@ -145,6 +148,7 @@ import {
   artifacts,
   members,
   projects,
+  projectGitRemotes,
   resultAttemptPublications,
   resultAttempts,
   resultItems,
@@ -763,7 +767,7 @@ async function armMemberMergeCommand(
 
 async function claimCommand(
   db: AppDb,
-  target: Pick<Command, "id" | "taskId">,
+  target: Pick<Command, "id" | "taskId" | "projectId">,
   effect: EffectLeaseRef,
 ): Promise<Claim> {
   const { id: commandId, taskId } = target;
@@ -771,11 +775,14 @@ async function claimCommand(
     db,
     {
       taskId,
+      projectId: target.projectId,
       writerKind: "result",
       signals: [],
       entitySources: ["result_member_merge_commands"],
     },
-    async (tx) => {
+    async (tx, taskLocks) => {
+      if (!taskLocks.holds(tx, taskId, target.projectId))
+        throw new McpToolError("Result merge command is missing");
       let changed = false;
       const value: Claim = await (async (): Promise<Claim> => {
         // The boundary owns the command's immutable task before this row lock.
@@ -785,7 +792,7 @@ async function claimCommand(
           .where(eq(resultMemberMergeCommands.id, commandId))
           .for("update")
           .limit(1);
-        if (!command || command.taskId !== taskId)
+        if (!command || command.taskId !== taskId || command.projectId !== target.projectId)
           throw new McpToolError("Result merge command is missing");
         if (command.state === "committed") return { outcome: "committed" };
         if (command.state === "abandoned") return { outcome: "authority_lost" };
@@ -875,7 +882,7 @@ async function claimCommand(
           changed = true;
           return { outcome: "authority_lost" };
         }
-        if ((await lockActiveEffectLeaseForCommit(tx, effect)).outcome !== "applied") {
+        if ((await lockActiveEffectLeaseAtGrant(tx, effect)).outcome !== "applied") {
           throw new McpToolError(RESULT_MERGE_RETRY_MESSAGE);
         }
         const token = randomUUID();
@@ -994,7 +1001,7 @@ async function markDispatchedInTransaction(
     throw new McpToolError(RESULT_MERGE_AUTHORITY_LOST_MESSAGE);
   }
   await assertGoalMemberCompletionAllowed(tx, owner.task, subject.attemptId);
-  if ((await lockActiveEffectLeaseForCommit(tx, effect)).outcome !== "applied") {
+  if ((await lockActiveEffectLeaseAtGrant(tx, effect)).outcome !== "applied") {
     throw new McpToolError(RESULT_MERGE_RETRY_MESSAGE);
   }
   const lease = await beginProviderDispatchLease(
@@ -1757,7 +1764,7 @@ async function settleMemberMergeFromProviderStatus(
       entitySources: [],
     },
     async (tx) => {
-      await lockPinnedPublication(tx, pin.fence);
+      await lockPinnedPublication(tx, pin.fence, { usePostLockClock: true });
       await tx
         .update(resultMemberMergeCommands)
         .set({ state: "reconciling", ...RELEASED_CLAIM })
@@ -1868,7 +1875,10 @@ async function waitForMemberMergeDocumentApplication(
           .where(eq(resultMemberMergeCommands.id, effect.target))
           .for("update")
           .limit(1);
-        if ((await lockActiveEffectLeaseForCommit(ownerTx, ref)).outcome !== "applied")
+        const lockLease = options.readinessOnly
+          ? lockActiveEffectLeaseForCommit
+          : lockActiveEffectLeaseAtGrant;
+        if ((await lockLease(ownerTx, ref)).outcome !== "applied")
           return { value: "lost_lease" as const, sources: [] };
         if (command?.state === "committed") {
           if ((await completeEffect(ownerTx, ref)).outcome !== "applied")
@@ -2060,26 +2070,31 @@ async function prepareMemberMergePin(
   target: { baseBranch: string; providerPullRequestId: string },
   effect: EffectLeaseRef,
   claim: string | null,
+  memberScope?: MemberPinnedFenceRemote,
 ) {
   return {
     selected,
-    fence: await preparePinnedFence(db, {
-      terminal: true,
-      taskId: command.taskId,
-      projectId: command.projectId,
-      cycle: command.cycle,
-      baseBranch: target.baseBranch,
-      headBranch: command.branch,
-      producer: {
-        kind: "member",
-        effect,
-        commandId: command.id,
-        claim,
-        number: command.prNumber,
-        sha: command.submittedHeadSha,
-        requestId: target.providerPullRequestId,
+    fence: await preparePinnedFence(
+      db,
+      {
+        terminal: true,
+        taskId: command.taskId,
+        projectId: command.projectId,
+        cycle: command.cycle,
+        baseBranch: target.baseBranch,
+        headBranch: command.branch,
+        producer: {
+          kind: "member",
+          effect,
+          commandId: command.id,
+          claim,
+          number: command.prNumber,
+          sha: command.submittedHeadSha,
+          requestId: target.providerPullRequestId,
+        },
       },
-    }),
+      memberScope,
+    ),
   };
 }
 
@@ -2155,7 +2170,7 @@ async function executeReservedMemberMerge(
     if (ready !== "proceed") return ready;
   }
   await db.transaction(async (tx) => {
-    if ((await lockActiveEffectLeaseForCommit(tx, ref)).outcome !== "applied") {
+    if ((await lockActiveEffectLeaseAtGrant(tx, ref)).outcome !== "applied") {
       throw new McpToolError(RESULT_MERGE_RETRY_MESSAGE);
     }
     await renewLease(tx, ref, 60);
@@ -2167,13 +2182,14 @@ async function executeReservedMemberMerge(
     frozen.command.providerMutationState === "not_started"
   ) {
     const memory = await db.transaction(async (tx) => {
-      await prelockResultMemoryOwner(tx, frozen.command.taskId);
+      await prelockResultMemoryOwner(tx, frozen.command.taskId, { memberMergePreflight: true });
       return freezeResultMemoryApplication(tx, frozen.command.taskId);
     });
     if (memory.manifest.length) {
       const analysis = await analyzeTaskMemoryHeads(db, {
         ...memory,
         lease: resultMemoryLease(db, effect),
+        memberMergePreflight: true,
       });
       if (analysis.conflicts.length) {
         await repairResultMemoryConflicts(
@@ -2192,7 +2208,7 @@ async function executeReservedMemberMerge(
       }
     }
   }
-  const selected = await readTaskExecutionRepository(db, frozen.task);
+  const selected = await readTaskExecutionRepository(db, frozen.task, frozen.project);
   if (selected.kind !== "pinned") throw new McpToolError(RESULT_MERGE_AUTHORITY_LOST_MESSAGE);
   await hooks.beforeCommandClaim?.();
   const claim = await claimCommand(db, frozen.command, ref);
@@ -2214,12 +2230,27 @@ async function executeReservedMemberMerge(
     if (ready !== "proceed") return ready;
   }
 
-  const [freshCommand] = await db
-    .select()
+  const [fresh] = await db
+    .select({ command: resultMemberMergeCommands, remote: pinnedFenceRemoteSelection })
     .from(resultMemberMergeCommands)
+    .leftJoin(
+      tasks,
+      and(
+        eq(tasks.id, resultMemberMergeCommands.taskId),
+        eq(tasks.projectId, resultMemberMergeCommands.projectId),
+      ),
+    )
+    .leftJoin(
+      projectGitRemotes,
+      and(
+        eq(projectGitRemotes.id, tasks.remoteId),
+        eq(projectGitRemotes.projectId, resultMemberMergeCommands.projectId),
+      ),
+    )
     .where(eq(resultMemberMergeCommands.id, frozen.command.id))
     .limit(1);
-  if (!freshCommand) throw new McpToolError(RESULT_MERGE_RETRY_MESSAGE);
+  if (!fresh) throw new McpToolError(RESULT_MERGE_RETRY_MESSAGE);
+  const freshCommand = fresh.command;
   let pin: Awaited<ReturnType<typeof prepareMemberMergePin>>;
   try {
     pin = await prepareMemberMergePin(
@@ -2229,6 +2260,7 @@ async function executeReservedMemberMerge(
       frozen,
       ref,
       claim.outcome === "acquired" ? claim.token : null,
+      { taskId: freshCommand.taskId, projectId: freshCommand.projectId, remote: fresh.remote },
     );
   } catch (error) {
     if (claim.outcome === "acquired")
@@ -2270,7 +2302,7 @@ async function executeReservedMemberMerge(
       status.targetRepositoryId !== repository.forgeRepoId
     )
       throw new McpToolError(RESULT_MERGE_AUTHORITY_LOST_MESSAGE);
-    await db.transaction((tx) => lockPinnedPublication(tx, pin.fence));
+    await db.transaction((tx) => lockPinnedPublication(tx, pin.fence, { usePostLockClock: true }));
   } catch (error) {
     if (claim.outcome === "acquired") {
       await releaseClaimAfterStatusFailure(db, freshCommand.id, claim.token);
