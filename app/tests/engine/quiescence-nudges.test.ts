@@ -31,8 +31,17 @@ import {
   tasks,
   todos,
 } from "@/server/db/schema";
-import { createTestDatabase, destroyTestDatabase } from "../helpers/db";
-import { createValidatorTopology, scaffoldTask, updateTaskPolicy } from "../helpers/fixtures";
+import { createTestDatabase, destroyTestDatabase, type TestDb } from "../helpers/db";
+import {
+  createValidatorTopology,
+  scaffoldTask,
+  updateTaskPolicy,
+  type ScaffoldResult,
+} from "../helpers/fixtures";
+import { lockedCiTask } from "@/server/integrations/forge/ci-pinned-owners";
+import { requestsFor } from "@/server/integrations/forge/request-fence";
+import { armRequest, pollRequest } from "@/server/integrations/forge/request-work";
+import { RuntimeGitProvider } from "@/server/git/provider";
 import { connectTestRuntime, createTestRuntime } from "../helpers/runtime-fixtures";
 
 vi.mock("@/server/runtime/connection", async (importOriginal) => {
@@ -42,6 +51,7 @@ vi.mock("@/server/runtime/connection", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/server/runtime/connection")>();
   return {
     ...currentRuntimeConnectionMock(actual),
+    isRuntimeConnected: vi.spyOn(actual, "isRuntimeConnected"),
     sendCommandWithAck: checkedCommandWithAckMock(acceptCommandWithAck),
     DEFAULT_COMMAND_TIMEOUT_MS: 5000,
   };
@@ -59,7 +69,7 @@ vi.mock("@/server/runtime/commands", async () => {
   };
 });
 
-import { isRuntimeConnected } from "@/server/runtime/connection";
+import { isRuntimeConnected, registerStubRuntimeSocket } from "@/server/runtime/connection";
 import { sendRuntimeCommand } from "@/server/runtime/commands";
 import {
   admitRunDevServerNudge,
@@ -70,7 +80,7 @@ import { maybeNotifyTaskReview } from "@/server/engine/review-notify";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
 import { taskActionsContext } from "../helpers/action-envelope";
 import { REVIEW_RELEASE_GRACE_MS } from "@/server/task-state/review-release-grace";
-import { ensureDeliverableReviewFixture } from "../helpers/task-review-state";
+import { ensureDeliverableReviewFixture, seedVerifiedCi } from "../helpers/task-review-state";
 import { handleTaskQuiescence, resumeTaskFromReview } from "@/server/engine/review";
 import { resolveTaskState } from "@/server/task-state/resolve";
 import { readTaskStatus } from "../helpers/task-lifecycle";
@@ -186,7 +196,7 @@ async function setRuntimeOnCoordinator(
   accountId: string,
 ): Promise<typeof agents.$inferSelect> {
   const { runtimeId } = await createTestRuntime(db, { accountId });
-  await connectTestRuntime(db, runtimeId);
+  await connectTestRuntime(db, runtimeId, { session: registerStubRuntimeSocket(runtimeId) });
   await db
     .update(agents)
     .set({
@@ -304,6 +314,58 @@ async function enterSubmittedReview(
     .set({ phase: "execute", planGate: "none" })
     .where(eq(taskStates.taskId, taskId));
   return seedSubmittedResult(db, taskId, "ready for review");
+}
+
+async function seedMergeablePreviewPr(db: TestDb, task: ScaffoldResult) {
+  const sha = "a".repeat(40);
+  const artifactId = ulid();
+  const refData = await seedVerifiedCi(db, task.taskId, {
+    headSha: sha,
+    headBranch: "b1",
+    providerTargetBranch: "main",
+    providerId: "142",
+    ci_tests: "success",
+  });
+  await db.insert(artifacts).values({
+    id: artifactId,
+    projectId: task.projectId,
+    taskId: task.taskId,
+    agentId: task.coordinator.id,
+    type: "pr",
+    title: "Preview PR",
+    prNumber: 42,
+    prUrl: "https://github.com/o/r/pull/42",
+    refData,
+  });
+  const { id, request } = await db.transaction(async (tx) => {
+    const owner = await lockedCiTask(tx, task.taskId, sha);
+    const request =
+      owner && requestsFor(owner, sha, "main").find((r) => r.artifactId === artifactId);
+    if (!request) throw new Error("Missing exact preview PR owner");
+    const id = await armRequest(tx, request, true);
+    if (!id) throw new Error("Missing preview PR poll");
+    return { id, request };
+  });
+  const reply = vi.spyOn(RuntimeGitProvider.prototype, "getPullRequestStatus").mockResolvedValue({
+    id: request.requestId,
+    number: request.number,
+    state: "open",
+    webUrl: request.url,
+    headSha: request.sha,
+    headBranch: request.branch,
+    targetBranch: request.base,
+    mergeable: true,
+    mergeabilityState: "settled",
+    sourceRepositoryId: request.repoId,
+    targetRepositoryId: request.repoId,
+    mergedAt: null,
+    mergeCommitSha: null,
+  });
+  try {
+    expect(await pollRequest(db, id)).toBe(true);
+  } finally {
+    reply.mockRestore();
+  }
 }
 
 /**
@@ -1456,6 +1518,7 @@ describe("run-dev-server nudge", () => {
     await enterSubmittedReview(db, s.taskId);
     const state = await resolveTaskState(db, s.taskId);
     if (!state) throw new Error("missing Manager review state");
+    await seedMergeablePreviewPr(db, s);
     const now = new Date(state.phaseChangedAt.getTime() + REVIEW_RELEASE_GRACE_MS + 1);
 
     vi.mocked(sendRuntimeCommand).mockClear();
@@ -1473,6 +1536,7 @@ describe("run-dev-server nudge", () => {
     await enterSubmittedReview(db, s.taskId);
     const state = await resolveTaskState(db, s.taskId);
     if (!state) throw new Error("missing review state");
+    await seedMergeablePreviewPr(db, s);
     const now = new Date(state.phaseChangedAt.getTime() + REVIEW_RELEASE_GRACE_MS + 1);
 
     expect(await maybeNotifyTaskReview(db, s.taskId, now)).toBe(true);
