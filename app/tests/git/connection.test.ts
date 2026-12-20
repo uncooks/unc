@@ -622,7 +622,7 @@ describe("GitLab bot coverage source", () => {
       forgeRepoId: "99",
       lifecycleRevision: 0,
       accessRevision: 0,
-      slot: { secretId: expect.any(String), updatedAt: expect.any(String) },
+      slot: { secretId: expect.any(String) as string, updatedAt: expect.any(String) as string },
       expiresAt: "2099-01-01",
     });
   });
