@@ -1,9 +1,9 @@
 import { insertChildAdmission } from "@/server/engine/child-admissions";
 import { sqlProfileFixture } from "./sql-profile/context";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
-import { projectRepoSelection } from "@/server/engine/repo";
-import { insertProjectRemote } from "@/server/git/project-remotes";
+import { defaultProjectRemote, insertProjectRemote } from "@/server/git/project-remotes";
 import { repositoryCoordinates } from "@/server/git/repo-url";
+import { pinnedRepository } from "@/server/git/task-repository";
 import { resolvePublicOrigin } from "@/server/lib/public-origin";
 import type { LegacyTaskStatus } from "@/lib/task-state/events";
 import { RESERVED_DOCUMENT_KINDS } from "@/lib/document-markdown";
@@ -28,7 +28,6 @@ import {
   users,
   workflowRoles,
   workflows,
-  type AgentExecutionRepo,
   type AgentState,
 } from "@/server/db/schema";
 import { formatProjectWire } from "@/server/ids/wire";
@@ -47,7 +46,7 @@ import {
   type PreparedValidatorInstance,
 } from "@/server/engine/goal-validator-instances";
 import { normalizeValidatorRoleSlug } from "@/server/engine/validator-selection";
-import { seedAccount, seedProjectGitToken } from "./secrets";
+import { seedAccount, seedTestGitPat } from "./secrets";
 
 function applySessionCookie(headers: Headers, response: Response): void {
   const raw = response.headers.get("set-cookie");
@@ -218,6 +217,12 @@ export interface TestRepository {
   defaultBranch?: string;
   name?: string;
 }
+
+export const DEFAULT_FIXTURE_REPOSITORY: TestRepository = {
+  repoUrl: "https://github.com/o/r",
+  forgeRepoId: "123",
+  defaultBranch: "main",
+};
 
 /** Use exact remote evidence; the caller controls grants and task pinning. */
 export function attachFixtureRepository(
@@ -409,20 +414,7 @@ async function scaffoldTaskImpl(db: AppDb, opts?: ScaffoldOpts): Promise<Scaffol
       )
     `);
   } else {
-    await db.insert(projects).values({
-      id: projectId,
-      slug: projectSlug,
-      accountId,
-      ...(repository === undefined
-        ? {
-            repoUrl: "https://github.com/o/r",
-            defaultBranch: "main",
-            gitProvider: "github" as const,
-          }
-        : {}),
-    });
-    if (repository === undefined)
-      await seedProjectGitToken(db, { accountId, projectId, plaintext: "t" });
+    await db.insert(projects).values({ id: projectId, slug: projectSlug, accountId });
     // `documents.kind` has a foreign key into this table, so a project cannot
     // hold a document until its reserved kinds exist — same as `project.create`.
     // Deliberately NOT in the legacy branch above: its only caller migrates a
@@ -464,9 +456,26 @@ async function scaffoldTaskImpl(db: AppDb, opts?: ScaffoldOpts): Promise<Scaffol
   await db.insert(workflowRoles).values([{ workflowId, roleId: workerRoleId }]);
 
   const taskId = ulid();
-  const remote = repository
-    ? await attachFixtureRepository(db, { accountId, projectId }, repository)
-    : null;
+  const remote =
+    repository === false || opts?.legacyResultAuthoritySchema
+      ? null
+      : await attachFixtureRepository(
+          db,
+          { accountId, projectId },
+          repository ?? DEFAULT_FIXTURE_REPOSITORY,
+        );
+  // An explicit repository fixture chooses its own authority. The ordinary
+  // scaffold has one exact credential limited to the project it creates.
+  if (remote && repository === undefined) {
+    await seedTestGitPat(db, {
+      accountId,
+      gitProvider: remote.gitProvider,
+      origin: remote.origin,
+      plaintext: "t",
+      projectIds: [projectId],
+      repositories: [remote],
+    });
+  }
   const task = withTaskExecutionPolicy({
     id: taskId,
     projectId,
@@ -906,23 +915,28 @@ async function executionTargetFor(
   readOnly: boolean,
 ): Promise<AgentExecutionTarget> {
   const [project] = await db
-    .select(projectRepoSelection())
+    .select({ id: projects.id, accountId: projects.accountId, slug: projects.slug })
     .from(projects)
     .where(eq(projects.id, projectId))
     .limit(1);
   if (!project) throw new Error(`project fixture ${projectId} missing`);
-  const snapshot: AgentExecutionRepo =
-    project.repoUrl !== null && project.defaultBranch !== null && project.gitProvider !== null
-      ? {
-          kind: "git",
-          projectId,
-          repoUrl: project.repoUrl,
-          defaultBranch: project.defaultBranch,
-          gitProvider: project.gitProvider,
-          readOnly,
-        }
-      : { kind: "scratch", projectId, readOnly };
-  return { project, snapshot };
+  const remote = await defaultProjectRemote(db, { accountId: project.accountId, projectId });
+  if (!remote) return { project, snapshot: { kind: "scratch", projectId, readOnly } };
+  const exact = pinnedRepository(remote, remote.defaultBranch);
+  return {
+    project,
+    pinnedRepository: exact,
+    snapshot: {
+      kind: "git",
+      projectId,
+      repoUrl: exact.savedUrl,
+      effectiveRepoUrl: exact.repoUrl,
+      verifiedOwner: exact.verifiedOwner,
+      defaultBranch: exact.baseBranch,
+      gitProvider: exact.verifiedOwner.provider,
+      readOnly,
+    },
+  };
 }
 
 /**

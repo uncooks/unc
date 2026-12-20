@@ -1,9 +1,15 @@
 import { and, eq, inArray } from "drizzle-orm";
 import type { AppDb } from "@/server/db/client";
-import { agents, projects } from "@/server/db/schema";
+import { agents, projects, tasks } from "@/server/db/schema";
 import type { RuntimeGitProvider } from "@/server/git/provider";
 import type { VerifiedRepositoryOwner } from "@/server/git/verified-repository-owner";
-import { scaffoldTask, type ScaffoldOpts, type ScaffoldResult } from "./fixtures";
+import {
+  attachFixtureRepository,
+  scaffoldTask,
+  type ScaffoldOpts,
+  type ScaffoldResult,
+} from "./fixtures";
+import { defaultProjectRemote } from "@/server/git/project-remotes";
 import { seedTestGitPat } from "./secrets";
 
 export const FIXTURE_GIT_ROUTE = {
@@ -86,10 +92,40 @@ export async function seedVerifiedGitAgents(
   binding: GitBinding = FIXTURE_GIT_ROUTE,
 ): Promise<void> {
   const { repoUrl, verifiedOwner } = binding;
-  await db
-    .update(projects)
-    .set({ repoUrl, gitProvider: verifiedOwner.provider, forgeRepoId: verifiedOwner.repositoryId })
+  const [project] = await db
+    .select({ accountId: projects.accountId })
+    .from(projects)
     .where(eq(projects.id, scaffold.projectId));
+  if (!project) throw new Error("Missing Git fixture project");
+  const owner = { accountId: project.accountId, projectId: scaffold.projectId };
+  const existing = await defaultProjectRemote(db, owner);
+  const remote =
+    existing ??
+    (await attachFixtureRepository(db, owner, {
+      repoUrl,
+      forgeRepoId: verifiedOwner.repositoryId,
+      defaultBranch: "main",
+    }));
+  if (
+    remote.repoUrl !== repoUrl ||
+    remote.gitProvider !== verifiedOwner.provider ||
+    remote.origin !== verifiedOwner.forgeOrigin ||
+    remote.forgeRepoId !== verifiedOwner.repositoryId
+  )
+    throw new Error("The fixture default does not match the execution owner");
+  if (!existing) {
+    await seedTestGitPat(db, {
+      accountId: owner.accountId,
+      gitProvider: remote.gitProvider,
+      origin: remote.origin,
+      projectIds: [owner.projectId],
+      repositories: [remote],
+    });
+  }
+  await db
+    .update(tasks)
+    .set({ remoteId: remote.id, baseBranch: "main" })
+    .where(and(eq(tasks.id, scaffold.taskId), eq(tasks.projectId, scaffold.projectId)));
   await db
     .update(agents)
     .set(verifiedGitExecution(scaffold.projectId, binding))

@@ -275,7 +275,7 @@ describe("versioned task heavy slices", () => {
   it("reads the mounted task page and exact task pair without hydrating project Git columns", async () => {
     const { db, pglite } = await createTestDatabase();
     try {
-      const f = await scaffoldTask(db, { withWorker: false });
+      const f = await scaffoldTask(db, { withWorker: false, repository: false });
       const { a, b } = await pinConvertedTask(db, f);
       const { db: observed, queries } = observeTestDatabase(pglite);
       const { task: caller } = appRouter.createCaller(ctxFor(observed, f.userId, f.accountId));
