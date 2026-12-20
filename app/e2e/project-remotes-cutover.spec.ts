@@ -2,7 +2,7 @@ import { expect, test, type Locator, type Page, type Request } from "@playwright
 import { z } from "zod";
 import { jsonValueSchema, type JsonValue } from "@/lib/json-value";
 import { sealedSecretInputSchema } from "@/lib/sealed-secret";
-import type { ProviderOperationType, providerOperationCapability } from "@/server/runtime/protocol";
+import type { ProviderOperationType } from "@/server/runtime/protocol";
 import { REMOTE_SCENARIO_ENV, cutoverCase } from "./harness/remote-scenarios";
 import {
   connectFakeRuntime,
@@ -72,11 +72,12 @@ const LIVE_REPOSITORIES: ReadonlyMap<string, LiveRepository> = new Map([
 ]);
 
 /** Pinned (`expectedRepositoryId`) reads and branch checks need these; the fake answers each kind. */
-const READ_CAPABILITIES: NonNullable<ReturnType<typeof providerOperationCapability>>[] = [
+const READ_CAPABILITIES = [
   "repository-bound-reads-v1",
   "repository-editor-reads-v1",
   "repository-bound-branches-v1",
-  "repository-bound-hooks-v1",
+  "settings-branch-proof-v1",
+  "git-remote-read-v1",
 ];
 
 /** Branches that exist on every live repository; any other is missing. */
@@ -94,6 +95,7 @@ let historyPin:
   | { finalTask: string; taskId: string; remoteId: string; integrationId: string }
   | undefined;
 let grantedProject: string | null = null;
+let runtimeAuth: { id: string; apiKey: string } | undefined;
 
 function liveRepository(
   op: ProviderOperationType,
@@ -580,14 +582,14 @@ test(`first-run ${variant} completes once`, async ({ page, request }) => {
   await page.getByTestId("settings-runtime-submit").click();
   const apiKeyField = page.getByTestId("settings-runtime-api-key");
   await expect(apiKeyField).toBeVisible();
-  const created = {
+  runtimeAuth = {
     id: await page.getByTestId("settings-runtime-id").inputValue(),
     apiKey: await apiKeyField.inputValue(),
   };
   runtime = await connectFakeRuntime(client, appBaseURL(), {
-    created,
+    created: runtimeAuth,
     ackCommands: true,
-    capabilities: [...READ_CAPABILITIES, "settings-branch-proof-v1", "git-remote-read-v1"],
+    capabilities: READ_CAPABILITIES,
     results: { ProviderOp: PROVIDER_OPS },
   });
   await expect(page.getByRole("heading", { name: "Connect Git", exact: true })).toBeVisible({
@@ -1020,9 +1022,19 @@ test("Selected PAT coverage, task pins, Forge and removal blockers", async ({ pa
     .poll(async () => (await api.forgeAutomation.query(sibling)).status.choices)
     .toBeNull();
   await grantTo([projectA]);
+  // This fresh connection enables hook writes after the Selected PAT's grant
+  // is restored. The cleanup must use the exact registrar revision that installed each hook.
+  if (!runtimeAuth) throw new Error("Missing onboarding runtime credentials");
+  await fake.close();
+  runtime = await connectFakeRuntime(client, appBaseURL(), {
+    created: runtimeAuth,
+    ackCommands: true,
+    capabilities: [...READ_CAPABILITIES, "repository-bound-hooks-v1"],
+    results: { ProviderOp: PROVIDER_OPS },
+  });
   for (const ref of [target, sibling]) {
     await api.registerHook.mutate({ ...ref, version: (await api.get.query(owner)).version });
-    expect((await api.hookStatus.query(ref)).source).toBe("remote");
+    await expect.poll(async () => (await api.hookStatus.query(ref)).source).toBe("remote");
   }
 
   section = await openRemotes(page, projectA);
@@ -1079,6 +1091,7 @@ test("Selected PAT coverage, task pins, Forge and removal blockers", async ({ pa
   });
   historyPin = { finalTask, taskId: newTask, remoteId: origin.id, integrationId: selectedPatId };
   expect(JSON.stringify(fake.commands())).not.toContain(SELECTED_PAT);
+  expect(JSON.stringify(runtime.commands())).not.toContain(SELECTED_PAT);
 });
 
 test("edit branch, remove the last remote and create with All coverage", async ({ page }) => {

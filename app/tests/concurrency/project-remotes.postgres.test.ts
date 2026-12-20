@@ -41,22 +41,19 @@ import {
   loadBaselineLifecycleEvent,
   seedProjectFixture,
 } from "../helpers/postgres-task-state";
-import { resolveTargetConnection } from "@/server/git/connection";
 import { lockRemoteCoverage, type RemoteRef } from "@/server/git/remote-connection";
 import {
+  cancelStagedForgeRepositoryFactsForDeletion,
   handoffStagedForgeRepositoryFact,
   hasPendingForgeRepositoryFacts,
-} from "@/server/integrations/forge/state-facts";
-import { cancelStagedForgeRepositoryFactsForDeletion } from "@/server/integrations/forge/staged-repository-facts";
+} from "@/server/integrations/forge/staged-repository-facts";
 import { FORGE_STAGED_FACT_CONNECTION_KEY } from "@/server/integrations/forge/staged-fact-namespace";
 import { createForgeOccurrenceEnricher } from "@/server/integrations/forge/enrich";
 import type { ForgeRoutingClientFactory } from "@/server/integrations/forge/client";
 import { createPrReconcileJob } from "@/server/scheduler/due-work-jobs";
 import { createForgeCiHeadJob } from "@/server/integrations/forge/ci-settle";
-import {
-  readAuthoritativeCiReadiness,
-  readRemoteAuthoritativeCiReadiness,
-} from "@/server/integrations/forge/ci-readiness";
+import { readRemoteAuthoritativeCiReadiness } from "@/server/integrations/forge/ci-readiness";
+import { getScheduledForgeJobs } from "@/server/scheduler/repository-jobs";
 import { runTasklessExpiry } from "@/server/scheduler/taskless-expiry";
 import { ingestProjectWebhook, type ProjectWebhookIngestInput } from "@/server/git/webhook-ingest";
 import {
@@ -98,7 +95,7 @@ import {
 } from "@/server/git/remote-hook-delivery";
 import { remoteHookDispatch } from "@/server/git/remote-hook-dispatch";
 
-import { WEBHOOK_EVENTS_VERSION } from "@/server/git/webhook-setup";
+import { WEBHOOK_EVENTS_VERSION } from "@/server/git/hook-policy";
 import { createRemoteHookRegistration } from "@/server/git/remote-hook-registration";
 import { receiveRemoteWebhook } from "@/server/git/remote-webhook-receiver";
 import type { RemoteHookConsumer } from "@/server/git/remote-hook-contracts";
@@ -1458,10 +1455,6 @@ describePostgres("project remote storage", () => {
   it("rechecks playbook eligibility after waiting for last removal", async () => {
     const installer = await env.session("installer");
     const { remote, library } = await metadataFixture(installer);
-    await first.db
-      .update(projects)
-      .set({ repoUrl: repo.repoUrl, defaultBranch: "main", gitProvider: "github" })
-      .where(eq(projects.id, owner.projectId));
     const { operation } = await first.db.transaction(async (tx) => {
       await retireProjectRemote(tx, remote, "retiring");
       await retireProjectRemote(tx, remote, "retired");
@@ -1555,7 +1548,9 @@ describePostgres("project remote storage", () => {
       { gitProvider: "github", repoUrl: remote.repoUrl, repoId: "99" },
     ]);
     await check(true);
-    const meta = await projectRepositoryMetadata(db, [owner.projectId], "remote-only");
+    const meta = await projectRepositoryMetadata(db, [owner.projectId], {
+      accountId: owner.accountId,
+    });
     expect((await defaultRepositoryConnections(db, meta)).get(owner.projectId)).toMatchObject({
       ready: false,
       sshReady: false,
@@ -2100,10 +2095,14 @@ describePostgres("project remote storage", () => {
       expect(await db.$count(integrationInboxDeliveries)).toBe(0);
       const claim = { limit: 10, now: new Date() };
       expect(await createIntegrationDeliveryJob(db).claim(db, claim)).toEqual([]);
-      expect(await createPrReconcileJob(db).claim(db, claim)).toEqual([]);
-      const ciJob = createForgeCiHeadJob(db);
-      expect(await ciJob.claim(db, claim)).toEqual([]);
-      await ciJob.wakeSweep();
+      const { jobs } = getScheduledForgeJobs(db);
+      for (const name of ["forge-pinned-delivery", "forge-pinned-ciWake", "forge-pinned-ci"]) {
+        const job = must(
+          jobs.find((candidate) => candidate.name === name),
+          `registered ${name}`,
+        );
+        expect(await job.claim(db, claim)).toEqual([]);
+      }
       expect(await first.query("select id from forge_tag_confirmations")).toEqual([]);
       expect(await first.query("select id from pr_reconciles")).toEqual([]);
       expect(await first.query("select id from forge_ci_head_states")).toEqual([]);
@@ -2347,17 +2346,13 @@ describePostgres("project remote storage", () => {
     },
   );
 
-  it("keeps scratch and scalar grace separate from repository verification", async () => {
+  it("keeps scratch grace separate from a missing pin or mismatched repository", async () => {
     const { db } = first;
     const fixture = await seedProjectFixture(first);
     const id = await insertTaskWithBaselineState(first, fixture, { number: 1 });
     const anchor = new Date(0);
     const now = new Date();
-    await first.query("update tasks set delivery_code='not_required' where id=$1", [id]);
     expect(await readRemoteAuthoritativeCiReadiness(db, id, {}, anchor, now)).toBe(true);
-    await first.query("update tasks set delivery_code='required' where id=$1", [id]);
-    expect(await readAuthoritativeCiReadiness(db, id, {}, anchor, now)).toBe(true);
-    expect(await readRemoteAuthoritativeCiReadiness(db, id, {}, anchor, now)).toBe(false);
     const remote = await db.transaction((tx) =>
       insertProjectRemote(tx, {
         ...repo,
@@ -2365,7 +2360,14 @@ describePostgres("project remote storage", () => {
         accountId: fixture.accountId,
       }),
     );
-    await first.query("update tasks set remote_id=$2 where id=$1", [id, remote.id]);
+    expect(await readRemoteAuthoritativeCiReadiness(db, id, {}, anchor, now)).toBe(true);
+    await first.query("update tasks set delivery_code='required' where id=$1", [id]);
+    expect(await readRemoteAuthoritativeCiReadiness(db, id, {}, anchor, now)).toBe(false);
+    await first.query("update tasks set remote_id=$2, base_branch=$3 where id=$1", [
+      id,
+      remote.id,
+      remote.defaultBranch,
+    ]);
     expect(
       await readRemoteAuthoritativeCiReadiness(
         db,
@@ -2743,13 +2745,37 @@ describePostgres("project remote storage", () => {
     }
     await publish([entry]);
     expect(await read()).toEqual([entry]);
+    const exact = {
+      ...owner,
+      gitProvider: "gitlab" as const,
+      origin: pat.config.origin,
+      repoUrl: entry.repoUrl,
+      forgeRepoId: entry.forgeRepoId,
+      defaultBranch: "main",
+      state: "attached" as const,
+    };
+    const [granted, ungranted, wrongId] = await db.transaction(async (tx) => [
+      await insertProjectRemote(tx, exact),
+      await insertProjectRemote(tx, { ...exact, projectId: "two" }),
+      await insertProjectRemote(tx, {
+        ...exact,
+        name: "wrong-id",
+        repoUrl: second.repoUrl,
+        forgeRepoId: "999",
+      }),
+    ]);
+    await publish([entry, second]);
     expect(
-      await resolveTargetConnection(
+      await remoteConnection.remoteConnections(
         db,
-        { ...owner, provider: "gitlab", repoUrl: entry.repoUrl, forgeRepoId: entry.forgeRepoId },
-        { hasPat: false },
+        [granted, ungranted, wrongId].map(({ id: remoteId, projectId, accountId }) => ({
+          remoteId,
+          projectId,
+          accountId,
+        })),
       ),
-    ).toMatchObject({ candidates: [], connection: { ready: false } });
+    ).toMatchObject([{ ready: true }, { ready: false }, { ready: false }]);
+    await publish([entry]);
     await db
       .update(accountIntegrations)
       .set({ config: { ...config, verifiedSecret: { ...config.verifiedSecret, id: "different" } } })
@@ -5354,7 +5380,7 @@ describePostgres("project remote storage", () => {
   ) {
     return commitSetupTaskEdit(
       db,
-      { projectId: owner.projectId, taskId: goal.id, projectSupportsDeliverable: () => true },
+      { projectId: owner.projectId, taskId: goal.id },
       {
         goalBaseProvision: {
           actor: { userId: "member" },

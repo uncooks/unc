@@ -950,10 +950,10 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     const storedRepoUrl = async () =>
       (await client.bootstrap.status.query()).progress?.draft.repoUrl;
     await repoInput.fill(ownerOnlyUrl);
-    await expectFieldError(repoInput, "GitHub repo URL must include owner and repository");
+    await expectFieldError(repoInput, "Enter an HTTPS repository URL.");
     await expect(gitContinue).toBeDisabled();
-    // Stored first, so the next poll can only pass on the corrective save.
-    await expect.poll(storedRepoUrl).toBe(ownerOnlyUrl);
+    // The browser keeps the invalid text in the field, not in the saved draft.
+    await expect.poll(storedRepoUrl).toBe("");
     await repoInput.fill(coveredRepo);
     await expectFieldCleared(repoInput);
     await expect.poll(storedRepoUrl).toBe(coveredRepo);

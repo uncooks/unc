@@ -22,7 +22,6 @@ import {
   agents,
   events,
   pendingAgentInputs,
-  projects,
   runtimes,
   taskChannels,
   taskAttachments,
@@ -413,6 +412,7 @@ async function seedReadyClosedFollowup(db: Db, withWorker = false) {
     withWorker,
   });
   await installClosedLifecycleHead(db, s.taskId);
+  await seedVerifiedGitCoordinator(db, s);
   await pinConnectedRuntime(db, s);
   const state = await resolveTaskState(db, s.taskId);
   const [owner] = await db.select().from(agents).where(eq(agents.id, s.coordinator.id));
@@ -2592,7 +2592,11 @@ describe("sendCoordinatorInput forge channelRefs", () => {
     }
   });
 
-  it.each(["repository replaced", "cancelled without recovery", "closed worker-only"] as const)(
+  it.each([
+    "pinned repository is retiring",
+    "cancelled without recovery",
+    "closed worker-only",
+  ] as const)(
     "refuses a forge pill without admitting chat or attachment when %s",
     async (scenario) => {
       const { db, pglite } = await createTestDatabase();
@@ -2610,8 +2614,9 @@ describe("sendCoordinatorInput forge channelRefs", () => {
         const f = await setup(db, s);
         restore = f.forge.restore;
         let expected = "task_terminal";
-        if (scenario === "repository replaced") {
-          await db.update(projects).set({ forgeRepoId: "8" }).where(eq(projects.id, s.projectId));
+        if (scenario === "pinned repository is retiring") {
+          const { retireProjectRemote } = await import("@/server/git/project-remotes");
+          await db.transaction((tx) => retireProjectRemote(tx, f.forge.remote, "retiring"));
           expected = "channel_attachment_target_changed";
         }
         await expect(
