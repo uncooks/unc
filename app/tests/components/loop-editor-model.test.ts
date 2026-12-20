@@ -21,6 +21,7 @@ import {
   commonOwnerResolvers,
   conditionOpsForType,
   connectionOptionKey,
+  connectionOptionValue,
   clearFilterField,
   loopConnectionOptions,
   loopEventAvailability,
@@ -1117,4 +1118,34 @@ describe("loop runtime picker guidance", () => {
       expect(html).toContain(`Shared name (${runtime.kind === "shared" ? "Shared" : "Dedicated"})`);
     }
   });
+});
+
+it("selects different repositories served by the same installation", () => {
+  const authorityConfig = { via: "installation", integrationId: "app" };
+  const makeOption = (
+    id: string,
+    available: boolean,
+  ): Parameters<typeof loopEventAvailability>[2][number] => ({
+    key: "github_app:app",
+    label: id,
+    authorityConfig: { ...authorityConfig, repository: { host: "github.com", id } },
+    eventAvailability: {
+      request: {
+        state: available ? "available" : "unavailable",
+        reasonCode: available ? null : "connection_inactive",
+        message: available ? null : "Repository unavailable",
+        checkedAt: null,
+      },
+    },
+  });
+  const a = makeOption("101", true);
+  const b = makeOption("102", false);
+  const type = { type: "request", hasConnections: true };
+  expect(connectionOptionValue(a)).not.toBe(connectionOptionValue(b));
+  expect(connectionOptionKey(b.authorityConfig as JsonObject, [a, b])).toBe(
+    connectionOptionValue(b),
+  );
+  expect(loopEventAvailability(type, b.authorityConfig as JsonObject, [a, b])?.state).toBe(
+    "unavailable",
+  );
 });
