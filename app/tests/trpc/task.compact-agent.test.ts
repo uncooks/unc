@@ -1,6 +1,7 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { eq } from "drizzle-orm";
 import { connectTestRuntime } from "../helpers/runtime-fixtures";
-import { sealTestSecret } from "../helpers/secrets";
+import { seedProjectGitToken } from "../helpers/secrets";
 import { RUNTIME_PROTOCOL_VERSION } from "@/server/runtime/protocol";
 /**
  * tRPC test for `task.compactAgent` — the UI-triggered request that an agent
@@ -106,16 +107,18 @@ async function setupProject(
   accountId: string,
 ) {
   const project = must(
-    await caller.project.createForAccount({
+    await caller.projectRemotes.createForAccount({
       accountId,
       slug: `p-${Date.now()}`,
-      repoUrl: "https://github.com/o/r",
-      defaultBranch: "main",
-      gitProvider: "github",
-      gitToken: await sealTestSecret(db, accountId, "tok"),
     }),
     "project",
   );
+  await attachFixtureRepository(
+    db,
+    { accountId, projectId: project.id },
+    { repoUrl: "https://github.com/o/r", forgeRepoId: "123" },
+  );
+  await seedProjectGitToken(db, { accountId, projectId: project.id, plaintext: "tok" });
   const role = must(
     await caller.role.create({
       projectId: project.id,

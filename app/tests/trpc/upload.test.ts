@@ -174,7 +174,11 @@ describe("uploadRouter", () => {
         remoteId: string | null,
         baseBranch: string | null,
         goalTaskId: string | null = null,
-      ) => db.update(tasks).set({ remoteId, baseBranch, goalTaskId }).where(eq(tasks.id, taskId));
+      ) =>
+        db
+          .update(tasks)
+          .set({ remoteId, baseBranch, goalTaskId, deliveryCode: "required" })
+          .where(eq(tasks.id, taskId));
       await pin(a.id, "stable");
       const original = { repoUrl: a.repoUrl, defaultBranch: "stable" };
       expect(await viewer()).toMatchObject(original);

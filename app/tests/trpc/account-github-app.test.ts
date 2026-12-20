@@ -1,3 +1,5 @@
+import { githubAppInstallationConfigSchema } from "@/server/db/json-types";
+import { changedRemotes } from "@/server/integrations/change-events";
 import * as hub from "@/server/ui/user-hub";
 import type { JsonValue } from "@/lib/json-value";
 import { registerForgeE2eOrigin } from "@/server/e2e/forge-network";
@@ -432,6 +434,23 @@ describe("GitHub App management", () => {
       accessRevision: selected.accessRevision,
     });
     await caller.accountGithubApp.refreshCoverage({ integrationId: integration.id });
+    const [snapshot] = await rows();
+    const config = githubAppInstallationConfigSchema.parse(snapshot?.config);
+    // Exact automation requires fresh push capability from the installation.
+    await db
+      .update(accountIntegrations)
+      .set({
+        config: {
+          ...config,
+          capabilities: {
+            events: null,
+            appPermissions: null,
+            permissions: { contents: "write", workflows: "write", metadata: "read" },
+            checkedAt: new Date().toISOString(),
+          },
+        },
+      })
+      .where(eq(accountIntegrations.id, integration.id));
     await reconcileIntegrationLoopSeeds(db);
     for (const id of [one.projectId, two.projectId]) {
       expect((await status(id))[0]?.forgeAutomation).toBeNull();
@@ -661,7 +680,17 @@ describe("GitHub App management", () => {
 
   it("emits access_changed from every grant writer and refuses unsupported procedures", async () => {
     const row = await bind();
-    const { projectId } = await scaffoldTask(db, { accountId, userId, withWorker: false });
+    const { projectId } = await scaffoldTask(db, {
+      accountId,
+      userId,
+      withWorker: false,
+      repository: { repoUrl: "https://github.com/acme/api", forgeRepoId: "7" },
+    });
+    const [remote] = await db
+      .select()
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.projectId, projectId));
+    if (!remote) throw new Error("Missing exact fixture repository");
     const set = await caller.directory.setIntegrationAccess({
       accountIntegrationId: row.id,
       mode: "selected_projects",
@@ -680,11 +709,17 @@ describe("GitHub App management", () => {
     });
     const access = (
       await db.select().from(integrationChangeEvents).orderBy(integrationChangeEvents.id)
-    ).filter((event) => event.kind === "access_changed");
+    ).filter((event) => changedRemotes(event.kind) !== undefined);
     expect(access.map((event) => event.accessRevision)).toEqual([
       set.accessRevision,
       granted.accessRevision,
       revoked.accessRevision,
+    ]);
+
+    expect(access.map((event) => changedRemotes(event.kind))).toEqual([
+      [remote.id],
+      [remote.id],
+      [remote.id],
     ]);
     await expect(
       caller.directory.grantProjectAccess({
