@@ -12510,7 +12510,11 @@ describe("forge self-activity operation correlation", () => {
       decision: "ignored",
       reason: "self_activity",
     });
-    await processStagedForgeDelivery(db, admitted.deliveryId);
+    expect(await drainDueJob(db, "staged-forge-inbox-delivery")).toMatchObject({
+      claimed: 1,
+      failed: 0,
+      errors: [],
+    });
     expect(await delivery(admitted.deliveryId)).toMatchObject({
       decision: "ignored",
       reason: "self_activity",
@@ -12569,7 +12573,11 @@ describe("authenticated bot normalization and early disposition parity", () => {
         decision: "ignored",
         reason: expected,
       });
-      await processStagedForgeDelivery(db, result.deliveryId);
+      expect(await drainDueJob(db, "staged-forge-inbox-delivery")).toMatchObject({
+        claimed: 1,
+        failed: 0,
+        errors: [],
+      });
       expect(await delivery(result.deliveryId)).toMatchObject({
         decision: "ignored",
         reason: expected,
