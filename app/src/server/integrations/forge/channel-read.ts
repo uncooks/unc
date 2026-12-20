@@ -98,7 +98,7 @@ export function createForgeChannelRead(
           result.item.targetKind !== targetKind ||
           result.item.number !== number ||
           result.item.confidential !== c.confidential ||
-          (result.item.confidential && !allowConfidential)
+          result.item.confidential
         )
           throw new McpToolError("channel_read_unauthorized");
         return result;

@@ -17,20 +17,22 @@ const stagingAuthoritySchema = z.strictObject({
 });
 
 export const forgeMutationStaging: NonNullable<IntegrationProvider["mutationStaging"]> = {
-  async prepare(_db, { inbox }) {
+  prepare(_db, { inbox }) {
     const remote = remoteRoutingEvidence(inbox);
     if (remote) {
       const projectId = remote.routing.owner?.projectId ?? remote.routing.createProjectId;
       const destination = projectId && frozenForgeDestination(remote, projectId);
-      return destination
-        ? {
-            projectId: destination.anchor.projectId,
-            remoteId: destination.anchor.remoteId,
-            activationEpoch: destination.activationEpoch,
-          }
-        : null;
+      return Promise.resolve(
+        destination
+          ? {
+              projectId: destination.anchor.projectId,
+              remoteId: destination.anchor.remoteId,
+              activationEpoch: destination.activationEpoch,
+            }
+          : null,
+      );
     }
-    return null;
+    return Promise.resolve(null);
   },
   async lock(tx, { inbox, delivery, authority }): Promise<JsonObject> {
     const remote = remoteRoutingEvidence(inbox);
@@ -68,7 +70,7 @@ export const forgeMutationStaging: NonNullable<IntegrationProvider["mutationStag
       const destination = frozenForgeDestination(remote, marker.data.projectId);
       return (
         destination?.anchor.remoteId === marker.data.remoteId &&
-        destination?.activationEpoch === marker.data.activationEpoch &&
+        destination.activationEpoch === marker.data.activationEpoch &&
         !("refused" in (await checkFrozenForgeDestination(tx, remote, marker.data)))
       );
     }

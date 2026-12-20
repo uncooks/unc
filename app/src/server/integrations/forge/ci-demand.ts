@@ -183,9 +183,7 @@ export async function mergeCiHeadDemand(
   const keepParked = current.runtimeUnplaceableSince !== null;
   const witnesses = current.prWitnesses.filter((witness) => witness.prNumber !== input.prNumber);
   if (input.prNumber)
-    witnesses.push(
-      witness ? witness : { prNumber: input.prNumber, pipelineSha: input.pipelineSha ?? null },
-    );
+    witnesses.push(witness ?? { prNumber: input.prNumber, pipelineSha: input.pipelineSha ?? null });
   if (authority.provider === "gitlab" && input.signedRequestId && input.prNumber) {
     await preserveSiblings(tx, current, input.prNumber, input.signedRequestId);
   }
