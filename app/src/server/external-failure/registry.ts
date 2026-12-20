@@ -47,9 +47,6 @@ const declarations: Record<string, ExternalWorkRegistration> = {
     "uploadCiArtifacts",
     "getPullRequestTarget",
   ]),
-  forge_pr_read: entry("github", "Pull request", ["getPullRequest"]),
-  forge_mergeability_read: entry("github", "Mergeability", ["getPullRequest"]),
-  forge_binding_repair: entry("github", "Merge binding", ["getPullRequest"]),
   forge_webhook_admin: entry("github", "Webhook registration", [
     "registerWebhook",
     "findWebhookRegistration",
@@ -59,7 +56,6 @@ const declarations: Record<string, ExternalWorkRegistration> = {
     "deleteWebhook",
     "findWebhookRegistration",
   ]),
-  forge_tag_read: entry("github", "Tag confirmation", ["resolveTagCommit"]),
   github_app_installation: entry("github", "Installation coverage", [
     "getInstallation",
     "listRepositories",

@@ -1,3 +1,4 @@
+import type { RemoteHookConsumer } from "@/server/git/remote-hook-contracts";
 import { CoverageChangedError } from "@/server/git/coverage-changed-error";
 import { prepareForgeRemoteAuthority } from "@/server/integrations/forge/remote-authority";
 import type { ForgeFrozenAuthority } from "@/server/integrations/forge/contracts";
@@ -35,8 +36,6 @@ import { executeDueWorkItem } from "@/server/scheduler/due-work";
 import { createGithubAppInstallationReconcileJob } from "@/server/scheduler/due-work-jobs";
 import {
   claimWebhookDelivery,
-  WebhookDeliveryConflictError,
-  finishWebhookDelivery,
   type IncomingWebhookDelivery,
   WEBHOOK_CLAIM_LEASE_MS,
 } from "@/server/git/webhook-deliveries";
@@ -141,6 +140,18 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     );
   }
 
+  async function seedOperationPermissions(integrationId: string) {
+    await keeper.query(
+      `UPDATE account_integrations
+       SET config = jsonb_set(config, '{capabilities}',
+         jsonb_build_object('checkedAt', to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+           'events', 'null'::jsonb, 'appPermissions', 'null'::jsonb, 'permissions',
+           '{"contents":"write","workflows":"write","metadata":"read","pull_requests":"write"}'::jsonb))
+       WHERE id = $1`,
+      [integrationId],
+    );
+  }
+
   async function seedTargetFence() {
     await bindSeed();
     const [bound] = await db(keeper)
@@ -148,6 +159,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       .from(accountIntegrations)
       .where(eq(accountIntegrations.externalId, "42"));
     if (!bound) throw Error("missing installation");
+    await seedOperationPermissions(bound.id);
     const owner = { accountId: "gh-account", projectId: "b-target" };
     await db(keeper)
       .update(accountIntegrations)
@@ -1943,6 +1955,7 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
       "update account_integrations set access_mode='selected_projects' where id=$1",
       [bound.id],
     );
+    await seedOperationPermissions(bound.id);
     const owner = { accountId: "gh-account", projectId: "fanout-target" };
     await db(keeper)
       .insert(projects)
@@ -1968,10 +1981,15 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
     });
     const admitted: string[] = [];
     const receiver = createRemoteGithubAppInstallationReceiver({
-      consumer: (_tx, item) => {
-        admitted.push(item.input.target.remoteId);
-        return Promise.resolve("admitted");
-      },
+      consumer: Object.assign(() => Promise.resolve("admitted" as const), {
+        installation: (
+          _tx: Parameters<NonNullable<RemoteHookConsumer["installation"]>>[0],
+          items: Parameters<NonNullable<RemoteHookConsumer["installation"]>>[1],
+        ) => {
+          admitted.push(...items.map((item) => item.input.target.remoteId));
+          return Promise.resolve();
+        },
+      }),
     });
     const message = lifecycle("push", {
       repository: { id: A.id, html_url: `https://github.com/${A.fullName}` },
@@ -1989,41 +2007,33 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
 
   it("rejects a conflicting App body after waiting for the original receipt commit", async () => {
     await bindSeed();
-    const original = incoming("message-42", "a".repeat(64), "push");
+    const headers = { event: "push", id: "message-42" };
+    const original = lifecycle("push");
+    const conflicting = lifecycle("other");
     const gated = gateBeforeCommit(first);
-    const winner = claimWebhookDelivery(gated.db, original);
+    const winner = deliver(gated, original, headers);
     await gated.entered;
-    const loser = claimWebhookDelivery(db(second), { ...original, bodySha256: "b".repeat(64) });
-    const rejected = expect(loser).rejects.toBeInstanceOf(WebhookDeliveryConflictError);
+    const loser = deliver(second, conflicting, headers);
+    const drained = Promise.allSettled([winner, loser]);
     try {
-      await env.waitUntilBlocked(second, { operation: loser });
+      expect(await env.waitUntilBlocked(second, { operation: loser })).toContain(first.pid);
     } finally {
       gated.release();
+      await drained;
     }
-    const claimed = await winner;
-    if (claimed.kind !== "claimed") throw new Error("Missing original claim");
-    await rejected;
-    await db(keeper).transaction((tx) =>
-      finishWebhookDelivery(tx, claimed.receiptId, claimed.claimToken),
-    );
-    expect(await claimWebhookDelivery(db(third), original)).toEqual({ kind: "duplicate" });
-    await expect(
-      claimWebhookDelivery(db(second), { ...original, event: "check_run" }),
-    ).rejects.toBeInstanceOf(WebhookDeliveryConflictError);
-    await expect(
-      claimWebhookDelivery(db(second), { ...original, bodySha256: "b".repeat(64) }),
-    ).rejects.toBeInstanceOf(WebhookDeliveryConflictError);
+    expect((await winner).status).toBe(200);
+    expect((await loser).status).toBe(409);
+    expect(await (await deliver(third, original, headers)).json()).toEqual({ status: "duplicate" });
+    expect((await deliver(second, original, { ...headers, event: "check_run" })).status).toBe(409);
     await keeper.query(
       `UPDATE webhook_deliveries SET status = 'failed' WHERE delivery_id = 'message-42'`,
     );
-    await expect(
-      claimWebhookDelivery(db(second), { ...original, bodySha256: "b".repeat(64) }),
-    ).rejects.toBeInstanceOf(WebhookDeliveryConflictError);
+    expect((await deliver(second, conflicting, headers)).status).toBe(409);
     expect(
       await env.readCommitted(
         `SELECT body_sha256, event, status FROM webhook_deliveries WHERE delivery_id = 'message-42'`,
       ),
-    ).toEqual([{ body_sha256: "a".repeat(64), event: "push", status: "failed" }]);
+    ).toEqual([{ body_sha256: original.sha, event: "push", status: "failed" }]);
   });
 
   it("lets one of two concurrent claims win and reports a live lease as in_progress", async () => {
@@ -2408,10 +2418,15 @@ describePostgres("GitHub App webhook receipts and installation sync", () => {
   it("does not grant a newly bound installation authority over an older unbound receipt", async () => {
     const accepted: string[] = [];
     const receiver = createRemoteGithubAppInstallationReceiver({
-      consumer: (_tx, item) => {
-        accepted.push(item.input.deliveryId);
-        return Promise.resolve("admitted");
-      },
+      consumer: Object.assign(() => Promise.resolve("admitted" as const), {
+        installation: (
+          _tx: Parameters<NonNullable<RemoteHookConsumer["installation"]>>[0],
+          items: Parameters<NonNullable<RemoteHookConsumer["installation"]>>[1],
+        ) => {
+          accepted.push(...items.map((item) => item.input.deliveryId));
+          return Promise.resolve();
+        },
+      }),
     });
     const raw = lifecycle("push", {
       repository: { id: A.id, html_url: `https://github.com/${A.fullName}` },
