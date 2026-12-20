@@ -114,6 +114,7 @@ import {
   pushOutcomeCredentialIdentity,
   type GitPushRequestRow,
   pushFailureCatalogCopy,
+  reserveRepairedPublicationPush,
 } from "@/server/engine/git-push-requests";
 import { appendAndProjectTaskLifecycle } from "@/server/lifecycle/projector";
 import { EFFECT_INTENT_SPECS } from "@/server/task-state/effects/intents";
@@ -1729,6 +1730,8 @@ export async function retryResultPublication(
   } & ({ status: "queued"; reason: null } | { status: "blocked"; reason: string })
 > {
   const outcome = await db.transaction(async (tx) => {
+    if (input.actorUserId)
+      await lockProjectRow(tx, input.projectId, "no key update", { nonWaiting: true });
     const card = await lockTaskCardMutation(tx, {
       projectId: input.projectId,
       taskId: input.taskId,
@@ -1818,6 +1821,29 @@ export async function retryResultPublication(
         publisher,
       );
       if (admission?.blocked) return { changed: false as const, blocked: true };
+      if (
+        input.actorUserId &&
+        lockedEffect.state === "dead" &&
+        lockedEffect.resultPublishPushSequence > 0 &&
+        (lockedEffect.lastError === PUBLICATION_WORKFLOW_PERMISSION_REFUSED ||
+          lockedEffect.lastError === PUBLICATION_CREDENTIAL_REJECTED) &&
+        !hasCreateEvidence(lockedEffect)
+      ) {
+        const payload = parsePayload(lockedEffect);
+        const exact = await loadExactPublishOwners(tx, lockedEffect, payload);
+        if (exact)
+          await reserveRepairedPublicationPush(tx, {
+            effect: lockedEffect,
+            runtimeCommandId: payload.runtimeCommandId,
+            task: exact.task,
+            project: exact.project,
+            coordinator: exact.coordinator,
+            actorUserId: input.actorUserId,
+            sourceSha: payload.submittedHeadSha,
+            headBranch: payload.headBranch,
+            baseBranch: payload.baseBranch,
+          });
+      }
       // The gate locks each retained/current cause before this explicit recovery.
       // Cleared links must not keep suppressing this same owner after it is rearmed.
       await tx
