@@ -5471,8 +5471,8 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
         progressPct: z.number().int().min(0).max(100).optional(),
         progressNote: z.string().optional(),
         failAfterChildIndex: z.number().int().min(0).optional(),
-        // Explicit null models a repo-less goal. Omission preserves the
-        // historical repo-backed fixture branch used by existing specs.
+        // Explicit null models a repo-less goal. Otherwise pin the current
+        // attachment, using a fixture goal branch when no branch is supplied.
         baseBranch: z.string().min(1).max(256).nullable().optional(),
       }),
     )
@@ -5480,7 +5480,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
       if (!e2eFixturesEnabled()) {
         throw new TRPCError({ code: "FORBIDDEN", message: "E2E-only endpoint" });
       }
-      await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
+      const project = await getProjectForUser(ctx.db, ctx.session.user.id, input.projectId);
       const userId = ctx.session.user.id;
       const seeded = await ctx.db.transaction(async (tx) => {
         // Serialize fixture number allocation and keep the goal, children,
@@ -5497,6 +5497,24 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
 
         const goalTaskId = ulid();
         const goalNumber = await allocateProjectOwnedSerial(tx, input.projectId, "task");
+        const remote =
+          input.baseBranch === null
+            ? null
+            : await defaultProjectRemote(tx, {
+                accountId: project.accountId,
+                projectId: project.id,
+              });
+        if (!remote && (input.baseBranch || input.childStatuses.length))
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Goal branches and direct children need an attached repository",
+          });
+        const baseBranch = remote ? (input.baseBranch ?? `goal/${String(goalNumber)}`) : null;
+        const repository = {
+          remoteId: remote?.id ?? null,
+          baseBranch,
+          deliveryCode: remote ? ("required" as const) : ("not_required" as const),
+        };
         await createTaskWithLifecycle(tx, {
           task: withTaskExecutionPolicy({
             id: goalTaskId,
@@ -5507,13 +5525,11 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
             title: `Goal ${String(goalNumber)}`,
             content: "",
             brief: "E2E goal seed",
-            baseBranch:
-              input.baseBranch === undefined ? `goal/${String(goalNumber)}` : input.baseBranch,
+            ...repository,
             progressPct: input.progressPct ?? null,
             progressNote: input.progressNote ?? null,
             createdBy: userId,
 
-            deliveryCode: "required",
             resultRequirement: "required",
           }),
           commandId: `e2e:goal:${input.projectId}:${String(goalNumber)}`,
@@ -5549,7 +5565,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
               relatedTaskId: goalTaskId,
               createdBy: userId,
 
-              deliveryCode: "required",
+              ...repository,
               resultRequirement: "required",
             }),
             commandId: `e2e:goal-child:${goalTaskId}:${String(i)}`,
@@ -5978,7 +5994,7 @@ Agent [agent://coordinator](agent://coordinator) picked it up.`;
               .update(tasks)
               .set({
                 remoteId: id,
-                ...(input.saveBase ? { baseBranch: defaultBranch } : {}),
+                ...(input.saveBase ? { baseBranch: defaultBranch, deliveryCode: "required" } : {}),
               })
               .where(eq(tasks.id, input.taskId));
             if (input.execution) {

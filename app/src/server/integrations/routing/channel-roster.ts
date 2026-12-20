@@ -3,7 +3,7 @@ import type { Tx } from "@/server/task-state/tx";
 import type { AppDb } from "@/server/db/client";
 import { taskChannels } from "@/server/db/schema";
 import { getTaskForUser } from "@/server/trpc/access";
-import { forgeCoordinatesSchema } from "../forge/contracts";
+import { forgeCoordinatesSchema, forgeRemoteCoordinatesSchema } from "../forge/contracts";
 import { forgeItemLinks } from "../forge/items";
 import { canViewerSeeTaskChannel } from "../outbound/channel-read";
 import { outboundDisplayName } from "../outbound/display-name";
@@ -52,11 +52,11 @@ export async function listHumanTaskChannels(db: AppDb, userId: string, taskId: s
         !(await canViewerSeeTaskChannel(reader, viewer, row, pinned.access))
       )
         return null;
-      const coordinates =
+      const forge =
         row.provider === "github" || row.provider === "gitlab"
-          ? forgeCoordinatesSchema.safeParse(row.coordinates)
-          : null;
-      const forge = coordinates?.success ? coordinates.data : null;
+          ? (forgeRemoteCoordinatesSchema.safeParse(row.coordinates).data ??
+            forgeCoordinatesSchema.safeParse(row.coordinates).data)
+          : undefined;
       return {
         id: row.id,
         provider: row.provider,

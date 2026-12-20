@@ -2328,9 +2328,11 @@ describe("account Git PAT administration", () => {
     expect(
       await remoteConnections(db, [{ accountId, projectId: p1, remoteId: matched.id }]),
     ).toMatchObject([{ ready: true, kind: "pat", integrationId }]);
-    expect(
-      await db.select().from(integrationChangeEvents).orderBy(integrationChangeEvents.id),
-    ).toMatchObject([
+    const changes = await db
+      .select()
+      .from(integrationChangeEvents)
+      .orderBy(integrationChangeEvents.id);
+    expect(changes).toMatchObject([
       {
         accountId,
         integrationId,
@@ -2344,12 +2346,12 @@ describe("account Git PAT administration", () => {
         accountId,
         integrationId,
         provider: "git_pat",
-        kind: expect.stringMatching(/^access_changed:v1:/),
         lifecycleRevision: 0,
         accessRevision: 1,
         consumedAt: null,
       },
     ]);
+    expect(changes[1]?.kind).toMatch(/^access_changed:v1:/);
 
     await putSealedSecret(db, { accountId, ...slot(integrationId), ...(await token(secondToken)) });
     expect(await verifiedPatCoverage(db, accountId, integrationId)).toEqual([]);

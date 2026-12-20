@@ -639,8 +639,8 @@ describe("commit artifact reconcile", () => {
           )
           .where(eq(agents.id, ctx.coordinatorAgentId));
       };
-      expect(await runReconciles(ctx.db)).toEqual(["settled"]);
-      expect(await rows(ctx.db, ctx.taskId)).toHaveLength(1);
+      expect(await runReconciles(ctx.db)).toEqual(["retry_scheduled"]);
+      expect(await rows(ctx.db, ctx.taskId)).toHaveLength(0);
       expect((await ctx.db.select().from(tasks).where(eq(tasks.id, ctx.taskId)))[0]?.dirty).toBe(
         false,
       );
@@ -2038,7 +2038,7 @@ describe("commit artifact reconcile base resolution", () => {
       .map((command) => (command as { baseBranch?: string }).baseBranch ?? null);
   }
 
-  it("arms and walks against the project default when the task has no base of its own", async () => {
+  it("does not infer a base at reconcile time when the persisted pin is incomplete", async () => {
     const ctx = await seedWithCommit();
     await ctx.db.update(tasks).set({ baseBranch: null }).where(eq(tasks.id, ctx.taskId));
     const { handleRuntimeSignal } = await import("@/server/runtime/signals");
@@ -2050,10 +2050,10 @@ describe("commit artifact reconcile base resolution", () => {
       .select({ payload: taskEffects.payload })
       .from(taskEffects)
       .where(eq(taskEffects.taskId, ctx.taskId));
-    expect(armed?.payload).toMatchObject({ baseBranch: "main" });
+    expect(armed).toBeUndefined();
 
-    expect(await runReconciles(ctx.db)).toEqual(["settled"]);
-    expect(sentBases()).toEqual(["main"]);
+    expect(await runReconciles(ctx.db)).toEqual([]);
+    expect(sentBases()).toEqual([]);
   });
 
   it("walks a row armed with a null base against the task's current base", async () => {
@@ -2218,7 +2218,7 @@ describe("commit artifact reconcile for a deliberately stopped agent", () => {
         .set({ forgeRepoId: "2" })
         .where(eq(projectGitRemotes.projectId, ctx.projectId));
     };
-    expect(await runReconciles(ctx.db)).toEqual(["retryable"]);
+    expect(await runReconciles(ctx.db)).toEqual(["failed"]);
     expect(sentCommands).toEqual([]);
   });
 
@@ -2847,15 +2847,18 @@ describe("commit artifact reconcile after a base change at a standing head", () 
     });
   });
 
-  it("re-runs a partial settle after the lineage probe's fetch", async () => {
+  it("leaves a partial settle unchanged until the lineage owner commits evidence", async () => {
     const ctx = await seedWithTwoCommits();
     await settlePartial(ctx);
     const { inspectRepositoryMergeLineage } =
       await import("@/server/engine/results/repository-evidence");
     const { task, agent, selected, credential } = await fetchTarget(ctx);
+    const connection = await import("@/server/runtime/connection");
+    vi.spyOn(connection, "runtimeHasCapability").mockImplementation(
+      (_id, capability) => capability === "pinned-lineage-v1",
+    );
     vi.spyOn(console, "error").mockImplementation(() => undefined);
-    // The fake runtime has no lineage answer, so the probe fails after its
-    // fetch. The re-arm belongs to the fetch.
+    // The runtime has no lineage verdict. Fetch alone must not release the pinned owner.
     await expect(
       inspectRepositoryMergeLineage({
         db: ctx.db,
@@ -2865,6 +2868,7 @@ describe("commit artifact reconcile after a base change at a standing head", () 
         repository,
         selected,
         credential,
+        lockOwners: () => Promise.resolve(),
         submittedSha: sha("2"),
         acceptedHeadSha: sha("2"),
         mergeSha: sha("3"),
@@ -2879,8 +2883,8 @@ describe("commit artifact reconcile after a base change at a standing head", () 
     ).rejects.toThrow();
     expect(sentCommands.map((command) => command.type)).toContain("FetchRepo");
     const armed = await effectRows(ctx.db, ctx.taskId);
-    expect(armed).toHaveLength(2);
-    expect(armed[1]).toMatchObject({ state: "pending" });
+    expect(armed).toHaveLength(1);
+    expect(armed[0]).toMatchObject({ state: "succeeded" });
   });
 });
 

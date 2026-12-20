@@ -6,7 +6,6 @@ import { z } from "zod";
 import { ulid } from "ulid";
 import type { ArtifactRefData } from "@/server/db/json-types";
 
-export const MERGEABILITY_DELAYS_MS = [3000, 6000, 12000, 20000, 30000, 45000] as const;
 const episodeSchema = z.object({
   generation: z.string(),
   headSha: z.string().nullable(),

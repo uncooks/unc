@@ -1,3 +1,5 @@
+import { githubAppInstallationConfigSchema } from "@/server/db/json-types";
+import { changedRemotes } from "@/server/integrations/change-events";
 import * as hub from "@/server/ui/user-hub";
 import type { JsonValue } from "@/lib/json-value";
 import { registerForgeE2eOrigin } from "@/server/e2e/forge-network";
@@ -9,7 +11,7 @@ import { reconcilePendingInstallation } from "@/server/git/github-app/installati
 import { credentialAccountTokenRef } from "@/server/app-secrets/credential-accounts";
 import { randomUUID } from "node:crypto";
 import { users, workflows } from "@/server/db/schema";
-import { projects, projectLoops } from "@/server/db/schema";
+import { projectGitRemotes, projectLoops } from "@/server/db/schema";
 import { reconcileIntegrationLoopSeeds } from "@/server/integrations/routing/loop-seeds";
 import { forgeAutomationChoices } from "../helpers/forge-routing";
 import { GET as setupRoute } from "@/app/api/integrations/github-app/setup/route";
@@ -406,26 +408,18 @@ describe("GitHub App management", () => {
   });
 
   it("All projects coverage and reconciliation activate only the explicitly connected project", async () => {
-    const one = await scaffoldTask(db, { accountId, userId });
-    const two = await scaffoldTask(db, { accountId, userId });
-    await db
-      .update(projects)
-      .set({
-        repoUrl: "https://github.com/acme/api",
-        defaultBranch: "main",
-        gitProvider: "github",
-        forgeRepoId: "7",
-      })
-      .where(eq(projects.id, one.projectId));
-    await db
-      .update(projects)
-      .set({
-        repoUrl: "https://github.com/acme/web",
-        defaultBranch: "main",
-        gitProvider: "github",
-        forgeRepoId: "8",
-      })
-      .where(eq(projects.id, two.projectId));
+    const one = await scaffoldTask(db, {
+      accountId,
+      userId,
+      repository: { repoUrl: "https://github.com/acme/api", forgeRepoId: "7" },
+    });
+    const two = await scaffoldTask(db, {
+      accountId,
+      userId,
+      repository: { repoUrl: "https://github.com/acme/web", forgeRepoId: "8" },
+    });
+    const status = (projectId: string) =>
+      db.select().from(projectGitRemotes).where(eq(projectGitRemotes.projectId, projectId));
     const integration = await bind();
     const selected = await caller.directory.setIntegrationAccess({
       accountIntegrationId: integration.id,
@@ -440,11 +434,26 @@ describe("GitHub App management", () => {
       accessRevision: selected.accessRevision,
     });
     await caller.accountGithubApp.refreshCoverage({ integrationId: integration.id });
+    const [snapshot] = await rows();
+    const config = githubAppInstallationConfigSchema.parse(snapshot?.config);
+    // Exact automation requires fresh push capability from the installation.
+    await db
+      .update(accountIntegrations)
+      .set({
+        config: {
+          ...config,
+          capabilities: {
+            events: null,
+            appPermissions: null,
+            permissions: { contents: "write", workflows: "write", metadata: "read" },
+            checkedAt: new Date().toISOString(),
+          },
+        },
+      })
+      .where(eq(accountIntegrations.id, integration.id));
     await reconcileIntegrationLoopSeeds(db);
     for (const id of [one.projectId, two.projectId]) {
-      expect(
-        (await db.select().from(projects).where(eq(projects.id, id)))[0]?.forgeAutomation,
-      ).toBeNull();
+      expect((await status(id))[0]?.forgeAutomation).toBeNull();
       expect(
         await db.select().from(projectLoops).where(eq(projectLoops.projectId, id)),
       ).toHaveLength(0);
@@ -474,12 +483,16 @@ describe("GitHub App management", () => {
       userId: explicitMember,
       workflowId: explicitCode,
     });
-    await caller.project.connectForgeAutomation({
-      projectId: one.projectId,
-      connectionKey: `github_app:${integration.id}`,
-      host: "github.com",
-      repositoryId: "7",
+    const remoteId = (await status(one.projectId))[0]?.id;
+    if (!remoteId) throw new Error("Missing exact fixture repository");
+    const ref = { accountId, projectId: one.projectId, remoteId };
+    const { status: options } = await caller.projectRemotes.forgeAutomation(ref);
+    if (!options.authorityVersion) throw new Error("Missing exact fixture authority");
+    await caller.projectRemotes.connectForgeAutomation({
+      ...ref,
       ...choices,
+      expectedEpoch: options.epoch,
+      expectedAuthorityVersion: options.authorityVersion,
     });
     await caller.accountGithubApp.refreshCoverage({ integrationId: integration.id });
     await reconcileIntegrationLoopSeeds(db);
@@ -495,9 +508,7 @@ describe("GitHub App management", () => {
             : choices.implementWorkflowId,
         });
     }
-    expect(
-      (await db.select().from(projects).where(eq(projects.id, two.projectId)))[0]?.forgeAutomation,
-    ).toBeNull();
+    expect((await status(two.projectId))[0]?.forgeAutomation).toBeNull();
     expect(await caller.loop.list({ projectId: two.projectId })).toHaveLength(0);
   });
 
@@ -669,7 +680,17 @@ describe("GitHub App management", () => {
 
   it("emits access_changed from every grant writer and refuses unsupported procedures", async () => {
     const row = await bind();
-    const { projectId } = await scaffoldTask(db, { accountId, userId, withWorker: false });
+    const { projectId } = await scaffoldTask(db, {
+      accountId,
+      userId,
+      withWorker: false,
+      repository: { repoUrl: "https://github.com/acme/api", forgeRepoId: "7" },
+    });
+    const [remote] = await db
+      .select()
+      .from(projectGitRemotes)
+      .where(eq(projectGitRemotes.projectId, projectId));
+    if (!remote) throw new Error("Missing exact fixture repository");
     const set = await caller.directory.setIntegrationAccess({
       accountIntegrationId: row.id,
       mode: "selected_projects",
@@ -688,11 +709,17 @@ describe("GitHub App management", () => {
     });
     const access = (
       await db.select().from(integrationChangeEvents).orderBy(integrationChangeEvents.id)
-    ).filter((event) => event.kind === "access_changed");
+    ).filter((event) => changedRemotes(event.kind) !== undefined);
     expect(access.map((event) => event.accessRevision)).toEqual([
       set.accessRevision,
       granted.accessRevision,
       revoked.accessRevision,
+    ]);
+
+    expect(access.map((event) => changedRemotes(event.kind))).toEqual([
+      [remote.id],
+      [remote.id],
+      [remote.id],
     ]);
     await expect(
       caller.directory.grantProjectAccess({

@@ -18,9 +18,9 @@ import {
 } from "./helpers/fake-runtime";
 import { readTaskEventRows, writeClientCacheRows } from "./helpers/client-db";
 import { waitForCheckpointedTask } from "./helpers/cache-first";
-import { loginViaApi, signInThroughForm } from "./helpers/login";
+import { loginViaApi, signInThroughForm, skipEmptyWelcome } from "./helpers/login";
 import { sealForAccount } from "./helpers/sealed-secrets";
-import { seedAuthUserAndOrg } from "./helpers/seed-auth-user";
+import { E2E_INSTANCE_ADMIN_EMAIL, seedAuthUserAndOrg } from "./helpers/seed-auth-user";
 import { openQuickCreate } from "./helpers/sidebar";
 import { suppressToastPointerEvents } from "./helpers/toasts";
 import { gateCommandProcedure } from "./helpers/command-outbox";
@@ -75,6 +75,24 @@ function baseURL(): string {
   return base;
 }
 
+test.beforeAll(async ({ browser, request }) => {
+  if (!(await createTrpcClient(baseURL()).bootstrap.status.query()).isFirstRun) return;
+  const admin = await seedAuthUserAndOrg(request, {
+    email: E2E_INSTANCE_ADMIN_EMAIL,
+    password: "history-instance-setup",
+    handle: "history-instance-admin",
+    organizationHandle: "history-instance-org",
+  });
+  const page = await browser.newPage({ baseURL: baseURL() });
+  try {
+    await loginViaApi(page, admin);
+    await page.goto("/onboarding");
+    await skipEmptyWelcome(page);
+  } finally {
+    await page.close();
+  }
+});
+
 function uniqueSuffix(): string {
   return `${String(Date.now()).slice(-8)}${crypto.randomUUID().replaceAll("-", "").slice(0, 6)}`;
 }
@@ -115,7 +133,6 @@ async function projectScenario(page: Page, seed: Seed, forge?: FakeProviderOpRes
     slug: `histbranch-${unique}`,
     repo: { ...A, defaultBranch: "master", gitProvider: "github", gitToken: null },
   });
-  if (!project) throw new Error("Failed to create project");
   const role = await client.role.create.mutate({
     projectId: project.id,
     name: "Coordinator",
@@ -137,6 +154,7 @@ async function projectScenario(page: Page, seed: Seed, forge?: FakeProviderOpRes
     slug: `task-histbranch-${unique}`,
     title: "Historical branch links",
     content: "Pushed branches from this task's history.",
+    deliverable: "answer",
     requirePlanApproval: false,
   });
   await client.e2e.setTaskStatePreset.mutate({
@@ -157,7 +175,6 @@ async function projectScenario(page: Page, seed: Seed, forge?: FakeProviderOpRes
             "repository-bound-reads-v1",
             "repository-editor-reads-v1",
             "repository-bound-branches-v1",
-            "repository-bound-hooks-v1",
           ],
           results: { ProviderOp: forge },
         }
@@ -1568,7 +1585,6 @@ test("shared Markdown renders without access to the private manager task", async
       accountId: seed.organizationId,
       slug: "other-" + uniqueSuffix(),
     });
-    if (!other) throw new Error("Missing second project");
     const frames = userFrames(reader);
     const held = Promise.withResolvers<undefined>();
     let reads = 0;
@@ -2172,7 +2188,7 @@ test.describe("historical branch links — desktop lifecycle", () => {
   test("[real router] with A retired and no repository left, a retained PR does not hide the branch, and its opens are denied before and after reload", async ({
     page,
   }) => {
-    const s = await scenario(page, seed);
+    const s = await coveredScenario(page, seed);
     const pushed = await s.push("none", "a");
     const pr = await s.client.e2e.injectPrArtifact.mutate({
       projectId: s.projectId,

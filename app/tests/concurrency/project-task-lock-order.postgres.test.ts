@@ -4591,7 +4591,6 @@ describePostgres("goal child lock order", () => {
           await archiveFailedTaskClosure(actor.db, {
             taskId: child.id,
             projectId: goal.fixture.projectId,
-            repoUrl: null,
             commandId: `archive-order:${child.id}`,
             ingress: "browser",
             actionOwner: { ownerKind: "task", ownerId: null },

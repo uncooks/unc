@@ -194,14 +194,6 @@ describePostgres("runtime MCP mutation generation fence", () => {
         { id: "claude", name: "Claude", models: [{ efforts: [], id: "sonnet" }] },
       ],
     });
-    await seed.db
-      .update(projects)
-      .set({
-        repoUrl: "https://example.test/repo.git",
-        defaultBranch: "main",
-        gitProvider: "github",
-      })
-      .where(eq(projects.id, fixture.projectId));
     await seedProjectGitToken(seed.db, {
       accountId: fixture.accountId,
       projectId: fixture.projectId,

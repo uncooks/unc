@@ -231,74 +231,78 @@ function remoteForgeChanged(): never {
 
 /** Member-safe repository projection. No outbound operation or credential witness is exposed. */
 export function getRemoteForgeAutomationStatus(db: AppDb, ref: RemoteRef, actorUserId: string) {
-  return db.transaction(
-    async (tx) => {
-      await lockAccountNotDeleting(tx, ref.accountId);
-      await requireForgeSettingsMember(tx, ref, actorUserId);
-      const row = await readForgeRemote(tx, ref);
-      if (!row) throw new TRPCError({ code: "NOT_FOUND" });
-      const frozen = await prepareForgeRemoteAuthority(tx, ref);
-      const [connection] = await remoteConnections(tx, [ref]);
-      const choices = forgeAutomationSchema.safeParse(row.forgeAutomation).data ?? null;
-      const applicable = frozen !== null && isForgeRemoteActivated(row, frozen);
-      let routingDefault: { savedProjectId: string | null; eligible: boolean } | null = null;
-      if (frozen) {
-        const { readForgeRepositoryDefaultProject } = await import("../routing/forge-defaults");
-        const savedProjectId = await readForgeRepositoryDefaultProject(
-          tx,
-          {
-            accountId: ref.accountId,
-            provider: frozen.provider,
-            connectionKey: forgeConnectionKey(frozen.provider, frozen.config),
+  return withRoutingMetadataRetry(() =>
+    db.transaction(
+      async (tx) => {
+        await lockAccountNotDeleting(tx, ref.accountId);
+        await requireForgeSettingsMember(tx, ref, actorUserId);
+        const row = await readForgeRemote(tx, ref);
+        if (!row) throw new TRPCError({ code: "NOT_FOUND" });
+        const frozen = await prepareForgeRemoteAuthority(tx, ref);
+        const [connection] = await remoteConnections(tx, [ref]);
+        const choices = forgeAutomationSchema.safeParse(row.forgeAutomation).data ?? null;
+        const applicable = frozen !== null && isForgeRemoteActivated(row, frozen);
+        let routingDefault: { savedProjectId: string | null; eligible: boolean } | null = null;
+        if (frozen) {
+          const { readForgeRepositoryDefaultProject } = await import("../routing/forge-defaults");
+          const savedProjectId = await readForgeRepositoryDefaultProject(
+            tx,
+            {
+              accountId: ref.accountId,
+              provider: frozen.provider,
+              connectionKey: forgeConnectionKey(frozen.provider, frozen.config),
+            },
+            { origin: row.origin, id: frozen.repository.id },
+          );
+          const { discoverDestinations } = await import("./remote-ingress");
+          routingDefault = {
+            savedProjectId,
+            eligible:
+              !!savedProjectId &&
+              (
+                await discoverDestinations(
+                  tx,
+                  {
+                    ...ref,
+                    provider: frozen.provider,
+                    origin: row.origin,
+                    forgeRepoId: frozen.repository.id,
+                  },
+                  frozen,
+                )
+              ).destinations.has(savedProjectId),
+          };
+        }
+        const invalidFields =
+          choices && applicable
+            ? await forgeAutomationChoiceErrors(tx, ref.projectId, choices)
+            : {};
+        return {
+          status: {
+            epoch: row.activationEpoch,
+            routingDefault,
+            authorityVersion: frozen ? remoteForgeAuthorityVersion(frozen) : null,
+            ready: frozen !== null,
+            state: choices
+              ? applicable
+                ? Object.keys(invalidFields).length
+                  ? ("invalid" as const)
+                  : ("configured" as const)
+                : ("suspended" as const)
+              : ("unconfigured" as const),
+            connectionKey: frozen ? forgeConnectionKey(frozen.provider, frozen.config) : null,
+            host: new URL(row.origin).host,
+            repositoryId: row.forgeRepoId,
+            repositoryPath: parseGitLabRepoUrl(row.repoUrl).projectPath,
+            connectionLabel: connection?.label ?? "No connection",
+            invalidFields,
+            choices,
           },
-          { origin: row.origin, id: frozen.repository.id },
-        );
-        const { discoverDestinations } = await import("./remote-ingress");
-        routingDefault = {
-          savedProjectId,
-          eligible:
-            !!savedProjectId &&
-            (
-              await discoverDestinations(
-                tx,
-                {
-                  ...ref,
-                  provider: frozen.provider,
-                  origin: row.origin,
-                  forgeRepoId: frozen.repository.id,
-                },
-                frozen,
-              )
-            ).destinations.has(savedProjectId),
+          options: await forgeAutomationOptions(tx, ref.projectId, ref.accountId, actorUserId),
         };
-      }
-      const invalidFields =
-        choices && applicable ? await forgeAutomationChoiceErrors(tx, ref.projectId, choices) : {};
-      return {
-        status: {
-          epoch: row.activationEpoch,
-          routingDefault,
-          authorityVersion: frozen ? remoteForgeAuthorityVersion(frozen) : null,
-          ready: frozen !== null,
-          state: choices
-            ? applicable
-              ? Object.keys(invalidFields).length
-                ? ("invalid" as const)
-                : ("configured" as const)
-              : ("suspended" as const)
-            : ("unconfigured" as const),
-          connectionKey: frozen ? forgeConnectionKey(frozen.provider, frozen.config) : null,
-          host: new URL(row.origin).host,
-          repositoryId: row.forgeRepoId,
-          repositoryPath: parseGitLabRepoUrl(row.repoUrl).projectPath,
-          connectionLabel: connection?.label ?? "No connection",
-          invalidFields,
-          choices,
-        },
-        options: await forgeAutomationOptions(tx, ref.projectId, ref.accountId, actorUserId),
-      };
-    },
-    { isolationLevel: "repeatable read" },
+      },
+      { isolationLevel: "repeatable read" },
+    ),
   );
 }
 

@@ -315,7 +315,8 @@ async function setPrCi(
       ),
     );
   if (!inventory) throw new Error("Missing authoritative CI fixture");
-  const { headSha: _sampledHead, ...settledState } = settled;
+  const settledState = { ...settled };
+  Reflect.deleteProperty(settledState, "headSha");
   await db
     .update(artifacts)
     .set({

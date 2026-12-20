@@ -4,7 +4,7 @@ import { updateTaskPolicy } from "../helpers/fixtures";
 import { seedProjectGitToken } from "../helpers/secrets";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { eq } from "drizzle-orm";
-import { accountIntegrationProjects, agents, tasks, workflows } from "@/server/db/schema";
+import { accountIntegrationProjects, tasks, workflows } from "@/server/db/schema";
 import { appRouter } from "@/server/trpc/router";
 import { taskOrchestrationRouter } from "@/server/trpc/routers/task-orchestration";
 import { runGuardedTerminalCommand } from "@/server/task-state/terminal-writers";
@@ -39,6 +39,19 @@ function buildCtx(db: TestDb, s: ScaffoldResult) {
   };
 }
 
+async function setupInput(db: TestDb, fixture: ScaffoldResult) {
+  const [task] = await db
+    .select({ cardChangeSeq: tasks.cardChangeSeq })
+    .from(tasks)
+    .where(eq(tasks.id, fixture.taskId));
+  if (task?.cardChangeSeq == null) throw new Error("Missing draft card revision");
+  return {
+    projectId: fixture.projectId,
+    taskId: fixture.taskId,
+    expectedCardChangeSeq: task.cardChangeSeq,
+  };
+}
+
 describe("task deliverable writes and gates", () => {
   let db: TestDb;
   let pglite: Awaited<ReturnType<typeof createTestDatabase>>["pglite"];
@@ -50,6 +63,14 @@ describe("task deliverable writes and gates", () => {
     ({ db, pglite } = await createTestDatabase());
     s = await scaffoldTask(db, { taskStatus: "created" });
     caller = appRouter.createCaller(buildCtx(db, s));
+    const draft = await caller.task.create({
+      projectId: s.projectId,
+      slug: "deliverable-draft",
+      title: "Deliverable draft",
+      content: "Draft",
+      deliverable: "code",
+    });
+    s = { ...s, taskId: draft.id };
     orchestration = taskOrchestrationRouter.createCaller(buildCtx(db, s));
   });
   afterAll(async () => destroyTestDatabase(pglite));
@@ -124,8 +145,7 @@ describe("task deliverable writes and gates", () => {
       baseBranch: "feature",
     });
     const answer = await caller.task.update({
-      projectId: s.projectId,
-      taskId: s.taskId,
+      ...(await setupInput(db, s)),
       deliverable: "answer",
     });
     expect(answer).toMatchObject({
@@ -143,7 +163,7 @@ describe("task deliverable writes and gates", () => {
       .delete(accountIntegrationProjects)
       .where(eq(accountIntegrationProjects.projectId, s.projectId));
     await expect(
-      caller.task.update({ projectId: s.projectId, taskId: s.taskId, deliverable: "code" }),
+      caller.task.update({ ...(await setupInput(db, s)), deliverable: "code" }),
     ).rejects.toMatchObject({
       code: "PRECONDITION_FAILED",
       message: "The selected repository connection is not ready",
@@ -156,7 +176,7 @@ describe("task deliverable writes and gates", () => {
       plaintext: "t",
     });
     await expect(
-      caller.task.update({ projectId: s.projectId, taskId: s.taskId, deliverable: "code" }),
+      caller.task.update({ ...(await setupInput(db, s)), deliverable: "code" }),
     ).resolves.toMatchObject({ deliveryCode: "required" });
 
     await updateTaskPolicy(db, s.taskId, {
@@ -166,7 +186,7 @@ describe("task deliverable writes and gates", () => {
       resultRequirement: "required",
     });
     await expect(
-      caller.task.update({ projectId: s.projectId, taskId: s.taskId, deliverable: "answer" }),
+      caller.task.update({ ...(await setupInput(db, s)), deliverable: "answer" }),
     ).rejects.toMatchObject({ code: "BAD_REQUEST" });
     await updateTaskPolicy(db, s.taskId, { goalTaskId: null, relatedTaskId: null });
 
@@ -174,7 +194,6 @@ describe("task deliverable writes and gates", () => {
       deliveryCode: "required",
       resultRequirement: "required",
     });
-    await db.update(agents).set({ state: "unknown", pid: null }).where(eq(agents.taskId, s.taskId));
     await runGuardedTerminalCommand(db, {
       taskId: s.taskId,
       commandId: "deliverable-test-abandon",
@@ -188,18 +207,27 @@ describe("task deliverable writes and gates", () => {
       },
     });
     await expect(
-      caller.task.update({ projectId: s.projectId, taskId: s.taskId, deliverable: "answer" }),
+      caller.task.update({ ...(await setupInput(db, s)), deliverable: "answer" }),
     ).rejects.toMatchObject({ code: "BAD_REQUEST" });
     await updateTaskPolicy(db, s.taskId, { kind: "goal" });
     await expect(
-      caller.task.update({ projectId: s.projectId, taskId: s.taskId, deliverable: "answer" }),
+      caller.task.update({ ...(await setupInput(db, s)), deliverable: "answer" }),
     ).rejects.toMatchObject({ code: "BAD_REQUEST" });
   });
 
   it("preserves the immutable target PR base across Answer to Code setup edits", async () => {
     const isolated = await createTestDatabase();
     try {
-      const fixture = await scaffoldTask(isolated.db, { taskStatus: "created", withWorker: false });
+      const project = await scaffoldTask(isolated.db, { taskStatus: "created", withWorker: false });
+      const targetCaller = appRouter.createCaller(buildCtx(isolated.db, project));
+      const draft = await targetCaller.task.create({
+        projectId: project.projectId,
+        slug: "target-draft",
+        title: "Trigger target",
+        content: "Draft",
+        deliverable: "code",
+      });
+      const fixture = { ...project, taskId: draft.id };
       const { target } = await installTestCodeTarget(isolated.db, fixture.taskId, {
         remoteHeadSha: null,
       });
@@ -207,20 +235,18 @@ describe("task deliverable writes and gates", () => {
         .update(tasks)
         .set({ codeTarget: { ...target, baseBranch: "release" }, baseBranch: "release" })
         .where(eq(tasks.id, fixture.taskId));
-      const targetCaller = appRouter.createCaller(buildCtx(isolated.db, fixture));
-      const input = { projectId: fixture.projectId, taskId: fixture.taskId };
+      const input = () => setupInput(isolated.db, fixture);
       await expect(
-        targetCaller.task.update({ ...input, deliverable: "answer" }),
-      ).rejects.toMatchObject({
-        code: "BAD_REQUEST",
-        message: /stays a Code task/,
-      });
-      expect(await targetCaller.task.update({ ...input, deliverable: "code" })).toMatchObject({
+        targetCaller.task.update({ ...(await input()), deliverable: "answer" }),
+      ).resolves.toMatchObject({ deliveryCode: "not_required", baseBranch: "release" });
+      expect(
+        await targetCaller.task.update({ ...(await input()), deliverable: "code" }),
+      ).toMatchObject({
         deliveryCode: "required",
         baseBranch: "release",
       });
       await expect(
-        targetCaller.task.update({ ...input, baseBranch: "main" }),
+        targetCaller.task.update({ ...(await input()), baseBranch: "main" }),
       ).rejects.toMatchObject({
         code: "PRECONDITION_FAILED",
         message: expect.stringMatching(
@@ -230,16 +256,14 @@ describe("task deliverable writes and gates", () => {
       await isolated.db.update(tasks).set({ baseBranch: null }).where(eq(tasks.id, fixture.taskId));
       expect(
         await commitSetupTaskEdit(isolated.db, {
-          ...input,
+          ...(await input()),
           title: "Keep target base",
-          projectSupportsDeliverable: () => true,
         }),
       ).toMatchObject({ baseBranch: "release" });
       await expect(
         commitSetupTaskEdit(isolated.db, {
-          ...input,
+          ...(await input()),
           baseBranch: "main",
-          projectSupportsDeliverable: () => true,
         }),
       ).rejects.toMatchObject({
         message: expect.stringMatching(

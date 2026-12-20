@@ -242,6 +242,50 @@ export function attachFixtureRepository(
   );
 }
 
+/** Persist an installed receiver for an already pinned attachment. */
+export async function seedFixtureRemoteHook(
+  db: AppDb,
+  ref: { accountId: string; projectId: string; remoteId: string },
+  secret: string,
+) {
+  const { encryptAppSecret } = await import("@/server/app-secrets");
+  const { projectGitRemotes } = await import("@/server/db/schema");
+  const { WEBHOOK_EVENTS_VERSION } = await import("@/server/git/hook-policy");
+  const { randomUUID } = await import("node:crypto");
+  const url = `https://unc.test/api/webhooks/${ref.projectId}/${ref.remoteId}`;
+  const [installed] = await db
+    .update(projectGitRemotes)
+    .set({
+      webhookId: "17",
+      webhookCallbackUrl: url,
+      webhookSecret: encryptAppSecret(
+        { table: "project_git_remotes", column: "webhook_secret_ciphertext", rowId: ref.remoteId },
+        secret,
+      ),
+      webhookInstalledGeneration: randomUUID(),
+      webhookRegistrarKind: "git_pat",
+      webhookIntegrationId: "fixture-pat",
+      webhookCredentialWitness: {
+        kind: "git_pat",
+        integrationId: "fixture-pat",
+        lifecycleRevision: 0,
+        accessRevision: 0,
+        slot: { secretId: "fixture-slot", updatedAt: new Date().toISOString(), kid: "fixture-kid" },
+      },
+      webhookEventsVersion: WEBHOOK_EVENTS_VERSION,
+    })
+    .where(
+      and(
+        eq(projectGitRemotes.id, ref.remoteId),
+        eq(projectGitRemotes.projectId, ref.projectId),
+        eq(projectGitRemotes.accountId, ref.accountId),
+      ),
+    )
+    .returning({ id: projectGitRemotes.id });
+  if (!installed) throw new Error("Missing test hook attachment");
+  return { ...ref, url };
+}
+
 /**
  * Rebind shared project and workflow fixture data to another task. Validation
  * fixtures use this when the owner is a goal child created after scaffoldTask.
@@ -457,7 +501,7 @@ async function scaffoldTaskImpl(db: AppDb, opts?: ScaffoldOpts): Promise<Scaffol
 
   const taskId = ulid();
   const remote =
-    repository === false || opts?.legacyResultAuthoritySchema
+    repository === false || opts.legacyResultAuthoritySchema
       ? null
       : await attachFixtureRepository(
           db,

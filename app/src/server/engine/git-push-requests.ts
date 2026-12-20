@@ -1,4 +1,6 @@
 import { AUTO_PUSH_RETRY_LIMIT, retryPushId } from "./persisted-push";
+import { agentLifecycleEventPayloadSchema } from "@/lib/lifecycle-events";
+import { DORMANCY_PARK_STOP_REASON, IDLE_TTL_STOP_REASON } from "./idle-agent-rest";
 import { beforeTagOwnerChange } from "@/server/integrations/forge/tag-owner";
 import { applicableForgeAutomation } from "@/lib/forge-automation";
 import { loadGoalPublicationOwner } from "@/server/task-state/effects/goal-publication-owner";
@@ -323,15 +325,22 @@ async function landingReview(tx: AppDbOrTx, task: TaskRow, push: GitPushRequestR
   );
 }
 
-function sshExecutionFor(task: TaskRow, coordinator: typeof agents.$inferSelect) {
+function sshExecutionFor(
+  task: TaskRow,
+  coordinator: typeof agents.$inferSelect,
+  identity: { runtimeId: string | null; spawnIncarnationId: string | null } = {
+    runtimeId: coordinator.runtimeId,
+    spawnIncarnationId: coordinator.turnIncarnationId,
+  },
+) {
   const snapshot = coordinator.executionRepo;
   if (
     snapshot?.kind !== "git" ||
     snapshot.readOnly ||
     snapshot.projectId !== task.projectId ||
     coordinator.taskId !== task.id ||
-    coordinator.runtimeId === null ||
-    (task.runtimeId !== null && task.runtimeId !== coordinator.runtimeId) ||
+    identity.runtimeId === null ||
+    (task.runtimeId !== null && task.runtimeId !== identity.runtimeId) ||
     !snapshot.verifiedOwner ||
     snapshot.verifiedOwner.provider !== snapshot.gitProvider ||
     snapshot.effectiveRepoUrl !== effectiveGitRepoUrl(snapshot.repoUrl) ||
@@ -342,10 +351,65 @@ function sshExecutionFor(task: TaskRow, coordinator: typeof agents.$inferSelect)
   const parsed = sshPushExecutionSchema.safeParse({
     worktreePath: coordinator.worktreePath,
     expectedExecutionGeneration: coordinator.executionGeneration,
-    expectedSpawnIncarnationId: coordinator.turnIncarnationId,
+    expectedSpawnIncarnationId: identity.spawnIncarnationId,
     verifiedOwner: snapshot.verifiedOwner,
   });
-  return parsed.success ? { execution: parsed.data, snapshot } : null;
+  return parsed.success
+    ? { execution: parsed.data, snapshot, runtimeId: identity.runtimeId }
+    : null;
+}
+
+/** Result publication can use the retained checkout of a proved reversible exit.
+ * The runtime still checks the exact exit's keep-worktree inode witness. */
+async function publicationCheckout(
+  db: AppDbOrTx,
+  task: TaskRow,
+  coordinator: typeof agents.$inferSelect,
+) {
+  const live = sshExecutionFor(task, coordinator);
+  if (live) return live;
+  if (
+    !task.runtimeId ||
+    !coordinator.lastLifecycleEventId ||
+    coordinator.runtimeId !== null ||
+    coordinator.turnIncarnationId !== null ||
+    coordinator.state !== "unknown" ||
+    coordinator.pid !== null ||
+    coordinator.processUnconfirmedAt !== null ||
+    coordinator.intentionalStopAt === null ||
+    coordinator.shutdownRequestedAt !== null ||
+    (coordinator.stopReason !== IDLE_TTL_STOP_REASON &&
+      coordinator.stopReason !== DORMANCY_PARK_STOP_REASON)
+  )
+    return null;
+  const [event] = await db
+    .select({ payload: events.payload })
+    .from(events)
+    .where(
+      and(
+        eq(events.id, coordinator.lastLifecycleEventId),
+        eq(events.taskId, task.id),
+        eq(events.lifecycleSubjectKind, "agent"),
+        eq(events.lifecycleAgentId, coordinator.id),
+        eq(events.eventType, "AgentLifecycleExited"),
+      ),
+    )
+    .limit(1);
+  const parsed = agentLifecycleEventPayloadSchema.safeParse(event?.payload);
+  if (
+    !parsed.success ||
+    parsed.data.type !== "AgentLifecycleExited" ||
+    parsed.data.reason !== "stopped" ||
+    parsed.data.agentId !== coordinator.id ||
+    parsed.data.runtimeId !== task.runtimeId ||
+    parsed.data.executionGeneration !== coordinator.executionGeneration ||
+    parsed.data.spawnIncarnationId === null
+  )
+    return null;
+  return sshExecutionFor(task, coordinator, {
+    runtimeId: parsed.data.runtimeId,
+    spawnIncarnationId: parsed.data.spawnIncarnationId,
+  });
 }
 
 interface SshRoute {
@@ -481,6 +545,7 @@ async function checkoutOwnerMatches(
   lock: boolean,
   options: {
     tokenCheckout?: SshPushExecution;
+    resultPublication?: true;
     transport?: string;
     historical?: true;
     sshCheckoutOnly?: true;
@@ -507,13 +572,15 @@ async function checkoutOwnerMatches(
     task.projectId !== row.projectId ||
     coordinator.id !== row.coordinatorAgentId ||
     coordinator.branchName !== row.branch ||
-    coordinator.runtimeId !== row.runtimeId ||
     (task.codeTarget !== null && task.codeTargetEpoch !== row.codeTargetEpoch)
   )
     return false;
-  const current = sshExecutionFor(task, coordinator);
+  const current = options.resultPublication
+    ? await publicationCheckout(db, task, coordinator)
+    : sshExecutionFor(task, coordinator);
   if (
     !current ||
+    current.runtimeId !== row.runtimeId ||
     (options.tokenCheckout
       ? pinnedCheckoutTransport(row, frozen, current.snapshot) !==
         (options.transport ?? current.snapshot.effectiveRepoUrl)
@@ -831,11 +898,15 @@ export async function insertGitPushRequest(
     .where(and(eq(agents.id, input.coordinator.id), eq(agents.wireName, "coordinator")))
     .for("share")
     .limit(1);
-  const ssh = sshAgent ? sshExecutionFor(task, sshAgent) : null;
+  const ssh = !sshAgent
+    ? null
+    : input.origin === "publication"
+      ? await publicationCheckout(tx, task, sshAgent)
+      : sshExecutionFor(task, sshAgent);
   if (
     !ssh ||
     !sshAgent ||
-    sshAgent.runtimeId !== input.runtimeId ||
+    ssh.runtimeId !== input.runtimeId ||
     sshAgent.branchName !== input.coordinator.branchName
   )
     return "code_target_repository_mismatch";
@@ -863,6 +934,7 @@ export async function insertGitPushRequest(
   if (
     !(await checkoutOwnerMatches(tx, owner, true, {
       tokenCheckout: pinned ? ssh.execution : undefined,
+      resultPublication: input.origin === "publication" ? true : undefined,
       sentExecution: ssh.execution,
       admission: input.sshAdmission,
       reportSignedPolicy: true,
@@ -945,6 +1017,7 @@ export async function gitPushOwnerMatches(
     return checkoutOwnerMatches(db, row, lock, {
       ...options,
       tokenCheckout: pin.checkout,
+      resultPublication: row.origin === "publication" ? true : undefined,
       transport: row.command?.repoUrl ?? options?.transport,
       sshCheckoutOnly: options?.historical ?? options?.sshCheckoutOnly,
     });
@@ -4366,6 +4439,7 @@ async function recordedCauseBlocked(
 
 async function renewalOwnerMatches(tx: AppDbOrTx, row: GitPushRequestRow): Promise<boolean> {
   if (!(await gitPushOwnerMatches(tx, row, true))) return false;
+  if (row.origin === "publication" && pinnedFence(row)) return true;
   const [coordinator] = await tx
     .select({ runtimeId: agents.runtimeId })
     .from(agents)

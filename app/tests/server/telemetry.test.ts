@@ -864,6 +864,7 @@ describe("account collection", () => {
       const primary = await scaffoldTask(db, { withWorker: false });
       const secondary = await scaffoldTask(db, {
         withWorker: false,
+        repository: false,
         accountId: primary.accountId,
         userId: primary.userId,
       });
@@ -885,9 +886,6 @@ describe("account collection", () => {
         .set({
           memoryEnabled: false,
           taskDataRetentionDays: null,
-          repoUrl: null,
-          gitProvider: null,
-          defaultBranch: null,
         })
         .where(eq(projects.id, secondary.projectId));
       await db.insert(sessions).values([

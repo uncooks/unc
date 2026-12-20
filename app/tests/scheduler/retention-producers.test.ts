@@ -3,8 +3,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { agents, projects, taskChannels, tasks, taskSubscriptions } from "@/server/db/schema";
 import { projectRouter } from "@/server/trpc/routers/project";
-import { repointProjectRepository } from "@/server/git/webhook-setup";
-import { projectRepoSelection } from "@/server/engine/repo";
 import { closeTaskChannel } from "@/server/integrations/outbound/channels";
 import { armConversationRetention } from "@/server/scheduler/due-work-producers";
 import { applyDormancyPark } from "@/server/task-state/seams/dormancy";
@@ -18,10 +16,6 @@ import {
   failRetentionProducerCommit,
 } from "../helpers/retention-due-work";
 
-vi.mock("@/server/git/validate-project-credentials", async (original) => ({
-  ...(await original<typeof import("@/server/git/validate-project-credentials")>()),
-  validateProjectGitCredentials: vi.fn(() => Promise.resolve({ login: null, email: null })),
-}));
 vi.mock("@/server/engine/agent-execution-repo", async (original) => ({
   ...(await original<typeof import("@/server/engine/agent-execution-repo")>()),
   invalidateAgentExecutionTargets: vi.fn(() => Promise.resolve()),
@@ -106,63 +100,40 @@ describe("core retention demand from owner writers", () => {
       conversationRetentionClaimUntil: until,
     });
   });
-  it.each(["project.update", "repository-repoint"] as const)(
-    "%s commits policy and task deadlines together on shorten and lengthen",
-    async (path) => {
-      const f = await parked();
-      const edit = async (days: number, writer = db) => {
-        if (path === "project.update")
-          return projectRouter
-            .createCaller(retentionContext(writer, f))
-            .update({ id: f.projectId, conversationRetentionOverrideDays: days });
-        const [project] = await writer
-          .select(projectRepoSelection())
-          .from(projects)
-          .where(eq(projects.id, f.projectId));
-        if (!project) throw new Error("project missing");
-        return repointProjectRepository(
-          writer,
-          project,
-          {
-            repoUrl: `https://github.com/retention/repo-${days}.git`,
-            conversationRetentionOverrideDays: days,
-          },
-          () => Promise.resolve(),
-        );
-      };
-      const future = new Date(Date.now() + 365 * 86400000);
+  it("project.update commits policy and task deadlines together on shorten and lengthen", async () => {
+    const f = await parked();
+    const edit = (days: number, writer = db) =>
+      projectRouter
+        .createCaller(retentionContext(writer, f))
+        .update({ id: f.projectId, conversationRetentionOverrideDays: days });
+    const future = new Date(Date.now() + 365 * 86400000);
+    await db.update(tasks).set({ conversationRetentionDueAt: null }).where(eq(tasks.id, f.taskId));
+    const broken = failRetentionProducerCommit(
+      db,
+      async (tx) =>
+        (await tx.select().from(tasks).where(eq(tasks.id, f.taskId)))[0]
+          ?.conversationRetentionDueAt != null,
+    );
+    await expect(edit(7, broken)).rejects.toThrow("retention producer rollback");
+    expect(
+      (await db.select().from(projects).where(eq(projects.id, f.projectId)))[0]
+        ?.conversationRetentionOverrideDays,
+    ).toBeNull();
+    expect(
+      (await db.select().from(tasks).where(eq(tasks.id, f.taskId)))[0]?.conversationRetentionDueAt,
+    ).toBeNull();
+    for (const days of [7, 180]) {
       await db
         .update(tasks)
-        .set({ conversationRetentionDueAt: null })
+        .set({ conversationRetentionDueAt: days === 7 ? null : future })
         .where(eq(tasks.id, f.taskId));
-      const broken = failRetentionProducerCommit(
-        db,
-        async (tx) =>
-          (await tx.select().from(tasks).where(eq(tasks.id, f.taskId)))[0]
-            ?.conversationRetentionDueAt != null,
-      );
-      await expect(edit(7, broken)).rejects.toThrow("retention producer rollback");
+      await edit(days);
+      const row = (await db.select().from(tasks).where(eq(tasks.id, f.taskId)))[0];
+      expect(row?.conversationRetentionDueAt?.getTime()).toBeLessThan(future.getTime());
       expect(
         (await db.select().from(projects).where(eq(projects.id, f.projectId)))[0]
           ?.conversationRetentionOverrideDays,
-      ).toBeNull();
-      expect(
-        (await db.select().from(tasks).where(eq(tasks.id, f.taskId)))[0]
-          ?.conversationRetentionDueAt,
-      ).toBeNull();
-      for (const days of [7, 180]) {
-        await db
-          .update(tasks)
-          .set({ conversationRetentionDueAt: days === 7 ? null : future })
-          .where(eq(tasks.id, f.taskId));
-        await edit(days);
-        const row = (await db.select().from(tasks).where(eq(tasks.id, f.taskId)))[0];
-        expect(row?.conversationRetentionDueAt?.getTime()).toBeLessThan(future.getTime());
-        expect(
-          (await db.select().from(projects).where(eq(projects.id, f.projectId)))[0]
-            ?.conversationRetentionOverrideDays,
-        ).toBe(days);
-      }
-    },
-  );
+      ).toBe(days);
+    }
+  });
 });

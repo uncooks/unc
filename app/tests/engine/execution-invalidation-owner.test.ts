@@ -1,3 +1,5 @@
+import { seedProjectGitToken } from "../helpers/secrets";
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { CommandAckLostError } from "@/server/runtime/command-errors";
 import { runEffectSweep } from "@/server/task-state/effects/dispatcher";
 import { applyDormancyPark } from "@/server/task-state/seams/dormancy";
@@ -13,6 +15,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import {
   agents,
   events,
+  projectGitRemotes,
   projects,
   roles,
   projectLinks,
@@ -80,11 +83,13 @@ async function fixture(db: TestDb, options: { withWorker?: boolean; scoped?: boo
       id: executionProjectId,
       accountId: s.accountId,
       slug: "scope",
-      repoUrl: "https://github.com/o/scope",
-      gitProvider: "github",
-      defaultBranch: "main",
-      forgeRepoId: "432",
     });
+    await attachFixtureRepository(
+      db,
+      { accountId: s.accountId, projectId: executionProjectId },
+      { repoUrl: "https://github.com/o/scope", defaultBranch: "main", forgeRepoId: "432" },
+    );
+    await seedProjectGitToken(db, { accountId: s.accountId, projectId: executionProjectId });
     await db.insert(projectLinks).values({
       id: crypto.randomUUID(),
       accountId: s.accountId,
@@ -137,10 +142,12 @@ async function fixture(db: TestDb, options: { withWorker?: boolean; scoped?: boo
     must((await db.select().from(agents).where(eq(agents.id, agentId)))[0], "owner");
   const effects = () => db.select().from(taskEffects).where(eq(taskEffects.taskId, s.taskId));
   const invalidate = async () => {
-    await db
-      .update(projects)
-      .set({ defaultBranch: "replacement" })
-      .where(eq(projects.id, executionProjectId));
+    if (scoped)
+      await db
+        .update(projectGitRemotes)
+        .set({ forgeRepoId: "433" })
+        .where(eq(projectGitRemotes.projectId, executionProjectId));
+    else await db.update(tasks).set({ baseBranch: "replacement" }).where(eq(tasks.id, s.taskId));
     await invalidateAgentExecutionTargets(db, { executionProjectId });
   };
   const input = {
@@ -376,10 +383,7 @@ it.each(["resume", "incarnation", "checkout", "revoked", "offline revoked", "rec
           .set({ turnIncarnationId: crypto.randomUUID() })
           .where(eq(agents.id, f.agentId));
       if (mode === "checkout")
-        await db
-          .update(projects)
-          .set({ defaultBranch: "unrelated" })
-          .where(eq(projects.id, f.input.projectId));
+        await db.update(tasks).set({ baseBranch: "unrelated" }).where(eq(tasks.id, f.input.taskId));
       const before = await f.owner();
       const sweep = async (id: string, availableAt?: Date) => {
         const effectIds = [id];
@@ -422,9 +426,9 @@ it.each(["resume", "incarnation", "checkout", "revoked", "offline revoked", "rec
           spawnIncarnationId: child.spawnIncarnationId,
         });
         await db
-          .update(projects)
+          .update(projectGitRemotes)
           .set({ defaultBranch: "changed-after-conversion" })
-          .where(eq(projects.id, f.input.projectId));
+          .where(eq(projectGitRemotes.projectId, f.input.projectId));
         await sweep(child.id);
         expect(commands().at(-1)).toMatchObject({
           type: "SpawnAgent",

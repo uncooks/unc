@@ -1,3 +1,4 @@
+import { spawnRepoExpiry } from "@/server/engine/spawn-repository-credentials";
 import { fakeStoredGithubApp } from "../helpers/fake-github-app";
 import { saveStableBranch } from "../helpers/remote-branch-edit";
 import {
@@ -135,6 +136,10 @@ beforeEach(async () => {
 
   process.env.VITEST = "true";
   vi.clearAllMocks();
+  vi.spyOn(RuntimeGitProvider.prototype, "branchRules").mockResolvedValue({
+    requiresSignedCommits: false,
+  });
+  vi.spyOn(RuntimeGitProvider.prototype, "checkBranch").mockResolvedValue({ exists: true });
   vi.mocked(authorityForRuntime).mockReturnValue(null);
   vi.mocked(runtimeHasCapability).mockReturnValue(true);
   const actual = await vi.importActual<typeof import("@/server/engine/lifecycle")>(
@@ -488,7 +493,7 @@ function installFixtureIssuer(db: TestDb, accountId: string, routes: Route[]) {
         ).envelope;
         const fence = candidateFence(candidate);
         return {
-          envelope,
+          envelope: override?.envelope ?? envelope,
           authScheme: "github_token",
           principal: "github_app",
           expiresAt: override
@@ -565,15 +570,17 @@ describe("resolveLinkedRepoWorkspaces", () => {
         hostProject: await hostProject(db, s.hostId),
         runtimeId: s.runtimeId,
       });
-      expect(repos).toEqual([
+      expect(
+        repos.map(({ remoteCredential, ...repo }) => {
+          expect(remoteCredential?.anchor.kind).toBe("pat");
+          return repo;
+        }),
+      ).toEqual([
         {
           authScheme:
             (await envelopeForProject(db, s.linkedIds.be ?? "")) == null ? null : "github_token",
           dirName: "be",
           credentialProjectId: s.linkedIds.be,
-          remoteCredential: expect.objectContaining({
-            anchor: expect.objectContaining({ kind: "pat" }),
-          }),
           expiresAt: null,
           ...fixtureRoute("be"),
           gitToken: await envelopeForProject(db, s.linkedIds.be ?? ""),
@@ -584,9 +591,6 @@ describe("resolveLinkedRepoWorkspaces", () => {
             (await envelopeForProject(db, s.linkedIds.fe ?? "")) == null ? null : "github_token",
           dirName: "fe",
           credentialProjectId: s.linkedIds.fe,
-          remoteCredential: expect.objectContaining({
-            anchor: expect.objectContaining({ kind: "pat" }),
-          }),
           expiresAt: null,
           ...fixtureRoute("fe"),
           gitToken: await envelopeForProject(db, s.linkedIds.fe ?? ""),
@@ -744,90 +748,112 @@ describe("Manager-task coordinator linked workspace", () => {
 });
 
 describe("manager linked workspace final dispatch fence", () => {
-  it.each(["unchanged", "link", "repository", "owner", "host", "authority", "validator"] as const)(
-    "revalidates frozen owners at the send boundary: %s",
-    async (change) => {
-      const { db, pglite } = await createTestDatabase();
-      try {
-        const linked = await scaffold(db);
-        const s = await scaffoldTask(db, {
-          accountId: linked.accountId,
-          userId: linked.userId,
-          withWorker: false,
-          repository: false,
-        });
+  it.each([
+    "unchanged",
+    "conflict_revision",
+    "link",
+    "repository",
+    "owner",
+    "host",
+    "authority",
+    "validator",
+  ] as const)("revalidates frozen owners at the send boundary: %s", async (change) => {
+    const { db, pglite } = await createTestDatabase();
+    try {
+      const linked = await scaffold(db);
+      const s = await scaffoldTask(db, {
+        accountId: linked.accountId,
+        userId: linked.userId,
+        withWorker: false,
+        repository: false,
+      });
+      await db
+        .update(projects)
+        .set({
+          managerRoleId: s.coordinatorRoleId,
+        })
+        .where(eq(projects.id, s.projectId));
+      await updateTaskPolicy(db, s.taskId, { kind: "manager" });
+      await db
+        .update(agents)
+        .set({
+          executionProjectId: s.projectId,
+          executionRepo: { kind: "scratch", projectId: s.projectId, readOnly: false },
+        })
+        .where(eq(agents.id, s.coordinator.id));
+      const targetId = linked.linkedIds.be;
+      if (!targetId) throw new Error("Linked target missing");
+      await db.insert(projectLinks).values({
+        id: ulid(),
+        accountId: s.accountId,
+        sourceProjectId: s.projectId,
+        targetProjectId: targetId,
+      });
+      const repos = await resolveLinkedRepoWorkspaces(db, {
+        hostProject: await hostProject(db, s.projectId),
+        runtimeId: linked.runtimeId,
+      });
+      expect(repos).toHaveLength(1);
+      const authority = authorityForRuntime(linked.runtimeId);
+      if (!authority) throw new Error("Missing runtime owner");
+      const ref = await defaultRef(db, targetId);
+      if (change === "link")
+        await db.delete(projectLinks).where(eq(projectLinks.sourceProjectId, s.projectId));
+      if (change === "conflict_revision")
         await db
-          .update(projects)
-          .set({
-            managerRoleId: s.coordinatorRoleId,
-          })
-          .where(eq(projects.id, s.projectId));
-        await updateTaskPolicy(db, s.taskId, { kind: "manager" });
-        const targetId = linked.linkedIds.be;
-        if (!targetId) throw new Error("Linked target missing");
-        await db.insert(projectLinks).values({
-          id: ulid(),
-          accountId: s.accountId,
-          sourceProjectId: s.projectId,
-          targetProjectId: targetId,
-        });
-        const owners = [
-          {
-            credentialProjectId: targetId,
-            dirName: "be",
-            defaultBranch: "main",
-            ...fixtureRoute("be"),
-          },
-        ];
-        const ref = await defaultRef(db, targetId);
-        if (change === "link")
-          await db.delete(projectLinks).where(eq(projectLinks.sourceProjectId, s.projectId));
-        if (change === "repository")
-          await db
-            .update(projectGitRemotes)
-            .set({ repositoryConflictRevision: crypto.randomUUID() })
-            .where(eq(projectGitRemotes.id, ref.remoteId));
-        if (change === "owner")
-          await db
-            .update(projectGitRemotes)
-            .set({ forgeRepoId: fixtureRoute("other").verifiedOwner.repositoryId })
-            .where(eq(projectGitRemotes.id, ref.remoteId));
-        if (change === "host")
-          await attachRepository(db, s.accountId, s.projectId, fixtureRoute("host"));
-        if (change === "authority") await updateTaskPolicy(db, s.taskId, { kind: "regular" });
-        if (change === "validator")
-          await db
-            .update(roles)
-            .set({ isValidator: true })
-            .where(eq(roles.id, s.coordinatorRoleId));
-        const dispatch = vi.fn();
-        const attempt = dispatchSpawnFenced(
-          db,
-          {
-            taskId: s.taskId,
-            agentId: s.coordinator.id,
-            executionGeneration: 0,
-            expectedRuntimeId: linked.runtimeId,
-            expectedManagerAuthority: true,
-            linkedRepoOwners: owners,
-          },
-          dispatch,
+          .update(projectGitRemotes)
+          .set({ repositoryConflictRevision: crypto.randomUUID() })
+          .where(eq(projectGitRemotes.id, ref.remoteId));
+      if (change === "repository")
+        await db.transaction((tx) =>
+          retireProjectRemote(
+            tx,
+            { accountId: s.accountId, projectId: targetId, id: ref.remoteId },
+            "retiring",
+          ),
         );
-        if (change === "unchanged") {
-          await expect(attempt).resolves.toBeUndefined();
-          expect(dispatch).toHaveBeenCalledOnce();
-        } else {
-          await expect(attempt).rejects.toMatchObject({
-            name: "SessionSupersededError",
-            ...(change === "owner" ? { message: "Linked repository identity changed" } : {}),
-          });
-          expect(dispatch).not.toHaveBeenCalled();
-        }
-      } finally {
-        await destroyTestDatabase(pglite);
+      if (change === "owner")
+        await db
+          .update(projectGitRemotes)
+          .set({ forgeRepoId: fixtureRoute("other").verifiedOwner.repositoryId })
+          .where(eq(projectGitRemotes.id, ref.remoteId));
+      if (change === "host")
+        await attachRepository(db, s.accountId, s.projectId, fixtureRoute("host"));
+      if (change === "authority") await updateTaskPolicy(db, s.taskId, { kind: "regular" });
+      if (change === "validator")
+        await db.update(roles).set({ isValidator: true }).where(eq(roles.id, s.coordinatorRoleId));
+      const dispatch = vi.fn();
+      const attempt = dispatchSpawnFenced(
+        db,
+        {
+          taskId: s.taskId,
+          agentId: s.coordinator.id,
+          executionGeneration: 0,
+          expectedRuntimeId: linked.runtimeId,
+          expectedManagerAuthority: true,
+          authority,
+          linkedRepoOwners: repos,
+          repoExpiries: repos.map(spawnRepoExpiry),
+        },
+        dispatch,
+      );
+      if (change === "unchanged" || change === "conflict_revision") {
+        await expect(attempt).resolves.toBeUndefined();
+        expect(dispatch).toHaveBeenCalledOnce();
+      } else {
+        await expect(attempt).rejects.toMatchObject({
+          ...(change === "link"
+            ? { name: "ExecutionRepoUnavailableError" }
+            : change === "owner" || change === "repository"
+              ? { code: "PRECONDITION_FAILED" }
+              : { name: "SessionSupersededError" }),
+        });
+        expect(dispatch).not.toHaveBeenCalled();
       }
-    },
-  );
+    } finally {
+      await destroyTestDatabase(pglite);
+    }
+  });
 });
 
 describe("the manager spawn", () => {
@@ -1003,10 +1029,10 @@ describe("the manager spawn", () => {
         })
         .from(agents);
       expect(owners).toEqual([]);
-      expect(await db.select().from(tasks)).toEqual([]);
+      const [draft] = await db.select().from(tasks);
+      expect(draft).toMatchObject({ projectId: s.hostId, kind: "manager" });
 
-      // Fixing the token and starting again is the user's action: it spawns and
-      // clears the marker.
+      // Restoring coverage allows the next start of the same draft.
       await seedRepositoryPat(db, s.accountId, s.hostId, fixtureRoute("product"), "restored-token");
       await startManagerAndFlush(caller, {
         projectId: s.hostId,
@@ -1478,7 +1504,7 @@ describe("manager start on an idle runtime", () => {
             .update(spawnCredentialWitnesses)
             .set({ repoExpiries: legacyExpiries })
             .where(eq(spawnCredentialWitnesses.commandId, oldWitness.commandId));
-          if (variant === "legacy_cutover_conflicting_proof" && oldWitness) {
+          if (variant === "legacy_cutover_conflicting_proof") {
             await db
               .update(spawnCredentialWitnesses)
               .set({
