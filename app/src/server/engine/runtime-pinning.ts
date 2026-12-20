@@ -829,7 +829,8 @@ export async function selectRuntimeForProviderOp(
       : runtimeConnectedSql(),
   );
   const asleep =
-    executionId && connected.some((row) => row.id === executionId && isRuntimeAsleep(row.status));
+    executionId !== undefined &&
+    connected.some((row) => row.id === executionId && isRuntimeAsleep(row.status));
   const candidates = connected.filter(
     (runtime) =>
       runtime.status === "connected" &&

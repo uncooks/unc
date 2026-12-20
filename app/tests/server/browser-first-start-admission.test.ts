@@ -311,9 +311,9 @@ describe("first-start durable admission", () => {
         const signing = options?.permissions?.administration === "read";
         if (!signing && (mode === "signingOnly" || mode === "neither"))
           return Promise.reject(new GithubAppApiError("mint", 422));
-        return cache.mint(_installation, options ?? {}, async () => {
+        return cache.mint(_installation, options ?? {}, () => {
           issued.push(signing);
-          return {
+          return Promise.resolve({
             token: signing ? "test-signing-token" : "test-existence-token",
             expiresAt: new Date(Date.now() + 3600_000),
             repositorySelection: "selected",
@@ -322,7 +322,7 @@ describe("first-start durable admission", () => {
               signing && (mode === "bind401" || mode === "existenceOnly" || mode === "neither")
                 ? { metadata: "read" }
                 : { ...options?.permissions },
-          };
+          });
         });
       });
     const send = checkedSpyOn(commands, "sendRuntimeCommand");

@@ -1173,14 +1173,14 @@ describe("runtime command dispatch", () => {
       await expect(
         selectRuntimeForProviderOp(db, {
           accountId,
-          exactRuntimeId: old.runtimeId,
+          executionRuntimeId: old.runtimeId,
           requiredCapability: PINNED_START_BRANCH_CHECK_CAPABILITY,
         }),
       ).rejects.toThrow("Connect a runtime to reach the repository");
       await expect(
         selectRuntimeForProviderOp(db, {
           accountId,
-          exactRuntimeId: capable.runtimeId,
+          executionRuntimeId: capable.runtimeId,
           requiredCapability: PINNED_START_BRANCH_CHECK_CAPABILITY,
         }),
       ).resolves.toMatchObject({ id: capable.runtimeId });

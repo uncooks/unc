@@ -54,10 +54,10 @@ function routeTracker() {
  * server's idle close can race a reused socket, which fails before the request
  * reaches the server, so only that failure is retried, and only for queries.
  */
-async function fetchRoute(route: Route) {
+async function fetchRoute(route: Route, postData?: string) {
   for (let attempt = 1; ; attempt++) {
     try {
-      return await route.fetch();
+      return await route.fetch({ postData });
     } catch (error) {
       const reset =
         error instanceof Error && /socket hang up|ECONNRESET/.test(error.message) && attempt < 3;
@@ -887,9 +887,25 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
             repoId: command.repoUrl === patRepo ? "3" : "1",
           },
         }),
+        verifyGitPatRepository: ({ repoUrl, op }) => {
+          if (repoUrl !== patRepo || (op.expectedRepositoryId && op.expectedRepositoryId !== "3"))
+            throw new Error("Unexpected onboarding PAT repository");
+          return {
+            ok: true,
+            value: {
+              gitProvider: "github",
+              repoUrl,
+              repoId: "3",
+              owner: { userId: "42", login: "fixture-owner", email: "fixture-owner@unc.invalid" },
+              expiresAt: null,
+              membershipExpiresAt: null,
+            },
+          };
+        },
         probe: (command) => ({
           ok: true,
           value: {
+            repoUrl: command.repoUrl,
             gitProvider: new URL(command.repoUrl).hostname === "github.com" ? "github" : "gitlab",
             defaultBranch: "main",
             repoId:
@@ -1176,16 +1192,22 @@ test("first-run onboarding resumes runtime and forge redirects, offers each repo
     await expect(linkingNote).toContainText("Set up GitLab sign-in");
     await repoInput.fill("https://github.com/acme");
     await expect(linkingNote).toHaveCount(0);
-    const ownerOnlyRefusal = "GitHub repo URL must include owner and repository";
+    const ownerOnlyRefusal = "Enter an HTTPS repository URL.";
     await expectFieldError(repoInput, ownerOnlyRefusal);
-    // The local hint has the parser's copy; the probe's structured refusal is
-    // rewritten to its own copy so the field shows which of the two it routed.
+    await expect(gitContinue).toBeDisabled();
+    // Send a valid draft, then substitute the owner-only URL on the wire to
+    // exercise the server's structured field refusal independently of local validation.
+    await repoInput.fill(resumeRepo);
+    await expectFieldCleared(repoInput);
     const probeRefusal = "The repository probe refused this URL";
     let probeRefused = false;
     const probeRoute = async (route: Route) => {
       if (!procedures(route.request()).includes("projectRemotes.probeOnboarding"))
         return route.continue();
-      const response = await fetchRoute(route);
+      const response = await fetchRoute(
+        route,
+        route.request().postData()?.replace(resumeRepo, ownerOnlyUrl),
+      );
       const body = await response.text();
       probeRefused = body.includes(
         JSON.stringify({ inputErrors: { repoUrl: ownerOnlyRefusal } }).slice(1, -1),
