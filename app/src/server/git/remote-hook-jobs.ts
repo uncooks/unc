@@ -15,11 +15,13 @@ import {
   projects,
   projectHookReconciles as reconciles,
 } from "@/server/db/schema";
+import { timestamptzArg } from "@/server/db/clock-arg";
 import { dbNow } from "@/server/db/sql-clock";
 import type { AppDbOrTx } from "@/server/runtime/session-authority";
 import type { Tx } from "@/server/task-state/tx";
 import { dueWorkTime } from "@/server/scheduler/due-work-time";
 import type { DueWorkJob, DueWorkOutcome, DueWorkPassJob } from "@/server/scheduler/due-work";
+import { remoteHookReachRanges } from "./remote-hook-reach-sql";
 import { idleClaimProbe } from "@/server/scheduler/idle-claim-probe";
 import { wakeDueWorkJobs } from "@/server/scheduler/due-work-poke";
 import { RETRY_GIVE_UP_MS, retryAfterFailure } from "@/server/retry-policy";
@@ -420,8 +422,8 @@ function dueAt(
   return sql`${due} IS NOT NULL AND greatest(${due}, coalesce(${retry}, ${due})) <= ${at}::timestamptz`;
 }
 
-function remoteHookReconcileCandidates(db: AppDbOrTx, limit: number, at: Date) {
-  return db
+function remoteHookReconcileCandidates(db: AppDbOrTx, limit: number, at: Date | SQL, lock = true) {
+  const query = db
     .select({
       id: remotes.id,
       // Producer demand on a leased row belongs to its newer generation.
@@ -447,11 +449,16 @@ function remoteHookReconcileCandidates(db: AppDbOrTx, limit: number, at: Date) {
       ),
     )
     .orderBy(asc(reconciles.dueAt), asc(reconciles.remoteId))
-    .limit(limit)
-    .for("update", { of: reconciles, skipLocked: true });
+    .limit(limit);
+  return lock ? query.for("update", { of: reconciles, skipLocked: true }) : query;
 }
 
 async function claimReconciles(db: AppDb, limit: number, now?: Date) {
+  if (
+    idleClaimProbe(db) &&
+    !(await remoteHookReconcileCandidates(db, 1, now ?? dbNow(), false)).length
+  )
+    return [];
   return db.transaction(async (tx) => {
     const at = await dueWorkTime(tx, now);
     const rows = await remoteHookReconcileCandidates(tx, limit, at);
@@ -1166,21 +1173,21 @@ export async function remoteHookRuntimeDemand(
   const repository = remote.project_git_remotes;
   const target = targetOf(repository);
   if (!target) return false;
-  const cleanupRows = await db
-    .select()
-    .from(cleanups)
-    .where(
-      and(
-        eq(cleanups.remoteId, ref.remoteId),
-        deletionRequestId === undefined
-          ? isNull(cleanups.deletionRequestId)
-          : eq(cleanups.deletionRequestId, deletionRequestId),
-        isNull(cleanups.completedAt),
-        isNull(cleanups.retryGaveUpAt),
-        sql`${cleanups.retryLastError} is distinct from 'deletion_dispatch_unknown'`,
-        or(dueAt(cleanups.dueAt, cleanups.retryNotBefore, now), gt(cleanups.claimUntil, now)),
-      ),
-    );
+  const clock = timestamptzArg(now);
+  const cleanupRange = remoteHookReachRanges("project_hook_cleanups", clock);
+  const cleanupOwnerScope = and(
+    eq(cleanups.accountId, ref.accountId),
+    eq(cleanups.projectId, ref.projectId),
+    eq(cleanups.remoteId, ref.remoteId),
+    deletionRequestId === undefined
+      ? isNull(cleanups.deletionRequestId)
+      : eq(cleanups.deletionRequestId, deletionRequestId),
+  );
+  const cleanupQuery = (range: SQL) =>
+    db.select().from(cleanups).where(and(cleanupOwnerScope, range));
+  const cleanupRows = await cleanupQuery(cleanupRange.ready)
+    .unionAll(cleanupQuery(cleanupRange.expired))
+    .unionAll(cleanupQuery(cleanupRange.live));
   for (const row of cleanupRows) {
     const frozen = cleanupTarget(row);
     if (
@@ -1204,14 +1211,14 @@ export async function remoteHookRuntimeDemand(
       return true;
   }
   if (deletionRequestId !== undefined || repository.state !== "attached") return false;
+  const reconcileRange = remoteHookReachRanges("project_hook_reconciles", clock);
   const [row] = await db
     .select()
     .from(reconciles)
     .where(
       and(
         eq(reconciles.remoteId, ref.remoteId),
-        isNull(reconciles.retryGaveUpAt),
-        or(dueAt(reconciles.dueAt, reconciles.retryNotBefore, now), gt(reconciles.claimUntil, now)),
+        or(reconcileRange.ready, reconcileRange.expired, reconcileRange.live),
       ),
     );
   if (

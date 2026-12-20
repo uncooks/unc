@@ -630,7 +630,7 @@ async function dispatch(db: AppDb, context: RoutingStageContext): Promise<void> 
   const canonical = isStagedForgeDelivery(inbox)
     ? await db.transaction(async (tx) => {
         await lockRemoteRouting(tx, inbox);
-        return readFrozenForgeOwner(tx, inbox);
+        return readFrozenForgeOwner(tx, inbox, { forCreate: plan?.decision === "created" });
       })
     : null;
   if (canonical) {

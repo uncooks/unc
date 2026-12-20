@@ -1596,7 +1596,7 @@ async function evaluateEffectiveRoutingDecision(
     const holder = await readClaimSetDecision(tx, inbox, delivery, holders, true, subject);
     if (holder.plan) return holder.plan;
   }
-  const canonical = await readFrozenForgeOwner(tx, inbox);
+  const canonical = await readFrozenForgeOwner(tx, inbox, { forCreate: true });
   if (canonical)
     return emptyPlan("refused", "refused" in canonical ? canonical.refused : "owner_unauthorized");
   const checked = await preflightCreate(tx, inbox, plan, subject);

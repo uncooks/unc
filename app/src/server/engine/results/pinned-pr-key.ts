@@ -61,9 +61,10 @@ export function adoptedGitlabMrHostSql(a: SQL) {
     AND ${a}.ref_data->>'providerId'<>''
     THEN (
       SELECT split_part(ar.origin,'://',2)
-      FROM tasks atask JOIN projects ap ON ap.id=atask.project_id
+      FROM (SELECT * FROM tasks WHERE id=${a}.task_id LIMIT 1) atask
+      JOIN projects ap ON ap.id=atask.project_id
       JOIN project_git_remotes ar ON ar.id=atask.remote_id AND ar.project_id=ap.id AND ar.account_id=ap.account_id
-      WHERE atask.id=${a}.task_id AND atask.project_id=${a}.project_id AND atask.code_target IS NULL
+      WHERE atask.project_id=${a}.project_id AND atask.code_target IS NULL
         AND atask.delivery_code='required' AND atask.base_branch IS NOT NULL
         AND ar.state='attached' AND ar.repository_conflict_revision IS NULL
         AND ar.git_provider='gitlab' AND ar.forge_repo_id IS NOT NULL
