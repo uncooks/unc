@@ -26,14 +26,17 @@ import {
   insertTaskWithBaselineState,
   insertPendingEffect,
 } from "../helpers/postgres-task-state";
-import { sealTestSecret, seedSecret } from "../helpers/secrets";
+import { sealTestSecret, seedTestGitPat } from "../helpers/secrets";
 import { putSealedSecret } from "@/server/kbs/secrets-store";
 import { gitTokenBinding } from "@/lib/sealed-secret";
+import { SECRET_NAMES } from "@/server/kbs/secret-names";
+import { repositoryCoordinates } from "@/server/git/repo-url";
 import {
   tasks,
   taskStates,
   taskEffects,
   projects,
+  projectGitRemotes,
   secrets,
   taskChannels,
   integrationOutbox,
@@ -1119,6 +1122,54 @@ describePostgres("external cause serialization and replay fences", () => {
   });
 });
 
+async function seedUrlRemote(
+  session: PostgresSession,
+  owner: { accountId: string; projectId: string },
+  url: string,
+  forgeRepoId: string | null = null,
+) {
+  const [remote] = await session.db
+    .insert(projectGitRemotes)
+    .values({
+      ...owner,
+      id: randomUUID(),
+      ...repositoryCoordinates(url),
+      defaultBranch: "main",
+      name: "origin",
+      forgeRepoId,
+      state: forgeRepoId === null ? "quarantined" : "attached",
+      isDefault: forgeRepoId !== null,
+    })
+    .returning();
+  return must(remote, "URL provenance row");
+}
+
+async function seedPatIdentity(
+  session: PostgresSession,
+  remote: typeof projectGitRemotes.$inferSelect,
+  plaintext: string,
+) {
+  const integrationId = await seedTestGitPat(session.db, {
+    accountId: remote.accountId,
+    gitProvider: remote.gitProvider,
+    origin: remote.origin,
+    projectIds: [remote.projectId],
+    repositories: [{ ...remote, forgeRepoId: remote.forgeRepoId ?? "7" }],
+    plaintext,
+  });
+  const identity = {
+    accountId: remote.accountId,
+    scope: "account" as const,
+    scopeId: integrationId,
+    name: SECRET_NAMES.gitPatToken,
+  };
+  const secret = must(
+    (await session.db.select().from(secrets).where(eq(secrets.scopeId, integrationId)))[0],
+    "fixture PAT",
+  );
+  return { identity, secret };
+}
+
 describePostgres("repository repair provenance and serialization", () => {
   let env: PostgresTestEnv;
   let seed: PostgresSession;
@@ -1136,21 +1187,8 @@ describePostgres("repository repair provenance and serialization", () => {
   async function fixture() {
     const f = await seedProjectFixture(seed);
     const repoUrl = `https://github.com/repair/${f.projectId}`;
-    await seed.db
-      .update(projects)
-      .set({ repoUrl, gitProvider: "github", forgeRepoId: null })
-      .where(eq(projects.id, f.projectId));
-    const identity = {
-      accountId: f.accountId,
-      scope: "project" as const,
-      scopeId: f.projectId,
-      name: "git_token",
-    };
-    await seedSecret(seed.db, { ...identity, plaintext: "repair-initial" });
-    const secret = must(
-      (await seed.db.select().from(secrets).where(eq(secrets.scopeId, f.projectId)))[0],
-      "repair PAT",
-    );
+    const remote = await seedUrlRemote(seed, f, repoUrl);
+    const { identity, secret } = await seedPatIdentity(seed, remote, "repair-initial");
     const key: ExternalCauseKey = {
       accountId: f.accountId,
       system: "github",
@@ -1166,6 +1204,7 @@ describePostgres("repository repair provenance and serialization", () => {
     };
     return {
       ...f,
+      remote,
       key,
       scopes,
       identity,
@@ -1173,7 +1212,12 @@ describePostgres("repository repair provenance and serialization", () => {
       admission: await externalCauseGate(seed.db, key),
       rotation: {
         ...identity,
-        ...(await sealTestSecret(seed.db, f.accountId, "repair-rotated", gitTokenBinding(repoUrl))),
+        ...(await sealTestSecret(
+          seed.db,
+          f.accountId,
+          "repair-rotated",
+          gitTokenBinding(remote.origin),
+        )),
       },
     };
   }
@@ -1187,18 +1231,25 @@ describePostgres("repository repair provenance and serialization", () => {
       .where(eq(projects.id, f.projectId))
       .for("no key update");
     const observation = {
-      forgeRepoId: projects.forgeRepoId,
+      forgeRepoId: projectGitRemotes.forgeRepoId,
       repairWork: repositoryRepairWorkSql(f.scopes),
       repairAuthorized: repositoryRepairAuthorizedSql(f.admission),
     };
     const [updated] = await tx
-      .update(projects)
-      .set({ forgeRepoId: "7" })
-      .where(and(eq(projects.id, f.projectId), sql`${projects.forgeRepoId} IS NULL`))
+      .update(projectGitRemotes)
+      .set({ forgeRepoId: "7", state: "attached" })
+      .where(
+        and(eq(projectGitRemotes.id, f.remote.id), sql`${projectGitRemotes.forgeRepoId} IS NULL`),
+      )
       .returning(observation);
     const current =
       updated ??
-      (await tx.select(observation).from(projects).where(eq(projects.id, f.projectId)))[0];
+      (
+        await tx
+          .select(observation)
+          .from(projectGitRemotes)
+          .where(eq(projectGitRemotes.id, f.remote.id))
+      )[0];
     if (current?.forgeRepoId !== "7" || !current.repairAuthorized)
       throw new ExternalAdmissionSupersededError("key");
     if (
@@ -1208,8 +1259,9 @@ describePostgres("repository repair provenance and serialization", () => {
       throw new ExternalAdmissionSupersededError("key");
   }
   async function projectId(f: RepairFixture) {
-    return (await seed.db.select().from(projects).where(eq(projects.id, f.projectId)))[0]
-      ?.forgeRepoId;
+    return (
+      await seed.db.select().from(projectGitRemotes).where(eq(projectGitRemotes.id, f.remote.id))
+    )[0]?.forgeRepoId;
   }
   async function scopedRows(f: RepairFixture) {
     return seed.db
@@ -1351,7 +1403,10 @@ describePostgres("repository repair provenance and serialization", () => {
             .where(eq(projects.id, f.projectId))
         )[0]?.authorized,
       ).toBe(true);
-      await tx.update(projects).set({ forgeRepoId: "7" }).where(eq(projects.id, f.projectId));
+      await tx
+        .update(projectGitRemotes)
+        .set({ forgeRepoId: "7", state: "attached" })
+        .where(eq(projectGitRemotes.id, f.remote.id));
       entered.release();
       await release.wait;
       expect(await promoteRepositoryUrlCauses(tx, { ...f.scopes, admission: f.admission })).toBe(
@@ -1452,14 +1507,14 @@ describePostgres("repository repair provenance and serialization", () => {
     async (change) => {
       const f = await fixture();
       const otherId = randomUUID();
-      await seed.db.insert(projects).values({
-        id: otherId,
-        slug: randomUUID(),
-        accountId: f.accountId,
-        repoUrl: f.repoUrl,
-        gitProvider: "github",
-        defaultBranch: "main",
-      });
+      await seed.db
+        .insert(projects)
+        .values({ id: otherId, slug: randomUUID(), accountId: f.accountId });
+      const other = await seedUrlRemote(
+        seed,
+        { accountId: f.accountId, projectId: otherId },
+        f.repoUrl,
+      );
       const admission = await externalCauseGate(seed.db, {
         ...f.key,
         workKind: "forge_review_request:request_reviewers",
@@ -1476,13 +1531,16 @@ describePostgres("repository repair provenance and serialization", () => {
           .for("no key update");
         if (change === "generation") {
           await tx
-            .update(projects)
-            .set({ forgeRepoId: "7", forgeAutomationEpoch: randomUUID() })
-            .where(eq(projects.id, f.projectId));
+            .update(projectGitRemotes)
+            .set({ forgeRepoId: "7", state: "attached", forgeAutomationEpoch: randomUUID() })
+            .where(eq(projectGitRemotes.id, f.remote.id));
         } else {
           await commitRepair(tx, f);
           if (change === "two-identities")
-            await tx.update(projects).set({ forgeRepoId: "8" }).where(eq(projects.id, otherId));
+            await tx
+              .update(projectGitRemotes)
+              .set({ forgeRepoId: "8", state: "attached" })
+              .where(eq(projectGitRemotes.id, other.id));
         }
         entered.release();
         await release.wait;
@@ -1523,20 +1581,17 @@ describePostgres("repository repair provenance and serialization", () => {
   it("rejects repointed evidence but charges an unchanged ambiguous project witness", async () => {
     const f = await fixture();
     await seed.db
-      .update(projects)
-      .set({ forgeAutomationEpoch: randomUUID(), forgeRepoId: "8" })
-      .where(eq(projects.id, f.projectId));
+      .update(projectGitRemotes)
+      .set({ forgeAutomationEpoch: randomUUID(), forgeRepoId: "8", state: "attached" })
+      .where(eq(projectGitRemotes.id, f.remote.id));
     await expect(
       recordExternalFailure(failureSession.db, externalFailureReport(f.admission, denied)),
     ).rejects.toBeInstanceOf(ExternalAdmissionSupersededError);
-    await seed.db.insert(projects).values({
-      id: randomUUID(),
-      slug: randomUUID(),
-      accountId: f.accountId,
-      repoUrl: f.repoUrl,
-      gitProvider: "github",
-      defaultBranch: "main",
-    });
+    const otherId = randomUUID();
+    await seed.db
+      .insert(projects)
+      .values({ id: otherId, slug: randomUUID(), accountId: f.accountId });
+    await seedUrlRemote(seed, { accountId: f.accountId, projectId: otherId }, f.repoUrl);
     expect(await scopedRows(f)).toEqual([]);
     const ambiguous = await externalCauseGate(seed.db, f.key);
     expect(ambiguous.repositoryScope).toBeUndefined();
@@ -1576,21 +1631,8 @@ describePostgres("external cause real-owner hooks", () => {
   async function fixture() {
     const f = await seedProjectFixture(seed);
     const repoUrl = `https://github.com/fixture/${f.projectId}`;
-    await seed.db
-      .update(projects)
-      .set({ gitProvider: "github", repoUrl, forgeRepoId: f.projectId })
-      .where(eq(projects.id, f.projectId));
-    const identity = {
-      accountId: f.accountId,
-      scope: "project" as const,
-      scopeId: f.projectId,
-      name: "git_token",
-    };
-    await seedSecret(seed.db, { ...identity, plaintext: "synthetic-initial" });
-    const secret = must(
-      (await seed.db.select().from(secrets).where(eq(secrets.scopeId, f.projectId)))[0],
-      "PAT secret",
-    );
+    const remote = await seedUrlRemote(seed, f, repoUrl, "7");
+    const { identity, secret } = await seedPatIdentity(seed, remote, "synthetic-initial");
     const taskId = await insertTaskWithBaselineState(seed, f, { number: 1 });
     const state = must(
       (await seed.db.select().from(taskStates).where(eq(taskStates.taskId, taskId)))[0],
@@ -1611,7 +1653,7 @@ describePostgres("external cause real-owner hooks", () => {
     const key: ExternalCauseKey = {
       accountId: f.accountId,
       system: "github",
-      scopeKey: repositoryScopeKey({ provider: "github", repoUrl, repoId: f.projectId }),
+      scopeKey: repositoryScopeKey({ provider: "github", repoUrl, repoId: "7" }),
       credentialKey: `pat:${secret.id}`,
       workKind: "provider_merge_reconcile:getPullRequest",
     };
@@ -1620,7 +1662,7 @@ describePostgres("external cause real-owner hooks", () => {
       seed.db,
       f.accountId,
       "synthetic-rotated",
-      gitTokenBinding(repoUrl),
+      gitTokenBinding(remote.origin),
     );
     return {
       ...f,
