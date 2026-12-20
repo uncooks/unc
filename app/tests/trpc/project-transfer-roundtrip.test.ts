@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { seedProjectGitToken } from "../helpers/secrets";
 /**
  * Export → import round-trip fidelity for `projectTransfer`.
@@ -98,10 +99,12 @@ async function createTargetProject(
     id: projectId,
     slug: `target-${projectId.toLowerCase()}`,
     accountId,
-    repoUrl: "https://github.com/o/r",
-    defaultBranch: "main",
-    gitProvider: "github",
   });
+  await attachFixtureRepository(
+    db,
+    { accountId, projectId },
+    { repoUrl: "https://github.com/o/r", forgeRepoId: "123" },
+  );
   await seedProjectGitToken(db, { accountId, projectId, plaintext: "t" });
   if (opts?.managerRoleId) {
     await db.insert(roles).values({

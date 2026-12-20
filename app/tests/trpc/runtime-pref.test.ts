@@ -1,3 +1,4 @@
+import { attachFixtureRepository } from "../helpers/fixtures";
 import { withTaskExecutionPolicy } from "@/lib/task-policy";
 import { seedProjectGitToken, seedAccount } from "../helpers/secrets";
 import { describe, expect, it } from "vitest";
@@ -83,10 +84,12 @@ describe("runtimePref.get / runtimePref.set", () => {
         id: projectId,
         slug: "p1",
         accountId: organizationId,
-        repoUrl: "https://github.com/o/r",
-        defaultBranch: "main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: organizationId, projectId },
+        { repoUrl: "https://github.com/o/r", forgeRepoId: "123" },
+      );
       await seedProjectGitToken(db, {
         accountId: organizationId,
         projectId,
@@ -121,10 +124,12 @@ describe("runtimePref.get / runtimePref.set", () => {
         id: projectId,
         slug: "p2",
         accountId: organizationId,
-        repoUrl: "https://github.com/o/r",
-        defaultBranch: "main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: organizationId, projectId },
+        { repoUrl: "https://github.com/o/r", forgeRepoId: "123" },
+      );
       await seedProjectGitToken(db, {
         accountId: organizationId,
         projectId,
@@ -171,10 +176,12 @@ describe("runtimePref.get / runtimePref.set", () => {
         id: projectId,
         slug: "p3",
         accountId: organizationId,
-        repoUrl: "https://github.com/o/r",
-        defaultBranch: "main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: organizationId, projectId },
+        { repoUrl: "https://github.com/o/r", forgeRepoId: "123" },
+      );
       await seedProjectGitToken(db, {
         accountId: organizationId,
         projectId,
@@ -257,10 +264,12 @@ describe("runtimePref.get / runtimePref.set", () => {
         id: projectId,
         slug: "p4",
         accountId: organizationId,
-        repoUrl: "https://github.com/o/r",
-        defaultBranch: "main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: organizationId, projectId },
+        { repoUrl: "https://github.com/o/r", forgeRepoId: "123" },
+      );
       await seedProjectGitToken(db, {
         accountId: organizationId,
         projectId,
@@ -340,10 +349,12 @@ describe("eligibility enforcement in spawn procedures", () => {
         id: projectId,
         slug: "p-frank",
         accountId: organizationId,
-        repoUrl: "https://github.com/o/r",
-        defaultBranch: "main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: organizationId, projectId },
+        { repoUrl: "https://github.com/o/r", forgeRepoId: "123" },
+      );
       await seedProjectGitToken(db, {
         accountId: organizationId,
         projectId,
@@ -452,10 +463,12 @@ describe("eligibility enforcement in spawn procedures", () => {
         id: projectId,
         slug: "p-grace",
         accountId: organizationId,
-        repoUrl: "https://github.com/o/r",
-        defaultBranch: "main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: organizationId, projectId },
+        { repoUrl: "https://github.com/o/r", forgeRepoId: "123" },
+      );
       await seedProjectGitToken(db, {
         accountId: organizationId,
         projectId,
@@ -561,10 +574,12 @@ describe("eligibility enforcement in spawn procedures", () => {
         id: projectId,
         slug: "p-henry",
         accountId: organizationId,
-        repoUrl: "https://github.com/o/r",
-        defaultBranch: "main",
-        gitProvider: "github",
       });
+      await attachFixtureRepository(
+        db,
+        { accountId: organizationId, projectId },
+        { repoUrl: "https://github.com/o/r", forgeRepoId: "123" },
+      );
       await seedProjectGitToken(db, {
         accountId: organizationId,
         projectId,

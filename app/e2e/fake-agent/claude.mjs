@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 /* oxlint-disable -- executable protocol fixture decodes intentionally dynamic JSON */
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import process from "node:process";
 import { appendFile, mkdir, readFile, realpath } from "node:fs/promises";
@@ -32,6 +33,39 @@ const inheritedMessages = resumedId
       .map((line) => JSON.parse(line))
   : [];
 if (!resumedId) await appendFile(sessionPath, "", { flag: "wx" });
+
+// On native resume, Claude invokes matching SessionStart command hooks after
+// reading the transcript. Run the command from this child instead of forging
+// the runtime's receipt; the runtime checks ancestry as well as event fields.
+if (resumedId && argument("--settings")) {
+  const settings = JSON.parse(await readFile(argument("--settings"), "utf8"));
+  const event = JSON.stringify({
+    hook_event_name: "SessionStart",
+    source: "resume",
+    session_id: sessionId,
+    cwd,
+    transcript_path: sessionPath,
+  });
+  for (const entry of settings.hooks?.SessionStart ?? []) {
+    if (entry.matcher !== "resume") continue;
+    for (const hook of entry.hooks ?? []) {
+      if (hook.type !== "command" || typeof hook.command !== "string") continue;
+      await new Promise((resolve, reject) => {
+        const child = spawn("/bin/sh", ["-c", hook.command], {
+          cwd,
+          stdio: ["pipe", "ignore", "ignore"],
+        });
+        child.once("error", reject);
+        child.stdin.once("error", reject);
+        child.once("close", (code) => {
+          if (code === 0) resolve();
+          else reject(new Error(`Scripted Claude SessionStart hook failed (${String(code)})`));
+        });
+        child.stdin.end(event);
+      });
+    }
+  }
+}
 
 let input = "";
 let incoming = "";
