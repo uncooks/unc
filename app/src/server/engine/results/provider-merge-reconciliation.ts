@@ -210,16 +210,55 @@ export async function candidatePublications(
   return db
     .select()
     .from(resultAttemptPublications)
-    .where(
-      and(
-        eq(resultAttemptPublications.projectId, receipt.projectId),
-        eq(resultAttemptPublications.provider, receipt.provider),
-        eq(resultAttemptPublications.providerPullRequestId, payload.providerPullRequestId),
-        eq(resultAttemptPublications.headBranch, payload.headBranch),
-        lte(resultAttemptPublications.createdAt, new Date(payload.occurredAt)),
-      ),
-    )
+    .where(candidatePublicationScope(receipt, payload, receipt.provider))
     .orderBy(desc(resultAttemptPublications.createdAt), desc(resultAttemptPublications.id));
+}
+
+function candidatePublicationScope(
+  receipt: Receipt,
+  payload: ReturnType<typeof parseProviderEventPayload>,
+  provider: Publication["provider"],
+) {
+  return and(
+    eq(resultAttemptPublications.projectId, receipt.projectId),
+    eq(resultAttemptPublications.provider, provider),
+    eq(resultAttemptPublications.providerPullRequestId, payload.providerPullRequestId),
+    eq(resultAttemptPublications.headBranch, payload.headBranch),
+    lte(resultAttemptPublications.createdAt, new Date(payload.occurredAt)),
+  );
+}
+
+/** Unlocked discovery only; matching reconciles again under the existing owner locks. */
+async function memberArchiveCandidates(
+  db: AppDb,
+  receipt: Receipt,
+  terminal: ReturnType<typeof parseProviderEventPayload>,
+  provider: Publication["provider"],
+  commandId: string,
+) {
+  const command = db
+    .select()
+    .from(resultMemberMergeCommands)
+    .where(eq(resultMemberMergeCommands.id, commandId))
+    .as("archive_member_command");
+  const publication = db
+    .select()
+    .from(resultAttemptPublications)
+    .where(candidatePublicationScope(receipt, terminal, provider))
+    .as("archive_publication_candidate");
+  // Neither absence hides the other side: mismatching candidates take
+  // precedence over a missing command in the caller's evidence checks.
+  const rows = await db
+    .select()
+    .from(command)
+    .fullJoin(publication, sql`true`)
+    .orderBy(desc(publication.createdAt), desc(publication.id));
+  return {
+    command: rows[0]?.archive_member_command ?? undefined,
+    publications: rows.flatMap((row) =>
+      row.archive_publication_candidate ? [row.archive_publication_candidate] : [],
+    ),
+  };
 }
 
 function lifecycleOriginId(effect: typeof taskEffects.$inferSelect): string | null {
@@ -682,9 +721,13 @@ async function selectPinnedArchivePublication(
     throw new PinnedArchivePendingError("Pinned Archive repository evidence changed");
   await checkArchiveRequest(db, receipt, pin);
   if (pin.poll && receipt.eventKind === "pull_request_closed") return null;
-  const candidates = (await candidatePublications(db, receipt)).filter(
-    (row) => row.taskId === taskId,
-  );
+  const discovered =
+    "$client" in db && pin.memberCommandId && !pin.poll
+      ? await memberArchiveCandidates(db, receipt, terminal, owner.provider, pin.memberCommandId)
+      : undefined;
+  const candidates = (
+    discovered?.publications ?? (await candidatePublications(db, receipt))
+  ).filter((row) => row.taskId === taskId);
   const matching = candidates.filter(
     (row) =>
       row.providerPullRequestNumber === terminal.number &&
@@ -726,8 +769,9 @@ async function selectPinnedArchivePublication(
     return exact;
   }
   if (pin.memberCommandId) {
-    const [command] =
-      lockedMember?.id === pin.memberCommandId
+    const [command] = discovered
+      ? [discovered.command]
+      : lockedMember?.id === pin.memberCommandId
         ? [lockedMember]
         : await db
             .select()
