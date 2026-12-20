@@ -23,7 +23,7 @@ import {
 } from "@/server/db/schema";
 import { seedGitlabBot } from "../helpers/fake-gitlab-bot";
 import { GITHUB_APP_ENV_KEYS } from "@/server/git/github-app/config";
-import { stubFakeGithubAppEnv } from "../helpers/fake-github-app";
+import { FAKE_GITHUB_APP_CREDENTIALS, stubFakeGithubAppEnv } from "../helpers/fake-github-app";
 import { integrationChannelContext } from "@/server/db/schema";
 import { createForgeChannelRead } from "@/server/integrations/forge/channel-read";
 import { readTaskChannel } from "@/server/integrations/outbound/channel-read";
@@ -56,7 +56,10 @@ import { createSlackCoreOffers, SLACK_CORE } from "../helpers/slack-core";
 import { seedExternalIdentity } from "../helpers/slack";
 import { setSlackRoutingClientFactory } from "@/server/integrations/slack/routing-provider";
 
-import { createIntegrationOutboxReconcileJob } from "@/server/integrations/outbound/processor";
+import {
+  createStagedForgeOutboxDispatchJob,
+  createStagedForgeOutboxReconcileJob,
+} from "@/server/integrations/outbound/processor";
 import { forgeCheckpointSchema } from "@/server/integrations/forge/outbox-reconcile";
 import { forgeIdentityPrompts } from "@/server/db/schema";
 import { registerStubRuntimeSocket } from "@/server/runtime/connection";
@@ -76,10 +79,7 @@ import { createForgeRoutingProvider } from "@/server/integrations/forge/routing-
 import { createPreparedForgeSeedLoops as createForgeSeedLoops } from "../helpers/forge-routing";
 import { publishForgePushFollowUpLoop } from "../helpers/forge-publication";
 import { forgeGithubComment, forgeGitlabNote, forgeGitlabReview } from "../helpers/forge-routing";
-import {
-  object as importObject,
-  occurrence as forgeOccurrence,
-} from "@/server/integrations/forge/normalize";
+import { object as importObject } from "@/server/integrations/forge/normalize";
 import {
   fakeForgeClient,
   forgeAuthority,
@@ -153,7 +153,7 @@ import { insertPendingAgentInput } from "@/server/engine/pending-input-insert";
 /* oxlint-disable typescript/no-non-null-assertion -- Fixture rows are asserted through targeted behavior tests. */
 import {
   armTaskInputMailbox,
-  createIntegrationMailboxJob,
+  createStagedForgeMailboxJob,
   drainTaskInputMailbox,
 } from "@/server/integrations/routing/mailbox";
 import { randomUUID } from "node:crypto";
@@ -1065,7 +1065,13 @@ async function installTestHook(secret: string) {
       params: Promise.resolve({ projectId: s.projectId, remoteId: remote.id }),
     });
 }
-async function ingestFixtureHook(payload: JsonObject, event: string, deliveryId = randomUUID()) {
+type HookFence = NonNullable<Parameters<typeof ingestForgeFixture>[1]["fence"]>;
+async function ingestFixtureHook(
+  payload: JsonObject,
+  event: string,
+  deliveryId = randomUUID(),
+  appFence?: HookFence,
+) {
   const remote = await fixtureRemote();
   return ingestForgeFixture(db, {
     project: {
@@ -1075,12 +1081,33 @@ async function ingestFixtureHook(payload: JsonObject, event: string, deliveryId 
       gitProvider: remote.gitProvider,
       forgeRepoId: remote.forgeRepoId,
     },
-    route: "project",
+    route: appFence ? "app" : "project",
+    fence: appFence,
     event,
     payload,
     deliveryId,
     payloadHash: createHash("sha256").update(JSON.stringify(payload)).digest("hex"),
   });
+}
+async function signedFreshDelivery(raw: JsonObject, event: string, appFence?: HookFence) {
+  const prior = new Set(
+    (await db.select({ id: integrationInboxDeliveries.id }).from(integrationInboxDeliveries)).map(
+      ({ id }) => id,
+    ),
+  );
+  expect(await ingestFixtureHook(raw, event, undefined, appFence)).toMatchObject({
+    outcome: "done",
+  });
+  const result = (
+    await db
+      .select({ delivery: integrationInboxDeliveries, inbox: integrationInbox })
+      .from(integrationInboxDeliveries)
+      .innerJoin(integrationInbox, eq(integrationInboxDeliveries.inboxId, integrationInbox.id))
+  ).filter(({ delivery }) => !prior.has(delivery.id));
+  expect(result).toHaveLength(1);
+  const [row] = result;
+  if (!row || !isStagedForgeDelivery(row.inbox)) throw new Error("Missing exact Forge delivery");
+  return { deliveryId: row.delivery.id, inbox: row.inbox };
 }
 const stagedStateFacts = () =>
   db
@@ -2353,7 +2380,7 @@ import {
 } from "@/server/integrations/routing/occurrence-preparation";
 import {
   createIntegrationDeliveryJob,
-  settleExhaustedRoutingDeliveries,
+  createStagedForgeDeliveryJob,
 } from "@/server/integrations/routing/processor";
 import { dbNow } from "@/server/db/sql-clock";
 
@@ -4081,10 +4108,11 @@ describe("forge frozen ownership and enrichment seams", () => {
   const h1 = "c".repeat(40),
     h2 = "b".repeat(40),
     h3 = "d".repeat(40);
-  async function liveHeadHistory(allUnc = false) {
-    await push();
-    if (allUnc) await push({ headSha: h1, createdAt: new Date("2026-10-20T09:15:00Z") });
-    await push({ headSha: h2, createdAt: new Date("2026-10-20T09:30:00Z") });
+  async function liveHeadHistory(allUnc = false, codeTargetEpoch?: number) {
+    await push({ codeTargetEpoch });
+    if (allUnc)
+      await push({ codeTargetEpoch, headSha: h1, createdAt: new Date("2026-10-20T09:15:00Z") });
+    await push({ codeTargetEpoch, headSha: h2, createdAt: new Date("2026-10-20T09:30:00Z") });
     return laggingPr(h1);
   }
   function headEvent(event: "push" | "pull_request", headSha = h2) {
@@ -4342,25 +4370,30 @@ describe("forge frozen ownership and enrichment seams", () => {
       restoreTransactions?.();
       restoreProvider?.();
     });
+    async function exactLiveHeadHistory() {
+      const [task] = await db
+        .select({ epoch: tasks.codeTargetEpoch })
+        .from(tasks)
+        .where(eq(tasks.id, s.taskId));
+      if (!task) throw new Error("Missing code owner");
+      return liveHeadHistory(false, task.epoch);
+    }
     it.each([403, 404, 503])(
       "bounds inbound enrichment status %i through the routing privacy boundary",
       async (status) => {
-        await liveHeadHistory();
+        await exactLiveHeadHistory();
         await setLiveHead();
-        const raw = headEvent("pull_request");
-        raw.pull_request = { ...importObject(raw.pull_request), body: "@unc inspect private data" };
-        const normalized = normalizeGithub("pull_request", raw, {
-          authority: frozen,
-          receivedAt: new Date(FORGE_TIME),
-        }).find((value) => value.eventClass === "fresh")!;
-        const first = await admit({
-          ...normalized,
-          occurrenceId: `${normalized.occurrenceId}:first`,
-        });
-        const sibling = await admit({
-          ...normalized,
-          occurrenceId: `${normalized.occurrenceId}:sibling`,
-        });
+        const admitRevision = (revision: number) => {
+          const raw = headEvent("pull_request");
+          raw.pull_request = {
+            ...importObject(raw.pull_request),
+            body: "@unc inspect private data",
+            updated_at: `2026-10-24T00:0${revision}:00Z`,
+          };
+          return signedFreshDelivery(raw, "pull_request");
+        };
+        const first = await admitRevision(1);
+        const sibling = await admitRevision(2);
         client.getPullRequestTarget.mockRejectedValue(
           new GitProviderError(
             "secret-token private response body",
@@ -4368,7 +4401,7 @@ describe("forge frozen ownership and enrichment seams", () => {
             status === 503 ? "transient" : status === 404 ? "not_found" : "forbidden",
           ),
         );
-        await processIntegrationDelivery(db, first.deliveryId!);
+        await processStagedForgeDelivery(db, first.deliveryId);
         const failures = await db.select().from(externalFailureCauses);
         expect(JSON.stringify(failures)).not.toContain("secret-token");
         expect(JSON.stringify(await delivery(first.deliveryId))).not.toContain("secret-token");
@@ -4384,16 +4417,17 @@ describe("forge frozen ownership and enrichment seams", () => {
             .update(externalFailureCauses)
             .set({ firstFailedAt: new Date(Date.now() - 2 * 86400000) })
             .where(eq(externalFailureCauses.id, active[0]!.id));
-          await retry(first.deliveryId!);
+          await db
+            .update(integrationInboxDeliveries)
+            .set({ dueAt: new Date(0), retryNotBefore: null })
+            .where(eq(integrationInboxDeliveries.id, first.deliveryId));
+          await processStagedForgeDelivery(db, first.deliveryId);
         }
         const calls = client.getPullRequestTarget.mock.calls.length;
         expect((await delivery(first.deliveryId))?.status).toBe("settled");
-        await processIntegrationDelivery(db, sibling.deliveryId!);
-        const fresh = await admit({
-          ...normalized,
-          occurrenceId: `${normalized.occurrenceId}:new`,
-        });
-        await processIntegrationDelivery(db, fresh.deliveryId!);
+        await processStagedForgeDelivery(db, sibling.deliveryId);
+        const fresh = await admitRevision(3);
+        await processStagedForgeDelivery(db, fresh.deliveryId);
         expect(client.getPullRequestTarget.mock.calls.length).toBe(calls);
         expect((await delivery(fresh.deliveryId))?.dueAt).toBeNull();
       },
@@ -4404,37 +4438,38 @@ describe("forge frozen ownership and enrichment seams", () => {
       const { createForgeRoutingRuntimeClient } =
         await import("@/server/integrations/forge/runtime-client");
       const { FrozenForgeAuthorityStaleError } = await import("@/server/git/errors");
-      await liveHeadHistory();
+      await exactLiveHeadHistory();
       await setLiveHead();
       const raw = headEvent("pull_request");
       raw.pull_request = { ...importObject(raw.pull_request), body: "@unc inspect current head" };
-      const normalized = normalizeGithub("pull_request", raw, {
-        authority: frozen,
-        receivedAt: new Date(FORGE_TIME),
-      }).find((value) => value.eventClass === "fresh")!;
-      const admitted = await admit(normalized);
+      const admitted = await signedFreshDelivery(raw, "pull_request");
       client.getPullRequestTarget.mockRejectedValue(
         new GitProviderError("denied", 403, "forbidden"),
       );
-      await processIntegrationDelivery(db, admitted.deliveryId!);
+      await processStagedForgeDelivery(db, admitted.deliveryId);
       expect((await delivery(admitted.deliveryId))?.reason).toBe("external_cause_blocked");
+      const [blocked] = await db
+        .select()
+        .from(externalFailureCauses)
+        .where(eq(externalFailureCauses.workKind, "forge_inbound_pr_read:getPullRequestTarget"));
+      if (!blocked) throw new Error("Missing exact external cause");
       await seedProjectGitToken(db, {
         accountId: s.accountId,
         projectId: s.projectId,
         plaintext: "rotated-token",
       });
       await db.transaction(async (tx) => {
-        await bumpCredentialEpoch(tx, s.accountId, `pat:${patSlot(frozen).secretId}`);
+        await bumpCredentialEpoch(tx, s.accountId, blocked.credentialKey);
         await clearExternalFailureCauses(
           tx,
           {
             accountId: s.accountId,
-            credentialKey: `pat:${patSlot(frozen).secretId}`,
+            credentialKey: blocked.credentialKey,
           },
           "credential_rotation",
         );
       });
-      expect((await delivery(admitted.deliveryId))?.status).toBe("pending");
+      expect((await delivery(admitted.deliveryId))?.reason).not.toBe("external_cause_blocked");
       const session = registerStubRuntimeSocket(runtimeId, [...HOST_RUNTIME_CAPABILITIES]);
       await connectTestRuntime(db, runtimeId, { session });
       const getProvider = () =>
@@ -4443,11 +4478,10 @@ describe("forge frozen ownership and enrichment seams", () => {
       expect(classifyExternalFailure(new FrozenForgeAuthorityStaleError()).disposition).toBe(
         "unit",
       );
-      client.getPullRequestTarget.mockImplementation(async (input) =>
-        (await getProvider()).getPullRequestTarget(input),
-      );
-      await processIntegrationDelivery(db, admitted.deliveryId!);
+      client.getPullRequestTarget.mockClear();
+      await processStagedForgeDelivery(db, admitted.deliveryId);
       expect(await delivery(admitted.deliveryId)).toMatchObject({ status: "settled", dueAt: null });
+      expect(client.getPullRequestTarget).not.toHaveBeenCalled();
       expect(
         (await db.select().from(externalFailureCauses)).every(
           (cause) => cause.firstFailedAt === null && cause.blockedAt === null,
@@ -4460,30 +4494,15 @@ describe("forge frozen ownership and enrichment seams", () => {
         client.listOpenPullRequestsByHead.mock.calls.length
       );
     }
-    async function savedDelivery(
-      event: "push" | "pull_request",
-      legacy = false,
-      reopenAuthority = false,
-    ) {
+    async function savedDelivery(event: "push" | "pull_request", legacy = false) {
       const raw = headEvent(event);
       if (event === "pull_request")
         raw.pull_request = {
           ...importObject(raw.pull_request),
           body: "@unc inspect the current head",
         };
-      const normalized = normalizeGithub(event, raw, {
-        authority: frozen,
-        receivedAt: new Date(FORGE_TIME),
-      }).find((value) => value.eventClass === "fresh");
-      if (!normalized) throw new Error("missing event");
-      normalized.reopenAuthority = reopenAuthority;
-      const admitted = await admit(normalized);
-      if (!admitted.deliveryId || !admitted.inboxId) throw new Error("missing saved delivery");
-      const [inbox] = await db
-        .select()
-        .from(integrationInbox)
-        .where(eq(integrationInbox.id, admitted.inboxId));
-      if (!inbox) throw new Error("missing saved inbox");
+      const admitted = await signedFreshDelivery(raw, event);
+      const inbox = admitted.inbox;
       const projection = await createForgeOccurrenceEnricher(() => Promise.resolve(client))(db, {
         inbox,
         signal: new AbortController().signal,
@@ -4522,18 +4541,14 @@ describe("forge frozen ownership and enrichment seams", () => {
       ).toMatchObject({ cycle: 1 });
     }
     it("holds due forge intake only for the operation that actually needed a runtime", async () => {
-      await liveHeadHistory();
+      await exactLiveHeadHistory();
       await setLiveHead();
       const raw = headEvent("pull_request");
       raw.pull_request = {
         ...importObject(raw.pull_request),
         body: "@unc inspect the current head",
       };
-      const event = normalizeGithub("pull_request", raw, {
-        authority: frozen,
-        receivedAt: new Date(FORGE_TIME),
-      }).find((value) => value.eventClass === "fresh")!;
-      const { deliveryId } = await admit(event);
+      const { deliveryId } = await signedFreshDelivery(raw, "pull_request");
       await db.update(runtimes).set({ status: "disconnected" });
       await db.update(runtimes).set({ status: "idle" }).where(eq(runtimes.id, runtimeId));
       // A blocked later permission does not mask the admitted enrichment operation.
@@ -4547,11 +4562,11 @@ describe("forge frozen ownership and enrichment seams", () => {
         blockedAt: new Date(),
       });
       client.getPullRequestTarget.mockRejectedValueOnce(new RuntimeRequiredError());
-      await processIntegrationDelivery(db, deliveryId!);
+      await processStagedForgeDelivery(db, deliveryId);
       const waiting = (await delivery(deliveryId))!;
       expect(waiting.retryLastError).toContain("getPullRequestTarget");
       const at = waiting.retryNotBefore!;
-      const job = createIntegrationDeliveryJob(db);
+      const job = createStagedForgeDeliveryJob(db);
       expect(await job.claim(db, { limit: 1, now: at })).toHaveLength(0);
       expect(await hasRuntimeDueWork(db, runtimeId, at)).toBe(true);
       await connectTestRuntime(db, runtimeId);
@@ -4560,11 +4575,11 @@ describe("forge frozen ownership and enrichment seams", () => {
       expect(await isRuntimeQuiet(db, runtimeId, at)).toBe(false);
     });
     it("retains a due mailbox permission wait until its serving runtime connects", async () => {
-      const artifact = await liveHeadHistory();
+      const artifact = await exactLiveHeadHistory();
       await setLiveHead();
       const saved = await savedDelivery("pull_request");
       await observeArtifact(artifact.id, h2);
-      await processIntegrationDelivery(db, saved.id);
+      await processStagedForgeDelivery(db, saved.id);
       await db
         .update(taskInputMailbox)
         .set({ dueAt: new Date() })
@@ -4574,7 +4589,7 @@ describe("forge frozen ownership and enrichment seams", () => {
       );
       await db.update(runtimes).set({ status: "disconnected" });
       await db.update(runtimes).set({ status: "idle" }).where(eq(runtimes.id, runtimeId));
-      const job = createIntegrationMailboxJob(db);
+      const job = createStagedForgeMailboxJob(db);
       const [head] = await job.claim(db, { limit: 1 });
       if (!head) throw new Error("Missing mailbox head");
       const outcome = await job.run(head);
@@ -4603,27 +4618,24 @@ describe("forge frozen ownership and enrichment seams", () => {
       expect(await job.claim(db, { now: at, limit: 1 })).toMatchObject([{ id: head.id }]);
     });
     it("holds a conditional push after the admitted branch read waits for a runtime", async () => {
-      await liveHeadHistory();
-      const normalized = normalizeGithub("push", headEvent("push"), {
-        authority: frozen,
-        receivedAt: new Date(FORGE_TIME),
-      }).find((v) => v.eventClass === "fresh")!;
-      const { deliveryId } = await admit(normalized);
+      await exactLiveHeadHistory();
+      const { deliveryId } = await signedFreshDelivery(headEvent("push"), "push");
       client.listOpenPullRequestsByHead.mockRejectedValueOnce(
         new (await import("@/server/git/runtime-required")).RuntimeRequiredError(),
       );
       await db.update(runtimes).set({ status: "disconnected" });
       await db.update(runtimes).set({ status: "idle" }).where(eq(runtimes.id, runtimeId));
-      await processIntegrationDelivery(db, deliveryId!);
+      await processStagedForgeDelivery(db, deliveryId);
       const row = await delivery(deliveryId);
       expect(row?.retryLastError).toContain("listOpenPullRequestsByHead");
       const at = row!.retryNotBefore!;
       expect(await hasRuntimeDueWork(db, runtimeId, at)).toBe(true);
-      expect(await createIntegrationDeliveryJob(db).claim(db, { now: at, limit: 1 })).toHaveLength(
+      expect(await createStagedForgeDeliveryJob(db).claim(db, { now: at, limit: 1 })).toHaveLength(
         0,
       );
       if (!row || !patSlot(frozen).secretId) throw new Error("Missing PAT wait fixture");
-      expect(row.retryLastError).toContain(patSlot(frozen).secretId);
+      expect(row.retryLastError).toContain("forge-remote:");
+      expect(row.retryLastError).not.toContain(patSlot(frozen).secretId);
       const [pending] = await projectLoopEvents(db, [row]);
       expect(pending?.retryLastError).toBe("deferred:runtime_offline");
       expect(JSON.stringify(pending)).not.toContain(patSlot(frozen).secretId);
@@ -4631,7 +4643,7 @@ describe("forge frozen ownership and enrichment seams", () => {
         .update(integrationInboxDeliveries)
         .set({ dueAt: null, retryGaveUpAt: at })
         .where(eq(integrationInboxDeliveries.id, row.id));
-      await settleExhaustedRoutingDeliveries(db);
+      await processStagedForgeDelivery(db, row.id);
       const exhausted = (await delivery(row.id))!;
       expect(exhausted.status).toBe("settled");
       expect(exhausted.routingTrace.at(-1)).toEqual({
@@ -4661,13 +4673,13 @@ describe("forge frozen ownership and enrichment seams", () => {
       { event: "pull_request", resume: "retry" },
       { event: "pull_request", resume: "identity" },
     ] as const)("refreshes saved $event proof after $resume resume", async ({ event, resume }) => {
-      const artifact = await liveHeadHistory();
+      const artifact = await exactLiveHeadHistory();
       await setLiveHead();
       const saved = await savedDelivery(event);
       expect(readCount()).toBe(1);
       if (resume === "identity") {
         await db.delete(credentialAccounts).where(eq(credentialAccounts.userId, s.userId));
-        await processIntegrationDelivery(db, saved.id);
+        await processStagedForgeDelivery(db, saved.id);
         expect(await delivery(saved.id)).toMatchObject({
           status: "awaiting_identity",
         });
@@ -4681,9 +4693,8 @@ describe("forge frozen ownership and enrichment seams", () => {
           .insert(credentialAccounts)
           .values({ id: randomUUID(), providerId: "github", accountId: "1", userId: s.userId });
         await resumeForgeIdentityHolds(db, { providerId: "github", userId: s.userId });
-      } else await processIntegrationDelivery(db, saved.id);
+      } else await processStagedForgeDelivery(db, saved.id);
       await noOwnerMutations(saved.id, outboxBeforeRefresh);
-      expect((await delivery(saved.id))?.preparedOccurrence).toBeNull();
       expect(readCount()).toBe(2);
     });
     it.each([
@@ -4694,11 +4705,11 @@ describe("forge frozen ownership and enrichment seams", () => {
       "renews changed observations for current $event provider, PR-only=$prOnly",
       async ({ event, prOnly }) => {
         await freezeTaskCodeTarget();
-        const artifact = prOnly ? await laggingPr(h1) : await liveHeadHistory();
+        const artifact = prOnly ? await laggingPr(h1) : await exactLiveHeadHistory();
         await setLiveHead();
         const saved = await savedDelivery(event);
         await observeArtifact(artifact.id, h3);
-        await processIntegrationDelivery(db, saved.id);
+        await processStagedForgeDelivery(db, saved.id);
         expect(await delivery(saved.id)).toMatchObject({
           status: "settled",
           decision: "followup",
@@ -4714,7 +4725,7 @@ describe("forge frozen ownership and enrichment seams", () => {
         expect(readCount()).toBe(2);
         expect(await db.select().from(taskChannels)).toHaveLength(event === "push" ? 0 : 1);
         expect(await db.select().from(taskInputMailbox)).toHaveLength(1);
-        await processIntegrationDelivery(db, saved.id);
+        await processStagedForgeDelivery(db, saved.id);
         expect(readCount()).toBe(2);
         expect(await db.select().from(taskInputMailbox)).toHaveLength(1);
       },
@@ -4722,11 +4733,11 @@ describe("forge frozen ownership and enrichment seams", () => {
     it.each(["push", "pull_request"] as const)(
       "does not refresh saved %s when reconciliation reaches live",
       async (event) => {
-        const artifact = await liveHeadHistory();
+        const artifact = await exactLiveHeadHistory();
         await setLiveHead();
         const saved = await savedDelivery(event);
         await observeArtifact(artifact.id, h2);
-        await processIntegrationDelivery(db, saved.id);
+        await processStagedForgeDelivery(db, saved.id);
         expect(await delivery(saved.id)).toMatchObject({
           status: "settled",
           decision: "followup",
@@ -4743,11 +4754,11 @@ describe("forge frozen ownership and enrichment seams", () => {
       { event: "push", live: h2 },
       { event: "pull_request", live: h2 },
     ] as const)("refreshes legacy $event proof with provider $live", async ({ event, live }) => {
-      await liveHeadHistory();
+      await exactLiveHeadHistory();
       await setLiveHead();
       const saved = await savedDelivery(event, true);
       await setLiveHead(live);
-      await processIntegrationDelivery(db, saved.id);
+      await processStagedForgeDelivery(db, saved.id);
       if (live === h3) await noOwnerMutations(saved.id);
       else
         expect(await delivery(saved.id)).toMatchObject({ status: "settled", decision: "followup" });
@@ -4756,7 +4767,7 @@ describe("forge frozen ownership and enrichment seams", () => {
     it.each(["pull_request"] as const)(
       "rolls back stale %s locked attachment before refreshing",
       async (event) => {
-        const artifact = await liveHeadHistory();
+        const artifact = await exactLiveHeadHistory();
         await setLiveHead();
         const saved = await savedDelivery(event);
         const spec = getIntegrationProvider("github").eventTypes[saved.inbox.eventType]!;
@@ -4797,7 +4808,7 @@ describe("forge frozen ownership and enrichment seams", () => {
           }
           throw new Error("stale attachment unexpectedly accepted");
         };
-        await processIntegrationDelivery(db, saved.id);
+        await processStagedForgeDelivery(db, saved.id);
         expect(attempts).toBe(1);
         await noOwnerMutations(saved.id);
         expect(readCount()).toBe(2);
@@ -4811,7 +4822,7 @@ describe("forge frozen ownership and enrichment seams", () => {
     it.each(["push", "pull_request"] as const)(
       "revalidates %s after the initial owner resolution",
       async (event) => {
-        const artifact = await liveHeadHistory();
+        const artifact = await exactLiveHeadHistory();
         await setLiveHead();
         const saved = await savedDelivery(event);
         const spec = getIntegrationProvider("github").eventTypes[saved.inbox.eventType]!;
@@ -4830,7 +4841,7 @@ describe("forge frozen ownership and enrichment seams", () => {
           }
           return result;
         };
-        await processIntegrationDelivery(db, saved.id);
+        await processStagedForgeDelivery(db, saved.id);
         expect(resolutions).toBe(2);
         await noOwnerMutations(saved.id);
         expect(readCount()).toBe(2);
@@ -4846,7 +4857,7 @@ describe("forge frozen ownership and enrichment seams", () => {
     ] as const)(
       "invalidates $event under $phase owner lock at $check check",
       async ({ event, phase, check }) => {
-        const artifact = await liveHeadHistory();
+        const artifact = await exactLiveHeadHistory();
         await setLiveHead();
         const saved = await savedDelivery(event);
         if (phase === "closed") {
@@ -4917,7 +4928,7 @@ describe("forge frozen ownership and enrichment seams", () => {
           .update(integrationInboxDeliveries)
           .set({ claimToken: null, claimUntil: null })
           .where(eq(integrationInboxDeliveries.id, saved.id));
-        await processIntegrationDelivery(db, saved.id);
+        await processStagedForgeDelivery(db, saved.id);
         await noOwnerMutations(saved.id);
         expect(readCount()).toBe(2);
       },
@@ -4967,7 +4978,7 @@ describe("forge frozen ownership and enrichment seams", () => {
     }
 
     it("revalidates task predicates after the pre-reopen owner hint and before changing the closed owner", async () => {
-      await liveHeadHistory();
+      await exactLiveHeadHistory();
       await setLiveHead();
       await seedReopenExecution();
       await installLegacyTaskStatusPreset(db, s.taskId, "running");
@@ -4976,7 +4987,7 @@ describe("forge frozen ownership and enrichment seams", () => {
       if (!closedTask?.runtimeId) throw new Error("missing reopen runtime");
       const session = registerStubRuntimeSocket(closedTask.runtimeId, HOST_RUNTIME_CAPABILITIES);
       await connectTestRuntime(db, closedTask.runtimeId, { session });
-      const saved = await savedDelivery("push", false, true);
+      const saved = await savedDelivery("push");
       await taskAwareForgeCandidates(saved.id, closedTask.title);
       const reopen = taskReview.reopenCompletedTaskForAgent;
       const spy = vi
@@ -4989,7 +5000,7 @@ describe("forge frozen ownership and enrichment seams", () => {
           return reopen(...args);
         });
       try {
-        await processIntegrationDelivery(db, saved.id);
+        await processStagedForgeDelivery(db, saved.id);
         expect(spy).toHaveBeenCalledOnce();
         expect(await db.select().from(taskInputMailbox)).toHaveLength(0);
         expect(await db.select().from(pendingAgentInputs)).toHaveLength(0);
@@ -5006,13 +5017,13 @@ describe("forge frozen ownership and enrichment seams", () => {
     });
 
     it("redacts a task-bearing message from the project Forge event feed even for another candidate project", async () => {
-      await liveHeadHistory();
+      await exactLiveHeadHistory();
       await setLiveHead();
       const marker = "Private destination text";
       await db.update(tasks).set({ title: marker }).where(eq(tasks.id, s.taskId));
       const saved = await savedDelivery("push");
       await taskAwareForgeCandidates(saved.id);
-      await processIntegrationDelivery(db, saved.id);
+      await processStagedForgeDelivery(db, saved.id);
       const stored = (await delivery(saved.id))!;
       expect(stored).toMatchObject({ decision: "followup", taskId: s.taskId });
       const input = await db
@@ -5081,7 +5092,7 @@ describe("forge frozen ownership and enrichment seams", () => {
     it.each(["push", "pull_request"] as const)(
       "refreshes stale %s during canonical reopen",
       async (event) => {
-        const artifact = await liveHeadHistory();
+        const artifact = await exactLiveHeadHistory();
         await setLiveHead();
         await seedReopenExecution();
         await installLegacyTaskStatusPreset(db, s.taskId, "running");
@@ -5090,7 +5101,7 @@ describe("forge frozen ownership and enrichment seams", () => {
         if (!closedTask?.runtimeId) throw new Error("missing reopen runtime");
         const session = registerStubRuntimeSocket(closedTask.runtimeId, HOST_RUNTIME_CAPABILITIES);
         await connectTestRuntime(db, closedTask.runtimeId, { session });
-        const saved = await savedDelivery(event, false, true);
+        const saved = await savedDelivery(event);
         const reopen = taskReview.reopenCompletedTaskForAgent;
         let reopenError: Error | undefined;
         const spy = vi
@@ -5106,7 +5117,7 @@ describe("forge frozen ownership and enrichment seams", () => {
             }
           });
         try {
-          await processIntegrationDelivery(db, saved.id);
+          await processStagedForgeDelivery(db, saved.id);
           expect(spy).toHaveBeenCalledOnce();
           if (!(reopenError instanceof CodeOwnershipObservationChanged))
             throw reopenError ?? new Error("canonical reopen did not report changed observation");
@@ -5123,7 +5134,7 @@ describe("forge frozen ownership and enrichment seams", () => {
     it.each(["push", "pull_request"] as const)(
       "bounds saved %s observation churn at three attempts",
       async (event) => {
-        const artifact = await liveHeadHistory();
+        const artifact = await exactLiveHeadHistory();
         await setLiveHead();
         const saved = await savedDelivery(event);
         await observeArtifact(artifact.id, h3);
@@ -5135,7 +5146,7 @@ describe("forge frozen ownership and enrichment seams", () => {
           await observeArtifact(artifact.id, (++refreshes % 2 === 0 ? "e" : "f").repeat(40));
           return projection;
         };
-        await processIntegrationDelivery(db, saved.id);
+        await processStagedForgeDelivery(db, saved.id);
         await noOwnerMutations(saved.id);
         expect(refreshes).toBe(2);
         expect(readCount()).toBe(3);
@@ -5147,7 +5158,7 @@ describe("forge frozen ownership and enrichment seams", () => {
     it.each(["push", "pull_request"] as const)(
       "snapshots %s observations before provider I/O",
       async (event) => {
-        const artifact = await liveHeadHistory();
+        const artifact = await exactLiveHeadHistory();
         await setLiveHead();
         const baseline = await fakeForgeClient().getPullRequestTarget({ number: 1 });
         if (event === "push")
@@ -5195,7 +5206,7 @@ describe("forge frozen ownership and enrichment seams", () => {
     it.each(["push", "pull_request"] as const)(
       "propagates %s enrichment churn instead of deferring",
       async (event) => {
-        const artifact = await liveHeadHistory();
+        const artifact = await exactLiveHeadHistory();
         await setLiveHead();
         let preparations = 0;
         const advanceDuringLookup = async () => {
@@ -5217,13 +5228,9 @@ describe("forge frozen ownership and enrichment seams", () => {
             await advanceDuringLookup();
             return { ...baseline, headSha: h2 };
           });
-        const normalized = normalizeGithub(event, headEvent(event), {
-          authority: frozen,
-          receivedAt: new Date(FORGE_TIME),
-        }).find((value) => value.eventClass === "fresh")!;
-        const admitted = await admit(normalized);
-        await processIntegrationDelivery(db, admitted.deliveryId!);
-        await noOwnerMutations(admitted.deliveryId!);
+        const admitted = await signedFreshDelivery(headEvent(event), event);
+        await processStagedForgeDelivery(db, admitted.deliveryId);
+        await noOwnerMutations(admitted.deliveryId);
         expect(preparations).toBe(3);
         expect(readCount()).toBe(3);
         expect((await delivery(admitted.deliveryId))?.routingTrace).not.toContainEqual(
@@ -6209,139 +6216,162 @@ describe("forge activated webhook to task", () => {
     expect(continued).toMatchObject({ decision: "followup", taskId: owner!.id });
   });
 
-  async function admitGithubCi() {
-    const authority = await currentForgeAuthority();
-
-    const type = getIntegrationProvider("github").eventTypes["github.ci"];
-    const sample = type?.testMatchSample?.({
-      projectSlug: "api",
-      repository: authority.repository,
-    });
-    const payload = forgePayloadSchema.parse(sample?.payload);
-    return admit(
-      forgeOccurrence(
-        { authority, receivedAt: new Date() },
-        {
-          type: "ci",
-          objectId: "ci:fixture",
-          revision: "failed",
-          actorId: "",
-          machine: true,
-          payload,
-        },
-      ),
-    );
-  }
-
-  it("still delivers a CI follow-up when Forge sign-in is unavailable", async () => {
-    await setup();
-    disableForgeSignIn();
-    await db.insert(gitPushRequests).values({
-      id: randomUUID(),
-      taskId: s.taskId,
-      projectId: s.projectId,
-      runtimeId,
-      coordinatorAgentId: s.coordinator.id,
-      repoUrl: "https://github.com/acme/api",
-      forgeRepoId: "7",
-      gitProvider: "github",
-      defaultBranch: "main",
-      branch: "feature/test",
-      origin: "manual",
-      timeoutSeconds: 60,
-      deadlineAt: new Date(),
-      state: "succeeded",
-      completedAt: new Date(),
-      headSha: FORGE_SHA,
-    });
-    const event = await admitGithubCi();
-    expect(await previewRootDelivery(event.deliveryId!)).toMatchObject({
-      decision: "followup",
-      targetTaskId: s.taskId,
-    });
-    await runForgeDelivery(event.deliveryId!);
-    expect(await delivery(event.deliveryId)).toMatchObject({
-      decision: "followup",
-      taskId: s.taskId,
-    });
-    expect(await created()).toHaveLength(0);
-  });
-
-  it.each(["comment.created", "ci"] as const)(
-    "rebuilds browser Retry business claims only for supported loops (%s)",
-    async (event) => {
+  it.each([true, false])(
+    "dispatches signed CI results only to the pinned owner with Forge sign-in unavailable (owns head: %s)",
+    async (ownsHead) => {
       await setup();
-      const loop = await loopApi().create({
-        projectId: s.projectId,
-        name: "Dedupe fixture",
-        action: "create",
-        workflowId: s.workflowId,
-        runtimeId,
-        runAsUserId: s.userId,
-        trigger: {
-          provider: "github",
-          eventTypes: [`github.${event}`],
-          authorityConfig: {
-            via: "pat",
-            projectId: s.projectId,
-            repository: { host: "github.com", id: "7" },
-          },
-        },
-        config: {
-          title: "Dedupe fixture",
-          brief: "Request",
-          content: "Request",
-          dedupeKeyTemplate: "dedupe-fixture",
-          afterClose: { mode: "reopen", ttlDays: 7 },
-          followups: {
-            repeats: { enabled: true, message: "Another request", max: 3 },
-            replies: { enabled: false, message: "" },
-          },
-        },
-      });
-      await db.update(projectLoops).set({ priority: -100 }).where(eq(projectLoops.id, loop.id));
-      if (event === "ci") {
-        const input = await admitGithubCi();
-        await runForgeDelivery(input.deliveryId!);
-      } else {
-        await ingest(issueComment("@unc implement this"));
-      }
-      const [task] = await created();
-      expect(task).toMatchObject({ integrationDedupeKey: "dedupe-fixture" });
-      await installLegacyTaskStatusPreset(db, task!.id, "running");
-      const { runGuardedTerminalCommand, runGuardedReopenCommand } =
-        await import("@/server/task-state/terminal-writers");
-      const owner = { ownerKind: "task", ownerId: null } as const;
-      const closed = await runGuardedTerminalCommand(db, {
-        taskId: task!.id,
-        commandId: randomUUID(),
-        ingress: "browser",
-        actionOwner: owner,
-        proposal: {
-          type: "close",
-          fromPhase: "execute",
-          closure: { outcome: "error", cause: "runtime" },
-        },
-      });
-      const claimFilter = and(
-        eq(taskSubscriptions.taskId, task!.id),
-        inArray(taskSubscriptions.keyScope, [`loop:${loop.id}`, `dedupe:loop:${loop.id}`]),
-      );
-      // Exercise reconstruction even if retention removed both durable claims.
-      expect(await db.delete(taskSubscriptions).where(claimFilter).returning()).toHaveLength(2);
       disableForgeSignIn();
-      await runGuardedReopenCommand(db, {
-        taskId: task!.id,
-        terminalEventId: closed.eventId,
-        commandId: randomUUID(),
-        ingress: "browser",
-        actionOwner: owner,
-        proposal: { type: "retry_error", toPhase: "execute" },
+      await db
+        .update(agents)
+        .set({ branchName: "feature/test" })
+        .where(eq(agents.id, s.coordinator.id));
+      await installLegacyTaskStatusPreset(db, s.taskId, "running");
+      await db.insert(gitPushRequests).values({
+        id: randomUUID(),
+        taskId: s.taskId,
+        projectId: s.projectId,
+        runtimeId,
+        coordinatorAgentId: s.coordinator.id,
+        repoUrl: "https://github.com/acme/api",
+        forgeRepoId: "7",
+        gitProvider: "github",
+        defaultBranch: "main",
+        branch: "feature/test",
+        origin: "manual",
+        timeoutSeconds: 60,
+        deadlineAt: new Date(),
+        state: "succeeded",
+        completedAt: new Date(),
+        headSha: ownsHead ? FORGE_SHA : "d".repeat(40),
       });
-      const claims = await db.select().from(taskSubscriptions).where(claimFilter);
-      expect(claims.map((claim) => claim.status)).toEqual(event === "ci" ? ["open", "open"] : []);
+      await connectTestRuntime(db, runtimeId, {
+        session: registerStubRuntimeSocket(runtimeId, [
+          ...HOST_RUNTIME_CAPABILITIES,
+          "repository-bound-reads-v1",
+        ]),
+      });
+      const read = vi.spyOn(RuntimeGitProvider.prototype, "readCommitChecks").mockResolvedValue({
+        status: "ok",
+        items: [
+          {
+            kind: "run",
+            id: "201",
+            attempt: null,
+            name: "test",
+            status: "completed",
+            conclusion: "failure",
+          },
+        ],
+        settlements: [
+          { kind: "completed", succeeded: [], failed: ["test"], cleared: [], failedJobs: [] },
+        ],
+        failedJobs: [],
+      });
+      try {
+        const hook = githubWebhookPayload("check_run", { conclusion: "failure" });
+        expect(await ingest(hook, "check_run")).toMatchObject({ outcome: "done" });
+        expect(await stagedStateFacts()).toHaveLength(1);
+        const { createForgeMachine } = await import("@/server/integrations/forge/machine");
+        const machine = createForgeMachine(db, {
+          upgrade: () => Promise.reject(new Error("Unexpected upgrade")),
+        });
+        await machine.drain();
+        const work = (await db.select().from(integrationInboxDeliveries)).filter(
+          (row) => row.machineKind === "ci",
+        );
+        expect(await created()).toHaveLength(0);
+        if (ownsHead) {
+          expect(read).toHaveBeenCalledWith({ sha: FORGE_SHA });
+          expect(work).toMatchObject([{ status: "pending", dueAt: null }]);
+          const queued = await db
+            .select()
+            .from(pendingAgentInputs)
+            .where(eq(pendingAgentInputs.integrationDeliveryId, work[0]!.id));
+          expect(queued).toMatchObject([{ taskId: s.taskId }]);
+          expect(queued[0]?.payload).toContain("test");
+          await machine.drain();
+          expect(
+            await db
+              .select()
+              .from(pendingAgentInputs)
+              .where(eq(pendingAgentInputs.integrationDeliveryId, work[0]!.id)),
+          ).toEqual(queued);
+        } else {
+          expect(read).not.toHaveBeenCalled();
+          expect(work).toHaveLength(0);
+        }
+      } finally {
+        read.mockRestore();
+      }
     },
   );
+
+  it("does not rebuild browser Retry business claims for human input without sign-in", async () => {
+    await setup();
+    const loop = await loopApi().create({
+      projectId: s.projectId,
+      name: "Dedupe fixture",
+      action: "create",
+      workflowId: s.workflowId,
+      runtimeId,
+      runAsUserId: s.userId,
+      trigger: {
+        provider: "github",
+        eventTypes: ["github.comment.created"],
+        authorityConfig: {
+          ...(await currentForgeAuthority()).config,
+          repository: { host: "github.com", id: "7" },
+        },
+      },
+      config: {
+        title: "Dedupe fixture",
+        brief: "Request",
+        content: "Request",
+        dedupeKeyTemplate: "dedupe-fixture",
+        afterClose: { mode: "reopen", ttlDays: 7 },
+        followups: {
+          repeats: { enabled: true, message: "Another request", max: 3 },
+          replies: { enabled: false, message: "" },
+        },
+      },
+    });
+    await db.update(projectLoops).set({ priority: -100 }).where(eq(projectLoops.id, loop.id));
+    await ingest(issueComment("@unc implement this"));
+    const [task] = await created();
+    expect(task).toMatchObject({ integrationDedupeKey: "dedupe-fixture" });
+    await installLegacyTaskStatusPreset(db, task!.id, "running");
+    const { runGuardedTerminalCommand, runGuardedReopenCommand } =
+      await import("@/server/task-state/terminal-writers");
+    const owner = { ownerKind: "task", ownerId: null } as const;
+    const closed = await runGuardedTerminalCommand(db, {
+      taskId: task!.id,
+      commandId: randomUUID(),
+      ingress: "browser",
+      actionOwner: owner,
+      proposal: {
+        type: "close",
+        fromPhase: "execute",
+        closure: { outcome: "error", cause: "runtime" },
+      },
+    });
+    const claimFilter = and(
+      eq(taskSubscriptions.taskId, task!.id),
+      inArray(taskSubscriptions.keyScope, [`loop:${loop.id}`, `dedupe:loop:${loop.id}`]),
+    );
+    // Exercise reconstruction even if retention removed both durable claims.
+    expect(await db.delete(taskSubscriptions).where(claimFilter).returning()).toHaveLength(2);
+    disableForgeSignIn();
+    await runGuardedReopenCommand(db, {
+      taskId: task!.id,
+      terminalEventId: closed.eventId,
+      commandId: randomUUID(),
+      ingress: "browser",
+      actionOwner: owner,
+      proposal: { type: "retry_error", toPhase: "execute" },
+    });
+    const claims = await db.select().from(taskSubscriptions).where(claimFilter);
+    expect(claims).toEqual([]);
+  });
 
   async function configurePrFollowup(provider: "github" | "gitlab" = "github") {
     const host = provider === "github" ? "github.com" : "gitlab.com";
@@ -6355,8 +6385,7 @@ describe("forge activated webhook to task", () => {
         provider,
         eventTypes: [eventType],
         authorityConfig: {
-          via: "pat",
-          projectId: s.projectId,
+          ...(await currentForgeAuthority()).config,
           repository: { host, id: "7" },
         },
       },
@@ -7292,7 +7321,9 @@ describe("forge activated webhook to task", () => {
         ? await seedGitlabBot(db, {
             accountId: s.accountId,
             host,
-            memberships: [{ kind: "group", path: "acme", accessLevel: 30 }],
+            memberships: [
+              { kind: "group", path: "acme", accessLevel: 30, membershipExpiresAt: null },
+            ],
           })
         : randomUUID();
     if (provider === "github")
@@ -7310,10 +7341,29 @@ describe("forge activated webhook to task", () => {
           suspendedAt: null,
           boundByUserId: s.userId,
           coverageSyncedAt: new Date().toISOString(),
+          capabilities: {
+            events: null,
+            appPermissions: null,
+            permissions: {
+              metadata: "read",
+              contents: "write",
+              workflows: "write",
+              issues: "write",
+              pull_requests: "write",
+            },
+            checkedAt: new Date().toISOString(),
+          },
         },
         coverage: [{ repoId: "7", fullName: "acme/api", key: "acme/api" }],
         createdBy: s.userId,
       });
+    if (provider === "gitlab") {
+      await db.execute(sql`
+        update account_integrations i set config=i.config||jsonb_build_object('writeEvidence',
+          jsonb_build_object('canPush',true,'secretId',s.id,'updatedAt',to_char(s.updated_at at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"')))
+        from secrets s where i.id=${integrationId} and s.scope_id=i.id
+      `);
+    }
     const repository = { host, id: "7", fullPath: "acme/api", url: `https://${host}/acme/api` };
     const frozen = await currentForgeAuthority();
     if (frozen.config.via !== "installation")
@@ -7424,13 +7474,17 @@ describe("forge activated webhook to task", () => {
               afterClose: { mode: "stop", ttlDays: 0 },
             },
           });
-    function normalize(id: number, body: string, target = 13, own = false) {
+    function payload(id: number, body: string, target = 13, own = false) {
       const raw =
         provider === "github"
           ? issueComment(body, id)
           : gitlabNote(action === "follow_up" ? "MergeRequest" : "Issue", body);
       if (provider === "github") {
-        raw.sender = { id: 99, login: "builder[bot]", type: "Bot" };
+        raw.sender = {
+          id: 99,
+          login: own ? `${FAKE_GITHUB_APP_CREDENTIALS.slug}[bot]` : "builder[bot]",
+          type: "Bot",
+        };
         raw.comment = { ...importObject(raw.comment), user: raw.sender };
         raw.issue = {
           ...importObject(raw.issue),
@@ -7443,37 +7497,47 @@ describe("forge activated webhook to task", () => {
         const key = action === "follow_up" ? "merge_request" : "issue";
         raw[key] = { ...importObject(raw[key]), iid: target };
       }
-      const value = (
-        provider === "github"
-          ? normalizeGithub("issue_comment", raw, {
-              authority: frozen,
-              receivedAt: new Date(FORGE_TIME),
-              ...(own ? { appSlug: "builder", botUserIds: ["99"] } : {}),
-            })
-          : normalizeGitlab("Note Hook", raw, {
-              authority: frozen,
-              receivedAt: new Date(FORGE_TIME),
-              ...(own ? { appSlug: "builder", botUserIds: ["99"] } : {}),
-            })
-      ).find((row) => row.eventClass === "fresh");
-      if (!value) throw new Error("Missing wake bot comment");
-      return value;
+      return raw;
     }
-    return { entityId, integrationId, loop, normalize };
+    const event = provider === "github" ? "issue_comment" : "Note Hook";
+    return {
+      entityId,
+      integrationId,
+      loop,
+      async sign(id: number, body: string, own = false) {
+        if (own && provider === "gitlab")
+          await seedGitlabBot(db, {
+            accountId: s.accountId,
+            host,
+            botUserId: "99",
+            memberships: [],
+          });
+        const appFence = provider === "github" ? frozen.anchor : undefined;
+        return signedFreshDelivery(payload(id, body, 13, own), event, appFence);
+      },
+      normalize(id: number, body: string) {
+        const normalize = provider === "github" ? normalizeGithub : normalizeGitlab;
+        const value = normalize(event, payload(id, body), {
+          authority: frozen,
+          receivedAt: new Date(FORGE_TIME),
+        }).find((row) => row.eventClass === "fresh");
+        if (!value) throw new Error("Missing wake bot comment");
+        return value;
+      },
+    };
   }
   it.each(["github", "gitlab"] as const)(
     "sponsored %s installation bot creates through @unc and then only supplies context",
     async (provider) => {
       const f = await wakeForge(provider);
-      const event = f.normalize(501, "@unc implement the bot request");
-      const first = await admit(event);
-      const proposed = await previewRootDelivery(first.deliveryId!);
+      const first = await f.sign(501, "@unc implement the bot request");
+      const proposed = await previewRootDelivery(first.deliveryId);
       expect(proposed, JSON.stringify(proposed)).toMatchObject({
         decision: "created",
         runAsUserId: s.userId,
       });
       expect(await db.select().from(taskBotWakes)).toHaveLength(0);
-      await runForgeDelivery(first.deliveryId!);
+      await runForgeDelivery(first.deliveryId);
       const stored = await delivery(first.deliveryId);
       expect(stored).toMatchObject({
         decision: "created",
@@ -7489,12 +7553,12 @@ describe("forge activated webhook to task", () => {
       expect(await db.select().from(taskBotWakes)).toMatchObject([
         { taskId: task?.id, entityId: f.entityId, deliveryId: first.deliveryId },
       ]);
-      const next = await admit(f.normalize(502, "second bot context"));
-      expect(await previewRootDelivery(next.deliveryId!)).toMatchObject({
+      const next = await f.sign(502, "second bot context");
+      expect(await previewRootDelivery(next.deliveryId)).toMatchObject({
         decision: "ignored",
         reason: "context_only",
       });
-      await runForgeDelivery(next.deliveryId!);
+      await runForgeDelivery(next.deliveryId);
       expect(await delivery(next.deliveryId)).toMatchObject({
         decision: "ignored",
         reason: "context_only",
@@ -7519,11 +7583,11 @@ describe("forge activated webhook to task", () => {
   it("treats a configured GitLab wake bot's matching loop as unsupported without sign-in", async () => {
     const f = await wakeForge("gitlab");
     const event = f.normalize(509, "@unc implement the bot request");
-    const result = await admit(event);
-    expect(await previewRootDelivery(result.deliveryId!)).toMatchObject({ decision: "created" });
+    const result = await f.sign(509, "@unc implement the bot request");
+    expect(await previewRootDelivery(result.deliveryId)).toMatchObject({ decision: "created" });
     disableForgeSignIn("gitlab");
     const disposition = { decision: "ignored", reason: "sender_link_unavailable" };
-    expect(await previewRootDelivery(result.deliveryId!)).toMatchObject(disposition);
+    expect(await previewRootDelivery(result.deliveryId)).toMatchObject(disposition);
     expect(
       await loopApi().testMatch({
         loopId: f.loop.id,
@@ -7534,7 +7598,7 @@ describe("forge activated webhook to task", () => {
         },
       }),
     ).toMatchObject(disposition);
-    await runForgeDelivery(result.deliveryId!);
+    await runForgeDelivery(result.deliveryId);
     expect(await delivery(result.deliveryId)).toMatchObject(disposition);
     expect(await created()).toHaveLength(0);
     expect(await db.select().from(taskBotWakes)).toHaveLength(0);
@@ -7544,15 +7608,19 @@ describe("forge activated webhook to task", () => {
     "%s non-machine resolver without Run-as is sponsored by its task creator, live and preview",
     async (provider) => {
       const f = await wakeForge(provider, "follow_up");
-      const result = await admit(f.normalize(511, "@unc continue via task code"));
-      const proposed = await previewRootDelivery(result.deliveryId!);
+      const result = await f.sign(511, "@unc continue via task code");
+      const proposed = await previewRootDelivery(result.deliveryId);
       expect(proposed, JSON.stringify(proposed)).toMatchObject({
         decision: "followup",
         targetTaskId: s.taskId,
         runAsUserId: s.userId,
       });
-      await runForgeDelivery(result.deliveryId!);
-      expect(await delivery(result.deliveryId)).toMatchObject({
+      await runForgeDelivery(result.deliveryId);
+      const live = await delivery(result.deliveryId);
+      expect(
+        live,
+        JSON.stringify({ reason: live?.reason, trace: live?.routingTrace }),
+      ).toMatchObject({
         decision: "followup",
         taskId: s.taskId,
         wakeBotSponsorUserId: s.userId,
@@ -7567,7 +7635,7 @@ describe("forge activated webhook to task", () => {
       const [input] = await db
         .select()
         .from(pendingAgentInputs)
-        .where(eq(pendingAgentInputs.integrationDeliveryId, result.deliveryId!));
+        .where(eq(pendingAgentInputs.integrationDeliveryId, result.deliveryId));
       const [channel] = await db
         .select()
         .from(taskChannels)
@@ -7597,8 +7665,8 @@ describe("forge activated webhook to task", () => {
           .update(projectLoopRevisions)
           .set({ runAsUserId: null })
           .where(eq(projectLoopRevisions.id, revision.id));
-      const result = await admit(f.normalize(521, "@unc implement without sponsor"));
-      const proposed = await previewRootDelivery(result.deliveryId!);
+      const result = await f.sign(521, "@unc implement without sponsor");
+      const proposed = await previewRootDelivery(result.deliveryId);
       expect(proposed).toMatchObject({ decision: "ignored", reason: "bot_actor" });
       const sampleEvent = f.normalize(522, "@unc implement without sponsor");
       const sample = await loopApi().testMatch({
@@ -7614,7 +7682,7 @@ describe("forge activated webhook to task", () => {
         step: "wake_bot",
         reason: "bot_sponsor_missing",
       });
-      await runForgeDelivery(result.deliveryId!);
+      await runForgeDelivery(result.deliveryId);
       expect(await delivery(result.deliveryId)).toMatchObject({
         decision: "ignored",
         reason: "bot_actor",
@@ -7631,14 +7699,13 @@ describe("forge activated webhook to task", () => {
     "listed %s own-installation actor cannot create or consume a wake",
     async (provider) => {
       const f = await wakeForge(provider);
-      const event = f.normalize(531, "@unc implement own echo", 13, true);
-      expect(event.envelope.ignoredReason).toBe("self_actor");
-      const result = await admit(event);
-      expect(await previewRootDelivery(result.deliveryId!)).toMatchObject({
+      const result = await f.sign(531, "@unc implement own echo", true);
+      expect(result.inbox.envelope).toMatchObject({ ignoredReason: "self_actor" });
+      expect(await previewRootDelivery(result.deliveryId)).toMatchObject({
         decision: "ignored",
         reason: "self_actor",
       });
-      await runForgeDelivery(result.deliveryId!);
+      await runForgeDelivery(result.deliveryId);
       expect(await delivery(result.deliveryId)).toMatchObject({
         decision: "ignored",
         reason: "self_actor",
@@ -8035,7 +8102,7 @@ describe("forge activated webhook to task", () => {
           idempotencyKey: `cutover:${channel!.id}`,
         }),
       );
-      const job = createIntegrationOutboxDispatchJob(db);
+      const job = createStagedForgeOutboxDispatchJob(db);
       for (const claim of await job.claim(db, { limit: 32 })) await job.run(claim);
       expect(
         (await db.select().from(integrationOutbox).where(eq(integrationOutbox.id, post.id)))[0],
@@ -8175,7 +8242,7 @@ describe("forge activated webhook to task", () => {
           idempotencyKey: `cutover:${channelId}`,
         }),
       );
-      const job = createIntegrationOutboxDispatchJob(db);
+      const job = createStagedForgeOutboxDispatchJob(db);
       for (const claim of await job.claim(db, { limit: 32 })) await job.run(claim);
       expect(
         (await db.select().from(integrationOutbox).where(eq(integrationOutbox.id, post.id)))[0],
@@ -8243,7 +8310,7 @@ describe("forge activated webhook to task", () => {
       })
       .where(eq(projectLoops.id, loopId));
   }
-  const patConfig = () => ({ via: "pat" as const, projectId: s.projectId });
+  const patConfig = async () => (await currentForgeAuthority()).config;
   it("keeps a refused seed on its old connection, re-keys it, and recovers on Reconnect", async () => {
     await setup("gitlab");
     const suffix = "command:comment.created:implement";
@@ -8256,7 +8323,7 @@ describe("forge activated webhook to task", () => {
       seedEntry(
         "gitlab",
         { ...saved, implementWorkflowId: retired },
-        patConfig(),
+        await patConfig(),
         exactConnection(await currentForgeAuthority()),
         suffix,
       ),
@@ -8324,7 +8391,7 @@ describe("forge activated webhook to task", () => {
         seedEntry(
           provider,
           saved,
-          patConfig(),
+          await patConfig(),
           exactConnection(await currentForgeAuthority()),
           "issue-label",
           3,
@@ -8425,8 +8492,7 @@ describe("forge activated webhook to task", () => {
         provider: "gitlab",
         eventTypes: ["gitlab.issue.updated"],
         authorityConfig: {
-          via: "pat",
-          projectId: s.projectId,
+          ...(await currentForgeAuthority()).config,
           repository: { host: "gitlab.com", id: "7" },
         },
       },
@@ -8825,9 +8891,9 @@ describe("forge activated webhook to task", () => {
         },
       };
       expect((await ingest(raw, "workflow_job")).outcome).toBe("done");
-      const revision = (await armedCiDemand("github")).demandRevision;
-      await ingest(raw, "workflow_job");
-      expect((await armedCiDemand("github")).demandRevision).toBe(revision);
+      const first = await stagedStateFacts();
+      expect(await ingest(raw, "workflow_job")).toMatchObject({ outcome: "duplicate" });
+      expect(await stagedStateFacts()).toEqual(first);
     }
     const rows = await stagedStateFacts();
     expect(rows).toHaveLength(2);
@@ -9561,7 +9627,7 @@ describe("forge activated webhook to task", () => {
     return { op, raw, event, receipt };
   }
   async function dispatchIdentity(id: string) {
-    const job = createIntegrationOutboxDispatchJob(db);
+    const job = createStagedForgeOutboxDispatchJob(db);
     const claims = await job.claim(db, { limit: 32 });
     expect(claims.map((op) => op.id)).toContain(id);
     for (const claim of claims) await job.run(claim);
@@ -9584,7 +9650,7 @@ describe("forge activated webhook to task", () => {
       ]);
       expect((await ingest(raw, event, receipt)).outcome).toBe("duplicate");
       await ingest(raw, event);
-      const job = createIntegrationOutboxDispatchJob(db);
+      const job = createStagedForgeOutboxDispatchJob(db);
       for (const claim of await job.claim(db, { limit: 32 })) await job.run(claim);
       expect(client.postComment).toHaveBeenCalledOnce();
       expect(
@@ -9633,7 +9699,7 @@ describe("forge activated webhook to task", () => {
       const checkpoint = forgeCheckpointSchema.parse(uncertain.providerCheckpoint);
       expect(uncertain.reconcileDueAt?.getTime()).toBe(checkpoint.reconcileAfter);
       expect(checkpoint.reconcileAfter).toBeGreaterThan(Date.now() + 45_000);
-      const job = createIntegrationOutboxReconcileJob(db);
+      const job = createStagedForgeOutboxReconcileJob(db);
       expect(await job.claim(db, { limit: 32 })).toEqual([]);
       expect(client.findCommentByMarker).not.toHaveBeenCalled();
       // An explicit early check must retain its eligibility boundary, without spending a read attempt.
@@ -9716,7 +9782,7 @@ describe("forge activated webhook to task", () => {
   it("holds a forge reply for a sleeping serving runtime and sends it after the handshake", async () => {
     const { op } = await identityReply("github");
     const runtimeId = await servingRuntime("idle");
-    const job = createIntegrationOutboxDispatchJob(db);
+    const job = createStagedForgeOutboxDispatchJob(db);
     expect((await job.claim(db, { limit: 32 })).map((claim) => claim.id)).not.toContain(op.id);
     expect(await hasRuntimeDueWork(db, runtimeId)).toBe(true);
     expect(await outboxRow(op.id)).toMatchObject({ status: "pending", attempts: 0 });
@@ -9769,7 +9835,7 @@ describe("forge activated webhook to task", () => {
     const uncertain = await dispatchIdentity(op.id);
     expect(uncertain.status).toBe("unconfirmed");
     const checkpoint = forgeCheckpointSchema.parse(uncertain.providerCheckpoint);
-    const job = createIntegrationOutboxReconcileJob(db);
+    const job = createStagedForgeOutboxReconcileJob(db);
     const reconcileAt = async () => {
       const now = vi.spyOn(Date, "now").mockReturnValue(checkpoint.reconcileAfter);
       try {
@@ -9823,7 +9889,7 @@ describe("forge activated webhook to task", () => {
       })
       .where(eq(integrationOutbox.id, op.id));
     const runtimeId = await servingRuntime("idle");
-    const job = createIntegrationOutboxReconcileJob(db);
+    const job = createStagedForgeOutboxReconcileJob(db);
     expect((await job.claim(db, { limit: 32 })).map((claim) => claim.id)).not.toContain(op.id);
     expect(await hasRuntimeDueWork(db, runtimeId)).toBe(true);
     await servingRuntime("connected");
@@ -10156,8 +10222,7 @@ describe("forge activated webhook to task", () => {
           provider: "github",
           eventTypes: ["github.pr.updated"],
           authorityConfig: {
-            via: "pat",
-            projectId: s.projectId,
+            ...(await currentForgeAuthority()).config,
             repository: { host: "github.com", id: "7" },
           },
           conditions: [
