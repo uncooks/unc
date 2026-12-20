@@ -49,13 +49,12 @@ import {
   finishRemoteFence,
 } from "@/server/git/remote-connection";
 import { sendPinnedTaskFetchRepo } from "./repo-fetch";
-import { type RepoProject } from "./repo";
 import { mergeabilityEpisode, sameHead, type MergeabilityEpisode } from "./mergeability-state";
 import { applyMergeabilityStatusInTransaction } from "@/server/integrations/forge/artifact-state";
 
 export async function armMergeabilityProbe(
   tx: Tx,
-  project: Pick<RepoProject, "id" | "repoUrl" | "gitProvider" | "forgeRepoId">,
+  project: Pick<typeof projects.$inferSelect, "id" | "repoUrl" | "gitProvider" | "forgeRepoId">,
   artifact: typeof artifacts.$inferSelect,
   episode: MergeabilityEpisode,
   targetBranch: string,
